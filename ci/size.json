@@ -1,15 +1,15 @@
 {
-  "reason": "Two changes landed after the first record: the complete refusals of the engine (954) and the order of the check hosts in ap (966).",
+  "reason": "ap explain (~700 lines, specs/ap/explain.md) and the ap status front door with unit/omission accounting (R63-R65), replacing ap status --term and the directory brief.",
   "source": {
-    "crates/ap": 92378,
+    "crates/ap": 93168,
     "engine": 55063,
-    "ci": 4015,
+    "ci": 3915,
     "scripts": 25751
   },
   "tests": {
-    "crates/ap": 161098,
+    "crates/ap": 161439,
     "engine": 67089,
-    "ci": 36837,
-    "scripts": 7613
+    "ci": 37292,
+    "scripts": 7615
   }
 }

@@ -23,6 +23,7 @@ Purpose: an agent of any CLI learns from `ap` itself which verbs it has, the req
 | `request` | `specs/ap/request.md` |
 | `intent` | `specs/ap/intent.md` |
 | `status` | `specs/ap/status.md` |
+| `explain` | `specs/ap/explain.md` |
 | `work` (and `ap` with no argument as the function `horizon`) | `specs/ap/work.md` |
 | `policy` | `specs/ap/policy.md` R12 to R16 |
 | `watch` | `specs/ap/watch.md` |

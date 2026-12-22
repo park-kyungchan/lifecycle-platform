@@ -6056,3 +6056,32 @@ fn tiny_tokens_bad_timestamps_canceled_claude_and_running_adhoc_edge_cases() {
     let crun = f.run_of("session", "msgbatch_cancel");
     assert_eq!(crun["end_state"], "partial", "{crun}");
 }
+
+// The real engine for a store whose PostgreSQL socket does not exist, asked by `ap status`: it stands here because
+// `./check` runs the ignored tests of this file as uid 0 with the engine of the tree.
+// spec: specs/ap/status.md#R66
+#[test]
+#[ignore = "needs the engine in ONT_BIN as uid 0; ./check runs it"]
+fn the_real_engine_without_its_store_is_said_to_be_down() {
+    let engine = std::env::var("ONT_BIN").expect("ONT_BIN names the engine");
+    let dir = Scratch::new();
+    std::os::unix::fs::symlink(engine, dir.at("ont")).unwrap();
+    let marker = json!({"backend": "postgresql", "socket_dir": dir.path("no-socket"), "port": 5432,
+        "database": "d", "user": "u", "domains": [{"name": "work", "pg_schema": "work"}]});
+    std::fs::write(dir.at("backend.json"), marker.to_string()).unwrap();
+    for form in [&["status"][..], &["status", "--all"], &["status", "a-key"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ap"))
+            .args(form)
+            .args(["--store", &dir.path("")])
+            .env("PATH", &dir.0)
+            .env_remove("AP_STORE_URL")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        let e: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{form:?} {said}");
+        assert_eq!(e["error"]["code"], "store_answer_unreadable", "{said}");
+        assert_eq!(e["error"]["detail"], ap::host::STORE_DOWN, "{said}");
+    }
+}

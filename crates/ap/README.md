@@ -10,7 +10,8 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `deliver` | `ap deliver [check\|plan] < request.json`, `ap deliver accepts --clone <dir> <commit>` | `specs/ap/deliver.md` |
 | `request` | `ap request [--store <path>] [--text] < request.json` | `specs/ap/request.md` |
 | `intent` | `ap intent [--store <path>] [--text] < request.json`, `ap intent check-design [--strict] <absolute path>` | `specs/ap/intent.md` |
-| `status` | `ap status [<key> [--requests] \| --term <word>]`, `--brief [<intent>] [--directory <path>]`, `--sql-brief`, `--wait <intent>` (units, findings and merges), `--indicators` | `specs/ap/status.md` |
+| `status` | `ap status`, `ap status <key> [--requests \| --full]`, `--brief [<intent>] [--directory <path>]`, `--all`, `--sql-brief`, `--wait <intent>` (units, findings and merges), `--wait --pr <n>`, `--indicators`, `--quota` | `specs/ap/status.md` |
+| `explain` | `ap explain [--here] <rule \| refusal code \| name>` | `specs/ap/explain.md` |
 | `work` | `ap work [--store <path>]` | `specs/ap/work.md` |
 | `policy` | `ap policy check [<file>]`, `ap policy guard --base <file> --head <file> [--request <key>]... [--eval-run <key>]... [--verify-store] [--store <path>]` | `specs/ap/policy.md` R12 to R16, R25, R26 |
 | `watch` | `ap watch [--read-settings \| --record-login --totp-file <path> [--replace]]` | `specs/ap/watch.md` |
@@ -244,11 +245,15 @@ What a case record means, for the read-out (`evals/readout.py`) and any other re
 
 ## The status
 
-`ap status [<key> [--requests] | --term <word>] [--text] [--store <path>]`, `ap status --brief [<intent>] [--directory <absolute path>] [--store <path>]` (one block of at most 40 lines for the intent, or for each open intent of the directory, the working directory without `--directory`), `ap status --wait <intent> [--timeout <seconds>] [--since-seq <seq>] [--store <path>]` and `ap status --indicators [<intent>] [--text] [--store <path>]` and `ap status --page [--store <path>]` (the status page the service `ap-status-page.service` writes: the lines of `ap status --text`, each open intent's brief, flow and week's cost by role, the flow, cost and month's API spend of all, and the capacity of the hosts, machines and accounts; plain lines, a section that cannot be read as one line with its code): `specs/ap/status.md`.
+`ap status`, the first command of a session, prints in at most 2 KB (from `sql_front_door` plus stopped/accepted/owed units while the function omits them, or searches on a store without it) the next step of each open intent (those of the task directory first), what waits for the owner, what is broken, the active holds, the last delivery and what was left out; `ap status --brief [--directory <absolute path>]` is the same. `ap status <key>` is one intent or unit, `ap status --brief <intent>` one intent in at most 40 lines, `ap status --all [--text]` everything that is open. `ap status --wait <intent>` and `ap status --wait --pr <n>` return when there is something to do, and `ap status --indicators [<intent>] [--text]` measures the merged units. When the store does not answer, each says in one line what may still be done: `specs/ap/status.md`.
 
 `ap status --sql-brief [--text] [--store <path>]`: calls `sql_work_brief`, `sql_route_model` (`risk_tier: "high"`), `sql_write_set_overlap` and `sql_next_units` under role `watch` for a deterministic pre-turn context packet (`next_units` is the queue of ready units with a repository, each `start_now` or `wait` with its constraint and blocker, schema version 43, null on a store without the function; `--text` prints each as a `next` line; `write_set_overlaps` keeps the first shared pattern per overlapping pair of units across different intents, with both units' states, `state` and `other_state`; the function reads draft, ready, running, accepted and stopped units and returns at most 50 rows, rows past 50 are not listed; schema version 38; a row whose pattern is a `shared_docs` path of the policy, `specs/ap/policy.md` R24, is left out by `ap`).
 
 `ap status --quota [--text]`: what each configured account has left. One reading, at most two minutes old, serves the routes, the hourly feed, the scripts and the user's pane from `/var/lib/agent-platform/usage.json`; an older one is read again (AGY and Codex through their CLIs, Claude from Anthropic's usage endpoint, all at once), and one that cannot be read again is named `stale` with its age. `--text` is the short form for an agent: used and left percent, the time to the reset, and whether the present pace reaches the limit before the reset. A window whose reset time has passed is dropped, and an account left without one reads `unavailable` with reason `reset_passed` (`specs/ap/status.md` R55 to R57 and R60).
+
+## The explanation
+
+`ap explain [--here] <rule | refusal code | name>`: the words of a rule (`deliver R83`), where a refusal code is raised and what to do next (`check_not_passed`), or a name of the store with its parameters and one example (`set_hold`), in at most 1.5 KB from the installed commit in Git; `--here` reads `HEAD` of the working directory. A refusal names the command in its member `explain`: `specs/ap/explain.md`.
 
 ## The CPU quota
 

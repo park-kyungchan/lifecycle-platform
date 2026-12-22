@@ -128,7 +128,7 @@ fn r43_the_help_of_status_names_the_brief_and_requests_forms() {
     assert!(help.contains(form));
     let status = String::from_utf8(ap(&["status", "--help"]).stdout).unwrap();
     assert!(status.contains(form));
-    assert!(status.contains("<key> [--requests]"));
+    assert!(status.contains("<key> [--requests | --full]"));
 }
 
 // spec: specs/ap/verbs.md#R4

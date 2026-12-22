@@ -175,6 +175,18 @@ pub trait System {
     ) -> Answer {
         self.call(program, args, input, ms)
     }
+    /// Like `call`, with both an explicit stdout byte bound and extra environment pairs.
+    fn call_env_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        limit: u64,
+        _env: &[(&str, &str)],
+    ) -> Answer {
+        self.call_limit(program, args, input, ms, limit)
+    }
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         if !std::fs::metadata(path)?.is_file() {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -352,7 +364,17 @@ pub(crate) fn id(kind: &str, key: &str) -> Value {
     json!({"object_type":kind,"namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":key})
 }
 pub(crate) fn parse(reply: Reply, code: &'static str) -> Result<Value, Failure> {
-    serde_json::from_slice(&reply.bytes).map_err(|_| error(code, "answer"))
+    serde_json::from_slice(&reply.bytes).map_err(|_| unread(code, "answer", &reply.bytes))
+}
+/// What may still be done while the store does not answer (`specs/ap/status.md` R66).
+pub const STORE_DOWN: &str = "The store does not answer, so holds are unknown. Do reversible work in Git only, keep the owner's words in the task directory, and do not merge, deliver or delete.";
+/// The failure of a call of `ont` whose answer is no JSON. An engine that cannot read its store prints
+/// `store_failure@<place>` in place of an answer: the `detail` then says what may still be done.
+pub(crate) fn unread(code: &'static str, field: &str, bytes: &[u8]) -> Failure {
+    match bytes.starts_with(b"store_failure@") {
+        true => fail(code, field, json!(STORE_DOWN)),
+        false => error(code, field),
+    }
 }
 pub(crate) fn codes(v: &Value) -> Value {
     let mut found: Vec<String> = v["result"]["criteria"]
@@ -517,6 +539,17 @@ impl System for Host {
     ) -> Answer {
         run_command(program, args, input, ms, out_limit, &[])
     }
+    fn call_env_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        out_limit: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        run_command(program, args, input, ms, out_limit, env)
+    }
 }
 
 fn run_command(
@@ -538,6 +571,9 @@ fn run_command(
         });
         if let Some(stream) = stream {
             detail["stream"] = json!(stream);
+        }
+        if program == "ont" && cause == "timeout" {
+            detail["store"] = json!(STORE_DOWN);
         }
         fail("process_failed", program, detail)
     };
@@ -587,9 +623,13 @@ fn run_command(
             }
         }
     };
-    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| failed("stdin", None))?
+    let written = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| failed("stdin", None))?;
+    // A program that failed may end before it reads its input: what it printed says why.
+    if written.is_err() && status.success() {
+        return Err(failed("stdin", None));
+    }
     let mut out = vec![];
     let mut err = vec![];
     for _ in 0..2 {
@@ -646,15 +686,7 @@ pub(crate) fn json_cli(
             true,
         ),
     };
-    let mut stream: Box<dyn Write> = if error {
-        Box::new(std::io::stderr())
-    } else {
-        Box::new(std::io::stdout())
-    };
-    if writeln!(stream, "{value}").is_err() {
-        return ExitCode::from(4);
-    }
-    ExitCode::from(status)
+    print_json(&value, !error, status)
 }
 
 const CREDENTIALS: &str = "/etc/agent-platform/credentials/";
@@ -741,9 +773,15 @@ pub(crate) fn print_json(value: &Value, out: bool, status: u8) -> ExitCode {
     let written = if out {
         writeln!(std::io::stdout(), "{value}")
     } else {
-        writeln!(std::io::stderr(), "{value}")
+        say_refusal(value.clone())
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })
+}
+
+/// Prints a refusal on standard error in one line, with the command that explains its code where a rule does.
+pub(crate) fn say_refusal(v: Value) -> std::io::Result<()> {
+    let v = crate::explain::pointed(&mut Host, v);
+    writeln!(std::io::stderr(), "{v}")
 }
 
 pub(crate) fn refusal_json(e: &Failure) -> Value {

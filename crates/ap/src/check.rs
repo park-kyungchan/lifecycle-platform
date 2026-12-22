@@ -5017,7 +5017,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         Ok(p) => p,
         Err(e) => {
             let v = json!({"error": {"code": e.code, "field": e.field, "detail": e.detail}});
-            return match writeln!(std::io::stderr(), "{v}") {
+            return match crate::host::say_refusal(v) {
                 Ok(()) => ExitCode::from(2),
                 Err(_) => ExitCode::from(4),
             };

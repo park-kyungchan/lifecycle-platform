@@ -1615,7 +1615,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         Err(e) => {
             let v = json!({"error": {"code": e.code, "field": e.field, "detail": e.detail, "after": e.after,
                 "intent": e.intent, "criteria": e.criteria}});
-            (writeln!(std::io::stderr(), "{v}"), 2)
+            (crate::host::say_refusal(v), 2)
         }
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })

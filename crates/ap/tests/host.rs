@@ -252,6 +252,12 @@ fn process_failed_names_its_cause() {
     assert_eq!(d["cause"], "stdin");
     assert_eq!(d["bound_ms"], 20_000);
     assert!(d.get("stream").is_none());
+    // The same from a program that failed: its own words are the answer.
+    let words = "echo store_failure@here >&2; exit 1".into();
+    let reply = Host.call("sh", &["-c".into(), words], &big, 20_000);
+    let reply = reply.unwrap_or_else(|e| panic!("{} {}", e.code, e.detail));
+    assert_eq!((reply.success, reply.exit), (false, Some(1)));
+    assert_eq!(reply.bytes, b"store_failure@here\n");
 }
 
 /// A store of scripted answers for `check::record_host_readings`: each call takes the next answer
