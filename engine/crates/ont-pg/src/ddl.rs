@@ -207,6 +207,8 @@ pub struct LeafIndexSpec {
     pub staged_hot_name: String,
     pub staged_legacy_name: String,
     pub expr: String,
+    /// The PostgreSQL type of `expr`, the index's one column.
+    pub column_type: &'static str,
     pub tag: String,
     pub is_hot: bool,
 }
@@ -278,6 +280,16 @@ pub fn indexed(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
         }
         PropertyType::Scalar(_) => INDEXED_PROPERTY_NAMES.contains(&property),
         PropertyType::Array(_) | PropertyType::Struct(_) => false,
+    }
+}
+
+/// The PostgreSQL type of [`typed_expr`] for a base.
+fn column_type(base: Option<ScalarType>) -> &'static str {
+    match base {
+        Some(ScalarType::Integer | ScalarType::Timestamp) => "bigint",
+        Some(ScalarType::Boolean) => "integer",
+        Some(_) => "text",
+        None => "jsonb",
     }
 }
 
@@ -735,6 +747,7 @@ pub fn leaf_index_specs(
                 staged_hot_name,
                 staged_legacy_name,
                 expr: expr.clone(),
+                column_type: column_type(base(schema, &def.ty)),
                 tag,
                 is_hot,
             });
@@ -751,6 +764,7 @@ pub fn leaf_index_specs(
                     staged_hot_name,
                     staged_legacy_name,
                     expr: nk_expr,
+                    column_type: "text",
                     tag,
                     is_hot,
                 });
@@ -1056,6 +1070,7 @@ END IF; END $ont$"
         out.push(plain_hot_fields_stmt(pg_schema, "heads_default")?);
     }
     let (mut partitions, mut indexes, mut stat_tags, mut tail) = (vec![], vec![], vec![], vec![]);
+    let mut parts = Vec::new();
     let idx_specs = leaf_index_specs(schema, pg_schema, is_hot)?;
     let st_specs = stat_specs(schema, is_hot)?;
     let (view_stmts, views) = view_sqls(schema, pg_schema, is_hot)?;
@@ -1102,6 +1117,7 @@ END IF; END $ont$"
             tail.push(vstmt.clone());
             obj_view_idx += 1;
         }
+        parts.push(part);
     }
     tail.extend(view_stmts.into_iter().skip(obj_view_idx));
     if is_hot && !preserve_packer {
@@ -1122,6 +1138,7 @@ END IF; END $ont$"
     out.push(cleanup_with_idx_tags(
         pg_schema, &indexes, &idx_tags, &stat_tags,
     ));
+    out.push(drop_empty_partitions(pg_schema, &parts));
     out.extend(tail);
     let bases: Vec<String> = BASE_TABLES.iter().map(|t| format!("{s}.{t}")).collect();
     let functions = format!("{s}.ont_day(bigint), {s}.ont_minutes(bigint, bigint)");
@@ -1163,6 +1180,52 @@ END LOOP; END $ont$"
     Ok(out)
 }
 
+/// `ARRAY['a','b']::text[]` of names that hold no quote.
+fn name_array<S: AsRef<str>>(names: &[S]) -> String {
+    let items: Vec<String> = names.iter().map(|n| format!("'{}'", n.as_ref())).collect();
+    format!("ARRAY[{}]::text[]", items.join(","))
+}
+
+/// One `DO` block (R13): drop each partition of `heads` made for a type that
+/// is not among `parts` and that holds no row. A partition with a row, live
+/// or retracted, stays, and so does `heads_default`.
+fn drop_empty_partitions(pg_schema: &str, parts: &[String]) -> String {
+    format!(
+        "DO $ont$ DECLARE r record; held boolean; BEGIN \
+FOR r IN SELECT c.relname FROM pg_catalog.pg_inherits i \
+JOIN pg_catalog.pg_class p ON p.oid = i.inhparent \
+JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+WHERE n.nspname = '{pg_schema}' AND p.relnamespace = n.oid AND p.relname = 'heads' \
+AND c.relname LIKE 'heads\\_t\\_%' AND c.relname <> ALL ({}) LOOP \
+EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I)', '{pg_schema}', r.relname) INTO held; \
+IF NOT held THEN EXECUTE format('DROP TABLE %I.%I', '{pg_schema}', r.relname); END IF; \
+END LOOP; END $ont$",
+        name_array(parts)
+    )
+}
+
+/// One `DO` block a planned install runs before the DDL (R29): drop each
+/// `idx_ont_` index whose column has another type than `schema` gives its
+/// property, so that `CREATE INDEX IF NOT EXISTS` makes it anew.
+pub(crate) fn drop_retyped_indexes(schema: &Schema, pg_schema: &str) -> Result<String, Refusal> {
+    let specs = leaf_index_specs(schema, pg_schema, false)?;
+    let names: Vec<&str> = specs.iter().map(|sp| sp.canonical_name.as_str()).collect();
+    let types: Vec<&str> = specs.iter().map(|sp| sp.column_type).collect();
+    Ok(format!(
+        "DO $ont$ DECLARE r record; BEGIN \
+FOR r IN SELECT c.relname FROM pg_catalog.pg_class c \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = 1 \
+JOIN unnest({}, {}) AS want(name, type) ON want.name = c.relname \
+WHERE n.nspname = '{pg_schema}' AND c.relkind = 'i' \
+AND want.type <> pg_catalog.format_type(a.atttypid, NULL) LOOP \
+EXECUTE format('DROP INDEX %I.%I', '{pg_schema}', r.relname); END LOOP; END $ont$",
+        name_array(&names),
+        name_array(&types)
+    ))
+}
+
 /// One `DO` block (R13): drop every `object_` and `link_` view of the
 /// schema, every `idx_ont_` index whose name the schema no longer gives or
 /// that is attached to the parent `heads` table instead of a partition,
@@ -1172,17 +1235,13 @@ END LOOP; END $ont$"
 /// match the current prioritized expression list, so that the
 /// `CREATE STATISTICS IF NOT EXISTS` after it makes the object anew with
 /// the one kind mcv and current expression order on its partition.
-/// Partitions (`heads_t_*` and `heads_default`) are never dropped (R13).
 fn cleanup_with_idx_tags(
     pg_schema: &str,
     indexes: &[String],
     idx_tags: &[(String, String)],
     stat_tags: &[(String, String)],
 ) -> String {
-    let array = |names: &[String]| {
-        let items: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
-        format!("ARRAY[{}]::text[]", items.join(","))
-    };
+    let array = name_array::<String>;
     let idx_tag_check = if idx_tags.is_empty() {
         "false".to_string()
     } else {

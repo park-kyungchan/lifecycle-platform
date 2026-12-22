@@ -5,8 +5,8 @@
 //! `ddl` in one PostgreSQL schema a domain, with the codes of the SQLite
 //! backend.
 use crate::ddl::{
-    DdlMode, DdlState, HOT_PACK_VERSION, ddl_digest, install_ddl_with_mode, pg_ident,
-    pushdown_expr, quoted, value_type_expr,
+    DdlMode, DdlState, HOT_PACK_VERSION, ddl_digest, drop_retyped_indexes, install_ddl_with_mode,
+    pg_ident, pushdown_expr, quoted, value_type_expr,
 };
 use crate::ddl_ops::{
     guard_schema_install, restore_preserved_grants_sql, snapshot_preserved_grants,
@@ -26,8 +26,8 @@ use ont_sql::{
     ActionLogQuery, ActionRow, AppliedAction, CandidatePushdown, DomainRead, DomainWrite, Edit,
     FnCall, HEADS_BY_KEYS_MAX, Head, HeadAccess, HeadWithRow, HistoryRow, Install,
     InstallProvenance, LoggedAction, MAX_LOGGED_ANSWER_BYTES, MAX_SELECT_ROWS, ObjectViewRow, Plan,
-    Planned, PushdownForm, Refusal, RefusedAction, RefusedActionsQuery, SelectRefusal, SelectRows,
-    SqlCell, StoreBackend, fold, plan_non_breaking,
+    PlanHead, PlanHeads, PlanPin, Planned, PushdownForm, Refusal, RefusedAction,
+    RefusedActionsQuery, SelectRefusal, SelectRows, SqlCell, StoreBackend, fold, plan_over,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -350,6 +350,66 @@ fn latest_for_plan(
         },
         source_path,
     )))
+}
+
+/// The heads a plan counts, read from the partitions of `<s>.heads` (R29).
+struct PgHeads<'a> {
+    conn: &'a mut PgConn,
+    s: &'a str,
+}
+impl PlanHeads for PgHeads<'_> {
+    const MIGRATES: bool = false;
+    fn heads(
+        &mut self,
+        object_type: Option<&str>,
+        property: Option<&str>,
+    ) -> Result<Vec<PlanHead>, Refusal> {
+        let mut sql = format!(
+            "SELECT type, key, (fields -> $1)::text FROM {}.heads WHERE NOT retracted",
+            self.s
+        );
+        let mut params = vec![match property {
+            Some(p) => PgParam::text(p),
+            None => PgParam::null(OID_TEXT),
+        }];
+        if let Some(ty) = object_type {
+            sql.push_str(" AND type = $2");
+            params.push(PgParam::text(ty));
+        }
+        let rows = self.conn.query(&sql, &params).map_err(pg)?;
+        rows.rows
+            .iter()
+            .map(|r| {
+                Ok(PlanHead {
+                    object_type: txt(r, 0)?,
+                    key: txt(r, 1)?,
+                    held: r.get(2).map(|held| decode!(held)).transpose()?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The plan of `checked` against the latest install `latest` of `domain`,
+/// its heads counted over `conn` (R29).
+fn plan_latest(
+    conn: &mut PgConn,
+    s: &str,
+    domain: &str,
+    latest: &Latest,
+    checked: &CheckedSchema,
+) -> Result<Plan, Refusal> {
+    let from = PlanPin {
+        version: to_u64(latest.version)?,
+        sha256: latest.sha256.clone(),
+    };
+    plan_over(
+        &mut PgHeads { conn, s },
+        domain,
+        from,
+        &latest.bytes,
+        checked,
+    )
 }
 
 fn latest_install(conn: &mut PgConn, s: &str, with_bytes: bool) -> Result<Option<Latest>, PgError> {
@@ -824,8 +884,9 @@ impl PgStore {
         }
     }
 
-    /// Compute the plan for a non-breaking candidate schema on PostgreSQL (R29).
-    /// Breaking changes fail closed with `store_failure`.
+    /// The plan of a candidate schema against its domain's latest install over
+    /// one read-only snapshot, with the heads each breaking change touches
+    /// (R29); writes nothing.
     pub fn plan_schema(&self, bytes: &[u8]) -> Result<Plan, Refusal> {
         let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
         let Some(domain) = self.config.domain(&candidate).cloned() else {
@@ -843,19 +904,8 @@ impl PgStore {
         self.set
             .with_domain(checked.clone())
             .map_err(schema_refusal)?;
-        let pin = checked.pin().clone();
         if self.set.pin(&candidate).is_none() {
-            return Ok(Plan {
-                domain: candidate,
-                from: None,
-                to: ont_sql::PlanPin {
-                    version: pin.version,
-                    sha256: pin.sha256,
-                },
-                breaking: false,
-                changes: Vec::new(),
-                uncovered: Vec::new(),
-            });
+            return Ok(Plan::unchanged(&candidate, None, checked.pin()));
         }
         self.ready()?;
         let s = quoted(&domain.pg_schema);
@@ -868,28 +918,21 @@ impl PgStore {
             Some(checked.schema()),
         )
         .map_err(pg)?;
-        let latest = latest_for_plan(&mut c, &s).map_err(pg)?;
-        match latest {
-            None => Ok(Plan {
-                domain: candidate,
-                from: None,
-                to: ont_sql::PlanPin {
-                    version: pin.version,
-                    sha256: pin.sha256,
-                },
-                breaking: false,
-                changes: Vec::new(),
-                uncovered: Vec::new(),
-            }),
-            Some((row, _)) => {
-                let from_v = u64::try_from(row.version).map_err(|_| failure())?;
-                plan_non_breaking(&candidate, from_v, &row.sha256, &row.bytes, &checked)
+        let plan = (|| {
+            c.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .map_err(pg)?;
+            match latest_for_plan(&mut c, &s).map_err(pg)? {
+                None => Ok(Plan::unchanged(&candidate, None, checked.pin())),
+                Some((latest, _)) => plan_latest(&mut c, &s, &candidate, &latest, &checked),
             }
-        }
+        })();
+        let _ = c.rollback();
+        plan
     }
 
-    /// Install a non-breaking candidate schema on PostgreSQL in one transaction (R29).
-    /// Breaking changes fail closed with `store_failure` before executing DDL.
+    /// Install a candidate schema through its plan in one transaction (R29). A
+    /// breaking change is installed when it touches no head and the install
+    /// names the request that accepted it; no migration runs.
     pub fn install_planned(&mut self, bytes: &[u8], install: &Install) -> Result<Planned, Refusal> {
         let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
         let Some(domain) = self.config.domain(&candidate).cloned() else {
@@ -921,59 +964,27 @@ impl PgStore {
             Some(checked.schema()),
         )
         .map_err(pg)?;
-        let plan_gate =
-            |latest: Option<(Latest, Option<String>)>| -> Result<(Plan, bool), Refusal> {
-                match latest {
-                    Some((row, source_path)) => {
-                        if row.sha256 == pin.sha256 {
-                            let p = Plan {
-                                domain: candidate.clone(),
-                                from: Some(ont_sql::PlanPin {
-                                    version: u64::try_from(row.version).map_err(|_| failure())?,
-                                    sha256: row.sha256,
-                                }),
-                                to: ont_sql::PlanPin {
-                                    version: pin.version,
-                                    sha256: pin.sha256.clone(),
-                                },
-                                breaking: false,
-                                changes: Vec::new(),
-                                uncovered: Vec::new(),
-                            };
-                            return Ok((p, false));
-                        }
-                        if to_i64(pin.version)? <= row.version {
-                            return Err(refusal("schema_version_conflict"));
-                        }
-                        if source_path.is_some() && install.source_path.is_none() {
-                            return Err(refusal("install_requires_commit"));
-                        }
-                        let from_v = u64::try_from(row.version).map_err(|_| failure())?;
-                        let p = plan_non_breaking(
-                            &candidate,
-                            from_v,
-                            &row.sha256,
-                            &row.bytes,
-                            &checked,
-                        )?;
-                        Ok((p, true))
-                    }
-                    None => Ok((
-                        Plan {
-                            domain: candidate.clone(),
-                            from: None,
-                            to: ont_sql::PlanPin {
-                                version: pin.version,
-                                sha256: pin.sha256.clone(),
-                            },
-                            breaking: false,
-                            changes: Vec::new(),
-                            uncovered: Vec::new(),
-                        },
-                        true,
-                    )),
-                }
+        // The plan over the rows `c` reads and whether to install it: false for
+        // the latest install's own bytes.
+        let gate = |c: &mut PgConn| -> Result<(Plan, bool), Refusal> {
+            let Some((latest, source_path)) = latest_for_plan(c, &s).map_err(pg)? else {
+                return Ok((Plan::unchanged(&candidate, None, &pin), true));
             };
+            let plan = plan_latest(c, &s, &candidate, &latest, &checked)?;
+            if latest.sha256 == pin.sha256 {
+                return Ok((plan, false));
+            }
+            if source_path.is_some() && install.source_path.is_none() {
+                return Err(refusal("install_requires_commit"));
+            }
+            if !plan.uncovered.is_empty() {
+                return Err(refusal("breaking_change_has_heads"));
+            }
+            if plan.breaking && install.request.is_none() {
+                return Err(refusal("plan_not_accepted"));
+            }
+            Ok((plan, true))
+        };
         let run = (|| -> Result<(Plan, bool), Refusal> {
             c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
                 .map_err(pg)?;
@@ -1010,10 +1021,12 @@ impl PgStore {
                 ddl_mode,
             )?;
             let plan = if table_exists {
-                let (p, proceed) = plan_gate(latest_for_plan(&mut c, &s).map_err(pg)?)?;
+                let (p, proceed) = gate(&mut c)?;
                 if !proceed {
                     return Ok((p, false));
                 }
+                c.batch_execute(&drop_retyped_indexes(checked.schema(), &domain.pg_schema)?)
+                    .map_err(pg)?;
                 for statement in &ddl {
                     c.batch_execute(statement).map_err(pg)?;
                 }
@@ -1025,8 +1038,8 @@ impl PgStore {
                 c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
                     .map_err(pg)?;
                 // Re-read and gate under the exclusive lock so a racing first install cannot bypass
-                // version, commit-form, or non-breaking checks (DDL rolls back on Err/no-op).
-                let (p, proceed) = plan_gate(latest_for_plan(&mut c, &s).map_err(pg)?)?;
+                // version, commit-form, or breaking-change checks (DDL rolls back on Err/no-op).
+                let (p, proceed) = gate(&mut c)?;
                 if !proceed {
                     return Ok((p, false));
                 }
