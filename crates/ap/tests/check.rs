@@ -5349,6 +5349,7 @@ fn check_traceparent_validation_and_pc_env_prefix() {
         work: "/tmp/work".to_owned(),
         busy_load: 8.0,
         min_available_mb: 2048,
+        review_min_available_mb: 1000,
         max_slots: 3,
         cargo_jobs: 6,
         slot_wait_seconds: 180,

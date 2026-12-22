@@ -49,6 +49,8 @@ const DEFAULT_LOG: &str = "/var/lib/agent-platform/checks.jsonl";
 const DEFAULT_CLOUD_USAGE_FILE: &str = "/var/lib/agent-platform/cloud-usage.json";
 /// `hosts.pc.min_available_mb` and `hosts.cloud.min_available_mb` when omitted (R16).
 const DEFAULT_MIN_AVAILABLE_MB: u64 = 2_048;
+/// `hosts.pc.review_min_available_mb` when omitted (`specs/ap/check.md` R16, `specs/ap/run.md` R77).
+const DEFAULT_REVIEW_MIN_AVAILABLE_MB: u64 = 1_000;
 const MAX_MIN_AVAILABLE_MB: u64 = 1_048_576;
 /// `hosts.pc.max_slots`, `hosts.pc.cargo_jobs`, and `hosts.pc.slot_wait_seconds` defaults and bounds (R16).
 const DEFAULT_PC_MAX_SLOTS: u64 = 3;
@@ -272,6 +274,7 @@ pub struct Pc {
     pub work: String,
     pub busy_load: f64,
     pub min_available_mb: u64,
+    pub review_min_available_mb: u64,
     pub max_slots: u64,
     pub cargo_jobs: u64,
     pub slot_wait_seconds: u64,
@@ -324,6 +327,7 @@ impl Cloud {
             work: self.work.clone(),
             busy_load: self.busy_load,
             min_available_mb: self.min_available_mb,
+            review_min_available_mb: DEFAULT_REVIEW_MIN_AVAILABLE_MB,
             max_slots: DEFAULT_PC_MAX_SLOTS,
             cargo_jobs: DEFAULT_PC_CARGO_JOBS,
             slot_wait_seconds: DEFAULT_PC_SLOT_WAIT_SECONDS,
@@ -438,6 +442,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                         "work",
                         "busy_load",
                         "min_available_mb",
+                        "review_min_available_mb",
                         "stages",
                         "max_slots",
                         "cargo_jobs",
@@ -451,7 +456,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
         .ok_or_else(|| {
             invalid(
                 "hosts.pc",
-                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, stages, max_slots, cargo_jobs, slot_wait_seconds, availability_class and staleness_slo_hours besides",
+                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, review_min_available_mb, stages, max_slots, cargo_jobs, slot_wait_seconds, availability_class and staleness_slo_hours besides",
             )
         })?;
     let ssh = (m["ssh"].as_str())
@@ -474,6 +479,18 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
             .ok_or_else(|| {
                 invalid(
                     "hosts.pc.min_available_mb",
+                    "is not a whole number from 0 to 1048576",
+                )
+            })?,
+    };
+    let review_min_available_mb = match m.get("review_min_available_mb") {
+        None => DEFAULT_REVIEW_MIN_AVAILABLE_MB,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n <= MAX_MIN_AVAILABLE_MB)
+            .ok_or_else(|| {
+                invalid(
+                    "hosts.pc.review_min_available_mb",
                     "is not a whole number from 0 to 1048576",
                 )
             })?,
@@ -537,6 +554,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
         work: work.to_owned(),
         busy_load,
         min_available_mb,
+        review_min_available_mb,
         max_slots,
         cargo_jobs,
         slot_wait_seconds,
@@ -5437,6 +5455,7 @@ mod tests {
                 work: "/home/u/work/ap-checks".into(),
                 busy_load: 0.75,
                 min_available_mb: 2048,
+                review_min_available_mb: 1000,
                 max_slots: 3,
                 cargo_jobs: 6,
                 slot_wait_seconds: 180,
@@ -5488,6 +5507,23 @@ mod tests {
         for good in [0, 4096, 1_048_576] {
             let read = hosts(&json!({"hosts": with("min_available_mb", json!(good))}));
             assert_eq!(read.unwrap().unwrap().min_available_mb, good);
+        }
+        for bad in [
+            json!(-1),
+            json!(1_048_577),
+            json!(1000.5),
+            json!(1000.0),
+            json!("1000"),
+            json!(null),
+        ] {
+            starts(
+                with("review_min_available_mb", bad),
+                "hosts.pc.review_min_available_mb",
+            );
+        }
+        for good in [0, 1000, 4096, 1_048_576] {
+            let read = hosts(&json!({"hosts": with("review_min_available_mb", json!(good))}));
+            assert_eq!(read.unwrap().unwrap().review_min_available_mb, good);
         }
         for bad in [json!(0), json!(33), json!(3.5), json!("3"), json!(null)] {
             starts(with("max_slots", bad), "hosts.pc.max_slots");
@@ -5639,6 +5675,7 @@ mod tests {
             work: "/w".into(),
             busy_load: 0.75,
             min_available_mb: 2048,
+            review_min_available_mb: 1000,
             max_slots: 3,
             cargo_jobs: 6,
             slot_wait_seconds: 180,
@@ -5985,6 +6022,7 @@ mod tests {
                     work: "/home/apcheck/work/ap-checks".into(),
                     busy_load: 1.0,
                     min_available_mb: 2048,
+                    review_min_available_mb: 1000,
                     max_slots: 3,
                     cargo_jobs: 6,
                     slot_wait_seconds: 180,

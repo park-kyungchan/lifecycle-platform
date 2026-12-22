@@ -353,14 +353,25 @@ pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>, O
     let place = decide(s, q, &mut reading, &mut counted);
     (place, reading, counted)
 }
-/// The bound on the PC's stages in flight (R77) from the probe's `reading` and `hosts.pc`, with whether
-/// the memory term is the one below the busy term (`pc_memory_low`). From whole numbers only:
-/// T = `busy_load` x CPUs x 100 rounded; L = (T - `load_x100`) / 100 rounded down, 0 when T is not
-/// above the load; M = `available_mb` / `min_available_mb` rounded down, none when that is 0.
-fn bound_of(reading: &check::Reading, pc: &Pc) -> (u64, bool) {
+/// The memory charged per stage on the PC by role (R77): roles that build (`implementer`, `fixer`)
+/// keep `hosts.pc.min_available_mb`, and reviewers and readers (`reviewer`, `writer`) take
+/// `hosts.pc.review_min_available_mb`.
+fn stage_min_mb(pc: &Pc, role: &str) -> u64 {
+    if author(role) {
+        pc.min_available_mb
+    } else {
+        pc.review_min_available_mb
+    }
+}
+/// The bound on the PC's stages in flight (R77) from the probe's `reading`, `hosts.pc` and the
+/// stage's `role`, with whether the memory term is the one below the busy term (`pc_memory_low`).
+/// From whole numbers only: T = `busy_load` x CPUs x 100 rounded; L = (T - `load_x100`) / 100
+/// rounded down, 0 when T is not above the load; M = `available_mb` / `stage_min_mb` rounded down,
+/// none when that is 0.
+fn bound_of(reading: &check::Reading, pc: &Pc, role: &str) -> (u64, bool) {
     let t = (pc.busy_load * reading.cpus as f64 * 100.0).round() as i128;
     let load = ((t - i128::from(reading.load_x100)).max(0) / 100) as u64;
-    match reading.available_mb.checked_div(pc.min_available_mb) {
+    match reading.available_mb.checked_div(stage_min_mb(pc, role)) {
         Some(memory) => (load.min(memory), memory < load),
         None => (load, false),
     }
@@ -447,7 +458,7 @@ fn decide(
     let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
     let at = crate::watch::utc(wall.as_secs());
     let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
-    let (bound, memory) = bound_of(&r, pc);
+    let (bound, memory) = bound_of(&r, pc, &q.role);
     *counted = Some((found.stages, bound));
     if q.target.is_some() {
         *reading = Some(check::record_host_readings(
@@ -474,8 +485,8 @@ fn decide(
         // `agy`'s sign-in is renewed by the PC's side (`run-limits.md` R22): no decision here.
         Runtime::Claude | Runtime::Codex | Runtime::Agy => {}
     }
-    if let Some(reason) = check::placement(pc, &found.probe) {
-        return Place::Here(reason);
+    if found.probe.available_mb() < stage_min_mb(pc, &q.role) {
+        return Place::Here("pc_memory_low");
     }
     // R77: the PC's own count of stages in flight, at or over the bound, keeps the look here.
     if found.stages >= bound {

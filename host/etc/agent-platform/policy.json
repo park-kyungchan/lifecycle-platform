@@ -241,6 +241,7 @@
       "work": "/home/apcheck/work/ap-checks",
       "busy_load": 1.0,
       "min_available_mb": 3072,
+      "review_min_available_mb": 1000,
       "max_slots": 4,
       "cargo_jobs": 8,
       "stages": {

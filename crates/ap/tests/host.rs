@@ -296,6 +296,7 @@ fn pc() -> ap::check::Pc {
         work: "/work".into(),
         busy_load: 1.5,
         min_available_mb: 2_048,
+        review_min_available_mb: 1_000,
         max_slots: 3,
         cargo_jobs: 6,
         slot_wait_seconds: 180,

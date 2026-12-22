@@ -222,13 +222,15 @@ fn env<'a>(words: &'a [String], name: &str) -> Option<&'a str> {
 // spec: specs/ap/run.md#R84
 #[test]
 fn r84_an_author_on_the_pc_reads_the_registry_read_only_and_offline() {
-    // 1. An implementer and a fixer: their own CARGO_HOME under the scratch, the stage account's own
-    //    registry and Git cache read-only in it (the login environment's CARGO_HOME, else
-    //    `~/.cargo`), cargo offline, and no credentials file or config.
+    // Every stage role on the PC gets its own CARGO_HOME under the scratch, with the stage
+    // account's registry and Git cache read-only in it (the login environment's CARGO_HOME, else
+    // `~/.cargo`), cargo offline, and no credentials file or config.
     for (role, given) in [
         ("implementer", true),
         ("fixer", true),
         ("implementer", false),
+        ("reviewer", true),
+        ("writer", true),
     ] {
         let t = T::new(&format!("{role}-{given}"));
         let home = if given {
@@ -270,21 +272,22 @@ fn r84_an_author_on_the_pc_reads_the_registry_read_only_and_offline() {
             !words.iter().any(|w| w.ends_with("config.toml")),
             "{role}: {words:?}"
         );
-        // The scratch stays the one writable bind it was: no new writable path.
+        // The scratch stays the one writable bind beside cwd (for non-writers) and home.
         let writable: Vec<&str> = words
             .windows(3)
             .filter(|x| x[0] == "--bind")
             .map(|x| x[2].as_str())
             .collect();
-        assert_eq!(
-            writable,
-            [
+        let expected_writable: Vec<String> = if role == "writer" {
+            vec![scratch.clone(), t.p(&format!("work/homes/{SESSION}"))]
+        } else {
+            vec![
                 t.p("cwd"),
                 scratch.clone(),
-                t.p(&format!("work/homes/{SESSION}"))
-            ],
-            "{role}: {words:?}"
-        );
+                t.p(&format!("work/homes/{SESSION}")),
+            ]
+        };
+        assert_eq!(writable, expected_writable, "{role}: {words:?}");
         // The Git directory read-only.
         assert!(
             has(
@@ -301,27 +304,6 @@ fn r84_an_author_on_the_pc_reads_the_registry_read_only_and_offline() {
         let cargo = format!("{scratch}/cargo");
         assert_eq!(env(&words, "CARGO_HOME"), Some(cargo.as_str()), "{role}");
         assert_eq!(env(&words, "CARGO_NET_OFFLINE"), Some("true"), "{role}");
-    }
-
-    // 2. A reviewer's and a writer's view are unchanged: none of it, the request's CARGO_HOME.
-    for role in ["reviewer", "writer"] {
-        let t = T::new(role);
-        let home = own_home(&t, "account/cargo");
-        let (code, err, words) = stage(&t, role, Some(&home));
-        assert_eq!(code, 0, "{role}: {err}");
-        assert!(!words.is_empty(), "{role}: the sandbox ran: {err}");
-        assert!(!err.contains("cargo:"), "{role}: {err}");
-        assert!(
-            !words.iter().any(|w| w.starts_with(&home)),
-            "{role}: {words:?}"
-        );
-        let cargo = format!("{}/cargo", t.p("scratch"));
-        assert!(
-            !words.iter().any(|w| w.starts_with(&cargo)),
-            "{role}: {words:?}"
-        );
-        assert_eq!(env(&words, "CARGO_NET_OFFLINE"), None, "{role}");
-        assert_eq!(env(&words, "CARGO_HOME"), Some("/given/cargo"), "{role}");
     }
 }
 
@@ -443,4 +425,260 @@ fn r84_an_author_with_the_registry_alone_is_offline() {
     let cargo = format!("{scratch}/cargo");
     assert_eq!(env(&words, "CARGO_HOME"), Some(cargo.as_str()));
     assert_eq!(env(&words, "CARGO_NET_OFFLINE"), Some("true"));
+}
+
+// spec: specs/ap/run.md#R59
+// spec: specs/ap/run.md#R84
+#[test]
+fn r59_a_stage_fetches_locked_crates_into_shared_cache_and_binds_it_read_only() {
+    // A reviewer on a workspace with Cargo.toml and Cargo.lock (plus engine/) whose account has no
+    // ~/.cargo/registry: stage.sh populates `<work>/cargo-home` with a locked fetch in a sealed
+    // fetch sandbox (tree read-only, cwd `/tmp`, only `<work>/cargo-home` writable), then binds
+    // `<work>/cargo-home/registry` read-only at `<scratch>/cargo/registry` with CARGO_NET_OFFLINE.
+    // On a second stage, the offline fast-path succeeds with `--unshare-net` and skips online fetch.
+    let t = T::new("shared-fetch");
+    for d in ["bin", "home", "repo/engine", "payload/in", "payload/extra"] {
+        std::fs::create_dir_all(t.p(d)).unwrap();
+    }
+    let exe = |name: &str, text: &str| {
+        let p = t.p(&format!("bin/{name}"));
+        std::fs::write(&p, text).unwrap();
+        run(Command::new("chmod").args(["0755", &p]));
+    };
+    // Stand-in bwrap: logs every call into `$AP_TEST_BWRAP_DIR/call.<n>`, and for `cargo fetch`
+    // calls simulates an offline cache check (fails until `registry/index` exists) or an online
+    // fetch (populates `$CARGO_HOME/registry/{index,cache,src}` inside the cache path).
+    let bwrap_script = r#"#!/bin/bash
+set -euo pipefail
+n=1
+while [ -e "$AP_TEST_BWRAP_DIR/call.$n" ]; do n=$((n + 1)); done
+printf '%s\n' "$@" > "$AP_TEST_BWRAP_DIR/call.$n"
+cargo_home=
+offline=0
+is_cargo=0
+prev=
+for a in "$@"; do
+  if [ "$prev" = CARGO_HOME ]; then cargo_home=$a; prev=; continue; fi
+  if [ "$a" = CARGO_HOME ]; then prev=CARGO_HOME; continue; fi
+  if [ "$a" = --offline ]; then offline=1; fi
+  if [ "$a" = cargo ]; then is_cargo=1; fi
+done
+if [ "$is_cargo" -eq 1 ]; then
+  if [ "$offline" -eq 1 ]; then
+    [ -d "$cargo_home/registry/index" ] && exit 0 || exit 101
+  fi
+  mkdir -p "$cargo_home/registry/index" "$cargo_home/registry/cache" "$cargo_home/registry/src"
+  exit 0
+fi
+cat > /dev/null
+exit 0
+"#;
+    exe("bwrap", bwrap_script);
+    exe("cargo", "#!/bin/sh\nexit 0\n");
+    exe("claude", "#!/bin/sh\nexit 0\n");
+
+    let repo = t.p("repo");
+    git(&repo, &["init", "-q"]);
+    std::fs::write(format!("{repo}/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+    std::fs::write(format!("{repo}/Cargo.lock"), "version = 4\n").unwrap();
+    std::fs::write(
+        format!("{repo}/engine/Cargo.toml"),
+        "[package]\nname = \"e\"\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{repo}/engine/Cargo.lock"), "version = 4\n").unwrap();
+    git(
+        &repo,
+        &[
+            "add",
+            "Cargo.toml",
+            "Cargo.lock",
+            "engine/Cargo.toml",
+            "engine/Cargo.lock",
+        ],
+    );
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
+    let inp = t.p("payload/in");
+    std::fs::write(format!("{inp}/head"), head.trim()).unwrap();
+    git(
+        &repo,
+        &["bundle", "create", &format!("{inp}/head.bundle"), "HEAD"],
+    );
+    tar_of(
+        &repo,
+        &[
+            "Cargo.toml",
+            "Cargo.lock",
+            "engine/Cargo.toml",
+            "engine/Cargo.lock",
+        ],
+        &format!("{inp}/tree.tar"),
+    );
+    for f in ["index-info", "exclude", "global-excludes"] {
+        std::fs::write(format!("{inp}/{f}"), "").unwrap();
+    }
+    let first = tar_of(
+        &inp,
+        &[
+            "head",
+            "head.bundle",
+            "tree.tar",
+            "index-info",
+            "exclude",
+            "global-excludes",
+        ],
+        &t.p("payload/first.tar"),
+    );
+    let extra = t.p("payload/extra");
+    std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
+    let second = tar_of(&extra, &["egress.py"], &t.p("payload/second.tar"));
+    let mut payload = format!("tar {}\n", first.len()).into_bytes();
+    payload.extend(&first);
+    payload.extend(format!("extra {}\n", second.len()).bytes());
+    payload.extend(&second);
+    payload.extend(b"review prompt\n");
+
+    let run_once = |bwrap_dir: &str| -> (i32, String, Vec<Vec<String>>) {
+        std::fs::create_dir_all(bwrap_dir).unwrap();
+        let path = format!(
+            "{}:{}",
+            t.p("bin"),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
+        let mut side = Command::new("bash");
+        side.args([
+            "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
+        ])
+        .args([
+            "outside",
+            "/ap-egress.sock",
+            NONCE,
+            "reviewer",
+            "api.anthropic.com",
+            "-",
+            "1",
+        ])
+        .arg("CARGO_HOME=/given/cargo")
+        .args(["claude", "--print"])
+        .env_clear()
+        .env("HOME", t.p("home"))
+        .env("PATH", path)
+        .env("AP_TEST_BWRAP_DIR", bwrap_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = side.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let mut calls = vec![];
+        for n in 1.. {
+            let p = Path::new(bwrap_dir).join(format!("call.{n}"));
+            if !p.exists() {
+                break;
+            }
+            calls.push(
+                std::fs::read_to_string(&p)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            calls,
+        )
+    };
+
+    let work = t.p("work");
+    let cache = format!("{work}/cargo-home");
+    let tree = format!("{work}/trees/{KEY}");
+    let scratch = t.p("scratch");
+
+    // First run: offline check misses, online fetch populates `<work>/cargo-home`, stage binds it RO.
+    let (code, err, calls) = run_once(&t.p("bwrap1"));
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("cargo:"), "{err}");
+    let online_fetches: Vec<&Vec<String>> = calls
+        .iter()
+        .filter(|w| w.iter().any(|x| x == "cargo") && !w.iter().any(|x| x == "--offline"))
+        .collect();
+    assert_eq!(online_fetches.len(), 1, "{calls:?}");
+    let fetch = online_fetches[0];
+    assert!(has(fetch, &["--ro-bind", &tree, &tree]), "{fetch:?}");
+    assert!(has(fetch, &["--bind", &cache, &cache]), "{fetch:?}");
+    assert!(has(fetch, &["--chdir", "/tmp"]), "{fetch:?}");
+    assert!(has(fetch, &["--remount-ro", "/"]), "{fetch:?}");
+    assert_eq!(env(fetch, "CARGO_HOME"), Some(cache.as_str()));
+    assert!(
+        has(fetch, &["--unsetenv", "CARGO_NET_OFFLINE"]),
+        "{fetch:?}"
+    );
+    assert!(
+        has(
+            fetch,
+            &[
+                "cargo",
+                "fetch",
+                "--locked",
+                "--manifest-path",
+                &format!("{tree}/Cargo.toml")
+            ]
+        ),
+        "{fetch:?}"
+    );
+    let stage_words = calls.last().unwrap();
+    assert!(stage_words.iter().any(|x| x == "--unshare-net"));
+    assert!(
+        has(
+            stage_words,
+            &[
+                "--ro-bind",
+                &format!("{cache}/registry"),
+                &format!("{scratch}/cargo/registry")
+            ]
+        ),
+        "{stage_words:?}"
+    );
+    assert!(
+        !has(stage_words, &["--bind", &cache]),
+        "shared cache is never bound writable into the stage"
+    );
+    assert_eq!(
+        env(stage_words, "CARGO_HOME"),
+        Some(format!("{scratch}/cargo").as_str())
+    );
+    assert_eq!(env(stage_words, "CARGO_NET_OFFLINE"), Some("true"));
+
+    // Second run: cache is already warm, so offline checks pass with `--unshare-net` and no online fetch runs.
+    let (code2, err2, calls2) = run_once(&t.p("bwrap2"));
+    assert_eq!(code2, 0, "{err2}");
+    assert!(!err2.contains("cargo:"), "{err2}");
+    let online_fetches2: Vec<&Vec<String>> = calls2
+        .iter()
+        .filter(|w| w.iter().any(|x| x == "cargo") && !w.iter().any(|x| x == "--offline"))
+        .collect();
+    assert!(online_fetches2.is_empty(), "{calls2:?}");
+    let offline_fetches2: Vec<&Vec<String>> = calls2
+        .iter()
+        .filter(|w| w.iter().any(|x| x == "cargo") && w.iter().any(|x| x == "--offline"))
+        .collect();
+    assert_eq!(offline_fetches2.len(), 2, "{calls2:?}");
+    assert!(
+        offline_fetches2
+            .iter()
+            .all(|w| w.iter().any(|x| x == "--unshare-net"))
+    );
+    let stage_words2 = calls2.last().unwrap();
+    assert!(has(
+        stage_words2,
+        &[
+            "--ro-bind",
+            &format!("{cache}/registry"),
+            &format!("{scratch}/cargo/registry")
+        ]
+    ));
 }

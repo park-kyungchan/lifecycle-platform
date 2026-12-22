@@ -199,40 +199,6 @@ if [ -f "$in/extra/ro-paths" ]; then
   done < "$in/extra/ro-paths"
 fi
 
-# An author's cargo (specs/ap/run.md R84): when this account's own CARGO_HOME (its login environment's,
-# else `~/.cargo`) has a `registry` that is a directory reached through no link that this account can
-# read, a CARGO_HOME of its own under its scratch, writable, with that `registry` and, where it can be
-# read the same way, that `git` bound read-only in it; cargo runs offline. Where the `git` cannot be
-# read, one line says so and the stage goes on without it. Where the `registry` cannot be read, nothing
-# of cargo is bound or set: the stage's cargo is the one it had, online through the stage's proxy, and
-# one line says so. Nothing else of the account's CARGO_HOME is bound or copied (no credentials file,
-# no config). A reviewer's or a writer's view is unchanged.
-cargo_binds=() cargo_env=()
-if [ "$role" = implementer ] || [ "$role" = fixer ]; then
-  own_cargo=${CARGO_HOME:-$account_home/.cargo}
-  case $own_cargo in /?*) own_cargo=${own_cargo%/} ;; *) own_cargo= ;; esac
-  # Whether `$own_cargo/$1` is a directory reached through no link that this account can read.
-  readable_cargo() {
-    local src=$own_cargo/$1
-    [ -n "$own_cargo" ] && [ "$(readlink -f -- "$src" 2>/dev/null)" = "$src" ] &&
-      [ -d "$src" ] && [ ! -L "$src" ] && [ -r "$src" ] && [ -x "$src" ]
-  }
-  if readable_cargo registry; then
-    mkdir -m 0700 -- "$run/scratch/cargo" || bad "work directory"
-    cargo_env=(--setenv CARGO_HOME "$scratch/cargo" --setenv CARGO_NET_OFFLINE true)
-    for sub in registry git; do
-      if readable_cargo "$sub"; then
-        mkdir -m 0700 -- "$run/scratch/cargo/$sub" || bad "work directory"
-        cargo_binds+=(--ro-bind "$own_cargo/$sub" "$scratch/cargo/$sub")
-      else
-        say "cargo: this account's $sub cannot be read here; the stage goes on without it"
-      fi
-    done
-  else
-    say "cargo: this account's registry cannot be read here; cargo stays online through the proxy"
-  fi
-fi
-
 # The look's `ap` (R61): the build of `ap check` in the look's own view, and nothing else of `ap`.
 {
   printf '#!/bin/bash\ncwd=%q\ndeadline=%s\n' "$cwd" "$((start + limit))"
@@ -565,6 +531,11 @@ left=$((deadline - $(date +%s)))
 [ "$left" -ge "$timeout" ] || timeout=$left
 cd -- "$cwd" || exit 127
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 AP_CHECK_HOST=pc
+if [ "${cmd[0]}" = cargo ] && [ -d "$cwd/engine" ] && [ ! -L "$cwd/engine" ] && [ ! -L "$cwd/ci" ] &&
+  [ -f "$cwd/ci/engine.sh" ] && [ ! -L "$cwd/ci/engine.sh" ]; then
+  e=$(bash ci/engine.sh) || exit $?
+  [ -z "$e" ] || export ONT_BIN=$e
+fi
 exec timeout -k 10 "$timeout" "${cmd[@]}"
 EOF
 } > "$run/bin/ap" && chmod 0755 -- "$run/bin/ap" || bad "ap"
@@ -623,6 +594,85 @@ fi
 system "$python" || view+=(--ro-bind "$python" "$python")
 view+=(--dev /dev --proc /proc)
 ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-parent --new-session)
+
+# Every stage's cargo (specs/ap/run.md R59, R84): when the tree holds Cargo.toml and Cargo.lock
+# (and/or engine/Cargo.toml and engine/Cargo.lock), populate `$work/cargo-home` with a locked
+# `cargo fetch` inside a sealed fetch sandbox (tree read-only, cwd `/tmp`, only `$work/cargo-home`
+# writable, serialized under `$work/locks/cargo-fetch.lock`), after an offline check. Then bind
+# `registry` (and `git` where readable) read-only into `$scratch/cargo`, with `CARGO_HOME` set to
+# `$scratch/cargo` and `CARGO_NET_OFFLINE=true`, from `$work/cargo-home` when it holds a readable
+# registry, else from the stage account's own `CARGO_HOME` (`${CARGO_HOME:-$account_home/.cargo}`).
+# Nothing else of either cargo home is bound or copied (no credentials file, no config).
+readable_dir() {
+  [ -n "$1" ] && [ "$(readlink -f -- "$1" 2>/dev/null)" = "$1" ] &&
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] && [ -x "$1" ]
+}
+cargo_cache=$work/cargo-home
+manifests=()
+if [ -f "$tree/Cargo.toml" ] && [ ! -L "$tree/Cargo.toml" ] && [ -f "$tree/Cargo.lock" ] && [ ! -L "$tree/Cargo.lock" ]; then
+  manifests+=("$tree/Cargo.toml")
+fi
+if [ -d "$tree/engine" ] && [ ! -L "$tree/engine" ] &&
+  [ -f "$tree/engine/Cargo.toml" ] && [ ! -L "$tree/engine/Cargo.toml" ] &&
+  [ -f "$tree/engine/Cargo.lock" ] && [ ! -L "$tree/engine/Cargo.lock" ]; then
+  manifests+=("$tree/engine/Cargo.toml")
+fi
+if [ "${#manifests[@]}" -gt 0 ] && cargo_prog=$(found cargo); then
+  mkdir -p -- "$cargo_cache" || bad "work directory"
+  fetch_view=("${view[@]}")
+  system "$cargo_prog" || fetch_view+=(--ro-bind "$cargo_prog" "$cargo_prog")
+  fetch_ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent --new-session)
+  resolv=()
+  r=$(readlink -f /etc/resolv.conf 2>/dev/null) || r=
+  case $r in /etc/* | '') ;; /*) [ ! -f "$r" ] || resolv=(--ro-bind "$r" "$r") ;; esac
+  exec 8>"$work/locks/cargo-fetch.lock" || bad "lock"
+  left=$((start + limit - $(date +%s)))
+  [ "$left" -ge 1 ] || { exec 8>&-; bad "time"; }
+  if flock -w "$left" 8; then
+    for manifest in "${manifests[@]}"; do
+      left=$((start + limit - $(date +%s)))
+      [ "$left" -ge 1 ] || break
+      if ! timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${fetch_view[@]}" \
+        --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$cargo_cache" "$cargo_cache" --remount-ro / \
+        --setenv CARGO_HOME "$cargo_cache" --setenv RUSTUP_HOME "$rustup_home" --setenv TMPDIR /tmp \
+        --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
+        --chdir /tmp -- cargo fetch --locked --offline --manifest-path "$manifest" </dev/null >/dev/null 2>&1 8>&- 9>&-; then
+        left=$((start + limit - $(date +%s)))
+        [ "$left" -ge 1 ] || break
+        timeout -k 10 "$left" nice -n 10 bwrap "${fetch_ns[@]}" "${fetch_view[@]}" ${resolv[@]+"${resolv[@]}"} \
+          --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$cargo_cache" "$cargo_cache" --remount-ro / \
+          --setenv CARGO_HOME "$cargo_cache" --setenv RUSTUP_HOME "$rustup_home" --setenv TMPDIR /tmp \
+          --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
+          --chdir /tmp -- cargo fetch --locked --manifest-path "$manifest" </dev/null >/dev/null 2>&1 8>&- 9>&- ||
+          say "cargo: fetch failed for ${manifest#"$tree"/}"
+      fi
+    done
+  fi
+  exec 8>&-
+fi
+own_cargo=${CARGO_HOME:-$account_home/.cargo}
+case $own_cargo in /?*) own_cargo=${own_cargo%/} ;; *) own_cargo= ;; esac
+cargo_src=
+if readable_dir "$cargo_cache/registry"; then
+  cargo_src=$cargo_cache
+elif [ -n "$own_cargo" ] && readable_dir "$own_cargo/registry"; then
+  cargo_src=$own_cargo
+fi
+cargo_binds=() cargo_env=()
+if [ -n "$cargo_src" ]; then
+  mkdir -m 0700 -- "$run/scratch/cargo" || bad "work directory"
+  cargo_env=(--setenv CARGO_HOME "$scratch/cargo" --setenv CARGO_NET_OFFLINE true)
+  for sub in registry git; do
+    if readable_dir "$cargo_src/$sub"; then
+      mkdir -m 0700 -- "$run/scratch/cargo/$sub" || bad "work directory"
+      cargo_binds+=(--ro-bind "$cargo_src/$sub" "$scratch/cargo/$sub")
+    elif [ "$cargo_src" = "$own_cargo" ]; then
+      say "cargo: this account's $sub cannot be read here; the stage goes on without it"
+    fi
+  done
+elif [ "$role" = implementer ] || [ "$role" = fixer ]; then
+  say "cargo: this account's registry cannot be read here; cargo stays online through the proxy"
+fi
 
 # The look's sign-in (specs/ap/run.md R59, as specs/ap/run-limits.md R15 makes its own): never the
 # account's .credentials.json, which holds the refresh token, but a file derived from it under tmp/<id>
