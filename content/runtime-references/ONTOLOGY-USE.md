@@ -9,6 +9,7 @@ Read this when you need more from the store than `ap status --brief` gives, or w
 | What is next in this task directory? | `ap status --brief` |
 | What is open on the whole host? | `ap status --text`; it cuts long lists |
 | What is the state of one intent or unit? | `ap status <key> --text` |
+| Why did a unit stop, and what did its last review say? | `ap status <unit>`; `--full` prints every field |
 | Which holds are active? | `ont search <<< '{"object_type":"hold","where":{"eq":["status","active"]},"limit":50}'` |
 | Which intents, or findings, are open? | `ont render <<< '{"view":"intents_open"}'`, `ont render <<< '{"view":"findings_open"}'` |
 | What waits in the merge train? | `ap merge status --text` |

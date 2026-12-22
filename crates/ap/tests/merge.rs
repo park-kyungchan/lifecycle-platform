@@ -1572,6 +1572,11 @@ fn r2_request_queues_and_reports_worker_not_started_and_refusals() {
     assert_eq!(out.value["status"], "queued");
     assert_eq!(out.value["position"], 1);
     assert_eq!(out.value["worker"], "not_started");
+    // The answer names the call that waits for this pull request.
+    assert_eq!(
+        out.value["wait"],
+        format!("ap status --wait --pr 10 --repo {REPO}")
+    );
     assert_eq!(
         bed.systemctl_calls,
         vec![vec!["start", "--no-block", "ap-merge.service"]]
@@ -4671,6 +4676,9 @@ fn break_glass_uses_the_word_posts_lead_review_and_owes_the_cross_family_review(
     for part in [REPO, "21", head.as_str(), GLASS_WORD] {
         assert!(said.contains(part), "{part} not in {said}");
     }
+    // Delivery waits for a check of the landed commit, and the trunk starts none by itself.
+    let command = "gh workflow run rust.yml --ref main";
+    assert!(said.contains(command), "{command} not in {said}");
 
     // It merges nothing: no pull-request merge, no push, no merge object, and no bypass flag.
     assert!(bed.store.merges.is_empty());

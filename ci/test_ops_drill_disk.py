@@ -5,6 +5,7 @@
 - scripts/ap-disk-series (daily disk usage series with bounded du -x and df -B1)
 - deploy/ap-restore-drill.{service,timer}, deploy/ap-disk-series.{service,timer}, and deploy/README.md
 """
+import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -594,6 +595,61 @@ exec "{self.gpg_bin}" "$@"
                     pass
                 proc_a.wait(timeout=5)
             shutil.rmtree(shm_base_a, ignore_errors=True)
+
+    # The archive read-back of the drill: segments written by the store's former retention program stay readable.
+    def with_archive(self) -> None:
+        db = self.tmp / "remote-db.sqlite"
+        make_work_db(db, heads=1, history=1, action_log=1)
+        self.encrypt_to_remote(db, f"work-20261209T030000Z-{sha256_file(db)[:12]}.sqlite.gpg")
+        self.archive_dir = self.tmp / "store-archive"
+        self.cfg_path.write_text(
+            json.dumps({"store": str(self.store_dir), "remote": "r:enc", "archive": str(self.archive_dir)}),
+            encoding="utf-8",
+        )
+
+    def segment(self, table: str, rows: list[dict], stamp: str = "20261201T041000Z") -> Path:
+        """One segment in the written format: gzip, one compact JSON object with sorted keys a line."""
+        self.archive_dir.mkdir(exist_ok=True)
+        path = self.archive_dir / f"work-archive-{stamp}.{table}.jsonl.gz"
+        with gzip.open(path, "wt", encoding="utf-8") as out:
+            for row in rows:
+                out.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+        return path
+
+    def archive_read(self, exit_code: int = 0) -> dict:
+        proc = self.run_drill()
+        self.assertEqual(proc.returncode, exit_code, proc.stdout + proc.stderr)
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual(summary["code"], None if exit_code == 0 else "archive_read_failed")
+        return summary["archive_read"]
+
+    def test_an_archived_segment_is_read_back(self) -> None:
+        self.with_archive()
+        self.segment("history", [{"sequence": 7, "key": "a"}], stamp="20261101T041000Z")
+        newest = self.segment("action_edits", [{"action_seq": 3, "ordinal": 0, "history_sequence": 9}])
+        self.assertEqual(self.archive_read(), {"state": "read", "table": "action_edits", "key": "3:0"})
+        # An empty newest segment is passed over for the next one that holds a row.
+        newest.unlink()
+        self.segment("fn_calls", [])
+        self.assertEqual(self.archive_read(), {"state": "read", "table": "history", "key": "7"})
+
+    def test_a_segment_that_cannot_be_read_fails_the_drill(self) -> None:
+        self.with_archive()
+        path = self.segment("history", [{"sequence": n, "key": "k" * 100} for n in range(2000)])
+        whole = path.read_bytes()
+        for label, damaged in (("not gzip", b"not gzip"), ("cut short", whole[: len(whole) // 2])):
+            with self.subTest(label=label):
+                path.write_bytes(damaged)
+                self.assertEqual(self.archive_read(1)["state"], "unreadable_file")
+        with self.subTest(label="a row without its key"):
+            self.segment("history", [{"key": "a"}])
+            self.assertEqual(self.archive_read(1)["state"], "unreadable_file")
+
+    def test_without_a_segment_nothing_is_read(self) -> None:
+        self.with_archive()
+        self.assertEqual(self.archive_read()["state"], "no_directory")
+        self.archive_dir.mkdir()
+        self.assertEqual(self.archive_read()["state"], "no_files")
 
     def test_invalid_shm_base_refuses_exit_2(self) -> None:
         for bad_base in ("", "/", "///", "relative/shm", str(self.tmp / "does-not-exist")):

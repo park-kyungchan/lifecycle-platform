@@ -2,6 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-08
+- **Amended:** The work store moved to PostgreSQL, and `scripts/ap-store-archive` with its timer was removed. Section 5 says what it did; its segments stay, and the monthly restore drill reads one back (`deploy/README.md`, "The store's archive").
 - **Scope:** `lifecycle-platform` ontology store (`ont-sql`, `ont serve`), vector corpus (`corpus-vectors.sqlite`), cold archive tooling (`scripts/ap-store-archive`), and trigger telemetry (`scripts/ap-storage-check`)
 - **Primary SSoT References:**
   - Palantir Foundry Object Backend Overview (`/root/workspace/external/reference-docs/palantir/docs/foundry/object-backend/overview.md:17-33,68-71,94-114`)

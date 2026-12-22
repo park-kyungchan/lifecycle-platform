@@ -1,168 +1,68 @@
 #!/usr/bin/env python3
-"""Check that schema-touching PR bodies include the structured ontology design block.
+"""Check that a pull request that changes ontology/work.schema.json carries the table of ontology/try for that file.
 
-Required keys (each with a non-empty, non-placeholder value):
-  - construct
-  - decision_table_row
-  - anti_patterns_checked
-  - reuse_check
+Usage: python3 -I -B ci/check-ontology-pr.py --pr-body-env <VAR> [--schema <path>]
 
-Usage:
-  python3 -I -B ci/check-ontology-pr.py [--pr-body-file <path|->] [--pr-body-env <VAR>] [--skip-if-env-empty]
-  python3 -I -B ci/check-ontology-pr.py --self-test
+ontology/try tries the candidate on a copy of the live data and prints a Markdown table of base against candidate. Its
+last line stands directly after the table; it names the SHA-256 of the file it tried and counts the rows. The check
+passes when the last such line in <VAR> that names the schema file of this commit follows its own whole table and says
+that the trial was complete and without errors. The differences are for the reviewer to read. Exit 0: it holds. 1: it
+does not, and the reason is a line. 2: usage or an unreadable file.
 """
 import argparse
-import json
+import hashlib
 import os
 import re
 import sys
 
-REQUIRED_KEYS = ("construct", "decision_table_row", "anti_patterns_checked", "reuse_check")
-PLACEHOLDERS = frozenset(("todo", "tbd", "xxx", "???"))
-LINE_RE = re.compile(
-    r"^\s*(?:[-*+]\s+)?\*{0,2}`?("
-    + "|".join(re.escape(k) for k in REQUIRED_KEYS)
-    + r")`?\*{0,2}\s*[:=]\*{0,2}\s*(.*?)\s*$"
-)
-JSON_BLOCK_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+HEADER = "| what | name | result | base | candidate |"
+SEPARATOR = "| --- | --- | --- | --- | --- |"
+LAST = (r"ontology-try: (?P<state>complete|incomplete); candidate work@\d+ sha256 (?P<sha256>[0-9a-f]{64}); rows (?P<rows>\d+); "
+        r"plan changes \d+; differences \d+; errors (?P<errors>\d+)")
+# The last line of a trial, with the table when one stands directly before it: only blank lines may lie between them.
+TRIAL = re.compile(r"^(?:%s\n%s\n(?P<table>(?:\|(?:[^|\n]*\|){5}\n)+)\n*)?%s$" % (re.escape(HEADER), re.escape(SEPARATOR), LAST), re.MULTILINE)
 
 
-def clean_value(raw):
-    val = str(raw).strip()
-    if val.startswith("`") and val.endswith("`") and len(val) >= 2:
-        val = val[1:-1].strip()
-    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
-        val = val[1:-1].strip()
-    if not val:
-        return None
-    if val.lower() in PLACEHOLDERS:
-        return None
-    return val
-
-
-def extract_fields(text):
-    found = {}
-
-    stripped = text.strip()
-    if stripped.startswith("{"):
-        try:
-            obj = json.loads(stripped)
-            if isinstance(obj, dict):
-                for key in REQUIRED_KEYS:
-                    if key in obj and isinstance(obj[key], (str, list)):
-                        val = ", ".join(str(x).strip() for x in obj[key] if str(x).strip()) if isinstance(obj[key], list) else obj[key]
-                        cleaned = clean_value(val)
-                        if cleaned is not None:
-                            found[key] = cleaned
-        except ValueError:
-            pass
-
-    for match in JSON_BLOCK_RE.finditer(text):
-        try:
-            obj = json.loads(match.group(1))
-        except ValueError:
-            continue
-        if isinstance(obj, dict):
-            for key in REQUIRED_KEYS:
-                if key in obj and key not in found and isinstance(obj[key], (str, list)):
-                    val = ", ".join(str(x).strip() for x in obj[key] if str(x).strip()) if isinstance(obj[key], list) else obj[key]
-                    cleaned = clean_value(val)
-                    if cleaned is not None:
-                        found[key] = cleaned
-
-    for line in text.splitlines():
-        m = LINE_RE.match(line)
-        if not m:
-            continue
-        key, raw_val = m.group(1), m.group(2)
-        if key not in found:
-            cleaned = clean_value(raw_val)
-            if cleaned is not None:
-                found[key] = cleaned
-
-    return found
-
-
-def check_text(text):
-    found = extract_fields(text)
-    missing = [k for k in REQUIRED_KEYS if k not in found]
-    lines = []
-    for k in missing:
-        lines.append("missing %s" % k)
-    if missing:
-        lines.append("ontology-pr: missing %d of %d required fields" % (len(missing), len(REQUIRED_KEYS)))
-        return lines, 1
-    lines.append("ontology-pr: ok (%d/%d fields present)" % (len(found), len(REQUIRED_KEYS)))
-    return lines, 0
-
-
-def self_test():
-    good_md = """## Ontology
-- **construct**: action_type
-- decision_table_row: mutating state transition with invariant
-- anti_patterns_checked: no_description, string_key, single_property_action, vague_name
-- reuse_check: extended existing review object, no duplicate type
-"""
-    lines, code = check_text(good_md)
-    assert code == 0, lines
-
-    good_json = '```json\n{"construct":"object_type","decision_table_row":"row 2","anti_patterns_checked":["vague_name"],"reuse_check":"checked"}\n```'
-    lines, code = check_text(good_json)
-    assert code == 0, lines
-
-    bad_missing = "construct: action_type\ndecision_table_row: row 1\n"
-    lines, code = check_text(bad_missing)
-    assert code == 1 and "missing anti_patterns_checked" in lines and "missing reuse_check" in lines, lines
-
-    bad_placeholder = (
-        "construct: action_type\n"
-        "decision_table_row: TBD\n"
-        "anti_patterns_checked: checked\n"
-        "reuse_check: \n"
-    )
-    lines, code = check_text(bad_placeholder)
-    assert code == 1 and "missing decision_table_row" in lines and "missing reuse_check" in lines, lines
-    print("ontology-pr self-test: ok")
-    return 0
+def problems(body, digest):
+    text = "\n".join(line.strip() for line in body.splitlines())
+    trials = list(TRIAL.finditer(text))
+    if not trials:
+        if HEADER in text.split("\n"):
+            return ["trial_incomplete: the body does not hold the last line of ontology/try"]
+        return ["table_missing: the body holds no table of ontology/try"]
+    tried = [trial for trial in trials if trial["sha256"] == digest]
+    if not tried:
+        return ["another_schema: the table is of sha256 %s, the schema of this commit is %s" % (trials[-1]["sha256"], digest)]
+    trial = tried[-1]
+    if not trial["table"]:
+        return ["table_missing: no table of ontology/try stands directly before the last line that names this schema"]
+    if trial["table"].count("\n") != int(trial["rows"]):
+        return ["table_cut: the table holds %d rows, its last line counts %s" % (trial["table"].count("\n"), trial["rows"])]
+    if trial["state"] != "complete":
+        return ["trial_incomplete: the time limit left submissions out; a higher --limit gives them time"]
+    if trial["errors"] != "0":
+        return ["candidate_errors: %s rows are errors, on the candidate alone or on both sides" % trial["errors"]]
+    return []
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(description="Check structured ontology design block in PR body.")
-    source = parser.add_mutually_exclusive_group()
-    source.add_argument("--pr-body-file", help="Path to PR body file, or '-' for stdin.")
-    source.add_argument("--pr-body-env", help="Environment variable holding the PR body.")
-    parser.add_argument("--skip-if-env-empty", action="store_true", help="Exit 0 when --pr-body-env is unset or empty.")
-    parser.add_argument("--self-test", action="store_true", help="Run built-in self-test.")
+    parser = argparse.ArgumentParser(description="Check the table of ontology/try in a pull request body.")
+    parser.add_argument("--pr-body-env", required=True, help="environment variable that holds the body")
+    parser.add_argument("--schema", default="ontology/work.schema.json")
+    args = parser.parse_args(argv)
     try:
-        args = parser.parse_args(argv[1:])
-    except SystemExit as exc:
-        return 2 if exc.code != 0 else 0
-
-    if args.self_test:
-        return self_test()
-
-    if args.pr_body_env:
-        text = os.environ.get(args.pr_body_env, "")
-        if not text.strip():
-            if args.skip_if_env_empty:
-                print("ontology-pr: skipped (empty %s)" % args.pr_body_env)
-                return 0
-            print("ontology-pr: empty %s" % args.pr_body_env, file=sys.stderr)
-            return 1
-    elif args.pr_body_file and args.pr_body_file != "-":
-        try:
-            with open(args.pr_body_file, encoding="utf-8") as handle:
-                text = handle.read()
-        except OSError as exc:
-            print("ontology-pr: cannot read %s: %s" % (args.pr_body_file, type(exc).__name__), file=sys.stderr)
-            return 2
-    else:
-        text = sys.stdin.read()
-
-    lines, code = check_text(text)
-    print("\n".join(lines))
-    return code
+        with open(args.schema, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+    except OSError as error:
+        print("ontology-pr: cannot read %s: %s" % (args.schema, type(error).__name__), file=sys.stderr)
+        return 2
+    found = problems(os.environ.get(args.pr_body_env, ""), digest)
+    for problem in found:
+        print("ontology-pr: " + problem)
+    print("ontology-pr: run ontology/try %s on the host and put its whole output in the pull request body" % args.schema
+          if found else "ontology-pr: ok")
+    return 1 if found else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(main(sys.argv[1:]))

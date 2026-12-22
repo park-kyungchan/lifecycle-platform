@@ -5,15 +5,15 @@ on:
     types: [opened, synchronize, reopened]
   # The manual run (specs/ap/ci.md R10): every job on the tip of the chosen branch, compared with no base.
   workflow_dispatch:
+  # The train's candidates. The trunk has no run of its own: cache.yml calls this workflow when a cache input landed.
   push:
-    branches: [main, 'train/**']
+    branches: ['train/**']
+  workflow_call:
   schedule:
     - cron: '0 3 * * 1'
 permissions:
   contents: read
-  checks: read
   pull-requests: read
-  actions: read
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('rust-pr-{0}', github.ref) || format('rust-push-{0}', github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -24,7 +24,6 @@ jobs:
     timeout-minutes: 20
     outputs:
       commit: ${{ steps.pin.outputs.commit }}
-      skip: ${{ steps.tree-checked.outputs.skip }}
       run_rust: ${{ steps.scope.outputs.run_rust }}
       engine_changed: ${{ steps.scope.outputs.engine_changed }}
       base_sha: ${{ steps.scope.outputs.base_sha }}
@@ -63,148 +62,52 @@ jobs:
             exit 1
           fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
-      - name: Skip when the tree already passed rust
-        id: tree-checked
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          result=not_checked
-          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
-            result=$(bash ci/tree-checked.sh)
-          fi
-          echo "$result"
-          case "$result" in
-            "checked "*) echo "skip=true" >> "$GITHUB_OUTPUT" ;;
-            *) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
-          esac
-      - name: Classify changed paths
+      - name: Compare the commit with its first parent
         id: scope
-        if: steps.tree-checked.outputs.skip != 'true'
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          merge_run=false
-          force_full_lanes=false
-          if [ "${GITHUB_EVENT_NAME:-}" = pull_request ]; then
-            # The checkout is the merge commit of the pull request, compared with its first parent, the base the
-            # merge was made on; an unread parent runs all checks.
-            merge_run=true
-            HEAD_SHA=$(git rev-parse --verify HEAD 2>/dev/null || true)
-            BASE_SHA=$(git rev-parse --verify HEAD^1 2>/dev/null || true)
-          elif [ "${GITHUB_EVENT_NAME:-}" = push ]; then
-            if [ -z "${HEAD_SHA:-}" ]; then
-              HEAD_SHA=$(git rev-parse --verify HEAD 2>/dev/null || true)
-            fi
-            parent1=$(git rev-parse --verify "${HEAD_SHA}^1" 2>/dev/null || true)
-            if [[ "$BASE_SHA" =~ ^0+$ ]]; then
-              # Brand-new branch creation (e.g., train/**): resolve refs/heads/main tip SHA and fetch exact commit.
-              main_sha=""
-              if ! main_sha=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha 2>/dev/null); then
-                echo "base_sha_unreadable@.github/workflows/rust.yml: failed to resolve refs/heads/main tip SHA" >&2
-                exit 1
-              fi
-              if ! [[ "$main_sha" =~ ^[0-9a-f]{40}$ ]]; then
-                echo "base_sha_unreadable@.github/workflows/rust.yml: invalid refs/heads/main tip SHA '${main_sha:-empty}'" >&2
-                exit 1
-              fi
-              if ! git cat-file -e "${main_sha}^{commit}" 2>/dev/null; then
-                if ! git fetch --no-tags --depth=1 origin "$main_sha" >&2; then
-                  echo "base_sha_unreadable@.github/workflows/rust.yml: failed to fetch main tip SHA $main_sha" >&2
-                  exit 1
-                fi
-              fi
-              BASE_SHA="$main_sha"
-              force_full_lanes=true
-            elif [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-              if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-                if ! git fetch --no-tags --depth=1 origin "$BASE_SHA" >&2; then
-                  echo "base_sha_unreadable@.github/workflows/rust.yml: failed to fetch push before SHA $BASE_SHA" >&2
-                  exit 1
-                fi
-              fi
-              if [ "$BASE_SHA" != "$parent1" ]; then
-                force_full_lanes=true
+          # One rule for every event (specs/ap/ci.md R3). The schedule and the manual run compare nothing and run every
+          # job, and so does a run whose comparison fails or is empty. GitHub makes the merge commit of a pull request
+          # on its base. A pushed commit proves its own form: only a merge of two parents on the trunk's present tip is
+          # compared, and every other candidate, as well as the trunk's own cache run, runs every job.
+          scope=$'run_rust=true\nengine_changed=true'
+          base=""
+          case "$GITHUB_EVENT_NAME" in
+            schedule|workflow_dispatch) ;;
+            *) base=$(git rev-parse --verify --quiet 'HEAD^1' || true) ;;
+          esac
+          compare=$base
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            if [ "${GITHUB_REF:-}" = refs/heads/main ]; then
+              compare=""
+            else
+              trunk=$(git ls-remote origin refs/heads/main | cut -f1 || true)
+              if ! [[ "$trunk" =~ ^[0-9a-f]{40}$ ]]; then
+                compare=""
+              elif [ "$base" != "$trunk" ] || ! git rev-parse --verify --quiet 'HEAD^2' >/dev/null || git rev-parse --verify --quiet 'HEAD^3' >/dev/null; then
+                compare=""
+                base=$trunk
               fi
             fi
-          elif [ "${GITHUB_EVENT_NAME:-}" = schedule ]; then
-            BASE_SHA=""
-            force_full_lanes=true
           fi
-          run_rust=true
-          engine_changed=true
-          if [ "$force_full_lanes" = false ] \
-            && [ "${GITHUB_EVENT_NAME:-}" != schedule ] \
-            && [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && ! [[ "$BASE_SHA" =~ ^0+$ ]] \
-            && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
-            && git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
-            tmp=$(mktemp)
-            trap 'rm -f -- "$tmp"' EXIT
-            if git -c core.quotePath=false diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" > "$tmp" 2>/dev/null \
-              && { [ "$merge_run" = false ] || [ -s "$tmp" ]; }; then
-              if classification=$(python3 -I -B -c '
+          if [ -n "$compare" ] && changed=$(git -c core.quotePath=false diff --no-renames --name-only -z "$compare" HEAD | python3 -I -B -c '
           import json, sys
           cfg = json.load(open("ci/job-inputs.json", encoding="utf-8"))
-          no_test = cfg["no_test"]
-          exclude = cfg.get("no_test_exclude", [])
-          def matches(path, pat):
-              if pat.endswith("/**"):
-                  return path.startswith(pat[:-2])
-              return path == pat
-          paths = [p.decode("utf-8", "surrogateescape") for p in open(sys.argv[1], "rb").read().split(b"\0") if p]
-          in_no_test = lambda p: any(matches(p, pat) for pat in no_test) and not any(matches(p, pat) for pat in exclude)
-          print("run_rust=" + str(not all(in_no_test(p) for p in paths)).lower())
-          print("engine_changed=" + str(any(p == "engine" or p.startswith("engine/") for p in paths)).lower())
-          ' "$tmp"); then
-                run_rust=$(sed -n 's/^run_rust=//p' <<<"$classification")
-                engine_changed=$(sed -n 's/^engine_changed=//p' <<<"$classification")
-                if [ "$run_rust" = false ]; then
-                  echo "skipped test: every changed path is in the no-test set"
-                fi
-              fi
-            fi
-            rm -f -- "$tmp"
+          def matches(path, patterns):
+              return any(path.startswith(p[:-2]) if p.endswith("/**") else path == p for p in patterns)
+          paths = [p.decode("utf-8", "surrogateescape") for p in sys.stdin.buffer.read().split(b"\0") if p]
+          no_test = bool(paths) and all(matches(p, cfg["no_test"]) and not matches(p, cfg["no_test_exclude"]) for p in paths)
+          engine = not paths or any(matches(p, ["engine", "engine/**"]) for p in paths)
+          print("run_rust=" + str(not no_test).lower())
+          print("engine_changed=" + str(engine).lower())
+          '); then
+            scope=$changed
           fi
-          echo "run_rust=$run_rust" >> "$GITHUB_OUTPUT"
-          echo "engine_changed=$engine_changed" >> "$GITHUB_OUTPUT"
-          echo "base_sha=${BASE_SHA:-}" >> "$GITHUB_OUTPUT"
-          echo "head_sha=${HEAD_SHA:-}" >> "$GITHUB_OUTPUT"
-      - name: Shadow scope resolution (non-blocking)
-        id: scope_shadow
-        if: steps.tree-checked.outputs.skip != 'true'
-        continue-on-error: true
-        shell: bash
-        env:
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
-          GITHUB_REF: ${{ github.ref }}
-          BASE_SHA: ${{ steps.scope.outputs.base_sha }}
-          HEAD_SHA: ${{ steps.scope.outputs.head_sha }}
-          LEGACY_RUN_RUST: ${{ steps.scope.outputs.run_rust }}
-          LEGACY_ENGINE_CHANGED: ${{ steps.scope.outputs.engine_changed }}
-        run: |
-          set -euo pipefail
-          err_file="$(mktemp)"
-          trap 'rm -f "$err_file"' EXIT
-          rc=0
-          python3 -I -B ci/resolve-scope.py --shadow-step 2>"$err_file" || rc=$?
-          if [ "$rc" -ne 0 ]; then
-            {
-              echo "### SHADOW_ERROR (ci/resolve-scope.py exited ${rc})"
-              echo '```text'
-              tail -n 40 "$err_file"
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            cat "$err_file" >&2
-            exit "$rc"
-          fi
+          printf '%s\n' "$scope" "base_sha=$base" | tee -a "$GITHUB_OUTPUT"
       - name: The engine of this tree
         id: rule
-        if: steps.tree-checked.outputs.skip != 'true' && steps.scope.outputs.run_rust == 'true'
+        if: steps.scope.outputs.run_rust == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -220,7 +123,7 @@ jobs:
   engine-tree:
     name: engine-tree
     needs: scope
-    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.run_rust == 'true'
+    if: needs.scope.outputs.run_rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -293,7 +196,7 @@ jobs:
   python:
     name: python
     needs: scope
-    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.run_rust == 'true'
+    if: needs.scope.outputs.run_rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -334,8 +237,9 @@ jobs:
               exit 1
             fi
             if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
-              if ! git fetch --no-tags --depth=1 origin "$base_sha" >&2; then
-                echo "base_sha_unreadable@.github/workflows/rust.yml: failed to fetch $base_sha" >&2
+              # A pushed commit of another form (specs/ap/ci.md R3) names the trunk's tip, which this checkout may lack.
+              if ! git fetch -q --no-tags --depth=1 origin "$base_sha"; then
+                echo "base_sha_unreadable@.github/workflows/rust.yml: no commit $base_sha in the checkout" >&2
                 exit 1
               fi
             fi
@@ -355,40 +259,15 @@ jobs:
             python3 -I -B ci/check-policy-model-lists.py --git --base-ref "$base_sha"
           fi
           if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ -n "$base_sha" ]; then
-            if ! git diff --quiet "$base_sha" HEAD -- ontology/; then
+            if ! git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then
+              # Its body holds the table of ontology/try for this very file (specs/ap/ci.md R16).
               python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY
             fi
           fi
-      - name: Ontology Gates 4-5 (observe-only)
-        continue-on-error: true
-        shell: bash
-        env:
-          BASE_SHA: ${{ needs.scope.outputs.base_sha }}
-        run: |
-          set -euo pipefail
-          base_sha="${BASE_SHA:-}"
-          if [ -n "$base_sha" ] && ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$base_sha" >&2
-          fi
-          if [ -z "$base_sha" ] || git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then
-            echo "gates 4-5 (observe-only): ontology/work.schema.json unchanged"
-            exit 0
-          fi
-          missing=0
-          if [ ! -d ontology/scenarios ] || [ -z "$(find ontology/scenarios -type f -print -quit)" ]; then
-            echo "warning: gate 4 (observe-only): ontology/scenarios/ has no scenario fixtures for schema change"
-            missing=1
-          fi
-          changed_ontology=$(git diff --name-only "$base_sha" HEAD -- ontology/)
-          if [ -z "$(printf '%s\n' "$changed_ontology" | grep -iE 'drill|rehearsal|eval' || true)" ]; then
-            echo "warning: gate 5 (observe-only): no cross-model drill, rehearsal, or eval file changed under ontology/"
-            missing=1
-          fi
-          exit "$missing"
   python-pg:
     name: python-pg
     needs: scope
-    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.run_rust == 'true'
+    if: needs.scope.outputs.run_rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -454,7 +333,7 @@ jobs:
   lint:
     name: lint
     needs: [scope, engine-tree]
-    if: always() && needs.scope.result == 'success' && needs.scope.outputs.skip == 'false' && (needs.scope.outputs.run_rust == 'false' || needs.engine-tree.result == 'success')
+    if: always() && needs.scope.result == 'success' && (needs.scope.outputs.run_rust == 'false' || needs.engine-tree.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -479,7 +358,7 @@ jobs:
           fi
       - name: Check without a Rust build
         if: needs.scope.outputs.run_rust == 'false'
-        run: ./check content
+        run: ./check content --jobs 4
       - name: Install repository-pinned Rust
         if: needs.scope.outputs.run_rust == 'true'
         shell: bash
@@ -521,7 +400,7 @@ jobs:
   test:
     name: test
     needs: [scope, engine-tree]
-    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.run_rust == 'true'
+    if: needs.scope.outputs.run_rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -585,7 +464,7 @@ jobs:
   engine:
     name: engine
     needs: scope
-    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.engine_changed == 'true'
+    if: needs.scope.outputs.engine_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -620,7 +499,7 @@ jobs:
   engine-pg:
     name: engine-pg
     needs: scope
-    if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.engine_changed == 'true'
+    if: needs.scope.outputs.engine_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -703,7 +582,6 @@ jobs:
         shell: bash
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
-          SKIP: ${{ needs.scope.outputs.skip }}
           COMMIT: ${{ needs.scope.outputs.commit }}
           RUN_RUST: ${{ needs.scope.outputs.run_rust }}
           ENGINE_CHANGED: ${{ needs.scope.outputs.engine_changed }}
@@ -722,36 +600,22 @@ jobs:
             [ "$actual" = "$expected" ]
           }
           expect scope "$SCOPE_RESULT" success
-          case "$SKIP" in
-            true)
-              expect engine-tree "$ENGINE_TREE_RESULT" skipped
-              expect python "$PYTHON_RESULT" skipped
-              expect python-pg "$PYTHON_PG_RESULT" skipped
-              expect lint "$LINT_RESULT" skipped
-              expect test "$TEST_RESULT" skipped
-              expect engine "$ENGINE_RESULT" skipped
-              expect engine-pg "$ENGINE_PG_RESULT" skipped
-              ;;
-            false)
-              # A run that did not skip needs the commit scope pinned for every job.
-              [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || exit 1
-              case "$RUN_RUST" in
-                true) rust_result=success ;;
-                false) rust_result=skipped ;;
-                *) exit 1 ;;
-              esac
-              case "$ENGINE_CHANGED" in
-                true) engine_result=success ;;
-                false) engine_result=skipped ;;
-                *) exit 1 ;;
-              esac
-              expect engine-tree "$ENGINE_TREE_RESULT" "$rust_result"
-              expect python "$PYTHON_RESULT" "$rust_result"
-              expect python-pg "$PYTHON_PG_RESULT" "$rust_result"
-              expect lint "$LINT_RESULT" success
-              expect test "$TEST_RESULT" "$rust_result"
-              expect engine "$ENGINE_RESULT" "$engine_result"
-              expect engine-pg "$ENGINE_PG_RESULT" "$engine_result"
-              ;;
+          # Every job tested the one commit that scope pinned.
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          case "$RUN_RUST" in
+            true) rust_result=success ;;
+            false) rust_result=skipped ;;
             *) exit 1 ;;
           esac
+          case "$ENGINE_CHANGED" in
+            true) engine_result=success ;;
+            false) engine_result=skipped ;;
+            *) exit 1 ;;
+          esac
+          expect engine-tree "$ENGINE_TREE_RESULT" "$rust_result"
+          expect python "$PYTHON_RESULT" "$rust_result"
+          expect python-pg "$PYTHON_PG_RESULT" "$rust_result"
+          expect lint "$LINT_RESULT" success
+          expect test "$TEST_RESULT" "$rust_result"
+          expect engine "$ENGINE_RESULT" "$engine_result"
+          expect engine-pg "$ENGINE_PG_RESULT" "$engine_result"
