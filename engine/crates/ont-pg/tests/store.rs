@@ -3,7 +3,7 @@
 //! PostgreSQL server on a loopback socket that answers each statement by a
 //! rule of the test and notes what it received; offline.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use ont_core::schema::Schema;
+use ont_core::schema::{JsonType, Schema};
 use ont_core::{Change, Coverage, Knowledge, Lineage, Observation, Scope};
 use ont_pg::store::{DOMAIN, cell, sha256_hex};
 use ont_pg::sync::{Kind, TABLES, copy_domain, export_domain, reconcile_pg, reconcile_sqlite};
@@ -12,8 +12,8 @@ use ont_pg::{
     Password, PgConfig, PgConn, PgConnectionScope, PgDomain, PgStore, PgStoreConfig, install_ddl,
 };
 use ont_sql::{
-    ActionRow, DomainRead, DomainWrite, Edit, FnCall, HEADS_BY_KEYS_MAX, Install, SelectRefusal,
-    SqlCell, StoreBackend,
+    ActionRow, DomainRead, DomainWrite, Edit, FnCall, HEADS_BY_KEYS_MAX, Install, PushdownForm,
+    SelectRefusal, SqlCell, StoreBackend,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -2668,7 +2668,7 @@ fn object_view_projected_page_projects_only_requested_props_and_guards_type() {
 
 // spec: specs/ont/read-sql.md#R46
 #[test]
-fn object_view_projected_page_ref_pushdown_sql_matches_ddl_hot_and_legacy() {
+fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
     let work_bytes = repo_bytes("work.schema.json");
     let work_schema = Schema::parse(&work_bytes).unwrap();
     let work_sha = sha256_hex(&work_bytes);
@@ -2737,11 +2737,13 @@ fn object_view_projected_page_ref_pushdown_sql_matches_ddl_hot_and_legacy() {
         mock.clear();
         let pd = ont_sql::CandidatePushdown {
             property: "intent".into(),
-            native_keys: vec!["int-1".into(), "int-2".into()],
-            is_ref: true,
-            current_schema_version: work_schema.version,
+            form: PushdownForm::Ref,
+            values: vec!["int-1".into(), "int-2".into()],
             now_unix: 1000,
-            other_used_props: vec!["status".into()],
+            used: vec![
+                ("intent".into(), JsonType::Object),
+                ("status".into(), JsonType::String),
+            ],
         };
         let out = snap
             .object_view_projected_page("request", None, 50, &["intent", "status"], Some(&pd))
@@ -2769,17 +2771,20 @@ fn object_view_projected_page_ref_pushdown_sql_matches_ddl_hot_and_legacy() {
         );
         let q = mock.find("(hd.fields -> $2)::text");
         let specs = ont_pg::ddl::leaf_index_specs(&work_schema, "work", is_hot).unwrap();
-        let nk_spec = specs
-            .iter()
-            .find(|s| s.canonical_name == "idx_ont_request_intent_nk")
-            .unwrap();
-        let expected_nk = nk_spec
-            .expr
-            .replace("hot_fields", "hd.hot_fields")
-            .replace("(fields", "(hd.fields");
+        let indexed_expr = |index: &str| {
+            specs
+                .iter()
+                .find(|s| s.canonical_name == index)
+                .unwrap()
+                .expr
+                .replace("hot_fields", "hd.hot_fields")
+                .replace("(fields", "(hd.fields")
+        };
+        let expected_nk = indexed_expr("idx_ont_request_intent_nk");
         assert!(
-            q.sql
-                .contains(&format!("(({expected_nk}) = ANY($4::text[]))")),
+            q.sql.contains(&format!(
+                "= 'object' THEN ({expected_nk}) = ANY($4::text[]) END)"
+            )),
             "expected exact DDL _nk expr ({is_hot}):\n  want: {expected_nk}\n  got:  {}",
             q.sql
         );
@@ -2790,47 +2795,104 @@ fn object_view_projected_page_ref_pushdown_sql_matches_ddl_hot_and_legacy() {
         );
         assert!(
             q.sql
-                .contains("AND ((hd.fields #>> '{intent,kind}') = 'value'))")
+                .contains("AND (hi.coverage <> 'complete' OR hi.fresh_until <= $5 OR ")
         );
-        assert!(q.sql.contains("OR hi.coverage <> 'complete'"));
-        assert!(q.sql.contains("OR hi.schema_version <> $5"));
-        assert!(q.sql.contains("OR hi.fresh_until <= $6"));
-        assert!(
-            q.sql
-                .contains("OR (hd.fields #>> '{intent,kind}') IS DISTINCT FROM 'value'")
-        );
-        assert!(
-            q.sql
-                .contains("OR (hd.fields #>> '{status,kind}') IS DISTINCT FROM 'value'")
-        );
+        // The schema version a head was written under admits nothing.
+        assert!(!q.sql.contains("hi.schema_version <>"), "{}", q.sql);
+        let has_type_arm = |sql: &str, property: &str, json_type: &str| {
+            let value = if is_hot {
+                format!("OPERATOR(pg_catalog.#>) ARRAY['v', '{property}']) END))")
+            } else {
+                format!("pg_catalog.jsonb_typeof((hd.fields #> '{{{property},value}}'))")
+            };
+            sql.contains(&format!("{value} IS DISTINCT FROM '{json_type}'"))
+        };
+        assert!(has_type_arm(&q.sql, "intent", "object"), "{}", q.sql);
+        assert!(has_type_arm(&q.sql, "status", "string"), "{}", q.sql);
         assert_eq!(q.params[3].as_deref(), Some(r#"{"int-1","int-2"}"#));
-        assert_eq!(
-            q.params[4].as_deref(),
-            Some(work_schema.version.to_string().as_str())
-        );
-        assert_eq!(q.params[5].as_deref(), Some("1000"));
+        assert_eq!(q.params[4].as_deref(), Some("1000"));
 
-        // Invalid property name or >4 other_used_props fails closed.
-        let bad_prop = ont_sql::CandidatePushdown {
-            property: "bad;prop".into(),
-            ..pd.clone()
+        // A scalar condition compares the expression of the property's own index.
+        for (property, form, json_type, values, cast) in [
+            (
+                "status",
+                PushdownForm::Text,
+                JsonType::String,
+                vec!["current".to_string()],
+                "",
+            ),
+            (
+                "words_verified",
+                PushdownForm::Boolean,
+                JsonType::Boolean,
+                vec!["1".to_string()],
+                "::integer[]",
+            ),
+        ] {
+            mock.clear();
+            let scalar = ont_sql::CandidatePushdown {
+                property: property.into(),
+                form,
+                values,
+                now_unix: 1000,
+                used: vec![(property.into(), json_type)],
+            };
+            snap.object_view_projected_page("request", None, 50, &[property], Some(&scalar))
+                .unwrap()
+                .unwrap();
+            let q = mock.find("(hd.fields -> $2)::text");
+            let expr = indexed_expr(&format!("idx_ont_request_{property}"));
+            // The comparison casts only a value of the declared JSON type.
+            assert!(
+                q.sql.contains(" OR CASE WHEN pg_catalog.jsonb_typeof(")
+                    && q.sql.contains(&format!(
+                        "= '{}' THEN ({expr}) = ANY($3::text[]{cast}) END)",
+                        json_type.as_str()
+                    )),
+                "expected the index expression ({is_hot}): {expr}\n  got: {}",
+                q.sql
+            );
+            assert!(
+                has_type_arm(&q.sql, property, json_type.as_str()),
+                "{}",
+                q.sql
+            );
+        }
+
+        // An invalid property name, more than 4 used properties, or used
+        // properties without the compared one fail closed.
+        let string = |names: &[&str]| -> Vec<(String, JsonType)> {
+            names
+                .iter()
+                .map(|n| (n.to_string(), JsonType::String))
+                .collect()
         };
-        assert_eq!(
-            snap.object_view_projected_page("request", None, 10, &["intent"], Some(&bad_prop))
-                .unwrap_err()
-                .code,
-            "store_failure"
-        );
-        let too_many = ont_sql::CandidatePushdown {
-            other_used_props: vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()],
-            ..pd
-        };
-        assert_eq!(
-            snap.object_view_projected_page("request", None, 10, &["intent"], Some(&too_many))
-                .unwrap_err()
-                .code,
-            "store_failure"
-        );
+        for refused in [
+            ont_sql::CandidatePushdown {
+                property: "bad;prop".into(),
+                used: string(&["bad;prop"]),
+                ..pd.clone()
+            },
+            ont_sql::CandidatePushdown {
+                used: string(&["intent", "bad;prop"]),
+                ..pd.clone()
+            },
+            ont_sql::CandidatePushdown {
+                used: string(&["intent", "a", "b", "c", "d"]),
+                ..pd.clone()
+            },
+            ont_sql::CandidatePushdown {
+                used: string(&["status"]),
+                ..pd.clone()
+            },
+        ] {
+            assert_eq!(
+                snap.object_view_projected_page("request", None, 10, &["intent"], Some(&refused))
+                    .unwrap_err()
+                    .code,
+                "store_failure"
+            );
+        }
     }
 }
 

@@ -1060,7 +1060,7 @@ fn sql_g4_linked_still_refuses_on_a_duplicate() {
 }
 
 #[test]
-fn sql_g4_partial_or_old_pin_head_is_still_counted() {
+fn sql_g4_partial_head_is_still_counted() {
     // spec: specs/ont/action-sql.md#R7
     let t = g4_setup();
     g4_append_hold(&t, "a-partial", task_id(), true);
