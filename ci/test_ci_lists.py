@@ -1342,9 +1342,10 @@ class WorkflowRunTest(unittest.TestCase):
              "base_sha: ${{ steps.scope.outputs.base_sha }}",
              "tree: ${{ steps.rule.outputs.tree }}"],
         )
-        for needle in ("github.event.before", ".base.sha", "check-runs", "git fetch", "GITHUB_STEP_SUMMARY", "outputs.skip"):
+        for needle in ("github.event.before", ".base.sha", "check-runs", "GITHUB_STEP_SUMMARY", "outputs.skip"):
             self.assertNotIn(needle, self.text)
         self.assertEqual(self.text.count("gh api"), 1)  # the conflict check of a pull request
+        self.assertEqual(self.text.count("git fetch"), 1)  # the base of the job python, when its checkout lacks it
 
     # spec: specs/ap/ci.md#R17
     def test_only_a_train_builds_a_release_and_from_no_cache(self):

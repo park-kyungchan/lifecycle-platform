@@ -13,8 +13,6 @@ Enforces:
     no `continue-on-error`, requires `set -euo pipefail`, forbids `set +e`/`+u`/`+o pipefail`,
     forbids failure masking (`|| true`, `; true`, `|| :`, `exit 0`), and invokes the exact
     gate scripts in non-comment lines.
-  - Transitional `"Ontology Gates 4-5 (observe-only)"`: `<= 1` in `python` job ONLY with
-    `continue-on-error: true`, strict expected body (no test commands or arbitrary scripts).
   - `"Provision disposable PG17 sentinel"`: `== 1` validated `run:` step in EACH of `python-pg`
     and `engine-pg` ONLY (duplicate or `uses:` step rejected; forbidden across ALL other jobs
     including infra jobs!), coupled to `services.postgres` (`pgvector/pgvector:pg17`),
@@ -83,8 +81,10 @@ CANONICAL_ONTOLOGY_GATES_13_LINES = (
     "exit 1",
     "fi",
     'if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then',
+    'if ! git fetch -q --no-tags --depth=1 origin "$base_sha"; then',
     'echo "base_sha_unreadable@.github/workflows/rust.yml: no commit $base_sha in the checkout" >&2',
     "exit 1",
+    "fi",
     "fi",
     "fi",
     'if [ -n "$base_sha" ] && git cat-file -e "$base_sha:ci/schema-design-debt.json" 2>/dev/null; then',
@@ -102,30 +102,10 @@ CANONICAL_ONTOLOGY_GATES_13_LINES = (
     'python3 -I -B ci/check-policy-model-lists.py --git --base-ref "$base_sha"',
     "fi",
     'if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ -n "$base_sha" ]; then',
-    'if ! git diff --quiet "$base_sha" HEAD -- ontology/; then',
+    'if ! git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then',
     "python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY",
     "fi",
     "fi",
-)
-
-CANONICAL_ONTOLOGY_GATES_45_LINES = (
-    "set -euo pipefail",
-    'base_sha="${BASE_SHA:-}"',
-    'if [ -z "$base_sha" ] || git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then',
-    'echo "gates 4-5 (observe-only): ontology/work.schema.json unchanged"',
-    "exit 0",
-    "fi",
-    "missing=0",
-    'if [ ! -d ontology/scenarios ] || [ -z "$(find ontology/scenarios -type f -print -quit)" ]; then',
-    'echo "warning: gate 4 (observe-only): ontology/scenarios/ has no scenario fixtures for schema change"',
-    "missing=1",
-    "fi",
-    'changed_ontology=$(git diff --name-only "$base_sha" HEAD -- ontology/)',
-    'if [ -z "$(printf \'%s\\n\' "$changed_ontology" | grep -iE \'drill|rehearsal|eval\' || true)" ]; then',
-    'echo "warning: gate 5 (observe-only): no cross-model drill, rehearsal, or eval file changed under ontology/"',
-    "missing=1",
-    "fi",
-    'exit "$missing"',
 )
 
 CANONICAL_SETUP_LINES = {
@@ -362,22 +342,6 @@ def _validate_ontology_gates_step(job_name: str, step: dict) -> None:
         )
 
 
-def _validate_ontology_gates_45_step(job_name: str, step: dict) -> None:
-    if job_name != "python":
-        raise AssertionError(f"{job_name}: Ontology Gates 4-5 allowed ONLY in python job")
-    if step.get("continue-on-error") is not True:
-        raise AssertionError(f"{job_name}: Ontology Gates 4-5 must set continue-on-error: true")
-    _check_step_props(job_name, step, allow_continue_on_error=True)
-    raw_run = step.get("run")
-    if not isinstance(raw_run, str) or "${{" in raw_run or "}}" in raw_run:
-        raise AssertionError(f"{job_name}: invalid Ontology Gates 4-5 run block")
-    active_lines = tuple(_strip_comments(raw_run))
-    if active_lines != CANONICAL_ONTOLOGY_GATES_45_LINES:
-        raise AssertionError(
-            f"{job_name}: Ontology Gates 4-5 body does not match canonical pinned executable lines"
-        )
-
-
 def _validate_setup_step(job_name: str, name: str, step: dict) -> None:
     allowed_ifs = frozenset({
         "steps.tree-cache.outputs.cache-hit != 'true'",
@@ -422,7 +386,6 @@ def validate_workflow(data: dict, check_modes: set[str]) -> None:
         steps = job_cfg.get("steps") or []
         validated_sentinel = False
         gates13_count = 0
-        gates45_count = 0
         test_step_count = 0
 
         for step in steps:
@@ -438,11 +401,6 @@ def validate_workflow(data: dict, check_modes: set[str]) -> None:
                 if gates13_count > 1:
                     raise AssertionError(f"{job_name}: duplicate 'Ontology Gates 1-3 (fail-closed)' step")
                 _validate_ontology_gates_step(job_name, step)
-            elif name == "Ontology Gates 4-5 (observe-only)":
-                gates45_count += 1
-                if gates45_count > 1:
-                    raise AssertionError(f"{job_name}: duplicate 'Ontology Gates 4-5 (observe-only)' step")
-                _validate_ontology_gates_45_step(job_name, step)
             elif name in ALLOWED_SETUP_STEP_NAMES:
                 _validate_setup_step(job_name, name, step)
             else:
@@ -513,12 +471,6 @@ class ThinShimWorkflowTest(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
             validate_workflow(wf, self.modes)
 
-        wf2 = self._clone()
-        step2 = next(s for s in wf2["jobs"]["python"]["steps"] if s.get("name") == "Ontology Gates 4-5 (observe-only)")
-        step2["run"] += "python3 -c 'print(1)'\n"
-        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
-            validate_workflow(wf2, self.modes)
-
     def test_rejects_inherited_defaults_shell_and_swapped_lint_condition(self) -> None:
         wf = self._clone()
         wf["jobs"]["python"]["defaults"] = {"run": {"shell": "bash -n {0}"}}
@@ -554,12 +506,6 @@ class ThinShimWorkflowTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
             validate_workflow(wf2, self.modes)
-
-        wf3 = self._clone()
-        g45 = next(s for s in wf3["jobs"]["python"]["steps"] if s.get("name") == "Ontology Gates 4-5 (observe-only)")
-        g45["run"] += "bash scripts/test-deliver.sh\n"
-        with self.assertRaisesRegex(AssertionError, "canonical pinned executable lines"):
-            validate_workflow(wf3, self.modes)
 
         wf4 = self._clone()
         setup = next(s for s in wf4["jobs"]["python"]["steps"] if s.get("name") == "Verify the pinned commit")
