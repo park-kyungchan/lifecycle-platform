@@ -729,12 +729,10 @@ fn unit_short(
     let closed = |r: &serde_json::Map<String, Value>| {
         r.get("Closed at").and_then(Value::as_str).and_then(epoch)
     };
-    let newest = match rows
-        .iter()
-        .max_by_key(|r| closed(r))
-        .and_then(|r| r["Key"].as_str())
-    {
-        Some(k) => {
+    let newest = match rows.iter().max_by_key(|r| closed(r)) {
+        Some(r) => {
+            let k = (r.get("Key").and_then(Value::as_str))
+                .ok_or_else(|| error("store_answer_unreadable", view))?;
             let review = at(store::get(s, store, "review", k), "review")?;
             Some((
                 k,

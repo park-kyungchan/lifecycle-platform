@@ -1659,9 +1659,16 @@ fn r16_reviews_and_runs_come_through_views_then_get_and_a_cut_view_is_unqualifie
     // A view answer whose rows are not the count it states is unreadable too.
     let mut f = fixture();
     f.skew = true;
+    for call in [Call::KeyFull("u-run".into()), Call::Key("u-run".into())] {
+        assert_eq!(refusal(&mut f, &call).code, "store_answer_unreadable");
+    }
+    // The short answer refuses a listed review the store does not have, as the full one does.
+    let mut f = fixture();
+    f.ghost = Some("rv-ghost".into());
+    let e = refusal(&mut f, &Call::Key("u-run".into()));
     assert_eq!(
-        refusal(&mut f, &Call::KeyFull("u-run".into())).code,
-        "store_answer_unreadable"
+        (e.code, e.field.as_str()),
+        ("store_answer_unreadable", "review")
     );
 }
 

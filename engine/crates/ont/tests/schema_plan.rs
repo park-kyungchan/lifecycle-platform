@@ -648,8 +648,7 @@ fn a_domain_installed_from_a_commit_takes_only_the_commit_form() {
         refused,
         json!({"status":"refused","code":"install_requires_commit","field":"--sql-store",
             "rule":"a domain installed from a commit takes schema install --from CHECKOUT --commit SHA --path PATH",
-            "hint":"Install from Git with ont schema install --from CHECKOUT --commit SHA --path PATH.",
-            "trust_limit":ont::TRUST_LIMIT})
+            "hint":"Install from Git with ont schema install --from CHECKOUT --commit SHA --path PATH."})
     );
     assert_eq!(state(&t.dir(), "shelf"), before);
     assert!(!t.kept().exists() && t.no_private_copy());
