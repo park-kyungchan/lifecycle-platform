@@ -7,9 +7,9 @@
     "scripts": 20952
   },
   "tests": {
-    "crates/ap": 138093,
+    "crates/ap": 138205,
     "engine": 67141,
-    "ci": 30661,
+    "ci": 30690,
     "scripts": 7781
   }
 }
