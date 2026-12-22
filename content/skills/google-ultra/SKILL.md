@@ -11,7 +11,7 @@ Route workloads across Google Ultra subscription pools, GCP/GenAI cloud credits,
 
 Check live rankings via `ont fn sql_route_model <<< '{}'` and daily pool share via `ont fn sql_pool_daily_share <<< '{}'`:
 
-1. **Rolling-window pools first**: route coding/reasoning bursts to `agy` before weekly caps or metered API credits (`claude`/`codex` are review-only, `AGENTS.md` section 6); read windows with `ap status --quota`.
+1. **Rolling-window pools first**: route coding/reasoning bursts to `agy` before weekly caps or metered API credits (models and accounts are those the policy file admits, `AGENTS.md` section 6); read windows with `ap status --quota`.
 2. **Monthly expiring GCP/GenAI credits**: spend earliest-expiring pools first across the six axes below.
 3. **Colab GPU units**: use only when `ont render <<< '{"view":"credit_pools"}'` lists a Colab row.
 4. **Cloud storage offload (GCS / Drive)**: move cold archives off VPS root to stay above the 10,240 MiB disk floor (`BUILD-AND-DELIVERY.md` section 2). Check archive ledger via `ont fn sql_archives_pending_prune <<< '{}'` and `ont search <<< '{"object_type":"offload_archive","limit":20}'`.
@@ -31,7 +31,7 @@ Check live rankings via `ont fn sql_route_model <<< '{}'` and daily pool share v
 For async non-urgent workloads, run `describe` first (fallback: `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/<name> describe`):
 
 - **`ap-batch-vertex`** (ADC auth, non-PII): bulk drift audits, finding triage, evals, corpus re-indexing, multimodal extraction, chunk-prefix synthesis. Generative batch jobs use only `neon` (complex) and `helium` (standard); corpus embeddings keep the embedding model from `describe`.
-- **`ap-batch-claude`** (non-PII only; Academy student paths refused): `merge-review`, `mining`, `evals`, `drift` when Claude-family judging is required. Interactive Claude stays review-only on `/root/.claude` (never interactive stage API keys; `anthropic-stage-key` stays on hold `act-rq-5803d722`).
+- **`ap-batch-claude`** (non-PII only; Academy student paths refused): `merge-review`, `mining`, `evals`, `drift` when Claude-family judging is required. Interactive Claude runs on `/root/.claude` (never interactive stage API keys; `anthropic-stage-key` stays on hold `act-rq-5803d722`).
 
 ## 4. Archival (`ap-archive`) & `rclone` stalls
 

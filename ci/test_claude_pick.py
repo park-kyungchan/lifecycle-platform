@@ -16,9 +16,10 @@ class ClaudePickTest(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.t = Path(self.td.name)
         pol = {
-            "models": {"allowed": ["opus", "haiku"]},
+            "models": {"allowed": ["opus", "sonnet", "haiku"]},
             "accounts": {
                 "claude/opus": ["/root/.claude", "/root/.claude-api"],
+                "claude/sonnet": ["/root/.claude"],
                 "claude/haiku": ["/root/.claude"],
             },
             "api_key_accounts": ["/root/.claude-api"],
@@ -57,30 +58,26 @@ class ClaudePickTest(unittest.TestCase):
             ]
         }
 
-    def test_review_only_default_and_allow_non_review_override(self):
-        code, out = self.run_pick(self.quota(9.0), "--task", "review")
-        self.assertEqual((code, out["model"], out["effort"], out["task"], out["account"]),
-                         (0, "opus", "high", "review", ".claude"))
-        for non_rev in ("lookup", "check", "design", "arch"):
-            code, out = self.run_pick(self.quota(9.0), "--task", non_rev)
-            self.assertEqual((code, out["code"]), (2, "review_only_policy"), non_rev)
+    def test_routes_models_and_efforts(self):
         for task, model, effort in (
             ("lookup", "haiku", "low"),
             ("check", "opus", "medium"),
-            ("review", "opus", "high"),
-            ("design", "opus", "high"),
-            ("arch", "opus", "xhigh"),
+            ("review", "opus", "medium"),
+            ("design", "opus", "medium"),
+            ("author", "opus", "medium"),
         ):
-            extra = () if task == "review" else ("--allow-non-review",)
-            code, out = self.run_pick(self.quota(9.0), "--task", task, *extra)
+            code, out = self.run_pick(self.quota(9.0), "--task", task)
             self.assertEqual((code, out["model"], out["effort"], out["task"], out["account"]),
                              (0, model, effort, task, ".claude"))
-        code, out = self.run_pick(self.quota(9.0), "--task", "review", "--effort", "xhigh")
-        self.assertEqual((code, out["model"], out["effort"]), (0, "opus", "xhigh"))
-        for locked in ("review", "design", "arch"):
-            extra = () if locked == "review" else ("--allow-non-review",)
-            code, out = self.run_pick(self.quota(9.0), "--task", locked, *extra, "--model", "haiku")
+        for model in ("opus", "sonnet"):
+            for effort in ("low", "medium", "high"):
+                code, out = self.run_pick(self.quota(9.0), "--task", "author", "--model", model, "--effort", effort)
+                self.assertEqual((code, out["model"], out["effort"]), (0, model, effort))
+        for locked in ("review", "design", "author"):
+            code, out = self.run_pick(self.quota(9.0), "--task", locked, "--model", "haiku")
             self.assertEqual((code, out["code"]), (2, "model_not_allowed_for_task"), locked)
+        code, out = self.run_pick(self.quota(9.0), "--task", "review", "--effort", "xhigh")
+        self.assertEqual((code, out["code"]), (2, "usage"))
 
     def test_default_floor_is_zero_and_explicit_floor_enforced(self):
         code, out = self.run_pick(self.quota(0.0), "--task", "review")
@@ -98,15 +95,15 @@ class ClaudePickTest(unittest.TestCase):
         code, out = self.run_pick(self.quota(2.0), "--task", "review", "--floor", "0.0", min_weekly="0.05")
         self.assertEqual((code, out["status"], out["min_weekly"]), (0, "ok", 0.0))
         # Regression: decimal precision at custom fractional floor (0.9% == 0.009, not > 0.009)
-        code, out = self.run_pick(self.quota(0.9), "--task", "check", "--allow-non-review", min_weekly="0.009")
+        code, out = self.run_pick(self.quota(0.9), "--task", "check", min_weekly="0.009")
         self.assertEqual((code, out["status"]), (3, "exhausted"))
-        code, out = self.run_pick(self.quota(0.9), "--task", "check", "--allow-non-review", "--account", ".claude", min_weekly="0.009")
+        code, out = self.run_pick(self.quota(0.9), "--task", "check", "--account", ".claude", min_weekly="0.009")
         self.assertEqual((code, out["status"]), (3, "exhausted"))
 
     def test_refusals(self):
         self.assertEqual(self.run_pick(self.quota(20.0))[1]["code"], "usage")
         self.assertEqual(self.run_pick(self.quota(20.0), "--task", "bogus")[1]["code"], "usage")
-        self.assertEqual(self.run_pick(self.quota(20.0), "--task", "design", "--allow-non-review", "--model", "sonnet")[1]["code"], "usage")
+        self.assertEqual(self.run_pick(self.quota(20.0), "--task", "design", "--model", "fable")[1]["code"], "usage")
         self.assertEqual(self.run_pick(self.quota(20.0), "--task", "review", "--account", ".claude-missing")[1]["code"], "account_unknown")
         for acct in (".claude-api", "/root/.claude-api", "/root/.claude-api/"):
             code, out = self.run_pick(self.quota(20.0), "--task", "review", "--account", acct)
@@ -128,10 +125,10 @@ class ClaudePickTest(unittest.TestCase):
         }
         (self.t / "policy.json").write_text(json.dumps(pol))
         code, out = self.run_pick(self.quota(20.0), "--task", "review")
-        self.assertEqual((code, out["status"], out["effort"]), (0, "ok", "high"))
-        code, out = self.run_pick(self.quota(20.0), "--task", "arch", "--allow-non-review")
-        self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
-        code, out = self.run_pick(self.quota(20.0), "--task", "review", "--effort", "xhigh")
+        self.assertEqual((code, out["status"], out["effort"]), (0, "ok", "medium"))
+        pol["models"]["never"] = ["*-high"]
+        (self.t / "policy.json").write_text(json.dumps(pol))
+        code, out = self.run_pick(self.quota(20.0), "--task", "review", "--effort", "high")
         self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
         # Runtime-prefixed pattern and fail-closed on malformed models.never.
         for bad_never in (False, "", {}, [123], [""]):
@@ -139,9 +136,9 @@ class ClaudePickTest(unittest.TestCase):
             (self.t / "policy.json").write_text(json.dumps(pol))
             code, out = self.run_pick(self.quota(20.0), "--task", "review")
             self.assertEqual((code, out["code"]), (2, "policy_unreadable"), bad_never)
-        pol["models"]["never"] = ["claude/opus-xhigh"]
+        pol["models"]["never"] = ["claude/opus-high"]
         (self.t / "policy.json").write_text(json.dumps(pol))
-        code, out = self.run_pick(self.quota(20.0), "--task", "review", "--effort", "xhigh")
+        code, out = self.run_pick(self.quota(20.0), "--task", "review", "--effort", "high")
         self.assertEqual((code, out["code"]), (2, "model_never_allowed"))
 
 

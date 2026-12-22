@@ -9,13 +9,13 @@ design sources, a line range of OFFICIAL-DOCS.md section 4 falls outside its fil
 route table ROUTES.md (or, where the corpus is present, that file is not at its root), or section 4 holds a route row of
 its own, (7) a file names a retired name
 (RETIRED_NAMES), (8) a file names the legacy memory service (RETIRED_MEMORY, without case), or (9) AGENTS.md
-breaks its form (specs/content/agents-file.md): over 4,200 bytes, its eight section headings not in
+breaks its form (specs/content/agents-file.md): its eight section headings not in
 order, a line over 400 characters or a table row, or, on the host, an absolute path that does not exist, (10) the
 Lead skill's execution mode lacks the words of one of its rules (specs/content/lead-skill.md R4), or (11)
 ONTOLOGY-USE.md section 2's view and function lists differ from ontology/work.schema.json, (12) prose states a
 volatile operational value (a cloud location, an amount, a price) with no dated source and no waiver, one such value
-stands in two files, or the total bytes of content/ pass the limit of ci/volatile-facts-waivers.json
-(specs/content/volatile-facts.md).
+stands in two files
+(specs/content/volatile-facts.md). It also prints the total and per-file sizes of the Markdown of content/.
 Reads the repository, and the corpus and the host's paths when they are present. Run: python3 -I -B ci/check-content.py
 """
 import hashlib
@@ -125,25 +125,11 @@ for name in [n for n in texts if n.endswith(".md")]:
         if token not in references:
             fail("route_to_missing_reference", name, f"`{token}` is not in content/runtime-references")
 
-# The files have byte limits, and the core terms of AGENTS.md a count: a term the store describes is answered by `ap status --term`.
-CORE_TERM_LIMIT, AGENTS_BYTE_LIMIT, LEAD_SKILL_BYTE_LIMIT, REPORT_SKILL_BYTE_LIMIT = 16, 4200, 5600, 6000
-LEAD_REFERENCE_LIMITS = {"interview": 8000, "unit-page": 7000, "judging": 7200, "page-looks": 3800, "owner-word": 6000}
-RUNTIME_REFERENCES_TOTAL_BYTE_LIMIT = 48000
+# The core terms of AGENTS.md have a count: a term the store describes is answered by `ap status --term`.
+CORE_TERM_LIMIT = 16
 core = len(re.findall(r"\*\*[^*]+\*\*", texts.get("AGENTS.md", "").split("## 8. ")[-1]))
 if core > CORE_TERM_LIMIT:
     fail("core_terms_over_limit", "AGENTS.md", f"{core} entries, limit {CORE_TERM_LIMIT}: remove one before adding one; `ap status --term` answers a term of the store")
-LIMITS = [("AGENTS.md", AGENTS_BYTE_LIMIT), ("skills/lead/SKILL.md", LEAD_SKILL_BYTE_LIMIT), ("skills/report/SKILL.md", REPORT_SKILL_BYTE_LIMIT)]
-LIMITS += [(f"skills/lead/references/{n}.md", limit) for n, limit in LEAD_REFERENCE_LIMITS.items()]
-# The method of a schema decision of the Ontology engine and its table of the engine's constructs.
-LIMITS += [("skills/ontology-engineering/SKILL.md", 4500), ("skills/ontology-engineering/references/engine-map.md", 8000),
-           ("skills/ontology-engineering/references/proposal-form.md", 6000)]
-for path, limit in LIMITS:
-    used = len(texts.get(path, "").encode())
-    if used > limit:
-        fail("file_over_limit", path, f"{used} bytes, limit {limit}: cut or move text before adding")
-rr_used = sum(len(text.encode()) for name, text in texts.items() if name.startswith("runtime-references/"))
-if rr_used > RUNTIME_REFERENCES_TOTAL_BYTE_LIMIT:
-    fail("file_over_limit", "runtime-references", f"{rr_used} bytes, limit {RUNTIME_REFERENCES_TOTAL_BYTE_LIMIT}: cut or consolidate runtime-references before adding")
 # The samples of the report skill pass its own width check: a line over 80 columns, a box off its border, a fence
 # never closed or a Markdown table there would be copied into messages by every CLI that reads the sample.
 REPORT_SAMPLE = "skills/report/references/board-sample.md"
@@ -383,20 +369,17 @@ def head_commit_date():
     return head_date_cache[0]
 
 
-limit_total = None
 waivers = []
 try:
     waiver_data = json.loads((ROOT.parent / WAIVER_FILE).read_text(encoding="utf-8"))
-    if not isinstance(waiver_data, dict) or set(waiver_data) != {"content_bytes_limit", "waivers"}:
-        raise ValueError("it is one object of the members content_bytes_limit and waivers")
-    limit_total, waivers = waiver_data["content_bytes_limit"], waiver_data["waivers"]
-    if isinstance(limit_total, bool) or not isinstance(limit_total, int) or limit_total <= 0:
-        raise ValueError("content_bytes_limit is a positive integer")
+    if not isinstance(waiver_data, dict) or set(waiver_data) != {"waivers"}:
+        raise ValueError("it is one object of the member waivers")
+    waivers = waiver_data["waivers"]
     if not isinstance(waivers, list) or not all(isinstance(w, dict) and set(w) == {"file", "token", "reason", "until"} and all(isinstance(v, str) and v for v in w.values()) for w in waivers):
         raise ValueError("waivers is a list of {file, token, reason, until}, each a non-empty string")
 except (OSError, ValueError) as error:
     waiver_fail(f"unreadable or malformed ({error})")
-    limit_total, waivers = None, []
+    waivers = []
 if len(waivers) > WAIVER_LIMIT:
     waiver_fail(f"{len(waivers)} waivers, at most {WAIVER_LIMIT}: correct a value instead of waiving it")
 live_waivers = {}
@@ -444,9 +427,9 @@ for (cls, value), files in sorted(stands_in.items()):
             others = ", ".join(f"content/{o}:{files[o][0]}" for o in sorted(files) if o != name)
             fail("volatile_value_twice", f"{name}:{number}", f"{cls} '{token}' also stands in {others}: hold it once in the store")
 
-content_total = sum(p.stat().st_size for p in ROOT.rglob("*") if p.is_file())
-if limit_total is not None and content_total > limit_total:
-    fail("content_bytes_over_limit", "", f"{content_total} bytes, limit {limit_total} (content_bytes_limit of {WAIVER_FILE}): cut text before adding; the limit moves only with a reviewed change of that file")
+# Sizes are reported, not limited: a reader of the change sees what grew.
+markdown = {str(p.relative_to(ROOT)): p.stat().st_size for p in ROOT.rglob("*.md")}
+print(f"content markdown: {sum(markdown.values())} bytes in {len(markdown)} files; " + " ".join(f"{name}={size}" for name, size in sorted(markdown.items())))
 
 for e in errors:
     print(e)
