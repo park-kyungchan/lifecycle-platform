@@ -20,6 +20,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ARCHIVE_BIN = REPO_ROOT / "scripts" / "ap-store-archive"
 CHECK_BIN = REPO_ROOT / "scripts" / "ap-storage-check"
+# A fake free size, so that the result does not depend on the disk of the host that runs the test.
+FAKE_ROOT_FREE_BYTES = str(40 * 1024**3)
 STORAGE_CHECK_SERVICE = REPO_ROOT / "deploy" / "ap-storage-check.service"
 ONT_SCHEMA_SQL = REPO_ROOT / "engine" / "crates" / "ont-sql" / "schema.sql"
 
@@ -405,6 +407,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -434,6 +438,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -467,6 +473,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -509,6 +517,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--ont",
                     str(fake_ont),
                 ],
@@ -554,6 +564,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -586,6 +598,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -648,6 +662,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -701,6 +717,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -733,6 +751,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -759,6 +779,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -787,6 +809,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -841,6 +865,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",
@@ -880,6 +906,8 @@ done
                 [
                     sys.executable,
                     str(CHECK_BIN),
+                    "--root-free-bytes",
+                    FAKE_ROOT_FREE_BYTES,
                     "--store-dir",
                     str(store_dir),
                     "--vectors-db",

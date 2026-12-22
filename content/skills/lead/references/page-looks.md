@@ -4,7 +4,7 @@ Read only for `High`-risk (`contract`/`effect`/engine/schema/security/deploy/gua
 
 ## 1. High-risk review discipline
 
-For `High`-risk units, fix the contract and executable acceptance up front (`specs/`, `ont schema plan`, `ap unit ready`). The one review is the cross-family diff review (<=3 rounds). A page look runs only for a `contract`/`effect` unit without a repository and blocks on `check`, `write_set`, `unguarded_effect`. Re-review a page (`--again <reason>`) only after amending it or when a base fact moved. After 3 repairs, a plan look or a unit-less PR review needs `--again` naming a user request said after the newest repair.
+For `High`-risk units, fix the contract and executable acceptance up front (`specs/`, `ont schema plan`, `ap unit ready`). The one review is the cross-family diff review (at most two external rounds). A page look runs only for a `contract`/`effect` unit without a repository and blocks on `check`, `write_set`, `unguarded_effect`. Re-review a page (`--again <reason>`) only after amending it or when a base fact moved. After 3 repairs, a plan look or a unit-less PR review needs `--again` naming a user request said after the newest repair.
 
 ## 2. Design owner consult
 
@@ -12,7 +12,7 @@ Escalate to the design owner only on concrete blockers: a `decision needed` bloc
 
 ## 3. Before ready
 
-Check that every `High`-risk acceptance probe and schema/scenario dry-run (`ont schema plan`, `ont scenario`) runs cleanly on a disposable target or is noted for the implementer before `ap unit ready <key>`.
+Check that every `High`-risk acceptance probe and schema dry-run (`ont schema plan`; `ont scenario` only on a directory store, not on PostgreSQL) runs cleanly on a disposable target or is noted for the implementer before `ap unit ready <key>`.
 
 ## 4. A bottleneck mid-course
 
