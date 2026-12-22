@@ -233,6 +233,12 @@ struct FakePr {
     rest_head_sha: Option<String>,
     /// Optional `base.ref` returned by GET `repos/<r>/pulls/<n>` (defaults to `base_ref` when None).
     rest_base_ref: Option<String>,
+    /// When true, GET `repos/<r>/pulls/<n>` omits `.base.ref`.
+    omit_rest_base_ref: bool,
+    /// When Some, GET `repos/<r>/pulls/<n>` fails with this message.
+    rest_get_error: Option<String>,
+    /// When Some, PATCH `repos/<r>/pulls/<n>` fails with this message.
+    rest_patch_error: Option<String>,
     /// Optional `merge_commit_sha` returned by GET `repos/<r>/pulls/<n>`.
     merge_commit_sha: Option<String>,
     /// GraphQL required checks for `up_to_date` mode.
@@ -1016,6 +1022,9 @@ impl<'a> Bed<'a> {
                 mergeable_states: VecDeque::new(),
                 rest_head_sha: None,
                 rest_base_ref: None,
+                omit_rest_base_ref: false,
+                rest_get_error: None,
+                rest_patch_error: None,
                 merge_commit_sha: None,
                 base_changed: None,
                 pr_checks: VecDeque::from([json!([{
@@ -1381,6 +1390,14 @@ impl System for Bed<'_> {
                 {
                     let num: u64 = argv[3].rsplit('/').next().unwrap().parse().unwrap();
                     let pr = self.prs.get_mut(&num).unwrap();
+                    if let Some(err) = &pr.rest_patch_error {
+                        return Ok(Reply {
+                            success: false,
+                            exit: Some(1),
+                            stdout: vec![],
+                            bytes: err.as_bytes().to_vec(),
+                        });
+                    }
                     if let Some(target) = pr.patch_syncs_to.clone() {
                         pr.base_shas.clear();
                         pr.base_shas.push_back(target);
@@ -1397,13 +1414,25 @@ impl System for Bed<'_> {
                 if argv.len() == 2 && argv[1].contains("/pulls/") {
                     let num: u64 = argv[1].rsplit('/').next().unwrap().parse().unwrap();
                     let pr = self.prs.get_mut(&num).unwrap();
+                    if let Some(err) = &pr.rest_get_error {
+                        return Ok(Reply {
+                            success: false,
+                            exit: Some(1),
+                            stdout: vec![],
+                            bytes: err.as_bytes().to_vec(),
+                        });
+                    }
                     let sha = if pr.base_shas.len() > 1 {
                         pr.base_shas.pop_front().unwrap()
                     } else {
                         pr.base_shas.front().cloned().unwrap_or_default()
                     };
-                    let base_ref = pr.rest_base_ref.as_deref().unwrap_or(&pr.base_ref);
-                    let mut body = json!({"base": {"ref": base_ref, "sha": sha}});
+                    let mut base = json!({"sha": sha});
+                    if !pr.omit_rest_base_ref {
+                        let base_ref = pr.rest_base_ref.as_deref().unwrap_or(&pr.base_ref);
+                        base["ref"] = json!(base_ref);
+                    }
+                    let mut body = json!({"base": base});
                     if let Some(head) = &pr.rest_head_sha {
                         body["head"] = json!({"sha": head});
                     }
@@ -5774,5 +5803,179 @@ fn r25_github_tree_mismatch_stale_merge_commit_unknown_and_head_moved() {
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "conflict");
         assert!(bed.git_pushes.is_empty());
+    }
+}
+
+// spec: specs/ap/merge.md#R25
+#[test]
+fn r25_r2_preflight_expiry_missing_base_ref_and_missing_tree_sha() {
+    // 1. Repeated REST API errors (HTTP 403 on GET, HTTP 422 on PATCH) retry within
+    //    `merge.check_minutes` and close `failed` (`github_preflight_failed`) once expired,
+    //    unblocking the next queued merge on the same trunk.
+    {
+        let repo = BareRepo::new("r25-api-expiry-get");
+        let head1 = repo.commit_from("main", "feat/err1", "a.txt", "p1\n", "p1");
+        let head2 = repo.commit_from("main", "feat/err2", "c.txt", "p2\n", "p2");
+        let tip = repo.commit_on("main", "b.txt", "main\n", "main");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(31, "feat/err1", &head1, &tip);
+        bed.add_pr(32, "feat/err2", &head2, &tip);
+        bed.prs.get_mut(&31).unwrap().rest_get_error = Some("HTTP 403 Forbidden".to_owned());
+        bed.add_accept_review("rev-31", 31, &head1);
+        bed.add_accept_review("rev-32", 32, &head2);
+        bed.set_commit_check_success();
+
+        let m1 = bed.req(&req_body(31, &head1)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        bed.clock += Duration::from_secs(1);
+        let m2 = bed.req(&req_body(32, &head2)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Within check_minutes: transient error exits 12 and keeps m1 queued.
+        bed.clock = Duration::from_secs(60);
+        let early = bed.run_all().unwrap();
+        assert_eq!(early.exit, 12, "{}", early.value);
+        assert_eq!(bed.store.merges[&m1]["status"], "queued");
+
+        // Past check_minutes: m1 closes failed so m2 is not blocked indefinitely.
+        bed.clock = Duration::from_secs(90 * 60);
+        let expired = bed.run_all().unwrap();
+        assert_eq!(expired.exit, 11, "{}", expired.value);
+        assert_eq!(bed.store.merges[&m1]["status"], "closed");
+        assert_eq!(bed.store.merges[&m1]["outcome"], "failed");
+        assert_eq!(bed.store.merges[&m1]["detail"], "github_preflight_failed");
+        assert!(bed.git_pushes.is_empty());
+
+        let next = bed.run_all().unwrap();
+        assert_eq!(next.exit, 0, "{}", next.value);
+        assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
+    }
+
+    // 1b. Repeated HTTP 422 on PATCH also expires after `merge.check_minutes`.
+    {
+        let repo = BareRepo::new("r25-api-expiry-patch");
+        let old_base = repo.tip("main");
+        let head = repo.commit_from("main", "feat/err422", "a.txt", "p\n", "p");
+        let tip = repo.commit_on("main", "b.txt", "main\n", "main");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(33, "feat/err422", &head, &old_base);
+        bed.prs.get_mut(&33).unwrap().rest_patch_error =
+            Some("HTTP 422 Validation Failed".to_owned());
+        bed.add_accept_review("rev-33", 33, &head);
+        let m = bed.req(&req_body(33, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        bed.clock = Duration::from_secs(90 * 60);
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 11, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "failed");
+        assert_eq!(bed.store.merges[&m]["detail"], "github_preflight_failed");
+        assert!(bed.git_pushes.is_empty());
+    }
+
+    // 2. Missing `.base.ref` in REST response must fail closed and NEVER send PATCH.
+    {
+        let repo = BareRepo::new("r25-missing-base-ref");
+        let old_base = repo.tip("main");
+        let head = repo.commit_from("main", "feat/nobase", "a.txt", "p\n", "p");
+        let tip = repo.commit_on("main", "b.txt", "main\n", "main");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(34, "feat/nobase", &head, &old_base);
+        bed.prs.get_mut(&34).unwrap().omit_rest_base_ref = true;
+        bed.add_accept_review("rev-34", 34, &head);
+        let m = bed.req(&req_body(34, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let early = bed.run_all().unwrap();
+        assert_eq!(early.exit, 12, "{}", early.value);
+        assert_eq!(
+            early.value["merges"][0]["error"]["detail"],
+            "missing_base_ref"
+        );
+        assert!(
+            !bed.gh_calls.iter().any(|c| c.contains(&"PATCH".to_owned())),
+            "missing .base.ref must never send PATCH: {:?}",
+            bed.gh_calls
+        );
+        assert!(bed.git_pushes.is_empty());
+
+        // Also expires past check_minutes without ever calling PATCH.
+        bed.clock = Duration::from_secs(90 * 60);
+        let expired = bed.run_all().unwrap();
+        assert_eq!(expired.exit, 11, "{}", expired.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "failed");
+        assert_eq!(bed.store.merges[&m]["detail"], "github_preflight_failed");
+        assert!(!bed.gh_calls.iter().any(|c| c.contains(&"PATCH".to_owned())));
+    }
+
+    // 3. Matching-parent `merge_commit_sha` whose `/tree/sha` is missing must NOT report
+    //    `github_tree_differs` conflict; proceeds and lands cleanly.
+    {
+        let repo = BareRepo::new("r25-missing-tree-sha");
+        let head = repo.commit_from("main", "feat/notree", "a.txt", "pr\n", "pr");
+        let tip = repo.commit_on("main", "b.txt", "main\n", "main");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(35, "feat/notree", &head, &tip);
+        let mc = "5".repeat(40);
+        let pr = bed.prs.get_mut(&35).unwrap();
+        pr.mergeable_states = VecDeque::from([(Some(true), Some("behind".to_owned()))]);
+        pr.merge_commit_sha = Some(mc.clone());
+        bed.git_commits.insert(
+            mc,
+            json!({
+                "parents": [{"sha": tip}, {"sha": head}],
+            }),
+        );
+        bed.add_accept_review("rev-35", 35, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(35, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 0, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "landed");
+    }
+
+    // 4. `stage_token_unreadable` still fails closed even after `merge.check_minutes`.
+    {
+        let repo = BareRepo::new("r25-stage-token-fail-closed");
+        let head = repo.commit_from("main", "feat/stfc", "a.txt", "pr\n", "pr");
+        let tip = repo.commit_on("main", "b.txt", "main\n", "main");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(36, "feat/stfc", &head, &tip);
+        bed.add_accept_review("rev-36", 36, &head);
+        let m = bed.req(&req_body(36, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Configure stage_tokens pointing to a missing file AFTER queuing (read_pr fails closed
+        // with stage_token_unreadable; merge must remain queued, not closed).
+        let mut policy: Value =
+            serde_json::from_str(&fs::read_to_string(&repo.policy).unwrap()).unwrap();
+        policy["units"]["github"] = json!({
+            "stage_tokens": { REPO: repo.root.join("missing.token").to_str().unwrap() }
+        });
+        fs::write(&repo.policy, policy.to_string()).unwrap();
+        bed.clock = Duration::from_secs(90 * 60);
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 12, "{}", out.value);
+        assert_eq!(
+            out.value["merges"][0]["error"]["code"],
+            "stage_token_unreadable"
+        );
+        assert_eq!(bed.store.merges[&m]["status"], "queued");
     }
 }

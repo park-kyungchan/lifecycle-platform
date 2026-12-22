@@ -145,7 +145,7 @@ pub(super) fn count_unresolved_threads(
 /// (DRILL.md, R9, R25).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PullState {
-    pub base_ref: Option<String>,
+    pub base_ref: String,
     pub base_sha: String,
     pub head_sha: Option<String>,
     pub mergeable: Option<bool>,
@@ -197,30 +197,19 @@ pub(super) fn read_pr_state(
     }
     let v: Value =
         serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_pull_json"))?;
-    let base_sha = v
-        .pointer("/base/sha")
-        .and_then(Value::as_str)
-        .ok_or_else(|| gh_error("missing_base_sha"))?
-        .to_owned();
+    let str_at = |p| v.pointer(p).and_then(Value::as_str).map(str::to_owned);
+    let base_ref = str_at("/base/ref").ok_or_else(|| gh_error("missing_base_ref"))?;
+    let base_sha = str_at("/base/sha").ok_or_else(|| gh_error("missing_base_sha"))?;
     let mergeable = v.get("mergeable").and_then(Value::as_bool);
     let state = v.get("mergeable_state").and_then(Value::as_str);
     Ok(PullState {
-        base_ref: v
-            .pointer("/base/ref")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        base_ref,
         base_sha,
-        head_sha: v
-            .pointer("/head/sha")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        head_sha: str_at("/head/sha"),
         mergeable,
         mergeable_unknown: v.get("mergeable") == Some(&Value::Null) || state == Some("unknown"),
         conflicting: mergeable == Some(false) || state == Some("dirty"),
-        merge_commit_sha: v
-            .get("merge_commit_sha")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        merge_commit_sha: str_at("/merge_commit_sha"),
     })
 }
 
@@ -246,8 +235,10 @@ pub(super) fn patch_pr_base(
     Ok(())
 }
 
-/// Ensures GitHub's recorded `.base.sha` for pull request `number` equals `expected_base` without
-/// ever retargeting a pull request whose `.base.ref` is no longer `trunk_branch` (R9, R25).
+/// Ensures GitHub's recorded `.base.sha` for pull request `number` equals `expected_base`
+/// (R9, R25). Requires `.base.ref` to be present and equal to `trunk_branch` on the read
+/// immediately before any `PATCH`; GitHub's `PATCH /repos/<r>/pulls/<n>` has no atomic
+/// `expected_base` or `If-Match` precondition against concurrent retargeting between GET and PATCH.
 pub(super) fn sync_pr_base(
     s: &mut impl System,
     repository: &str,
@@ -257,7 +248,7 @@ pub(super) fn sync_pr_base(
     force_patch: bool,
 ) -> Result<BaseSync, Failure> {
     let state = read_pr_state(s, repository, number)?;
-    if state.base_ref.as_deref().is_some_and(|b| b != trunk_branch) {
+    if state.base_ref != trunk_branch {
         return Ok(BaseSync::BaseDiffers);
     }
     if !force_patch && state.base_sha == expected_base {
@@ -269,7 +260,7 @@ pub(super) fn sync_pr_base(
             s.pause(BASE_SYNC_PAUSE);
         }
         let state = read_pr_state(s, repository, number)?;
-        if state.base_ref.as_deref().is_some_and(|b| b != trunk_branch) {
+        if state.base_ref != trunk_branch {
             return Ok(BaseSync::BaseDiffers);
         }
         if state.base_sha == expected_base {
@@ -302,7 +293,7 @@ pub(super) fn check_pr_mergeable(
         }
         s.pause(BASE_SYNC_PAUSE);
         state = read_pr_state(s, repository, number)?;
-        if state.base_ref.as_deref().is_some_and(|b| b != trunk_branch) {
+        if state.base_ref != trunk_branch {
             return Ok(PrMergeability::BaseDiffers);
         }
         if state.head_sha.as_deref().is_some_and(|h| h != target.head) {
@@ -329,7 +320,10 @@ pub(super) fn check_pr_mergeable(
         && ps.len() == 2
         && ps[0].get("sha").and_then(Value::as_str) == Some(target.base)
         && ps[1].get("sha").and_then(Value::as_str) == Some(target.head)
-        && v.pointer("/tree/sha").and_then(Value::as_str) != Some(target.tree)
+        && v.pointer("/tree/sha")
+            .and_then(Value::as_str)
+            .filter(|t| super::hex40(t))
+            .is_some_and(|t| t != target.tree)
     {
         return Ok(PrMergeability::Conflict("github_tree_differs"));
     }

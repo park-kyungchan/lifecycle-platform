@@ -2884,37 +2884,42 @@ fn process_queued_merge(
         // R25: In machine_merge mode, ask GitHub whether the pull request is mergeable against
         // `tip` and agrees with the local merge tree before overlap approval or a hosted run.
         if built.mode == MergeMode::MachineMerge {
+            use github::PrMergeability as Pm;
             let target = github::MergeTarget {
                 base: &tip,
                 head: &head,
                 tree: &built.candidate_tree,
             };
+            let max_secs = cfg.check_minutes * 60;
             let refusal = match github::check_pr_mergeable(
                 s,
                 &repository,
                 pull_request,
                 &trunk_branch,
                 &target,
-            )? {
-                github::PrMergeability::Mergeable => None,
-                github::PrMergeability::HeadMoved => Some((MergeOutcome::HeadMoved, None)),
-                github::PrMergeability::BaseNotSynced => {
-                    Some((MergeOutcome::Failed, Some("base_not_synced".to_owned())))
+            ) {
+                Ok(Pm::Mergeable) => None,
+                Ok(Pm::HeadMoved) => Some((MergeOutcome::HeadMoved, None)),
+                Ok(Pm::BaseNotSynced) => {
+                    Some((MergeOutcome::Failed, Some("base_not_synced".into())))
                 }
-                github::PrMergeability::BaseDiffers => {
-                    Some((MergeOutcome::Failed, Some("base_differs".to_owned())))
-                }
-                github::PrMergeability::Conflict(k) => Some((
+                Ok(Pm::BaseDiffers) => Some((MergeOutcome::Failed, Some("base_differs".into()))),
+                Ok(Pm::Conflict(k)) => Some((
                     MergeOutcome::Conflict,
                     Some(github_conflict_detail(k, &trunk_branch)),
                 )),
+                Err(f)
+                    if f.code != "stage_token_unreadable"
+                        && wall_secs(s).saturating_sub(queued_at_secs) >= max_secs =>
+                {
+                    Some((MergeOutcome::Failed, Some("github_preflight_failed".into())))
+                }
+                Err(f) => return Err(f),
             };
             if let Some((outcome, detail)) = refusal {
                 apply_refuse_merge(s, store, merge_key, outcome, None, detail.as_deref())?;
                 let mut row = json!({
-                    "merge": merge_key,
-                    "trunk": trunk_key,
-                    "pull_request": pull_request,
+                    "merge": merge_key, "trunk": trunk_key, "pull_request": pull_request,
                     "outcome": outcome.as_str(),
                 });
                 if let Some(d) = detail {
