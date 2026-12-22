@@ -4672,7 +4672,8 @@ fn break_glass_uses_the_word_posts_lead_review_and_owes_the_cross_family_review(
         assert!(said.contains(part), "{part} not in {said}");
     }
     // Delivery waits for a check of the landed commit, and the trunk starts none by itself.
-    assert!(said.contains("gh workflow run rust.yml --ref main"), "{said}");
+    let command = "gh workflow run rust.yml --ref main";
+    assert!(said.contains(command), "{command} not in {said}");
 
     // It merges nothing: no pull-request merge, no push, no merge object, and no bypass flag.
     assert!(bed.store.merges.is_empty());
