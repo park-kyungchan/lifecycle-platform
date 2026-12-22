@@ -48,31 +48,46 @@ def tokens_for(entries: list[tuple[str, str]], key: str) -> set[str]:
 
 
 class LineGatewayNarrowTest(unittest.TestCase):
-    def test_dropin_sections_and_home_isolation(self):
+    def test_dropin_sections_and_filesystem_isolation(self):
         sections = parse_dropin(DROPIN)
         self.assertEqual(list(sections.keys()), ["Service"])
         svc = sections["Service"]
         self.assertEqual(values_for(svc, "ProtectHome"), ["tmpfs"])
+        self.assertEqual(values_for(svc, "PrivateTmp"), ["yes"])
+        self.assertEqual(
+            tokens_for(svc, "TemporaryFileSystem"),
+            {"/run:ro", "/var/lib:ro"},
+        )
         self.assertEqual(
             tokens_for(svc, "BindReadOnlyPaths"),
-            {"/root/workspace/tools/line-gateway"},
+            {
+                "/root/workspace/tools/line-gateway",
+                "/run/systemd/resolve/stub-resolv.conf",
+            },
         )
-        self.assertEqual(values_for(svc, "PrivateTmp"), ["yes"])
+        # Never bind /run/systemd as a whole (which would expose /run/systemd/private).
+        bound = tokens_for(svc, "BindPaths") | tokens_for(svc, "BindReadOnlyPaths")
+        self.assertNotIn("/run/systemd", bound)
+        self.assertNotIn("/run/systemd/private", bound)
 
-    def test_dropin_hides_keys_stores_and_control_sockets(self):
+    def test_dropin_hides_host_keys_credentials_and_backups(self):
         svc = parse_dropin(DROPIN)["Service"]
         hidden = tokens_for(svc, "InaccessiblePaths")
         required = {
             "/etc/agent-platform",
-            "/var/lib/agent-platform",
-            "/var/lib/ontology-platform",
-            "-/run/docker.sock",
-            "-/run/docker",
-            "-/run/containerd",
-            "-/run/tailscale",
-            "-/run/dbus",
-            "-/run/ap-door",
-            "-/run/ap-pg",
+            "/etc/ssh",
+            "/etc/shadow",
+            "-/etc/shadow-",
+            "/etc/gshadow",
+            "-/etc/gshadow-",
+            "-/etc/ssl/private",
+            "-/etc/credstore",
+            "-/etc/credstore.encrypted",
+            "-/etc/education-platform",
+            "-/etc/phone-agent",
+            "-/etc/host-firewall.d",
+            "-/var/backups",
+            "-/opt",
         }
         self.assertTrue(required.issubset(hidden), f"missing paths: {sorted(required - hidden)}")
 
@@ -115,6 +130,8 @@ class LineGatewayNarrowTest(unittest.TestCase):
             "ls /proc/$(systemctl show -p MainPID --value line-gateway)/root/etc/agent-platform/credentials | wc -l",
             text,
         )
+        self.assertIn("/run/systemd/private", text)
+        self.assertIn("AGENT_HANDLER_CMD", text)
         self.assertIn(f"rm -f {HOST_SOURCE}", text)
 
 

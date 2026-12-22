@@ -1,19 +1,25 @@
 # Narrowing drop-in for `line-gateway`
 
-This drop-in narrows the public `line-gateway.service` so a compromised handler or public request cannot reach host credentials, platform stores, local daemon sockets, or internal networks. Like `host/deployments/cpu-ceiling/`, the repository's copy is the source, installed by the Lead from the merged commit and watched by `ap watch` `drift` through `host/deployments/host-artifacts.json` (`specs/ap/watch.md` R27).
+This drop-in narrows the public `line-gateway.service` so a compromised handler or public request cannot reach host credentials, host keys, platform stores, local daemon sockets (including PID 1's `/run/systemd/private`), or internal networks. Like `host/deployments/cpu-ceiling/`, the repository's copy is the source, installed by the Lead from the merged commit and watched by `ap watch` `drift` through `host/deployments/host-artifacts.json` (`specs/ap/watch.md` R27).
 
 | Copy | Host path |
 | --- | --- |
 | `narrow.conf` | `/etc/systemd/system/line-gateway.service.d/narrow.conf` |
 
-The base unit `/etc/systemd/system/line-gateway.service` already sets `NoNewPrivileges=yes`, `ProtectSystem=strict`, `StateDirectory=line-gateway` (`/var/lib/line-gateway`), `RuntimeDirectory=line-gateway` (`/run/line-gateway`), and `WorkingDirectory=/root/workspace/tools/line-gateway`. PID 1 reads `EnvironmentFile=/etc/line-gateway/env` before entering the mount namespace. Inbound webhooks and media fetches arrive over the Unix socket `/run/line-gateway/gateway.sock`, which is unaffected by IP filters; outbound requests reach `https://api.line.me` and `https://api-data.line.me`.
+The base unit `/etc/systemd/system/line-gateway.service` already sets `NoNewPrivileges=yes`, `ProtectSystem=strict`, `StateDirectory=line-gateway` (`/var/lib/line-gateway`), `RuntimeDirectory=line-gateway` (`/run/line-gateway`), `ReadWritePaths=/var/lib/line-gateway /run/line-gateway`, and `WorkingDirectory=/root/workspace/tools/line-gateway`. PID 1 reads `EnvironmentFile=/etc/line-gateway/env` before entering the mount namespace. Inbound webhooks and media fetches arrive over the Unix socket `/run/line-gateway/gateway.sock`, which is unaffected by IP filters; outbound requests reach `https://api.line.me` and `https://api-data.line.me`.
 
 ## What each group hides and why
 
-- **Home and temporary directories (`ProtectHome=tmpfs`, `BindReadOnlyPaths=/root/workspace/tools/line-gateway`, `PrivateTmp=yes`):** replaces `/home`, `/root`, and `/run/user` with an empty tmpfs so SSH keys, CLI sign-ins, agent accounts, and workspace checkouts are hidden, binds only the gateway's own directory back read-only so `bun` can read `index.ts` and `node_modules` without altering them, and isolates `/tmp` and `/var/tmp` from host temporary files.
-- **Host credentials, stores, and control sockets (`InaccessiblePaths=`):** makes `/etc/agent-platform`, `/var/lib/agent-platform`, and `/var/lib/ontology-platform` empty and inaccessible, and hides the Docker (`-/run/docker.sock`, `-/run/docker`, which also covers `/var/run/docker.sock`), containerd (`-/run/containerd`), Tailscale (`-/run/tailscale`), D-Bus (`-/run/dbus`), door (`-/run/ap-door`), and PostgreSQL (`-/run/ap-pg`) sockets. Runtime socket paths use `-` so the unit still starts when an optional daemon is absent.
+- **Home, runtime, state, and temporary trees (`ProtectHome=tmpfs`, `PrivateTmp=yes`, `TemporaryFileSystem=/run:ro /var/lib:ro`, `BindReadOnlyPaths=/root/workspace/tools/line-gateway /run/systemd/resolve/stub-resolv.conf`):**
+  - Replaces `/home`, `/root`, and `/run/user` with an empty tmpfs so SSH keys, CLI sign-ins, agent accounts, and workspace checkouts are hidden, and binds only the gateway's own directory back read-only so `bun` can read `index.ts` and `node_modules` without altering them.
+  - Isolates `/tmp` and `/var/tmp` from host temporary files.
+  - Replaces `/run` (and `/var/run`, which symlinks to `/run`) with an empty read-only tmpfs, binding back only `/run/systemd/resolve/stub-resolv.conf` read-only (for `/etc/resolv.conf` -> `127.0.0.53`) while the base unit's `RuntimeDirectory=line-gateway` and `ReadWritePaths=` bind back `/run/line-gateway` read-write. Because `/run` is allowlisted rather than denylisted, PID 1's `/run/systemd/private`, Docker, containerd, Tailscale, D-Bus, udev, LXD, PostgreSQL, door, and other daemon sockets are all absent—including sockets created or recreated after `line-gateway` starts.
+  - Replaces `/var/lib` with an empty read-only tmpfs while the base unit's `StateDirectory=line-gateway` and `ReadWritePaths=` bind back only `/var/lib/line-gateway` read-write. This hides `/var/lib/tailscale` (node identity state and any sibling backups), `/var/lib/agent-platform`, `/var/lib/ontology-platform`, Docker/containerd state, and all other host service state directories.
+- **Host credentials, host keys, and backups (`InaccessiblePaths=`):** makes `/etc/agent-platform`, `/etc/ssh` (SSH host private keys `ssh_host_{rsa,ecdsa,ed25519}_key`), `/etc/shadow` (`-/etc/shadow-`), `/etc/gshadow` (`-/etc/gshadow-`), `-/etc/ssl/private`, `-/etc/credstore`, `-/etc/credstore.encrypted`, `-/etc/education-platform`, `-/etc/phone-agent`, `-/etc/host-firewall.d`, `-/var/backups`, and `-/opt` empty and inaccessible so uid 0 cannot read host keys or backups even without capabilities.
 - **Capabilities (`CapabilityBoundingSet=`, `AmbientCapabilities=`):** drops every Linux capability so the root UID that owns `/var/lib/line-gateway` and `/run/line-gateway` cannot bypass file permissions (`CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`), open raw sockets, or alter namespaces.
 - **Internal network addresses (`IPAddressDeny=`, `IPAddressAllow=127.0.0.53/32`):** blocks loopback (`127.0.0.0/8`, `::1/128`), link-local (`169.254.0.0/16`, `fe80::/10`), tailnet (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), and private container bridge networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) while keeping `127.0.0.53/32` open for the local `systemd-resolved` DNS stub and leaving public LINE endpoints reachable.
+
+`AGENT_HANDLER_CMD` is currently unused (commented out in `/etc/line-gateway/env`). If it is enabled later with a command under `/root` (outside `/root/workspace/tools/line-gateway`) or `/opt`, that path will not be visible under this drop-in unless explicitly bound read-only or moved to a readable system path.
 
 ## Install
 
@@ -31,16 +37,20 @@ systemctl restart line-gateway
 
 ## Read-back
 
-Verify that the running process sees zero host credential files, holds zero capabilities, has the drop-in active, and continues to serve `/run/line-gateway/gateway.sock`:
+Verify that the running process sees zero host credential files, cannot see `/run/systemd/private`, `/var/lib/tailscale`, or SSH host keys, holds zero capabilities, has the drop-in active, and continues to serve `/run/line-gateway/gateway.sock`:
 
 ```sh
 ls /proc/$(systemctl show -p MainPID --value line-gateway)/root/etc/agent-platform/credentials | wc -l
 # expected: 0
 
-grep -E '^Cap(Eff|Prm|Bnd|Amb):' /proc/$(systemctl show -p MainPID --value line-gateway)/status
+pid=$(systemctl show -p MainPID --value line-gateway)
+ls /proc/"$pid"/root/run/systemd/private /proc/"$pid"/root/var/lib/tailscale /proc/"$pid"/root/etc/ssh/ssh_host_ed25519_key 2>&1
+# expected: No such file or directory for all three
+
+grep -E '^Cap(Eff|Prm|Bnd|Amb):' /proc/"$pid"/status
 # expected: all four masks are 0000000000000000
 
-systemctl show -p ActiveState,DropInPaths,ProtectHome,BindReadOnlyPaths,InaccessiblePaths,CapabilityBoundingSet,IPAddressDeny,IPAddressAllow line-gateway
+systemctl show -p ActiveState,DropInPaths,ProtectHome,TemporaryFileSystem,BindReadOnlyPaths,InaccessiblePaths,CapabilityBoundingSet,IPAddressDeny,IPAddressAllow line-gateway
 ```
 
 Confirm live operation by verifying that one inbound message arrives and one picture opens.
