@@ -16,7 +16,7 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 
 ## How work is done
 
-- Start with `ap status --brief` in the task directory: it gives the next step, the holds and what waits. `ap status --text` shows the whole host.
+- Start with `ap status --brief` in the task directory: it gives the next step, the holds and what waits. `ap status --all --text` shows the whole host.
 - If the store does not answer, the holds are unknown. Do only work in Git that can be undone, keep the user's words in the task directory, and do not merge, deliver or delete.
 - A change goes the direct way: a worktree from `origin/main`, tests and code, a pull request, the hosted check, one review of the diff by another model family, the merge train, delivery, and one real use. `/root/.agents/runtime-references/BUILD-AND-DELIVERY.md` has the commands. The unit pipeline (`ap unit --help`) is an option for work that needs a stored page and a record of every stage.
 - A change that is hard to undo (a store schema, the engine, security, the policy file, delivery, a deletion, a change of the whole host, an effect outside this host) gets a reviewed design first, as the skill `lead` describes.

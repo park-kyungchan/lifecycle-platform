@@ -7,14 +7,17 @@ Read this when you need more from the store than `ap status --brief` gives, or w
 | Question | Command |
 | --- | --- |
 | What is next in this task directory? | `ap status --brief` |
-| What is open on the whole host? | `ap status --text`; it cuts long lists |
+| What is open on the whole host? | `ap status --all --text`; it cuts long lists |
 | What is the state of one intent or unit? | `ap status <key> --text` |
 | Why did a unit stop, and what did its last review say? | `ap status <unit>`; `--full` prints every field |
 | Which holds are active? | `ont search <<< '{"object_type":"hold","where":{"eq":["status","active"]},"limit":50}'` |
 | Which intents, or findings, are open? | `ont render <<< '{"view":"intents_open"}'`, `ont render <<< '{"view":"findings_open"}'` |
 | What waits in the merge train? | `ap merge status --text` |
+| Which decisions are due to be judged? | `ont fn sql_decisions_due <<< '{"parameters":{"kind":"judge_decision"}}'` |
+| Did a pull request land? | `ap status --wait --pr <n>` waits for the end; add `--installed` to wait for the installation |
+| What does a rule, a refusal code or a word of the store mean? | `ap explain <word>` |
 
-`ont describe < /dev/null` prints the types, views and functions, and `ont describe <<< '{"object_type":"unit"}'` prints one type. A function takes its parameters on standard input: `ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'`. Some answers are very large (all actions, all findings, all requests), so write such an answer to a file and read the part you need. Trust a filtered answer only when `basis.qualified` is true, and follow `continuation` until it is null.
+`ap explain <type>` says what a type is for, and `ont describe <<< '{"object_type":"unit"}'` prints every property of it, which is long; `ont describe < /dev/null` names all types, views and functions. The member `select` of `ont search` cuts an answer to the properties you name. A function takes its parameters on standard input: `ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'`. Some answers are very large (all actions, all findings, all requests), so write such an answer to a file and read the part you need. Trust a filtered answer only when `basis.qualified` is true, and follow `continuation` until it is null.
 
 The views `requests_by_topic`, `criteria_of_intent`, `units_of_intent`, `units_live`, `runs_running`, `merge_queue`, `wave_handover`, `principles` (the user's standing wishes) and `bottlenecks` answer narrower questions. The view `holds_on_work` leaves out every hold that names no subject, so it does not show that nothing is held. The times of checks, landings and installations are on the objects of type `merge`; read a failed hosted run on GitHub.
 

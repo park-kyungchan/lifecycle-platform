@@ -14,7 +14,7 @@ Two questions settle most cases. Does the work write? Then it needs a worktree a
 
 ## The brief
 
-Write it into a file, in English. It holds the goal and why it matters; the repository, branch, base and the files that may change; what may be done and what may not; the checks that decide, which the worker may not weaken; what is true now, with `path:line`; and the name of the file in which the result goes, with its form. Then wait for that file and not for the state of a pane or a process. A one-off run cannot ask back, so its brief must be complete. A worker can be told something new while it runs.
+Write it into a file, in English. It holds the goal and why it matters; the repository, branch, base and the files that may change; what may be done and what may not; the checks that decide, which the worker may not weaken; what is true now, with `path:line`; and the name of the file in which the result goes, with its form. Before you start anything, write down what happens when the result is there and who starts that step: a review, a repair, a landing or your own reading. Work whose next step nobody owns lies idle when it is done. Then wait for that file and not for the state of a pane or a process. A one-off run cannot ask back, so its brief must be complete. A worker can be told something new while it runs.
 
 ## Forms of a one-off run
 
@@ -34,4 +34,4 @@ What you read stays with you and colours every later judgement. Let large readin
 
 ## Taking the result
 
-Check the claim that decides the matter yourself, against the source, the store or the hosted check. Take exactly the revision that was returned. When you do not follow a counsel or a review, write down why. After a failure do not change the model silently: say which model, effort and account ran, and what happened.
+Take it at once and close the tab: a repair goes to a fresh worker that gets the brief, the result and the findings. Check the claim that decides the matter yourself, against the source, the store or the hosted check. Take exactly the revision that was returned. When you do not follow a counsel or a review, write down why. After a failure do not change the model silently: say which model, effort and account ran, and what happened.
