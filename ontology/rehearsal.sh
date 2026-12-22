@@ -2488,6 +2488,173 @@ w59_must_refuse("auto_prune_offload_archive", "w59-ap-revoked", {
     "archive": A_LEGACY, "policy": POLICY_V1, "policy_key": POLICY_V1_ID, "deleted": 1, "bytes_freed": 512,
 }, role="prune_runner", now=T_PRUNE, want_failed="auto_prune_gate_refused")
 
+# 34. work@60: what do I do next (sql_front_door), decisions that are judged, and the third design round. A store of its own.
+STORE = STORE.parent / "store-w60"
+STORE.mkdir(mode=0o700)
+(STORE / "roles.json").write_bytes((STORE.parent / "store" / "roles.json").read_bytes())
+ok(["schema", "install", str(SCHEMA)])
+assert fn_at("sql_front_door", {}, None, tick()) == [], "an empty store has no row"
+req_id = created(apply("record_request", "w60-req", dict(req_p, said_at=utc(NOW), reading="Order the w60 rehearsal.")), "request")
+
+
+def front(section=None, **params):
+    rows = fn_at("sql_front_door", params, None, NOW)
+    assert all(len(r["text"].encode()) <= 200 and "\n" not in r["text"] for r in rows), rows
+    places = [("intent", "owner", "broken", "hold", "more").index(r["section"]) for r in rows]
+    assert places == sorted(places), rows
+    return [r for r in rows if section in (None, r["section"])]
+
+
+def note(intent, notes):
+    apply("note_intent", "w60-note-%d" % NOW, {"intent": intent, "notes": notes})
+
+
+# Intents: confirmed and assumed, the newest activity first; the next step is a line of the notes; drafts are counted.
+i_next, crit_next = owing_intent("w60-next")
+i_parked, _ = owing_intent("w60-parked")
+i_long = oid("intent", "w60-long")
+apply("draft_intent", "w60-long-draft", {"intent": i_long, "origin": req_id, "outcome": "A long next step.", "first_user": "Rehearsal."})
+assert front("more") == [{"section": "more", "key": "draft", "text": "1 not shown", "at": "", "rank": 5}], front("more")
+apply("assume_intent", "w60-long-assume", {"intent": i_long, "reason": "The Lead goes on."})
+assert [(r["key"], r["text"]) for r in front("intent")] == [
+    ("w60-long", "no next step recorded (criteria: 0 open, 0 passed)"), ("w60-parked", "no next step recorded (criteria: 1 open, 0 passed)"),
+    ("w60-next", "no next step recorded (criteria: 1 open, 0 passed)")], front("intent")
+note(i_long, "next: " + "\uac00" * 300)
+note(i_parked, "Wave 1 is done.\nPARKED until the user's word.")
+note(i_next, "DONE wave 1; the next one is planned.\r\nNEXT: run wave 2.\nnext: never reached.")
+assert fields(i_next)["noted_at"] == utc(), fields(i_next)
+apply("check_criterion", "w60-crit", {"criterion": crit_next, "state": "pass", "evidence": "read"})
+rows = front("intent")
+assert [r["key"] for r in rows] == ["w60-next", "w60-parked", "w60-long"] and [r["rank"] for r in rows] == [1, 2, 3], rows
+assert rows[0]["text"] == "run wave 2. (criteria: 0 open, 1 passed)" and rows[0]["at"] == utc(), rows
+assert rows[1]["text"] == "PARKED until the user's word. (criteria: 1 open, 0 passed)", rows
+assert rows[2]["text"].startswith("\uac00" * 40) and rows[2]["text"].endswith("... (criteria: 0 open, 0 passed)"), rows
+assert [(r["intent_key"], r["status"]) for r in fn("sql_work_brief", {}, "watch")][1:] == [("w60-parked", "confirmed"), ("w60-long", "assumed")]
+# The intents of the caller's directory come first, also from below it; a name that only begins like it is another one.
+apply("amend_intent_metadata", "w60-dir", {"intent": i_long, "directory": "/work/w60"})
+for directory, first in (("/work/w60", "w60-long"), ("/work/w60/wt/x", "w60-long"), ("/work/w60-other", "w60-next"), ("/work", "w60-next")):
+    assert front("intent", directory=directory)[0]["key"] == first, directory
+# What the limit leaves out is counted by section.
+assert [(r["section"], r["key"], r["text"]) for r in front(limit=1)] == [
+    ("intent", "w60-next", "run wave 2. (criteria: 0 open, 1 passed)"), ("more", "intent", "2 not shown")], front(limit=1)
+
+# The owner: open questions to the user at once, then a request that nobody routed after an hour, equal readings once, the oldest first.
+waiting = [created(apply("record_request", "w60-waiting-%d" % n, dict(req_p, words="w", reading=reading, said_at=utc(NOW))), "request")["native_key"]
+           for n, reading in enumerate(["Move the timer.", "Recorded by the hook.", "Recorded by the hook."])]
+for to in ("user", "design_lead"):
+    apply("ask_question", "w60-ask-" + to, {"question": oid("question", "w60-q-" + to), "from": "rehearsal-lead", "to": to,
+                                            "class": "clarification", "text": "Which\nroom?"})
+apply("route_request", "w60-route", {"request": req_id, "subject": i_next})
+assert [(r["key"], r["text"]) for r in front("owner")] == [("w60-q-user", "question: Which room?")], front("owner")
+tick(3600)
+owner = front("owner")
+assert [(r["key"], r["text"]) for r in owner] == [("w60-q-user", "question: Which room?"), (waiting[0], "order not routed: Move the timer."),
+                                                  (min(waiting[1:]), "order not routed: Recorded by the hook. (2 such requests)")], owner
+assert owner[1]["at"] < owner[2]["at"], owner
+
+# Broken: what a watch finding says fails now, repeated ones once; a pull request that did not land; a failed last install.
+for key, kind, detector, severity, summary in (
+        ("a", "incident", "watch:services", "act", "timer ap-x: did not fire"), ("b", "incident", "watch:services", "act", "timer ap-x: did not fire again"),
+        ("c", "incident", "watch:storage", "act", "disk full"), ("d", "incident", "ap-unit", "act", "flaky check: t"),
+        ("e", "security", "watch:bypass-audit", "act", "bypass of main"), ("f", "incident", "watch:host", "info", "idle"),
+        ("g", "security", "a-reader", "urgent", "a key is public")):
+    apply("open_finding", "w60-f-" + key, {"finding": oid("finding", "w60-f-" + key), "kind": kind, "detector": detector, "severity": severity, "summary": summary})
+db = sqlite3.connect(str(STORE / "work.sqlite"))
+merged = lambda pr, ago, outcome, **more: ins_head(db, "merge", "w60-m-%d-%d" % (pr, ago), dict(
+    {"repository": "o/r", "pull_request": pr, "status": "closed", "outcome": outcome, "queued_at": utc(NOW - ago), "closed_at": utc(NOW - ago + 5)}, **more))
+merged(1, 90, "conflict"), merged(1, 60, "landed")
+merged(2, 90, "landed"), merged(2, 60, "failed", detail="pull_request_rule")
+merged(3, 60, "withdrawn"), merged(4, 4 * 86400, "conflict")
+merged(5, 90, "conflict"), ins_head(db, "merge", "w60-m-5-now", {"repository": "o/r", "pull_request": 5, "status": "started", "outcome": "pending", "queued_at": utc()})
+installed = lambda name, ago, outcome, **more: ins_head(db, "install", "w60-i-%s-%d" % (name, ago), dict(
+    {"target": oid("installed_artifact", "/bin/" + name), "status": "closed", "outcome": outcome, "started_at": utc(NOW - ago), "closed_at": utc(NOW - ago + 5)}, **more))
+installed("ap", 50, "installed"), installed("ap", 40, "failed", code="pg_ddl_failed")
+installed("ont", 50, "failed"), installed("ont", 40, "installed")
+db.commit()
+db.close()
+broken = front("broken")
+assert [(r["key"], r["text"]) for r in broken] == [
+    ("w60-f-g", "a key is public"), ("w60-i-ap-40", "last install of /bin/ap ended failed (pg_ddl_failed)"),
+    ("w60-m-2-60", "pull request 2 of o/r did not land: failed (pull_request_rule)"),
+    ("w60-f-c", "disk full"), ("w60-f-a", "timer ap-x: did not fire (2 such findings)")], broken
+assert {r["key"]: r["text"] for r in front("more")}["finding"].startswith("3 not shown, 2 of them to act on"), front("more")
+apply("set_hold", "w60-hold", {"subject": i_next, "effect": "deliver " * 30, "until": "the answer"})
+assert len(front("hold")) == 1 and len(front("hold")[0]["text"]) <= 120, front("hold")
+assert [r["text"] for r in front("more", limit=0)][:4] == ["3 not shown", "3 not shown", "5 not shown", "1 not shown"], front(limit=0)
+
+lead_refused("record_check_run", "w60-check", {"command": "./check", "duration_seconds": 1, "started_at": utc(NOW), "ended_at": utc(NOW),
+                                              "host": oid("host", "w60-none")}, "unknown_host")
+
+# Decisions: what one promises and when to judge it; a due one leads sql_decisions_due and is judged by the Lead once.
+old, new = oid("decision", "w60-old"), oid("decision", "w60-new")
+said = {"intent": i_next, "kind": "choice_where_silent", "statement": "Install from the merge record.", "reason": "It is checked.",
+        "basis": "a design", "session": "rehearsal-lead"}
+lead_refused("record_decision", "w60-d-bare", dict(said, decision=new, due_at=utc(NOW + 100)), "due_without_expected")
+apply("record_decision", "w60-d-new", dict(said, decision=new, expected="No late delivery in 20 landings.", undo="Revert it.", due_at=utc(NOW + 100)))
+apply("record_decision", "w60-d-old", dict(said, decision=old))
+due = lambda: fn_at("sql_decisions_due", {}, "lead", NOW)
+assert due()[0]["kind"] == "finding_open" and all(r["kind"] != "judge_decision" for r in due()), due()
+tick(100)
+assert (due()[0]["kind"], due()[0]["subject"], due()[0]["detail"]) == ("judge_decision", "w60-new", "No late delivery in 20 landings."), due()
+assert {r["key"] for r in front("more")} == {"decision", "finding"}, front("more")
+judged = {"decision": new, "outcome": "held", "note": "0 late in 20 landings: ap status."}
+lead_refused("judge_decision", "w60-j-none", dict(judged, decision=oid("decision", "w60-none")), "decision_unknown")
+refused(["action", "apply", "--client", "rehearsal"], "not_granted", now=tick(),
+        body={"action_type": "judge_decision", "request_id": "w60-j-role", "agent": "rehearsal", "role": "design_lead", "parameters": judged})
+apply("judge_decision", "w60-j-1", judged)
+assert fields(new)["outcome"] == "held" and fields(new)["outcome_at"] == utc() and due()[0]["kind"] == "finding_open", fields(new)
+lead_refused("judge_decision", "w60-j-2", dict(judged, outcome="failed"), "decision_judged")
+apply("judge_decision", "w60-j-3", dict(judged, outcome="failed", reason="Two were late: the count had left them out."))
+assert fields(new)["outcome"] == "failed", fields(new)
+# A decision recorded before version 60 gets its promise by an action, once.
+promise = {"decision": old, "expected": "No fallback in a week.", "undo": "Revert it.", "due_at": utc(NOW + 50)}
+refused(["action", "apply", "--client", "rehearsal"], "not_granted", now=tick(),
+        body={"action_type": "set_decision_expectation", "request_id": "w60-e-role", "agent": "rehearsal", "role": "design_lead", "parameters": promise})
+apply("set_decision_expectation", "w60-e-1", promise)
+assert (fields(old)["expected"], fields(old)["due_at"], fields(old)["statement"]) == (promise["expected"], promise["due_at"], said["statement"]), fields(old)
+lead_refused("set_decision_expectation", "w60-e-2", dict(promise, expected="Something easier."), "expectation_closed")
+lead_refused("set_decision_expectation", "w60-e-3", dict(promise, decision=oid("decision", "w60-none")), "decision_unknown")
+
+# A third round: two reviewed versions of an intent's plan or design are the limit until it is amended or a decision allows one more.
+round_p = lambda kind, version: {"kind": kind, "head": version * 40, "model": "fixture-model", "effort": "high", "prompt": "/tmp/p.md",
+                                 "prompt_sha256": "d" * 64, "intent": i_parked}
+
+
+def round_of(kind, version, verdict="repair"):
+    rid = "w60-r-%d" % NOW
+    review = created(apply("start_unit_review", rid, round_p(kind, version), role="dispatch"), "review")
+    apply("close_unit_review", rid + "-close", {"review": review, "verdict": verdict, "report": "/tmp/r.md", "report_sha256": "e" * 64,
+                                                "session": "rehearsal-reviewer"}, role="dispatch")
+
+
+def allow(kind, rid):
+    apply("record_decision", rid, dict(said, decision=oid("decision", rid), kind=kind, intent=i_parked))
+
+
+round_of("plan", "1")
+round_of("plan", "1", "accept")  # a second reader of the same version is no second round
+round_of("design", "2", "abandoned")  # nor is a look that was given up
+round_of("design", "3")
+lead_refused("start_unit_review", "w60-r-third", round_p("plan", "4"), "design_rounds_spent")
+lead_refused("start_unit_review", "w60-r-third-design", round_p("design", "4"), "design_rounds_spent")
+# A second reader of round 2 is still allowed, and its close after a decision for round 3 does not block round 3.
+assert fn_at("sql_design_rounds_spent", {"intent": i_parked, "head": "3" * 40}, None, NOW) == 0
+assert fn_at("sql_design_rounds_spent", {"intent": i_parked, "head": "4" * 40}, None, NOW) == 1
+assert fn_at("sql_design_rounds_spent", {"intent": i_parked}, None, NOW) == 1
+r2_second = created(apply("start_unit_review", "w60-r2-second", round_p("design", "3"), role="dispatch"), "review")
+round_of("packet", "4", "accept")  # a review of a pull request's diff has its own limits
+allow("departure", "w60-allow-other")
+lead_refused("start_unit_review", "w60-r-other", round_p("plan", "4"), "design_rounds_spent")
+allow("approval_with_reason", "w60-allow")
+apply("close_unit_review", "w60-r2-second-close", {"review": r2_second, "verdict": "accept", "report": "/tmp/r.md", "report_sha256": "e" * 64,
+                                                   "session": "rehearsal-reviewer"}, role="dispatch")
+round_of("plan", "4")
+round_of("plan", "4", "accept")  # a second reader of an approved round 3 is no fourth round
+lead_refused("start_unit_review", "w60-r-fourth", round_p("plan", "5"), "design_rounds_spent")
+apply("amend_intent", "w60-amend", {"intent": i_parked, "constraints": "A smaller design."})
+round_of("plan", "5")
+assert fn_at("sql_design_rounds_spent", {"intent": i_parked}, None, NOW) == 0
+
 print("work schema rehearsal: ok")
 
 PY
