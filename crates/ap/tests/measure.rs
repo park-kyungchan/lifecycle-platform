@@ -5396,6 +5396,113 @@ fn r5_r6_running_stage_held_back_until_end_or_max_timeout_bound() {
     }
 }
 
+// Real-engine proof of the waste of a stopped run: the stage record's `end_state` and
+// `duration_seconds` reach `record_session` and are read back through `ont fn sql_waste`.
+// spec: specs/ap/measure.md#R6
+#[test]
+#[ignore = "needs the engine in ONT_BIN as uid 0; ./check runs it"]
+fn engine_waste_ingest_and_sql_waste() {
+    let ont = PathBuf::from(std::env::var("ONT_BIN").expect("ONT_BIN names the engine"));
+    let bed = Bed::new();
+    let root = &bed.dir.0;
+    let ap = root.join("ap");
+    std::fs::copy(env!("CARGO_BIN_EXE_ap"), &ap).unwrap();
+    std::fs::set_permissions(&ap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let schema: Value =
+        serde_json::from_str(include_str!("../../../ontology/work.schema.json")).unwrap();
+    std::fs::write(root.join("schema.json"), schema.to_string()).unwrap();
+    let store_dir = root.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let store = store_dir.to_str().unwrap().to_owned();
+    let path = format!(
+        "{}:{}",
+        ont.parent().unwrap().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let ont_call = |args: &[&str], input: &str| -> Value {
+        let mut c = Command::new(&ont)
+            .arg("--store")
+            .arg(&store)
+            .args(args)
+            .env("PATH", &path)
+            .env_remove("ONT_ROLE")
+            .envs(roles_file::fn_role(args))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        }
+        let out = c.wait_with_output().unwrap();
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)))
+    };
+    let installed = ont_call(
+        &[
+            "schema",
+            "install",
+            root.join("schema.json").to_str().unwrap(),
+        ],
+        "",
+    );
+    assert_eq!(installed["status"], "ok", "{installed}");
+    roles_file::put(&store_dir, &schema);
+
+    // Completed timeout stage record without a store run (e.g. ad-hoc `ap run`).
+    let elsewhere = bed.dir.path("elsewhere");
+    let rec_path = bed.dir.at("units/u-waste/1.implementer.md.run.json");
+    std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &rec_path,
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "session": "s-waste-to", "cwd": elsewhere,
+            "start": "2026-11-10T09:00:00Z", "end": "2026-11-10T09:15:00Z",
+            "state": "timeout", "tokens": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    bed.file(
+        "accounts/claude-a/projects/p/s-waste-to.jsonl",
+        &[msg("s-waste-to", "2026-11-10T09:05:00Z", &elsewhere, "mw1")],
+        "2026-11-10T09:15:01Z",
+    );
+
+    let mut args = bed.args("2026-11-10");
+    args.extend(["--store", &store].iter().map(OsString::from));
+    let out = Command::new(&ap)
+        .arg("measure")
+        .args(&args)
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", bed.dir.path("home"))
+        .env("AP_DOOR_LOG", bed.dir.path("door.jsonl"))
+        .output()
+        .unwrap();
+    let line: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    assert_eq!(out.status.code(), Some(0), "{line}");
+    assert_eq!(line["runs"]["recorded"], 1, "{line}");
+    assert_eq!(line["failed"], json!({}), "{line}");
+
+    // Read back via `ont fn sql_waste` (role lead, matching the unit's Use).
+    let waste = ont_call(
+        &["fn", "sql_waste"],
+        r#"{"parameters": {"since": "2026-11-10T00:00:00Z", "until": "2026-11-11T00:00:00Z"}}"#,
+    );
+    assert_eq!(waste["function"], "sql_waste", "{waste}");
+    let rows = waste["answer"].as_array().unwrap();
+    assert_eq!(
+        rows,
+        &vec![json!({"measure": "run_minutes", "key": "timeout", "count": 1, "seconds": 900})],
+        "{waste}"
+    );
+}
+
 // spec: specs/ap/measure.md#R8
 // spec: specs/ap/measure.md#R20
 #[test]
