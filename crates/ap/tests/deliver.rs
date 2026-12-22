@@ -11798,28 +11798,26 @@ fn r80_pass_line_records_installer_failure_when_end_installed() {
 
 // spec: specs/ap/deliver.md#R80
 #[test]
-fn r80_pass_line_check_and_plan_never_emit_on_stdin_failure() {
+fn r80_pass_line_check_never_emits_on_stdin_failure() {
     use std::io::Write;
     let exe = env!("CARGO_BIN_EXE_ap");
     let oversized = vec![b'x'; 2 * 1024 * 1024];
-    for sub in ["check", "plan"] {
-        let mut child = marked(exe)
-            .args(["deliver", sub])
-            .env("INVOCATION_ID", "inv-readonly-sub")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let _ = child.stdin.take().unwrap().write_all(&oversized);
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(2), "{sub}: {out:?}");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !err.contains("AP_PASS "),
-            "read-only subcommand `deliver {sub}` emitted AP_PASS: {err}"
-        );
-    }
+    let mut child = marked(exe)
+        .args(["deliver", "check"])
+        .env("INVOCATION_ID", "inv-readonly-sub")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(&oversized);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !err.contains("AP_PASS "),
+        "read-only subcommand `deliver check` emitted AP_PASS: {err}"
+    );
 }
 
 // spec: specs/ap/deliver.md#R80

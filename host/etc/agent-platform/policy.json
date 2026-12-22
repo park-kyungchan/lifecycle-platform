@@ -200,6 +200,7 @@
         "specs/ap/run.md",
         "specs/ap/run-limits.md",
         "specs/ap/pc-egress.md",
+        "specs/ap/orchestrate.md",
         "specs/ap/door.md",
         "specs/ap/roles.md",
         "specs/ap/policy.md",
