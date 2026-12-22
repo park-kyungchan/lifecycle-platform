@@ -2,7 +2,8 @@
 """host/bootstrap-worker.sh: its pins, its refusals and its read-only mode on a made-up machine.
 
 No test runs install beyond its first refusal. verify reads system files under AP_ROOT and finds the
-system's programs through stand-ins on PATH.
+system's programs through stand-ins on PATH. The functions of install that are tested are called
+alone, from a copy of the script without its last line.
 """
 import json
 import os
@@ -23,7 +24,7 @@ def pin(name):
 
 STUBS = {
     "id": 'case "$*" in -un) echo "${FAKE_USER:-apcheck}" ;; -u) echo 1000 ;; "-u apcheck") echo 1000 ;; "-nG apcheck") echo "${FAKE_GROUPS:-apcheck users}" ;; esac',
-    "getent": 'echo "apcheck:x:1000:1000::$AP_ROOT/home/apcheck:/bin/bash"',
+    "getent": 'echo "apcheck:x:1000:1000::$AP_ROOT/home/apcheck:/bin/bash"; [ -n "${2:-}" ] || echo "person:x:1001:1001::$AP_ROOT/home/person:/bin/bash"',
     "passwd": 'echo "apcheck ${FAKE_PASSWORD:-L} 2000-01-01 0 99999 7 -1"',
     "sudo": "exit 1",
     "dpkg-query": 'for p; do :; done; [ "$p" = "${FAKE_MISSING:-}" ] || printf installed',
@@ -69,8 +70,16 @@ class Machine:
 
     def run(self, *words, **env):
         # The script comes on standard input, as through `tailscale ssh ... sh -s`.
+        return self.shell(TEXT, *words, **env)
+
+    def call(self, commands, **env):
+        functions, last = TEXT.rsplit("\n", 2)[0], TEXT.rsplit("\n", 2)[1]
+        assert last.startswith("main "), last
+        return self.shell(f"{functions}\nroot=$AP_ROOT\n{commands}\n", **env)
+
+    def shell(self, script, *words, **env):
         return subprocess.run(
-            ["sh", "-s", *words], input=TEXT, capture_output=True, text=True, timeout=60,
+            ["sh", "-s", *words], input=script, capture_output=True, text=True, timeout=60,
             env={"PATH": f"{self.bin}:/usr/bin:/bin", "AP_ROOT": str(self.root), **env},
         )
 
@@ -130,6 +139,59 @@ class BootstrapWorker(unittest.TestCase):
         run = self.machine.run("install")
         self.assertEqual(run.returncode, 2)
         self.assertIn("install runs as root", run.stderr)
+
+    def refusal(self, state="NeedsLogin", tags="[]"):
+        self.machine.stub(self.machine.bin / "tailscale",
+                          f"""echo '{{"BackendState":"{state}","Self":{{"Tags":{tags}}}}}'""")
+        run = self.machine.call("refuse_used_machine; echo passed")
+        if run.returncode == 0:
+            self.assertEqual(run.stdout, "passed\n", run.stderr)
+            return None
+        self.assertEqual((run.returncode, run.stdout), (2, ""), run.stderr)
+        return run.stderr
+
+    def test_install_checks_for_a_machine_in_use_before_it_changes_anything(self):
+        body = TEXT[TEXT.index("\ninstall_all() {"):]
+        self.assertLess(body.index("refuse_used_machine"), body.index("useradd"))
+
+    def test_a_new_or_built_machine_is_taken(self):
+        self.machine.put("home/person/.profile", "")
+        self.assertIsNone(self.refusal())
+        self.assertIsNone(self.refusal("Running", '["tag:ap-checks"]'))
+
+    def test_a_tailnet_node_without_the_tag_is_refused(self):
+        for state, tags in (("Running", "null"), ("Stopped", "[]"), ("Running", '["tag:other"]')):
+            self.assertIn("without tag:ap-checks", self.refusal(state, tags))
+        self.machine.stub(self.machine.bin / "tailscale", "exit 1")
+        self.assertIn("cannot be read", self.machine.call("refuse_used_machine").stderr)
+
+    def test_another_default_user_of_wsl_is_refused(self):
+        self.machine.put("proc/version", "Linux version 0-microsoft-standard-WSL2\n")
+        self.machine.put("etc/wsl.conf", "[user]\ndefault=person\n")
+        self.assertIn("default user person", self.refusal())
+
+    def test_an_account_with_its_own_setup_is_refused(self):
+        self.machine.put("home/person/.gitconfig", "")
+        self.assertIn("the account person has its own setup (~/.gitconfig)", self.refusal())
+
+    def test_a_replaced_file_is_kept_and_no_copy_is_overwritten(self):
+        self.machine.stub(self.machine.bin / "sha256sum", 'exec /usr/bin/sha256sum "$@"')
+        self.machine.put("etc/file", "first\n")
+        run = self.machine.call(
+            'kept=$AP_ROOT/kept; f=$AP_ROOT/etc/file; keep "$f" && echo second >"$f" && keep "$f" && keep "$f"')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        copies = [p.read_text() for p in (self.machine.root / "kept").rglob("file.*")]
+        self.assertEqual(sorted(copies), ["first\n", "second\n"])
+
+    def test_the_settings_of_tailscaled_are_set_also_where_no_line_names_them(self):
+        self.machine.put("etc/default/tailscaled", '# PORT="41641"\nOTHER=1\n')
+        run = self.machine.call('tailscaled_settings "$AP_ROOT/etc/default/tailscaled"')
+        self.assertEqual(run.stdout, "OTHER=1\nPORT=41642\nFLAGS=--tun=userspace-networking\n")
+
+    def test_rustup_init_is_pinned_in_the_script(self):
+        self.assertRegex(pin("rustup_init_sha256"), r"^[0-9a-f]{64}$")
+        self.assertIn("rustup/archive/$rustup_init/", TEXT)
+        self.assertNotIn("$url.sha256", TEXT)
 
     def test_an_unknown_mode_is_refused(self):
         self.assertEqual(self.machine.run("remove").returncode, 2)

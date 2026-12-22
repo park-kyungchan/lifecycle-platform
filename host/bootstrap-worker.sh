@@ -21,6 +21,12 @@ programs="bash git tar flock timeout nice setsid find python3 bwrap gcc"
 rust=1.100.0
 bun=1.4.3
 bun_sha256=7ce7d6b654eddeec20afddf2396317fba6dc19ab52788a27e894e1806bf8f24b
+rustup_init=1.29.4
+rustup_init_sha256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
+# The sha256 of Tailscale's signing key, the same file for each Ubuntu release.
+tailscale_key_sha256=3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39
+# Where install keeps the bytes of each file it replaces.
+kept=/var/backups/ap-bootstrap
 # The port of the second tailscaled of a WSL machine, which shares the network of the user's own.
 wsl_port=41642
 wsl_conf="boot.systemd=true automount.enabled=false automount.mountFsTab=false interop.enabled=false interop.appendWindowsPath=false user.default=apcheck"
@@ -168,11 +174,54 @@ verify() {
 
 stop() { printf 'bootstrap-worker: %s\n' "$1" >&2; exit "${2:-2}"; }
 
+# install changes system files and services, so it takes a new machine or one that it has built. It
+# refuses a machine in somebody's use before it changes anything.
+refuse_used_machine() {
+  if command -v tailscale >/dev/null 2>&1; then
+    found=$(tailscale status --json --peers=false 2>/dev/null | python3 -I -c 'import json, sys
+d = json.load(sys.stdin)
+print(d.get("BackendState"), ",".join((d.get("Self") or {}).get("Tags") or []))' 2>/dev/null)
+    case $found in
+      "NeedsLogin "* | "NoState "*) ;;
+      *) case ",${found#* }," in
+        *",$tag,"*) ;;
+        *) stop "this machine is signed in to a tailnet without $tag, or its tailscale cannot be read: nothing was changed" ;;
+      esac ;;
+    esac
+  fi
+  if is_wsl; then
+    found=$(wsl_value user.default)
+    case $found in '' | "$account") ;; *) stop "/etc/wsl.conf names the default user $found: nothing was changed" ;; esac
+  fi
+  # An account of a person that holds keys, tool settings or toolchains is a setup in use.
+  getent passwd | while IFS=: read -r name _ uid _ _ dir _; do
+    [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] && [ "$name" != "$account" ] || continue
+    for f in .gitconfig .git-credentials .netrc .npmrc .config/gh .ssh/id_rsa .ssh/id_ecdsa .ssh/id_ed25519 .claude .codex .gemini .cargo .rustup .bun .nvm .vscode-server; do
+      [ ! -e "$dir/$f" ] || stop "the account $name has its own setup (~/$f): nothing was changed"
+    done
+  done || exit
+}
+
+# Keeps the bytes of a file that install is about to replace. The name carries their sha256, so a
+# later run adds a copy and overwrites none.
+keep() {
+  [ -f "$1" ] || return 0
+  copy=$kept$1.$(sha256sum "$1" | cut -c1-64)
+  [ ! -e "$copy" ] || return 0
+  mkdir -p "${copy%/*}" && cp -p "$1" "$copy"
+}
+
 install_tailscale() {
   command -v tailscale >/dev/null 2>&1 && return 0
   codename=$(os_value VERSION_CODENAME)
-  curl -fsSL -o /usr/share/keyrings/tailscale-archive-keyring.gpg "https://pkgs.tailscale.com/stable/ubuntu/$codename.noarmor.gpg"
-  curl -fsSL -o /etc/apt/sources.list.d/tailscale.list "https://pkgs.tailscale.com/stable/ubuntu/$codename.tailscale-keyring.list"
+  key=/usr/share/keyrings/tailscale-archive-keyring.gpg
+  list=/etc/apt/sources.list.d/tailscale.list
+  curl -fsSL -o "$scratch/tailscale.gpg" "https://pkgs.tailscale.com/stable/ubuntu/$codename.noarmor.gpg"
+  [ "$(sha256sum "$scratch/tailscale.gpg" | cut -d' ' -f1)" = "$tailscale_key_sha256" ] || stop "tailscale: the signing key does not have the pinned sha256" 1
+  keep "$key"
+  keep "$list"
+  install -m 644 "$scratch/tailscale.gpg" "$key"
+  printf 'deb [signed-by=%s] https://pkgs.tailscale.com/stable/ubuntu %s main\n' "$key" "$codename" >"$list"
   apt-get update
 }
 
@@ -181,15 +230,14 @@ install_bun() {
   curl -fsSL -o "$scratch/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$bun/bun-linux-x64.zip"
   unzip -q -o "$scratch/bun.zip" -d "$scratch"
   [ "$(sha256sum "$scratch/bun-linux-x64/bun" | cut -d' ' -f1)" = "$bun_sha256" ] || stop "bun: the download does not have the pinned sha256" 1
+  keep /usr/local/bin/bun
   install -m 755 -o root -g root "$scratch/bun-linux-x64/bun" /usr/local/bin/bun
 }
 
 install_rust() {
   if ! as_account 'test -x "$HOME/.cargo/bin/rustup"'; then
-    url=https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init
-    curl -fsSL -o "$scratch/rustup-init" "$url"
-    want=$(curl -fsSL "$url.sha256" | cut -d' ' -f1)
-    [ "$(sha256sum "$scratch/rustup-init" | cut -d' ' -f1)" = "$want" ] || stop "rustup-init: sha256 differs" 1
+    curl -fsSL -o "$scratch/rustup-init" "https://static.rust-lang.org/rustup/archive/$rustup_init/x86_64-unknown-linux-gnu/rustup-init"
+    [ "$(sha256sum "$scratch/rustup-init" | cut -d' ' -f1)" = "$rustup_init_sha256" ] || stop "rustup-init: the download does not have the pinned sha256" 1
     chmod 755 "$scratch" "$scratch/rustup-init"
     as_account "$scratch/rustup-init -y --profile minimal --default-toolchain none"
   fi
@@ -200,7 +248,7 @@ install_rust() {
 install_wsl() {
   for pair in $wsl_conf; do
     [ "$(wsl_value "${pair%=*}")" = "${pair#*=}" ] && continue
-    [ ! -f /etc/wsl.conf ] || cp -p /etc/wsl.conf /etc/wsl.conf.before-bootstrap
+    keep /etc/wsl.conf
     printf '[boot]\nsystemd=true\n\n[automount]\nenabled=false\nmountFsTab=false\n\n[interop]\nenabled=false\nappendWindowsPath=false\n\n[user]\ndefault=apcheck\n' >/etc/wsl.conf
     restart_wsl=1
     break
@@ -208,12 +256,24 @@ install_wsl() {
   [ -d /run/systemd/system ] || stop "systemd is not running: run 'wsl --terminate <distribution>' in Windows, then install again" 3
 }
 
+# The settings file of tailscaled with the port and the mode of a second daemon, also where the file
+# had neither line or had them commented out.
+tailscaled_settings() {
+  grep -Ev '^[# ]*(PORT|FLAGS)=' "$1"
+  printf 'PORT=%s\nFLAGS=--tun=userspace-networking\n' "$wsl_port"
+}
+
 install_tailscaled() {
   if is_wsl; then
-    before=$(cat /etc/default/tailscaled)
-    sed -i "s/^PORT=.*/PORT=$wsl_port/; s/^FLAGS=.*/FLAGS=--tun=userspace-networking/" /etc/default/tailscaled
+    tailscaled_settings /etc/default/tailscaled >"$scratch/tailscaled"
     systemctl enable tailscaled
-    if [ "$before" = "$(cat /etc/default/tailscaled)" ]; then systemctl start tailscaled; else systemctl restart tailscaled; fi
+    if cmp -s "$scratch/tailscaled" /etc/default/tailscaled; then
+      systemctl start tailscaled
+    else
+      keep /etc/default/tailscaled
+      cat "$scratch/tailscaled" >/etc/default/tailscaled
+      systemctl restart tailscaled
+    fi
   else
     systemctl enable --now tailscaled
   fi
@@ -223,6 +283,7 @@ install_tailscaled() {
 install_sandbox() {
   [ "$(as_account "$sandbox" 2>/dev/null)" != 0 ] || return 0
   [ -d /etc/apparmor.d ] || return 0
+  keep /etc/apparmor.d/ap-bwrap
   printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile ap-bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' >/etc/apparmor.d/ap-bwrap
   apparmor_parser -r /etc/apparmor.d/ap-bwrap
 }
@@ -243,6 +304,7 @@ install_all() {
   root=
   os_supported || stop "install needs Ubuntu 24.04 or later"
   [ "$(uname -m)" = x86_64 ] || stop "install needs x86_64"
+  refuse_used_machine
   set -e
   export DEBIAN_FRONTEND=noninteractive
   restart_wsl=0
@@ -256,7 +318,7 @@ install_all() {
   # shellcheck disable=SC2086
   apt-get install -y $packages
   passwd -l "$account" >/dev/null
-  for g in sudo adm wheel docker lxd; do
+  for g in root sudo adm wheel docker lxd; do
     case " $(id -nG "$account") " in *" $g "*) gpasswd -d "$account" "$g" ;; esac
   done
   home=$(getent passwd "$account" | cut -d: -f6)
