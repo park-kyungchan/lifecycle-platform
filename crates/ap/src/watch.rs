@@ -10,7 +10,6 @@
 pub mod accounts;
 pub mod checks;
 pub mod compliance;
-pub mod credit_expiry;
 pub mod detect;
 pub mod drift;
 pub mod login;

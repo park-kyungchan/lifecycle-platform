@@ -288,11 +288,10 @@ shell_steps() {
   bash scripts/test-backup-store.sh
   # The archive tool of old session records (fakes of rclone, gpg and ont on PATH; the real zstd; no network).
   bash scripts/test-ap-archive.sh
-  # The tests of the Git configuration, of the policy's installer and of the retirement script (scratch directories
-  # and fakes; no network, no root, no host file).
+  # The tests of the Git configuration and of the policy's installer (scratch directories and fakes; no network, no
+  # root, no host file).
   bash host/scripts/test-git-config.sh
   bash host/scripts/test-install-etc.sh
-  bash host/scripts/test-retire-hindsight.sh
 }
 
 if [ "$mode" = python ]; then

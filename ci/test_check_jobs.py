@@ -79,7 +79,7 @@ class CheckJobs(unittest.TestCase):
         (repo / "ci" / "test_question_set.py").write_text("raise SystemExit('not a Python step')\n")
         for name in ("test-install-content.sh", "test-pc-pull.sh", "test-backup-store.sh", "test-ap-archive.sh"):
             (repo / "scripts" / name).write_text(f'echo "shell {name}" >> "$JOBS_LOG"\n')
-        for name in ("test-git-config.sh", "test-install-etc.sh", "test-retire-hindsight.sh"):
+        for name in ("test-git-config.sh", "test-install-etc.sh"):
             (repo / "host" / "scripts" / name).write_text(f'echo "shell {name}" >> "$JOBS_LOG"\n')
 
     def run_check(self, *args, extra=None):
@@ -229,7 +229,7 @@ class CheckJobs(unittest.TestCase):
         self.assertEqual(out[-1], "check: ok (content)")
         self.assertEqual(sorted(n for w, n in events if w == "shell"), sorted([
             "test-install-content.sh", "test-pc-pull.sh", "test-backup-store.sh", "test-ap-archive.sh",
-            "test-git-config.sh", "test-install-etc.sh", "test-retire-hindsight.sh"]))
+            "test-git-config.sh", "test-install-etc.sh"]))
         self.assertEqual(self.list_leftovers(), [])
 
     def list_leftovers(self):

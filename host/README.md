@@ -3,8 +3,8 @@
 `host/` of lifecycle-platform holds the files that configure the host: the source of
 the policy file `/etc/agent-platform/policy.json` with the script that installs it,
 the recorded copies of host configuration files (the login path and the
-public-interface firewall among them) with their inventory, the system Git
-configuration, and the script that retired the legacy memory service. No program is
+public-interface firewall among them) with their inventory, and the system Git
+configuration. No program is
 built here. Its history is that of the former operations repository, merged in.
 The repository's `AGENTS.md`, `REVIEW.md` and `./check` hold for it; this file adds
 only the rules of these files.
@@ -22,8 +22,6 @@ only the rules of these files.
 | `etc/agent-platform/policy.json` | The source of the host's `/etc/agent-platform/policy.json` (section "The policy file") |
 | `scripts/install-etc.sh` | Installs the policy file from a merged commit, checks it against the host, or puts a kept copy back |
 | `scripts/test-install-etc.sh` | The tests of `install-etc.sh` |
-| `scripts/retire-hindsight.sh`, `scripts/retire-hindsight.json` | The retirement of the legacy long-term memory service and its list (section "Retiring the legacy memory service") |
-| `scripts/test-retire-hindsight.sh` | The tests of `retire-hindsight.sh` against a scratch root and a stand-in docker program |
 | `bootstrap-worker.sh` | Builds a check worker (`install`) and reads one back (`verify`); `deployments/pc-account/README.md` says how it is used |
 | `git/` | The system Git configuration: the roster check (`git/hooks/pre-commit`), the configuration files and the alias `git task-new` (section "Git configuration") |
 | `scripts/test-git-config.sh` | The tests of `git/` |
@@ -42,7 +40,7 @@ Lead runs it by hand only for a rollback, a fast-path order or a merge the
 installer cannot judge. The watch's detector `drift` compares the inventory's host
 files with their digests and the host's `/etc/` with `etc/` of the commit `ap` was
 installed from (`specs/ap/watch.md` R27, R29, R34). The Lead installs `git/` by hand
-(section "Git configuration") and ran `scripts/retire-hindsight.sh` once. The
+(section "Git configuration"). The
 recorded copies under `deployments/` change on the host only by the Lead's hand,
 under the procedure below.
 
@@ -52,9 +50,8 @@ The repository's `./check` runs, without a Rust build, the steps of this tree
 (`ci/check-host.py`): every tracked JSON file under `host/` parses, every shell
 script passes `bash -n`, every inventory row's copy exists and matches its recorded
 SHA-256, and every file under `deployments/` is the inventory, a row's copy or a
-`README.md`; then `scripts/test-git-config.sh`, `scripts/test-install-etc.sh` and
-`scripts/test-retire-hindsight.sh` (scratch directories, fakes of `ont`, `ap` and
-docker; no network, no root, no host file). The check compares each copy with its
+`README.md`; then `scripts/test-git-config.sh` and `scripts/test-install-etc.sh` (scratch
+directories, fakes of `ont` and `ap`; no network, no root, no host file). The check compares each copy with its
 recorded digest, never with the host: a difference between a copy and the host is
 found only by reading the host (the watch).
 
@@ -107,54 +104,6 @@ Muse left the policy on the user's word of 2026-11-24: its models and its accoun
   the pull request that makes the source equal within the hour. Until it is merged
   and installed, `install-etc.sh check` prints the difference, and `install` refuses
   `target_changed` for a hand edit that is not yet in the source.
-
-## Retiring the legacy memory service
-
-The user ordered on 2026-11-24 that the legacy long-term memory service be deleted
-from the host; a new service is deployed later from nothing.
-`scripts/retire-hindsight.sh` does it, and touches only what
-`scripts/retire-hindsight.json` lists: the two containers, their two volumes, the
-network, the directory `/docker/hindsight`, the images the copy's manifest records
-from the two containers (by id), each volume's data directory where
-`docker volume inspect` places it (read only), the copy root
-`/root/.hindsight-recovery` and the entries that register the service's MCP server
-or its skills in the CLIs' settings and in the Academy workspace. The settings files
-of the list's `scanned` member are read and never changed: a mention of the service
-inside their listed key paths (hook commands, MCP servers at the top and under each
-project, permission entries) is a hit, printed as the file and the key's path; a
-mention anywhere else is none. The service's banks are the data of the two volumes.
-
-| Word | What it does |
-| --- | --- |
-| `check` | One line a target, `present` or `absent` (a container with its state and image id), and the scan's hits; changes nothing, exit 0 |
-| `copy` | Refuses `container_running`. Makes `<copy root>/final-<UTC time>/` (mode `0700`, and the copy root with mode `0700` when it is missing) with a tar archive of each volume's data directory and of the directory (numeric owners kept), a copy of each settings file an entry names and of the launcher, and `MANIFEST.sha256` over them, which also records each container's image id. It reads every archive back whole (member list and digest), then prints `copy <directory>` and `manifest_sha256 <digest>`; on a failed read-back it removes that directory and exits 1 |
-| `delete <copy directory>` | Refuses `copy_not_verified` (not a `final-*` directory directly under the copy root, a manifest that does not verify now, or a target present now that it does not list), `container_running` and `json_unreadable` before any removal. Then removes, in order, the entries, the containers, the network, the volumes, each recorded image by its id (an image docker refuses is printed `kept`), and the directory, one line a step; a target already gone is `gone`; a failed removal stops the call with exit 1 |
-| `verify <copy directory>` | Refuses as `delete` does; exit 0 when no container, network, volume, directory or entry of the list is left and the scan has no hit (a recorded image still present is printed `kept` and is no failure), else exit 1 with what is left |
-
-`--root <dir>` puts every path of the list under `<dir>` (for the tests); `--docker
-<program>` names the program used as docker. The archives hold the directory's `.env`
-files; the script prints paths, names, ids and digests only.
-
-**The Lead's order**, on the host, from a clean worktree at the merge commit (the paths below are under `host/`):
-
-1. open a finding that names the user's request as the user's word for the listed
-   paths in the Academy workspace, and lift the hold on them by that request;
-2. `scripts/retire-hindsight.sh check`;
-3. `scripts/retire-hindsight.sh copy`;
-4. add the copy directory and the manifest's sha256 to the finding;
-5. `scripts/retire-hindsight.sh delete <copy directory>`, while no session of a CLI
-   whose settings file is an entry runs (it would write the file back from its memory);
-6. `scripts/retire-hindsight.sh verify <copy directory>`; a hit in a scanned file is the
-   Lead's to remove by hand and to name in the finding.
-
-**Restore** from the copy directory (`sha256sum -c MANIFEST.sha256` there first):
-for each volume, `docker volume create <name>`, then
-`tar --numeric-owner -xpf volume-<name>.tar -C <its mountpoint>`; the directory with
-`tar --numeric-owner -xpf directory.tar -C /docker`, which brings back the compose
-file; each settings file or launcher from its `file-<n>-<name>` copy, with the mode
-and owner its manifest record names. The images are not in the copy: `docker compose
-pull` pulls them again by the names the compose file gives. The copy root stays until
-the user says otherwise.
 
 ## The login path
 
