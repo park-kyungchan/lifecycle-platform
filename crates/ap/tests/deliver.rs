@@ -1808,10 +1808,12 @@ impl System for W {
             "docker" if self.pg_ddl_mock.is_some() => Self::text(true, ""),
             "gh" if self.hub.is_some() => {
                 self.gh_calls.push(a.to_vec());
-                let hub = self.hub.clone().unwrap();
+                let tip = self.tip();
+                let hub = self.hub.as_mut().unwrap();
+                let wf = hub.expected_workflow.rsplit('/').next().unwrap();
                 let runs = format!(
-                    "repos/o/r/actions/workflows/rust.yml/runs?branch=train/mg-1&event=push&head_sha={}&per_page=20",
-                    self.tip()
+                    "repos/o/r/actions/workflows/{wf}/runs?branch={}&event=push&head_sha={tip}&per_page=20",
+                    hub.expected_branch,
                 );
                 let artifacts = format!(
                     "repos/o/r/actions/runs/{}/artifacts?per_page=100",
@@ -1820,9 +1822,19 @@ impl System for W {
                 assert_eq!((a.len(), a[0].as_str()), (2, "api"));
                 match a[1].as_str() {
                     p if p == runs => {
-                        let found: Vec<Value> =
-                            Some(hub.run).filter(Value::is_object).into_iter().collect();
-                        let total = hub.runs_total.unwrap_or_else(|| json!(found.len()));
+                        hub.run_reads += 1;
+                        let mut run = hub.run.clone();
+                        let found: Vec<Value> = if hub.run_reads <= hub.appear_after {
+                            vec![]
+                        } else {
+                            if hub.run_reads <= hub.appear_after + hub.complete_after
+                                && run.is_object()
+                            {
+                                run["status"] = json!("in_progress");
+                            }
+                            Some(run).filter(Value::is_object).into_iter().collect()
+                        };
+                        let total = hub.runs_total.clone().unwrap_or_else(|| json!(found.len()));
                         Self::text(
                             !hub.down,
                             &json!({"total_count": total, "workflow_runs": found}).to_string(),
@@ -1831,6 +1843,7 @@ impl System for W {
                     p if p == artifacts => {
                         let total = hub
                             .artifacts_total
+                            .clone()
                             .unwrap_or_else(|| json!(hub.artifacts.len()));
                         Self::text(
                             true,
@@ -13178,6 +13191,11 @@ fn r33_rollback_between_commits_with_and_without_sha256sums() {
 #[derive(Clone)]
 struct Hub {
     down: bool,
+    expected_workflow: &'static str,
+    expected_branch: &'static str,
+    appear_after: usize,
+    complete_after: usize,
+    run_reads: usize,
     run: Value,
     runs_total: Option<Value>,
     artifacts: Vec<Value>,
@@ -13188,16 +13206,21 @@ struct Hub {
     download_exit: i32,
 }
 impl Hub {
-    fn right(tip: &str, engine: &str) -> Self {
+    fn for_run(workflow: &'static str, branch: &'static str, tip: &str, engine: &str) -> Self {
         let home = json!({"id": 1, "full_name": "o/r"});
         let mut hub = Self {
             down: false,
-            run: json!({"id": 7001, "path": ".github/workflows/rust.yml", "event": "push", "status": "completed",
-                "conclusion": "success", "head_branch": "train/mg-1", "head_sha": tip,
+            expected_workflow: workflow,
+            expected_branch: branch,
+            appear_after: 0,
+            complete_after: 0,
+            run_reads: 0,
+            run: json!({"id": 7001, "path": workflow, "event": "push", "status": "completed",
+                "conclusion": "success", "head_branch": branch, "head_sha": tip,
                 "repository": home, "head_repository": home}),
             runs_total: None,
             artifacts: vec![json!({"id": 9001, "name": "release", "expired": false,
-                "workflow_run": {"id": 7001, "head_branch": "train/mg-1", "head_sha": tip,
+                "workflow_run": {"id": 7001, "head_branch": branch, "head_sha": tip,
                     "repository_id": 1, "head_repository_id": 1}})],
             artifacts_total: None,
             files: vec![],
@@ -13214,6 +13237,12 @@ impl Hub {
         hub.files.push(("manifest.json".into(), 0o100_644, vec![]));
         hub.manifest(json!({"schema": 1, "commit": tip, "engine_tree": engine, "run_id": 7001}));
         hub
+    }
+    fn right(tip: &str, engine: &str) -> Self {
+        Self::for_run(".github/workflows/rust.yml", "train/mg-1", tip, engine)
+    }
+    fn main_release(tip: &str, engine: &str) -> Self {
+        Self::for_run(".github/workflows/release.yml", "main", tip, engine)
     }
     /// The manifest with these members and the digests of the files as they are; then the archive.
     fn manifest(&mut self, mut with: Value) {
@@ -13342,6 +13371,14 @@ impl W {
         self.merges[0]["mode"] = json!("machine_merge");
         self.hub = Some(Hub::right(&tip, &self.pin));
         self
+    }
+    /// The policy's switch is on, and the store's record of the tip's landing is an up-to-date merge on main.
+    fn up_to_date(self) -> Self {
+        let mut w = self.train();
+        w.merges[0]["mode"] = json!("up_to_date");
+        let tip = w.tip();
+        w.hub = Some(Hub::main_release(&tip, &w.pin));
+        w
     }
     /// The words of each `install` of the script `name` (`install-ap.sh`, `install-ont.sh`).
     fn installs_of(&self, name: &str) -> Vec<Vec<String>> {
@@ -13580,9 +13617,7 @@ fn r88_without_a_release_this_host_builds_and_the_record_says_why() {
         w.hub.as_mut().unwrap()
     }
     let cases: [Case; 22] = [
-        ("no_train_run", |w| {
-            w.merges[0]["mode"] = json!("up_to_date")
-        }),
+        ("no_train_run", |w| w.merges[0]["mode"] = json!("other")),
         ("no_train_run", |w| w.merges.clear()),
         ("no_train_run", |w| {
             w.merges[0]["id"]["native_key"] = json!("")
@@ -13699,4 +13734,81 @@ fn r89_a_call_killed_at_any_step_is_made_up_by_the_next_ones() {
         );
         assert_eq!(std::fs::read(&outside).unwrap(), b"kept", "program {n}");
     }
+}
+
+// spec: specs/ap/deliver.md#R87
+// spec: specs/ap/deliver.md#R88
+// spec: specs/ap/deliver.md#R89
+#[test]
+fn r87_an_up_to_date_landing_installs_the_main_release_and_builds_nothing() {
+    // Waits while the main release run appears and completes, then installs with no local build.
+    let mut w = W::new().up_to_date();
+    (w.free, w.build_busy) = (2_000, true);
+    w.advance_on_pause = std::time::Duration::from_secs(10);
+    w.hub.as_mut().unwrap().appear_after = 1;
+    w.hub.as_mut().unwrap().complete_after = 2;
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    let digest = w.hub.as_ref().unwrap().artifacts[0]["digest"].clone();
+    assert_eq!(
+        v["release"],
+        json!({"source": "main", "why": null, "run": 7001, "artifact": 9001, "digest": digest})
+    );
+    assert_eq!(w.installs_of("install-ap.sh"), [w.release_words(0)]);
+    assert!(
+        !w.calls.iter().any(|(p, _, _)| p == "flock"),
+        "{:?}",
+        w.calls
+    );
+    assert!(!w.t.join("state/release").exists());
+    assert_eq!(w.hub.as_ref().unwrap().run_reads, 4);
+
+    // A foreign branch, wrong workflow, or altered archive is refused and installs nothing.
+    for (name, why, change) in [
+        (
+            "a foreign branch",
+            "run",
+            (|h: &mut Hub| h.run["head_branch"] = json!("feature/x")) as fn(&mut Hub),
+        ),
+        ("another workflow", "run", |h| {
+            h.run["path"] = json!(".github/workflows/rust.yml")
+        }),
+        ("a fork run", "run", |h| {
+            h.run["head_repository"]["id"] = json!(2)
+        }),
+        ("a digest mismatch", "digest", |h| h.archive[40] ^= 1),
+    ] {
+        let mut w = W::new().up_to_date();
+        change(w.hub.as_mut().unwrap());
+        let (v, exit) = w.run();
+        refused(&w, &v, exit, "release_differs");
+        assert_eq!(v["detail"]["why"].as_str(), Some(why), "{name}: {v}");
+        assert!(!w.t.join("state/release").exists(), "{name}");
+    }
+
+    // Without a landed merge record for tip, delivery never asks GitHub for a release.
+    let mut w = W::new().up_to_date();
+    w.merges.clear();
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        (&v["release"]["source"], &v["release"]["why"]),
+        (&json!("build"), &json!("no_train_run")),
+        "{v}"
+    );
+    assert!(w.gh_calls.is_empty(), "{:?}", w.gh_calls);
+
+    // If the main release run never appears, delivery falls back to a local build after 4 polls.
+    let mut w = W::new().up_to_date();
+    w.advance_on_pause = std::time::Duration::from_secs(10);
+    w.hub.as_mut().unwrap().appear_after = 10;
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        (&v["release"]["source"], &v["release"]["why"]),
+        (&json!("build"), &json!("no_run")),
+        "{v}"
+    );
+    assert_eq!(w.hub.as_ref().unwrap().run_reads, 4);
+    assert!(w.at("flock").is_some());
 }
