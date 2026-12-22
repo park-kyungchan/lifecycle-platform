@@ -11,16 +11,22 @@ use std::{
     time::Duration,
 };
 
-/// The workflow whose runs may build a release (`specs/ap/ci.md` R17).
-const WORKFLOW: &str = ".github/workflows/rust.yml";
+/// The workflow whose runs build a release for a train candidate (`specs/ap/ci.md` R17).
+const TRAIN_WORKFLOW: &str = ".github/workflows/rust.yml";
+/// The workflow whose runs build a release for an up-to-date landing on `main` (`specs/ap/ci.md` R17).
+const MAIN_WORKFLOW: &str = ".github/workflows/release.yml";
 /// The artifact's name, and the directory under `<state>` that holds its files during a call.
 pub(super) const ARTIFACT: &str = "release";
 const MANIFEST: &str = "manifest.json";
 const FILES: [&str; 3] = ["ap", "ont", "ont-pg-corpus"];
 /// The most bytes of an artifact; the three binaries are about 40 MB.
 const MOST: u64 = 134_217_728;
-/// A run ends a moment after its last job, on which the landing waited.
+/// A train run ends a moment after its last job, on which the landing waited.
 const READS: u32 = 6;
+/// A release run on `main` starts when the merge lands and finishes in about four minutes.
+const MAIN_READS: u32 = 36;
+/// Polls while GitHub has not yet listed the push run on `main`.
+const MAIN_APPEAR_READS: u32 = 4;
 
 /// The verified files of a release, in a private directory that goes with the value. `file` is all another
 /// host needs of it: a path, and the SHA-256 its bytes have.
@@ -62,13 +68,14 @@ pub(super) fn take(s: &mut impl System, c: &mut Call, tip: &str, engine: &str) -
     let merge = checked_merge(s, c, repository, tip)?;
     let mut seen =
         json!({"source": "build", "why": null, "run": null, "artifact": null, "digest": null});
-    let taken = match merge.as_ref().and_then(train_branch) {
-        Some(branch) => fetch(s, c, &policy, &branch, tip, engine, &mut seen),
+    let taken = match merge.as_ref().and_then(run_spec) {
+        Some(spec) => fetch(s, c, &policy, &spec, tip, engine, &mut seen)
+            .map(|release| (spec.source, release)),
         None => Err(Local("no_train_run")),
     };
     let result = match taken {
-        Ok(release) => {
-            seen["source"] = json!("train");
+        Ok((source, release)) => {
+            seen["source"] = json!(source);
             c.release = Some(release);
             Ok(())
         }
@@ -93,47 +100,86 @@ fn policy_at(s: &mut impl System, c: &Call, tip: &str) -> Value {
         .unwrap_or_default()
 }
 
-/// The branch the train pushed the candidate of `merge` to, when it tested one (`specs/ap/merge.md` R7).
-fn train_branch(merge: &Value) -> Option<String> {
-    let key = merge["id"]["native_key"].as_str()?;
-    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
-    let tested = super::field(merge, "mode") == "machine_merge";
-    (tested && !key.is_empty() && key.bytes().all(plain)).then(|| format!("train/{key}"))
+/// The GitHub workflow run that built the release of a landed `merge` (`specs/ap/deliver.md` R87).
+struct RunSpec {
+    source: &'static str,
+    workflow: &'static str,
+    branch: String,
+    reads: u32,
+    appear_reads: u32,
+    pause: Duration,
+}
+
+/// The workflow run to read for `merge`: `rust.yml` on `train/<key>` for a machine merge, or `release.yml` on
+/// `main` for an up-to-date landing (`specs/ap/deliver.md` R87).
+fn run_spec(merge: &Value) -> Option<RunSpec> {
+    match super::field(merge, "mode").as_str() {
+        Some("machine_merge") => {
+            let key = merge["id"]["native_key"].as_str()?;
+            let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+            (!key.is_empty() && key.bytes().all(plain)).then(|| RunSpec {
+                source: "train",
+                workflow: TRAIN_WORKFLOW,
+                branch: format!("train/{key}"),
+                reads: READS,
+                appear_reads: 1,
+                pause: Duration::from_secs(5),
+            })
+        }
+        Some("up_to_date") => Some(RunSpec {
+            source: "main",
+            workflow: MAIN_WORKFLOW,
+            branch: "main".to_owned(),
+            reads: MAIN_READS,
+            appear_reads: MAIN_APPEAR_READS,
+            pause: Duration::from_secs(10),
+        }),
+        _ => None,
+    }
 }
 
 fn fetch(
     s: &mut impl System,
     c: &Call,
     policy: &Value,
-    branch: &str,
+    spec: &RunSpec,
     tip: &str,
     engine: &str,
     seen: &mut Value,
 ) -> Result<Release, Not> {
     let repository = c.r["repository"].as_str().unwrap_or_default();
-    let file = WORKFLOW.rsplit('/').next().unwrap_or_default();
+    let file = spec.workflow.rsplit('/').next().unwrap_or_default();
     let runs = format!(
-        "repos/{repository}/actions/workflows/{file}/runs?branch={branch}&event=push&head_sha={tip}&per_page=20"
+        "repos/{repository}/actions/workflows/{file}/runs?branch={}&event=push&head_sha={tip}&per_page=20",
+        spec.branch
     );
     // GitHub was asked for these runs only: an answer that names another one is refused, not passed over.
     let own = |v: &Value| {
         let name = v["full_name"].as_str();
         name.is_some_and(|n| same_repository(n, repository))
     };
-    let mut left = READS;
+    let mut left = spec.reads;
+    let mut appear_left = spec.appear_reads;
     let run = loop {
         let runs = newest(&read(s, policy, repository, &runs, "workflow_runs")?, |r| {
             let home = pos_id(&r["repository"]["id"]);
-            r["path"] == WORKFLOW
+            r["path"] == spec.workflow
                 && r["event"] == "push"
-                && r["head_branch"] == branch
+                && r["head_branch"] == spec.branch
                 && r["head_sha"] == tip
                 && own(&r["repository"])
                 && own(&r["head_repository"])
                 && home.is_some()
                 && pos_id(&r["head_repository"]["id"]) == home
         });
-        let run = runs.ok_or(Differs("run"))?.ok_or(Local("no_run"))?;
+        let Some(run) = runs.ok_or(Differs("run"))? else {
+            appear_left -= 1;
+            if appear_left == 0 {
+                return Err(Local("no_run"));
+            }
+            s.pause(spec.pause);
+            continue;
+        };
         left -= 1;
         if run["status"] == "completed" {
             break run;
@@ -141,7 +187,7 @@ fn fetch(
         if left == 0 {
             return Err(Local("run_not_completed"));
         }
-        s.pause(Duration::from_secs(5));
+        s.pause(spec.pause);
     };
     let run_id = pos_id(&run["id"]).ok_or(Differs("run"))?;
     let home = pos_id(&run["repository"]["id"]).ok_or(Differs("run"))?;
@@ -155,7 +201,7 @@ fn fetch(
     let artifact = newest(&artifacts, |a| {
         let of = &a["workflow_run"];
         pos_id(&of["id"]) == Some(run_id)
-            && of["head_branch"] == branch
+            && of["head_branch"] == spec.branch
             && of["head_sha"] == tip
             && pos_id(&of["repository_id"]) == Some(home)
             && pos_id(&of["head_repository_id"]) == Some(home)

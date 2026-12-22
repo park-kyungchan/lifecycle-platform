@@ -18,6 +18,7 @@ SHARDS_FILE = REPO / "ci" / "test-shards.json"
 JOB_INPUTS_FILE = REPO / "ci" / "job-inputs.json"
 WORKFLOW = REPO / ".github" / "workflows" / "rust.yml"
 CACHE_WORKFLOW = REPO / ".github" / "workflows" / "cache.yml"
+RELEASE_WORKFLOW = REPO / ".github" / "workflows" / "release.yml"
 AP_TESTS_DIR = REPO / "crates" / "ap" / "tests"
 CHECK_SCRIPT = REPO / "check"
 
@@ -1422,6 +1423,34 @@ class WorkflowRunTest(unittest.TestCase):
             r = subprocess.run(["bash", "-c", script], cwd=repo, env=dict(env, WRONG="0" * 40), capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("release_version_differs", r.stderr)
+
+    # spec: specs/ap/ci.md#R17
+    def test_the_main_release_workflow_runs_only_for_non_train_pushes_to_main_and_builds_without_cache(self):
+        text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        jobs = workflow_jobs(text)
+        self.assertEqual(list(jobs), ["release"])
+        trigger = text[text.index("\non:\n") + 1:text.index("permissions:\n")]
+        self.assertEqual(trigger, "on:\n  push:\n    branches: [main]\n")
+        perms = text[text.index("permissions:\n"):text.index("concurrency:\n")].strip().splitlines()
+        self.assertEqual(perms, ["permissions:", "  contents: read"])
+        for needle in ("secrets.", "vars.", "secrets[", "vars["):
+            self.assertNotIn(needle, text)
+        release = jobs["release"]
+        cond = job_if(release)
+        self.assertIs(gha_eval(cond, {"github.event.head_commit.committer.email": "noreply@github.com"}), True)
+        self.assertIs(gha_eval(cond, {"github.event.head_commit.committer.email": "ap-merge@localhost"}), False)
+        body = "\n".join(release)
+        self.assertNotIn("cache", body.replace("no cache", "").lower())
+        self.assertIn("    runs-on: ubuntu-24.04", release)
+        uses = [ln.split("uses: ")[1].split("@")[0] for ln in release if "uses: " in ln]
+        self.assertEqual(uses, ["actions/checkout", "actions/upload-artifact"])
+        self.assertIn("          compression-level: 0", release)
+        self.assertIn("          name: release", release)
+        # The build step produces the same binaries and manifest as rust.yml's release job.
+        self.assertEqual(
+            step_script(release, "Build the release").replace("release.yml", "rust.yml"),
+            step_script(self.jobs["release"], "Build the release"),
+        )
 
     # spec: specs/ap/ci.md#R11
     def test_permissions_are_read_only_and_no_secret_or_variable_reaches_any_step(self):
