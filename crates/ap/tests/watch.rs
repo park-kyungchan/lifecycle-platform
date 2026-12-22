@@ -9811,7 +9811,7 @@ fn pass_order_stays_thirteen_and_pass_family_registered_on_delivery_and_records(
         Some("pass")
     );
     assert_eq!(
-        family("services", "pass merge:m-1 head_moved").as_deref(),
+        family("services", "pass merge:m-1 check_failed").as_deref(),
         Some("pass")
     );
 }
@@ -11474,28 +11474,51 @@ fn delivery_current_pass_keeps_omitted_install_only_failures() {
 #[test]
 fn services_ingests_merge_pass_members_opens_failed_keeps_across_idle_and_closes_on_landed() {
     let mut f = F::quiet();
-    let t = f.now() - 120;
+    let t = f.now() - 180;
+    // Ordinary refusal (needs_approval / head_moved) emitted as `skipped` opens NO act finding.
+    let inv0 = "ffff0000000044448888aaaaaaaa0000";
+    let journal0 = [
+        j_start("ap-merge.service", inv0, t, "m0a"),
+        j_pass(
+            "ap-merge.service",
+            inv0,
+            t + 5,
+            "m0b",
+            json!([
+                {"member": "merge:mrg-0", "member_result": "ok", "reason_code": "landed", "detail": "trunk=t-main"},
+                {"member": "merge:mrg-need", "member_result": "skipped", "reason_code": "needs_approval", "detail": "trunk=t-dev"}
+            ]),
+        ),
+        j_finished("ap-merge.service", inv0, t + 6, "m0c"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-merge.service".into(), ok(&journal0));
+    let v0 = f.pass();
+    assert_eq!(v0["opened"], json!([]), "{v0}");
+
     let inv1 = "ffff0000000044448888aaaaaaaa0001";
     let journal1 = [
-        j_start("ap-merge.service", inv1, t, "m1"),
+        j_start("ap-merge.service", inv1, t + 30, "m1"),
         j_pass(
             "ap-merge.service",
             inv1,
-            t + 5,
+            t + 35,
             "m2",
             json!([
                 {"member": "merge:mrg-1", "member_result": "ok", "reason_code": "landed", "detail": "trunk=t-main"},
-                {"member": "merge:mrg-2", "member_result": "failed", "reason_code": "head_moved", "detail": "trunk=t-dev"}
+                {"member": "merge:mrg-2", "member_result": "failed", "reason_code": "check_failed", "detail": "trunk=t-dev"}
             ]),
         ),
-        j_failed("ap-merge.service", inv1, t + 6, "m3", "exit-code"),
+        j_failed("ap-merge.service", inv1, t + 36, "m3", "exit-code"),
     ]
     .join("\n");
     f.journalctl_out
         .insert("ap-merge.service".into(), ok(&journal1));
+    f.at(2);
 
     let v1 = f.pass();
-    let mk = k("services", "pass merge:mrg-2 head_moved");
+    let mk = k("services", "pass merge:mrg-2 check_failed");
     assert_eq!(v1["opened"], json!([mk]), "{v1}");
     assert_eq!(f.finding(&mk)["severity"], "act");
     assert_eq!(f.finding(&mk)["detector"], "watch:services");

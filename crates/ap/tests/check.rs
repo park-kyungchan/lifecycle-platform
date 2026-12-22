@@ -5436,4 +5436,44 @@ fn r4_cloud_usage_lock_and_ledger_io_errors_fail_closed() {
         !w.p("cloud/gcloud-calls").exists(),
         "corrupt ledger must never invoke gcloud"
     );
+
+    // 3. At-cap ledger reads cleanly, open_finding succeeds, then mark_cloud_budget_finding_opened
+    //    fails to write the temp file: must surface cloud usage ledger error (write_failed).
+    let now_ym = {
+        let out = std::process::Command::new("date")
+            .args(["-u", "+%Y-%m"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let span_start = format!("{now_ym}-01T00:00:00Z");
+    let span_end = format!("{now_ym}-05T04:00:00Z"); // 100 hours = default monthly cap
+    write(
+        &w.p("cloud-usage.json"),
+        &format!(
+            "{{\"month\":\"{now_ym}\",\"spans\":{{\"{span_start}\":\"{span_end}\"}},\"finding_opened_months\":[]}}\n"
+        ),
+        0o600,
+    );
+    let ont_block_save = format!(
+        "#!/bin/sh\ncat >/dev/null\ncase \"$1\" in\n  action)\n    mkdir -p \"{}/.cloud-usage.$PPID.0.tmp\"\n    echo '{{\"status\":\"ok\",\"result\":{{\"outcome\":\"applied\",\"edits\":[]}}}}'\n    exit 0\n    ;;\n  *)\n    echo '{{\"status\":\"refused\",\"code\":\"unavailable\"}}'\n    exit 2\n    ;;\nesac\n",
+        w.s("")
+    );
+    write(&w.p("bin/ont"), &ont_block_save, 0o755);
+    let out3 = w.ap(&[&d, "--", "sh", "-c", "echo local-when-mark-save-broken"]);
+    assert!(out3.status.success(), "{out3:?}");
+    let err3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(
+        err3.contains("cloud usage ledger error (write_failed)"),
+        "stderr must report write_failed when marking finding_opened fails: {err3}"
+    );
+    assert!(
+        err3.contains("check: on this host (cloud_budget)"),
+        "at-cap path must keep cloud_budget placement: {err3}"
+    );
+    assert!(
+        !w.p("cloud/gcloud-calls").exists(),
+        "at-cap path must never invoke gcloud"
+    );
 }

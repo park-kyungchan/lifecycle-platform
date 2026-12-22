@@ -3183,6 +3183,34 @@ fn trunk_error_row(trunk_key: &str, e: &Failure) -> Value {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeAttemptClass {
+    Landed,
+    Refused,
+    Failed,
+}
+
+/// Classifies a closed merge row once for both `ap merge run`'s exit status and its `AP_PASS`
+/// member result (`specs/ap/merge.md` R1, R20):
+/// - `landed` -> `Landed` (`ok`)
+/// - `check_failed`, or `failed` other than ordinary PR-state refusals (`head_in_trunk`,
+///   `pr_closed`, `head_moved`) -> `Failed` (`failed`)
+/// - ordinary refusals (`needs_approval`, `held`, `review_missing`, `head_moved`, `conflict`,
+///   `base_moved`, `withdrawn`, and `failed` with detail `head_in_trunk`, `pr_closed`, or
+///   `head_moved`) -> `Refused` (`skipped`)
+fn classify_merge_attempt(row: &Value) -> MergeAttemptClass {
+    let outcome = row["outcome"].as_str().unwrap_or("");
+    let detail = row["detail"].as_str().unwrap_or("");
+    match outcome {
+        "landed" => MergeAttemptClass::Landed,
+        "check_failed" => MergeAttemptClass::Failed,
+        "failed" if !matches!(detail, "head_in_trunk" | "pr_closed" | "head_moved") => {
+            MergeAttemptClass::Failed
+        }
+        _ => MergeAttemptClass::Refused,
+    }
+}
+
 fn execute_run(
     s: &mut (impl System + Send),
     store: Option<&str>,
@@ -3247,7 +3275,8 @@ fn execute_run(
     }
 
     let mut rows: Vec<Value> = vec![];
-    let (mut tried, mut landed, mut failed, mut busy) = (0usize, 0usize, false, 0usize);
+    let (mut landed, mut failed_merges, mut trunk_error, mut busy) =
+        (0usize, 0usize, false, 0usize);
     for (key, pass) in keys.iter().zip(passes) {
         match pass {
             TrunkPass::Idle => {}
@@ -3256,23 +3285,24 @@ fn execute_run(
                 rows.push(json!({"trunk": key, "status": "busy"}));
             }
             TrunkPass::Tried(v) => {
-                tried += 1;
-                if v["outcome"] == "landed" {
-                    landed += 1;
+                match classify_merge_attempt(&v) {
+                    MergeAttemptClass::Landed => landed += 1,
+                    MergeAttemptClass::Failed => failed_merges += 1,
+                    MergeAttemptClass::Refused => {}
                 }
                 rows.push(v);
             }
             TrunkPass::Failed { error, .. } => {
-                failed = true;
+                trunk_error = true;
                 rows.push(trunk_error_row(key, &error));
             }
         }
     }
-    let status_code = if failed {
+    let status_code = if trunk_error {
         12
-    } else if tried > 0 && landed == 0 {
+    } else if failed_merges > 0 && landed == 0 {
         11
-    } else if landed < tried {
+    } else if failed_merges > 0 {
         10
     } else {
         0
@@ -3300,10 +3330,24 @@ fn emit_run_pass_line(env: &[(String, String)], res: &Result<(Value, u8), Failur
                     let trunk = row["trunk"].as_str().unwrap_or("");
                     if let Some(outcome) = row["outcome"].as_str() {
                         let key = row["merge"].as_str().unwrap_or("unknown");
+                        let class = classify_merge_attempt(row);
+                        let detail_str = row["detail"].as_str().unwrap_or("");
+                        let reason_code = if class == MergeAttemptClass::Refused
+                            && outcome == "failed"
+                            && !detail_str.is_empty()
+                        {
+                            detail_str.to_owned()
+                        } else {
+                            outcome.to_owned()
+                        };
                         members.push(crate::deliver::PassMember {
                             member: format!("merge:{key}"),
-                            member_result: if outcome == "landed" { "ok" } else { "failed" },
-                            reason_code: outcome.to_owned(),
+                            member_result: match class {
+                                MergeAttemptClass::Landed => "ok",
+                                MergeAttemptClass::Failed => "failed",
+                                MergeAttemptClass::Refused => "skipped",
+                            },
+                            reason_code,
                             detail: if trunk.is_empty() {
                                 String::new()
                             } else {

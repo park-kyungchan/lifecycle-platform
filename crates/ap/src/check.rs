@@ -2211,16 +2211,17 @@ fn record_cloud_describe(
     })
 }
 
-fn mark_cloud_budget_finding_opened(usage_path: &str, month: &str, open_seconds: f64) {
-    let Ok(_lock) = lock_cloud_usage(usage_path) else {
-        return;
-    };
-    let Ok(mut u) = load_cloud_usage_file(usage_path) else {
-        return;
-    };
+fn mark_cloud_budget_finding_opened(
+    usage_path: &str,
+    month: &str,
+    open_seconds: f64,
+) -> Result<(), &'static str> {
+    let _lock = lock_cloud_usage(usage_path).map_err(|_| "lock_failed")?;
+    let mut u = load_cloud_usage_file(usage_path)?;
     u.finding_opened_months.insert(month.to_owned());
     let closed_seconds = u.month_closed_seconds(month);
-    let _ = save_cloud_usage_file(usage_path, &u, month, closed_seconds, open_seconds);
+    save_cloud_usage_file(usage_path, &u, month, closed_seconds, open_seconds)
+        .map_err(|_| "write_failed")
 }
 
 /// Opens one `act` finding per UTC calendar month when `hosts.cloud` reaches `monthly_hours` (R4).
@@ -2273,6 +2274,7 @@ fn finish_cloud_budget(
     month: &str,
     snap: &CloudBudgetSnapshot,
     cap_hours: u64,
+    note: &mut dyn FnMut(&str),
 ) -> Place {
     if !snap.finding_opened
         && open_cloud_budget_finding(
@@ -2283,8 +2285,11 @@ fn finish_cloud_budget(
             snap.open_seconds,
             cap_hours,
         )
+        && let Err(why) = mark_cloud_budget_finding_opened(usage_path, month, snap.open_seconds)
     {
-        mark_cloud_budget_finding_opened(usage_path, month, snap.open_seconds);
+        note(&format!(
+            "check: cloud usage ledger error ({why}); failing closed"
+        ));
     }
     Place::Here("cloud_budget", None)
 }
@@ -2649,6 +2654,7 @@ fn place_cloud<S: System>(
             &month,
             &pre,
             cloud.monthly_hours,
+            note,
         );
     }
     // Wake only when the timeout leaves at least `wait_seconds + 150 + 600` s so probe, gated
@@ -2711,6 +2717,7 @@ fn place_cloud<S: System>(
             &now_month,
             &snap,
             cloud.monthly_hours,
+            note,
         );
     }
     let already_up = |st: &str| matches!(st, "RUNNING" | "PROVISIONING" | "STAGING");
@@ -2752,6 +2759,7 @@ fn place_cloud<S: System>(
                 &now_month,
                 &snap,
                 cloud.monthly_hours,
+                note,
             );
         }
         desc = next;
@@ -2797,6 +2805,7 @@ fn place_cloud<S: System>(
                     &now_month,
                     &snap,
                     cloud.monthly_hours,
+                    note,
                 );
             }
             if !matches!(

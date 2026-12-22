@@ -1946,10 +1946,10 @@ fn r4_sync_trunk_head_moved_review_missing_and_head_in_trunk() {
     let new_main = repo.merge_branch_into("main", "feat/in", "external merge");
     bed.store.reviews.get_mut("rev-3").unwrap()["status"] = json!("revoked");
 
-    // A pass tries one merge of the trunk: three passes close the three merges, in queue order.
+    // A pass tries one merge of the trunk: three passes close the three ordinary refusals, exit 0.
     for _ in 0..3 {
         let out = bed.run_all().unwrap();
-        assert_eq!(out.exit, 11, "{}", out.value);
+        assert_eq!(out.exit, 0, "{}", out.value);
     }
     assert_eq!(bed.store.trunks[TRUNK_KEY]["tip"], new_main);
     assert_eq!(bed.store.merges[&m1]["outcome"], "head_moved");
@@ -2084,10 +2084,10 @@ fn r5_r6_conflict_does_not_block_next_merge_and_start_retries_base_moved() {
         .unwrap()
         .to_owned();
 
-    // One merge a trunk a pass: the first pass tries PR #1 only and landed none (exit 11); the
-    // conflict does not hold PR #2, which the next pass lands.
+    // One merge a trunk a pass: the first pass tries PR #1 only and closes conflict (ordinary
+    // refusal, exit 0); the conflict does not hold PR #2, which the next pass lands.
     let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 11, "{}", out.value);
+    assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(bed.store.merges[&m1]["outcome"], "conflict");
     assert_eq!(bed.store.merges[&m2]["status"], "queued");
     let out = bed.run_all().unwrap();
@@ -2503,7 +2503,7 @@ fn r8_revoked_review_and_hold_during_check_refuse_permit_without_landing() {
         .to_owned();
 
     let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 11, "{}", out.value);
+    assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(bed.store.merges[&m]["outcome"], "review_missing");
     assert_eq!(repo.tip("main"), tip, "nothing landed");
     assert!(!repo.has_branch(&format!("train/{m}")));
@@ -2534,7 +2534,7 @@ fn r8_revoked_review_and_hold_during_check_refuse_permit_without_landing() {
         .to_owned();
 
     let out2 = bed2.run_all().unwrap();
-    assert_eq!(out2.exit, 11, "{}", out2.value);
+    assert_eq!(out2.exit, 0, "{}", out2.value);
     assert_eq!(bed2.store.merges[&m2]["outcome"], "held");
     assert_eq!(repo2.tip("main"), tip2, "nothing landed");
     assert!(!repo2.has_branch(&format!("train/{m2}")));
@@ -2709,7 +2709,7 @@ fn r9_base_resync_and_gh013_refusals_and_bypass_warning() {
             .unwrap()
             .to_owned();
         let out = bed.run_all().unwrap();
-        assert_eq!(out.exit, 11, "{}", out.value);
+        assert_eq!(out.exit, 0, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "base_moved");
         let cand = bed.store.merges[&m]["candidate"].as_str().unwrap();
         assert!(
@@ -3065,7 +3065,7 @@ fn r11_crash_walk_covers_every_restart_point() {
             }),
         );
         let out = bed.run_all().unwrap();
-        assert_eq!(out.exit, 11, "{}", out.value);
+        assert_eq!(out.exit, 0, "{}", out.value);
         assert_eq!(bed.store.merges["mrg-c3"]["outcome"], "review_missing");
         assert!(
             bed.status_posts
@@ -3128,7 +3128,7 @@ fn r11_crash_walk_covers_every_restart_point() {
             }),
         );
         let out = bed.run_all().unwrap();
-        assert_eq!(out.exit, 11, "{}", out.value);
+        assert_eq!(out.exit, 0, "{}", out.value);
         assert_eq!(bed.store.merges["mrg-c4"]["outcome"], "base_moved");
         assert_eq!(bed.store.trunks[TRUNK_KEY]["tip"], ext_tip);
         assert!(bed.store.trunks[TRUNK_KEY]["active_merge"].is_null());
@@ -3628,7 +3628,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
         .unwrap()
         .to_owned();
     let run1 = bed.run_all().unwrap();
-    assert_eq!(run1.exit, 11, "{}", run1.value);
+    assert_eq!(run1.exit, 0, "{}", run1.value);
     assert_eq!(bed.store.merges[&m_need]["outcome"], "needs_approval");
     assert_eq!(bed.store.merges[&m_need]["overlap_files"], 1);
     assert_eq!(bed.store.merges[&m_need]["overlap_guarded"], true);
@@ -3668,7 +3668,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
     bed.prs.get_mut(&50).unwrap().patch_syncs_to = Some(tip_moved.clone());
     bed.clock += Duration::from_secs(5);
     let run_stale = bed.run_all().unwrap();
-    assert_eq!(run_stale.exit, 11, "{}", run_stale.value);
+    assert_eq!(run_stale.exit, 0, "{}", run_stale.value);
     assert_eq!(bed.store.merges[&m_stale]["outcome"], "needs_approval");
     assert_eq!(bed.store.merges[&m_stale]["overlap_files"], 1);
     assert_eq!(bed.store.merges[&m_stale]["overlap_guarded"], true);
@@ -3706,7 +3706,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
         .unwrap()
         .to_owned();
     let run_plain = bed.run_all().unwrap();
-    assert_eq!(run_plain.exit, 11, "{}", run_plain.value);
+    assert_eq!(run_plain.exit, 0, "{}", run_plain.value);
     assert_eq!(bed.store.merges[&m_plain]["outcome"], "needs_approval");
     assert_eq!(bed.store.merges[&m_plain]["detail"], tip_plain);
 
@@ -4510,24 +4510,57 @@ fn train_per_trunk_an_error_of_one_trunk_does_not_stop_the_next() {
 // spec: specs/ap/merge.md#R1
 #[test]
 fn train_per_trunk_exit_10_when_some_landed_11_when_none_and_one_merge_a_trunk() {
-    // Some landed and another closed without landing: 10.
+    // Some landed and another closed with a real failure (`check_failed`): 10.
     let repo = BareRepo::new("per-trunk-exit10");
     let (mut bed, m1, m2) = two_trunk_bed(&repo);
-    bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
+    bed.prs.get_mut(&2).unwrap().pr_checks = VecDeque::from([json!([rust_node(
+        "FAILURE",
+        "2026-12-10T00:05:00Z",
+        "2026-12-10T00:05:00Z"
+    )])]);
     let out = bed.run_all().unwrap();
     assert_eq!(out.exit, 10, "{}", out.value);
     assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
-    assert_eq!(bed.store.merges[&m2]["outcome"], "head_moved");
+    assert_eq!(bed.store.merges[&m2]["outcome"], "check_failed");
 
-    // None landed: 11.
+    // None landed and at least one closed with a real failure: 11.
     let repo = BareRepo::new("per-trunk-exit11");
     let (mut bed, m1, m2) = two_trunk_bed(&repo);
-    bed.prs.get_mut(&1).unwrap().head_oid = "0".repeat(40);
-    bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
+    bed.prs.get_mut(&1).unwrap().pr_checks = VecDeque::from([json!([rust_node(
+        "FAILURE",
+        "2026-12-10T00:05:00Z",
+        "2026-12-10T00:05:00Z"
+    )])]);
+    bed.prs.get_mut(&2).unwrap().pr_checks = VecDeque::from([json!([rust_node(
+        "FAILURE",
+        "2026-12-10T00:05:00Z",
+        "2026-12-10T00:05:00Z"
+    )])]);
     let out = bed.run_all().unwrap();
     assert_eq!(out.exit, 11, "{}", out.value);
-    assert_eq!(bed.store.merges[&m1]["outcome"], "head_moved");
+    assert_eq!(bed.store.merges[&m1]["outcome"], "check_failed");
+    assert_eq!(bed.store.merges[&m2]["outcome"], "check_failed");
+
+    // Ordinary refusals (`head_moved`, `held`) exit 0 both beside a landing and alone.
+    let repo = BareRepo::new("per-trunk-refusal-partial");
+    let (mut bed, m1, m2) = two_trunk_bed(&repo);
+    bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m2]["outcome"], "head_moved");
+
+    let repo = BareRepo::new("per-trunk-refusal-only");
+    let (mut bed, m1, m2) = two_trunk_bed(&repo);
+    bed.prs.get_mut(&1).unwrap().state = "CLOSED".to_owned();
+    bed.store.holds.insert(
+        "hold-dev".to_owned(),
+        json!({"status": "active", "subject": FakeStore::obj_id("trunk", DEV_KEY)}),
+    );
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert_eq!(bed.store.merges[&m1]["outcome"], "head_moved");
+    assert_eq!(bed.store.merges[&m2]["outcome"], "held");
 
     // An error beats a landed merge and a closed one: 12.
     let repo = BareRepo::new("per-trunk-exit12");
@@ -5325,20 +5358,114 @@ fn r1_run_emits_per_attempt_ap_pass_lines_when_invocation_id_is_set() {
                 let repo = BareRepo::new("merge-pass-partial");
                 let (mut bed, m1, m2) = two_trunk_bed(&repo);
                 bed.env_invocation = Some("inv-merge-partial".into());
-                bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
+                bed.prs.get_mut(&2).unwrap().pr_checks = VecDeque::from([json!([rust_node(
+                    "FAILURE",
+                    "2026-12-10T00:05:00Z",
+                    "2026-12-10T00:05:00Z"
+                )])]);
                 let out = bed.run_all().unwrap();
                 assert_eq!(out.exit, 10, "{}", out.value);
                 assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
-                assert_eq!(bed.store.merges[&m2]["outcome"], "head_moved");
+                assert_eq!(bed.store.merges[&m2]["outcome"], "check_failed");
             }
             "all_failed" => {
                 let repo = BareRepo::new("merge-pass-all-failed");
                 let (mut bed, _, _) = two_trunk_bed(&repo);
                 bed.env_invocation = Some("inv-merge-failed".into());
-                bed.prs.get_mut(&1).unwrap().head_oid = "0".repeat(40);
-                bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
+                bed.prs.get_mut(&1).unwrap().pr_checks = VecDeque::from([json!([rust_node(
+                    "FAILURE",
+                    "2026-12-10T00:05:00Z",
+                    "2026-12-10T00:05:00Z"
+                )])]);
+                bed.prs.get_mut(&2).unwrap().pr_checks = VecDeque::from([json!([rust_node(
+                    "FAILURE",
+                    "2026-12-10T00:05:00Z",
+                    "2026-12-10T00:05:00Z"
+                )])]);
                 let out = bed.run_all().unwrap();
                 assert_eq!(out.exit, 11, "{}", out.value);
+            }
+            "refusals" => {
+                let repo = BareRepo::new("merge-pass-refusals");
+                let (mut bed, m1, m2) = two_trunk_bed(&repo);
+                bed.env_invocation = Some("inv-merge-refusals".into());
+                bed.prs.get_mut(&2).unwrap().state = "CLOSED".to_owned();
+                let out = bed.run_all().unwrap();
+                assert_eq!(out.exit, 0, "{}", out.value);
+                assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+                assert_eq!(bed.store.merges[&m2]["outcome"], "head_moved");
+            }
+            "needs_approval" => {
+                let repo = BareRepo::new("merge-pass-needs-approval");
+                let main_tip = repo.tip("main");
+                let h1 = repo.commit_from("main", "feat/1", "a.txt", "a1\n", "pr 1");
+                let dev_base = repo.commit_from(
+                    "main",
+                    "dev",
+                    "guarded.txt",
+                    "line1\nline2\nline3\nline4\nline5\n",
+                    "dev guarded base",
+                );
+                let h2 = repo.commit_from(
+                    "dev",
+                    "feat/2",
+                    "guarded.txt",
+                    "line1-pr\nline2\nline3\nline4\nline5\n",
+                    "pr 2 edits line1",
+                );
+                let dev_tip = repo.commit_on(
+                    "dev",
+                    "guarded.txt",
+                    "line1\nline2\nline3\nline4\nline5-dev\n",
+                    "dev edits line5",
+                );
+                let mut bed = Bed::new(&repo);
+                bed.env_invocation = Some("inv-merge-needs-approval".into());
+                bed.add_pr(1, "feat/1", &h1, &main_tip);
+                bed.add_pr(2, "feat/2", &h2, &dev_base);
+                bed.prs.get_mut(&2).unwrap().base_ref = "dev".to_owned();
+                bed.prs.get_mut(&2).unwrap().patch_syncs_to = Some(dev_tip.clone());
+                bed.add_accept_review("rev-1", 1, &h1);
+                bed.add_accept_review("rev-2", 2, &h2);
+                let m1 = bed.req(&req_body(1, &h1)).unwrap().value["merge"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let main = bed.store.trunks.remove(TRUNK_KEY).unwrap();
+                bed.store.trunks.insert(
+                    DEV_KEY.to_owned(),
+                    json!({
+                        "repository": REPO,
+                        "branch": "dev",
+                        "tip": dev_tip,
+                        "active_merge": null,
+                        "declared_at": "2026-12-10T00:00:00Z",
+                    }),
+                );
+                let m2 = bed.req(&req_body(2, &h2)).unwrap().value["merge"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                bed.store.trunks.insert(TRUNK_KEY.to_owned(), main);
+                let out = bed.run_all().unwrap();
+                assert_eq!(out.exit, 0, "{}", out.value);
+                assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+                assert_eq!(bed.store.merges[&m2]["outcome"], "needs_approval");
+            }
+            "head_in_trunk" => {
+                let repo = BareRepo::new("merge-pass-head-in-trunk");
+                let (mut bed, m1, m2) = two_trunk_bed(&repo);
+                bed.env_invocation = Some("inv-merge-hit".into());
+                let _ = repo.merge_branch_into("main", "feat/1", "already in main");
+                bed.store.holds.insert(
+                    "hold-dev".to_owned(),
+                    json!({"status": "active", "subject": FakeStore::obj_id("trunk", DEV_KEY)}),
+                );
+                let out = bed.run_all().unwrap();
+                assert_eq!(out.exit, 0, "{}", out.value);
+                assert_eq!(bed.store.merges[&m1]["outcome"], "failed");
+                assert_eq!(bed.store.merges[&m1]["detail"], "head_in_trunk");
+                assert_eq!(bed.store.merges[&m2]["outcome"], "held");
             }
             "idle" => {
                 let repo = BareRepo::new("merge-pass-idle");
@@ -5351,7 +5478,11 @@ fn r1_run_emits_per_attempt_ap_pass_lines_when_invocation_id_is_set() {
                 let repo = BareRepo::new("merge-pass-unset");
                 let (mut bed, _, _) = two_trunk_bed(&repo);
                 bed.env_invocation = None;
-                bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
+                bed.prs.get_mut(&2).unwrap().pr_checks = VecDeque::from([json!([rust_node(
+                    "FAILURE",
+                    "2026-12-10T00:05:00Z",
+                    "2026-12-10T00:05:00Z"
+                )])]);
                 let out = bed.run_all().unwrap();
                 assert_eq!(out.exit, 10, "{}", out.value);
             }
@@ -5407,7 +5538,7 @@ fn r1_run_emits_per_attempt_ap_pass_lines_when_invocation_id_is_set() {
             .iter()
             .any(|m| m["member"].as_str().unwrap_or("").starts_with("merge:")
                 && m["member_result"] == "failed"
-                && m["reason_code"] == "head_moved"),
+                && m["reason_code"] == "check_failed"),
         "{partial}"
     );
 
@@ -5418,8 +5549,62 @@ fn r1_run_emits_per_attempt_ap_pass_lines_when_invocation_id_is_set() {
     assert!(
         fmembers
             .iter()
-            .all(|m| m["member_result"] == "failed" && m["reason_code"] == "head_moved"),
+            .all(|m| m["member_result"] == "failed" && m["reason_code"] == "check_failed"),
         "{failed}"
+    );
+
+    let refusals = parse_one(&run_case("refusals"));
+    assert_eq!(refusals["invocation"], "inv-merge-refusals", "{refusals}");
+    let rmembers = refusals["members"].as_array().unwrap();
+    assert_eq!(rmembers.len(), 2, "{refusals}");
+    assert!(
+        rmembers
+            .iter()
+            .any(|m| m["member_result"] == "ok" && m["reason_code"] == "landed"),
+        "{refusals}"
+    );
+    assert!(
+        rmembers
+            .iter()
+            .any(|m| m["member_result"] == "skipped" && m["reason_code"] == "head_moved"),
+        "{refusals}"
+    );
+
+    let needs_app = parse_one(&run_case("needs_approval"));
+    assert_eq!(
+        needs_app["invocation"], "inv-merge-needs-approval",
+        "{needs_app}"
+    );
+    let nmembers = needs_app["members"].as_array().unwrap();
+    assert_eq!(nmembers.len(), 2, "{needs_app}");
+    assert!(
+        nmembers
+            .iter()
+            .any(|m| m["member_result"] == "ok" && m["reason_code"] == "landed"),
+        "{needs_app}"
+    );
+    assert!(
+        nmembers
+            .iter()
+            .any(|m| m["member_result"] == "skipped" && m["reason_code"] == "needs_approval"),
+        "{needs_app}"
+    );
+
+    let hit = parse_one(&run_case("head_in_trunk"));
+    assert_eq!(hit["invocation"], "inv-merge-hit", "{hit}");
+    let hmembers = hit["members"].as_array().unwrap();
+    assert_eq!(hmembers.len(), 2, "{hit}");
+    assert!(
+        hmembers
+            .iter()
+            .any(|m| m["member_result"] == "skipped" && m["reason_code"] == "head_in_trunk"),
+        "{hit}"
+    );
+    assert!(
+        hmembers
+            .iter()
+            .any(|m| m["member_result"] == "skipped" && m["reason_code"] == "held"),
+        "{hit}"
     );
 
     let idle = parse_one(&run_case("idle"));
