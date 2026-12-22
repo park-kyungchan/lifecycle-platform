@@ -5,6 +5,7 @@
 )]
 use ap::deliver::execute;
 use ap::host::{Answer, System};
+use ap::orchestrate::{DeliverClass, classify_deliver};
 use serde_json::{Value, json};
 use sha2::Digest;
 use std::fs::{self, File};
@@ -143,6 +144,10 @@ struct Mock {
     ap_rb_file_after: Option<Option<String>>,
     close_fails: bool,
     timer_mode: bool,
+    invocation: Option<String>,
+    deploy_units: Vec<(String, String)>,
+    systemctl_fails: Vec<String>,
+    systemctl_disabled: Vec<String>,
     on_ap_hook: Option<Hook>,
     on_content_backup_hook: Option<Hook>,
     refuse_rollback_check_for: Option<String>,
@@ -184,6 +189,10 @@ impl Mock {
             ap_rb_file_after: Some(Some(c(0))),
             close_fails: false,
             timer_mode: false,
+            invocation: None,
+            deploy_units: vec![],
+            systemctl_fails: vec![],
+            systemctl_disabled: vec![],
             on_ap_hook: None,
             on_content_backup_hook: None,
             refuse_rollback_check_for: None,
@@ -253,6 +262,13 @@ impl Mock {
     fn read_marker(&self) -> Option<Value> {
         fs::read(self.marker_path())
             .ok()
+            .map(|b| serde_json::from_slice(&b).unwrap())
+    }
+    fn read_last_bytes(&self) -> Option<Vec<u8>> {
+        fs::read(self.t.join("state/last.json")).ok()
+    }
+    fn read_last(&self) -> Option<Value> {
+        self.read_last_bytes()
             .map(|b| serde_json::from_slice(&b).unwrap())
     }
     fn run(&mut self) -> (Value, u8) {
@@ -344,10 +360,30 @@ impl System for Mock {
                         Self::text(true, &format!("040000 tree {}\tengine\n", ec(0)))
                     }
                     ["ls-tree", _, "--", "deploy/roles.json"] => Self::text(true, ""),
-                    ["ls-tree", _, "deploy/"] => Self::text(true, ""),
+                    ["ls-tree", commit, "deploy/"] => {
+                        if *commit == c(1) && !self.deploy_units.is_empty() {
+                            let mut out = String::new();
+                            for (name, _) in &self.deploy_units {
+                                out.push_str(&format!(
+                                    "100644 blob {:040x}\tdeploy/{name}\n",
+                                    0xabcu32
+                                ));
+                            }
+                            Self::text(true, &out)
+                        } else {
+                            Self::text(true, "")
+                        }
+                    }
                     ["ls-tree", _, "--", ..] => Self::text(true, ""),
                     ["show", spec] => {
                         if let Some((commit, path)) = spec.split_once(':') {
+                            if let Some(name) = path.strip_prefix("deploy/")
+                                && commit == c(1)
+                                && let Some((_, body)) =
+                                    self.deploy_units.iter().find(|(n, _)| n == name)
+                            {
+                                return Self::text(true, body);
+                            }
                             match path {
                                 "content/SHA256SUMS" => {
                                     if commit == c(0) || commit == c(1) || commit == c(2) {
@@ -386,6 +422,24 @@ impl System for Mock {
                         }
                     }
                     _ => Self::text(true, ""),
+                }
+            }
+            "systemctl" => {
+                let joined = a.join(" ");
+                if self.systemctl_fails.iter().any(|f| f == &joined) {
+                    Self::text(false, "")
+                } else if a.first().map(String::as_str) == Some("is-enabled") {
+                    if self
+                        .systemctl_disabled
+                        .iter()
+                        .any(|n| a.get(1).is_some_and(|x| x == n))
+                    {
+                        Self::text(false, "disabled\n")
+                    } else {
+                        Self::text(true, "enabled\n")
+                    }
+                } else {
+                    Self::text(true, "")
                 }
             }
             "ont" => {
@@ -530,7 +584,7 @@ impl System for Mock {
     }
 
     fn environment(&self) -> Vec<(String, String)> {
-        vec![
+        let mut env = vec![
             ("AP_INSTALL_DIR".into(), self.p("bin")),
             ("AP_BACKUP_DIR".into(), self.p("backup")),
             ("AP_CONTENT_DST".into(), self.p("dst")),
@@ -541,7 +595,11 @@ impl System for Mock {
             ("ONT_STORE_DIR".into(), self.p("ont-state/ont/v2")),
             ("AP_DELIVER_LOCK".into(), self.p("deliver.lock")),
             ("AP_INSTALL_LOCK".into(), self.p("install.lock")),
-        ]
+        ];
+        if let Some(inv) = &self.invocation {
+            env.push(("INVOCATION_ID".into(), inv.clone()));
+        }
+        env
     }
 
     fn launch(
@@ -1426,6 +1484,7 @@ fn r2_2_pg_ddl_activate_failure_commits_and_resumes_and_w3a_requires_running() {
     let (v, exit) = m.run();
     assert_eq!(exit, 2, "{v}");
     assert_eq!(v["end"], "refused", "{v}");
+    assert_eq!(v["outcome"], "installed", "{v}");
     assert_eq!(v["code"], "pg_ddl_failed", "{v}");
     assert!(
         v["units"].is_array(),
@@ -1546,6 +1605,116 @@ fn r2_2_pg_ddl_activate_failure_commits_and_resumes_and_w3a_requires_running() {
     assert_eq!(v["detail"]["why"], "install_not_running", "{v}");
     assert_eq!(m.read_marker().unwrap()["state"], "staging");
     assert!(m.closes.is_empty());
+}
+
+#[test]
+fn r2_2_pg_ddl_activate_failure_preserves_units_failed_across_second_run() {
+    // 1. Both pg_ddl_step(Activate) and a new timer's `enable --now` fail in run 1 of a timer
+    //    invocation; run 2 of the same invocation repairs DDL cleanly. `units_failed` must take
+    //    precedence over `pg_ddl_failed` in `close_install`, `last.json` must keep run 1's record
+    //    (R84), and `classify_deliver` must NOT report Success.
+    let mut m = Mock::new("r2-pg-ddl-and-timer-fail");
+    m.timer_mode = true;
+    m.invocation = Some("inv-pg-units-1".into());
+    m.deploy_units = vec![("new.timer".into(), "[Timer]\nOnCalendar=hourly\n".into())];
+    m.systemctl_fails = vec!["enable --now new.timer".into()];
+    m.systemctl_disabled = vec!["new.timer".into()];
+    m.on_ap_hook = Some(Box::new(|t| {
+        fs::write(t.join("ont-state/ont/v2/backend.json"), "{corrupt").unwrap();
+    }));
+    let (v1, exit1) = m.run();
+    assert_eq!(exit1, 2, "{v1}");
+    assert_eq!(v1["end"], "refused", "{v1}");
+    assert_eq!(v1["outcome"], "installed", "{v1}");
+    assert_eq!(v1["code"], "pg_ddl_failed", "{v1}");
+    assert_eq!(v1["detail"]["units_code"], "units_failed", "{v1}");
+    assert_eq!(m.closes.len(), 1);
+    assert_eq!(m.closes[0]["parameters"]["outcome"], "installed");
+    assert_eq!(
+        m.closes[0]["parameters"]["code"], "units_failed",
+        "units_failed must take precedence over pg_ddl_failed in close_install (R30, R51)"
+    );
+    assert_eq!(m.read_last().unwrap(), v1);
+
+    // Clear the store error and run the second ExecStart of the same systemd invocation.
+    fs::remove_file(m.t.join("ont-state/ont/v2/backend.json")).unwrap();
+    m.on_ap_hook = None;
+    let (v2, exit2) = m.run();
+    assert_eq!(exit2, 0, "{v2}");
+    assert!(
+        matches!(v2["end"].as_str(), Some("current" | "ddl_activated")),
+        "{v2}"
+    );
+    assert_eq!(
+        m.read_last().unwrap(),
+        v1,
+        "last.json must keep run 1 when its units step failed even after run 2 clears pg_ddl"
+    );
+    let class = classify_deliver(Some(0), &m.read_last_bytes().unwrap());
+    assert!(
+        matches!(class, DeliverClass::Terminal(_)),
+        "classify_deliver must stay terminal, got {class:?}"
+    );
+
+    // 2. Unit failure without a per-row `failed` marker (`daemon-reload` fails while rows say
+    //    `written` / `enabled: null`) must still take precedence in close_install and keep run 1.
+    let mut m = Mock::new("r2-pg-ddl-and-reload-fail");
+    m.timer_mode = true;
+    m.invocation = Some("inv-pg-units-2".into());
+    m.deploy_units = vec![("s.service".into(), "[Unit]\nDescription=s\n".into())];
+    m.systemctl_fails = vec!["daemon-reload".into()];
+    m.on_ap_hook = Some(Box::new(|t| {
+        fs::write(t.join("ont-state/ont/v2/backend.json"), "{corrupt").unwrap();
+    }));
+    let (v1, exit1) = m.run();
+    assert_eq!(exit1, 2, "{v1}");
+    assert_eq!(v1["code"], "pg_ddl_failed", "{v1}");
+    assert_eq!(v1["detail"]["units_code"], "units_failed", "{v1}");
+    assert_eq!(m.closes[0]["parameters"]["code"], "units_failed");
+
+    fs::remove_file(m.t.join("ont-state/ont/v2/backend.json")).unwrap();
+    m.on_ap_hook = None;
+    let (v2, exit2) = m.run();
+    assert_eq!(exit2, 0, "{v2}");
+    assert!(matches!(
+        v2["end"].as_str(),
+        Some("current" | "ddl_activated")
+    ));
+    assert_eq!(
+        m.read_last().unwrap(),
+        v1,
+        "last.json must keep run 1 after daemon-reload failure"
+    );
+
+    // 3. Control: when units succeed and only pg_ddl_step(Activate) fails, run 2's clean recovery
+    //    replaces last.json and classify_deliver reports Success.
+    let mut m = Mock::new("r2-pg-ddl-only-units-ok");
+    m.timer_mode = true;
+    m.invocation = Some("inv-pg-units-3".into());
+    m.deploy_units = vec![("ok.timer".into(), "[Timer]\nOnCalendar=hourly\n".into())];
+    m.on_ap_hook = Some(Box::new(|t| {
+        fs::write(t.join("ont-state/ont/v2/backend.json"), "{corrupt").unwrap();
+    }));
+    let (v1, exit1) = m.run();
+    assert_eq!(exit1, 2, "{v1}");
+    assert_eq!(v1["code"], "pg_ddl_failed", "{v1}");
+    assert!(v1["detail"].get("units_code").is_none(), "{v1}");
+    assert_eq!(m.closes[0]["parameters"]["code"], "pg_ddl_failed");
+
+    fs::remove_file(m.t.join("ont-state/ont/v2/backend.json")).unwrap();
+    m.on_ap_hook = None;
+    let (v2, exit2) = m.run();
+    assert_eq!(exit2, 0, "{v2}");
+    assert_eq!(
+        m.read_last().unwrap(),
+        v2,
+        "clean run 2 must replace last.json when run 1 had no unit failure"
+    );
+    let class = classify_deliver(Some(0), &m.read_last_bytes().unwrap());
+    assert!(
+        matches!(class, DeliverClass::Success { .. }),
+        "classify_deliver must report Success after clean recovery, got {class:?}"
+    );
 }
 
 #[test]
