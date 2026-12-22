@@ -62,7 +62,7 @@
   {
     "source": "/etc/systemd/system/line-gateway.service.d/narrow.conf",
     "destination": "deployments/line-gateway/narrow.conf",
-    "sha256": "0629e0e91dd50d6a5792fc1402f240a1a92ec020f166d73088462c423aa26dc3",
+    "sha256": "f7e814c3a74b9d293a00c3c310846540e822f2c637e6e290b90b0bc289018308",
     "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   }
 ]

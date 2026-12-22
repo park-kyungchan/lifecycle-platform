@@ -54,9 +54,14 @@ class LineGatewayNarrowTest(unittest.TestCase):
         svc = sections["Service"]
         self.assertEqual(values_for(svc, "ProtectHome"), ["tmpfs"])
         self.assertEqual(values_for(svc, "PrivateTmp"), ["yes"])
+        self.assertEqual(values_for(svc, "PrivateDevices"), ["yes"])
+        self.assertEqual(values_for(svc, "ProtectKernelTunables"), ["yes"])
+        self.assertEqual(values_for(svc, "ProtectKernelModules"), ["yes"])
+        self.assertEqual(values_for(svc, "ProtectKernelLogs"), ["yes"])
+        self.assertEqual(values_for(svc, "ProtectControlGroups"), ["yes"])
         self.assertEqual(
             tokens_for(svc, "TemporaryFileSystem"),
-            {"/run:ro", "/var/lib:ro"},
+            {"/run:ro", "/var/lib:ro", "/dev/shm:mode=1777"},
         )
         self.assertEqual(
             tokens_for(svc, "BindReadOnlyPaths"),
@@ -86,6 +91,7 @@ class LineGatewayNarrowTest(unittest.TestCase):
             "-/etc/education-platform",
             "-/etc/phone-agent",
             "-/etc/host-firewall.d",
+            "-/etc/traefik",
             "-/var/backups",
             "-/opt",
         }
@@ -131,6 +137,8 @@ class LineGatewayNarrowTest(unittest.TestCase):
             text,
         )
         self.assertIn("/run/systemd/private", text)
+        self.assertIn("PrivateDevices=yes", text)
+        self.assertIn("/dev/sda1", text)
         self.assertIn("AGENT_HANDLER_CMD", text)
         self.assertIn(f"rm -f {HOST_SOURCE}", text)
 
