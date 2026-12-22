@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""ontology/try: try a candidate work schema on a copy of the live data and see what differs, before it ships.
+
+Usage: ontology/try <candidate schema file> [--ont PATH] [--dump FILE] [--database rehearse_NAME] [--samples N]
+
+It restores the domain work from the newest hot dump into a scratch PostgreSQL database, asks the copy everything
+below under its installed schema (the base), installs the candidate into the copy and asks again. It then prints one
+Markdown table of base against candidate, which a pull request that changes ontology/work.schema.json carries in its
+body (ci/check-ontology-pr.py):
+
+  plan       each change of the schema, whether it breaks something, and the heads it touches
+  function   every SQL function, called with the newest keys of the copy: the rows that differ and the time
+  view       every document view: the lines that differ and the time
+  sql view   every object_ and link_ view: its rows, and each column of both schemas by a digest
+  action     the newest applied and refused submissions of each action type, validated again: verdict, criteria, edits
+
+The table holds names, codes, counts and times, never a stored value. A row "same" with 0 rows, or with the same
+refusal on both sides, proves little: the call found nothing to compare.
+
+The live store is never opened: every statement goes to the one database named in --database, and a name that does not
+begin with rehearse_ is refused before anything runs. The copy is dropped at the end, after a failure and after a
+signal too; what a killed run left behind is dropped by the next one. One trial runs at a time.
+
+Exit 0: the trial ran to its end; read the table. 1: it ran to its end and the candidate fails where the base answers.
+2: it did not run to its end (usage, a refused plan or install, a failure); the last line names the step and code.
+"""
+import argparse
+import collections
+import concurrent.futures
+import datetime
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+DOMAIN = "work"
+NAME = re.compile(r"rehearse_[a-z0-9_]{1,54}")  # the names scripts/ap-pg creates and drops
+LOGS = ("action_log", "action_edits", "fn_calls", "history")  # not restored; history only for the current heads
+HEADER = "| what | name | result | base | candidate |"
+MIN_FREE_BYTES = 10 * 1024**3
+LIMIT_SECONDS = 285  # no submission is validated after it, and the base side stops where the candidate needs its half
+ALIASES = {"pool": "credit_pool"}  # a parameter that takes the key of an object under another name
+
+
+class Stop(Exception):
+    """The trial cannot go on: the step and a code, never a message that may hold a stored value."""
+
+    def __init__(self, step, code):
+        super().__init__(step)
+        self.step, self.code = step, code
+
+
+def printable(value):
+    """A code or a name as it is, anything else replaced, so that no stored text reaches the output."""
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./:@~$-]{1,200}", value) else "unprintable"
+
+
+def run(step, argv, timeout=240, **options):
+    try:
+        done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **options)
+    except subprocess.TimeoutExpired:
+        raise Stop(step, "timeout") from None
+    except OSError:
+        raise Stop(step, "command_missing") from None
+    if done.returncode != 0:
+        # The text of an error of PostgreSQL can hold a row. With VERBOSITY=sqlstate psql names the state alone.
+        state = re.search(rb"(?:ERROR|FATAL):  ([0-9A-Z]{5})\b", done.stderr)
+        raise Stop(step, "sqlstate_" + state[1].decode() if state else "exit_%d" % done.returncode)
+    return done.stdout
+
+
+class Copy:
+    """The scratch database and the store directory whose backend.json names it."""
+
+    def __init__(self, database, root, ont):
+        if not NAME.fullmatch(database):
+            raise Stop("start", "database_is_not_rehearse")
+        self.database, self.root, self.ont = database, root, ont
+        self.container = os.environ.get("AP_PG_CONTAINER") or "ap-pg"
+        self.exec = ["docker", "exec", "-i", "--user", "postgres", self.container]
+        self.psql = [*self.exec, "psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate",
+                     "-U", "postgres", "-d", database]
+        self.list = "/tmp/ontology-try.%s.list" % database  # in the container; it holds names of tables and views
+        self.store = root / "store"
+        self.now = int(time.time())  # one clock for both sides
+
+    def sql(self, step, text):
+        return run(step, self.psql, input=text.encode()).decode()
+
+    def ap_pg(self, verb):
+        run(verb, [sys.executable, "-I", "-B", str(REPO / "scripts" / "ap-pg"), verb, self.database])
+
+    def drop(self):
+        subprocess.run([*self.exec, "rm", "-f", self.list], capture_output=True, timeout=60)
+        self.ap_pg("scratch-drop")
+
+    def restore(self, dump, wanted):
+        """The objects of the domain, its heads with the one history row each of them points at, and no log. Returns
+        the sampled submissions, read from the dump and kept in memory only."""
+        archive = self.root / "corpus.dump"
+        with tarfile.open(dump) as tar, tar.extractfile("corpus.dump") as source, archive.open("wb") as target:
+            shutil.copyfileobj(source, target)
+        toc = run("list", [*self.exec, "pg_restore", "-l"], stdin=archive.open("rb")).decode().splitlines()
+        skipped = tuple(" TABLE DATA %s %s " % (DOMAIN, table) for table in LOGS)
+        entry = re.compile(r"\d+; \d+ \d+ (?:SCHEMA - %s |COMMENT - SCHEMA %s |[A-Z ]+ %s )" % ((DOMAIN,) * 3))
+        keep = [line for line in toc if entry.match(line) and not any(s in line for s in skipped)]
+        run("list", [*self.exec, "sh", "-c", 'cat > "$1"', "sh", self.list], input="\n".join(keep).encode() + b"\n")
+        for section in ("pre-data", "data", "post-data"):
+            if section == "post-data":
+                self.restore_history(archive)
+            run("restore_" + section, [*self.exec, "pg_restore", "--exit-on-error", "-U", "postgres", "-d", self.database,
+                                       "--section=" + section, "-L", self.list], stdin=archive.open("rb"))
+        # The engine asks for a merged commit when the installed schema came from one; the candidate is a file.
+        self.sql("prepare", "SET default_statistics_target = 25; ANALYZE; UPDATE %s.schema_installs SET source_path = NULL;" % DOMAIN)
+        return self.submissions(archive, wanted)
+
+    def table_lines(self, archive, table):
+        """The lines pg_restore writes for the data of one table, as they leave the dump."""
+        with subprocess.Popen([*self.exec, "pg_restore", "-a", "-n", DOMAIN, "-t", table, "-f", "-"],
+                              stdin=archive.open("rb"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as source:
+            yield from source.stdout
+        if source.returncode != 0:
+            raise Stop("read_" + table, "exit_%d" % source.returncode)
+
+    def restore_history(self, archive):
+        current = set(self.sql("heads", "SELECT sequence FROM %s.heads" % DOMAIN).split())
+        with subprocess.Popen(self.psql, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as target:
+            inside = False
+            for line in self.table_lines(archive, "history"):
+                if inside and line.startswith(b"\\."):
+                    inside = False
+                elif inside and line.split(b"\t", 1)[0].decode() not in current:
+                    continue
+                elif line.startswith(b"COPY "):
+                    inside = True
+                target.stdin.write(line)
+        if target.returncode != 0:
+            raise Stop("restore_history", "exit_%d" % target.returncode)
+
+    def submissions(self, archive, wanted):
+        """The newest wanted submissions of each action type and outcome, newest first: [(action type, role, parameters)]."""
+        columns, newest = None, collections.defaultdict(list)
+        for line in self.table_lines(archive, "action_log"):
+            if line.startswith(b"\\."):
+                break
+            if columns is None:
+                if line.startswith(b"COPY "):
+                    columns = re.search(r"\((.*?)\)", line.decode())[1].split(", ")
+                continue
+            row = dict(zip(columns, line.rstrip(b"\n").split(b"\t")))
+            kept = newest[(row["action_type"], row["outcome"])]
+            kept.append((int(row["seq"]), row["actor"], row["parameters"]))
+            kept.sort(key=lambda item: -item[0])
+            del kept[wanted:]
+        found = sorted(((seq, action, actor, parameters) for (action, _), kept in newest.items() for seq, actor, parameters in kept), reverse=True)
+        return [(action.decode(), json.loads(copy_text(actor)).get("role"), json.loads(copy_text(parameters)))
+                for _, action, actor, parameters in found]
+
+    def make_store(self, schemas):
+        self.store.mkdir(mode=0o700)
+        socket = os.path.join((os.environ.get("RUNTIME_DIRECTORY") or "/run/ap-pg").split(":")[0], "socket")
+        marker = {"backend": "postgresql", "socket_dir": socket, "port": 5432, "database": self.database,
+                  "user": "ont_engine", "domains": [{"name": DOMAIN, "pg_schema": DOMAIN}]}
+        (self.store / "backend.json").write_text(json.dumps(marker), encoding="utf-8")
+        roles = sorted({g["role"] for s in schemas for g in s.get("grants", []) if g.get("role")})
+        principals = {"principals": {"uid:%d" % os.geteuid(): roles}}
+        (self.store / "roles.json").write_text(json.dumps(principals), encoding="utf-8")
+
+    def call(self, command, body=None, role=None):
+        """One call of the engine on the copy: {"code": None or the refusal, "error": None or a code, "answer", "ms"}."""
+        env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(self.root), **({"ONT_ROLE": role} if role else {})}
+        start = time.monotonic()
+        try:
+            done = subprocess.run([self.ont, "--store", str(self.store), "--now", str(self.now), *command], env=env,
+                                  input=json.dumps(body or {}), text=True, capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            return {"code": None, "error": "timeout", "answer": {}, "ms": 60000}
+        ms = round((time.monotonic() - start) * 1000)
+        try:
+            answer = json.loads(done.stdout)
+        except ValueError:
+            answer = {}
+        code = printable(answer.get("code") or done.stderr.strip().split(" ")[0] or "no_answer")
+        # A refusal is an answer of the store, except where the engine says that the function itself is broken.
+        failed = done.returncode not in (0, 2) or done.returncode == 2 and code.startswith("function_")
+        return {"code": code if done.returncode == 2 and not failed else None, "error": code if failed else None,
+                "answer": answer, "ms": answer.get("elapsed_ms", ms)}
+
+
+COPY_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+
+
+def copy_text(raw):
+    """One value of COPY's text format."""
+    return re.sub(r"\\(.)", lambda m: COPY_ESCAPES.get(m[1], m[1]), raw.decode(), flags=re.DOTALL)
+
+
+# ---- what is asked ---------------------------------------------------------------------------------------------------
+
+class Values:
+    """Values for the parameters of a schema's functions and views, taken from the newest objects of the copy."""
+
+    def __init__(self, schema, keys, now):
+        self.schema, self.keys, self.now = schema, keys, now
+        self.used_key = False
+
+    def key(self, object_type, nth):
+        found = self.keys.get(object_type) or []
+        self.used_key |= len(found) > 1
+        return found[min(nth, len(found) - 1)] if found else "none"
+
+    def value(self, name, kind, nth):
+        if isinstance(kind, dict):
+            word, inner = next(iter(kind.items()))
+            if word == "array":
+                return [self.value(name.removesuffix("s"), inner, nth)]
+            if word == "struct":
+                return {member: self.value(member, k, nth) for member, k in inner.items()}
+            if word == "ref":
+                return {"object_type": inner, "namespace": self.schema["namespace"], "native_key": self.key(inner, nth)}
+            declared = self.schema["value_types"][inner]
+            if declared.get("enum"):
+                return declared["enum"][0]
+            kind = declared["base"]
+            if declared.get("pattern"):
+                literals = (self.time(name), "try", "docs/try.md", "/try", "0" * 64, "0" * 40, "0" * 32, "0" * 16, "try.service")
+                return next((x for x in literals if re.search(declared["pattern"], x)), "try")
+        if kind == "integer":
+            return 1
+        if kind == "timestamp":
+            return self.now
+        if kind == "boolean":
+            return True
+        target = ALIASES.get(name, name)
+        return self.key(target, nth) if target in self.schema["object_types"] else self.time(name)
+
+    def time(self, name):
+        then = self.now - (14 * 86400 if name == "since" else 0)
+        text = datetime.datetime.fromtimestamp(then, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return text if name in ("since", "until") or name.endswith("_at") else "try"
+
+    def calls(self, parameters):
+        """The required parameters with the newest key and with the one before it, then every parameter."""
+        required = {n: p["type"] for n, p in parameters.items() if p.get("required")}
+        everything = {n: p["type"] for n, p in parameters.items()}
+        self.used_key = False
+        sets = [{n: self.value(n, t, 0) for n, t in required.items()}]
+        if self.used_key:
+            sets.append({n: self.value(n, t, 1) for n, t in required.items()})
+        if len(everything) > len(required):
+            sets.append({n: self.value(n, t, 0) for n, t in everything.items()})
+        return sets
+
+
+def role_of(schema, function):
+    roles = [g["role"] for g in schema.get("grants", []) if g.get("role") and function in g.get("functions", [])]
+    return "lead" if "lead" in roles or not roles else roles[0]
+
+
+def ask(copy, schema, keys, samples, deadline):
+    """Every answer of one side: {(what, name): [call, ...]}, the validations in the order of the samples as far as the
+    deadline allowed, and the digests of the SQL views."""
+    values, answers = Values(schema, keys, copy.now), {}
+    for name, declared in sorted(schema.get("functions", {}).items()):
+        if declared.get("kind") == "sql":
+            role = role_of(schema, name)
+            answers["function", name] = [copy.call(["fn", name], {"parameters": p}, role)
+                                         for p in values.calls(declared.get("parameters", {}))]
+    for name, declared in sorted(schema.get("views", {}).items()):
+        wanted = {arg: {"type": "string", "required": True} for arg in declared.get("args") or []}
+        answers["view", name] = [copy.call(["render"], {"view": name, "args": p}) for p in values.calls(wanted)]
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        def validate(sample):
+            if time.monotonic() > deadline:
+                return None
+            action, role, parameters = sample
+            return copy.call(["action", "validate"], {"action_type": action, "parameters": parameters}, role)
+        validated = list(pool.map(validate, samples))
+    return answers, validated[:validated.index(None)] if None in validated else validated, sql_views(copy)
+
+
+def sql_views(copy):
+    """{view: (rows, {column: digest})} of the views object_ and link_, computed inside PostgreSQL."""
+    listed = copy.sql("sql_views", """SELECT json_object_agg(view, columns) FROM (SELECT c.relname AS view,
+        json_agg(a.attname ORDER BY a.attnum) AS columns FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+        WHERE c.relnamespace = '%s'::regnamespace AND c.relkind = 'v' AND a.attnum > 0 AND NOT a.attisdropped
+        GROUP BY c.relname) v""" % DOMAIN)
+    views = json.loads(listed or "null") or {}
+    query = "\nUNION ALL ".join(
+        "SELECT json_build_array('%s', count(*), ARRAY[%s])" % (view, ", ".join(
+            'sum(hashtextextended("%s"::text, 0)::numeric)::text' % column for column in columns))
+        + ' FROM %s."%s"' % (DOMAIN, view) for view, columns in sorted(views.items()))
+    rows = [json.loads(line) for line in copy.sql("sql_views", query).splitlines()] if views else []
+    return {view: (count, dict(zip(views[view], digests))) for view, count, digests in rows}
+
+
+# ---- what differs ----------------------------------------------------------------------------------------------------
+
+def rows_of(call):
+    """The answer as a list of rows: a function's rows, a view's lines, or the one object it answers."""
+    answer = call["answer"]
+    if "markdown" in answer:  # its first line names the version of the schema
+        return [line for line in answer["markdown"].splitlines() if not line.startswith("<!-- ont:render ")]
+    found = answer.get("answer")
+    return found if isinstance(found, list) else [found]
+
+
+def shown(calls):
+    """One side of a function or view: its refusals or errors by code, else its rows and its time."""
+    codes = sorted({c["error"] or c["code"] for c in calls if c["error"] or c["code"]})
+    rows = sum(len(rows_of(c)) for c in calls if not (c["error"] or c["code"]))
+    return "%s%d rows, %d ms" % ("".join(code + "; " for code in codes), rows, sum(c["ms"] for c in calls))
+
+
+def differing_rows(base, candidate):
+    """How many rows differ in the members both sides have, and the members only one side has."""
+    sides, members = [rows_of(base), rows_of(candidate)], []
+    if all(rows and all(isinstance(r, dict) for r in rows) for rows in sides):
+        members = [set().union(*rows) for rows in sides]
+        both = members[0] & members[1]
+        sides = [[{k: v for k, v in r.items() if k in both} for r in rows] for rows in sides]
+    counts = [collections.Counter(json.dumps(r, sort_keys=True) for r in rows) for rows in sides]
+    changed = max(sum((counts[0] - counts[1]).values()), sum((counts[1] - counts[0]).values()))
+    if not changed and [json.dumps(r, sort_keys=True) for r in sides[0]] != [json.dumps(r, sort_keys=True) for r in sides[1]]:
+        return "another order", []
+    names = ["+" + printable(n) for n in sorted(members[1] - members[0])] + ["-" + printable(n) for n in sorted(members[0] - members[1])] if members else []
+    return "%d rows differ" % changed if changed else "", names
+
+
+def compare_calls(base, candidate):
+    """(result, error): the verdict on one function or view, called the same number of times on both sides."""
+    if len(base) != len(candidate):
+        return "called with other parameters", any(c["error"] for c in candidate)
+    found, error = [], False
+    for b, c in zip(base, candidate):
+        if c["error"] and c["error"] != b["error"]:
+            found, error = [*found, "error " + c["error"]], True
+        elif (b["error"], b["code"]) != (c["error"], c["code"]):
+            found.append("refused " + c["code"] if c["code"] else "answers now")
+        elif not (b["error"] or b["code"]):
+            changed, names = differing_rows(b, c)
+            found += [changed] if changed else []
+            found += ["members " + " ".join(names)] if names else []
+    if found:
+        return "; ".join(dict.fromkeys(found)), error
+    return ("same" if any(not (c["error"] or c["code"]) for c in candidate) else "same refusal"), False
+
+
+def verdict(call):
+    """What a validation says: a code, or valid or not with the criteria that failed, and the edits it would make."""
+    if call["error"] or call["code"]:
+        return call["error"] or call["code"], None
+    result = call["answer"].get("result") or {}
+    failed = sorted({printable(c.get("code")) for c in result.get("criteria") or [] if c.get("passed") is not True})
+    return ("valid" if result.get("valid") else "refused " + " ".join(failed)), json.dumps(result.get("edits"), sort_keys=True)
+
+
+def compare(candidate_schema, base, candidate, samples):
+    """The rows of the table after the plan, the number of differences and the number of errors."""
+    rows, differences, errors = [], 0, 0
+
+    def add(what, name, result, old="", new="", differs=True, error=False):
+        nonlocal differences, errors
+        rows.append((what, name, result, old, new))
+        differences += differs
+        errors += error
+
+    for what, name in sorted(set(base[0]) | set(candidate[0])):
+        old, new = base[0].get((what, name)), candidate[0].get((what, name))
+        if new is None:
+            add(what, name, "removed", shown(old), "")
+        elif old is None:
+            error = any(c["error"] for c in new)
+            add(what, name, "error" if error else "new", "", shown(new), error=error)
+        else:
+            result, error = compare_calls(old, new)
+            add(what, name, result, shown(old), shown(new), not result.startswith("same"), error)
+
+    alike = 0
+    for name in sorted(set(base[2]) | set(candidate[2])):
+        old, new = base[2].get(name), candidate[2].get(name)
+        if old is None or new is None:
+            add("sql view", name, "new" if old is None else "removed", "%d rows" % old[0] if old else "", "%d rows" % new[0] if new else "")
+            continue
+        columns = sorted(c for c in old[1].keys() & new[1].keys() if old[1][c] != new[1][c])
+        if old[0] == new[0] and not columns:
+            alike += 1
+        else:
+            add("sql view", name, "other values in " + " ".join(map(printable, columns)) if columns else "other rows",
+                "%d rows" % old[0], "%d rows" % new[0])
+    total = [sum(view[0] for view in side[2].values()) for side in (base, candidate)]
+    add("sql view", "%d others" % alike, "same", "%d rows in all" % total[0], "%d rows in all" % total[1], False)
+
+    groups, alike, valid = collections.defaultdict(list), 0, 0
+    for (action, _, _), old, new in zip(samples, base[1], candidate[1]):
+        groups[action].append((old, new))
+    for action, pairs in sorted(groups.items()):
+        for old, new in pairs:
+            (before, edits), (after, new_edits) = verdict(old), verdict(new)
+            valid += before == "valid"
+            error = bool(new["error"]) and new["error"] != old["error"]
+            if before != after or edits != new_edits:
+                add("action", action, "error" if error else "another verdict" if before != after else "other edits", before, after, error=error)
+            else:
+                alike += 1
+    add("action", "%d submissions of %d types" % (alike, len(groups)), "same", "%d valid" % valid, "", False)
+    late = sorted({sample[0] for sample in samples[len(candidate[1]):]} - set(groups))
+    silent = sorted(set(candidate_schema["action_types"]) - set(groups) - set(late))
+    for names, why in ((late, "no time left"), (silent, "no submission in the log")):
+        if names:
+            add("action", " ".join(names), "not tried: " + why, differs=False)
+    programs = sorted(n for n, f in candidate_schema.get("functions", {}).items() if f.get("kind") != "sql")
+    if programs:
+        add("function", " ".join(programs), "not tried: a program, not SQL", differs=False)
+    return rows, differences, errors
+
+
+def plan_rows(plan):
+    rows = [("plan", printable(c["pointer"]), c["kind"], "%d heads" % c["heads"], "breaking" if c["breaking"] else "")
+            for c in plan["changes"]]
+    return rows or [("plan", "no change", "same", "", "")]
+
+
+def print_rows(rows):
+    for row in rows:
+        print("| " + " | ".join(cell.replace("|", "/") for cell in row) + " |", flush=True)
+
+
+# ---- the trial -------------------------------------------------------------------------------------------------------
+
+def trial(copy, args, candidate_file, candidate_schema, started):
+    logged = copy.restore(args.dump, args.samples)
+    installed = copy.sql("base", "SELECT encode(bytes, 'hex'), sha256 FROM %s.schema_installs ORDER BY version DESC LIMIT 1" % DOMAIN)
+    base_bytes, base_sha = installed.strip().split("|")
+    base_schema = json.loads(bytes.fromhex(base_bytes))
+    copy.make_store((base_schema, candidate_schema))
+    restored = time.monotonic() - started
+
+    plan = copy.call(["schema", "plan", str(candidate_file)])
+    if plan["error"] or plan["code"]:
+        raise Stop("plan", plan["error"] or plan["code"])
+    plan = plan["answer"]
+    print("ontology-try: base work@%d sha256 %s; dump %s; engine %s" % (
+        base_schema["version"], base_sha[:12], printable(Path(args.dump).name), engine(copy.ont)))
+    print("\n%s\n| --- | --- | --- | --- | --- |" % HEADER, flush=True)
+    print_rows(plan_rows(plan))
+
+    newest = "\nUNION ALL ".join(
+        "(SELECT json_build_array('%s', _key) FROM %s.object_%s ORDER BY _sequence DESC LIMIT 2)" % (t, DOMAIN, t)
+        for t in sorted(base_schema["object_types"]))
+    keys = collections.defaultdict(list)
+    for line in copy.sql("keys", newest).splitlines():
+        object_type, key = json.loads(line)
+        keys[object_type].append(key)
+
+    old, new = base_schema["action_types"], candidate_schema["action_types"]
+    logged = sorted((s for s in logged if s[0] in old), key=lambda s: old[s[0]] == new.get(s[0]))  # changed actions first
+    begun = time.monotonic()
+    base = ask(copy, base_schema, keys, logged, (started + LIMIT_SECONDS + begun) / 2)
+    install = copy.call(["schema", "install", str(candidate_file), "--accepted-by", "ontology-try"])
+    if install["error"] or install["code"]:
+        raise Stop("install", install["error"] or install["code"])
+    # The base side left refused submissions and calls in the logs of the copy: both sides start with empty logs.
+    copy.sql("prepare", "TRUNCATE %s" % ", ".join("%s.%s" % (DOMAIN, t) for t in LOGS[:3]))
+    candidate = ask(copy, candidate_schema, keys, logged[:len(base[1])], started + LIMIT_SECONDS)
+    rows, differences, errors = compare(candidate_schema, base, candidate, logged)
+    print_rows(rows)
+    print("\nThe copy was ready after %d s; the candidate was installed in %.1f s; the trial took %d s." % (
+        restored, install["ms"] / 1000, time.monotonic() - started))
+    print("ontology-try: complete; candidate work@%d sha256 %s; plan changes %d; differences %d; errors %d" % (
+        candidate_schema["version"], plan["to"]["sha256"], len(plan["changes"]), differences, errors), flush=True)
+    return 1 if errors else 0
+
+
+def engine(ont):
+    words = run("engine", [ont, "--version"]).decode().split()
+    return printable(words[-1])[:12] if words else "unknown"
+
+
+def pg_dir():
+    return Path(os.environ.get("AP_PG_DIR") or "/var/lib/agent-platform/pg")
+
+
+def newest_dump():
+    dumps = sorted((pg_dir() / "dumps").glob("ap-pg-hot-*.dump"))
+    if not dumps:
+        raise Stop("dump", "no_hot_dump")
+    return dumps[-1]
+
+
+def check_candidate(ont, path):
+    try:
+        schema = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        raise Stop("candidate", "unreadable") from None
+    if not isinstance(schema, dict) or schema.get("domain") != DOMAIN:
+        raise Stop("candidate", "domain_is_not_work")
+    engine(ont)
+    done = subprocess.run([ont, "schema", "check", str(path)], capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        print(done.stdout.strip() or done.stderr.strip(), file=sys.stderr)  # it speaks of the schema file only
+        raise Stop("candidate", "schema_violation")
+    return schema
+
+
+def interrupted(signum, _frame):
+    raise Stop("signal", "signal_%d" % signum)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("--ont", default="ont", help="the engine that installs and answers (default: the installed one)")
+    parser.add_argument("--dump", type=Path, help="a hot dump (default: the newest)")
+    parser.add_argument("--database", default="rehearse_ontology_try")
+    parser.add_argument("--samples", type=int, default=1, help="submissions of each action type and outcome (default 1)")
+    args = parser.parse_args(argv)
+    started, signals = time.monotonic(), (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+    for signum in signals:
+        signal.signal(signum, interrupted)
+    try:
+        with tempfile.TemporaryDirectory(prefix="ontology-try.") as root:
+            copy = Copy(args.database, Path(root), args.ont)
+            candidate = args.candidate.resolve()
+            schema = check_candidate(args.ont, candidate)
+            args.dump = args.dump or newest_dump()
+            if shutil.disk_usage(root).free < MIN_FREE_BYTES:
+                raise Stop("start", "less_than_10_GiB_free")
+            with open(pg_dir() / "ontology-try.lock", "a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    raise Stop("start", "another_trial_runs") from None
+                try:
+                    copy.drop()  # what a killed trial left
+                    copy.ap_pg("scratch-create")
+                    return trial(copy, args, candidate, schema, started)
+                finally:
+                    for signum in signals:
+                        signal.signal(signum, signal.SIG_IGN)
+                    copy.drop()
+    except Stop as stop:
+        print("ontology-try: stopped at %s: %s" % (stop.step, stop.code), file=sys.stderr)
+    except Exception as error:  # its text can hold a stored value: name its kind and place only
+        place = error.__traceback__
+        while place.tb_next:
+            place = place.tb_next
+        print("ontology-try: stopped at line %d: %s" % (place.tb_lineno, type(error).__name__), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

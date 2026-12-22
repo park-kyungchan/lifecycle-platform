@@ -256,33 +256,11 @@ jobs:
             python3 -I -B ci/check-policy-model-lists.py --git --base-ref "$base_sha"
           fi
           if [ "${GITHUB_EVENT_NAME:-}" = pull_request ] && [ -n "$base_sha" ]; then
-            if ! git diff --quiet "$base_sha" HEAD -- ontology/; then
+            if ! git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then
+              # Its body holds the table of ontology/try for this very file (specs/ap/ci.md R16).
               python3 -I -B ci/check-ontology-pr.py --pr-body-env PR_BODY
             fi
           fi
-      - name: Ontology Gates 4-5 (observe-only)
-        continue-on-error: true
-        shell: bash
-        env:
-          BASE_SHA: ${{ needs.scope.outputs.base_sha }}
-        run: |
-          set -euo pipefail
-          base_sha="${BASE_SHA:-}"
-          if [ -z "$base_sha" ] || git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then
-            echo "gates 4-5 (observe-only): ontology/work.schema.json unchanged"
-            exit 0
-          fi
-          missing=0
-          if [ ! -d ontology/scenarios ] || [ -z "$(find ontology/scenarios -type f -print -quit)" ]; then
-            echo "warning: gate 4 (observe-only): ontology/scenarios/ has no scenario fixtures for schema change"
-            missing=1
-          fi
-          changed_ontology=$(git diff --name-only "$base_sha" HEAD -- ontology/)
-          if [ -z "$(printf '%s\n' "$changed_ontology" | grep -iE 'drill|rehearsal|eval' || true)" ]; then
-            echo "warning: gate 5 (observe-only): no cross-model drill, rehearsal, or eval file changed under ontology/"
-            missing=1
-          fi
-          exit "$missing"
   python-pg:
     name: python-pg
     needs: scope
