@@ -185,7 +185,6 @@
         "ci/check_youtube.py",
         "ci/engine.sh",
         "ci/host-run-scope.sh",
-        "ci/tree-checked.sh",
         "scripts/install-ap.sh",
         "scripts/install-content.sh",
         "scripts/install-edu-ops.sh",
