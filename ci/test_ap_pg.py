@@ -1318,8 +1318,51 @@ class RunbooksTest(unittest.TestCase):
         self.assertNotEqual(exp_pos, -1, "Step 10 must export backup-recipient.asc with gpg --armor --export")
         self.assertIn("/etc/agent-platform/backup-recipient.asc", b3)
         self.assertLess(exp_pos, rm_pos, "backup-recipient.asc export must precede rm -rf -- \"$W\"")
-        self.assertIn("scripts/ap-pg undo --remove-data --confirm", text)
-        for label, block in (("Steps 1-5", b1), ("Steps 6-8", b2), ("Steps 9-14", b3)):
+        m_reset = re.search(r"^Reset after a partial failure[^`\n]*`([^`\n]+)`", text, flags=re.M)
+        self.assertIsNotNone(m_reset, "partial-failure reset command missing in recover-host.md")
+        reset_cmd = m_reset.group(1)
+        self.assertTrue(
+            reset_cmd.startswith("test ! -e /usr/local/bin/ont && "),
+            f"reset command must guard on /usr/local/bin/ont first: {reset_cmd!r}",
+        )
+        self.assertIn("scripts/ap-pg undo --remove-data --confirm", reset_cmd)
+        with tempfile.TemporaryDirectory(prefix="test-recover-reset-") as td:
+            root = Path(td)
+            fake_ont = root / "ont-bin"
+            var_ont = root / "ont-state"
+            (var_ont / "v2").mkdir(parents=True)
+            bins = root / "bin"
+            bins.mkdir()
+            reset_log = root / "reset-calls.log"
+            (bins / "python3").write_text(
+                f'#!/bin/sh\necho "python3 $*" >> "{reset_log}"\nexit "${{STUB_PY_RC:-0}}"\n',
+                encoding="utf-8",
+            )
+            (bins / "python3").chmod(0o755)
+            reset_sub = (
+                reset_cmd.replace("/usr/local/bin/ont", str(fake_ont))
+                .replace("/var/lib/ontology-platform/ont", str(var_ont))
+            )
+            self.assertNotIn("/usr/local/bin/ont", reset_sub)
+            self.assertNotIn("/var/lib/ontology-platform/ont", reset_sub)
+            reset_env = {"PATH": f"{bins}:/usr/bin:/bin", "HOME": str(root)}
+
+            # Living host (ont installed): reset line must refuse by itself in plain bash -c and run nothing.
+            fake_ont.write_text("#!/bin/sh\n", encoding="utf-8")
+            (var_ont / "v2" / "backend.json").write_text('{"live":true}\n', encoding="utf-8")
+            cp_live = subprocess.run(["bash", "-c", reset_sub], env=reset_env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(cp_live.returncode, 0, "reset command must refuse when /usr/local/bin/ont exists")
+            self.assertFalse(reset_log.exists(), "reset command must not run ap-pg undo when /usr/local/bin/ont exists")
+            self.assertEqual((var_ont / "v2" / "backend.json").read_text(encoding="utf-8"), '{"live":true}\n')
+
+            # Bare host before step 9 (ont absent): reset line runs ap-pg undo and removes backend.json.
+            fake_ont.unlink()
+            cp_bare = subprocess.run(["bash", "-c", reset_sub], env=reset_env, capture_output=True, text=True, check=False)
+            self.assertEqual(cp_bare.returncode, 0, cp_bare.stderr)
+            self.assertIn("scripts/ap-pg undo --remove-data --confirm", reset_log.read_text(encoding="utf-8"))
+            self.assertFalse((var_ont / "v2" / "backend.json").exists())
+
+        for label, block in (("Steps 1-5", b1), ("Steps 6-8", b2), ("Steps 9-14", b3), ("Reset line", reset_cmd)):
             syn = subprocess.run(["bash", "-n"], input=block, capture_output=True, text=True, check=False)
             self.assertEqual(syn.returncode, 0, f"{label} bash -n failed: {syn.stderr}")
 

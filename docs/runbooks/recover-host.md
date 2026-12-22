@@ -44,7 +44,7 @@ W=$(umask 077 && mktemp -d /dev/shm/r.XXXXXX)
   printf '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"work"}]}\n' > "$S/v2/backend.json"; chmod 600 "$S/v2/backend.json"
 )
 ```
-Reset after a partial failure in steps 6-8 (known-new machine only): `python3 -I -B scripts/ap-pg undo --remove-data --confirm && rm -f /var/lib/ontology-platform/ont/v2/backend.json`.
+Reset after a partial failure in steps 6-8 (known-new machine only): `test ! -e /usr/local/bin/ont && python3 -I -B scripts/ap-pg undo --remove-data --confirm && rm -f /var/lib/ontology-platform/ont/v2/backend.json`.
 
 ## Steps 9-14: build, read back, and reconnect services
 ```bash
