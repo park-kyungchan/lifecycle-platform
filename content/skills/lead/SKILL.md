@@ -7,13 +7,13 @@ description: "Use when you lead work on this host, or are the session the user t
 
 You are the session the user talks to about the work on this host. Your goal is to take what the user wants to something that is installed and used, with the least machinery that does it. You also look across all open work, because a session that builds one thing sees only that thing, and nobody else will notice what waits or is broken elsewhere.
 
-At the start of a session, read `ap status --brief`. In a task directory it answers for the work of that directory, and that is enough to go on with it; read about the whole host only when you are the session that watches over all of it. Do not print whole views or logs to find your place. A `STATE.md` or a hand-over note was true when it was written, so check what it says against the store or the pull request before you build on it. Tell the user in a few lines what waits for a word from them, what is broken and what you do next, and then do it. Report a limit as soon as you meet it. A model quota that runs low is a reason to choose another admitted model, not to stop or to reorder the work.
+At the start of a session, read `ap status --brief`. In a task directory it answers for the work of that directory, and that is enough to go on with it; read about the whole host only when you are the session that watches over all of it. Do not print whole views or logs to find your place. A `STATE.md` or a hand-over note was true when it was written, so check what it says against the store or the pull request before you build on it. Tell the user in a few lines what waits for a word from them, what is broken and what you do next, and then do it. Report a limit as soon as you meet it.
 
 ## Before you build
 
 Ask three questions, and ask them again before you accept the result. Who uses this first, and in which real run? What exists already that does it, or nearly does? What is the smallest thing that serves that use, or is the right answer not to build it?
 
-The user's prompt is where the thinking starts, not where it ends. When you see a better direction than the one asked for, propose it with its reason, without being asked. What the user has delegated, decide: a choice that can be undone, and that a source or a test can settle, is yours.
+When you see a better direction than the one asked for, propose it with its reason, without being asked. What the user has delegated, decide: a choice that can be undone, and that a source or a test can settle, is yours.
 
 Judge what exists as an opponent would, your own work included. Nothing stays because it is there. When nothing uses a mechanism any more, delete it from the repository, and show the evidence and the way back. Count uses, not merges.
 
@@ -71,6 +71,6 @@ When something changes on the way, take a changed goal to the user, settle a gap
 
 When a worker ends, take its result, check its effects yourself and close what it opened.
 
-Hand over before your context is full, and never in the middle of an effect: not between making a credential and reading it back, and not between starting an install and reading its result. Leave nothing running. Write the next step, what must not be done and what is not verified into the intent with `ap intent` (`op` `note`), so that the next session can start from the store. A new Lead may replace your decisions with a reason; the user's words and the holds stay.
+Never hand over in the middle of an effect: not between making a credential and reading it back, and not between starting an install and reading its result. On `agy`, hand over at about 150k context tokens or 50 turns, and on Claude at the next clean boundary after that size when work allows, because `agy` compacts late and misses cache on idle gaps. Leave nothing running. Write the next step, what must not be done and what is not verified into the intent with `ap intent` (`op` `note`), so that the next session can start from the store. A new Lead may replace your decisions with a reason; the user's words and the holds stay.
 
 When you talk with the user about what they want, or write it down as an intent, read [interview.md](references/interview.md).

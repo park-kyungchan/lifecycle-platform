@@ -3,9 +3,8 @@
 //! through `System`; the lock is the only file it holds, `<state>` the only directory it writes,
 //! except that a request with `checkouts` may fast-forward those checkouts and an install writes the
 //! unit files of `deploy/` under `AP_UNIT_DIR` (`specs/ap/deliver.md` R48 to R51) and the two batch runners of `scripts/` under `AP_INSTALL_DIR` (R77 to R79). With the member `etc`
-//! it also runs the installer of the operations repository's clone at its accepted tip (R53 to R57),
-//! which alone writes the host's configuration files; an `etc` that names the delivered repository
-//! itself runs `host/scripts/install-etc.sh` of its clone at the tip T (R71 to R74).
+//! (which names the delivered repository itself, R53 and R71 to R74) it also runs
+//! `host/scripts/install-etc.sh` of its clone at the tip T.
 mod release;
 
 use crate::host::{Host, LIMIT, System, args, complete_id, digest, id, ont, refused};
@@ -24,7 +23,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud ci_gate ci_override";
+const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud ci_gate";
 const DEFAULT_CI_REPO: &str = "park-kyungchan/lifecycle-platform";
 const DEFAULT_CI_CHECK: &str = "rust";
 const DEFAULT_CI_APP_ID: u64 = 15368;
@@ -36,7 +35,6 @@ const DEPLOY_STATE: &str = "deploy-state.json";
 /// The last `etc.tip` a same-repository call recorded, under `<state>` (R72).
 const ETC_TIP: &str = "etc.tip";
 const SCHEMA: &str = "ontology/work.schema.json";
-const MAIN: &str = "+refs/heads/main:refs/remotes/origin/main";
 const CLIENT: [&str; 4] = ["action", "apply", "--client", "ap-deliver"];
 const FREE_MIB: u64 = 10_240;
 /// The room an install needs that only copies files: the kept copies and the staged ones.
@@ -187,11 +185,6 @@ struct Call<'a> {
     /// with its own defaults on every call (R37).
     ont_dir: String,
     ont_state: String,
-    /// With `etc`: the clone of the operations repository, `<state>/<etc name>` (R53); the
-    /// repository's own clone when `etc` names the delivered repository (R71).
-    etc: Option<String>,
-    /// `etc` names the delivered repository itself (R71).
-    etc_same: bool,
     /// With `pc`: the PC checks account target (R60).
     pc: Option<RemoteTarget>,
     /// With `pc_stage`: the PC stage account target (R60).
@@ -214,8 +207,6 @@ struct Call<'a> {
     install_lock: String,
     /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh`.
     lib_dir: String,
-    /// Validated single-use `owner_word` id for `ci_override` (E-1: attached ONLY to `deliver_pair` `TARGET`).
-    ci_override_word: Option<Value>,
     /// The build lock's file under a record lock, once the call is to build: checks on this host give way (R26).
     build_wanted: Option<File>,
     /// Pre-build lock/coalescing wait seconds measured in `room()`; `None` if unreached.
@@ -357,14 +348,6 @@ fn valid_ci_check_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
-/// Safe native key characters for `ci_override` (`owner_word` native key).
-fn valid_ci_override_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 512
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
-}
 /// Effective CI-gate policy `(required_check, app_id)` for a delivery request (E-2).
 fn effective_ci_policy(r: &Value) -> Option<(String, u64)> {
     if r["repository"]
@@ -421,14 +404,11 @@ fn check(r: &Value) -> Result<(), String> {
     let own = named_by(&r["repository"], part).map_or("", |(_, n)| n);
     // The member `engine` is read no more (R14): any object is accepted and ignored.
     let engine = r.get("engine").is_none_or(Value::is_object);
-    // The operations repository's clone lies beside the repository's and the marker (R53); an `etc`
-    // whose `owner/name` is the request's own is the delivered repository itself (R71).
+    // The member `etc` must name the delivered repository itself (R53, R71).
     let etc = r.get("etc").is_none_or(|e| {
         let members = e.as_object().is_some_and(|o| o.len() == 2);
-        let name = named_by(&e["repository"], part).map(|(_, n)| n);
-        let same = e["repository"].as_str().is_some() && e["repository"] == r["repository"];
-        let free = |n: &str| same || (n != own && n != MARKER);
-        members && url_of(&e["url"]) && name.is_some_and(free)
+        let same = named && e["repository"] == r["repository"];
+        members && url_of(&e["url"]) && same
     });
     let is_default_ci_repo = r["repository"]
         .as_str()
@@ -452,15 +432,10 @@ fn check(r: &Value) -> Result<(), String> {
         // E-2: refuse explicit weakening of default repo policy.
         !is_default_ci_repo || (check_name == DEFAULT_CI_CHECK && app_id == DEFAULT_CI_APP_ID)
     });
-    // Three forms: a Lead's install, a Lead's rollback (no `past`), the timer's (none of the five).
-    let lead = ["by", "reason", "past", "rollback", "ci_override"]
+    // Three forms: a Lead's install, a Lead's rollback (no `past`), the timer's (none of the four).
+    let lead = ["by", "reason", "past", "rollback"]
         .iter()
         .any(|k| o.contains_key(*k));
-    let ci_override_ok = r.get("ci_override").is_none_or(|v| {
-        !o.contains_key("rollback")
-            && v.as_str().is_some_and(valid_ci_override_key)
-            && effective_ci_policy(r).is_some()
-    });
     let checks = [
         ("repository", named),
         ("url", url),
@@ -472,10 +447,7 @@ fn check(r: &Value) -> Result<(), String> {
                 .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 900)),
         ),
         ("rollback", r.get("rollback").is_none_or(|v| *v == true)),
-        // Validate `ci_gate` and `ci_override` before Lead fields so E-5 always reports
-        // `field: "ci_override"` on unconfigured repos even without `by`/`reason`.
         ("ci_gate", ci_gate_ok),
-        ("ci_override", ci_override_ok),
         ("by", !lead || text("by", 200).is_some()),
         ("reason", !lead || text("reason", 400).is_some()),
         (
@@ -1237,13 +1209,8 @@ fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[impl AsRef<
             (argv, c.clone.clone(), c.env.clone())
         }
         "etc" => {
-            let clone = c.etc.clone().unwrap_or_default();
-            let script = if c.etc_same {
-                format!("{clone}/host/scripts/install-etc.sh")
-            } else {
-                format!("{clone}/scripts/install-etc.sh")
-            };
-            (args(&["bash", &script]), clone, c.env.clone())
+            let script = format!("{}/host/scripts/install-etc.sh", c.clone);
+            (args(&["bash", &script]), c.clone.clone(), c.env.clone())
         }
         _ => {
             let script = if kind == "ap" {
@@ -2415,8 +2382,8 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     )?;
     c.step6_commits = step6_commits;
     c.step6_reviews = step6_reviews;
-    // Step 6.5: post-merge CI truth gate (`specs/ap/deliver.md` R82, R83, R85).
-    ci_gate_step(s, c, repository, &tip, &target)?;
+    // Step 6.5: post-merge CI truth gate (`specs/ap/deliver.md` R82, R83).
+    ci_gate_step(s, c, repository, &tip)?;
     let pin = pin.unwrap_or_default();
     if c.r.get("by").is_none() {
         limits(s, c, &target, Some(&tip))?;
@@ -2603,16 +2570,9 @@ fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) -> CiGateVe
     }
 }
 
-/// Step 6.5: the fail-closed CI gate (`specs/ap/deliver.md` R82, R83, R85). The train lands a commit
+/// Step 6.5: the fail-closed CI gate (`specs/ap/deliver.md` R82, R83). The train lands a commit
 /// only after its check passed and records that in `merge`; GitHub is asked for any other tip.
-fn ci_gate_step(
-    s: &mut impl System,
-    c: &mut Call,
-    repository: &str,
-    tip: &str,
-    target: &Value,
-) -> Step<()> {
-    c.ci_override_word = None;
+fn ci_gate_step(s: &mut impl System, c: &mut Call, repository: &str, tip: &str) -> Step<()> {
     // The record speaks for the train's own check only, so another configured check asks GitHub.
     let train_check = (DEFAULT_CI_CHECK.to_owned(), DEFAULT_CI_APP_ID);
     if effective_ci_policy(c.r) == Some(train_check)
@@ -2644,7 +2604,6 @@ fn ci_gate_step(
             required_check,
             app_id,
         } => {
-            // E-5: CI passed; do not consume `owner_word` even if `ci_override` was supplied.
             c.rec["ci_gate"] = json!({
                 "state": "passed",
                 "source": "github",
@@ -2653,7 +2612,6 @@ fn ci_gate_step(
                 "required_check": required_check,
                 "app_id": app_id
             });
-            c.ci_override_word = None;
             return Ok(());
         }
         CiGateVerdict::Pending {
@@ -2695,77 +2653,13 @@ fn ci_gate_step(
             app_id,
         ),
     };
-    let Some(override_key) = c.r.get("ci_override").and_then(Value::as_str) else {
-        c.rec["ci_gate"] = json!({
-            "state": state,
-            "check_run_id": check_run_id,
-            "required_check": required_check,
-            "app_id": app_id
-        });
-        return Err(No(code, detail));
-    };
-    let owner_word_id = id("owner_word", override_key);
-    let word = crate::review::fields(
-        s,
-        c.r,
-        &owner_word_id,
-        "deliver_ci_override_invalid",
-        "owner_word",
-    )
-    .map_err(|_| {
-        No(
-            "deliver_ci_override_invalid",
-            json!({"why": "missing_or_unreadable", "owner_word": override_key}),
-        )
-    })?;
-    if word["status"].as_str() != Some("granted") {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "status_not_granted", "owner_word": override_key}),
-        ));
-    }
-    if word["act_class"].as_str() != Some("host_install") {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "act_class_mismatch", "owner_word": override_key}),
-        ));
-    }
-    if word["artifact"] != *target {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "artifact_mismatch", "owner_word": override_key}),
-        ));
-    }
-    let expected_target = format!("ci_override:{repository}@{tip}");
-    if word["target"].as_str() != Some(expected_target.as_str()) {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "target_mismatch", "owner_word": override_key, "expected": expected_target}),
-        ));
-    }
-    let (prior, _) =
-        search(s, c, "install", &[("owner_word", owner_word_id.clone())]).map_err(|_| {
-            No(
-                "deliver_ci_override_invalid",
-                json!({"why": "store_unreadable", "owner_word": override_key}),
-            )
-        })?;
-    if !prior.is_empty() {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "already_used", "owner_word": override_key}),
-        ));
-    }
-    // E-5: record the overridden CI state and check_run_id in `last.json`.
     c.rec["ci_gate"] = json!({
-        "state": "overridden",
-        "overridden_state": state,
+        "state": state,
         "check_run_id": check_run_id,
-        "owner_word": override_key,
-        "target": expected_target
+        "required_check": required_check,
+        "app_id": app_id
     });
-    c.ci_override_word = Some(owner_word_id);
-    Ok(())
+    Err(No(code, detail))
 }
 /// The engine of a commit of the clone (R66): the Git tree id of its `engine/`, read from the clone's
 /// objects only (`git ls-tree <commit> -- engine`). Any other entry of the commit is not read: a file of an
@@ -2880,10 +2774,6 @@ fn deliver_pair(
     let past = strs(&c.r["past"]);
     if !past.is_empty() {
         p["past"] = json!(past.join(" "));
-    }
-    // E-1: attach `ci_override` owner_word ONLY to `deliver_pair` (`TARGET`), never `engine_install`.
-    if let Some(word) = &c.ci_override_word {
-        p["owner_word"] = word.clone();
     }
     start(
         s,
@@ -5106,99 +4996,11 @@ fn forward(s: &mut impl System, path: &str) -> Value {
     let result = steps(s, path, &mut from, &mut to);
     json!({"path": path, "from": from, "to": to, "result": result})
 }
-/// The configuration files (`specs/ap/deliver.md` R53 to R57): the clone of the operations repository
-/// at its fetched tip E, the merges after its `HEAD` F judged by the rule of step 6, the checkout of E,
-/// then its installer `scripts/install-etc.sh`: `check`, and unless that answered the host at an E
-/// already checked out, `install` and `check` again. The record's member `etc`; it changes nothing
-/// else of the record, the pair or the store.
+/// The configuration files (`specs/ap/deliver.md` R53 to R57, R71 to R74): E is the tip T of this
+/// call, F the last `etc.tip` recorded (`<state>/etc.tip`), using the repository's own clone with
+/// no second clone, fetch or judgement of its own (T's chain was judged); the clone is checked out
+/// at T when its `HEAD` is not T, then `host/scripts/install-etc.sh` runs as R56 says.
 fn configuration(s: &mut impl System, c: &mut Call) -> Value {
-    if c.etc_same {
-        return same_repository(s, c);
-    }
-    let e = &c.r["etc"];
-    let repository = e["repository"].as_str().unwrap_or_default().to_owned();
-    let url = e["url"].as_str().unwrap_or_default().to_owned();
-    let clone = c.etc.clone().unwrap_or_default();
-    let mut out = json!({"repository": repository, "from": null, "tip": null,
-        "result": "fetch_failed", "code": null, "detail": null});
-    let commit = |o: Option<String>| o.map(|t| t.trim().to_owned()).filter(|t| hex40(t));
-    if run(s, "git", args(&["init", "--quiet", &clone]), 30_000).is_none() {
-        return out;
-    }
-    let from = commit(git_at(
-        s,
-        &clone,
-        &["rev-parse", "--verify", "HEAD^{commit}"],
-    ));
-    out["from"] = json!(from);
-    let fetched = git_at(s, &clone, &["config", "remote.origin.url", &url]).is_some()
-        && git_at(s, &clone, &["config", "remote.origin.fetch", MAIN]).is_some()
-        && git_at(
-            s,
-            &clone,
-            &["fetch", "--quiet", "--no-tags", "origin", MAIN],
-        )
-        .is_some();
-    let read = || ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"];
-    let tip = if fetched {
-        commit(git_at(s, &clone, &read()))
-    } else {
-        None
-    };
-    let Some(tip) = tip else {
-        return out;
-    };
-    out["tip"] = json!(tip);
-    // The merges after F up to E, or E alone from its first parent for a new clone.
-    if from.as_deref() != Some(tip.as_str()) {
-        let base = match &from {
-            Some(f) => Ok(f.clone()),
-            None => {
-                let line = git_at(s, &clone, &["rev-list", "--parents", "-n", "1", &tip]);
-                let Some(line) = line else {
-                    return out;
-                };
-                let words: Vec<&str> = line.split_whitespace().collect();
-                match words.get(1) {
-                    Some(parent) => Ok((*parent).to_owned()),
-                    None => Err(No(
-                        "not_accepted",
-                        json!({"commit": tip, "why": "not_a_merge"}),
-                    )),
-                }
-            }
-        };
-        let chain = Chain {
-            clone: &clone,
-            repository: &repository,
-            past: vec![],
-            code: "not_accepted",
-        };
-        match base.and_then(|b| accepted(s, c, &chain, &b, &tip, None, None)) {
-            Ok(_) => {}
-            Err(No("store_unreadable", _)) => {
-                (out["result"], out["code"]) = (json!("failed"), json!("store_unreadable"));
-                return out;
-            }
-            Err(No(_, detail)) => {
-                (out["result"], out["detail"]) = (json!("not_accepted"), detail);
-                return out;
-            }
-        }
-    }
-    // No program of the clone runs before its tree is at E (R47).
-    if !checkout(s, &clone, &tip) {
-        return out;
-    }
-    let (result, code) = programs(s, c, from.as_deref(), &tip);
-    (out["result"], out["code"]) = (json!(result), code);
-    out
-}
-/// The configuration step of an `etc` that names the delivered repository (R71 to R74): E is the tip T
-/// of this call, F the last `etc.tip` a same-repository call recorded (`<state>/etc.tip`), no clone
-/// but the repository's own, no fetch and no judgement of its own (T's chain was judged); the clone is
-/// checked out at T when its `HEAD` is not T, then `host/scripts/install-etc.sh` runs as R56 says.
-fn same_repository(s: &mut impl System, c: &mut Call) -> Value {
     let file = format!("{}/{ETC_TIP}", c.state);
     let from = std::fs::read_to_string(&file)
         .ok()
@@ -7060,291 +6862,28 @@ fn sanitize_pass_str(s: &str, max_bytes: usize) -> String {
     truncate_utf8(&cleaned, max_bytes)
 }
 
-fn allow_invalid_field(field: &str) -> &'static str {
-    match field {
-        "repository" => "repository",
-        "url" => "url",
-        "state" => "state",
-        "build_lock" => "build_lock",
-        "build_wait_seconds" => "build_wait_seconds",
-        "engine" => "engine",
-        "etc" => "etc",
-        "checkouts" => "checkouts",
-        "by" => "by",
-        "reason" => "reason",
-        "past" => "past",
-        "rollback" => "rollback",
-        "pc" => "pc",
-        "pc.host" => "pc.host",
-        "pc.ssh" => "pc.ssh",
-        "pc.bin" => "pc.bin",
-        "pc_stage" => "pc_stage",
-        "pc_stage.host" => "pc_stage.host",
-        "pc_stage.ssh" => "pc_stage.ssh",
-        "pc_stage.bin" => "pc_stage.bin",
-        "cloud" => "cloud",
-        "cloud.host" => "cloud.host",
-        "cloud.ssh" => "cloud.ssh",
-        "cloud.bin" => "cloud.bin",
-        "ci_gate" => "ci_gate",
-        "ci_override" => "ci_override",
-        "args" => "args",
-        "stdin" => "stdin",
-        _ => "field_invalid",
-    }
-}
-
-fn allow_why(why: &str) -> &'static str {
-    match why {
-        "not_on_chain" => "not_on_chain",
-        "not_a_merge" => "not_a_merge",
-        "tree_differs" => "tree_differs",
-        "no_accepting_review" => "no_accepting_review",
-        "no_checked_merge" => "no_checked_merge",
-        "report_missing" => "report_missing",
-        "report_differs" => "report_differs",
-        "no engine/" => "no_engine",
-        "plan_not_accepted" => "plan_not_accepted",
-        "gh_error" => "gh_error",
-        "gh_exit" => "gh_exit",
-        "invalid_json" => "invalid_json",
-        "missing_check_runs" => "missing_check_runs",
-        "truncated_check_runs" => "truncated_check_runs",
-        "invalid_check_run_id" => "invalid_check_run_id",
-        "no_matching_check_run" => "no_matching_check_run",
-        "missing_or_unreadable" => "missing_or_unreadable",
-        "status_not_granted" => "status_not_granted",
-        "act_class_mismatch" => "act_class_mismatch",
-        "artifact_mismatch" => "artifact_mismatch",
-        "target_mismatch" => "target_mismatch",
-        "already_used" => "already_used",
-        "run" => "run",
-        "artifact" => "artifact",
-        "digest" => "digest",
-        "archive" => "archive",
-        "manifest" => "manifest",
-        "version" => "version",
-        "store_unreadable" => "store_unreadable",
-        _ => "",
-    }
-}
-
-fn allow_pg_ddl_domain(domain: &str) -> Option<&'static str> {
-    match domain {
-        "work" => Some("work"),
-        "corpus" => Some("corpus"),
-        _ => None,
-    }
-}
-
-fn allow_pg_ddl_step(step: &str) -> Option<&'static str> {
-    match step {
-        "discover-domains" => Some("discover-domains"),
-        "dump-domain" => Some("dump-domain"),
-        "dump-domain-json" => Some("dump-domain-json"),
-        "verify-dump" => Some("verify-dump"),
-        "verify-dump-json" => Some("verify-dump-json"),
-        "reconcile-indexes" => Some("reconcile-indexes"),
-        "rollback-readback" => Some("rollback-readback"),
-        "rollback-readback-json" => Some("rollback-readback-json"),
-        "refresh-ddl" => Some("refresh-ddl"),
-        "refresh-ddl-json" => Some("refresh-ddl-json"),
-        "post-check-ddl" => Some("post-check-ddl"),
-        "post-check-ddl-json" => Some("post-check-ddl-json"),
-        "corpus-capability-missing" => Some("corpus-capability-missing"),
-        "corpus-probe" => Some("corpus-probe"),
-        "corpus-tree-mismatch" => Some("corpus-tree-mismatch"),
-        "check-ddl" => Some("check-ddl"),
-        "check-ddl-json" => Some("check-ddl-json"),
-        "corpus-recheck-ddl" => Some("corpus-recheck-ddl"),
-        "corpus-recheck-ddl-json" => Some("corpus-recheck-ddl-json"),
-        "corpus-pack-version-mismatch" => Some("corpus-pack-version-mismatch"),
-        "check-ddl-missing-version-metadata" => Some("check-ddl-missing-version-metadata"),
-        "rollback-resume-pack-upgrade" => Some("rollback-resume-pack-upgrade"),
-        "rollback-resume" => Some("rollback-resume"),
-        "pack-upgrade-rollback" => Some("pack-upgrade-rollback"),
-        _ => None,
-    }
-}
-
-fn allow_pg_ddl_why(why: &str) -> Option<&'static str> {
-    match why {
-        "unknown_backend" => Some("unknown_backend"),
-        "spawn_failed" => Some("spawn_failed"),
-        _ => None,
-    }
+fn known_invalid_field(field: &str) -> bool {
+    matches!(field, "args" | "stdin")
+        || MEMBERS.split(' ').any(|m| m == field)
+        || field.split_once('.').is_some_and(|(m, k)| {
+            matches!(m, "pc" | "pc_stage" | "cloud") && matches!(k, "host" | "ssh" | "bin")
+        })
 }
 
 fn pg_ddl_failure_detail(rec: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(detail) = rec["detail"].as_object() {
-        if let Some(step) = detail
-            .get("step")
-            .and_then(Value::as_str)
-            .and_then(allow_pg_ddl_step)
-        {
-            parts.push(format!("step={step}"));
-        }
-        if let Some(domain) = detail
-            .get("domain")
-            .and_then(Value::as_str)
-            .and_then(allow_pg_ddl_domain)
-        {
-            parts.push(format!("domain={domain}"));
-        }
-        if let Some(why) = detail
-            .get("why")
-            .and_then(Value::as_str)
-            .and_then(allow_pg_ddl_why)
-        {
-            parts.push(format!("why={why}"));
+        for key in ["step", "domain", "why"] {
+            if let Some(val) = detail
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("{key}={val}"));
+            }
         }
     }
     parts.join(",")
-}
-
-fn allow_installer_name(name: &str) -> &'static str {
-    match name {
-        "ap" => "ap",
-        "ap-backup" => "ap-backup",
-        "content" => "content",
-        "content-backup" => "content-backup",
-        "ap-rollback" => "ap-rollback",
-        "content-rollback" => "content-rollback",
-        "ont" => "ont",
-        "ont-rollback" => "ont-rollback",
-        "migrate" => "migrate",
-        "etc-check" => "etc-check",
-        "etc" => "etc",
-        _ => "unknown",
-    }
-}
-
-fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
-    const ALLOWED: &[&str] = &[
-        // deliver.rs & end states
-        "installed",
-        "current",
-        "ddl_activated",
-        "not_started",
-        "failed_restored",
-        "failed",
-        "unrecorded",
-        "refused",
-        "same",
-        "differs",
-        "dead_call",
-        "invalid_input",
-        "busy",
-        "attempt_running",
-        "fetch_failed",
-        "pair_differs",
-        "engine_differs",
-        "schema_differs",
-        "engine_missing",
-        "not_accepted",
-        "deliver_ci_pending",
-        "deliver_ci_failed",
-        "deliver_ci_unverified",
-        "deliver_ci_override_invalid",
-        "release_differs",
-        "past_not_on_chain",
-        "suppressed",
-        "held_by_rollback",
-        "attempt_exists",
-        "attempts_exhausted",
-        "disk_low",
-        "build_busy",
-        "store_refused",
-        "store_unreadable",
-        "nothing_to_roll_back",
-        "schema_install_failed",
-        "migrate_failed",
-        "roles_install_failed",
-        "pg_ddl_failed",
-        "pg_pack_version_downgrade",
-        "units_failed",
-        "units_host_differs",
-        "content_refused",
-        "content_failed_restored",
-        "engine_refused",
-        // scripts/install-ap.sh
-        "install_lock_unavailable",
-        "install_busy",
-        "install_dir_unusable",
-        "backup_dir_unusable",
-        "build_dir_unsafe",
-        "build_dir_unusable",
-        "install_requires_expected_commit",
-        "invalid_expected_commit",
-        "missing_cargo_target_dir",
-        "cargo_target_dir_not_absolute",
-        "cargo_target_dir_inside_repo",
-        "origin_main_unavailable",
-        "expected_not_origin_main",
-        "worktree_add_failed",
-        "build_failed",
-        "built_binary_missing",
-        "installed_sha_unavailable",
-        "backup_failed",
-        "install_failed",
-        "staged_version_mismatch",
-        "invalid_file",
-        "file_digest_differs",
-        "install_move_failed",
-        "installed_version_mismatch_restored",
-        "restore_failed",
-        "rollback_requires_before_file",
-        "rollback_source_missing",
-        "rollback_invalid_before_file",
-        "rollback_backup_hash_mismatch",
-        "rollback_install_failed",
-        "rollback_move_failed",
-        "unknown_mode",
-        "check_takes_no_arguments",
-        // host/scripts/install-etc.sh
-        "etc_root_invalid",
-        "target_not_regular",
-        "record_invalid",
-        "repository_invalid",
-        "tree_differs",
-        "commit_unknown",
-        "not_forward",
-        "history_unreadable",
-        "kept_exists",
-        "kept_failed",
-        "kept_unreadable",
-        "kept_invalid",
-        "kept_changed",
-        "staged_changed",
-        "readback_failed",
-        "verify_failed",
-        "guard_failed",
-        "model_list_requires_owner_request",
-        "qualification_requires_eval_run",
-        "missing_owner_request",
-        "source_missing",
-        "target_changed",
-        "usage",
-    ];
-    let is_numeric_exit = |p: &str| {
-        code.strip_prefix(p)
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    if ALLOWED.contains(&code)
-        || is_numeric_exit("etc_exit_")
-        || is_numeric_exit("engine_exit_")
-        || is_numeric_exit("migrate_exit_")
-        || is_numeric_exit("content_exit_")
-        || is_numeric_exit("installer_exit_")
-        || is_numeric_exit("exit_")
-    {
-        return code.to_owned();
-    }
-    match exit {
-        Some(n) => format!("installer_exit_{n}"),
-        None => "installer_failed".to_owned(),
-    }
 }
 
 fn checkout_member_name(path: &str) -> String {
@@ -7415,11 +6954,7 @@ fn format_pass_line(invocation: &str, mut members: Vec<PassMember>) -> String {
     line
 }
 
-fn collect_pass_members_with_verdicts(
-    rec: &Value,
-    is_rollback: bool,
-    spoke_verdicts: &HashMap<&'static str, (&'static str, String)>,
-) -> Vec<PassMember> {
+fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
     let mut members = Vec::new();
     let end = rec["end"].as_str().unwrap_or("unknown");
     let code = rec["code"].as_str().unwrap_or("");
@@ -7435,7 +6970,7 @@ fn collect_pass_members_with_verdicts(
     let (deliver_result, deliver_reason, deliver_detail) = if outcome_failed || end == "failed" {
         (
             "failed",
-            allow_installer_code(if code.is_empty() { end } else { code }, None),
+            if code.is_empty() { end } else { code }.to_owned(),
             String::new(),
         )
     } else if matches!(end, "installed" | "current" | "ddl_activated") {
@@ -7444,14 +6979,15 @@ fn collect_pass_members_with_verdicts(
         ("skipped", code.to_owned(), String::new())
     } else if end == "refused" && code == "invalid_input" {
         let field = rec["detail"]["field"].as_str().unwrap_or("");
-        (
-            "failed",
-            "invalid_input".to_owned(),
-            allow_invalid_field(field).to_owned(),
-        )
+        let detail = if known_invalid_field(field) {
+            field
+        } else {
+            "field_invalid"
+        };
+        ("failed", "invalid_input".to_owned(), detail.to_owned())
     } else {
-        let reason = allow_installer_code(if code.is_empty() { end } else { code }, None);
-        let detail = allow_why(rec["detail"]["why"].as_str().unwrap_or("")).to_owned();
+        let reason = if code.is_empty() { end } else { code }.to_owned();
+        let detail = rec["detail"]["why"].as_str().unwrap_or("").to_owned();
         ("failed", reason, detail)
     };
     members.push(PassMember {
@@ -7462,16 +6998,21 @@ fn collect_pass_members_with_verdicts(
     });
 
     if let Some(installers) = rec["installers"].as_array() {
-        let mut by_name: Vec<(&'static str, bool, String, usize)> = Vec::new();
+        let mut by_name: Vec<(&str, bool, String, usize)> = Vec::new();
         for row in installers {
-            let name = allow_installer_name(row["name"].as_str().unwrap_or(""));
+            let raw_name = row["name"].as_str().unwrap_or("");
+            let name = if raw_name.is_empty() {
+                "unknown"
+            } else {
+                raw_name
+            };
             let exit = row["exit"].as_i64();
             let icode = row["code"].as_str().unwrap_or("");
             let row_failed = !matches!((name, exit), (_, Some(0)) | ("etc-check", Some(1)));
             let row_reason = if !row_failed {
                 "ok".to_owned()
             } else if !icode.is_empty() {
-                allow_installer_code(icode, exit)
+                icode.to_owned()
             } else if let Some(n) = exit {
                 format!("exit_{n}")
             } else {
@@ -7693,26 +7234,16 @@ fn collect_pass_members_with_verdicts(
                 .and_then(Value::as_str)
                 .unwrap_or("failed");
             let ecode = obj.get("code").and_then(Value::as_str).unwrap_or("");
-            let why = allow_why(
-                obj.get("detail")
-                    .and_then(|d| d.get("why"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
+            let why = obj
+                .get("detail")
+                .and_then(|d| d.get("why"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let (mr, rc) = if matches!(res, "same" | "installed") {
                 ("ok", res.to_owned())
             } else {
-                let etc_exit = rec["installers"].as_array().and_then(|rows| {
-                    rows.iter()
-                        .find(|r| {
-                            matches!(r["name"].as_str(), Some("etc" | "etc-check"))
-                                && r["code"].as_str() == Some(ecode)
-                                && !ecode.is_empty()
-                        })
-                        .and_then(|r| r["exit"].as_i64())
-                });
                 let raw = if ecode.is_empty() { res } else { ecode };
-                ("failed", allow_installer_code(raw, etc_exit))
+                ("failed", raw.to_owned())
             };
             members.push(PassMember {
                 member: "etc".to_owned(),
@@ -7845,30 +7376,25 @@ fn collect_pass_members_with_verdicts(
     for spoke in ["pc", "pc_stage", "cloud"] {
         if let Some(val) = rec.get(spoke) {
             if let Some(obj) = val.as_object() {
-                if let Some((mr, rc)) = spoke_verdicts.get(spoke) {
-                    members.push(PassMember {
-                        member: format!("spoke:{spoke}"),
-                        member_result: mr,
-                        reason_code: rc.clone(),
-                        detail: String::new(),
-                    });
-                } else {
-                    let res = obj
-                        .get("result")
-                        .and_then(Value::as_str)
-                        .unwrap_or("failed");
-                    let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
-                    let (class, slo_hours) = default_spoke_policy(spoke);
-                    let mut entry = SpokeStateEntry::default();
-                    let (mr, rc) =
-                        evaluate_spoke_pass(res, scode, class, slo_hours, &mut entry, 0, "");
-                    members.push(PassMember {
-                        member: format!("spoke:{spoke}"),
-                        member_result: mr,
-                        reason_code: rc,
-                        detail: String::new(),
-                    });
-                }
+                let res = obj
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed");
+                let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
+                let reason = if scode.is_empty() { res } else { scode };
+                let mr = match res {
+                    "installed" | "same" => "ok",
+                    "held" => "skipped",
+                    "suppressed" if scode == "attempt_exists" => "skipped",
+                    "unreachable" => "expected_offline",
+                    _ => "failed",
+                };
+                members.push(PassMember {
+                    member: format!("spoke:{spoke}"),
+                    member_result: mr,
+                    reason_code: reason.to_owned(),
+                    detail: String::new(),
+                });
             } else {
                 members.push(PassMember {
                     member: format!("spoke:{spoke}"),
@@ -7883,302 +7409,9 @@ fn collect_pass_members_with_verdicts(
     members
 }
 
-/// Durable per-spoke availability tracking persisted atomically at `<state>/spoke-state.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SpokeStateEntry {
-    pub offline_since_epoch: Option<u64>,
-    pub last_seen_ok_at: Option<String>,
-}
-
-const SPOKE_STATE_FILE: &str = "spoke-state.json";
-
-fn default_spoke_policy(spoke: &str) -> (crate::check::AvailabilityClass, u64) {
-    match spoke {
-        "pc" | "pc_stage" => (
-            crate::check::AvailabilityClass::Intermittent,
-            crate::check::DEFAULT_STALENESS_SLO_HOURS,
-        ),
-        "cloud" => (
-            crate::check::AvailabilityClass::OnDemand,
-            crate::check::DEFAULT_STALENESS_SLO_HOURS,
-        ),
-        _ => (crate::check::AvailabilityClass::AlwaysOn, 0),
-    }
-}
-
-/// Resolves `(availability_class, staleness_slo_hours)` for a spoke from optional host policy JSON.
-pub fn spoke_policy_for(
-    policy: Option<&Value>,
-    spoke: &str,
-) -> (crate::check::AvailabilityClass, u64) {
-    let host_key = match spoke {
-        "pc" | "pc_stage" => "pc",
-        "cloud" => "cloud",
-        _ => return (crate::check::AvailabilityClass::AlwaysOn, 0),
-    };
-    if let Some(pol) = policy
-        && let Ok(avail) = crate::check::host_availability(pol, host_key)
-    {
-        return avail;
-    }
-    default_spoke_policy(spoke)
-}
-
-/// Classifies one spoke pass result and updates its durable `SpokeStateEntry`.
-///
-/// - `unreachable` (`res == "unreachable"` or `pc_unreachable`/`cloud_unreachable`) tracks
-///   offline duration.
-/// - `installed` / `same`: clears `offline_since_epoch`, sets `last_seen_ok_at`, returns `("ok", code)`.
-/// - `held`: preserves `offline_since_epoch`, returns `("skipped", code)`.
-/// - `suppressed` (`attempt_exists`): post-probe; clears `offline_since_epoch`, returns `("skipped", code)`.
-/// - Other `suppressed` codes: post-probe; clear `offline_since_epoch`, return `("failed", code)`.
-/// - `engine_unreadable`: pre-probe local outcome; preserves `offline_since_epoch`, returns `("failed", code)`.
-/// - Post-probe non-unreachable failures (e.g. `not_accepted`, `pc_push_failed`):
-///   clear `offline_since_epoch`, return `("failed", code)`.
-/// - `always_on`: failures/unreachable NEVER map to `expected_offline`.
-/// - `intermittent`: unreachable `< slo_hours` -> `("expected_offline", "deferred_offline")`;
-///   unreachable `>= slo_hours` -> `("failed", "stale_offline")`.
-/// - `on_demand`: unreachable -> `("expected_offline", code)`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "pure spoke evaluator takes explicit policy, entry, and clock inputs for deterministic tests"
-)]
-pub fn evaluate_spoke_pass(
-    res: &str,
-    scode: &str,
-    class: crate::check::AvailabilityClass,
-    slo_hours: u64,
-    entry: &mut SpokeStateEntry,
-    now_epoch: u64,
-    now_stamp: &str,
-) -> (&'static str, String) {
-    let reason = if scode.is_empty() {
-        res.to_owned()
-    } else {
-        scode.to_owned()
-    };
-    match res {
-        "installed" | "same" => {
-            entry.offline_since_epoch = None;
-            if !now_stamp.is_empty() {
-                entry.last_seen_ok_at = Some(now_stamp.to_owned());
-            }
-            ("ok", reason)
-        }
-        "held" => ("skipped", reason),
-        "suppressed" if scode == "attempt_exists" => {
-            entry.offline_since_epoch = None;
-            ("skipped", reason)
-        }
-        _ => {
-            let is_unreachable =
-                res == "unreachable" || matches!(scode, "pc_unreachable" | "cloud_unreachable");
-            if !is_unreachable {
-                // Pre-probe local outcomes never contacted the spoke; keep offline_since_epoch.
-                let is_pre_probe = res == "held" || scode == "engine_unreadable";
-                if !is_pre_probe {
-                    entry.offline_since_epoch = None;
-                }
-                return ("failed", reason);
-            }
-            match class {
-                crate::check::AvailabilityClass::AlwaysOn => ("failed", reason),
-                crate::check::AvailabilityClass::OnDemand => ("expected_offline", reason),
-                crate::check::AvailabilityClass::Intermittent => {
-                    let since = entry.offline_since_epoch.unwrap_or(now_epoch);
-                    entry.offline_since_epoch = Some(since);
-                    let slo_secs = slo_hours.saturating_mul(3_600);
-                    if now_epoch.saturating_sub(since) >= slo_secs {
-                        ("failed", "stale_offline".to_owned())
-                    } else {
-                        ("expected_offline", "deferred_offline".to_owned())
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn load_spoke_state_file(path: &Path) -> Result<HashMap<String, SpokeStateEntry>, ()> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(_) => return Err(()),
-    };
-    let Value::Object(map) = serde_json::from_slice::<Value>(&bytes).map_err(|_| ())? else {
-        return Err(());
-    };
-    let mut out = HashMap::new();
-    for (k, v) in map {
-        let Some(obj) = v.as_object() else {
-            return Err(());
-        };
-        let offline_since_epoch = match obj.get("offline_since_epoch") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or(())?),
-        };
-        let last_seen_ok_at = match obj.get("last_seen_ok_at") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_str().ok_or(())?.to_owned()),
-        };
-        out.insert(
-            k,
-            SpokeStateEntry {
-                offline_since_epoch,
-                last_seen_ok_at,
-            },
-        );
-    }
-    Ok(out)
-}
-
-fn save_spoke_state_file(
-    state_dir: &Path,
-    entries: &HashMap<String, SpokeStateEntry>,
-) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    std::fs::create_dir_all(state_dir)?;
-    let mut map = serde_json::Map::new();
-    let mut keys: Vec<&String> = entries.keys().collect();
-    keys.sort();
-    for k in keys {
-        let e = &entries[k];
-        map.insert(
-            k.clone(),
-            json!({
-                "offline_since_epoch": e.offline_since_epoch,
-                "last_seen_ok_at": e.last_seen_ok_at,
-            }),
-        );
-    }
-    let body = serde_json::to_vec_pretty(&Value::Object(map))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = state_dir.join(format!(
-        ".{SPOKE_STATE_FILE}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    let target = state_dir.join(SPOKE_STATE_FILE);
-    let res = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(&body)?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, &target)?;
-        let dir = File::open(state_dir)?;
-        dir.sync_all()?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal helper injects load/save for fail-closed durability tests"
-)]
-fn update_spoke_verdicts_with<L, S>(
-    rec: &Value,
-    policy: Option<&Value>,
-    state_dir: &Path,
-    now_epoch: u64,
-    now_stamp: &str,
-    persist: bool,
-    load: L,
-    save: S,
-) -> HashMap<&'static str, (&'static str, String)>
-where
-    L: FnOnce(&Path) -> Result<HashMap<String, SpokeStateEntry>, ()>,
-    S: FnOnce(&Path, &HashMap<String, SpokeStateEntry>) -> std::io::Result<()>,
-{
-    let present: Vec<(&'static str, &serde_json::Map<String, Value>)> = ["pc", "pc_stage", "cloud"]
-        .into_iter()
-        .filter_map(|spoke| {
-            rec.get(spoke)
-                .and_then(Value::as_object)
-                .map(|obj| (spoke, obj))
-        })
-        .collect();
-    if present.is_empty() {
-        return HashMap::new();
-    }
-    let state_path = state_dir.join(SPOKE_STATE_FILE);
-    let Ok(mut entries) = load(&state_path) else {
-        return present
-            .into_iter()
-            .map(|(spoke, _)| (spoke, ("failed", "spoke_state_unreadable".to_owned())))
-            .collect();
-    };
-    let mut verdicts = HashMap::new();
-    for (spoke, obj) in present {
-        let res = obj
-            .get("result")
-            .and_then(Value::as_str)
-            .unwrap_or("failed");
-        let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
-        let (class, slo_hours) = spoke_policy_for(policy, spoke);
-        let entry = entries.entry(spoke.to_owned()).or_default();
-        let verdict =
-            evaluate_spoke_pass(res, scode, class, slo_hours, entry, now_epoch, now_stamp);
-        verdicts.insert(spoke, verdict);
-    }
-    if persist && save(state_dir, &entries).is_err() {
-        for verdict in verdicts.values_mut() {
-            *verdict = ("failed", "spoke_state_unwritable".to_owned());
-        }
-    }
-    verdicts
-}
-
-/// Evaluates all spoke objects present in `rec`, persists `<state_dir>/spoke-state.json`
-/// atomically when `persist` is true and at least one spoke object was present, and returns
-/// the `(member_result, reason_code)` verdict per spoke.
-///
-/// Fails closed with `("failed", "spoke_state_unreadable")` on any non-`NotFound` read or parse
-/// error of an existing `spoke-state.json`, and with `("failed", "spoke_state_unwritable")` for
-/// every evaluated spoke when persisting fails (including write, rename, or parent-dir `fsync`).
-pub fn update_spoke_verdicts(
-    rec: &Value,
-    policy: Option<&Value>,
-    state_dir: &Path,
-    now_epoch: u64,
-    now_stamp: &str,
-    persist: bool,
-) -> HashMap<&'static str, (&'static str, String)> {
-    update_spoke_verdicts_with(
-        rec,
-        policy,
-        state_dir,
-        now_epoch,
-        now_stamp,
-        persist,
-        load_spoke_state_file,
-        save_spoke_state_file,
-    )
-}
-
 fn emit_pass_line(env: &[(String, String)], rec: &Value, is_rollback: bool) {
-    emit_pass_line_with_verdicts(env, rec, is_rollback, &HashMap::new());
-}
-
-fn emit_pass_line_with_verdicts(
-    env: &[(String, String)],
-    rec: &Value,
-    is_rollback: bool,
-    spoke_verdicts: &HashMap<&'static str, (&'static str, String)>,
-) {
     if let Some(inv) = invocation_id(env) {
-        let members = collect_pass_members_with_verdicts(rec, is_rollback, spoke_verdicts);
+        let members = collect_pass_members(rec, is_rollback);
         let line = format_pass_line(inv, members);
         let _ = writeln!(std::io::stderr(), "{line}");
     }
@@ -8251,8 +7484,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         sums: RefCell::default(),
         ont_dir: var(&env, "ONT_INSTALL_BIN_DIR", "/usr/local/bin"),
         ont_state: var(&env, "ONT_INSTALL_STATE_DIR", "/var/lib/ontology-platform"),
-        etc: None,
-        etc_same: false,
         pc: None,
         pc_stage: None,
         cloud: None,
@@ -8263,7 +7494,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         scripts_at: None,
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
-        ci_override_word: None,
         build_wanted: None,
         deliver_wait_seconds: None,
         attempt_start_wall: None,
@@ -8271,18 +7501,16 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         release: None,
         env,
     };
-    if let Some(e) = r.get("etc") {
-        let name = e["repository"].as_str().and_then(|v| v.split_once('/'));
-        c.etc = Some(format!("{}/{}", c.state, name.map_or("", |(_, n)| n)));
-        c.etc_same = e["repository"] == r["repository"];
+    if r.get("etc").is_some() {
         c.rec["etc"] = Value::Null;
     }
     if r.get("checkouts").is_some() {
         c.rec["checkouts"] = Value::Null;
     }
-    // A timer request (no `by`) without a member for a checks account takes it from the host policy's
-    // `hosts`, so one value names each worker (`specs/ap/deliver.md` R60, R62).
-    let hosts = if r.get("by").is_none() && (r.get("pc").is_none() || r.get("cloud").is_none()) {
+    // A timer request (no `by`) without a `pc` member takes it from the host policy's `hosts.pc`,
+    // so one value names the PC worker (`specs/ap/deliver.md` R60, R62). On-demand `cloud` is synced
+    // by `ap check` on wake; an explicit `cloud` member remains supported for Lead recovery.
+    let hosts = if r.get("by").is_none() && r.get("pc").is_none() {
         crate::work::policy(s)
             .ok()
             .flatten()
@@ -8326,16 +7554,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
             host: cl["host"].as_str().unwrap_or_default().to_owned(),
             ssh: cl["ssh"].as_str().unwrap_or_default().to_owned(),
             bin: cl["bin"].as_str().unwrap_or_default().to_owned(),
-        });
-        c.rec["cloud"] = Value::Null;
-    } else if takes("cloud")
-        && let Some(cloud) = hosts.as_ref().and_then(|h| h.cloud.as_ref())
-    {
-        // Delivery still never starts a stopped VM.
-        c.cloud = Some(RemoteTarget {
-            host: "cloud".to_owned(),
-            ssh: cloud.ssh.clone(),
-            bin: crate::check::DEFAULT_CLOUD_ONT.to_owned(),
         });
         c.rec["cloud"] = Value::Null;
     }
@@ -8400,7 +7618,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     {
         c.rec["cloud"] = pc_push(s, &mut c, &cloud, "cloud");
     }
-    if ended && r.get("rollback").is_none() && c.etc.is_some() {
+    if ended && r.get("rollback").is_none() && r.get("etc").is_some() {
         c.rec["etc"] = configuration(s, &mut c);
     }
     if ended && let Some((base, to)) = c.scripts_at.clone() {
@@ -8436,32 +7654,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     if made && !earlier_run_says_more(&earlier, &c.rec, exit) {
         let _ = write(&last, format!("{}\n", c.rec).as_bytes());
     }
-    let has_spoke = ["pc", "pc_stage", "cloud"]
-        .iter()
-        .any(|k| c.rec.get(*k).is_some_and(Value::is_object));
-    let spoke_verdicts = if has_spoke {
-        let wall = s.wall();
-        let now_epoch = wall
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let now_stamp = stamp(wall);
-        let policy = crate::work::policy(s).ok().flatten();
-        update_spoke_verdicts(
-            &c.rec,
-            policy.as_ref(),
-            Path::new(&c.state),
-            now_epoch,
-            &now_stamp,
-            made,
-        )
-    } else {
-        HashMap::new()
-    };
     // The next call makes the same directory: it goes while this one holds the lock.
     drop(c.release.take());
     drop(c.lock);
-    emit_pass_line_with_verdicts(&c.env, &c.rec, r.get("rollback").is_some(), &spoke_verdicts);
+    emit_pass_line(&c.env, &c.rec, r.get("rollback").is_some());
     (c.rec, exit)
 }
 /// `ap deliver check`: the request check of `execute` and nothing after it: no state directory, no
@@ -8613,8 +7809,6 @@ mod pg_ddl_tests {
             sums: RefCell::new(HashMap::new()),
             ont_dir: "/tmp/ont".into(),
             ont_state: "/tmp/ont-st".into(),
-            etc: None,
-            etc_same: false,
             pc: None,
             pc_stage: None,
             cloud: None,
@@ -8625,7 +7819,6 @@ mod pg_ddl_tests {
             scripts_at: None,
             install_lock: "/tmp/ilock".into(),
             lib_dir: "/tmp/lib".into(),
-            ci_override_word: None,
             build_wanted: None,
             deliver_wait_seconds: None,
             attempt_start_wall: None,
@@ -9758,108 +8951,6 @@ mod pg_ddl_tests {
         assert_eq!(c.rec["units"][0]["enabled"], false);
     }
 
-    // spec: specs/ap/deliver.md#R48
-    #[test]
-    fn spoke_state_save_error_fails_closed_as_unwritable() {
-        let rec_unreach = json!({
-            "pc": {"result": "unreachable", "code": "pc_unreachable"}
-        });
-        let verdicts = update_spoke_verdicts_with(
-            &rec_unreach,
-            None,
-            Path::new("/nonexistent/spoke-state"),
-            1_766_000_000,
-            "2026-12-17T00:00:00Z",
-            true,
-            |_| Ok(HashMap::new()),
-            |_, _| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "ro",
-                ))
-            },
-        );
-        assert_eq!(
-            verdicts["pc"],
-            ("failed", "spoke_state_unwritable".to_owned())
-        );
-
-        let rec_load_err = json!({
-            "pc": {"result": "unreachable", "code": "pc_unreachable"}
-        });
-        let load_err_verdicts = update_spoke_verdicts_with(
-            &rec_load_err,
-            None,
-            Path::new("/nonexistent/spoke-state"),
-            1_766_000_000,
-            "2026-12-17T00:00:00Z",
-            true,
-            |_| Err(()),
-            |_, _| panic!("must not overwrite unreadable spoke state"),
-        );
-        assert_eq!(
-            load_err_verdicts["pc"],
-            ("failed", "spoke_state_unreadable".to_owned())
-        );
-
-        // Save failure fails closed unconditionally for every evaluated spoke (including stale,
-        // unchanged ok, and skipped entries).
-        let mut stale = HashMap::new();
-        stale.insert(
-            "pc".to_owned(),
-            SpokeStateEntry {
-                offline_since_epoch: Some(1_000),
-                last_seen_ok_at: None,
-            },
-        );
-        let stale_verdicts = update_spoke_verdicts_with(
-            &rec_unreach,
-            None,
-            Path::new("/nonexistent/spoke-state"),
-            1_000 + 72 * 3_600,
-            "2026-12-17T00:00:00Z",
-            true,
-            |_| Ok(stale),
-            |_, _| Err(std::io::Error::other("dir fsync failed")),
-        );
-        assert_eq!(
-            stale_verdicts["pc"],
-            ("failed", "spoke_state_unwritable".to_owned())
-        );
-
-        let rec_mixed = json!({
-            "pc": {"result": "same", "code": "same"},
-            "pc_stage": {"result": "held", "code": "pc_held"}
-        });
-        let mut unchanged = HashMap::new();
-        unchanged.insert(
-            "pc".to_owned(),
-            SpokeStateEntry {
-                offline_since_epoch: None,
-                last_seen_ok_at: Some("2026-12-17T00:00:00Z".to_owned()),
-            },
-        );
-        unchanged.insert("pc_stage".to_owned(), SpokeStateEntry::default());
-        let mixed_verdicts = update_spoke_verdicts_with(
-            &rec_mixed,
-            None,
-            Path::new("/nonexistent/spoke-state"),
-            1_766_000_000,
-            "2026-12-17T00:00:00Z",
-            true,
-            |_| Ok(unchanged),
-            |_, _| Err(std::io::Error::other("rename failed")),
-        );
-        assert_eq!(
-            mixed_verdicts["pc"],
-            ("failed", "spoke_state_unwritable".to_owned())
-        );
-        assert_eq!(
-            mixed_verdicts["pc_stage"],
-            ("failed", "spoke_state_unwritable".to_owned())
-        );
-    }
-
     #[test]
     fn r2_cleanup_failed_staging_marker_restores_or_removes_and_fails_closed() {
         let dir = std::env::temp_dir().join(format!(
@@ -9932,7 +9023,7 @@ mod pg_ddl_tests {
             "status": "current",
             "domains": [{"domain": "work", "result": "current", "engine_indexes": {"result": "deferred"}}],
         });
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let d = find(&ms, "deliver").unwrap();
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!((d.member_result, d.reason_code.as_str()), ("ok", "current"));
@@ -9948,7 +9039,7 @@ mod pg_ddl_tests {
             "status": "activated",
             "domains": [{"domain": "work", "result": "activated"}, {"domain": "corpus", "result": "current"}],
         });
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
@@ -9963,7 +9054,7 @@ mod pg_ddl_tests {
             "mode": "engine_lacks_pg",
             "readback": "legacy_smoke",
         });
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
@@ -9974,7 +9065,7 @@ mod pg_ddl_tests {
         let mut rec = record();
         rec["end"] = json!("current");
         rec["pg_ddl"] = json!({"status": "failed"});
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         assert_eq!(find(&ms, "deliver").unwrap().member_result, "ok");
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
@@ -9989,7 +9080,7 @@ mod pg_ddl_tests {
             "status": "current",
             "domains": [{"domain": "work", "result": "failed"}],
         });
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         assert_eq!(find(&ms, "deliver").unwrap().member_result, "ok");
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
@@ -10001,7 +9092,7 @@ mod pg_ddl_tests {
         let mut rec = record();
         rec["end"] = json!("current");
         rec["pg_ddl"] = json!({"status": "unexpected"});
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str()),
@@ -10013,7 +9104,7 @@ mod pg_ddl_tests {
         rec["end"] = json!("refused");
         rec["code"] = json!("pg_ddl_failed");
         rec["detail"] = json!({"step": "check-ddl", "domain": "work", "out": "SECRET_DATA"});
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let d = find(&ms, "deliver").unwrap();
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
@@ -10033,7 +9124,7 @@ mod pg_ddl_tests {
         rec["end"] = json!("refused");
         rec["code"] = json!("pg_pack_version_downgrade");
         rec["detail"] = json!({"domain": "corpus"});
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
@@ -10048,7 +9139,7 @@ mod pg_ddl_tests {
         rec["code"] = json!("pg_ddl_failed");
         rec["detail"] = json!({"why": "unknown_backend", "units_code": "units_failed"});
         rec["units"] = json!([{"name": "s.service", "before": null, "after": "a", "result": "written", "enabled": null}]);
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         let u = find(&ms, "units").unwrap();
         assert_eq!(
@@ -10067,7 +9158,7 @@ mod pg_ddl_tests {
         rec["pg_ddl_pre_schema"] = json!([
             {"domain": "work", "result": "pack_upgrade_rolled_back_for_schema"},
         ]);
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
@@ -10079,7 +9170,7 @@ mod pg_ddl_tests {
         rec["end"] = json!("failed");
         rec["code"] = json!("schema_install_failed");
         rec["pg_ddl_pre_schema"] = json!([{"domain": "work", "result": "failed"}]);
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
@@ -10089,11 +9180,11 @@ mod pg_ddl_tests {
         // 11. Absent (SQLite) and failure-diagnostic `pg_ddl_readback` emit no `pg_ddl` member.
         let mut rec = record();
         rec["end"] = json!("current");
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         assert!(find(&ms, "pg_ddl").is_none(), "unexpected pg_ddl member");
         rec["end"] = json!("failed_restored");
         rec["pg_ddl_readback"] = json!({"mode": "legacy_smoke"});
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         assert!(find(&ms, "pg_ddl").is_none(), "unexpected pg_ddl member");
     }
 

@@ -359,6 +359,14 @@ fn wakes_wait(f: &Value, key: &str, named: impl Fn(&str) -> bool) -> bool {
 fn severe(f: &Value) -> bool {
     f["state"] == "open" && (f["severity"] == "act" || f["severity"] == "urgent")
 }
+/// Whether an intent key names lessons, academy or phone work: holds `academy`, `lesson` or
+/// `phone`, or an ASCII alphanumeric word starting with `edu`.
+fn private_intent(key: &str) -> bool {
+    let l = key.to_ascii_lowercase();
+    ["academy", "lesson", "phone"].iter().any(|w| l.contains(w))
+        || l.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w.starts_with("edu"))
+}
 fn hold_row((k, f): &Found) -> Value {
     let subject = subject_of(f);
     let named = |kind: &str| subject.filter(|s| s.0 == kind).map(|s| s.1);
@@ -462,9 +470,19 @@ fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> 
         return Err(error("store_answer_unreadable", "now"));
     };
     requests.sort_by_key(|(k, f)| (text(&f["said_at"]).to_owned(), k.clone()));
-    let status = any("status", &["draft", "assumed", "confirmed"]);
-    let mut intents = list(s, store, "intent", "intents", vec![status])?;
+    let status = any(
+        "status",
+        &["draft", "assumed", "confirmed", "met", "retired"],
+    );
+    let (closed_intents, mut intents): (Vec<Found>, Vec<Found>) =
+        list(s, store, "intent", "intents", vec![status])?
+            .into_iter()
+            .partition(|(_, f)| matches!(f["status"].as_str(), Some("met" | "retired")));
     intents.sort_by_key(|(k, _)| k.clone());
+    let closed_map: BTreeMap<&str, &str> = closed_intents
+        .iter()
+        .filter_map(|(k, f)| Some((k.as_str(), f["status"].as_str()?)))
+        .collect();
     let mut every = all_units(s, store)?;
     sort_units(&mut every);
     let all_criteria = if intents.is_empty() {
@@ -508,6 +526,24 @@ fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> 
     runs.sort_by_key(|(k, f)| (text(&f["started_at"]).to_owned(), k.clone()));
     let mut findings = open_findings(s, store)?;
     sort_findings(&mut findings);
+    let (mut parked_items, mut parked_urgent_act, mut parked_private) = (vec![], 0usize, 0usize);
+    for (k, f) in findings.iter().filter(|(_, f)| f["state"] == "planned") {
+        let Some(ik) = f["intent"]["native_key"].as_str() else {
+            continue;
+        };
+        let Some(&st) = closed_map.get(ik) else {
+            continue;
+        };
+        parked_urgent_act += usize::from(f["severity"] == "act" || f["severity"] == "urgent");
+        if private_intent(ik) {
+            parked_private += 1;
+        } else {
+            let row = json!({"finding": k, "severity": f["severity"], "kind": f["kind"],
+                "intent": ik, "intent_status": st, "summary": f["summary"],
+                "last_seen_at": f["last_seen_at"]});
+            parked_items.push(row);
+        }
+    }
     let mut holds = active_holds(s, store)?;
     sort_holds(&mut holds);
     let delivered = delivery(s);
@@ -551,6 +587,8 @@ fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> 
         "runs": runs.iter().map(|(k, f)| json!({"run": k, "unit": key_of(&f["unit"]), "intent": key_of(&f["intent"]),
             "role": f["role"], "runtime": f["runtime"], "model": f["model"], "started_at": f["started_at"]})).collect::<Vec<_>>(),
         "findings": findings.iter().map(finding_row).collect::<Vec<_>>(),
+        "parked_findings": {"count": parked_items.len() + parked_private,
+            "act_or_urgent": parked_urgent_act, "excluded": parked_private, "items": parked_items},
         "holds": holds.iter().map(hold_row).collect::<Vec<_>>(),
         "delivery": delivered});
     if delivered.is_none() {
@@ -1082,7 +1120,7 @@ fn front_door(
     };
     let asked = json!({ "directory": dir });
     let door = store::function_with_default_role(s, store, "sql_front_door", &asked, "watch");
-    let rows = match door {
+    let mut rows = match door {
         Err(f) if store::code(&f) == "unknown_function" => searched_rows(s, store, &dir)?,
         answer => {
             let mut rows = answer?
@@ -1093,6 +1131,8 @@ fn front_door(
             rows
         }
     };
+    drop_landed_prs(s, store, &mut rows)?;
+    let parked = parked_line(s, store)?;
     let record = delivery(s);
     let installed = match record {
         None => "installed: no record of a delivery can be read here".to_owned(),
@@ -1111,7 +1151,136 @@ fn front_door(
         .wall()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    Ok(json!({"brief": front_lines(&rows, now, own, installed)}))
+    Ok(json!({"brief": front_lines(&rows, now, own, parked, installed)}))
+}
+/// One line naming how many planned findings belong to a `met` or `retired` intent, with how many
+/// of them are `act` or `urgent`; none when there are none (R67).
+fn parked_line(s: &mut impl System, store: Option<&str>) -> Result<Option<String>, Failure> {
+    let q = vec![any("status", &["met", "retired"])];
+    let closed = at(
+        store::search_selected(s, store, "intent", q, &["status"], store::BULK_PAGE),
+        "intents",
+    )?;
+    if closed.is_empty() {
+        return Ok(None);
+    }
+    let keys: BTreeSet<&str> = closed.iter().map(|(k, _)| k.as_str()).collect();
+    let cols = &["severity", "intent"];
+    let q = vec![eq("state", "planned")];
+    let planned = at(
+        store::search_selected(s, store, "finding", q, cols, store::BULK_PAGE),
+        "findings",
+    )?;
+    let (mut total, mut urgent_or_act) = (0usize, 0usize);
+    for (_, f) in &planned {
+        let ik = f["intent"]["native_key"].as_str();
+        if ik.is_some_and(|k| keys.contains(k)) {
+            total += 1;
+            urgent_or_act += usize::from(f["severity"] == "act" || f["severity"] == "urgent");
+        }
+    }
+    let noun = if total == 1 { "finding" } else { "findings" };
+    Ok((total > 0).then(|| {
+        format!("parked: {total} planned {noun} on closed intents ({urgent_or_act} act or urgent)")
+    }))
+}
+/// Parse `(pull_request, repository)` from a broken pull-request row (`"pull request <n> of <repo> did not land: ..."`).
+fn broken_pr_row(row: &Value) -> Option<(u64, &str)> {
+    if row["section"] != "broken" {
+        return None;
+    }
+    let rest = row["text"].as_str()?.strip_prefix("pull request ")?;
+    let (num, after) = rest.split_once(" of ")?;
+    let (repo, _) = after.split_once(" did not land:")?;
+    (!repo.is_empty()).then_some((num.parse::<u64>().ok()?, repo))
+}
+/// Whether a pull request reported under `broken` is already merged or has its head in `main` (R67).
+fn pr_already_landed(
+    s: &mut impl System,
+    store: Option<&str>,
+    merge_key: &str,
+    pr: u64,
+    repo: &str,
+) -> Result<bool, Failure> {
+    let merge = at(store::get(s, store, "merge", merge_key), "merge")?;
+    let (mut head, mut unit_key) = (None, None);
+    if let Some(m) = merge.as_ref() {
+        if m["outcome"] == "landed" {
+            return Ok(true);
+        }
+        head = m["head"].as_str().filter(|h| {
+            !h.is_empty() && !h.starts_with('-') && h.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        unit_key = m["unit"]["native_key"].as_str();
+    }
+    let cloned = crate::unit::object::clone_of(s, repo).ok();
+    if let Some(clone) = cloned.as_deref() {
+        let targets = ["origin/main", "main"];
+        let ancestor = head.is_some_and(|h| {
+            targets.into_iter().any(|t| {
+                crate::review::git(s, clone, &["merge-base", "--is-ancestor", h, t]).is_ok()
+            })
+        });
+        if ancestor {
+            return Ok(true);
+        }
+        let grep = format!("--grep=Merge pull request #{pr}([^0-9]|$)|\\(#{pr}\\)");
+        for t in targets {
+            let cmd = [
+                "log",
+                "-n",
+                "1",
+                "--format=%H",
+                "--extended-regexp",
+                &grep,
+                t,
+            ];
+            match crate::review::git(s, clone, &cmd) {
+                Ok(out) if !out.trim().is_empty() => return Ok(true),
+                Ok(_) => break,
+                Err(_) => continue,
+            }
+        }
+    }
+    if let Some(uk) = unit_key
+        && at(store::get(s, store, "unit", uk), "unit")?.is_some_and(|u| u["state"] == "merged")
+    {
+        return Ok(true);
+    }
+    if merge.is_some() && cloned.is_none() {
+        let q = vec![json!({"eq": ["pull_request", pr]})];
+        let cols = &["repository", "outcome"];
+        let others = at(
+            store::search_selected(s, store, "merge", q, cols, store::STATUS_PAGE),
+            "merges",
+        )?;
+        if others
+            .iter()
+            .any(|(_, m)| m["repository"] == repo && m["outcome"] == "landed")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+/// Omit any broken pull-request row whose head is an ancestor of main or that is already merged (R67).
+fn drop_landed_prs(
+    s: &mut impl System,
+    store: Option<&str>,
+    rows: &mut Vec<Value>,
+) -> Result<(), Failure> {
+    let mut keep = Vec::with_capacity(rows.len());
+    for row in rows.drain(..) {
+        if let Some((pr, repo)) = broken_pr_row(&row) {
+            let (key, repo) = (text(&row["key"]).to_owned(), repo.to_owned());
+            if pr_already_landed(s, store, &key, pr, &repo)? {
+                continue;
+            }
+        }
+        keep.push(row);
+    }
+    *rows = keep;
+    Ok(())
 }
 /// The `left out: ...` summary within `FRONT_WIDE` bytes, counting any entries that do not fit.
 fn left_line(items: &[String]) -> String {
@@ -1157,7 +1326,13 @@ fn left_line(items: &[String]) -> String {
 }
 /// The lines of the first answer. A line is cut to its share of the bytes; when even the least share is too
 /// much, rows are left out from the end of a section and counted in the last line.
-fn front_lines(rows: &[Value], now: u64, own: bool, installed: String) -> Vec<String> {
+fn front_lines(
+    rows: &[Value],
+    now: u64,
+    own: bool,
+    parked: Option<String>,
+    installed: String,
+) -> Vec<String> {
     let place = |name: &str| SECTIONS.iter().position(|s| s.0 == name);
     let mut lines: [Vec<String>; 4] = Default::default();
     let (mut out, mut other) = ([0u64; 4], vec![]);
@@ -1217,6 +1392,7 @@ fn front_lines(rows: &[Value], now: u64, own: bool, installed: String) -> Vec<St
             .collect();
         let fixed: usize = heads
             .iter()
+            .chain(parked.iter())
             .chain([&installed, &last])
             .map(|l| l.len() + 1)
             .sum();
@@ -1246,6 +1422,9 @@ fn front_lines(rows: &[Value], now: u64, own: bool, installed: String) -> Vec<St
                     false => format!("{}...", cut(l, width.saturating_sub(4)).0),
                 });
             }
+        }
+        if let Some(p) = parked {
+            all.push(p);
         }
         all.extend([installed, last]);
         return all;
@@ -2491,6 +2670,21 @@ fn overview_text(v: &Value) -> String {
             )
         }),
     );
+    let parked_rows: Vec<String> = v["parked_findings"]["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| {
+            let (sev, kind, key) = (g(f, "severity"), g(f, "kind"), g(f, "finding"));
+            let (ik, st, sum) = (g(f, "intent"), g(f, "intent_status"), g(f, "summary"));
+            format!("{sev} {kind} {key} ({ik} {st}): {sum}")
+        })
+        .collect();
+    section(&mut out, "PARKED FINDINGS", parked_rows);
+    let excluded = v["parked_findings"]["excluded"].as_u64().unwrap_or(0);
+    if excluded > 0 {
+        out.push(format!("{excluded} lessons/academy/phone counted apart"));
+    }
     section(
         &mut out,
         "HOLDS",
