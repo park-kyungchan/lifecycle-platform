@@ -428,13 +428,15 @@ fn install_ddl_without_reader_grants_nothing() {
     );
 }
 
-/// The DDL of `schema` with every `CREATE STATISTICS` statement and the
-/// `DO` block masked, one statement a line, as SHA-256 hex.
+/// The DDL of `schema` without the block that drops empty partitions, with
+/// every `CREATE STATISTICS` statement and the other `DO` blocks masked, one
+/// statement a line, as SHA-256 hex.
 fn masked_sha256(schema: &Schema, pg: &str, reader: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
     let ddl = install_ddl(schema, "scratch", pg, reader).unwrap();
     let masked: Vec<&str> = ddl
         .iter()
+        .filter(|s| !s.contains("DROP TABLE"))
         .map(|s| {
             if s.starts_with("CREATE STATISTICS ") {
                 "<stat>"
@@ -556,7 +558,8 @@ fn default_type_name_does_not_collide_with_default_partition() {
     assert!(view.contains(
         "FROM \"ont_desk\".\"heads_t_default\" WHERE type = 'default' AND NOT retracted"
     ));
-    // Removed types keep their partitions: cleanup never emits DROP TABLE.
+    // The cleanup of views and indexes drops no table; the block after it drops
+    // the partitions of removed types, and only the empty ones.
     let v2 = json!({"format":"ontology-schema/v1","domain":"desk","version":2,
         "namespace":{"instance":"test","account":"root"},
         "object_types":{
@@ -572,6 +575,11 @@ fn default_type_name_does_not_collide_with_default_partition() {
     let cleanup = find(&ddl2, "DO $ont$ DECLARE");
     assert!(!cleanup.contains("DROP TABLE"));
     assert!(!cleanup.contains("heads_t_default") && !cleanup.contains("heads_default"));
+    let at = ddl2.iter().position(|s| s == cleanup).unwrap();
+    let partitions = &ddl2[at + 1];
+    assert!(partitions.contains("c.relname <> ALL (ARRAY['heads_t_other']::text[])"));
+    assert!(partitions.contains("IF NOT held THEN EXECUTE format('DROP TABLE %I.%I'"));
+    assert!(!partitions.contains("heads_default") && !partitions.contains("CASCADE"));
 }
 
 #[test]

@@ -8553,11 +8553,36 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     if r.get("checkouts").is_some() {
         c.rec["checkouts"] = Value::Null;
     }
+    // A timer request (no `by`) without a member for a checks account takes it from the host policy's
+    // `hosts`, so one value names each worker (`specs/ap/deliver.md` R60, R62).
+    let hosts = if r.get("by").is_none() && (r.get("pc").is_none() || r.get("cloud").is_none()) {
+        crate::work::policy(s)
+            .ok()
+            .flatten()
+            .and_then(|policy| crate::check::all_hosts(&policy).ok().flatten())
+    } else {
+        None
+    };
+    let takes = |name: &str| {
+        ["pc", "pc_stage", "cloud"]
+            .iter()
+            .all(|m| r.get(*m).is_none_or(|t| t["host"] != name))
+    };
     if let Some(p) = r.get("pc") {
         c.pc = Some(RemoteTarget {
             host: p["host"].as_str().unwrap_or_default().to_owned(),
             ssh: p["ssh"].as_str().unwrap_or_default().to_owned(),
             bin: p["bin"].as_str().unwrap_or_default().to_owned(),
+        });
+        c.rec["pc"] = Value::Null;
+    } else if takes("pc")
+        && let Some(hosts) = &hosts
+        && valid_pc_ssh(&hosts.pc.ssh)
+    {
+        c.pc = Some(RemoteTarget {
+            host: "pc".to_owned(),
+            ssh: hosts.pc.ssh.clone(),
+            bin: crate::watch::drift::DEFAULT_PC_ONT.to_owned(),
         });
         c.rec["pc"] = Value::Null;
     }
@@ -8576,18 +8601,13 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
             bin: cl["bin"].as_str().unwrap_or_default().to_owned(),
         });
         c.rec["cloud"] = Value::Null;
-    } else if r.get("by").is_none()
-        && c.pc.as_ref().is_none_or(|p| p.host != "cloud")
-        && c.pc_stage.as_ref().is_none_or(|p| p.host != "cloud")
-        && let Ok(Some(policy)) = crate::work::policy(s)
-        && let Ok(Some(hosts)) = crate::check::all_hosts(&policy)
-        && let Some(cloud) = hosts.cloud
+    } else if takes("cloud")
+        && let Some(cloud) = hosts.as_ref().and_then(|h| h.cloud.as_ref())
     {
-        // Timer requests without an explicit `cloud` member inherit `hosts.cloud` from host policy
-        // when configured (`specs/ap/deliver.md` R60, R62); delivery still never starts a stopped VM.
+        // Delivery still never starts a stopped VM.
         c.cloud = Some(RemoteTarget {
             host: "cloud".to_owned(),
-            ssh: cloud.ssh,
+            ssh: cloud.ssh.clone(),
             bin: crate::check::DEFAULT_CLOUD_ONT.to_owned(),
         });
         c.rec["cloud"] = Value::Null;
