@@ -1,8 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 //! `ont --sql-store DIR schema plan` and `schema install` on the second store
-//! core (`specs/ont/schema-plan.md`): the repository's own work schema at
-//! versions 28 and 29, and a synthetic domain `shelf`; temporary directories
-//! only.
+//! core (`specs/ont/schema-plan.md`): synthetic domains `ledger` and `shelf`;
+//! temporary directories only.
 use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,11 +57,6 @@ impl Drop for Temp {
     }
 }
 
-fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(name)
-}
 /// One in-process call with the root uid; the answer line parsed when it
 /// is JSON.
 fn ont(args: &[&str]) -> (i32, Value) {
@@ -222,17 +216,51 @@ fn hostname() -> String {
 }
 
 #[test]
-fn the_plan_of_work_28_to_29_names_the_objects_of_the_removed_types() {
+fn the_plan_names_the_objects_of_removed_types() {
     // spec: specs/ont/schema-plan.md#R4
     // spec: specs/ont/schema-plan.md#R5
     // spec: specs/ont/schema-plan.md#R12
     let t = Temp::new();
-    let w28 = std::fs::read(fixture("work-28.schema.json")).unwrap();
-    let w29 = fixture("work-29.schema.json").display().to_string();
+    let v1 = json!({
+        "format":"ontology-schema/v1","domain":"ledger","version":1,
+        "namespace":{"instance":"test","account":"ledger"},
+        "sources":{"docs":{"kind":"file_digest","paths":["/x/*.md"],"complete_listing":true,"fresh_for_s":60}},
+        "object_types":{
+            "item":{"owner":"ontology","primary_key":{"from":"$action_id"},"title":"name",
+                "properties":{"name":{"type":"string","required":true}}},
+            "note":{"owner":"ontology","primary_key":{"from":"$action_id"},"title":"text",
+                "properties":{"text":{"type":"string","required":true}}},
+            "metric":{"owner":"ontology","primary_key":{"from":"$action_id"},"title":"name",
+                "properties":{
+                    "note":{"type":{"ref":"note"},"required":false},
+                    "name":{"type":"string","required":true},
+                    "definition":{"type":"string","required":true}
+                }},
+            "doc":{"owner":{"source":"docs"},"primary_key":{"from":"/path"},"title":"path",
+                "properties":{
+                    "path":{"type":"string","required":true,"from":"/path"},
+                    "size":{"type":"integer","required":true,"from":"/size"},
+                    "source_copy":{"type":{"ref":"doc"},"required":false,"from":"/path",
+                        "transform":{"replace_prefix":["/a/","/b/"]}}
+                }}
+        },
+        "grants":[{"principal":"agent","scope":{},"read":["item","note","metric","doc"],"derive":[],"actions":[]}]
+    });
+    let v2 = json!({
+        "format":"ontology-schema/v1","domain":"ledger","version":2,
+        "namespace":{"instance":"test","account":"ledger"},
+        "object_types":{
+            "item":{"owner":"ontology","primary_key":{"from":"$action_id"},"title":"name",
+                "properties":{"name":{"type":"string","required":true}}}
+        },
+        "grants":[{"principal":"agent","scope":{},"read":["item"],"derive":[],"actions":[]}]
+    });
+    let v1_bytes = serde_json::to_vec(&v1).unwrap();
+    let v2_path = t.schema("ledger-v2.json", &v2);
     let mut store = ont_sql::Store::open(&t.dir()).unwrap();
     store
         .install_schema(
-            &w28,
+            &v1_bytes,
             &ont_sql::Install {
                 installed_at: 1,
                 ..ont_sql::Install::default()
@@ -240,28 +268,29 @@ fn the_plan_of_work_28_to_29_names_the_objects_of_the_removed_types() {
         )
         .unwrap();
     drop(store);
-    let work = scope("vps://palantirkc", "root", "work");
+    let ledger = scope("test", "ledger", "ledger");
     put(
         &t.dir(),
-        "work",
-        &work,
+        "ledger",
+        &ledger,
         &[
-            ("kpi", "k2", json!({"name":"lead time","definition":"days"})),
-            ("kpi", "k1", json!({"name":"cost","definition":"tokens"})),
+            ("item", "t1", json!({"name":"kept"})),
             (
-                "instruction_file",
-                "i1",
-                json!({"path":"/x/AGENTS.md","sha256":"b".repeat(64),"size":1,"mtime":2,"mode":420}),
+                "metric",
+                "m2",
+                json!({"name":"lead time","definition":"days"}),
             ),
+            ("metric", "m1", json!({"name":"cost","definition":"tokens"})),
+            ("doc", "d1", json!({"path":"/x/AGENTS.md","size":1})),
         ],
     );
-    let before = state(&t.dir(), "work");
-    let (code, plan) = ont(&["--sql-store", &t.dir_arg(), "schema", "plan", &w29]);
+    let before = state(&t.dir(), "ledger");
+    let (code, plan) = ont(&["--sql-store", &t.dir_arg(), "schema", "plan", &v2_path]);
     assert_eq!(code, 0, "{plan}");
     assert_eq!(plan["status"], "ok");
-    assert_eq!(plan["domain"], "work");
-    assert_eq!(plan["from"]["version"], 28);
-    assert_eq!(plan["to"]["version"], 29);
+    assert_eq!(plan["domain"], "ledger");
+    assert_eq!(plan["from"]["version"], 1);
+    assert_eq!(plan["to"]["version"], 2);
     assert_eq!(plan["breaking"], true);
     let changes = plan["changes"].as_array().unwrap();
     let change = |pointer: &str, kind: &str| {
@@ -272,16 +301,20 @@ fn the_plan_of_work_28_to_29_names_the_objects_of_the_removed_types() {
             .clone()
     };
     assert_eq!(
-        change("/object_types/kpi", "removed"),
-        json!({"kind":"removed","pointer":"/object_types/kpi","breaking":true,
-            "heads":2,"keys":["k1","k2"],"migration":null})
+        change("/object_types/metric", "removed"),
+        json!({"kind":"removed","pointer":"/object_types/metric","breaking":true,
+            "heads":2,"keys":["m1","m2"],"migration":null})
     );
     assert_eq!(
-        change("/object_types/instruction_file", "removed"),
-        json!({"kind":"removed","pointer":"/object_types/instruction_file","breaking":true,
-            "heads":1,"keys":["i1"],"migration":null})
+        change("/object_types/doc", "removed"),
+        json!({"kind":"removed","pointer":"/object_types/doc","breaking":true,
+            "heads":1,"keys":["d1"],"migration":null})
     );
-    // Every one of the 20 removed types is named; no other change touches a head.
+    assert_eq!(
+        change("/object_types/note", "removed"),
+        json!({"kind":"removed","pointer":"/object_types/note","breaking":true,
+            "heads":0,"keys":[],"migration":null})
+    );
     let removed_types = changes
         .iter()
         .filter(|c| {
@@ -293,10 +326,10 @@ fn the_plan_of_work_28_to_29_names_the_objects_of_the_removed_types() {
                     .is_some_and(|rest| !rest.contains('/'))
         })
         .count();
-    assert_eq!(removed_types, 20);
+    assert_eq!(removed_types, 3);
     assert_eq!(
         plan["uncovered"],
-        json!(["/object_types/instruction_file", "/object_types/kpi"])
+        json!(["/object_types/doc", "/object_types/metric"])
     );
     // The install is refused before any write, with the plan's digest.
     let (code, refused) = ont(&[
@@ -306,16 +339,16 @@ fn the_plan_of_work_28_to_29_names_the_objects_of_the_removed_types() {
         "1001",
         "schema",
         "install",
-        &w29,
+        &v2_path,
         "--accepted-by",
-        "req-29",
+        "req-2",
     ]);
     assert_eq!(code, 2, "{refused}");
     assert_eq!(refused["code"], "migration_missing");
     assert_eq!(refused["plan_sha256"], plan["plan_sha256"]);
     assert_eq!(refused["uncovered"], plan["uncovered"]);
-    assert_eq!(state(&t.dir(), "work"), before);
-    assert!(!t.dir().join("backup/work-install.sqlite").exists());
+    assert_eq!(state(&t.dir(), "ledger"), before);
+    assert!(!t.dir().join("backup/ledger-install.sqlite").exists());
     assert!(t.no_private_copy());
 }
 

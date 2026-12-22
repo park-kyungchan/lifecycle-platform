@@ -1,6 +1,6 @@
 # The hosted check: once for a tree, the test job only when a test input changed, in shards
 
-Purpose: the workflow of the hosting service (`.github/workflows/rust.yml`) checks a tree once, skips the job `test` only for changes that no step of it reads, and runs that job in parallel shards of the one check script, while the required check keeps its name `rust`. Design record: `docs/designs/cicd-merge-lifecycle.md`, section 2.5.
+Purpose: the workflow of the hosting service (`.github/workflows/rust.yml`) checks a tree once, skips the job `test` only for changes that no step of it reads, and runs that job in parallel shards of the one check script, while the required check keeps its name `rust`. Design record: section 2.5 of the deleted `cicd-merge-lifecycle` design, kept in Git history at commit `01900565`.
 
 Design basis (corpus citations):
 - A check runs for each resource a change touches, and all must pass before the merge (`/root/workspace/external/reference-docs/palantir/docs/foundry/global-branching/core-concepts.md:77-81`).
