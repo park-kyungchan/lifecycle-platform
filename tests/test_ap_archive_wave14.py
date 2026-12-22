@@ -20,7 +20,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 AP_ARCHIVE = REPO / "scripts" / "ap-archive"
 HOOK = REPO / "scripts" / "ap-disk-archive-hook"
-AUDIT = REPO / "scripts" / "ap-storage-audit"
 WORK_SCHEMA = REPO / "ontology" / "work.schema.json"
 
 # Exact literal 33-code allowlist (29 existing Wave 12 codes + 4 new Wave 14 ap-archive codes).
@@ -112,7 +111,6 @@ class ApArchiveWave14Tests(unittest.TestCase):
     def setUp(self):
         self.mod = _load("ap_archive_w14", AP_ARCHIVE)
         self.hook = _load("ap_hook_w14", HOOK)
-        self.audit = _load("ap_audit_w14", AUDIT)
         self.schema = json.loads(WORK_SCHEMA.read_text(encoding="utf-8"))
         self.tmp = Path(tempfile.mkdtemp(prefix="w14-test."))
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -655,86 +653,6 @@ class ApArchiveWave14Tests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "mount_boundary_crossed")
         self.mod._FD_MOUNT_ID_FN = None
 
-    # W14-T15 (S2, SF-8, SF-R2-3): git < 2.31, unsafe filter, .gitmodules, GIT_CONFIG_COUNT, dubious ownership
-    def test_w14_t15_s2_git_hardening(self):
-        wt = self.tmp / "git-repo"
-        wt.mkdir()
-        subprocess.run(["git", "-C", str(wt), "init", "-b", "main"], check=True, capture_output=True)
-        subprocess.run(["git", "-C", str(wt), "config", "user.name", "t"], check=True)
-        subprocess.run(["git", "-C", str(wt), "config", "user.email", "t@e"], check=True)
-        (wt / ".gitattributes").write_text("*.dat filter=my.dotted.name\n")
-        (wt / "f.dat").write_text("hello\n")
-        subprocess.run(["git", "-C", str(wt), "add", "-A"], check=True)
-        sentinel = self.tmp / "GIT_FILTER_RAN"
-        subprocess.run(["git", "-C", str(wt), "config", "filter.my.dotted.name.clean", f"touch {sentinel}; cat"], check=True)
-        subprocess.run(["git", "-C", str(wt), "config", "filter.my.dotted.name.required", "true"], check=True)
-        (wt / "f.dat").write_text("changed\n")
-
-        # MF-3: same-size edit + bumped mtime forces git to run filter.clean (racy check bypassed)
-        (wt / "f.dat").write_text("HELLO\n")
-        bumped = time.time() + 10
-        os.utime(wt / "f.dat", (bumped, bumped))
-
-        # git < 2.31 fails closed
-        self.audit._GIT_VERSION_FN = lambda: (2, 30)
-        rc, _, cfg_ok = self.audit._run_git(str(wt), ["status", "--porcelain=v2"])
-        self.assertFalse(cfg_ok)
-        self.assertIsNone(rc)
-        self.audit._GIT_VERSION_FN = None
-
-        # Ambient GIT_DIR / GIT_CONFIG_* excluded from allowlist env
-        os.environ["GIT_DIR"] = "/nonexistent/evil"
-        os.environ["GIT_CONFIG_PARAMETERS"] = "'core.pager=evil'"
-        env = self.audit._git_config_count_env(["my.dotted.name"])
-        self.assertNotIn("GIT_DIR", env)
-        self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
-        self.assertEqual(env["HOME"], "/nonexistent")
-        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
-        self.assertEqual(env["GIT_CONFIG_GLOBAL"], "/dev/null")
-        self.assertEqual(env["GIT_OPTIONAL_LOCKS"], "0")
-        self.assertIn("GIT_CONFIG_COUNT", env)
-        vals = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))}
-        self.assertEqual(vals["core.fsmonitor"], "false")
-        self.assertEqual(vals["filter.my.dotted.name.process"], "")
-        self.assertEqual(vals["filter.my.dotted.name.clean"], "")
-        self.assertEqual(vals["filter.my.dotted.name.smudge"], "")
-        self.assertEqual(vals["filter.my.dotted.name.required"], "false")
-        self.assertEqual(vals["status.showUntrackedFiles"], "all")
-
-        # Real status succeeds with dotted filter + required=true without firing sentinel!
-        rc, _, cfg_ok = self.audit._run_git(str(wt), ["status", "--porcelain=v2", "--ignored=matching", "--untracked-files=all"])
-        self.assertTrue(cfg_ok)
-        self.assertEqual(rc, 0)
-        self.assertFalse(sentinel.exists())
-
-        # Unsafe filter name check
-        self.assertFalse(self.audit._is_safe_git_filter_name("bad=name"))
-        self.assertFalse(self.audit._is_safe_git_filter_name("bad\nname"))
-        self.assertFalse(self.audit._is_safe_git_filter_name("bad\x1bname"))
-        self.assertTrue(self.audit._is_safe_git_filter_name("my.dotted name"))
-
-        # .gitmodules fails closed (SF-R2-3)
-        (wt / ".gitmodules").write_text("[submodule \"sub\"]\n  path = sub\n  url = https://example/sub\n")
-        _, _, cfg_ok = self.audit._run_git(str(wt), ["status"])
-        self.assertFalse(cfg_ok)
-        (wt / ".gitmodules").unlink()
-
-        # Dubious ownership exit 128 maps strictly to cfg_ok=False (SF-R2-3)
-        orig_run = subprocess.run
-        def fake_run(cmd, *a, **k):
-            if cmd and cmd[-1] == "--version":
-                return subprocess.CompletedProcess(cmd, 0, b"git version 2.43.0\n", b"")
-            if "config" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, b"", b"")
-            return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: detected dubious ownership in repository")
-        self.audit.subprocess.run = fake_run
-        try:
-            rc, _, cfg_ok = self.audit._run_git(str(wt), ["status"])
-            self.assertFalse(cfg_ok)
-            self.assertIsNone(rc)
-        finally:
-            self.audit.subprocess.run = orig_run
-
     # W14-T16 (S3): reconcile-only outage tag + RECORD_OFFLOAD_PARAMS strips local-only keys + hook degraded
     def test_w14_t16_s3_reconcile_only_outage_tag_and_hook_degraded(self):
         rid = "ont-v2-frozen-older-0d-20261219T000000Z-abcdef01"
@@ -782,7 +700,7 @@ class ApArchiveWave14Tests(unittest.TestCase):
         self.assertEqual(hst["status"], "degraded")
         self.assertEqual(hst["reconcile_degraded"], [{"class": "ont-v2-frozen", "remote_listing": "unavailable"}])
 
-    # W14-T17 (MF-R2-3, MF-1): exact allowlist child env + audit 0-byte WAL & filename-UTC alignment
+    # W14-T17 (MF-R2-3, MF-1): exact allowlist child env
     def test_w14_t17_hook_allowlist_child_env(self):
         os.environ["AP_ARCHIVE_ONT_V2"] = "/evil/v2"
         os.environ["AP_ARCHIVE_PG_DUMPS"] = "/evil/dumps"
@@ -800,28 +718,6 @@ class ApArchiveWave14Tests(unittest.TestCase):
         self.assertEqual(len(self.hook.CLASSES), 10)
         self.assertIn("ont-v2-frozen", self.hook.UPLOAD_ONLY_CLASSES)
         self.assertIn("pg-hot-dumps-old", self.hook.UPLOAD_ONLY_CLASSES)
-
-        # Audit 0-byte WAL rule & filename-UTC alignment
-        v2 = self._build_ont_v2()
-        dumps = self.tmp / "dumps-audit"
-        dumps.mkdir()
-        now_dt = datetime.datetime(2026, 12, 20, 4, 0, 0, tzinfo=datetime.timezone.utc)
-        now_ns = int(now_dt.timestamp()) * 10**9
-        for h in range(1, 15):
-            ts = now_dt - datetime.timedelta(hours=h * 2)
-            p = dumps / f"ap-pg-hot-{ts.strftime('%Y%m%dT%H%M%SZ')}.dump"
-            p.write_bytes(b"A")
-            os.utime(p, (now_dt.timestamp(), now_dt.timestamp()))
-        orig_svc = self.audit._service_inactive
-        self.audit._service_inactive = lambda _u: True
-        try:
-            cands = self.audit.audit_deferred_work58_candidates(str(v2), str(dumps), now_ns)
-        finally:
-            self.audit._service_inactive = orig_svc
-        by_name = {c["name"]: c for c in cands}
-        self.assertTrue(by_name["ont-v2-frozen"]["frozen_preconditions_met"])
-        self.assertEqual(by_name["ont-v2-frozen"]["wal_nonzero"], [])
-        self.assertEqual(by_name["pg-hot-dumps-old"]["older_than_24h_candidates"], 2)
 
     # W14-T18 (M4, SF-R2-1): prune refuses upload_only_class via real CLI stderr JSON; scoped deletion spy
     def test_w14_t18_prune_refused_and_scoped_deletion_spy(self):

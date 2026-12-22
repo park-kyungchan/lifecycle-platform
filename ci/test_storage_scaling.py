@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 """Offline unit tests for Stage 1 storage scaling tools:
-- scripts/ap-store-archive (archive export with --older-than-days, checksum verification, --prune --confirm safety;
-  the fn_calls window, batches, --vacuum and --read are ci/test_store_archive.py)
 - scripts/ap-storage-check (read-only telemetry & Stage 3 Cloud SQL trigger firing)
 """
 import ast
-import gzip
-import hashlib
 import json
 import os
 import sqlite3
@@ -18,7 +14,6 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ARCHIVE_BIN = REPO_ROOT / "scripts" / "ap-store-archive"
 CHECK_BIN = REPO_ROOT / "scripts" / "ap-storage-check"
 # A fake free size, so that the result does not depend on the disk of the host that runs the test.
 FAKE_ROOT_FREE_BYTES = str(40 * 1024**3)
@@ -205,186 +200,6 @@ class StorageScalingTests(unittest.TestCase):
             self.poison_marker.exists(),
             "host/poison PATH ont was invoked instead of explicit --ont",
         )
-
-    @staticmethod
-    def _write_fake_remote_tools(bin_dir: Path) -> None:
-        """A fake rclone over a directory (<name>:<path> is $TEST_REMOTE/<name>/<path>) and a fake gpg."""
-        rclone = bin_dir / "rclone"
-        rclone.write_text(
-            """#!/usr/bin/env bash
-set -euo pipefail
-dir() { printf '%s/%s/%s' "$TEST_REMOTE" "${1%%:*}" "${1#*:}"; }
-case "$1" in
-  lsf)
-    shift; dest=""
-    while [ $# -gt 0 ]; do case "$1" in --format|--hash) shift 2 ;; --*) shift ;; *) dest=$1; shift ;; esac; done
-    d=$(dir "$dest"); [ -d "$d" ] || exit 3
-    for f in "$d"/*; do
-      [ -f "$f" ] || continue
-      printf '%s;%s;%s\\n' "$(md5sum < "$f" | cut -d' ' -f1)" "$(stat -c %s "$f")" "$(basename "$f")"
-    done ;;
-  copyto) t=$(dir "$3"); mkdir -p "$(dirname "$t")"; cp "$2" "$t" ;;
-  *) exit 9 ;;
-esac
-""",
-            encoding="utf-8",
-        )
-        gpg = bin_dir / "gpg"
-        gpg.write_text(
-            """#!/usr/bin/env bash
-out=""; last=""
-while [ $# -gt 0 ]; do
-  case "$1" in --output) out=$2; shift 2 ;; *) last=$1; shift ;; esac
-done
-{ printf 'FAKEPGP\\n'; cat -- "$last"; } > "$out"
-""",
-            encoding="utf-8",
-        )
-        for tool in (rclone, gpg):
-            tool.chmod(0o755)
-
-    def test_archive_export_checksum_and_prune_preserves_heads(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            db = root / "work.sqlite"
-            out_dir = root / "archives"
-            create_ont_store(db)
-
-            # 1. Default mode is export-only (read-only on SQLite).
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(ARCHIVE_BIN),
-                    "--store",
-                    str(db),
-                    "--older-than-days",
-                    "90",
-                    "--out",
-                    str(out_dir),
-                    "--now",
-                    str(NOW),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            res = json.loads(proc.stdout)
-            self.assertEqual(res["status"], "ok")
-            self.assertEqual(res["mode"], "export_only")
-            self.assertTrue(res["checksum_verified"])
-            self.assertFalse(res["vacuumed"])
-            # Only seq 1 (superseded old history) is archivable; seq 2 is referenced by heads!
-            self.assertEqual(res["exported_counts"]["history"], 1)
-            self.assertEqual(res["exported_counts"]["action_log"], 1)
-            self.assertEqual(res["exported_counts"]["action_edits"], 2)
-            self.assertEqual(res["pruned_counts"], {"history": 0, "action_log": 0, "action_edits": 0, "fn_calls": 0})
-
-            # Verify .sha256 manifest matches on-disk gzipped JSONL files.
-            sha_path = Path(res["files"]["sha256"])
-            self.assertTrue(sha_path.is_file())
-            for line in sha_path.read_text(encoding="utf-8").splitlines():
-                digest, fname = line.split("  ", 1)
-                actual = hashlib.sha256((out_dir / fname).read_bytes()).hexdigest()
-                self.assertEqual(digest, actual)
-
-            with gzip.open(res["files"]["history"], "rt", encoding="utf-8") as gz:
-                exported_hist = [json.loads(line) for line in gz]
-            self.assertEqual([r["sequence"] for r in exported_hist], [1])
-
-            # Confirm DB is untouched in export-only mode.
-            con = sqlite3.connect(str(db))
-            self.assertEqual(con.execute("SELECT COUNT(*) FROM history").fetchone()[0], 3)
-            self.assertEqual(con.execute("SELECT COUNT(*) FROM action_log").fetchone()[0], 2)
-            con.close()
-
-            # 2. --prune without --confirm is refused (exit 2) and leaves DB untouched.
-            refused = subprocess.run(
-                [
-                    sys.executable,
-                    str(ARCHIVE_BIN),
-                    "--store",
-                    str(db),
-                    "--older-than-days",
-                    "90",
-                    "--out",
-                    str(out_dir),
-                    "--prune",
-                    "--now",
-                    str(NOW),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
-            self.assertEqual(json.loads(refused.stdout)["code"], "prune_requires_confirm")
-
-            # 3. --prune --confirm deletes archived rows, preserves all heads, passes FK check; VACUUM only with --vacuum.
-            # Pruning needs an off-host remote: a fake backup config over fake rclone and gpg (a directory as the remote).
-            fake_bin = root / "fake-bin"
-            fake_bin.mkdir()
-            remote_root = root / "remote"
-            remote_root.mkdir()
-            self._write_fake_remote_tools(fake_bin)
-            recipient = root / "recipient.asc"
-            recipient.write_text("PUBLIC KEY\n", encoding="utf-8")
-            backup_cfg = root / "backup.json"
-            backup_cfg.write_text(json.dumps({"remote": "r:enc", "recipient": str(recipient)}), encoding="utf-8")
-            prune_env = dict(self.isolated_env)
-            prune_env["PATH"] = f"{fake_bin}{os.pathsep}{prune_env.get('PATH', '')}"
-            prune_env["TEST_REMOTE"] = str(remote_root)
-            pruned = subprocess.run(
-                [
-                    sys.executable,
-                    str(ARCHIVE_BIN),
-                    "--store",
-                    str(db),
-                    "--older-than-days",
-                    "90",
-                    "--out",
-                    str(out_dir),
-                    "--prune",
-                    "--confirm",
-                    "--backup-config",
-                    str(backup_cfg),
-                    "--now",
-                    str(NOW),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                env=prune_env,
-            )
-            self.assertEqual(pruned.returncode, 0, pruned.stdout + pruned.stderr)
-            pres = json.loads(pruned.stdout)
-            self.assertEqual(pres["mode"], "pruned")
-            self.assertFalse(pres["vacuumed"])
-            self.assertEqual(pres["foreign_key_check"], [])
-            self.assertTrue(pres["checksum_verified"])
-            self.assertEqual(pres["heads_count_before"], 2)
-            self.assertEqual(pres["heads_count_after"], 2)
-            self.assertEqual(pres["pruned_counts"]["history"], 1)
-            self.assertEqual(pres["pruned_counts"]["action_log"], 1)
-            self.assertEqual(pres["pruned_counts"]["action_edits"], 2)
-
-            con = sqlite3.connect(str(db))
-            con.execute("PRAGMA foreign_keys = ON")
-            self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(), [])
-            self.assertEqual(
-                [r[0] for r in con.execute("SELECT key FROM heads ORDER BY key").fetchall()],
-                ["obj-a", "obj-b"],
-            )
-            # seq 2 (old head's history) and seq 3 (new head's history) must survive!
-            self.assertEqual(
-                [r[0] for r in con.execute("SELECT sequence FROM history ORDER BY sequence").fetchall()],
-                [2, 3],
-            )
-            self.assertEqual(
-                [r[0] for r in con.execute("SELECT seq FROM action_log ORDER BY seq").fetchall()],
-                [2],
-            )
-            con.close()
 
     def test_storage_check_ok_and_warn_triggers(self):
         with tempfile.TemporaryDirectory() as tmp:

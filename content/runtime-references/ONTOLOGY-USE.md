@@ -74,4 +74,4 @@ Read `code`, `field`, `rule` and `hint`, fix the cause, and never retry the same
 - `invalid_parameter` or `submission_criteria`: fix the field or meet the criterion. `revision_conflict`: read again. `wrong_value_type`: pass a full Id.
 - `result_too_large`: narrow the filter. `projection_stale`: repair the schema. `store_busy`: wait, then retry.
 
-Reconnect the `ont` MCP server after the engine is installed (`BUILD-AND-DELIVERY.md` section 5). Only the Lead restores a backup (`deploy/README.md`, "The store's backup"). Archival uses `ap-archive`, `ap-store-archive` and `ap-storage-check`.
+Reconnect the `ont` MCP server after the engine is installed (`BUILD-AND-DELIVERY.md` section 5). Only the Lead restores a backup (`deploy/README.md`, "The store's backup"). Archival uses `ap-archive` and `ap-storage-check`.

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Regression tests for PR #890 Round 3 fixes: backfill tri-state check, unique <=64B request IDs, and use_word fail-closed."""
+"""scripts/ap-archive: request ids stay unique within 64 bytes, and use_word fails closed on an unread state."""
 import importlib.machinery
 import importlib.util
-import json
 import os
 import unittest
 from unittest import mock
@@ -20,48 +19,15 @@ def load_script(name, rel):
 
 
 ap_archive = load_script("ap_archive", "scripts/ap-archive")
-backfill = load_script("ap_archive_backfill", "scripts/ap-archive-backfill")
 
 
-class FakeProc:
-    def __init__(self, payload):
-        self.stdout = json.dumps(payload).encode("utf-8")
-        self.stderr = b""
-        self.returncode = 0
-
-
-class Work56ArchiveRegressionTest(unittest.TestCase):
+class ArchiveRecordTest(unittest.TestCase):
     def test_all_8_record_request_ids_unique_and_bounded(self):
         states = ["uploading", "abandoned", "uploaded", "verified", "restorable", "planned", "pruned", "closed"]
         rid = "session-records-older-14d-20261219T144415Z-58daa2d2"
         ids = [ap_archive._bounded_req_id("ar-", rid, f"-{st}") for st in states]
         self.assertEqual(len(set(ids)), len(states))
         self.assertTrue(all(len(x) <= 64 for x in ids))
-
-    def test_backfill_existing_state_tri_state(self):
-        rid = "rebuildable-older-3d-20261219T143333Z-b666bca0"
-        with mock.patch.object(backfill.subprocess, "run", return_value=FakeProc({"status": "ok", "result": {"objects": []}})):
-            self.assertEqual(backfill.existing_state(rid, {}), ("absent", None))
-        with mock.patch.object(backfill.subprocess, "run", return_value=FakeProc({"status": "refused", "code": "unavailable"})):
-            self.assertEqual(backfill.existing_state(rid, {}), ("absent", None))
-        with mock.patch.object(backfill.subprocess, "run", return_value=FakeProc({"status": "refused", "code": "store_unavailable"})):
-            self.assertEqual(backfill.existing_state(rid, {}), ("error", None))
-        with mock.patch.object(backfill.subprocess, "run", side_effect=OSError("boom")):
-            self.assertEqual(backfill.existing_state(rid, {}), ("error", None))
-        found = {
-            "status": "ok",
-            "result": {
-                "objects": [{
-                    "head": "r1#0",
-                    "observations": [{"revision": "r1#0", "fields": {"state": {"value": "planned"}}}],
-                }]
-            },
-        }
-        with mock.patch.object(backfill.subprocess, "run", return_value=FakeProc(found)):
-            self.assertEqual(backfill.existing_state(rid, {}), ("present", "planned"))
-        no_obs = {"status": "ok", "result": {"objects": [{"head": "r1#0", "observations": []}]}}
-        with mock.patch.object(backfill.subprocess, "run", return_value=FakeProc(no_obs)):
-            self.assertEqual(backfill.existing_state(rid, {}), ("present", None))
 
     def test_use_word_fails_closed_when_schema_or_state_unreadable(self):
         rec = {
