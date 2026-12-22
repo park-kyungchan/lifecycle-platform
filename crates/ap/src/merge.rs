@@ -749,6 +749,17 @@ fn execute_approve(
     let unit_key = m["unit"]["native_key"].as_str();
     let intent_key = m["intent"]["native_key"].as_str();
 
+    // R13: refuse an older refusal once a newer `needs_approval` refusal of the same trunk,
+    // pull request and head exists, so an approval cannot cover a later overlap.
+    let pull_request_u64 =
+        u64::try_from(pull_request).map_err(|_| error("store_answer_unreadable", "merge"))?;
+    if let Some((newest_key, _)) =
+        newest_needs_approval(s, store, trunk_key, pull_request_u64, head, None)?
+        && newest_key != merge_key
+    {
+        return Err(fail("merge_not_newest", "merge", json!(newest_key)));
+    }
+
     let actor = Actor {
         agent: &agent,
         session: &session,
@@ -1556,16 +1567,16 @@ fn count_relevels_and_overlap(
     Ok((relevels, overlap_files, guarded_overlap))
 }
 
-/// Returns the trunk tip recorded in `detail` of the newest closed `needs_approval` merge
-/// of `(trunk_key, pull_request, head)`, if that refusal recorded one (`specs/ap/merge.md` R5).
-fn approved_overlap_tip(
+/// Returns the newest closed `needs_approval` merge of `(trunk_key, pull_request, head)` in the
+/// store, optionally excluding `exclude_key` (`specs/ap/merge.md` R5, R13).
+fn newest_needs_approval(
     s: &mut impl System,
     store: Option<&str>,
     trunk_key: &str,
     pull_request: u64,
     head: &str,
-    merge_key: &str,
-) -> Result<Option<String>, Failure> {
+    exclude_key: Option<&str>,
+) -> Result<Option<Found>, Failure> {
     let found = store::search_bulk(
         s,
         store,
@@ -1579,7 +1590,9 @@ fn approved_overlap_tip(
     )?;
     let latest = found
         .into_iter()
-        .filter(|(k, f)| k != merge_key && f["pull_request"].as_u64() == Some(pull_request))
+        .filter(|(k, f)| {
+            exclude_key != Some(k.as_str()) && f["pull_request"].as_u64() == Some(pull_request)
+        })
         .max_by(|(k1, f1), (k2, f2)| {
             (
                 f1["closed_at"].as_str().unwrap_or(""),
@@ -1592,6 +1605,20 @@ fn approved_overlap_tip(
                     k2.as_str(),
                 ))
         });
+    Ok(latest)
+}
+
+/// Returns the trunk tip recorded in `detail` of the newest closed `needs_approval` merge
+/// of `(trunk_key, pull_request, head)`, if that refusal recorded one (`specs/ap/merge.md` R5).
+fn approved_overlap_tip(
+    s: &mut impl System,
+    store: Option<&str>,
+    trunk_key: &str,
+    pull_request: u64,
+    head: &str,
+    merge_key: &str,
+) -> Result<Option<String>, Failure> {
+    let latest = newest_needs_approval(s, store, trunk_key, pull_request, head, Some(merge_key))?;
     Ok(latest.and_then(|(_, f)| f["detail"].as_str().filter(|d| hex40(d)).map(str::to_owned)))
 }
 

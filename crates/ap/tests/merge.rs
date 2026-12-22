@@ -3661,6 +3661,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
         "main edits line3 after approval",
     );
     bed.prs.get_mut(&50).unwrap().patch_syncs_to = Some(tip_moved.clone());
+    bed.clock += Duration::from_secs(5);
     let run_stale = bed.run_all().unwrap();
     assert_eq!(run_stale.exit, 11, "{}", run_stale.value);
     assert_eq!(bed.store.merges[&m_stale]["outcome"], "needs_approval");
@@ -3668,12 +3669,69 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
     assert_eq!(bed.store.merges[&m_stale]["overlap_guarded"], true);
     assert_eq!(bed.store.merges[&m_stale]["detail"], tip_moved);
 
-    let app = bed
+    // Approving an older refusal after a newer refusal closed must be refused naming the newest key.
+    let stale_err = bed
+        .approve(&json!({
+            "merge": m_need,
+            "agent": "lead",
+            "session": "lead-sess-1",
+            "reason": "stale retry of older refusal",
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (stale_err.code, stale_err.field.as_str(), stale_err.detail),
+        ("merge_not_newest", "merge", json!(m_stale))
+    );
+    assert!(
+        bed.store.merges.values().all(|m| m["status"] == "closed"),
+        "refused stale approval must not queue a merge"
+    );
+
+    // A plain request refused at a newer tip also supersedes an earlier refusal.
+    let tip_plain = repo.commit_on(
+        "main",
+        "guarded.txt",
+        "line1\nline2\nline3-main2\nline4\nline5-main\n",
+        "main edits line3 again before plain request",
+    );
+    bed.prs.get_mut(&50).unwrap().patch_syncs_to = Some(tip_plain.clone());
+    bed.clock += Duration::from_secs(5);
+    let m_plain = bed.req(&r).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run_plain = bed.run_all().unwrap();
+    assert_eq!(run_plain.exit, 11, "{}", run_plain.value);
+    assert_eq!(bed.store.merges[&m_plain]["outcome"], "needs_approval");
+    assert_eq!(bed.store.merges[&m_plain]["detail"], tip_plain);
+
+    let superseded_err = bed
         .approve(&json!({
             "merge": m_stale,
             "agent": "lead",
             "session": "lead-sess-1",
-            "reason": "line3-main edit in guarded.txt verified",
+            "reason": "stale approval of refusal superseded by plain request",
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (
+            superseded_err.code,
+            superseded_err.field.as_str(),
+            superseded_err.detail
+        ),
+        ("merge_not_newest", "merge", json!(m_plain))
+    );
+    assert!(
+        bed.store.merges.values().all(|m| m["status"] == "closed"),
+        "refused superseded approval must not queue a merge"
+    );
+
+    let app = bed
+        .approve(&json!({
+            "merge": m_plain,
+            "agent": "lead",
+            "session": "lead-sess-1",
+            "reason": "line3-main2 edit in guarded.txt verified",
         }))
         .unwrap();
     assert_eq!(app.exit, 0);
@@ -3694,13 +3752,13 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
         "main",
         "feat/guard2",
         "guarded.txt",
-        "line1-pr2\nline2\nline3-main\nline4\nline5-main\n",
+        "line1-pr2\nline2\nline3-main2\nline4\nline5-main\n",
         "pr2",
     );
     let tip2 = repo.commit_on(
         "main",
         "guarded.txt",
-        "line1-pr\nline2\nline3-main\nline4\nline5-main2\n",
+        "line1-pr\nline2\nline3-main2\nline4\nline5-main2\n",
         "main2",
     );
     bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip2);
