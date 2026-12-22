@@ -6658,14 +6658,72 @@ fn deliver_r13_the_clone_may_not_take_a_name_of_the_state_directory() {
 }
 
 // spec: specs/ap/deliver.md#R36
+// spec: specs/ap/deliver.md#R84
 #[test]
-fn deliver_r36_the_service_counts_exit_2_as_no_failure_of_the_unit() {
+fn deliver_r84_the_service_delivers_twice_and_a_refusal_does_not_stop_the_second_run() {
     let unit = include_str!("../../../deploy/ap-deliver.service");
-    let success: Vec<_> = unit
-        .lines()
-        .filter(|l| l.starts_with("SuccessExitStatus="))
-        .collect();
-    assert_eq!(success, ["SuccessExitStatus=2"]);
+    let lines = |key: &str| -> Vec<&str> { unit.lines().filter(|l| l.starts_with(key)).collect() };
+    assert_eq!(lines("Type="), ["Type=oneshot"]);
+    assert_eq!(lines("Exec"), ["ExecStart=/usr/local/bin/ap deliver"; 2]);
+    assert_eq!(lines("SuccessExitStatus="), ["SuccessExitStatus=2"]);
+}
+
+// spec: specs/ap/deliver.md#R84
+#[test]
+fn deliver_r84_the_second_run_leaves_the_record_that_says_more() {
+    // The first run installs c(2), and its unit files fail or not; `change` comes before the second.
+    // How the second run ended, and whether `last.json` still holds the first run's record.
+    let installs = |w: &mut W, n: u32| {
+        w.inst.get_mut("ap").unwrap().file = Some(Some(c(n)));
+        w.inst.get_mut("content").unwrap().tree = Some(Some(c(n)));
+    };
+    let second = |invocation: Option<&str>, units_fail: bool, change: fn(&mut W, Commit)| {
+        let mut w = W::with(3);
+        let landing = w.chain.pop().unwrap();
+        installs(&mut w, 2);
+        w.own_etc = true;
+        w.xruns = vec![(0, String::new()); 6];
+        w.invocation = invocation.map(str::to_owned);
+        w.units_fail = units_fail;
+        let (first, _) = tick(&mut w);
+        let code = if units_fail { "units_failed" } else { "" };
+        assert_eq!(end(&first), ("installed", code), "{first}");
+        w.units_fail = false;
+        installs(&mut w, 3);
+        change(&mut w, landing);
+        w.settle();
+        let (v, _) = tick(&mut w);
+        let last = w.last().unwrap();
+        assert!(last == first || last == v, "{last}");
+        (v["end"].as_str().unwrap().to_owned(), last == first)
+    };
+    let ended = |end: &str, kept: bool| (end.to_owned(), kept);
+    let inv = Some("inv-1");
+    // Nothing to do: the record of the run that installed stays.
+    assert_eq!(second(inv, false, |_, _| ()), ended("current", true));
+    // So does a unit file that failed, whatever the second run does short of failing itself.
+    assert_eq!(second(inv, true, |_, _| ()), ended("current", true));
+    let refused = |w: &mut W, _: Commit| w.fetch_fails = true;
+    assert_eq!(second(inv, true, refused), ended("refused", true));
+    let lands = |w: &mut W, landing: Commit| w.chain.push(landing);
+    assert_eq!(second(inv, true, lands), ended("installed", true));
+    let fails = |w: &mut W, landing: Commit| {
+        w.chain.push(landing);
+        w.close_fails = true;
+    };
+    assert_eq!(second(inv, true, fails), ended("unrecorded", false));
+    // After a clean install the second run's own news replaces the record.
+    assert_eq!(second(inv, false, refused), ended("refused", false));
+    assert_eq!(second(inv, false, lands), ended("installed", false));
+    let etc_fails = |w: &mut W, _: Commit| {
+        w.rhead = Some(c(1));
+        w.rcheckout_fails = true;
+    };
+    assert_eq!(second(inv, false, etc_fails), ended("current", false));
+    // Another invocation, or a call outside systemd, always writes its record.
+    let next = |w: &mut W, _: Commit| w.invocation = Some("inv-2".into());
+    assert_eq!(second(inv, true, next), ended("current", false));
+    assert_eq!(second(None, true, |_, _| ()), ended("current", false));
 }
 
 // ---- U the clone's tree and the unit files (specs/ap/deliver.md R47 to R52) ---------------------
@@ -10850,14 +10908,19 @@ fn r75_deliver_accepts_machine_merge_only_with_checked_merge_and_review() {
         json!({"commit": m2, "why": "no_accepting_review"})
     );
 
-    // 6. Machine merge m2 WITH review AND valid checked merge object -> installed!
+    // 6. Machine merge m2 WITH review AND valid checked merge object -> installed, and the CI gate
+    // passes on the same record without a call of GitHub (R83).
     let mut w = make_world(
         &[(&c0, vec![]), (&m1, vec![&c0, &h1]), (&m2, vec![&m1, &h2])],
         &[(&h1, "o/r"), (&h2, "o/r")],
     );
     w.merge_row("closed", "landed", &m2, "success", "o/r");
-    let (v, exit) = w.run();
+    let mut req = w.request();
+    req["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
+    let (v, exit) = w.run_with(&req);
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["ci_gate"]["source"], "merge", "{v}");
+    assert!(w.gh_calls.is_empty());
 
     // 7. Once a later accepted merge m3 is the tip, `past` steps over an un-checked machine merge
     // m2 (design record 2.4).
@@ -12648,6 +12711,7 @@ fn r82_r83_ci_gate_passed_live_fixture_and_unconfigured() {
     let (v, exit) = w.run_with(&r);
     assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
     assert_eq!(v["ci_gate"]["state"], "passed", "{v}");
+    assert_eq!(v["ci_gate"]["source"], "github", "{v}");
     assert_eq!(v["ci_gate"]["check_run_id"], 156152395392u64);
     assert_eq!(v["ci_gate"]["app_id"], 15368);
     assert_eq!(w.gh_calls.len(), 1);
@@ -12669,6 +12733,70 @@ fn r82_r83_ci_gate_passed_live_fixture_and_unconfigured() {
     assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
     assert_eq!(v["ci_gate"]["state"], "passed", "{v}");
     assert_eq!(w.gh_calls.len(), 1);
+}
+
+// spec: specs/ap/deliver.md#R83
+// spec: specs/ap/deliver.md#R85
+#[test]
+fn r83_the_landing_record_of_the_tip_passes_the_gate_without_github() {
+    let gated = |w: &W, check: &str| {
+        let mut r = w.request();
+        r["ci_gate"] = json!({"required_check": check, "app_id": 15368});
+        r["ci_override"] = json!("ow-unread");
+        r
+    };
+    // The record of the tip passes: GitHub is not asked and the override is not read or used.
+    let mut w = W::new();
+    w.gh_ci = Some(GhCiMock::SpawnError);
+    w.merge_row("closed", "landed", &c(2), "success", "o/r");
+    let r = gated(&w, "rust");
+    let (v, exit) = w.run_with(&r);
+    assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
+    let want = json!({"state": "passed", "source": "merge", "conclusion": "success", "required_check": "rust", "app_id": 15368});
+    assert_eq!(v["ci_gate"], want, "{v}");
+    assert!(w.gh_calls.is_empty());
+    assert!(
+        w.applies("start_install")[0]["parameters"]
+            .get("owner_word")
+            .is_none()
+    );
+
+    // No record, one that is not such a landing, or a gate on another check than the train's:
+    // GitHub is asked, and its answer decides.
+    let (tip, older) = (c(2), c(1));
+    for (check, row) in [
+        ("rust", None),
+        ("rust", Some(("started", "landed", &tip, "success", "o/r"))),
+        ("rust", Some(("closed", "landed", &tip, "failure", "o/r"))),
+        (
+            "rust",
+            Some(("closed", "check_failed", &tip, "success", "o/r")),
+        ),
+        ("rust", Some(("closed", "landed", &older, "success", "o/r"))),
+        (
+            "rust",
+            Some(("closed", "landed", &tip, "success", "o/other")),
+        ),
+        ("other", Some(("closed", "landed", &tip, "success", "o/r"))),
+    ] {
+        let mut w = W::new();
+        w.gh_ci = Some(GhCiMock::OkJson(
+            json!({"total_count": 0, "check_runs": []}),
+        ));
+        if let Some((status, outcome, commit, conclusion, repository)) = row {
+            w.merge_row(status, outcome, commit, conclusion, repository);
+        }
+        let mut r = gated(&w, check);
+        r.as_object_mut().unwrap().remove("ci_override");
+        let (v, exit) = w.run_with(&r);
+        assert_eq!(
+            (exit, end(&v)),
+            (2, ("refused", "deliver_ci_pending")),
+            "{check} {row:?}: {v}"
+        );
+        assert_eq!(w.gh_calls.len(), 1, "{check} {row:?}");
+        assert!(w.applies("start_install").is_empty(), "{check} {row:?}");
+    }
 }
 
 // spec: specs/ap/deliver.md#R82

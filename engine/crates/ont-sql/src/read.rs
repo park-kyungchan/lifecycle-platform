@@ -4,7 +4,7 @@ use crate::select::{
     SelectRefusal, SelectRows, run_select as select_run, types_read as select_types,
 };
 use crate::{Refusal, Store, db, to_i64, to_u64};
-use ont_core::schema::{FunctionDef, Schema, SchemaPin, valid_name};
+use ont_core::schema::{FunctionDef, JsonType, Schema, SchemaPin, valid_name};
 use ont_core::{Change, Coverage, Knowledge, Lineage, Observation, Scope};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -63,26 +63,39 @@ pub struct ObjectViewRow {
     pub schema: SchemaPin,
 }
 
+/// Which indexed expression of a property a [`CandidatePushdown`] compares,
+/// and how its values are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushdownForm {
+    /// The `native_key` of a reference (the `_nk` index).
+    Ref,
+    /// A string, decimal or date.
+    Text,
+    /// An integer or timestamp, in decimal digits.
+    Integer,
+    /// A boolean, `0` or `1`.
+    Boolean,
+}
+
 /// Optional R6-preserving predicate pushdown hint for
 /// [`DomainRead::object_view_projected_page`]: narrows scanned live heads to a
 /// sound superset of the R6 candidates for an equality / `in` condition on a
-/// single declared reference property while Rust post-verification keeps exact
-/// R6 parity.
+/// single indexed reference or scalar property while Rust post-verification
+/// keeps exact R6 parity (`specs/ont/read-sql.md` R46).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidatePushdown {
     /// Declared equality / `in` property name (validated schema identifier).
     pub property: String,
-    /// Native keys to match on `property` (when `is_ref` is true).
-    pub native_keys: Vec<String>,
-    /// Whether `property` is an indexed `PropertyType::Ref(_)` with an `_nk` index.
-    pub is_ref: bool,
-    /// Installed current schema version of the domain.
-    pub current_schema_version: u64,
+    /// The indexed expression of `property` compared with `values`.
+    pub form: PushdownForm,
+    /// The values one of which `property` holds, written as `form` says.
+    pub values: Vec<String>,
     /// Current query timestamp (`ctx.now`).
     pub now_unix: u64,
-    /// Other validated declared property names from `condition.used` whose
-    /// non-`'value'` Knowledge state must admit the head.
-    pub other_used_props: Vec<String>,
+    /// Every declared property the filter compares, `property` included, with
+    /// the JSON type its declaration gives a value: a head holding no value of
+    /// that type in one of them is admitted.
+    pub used: Vec<(String, JsonType)>,
 }
 
 /// Source provenance of the latest `schema_installs` row.

@@ -5,8 +5,8 @@
 //! `ddl` in one PostgreSQL schema a domain, with the codes of the SQLite
 //! backend.
 use crate::ddl::{
-    DdlMode, DdlState, HOT_PACK_VERSION, ddl_digest, install_ddl_with_mode, pg_ident, quoted,
-    ref_nk_expr,
+    DdlMode, DdlState, HOT_PACK_VERSION, ddl_digest, drop_retyped_indexes, install_ddl_with_mode,
+    pg_ident, pushdown_expr, quoted, value_type_expr,
 };
 use crate::ddl_ops::{
     guard_schema_install, restore_preserved_grants_sql, snapshot_preserved_grants,
@@ -26,8 +26,8 @@ use ont_sql::{
     ActionLogQuery, ActionRow, AppliedAction, CandidatePushdown, DomainRead, DomainWrite, Edit,
     FnCall, HEADS_BY_KEYS_MAX, Head, HeadAccess, HeadWithRow, HistoryRow, Install,
     InstallProvenance, LoggedAction, MAX_LOGGED_ANSWER_BYTES, MAX_SELECT_ROWS, ObjectViewRow, Plan,
-    Planned, Refusal, RefusedAction, RefusedActionsQuery, SelectRefusal, SelectRows, SqlCell,
-    StoreBackend, fold, plan_non_breaking,
+    PlanHead, PlanHeads, PlanPin, Planned, PushdownForm, Refusal, RefusedAction,
+    RefusedActionsQuery, SelectRefusal, SelectRows, SqlCell, StoreBackend, fold, plan_over,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -350,6 +350,66 @@ fn latest_for_plan(
         },
         source_path,
     )))
+}
+
+/// The heads a plan counts, read from the partitions of `<s>.heads` (R29).
+struct PgHeads<'a> {
+    conn: &'a mut PgConn,
+    s: &'a str,
+}
+impl PlanHeads for PgHeads<'_> {
+    const MIGRATES: bool = false;
+    fn heads(
+        &mut self,
+        object_type: Option<&str>,
+        property: Option<&str>,
+    ) -> Result<Vec<PlanHead>, Refusal> {
+        let mut sql = format!(
+            "SELECT type, key, (fields -> $1)::text FROM {}.heads WHERE NOT retracted",
+            self.s
+        );
+        let mut params = vec![match property {
+            Some(p) => PgParam::text(p),
+            None => PgParam::null(OID_TEXT),
+        }];
+        if let Some(ty) = object_type {
+            sql.push_str(" AND type = $2");
+            params.push(PgParam::text(ty));
+        }
+        let rows = self.conn.query(&sql, &params).map_err(pg)?;
+        rows.rows
+            .iter()
+            .map(|r| {
+                Ok(PlanHead {
+                    object_type: txt(r, 0)?,
+                    key: txt(r, 1)?,
+                    held: r.get(2).map(|held| decode!(held)).transpose()?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The plan of `checked` against the latest install `latest` of `domain`,
+/// its heads counted over `conn` (R29).
+fn plan_latest(
+    conn: &mut PgConn,
+    s: &str,
+    domain: &str,
+    latest: &Latest,
+    checked: &CheckedSchema,
+) -> Result<Plan, Refusal> {
+    let from = PlanPin {
+        version: to_u64(latest.version)?,
+        sha256: latest.sha256.clone(),
+    };
+    plan_over(
+        &mut PgHeads { conn, s },
+        domain,
+        from,
+        &latest.bytes,
+        checked,
+    )
 }
 
 fn latest_install(conn: &mut PgConn, s: &str, with_bytes: bool) -> Result<Option<Latest>, PgError> {
@@ -824,8 +884,9 @@ impl PgStore {
         }
     }
 
-    /// Compute the plan for a non-breaking candidate schema on PostgreSQL (R29).
-    /// Breaking changes fail closed with `store_failure`.
+    /// The plan of a candidate schema against its domain's latest install over
+    /// one read-only snapshot, with the heads each breaking change touches
+    /// (R29); writes nothing.
     pub fn plan_schema(&self, bytes: &[u8]) -> Result<Plan, Refusal> {
         let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
         let Some(domain) = self.config.domain(&candidate).cloned() else {
@@ -843,19 +904,8 @@ impl PgStore {
         self.set
             .with_domain(checked.clone())
             .map_err(schema_refusal)?;
-        let pin = checked.pin().clone();
         if self.set.pin(&candidate).is_none() {
-            return Ok(Plan {
-                domain: candidate,
-                from: None,
-                to: ont_sql::PlanPin {
-                    version: pin.version,
-                    sha256: pin.sha256,
-                },
-                breaking: false,
-                changes: Vec::new(),
-                uncovered: Vec::new(),
-            });
+            return Ok(Plan::unchanged(&candidate, None, checked.pin()));
         }
         self.ready()?;
         let s = quoted(&domain.pg_schema);
@@ -868,28 +918,21 @@ impl PgStore {
             Some(checked.schema()),
         )
         .map_err(pg)?;
-        let latest = latest_for_plan(&mut c, &s).map_err(pg)?;
-        match latest {
-            None => Ok(Plan {
-                domain: candidate,
-                from: None,
-                to: ont_sql::PlanPin {
-                    version: pin.version,
-                    sha256: pin.sha256,
-                },
-                breaking: false,
-                changes: Vec::new(),
-                uncovered: Vec::new(),
-            }),
-            Some((row, _)) => {
-                let from_v = u64::try_from(row.version).map_err(|_| failure())?;
-                plan_non_breaking(&candidate, from_v, &row.sha256, &row.bytes, &checked)
+        let plan = (|| {
+            c.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .map_err(pg)?;
+            match latest_for_plan(&mut c, &s).map_err(pg)? {
+                None => Ok(Plan::unchanged(&candidate, None, checked.pin())),
+                Some((latest, _)) => plan_latest(&mut c, &s, &candidate, &latest, &checked),
             }
-        }
+        })();
+        let _ = c.rollback();
+        plan
     }
 
-    /// Install a non-breaking candidate schema on PostgreSQL in one transaction (R29).
-    /// Breaking changes fail closed with `store_failure` before executing DDL.
+    /// Install a candidate schema through its plan in one transaction (R29). A
+    /// breaking change is installed when it touches no head and the install
+    /// names the request that accepted it; no migration runs.
     pub fn install_planned(&mut self, bytes: &[u8], install: &Install) -> Result<Planned, Refusal> {
         let candidate = Schema::parse(bytes).map(|s| s.domain).unwrap_or_default();
         let Some(domain) = self.config.domain(&candidate).cloned() else {
@@ -921,59 +964,27 @@ impl PgStore {
             Some(checked.schema()),
         )
         .map_err(pg)?;
-        let plan_gate =
-            |latest: Option<(Latest, Option<String>)>| -> Result<(Plan, bool), Refusal> {
-                match latest {
-                    Some((row, source_path)) => {
-                        if row.sha256 == pin.sha256 {
-                            let p = Plan {
-                                domain: candidate.clone(),
-                                from: Some(ont_sql::PlanPin {
-                                    version: u64::try_from(row.version).map_err(|_| failure())?,
-                                    sha256: row.sha256,
-                                }),
-                                to: ont_sql::PlanPin {
-                                    version: pin.version,
-                                    sha256: pin.sha256.clone(),
-                                },
-                                breaking: false,
-                                changes: Vec::new(),
-                                uncovered: Vec::new(),
-                            };
-                            return Ok((p, false));
-                        }
-                        if to_i64(pin.version)? <= row.version {
-                            return Err(refusal("schema_version_conflict"));
-                        }
-                        if source_path.is_some() && install.source_path.is_none() {
-                            return Err(refusal("install_requires_commit"));
-                        }
-                        let from_v = u64::try_from(row.version).map_err(|_| failure())?;
-                        let p = plan_non_breaking(
-                            &candidate,
-                            from_v,
-                            &row.sha256,
-                            &row.bytes,
-                            &checked,
-                        )?;
-                        Ok((p, true))
-                    }
-                    None => Ok((
-                        Plan {
-                            domain: candidate.clone(),
-                            from: None,
-                            to: ont_sql::PlanPin {
-                                version: pin.version,
-                                sha256: pin.sha256.clone(),
-                            },
-                            breaking: false,
-                            changes: Vec::new(),
-                            uncovered: Vec::new(),
-                        },
-                        true,
-                    )),
-                }
+        // The plan over the rows `c` reads and whether to install it: false for
+        // the latest install's own bytes.
+        let gate = |c: &mut PgConn| -> Result<(Plan, bool), Refusal> {
+            let Some((latest, source_path)) = latest_for_plan(c, &s).map_err(pg)? else {
+                return Ok((Plan::unchanged(&candidate, None, &pin), true));
             };
+            let plan = plan_latest(c, &s, &candidate, &latest, &checked)?;
+            if latest.sha256 == pin.sha256 {
+                return Ok((plan, false));
+            }
+            if source_path.is_some() && install.source_path.is_none() {
+                return Err(refusal("install_requires_commit"));
+            }
+            if !plan.uncovered.is_empty() {
+                return Err(refusal("breaking_change_has_heads"));
+            }
+            if plan.breaking && install.request.is_none() {
+                return Err(refusal("plan_not_accepted"));
+            }
+            Ok((plan, true))
+        };
         let run = (|| -> Result<(Plan, bool), Refusal> {
             c.batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
                 .map_err(pg)?;
@@ -1010,10 +1021,12 @@ impl PgStore {
                 ddl_mode,
             )?;
             let plan = if table_exists {
-                let (p, proceed) = plan_gate(latest_for_plan(&mut c, &s).map_err(pg)?)?;
+                let (p, proceed) = gate(&mut c)?;
                 if !proceed {
                     return Ok((p, false));
                 }
+                c.batch_execute(&drop_retyped_indexes(checked.schema(), &domain.pg_schema)?)
+                    .map_err(pg)?;
                 for statement in &ddl {
                     c.batch_execute(statement).map_err(pg)?;
                 }
@@ -1025,8 +1038,8 @@ impl PgStore {
                 c.batch_execute(&format!("LOCK TABLE {s}.schema_installs IN EXCLUSIVE MODE"))
                     .map_err(pg)?;
                 // Re-read and gate under the exclusive lock so a racing first install cannot bypass
-                // version, commit-form, or non-breaking checks (DDL rolls back on Err/no-op).
-                let (p, proceed) = plan_gate(latest_for_plan(&mut c, &s).map_err(pg)?)?;
+                // version, commit-form, or breaking-change checks (DDL rolls back on Err/no-op).
+                let (p, proceed) = gate(&mut c)?;
                 if !proceed {
                     return Ok((p, false));
                 }
@@ -1763,39 +1776,43 @@ impl Reader<'_> {
              JOIN {s}.schema_installs si ON si.version=hi.schema_version \
              WHERE hd.type=$1 AND NOT hd.retracted"
         );
-        if let Some(pd) = pushdown
-            && pd.is_ref
-        {
-            if !valid_name(&pd.property)
-                || pd.other_used_props.len() > 4
-                || pd.other_used_props.iter().any(|p| !valid_name(p))
-            {
+        if let Some(pd) = pushdown {
+            // Without the property's own type arm a head without a value of it
+            // would be left out of the superset (read-sql.md R46).
+            let compared = pd.used.iter().find(|(p, _)| *p == pd.property);
+            let Some(&(_, compared_type)) = compared.filter(|_| pd.used.len() <= 4) else {
                 return Err(failure());
-            }
+            };
             let is_hot = self.is_hot_fields_active()?;
-            let nk_expr = ref_nk_expr("hd.", &pd.property, is_hot)?;
-            let ref_kind = format!("(hd.fields #>> '{{{prop},kind}}')", prop = pd.property);
-            params.push(PgParam::text_array(&pd.native_keys));
-            let keys_idx = params.len();
-            params.push(PgParam::int8(to_i64(pd.current_schema_version)?));
-            let ver_idx = params.len();
+            let expr = pushdown_expr("hd.", &pd.property, pd.form, is_hot)?;
+            params.push(PgParam::text_array(&pd.values));
+            let values_idx = params.len();
             params.push(PgParam::int8(to_i64(pd.now_unix)?));
             let now_idx = params.len();
             head.push_str(&format!(
-                " AND (((({nk_expr}) = ANY(${keys_idx}::text[])) AND ({ref_kind} = 'value')) \
-                 OR hi.coverage <> 'complete' \
-                 OR hi.schema_version <> ${ver_idx} \
-                 OR hi.fresh_until <= ${now_idx} \
-                 OR {ref_kind} IS DISTINCT FROM 'value'"
+                " AND (hi.coverage <> 'complete' OR hi.fresh_until <= ${now_idx}"
             ));
-            for other in &pd.other_used_props {
-                if other != &pd.property {
-                    head.push_str(&format!(
-                        " OR (hd.fields #>> '{{{other},kind}}') IS DISTINCT FROM 'value'"
-                    ));
-                }
+            for (property, json_type) in &pd.used {
+                head.push_str(&format!(
+                    " OR {} IS DISTINCT FROM '{}'",
+                    value_type_expr("hd.", property, is_hot)?,
+                    json_type.as_str()
+                ));
             }
-            head.push(')');
+            let cast = match pd.form {
+                PushdownForm::Ref | PushdownForm::Text => "",
+                PushdownForm::Integer => "::bigint[]",
+                PushdownForm::Boolean => "::integer[]",
+            };
+            // A head of an earlier schema version can hold another type, and
+            // PostgreSQL does not evaluate OR arms in a fixed order: only the
+            // CASE keeps the cast away from such a value. No index serves this
+            // OR anyway, because its first arms read `history`.
+            head.push_str(&format!(
+                " OR CASE WHEN {} = '{}' THEN ({expr}) = ANY(${values_idx}::text[]{cast}) END)",
+                value_type_expr("hd.", &pd.property, is_hot)?,
+                compared_type.as_str()
+            ));
         }
         let sql = match after_key {
             Some(after) => {
@@ -3004,7 +3021,7 @@ mod tests {
 
     // spec: specs/ont/read-sql.md#R46
     #[test]
-    fn ref_nk_expr_matches_ddl_hot_and_legacy_byte_for_byte() {
+    fn pushdown_expr_matches_ddl_hot_and_legacy_byte_for_byte() {
         let schema = Schema::parse(
             br#"{
                 "format": "ontology-schema/v1",
@@ -3020,7 +3037,12 @@ mod tests {
                     "request": {
                         "owner": "ontology",
                         "primary_key": {"from": "$action_id"},
-                        "properties": {"intent": {"type": {"ref": "intent"}, "required": false}}
+                        "properties": {
+                            "intent": {"type": {"ref": "intent"}, "required": false},
+                            "status": {"type": "string", "required": false},
+                            "due": {"type": "timestamp", "required": false},
+                            "flag": {"type": "boolean", "required": false}
+                        }
                     }
                 }
             }"#,
@@ -3028,12 +3050,22 @@ mod tests {
         .unwrap();
         for is_hot in [false, true] {
             let specs = crate::ddl::leaf_index_specs(&schema, "desk", is_hot).unwrap();
-            let nk = specs
-                .iter()
-                .find(|s| s.canonical_name == "idx_ont_request_intent_nk")
-                .expect("expected _nk index spec");
-            assert_eq!(ref_nk_expr("", "intent", is_hot).unwrap(), nk.expr);
-            let qualified = ref_nk_expr("hd.", "intent", is_hot).unwrap();
+            for (index, property, form) in [
+                ("idx_ont_request_intent_nk", "intent", PushdownForm::Ref),
+                ("idx_ont_request_status", "status", PushdownForm::Text),
+                ("idx_ont_request_due", "due", PushdownForm::Integer),
+                ("idx_ont_request_flag", "flag", PushdownForm::Boolean),
+            ] {
+                let spec = specs
+                    .iter()
+                    .find(|s| s.canonical_name == index)
+                    .expect("expected index spec");
+                assert_eq!(
+                    pushdown_expr("", property, form, is_hot).unwrap(),
+                    spec.expr
+                );
+            }
+            let qualified = pushdown_expr("hd.", "intent", PushdownForm::Ref, is_hot).unwrap();
             assert!(!qualified.contains("ARRAY[$"));
             if is_hot {
                 assert!(qualified.contains("hd.hot_fields"));
@@ -3047,6 +3079,9 @@ mod tests {
                 );
             }
         }
-        assert!(ref_nk_expr("hd.", "bad;name", false).is_err());
+        for form in [PushdownForm::Ref, PushdownForm::Text] {
+            assert!(pushdown_expr("hd.", "bad;name", form, false).is_err());
+        }
+        assert!(value_type_expr("hd.", "bad;name", false).is_err());
     }
 }

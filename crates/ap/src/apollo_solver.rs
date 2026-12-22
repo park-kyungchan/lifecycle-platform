@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-/// Default wave-coalescing debounce window for `deliver-run-on-merge` (P0/rollback bypasses).
+/// Default wave-coalescing debounce window for `deliver-run-on-merge`.
 pub const DEFAULT_DELIVER_COALESCE_SECONDS: u64 = 180;
 /// VPS 2-vCPU load threshold (1.60 = 80% of 2 vCPUs).
 pub const VPS_LOAD_THRESHOLD: f64 = 1.60;
