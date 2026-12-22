@@ -38,7 +38,7 @@ Who builds a thing neither writes nor judges its criterion (`palantir/docs/found
 ## From want to first use
 
 1. **Intent**: only in the store (`ap intent`), with criteria and open questions.
-2. **Trial**: an unknown engine, login or speed is tried in a scratch directory for at most 30 minutes.
+2. **Trial**: an unknown engine, interface or speed is tried in a scratch directory for at most 30 minutes.
 3. **Design**: only work that is hard to undo gets a reviewed design: a store schema, the engine, security, the policy file, delivery, a deletion of data, a change of the whole host, or an effect outside it. One file, at most 150 lines, one attack by another family; open objections become tests.
 4. **Plan**: one file, `<task directory>/START.md`, with the pull requests in order. Write no kickoff, result or corpus files.
 5. **Order**: who uses it first, the test that decides, the files it may change, the way back.
@@ -63,7 +63,11 @@ After one repair, only the repaired findings are read again. If one still blocks
 
 ## What only the user can give
 
-These are never yours: a login, a payment, a change of the goal, a schema version, and any act that cannot be undone, such as a deletion of data. An approval counts only for the act and the target it names. Park the act with `ask_question` and go on.
+These are never yours: a login, a payment, a change of the goal, a schema version, and any act that cannot be undone, such as a deletion of data. An approval counts only for the act and the target it names, comes as a message that the user types, never through a question dialog, and does not change an answer he gave before. A rule for later sessions is put to him alone, in one sentence, before it is written down. While you wait, park the act in the store (`ont action apply`, `ask_question`): its command, how you read it back, how it is undone. Then go on.
+
+## A stop
+
+A stop comes before everything. End the running effects first, finish no batch, undo nothing, and read how far each one got. Then set the hold, confirm that the workers have stopped, and report. [forms.md](references/forms.md) has the whole form, with that of an approval and the lesson session that nobody touches. Read it before the first of these acts.
 
 ## The end of the session
 
