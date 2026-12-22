@@ -6731,3 +6731,146 @@ fn r67_broken_pr_already_landed_or_ancestor_of_main_is_omitted() {
         "genuinely broken PR 962 must remain:\n{joined}"
     );
 }
+
+fn principle(f: &mut F, key: &str, order_key: &str, status: &str, statement: &str) {
+    f.put(
+        "principle",
+        key,
+        json!({
+            "order_key": order_key,
+            "status": status,
+            "statement": statement,
+            "requests": [],
+            "recorded_at": "2026-11-17T10:00:00Z",
+            "amended_at": "2026-11-17T10:00:00Z",
+        }),
+    );
+}
+
+// spec: specs/ap/status.md#R63
+// spec: specs/ap/status.md#R64
+#[test]
+fn r63_r64_first_rules_appear_first_in_order_and_whole() {
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    let long_first = format!("Start at the corpus.\n{}", "word ".repeat(60).trim_end());
+    principle(&mut f, "p-second", "00.02", "current", "Propose unasked.");
+    principle(&mut f, "p-first", "00.01", "current", &long_first);
+    principle(&mut f, "p-retired", "00.03", "retired", "Old rule.");
+    principle(&mut f, "p-later", "01.01", "current", "Later pillar rule.");
+    principle(&mut f, "p-pillar", "00", "current", "Top pillar.");
+    f.fns.insert(
+        "sql_front_door".into(),
+        json!([front_row(
+            "intent",
+            "beta-index",
+            "install the reader",
+            "2026-11-17T10:00:00Z"
+        )]),
+    );
+    f.cwd = Some("/w/one".into());
+
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let expected_first = format!("00.01 p-first: {}", long_first.replace('\n', " "));
+    assert_eq!(lines[0], "first rules:");
+    assert_eq!(lines[1], expected_first);
+    assert_eq!(lines[2], "00.02 p-second: Propose unasked.");
+    assert_eq!(lines[3], "next steps of the open intents:");
+    let joined = lines.join("\n");
+    for absent in ["p-retired", "p-later", "p-pillar"] {
+        assert!(
+            !joined.contains(absent),
+            "unexpected {absent} in:\n{joined}"
+        );
+    }
+    // Also appears first on the fallback path without `sql_front_door` (R65).
+    f.fns.remove("sql_front_door");
+    let fallback = brief_of(&mut f, &Call::Open(None));
+    assert_eq!(fallback[0], "first rules:");
+    assert_eq!(fallback[1], expected_first);
+    assert_eq!(fallback[2], "00.02 p-second: Propose unasked.");
+    assert_eq!(fallback[3], "next steps of the open intents:");
+}
+
+// spec: specs/ap/status.md#R64
+#[test]
+fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    let body = "r".repeat(900);
+    for i in 1..=6 {
+        principle(
+            &mut f,
+            &format!("p-rule-{i:02}"),
+            &format!("00.{i:02}"),
+            "current",
+            &body,
+        );
+    }
+    let step = "x".repeat(120);
+    let step = step.as_str();
+    let heavy: Vec<Value> = ["intent", "owner", "broken", "hold"]
+        .into_iter()
+        .flat_map(|s| {
+            (0..20).map(move |i| front_row(s, &format!("{s}-{i:02}"), step, "2026-11-17T10:00:00Z"))
+        })
+        .collect();
+    f.fns.insert("sql_front_door".into(), json!(heavy));
+    f.cwd = Some("/w/one".into());
+
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let split = lines
+        .iter()
+        .position(|l| l.starts_with("next steps of the open intents:"))
+        .unwrap();
+    let (rules_part, rest_part) = lines.split_at(split);
+    assert!(
+        bytes_of(rules_part) <= 3072,
+        "rules exceeded 3072: {}",
+        bytes_of(rules_part)
+    );
+    assert!(
+        bytes_of(rest_part) <= 2048,
+        "rest exceeded 2048: {}",
+        bytes_of(rest_part)
+    );
+    assert_eq!(rules_part[0], "first rules:");
+    let shown_rules = &rules_part[1..rules_part.len() - 1];
+    assert_eq!(shown_rules.len(), 3, "{rules_part:#?}");
+    for (idx, line) in shown_rules.iter().enumerate() {
+        let n = idx + 1;
+        assert_eq!(line, &format!("00.{n:02} p-rule-{n:02}: {body}"));
+    }
+    assert_eq!(
+        rules_part.last().unwrap(),
+        "rules not shown: p-rule-04, p-rule-05, p-rule-06"
+    );
+
+    // Even an extreme set whose key names alone exceed 3,072 bytes stays within 3,072 bytes.
+    let mut extreme = F::empty();
+    extreme.fns.insert("sql_front_door".into(), json!([]));
+    extreme.cwd = Some("/w/one".into());
+    for i in 1..=120 {
+        principle(
+            &mut extreme,
+            &format!("p-very-long-principle-key-name-number-{i:03}"),
+            &format!("00.{i:03}"),
+            "current",
+            &body,
+        );
+    }
+    let elines = brief_of(&mut extreme, &Call::Open(None));
+    let esplit = elines
+        .iter()
+        .position(|l| l.starts_with("next steps of the open intents:"))
+        .unwrap();
+    let erules = &elines[..esplit];
+    assert!(
+        bytes_of(erules) <= 3072,
+        "extreme rules exceeded 3072: {}",
+        bytes_of(erules)
+    );
+    let last = erules.last().unwrap();
+    assert!(last.starts_with("rules not shown: "), "{last}");
+    assert!(last.ends_with("more)"), "{last}");
+}

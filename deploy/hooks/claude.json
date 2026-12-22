@@ -23,11 +23,11 @@
   ],
   "SessionStart": [
     {
-      "matcher": "^compact$",
+      "matcher": "^(startup|resume|clear|compact)$",
       "hooks": [
         {
           "type": "command",
-          "command": "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh",
+          "command": "/usr/local/bin/ap status --brief",
           "timeout": 15
         }
       ]

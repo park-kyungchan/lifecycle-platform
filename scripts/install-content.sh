@@ -161,11 +161,14 @@ MANAGED_CLAUDE_EVENTS = ("UserPromptSubmit", "Stop", "SessionStart")
 # Preserve exact existing request-hook ownership regex from scripts/install-content.sh:126 (W11-R4-S6).
 AP_REQ_RE = re.compile(r"(?:^|[\s/])ap\s+request(?:$|\s|\|\||&&|;)")
 
-FK_COMPACT_CANONICAL_RE = re.compile(
-    r"^\s*(?:bash\s+)?(?:'"
+SESSION_START_MANAGED_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:bash\s+)?(?:'"
     r"/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh'"
     r'|"/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh"'
-    r"|/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh)\s*$"
+    r"|/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh)"
+    r"|(?:/usr/local/bin/)?ap\s+status\s+--brief"
+    r")\s*$"
 )
 
 
@@ -173,7 +176,7 @@ def is_managed_claude_hook(event: str, cmd: str) -> bool:
     if event in ("UserPromptSubmit", "Stop"):
         return bool(AP_REQ_RE.search(cmd))
     if event == "SessionStart":
-        return bool(FK_COMPACT_CANONICAL_RE.match(cmd))
+        return bool(SESSION_START_MANAGED_RE.match(cmd))
     return False
 
 
@@ -1673,14 +1676,6 @@ check)
   if [ ! -d "$DST" ] || [ -z "$head_commit" ] || ! content_manifest "$head_commit" "$sums_file" || ! (cd "$DST" && sha256sum -c --quiet "$sums_file" 2>/dev/null); then
     echo "differs $DST content_drift"
     content_ok=0
-  fi
-  # Verify no retired managed scripts remain and fk-compact-hook.sh is executable (0755).
-  if [ -f "$DST/skills/forest-keeper/scripts/fk-compact-hook.sh" ]; then
-    hmode=$(stat -c '%a' "$DST/skills/forest-keeper/scripts/fk-compact-hook.sh")
-    if [ "$hmode" != "755" ]; then
-      echo "differs $DST/skills/forest-keeper/scripts/fk-compact-hook.sh mode_$hmode"
-      content_ok=0
-    fi
   fi
   collect_hook_targets
   hooks_ok=1

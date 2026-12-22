@@ -449,8 +449,9 @@ PATH="$t/fakebin:$PATH" AP_CONTENT_DST=$t/dstfail AP_CONTENT_BACKUP_DIR=$t/bkfai
   && ok "W11 failure after swap/during symlink sync restores previous state cleanly" \
   || bad "W11 mid-sync failure rc=$rc err=$(cat "$t/err") x=$(readlink "$t/csk-fail/x" 2>/dev/null)"
 
-# W11-6: Event-scoped SessionStart merge preserves herdr, foreign paths, exact AP_REQ_RE delimiters,
-#        does NOT capture 'agent-platform request', deduplicates managed entries, and actively removes obsolete events.
+# W11-6: Event-scoped SessionStart merge replaces the retired fk-compact-hook.sh with ap status --brief,
+#        preserves herdr and foreign hooks, keeps exact AP_REQ_RE delimiters, does NOT capture 'agent-platform request',
+#        deduplicates managed entries, and actively removes obsolete events.
 rm -rf "$t/dstss" "$t/bkss" "$t/hss"
 mkdir -p "$t/hss"
 cat > "$t/hss/settings.json" <<'JSON'
@@ -464,6 +465,8 @@ cat > "$t/hss/settings.json" <<'JSON'
           {"type": "command", "command": "bash '/root/.claude/hooks/herdr-agent-state.sh' session", "timeout": 10},
           {"type": "command", "command": "/another/location/fk-compact-hook.sh"},
           {"type": "command", "command": "echo fk-compact-hook.sh"},
+          {"type": "command", "command": "/another/location/ap status --brief"},
+          {"type": "command", "command": "/usr/local/bin/ap status --brief custom-intent"},
           {"type": "command", "command": "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"},
           {"type": "command", "command": "bash '/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh'"}
         ]
@@ -485,12 +488,18 @@ import json, sys
 h = json.load(open(sys.argv[1]))["hooks"]
 ss = h["SessionStart"]
 cmds = [x["command"] for g in ss for x in g["hooks"]]
-canon = "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"
+old_canon = "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"
+new_canon = "/usr/local/bin/ap status --brief"
 assert "bash \x27/root/.claude/hooks/herdr-agent-state.sh\x27 session" in cmds, cmds
 assert "/another/location/fk-compact-hook.sh" in cmds, cmds
 assert "echo fk-compact-hook.sh" in cmds, cmds
-assert cmds.count(canon) == 1, cmds
-assert not any("bash \x27" + canon in c for c in cmds), cmds
+assert "/another/location/ap status --brief" in cmds, cmds
+assert "/usr/local/bin/ap status --brief custom-intent" in cmds, cmds
+assert old_canon not in cmds, cmds
+assert not any("bash \x27" + old_canon in c for c in cmds), cmds
+assert cmds.count(new_canon) == 1, cmds
+managed = [g for g in ss if any(x["command"] == new_canon for x in g["hooks"])]
+assert len(managed) == 1 and managed[0].get("matcher") == "^(startup|resume|clear|compact)$", managed
 ups_cmds = [x["command"] for g in h["UserPromptSubmit"] for x in g["hooks"]]
 # Exact AP_REQ_RE must preserve unmanaged "agent-platform request --custom" and replace chained ap request.
 assert "agent-platform request --custom" in ups_cmds, ups_cmds
@@ -498,7 +507,7 @@ assert "/usr/local/bin/ap request || exit 1" in ups_cmds, ups_cmds
 print("OK")
 ' "$t/hss/settings.json" 2>&1)
 { [ "$rc" -eq 0 ] && [ "$ss_verify" = "OK" ]; } \
-  && ok "W11 event-scoped merge preserves herdr/foreign/agent-platform-request, deduplicates canonical hook" \
+  && ok "W11 event-scoped merge replaces old hook with ap status --brief and preserves foreign hooks" \
   || bad "W11 event-scoped merge rc=$rc verify=$ss_verify err=$(cat "$t/err")"
 
 # Idempotent second install reports hooks=same.
@@ -517,10 +526,12 @@ obs_ok=$(python3 -c '
 import json, sys
 h = json.load(open(sys.argv[1]))["hooks"]
 cmds = [x["command"] for g in h["SessionStart"] for x in g["hooks"]]
-canon = "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"
-assert canon not in cmds, cmds
+new_canon = "/usr/local/bin/ap status --brief"
+assert new_canon not in cmds, cmds
 assert "bash \x27/root/.claude/hooks/herdr-agent-state.sh\x27 session" in cmds, cmds
 assert "/another/location/fk-compact-hook.sh" in cmds, cmds
+assert "/another/location/ap status --brief" in cmds, cmds
+assert "/usr/local/bin/ap status --brief custom-intent" in cmds, cmds
 print("OK")
 ' "$t/hss/settings.json" 2>&1)
 AP_CONTENT_DST=$t/dstss AP_CONTENT_BACKUP_DIR=$t/bkss AP_CLAUDE_SETTINGS_FILES="$t/hss/settings.json" inst check; rc_ck=$?
@@ -575,7 +586,7 @@ if git -C "$repo_src" cat-file -e f01af09e:scripts/install-content.sh 2>/dev/nul
   [ "$rc_leg" -eq 0 ] || bad "W11 Path B legacy install rc=$rc_leg $(cat "$t/err")"
   # Confirm legacy installer actually deleted external dangling symlink on Claude/Gemini AND left SessionStart hook!
   [ ! -L "$t/clk-pb/user-dangling" ] && [ ! -L "$t/gsk-pb/user-dangling" ] || bad "W11 Path B legacy installer did not delete dangling link"
-  grep -q 'fk-compact-hook.sh' "$t/hpb/settings.json" || bad "W11 Path B legacy installer unexpectedly removed SessionStart hook"
+  grep -q '/usr/local/bin/ap status --brief' "$t/hpb/settings.json" || bad "W11 Path B legacy installer unexpectedly removed SessionStart hook"
 else
   ln -sfn "$t/dstpb/skills/x" "$t/csk-pb/x"
   rm -f "$t/csk-pb/user-dangling" "$t/gsk-pb/user-dangling" "$t/clk-pb/user-dangling"
@@ -601,18 +612,7 @@ bash "$r/scripts/install-content.sh" restore-symlinks "$tar_pb.symlinks" > "$t/o
   && ok "W11 rollback restore refuses non-symlink collision fail-closed" \
   || bad "W11 rollback restore collision rc=$rc_col $(cat "$t/err")"
 
-# W11-9: check catches non-executable fk-compact-hook.sh (0644).
-rm -rf "$t/dstchk" "$t/bkchk"
-mkdir -p "$r/content/skills/forest-keeper/scripts"
-printf '#!/bin/sh\nexit 0\n' > "$r/content/skills/forest-keeper/scripts/fk-compact-hook.sh"
-chmod 0755 "$r/content/skills/forest-keeper/scripts/fk-compact-hook.sh"
-c_hk=$(commit fk-hook-mode)
-AP_CONTENT_DST=$t/dstchk AP_CONTENT_BACKUP_DIR=$t/bkchk inst install "$c_hk"; rc=$?
-chmod 0644 "$t/dstchk/skills/forest-keeper/scripts/fk-compact-hook.sh"
-AP_CONTENT_DST=$t/dstchk AP_CONTENT_BACKUP_DIR=$t/bkchk inst check; rc_ck=$?
-{ [ "$rc" -eq 0 ] && [ "$rc_ck" -eq 1 ] && grep -q 'mode_644' "$t/out"; } \
-  && ok "W11 check detects non-executable fk-compact-hook.sh" \
-  || bad "W11 hook mode check rc=$rc ck=$rc_ck out=$(cat "$t/out")"
+git diff --quiet && c_hk=$(git rev-parse HEAD) || c_hk=$(commit restore-after-path-b)
 
 # W11-10: backup / --backup-only creates full fsynced rollback bundle (.tar, .sha256, .paths, .owned-before, .hooks, .symlinks),
 # passes rollback-check, prints backup= and sha256=, and leaves target untouched.
