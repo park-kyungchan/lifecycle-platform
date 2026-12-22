@@ -1,6 +1,6 @@
-# The CLIs of this host, other sessions and handing work over
+# The CLIs of this host and other sessions
 
-Read this when you start, resume or inspect another CLI session, or when you give work to a worker or take it back. Flags come from `<cli> --help`.
+Read this when you start, resume or inspect another CLI session, or when others work beside you. Flags come from `<cli> --help`.
 
 ## Where each CLI keeps its things
 
@@ -13,7 +13,7 @@ Read this when you start, resume or inspect another CLI session, or when you giv
 All of them load `/root/.agents/AGENTS.md` and the skills in `/root/.agents/skills/`. A change reaches new sessions only.
 
 - Hooks of Claude Code and Antigravity record the user's messages with `ap request`. Codex has no hooks: record the user's message there yourself, as `specs/ap/request.md` of `lifecycle-platform` says. Set `AP_REQUEST_SKIP=1` for a headless run whose prompt you wrote, and never switch hooks off globally.
-- An Antigravity account runs with its own `HOME` under `/root/.agy-accounts/`. Put `HOME=/root` before `gh`, `gcloud` and `rclone` there, or they find no login.
+- An Antigravity account runs with its own `HOME` under `/root/.agy-accounts/`. Put `HOME=/root` before `gh`, `git push`, `gcloud` and `rclone` there, or they find no login; say so in the brief of an Antigravity worker.
 - Start an interactive Antigravity session with `ag-a`. For one headless run use the skills `agy-print` and `claude-print`, or `ap-adhoc-run`.
 - Resume a session by its exact id, never "the last one", which may belong to somebody else. A record of another session is evidence to read, not a session to continue.
 - Read the quota of every account with `ap status --quota --text` and with nothing else: all callers share its one reading.
@@ -26,7 +26,7 @@ All of them load `/root/.agents/AGENTS.md` and the skills in `/root/.agents/skil
 
 A worktree separates files. It does not separate databases, ports, accounts, global configuration or shared build directories, so name one owner for each of those. When two pieces of work need the same file, agree on one integrator.
 
-A hand-off holds five things: the goal; the repository, branch, base and the files that may change; what may be done and what may not; the checks that decide, which the worker may not weaken; and what is true now, what comes next and who puts the parts together. Write it into a file instead of passing on a conversation, name a second file for the result, and wait for that file, not for the state of a pane. A reviewer gets the raw evidence and no expected verdict.
+What a hand-off holds is in `DELEGATION.md`.
 
 When you take work, check the directory, the branch, the head and `git status` first. Keep and report changes that somebody else made. If you need a file outside your part, stop and say so.
 

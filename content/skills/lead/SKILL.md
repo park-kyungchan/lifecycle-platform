@@ -19,7 +19,7 @@ Judge what exists as an opponent would, your own work included. Nothing stays be
 
 ## Doing the work
 
-The direct way in [BUILD-AND-DELIVERY.md](../../runtime-references/BUILD-AND-DELIVERY.md) is the default. Write the change yourself, or give a bounded part to a worker with the hand-off that [CLI-RUNTIMES.md](../../runtime-references/CLI-RUNTIMES.md) describes. Bring one thing to its first real use before you start the next. A script that touches the live store or a running service is reviewed, or run on a disposable copy, before it runs for real, and one action is tried before a batch.
+The direct way in [BUILD-AND-DELIVERY.md](../../runtime-references/BUILD-AND-DELIVERY.md) is the default. Write the change yourself, or give a part away in one of the three ways of [DELEGATION.md](../../runtime-references/DELEGATION.md). Bring one thing to its first real use before you start the next. A script that touches the live store or a running service is reviewed, or run on a disposable copy, before it runs for real, and one action is tried before a batch.
 
 Wait in one blocking call, such as `ap status --wait <intent>` or `gh pr checks <n> --watch`, and not by reading the status again and again.
 
@@ -45,7 +45,7 @@ Work that is hard to undo or that sets rules for others gets a reviewed design: 
 
 ## Decisions
 
-Take a fresh view before a decision that cannot be undone within a day, that changes an answer the user gave, or that sets the order of a whole wave of work: start one fresh Claude process that reads the user's words and the raw sources, writes its own answer first, and only then reads your design. The skill `claude-print` has the command. A deletion of data, a security change and a breaking schema change also get one attack by another model family. The counsel advises and does not decide: weigh it yourself and write down where you differ and why. It never stands in for the user, whose word is still needed for an act that cannot be undone and for a change of an answer they gave (decision `lcv-d5-counsel-rule-20261222`).
+Take a fresh view before a decision that cannot be undone within a day, that changes an answer the user gave, or that sets the order of a whole wave of work: start one fresh run of a strong model that reads the user's words and the raw sources, writes its own answer first, and only then reads your design. [DELEGATION.md](../../runtime-references/DELEGATION.md) has the form of such a counsel, and the skills `claude-print` and `agy-print` the commands. A deletion of data, a security change and a breaking schema change also get one attack by another model family. The counsel advises and does not decide: weigh it yourself and write down where you differ and why. It never stands in for the user, whose word is still needed for an act that cannot be undone and for a change of an answer they gave (decision `lcv-d5-counsel-rule-20261222`).
 
 Everything else you test, record if it binds later work, and do.
 

@@ -1,11 +1,11 @@
 ---
 name: claude-print
-description: "One headless Claude Code run (\"claude -p\", \"claude로 리뷰\"): a review of work by another model family, a lookup, a design, a bounded authoring task, or a fresh counsel that judges a decision of the Lead before it reads the Lead's design."
+description: "One headless Claude Code run (\"claude -p\", \"claude로 리뷰\"): a review of work by another model family, a counsel or a proposal with a fresh context, an attack on a design, or a lookup."
 ---
 
 # claude-print
 
-One prompt, one Claude Code run that is not interactive. Use it from another CLI for a review, a lookup, a design or a bounded piece of writing, and from Claude Code for a counsel with a fresh context.
+One prompt, one Claude Code run that is not interactive, one file as the answer. [DELEGATION.md](../../runtime-references/DELEGATION.md) says when a one-off run is the right way, and what a counsel, a proposal, an attack, a review and a lookup need in their prompt. This page holds only how to run it.
 
 ## Choose the model and the account
 
@@ -22,28 +22,8 @@ AP_REQUEST_SKIP=1 CLAUDE_CONFIG_DIR=<home> timeout <seconds> claude -p \
   < prompt.md > report.md 2> run.err
 ```
 
-`AP_REQUEST_SKIP=1` is not optional: without it the hook records your prompt in the store as words of the user, and a later session could take it for an order. `--permission-mode plan` keeps the run from writing. The output file stays empty until the run ends, so an empty file is no sign of failure.
+`AP_REQUEST_SKIP=1` is not optional: without it the hook records your prompt in the store as words of the user, and a later session could take it for an order. `--permission-mode plan` keeps the run from writing. The output file stays empty until the run ends, so an empty file is no sign of failure. Put no credential, token, cookie or student name into the prompt.
 
-A run that writes works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store.
+A bounded piece of writing works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store.
 
 `ap-adhoc-run --runtime claude` does the read-only run in one call and keeps a record of it.
-
-## The prompt
-
-Write it in English. Give the goal, the exact sources (`path:line` where you know them), what the run may not do, and the form and length of the answer. Ask neutral questions, let the answer be "no", and do not say which result you expect. Put no credential, token, cookie or student name into it.
-
-## A counsel
-
-The skill `lead` says when a decision needs one. The counsel is worth its cost only while it is independent, so its prompt holds:
-
-- the user's own words, by the keys of the requests and with the read-only command that prints them, not your summary of them;
-- the raw sources: audits, code, live commands and the design sources;
-- neutral questions, and for each the recommendation, the strongest argument against it, what would change the answer, and whether it can be undone;
-- your own design last, to be read only after the counsel has written its answers, or not named at all;
-- the request to say what was not verified.
-
-Take the large model at high effort and allow 45 minutes (`timeout 2700`).
-
-## Afterwards
-
-Read the whole report and check the claim that decides the matter yourself, against the source, the store or the hosted check. Say which model, effort and account ran, for how long, and what it answered. After a failure, do not change the model silently.

@@ -1,15 +1,15 @@
 ---
 name: agy-print
-description: "One headless Antigravity run (\"agy로\", \"helium/neon에게 시켜\", \"agy -p\"): extraction, a bounded task, debugging, a review or a design by a Gemini model; scripts/agy-pick chooses family, effort and account by policy and quota."
+description: "One headless Antigravity run (\"agy로\", \"helium/neon에게 시켜\", \"agy -p\"): a review of work by another model family, a proposal or a counsel by a Gemini model, an attack on a design, a lookup or an extraction; scripts/agy-pick chooses family, effort and account by policy and quota."
 ---
 
 # agy-print
 
-One prompt, one Antigravity run that is not interactive. It is the usual way to get a review by another family for work that Claude wrote, and the first choice for a deep design from the design sources.
+One prompt, one Antigravity run that is not interactive, one file as the answer. It is the usual way to have work that Claude wrote reviewed by another family. [DELEGATION.md](../../runtime-references/DELEGATION.md) says when a one-off run is the right way, and what each form needs in its prompt. For work that writes files or takes many steps, start a worker with the skill `herdr` instead. This page holds only how to run it.
 
 ## Choose the model and the account
 
-`scripts/agy-pick --task <extract|bounded|debug|review|design>` prints one JSON line with the model, the effort and the account home. `extract`, `bounded` and `debug` go to helium, `review` and `design` to neon. `--family helium|neon|carbon`, `--effort`, `--floor` and `--account` override it. The policy file decides which models are admitted and how much quota must stay; the script refuses the rest and never takes a weaker model silently. With `exhausted` (exit 3) no account has room.
+`scripts/agy-pick --task <extract|bounded|debug|review|design>` prints one JSON line with the model, the effort and the account home. `extract`, `bounded` and `debug` go to helium, `review` and `design` to neon; take `design` for a counsel or a proposal. `--family helium|neon|carbon`, `--effort`, `--floor` and `--account` override it. The policy file decides which models are admitted and how much quota must stay; the script refuses the rest and never takes a weaker model silently. With `exhausted` (exit 3) no account has room.
 
 ## Run it
 
@@ -23,10 +23,4 @@ AP_REQUEST_SKIP=1 HOME=<home> AGY_CLI_DISABLE_AUTO_UPDATE=true timeout <seconds>
   --print-timeout <minutes>m > run.jsonl 2>&1
 ```
 
-A review or a design run is never started with an option that skips permission prompts. For another run, add `--dangerously-skip-permissions` only when the user asked for it and the task is bounded. The run makes no commit, pull request, message, store action or write to the learning system.
-
-## The prompt and the answer
-
-Write the prompt in English. Give the goal, the facts that are known, the commands that are allowed and forbidden, where the answer goes, and its form. Ask neutral questions, let the answer be "no", and do not say which result you expect. Put no credential, token, cookie or student name into it.
-
-Read the answer (the last `result` event of `run.jsonl` when it was not written to a file), check the claim that decides the matter yourself, and say which model, effort and account ran, for how long, and what it answered.
+The answer is the last `result` event of `run.jsonl`. A review or a design run is never started with an option that skips permission prompts. For another run, add `--dangerously-skip-permissions` only when the user asked for it and the task is bounded. The run makes no commit, pull request, message, store action or write to the learning system. Put no credential, token, cookie or student name into the prompt.
