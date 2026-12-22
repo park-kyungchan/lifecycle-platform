@@ -203,7 +203,7 @@ def content_sums_info(instructions_dir):
     return tree_digest(instructions_dir), "tree_digest"
 
 def refuse_dirty_instructions(instructions_dir):
-    """Refuse a dirty Git checkout when content/SHA256SUMS is absent."""
+    """Refuse a dirty Git checkout (including ignored files) when content/SHA256SUMS is absent."""
     sums_path = os.path.join(instructions_dir, "SHA256SUMS")
     if os.path.isfile(sums_path) and not os.path.islink(sums_path):
         return
@@ -219,7 +219,7 @@ def refuse_dirty_instructions(instructions_dir):
     if inside.stdout.strip() != "true":
         return
     status = subprocess.run(
-        ["git", "-c", "core.quotePath=false", "-C", instructions_dir, "status", "--porcelain", "--untracked-files=all", "--", "."],
+        ["git", "-c", "core.quotePath=false", "-C", instructions_dir, "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", "."],
         capture_output=True, text=True,
     )
     if status.returncode != 0 or status.stdout:

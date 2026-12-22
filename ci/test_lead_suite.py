@@ -849,6 +849,33 @@ class LeadSuite(unittest.TestCase):
         self.assertIn("=== runtime-references/note.md ===\ncommitted note\n",
                       req["request"]["systemInstruction"]["parts"][0]["text"])
 
+        # Gitignored files under content/ are refused; ignored files outside content/ do not interfere.
+        (repo / ".gitignore").write_text("/target/\n.private/\n.cache/\n__pycache__/\n")
+        git("add", ".gitignore")
+        git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "add gitignore")
+        (repo / "target").mkdir()
+        (repo / "target" / "artifact").write_text("outside content\n")
+        clean_outside = run_bv(w.t / "bv_clean_outside")
+        self.assertEqual(clean_outside.returncode, 0, clean_outside.stderr)
+
+        for rel, body in (
+            (".private/secret.txt", "private secret\n"),
+            (".cache/entry", "cached entry\n"),
+            ("skills/report/scripts/__pycache__/width.cpython-312.pyc", "fake pyc\n"),
+        ):
+            ignored = instr / rel
+            ignored.parent.mkdir(parents=True, exist_ok=True)
+            ignored.write_text(body)
+            ign_out = w.t / ("bv_ign_" + rel.replace("/", "_").replace(".", "_"))
+            res = run_bv(ign_out)
+            self.assertEqual((res.returncode, err_code(res)), (2, "instructions_dirty"), (rel, res.stderr))
+            self.assertFalse((ign_out / "requests.jsonl").exists(), rel)
+            self.assertFalse((ign_out / "META.json").exists(), rel)
+            shutil.rmtree(instr / "skills" / "report" if rel.startswith("skills/report/") else instr / rel.split("/")[0])
+
+        clean_after_ign = run_bv(w.t / "bv_clean_after_ign")
+        self.assertEqual(clean_after_ign.returncode, 0, clean_after_ign.stderr)
+
     def test_l1b_a_prefix_of_an_allowed_root_is_outside(self):
         w = World(("c-one",))
         stream = ["cat @ROOT@/task/STATE.md", "cat /dev/null"]
