@@ -2999,7 +2999,11 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             if barred_topic(f["topic"].as_str().unwrap_or_default()) {
                 barred.insert(session.to_owned());
             }
-            if f["runtime"].as_str() == Some(RUNTIME_AGY) && !adhoc_agy.contains_key(session) {
+            // The work root's own name says nothing of the work, and lessons are started there too.
+            if f["runtime"].as_str() == Some(RUNTIME_AGY)
+                && f["topic"].as_str() != Some("work")
+                && !adhoc_agy.contains_key(session)
+            {
                 asked.insert(session.to_owned());
             }
         }

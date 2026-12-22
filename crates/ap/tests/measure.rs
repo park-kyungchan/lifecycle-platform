@@ -2180,6 +2180,8 @@ fn r3_an_agy_session_of_a_request_is_read_unless_its_topic_bars_it() {
         request("conv-asked", "agy", "reduce the schedule"),
     );
     f.put("request", "q2", request("conv-none", "claude", "meter"));
+    // The topic `work` alone does not say that the session is engineering work.
+    f.put("request", "q3", request("conv-unnamed", "agy", "work"));
     let barred = ["Edu memory", "academy-ops", "lesson day", "smartphone"];
     for (n, topic) in barred.iter().enumerate() {
         let session = format!("conv-barred-{n}");
@@ -2200,7 +2202,7 @@ fn r3_an_agy_session_of_a_request_is_read_unless_its_topic_bars_it() {
         std::fs::write(&path, "not json\n").unwrap();
     }
     let neon = "gemini-4-neon-high";
-    for conversation in ["conv-asked", "conv-sub", "conv-none"] {
+    for conversation in ["conv-asked", "conv-sub", "conv-none", "conv-unnamed"] {
         let mut lines = vec![agy_line("2026-11-18T10:00:00Z", neon, [5, 5, 5])];
         if conversation == "conv-asked" {
             lines.push(agy_subagent_response("2026-11-18T10:00:01Z", "conv-sub"));
