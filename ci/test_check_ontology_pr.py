@@ -1,5 +1,6 @@
 # spec: specs/ap/ci.md#R16
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -23,24 +24,46 @@ def table(*args, rows=1, **values):
     return [HEADER, SEPARATOR, *[ROW] * rows, "", last(*args, rows=rows, **values)]
 
 
+def schema_bytes(data):
+    return (json.dumps(data, indent=2) + "\n").encode("utf-8")
+
+
+def table_for(data, rows=1, errors=0, state="complete"):
+    digest = hashlib.sha256(data).hexdigest()
+    return table(digest=digest, rows=rows, errors=errors, state=state)
+
+
 class CheckOntologyPrTest(unittest.TestCase):
-    def check(self, *lines, schema=SCHEMA):
+    def check(self, *lines, schema=SCHEMA, base=None, base_ref=None, corpus=None, env_extra=None):
         with tempfile.TemporaryDirectory() as root:
-            path = Path(root) / "work.schema.json"
+            root_path = Path(root)
+            path = root_path / "work.schema.json"
             if schema is not None:
                 path.write_bytes(schema)
-            done = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "--pr-body-env", "PR_BODY", "--schema", str(path)],
-                                  capture_output=True, text=True, env=dict(os.environ, PR_BODY="\n".join(lines)))
-        return done.returncode, done.stdout
+            cmd = [sys.executable, "-I", "-B", str(SCRIPT), "--pr-body-env", "PR_BODY", "--schema", str(path)]
+            if base is not None:
+                base_path = root_path / "base.schema.json"
+                base_path.write_bytes(base)
+                cmd.extend(["--base-schema", str(base_path)])
+            if base_ref is not None:
+                cmd.extend(["--base-ref", base_ref])
+            if corpus is not None:
+                cmd.extend(["--corpus", str(corpus)])
+            env = dict(os.environ, PR_BODY="\n".join(lines))
+            env.pop("BASE_SHA", None)
+            if env_extra:
+                env.update(env_extra)
+            done = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        return done.returncode, done.stdout, done.stderr
 
     def refuses(self, code, *lines, **options):
-        status, out = self.check(*lines, **options)
+        status, out, _ = self.check(*lines, **options)
         self.assertEqual(status, 1, out)
         self.assertIn("ontology-pr: %s: " % code, out)
         self.assertIn("run ontology/try", out)
 
     def test_the_table_of_this_schema_passes_with_its_differences(self):
-        self.assertEqual(self.check("Adds a property.", "", *table(rows=3), "", "More text."), (0, "ontology-pr: ok\n"))
+        self.assertEqual(self.check("Adds a property.", "", *table(rows=3), "", "More text.")[:2], (0, "ontology-pr: ok\n"))
         self.assertEqual(self.check(*[line + "\r" for line in table()])[0], 0)
         self.assertEqual(self.check(HEADER, SEPARATOR, ROW, last())[0], 0)
         self.assertEqual(self.check(*table(OLD), "", *table())[0], 0)  # an older table may stay in the body
@@ -79,6 +102,193 @@ class CheckOntologyPrTest(unittest.TestCase):
 
     def test_an_unreadable_schema_is_a_usage_error(self):
         self.assertEqual(self.check(*table(), schema=None)[0], 2)
+
+    def test_change_class_authority_on_grants_and_ordinary_otherwise(self):
+        base = {"version": 1, "grants": [{"role": "lead", "actions": ["a"]}], "action_types": {"note_a": {"rules": []}}}
+        head_grant = {"version": 2, "grants": [{"role": "lead", "actions": ["a", "b"]}], "action_types": {"note_a": {"rules": []}}}
+        raw = schema_bytes(head_grant)
+        status, out, _ = self.check(*table_for(raw), schema=raw, base=schema_bytes(base))
+        self.assertEqual(status, 0, out)
+        self.assertIn("ontology-pr: class: authority", out)
+        self.assertIn("grants", out)
+
+        head_ordinary = {"version": 2, "grants": base["grants"], "action_types": {"note_a": {"description": "Edited.", "rules": []}}}
+        raw = schema_bytes(head_ordinary)
+        status, out, _ = self.check(*table_for(raw), schema=raw, base=schema_bytes(base))
+        self.assertEqual(status, 0, out)
+        self.assertIn("ontology-pr: class: ordinary\n", out)
+
+    def test_change_class_authority_on_named_or_targeted_actions(self):
+        for name in ("grant_owner_word", "lift_hold", "confirm_intent", "waive_criterion", "close_install", "prune_archive"):
+            with self.subTest(action=name):
+                base = {"version": 1, "grants": [], "action_types": {}}
+                head = {"version": 2, "grants": [], "action_types": {name: {"rules": []}}}
+                raw = schema_bytes(head)
+                cite = f"- {name}: palantir/docs/foundry/action-types/overview.md:1-10"
+                status, out, _ = self.check(cite, "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+                self.assertEqual(status, 0, out)
+                self.assertIn("ontology-pr: class: authority", out)
+                self.assertIn(f"action:{name}", out)
+
+        # Action whose name is neutral but whose rule edits an authority object type.
+        base = {"version": 1, "grants": [], "action_types": {}}
+        head = {"version": 2, "grants": [], "action_types": {"clear_flag": {"rules": [{"modify_object": "owner_word"}]}}}
+        raw = schema_bytes(head)
+        cite = "- clear_flag: palantir/docs/foundry/action-types/overview.md:1-5"
+        status, out, _ = self.check(cite, "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+        self.assertEqual(status, 0, out)
+        self.assertIn("ontology-pr: class: authority", out)
+        self.assertIn("action:clear_flag", out)
+
+        # Removal of an authority action also counts as authority, and needs no citation.
+        status, out, _ = self.check(*table_for(schema_bytes(base)), schema=schema_bytes(base), base=raw)
+        self.assertEqual(status, 0, out)
+        self.assertIn("ontology-pr: class: authority", out)
+        self.assertIn("action:clear_flag", out)
+
+    def test_citation_required_for_each_added_or_changed_construct(self):
+        for section in ("object_types", "link_types", "action_types", "functions", "interfaces"):
+            with self.subTest(section=section):
+                base = {"version": 1, section: {}}
+                head = {"version": 2, section: {"thing_one": {"description": "One."}, "thing_two": {"description": "Two."}}}
+                raw = schema_bytes(head)
+                only_one = "- thing_one: palantir/docs/foundry/ontology/overview.md:10-20"
+                status, out, _ = self.check(only_one, "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+                self.assertEqual(status, 1, out)
+                self.assertIn(f"citation_missing: {section}.thing_two", out)
+                self.assertNotIn(f"citation_missing: {section}.thing_one", out)
+                self.assertIn("tools/find.py", out)
+
+                both = [
+                    "- `thing_one`: /root/workspace/external/reference-docs/palantir/docs/foundry/ontology/overview.md:10-20",
+                    f"| {section} | `{section}.thing_two` | palantir/docs/foundry/ontology/overview.md:30 |",
+                ]
+                status, out, _ = self.check(*both, "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+                self.assertEqual(status, 0, out)
+
+        # Modifying an existing construct (beyond description) requires a citation.
+        base = {"version": 1, "object_types": {"widget": {"description": "Old.", "properties": {"a": {"type": "string"}}}}}
+        head = {"version": 2, "object_types": {"widget": {"description": "Old.", "properties": {"a": {"type": "integer"}}}}}
+        raw = schema_bytes(head)
+        status, out, _ = self.check(*table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+        self.assertEqual(status, 1, out)
+        self.assertIn("citation_missing: object_types.widget", out)
+        self.assertIn("tools/find.py", out)
+
+    def test_removal_version_and_description_need_no_citation(self):
+        base = {
+            "version": 1,
+            "object_types": {
+                "kept": {"description": "Old.", "properties": {"p": {"type": "string", "description": "Old p."}}},
+                "gone": {"description": "Removed."},
+            },
+            "action_types": {"gone_act": {"rules": []}},
+        }
+        head = {
+            "version": 2,
+            "object_types": {
+                "kept": {"description": "New.", "properties": {"p": {"type": "string", "description": "New p."}}},
+            },
+            "action_types": {},
+        }
+        raw = schema_bytes(head)
+        status, out, _ = self.check(*table_for(raw), schema=raw, base=schema_bytes(base))
+        self.assertEqual(status, 0, out)
+        self.assertIn("ontology-pr: class: ordinary\n", out)
+
+    def test_citation_form_and_scope_checks(self):
+        base = {"version": 1, "object_types": {}}
+        head = {"version": 2, "object_types": {"widget": {}}}
+        raw = schema_bytes(head)
+        bad_forms = [
+            ("palantir/docs/foundry/a.md", "citation_form"),
+            ("palantir/docs/foundry/a.md:", "citation_form"),
+            ("palantir/docs/foundry/a.md:abc", "citation_form"),
+            ("palantir/docs/foundry/a.md:10-", "citation_form"),
+            ("palantir/docs/foundry/a.md:1-2-3", "citation_form"),
+            ("palantir/docs/foundry/../writing/a.md:1-5", "citation_form"),
+            ("palantir/docs/foundry/a.md:0", "citation_range"),
+            ("palantir/docs/foundry/a.md:0-5", "citation_range"),
+            ("palantir/docs/foundry/a.md:20-10", "citation_range"),
+            ("palantir/writing/a.md:1-5", "citation_missing"),
+            ("anthropic/docs/a.md:1-5", "citation_missing"),
+        ]
+        for ref, code in bad_forms:
+            with self.subTest(ref=ref):
+                status, out, _ = self.check(f"- widget: {ref}", "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+                self.assertEqual(status, 1, out)
+                self.assertIn(f"ontology-pr: {code}: object_types.widget", out)
+                self.assertIn("tools/find.py", out)
+
+        # A code fence or a construct name inside the citation path does not satisfy the citation.
+        fenced = ["```", "- widget: palantir/docs/foundry/a.md:1-5", "```"]
+        status, out, _ = self.check(*fenced, "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+        self.assertEqual(status, 1, out)
+        self.assertIn("citation_missing: object_types.widget", out)
+
+        path_only = "- note: palantir/docs/foundry/widget/overview.md:1-5"
+        status, out, _ = self.check(path_only, "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+        self.assertEqual(status, 1, out)
+        self.assertIn("citation_missing: object_types.widget", out)
+
+        # Prose mentioning widget without a citation does not block a later cited bullet.
+        prose_and_cite = ["This PR adds widget.", "", "- widget: palantir/docs/foundry/a.md:1-5"]
+        status, out, _ = self.check(*prose_and_cite, "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+        self.assertEqual(status, 0, out)
+
+    def test_citation_existence_when_corpus_is_present(self):
+        with tempfile.TemporaryDirectory() as corpus:
+            docs = Path(corpus) / "palantir" / "docs" / "foundry"
+            docs.mkdir(parents=True)
+            (docs / "ok.md").write_text("line1\nline2\nline3\n", encoding="utf-8")
+            outside = Path(corpus) / "secret.md"
+            outside.write_text("line1\nline2\n", encoding="utf-8")
+            (docs / "escape.md").symlink_to(outside)
+
+            base = {"version": 1, "object_types": {}}
+            head = {"version": 2, "object_types": {"widget": {}}}
+            raw = schema_bytes(head)
+
+            ok_line = "- widget: palantir/docs/foundry/ok.md:1-3"
+            status, out, _ = self.check(ok_line, "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus=corpus)
+            self.assertEqual(status, 0, out)
+
+            for bad_line, code in (
+                ("- widget: palantir/docs/foundry/ok.md:2-4", "citation_range"),
+                ("- widget: palantir/docs/foundry/missing.md:1-2", "citation_missing_file"),
+                ("- widget: palantir/docs/foundry/escape.md:1-2", "citation_missing_file"),
+            ):
+                with self.subTest(line=bad_line):
+                    status, out, _ = self.check(bad_line, "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus=corpus)
+                    self.assertEqual(status, 1, out)
+                    self.assertIn(f"ontology-pr: {code}: object_types.widget", out)
+                    self.assertIn("tools/find.py", out)
+
+    def test_base_sha_env_and_invalid_base_ref(self):
+        with tempfile.TemporaryDirectory() as repo_dir:
+            repo = Path(repo_dir)
+            (repo / "ontology").mkdir()
+            base = schema_bytes({"version": 1, "grants": [], "object_types": {}})
+            head = schema_bytes({"version": 2, "grants": [{"role": "lead"}], "object_types": {"new_obj": {}}})
+            (repo / "ontology" / "work.schema.json").write_bytes(base)
+            git_env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+            subprocess.run(["git", "-C", repo_dir, "init", "-q", "-b", "main"], check=True, env=git_env)
+            subprocess.run(["git", "-C", repo_dir, "add", "."], check=True, env=git_env)
+            subprocess.run(["git", "-C", repo_dir, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "base"], check=True, env=git_env)
+            base_sha = subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "HEAD"], text=True, env=git_env).strip()
+            (repo / "ontology" / "work.schema.json").write_bytes(head)
+
+            body = "\n".join(["- new_obj: palantir/docs/foundry/a.md:1-2", "", *table_for(head)])
+            env = dict(git_env, PR_BODY=body, BASE_SHA=base_sha)
+            done = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "--pr-body-env", "PR_BODY", "--corpus", "/nonexistent/corpus"],
+                                  cwd=repo_dir, env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("ontology-pr: class: authority", done.stdout)
+
+            # Invalid base ref starting with '-' fails as usage error (exit 2).
+            bad = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "--pr-body-env", "PR_BODY", "--base-ref", "-bad"],
+                                 cwd=repo_dir, env=env, capture_output=True, text=True)
+            self.assertEqual(bad.returncode, 2)
 
 
 if __name__ == "__main__":

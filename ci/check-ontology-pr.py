@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Check that a pull request that changes ontology/work.schema.json carries the table of ontology/try for that file.
+"""Check a pull request that changes ontology/work.schema.json.
 
 Usage: python3 -I -B ci/check-ontology-pr.py --pr-body-env <VAR> [--schema <path>]
+    [--base-ref <ref> | --base-schema <path>] [--corpus <dir>]
 
-ontology/try tries the candidate on a copy of the live data and prints a Markdown table of base against candidate. Its
-last line stands directly after the table; it names the SHA-256 of the file it tried and counts the rows. The check
-passes when the last such line in <VAR> that names the schema file of this commit follows its own whole table and says
-that the trial was complete and without errors. The differences are for the reviewer to read. Exit 0: it holds. 1: it
-does not, and the reason is a line. 2: usage or an unreadable file.
+When a base schema is given (--base-ref, --base-schema, or BASE_SHA), the script also prints the
+change class (`authority` or `ordinary`, never blocking) and refuses (exit 1) any added or
+non-description-changed object_types, link_types, action_types, functions, or interfaces entry
+without a valid palantir/docs/ line range in the body, checked on disk when --corpus exists.
+Exit 0: ok. Exit 1: refused. Exit 2: usage error or unreadable input.
 """
-import argparse
-import hashlib
-import os
-import re
-import sys
+import argparse, hashlib, json, os, re, subprocess, sys
+from pathlib import Path
 
 HEADER = "| what | name | result | base | candidate |"
 SEPARATOR = "| --- | --- | --- | --- | --- |"
@@ -21,6 +19,16 @@ LAST = (r"ontology-try: (?P<state>complete|incomplete); candidate work@\d+ sha25
         r"plan changes \d+; differences \d+; errors (?P<errors>\d+)")
 # The last line of a trial, with the table when one stands directly before it: only blank lines may lie between them.
 TRIAL = re.compile(r"^(?:%s\n%s\n(?P<table>(?:\|(?:[^|\n]*\|){5}\n)+)\n*)?%s$" % (re.escape(HEADER), re.escape(SEPARATOR), LAST), re.MULTILINE)
+DEFAULT_CORPUS = "/root/workspace/external/reference-docs"
+AUTHORITY_TERMS = ("owner_word", "hold", "confirm", "waive", "install", "prune")
+RULE_TARGET_KEYS = ("create_object", "modify_object", "delete_object", "create_or_modify_object")
+CONSTRUCT_SECTIONS = ("object_types", "link_types", "action_types", "functions", "interfaces")
+FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+DOCS_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?:/root/workspace/external/reference-docs/)?"
+    r"(?P<fpath>palantir/docs/[A-Za-z0-9_./-]+\.md)(?::(?P<range>[0-9A-Za-z_-]*))?(?![A-Za-z0-9_:-])"
+)
+RANGE_RE = re.compile(r"^(?P<a>[0-9]+)(?:-(?P<b>[0-9]+))?$")
 
 
 def problems(body, digest):
@@ -45,23 +53,178 @@ def problems(body, digest):
     return []
 
 
+def parse_schema(raw, label):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ValueError("cannot parse %s: %s" % (label, type(error).__name__))
+    if not isinstance(data, dict):
+        raise ValueError("%s is not a JSON object" % label)
+    return data
+
+
+def load_git_schema(schema_path, ref):
+    if ref.startswith("-"):
+        raise ValueError("invalid base ref %r" % ref)
+    resolved = Path(schema_path).resolve()
+    top = subprocess.run(["git", "-C", str(resolved.parent if resolved.parent.is_dir() else Path.cwd()), "rev-parse", "--show-toplevel"],
+                         capture_output=True, text=True)
+    if top.returncode != 0:
+        raise ValueError("cannot locate git repository for %s" % schema_path)
+    root = Path(top.stdout.strip()).resolve()
+    rel = resolved.relative_to(root).as_posix()
+    if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "%s^{commit}" % ref], capture_output=True).returncode != 0:
+        raise ValueError("cannot resolve base ref %s" % ref)
+    if subprocess.run(["git", "-C", str(root), "cat-file", "-e", "%s:%s" % (ref, rel)], capture_output=True).returncode != 0:
+        return {}
+    shown = subprocess.run(["git", "-C", str(root), "show", "%s:%s" % (ref, rel)], capture_output=True)
+    if shown.returncode != 0:
+        raise ValueError("cannot read %s:%s" % (ref, rel))
+    return parse_schema(shown.stdout, "%s:%s" % (ref, rel))
+
+
+def is_authority_action(name, decl):
+    if any(term in name for term in AUTHORITY_TERMS):
+        return True
+    rules = decl.get("rules") if isinstance(decl, dict) else None
+    return any(isinstance(r, dict) and isinstance(r.get(k), str) and any(t in r[k] for t in AUTHORITY_TERMS)
+               for r in (rules or ()) for k in RULE_TARGET_KEYS)
+
+
+def change_class(base, head):
+    reasons = ["grants"] if base.get("grants") != head.get("grants") else []
+    ba, ha = base.get("action_types") or {}, head.get("action_types") or {}
+    if not isinstance(ba, dict) or not isinstance(ha, dict):
+        raise ValueError("action_types is not a JSON object")
+    for name in sorted(set(ba) | set(ha)):
+        if ba.get(name) != ha.get(name) and (is_authority_action(name, ha.get(name)) or is_authority_action(name, ba.get(name))):
+            reasons.append("action:%s" % name)
+    return ("authority", reasons) if reasons else ("ordinary", [])
+
+
+def strip_description(value):
+    if isinstance(value, dict):
+        return {k: strip_description(v) for k, v in value.items() if not (k == "description" and isinstance(v, str))}
+    return [strip_description(x) for x in value] if isinstance(value, list) else value
+
+
+def changed_constructs(base, head):
+    out = []
+    for section in CONSTRUCT_SECTIONS:
+        bs, hs = base.get(section) or {}, head.get(section) or {}
+        if not isinstance(bs, dict) or not isinstance(hs, dict):
+            raise ValueError("%s is not a JSON object" % section)
+        out.extend((section, name) for name in sorted(hs) if name not in bs or strip_description(bs[name]) != strip_description(hs[name]))
+    return out
+
+
+def validate_ref(match, corpus_dir, docs_root, cache):
+    raw, fpath, span = match.group(0), match.group("fpath"), match.group("range")
+    parsed = RANGE_RE.match(span) if span is not None and ".." not in fpath.split("/") else None
+    if not parsed:
+        return "citation_form", "%s is not a valid palantir/docs/ line range" % raw
+    start = int(parsed.group("a"))
+    end = int(parsed.group("b")) if parsed.group("b") is not None else start
+    if start < 1 or end < start:
+        return "citation_range", "%s is not a valid line range" % raw
+    if docs_root is None:
+        return None
+    target = (Path(corpus_dir) / fpath).resolve()
+    try:
+        inside = os.path.commonpath([str(docs_root), str(target)]) == str(docs_root)
+    except ValueError:
+        inside = False
+    if not inside or not target.is_file():
+        return "citation_missing_file", "%s does not exist in %s" % (fpath, corpus_dir)
+    if target not in cache:
+        data = target.read_bytes()
+        cache[target] = (data.count(b"\n") + (0 if data.endswith(b"\n") else 1)) if data else 0
+    return ("citation_range", "%s exceeds %d lines" % (raw, cache[target])) if end > cache[target] else None
+
+
+def citation_problems(body, constructs, corpus_dir):
+    if not constructs:
+        return []
+    docs_path = Path(corpus_dir) / "palantir" / "docs"
+    docs_root = docs_path.resolve() if docs_path.is_dir() else None
+    patterns = {k: re.compile(r"(?<![A-Za-z0-9_.])(?:%s\.)?%s(?![A-Za-z0-9_])" % (re.escape(k[0]), re.escape(k[1]))) for k in constructs}
+    refs_by_key = {k: [] for k in constructs}
+    fence_char, fence_len = None, 0
+    for line in body.splitlines():
+        if fence_char is not None:
+            stripped = line.lstrip(" \t")
+            if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char + " \t") == "":
+                fence_char, fence_len = None, 0
+            continue
+        fence = FENCE_OPEN_RE.match(line)
+        if fence:
+            fence_char, fence_len = fence.group(1)[0], len(fence.group(1))
+            continue
+        refs = list(DOCS_REF_RE.finditer(line))
+        if not refs:
+            continue
+        # Remove matched citation spans before searching for construct names so path segments do not match them.
+        masked = DOCS_REF_RE.sub(lambda m: " " * (m.end() - m.start()), line)
+        for key, pattern in patterns.items():
+            if pattern.search(masked):
+                refs_by_key[key].extend(refs)
+    found, cache = [], {}
+    for key in constructs:
+        label, refs = "%s.%s" % key, refs_by_key[key]
+        if not refs:
+            found.append("citation_missing: %s lacks a palantir/docs/ line range" % label)
+            continue
+        errs = [e for ref in refs if (e := validate_ref(ref, corpus_dir, docs_root, cache)) is not None]
+        found.extend(dict.fromkeys("%s: %s: %s" % (code, label, text) for code, text in errs))
+    return found
+
+
 def main(argv):
-    parser = argparse.ArgumentParser(description="Check the table of ontology/try in a pull request body.")
+    parser = argparse.ArgumentParser(description="Check a pull request that changes ontology/work.schema.json.")
     parser.add_argument("--pr-body-env", required=True, help="environment variable that holds the body")
     parser.add_argument("--schema", default="ontology/work.schema.json")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--base-ref", help="git ref holding the base schema")
+    group.add_argument("--base-schema", help="path to the base schema JSON file")
+    parser.add_argument("--corpus", default=DEFAULT_CORPUS, help="local corpus directory for existence checks")
     args = parser.parse_args(argv)
     try:
-        with open(args.schema, "rb") as handle:
-            digest = hashlib.sha256(handle.read()).hexdigest()
+        raw = Path(args.schema).read_bytes()
     except OSError as error:
         print("ontology-pr: cannot read %s: %s" % (args.schema, type(error).__name__), file=sys.stderr)
         return 2
-    found = problems(os.environ.get(args.pr_body_env, ""), digest)
-    for problem in found:
+    base_ref = args.base_ref if args.base_ref is not None else (os.environ.get("BASE_SHA") or None)
+    base_data = head_data = None
+    try:
+        if args.base_schema is not None:
+            base_data = parse_schema(Path(args.base_schema).read_bytes(), args.base_schema)
+            head_data = parse_schema(raw, args.schema)
+        elif base_ref:
+            base_data = load_git_schema(args.schema, base_ref)
+            head_data = parse_schema(raw, args.schema)
+    except (OSError, ValueError) as error:
+        print("ontology-pr: %s" % error, file=sys.stderr)
+        return 2
+    body = os.environ.get(args.pr_body_env, "")
+    table_found, cite_found = problems(body, hashlib.sha256(raw).hexdigest()), []
+    if base_data is not None and head_data is not None:
+        try:
+            label, reasons = change_class(base_data, head_data)
+            constructs = changed_constructs(base_data, head_data)
+        except ValueError as error:
+            print("ontology-pr: %s" % error, file=sys.stderr)
+            return 2
+        print("ontology-pr: class: %s" % ("authority (%s)" % ", ".join(reasons) if label == "authority" else "ordinary"))
+        cite_found = citation_problems(body, constructs, args.corpus)
+    for problem in table_found + cite_found:
         print("ontology-pr: " + problem)
-    print("ontology-pr: run ontology/try %s on the host and put its whole output in the pull request body" % args.schema
-          if found else "ontology-pr: ok")
-    return 1 if found else 0
+    if table_found:
+        print("ontology-pr: run ontology/try %s on the host and put its whole output in the pull request body" % args.schema)
+    if cite_found:
+        print("ontology-pr: search the corpus with: python3 -I -B %s/tools/find.py --root palantir <words>" % args.corpus)
+    if not table_found and not cite_found:
+        print("ontology-pr: ok")
+    return 1 if (table_found or cite_found) else 0
 
 
 if __name__ == "__main__":
