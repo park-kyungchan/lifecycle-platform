@@ -6021,13 +6021,7 @@ struct Unit {
 /// step's code. Both forward installs and rollbacks retire unit files present in `base` that are
 /// absent from `to` (disabling and stopping removed timers and standalone services before removing
 /// their unit files). It changes neither the outcome nor the end.
-fn units(
-    s: &mut impl System,
-    c: &mut Call,
-    base: &str,
-    to: &str,
-    _rollback: bool,
-) -> Value {
+fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: bool) -> Value {
     let dir = c.units.clone();
     let names = unit_files(s, c, to);
     let gone: Option<Vec<String>> = match &names {

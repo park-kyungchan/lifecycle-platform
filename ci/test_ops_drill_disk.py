@@ -627,11 +627,11 @@ exec "{self.gpg_bin}" "$@"
         self.with_archive()
         self.segment("history", [{"sequence": 7, "key": "a"}], stamp="20261101T041000Z")
         newest = self.segment("action_edits", [{"action_seq": 3, "ordinal": 0, "history_sequence": 9}])
-        self.assertEqual(self.archive_read(), {"ok": True, "state": "read", "table": "action_edits", "key": "3:0"})
+        self.assertEqual(self.archive_read(), {"state": "read", "table": "action_edits", "key": "3:0"})
         # An empty newest segment is passed over for the next one that holds a row.
         newest.unlink()
         self.segment("fn_calls", [])
-        self.assertEqual(self.archive_read(), {"ok": True, "state": "read", "table": "history", "key": "7"})
+        self.assertEqual(self.archive_read(), {"state": "read", "table": "history", "key": "7"})
 
     def test_a_segment_that_cannot_be_read_fails_the_drill(self) -> None:
         self.with_archive()

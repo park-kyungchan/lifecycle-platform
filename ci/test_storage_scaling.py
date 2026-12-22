@@ -201,7 +201,6 @@ class StorageScalingTests(unittest.TestCase):
             "host/poison PATH ont was invoked instead of explicit --ont",
         )
 
-    @staticmethod
     def test_storage_check_ok_and_warn_triggers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

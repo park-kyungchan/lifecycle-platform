@@ -4663,7 +4663,10 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
         assert!(!out.status.success(), "{role:?} {args:?}: {out:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("check-skips."), "{role:?} {args:?}: {err}");
-        assert!(!err.contains("whole_suite_refused"), "{role:?} {args:?}: {err}");
+        assert!(
+            !err.contains("whole_suite_refused"),
+            "{role:?} {args:?}: {err}"
+        );
     };
     // All 5 permitted partial modes pass R41 in every stage role and reach the first step.
     for role in ["implementer", "fixer", "verifier"] {
