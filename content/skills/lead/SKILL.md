@@ -33,7 +33,7 @@ Only work that is hard to undo gets a reviewed design: a store schema, the engin
 
 ## Decisions
 
-Take a fresh view before a decision that cannot be undone within a day, that changes an answer the user gave, or that sets the order of a whole wave of work: start one fresh Claude process that reads the user's words and the raw sources, writes its own answer first, and only then reads your design. The skill `claude-print` has the command. A deletion of data, a security change and a breaking schema change also get one attack by another model family. You still decide; write down where you differ from the counsel and why.
+Take a fresh view before a decision that cannot be undone within a day, that changes an answer the user gave, or that sets the order of a whole wave of work: start one fresh Claude process that reads the user's words and the raw sources, writes its own answer first, and only then reads your design. The skill `claude-print` has the command. A deletion of data, a security change and a breaking schema change also get one attack by another model family. You still decide; write down where you differ from the counsel and why (decision `lcv-d5-counsel-rule-20261222`).
 
 Everything else you test, record if it binds later work, and do.
 
