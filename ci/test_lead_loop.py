@@ -166,9 +166,9 @@ class LeadLoopTest(unittest.TestCase):
             self.cfg.update({"pr": {}, "reviews": [], "gh_rc": 0, "ont_rc": 0, fail_k: 1}); self._save(); self._set_items([base])
             self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0)}); self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1300)}); self.assertTrue(self._items()[0].get("asked"), fail_k)
     def test_13_default_start_sets_nonempty_session(self):
-        env = {k: v for k, v in os.environ.items() if k != "LEAD_SESSION"}; env.update({"PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_REPO": "o/r"})
+        env = {k: v for k, v in os.environ.items() if k != "LEAD_SESSION"}; env.update({"PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_REPO": "o/r", "LEAD_CLONE": "/tmp/c"})
         self.assertEqual(subprocess.run([sys.executable, str(LOOP), "start", "--dir", str(self.task)], cwd=self.task, env=env, text=True, capture_output=True, timeout=30).returncode, 0)
-        sd = self._calls("systemd-run")[0]["argv"]; self.assertIn("LEAD_SESSION=lead-loop", sd); self.assertIn("LEAD_REPO=o/r", sd)
+        sd = self._calls("systemd-run")[0]["argv"]; self.assertIn("LEAD_SESSION=lead-loop", sd); self.assertIn("LEAD_REPO=o/r", sd); self.assertIn("LEAD_CLONE=/tmp/c", sd)
         self.log.unlink(); self._put("a", "STATUS: green\n#10\n"); self.cfg["reviews"] = [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "accept"}]; self._save()
         self._set_items([{"key": "a", "kind": "work", "pr": "10", "model": "m", "author": "google", "repo": "o/r"}])
         self._run(LOOP, ["pass"], {"LEAD_SESSION": ""}); req = next(c for c in self._calls("ap") if c["argv"][:2] == ["merge", "request"]); self.assertEqual(json.loads(req["extra"])["session"], "lead-loop")
@@ -183,4 +183,25 @@ class LeadLoopTest(unittest.TestCase):
         self._set_items([{"key": "a", "kind": "work", "pr": "10", "model": "m", "author": "google", "repo": "o/r"}]); self._run(LOOP, ["pass"])
         self.assertEqual(self._items()[0].get("done"), "dropped"); self.assertFalse(any(c["argv"][:2] == ["merge", "request"] for c in self._calls("ap")))
         self._set_items([{"key": "t", "kind": "text", "done": "text", "asked": "ready"}]); self._run(LOOP, ["answer", "t", "More"]); it = self._items()[0]; self.assertEqual(it.get("order"), "More"); self.assertNotIn("done", it)
+    def test_15_worker_dying_twice_ends_in_ask(self):
+        b = self.task / "b.md"; b.write_text("Work."); t0 = int(time.time())
+        self._set_items([{"key": "w", "kind": "work", "brief": str(b), "model": "m", "author": "google", "n": 0}])
+        for dt in (0, 240, 270, 510, 540): self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + dt)})
+        it = self._items()[0]; self.assertEqual(it["n"], 2); self.assertIn("twice without a result", it.get("asked", ""))
+        self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 2)
+        self._run(LOOP, ["answer", "w", "Retry"]); it = self._items()[0]; self.assertNotIn("restarted", it); self.assertNotIn("asked", it)
+        for dt in (600, 840, 870, 1110): self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + dt)})
+        self.assertEqual(self._items()[0]["n"], 4); self.assertIn("twice without a result", self._items()[0].get("asked", ""))
+        self._put("w", "STATUS: green\n#10\n")
+        for patch in ({"reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(b)}], "pr": {}},
+                      {"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "CONFLICTING", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "SUCCESS"}]}}},
+                      {"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "FAILURE"}]}}}):
+            self.cfg.update(patch); self._save(); self._set_items([{"key": "w", "kind": "work", "pr": "10", "brief": str(b), "model": "m", "author": "google", "repo": "o/r", "restarted": t0}])
+            self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1200)}); self.assertNotIn("restarted", self._items()[0], patch); self.assertTrue(self._items()[0].get("order"), patch)
+        self.cfg.update({"pr": {}, "reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(b)}]}); self._save()
+        self._set_items([{"key": "w", "kind": "work", "pr": "10", "brief": str(b), "model": "m", "author": "google", "repo": "o/r", "rounds": 2, "since": OLD}])
+        self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1200)}); it = self._items()[0]; self.assertIn("third repair", it.get("asked", "")); self.assertEqual(it.get("since"), HEAD)
+        self.log.unlink(); self.cfg["reviews"] = []; self._save()
+        self._set_items([{"key": "w", "kind": "work", "pr": "10", "intent": "i1", "goal": str(b), "model": "m", "author": "google", "repo": "o/r", "clone": "/tmp/other"}])
+        self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1200)}); sd = self._calls("systemd-run")[0]["argv"]; self.assertIn("--clone", sd); self.assertEqual(sd[sd.index("--clone") + 1], "/tmp/other")
 if __name__ == "__main__": unittest.main()
