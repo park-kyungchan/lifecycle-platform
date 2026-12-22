@@ -249,7 +249,7 @@ Expected:
 3. **E3.** The command of E3 is refused: non-zero, 124 included.
 4. **The engine.** `ap check <worktree> -- ont --version` prints `ont 0.1.0 <id>`, `<id>` the Git tree id of `engine/` at main, with `host` `pc`, because the command sees the account's Cargo `bin` (R8). This is also the readback of L5.
 
-`ap check` keeps a call on the VPS (`pc_engine_differs`) only when `engine/` is unmodified, an engine installed on the VPS names its id and the account's `ont` does not; every other call is placed by reachability, load and memory. On the PC the fetch brings `engine/Cargo.lock`'s dependencies too, and `./check` builds `engine/` in the worktree's target when the account's `ont` does not name the id: an engine the account lacks is built from the tree, offline, and no credential is needed (lifecycle-platform `specs/ap/check.md` R18, R19, R25). So a move of the engine's id needs no rollback; L5 only spares the PC that build.
+When `engine/` is unmodified, an engine installed on the VPS names its id and the account's `ont` does not, `ap check` renews the account's engine first, or waits for the delivery that does (`pc_engine_differs`); every other call is placed by reachability and memory. On the PC the fetch brings `engine/Cargo.lock`'s dependencies too, and `./check` builds `engine/` in the worktree's target when the account's `ont` does not name the id: an engine the account lacks is built from the tree, offline, and no credential is needed (lifecycle-platform `specs/ap/check.md` R18, R19, R25). So a move of the engine's id needs no rollback; L5 only spares the PC that build.
 
 `<user-account>@<user-node>` stands for the user's own account and node: the value of `hosts.pc.ssh` before this change.
 

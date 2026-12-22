@@ -252,6 +252,8 @@ struct W {
     /// For each launch: whether the lock's descriptor was open in this process without
     /// close-on-exec, so that the child inherits it.
     lock_inherited: Vec<bool>,
+    /// Whether this process says that a delivery wants the build lock, at each launch (R26).
+    build_wanted: Vec<bool>,
     /// The same for each call of a program that is no launch: none of them inherits the lock.
     call_inherited: Vec<bool>,
     /// A second call, started while this one runs (at its `df`).
@@ -489,6 +491,7 @@ impl W {
             index_fails: false,
             inst: BTreeMap::new(),
             lock_inherited: vec![],
+            build_wanted: vec![],
             call_inherited: vec![],
             nested: None,
             nested_result: None,
@@ -1565,6 +1568,19 @@ fn inherited(path: &str) -> bool {
                 && flags.is_some_and(|f| f & 0o2_000_000 == 0)
         })
 }
+/// Whether a process holds a record lock (`fcntl`) on `path`, as /proc/locks lists it.
+fn record_locked(path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let inode = format!(":{}", meta.ino());
+    let locks = std::fs::read_to_string("/proc/locks").unwrap();
+    locks.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f.get(1) == Some(&"POSIX") && f.get(5).is_some_and(|file| file.ends_with(&inode))
+    })
+}
 impl System for W {
     fn call(&mut self, program: &str, a: &[String], body: &Value, ms: u64) -> Answer {
         self.call_inherited.push(inherited(&self.lock));
@@ -1789,6 +1805,7 @@ impl System for W {
         files: [std::fs::File; 3],
     ) -> std::io::Result<Child> {
         self.lock_inherited.push(inherited(&self.lock));
+        self.build_wanted.push(record_locked(&self.p("build.lock")));
         let env_map: serde_json::Map<String, Value> =
             env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         self.calls.push((
@@ -4963,6 +4980,35 @@ fn e_engine_at_neither_is_rolled_back_once() {
         "{v}"
     );
     assert_eq!(w.launched(), ["ont", "ont-rollback"]);
+}
+
+// spec: specs/ap/deliver.md#R62
+// spec: specs/ap/deliver.md#R26
+#[test]
+fn r62_a_new_engine_reaches_the_pc_before_anything_else_of_the_call() {
+    let mut w = W::engine();
+    // The file the installer leaves, whose bytes are pushed.
+    std::fs::write(w.p("ont-bin/ont"), fake_ont_script(&ec(2))).unwrap();
+    std::fs::write(w.p("build.lock"), "").unwrap();
+    w.pc = Some(pc_target(&w));
+    w.pc_ssh = PcSsh::Local;
+    let r = w.with_checkouts(vec![Co::new(w.co_path("a"))]);
+    let (v, exit) = w.run_with(&r);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["target"], ENGINE);
+    assert_eq!(
+        (&v["pc"]["result"], &v["pc"]["to"]),
+        (&json!("installed"), &json!(ec(2))),
+        "{v}"
+    );
+    assert_eq!(v["checkouts"][0]["result"], "forwarded", "{v}");
+    let last_push = w.calls.iter().rposition(|(p, _, _)| p == "tailscale");
+    let first_checkout =
+        (w.calls.iter()).position(|(p, a, _)| p == "git" && a[0] == "--no-optional-locks");
+    assert!(last_push.is_some() && last_push < first_checkout);
+    // The whole time an installer of the call runs, the delivery says that it wants the build lock.
+    assert!(!w.build_wanted.is_empty() && w.build_wanted.iter().all(|&b| b));
+    assert!(!record_locked(&w.p("build.lock")), "after the call");
 }
 
 // spec: specs/ap/deliver.md#R40

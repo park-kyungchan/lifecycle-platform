@@ -212,6 +212,8 @@ struct Call<'a> {
     lib_dir: String,
     /// Validated single-use `owner_word` id for `ci_override` (E-1: attached ONLY to `deliver_pair` `TARGET`).
     ci_override_word: Option<Value>,
+    /// The build lock's file under a record lock, once the call is to build: checks on this host give way (R26).
+    build_wanted: Option<File>,
     /// Pre-build lock/coalescing wait seconds measured in `room()`; `None` if unreached.
     deliver_wait_seconds: Option<i64>,
     /// Wall-clock timestamp captured at `start()` of the active install attempt.
@@ -2709,6 +2711,19 @@ fn judged(s: &mut impl System, c: &Call, tip: &str) -> Step<()> {
         false => Err(No("fetch_failed", Value::Null)),
     }
 }
+/// Says, until the call ends, that this delivery wants the build lock (R26): a record lock (`fcntl`) on its
+/// file, which no `flock` of it meets and which every `ap check` of this host reads
+/// (`specs/ap/check.md` R5). This process opens that file nowhere else: closing it would drop the lock.
+fn want_build_lock(c: &mut Call) {
+    if c.build_wanted.is_none() {
+        let path = c.r["build_lock"].as_str().unwrap_or_default();
+        let file = OpenOptions::new().write(true).open(path).ok();
+        c.build_wanted = file.filter(|f| {
+            let whole = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+            rustix::fs::fcntl_lock(f, whole).is_ok()
+        });
+    }
+}
 /// Step 7: room where `<state>` lies, and the build lock free or freed within the bound.
 fn room(s: &mut impl System, c: &mut Call) -> Step<()> {
     let free = run(s, "df", args(&["-BM", "--output=avail", &c.state]), 10_000);
@@ -2723,6 +2738,7 @@ fn room(s: &mut impl System, c: &mut Call) -> Step<()> {
     if free.is_none_or(|f| f < FREE_MIB) {
         return Err(No("disk_low", Value::Null));
     }
+    want_build_lock(c);
     let t_wait = s.now();
     let build_lock = c.r["build_lock"].as_str().unwrap_or_default();
     if run(s, "flock", args(&["-n", build_lock, "true"]), 10_000).is_none() {
@@ -6445,6 +6461,7 @@ fn ont_pg_corpus(s: &mut impl System, c: &mut Call, tip: &str) {
         });
         return;
     };
+    want_build_lock(c);
     let build_lock = c.r["build_lock"]
         .as_str()
         .unwrap_or("/var/lib/agent-platform/build.lock");
@@ -8107,6 +8124,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
         ci_override_word: None,
+        build_wanted: None,
         deliver_wait_seconds: None,
         attempt_start_wall: None,
         build_seconds: None,
@@ -8220,6 +8238,27 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         c.rec["end"].as_str(),
         Some("installed" | "current" | "ddl_activated")
     );
+    // The workers first (R62): from the moment this host has a new engine until a worker has it too, a
+    // worktree at the new tree cannot run there (`specs/ap/check.md` R19).
+    if ended
+        && r.get("rollback").is_none()
+        && let Some(pc) = c.pc.clone()
+    {
+        c.rec["pc"] = pc_push(s, &mut c, &pc, "pc");
+    }
+    // The stage account takes the same bytes, with its own attempts, limits and record (R62).
+    if ended
+        && r.get("rollback").is_none()
+        && let Some(stage) = c.pc_stage.clone()
+    {
+        c.rec["pc_stage"] = pc_push(s, &mut c, &stage, "pc");
+    }
+    if ended
+        && r.get("rollback").is_none()
+        && let Some(cloud) = c.cloud.clone()
+    {
+        c.rec["cloud"] = pc_push(s, &mut c, &cloud, "cloud");
+    }
     if ended && r.get("rollback").is_none() && c.etc.is_some() {
         c.rec["etc"] = configuration(s, &mut c);
     }
@@ -8244,25 +8283,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     }
     if ended && r.get("rollback").is_none() {
         c.rec["merges"] = mark_merges(s, &c);
-    }
-    if ended
-        && r.get("rollback").is_none()
-        && let Some(pc) = c.pc.clone()
-    {
-        c.rec["pc"] = pc_push(s, &mut c, &pc, "pc");
-    }
-    // The stage account takes the same bytes, with its own attempts, limits and record (R62).
-    if ended
-        && r.get("rollback").is_none()
-        && let Some(stage) = c.pc_stage.clone()
-    {
-        c.rec["pc_stage"] = pc_push(s, &mut c, &stage, "pc");
-    }
-    if ended
-        && r.get("rollback").is_none()
-        && let Some(cloud) = c.cloud.clone()
-    {
-        c.rec["cloud"] = pc_push(s, &mut c, &cloud, "cloud");
     }
     if made && !ended {
         c.rec["output"] = keep_output(&c);
@@ -8463,6 +8483,7 @@ mod pg_ddl_tests {
             install_lock: "/tmp/ilock".into(),
             lib_dir: "/tmp/lib".into(),
             ci_override_word: None,
+            build_wanted: None,
             deliver_wait_seconds: None,
             attempt_start_wall: None,
             build_seconds: None,
