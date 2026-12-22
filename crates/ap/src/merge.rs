@@ -257,14 +257,6 @@ fn clamp_detail(s: &str) -> String {
     out
 }
 
-/// One-line action detail for a pull request that GitHub calls conflicting or merges to a
-/// different tree than local `git merge-tree` (`specs/ap/merge.md` R25).
-fn github_conflict_detail(kind: &str, trunk_branch: &str) -> String {
-    clamp_detail(&format!(
-        "{kind}: merge {trunk_branch} into the branch, push, review and re-request"
-    ))
-}
-
 fn start_service_best_effort(s: &mut impl System, service: &str) -> &'static str {
     match s.call(
         "systemctl",
@@ -2305,25 +2297,16 @@ fn drive_from_r7(
             read_back_and_close(s, store, wt, &sm, Some(check_seconds), refusal.as_deref())
         }
         MergeMode::MachineMerge => {
-            let sync_or_close = |s: &mut _, force_patch| -> Result<Option<String>, Failure> {
-                match github::sync_pr_base(
-                    s,
-                    &sm.repository,
-                    sm.pull_request,
-                    &sm.trunk_branch,
-                    &sm.base,
-                    force_patch,
-                )? {
-                    github::BaseSync::NotSynced => Ok(Some("base_not_synced".to_owned())),
-                    github::BaseSync::BaseDiffers => Ok(Some("base_differs".to_owned())),
-                    github::BaseSync::Synced(st) if st.conflicting => Ok(Some(
-                        github_conflict_detail("github_conflict", &sm.trunk_branch),
-                    )),
-                    github::BaseSync::Synced(_) => Ok(None),
-                }
-            };
             // R9 steps (1) & (2): read .base.sha and PATCH if stale, up to 3 reads 5s apart.
-            if let Some(detail) = sync_or_close(s, false)? {
+            let synced = github::sync_pr_base(
+                s,
+                &sm.repository,
+                sm.pull_request,
+                &sm.trunk_branch,
+                &sm.base,
+                false,
+            )?;
+            if !synced {
                 return finish_non_landed(
                     s,
                     store,
@@ -2331,7 +2314,7 @@ fn drive_from_r7(
                     &sm,
                     NonLanded {
                         outcome: MergeOutcome::Failed,
-                        detail: Some(&detail),
+                        detail: Some("base_not_synced"),
                         check_conclusion: Some("success"),
                         check_seconds: Some(check_seconds),
                     },
@@ -2382,7 +2365,15 @@ fn drive_from_r7(
                 if msg.contains("Changes must be made through a pull request.") {
                     if !retried_pr_rule {
                         retried_pr_rule = true;
-                        if let Some(detail) = sync_or_close(s, true)? {
+                        let resynced = github::sync_pr_base(
+                            s,
+                            &sm.repository,
+                            sm.pull_request,
+                            &sm.trunk_branch,
+                            &sm.base,
+                            true,
+                        )?;
+                        if !resynced {
                             return finish_non_landed(
                                 s,
                                 store,
@@ -2390,7 +2381,7 @@ fn drive_from_r7(
                                 &sm,
                                 NonLanded {
                                     outcome: MergeOutcome::Failed,
-                                    detail: Some(&detail),
+                                    detail: Some("base_not_synced"),
                                     check_conclusion: Some("success"),
                                     check_seconds: Some(check_seconds),
                                 },
@@ -2764,23 +2755,6 @@ fn process_queued_merge(
                 "outcome": "head_moved",
             })));
         }
-        if pr.base_ref != trunk_branch {
-            apply_refuse_merge(
-                s,
-                store,
-                merge_key,
-                MergeOutcome::Failed,
-                None,
-                Some("base_differs"),
-            )?;
-            return Ok(Some(json!({
-                "merge": merge_key,
-                "trunk": trunk_key,
-                "pull_request": pull_request,
-                "outcome": "failed",
-                "detail": "base_differs",
-            })));
-        }
 
         // R4: Verify newest closed packet review still accepts and the recorded review is still closed accept.
         let newest = newest_closed_packet_review(s, store, &repository, pull_request, &head)?;
@@ -2881,52 +2855,29 @@ fn process_queued_merge(
             }
         };
 
-        // R25: In machine_merge mode, ask GitHub whether the pull request is mergeable against
-        // `tip` and agrees with the local merge tree before overlap approval or a hosted run.
-        if built.mode == MergeMode::MachineMerge {
-            use github::PrMergeability as Pm;
-            let target = github::MergeTarget {
-                base: &tip,
-                head: &head,
-                tree: &built.candidate_tree,
-            };
-            let max_secs = cfg.check_minutes * 60;
-            let refusal = match github::check_pr_mergeable(
+        // R25: In machine_merge mode, skip the hosted run when GitHub already reports
+        // `mergeable: false` for this head and this base branch.
+        if built.mode == MergeMode::MachineMerge
+            && github::pr_is_conflicting(s, &repository, pull_request, &trunk_branch, &head)
+        {
+            let detail = clamp_detail(&format!(
+                "merge {trunk_branch} into the branch, push, have it reviewed, request again"
+            ));
+            apply_refuse_merge(
                 s,
-                &repository,
-                pull_request,
-                &trunk_branch,
-                &target,
-            ) {
-                Ok(Pm::Mergeable) => None,
-                Ok(Pm::HeadMoved) => Some((MergeOutcome::HeadMoved, None)),
-                Ok(Pm::BaseNotSynced) => {
-                    Some((MergeOutcome::Failed, Some("base_not_synced".into())))
-                }
-                Ok(Pm::BaseDiffers) => Some((MergeOutcome::Failed, Some("base_differs".into()))),
-                Ok(Pm::Conflict(k)) => Some((
-                    MergeOutcome::Conflict,
-                    Some(github_conflict_detail(k, &trunk_branch)),
-                )),
-                Err(f)
-                    if f.code != "stage_token_unreadable"
-                        && wall_secs(s).saturating_sub(queued_at_secs) >= max_secs =>
-                {
-                    Some((MergeOutcome::Failed, Some("github_preflight_failed".into())))
-                }
-                Err(f) => return Err(f),
-            };
-            if let Some((outcome, detail)) = refusal {
-                apply_refuse_merge(s, store, merge_key, outcome, None, detail.as_deref())?;
-                let mut row = json!({
-                    "merge": merge_key, "trunk": trunk_key, "pull_request": pull_request,
-                    "outcome": outcome.as_str(),
-                });
-                if let Some(d) = detail {
-                    row["detail"] = json!(d);
-                }
-                return Ok(Some(row));
-            }
+                store,
+                merge_key,
+                MergeOutcome::Conflict,
+                None,
+                Some(&detail),
+            )?;
+            return Ok(Some(json!({
+                "merge": merge_key,
+                "trunk": trunk_key,
+                "pull_request": pull_request,
+                "outcome": "conflict",
+                "detail": detail,
+            })));
         }
 
         // R5: Count re-levels and overlap files; refuse needs_approval on unapproved guarded overlap.

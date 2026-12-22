@@ -141,76 +141,24 @@ pub(super) fn count_unresolved_threads(
     Ok(nodes.iter().filter(|t| t["isResolved"] != true).count() + unread)
 }
 
-/// Pull-request base, head, and mergeability fields read from REST `repos/<r>/pulls/<n>`
-/// (DRILL.md, R9, R25).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct PullState {
-    pub base_ref: String,
-    pub base_sha: String,
-    pub head_sha: Option<String>,
-    pub mergeable: Option<bool>,
-    pub mergeable_unknown: bool,
-    pub conflicting: bool,
-    pub merge_commit_sha: Option<String>,
-}
-
-/// Outcome of syncing GitHub's recorded `.base.sha` without changing the base branch (R9, R25).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum BaseSync {
-    Synced(PullState),
-    NotSynced,
-    BaseDiffers,
-}
-
-/// Expected commits and merged tree for a pre-flight GitHub mergeability check (R25).
-pub(super) struct MergeTarget<'a> {
-    pub base: &'a str,
-    pub head: &'a str,
-    pub tree: &'a str,
-}
-
-/// Outcome of asking GitHub whether a pull request is mergeable against `MergeTarget` before
-/// spending a hosted run (`specs/ap/merge.md` R25).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum PrMergeability {
-    Mergeable,
-    BaseNotSynced,
-    BaseDiffers,
-    HeadMoved,
-    Conflict(&'static str),
-}
-
-/// Reads REST `repos/<r>/pulls/<n>` base, head, and mergeability fields (DRILL.md, R9, R25).
-pub(super) fn read_pr_state(
+/// Reads REST `repos/<r>/pulls/<n>` `.base.sha` (DRILL.md, R9).
+pub(super) fn read_pr_base_sha(
     s: &mut impl System,
     repository: &str,
     number: u64,
-) -> Result<PullState, Failure> {
-    let reply = call_gh(
-        s,
-        repository,
-        &args(&["api", &format!("repos/{repository}/pulls/{number}")]),
-        30_000,
-    )?;
+) -> Result<String, Failure> {
+    let path = format!("repos/{repository}/pulls/{number}");
+    let reply = call_gh(s, repository, &args(&["api", &path]), 30_000)?;
     if !reply.success {
         return Err(gh_error(&crate::unit::redact(&reply.bytes)));
     }
     let v: Value =
         serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_pull_json"))?;
-    let str_at = |p| v.pointer(p).and_then(Value::as_str).map(str::to_owned);
-    let base_ref = str_at("/base/ref").ok_or_else(|| gh_error("missing_base_ref"))?;
-    let base_sha = str_at("/base/sha").ok_or_else(|| gh_error("missing_base_sha"))?;
-    let mergeable = v.get("mergeable").and_then(Value::as_bool);
-    let state = v.get("mergeable_state").and_then(Value::as_str);
-    Ok(PullState {
-        base_ref,
-        base_sha,
-        head_sha: str_at("/head/sha"),
-        mergeable,
-        mergeable_unknown: v.get("mergeable") == Some(&Value::Null) || state == Some("unknown"),
-        conflicting: mergeable == Some(false) || state == Some("dirty"),
-        merge_commit_sha: str_at("/merge_commit_sha"),
-    })
+    let sha = v
+        .pointer("/base/sha")
+        .and_then(Value::as_str)
+        .ok_or_else(|| gh_error("missing_base_sha"))?;
+    Ok(sha.to_owned())
 }
 
 /// Sends `gh api --method PATCH repos/<r>/pulls/<n> -f base=<branch>` to re-sync GitHub's
@@ -236,9 +184,11 @@ pub(super) fn patch_pr_base(
 }
 
 /// Ensures GitHub's recorded `.base.sha` for pull request `number` equals `expected_base`
-/// (R9, R25). Requires `.base.ref` to be present and equal to `trunk_branch` on the read
-/// immediately before any `PATCH`; GitHub's `PATCH /repos/<r>/pulls/<n>` has no atomic
-/// `expected_base` or `If-Match` precondition against concurrent retargeting between GET and PATCH.
+/// (DRILL.md, R9 steps (1) and (2)):
+/// - When `force_patch` is false, reads `.base.sha` first and returns `Ok(true)` if already equal.
+/// - Otherwise (or when `force_patch` is true after a GH013 refusal), PATCHes the pull request
+///   with its own trunk branch and reads `.base.sha` up to 3 times, 5 seconds apart.
+/// - Returns `Ok(true)` once synced, `Ok(false)` if still not equal after 3 reads.
 pub(super) fn sync_pr_base(
     s: &mut impl System,
     repository: &str,
@@ -246,88 +196,57 @@ pub(super) fn sync_pr_base(
     trunk_branch: &str,
     expected_base: &str,
     force_patch: bool,
-) -> Result<BaseSync, Failure> {
-    let state = read_pr_state(s, repository, number)?;
-    if state.base_ref != trunk_branch {
-        return Ok(BaseSync::BaseDiffers);
-    }
-    if !force_patch && state.base_sha == expected_base {
-        return Ok(BaseSync::Synced(state));
+) -> Result<bool, Failure> {
+    if !force_patch {
+        let sha = read_pr_base_sha(s, repository, number)?;
+        if sha == expected_base {
+            return Ok(true);
+        }
     }
     patch_pr_base(s, repository, number, trunk_branch)?;
     for attempt in 0..BASE_SYNC_TRIES {
         if attempt > 0 {
             s.pause(BASE_SYNC_PAUSE);
         }
-        let state = read_pr_state(s, repository, number)?;
-        if state.base_ref != trunk_branch {
-            return Ok(BaseSync::BaseDiffers);
-        }
-        if state.base_sha == expected_base {
-            return Ok(BaseSync::Synced(state));
+        let sha = read_pr_base_sha(s, repository, number)?;
+        if sha == expected_base {
+            return Ok(true);
         }
     }
-    Ok(BaseSync::NotSynced)
+    Ok(false)
 }
 
-/// Re-syncs the pull request's recorded base to `target.base` and asks GitHub whether it can merge
-/// `(target.base, target.head)` cleanly with `target.tree` (`specs/ap/merge.md` R25).
-pub(super) fn check_pr_mergeable(
+/// Reads REST `repos/<r>/pulls/<n>` once and up to 5 more times 5 seconds apart while `.mergeable`
+/// is `null`, returning `true` only when GitHub answers `.mergeable` `false` for exactly `head`
+/// and `trunk_branch` (`specs/ap/merge.md` R25). Every other answer, mismatch, missing field, or
+/// API error returns `false` so the train proceeds unchanged.
+pub(super) fn pr_is_conflicting(
     s: &mut impl System,
     repository: &str,
     number: u64,
     trunk_branch: &str,
-    target: &MergeTarget<'_>,
-) -> Result<PrMergeability, Failure> {
-    let mut state = match sync_pr_base(s, repository, number, trunk_branch, target.base, false)? {
-        BaseSync::Synced(st) => st,
-        BaseSync::NotSynced => return Ok(PrMergeability::BaseNotSynced),
-        BaseSync::BaseDiffers => return Ok(PrMergeability::BaseDiffers),
-    };
-    if state.head_sha.as_deref().is_some_and(|h| h != target.head) {
-        return Ok(PrMergeability::HeadMoved);
-    }
-    for _ in 0..MERGEABLE_POLL_TRIES {
-        if !state.mergeable_unknown || state.conflicting {
-            break;
+    head: &str,
+) -> bool {
+    let path = format!("repos/{repository}/pulls/{number}");
+    for attempt in 0..=MERGEABLE_POLL_TRIES {
+        if attempt > 0 {
+            s.pause(BASE_SYNC_PAUSE);
         }
-        s.pause(BASE_SYNC_PAUSE);
-        state = read_pr_state(s, repository, number)?;
-        if state.base_ref != trunk_branch {
-            return Ok(PrMergeability::BaseDiffers);
+        let Some(v) = gh_json(s, repository, &path) else {
+            return false;
+        };
+        if v.pointer("/head/sha").and_then(Value::as_str) != Some(head)
+            || v.pointer("/base/ref").and_then(Value::as_str) != Some(trunk_branch)
+        {
+            return false;
         }
-        if state.head_sha.as_deref().is_some_and(|h| h != target.head) {
-            return Ok(PrMergeability::HeadMoved);
-        }
-        if state.base_sha != target.base {
-            return Ok(PrMergeability::BaseNotSynced);
+        match v.get("mergeable") {
+            Some(Value::Bool(false)) => return true,
+            Some(Value::Null) => continue,
+            _ => return false,
         }
     }
-    if state.conflicting {
-        return Ok(PrMergeability::Conflict("github_conflict"));
-    }
-    if state.mergeable == Some(true)
-        && let Some(mc) = state
-            .merge_commit_sha
-            .as_deref()
-            .filter(|c| super::hex40(c))
-        && let Some(v) = gh_json(
-            s,
-            repository,
-            &format!("repos/{repository}/git/commits/{mc}"),
-        )
-        && let Some(ps) = v.get("parents").and_then(Value::as_array)
-        && ps.len() == 2
-        && ps[0].get("sha").and_then(Value::as_str) == Some(target.base)
-        && ps[1].get("sha").and_then(Value::as_str) == Some(target.head)
-        && v.pointer("/tree/sha")
-            .and_then(Value::as_str)
-            .filter(|t| super::hex40(t))
-            .is_some_and(|t| t != target.tree)
-    {
-        return Ok(PrMergeability::Conflict("github_tree_differs"));
-    }
-    Ok(PrMergeability::Mergeable)
+    false
 }
 
 /// Calls `gh pr merge <n> --repo <repository> --merge --match-head-commit <head>` without any
