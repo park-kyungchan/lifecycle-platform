@@ -12,7 +12,7 @@ use ap::orchestrate::{Orchestrator, default_quota_weekly_low_rule};
 use ap::watch::RUNTIMES;
 use ap::watch::checks::{GITHUB_REPOSITORIES, parse_token_expiry};
 use ap::watch::detect::{
-    APT, BACKUP, CGROUP, CHECKS_LOG, DELIVERY, DOOR_LOG, MEMORY_EVENTS, PROC_STAT,
+    APT, BACKUP, CGROUP, CHECKS_LOG, DELIVERY, DOOR_LOG, MEMORY_EVENTS, PROC_STAT, SECOND_BACKUP,
 };
 use ap::watch::drift::{
     DEFAULT_PC_ONT, DELIVER_CLONE, HOST_TREE, INSTALLED_AP, INSTALLED_ONT, INVENTORY_PATH, UNIT_DIR,
@@ -533,6 +533,13 @@ impl F {
     fn state(&self) -> Value {
         let b = std::fs::read(self.dir.join("state.json")).unwrap();
         serde_json::from_slice(&b).unwrap()
+    }
+    /// The alerts of the last pass (R57), which bear that pass's time.
+    fn alerts(&self) -> Value {
+        let b = std::fs::read(self.dir.join("alerts.json")).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["at"], utc(self.now()));
+        v["alerts"].clone()
     }
     fn programs(&self) -> Vec<(String, Vec<String>)> {
         let calls = self.calls.borrow();
@@ -2754,7 +2761,9 @@ fn r13_backup_stale_only_while_actions_were_applied_after_it() {
     f.backup.as_mut().unwrap()["backup"] = Value::Null;
     f.at(120);
     let v = f.pass();
-    assert_eq!(v["opened"], json!([]), "no action since the backup");
+    // The record is three hours old, so its copy off the host is too; no action since the backup.
+    let copy = k("records", "backup copy stale");
+    assert_eq!(v["opened"], json!([copy]));
     f.log
         .push(json!({"action_type": "record_request", "submitted_at": utc(BASE + 119 * 60)}));
     f.at(125);
@@ -2765,17 +2774,19 @@ fn r13_backup_stale_only_while_actions_were_applied_after_it() {
     f.backup.as_mut().unwrap()["backup"] = json!("/invented/backups/c.sqlite");
     f.at(130);
     let v = f.pass_close2();
-    assert_eq!(v["closed"], json!([k("records", "backup stale")]));
+    let closed = v["closed"].as_array().unwrap();
+    assert!(closed.contains(&json!(k("records", "backup stale"))), "{v}");
+    assert!(closed.contains(&json!(copy)), "{v}");
 }
 
 // spec: specs/ap/watch.md#R13
 #[test]
-fn r13_a_remote_that_fails_for_25_hours_raises_backup_copy_stale() {
+fn r13_two_hourly_copies_in_a_row_that_fail_raise_backup_copy_stale() {
     let mut f = F::quiet();
     let kc = k("records", "backup copy stale");
     f.backup.as_mut().unwrap()["remote"] = json!("failed");
     let mut raised = None;
-    for h in 1..=25u64 {
+    for h in 1..=3u64 {
         f.backup_age = 60;
         f.at(h * 60);
         let v = f.pass();
@@ -2783,13 +2794,89 @@ fn r13_a_remote_that_fails_for_25_hours_raises_backup_copy_stale() {
             raised = Some(h);
         }
     }
-    // The baseline pass read `copied` ten minutes before the base; the copy is over a day old at hour 24.
-    assert_eq!(raised, Some(24));
+    // The baseline pass read `copied` ten minutes before the base: one failed copy raises nothing.
+    assert_eq!(raised, Some(2));
     assert_eq!(f.finding(&kc)["state"], "open");
     f.backup.as_mut().unwrap()["remote"] = json!("unchanged");
-    f.at(26 * 60);
+    f.at(4 * 60);
     let v = f.pass_close2();
     assert_eq!(v["closed"], json!([kc]));
+}
+
+// spec: specs/ap/watch.md#R13
+#[test]
+fn r13_the_second_store_is_read_like_the_first_and_a_record_that_vanishes_ages() {
+    let mut f = F::quiet();
+    let second = k("records", "backup copy stale academy");
+    let record = |at: u64, remote: &str| json!({"at": utc(at), "remote": remote}).to_string();
+    assert!(f.state()["records"]["second_copied_at"].is_null());
+    f.files
+        .insert(SECOND_BACKUP.into(), record(BASE, "copied").into_bytes());
+    f.at(5);
+    assert_eq!(f.pass()["opened"], json!([]));
+    assert_eq!(f.state()["records"]["second_copied_at"], utc(BASE));
+    f.files.insert(
+        SECOND_BACKUP.into(),
+        record(BASE + 3_600, "failed").into_bytes(),
+    );
+    f.at(65);
+    assert_eq!(f.pass()["opened"], json!([]));
+    f.files.remove(SECOND_BACKUP);
+    f.at(126);
+    assert_eq!(f.pass()["opened"], json!([second]));
+    // The word that names the second store is in the finding and not in the alert.
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "backup", "unit": "ont-backup-2", "code": "stale"}])
+    );
+}
+
+// ---- alerts.
+
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_alerts_json_holds_the_open_findings_of_the_classes_and_nothing_else_of_them() {
+    let mut f = F::quiet();
+    assert_eq!(f.alerts(), json!([]));
+    f.deliver.as_mut().unwrap()["end"] = json!("refused");
+    f.deliver.as_mut().unwrap()["code"] = json!("disk_low");
+    f.deliver.as_mut().unwrap()["checkouts"] =
+        json!([{"path": "/invented/checkout", "result": "not_on_main"}]);
+    f.df = " Avail\n7317M\n".into();
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["opened"].as_array().unwrap().len(), 3, "{v}");
+    // The checkout is a finding of the store and no alert.
+    let both = json!([
+        {"class": "delivery", "unit": "ap-deliver.service", "code": "disk_low"},
+        {"class": "disk", "unit": "filesystem", "code": "floor"},
+    ]);
+    assert_eq!(f.alerts(), both);
+    let bytes = std::fs::read_to_string(f.dir.join("alerts.json")).unwrap();
+    assert!(!bytes.contains("/invented") && !bytes.contains("7317"));
+    let mode = std::fs::metadata(f.dir.join("alerts.json")).unwrap();
+    assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+
+    // An alert ends with its finding: at the second pass that reads its source as good.
+    f.deliver.as_mut().unwrap()["end"] = json!("current");
+    f.deliver.as_mut().unwrap()["code"] = Value::Null;
+    f.deliver.as_mut().unwrap()["checkouts"] = json!([]);
+    f.df = " Avail\n50000M\n".into();
+    f.at(10);
+    f.pass();
+    assert_eq!(f.alerts(), both);
+    f.at(15);
+    f.pass();
+    assert_eq!(f.alerts(), json!([]));
+
+    // A source that cannot be read is an alert, not silence.
+    f.deliver = None;
+    f.at(20);
+    f.pass();
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "delivery", "unit": "ap-deliver.service", "code": "unreadable"}])
+    );
 }
 
 // spec: specs/ap/watch.md#R13
@@ -3406,7 +3493,10 @@ fn r19_a_pass_only_reads_and_writes_only_its_directory() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     files.sort();
-    assert_eq!(files, ["login.json", "pass.lock", "state.json"]);
+    assert_eq!(
+        files,
+        ["alerts.json", "login.json", "pass.lock", "state.json"]
+    );
 }
 
 // spec: specs/ap/watch.md#R8

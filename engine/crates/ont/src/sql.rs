@@ -26,9 +26,12 @@ use crate::store_types::{
     StoreRefusal,
 };
 use crate::{Answer, Context, Failure, Internal, Refusal, internal};
-use ont_core::schema::{FunctionDef, ObjectType, Schema, SchemaSet, Violation, codes};
+use ont_core::schema::{
+    FunctionDef, JsonType, ObjectType, PropertyDef, PropertyType, Schema, SchemaSet, Violation,
+    codes,
+};
 use ont_core::{Coverage, Id, Knowledge, Observation, Scope};
-use ont_sql::{DomainRead, DomainWrite, Head, ObjectViewRow, StoreBackend};
+use ont_sql::{DomainRead, DomainWrite, Head, ObjectViewRow, PushdownForm, StoreBackend};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1243,10 +1246,13 @@ impl SqlRead<'_> {
             .map_err(store_refusal)
     }
 
-    /// Whether a live head is a candidate for `condition` (R6): exactly the
-    /// heads ont-store's projection lists.
+    /// Whether a live head is a candidate for `condition` (R6): it holds one
+    /// of the condition's values, or reading it can change more of the answer
+    /// than `scanned`. The schema version it was written under is not asked:
+    /// what that version could have changed shows in the values themselves.
     fn candidate(
         &self,
+        schema: &Schema,
         ty: &ObjectType,
         condition: &CandidateCondition,
         row: &ObjectViewRow,
@@ -1258,43 +1264,34 @@ impl SqlRead<'_> {
                 .iter()
                 .any(|x| x.as_str() == Some(row.key.as_str()));
         }
-        let current = self.set.pin(&row.schema.domain) == Some(&row.schema);
-        let exact = row.coverage == Coverage::Complete && current;
-        let declared = |p: &String| ty.properties.contains_key(p);
-        if declared(&condition.property)
-            && exact
+        if row.fresh_until < now {
+            return true;
+        }
+        // The equality search judges by, so a head it would match is listed.
+        if ty.properties.contains_key(&condition.property)
             && let Some(Knowledge::Value(v)) = row.fields.get(&condition.property)
+            && condition.values.contains(v)
         {
-            let have = format!("v{v}");
-            if condition.values.iter().any(|x| format!("v{x}") == have) {
-                return true;
-            }
+            return true;
         }
         let nulls = if self.null_rule {
             search::null_properties(Some(ty), &row.fields)
         } else {
             BTreeSet::new()
         };
-        for p in condition
+        condition
             .used
             .iter()
             .chain(std::iter::once(&condition.property))
-            .filter(|p| declared(p))
-        {
-            match row.fields.get(p) {
-                Some(Knowledge::Value(_)) => {
-                    if !exact {
-                        return true;
-                    }
+            .filter_map(|p| ty.properties.get_key_value(p))
+            .any(|(p, def)| match row.fields.get(p) {
+                Some(Knowledge::Value(v)) => {
+                    row.coverage != Coverage::Complete
+                        || !has_declared_type(schema, def, v)
+                        || (condition.fit && !crate::aggregate::fits(schema, def, v))
                 }
-                _ => {
-                    if condition.absent && !nulls.contains(p) {
-                        return true;
-                    }
-                }
-            }
-        }
-        row.fresh_until < now
+                _ => condition.absent && !nulls.contains(p),
+            })
     }
 
     /// The candidates of `ty` after `after` (R6), in key order, at most
@@ -1357,7 +1354,7 @@ impl SqlRead<'_> {
                             fresh_until: row.fresh_until,
                             schema: row.schema,
                         };
-                        if self.excluded(ty_def, ranges, used, &view_row, now) {
+                        if self.excluded(schema, ty_def, ranges, used, &view_row, now) {
                             continue;
                         }
                     }
@@ -1421,12 +1418,12 @@ impl SqlRead<'_> {
                     continue;
                 }
                 if let Some(c) = condition
-                    && !self.candidate(ty_def, c, &row, now)
+                    && !self.candidate(schema, ty_def, c, &row, now)
                 {
                     continue;
                 }
                 if let Some((ranges, used)) = narrow
-                    && self.excluded(ty_def, ranges, used, &row, now)
+                    && self.excluded(schema, ty_def, ranges, used, &row, now)
                 {
                     continue;
                 }
@@ -1447,21 +1444,19 @@ impl SqlRead<'_> {
     }
 
     /// Whether the second scan of R32 leaves `row` out: a head fresh at
-    /// `now`, of complete coverage and the latest pin, every used property a
-    /// value or null by R11, on which one range leaf is false as search
+    /// `now`, of complete coverage, every used property a value of its declared
+    /// JSON type or null by R11, on which one range leaf is false as search
     /// compares values; a scan would count it in `scanned` only.
     fn excluded(
         &self,
+        schema: &Schema,
         ty: &ObjectType,
         ranges: &[&Filter],
         used: &BTreeSet<String>,
         row: &ObjectViewRow,
         now: u64,
     ) -> bool {
-        if row.fresh_until < now
-            || row.coverage != Coverage::Complete
-            || self.set.pin(&row.schema.domain) != Some(&row.schema)
-        {
+        if row.fresh_until < now || row.coverage != Coverage::Complete {
             return false;
         }
         let nulls = if self.null_rule {
@@ -1469,9 +1464,13 @@ impl SqlRead<'_> {
         } else {
             BTreeSet::new()
         };
-        let resolved = used
-            .iter()
-            .all(|p| matches!(row.fields.get(p), Some(Knowledge::Value(_))) || nulls.contains(p));
+        let resolved = used.iter().all(|p| match row.fields.get(p) {
+            Some(Knowledge::Value(v)) => ty
+                .properties
+                .get(p)
+                .is_some_and(|def| has_declared_type(schema, def, v)),
+            _ => nulls.contains(p),
+        });
         resolved
             && ranges.iter().any(|leaf| {
                 search::eval_with_key(leaf, &row.fields, &nulls, Some(&row.key))
@@ -1479,62 +1478,82 @@ impl SqlRead<'_> {
             })
     }
     /// Build a [`ont_sql::CandidatePushdown`] ONLY when `cond` is an `Eq`/`In`
-    /// condition on an indexed `PropertyType::Ref(_)` property (which carries
-    /// an `_nk` index), `cond.used` has at most 4 declared properties, and the
-    /// filter contains no `unresolved` clause (`specs/ont/read-sql.md` R46).
+    /// condition on a property the PostgreSQL DDL indexes, the filter uses at
+    /// most 4 declared properties and contains no `unresolved` clause, and the
+    /// condition does not ask for whole declarations, which SQL does not judge
+    /// (`specs/ont/read-sql.md` R46).
     fn build_candidate_pushdown(
-        &self,
         schema: &Schema,
         ty_def: &ObjectType,
         cond: &CandidateCondition,
         now: u64,
     ) -> Option<ont_sql::CandidatePushdown> {
-        if cond.has_unresolved {
+        if cond.has_unresolved || cond.fit {
             return None;
         }
-        let prop_def = ty_def.properties.get(&cond.property)?;
-        if !matches!(prop_def.ty, ont_core::schema::PropertyType::Ref(_)) {
-            return None;
-        }
-        if !ont_core::schema::valid_name(&cond.property) {
-            return None;
-        }
-        let declared_used: Vec<String> = cond
-            .used
+        let def = ty_def.properties.get(&cond.property)?;
+        let (form, values) = pushed_values(schema, &cond.property, &def.ty, &cond.values)?;
+        let mut names = cond.used.clone();
+        names.insert(cond.property.clone());
+        let used = names
             .iter()
-            .filter(|p| ty_def.properties.contains_key(*p))
-            .cloned()
-            .collect();
-        if declared_used.len() > 4 {
-            return None;
-        }
-        let other_used_props: Vec<String> = declared_used
-            .into_iter()
-            .filter(|p| p != &cond.property)
-            .collect();
-        if other_used_props
-            .iter()
-            .any(|p| !ont_core::schema::valid_name(p))
-        {
-            return None;
-        }
-        let current_schema_version = self.set.pin(&schema.domain)?.version;
-        let mut native_keys = Vec::with_capacity(cond.values.len());
-        for v in &cond.values {
-            let nk = v.get("native_key").and_then(Value::as_str)?;
-            native_keys.push(nk.to_string());
-        }
-        native_keys.sort();
-        native_keys.dedup();
-        Some(ont_sql::CandidatePushdown {
+            .filter_map(|p| ty_def.properties.get_key_value(p))
+            .map(|(p, def)| {
+                let json_type = schema.json_type(&def.ty)?;
+                ont_core::schema::valid_name(p).then(|| (p.clone(), json_type))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (used.len() <= 4).then(|| ont_sql::CandidatePushdown {
             property: cond.property.clone(),
-            native_keys,
-            is_ref: true,
-            current_schema_version,
+            form,
+            values,
             now_unix: now,
-            other_used_props,
+            used,
         })
     }
+}
+
+/// Whether `v` is of the JSON type its declaration gives it. A filter's value
+/// has that type (`wrong_value_type` otherwise), so a stored value of another
+/// one can only come from a head written under an earlier declaration.
+fn has_declared_type(schema: &Schema, def: &PropertyDef, v: &Value) -> bool {
+    schema.json_type(&def.ty) == Some(JsonType::of(v))
+}
+
+/// The form and the values in which a condition on `property` is pushed to
+/// PostgreSQL: none when its DDL has no index expression for the property, or
+/// when a value has no form the expression can take.
+fn pushed_values(
+    schema: &Schema,
+    property: &str,
+    ty: &PropertyType,
+    values: &[Value],
+) -> Option<(PushdownForm, Vec<String>)> {
+    if !ont_pg::ddl::indexed(schema, property, ty) {
+        return None;
+    }
+    let form = match (ty, schema.json_type(ty)?) {
+        (PropertyType::Ref(_), _) => PushdownForm::Ref,
+        (_, JsonType::String) => PushdownForm::Text,
+        (_, JsonType::Number) => PushdownForm::Integer,
+        (_, JsonType::Boolean) => PushdownForm::Boolean,
+        _ => return None,
+    };
+    let mut pushed = values
+        .iter()
+        .map(|v| match form {
+            PushdownForm::Ref => v.get("native_key")?.as_str().map(str::to_string),
+            PushdownForm::Text => v.as_str().map(str::to_string),
+            PushdownForm::Integer => v.as_i64().map(|n| n.to_string()),
+            PushdownForm::Boolean => v.as_bool().map(|b| u8::from(b).to_string()),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // PostgreSQL stores no NUL and takes none in a parameter: no head holds
+    // such a value.
+    pushed.retain(|v| !v.contains('\0'));
+    pushed.sort_unstable();
+    pushed.dedup();
+    Some((form, pushed))
 }
 
 impl GetSource for SqlRead<'_> {
@@ -1649,7 +1668,7 @@ impl AroundSource for SqlRead<'_> {
         let Some(ty_def) = schema.object_types.get(ty) else {
             return Err(store_failure());
         };
-        let pushdown = self.build_candidate_pushdown(schema, ty_def, cond, now);
+        let pushdown = Self::build_candidate_pushdown(schema, ty_def, cond, now);
         let props: Vec<&str> = all_props.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         let mut cursor = after.map(|id| id.native_key.clone());
@@ -1669,7 +1688,7 @@ impl AroundSource for SqlRead<'_> {
                 if !scopes.iter().any(|s| s.matches(&row.scope)) {
                     continue;
                 }
-                if !self.candidate(ty_def, cond, &row, now) {
+                if !self.candidate(schema, ty_def, cond, &row, now) {
                     continue;
                 }
                 out.push(crate::around::ProjectedCandidate {
@@ -2014,6 +2033,7 @@ fn file_linked(
         // linked already answers not linked when the backing field has no value.
         absent: false,
         has_unresolved: false,
+        fit: false,
     };
     read.candidate_access(ty, Some(&condition), now, limit, after, scopes)
         .map_err(store_err)
@@ -2968,20 +2988,23 @@ mod tests {
             row: &ont_sql::HistoryRow,
             pd: &ont_sql::CandidatePushdown,
         ) -> bool {
-            let is_val = |p: &str| matches!(head.fields.get(p), Some(Knowledge::Value(_)));
-            let nk_matches = match head.fields.get(&pd.property) {
-                Some(Knowledge::Value(v)) => v
-                    .get("native_key")
-                    .and_then(Value::as_str)
-                    .is_some_and(|nk| pd.native_keys.iter().any(|k| k == nk)),
-                _ => false,
+            let value = |p: &str| match head.fields.get(p) {
+                Some(Knowledge::Value(v)) => Some(v),
+                _ => None,
             };
-            (nk_matches && is_val(&pd.property))
-                || row.coverage != Coverage::Complete
-                || row.schema.version != pd.current_schema_version
+            let compared = value(&pd.property).and_then(|v| match pd.form {
+                PushdownForm::Ref => v.get("native_key")?.as_str().map(str::to_string),
+                PushdownForm::Text => v.as_str().map(str::to_string),
+                PushdownForm::Integer => v.as_i64().map(|n| n.to_string()),
+                PushdownForm::Boolean => v.as_bool().map(|b| u8::from(b).to_string()),
+            });
+            row.coverage != Coverage::Complete
                 || row.fresh_until <= pd.now_unix
-                || !is_val(&pd.property)
-                || pd.other_used_props.iter().any(|p| !is_val(p))
+                || pd
+                    .used
+                    .iter()
+                    .any(|(p, json_type)| value(p).map(JsonType::of) != Some(*json_type))
+                || compared.is_some_and(|v| pd.values.contains(&v))
         }
     }
 
@@ -3106,9 +3129,7 @@ mod tests {
                     h.object_type == object_type
                         && !h.retracted
                         && after_key.is_none_or(|a| h.key.as_str() > a)
-                        && pushdown
-                            .filter(|pd| pd.is_ref)
-                            .is_none_or(|pd| Self::pg_superset_matches(h, r, pd))
+                        && pushdown.is_none_or(|pd| Self::pg_superset_matches(h, r, pd))
                 })
                 .take(limit)
                 .map(|(h, r)| {
@@ -3198,6 +3219,8 @@ mod tests {
                         "intent": {"type": {"ref": "intent"}, "required": false},
                         "refs": {"type": {"array": {"ref": "intent"}}, "required": false},
                         "status": {"type": "string", "required": true},
+                        "state": {"type": "integer", "required": false},
+                        "flag": {"type": "boolean", "required": false},
                         "owner": {"type": "string", "required": false},
                         "p3": {"type": "string", "required": false},
                         "p4": {"type": "string", "required": false},
@@ -3348,7 +3371,7 @@ mod tests {
                 "public",
                 Coverage::Complete,
                 5000,
-                old_pin,
+                old_pin.clone(),
                 false,
                 BTreeMap::from([
                     ("intent".into(), Knowledge::Value(ref_id("int-2"))),
@@ -3417,8 +3440,38 @@ mod tests {
                 true,
                 BTreeMap::new(),
             ),
+            // An earlier version declared `status` an integer.
+            spy_row(
+                11,
+                "k11_old_type",
+                "public",
+                Coverage::Complete,
+                5000,
+                old_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Value(json!(7))),
+                ]),
+            ),
+            spy_row(
+                12,
+                "k12_old_pin_match",
+                "public",
+                Coverage::Complete,
+                5000,
+                old_pin,
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-1"))),
+                    ("status".into(), Knowledge::Value(json!("closed"))),
+                    ("state".into(), Knowledge::Value(json!(3))),
+                    ("flag".into(), Knowledge::Value(json!(true))),
+                ]),
+            ),
         ];
 
+        // The keys and the basis's scanned and qualified of both readers.
         let run_diff = |filter: Filter, expect_pushdown: bool| {
             let ctx = Context::new(PathBuf::new(), 1000);
             let principal = crate::principal::Principal::bind(&set).unwrap();
@@ -3474,10 +3527,29 @@ mod tests {
                 req.filter,
                 seen[0]
             );
+            let keys: Vec<String> = rp["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| o["id"]["native_key"].as_str().unwrap().to_string())
+                .collect();
+            (
+                keys,
+                rp["basis"]["scanned"].as_u64().unwrap(),
+                rp["basis"]["qualified"].as_bool().unwrap(),
+            )
+        };
+        let found = |keys: &[&str], scanned: u64| {
+            (keys.iter().map(|k| k.to_string()).collect(), scanned, false)
         };
 
         // Eligible: Eq on Ref, In on Ref, compound All with <= 4 declared props and no unresolved.
-        run_diff(Filter::Eq("intent".into(), ref_id("int-1")), true);
+        // Two matches, the partial, the stale and the missing head; not the
+        // old version's other heads (k05, k11), whose `intent` is a value.
+        assert_eq!(
+            run_diff(Filter::Eq("intent".into(), ref_id("int-1")), true),
+            found(&["k01_match", "k12_old_pin_match"], 5)
+        );
         run_diff(
             Filter::In("intent".into(), vec![ref_id("int-1"), ref_id("int-9")]),
             true,
@@ -3491,8 +3563,31 @@ mod tests {
             ]),
             true,
         );
+        // Eligible: Eq and In on a scalar the DDL indexes. The head whose
+        // `status` is still an integer (k11) stays beside the partial, the
+        // stale and the unknown one.
+        assert_eq!(
+            run_diff(Filter::Eq("status".into(), json!("closed")), true),
+            found(&["k12_old_pin_match"], 5)
+        );
+        assert_eq!(
+            run_diff(Filter::In("status".into(), vec![]), true),
+            found(&[], 4)
+        );
+        run_diff(
+            Filter::In("status".into(), vec![json!("open"), json!("no\0ne")]),
+            true,
+        );
+        for filter in [
+            Filter::In("state".into(), vec![json!(3), json!(-4)]),
+            Filter::Eq("flag".into(), json!(true)),
+        ] {
+            // The stale head is a candidate; every other head has no value (R11).
+            assert_eq!(run_diff(filter, true), found(&["k12_old_pin_match"], 2));
+        }
 
-        // Ineligible: >4 declared props, unresolved clause (direct or nested), scalar Eq, array-of-ref Eq.
+        // Ineligible: >4 declared props, unresolved clause (direct or nested), a scalar the DDL
+        // does not index, a value the index expression cannot hold, array-of-ref Eq.
         run_diff(
             Filter::All(vec![
                 Filter::Eq("intent".into(), ref_id("int-1")),
@@ -3510,7 +3605,8 @@ mod tests {
             ]),
             false,
         );
-        run_diff(Filter::Eq("status".into(), json!("open")), false);
+        run_diff(Filter::Eq("owner".into(), json!("alice")), false);
+        run_diff(Filter::Eq("state".into(), json!(u64::MAX)), false);
         run_diff(Filter::Eq("refs".into(), json!([ref_id("int-1")])), false);
     }
 

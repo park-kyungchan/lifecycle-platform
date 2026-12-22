@@ -9250,10 +9250,8 @@ fn r64_deliver_json_and_pc_pull_script_present() {
             "/root/workspace/external/reference-docs"
         ])
     );
-    assert_eq!(
-        request["pc"],
-        json!({"host": "pc", "ssh": "apcheck@ap-checks", "bin": "/home/apcheck/.cargo/bin/ont"})
-    );
+    // The policy's `hosts.pc.ssh` names the worker; the request does not repeat it (R60).
+    assert!(request.get("pc").is_none());
     let pull = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/pc-pull.sh");
     let meta = std::fs::metadata(&pull).unwrap();
     assert!(meta.is_file() && meta.permissions().mode() & 0o111 != 0);
@@ -9793,7 +9791,7 @@ fn old_name_review_accepts() {
 // spec: specs/ap/deliver.md#R69
 #[test]
 fn r60_r63_cloud_engine_push_validates_pushes_when_up_and_never_starts_when_stopped() {
-    // 1. deploy/deliver.json carries both `pc` and `cloud` and passes `check_request`.
+    // 1. deploy/deliver.json carries `cloud` and passes `check_request`.
     let live: Value = serde_json::from_str(include_str!("../../../deploy/deliver.json")).unwrap();
     assert_eq!(check_request(&live), (json!({"status": "ok"}), 0));
     assert_eq!(
@@ -9902,7 +9900,7 @@ fn stage_target(w: &W) -> Value {
 // spec: specs/ap/deliver.md#R63
 #[test]
 fn r62_the_pc_push_installs_the_engine_for_both_accounts() {
-    // 1. deploy/deliver.json carries the stage account's target beside `pc` and passes the check.
+    // 1. deploy/deliver.json carries the stage account's target and passes the check.
     let live: Value = serde_json::from_str(include_str!("../../../deploy/deliver.json")).unwrap();
     assert_eq!(check_request(&live), (json!({"status": "ok"}), 0));
     assert_eq!(
@@ -10083,7 +10081,7 @@ fn r60_an_ssh_user_other_than_apcheck_or_apstage_is_refused() {
 // spec: specs/ap/deliver.md#R60
 // spec: specs/ap/deliver.md#R62
 #[test]
-fn r60_r62_timer_request_without_cloud_inherits_hosts_cloud_from_policy() {
+fn r60_r62_timer_request_without_pc_or_cloud_inherits_them_from_policy() {
     let policy_json = json!({
         "hosts": {
             "pc": {
@@ -10104,8 +10102,8 @@ fn r60_r62_timer_request_without_cloud_inherits_hosts_cloud_from_policy() {
         }
     });
 
-    // 1. Timer request without `cloud` member + policy with `hosts.cloud`: stopped VM ->
-    // `rec.cloud` records `unreachable`/`cloud_unreachable`, zero `gcloud` calls, VPS exit 0.
+    // 1. Timer request without `pc` and `cloud` + policy with both hosts: PC off and stopped VM ->
+    // `rec.pc` and `rec.cloud` record `unreachable`/`cloud_unreachable`, zero `gcloud` calls, VPS exit 0.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     let policy_path = w.t.join("policy.json");
@@ -10114,19 +10112,25 @@ fn r60_r62_timer_request_without_cloud_inherits_hosts_cloud_from_policy() {
     let v2 = fake_ont_script(&ec(2));
     std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
     plant_local_ont_installed(&mut w, &ec(2), 2);
-    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
+        (255, String::new()),
+        (255, String::new()),
+    ]));
     let req = w.timer();
-    assert!(req.get("cloud").is_none());
+    assert!(req.get("pc").is_none() && req.get("cloud").is_none());
     let (v, exit) = w.run_with(&req);
     assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+    assert_eq!(v["pc"]["host"], "pc", "{v}");
+    assert_eq!(v["pc"]["target"], "/home/apcheck/.cargo/bin/ont", "{v}");
+    assert_eq!(v["pc"]["code"], "pc_unreachable", "{v}");
     assert_eq!(v["cloud"]["host"], "cloud", "{v}");
     assert_eq!(v["cloud"]["target"], "/home/apcheck/.cargo/bin/ont", "{v}");
     assert_eq!(v["cloud"]["result"], "unreachable", "{v}");
     assert_eq!(v["cloud"]["code"], "cloud_unreachable", "{v}");
     assert!(!w.calls.iter().any(|(p, _, _)| p == "gcloud"));
 
-    // 2. Same timer request when cloud VM is running -> pushes to `apcheck@gce-checks` and
-    // records `host: cloud` `installed` attempt (scripted remote install).
+    // 2. Same timer request when both answer -> pushes to the policy's two logins and records an
+    // `installed` attempt for each (scripted remote install).
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     let policy_path = w.t.join("policy.json");
@@ -10139,10 +10143,13 @@ fn r60_r62_timer_request_without_cloud_inherits_hosts_cloud_from_policy() {
     w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
         (0, "ABSENT\n".into()),
         (0, "RESULT installed ok\n".into()),
+        (0, "ABSENT\n".into()),
+        (0, "RESULT installed ok\n".into()),
     ]));
     let req = w.timer();
     let (v, exit) = w.run_with(&req);
     assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+    assert_eq!(v["pc"]["result"], "installed", "{v}");
     assert_eq!(v["cloud"]["host"], "cloud", "{v}");
     assert_eq!(v["cloud"]["result"], "installed", "{v}");
     assert_eq!(v["cloud"]["to"], ec(2), "{v}");
@@ -10155,10 +10162,15 @@ fn r60_r62_timer_request_without_cloud_inherits_hosts_cloud_from_policy() {
         .collect();
     assert_eq!(
         ssh_targets,
-        vec!["apcheck@gce-checks", "apcheck@gce-checks"]
+        vec![
+            "apcheck@ap-checks",
+            "apcheck@ap-checks",
+            "apcheck@gce-checks",
+            "apcheck@gce-checks"
+        ]
     );
 
-    // 3. Lead request without `cloud` member does NOT implicitly add `cloud` from policy.
+    // 3. Lead request without the members does NOT implicitly add them from policy.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     let policy_path = w.t.join("policy.json");
@@ -10167,7 +10179,7 @@ fn r60_r62_timer_request_without_cloud_inherits_hosts_cloud_from_policy() {
     let req = w.request();
     let (v, exit) = w.run_with(&req);
     assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
-    assert!(v.get("cloud").is_none(), "{v}");
+    assert!(v.get("pc").is_none() && v.get("cloud").is_none(), "{v}");
 }
 
 // ---- R75: the pinned tree test, `ap deliver accepts`, and the checked merge ---------------------

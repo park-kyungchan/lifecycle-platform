@@ -4,7 +4,7 @@
 //! time functions and the grants that leave a reader role the views only,
 //! plus the Wave 10 Track A `hot_fields` `STORAGE PLAIN` projection DDL.
 use ont_core::schema::{Cardinality, PropertyType, ScalarType, Schema, valid_name};
-use ont_sql::Refusal;
+use ont_sql::{PushdownForm, Refusal};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -207,6 +207,8 @@ pub struct LeafIndexSpec {
     pub staged_hot_name: String,
     pub staged_legacy_name: String,
     pub expr: String,
+    /// The PostgreSQL type of `expr`, the index's one column.
+    pub column_type: &'static str,
     pub tag: String,
     pub is_hot: bool,
 }
@@ -260,7 +262,12 @@ fn base(schema: &Schema, ty: &PropertyType) -> Option<ScalarType> {
     }
 }
 
-fn indexed(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
+/// Whether the DDL gives `property` a partial expression index over the live
+/// heads of its type (`specs/ont/store-pg.md` R11), and so whether a pushed
+/// condition may compare it. A head of an earlier schema version can hold a
+/// value the expression cannot cast, so a query casts only inside a `CASE` on
+/// the value's `jsonb_typeof` (`specs/ont/read-sql.md` R46).
+pub fn indexed(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
     use ScalarType::{Boolean, Date, Timestamp};
     match ty {
         PropertyType::Scalar(Boolean | Timestamp | Date) | PropertyType::Ref(_) => true,
@@ -276,17 +283,40 @@ fn indexed(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
     }
 }
 
+/// The PostgreSQL type of [`typed_expr`] for a base.
+fn column_type(base: Option<ScalarType>) -> &'static str {
+    match base {
+        Some(ScalarType::Integer | ScalarType::Timestamp) => "bigint",
+        Some(ScalarType::Boolean) => "integer",
+        Some(_) => "text",
+        None => "jsonb",
+    }
+}
+
 /// The view column of a property over `heads.fields` (R12): text in the
 /// collation `"C"` (SQLite's BINARY order) for a string, decimal or date
 /// base, `bigint` for integer and timestamp, 0 or 1 for boolean, `jsonb`
 /// for a reference, an array or a struct.
 pub fn column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String {
-    let text = format!("(fields #>> '{{{property},value}}')");
-    match base(schema, ty) {
+    typed_expr(base(schema, ty), "", property, false)
+}
+
+/// The expression of a property's value cast by `base` (R12), `jsonb` when it
+/// has none, its columns qualified with `prefix` (`""` in DDL, `"hd."` in
+/// runtime queries): the one text the views, the indexes and the pushed
+/// conditions share.
+fn typed_expr(base: Option<ScalarType>, prefix: &str, property: &str, is_hot: bool) -> String {
+    let text = if is_hot {
+        format!("({})", hot_text_base(prefix, property))
+    } else {
+        format!("({prefix}fields #>> '{{{property},value}}')")
+    };
+    match base {
         Some(ScalarType::Integer | ScalarType::Timestamp) => format!("CAST({text} AS bigint)"),
         Some(ScalarType::Boolean) => format!("CAST(CAST({text} AS boolean) AS integer)"),
         Some(_) => format!("({text} COLLATE \"C\")"),
-        None => format!("(fields #> '{{{property},value}}')"),
+        None if is_hot => format!("({})", hot_jsonb_base(prefix, property)),
+        None => format!("({prefix}fields #> '{{{property},value}}')"),
     }
 }
 
@@ -325,24 +355,42 @@ pub(crate) fn ref_nk_expr(prefix: &str, property: &str, is_hot: bool) -> Result<
     }
 }
 
+/// The indexed expression a pushed condition of `form` compares
+/// (`specs/ont/read-sql.md` R46), byte for byte the DDL's but for `prefix`.
+pub(crate) fn pushdown_expr(
+    prefix: &str,
+    property: &str,
+    form: PushdownForm,
+    is_hot: bool,
+) -> Result<String, Refusal> {
+    let base = match form {
+        PushdownForm::Ref => return ref_nk_expr(prefix, property, is_hot),
+        PushdownForm::Text => ScalarType::String,
+        PushdownForm::Integer => ScalarType::Integer,
+        PushdownForm::Boolean => ScalarType::Boolean,
+    };
+    Ok(typed_expr(Some(base), prefix, checked(property)?, is_hot))
+}
+
+/// The JSON type of a property's value (`jsonb_typeof`), null when the head
+/// holds no value of it.
+pub(crate) fn value_type_expr(
+    prefix: &str,
+    property: &str,
+    is_hot: bool,
+) -> Result<String, Refusal> {
+    Ok(format!(
+        "pg_catalog.jsonb_typeof({})",
+        typed_expr(None, prefix, checked(property)?, is_hot)
+    ))
+}
+
 /// The unified view/index expression over `hot_fields` with canonical
 /// fallback to `fields` (Wave 10 Track A §1.2.C). Uses exact R12 typed
 /// wrappers (including `CAST(CAST(... AS boolean) AS integer)` so invalid
 /// boolean text raises identical SQLSTATE `22P02` as legacy `column_expr`).
 pub fn hot_column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String {
-    match base(schema, ty) {
-        Some(ScalarType::Integer | ScalarType::Timestamp) => {
-            format!("CAST(({}) AS bigint)", hot_text_base("", property))
-        }
-        Some(ScalarType::Boolean) => {
-            format!(
-                "CAST(CAST(({}) AS boolean) AS integer)",
-                hot_text_base("", property)
-            )
-        }
-        Some(_) => format!("(({}) COLLATE \"C\")", hot_text_base("", property)),
-        None => format!("({})", hot_jsonb_base("", property)),
-    }
+    typed_expr(base(schema, ty), "", property, true)
 }
 
 /// Short hex SHA-256 tag helper.
@@ -699,6 +747,7 @@ pub fn leaf_index_specs(
                 staged_hot_name,
                 staged_legacy_name,
                 expr: expr.clone(),
+                column_type: column_type(base(schema, &def.ty)),
                 tag,
                 is_hot,
             });
@@ -715,6 +764,7 @@ pub fn leaf_index_specs(
                     staged_hot_name,
                     staged_legacy_name,
                     expr: nk_expr,
+                    column_type: "text",
                     tag,
                     is_hot,
                 });
@@ -1020,6 +1070,7 @@ END IF; END $ont$"
         out.push(plain_hot_fields_stmt(pg_schema, "heads_default")?);
     }
     let (mut partitions, mut indexes, mut stat_tags, mut tail) = (vec![], vec![], vec![], vec![]);
+    let mut parts = Vec::new();
     let idx_specs = leaf_index_specs(schema, pg_schema, is_hot)?;
     let st_specs = stat_specs(schema, is_hot)?;
     let (view_stmts, views) = view_sqls(schema, pg_schema, is_hot)?;
@@ -1066,6 +1117,7 @@ END IF; END $ont$"
             tail.push(vstmt.clone());
             obj_view_idx += 1;
         }
+        parts.push(part);
     }
     tail.extend(view_stmts.into_iter().skip(obj_view_idx));
     if is_hot && !preserve_packer {
@@ -1086,6 +1138,7 @@ END IF; END $ont$"
     out.push(cleanup_with_idx_tags(
         pg_schema, &indexes, &idx_tags, &stat_tags,
     ));
+    out.push(drop_empty_partitions(pg_schema, &parts));
     out.extend(tail);
     let bases: Vec<String> = BASE_TABLES.iter().map(|t| format!("{s}.{t}")).collect();
     let functions = format!("{s}.ont_day(bigint), {s}.ont_minutes(bigint, bigint)");
@@ -1127,6 +1180,52 @@ END LOOP; END $ont$"
     Ok(out)
 }
 
+/// `ARRAY['a','b']::text[]` of names that hold no quote.
+fn name_array<S: AsRef<str>>(names: &[S]) -> String {
+    let items: Vec<String> = names.iter().map(|n| format!("'{}'", n.as_ref())).collect();
+    format!("ARRAY[{}]::text[]", items.join(","))
+}
+
+/// One `DO` block (R13): drop each partition of `heads` made for a type that
+/// is not among `parts` and that holds no row. A partition with a row, live
+/// or retracted, stays, and so does `heads_default`.
+fn drop_empty_partitions(pg_schema: &str, parts: &[String]) -> String {
+    format!(
+        "DO $ont$ DECLARE r record; held boolean; BEGIN \
+FOR r IN SELECT c.relname FROM pg_catalog.pg_inherits i \
+JOIN pg_catalog.pg_class p ON p.oid = i.inhparent \
+JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+WHERE n.nspname = '{pg_schema}' AND p.relnamespace = n.oid AND p.relname = 'heads' \
+AND c.relname LIKE 'heads\\_t\\_%' AND c.relname <> ALL ({}) LOOP \
+EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I)', '{pg_schema}', r.relname) INTO held; \
+IF NOT held THEN EXECUTE format('DROP TABLE %I.%I', '{pg_schema}', r.relname); END IF; \
+END LOOP; END $ont$",
+        name_array(parts)
+    )
+}
+
+/// One `DO` block a planned install runs before the DDL (R29): drop each
+/// `idx_ont_` index whose column has another type than `schema` gives its
+/// property, so that `CREATE INDEX IF NOT EXISTS` makes it anew.
+pub(crate) fn drop_retyped_indexes(schema: &Schema, pg_schema: &str) -> Result<String, Refusal> {
+    let specs = leaf_index_specs(schema, pg_schema, false)?;
+    let names: Vec<&str> = specs.iter().map(|sp| sp.canonical_name.as_str()).collect();
+    let types: Vec<&str> = specs.iter().map(|sp| sp.column_type).collect();
+    Ok(format!(
+        "DO $ont$ DECLARE r record; BEGIN \
+FOR r IN SELECT c.relname FROM pg_catalog.pg_class c \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = 1 \
+JOIN unnest({}, {}) AS want(name, type) ON want.name = c.relname \
+WHERE n.nspname = '{pg_schema}' AND c.relkind = 'i' \
+AND want.type <> pg_catalog.format_type(a.atttypid, NULL) LOOP \
+EXECUTE format('DROP INDEX %I.%I', '{pg_schema}', r.relname); END LOOP; END $ont$",
+        name_array(&names),
+        name_array(&types)
+    ))
+}
+
 /// One `DO` block (R13): drop every `object_` and `link_` view of the
 /// schema, every `idx_ont_` index whose name the schema no longer gives or
 /// that is attached to the parent `heads` table instead of a partition,
@@ -1136,17 +1235,13 @@ END LOOP; END $ont$"
 /// match the current prioritized expression list, so that the
 /// `CREATE STATISTICS IF NOT EXISTS` after it makes the object anew with
 /// the one kind mcv and current expression order on its partition.
-/// Partitions (`heads_t_*` and `heads_default`) are never dropped (R13).
 fn cleanup_with_idx_tags(
     pg_schema: &str,
     indexes: &[String],
     idx_tags: &[(String, String)],
     stat_tags: &[(String, String)],
 ) -> String {
-    let array = |names: &[String]| {
-        let items: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
-        format!("ARRAY[{}]::text[]", items.join(","))
-    };
+    let array = name_array::<String>;
     let idx_tag_check = if idx_tags.is_empty() {
         "false".to_string()
     } else {

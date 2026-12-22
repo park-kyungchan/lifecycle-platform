@@ -257,6 +257,40 @@ pub enum ScalarType {
     Date,
 }
 
+/// The type of a JSON value, by the name PostgreSQL's `jsonb_typeof` gives
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonType {
+    Null,
+    Boolean,
+    Number,
+    String,
+    Array,
+    Object,
+}
+impl JsonType {
+    pub fn of(v: &Value) -> Self {
+        match v {
+            Value::Null => Self::Null,
+            Value::Bool(_) => Self::Boolean,
+            Value::Number(_) => Self::Number,
+            Value::String(_) => Self::String,
+            Value::Array(_) => Self::Array,
+            Value::Object(_) => Self::Object,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Boolean => "boolean",
+            Self::Number => "number",
+            Self::String => "string",
+            Self::Array => "array",
+            Self::Object => "object",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PropertyType {
@@ -2673,6 +2707,22 @@ impl Schema {
     /// value type's `pattern` and other constraints.
     pub fn validate_value(&self, ty: &PropertyType, v: &Value) -> Result<(), Violation> {
         validate_value(self, ty, v).map_err(|code| Violation::new(code, String::new()))
+    }
+
+    /// The JSON type of every value that fits `ty`; none for a value type
+    /// the schema does not declare.
+    pub fn json_type(&self, ty: &PropertyType) -> Option<JsonType> {
+        let base = match ty {
+            PropertyType::Scalar(base) => *base,
+            PropertyType::ValueType(v) => self.value_types.get(&v.value_type)?.base,
+            PropertyType::Ref(_) | PropertyType::Struct(_) => return Some(JsonType::Object),
+            PropertyType::Array(_) => return Some(JsonType::Array),
+        };
+        Some(match base {
+            ScalarType::String | ScalarType::Decimal | ScalarType::Date => JsonType::String,
+            ScalarType::Integer | ScalarType::Timestamp => JsonType::Number,
+            ScalarType::Boolean => JsonType::Boolean,
+        })
     }
 
     pub(crate) fn validate_fields(

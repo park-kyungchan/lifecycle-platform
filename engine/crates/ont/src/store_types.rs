@@ -27,6 +27,11 @@ pub struct CandidateCondition {
     pub used: BTreeSet<String>,
     pub absent: bool,
     pub has_unresolved: bool,
+    /// Whether a used value that no longer fits its whole declaration (an enum
+    /// member, a pattern, a bound), and not only its JSON type, keeps the head
+    /// a candidate: aggregate excludes and counts such a head whatever the
+    /// condition says (`specs/ont/read.md` R89).
+    pub fit: bool,
 }
 
 /// A store refusal: a stable code, and for `schema_violation` the first

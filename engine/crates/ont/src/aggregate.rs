@@ -7,8 +7,9 @@ use crate::get::OneObject;
 use crate::principal::Principal;
 use crate::refusal::st;
 use crate::search::{self, Filter, SCAN_LIMIT, Tri};
+use crate::store_types::CandidateCondition;
 use crate::{Answer, Context, Failure, Refusal, internal};
-use ont_core::schema::{Owner, PropertyType, ScalarType, Schema};
+use ont_core::schema::{Owner, PropertyDef, PropertyType, ScalarType, Schema};
 use ont_core::{Knowledge, Object, Query};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -297,6 +298,15 @@ struct Acc {
     best: Option<Value>,
 }
 
+/// Whether `v` fits the whole declaration of a property today: a head written
+/// under an earlier schema version may hold a value that does not.
+pub(crate) fn fits(schema: &Schema, def: &PropertyDef, v: &Value) -> bool {
+    schema.validate_value(&def.ty, v).is_ok()
+        && def
+            .max_bytes
+            .is_none_or(|n| v.as_str().is_none_or(|s| s.len() as u64 <= n))
+}
+
 /// The aggregation over `tx`, admitted by `principal`: `Principal::bind` on
 /// the present core, the read's binding on the second (`read-sql.md` R35).
 pub(crate) fn read_plan(
@@ -334,14 +344,7 @@ pub(crate) fn read_plan(
         .properties(plan.object_type)
         .ok_or_else(|| Refusal::new("unavailable"))?;
     let ty_def = schema.object_types.get(plan.object_type);
-    let fits = |p: &String, v: &Value| {
-        properties.get(p).is_some_and(|def| {
-            schema.validate_value(&def.ty, v).is_ok()
-                && def
-                    .max_bytes
-                    .is_none_or(|n| v.as_str().is_none_or(|s| s.len() as u64 <= n))
-        })
-    };
+    let fits = |p: &String, v: &Value| properties.get(p).is_some_and(|def| fits(schema, def, v));
     let mut used = search::check_filter(set, plan.object_type, plan.filter)?;
     if let Some(f) = plan.filter {
         crate::around::unresolved_properties(f, &mut used);
@@ -478,7 +481,8 @@ pub(crate) fn read_plan(
     let mut oversized_excluded = 0;
     let mut oldest: Option<u64> = None;
     let mut stale_sources = BTreeSet::new();
-    let condition = search::candidate_condition(plan.filter, &used);
+    let condition = search::candidate_condition(plan.filter, &used)
+        .map(|c| CandidateCondition { fit: true, ..c });
     let scopes = search::read_scopes(principal, plan.object_type);
     let mut after = None;
     let mut used_unresolved = false;

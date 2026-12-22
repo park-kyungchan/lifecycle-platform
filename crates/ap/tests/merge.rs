@@ -229,6 +229,8 @@ struct FakePr {
     patch_syncs_to: Option<String>,
     /// GraphQL required checks for `up_to_date` mode.
     pr_checks: VecDeque<Value>,
+    /// When the base branch of the pull request last changed, if ever.
+    base_changed: Option<&'static str>,
     /// `isResolved` of each review thread of the pull request (default: no threads).
     review_threads: Vec<bool>,
     /// The review-threads read fails.
@@ -982,13 +984,15 @@ impl<'a> Bed<'a> {
                 review_threads_unread: 0,
                 base_shas: VecDeque::from([base_sha.to_owned()]),
                 patch_syncs_to: Some(self.repo.tip("main")),
+                base_changed: None,
                 pr_checks: VecDeque::from([json!([{
                     "__typename": "CheckRun",
                     "name": "rust",
                     "status": "COMPLETED",
                     "conclusion": "SUCCESS",
                     "isRequired": true,
-                    "checkSuite": {"workflowRun": {"url": "https://github.com/o/r/actions/runs/1"}},
+                    "checkSuite": {"workflowRun": {"url": "https://github.com/o/r/actions/runs/1",
+                        "event": "pull_request", "createdAt": "2026-12-10T00:00:00Z"}},
                 }])]),
             },
         );
@@ -1028,7 +1032,11 @@ impl<'a> Bed<'a> {
     }
 
     fn req(&mut self, body: &Value) -> Result<merge::Output, Failure> {
-        merge::execute(self, &os_args(&["request"]), body.to_string().as_bytes())
+        // The hook is for the train's readings of a check, not for the one of the request.
+        let hook = self.on_check_poll.take();
+        let out = merge::execute(self, &os_args(&["request"]), body.to_string().as_bytes());
+        self.on_check_poll = hook;
+        out
     }
 
     fn run_all(&mut self) -> Result<merge::Output, Failure> {
@@ -1259,13 +1267,16 @@ impl System for Bed<'_> {
                             "status": "IN_PROGRESS",
                             "conclusion": null,
                             "isRequired": true,
-                            "checkSuite": {"workflowRun": {"url": "https://github.com/o/r/actions/runs/1"}},
+                            "checkSuite": {"workflowRun": {"url": "https://github.com/o/r/actions/runs/1",
+                                "event": "pull_request"}},
                         }])
                     } else if pr.pr_checks.len() > 1 {
                         pr.pr_checks.pop_front().unwrap()
                     } else {
                         pr.pr_checks.front().cloned().unwrap_or_else(|| json!([]))
                     };
+                    let changes = pr.base_changed.map(|t| json!({"createdAt": t}));
+                    let changes: Vec<Value> = changes.into_iter().collect();
                     let v = json!({
                         "data": {
                             "repository": {
@@ -1273,6 +1284,7 @@ impl System for Bed<'_> {
                                     "state": pr.state,
                                     "isDraft": false,
                                     "headRefOid": pr.head_oid,
+                                    "timelineItems": {"nodes": changes},
                                     "commits": {
                                         "nodes": [{
                                             "commit": {
@@ -1660,6 +1672,92 @@ fn r2_unresolved_review_thread_is_refused_before_the_store() {
     let out = bed.req(&req_body(10, &head)).unwrap();
     assert_eq!(out.value["status"], "queued");
     assert_eq!(bed.store.applied_actions.len(), 1);
+}
+
+/// A completed run of `rust` as the pull request's rollup lists it, its workflow run made at
+/// `created` and the check itself started at `started` (later than `created` after a rerun).
+fn rust_node(conclusion: &str, created: &str, started: &str) -> Value {
+    json!({"__typename": "CheckRun", "name": "rust", "status": "COMPLETED", "conclusion": conclusion,
+        "startedAt": started, "isRequired": true, "checkSuite": {"workflowRun": {
+            "url": "https://example.invalid/runs/1", "event": "pull_request", "createdAt": created}}})
+}
+/// The same of a run that a person started by hand on the head's branch.
+fn manual_node(conclusion: &str, at: &str) -> Value {
+    let mut node = rust_node(conclusion, at, at);
+    node["checkSuite"]["workflowRun"]["event"] = json!("workflow_dispatch");
+    node
+}
+
+// spec: specs/ap/merge.md#R2
+#[test]
+fn r2_only_a_head_whose_check_passed_on_its_present_base_is_queued() {
+    let repo = BareRepo::new("r2-check");
+    let base = repo.tip("main");
+    let head = repo.commit_on("feat/r2c", "a.txt", "new a\n", "pr change");
+    let mut bed = Bed::new(&repo);
+    bed.add_pr(10, "feat/r2c", &head, &base);
+    bed.add_accept_review("rev-10", 10, &head);
+    let (t1, t2, t3) = (
+        "2026-12-10T00:01:00Z",
+        "2026-12-10T00:02:00Z",
+        "2026-12-10T00:03:00Z",
+    );
+    let passed = rust_node("SUCCESS", t1, t1);
+    let mut pending = rust_node("SUCCESS", t2, t2);
+    pending["status"] = json!("IN_PROGRESS");
+    pending["conclusion"] = Value::Null;
+    // Another check that passed does not stand for `rust`, required or not.
+    let mut other = passed.clone();
+    other["name"] = json!("lint");
+    let mut not_required = passed.clone();
+    not_required["isRequired"] = json!(false);
+    let mut no_run = passed.clone();
+    no_run["checkSuite"]["workflowRun"] = Value::Null;
+    let manual = manual_node("SUCCESS", t3);
+
+    let refused = [
+        ("none", json!([]), None),
+        ("others only", json!([other, not_required]), None),
+        ("pending", json!([passed, pending]), None),
+        ("failed", json!([rust_node("FAILURE", t1, t1)]), None),
+        ("skipped only", json!([rust_node("SKIPPED", t1, t1)]), None),
+        ("no workflow run", json!([no_run]), None),
+        ("manual run only", json!([manual]), None),
+        (
+            "manual run after a failed one",
+            json!([rust_node("FAILURE", t1, t1), manual]),
+            None,
+        ),
+        (
+            "manual run after the base changed",
+            json!([passed, manual]),
+            Some(t2),
+        ),
+        ("base changed after the run", json!([passed]), Some(t2)),
+        ("base changed with the run", json!([passed]), Some(t1)),
+        // A rerun starts later and still tests the merge into the base of its run's time.
+        ("rerun", json!([rust_node("SUCCESS", t1, t3)]), Some(t2)),
+    ];
+    for (label, checks, changed) in refused {
+        let pr = bed.prs.get_mut(&10).unwrap();
+        pr.pr_checks = VecDeque::from([checks]);
+        pr.base_changed = changed;
+        let err = bed.req(&req_body(10, &head)).unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            ("check_not_passed", "head"),
+            "{label}"
+        );
+        assert!(bed.store.applied_actions.is_empty(), "{label}");
+        assert!(bed.systemctl_calls.is_empty(), "{label}");
+    }
+
+    // A run made after the base changed is queued.
+    let pr = bed.prs.get_mut(&10).unwrap();
+    pr.pr_checks = VecDeque::from([json!([rust_node("SUCCESS", t3, t3)])]);
+    pr.base_changed = Some(t2);
+    let out = bed.req(&req_body(10, &head)).unwrap();
+    assert_eq!(out.value["status"], "queued");
 }
 
 fn ledger_lines(repo: &BareRepo) -> Vec<Value> {
@@ -4016,7 +4114,7 @@ fn r7_up_to_date_judges_the_newest_run_of_the_required_check() {
     let run = |conclusion: &str, at: &str, n: u32| {
         json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED","conclusion":conclusion,
             "startedAt":at,"isRequired":true,
-            "checkSuite":{"workflowRun":{"url":format!("https://example.invalid/runs/{n}")}}})
+            "checkSuite":{"workflowRun":{"event":"pull_request","url":format!("https://example.invalid/runs/{n}")}}})
     };
     for (newest, landed) in [("SUCCESS", true), ("FAILURE", false)] {
         let repo = BareRepo::new(&format!("r7-newest-{newest}"));
@@ -4024,16 +4122,17 @@ fn r7_up_to_date_judges_the_newest_run_of_the_required_check() {
         let head = repo.commit_on("feat/newest", "a.txt", "n\n", "newest");
         let mut bed = Bed::new(&repo);
         bed.add_pr(70, "feat/newest", &head, &base);
-        bed.prs.get_mut(&70).unwrap().pr_checks = VecDeque::from([json!([
-            run("SKIPPED", "2026-12-10T14:09:38Z", 1),
-            run(newest, "2026-12-10T14:14:26Z", 2),
-        ])]);
         bed.add_accept_review("rev-70", 70, &head);
         bed.set_commit_check_success();
         let m = bed.req(&req_body(70, &head)).unwrap().value["merge"]
             .as_str()
             .unwrap()
             .to_owned();
+        // Queued green; the train then reads this list.
+        bed.prs.get_mut(&70).unwrap().pr_checks = VecDeque::from([json!([
+            run("SKIPPED", "2026-12-10T14:09:38Z", 1),
+            run(newest, "2026-12-10T14:14:26Z", 2),
+        ])]);
         let out = bed.run_all().unwrap();
         assert_eq!(bed.store.merges[&m]["mode"], "up_to_date", "{}", out.value);
         let outcome = &bed.store.merges[&m]["outcome"];
@@ -4050,7 +4149,7 @@ fn r7_up_to_date_takes_no_evidence_from_a_skipped_run() {
     let run = |conclusion: &str, at: &str, n: u32| {
         json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED","conclusion":conclusion,
             "startedAt":at,"isRequired":true,
-            "checkSuite":{"workflowRun":{"url":format!("https://example.invalid/runs/{n}")}}})
+            "checkSuite":{"workflowRun":{"event":"pull_request","url":format!("https://example.invalid/runs/{n}")}}})
     };
     let cases = [
         (
@@ -4076,13 +4175,14 @@ fn r7_up_to_date_takes_no_evidence_from_a_skipped_run() {
         let head = repo.commit_on("feat/skipped", "a.txt", "n\n", "skipped");
         let mut bed = Bed::new(&repo);
         bed.add_pr(71, "feat/skipped", &head, &base);
-        bed.prs.get_mut(&71).unwrap().pr_checks = VecDeque::from([json!(rollup)]);
         bed.add_accept_review("rev-71", 71, &head);
         bed.set_commit_check_success();
         let m = bed.req(&req_body(71, &head)).unwrap().value["merge"]
             .as_str()
             .unwrap()
             .to_owned();
+        // Queued green; the train then reads this list.
+        bed.prs.get_mut(&71).unwrap().pr_checks = VecDeque::from([json!(rollup)]);
         let out = bed.run_all().unwrap();
         assert_eq!(bed.store.merges[&m]["mode"], "up_to_date", "{}", out.value);
         let outcome = &bed.store.merges[&m]["outcome"];
@@ -4493,17 +4593,6 @@ fn glass_body(head: &str) -> Value {
     })
 }
 
-fn check_run(id: u64, conclusion: &str, started: &str) -> Value {
-    json!({
-        "id": id,
-        "name": "rust",
-        "status": "completed",
-        "conclusion": conclusion,
-        "started_at": started,
-        "app": {"id": 15368, "slug": "github-actions"},
-    })
-}
-
 /// An open pull request whose head passed `rust`, and a granted, verified word of the class
 /// `bypass_merge` for exactly that target, granted one hour before the store's now.
 fn glass_bed(repo: &BareRepo) -> (Bed<'_>, String) {
@@ -4511,7 +4600,6 @@ fn glass_bed(repo: &BareRepo) -> (Bed<'_>, String) {
     let head = repo.commit_on("feat/g1", "g.txt", "g\n", "g1");
     let mut bed = Bed::new(repo);
     bed.add_pr(GLASS_PR, "feat/g1", &head, &base);
-    bed.set_commit_check_success();
     bed.store.requests.insert(
         "rq-1".to_owned(),
         json!({"words_verified": true, "status": "open"}),
@@ -4698,21 +4786,16 @@ fn break_glass_refuses_each_case_with_its_code_and_field_and_writes_nothing() {
             "head",
             "check failed",
             Box::new(|b, _| {
-                b.commit_checks.insert(
-                    "*".to_owned(),
-                    VecDeque::from([
-                        json!({"check_runs": [check_run(1, "failure", "2026-12-10T00:00:00Z")]}),
-                    ]),
-                );
+                let at = "2026-12-10T00:00:00Z";
+                b.prs.get_mut(&GLASS_PR).unwrap().pr_checks =
+                    VecDeque::from([json!([rust_node("FAILURE", at, at)])])
             }),
         ),
         (
             "check_not_passed",
             "head",
             "check not yet run",
-            Box::new(|b, _| {
-                b.commit_checks.clear();
-            }),
+            Box::new(|b, _| b.prs.get_mut(&GLASS_PR).unwrap().pr_checks.clear()),
         ),
     ];
     for (code, field, what, spoil) in cases {
@@ -4747,7 +4830,7 @@ fn break_glass_refuses_in_the_order_of_the_page() {
         json!(format_utc(bed.wall_base_secs - 48 * 3600));
     bed.prs.get_mut(&GLASS_PR).unwrap().state = "CLOSED".to_owned();
     bed.prs.get_mut(&GLASS_PR).unwrap().head_oid = "1".repeat(40);
-    bed.commit_checks.clear();
+    bed.prs.get_mut(&GLASS_PR).unwrap().pr_checks.clear();
 
     let mut seen = vec![];
     for step in 0..8 {
@@ -4785,53 +4868,55 @@ fn break_glass_refuses_in_the_order_of_the_page() {
 // spec: specs/ap/merge.md#R22
 #[test]
 fn break_glass_judges_the_newest_unskipped_run_of_rust_by_started_at() {
-    let repo = BareRepo::new("glass-runs");
-    let (mut bed, head) = glass_bed(&repo);
-    let runs = |v: Vec<Value>| VecDeque::from([json!({ "check_runs": v })]);
-
-    // An older failure does not count against a newer success; a skipped newest is set aside.
-    bed.commit_checks.insert(
-        "*".to_owned(),
-        runs(vec![
-            check_run(9, "success", "2026-12-10T00:10:00Z"),
-            check_run(8, "failure", "2026-12-10T00:01:00Z"),
-            check_run(10, "skipped", "2026-12-10T00:20:00Z"),
-        ]),
-    );
-    // A check of another app named `rust` is no evidence.
-    let mut other = check_run(11, "failure", "2026-12-10T00:30:00Z");
-    other["app"] = json!({"id": 1, "slug": "other"});
-    bed.commit_checks.get_mut("*").unwrap()[0]["check_runs"]
-        .as_array_mut()
-        .unwrap()
-        .push(other);
-    assert_eq!(bed.break_glass(&glass_body(&head)).unwrap().exit, 0);
-
-    // A newer failure after an older success is a failed check.
-    let repo = BareRepo::new("glass-runs-2");
-    let (mut bed, head) = glass_bed(&repo);
-    bed.commit_checks.insert(
-        "*".to_owned(),
-        runs(vec![
-            check_run(9, "success", "2026-12-10T00:10:00Z"),
-            check_run(12, "failure", "2026-12-10T00:40:00Z"),
-        ]),
-    );
-    let err = bed.break_glass(&glass_body(&head)).unwrap_err();
-    assert_eq!(err.code, "check_not_passed");
-    nothing_done(&bed);
-
-    // A run that has not completed is not passed, and a run of only skipped is not passed.
-    for pending in [
-        json!({"id": 13, "name": "rust", "status": "in_progress", "conclusion": null,
-               "started_at": "2026-12-10T00:50:00Z", "app": {"id": 15368}}),
-        check_run(14, "skipped", "2026-12-10T00:50:00Z"),
-    ] {
-        bed.commit_checks
-            .insert("*".to_owned(), runs(vec![pending]));
-        let err = bed.break_glass(&glass_body(&head)).unwrap_err();
-        assert_eq!(err.code, "check_not_passed");
-        nothing_done(&bed);
+    let run = |conclusion: &str, at: &str| rust_node(conclusion, at, at);
+    let mut pending = run("SUCCESS", "2026-12-10T00:50:00Z");
+    pending["status"] = json!("IN_PROGRESS");
+    let (older, newer) = ("2026-12-10T00:10:00Z", "2026-12-10T00:20:00Z");
+    let cases = [
+        // An older failure does not count against a newer success; a skipped newest is set aside.
+        (
+            json!([
+                run("SUCCESS", older),
+                run("FAILURE", "2026-12-10T00:01:00Z"),
+                run("SKIPPED", newer),
+            ]),
+            None,
+            true,
+        ),
+        (
+            json!([run("SUCCESS", older), run("FAILURE", newer)]),
+            None,
+            false,
+        ),
+        (json!([pending]), None, false),
+        (json!([run("SKIPPED", newer)]), None, false),
+        // A manual run is not judged, passed or failed.
+        (
+            json!([run("FAILURE", older), manual_node("SUCCESS", newer)]),
+            None,
+            false,
+        ),
+        (
+            json!([run("SUCCESS", older), manual_node("FAILURE", newer)]),
+            None,
+            true,
+        ),
+        // The base changed after the run: refused as a request is (R2).
+        (json!([run("SUCCESS", older)]), Some(newer), false),
+    ];
+    for (checks, changed, passes) in cases {
+        let repo = BareRepo::new("glass-runs");
+        let (mut bed, head) = glass_bed(&repo);
+        let pr = bed.prs.get_mut(&GLASS_PR).unwrap();
+        pr.pr_checks = VecDeque::from([checks.clone()]);
+        pr.base_changed = changed;
+        let answer = bed.break_glass(&glass_body(&head));
+        if passes {
+            assert_eq!(answer.unwrap().exit, 0, "{checks}");
+        } else {
+            assert_eq!(answer.unwrap_err().code, "check_not_passed", "{checks}");
+            nothing_done(&bed);
+        }
     }
 }
 

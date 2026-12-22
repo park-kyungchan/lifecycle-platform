@@ -6,16 +6,23 @@ Wants=network-online.target
 ConditionPathExists=/etc/agent-platform/kcpalantir-hmac.secret
 ConditionPathExists=/etc/agent-platform/kcpalantir-cf-id.secret
 ConditionPathExists=/etc/agent-platform/kcpalantir-cf-secret.secret
+# A lost push is made up at most twice before the next one, so one failure does not look like a dead host.
+StartLimitIntervalSec=240
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
 User=kcpalantir-feed
 Group=kcpalantir-feed
-StateDirectory=kcpalantir-feed
+Restart=on-failure
+RestartSec=40
 ExecStart=/usr/bin/python3 -I -B /usr/local/bin/ap-dashboard-feed --schema /usr/local/share/agent-platform/lifecycle-arch-snapshot-v1.schema.json
 LoadCredential=ingest_hmac_secret:/etc/agent-platform/kcpalantir-hmac.secret
 LoadCredential=cf_access_client_id:/etc/agent-platform/kcpalantir-cf-id.secret
 LoadCredential=cf_access_client_secret:/etc/agent-platform/kcpalantir-cf-secret.secret
+# The open alerts of ap watch's last pass; null, not measured, when no pass has written them.
+LoadCredential=alerts:/var/lib/agent-platform/watch/alerts.json
+SetCredential=alerts:null
 Environment=TZ=UTC
 Environment=KCPALANTIR_INGEST_URL=https://kcpalantir.tech/_internal/ingest
 LogLevelMax=notice

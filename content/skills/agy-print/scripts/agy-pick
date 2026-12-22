@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""agy-pick: select agy (model, effort, account) from policy.json and live quota (0..1 scale; exit 0/2/3)."""
-import fnmatch, json, math, os, shutil, subprocess, sys, tempfile
+"""agy-pick: select agy (model, effort, account) from policy.json and `ap status --quota` (0..1 scale; exit 0/2/3)."""
+import fnmatch, json, math, os, subprocess, sys
 
 POLICY = os.environ.get("AGY_PICK_POLICY", "/etc/agent-platform/policy.json")
-AGY = os.environ.get("AGY_PICK_AGY", "/root/.local/bin/agy")
-TOKEN = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token")
 TASK_ROUTES = {
     "extract": ("helium", "low"), "bounded": ("helium", "medium"),
     "debug": ("helium", "high"), "review": ("neon", "high"), "design": ("neon", "high"),
@@ -96,45 +94,35 @@ def parse_args(argv):
     return model, task, family, effort, forced, floor, min_5h
 
 
-def usage(home):
-    tok = os.path.join(home, TOKEN)
-    if not os.path.isfile(tok):
-        raise RuntimeError("agy_token_missing")
-    tmp = tempfile.mkdtemp(prefix="agy-pick-")
-    try:
-        os.chmod(tmp, 0o700)
-        dst = os.path.join(tmp, TOKEN)
-        os.makedirs(os.path.dirname(dst), mode=0o700)
-        shutil.copyfile(tok, dst)
-        os.chmod(dst, 0o600)
-        env = {"HOME": tmp, "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
-        r = subprocess.run([AGY, "usage", "--json"], env=env, capture_output=True, text=True, timeout=60)
+def read_quota():
+    """The rows of `ap status --quota`: one shared reading, at most two minutes old, no sign-in is read here."""
+    raw = os.environ.get("AGY_PICK_QUOTA")
+    if raw is None:
+        # `ap` reads the same policy file as this script.
+        env = dict(os.environ, AP_POLICY_FILE=POLICY) if "AGY_PICK_POLICY" in os.environ else None
+        r = subprocess.run(["ap", "status", "--quota"], env=env, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             raise RuntimeError("agy_usage_failed")
-        parsed = json.loads(r.stdout)
-        data = parsed["command"]["data"]["groups"] if isinstance(parsed, dict) else None
-        if not isinstance(data, list):
-            raise RuntimeError("agy_usage_unreadable")
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        raw = r.stdout
+    rows = json.loads(raw)["accounts"]
+    return {os.path.normpath(r["account"]): r for r in rows if r["runtime"] == "agy"}
+
+
+def usage(rows, home):
+    row = rows.get(os.path.normpath(home))
+    if row is None or not row["windows"]:
+        raise RuntimeError("agy_usage_unavailable")
     res = {}
-    for g in data:
-        if not isinstance(g, dict) or not isinstance(g.get("buckets", []), list):
-            raise RuntimeError("agy_usage_unreadable")
-        w = {}
-        for b in g.get("buckets", []):
-            if not isinstance(b, dict):
-                raise RuntimeError("agy_usage_unreadable")
-            if b.get("disabled") is True:
-                f = 0.0
-            elif "remaining_fraction" not in b:
-                f = None
-            else:
-                raw_f = b.get("remaining_fraction")
-                f = float(raw_f) if num_ok(raw_f) and 0.0 <= float(raw_f) <= 1.0 else (0.0 if b.get("window") == "5h" else None)
-            w[b.get("window")] = (f, b.get("reset_time"))
-        res[g.get("name")] = w
-    return res
+    for w in row["windows"]:
+        left = w["remaining_percent"]
+        if w.get("disabled") is True:
+            f = 0.0
+        elif num_ok(left) and 0.0 <= left <= 100.0:
+            f = left / 100.0
+        else:  # an unreadable percentage: a 5-hour window counts as spent, as it does in the routing of `ap`
+            f = 0.0 if w["window"] == "5h" else None
+        res.setdefault(w["pool"], {})[w["window"]] = (f, w["resets_at"])
+    return res, row
 
 
 class PolicyErr(ValueError):
@@ -206,13 +194,19 @@ def main(argv, policy=None):
         refuse("account_unknown", forced)
     grp = group_of(model)
     rows = []
+    try:
+        quota = read_quota()
+    except Exception:  # noqa: BLE001
+        quota = {}
     for h in homes:
         hn, acc = os.path.normpath(h), label(h)
         cap = cap_map[hn] if hn in cap_map else cap_map.get(acc, 1.0)
         csrc = "policy" if (hn in cap_map or acc in cap_map) else "default"
         row = {"account": acc, "home": h, "capacity": cap, "capacity_source": csrc}
         try:
-            w = usage(h).get(grp, {})
+            pools, reading = usage(quota, h)
+            row["reading"], row["read_at"], row["reading_reason"] = reading["status"], reading["read_at"], reading["reason"]
+            w = pools.get(grp, {})
             row["weekly"], row["weekly_reset"] = w.get("weekly", (None, None))
             row["five_hour"], row["five_hour_reset"] = w.get("5h", (None, None))
             wk, fh = row["weekly"], row["five_hour"]
@@ -226,14 +220,23 @@ def main(argv, policy=None):
             "min_weekly": min_weekly, "five_hour_floor": min_5h, "accounts": rows}
     def pick(r):
         return {k: r.get(k) for k in ("account", "home", "weekly", "five_hour", "capacity", "capacity_source", "weighted_weekly")}
+    def ok(r, reason):
+        stale = r["reading"] != "live"
+        if stale:
+            reason += f"; its reading of {r['read_at']} is {r['reading']} ({r['reading_reason']})"
+        out(dict(base, status="ok", **pick(r), stale=stale, reason=reason))
     if fn is not None:
         r = next(r for r in rows if fn in (os.path.normpath(r["home"]), r["account"]))
-        out(dict(base, **pick(r), **({"status": "ok", "reason": "named by the user"} if r["usable"] else {"status": "exhausted"})), 0 if r["usable"] else 3)
+        if r["usable"]:
+            ok(r, "named by the user")
+        out(dict(base, **pick(r), status="exhausted"), 3)
     usable = [r for r in rows if r["usable"]]
     if not usable:
         out(dict(base, status="exhausted"), 3)
-    best = max(usable, key=lambda r: (r["weighted_weekly"], -rows.index(r)))
-    out(dict(base, status="ok", **pick(best), reason="largest capacity-weighted weekly share above floors"))
+    # A reading that is not live says only that there was room: it counts when no live account has any.
+    live = [r for r in usable if r["reading"] == "live"]
+    best = max(live or usable, key=lambda r: (r["weighted_weekly"], -rows.index(r)))
+    ok(best, "largest capacity-weighted weekly share above floors" if live else "no live account has room")
 
 
 if __name__ == "__main__":

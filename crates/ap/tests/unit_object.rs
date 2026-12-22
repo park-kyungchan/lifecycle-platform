@@ -12,8 +12,8 @@
 use ap::{
     host::{Answer, Failure, Host, Reply, System},
     unit::object::{
-        Refusal, arguments, base_copy, branch_ok, clone_of, current_name, execute, key_form,
-        member_of, same_repository,
+        Refusal, arguments, branch_ok, clone_of, current_name, execute, key_form, member_of,
+        same_repository,
     },
     unit::render::{page_digest, page_part, plan_block, plan_digest, plan_structure},
 };
@@ -211,13 +211,6 @@ struct F {
     bump_after_get: Option<&'static str>,
     /// Whether the page of a search of `clause` is qualified.
     clauses_qualified: bool,
-    /// The check runs of the base's required CI that `gh` answers (`None`: the read fails).
-    base_ci: Option<Value>,
-    /// The ends of the next runs alone through `ap check <dir> --` (exit, standard output); each
-    /// passes when none is left.
-    split_ends: VecDeque<(i32, &'static str)>,
-    /// The directory and the command of each run alone, in order.
-    split_runs: Vec<(String, Vec<String>)>,
     /// The directory of the reviewed design record of the default intent `widgets`.
     _design: Tmp,
 }
@@ -246,9 +239,6 @@ impl F {
             lose_read_back: false,
             bump_after_get: None,
             clauses_qualified: true,
-            base_ci: None,
-            split_ends: VecDeque::new(),
-            split_runs: vec![],
             _design: Tmp::new(),
         };
         // Invented objects: a confirmed intent with an accepted plan, and a current request of the user. The
@@ -750,35 +740,6 @@ impl System for F {
                     stdout: state.as_bytes().to_vec(),
                     bytes: state.as_bytes().to_vec(),
                 })
-            }
-            // A run alone on the base through `ap check <dir> --` (`specs/ap/unit.md` R26).
-            "sh" if args.len() > 9 && args[5..7] == ["ap", "check"] => {
-                assert_eq!(
-                    (args[0].as_str(), args[8].as_str()),
-                    ("-c", "--"),
-                    "{args:?}"
-                );
-                self.split_runs.push((args[7].clone(), args[9..].to_vec()));
-                let (exit, out) = self.split_ends.pop_front().unwrap_or((0, "check: ok\n"));
-                std::fs::write(&args[3], out).unwrap();
-                std::fs::write(&args[4], "").unwrap();
-                Ok(Reply {
-                    success: exit == 0,
-                    exit: Some(exit),
-                    stdout: out.as_bytes().to_vec(),
-                    bytes: vec![],
-                })
-            }
-            "gh" => {
-                assert_eq!(args[0], "api", "{args:?}");
-                match &self.base_ci {
-                    Some(v) => reply(true, v.clone()),
-                    None => Err(Failure {
-                        code: "process_failed",
-                        field: "gh".into(),
-                        detail: Value::Null,
-                    }),
-                }
             }
             "sh" => {
                 assert!(!self.units, "a check runs in a unit where units are used");
@@ -2241,62 +2202,13 @@ fn r26_the_output_kept_of_a_check_is_its_last_2000_bytes_read_by_a_seek() {
     assert_eq!(e.detail["output"], "short\n");
 }
 
-/// An invariant check's output on the base: a Cargo test and a unittest test that fail, by name.
-const NAMED_FAILURES: &str = "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\nrunning 2 tests\ntest widgets::lists_once ... FAILED\ntest widgets::sorted ... ok\nFAIL: test_render (tests.test_page.Page)\nerror: test failed, to rerun pass `--test widgets`\n";
-/// The check runs of the base's required check `rust` as the hosting service reads them: the newest
-/// run of GitHub Actions in `status` with `conclusion`.
-fn base_check_runs(status: &str, conclusion: Option<&str>) -> Value {
-    json!({"total_count": 2, "check_runs": [
-        {"id": 1, "name": "rust", "status": "completed", "conclusion": "failure",
-            "started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:10:00Z",
-            "app": {"id": 15368, "slug": "github-actions"}},
-        {"id": 2, "name": "rust", "status": status, "conclusion": conclusion,
-            "started_at": "2026-01-02T00:00:00Z", "completed_at": "2026-01-02T00:10:00Z",
-            "app": {"id": 15368, "slug": "github-actions"}}]})
-}
-
 // spec: specs/ap/unit.md#R26
-// spec: specs/ap/unit-run.md#R57
 #[test]
-fn ready_green_base_ci_waives_named_invariant_failures() {
-    let unnamed = format!("{NAMED_FAILURES}error: could not compile `widgets`\n");
-    let r = Repo::new(&[
-        ("named.txt", NAMED_FAILURES),
-        ("unnamed.txt", &unnamed),
-        ("AGENTS.md", "x\n"),
-    ]);
-    // The kept base copies under the scratch units directory, never the host's.
-    let policy = json!({"models": {"allowed": ["m"], "never": []},
-        "repositories": {"invented/widgets": {"clone": r.clone}},
-        "units": {"directory": r.t.at("units")}});
-    std::fs::write(&r.policy, policy.to_string()).unwrap();
-    let base = r.fetch();
-    let commands = [
-        vec![
-            "python3",
-            "-B",
-            "-m",
-            "unittest",
-            "tests.test_page.Page.test_render",
-        ],
-        vec![
-            "cargo",
-            "test",
-            "--locked",
-            "--test",
-            "widgets",
-            "--",
-            "--exact",
-            "widgets::lists_once",
-        ],
-    ];
-    let again = [
-        (1, "FAIL: test_render (tests.test_page.Page)\n"),
-        (101, "test widgets::lists_once ... FAILED\n"),
-    ];
-    let green = base_check_runs("completed", Some("success"));
-    // Green CI, each name failing again alone in the kept base copy at the base: ready, the check's
-    // entry naming its known base failures, sorted; only `ready_unit` applied.
+fn ready_refuses_an_invariant_that_fails_on_the_base_in_named_tests() {
+    // The failures name their tests; nothing runs again, the base's CI is not read, and no failed
+    // check is let through.
+    let named = "running 2 tests\ntest widgets::lists_once ... FAILED\ntest widgets::sorted ... ok\nerror: test failed, to rerun pass `--test widgets`\n";
+    let r = Repo::new(&[("named.txt", named), ("AGENTS.md", "x\n")]);
     let mut f = F::new();
     repo_unit(
         &mut f,
@@ -2304,113 +2216,12 @@ fn ready_green_base_ci_waives_named_invariant_failures() {
         "u-one",
         check("cat named.txt; exit 101", "invariant"),
     );
-    f.base_ci = Some(green.clone());
-    f.split_ends = again.into();
     f.calls.clear();
-    let v: Value = serde_json::from_str(&ready(&mut f, "u-one").unwrap()).unwrap();
-    assert_eq!(v["outcome"], "applied", "{v}");
-    assert_eq!(f.unit("u-one")["state"], "ready");
-    let entry = &v["checks"][0];
-    assert_eq!(
-        (
-            &entry["kind"],
-            &entry["status"],
-            &entry["known_base_failures"]
-        ),
-        (
-            &json!("invariant"),
-            &json!(101),
-            &json!(["test_render (tests.test_page.Page)", "widgets::lists_once"])
-        ),
-        "{v}"
-    );
-    let copy = r.t.at("units/_base/invented-widgets");
-    let ran: Vec<(String, Vec<String>)> = (commands.iter())
-        .map(|c| {
-            (
-                copy.to_str().unwrap().to_owned(),
-                c.iter().map(|w| (*w).to_owned()).collect(),
-            )
-        })
-        .collect();
-    assert_eq!(f.split_runs, ran);
-    assert_eq!(git(&copy, &["rev-parse", "HEAD"]), base);
-    let gh: Vec<&Vec<String>> = (f.calls.iter())
-        .filter(|c| c.0 == "gh")
-        .map(|c| &c.1)
-        .collect();
-    assert_eq!(
-        gh,
-        [&vec![
-            "api".to_owned(),
-            format!("repos/invented/widgets/commits/{base}/check-runs?per_page=100")
-        ]]
-    );
-    let applied: Vec<&str> = (f.applies().iter())
-        .map(|b| b["action_type"].as_str().unwrap())
-        .collect();
-    assert_eq!(applied, ["ready_unit"]);
-    // A base whose CI is red, pending, missing or unreadable refuses as before, with no run alone.
-    let missing = json!({"total_count": 0, "check_runs": []});
-    for ci in [
-        Some(base_check_runs("completed", Some("failure"))),
-        Some(base_check_runs("in_progress", None)),
-        Some(missing),
-        None,
-    ] {
-        let mut f = F::new();
-        repo_unit(
-            &mut f,
-            &r,
-            "u-one",
-            check("cat named.txt; exit 101", "invariant"),
-        );
-        f.base_ci = ci.clone();
-        f.split_ends = again.into();
-        let e = ready(&mut f, "u-one").unwrap_err();
-        assert_eq!(e.code, "invariant_fails_on_base", "{ci:?}");
-        assert!(f.split_runs.is_empty(), "{ci:?}");
-        assert_eq!(f.unit("u-one")["state"], "draft");
-    }
-    // A failed step that names no test refuses, before the CI is read.
-    let mut f = F::new();
-    repo_unit(
-        &mut f,
-        &r,
-        "u-one",
-        check("cat unnamed.txt; exit 101", "invariant"),
-    );
-    f.base_ci = Some(green.clone());
-    f.split_ends = again.into();
     let e = ready(&mut f, "u-one").unwrap_err();
     assert_eq!(e.code, "invariant_fails_on_base");
-    assert!(f.calls.iter().all(|c| c.0 != "gh") && f.split_runs.is_empty());
-    // A name that passes alone on the base refuses; its output is the check's, as before.
-    let mut f = F::new();
-    repo_unit(
-        &mut f,
-        &r,
-        "u-one",
-        check("cat named.txt; exit 101", "invariant"),
-    );
-    f.base_ci = Some(green.clone());
-    f.split_ends = [again[0], (0, "test widgets::lists_once ... ok\n")].into();
-    let e = ready(&mut f, "u-one").unwrap_err();
-    assert_eq!(e.code, "invariant_fails_on_base");
-    assert_eq!(e.detail["output"], NAMED_FAILURES);
-    assert_eq!(f.split_runs.len(), 2);
+    assert_eq!(e.detail["output"], named);
     assert_eq!(f.unit("u-one")["state"], "draft");
-    // A check of kind `fails_on_base` is judged as before: its failure on the base is its pass.
-    let mut f = F::new();
-    repo_unit(
-        &mut f,
-        &r,
-        "u-one",
-        check("cat named.txt; exit 101", "fails_on_base"),
-    );
-    let v: Value = serde_json::from_str(&ready(&mut f, "u-one").unwrap()).unwrap();
-    assert!(v["checks"][0].get("known_base_failures").is_none(), "{v}");
-    assert!(f.calls.iter().all(|c| c.0 != "gh") && f.split_runs.is_empty());
+    assert!(f.calls.iter().all(|c| c.0 != "gh") && f.applies().is_empty());
 }
 
 // spec: specs/ap/unit.md#R19
@@ -6693,83 +6504,6 @@ fn r63_the_refusal_comes_after_r46_and_before_the_copy() {
     assert!(f.applies().is_empty(), "nothing applied");
     assert_eq!(f.unit("cites")["state"], "draft");
     assert_eq!(r.shown(), shown);
-}
-
-/// The host's programs, without a policy file: what `ap check` reads of a tree before any effect.
-struct NoPolicy;
-impl System for NoPolicy {
-    fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
-        Host.call(program, args, input, ms)
-    }
-}
-
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn base_copy_with_origin_is_a_tree_ap_check_admits() {
-    let r = Repo::new(&[("a.txt", "a\n"), (".gitignore", "target/\n")]);
-    let base = r.fetch();
-    let parent = r.t.at("units/_base");
-    std::fs::create_dir_all(&parent).unwrap();
-    let dir = parent.join("invented-widgets");
-    let dir_text = dir.to_str().unwrap();
-    let clone = r.clone.to_str().unwrap();
-    let before = r.shown();
-    base_copy(&mut NoPolicy, clone, dir_text, "invented/widgets", &base).unwrap();
-    // `ap check` admits the copy as a tree of the repository, at the base.
-    let admitted = |dir: &Path| {
-        let argv = [OsString::from(dir.as_os_str())];
-        let (_, tree, hosts) = ap::check::prepare(&NoPolicy, &argv).unwrap();
-        assert!(hosts.is_none());
-        (tree.repository, tree.head)
-    };
-    assert_eq!(
-        admitted(&dir),
-        ("invented/widgets".to_owned(), base.clone())
-    );
-    assert_eq!(
-        git(&dir, &["remote", "get-url", "origin"]),
-        "https://github.com/invented/widgets"
-    );
-    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
-    // Nothing is added to the clone.
-    assert_eq!(r.shown(), before);
-
-    // Kept: the next base is checked out in the same copy, a changed file and an untracked file go,
-    // what Git ignores (the build's caches) stays.
-    let next = r.commit(&[("b.txt", "b\n")]);
-    assert_eq!(r.fetch(), next);
-    std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
-    std::fs::write(dir.join("stray.txt"), "stray\n").unwrap();
-    std::fs::create_dir_all(dir.join("target")).unwrap();
-    std::fs::write(dir.join("target/cache"), "warm\n").unwrap();
-    std::fs::write(dir.join(".git/kept"), "").unwrap();
-    base_copy(&mut NoPolicy, clone, dir_text, "invented/widgets", &next).unwrap();
-    assert_eq!(
-        admitted(&dir),
-        ("invented/widgets".to_owned(), next.clone())
-    );
-    assert!(dir.join(".git/kept").exists(), "the copy is kept");
-    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "a\n");
-    assert!(!dir.join("stray.txt").exists());
-    assert!(dir.join("target/cache").exists());
-
-    // A broken copy is made again once.
-    std::fs::remove_file(dir.join(".git/HEAD")).unwrap();
-    base_copy(&mut NoPolicy, clone, dir_text, "invented/widgets", &next).unwrap();
-    assert!(!dir.join(".git/kept").exists(), "made again");
-    assert_eq!(
-        admitted(&dir),
-        ("invented/widgets".to_owned(), next.clone())
-    );
-
-    // A commit the clone does not hold: made again, and the second failure is `git_failed`.
-    let absent = "0123456789abcdef0123456789abcdef01234567";
-    let e = base_copy(&mut NoPolicy, clone, dir_text, "invented/widgets", absent).unwrap_err();
-    assert_eq!(
-        (e.code, e.field.as_str(), &e.detail),
-        ("git_failed", "clone", &json!("cat-file"))
-    );
-    assert_eq!(r.shown(), before);
 }
 
 // spec: specs/ap/unit.md#R65

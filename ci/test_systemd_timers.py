@@ -42,7 +42,7 @@ RESET_SCHEDULE_KEYS = SCHEDULE_KEYS | frozenset(
 UNWATCHED_BY_DESIGN: dict[str, str] = {
     "ap-bypass-audit": "auxiliary hourly audit report; non-critical to control-plane liveness",
     "ap-credit-feed": "hourly billing/credit telemetry feed; staleness surfaced by feed age",
-    "ap-dashboard-feed": "push dashboard projection with internal delta-hash dedup and heartbeat",
+    "ap-dashboard-feed": "dashboard projection and host heartbeat; the Worker that receives it tells the owner when it stops",
     "ap-disk-auto-prune": "dry-run Wave 19B disk auto-prune scheduled every 6 hours",
     "ap-load-series": "high-frequency 1-minute load series telemetry collector",
     "ap-local-hygiene": "daily Tier 3 rebuildable cache hygiene job",

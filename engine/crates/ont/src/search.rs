@@ -611,6 +611,7 @@ pub(crate) fn candidate_condition(
         used: used.clone(),
         absent: true,
         has_unresolved,
+        fit: false,
     })
 }
 

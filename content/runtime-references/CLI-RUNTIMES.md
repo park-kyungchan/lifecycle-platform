@@ -86,7 +86,7 @@ Claude `~/.claude/projects/<project>/memory/`; Antigravity `~/.gemini/antigravit
 - Safety/bounds: `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `--print-timeout <dur>` (read result before retry), `--dangerously-skip-permissions` or `--mode auto|accept-edits|plan` (`auto` needs terminal sandbox, else `default` soft-denies exit 0), wrap in `bwrap`.
 - Isolation: disposable `HOME` linking only `.gemini/antigravity-cli/antigravity-oauth-token` + pointers (no `.gemini/config/`); never edit `mcp_config.json`, `agy mcp disable/remove`, or `HOME=` a stage home.
 - One-off runs: `scripts/ap-adhoc-run` (enforces the `policy.json` allowlist; it still starts `claude`, `codex` and a Claude model through `agy` only for `task=review`; 3-tier cross-family review fallback via `--runtime auto --task review`), `agy-print` (`agy-pick --task ...`), `claude-print` (`claude-pick --task review` or `author`, no API keys), bulk non-PII `ap-batch-vertex`.
-- Quota: `agy usage --json` or `ap status --quota`.
+- Usage of every account (Claude, Codex, Antigravity): `ap status --quota --text`, and no other read. It answers in milliseconds from one shared reading, at most two minutes old, with used and left percent, the time to the reset and whether the present pace reaches the limit first; `STALE` names a reading that could not be renewed. Do not call `agy usage`, `codex app-server` or a usage endpoint yourself. Without `--text` it is JSON for scripts.
 
 ## 12. Claude Code code mode
 

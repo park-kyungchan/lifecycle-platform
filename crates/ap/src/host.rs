@@ -311,6 +311,11 @@ pub trait System {
     fn parallel_quota_probes(&self) -> bool {
         false
     }
+    /// The file that keeps the last usage reading of each account (`specs/ap/status.md` R60): none on test fakes,
+    /// so that a fake neither reads nor changes the host's file.
+    fn usage_file(&self) -> Option<PathBuf> {
+        None
+    }
     /// The policy file path for remote client `store_url` resolution (`specs/ap/client.md` R1,
     /// R3): none on test fakes unless overridden so fakes that set `policy_file()` for other rules
     /// never trigger client policy reads; `Host` delegates to `self.policy_file()`.
@@ -457,6 +462,16 @@ impl System for Host {
     }
     fn parallel_quota_probes(&self) -> bool {
         true
+    }
+    /// `AP_USAGE_FILE` when set. Without it a call that names a policy of its own keeps no reading: the host's
+    /// file holds the accounts of the host's policy only.
+    fn usage_file(&self) -> Option<PathBuf> {
+        let named = |key| std::env::var_os(key).filter(|v: &OsString| !v.is_empty());
+        match (named("AP_USAGE_FILE"), named("AP_POLICY_FILE")) {
+            (Some(file), _) => Some(PathBuf::from(file)),
+            (None, Some(_)) => None,
+            (None, None) => Some(PathBuf::from("/var/lib/agent-platform/usage.json")),
+        }
     }
     fn store_url_env(&self) -> Option<OsString> {
         std::env::var_os("AP_STORE_URL")
