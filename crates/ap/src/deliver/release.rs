@@ -98,7 +98,7 @@ fn train_branch(merge: &Value) -> Option<String> {
     let key = merge["id"]["native_key"].as_str()?;
     let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
     let tested = super::field(merge, "mode") == "machine_merge";
-    (tested && key.bytes().all(plain)).then(|| format!("train/{key}"))
+    (tested && !key.is_empty() && key.bytes().all(plain)).then(|| format!("train/{key}"))
 }
 
 fn fetch(
@@ -123,12 +123,15 @@ fn fetch(
     let mut left = READS;
     let run = loop {
         let runs = newest(&read(s, policy, repository, &runs, "workflow_runs")?, |r| {
+            let home = pos_id(&r["repository"]["id"]);
             r["path"] == WORKFLOW
                 && r["event"] == "push"
                 && r["head_branch"] == branch
                 && r["head_sha"] == tip
                 && own(&r["repository"])
                 && own(&r["head_repository"])
+                && home.is_some()
+                && pos_id(&r["head_repository"]["id"]) == home
         });
         let run = runs.ok_or(Differs("run"))?.ok_or(Local("no_run"))?;
         left -= 1;
@@ -140,26 +143,28 @@ fn fetch(
         }
         s.pause(Duration::from_secs(5));
     };
-    let id = &run["id"];
-    seen["run"] = id.clone();
+    let run_id = pos_id(&run["id"]).ok_or(Differs("run"))?;
+    let home = pos_id(&run["repository"]["id"]).ok_or(Differs("run"))?;
+    seen["run"] = json!(run_id);
     if run["conclusion"] != "success" {
         return Err(Local("run_not_successful"));
     }
-    let path = format!("repos/{repository}/actions/runs/{id}/artifacts?per_page=100");
+    let path = format!("repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100");
     let mut artifacts = read(s, policy, repository, &path, "artifacts")?;
     artifacts.retain(|a| a["name"] == ARTIFACT);
     let artifact = newest(&artifacts, |a| {
-        let (of, home) = (&a["workflow_run"], &run["repository"]["id"]);
-        of["id"] == *id
+        let of = &a["workflow_run"];
+        pos_id(&of["id"]) == Some(run_id)
             && of["head_branch"] == branch
             && of["head_sha"] == tip
-            && of["repository_id"] == *home
-            && of["head_repository_id"] == *home
+            && pos_id(&of["repository_id"]) == Some(home)
+            && pos_id(&of["head_repository_id"]) == Some(home)
     });
     let artifact = artifact
         .ok_or(Differs("artifact"))?
         .ok_or(Local("no_artifact"))?;
-    (seen["artifact"], seen["digest"]) = (artifact["id"].clone(), artifact["digest"].clone());
+    let artifact_id = pos_id(&artifact["id"]).ok_or(Differs("artifact"))?;
+    (seen["artifact"], seen["digest"]) = (json!(artifact_id), artifact["digest"].clone());
     if artifact["expired"] != false {
         return Err(Local("artifact_expired"));
     }
@@ -169,10 +174,7 @@ fn fetch(
     let stated = artifact["digest"].as_str().unwrap_or_default();
     let stated = stated.strip_prefix("sha256:").filter(|d| hex64(d));
     let stated = stated.ok_or(Local("artifact_without_digest"))?;
-    let path = format!(
-        "repos/{repository}/actions/artifacts/{}/zip",
-        artifact["id"]
-    );
+    let path = format!("repos/{repository}/actions/artifacts/{artifact_id}/zip");
     let archive = download(s, c, policy, repository, &path).ok_or(Local("download_failed"))?;
     if digest(&archive) != stated {
         return Err(Differs("digest"));
@@ -183,7 +185,7 @@ fn fetch(
         FILES.iter().map(|n| (*n, digest(files[n]))).collect();
     let says = manifest["commit"] == tip
         && manifest["engine_tree"] == engine
-        && manifest["run_id"] == *id
+        && pos_id(&manifest["run_id"]) == Some(run_id)
         && manifest["files"] == json!(sha256);
     if !says {
         return Err(Differs("manifest"));
@@ -200,13 +202,18 @@ fn fetch(
     Ok(release)
 }
 
-/// The newest of `all`, once every one of them is `right`: None when one is not.
-fn newest(all: &[Value], right: impl Fn(&Value) -> bool) -> Option<Option<Value>> {
-    let last = all.iter().max_by_key(|v| v["id"].as_u64());
-    all.iter().all(right).then(|| last.cloned())
+/// A positive integer GitHub id; None for missing, null, zero or another type.
+fn pos_id(v: &Value) -> Option<u64> {
+    v.as_u64().filter(|&n| n > 0)
 }
 
-/// The list `member` of an answer of GitHub.
+/// The newest of `all`, once every one of them has a positive id and is `right`: None when one is not.
+fn newest(all: &[Value], right: impl Fn(&Value) -> bool) -> Option<Option<Value>> {
+    let ok = all.iter().all(|v| pos_id(&v["id"]).is_some() && right(v));
+    ok.then(|| all.iter().max_by_key(|v| pos_id(&v["id"])).cloned())
+}
+
+/// The list `member` of an answer of GitHub; paged or truncated answers are not read.
 fn read(
     s: &mut impl System,
     policy: &Value,
@@ -220,7 +227,11 @@ fn read(
         .ok()
         .filter(|r| r.success)
         .and_then(|r| serde_json::from_slice(&r.stdout).ok());
-    let list = body.and_then(|b| b[member].as_array().cloned());
+    let list = body.and_then(|b| {
+        let total = b["total_count"].as_u64()?;
+        let items = b[member].as_array()?;
+        (total == items.len() as u64).then(|| items.clone())
+    });
     list.ok_or(Local("github_unreadable"))
 }
 

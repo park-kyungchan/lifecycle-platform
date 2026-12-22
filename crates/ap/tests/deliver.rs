@@ -1749,16 +1749,29 @@ impl System for W {
                     "repos/o/r/actions/workflows/rust.yml/runs?branch=train/mg-1&event=push&head_sha={}&per_page=20",
                     self.tip()
                 );
-                let artifacts = "repos/o/r/actions/runs/7001/artifacts?per_page=100";
+                let artifacts = format!(
+                    "repos/o/r/actions/runs/{}/artifacts?per_page=100",
+                    hub.run["id"]
+                );
                 assert_eq!((a.len(), a[0].as_str()), (2, "api"));
                 match a[1].as_str() {
                     p if p == runs => {
                         let found: Vec<Value> =
                             Some(hub.run).filter(Value::is_object).into_iter().collect();
-                        Self::text(!hub.down, &json!({"workflow_runs": found}).to_string())
+                        let total = hub.runs_total.unwrap_or_else(|| json!(found.len()));
+                        Self::text(
+                            !hub.down,
+                            &json!({"total_count": total, "workflow_runs": found}).to_string(),
+                        )
                     }
                     p if p == artifacts => {
-                        Self::text(true, &json!({"artifacts": hub.artifacts}).to_string())
+                        let total = hub
+                            .artifacts_total
+                            .unwrap_or_else(|| json!(hub.artifacts.len()));
+                        Self::text(
+                            true,
+                            &json!({"total_count": total, "artifacts": hub.artifacts}).to_string(),
+                        )
                     }
                     p => panic!("unexpected read of GitHub: {p}"),
                 }
@@ -12988,7 +13001,9 @@ fn r82_ci_gate_uses_stage_tokens_and_fails_closed_on_bad_token() {
 struct Hub {
     down: bool,
     run: Value,
+    runs_total: Option<Value>,
     artifacts: Vec<Value>,
+    artifacts_total: Option<Value>,
     /// The entries of the archive: name, Unix mode, bytes.
     files: Vec<(String, u32, Vec<u8>)>,
     archive: Vec<u8>,
@@ -13002,9 +13017,11 @@ impl Hub {
             run: json!({"id": 7001, "path": ".github/workflows/rust.yml", "event": "push", "status": "completed",
                 "conclusion": "success", "head_branch": "train/mg-1", "head_sha": tip,
                 "repository": home, "head_repository": home}),
+            runs_total: None,
             artifacts: vec![json!({"id": 9001, "name": "release", "expired": false,
                 "workflow_run": {"id": 7001, "head_branch": "train/mg-1", "head_sha": tip,
                     "repository_id": 1, "head_repository_id": 1}})],
+            artifacts_total: None,
             files: vec![],
             archive: vec![],
             download_exit: 0,
@@ -13251,12 +13268,32 @@ fn r89_the_engine_and_the_corpus_program_come_from_the_release_of_the_same_commi
 #[test]
 fn r88_a_release_that_is_another_than_it_must_be_is_refused() {
     type Case = (&'static str, &'static str, fn(&mut Hub));
-    let cases: [Case; 22] = [
+    let cases: [Case; 31] = [
         ("another repository", "run", |h| {
             h.run["repository"]["full_name"] = json!("x/r")
         }),
         ("a fork's run", "run", |h| {
             h.run["head_repository"]["full_name"] = json!("x/r")
+        }),
+        ("a run without an id", "run", |h| {
+            h.run["id"] = Value::Null;
+            h.artifacts[0]["workflow_run"]["id"] = Value::Null;
+            h.manifest(
+                json!({"commit": c(2), "engine_tree": "e".repeat(40), "run_id": Value::Null}),
+            );
+        }),
+        ("a run with a string id", "run", |h| {
+            h.run["id"] = json!("7001/../other")
+        }),
+        ("a run with a zero id", "run", |h| h.run["id"] = json!(0)),
+        ("a run without a repository id", "run", |h| {
+            h.run["repository"] = json!({"full_name": "o/r"});
+            h.run["head_repository"] = json!({"full_name": "o/r"});
+            h.artifacts[0]["workflow_run"]["repository_id"] = Value::Null;
+            h.artifacts[0]["workflow_run"]["head_repository_id"] = Value::Null;
+        }),
+        ("a run whose head repository id differs", "run", |h| {
+            h.run["head_repository"]["id"] = json!(2)
         }),
         ("another workflow", "run", |h| {
             h.run["path"] = json!(".github/workflows/other.yml")
@@ -13268,6 +13305,15 @@ fn r88_a_release_that_is_another_than_it_must_be_is_refused() {
             h.run["head_branch"] = json!("train/mg-2")
         }),
         ("another commit", "run", |h| h.run["head_sha"] = json!(c(1))),
+        ("an artifact without an id", "artifact", |h| {
+            h.artifacts[0]["id"] = Value::Null
+        }),
+        ("an artifact with a string id", "artifact", |h| {
+            h.artifacts[0]["id"] = json!("9001/../other")
+        }),
+        ("an artifact with a zero id", "artifact", |h| {
+            h.artifacts[0]["id"] = json!(0)
+        }),
         ("another run's artifact", "artifact", |h| {
             h.artifacts[0]["workflow_run"]["id"] = json!(7000)
         }),
@@ -13312,6 +13358,11 @@ fn r88_a_release_that_is_another_than_it_must_be_is_refused() {
         ("a manifest of another run", "manifest", |h| {
             h.manifest(json!({"commit": c(2), "engine_tree": "e".repeat(40), "run_id": 7000}));
         }),
+        ("a manifest without a run id", "manifest", |h| {
+            h.manifest(
+                json!({"commit": c(2), "engine_tree": "e".repeat(40), "run_id": Value::Null}),
+            );
+        }),
         ("a file the manifest does not name", "manifest", |h| {
             h.files[1].2 = b"ont 0.1.0 other\n".to_vec();
             h.pack();
@@ -13350,12 +13401,25 @@ fn r88_without_a_release_this_host_builds_and_the_record_says_why() {
     fn hub(w: &mut W) -> &mut Hub {
         w.hub.as_mut().unwrap()
     }
-    let cases: [Case; 17] = [
+    let cases: [Case; 22] = [
         ("no_train_run", |w| {
             w.merges[0]["mode"] = json!("up_to_date")
         }),
         ("no_train_run", |w| w.merges.clear()),
+        ("no_train_run", |w| {
+            w.merges[0]["id"]["native_key"] = json!("")
+        }),
         ("github_unreadable", |w| hub(w).down = true),
+        ("github_unreadable", |w| hub(w).runs_total = Some(json!(2))),
+        ("github_unreadable", |w| {
+            hub(w).runs_total = Some(Value::Null)
+        }),
+        ("github_unreadable", |w| {
+            hub(w).artifacts_total = Some(json!(2))
+        }),
+        ("github_unreadable", |w| {
+            hub(w).artifacts_total = Some(Value::Null)
+        }),
         ("no_run", |w| hub(w).run = Value::Null),
         ("run_not_completed", |w| {
             hub(w).run["status"] = json!("in_progress")
