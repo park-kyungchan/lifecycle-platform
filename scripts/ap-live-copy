@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""Make one nightly encrypted copy of live engineering work and unpushed Git commits.
+
+Reads recipient and remote from AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json), packs
+allowlisted engineering task directories (ws-*, ap-*, ont-*, mem-*) and bundles of unpushed commits
+for allowlisted repositories (lifecycle-platform, lifecycle-corpus, kcpalantir-dashboard), excludes
+store dumps, nested archives and any file whose content matches student names or keys held on the
+host, encrypts with gpg, uploads to its own remote folder, verifies size and MD5, and keeps the
+newest seven copies. Exits 0 ok/busy, 2 config error, 3 copy error.
+"""
+import argparse, datetime, fcntl, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile
+from pathlib import Path
+
+REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*$")
+FOLDER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+COPY_RE = re.compile(r"^live-copy-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.tar\.gz\.gpg$")
+ALLOWED_WORK_PREFIXES = ("ws-", "ap-", "ont-", "mem-")
+ALLOWED_REPOS = frozenset({"lifecycle-platform", "lifecycle-corpus", "kcpalantir-dashboard"})
+EXCLUDED_DIRS = frozenset({"wt", "target", "node_modules", ".git", ".ssh", ".gnupg", "private", "phone", "data", "evidence", "batch", "proof", "store", "__pycache__"})
+DUMP_DIR_RE = re.compile(r"^(checkpoints?|backups?|dumps?|exports?)($|[._-])")
+DOMAIN_RE = re.compile(r"(^|[._-])((edu|acad)($|[._0-9-])|academy|education|phone|private|student|lesson|roster|dailytest|alimtalk)")
+CRED_EXTS = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks", ".cred", ".credentials", ".secret", ".secrets", ".token", ".env")
+ARCHIVE_EXTS = (".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".db", ".dump", ".bundle", ".tar", ".tgz", ".gz", ".zip", ".xz", ".bz2", ".zst", ".7z", ".gpg")
+CRED_NAMES = frozenset({".env", ".netrc", ".npmrc", ".pypirc", "rclone.conf", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "auth.json", "token.json", "tokens.json"})
+CRED_RE = re.compile(r"(^|[._-])(credentials?|secrets?|service[-_]account)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)$")
+SCRATCH_SKIP_DIRS = frozenset({"wt", "target", "node_modules", ".git", "dist", "build", ".next", "fixtures", "tests", "__pycache__"})
+STUDENT_JSON_RE = re.compile(r'"(?:studentName|student_name)"\s*:\s*("[^"\r\n]{2,128}")')
+PLACEHOLDER_TERMS = frozenset({"test", "student", "example", "demo", "sample", "unknown", "none", "null"})
+
+def fail(code: str, rc: int) -> None: print(f"live-copy: {code}", file=sys.stderr); sys.exit(rc)
+
+def run_quiet(cmd: list[str], capture: bool = False) -> tuple[int, str]:
+    """Run a child process without leaking standard input or standard error."""
+    try: r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=capture); return r.returncode, (r.stdout if capture else "")
+    except OSError: return 127, ""
+
+def excluded(name: str, is_dir: bool) -> bool:
+    """Return True when a directory or file name must be excluded from the live copy."""
+    low = name.lower()
+    if DOMAIN_RE.search(low): return True
+    if is_dir: return low in EXCLUDED_DIRS or bool(DUMP_DIR_RE.search(low))
+    return low.startswith(".env.") or low in CRED_NAMES or low.endswith(CRED_EXTS) or low.endswith(ARCHIVE_EXTS) or bool(CRED_RE.search(low))
+
+def allowed_work_root(name: str) -> bool:
+    """Return True only for allowlisted engineering task directories."""
+    return name.lower().startswith(ALLOWED_WORK_PREFIXES) and not excluded(name, True)
+
+def allowed_repo(name: str) -> bool:
+    """Return True only for allowlisted engineering repositories."""
+    return name in ALLOWED_REPOS and not excluded(name, True)
+
+def digest(path: Path, algo: str) -> str:
+    with path.open("rb") as fh: return hashlib.file_digest(fh, algo).hexdigest()
+
+def load_config(path: str, folder: str, keep: int) -> tuple[str, str]:
+    """Validate backup settings, folder name and keep count; return (recipient, remote_folder)."""
+    if not path or not FOLDER_RE.fullmatch(folder) or ".." in folder or not (1 <= keep <= 60): fail("config_invalid", 2)
+    try: data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError: fail("config_missing", 2)
+    except (OSError, ValueError): fail("config_invalid", 2)
+    remote, recipient = (data.get("remote"), data.get("recipient")) if isinstance(data, dict) else (None, None)
+    if not (isinstance(remote, str) and REMOTE_RE.fullmatch(remote) and ".." not in remote and isinstance(recipient, str) and recipient.startswith("/") and not re.search(r"[\x00-\x1f]", recipient)):
+        fail("config_invalid", 2)
+    if not (os.path.isfile(recipient) and os.path.getsize(recipient) > 0): fail("recipient_missing", 2)
+    return recipient, f"{remote.split(':', 1)[0]}:{folder}"
+
+def parse_extra_repos(specs: list[str]) -> list[tuple[str, Path]]:
+    """Validate repeatable NAME=PATH allowlisted repository mappings."""
+    out: list[tuple[str, Path]] = []
+    for spec in specs:
+        if "=" not in spec: fail("config_invalid", 2)
+        name, raw = spec.split("=", 1)
+        if not allowed_repo(name) or not raw or re.search(r"[\x00-\x1f]", raw): fail("config_invalid", 2)
+        out.append((name, Path(os.path.abspath(raw))))
+    return out
+
+def load_student_terms(academy_db: Path, work_dir: Path) -> tuple[tuple[bytes, ...], tuple[bytes, ...], int]:
+    """Load real student names, slugs and keys from the host academy store and excluded sibling dirs."""
+    terms: set[str] = set()
+    try: st = os.lstat(academy_db)
+    except FileNotFoundError: st = None
+    except OSError: fail("student_terms_failed", 3)
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode): fail("student_terms_failed", 3)
+        con = None
+        try:
+            con = sqlite3.connect(f"{academy_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+            for key, fields_json in con.execute("SELECT key, fields FROM history WHERE type='student' UNION SELECT key, fields FROM heads WHERE type='student'"):
+                if isinstance(key, str) and len(key.strip()) >= 4: terms.add(key.strip())
+                fields = json.loads(fields_json)
+                if not isinstance(fields, dict): continue
+                for k, min_len in (("name", 2), ("slug", 4), ("student_id", 6)):
+                    v = fields.get(k)
+                    if isinstance(v, dict): v = v.get("value")
+                    if isinstance(v, str) and len(v.strip()) >= min_len: terms.add(v.strip())
+        except (sqlite3.Error, OSError, ValueError, TypeError): fail("student_terms_failed", 3)
+        finally:
+            if con is not None: con.close()
+    if work_dir.is_dir():
+        for top in sorted(os.scandir(work_dir), key=lambda e: e.name):
+            try:
+                if top.is_symlink() or not top.is_dir() or not re.search(r"(^|[._-])((edu|acad)($|[._0-9-])|academy|education)", top.name.lower()): continue
+            except OSError: continue
+            for root, dirs, files in os.walk(top.path, topdown=True, followlinks=False):
+                dirs[:] = [d for d in dirs if d.lower() not in SCRATCH_SKIP_DIRS and not os.path.islink(os.path.join(root, d))]
+                for fn in files:
+                    if not fn.endswith((".json", ".jsonl")): continue
+                    full = os.path.join(root, fn)
+                    try:
+                        fst = os.lstat(full)
+                        if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode) or fst.st_size > 5_000_000: continue
+                        txt = Path(full).read_text(encoding="utf-8", errors="ignore")
+                    except OSError: continue
+                    for m in STUDENT_JSON_RE.findall(txt):
+                        try: s = json.loads(m).strip()
+                        except ValueError: continue
+                        if len(s) >= 2 and not re.fullmatch(r"[0-9]{1,5}", s): terms.add(s)
+    for t in list(terms):
+        if t.isascii():
+            if "-" in t: terms.add(t.replace("-", "_"))
+            if "_" in t: terms.add(t.replace("_", "-"))
+    clean = {t for t in terms if t.lower() not in PLACEHOLDER_TERMS}
+    exact = tuple(t.encode("utf-8") for t in sorted(clean) if not t.isascii())
+    ascii_low = tuple(sorted({t.lower().encode("utf-8") for t in clean if t.isascii()} | {t.encode("unicode_escape").lower() for t in clean if not t.isascii()}))
+    return exact, ascii_low, max((len(b) for b in (*exact, *ascii_low)), default=0)
+
+def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, terms: tuple[tuple[bytes, ...], tuple[bytes, ...], int] = ((), (), 0)) -> bool:
+    """Snapshot one regular file into spool, skipping vanished files or student-term matches."""
+    exact, ascii_low, max_len = terms
+    if exact or ascii_low:
+        arc_b = arcname.encode("utf-8", errors="ignore")
+        if any(t in arc_b for t in exact) or (ascii_low and any(t in arc_b.lower() for t in ascii_low)):
+            return True
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try: fd = os.open(full, flags)
+    except OSError: return False
+    tail = b""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode): return False
+        with os.fdopen(fd, "rb") as src:
+            fd = -1
+            with spool.open("w+b") as dst:
+                while True:
+                    try: chunk = src.read(65536)
+                    except OSError: return False
+                    if not chunk: break
+                    if exact or ascii_low:
+                        win = tail + chunk
+                        if any(t in win for t in exact) or (ascii_low and any(t in win.lower() for t in ascii_low)):
+                            return True
+                        tail = win[-(max_len - 1):] if max_len > 1 else b""
+                    dst.write(chunk)
+                size = dst.tell(); dst.seek(0)
+                info = tarfile.TarInfo(arcname)
+                info.size, info.mtime, info.mode = size, int(st.st_mtime), stat.S_IMODE(st.st_mode)
+                tar.addfile(info, dst)
+        return False
+    finally:
+        if fd >= 0: os.close(fd)
+
+def repo_refs(repo_path: Path) -> list[str]:
+    """Return branch and detached worktree refs to scan for unpushed commits."""
+    refs = ["--branches"]
+    def add_if_detached(ref: str) -> None:
+        if run_quiet(["git", "-C", str(repo_path), "symbolic-ref", "-q", ref])[0] != 0 and run_quiet(["git", "-C", str(repo_path), "rev-parse", "--verify", "-q", ref])[0] == 0:
+            refs.append(ref)
+    add_if_detached("HEAD")
+    wt_root = repo_path / ".git" / "worktrees"
+    if wt_root.is_dir() and not wt_root.is_symlink():
+        for wt in sorted(os.scandir(wt_root), key=lambda e: e.name):
+            if not wt.is_symlink() and wt.is_dir() and not wt.name.startswith("."): add_if_detached(f"worktrees/{wt.name}/HEAD")
+    return refs
+
+def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: tuple[tuple[bytes, ...], tuple[bytes, ...], int] = ((), (), 0), extra_repos: list[tuple[str, Path]] = ()) -> tuple[str, int]:
+    """Archive allowlisted task directories and bundles of unpushed commits; return (plain SHA-256, skipped)."""
+    spool, skipped = tmp / ".spool", 0
+    with tarfile.open(tar_path, "w:gz") as tar:
+        if work_dir.is_dir():
+            for top in sorted(os.scandir(work_dir), key=lambda e: e.name):
+                try:
+                    if top.is_symlink() or not top.is_dir() or not allowed_work_root(top.name): continue
+                except OSError: continue
+                for root, dirs, files in os.walk(top.path, topdown=True, followlinks=False):
+                    dirs[:] = sorted(d for d in dirs if not excluded(d, True) and not os.path.islink(os.path.join(root, d)))
+                    for name in sorted(files):
+                        if not excluded(name, False):
+                            full = os.path.join(root, name)
+                            if add_live_file(tar, full, f"work/{os.path.relpath(full, work_dir)}", spool, terms):
+                                skipped += 1
+        repo_targets: list[tuple[str, Path]] = []
+        seen_repos: set[str] = set()
+        for entry in sorted(os.scandir(repos_dir), key=lambda e: e.name) if repos_dir.is_dir() else ():
+            if not entry.is_symlink() and entry.is_dir() and allowed_repo(entry.name) and (Path(entry.path) / ".git").exists():
+                repo_targets.append((entry.name, Path(entry.path))); seen_repos.add(entry.name)
+        for name, rpath in extra_repos:
+            if name not in seen_repos and not rpath.is_symlink() and rpath.is_dir() and (rpath / ".git").exists():
+                repo_targets.append((name, rpath)); seen_repos.add(name)
+        for name, rpath in repo_targets:
+            refs = repo_refs(rpath)
+            rc, rev = run_quiet(["git", "-C", str(rpath), "rev-list", *refs, "--not", "--remotes"], capture=True)
+            if rc != 0: fail("bundle_failed", 3)
+            if rev.strip():
+                bundle = (tmp / f"{name}.bundle").resolve()
+                if run_quiet(["git", "-C", str(rpath), "bundle", "create", str(bundle), *refs, "--not", "--remotes"])[0] != 0: fail("bundle_failed", 3)
+                tar.add(bundle, arcname=f"bundles/{name}.bundle", recursive=False)
+    return digest(tar_path, "sha256"), skipped
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Nightly encrypted copy of live engineering work and unpushed commits.")
+    for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--folder", "vps-live-copy-enc"), ("--academy-db", "/var/lib/ontology-platform/academy/academy_memory.sqlite")):
+        ap.add_argument(flag, default=default)
+    ap.add_argument("--extra-repo", action="append", default=[])
+    ap.add_argument("--keep", type=int, default=7)
+    args = ap.parse_args()
+    recipient, target = load_config(args.config, args.folder, args.keep)
+    extra_repos = parse_extra_repos(args.extra_repo)
+    work_dir, repos_dir, state = Path(args.work).resolve(), Path(args.repos).resolve(), Path(args.state).resolve()
+    state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (state / "lock").open("w") as lock_fh:
+        try: fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: print("live-copy: busy"); return
+        terms = load_student_terms(Path(args.academy_db), work_dir)
+        for stale in state.glob(".work.*"): shutil.rmtree(stale, ignore_errors=True)
+        tmp = Path(tempfile.mkdtemp(prefix=".work.", dir=state)); gnupg = tmp / "gnupg"
+        try:
+            gnupg.mkdir(mode=0o700); tar_path, enc_path = tmp / "live-copy.tar.gz", tmp / "live-copy.tar.gz.gpg"
+            try: plain_sha, skipped = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos)
+            except (OSError, tarfile.TarError): fail("archive_failed", 3)
+            rc, _ = run_quiet(["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--quiet", "--encrypt", "--recipient-file", recipient, "--output", str(enc_path), "--", str(tar_path)])
+            head = enc_path.open("rb").read(2) if enc_path.is_file() else b""
+            if rc != 0 or not enc_path.is_file() or enc_path.stat().st_size == 0 or head == b"\x1f\x8b": fail("encrypt_failed", 3)
+            name = f"live-copy-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{plain_sha[:12]}.tar.gz.gpg"
+            enc_size, enc_md5 = str(enc_path.stat().st_size), digest(enc_path, "md5")
+            if run_quiet(["rclone", "copyto", str(enc_path), f"{target}/{name}"])[0] != 0: fail("remote_copy_failed", 3)
+            rc, ls_out = run_quiet(["rclone", "lsf", "--format", "hsp", "--hash", "MD5", target], capture=True)
+            if rc != 0: fail("remote_list_failed", 3)
+            rows = [line.split(";", 2) for line in ls_out.splitlines() if line.count(";") >= 2]
+            matches = [(s.strip(), h.strip().lower()) for h, s, p in rows if p == name]
+            if not matches or any(s != enc_size or len(h) != 32 or h != enc_md5 for s, h in matches): fail("remote_verify_failed", 3)
+            listed = sorted(p for _, _, p in rows if COPY_RE.fullmatch(p))
+            stay = set(([n for n in listed if n != name] + [name])[-args.keep:]) | {name}
+            for old in listed:
+                if old not in stay and run_quiet(["rclone", "deletefile", f"{target}/{old}"])[0] != 0: fail("remote_prune_failed", 3)
+            print(f"live-copy: ok {name} skipped={skipped}")
+        finally:
+            run_quiet(["gpgconf", "--homedir", str(gnupg), "--kill", "gpg-agent"]); shutil.rmtree(tmp, ignore_errors=True)
+
+if __name__ == "__main__":
+    main()

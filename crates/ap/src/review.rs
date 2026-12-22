@@ -10,6 +10,91 @@ use std::{
     process::ExitCode,
 };
 
+/// Directory for immutable snapshots of closed review reports (`specs/ap/review.md` R11).
+pub const KEPT_REPORTS: &str = "/var/lib/agent-platform/reviews/kept";
+/// Default age (2 hours, matching the verifier stage timeout) after which a `running` review is
+/// considered stale and abandoned by `ap review reap` (`specs/ap/review.md` R12).
+pub const STALE_RUNNING_SECONDS: u64 = 7_200;
+
+/// Writes `bytes` to an immutable content-addressed file `<dir>/<sha>.md` (mode 0400) via a
+/// temporary file and atomic `hard_link`, refusing symlinks and mismatched existing content.
+pub fn keep_report_in(dir: &Path, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let valid_sha = sha.len() == 64
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !valid_sha || digest(bytes) != sha {
+        return Err(Error::new(ErrorKind::InvalidInput, "invalid digest"));
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let dir_meta = std::fs::symlink_metadata(dir)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(Error::new(ErrorKind::InvalidInput, "reviews dir invalid"));
+    }
+    let dst = dir.join(format!("{sha}.md"));
+    let verify = |p: &Path| -> std::io::Result<bool> {
+        let meta = std::fs::symlink_metadata(p)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "kept report invalid"));
+        }
+        Ok(digest(&std::fs::read(p)?) == sha)
+    };
+    match verify(&dst) {
+        Ok(true) => return Ok(dst.to_string_lossy().into_owned()),
+        Ok(false) => return Err(Error::new(ErrorKind::InvalidData, "kept report mismatch")),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = dir.join(format!(".{sha}.{}.{nanos}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o400)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let link_res = std::fs::hard_link(&tmp, &dst);
+    let _ = std::fs::remove_file(&tmp);
+    match link_res {
+        Ok(()) => Ok(dst.to_string_lossy().into_owned()),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            if verify(&dst)? {
+                Ok(dst.to_string_lossy().into_owned())
+            } else {
+                Err(Error::new(ErrorKind::InvalidData, "kept report mismatch"))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Verifies that a closed review's recorded report path is readable and matches `report_sha256`.
+pub fn report_matches(s: &impl System, review: &Value) -> Result<(), &'static str> {
+    let report = field(review, "report")
+        .as_str()
+        .and_then(|p| s.read(p).ok())
+        .ok_or("report_missing")?;
+    if field(review, "report_sha256").as_str() != Some(digest(&report).as_str()) {
+        return Err("report_differs");
+    }
+    Ok(())
+}
+
 /// The value of property `k` of an object of a search's answer.
 pub(crate) fn field<'a>(o: &'a Value, k: &str) -> &'a Value {
     &o["head"]["fields"][k]["value"]
@@ -264,8 +349,7 @@ pub(crate) enum AgainCheck {
     /// Refused with the given `again` reason code.
     Refused(&'static str),
 }
-/// Whether a `store_refused` failure reports `question_exists` alone (idempotent `ask_question`).
-pub(crate) fn is_question_exists(f: &Failure) -> bool {
+fn refused_only(f: &Failure, code: &str) -> bool {
     if f.code != crate::store::REFUSED {
         return false;
     }
@@ -274,13 +358,13 @@ pub(crate) fn is_question_exists(f: &Failure) -> bool {
     } else {
         codes(&f.detail)["codes"].clone()
     };
-    let Some(xs) = list.as_array() else {
-        return false;
-    };
-    xs.iter().any(|x| x == "question_exists")
-        && xs
-            .iter()
-            .all(|x| x == "question_exists" || x == "submission_criteria")
+    list.as_array().is_some_and(|xs| {
+        xs.iter().any(|x| x == code) && xs.iter().all(|x| x == code || x == "submission_criteria")
+    })
+}
+/// Whether a `store_refused` failure reports `question_exists` alone (idempotent `ask_question`).
+pub(crate) fn is_question_exists(f: &Failure) -> bool {
+    refused_only(f, "question_exists")
 }
 fn ref_key<'a>(v: &'a Value, expected_type: &str) -> Option<&'a str> {
     v["native_key"]
@@ -865,9 +949,21 @@ fn names_location(report: &[u8]) -> bool {
         })
     })
 }
+fn review_id(v: &Value) -> Result<Value, Failure> {
+    if let Some(k) = v
+        .as_str()
+        .filter(|k| !k.is_empty() && k.len() <= 200 && k.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Ok(crate::host::id("review", k));
+    }
+    require!(complete_id(v) && v["object_type"] == "review" => "invalid_input", "review");
+    Ok(v.clone())
+}
 pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
-    let mut parameters = json!({"review":r["review"]});
+    let review = review_id(&r["review"])?;
+    let mut parameters = json!({"review": review});
     let report_sha256;
+    let mut kept = None;
     let verdict = if let Some(v) = r.get("verdict") {
         require!(*v == "abandoned" => "invalid_input", "verdict");
         require!(r.get("report").is_none() => "invalid_input", "report");
@@ -883,9 +979,9 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             _ => return Err(error("review_report_lacks_verdict", "report")),
         };
         require!(verdict == "accept" || names_location(&bytes) => "review_report_lacks_finding", "report");
-        report_sha256 = json!(digest(&bytes));
-        parameters["report"] = json!(report);
-        parameters["report_sha256"] = report_sha256.clone();
+        let sha = digest(&bytes);
+        report_sha256 = json!(sha);
+        kept = Some((sha, bytes));
         verdict
     };
     parameters["verdict"] = json!(verdict);
@@ -898,14 +994,20 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     if let Some(u) = r.get("unit").filter(|u| !u.is_null()) {
         require!(complete_id(u) && u["object_type"] == "unit" => "invalid_input", "unit");
         parameters["unit"] = u.clone();
-    } else if complete_id(&r["review"])
-        && let Ok(f) = fields(s, r, &r["review"], "store_review_unreadable", "review")
+    } else if let Ok(f) = fields(s, r, &review, "store_review_unreadable", "review")
         && complete_id(&f["unit"])
         && f["unit"]["object_type"] == "unit"
     {
         parameters["unit"] = f["unit"].clone();
     }
-    let key = text(&r["review"], "native_key")?;
+    if let Some((sha, bytes)) = kept {
+        let path = s
+            .keep_report(&sha, &bytes)
+            .map_err(|_| error("io_error", "report"))?;
+        parameters["report"] = json!(path);
+        parameters["report_sha256"] = report_sha256.clone();
+    }
+    let key = text(&review, "native_key")?;
     let request = format!(
         "rv-close-{}",
         &digest(format!("{key}\n{}", report_sha256.as_str().unwrap_or("abandoned")).as_bytes())
@@ -913,6 +1015,51 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     );
     apply(s, r, "close_unit_review", request, parameters)?;
     Ok(json!({"status":"closed","verdict":verdict,"report_sha256":report_sha256}))
+}
+fn reap(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
+    let older_than = match r.get("older_than_seconds") {
+        None => STALE_RUNNING_SECONDS,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| error("invalid_input", "older_than_seconds"))?,
+    };
+    let now = s
+        .wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (found, _) = objects(s, r, "review", vec![json!({"eq": ["status", "running"]})])?;
+    let mut abandoned = vec![];
+    let mut kept = 0usize;
+    for o in found {
+        if !complete_id(&o["id"]) || o["id"]["object_type"] != "review" {
+            continue;
+        }
+        let stale = field(&o, "started_at")
+            .as_str()
+            .and_then(crate::watch::epoch)
+            .is_some_and(|t| now >= t.saturating_add(older_than));
+        if !stale {
+            kept += 1;
+            continue;
+        }
+        let key = o["id"]["native_key"].as_str().unwrap_or_default();
+        let mut parameters = json!({"review": o["id"], "verdict": "abandoned"});
+        let unit = field(&o, "unit");
+        if complete_id(unit) && unit["object_type"] == "unit" {
+            parameters["unit"] = unit.clone();
+        }
+        let request = format!(
+            "rv-close-{}",
+            &digest(format!("{key}\nabandoned").as_bytes())[..40]
+        );
+        match apply(s, r, "close_unit_review", request, parameters) {
+            Ok(_) => abandoned.push(key.to_owned()),
+            Err(f) if refused_only(&f, "review_not_running") => {}
+            Err(f) => return Err(f),
+        }
+    }
+    Ok(json!({"status": "reaped", "abandoned": abandoned, "kept": kept}))
 }
 /// Git diff options shared with the real-Git path controls.
 pub const DIFF_OPTIONS: [&str; 5] = [
@@ -1196,13 +1343,14 @@ pub fn execute(s: &mut impl System, verb: &str, r: &Value) -> Result<(Value, u8)
             require!(v.as_str().is_some_and(|p| Path::new(p).is_absolute()) => "invalid_input", key);
         }
     }
-    if matches!(verb, "close" | "revoke") {
+    if verb == "revoke" {
         require!(complete_id(&r["review"]) && r["review"]["object_type"] == "review" => "invalid_input", "review");
     }
     let value = match verb {
         "start" => start(s, r)?,
         "close" => close(s, r)?,
         "revoke" => revoke(s, r)?,
+        "reap" => reap(s, r)?,
         _ => return Err(error("usage", "args")),
     };
     Ok((value, 0))

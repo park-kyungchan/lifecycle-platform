@@ -21,7 +21,7 @@ The contract of each kept verb is its specification under `specs/ap/`; its secti
 | `door` | `ap door <socket>` | `specs/ap/door.md` |
 | `gate` | `ap gate < request.json` | `specs/ap/gate.md`, section "The gate" |
 | `merge` | `ap merge request\|run\|status\|withdraw\|approve\|break-glass` | `specs/ap/merge.md`, section "The merge train" |
-| `review` | `ap review <start\|close\|revoke> < request.json` | `specs/ap/review.md`, section "One review" |
+| `review` | `ap review <start\|close\|revoke\|reap> < request.json` | `specs/ap/review.md`, section "One review" |
 
 `ap --version` (and `ap version`) prints one line `ap <Cargo package version> <40-hex commit>[-dirty]`, or `unknown` for the commit when Git was unavailable at build time (`specs/ap/verbs.md` R3).
 The install of `ap` is `ap deliver` (`specs/ap/deliver.md`; the timer `ap-deliver.timer`). `scripts/install-ap.sh` is the step it calls, run by hand only for the repairs `deploy/README.md` names: `check` compares the installed binary (`AP_INSTALL_DIR`, default `/usr/local/bin`) with `origin/main`, `install <expected commit>` builds from a detached worktree of that exact commit, a new directory of mode 0700 under the build base `AP_INSTALL_BUILD_DIR` (default `/var/lib/agent-platform/build`, never under `/tmp` or `$TMPDIR`, so no other local account can give Cargo a `.cargo/config.toml`), and installs it after verifying the staged and installed `--version` report exactly that commit, and `rollback <before-file>` restores a backup.
@@ -80,7 +80,7 @@ The answer: `end`, `repository`, `pull_request`, `head`, `marked_ready`, `checks
 
 ## One review
 
-`ap review start|close|revoke` reads one JSON object on stdin and writes
+`ap review start|close|revoke|reap` reads one JSON object on stdin and writes
 one JSON answer; a refusal is `{"error":{"code","field","detail"}}` on stderr with exit 3.
 Every path is absolute. Optional `store` forwards `--store` to every `ont` call.
 The review object owns the verdict; `lead-review` is a derived commit status.
@@ -106,13 +106,17 @@ It does not launch a reviewer. On `work@33`, `start` writes `family` from `model
 {"task_dir":"/root/workspace/work/example","kind":"packet","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repository":"owner/repo","pull_request":12,"runs":[{"object_type":"worker_run","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"run-key"}],"model":"reviewer-model","effort":"high","prompt":"/root/workspace/work/example/prompt.md"}
 ```
 
-`close` reads a regular report file below the work root, at most 1 MiB. Its
-first line must be exactly `Verdict: accept` or `Verdict: repair`. It hashes the
-bytes and applies `close_review`; a repair report must name a `<path>:<line>` location
-after its second line (`specs/ap/review.md` R8); optional `account` and `session` are recorded.
-Alternatively, supply `verdict: abandoned` with no report. The answer contains
-`status: closed`, `verdict` and `report_sha256` (null for abandoned). The stable
-close request id hashes the review key and report hash (`abandoned` without a
+`close` takes `review` as either a complete review id or a plain review key
+(`specs/ap/review.md` R12). It reads a regular report file below the work root,
+at most 1 MiB. Its first line must be exactly `Verdict: accept` or `Verdict: repair`.
+It hashes the bytes, copies them to the immutable content-addressed path
+`/var/lib/agent-platform/reviews/kept/<report_sha256>.md` (`specs/ap/review.md` R11),
+and applies `close_unit_review` with that kept path so later edits to the source
+file cannot break `ap deliver`; a repair report must name a `<path>:<line>` location
+after its second line (`specs/ap/review.md` R8); optional `account` and `session`
+are recorded. Alternatively, supply `verdict: abandoned` with no report. The answer
+contains `status: closed`, `verdict` and `report_sha256` (null for abandoned). The
+stable close request id hashes the review key and report hash (`abandoned` without a
 report). Example stdin for `ap review close`:
 
 ```json
@@ -137,6 +141,12 @@ reason must contain text and fit within 100 UTF-8 bytes. It returns
 ```json
 {"review":{"object_type":"review","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"review-key"},"reason":"Report missed a changed path"}
 ```
+
+`reap` searches `review` objects with `status: running` and closes each one whose
+`started_at` is at least `older_than_seconds` (optional positive integer, default
+`7200`) before the wall clock with `verdict: abandoned` (carrying its `unit` when
+present), returning `status: reaped`, `abandoned` (reaped keys) and `kept` (count
+of fresher running reviews) (`specs/ap/review.md` R12).
 
 Refusals (local checks precede writes and status posts):
 
@@ -200,7 +210,7 @@ A look that the Lead starts (`ap unit review` with `unit`, the claim `lead`) of 
 
 ## The status
 
-`ap status`, the first command of a session, prints in at most 2 KB (from `sql_front_door` plus stopped/accepted/owed units while the function omits them, or searches on a store without it) the next step of each open intent (those of the task directory first), what waits for the owner, what is broken, the active holds, the last delivery and what was left out; `ap status --brief [--directory <absolute path>]` is the same. `ap status <key>` is one intent or unit, `ap status --brief <intent>` one intent in at most 40 lines, `ap status --all [--text]` everything that is open. `ap status --wait <intent>` and `ap status --wait --pr <n>` return when there is something to do, and `ap status --indicators [<intent>] [--text]` measures the merged units. When the store does not answer, each says in one line what may still be done: `specs/ap/status.md`.
+`ap status`, the first command of a session, prints the current `00.` first rules whole in at most 3,072 bytes (listing omitted keys under `rules not shown:` on overflow) ahead of at most 2,048 bytes (from `sql_front_door` plus stopped/accepted/owed units while the function omits them, or searches on a store without it) holding the next step of each open intent (those of the task directory first), what waits for the owner, what is broken, the active holds, the last delivery and what was left out (5,120 bytes in all); `ap status --brief [--directory <absolute path>]` is the same. `ap status <key>` is one intent or unit, `ap status --brief <intent>` one intent in at most 40 lines, `ap status --all [--text]` everything that is open. `ap status --wait <intent>` and `ap status --wait --pr <n>` return when there is something to do, and `ap status --indicators [<intent>] [--text]` measures the merged units. When the store does not answer, each says in one line what may still be done: `specs/ap/status.md`.
 
 `ap status --sql-brief [--text] [--store <path>]`: calls `sql_work_brief`, `sql_route_model` (`risk_tier: "high"`), `sql_write_set_overlap` and `sql_next_units` under role `watch` for a deterministic pre-turn context packet (`next_units` is the queue of ready units with a repository, each `start_now` or `wait` with its constraint and blocker, schema version 43, null on a store without the function; `--text` prints each as a `next` line; `write_set_overlaps` keeps the first shared pattern per overlapping pair of units across different intents, with both units' states, `state` and `other_state`; the function reads draft, ready, running, accepted and stopped units and returns at most 50 rows, rows past 50 are not listed; schema version 38; a row whose pattern is a `shared_docs` path of the policy, `specs/ap/policy.md` R24, is left out by `ap`).
 

@@ -61,12 +61,10 @@ class Scratch:
         return scratch
 
     def rewrite(self, root, name, change):
-        """Apply change(text) -> new text to a file of content/ and refresh its checksum."""
+        """Apply change(text) -> new text to a file of content/ and refresh its checksum when SHA256SUMS is present."""
         path = root / "content" / name
         path.write_text(change(path.read_text(encoding="utf-8")), encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {name}\n" if l.endswith("  " + name) else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, name)
 
     def commit(self, root, when="2026-12-11T12:00:00+00:00"):
         """Make the scratch copy a Git repository whose HEAD has the commit date `when`: the one clock of the volatile-value rules."""
@@ -781,14 +779,14 @@ class OptionalSha256Sums(Scratch, unittest.TestCase):
 
     def test_without_sha256sums_valid_content_and_path_with_space_pass(self):
         root = self.fixture()
-        (root / "content/SHA256SUMS").unlink()
+        self.assertFalse((root / "content/SHA256SUMS").exists())
         (root / "content/runtime-references/note with space.md").write_text("# Note\n\nPlain prose.\n", encoding="utf-8")
         code, out = run_check(root)
         self.assertEqual((code, out.splitlines()[-1].endswith(" 0 errors")), (0, True), out)
 
     def test_without_sha256sums_content_rules_still_fail(self):
         root = self.fixture()
-        (root / "content/SHA256SUMS").unlink()
+        self.assertFalse((root / "content/SHA256SUMS").exists())
         line = self.append(root, "Start it with `ap frobnicate < request.json`.")
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
@@ -796,13 +794,23 @@ class OptionalSha256Sums(Scratch, unittest.TestCase):
 
     def test_with_sha256sums_present_mismatch_and_space_path_are_checked(self):
         root = self.fixture()
+        content = root / "content"
+        owned = sorted(
+            str(p.relative_to(content))
+            for p in content.rglob("*")
+            if p.is_file() and p.name not in ("SHA256SUMS", "README.md")
+        )
+        sums = content / "SHA256SUMS"
+        sums.write_text(
+            "".join(f"{hashlib.sha256((content / name).read_bytes()).hexdigest()}  {name}\n" for name in owned),
+            encoding="utf-8",
+        )
         space_rel = "runtime-references/note with space.md"
-        space_file = root / "content" / space_rel
+        space_file = content / space_rel
         space_file.write_text("# Note\n\nPlain prose.\n", encoding="utf-8")
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
         self.assertIn(f"file_not_in_sha256sums@content/{space_rel}:", out)
-        sums = root / "content/SHA256SUMS"
         digest = hashlib.sha256(space_file.read_bytes()).hexdigest()
         sums.write_text(sums.read_text(encoding="utf-8") + f"{digest}  {space_rel}\n", encoding="utf-8")
         code, out = run_check(root)

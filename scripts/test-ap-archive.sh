@@ -1634,7 +1634,7 @@ STUB
   printf '{"log":"%s/calls.log","state":"%s/state","plan_bytes":{"session-records":500,"task-dirs":500},"upload_state":"verified"}\n' "$hdir" "$hdir" > "$hdir/stub-cfg.json"
   python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out"
   python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out2"
-  # Hook case C (Wave 19A): running twice with free < 30 GiB uses 24h cadence floor so recent verified records aren't re-uploaded.
+  # Hook case C (Wave 19A): running twice with free < 30 GiB uses 20h cadence floor so recent verified records aren't re-uploaded.
   local hnow; hnow=$(date -u +%Y%m%dT%H%M%SZ)
   local up_sr up_td
   printf '{"id":"session-records-older-7d-%s-11111111","class":"session-records","state":"verified","sha256":"%s"}\n' "$hnow" "$(printf '{"path":"x"}\n' | sha256sum | cut -d' ' -f1)" > "$hdir/state/log.jsonl"
@@ -1646,7 +1646,7 @@ STUB
   up_sr=$(grep -c '^upload session-records$' "$hdir/calls.log" || true)
   up_td=$(grep -c '^upload task-dirs$' "$hdir/calls.log" || true)
   { [ "$up_sr" = 0 ] && [ "$up_td" = 0 ] && grep -q '"skipped_cadence":\["session-records","task-dirs"\]' "$hdir/state/hook-last.json"; } \
-    && ok "hook: 24h cadence floor prevents same-day re-upload of verified records (Wave 19A)" \
+    && ok "hook: 20h cadence floor prevents same-day re-upload of verified records (Wave 19A)" \
     || bad "hook duplicate upload check failed: up_sr=$up_sr up_td=$up_td calls=$(cat "$hdir/calls.log") out=$(cat "$hdir/state/hook-last.json")"
 
   # Hook case D (Wave 19A): uploaded record triggers --verify and skips new upload; restorable record does NOT stall task-dirs
