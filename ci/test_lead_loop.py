@@ -11,10 +11,16 @@ body = sys.stdin.read() if cmd in ('ap', 'ont') else None
 open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': cmd, 'argv': a, 'extra': body}) + '\\n')
 if cmd == 'herdr':
     if S['herdr_rc']: sys.exit(S['herdr_rc'])
-    m = {('tab','list'): {'tabs': S['tabs']}, ('pane','list'): {'panes': S['panes']}, ('agent','list'): {'agents': S['agents']}, ('tab','create'): {'root_pane': {'pane_id': 'p-new'}}}
-    if tuple(a[:2]) in m: print(json.dumps({'result': m[tuple(a[:2])]}))
+    if a[:2] == ['tab', 'close']:
+        if S.get('close_rc'): sys.exit(S['close_rc'])
+        if not S.get('close_sticky'): S['tabs'] = [t for t in S['tabs'] if t['tab_id'] != a[2]]; open(os.environ['FAKE_STATE'], 'w').write(json.dumps(S))
+    elif a[:2] == ['tab', 'create'] and S.get('create_rc'): sys.exit(S['create_rc'])
+    else:
+        m = {('tab','list'): {'tabs': S['tabs']}, ('pane','list'): {'panes': S['panes']}, ('agent','list'): {'agents': S['agents']}, ('tab','create'): {'root_pane': {'pane_id': 'p-new'}}}
+        if tuple(a[:2]) in m: print(json.dumps({'result': m[tuple(a[:2])]}))
 elif cmd == 'gh':
     if S.get('add_hook'): h = S.pop('add_hook'); open(os.environ['FAKE_STATE'], 'w').write(json.dumps(S)); subprocess.run(h, check=True)
+    if S.get('gh_rc'): sys.exit(S['gh_rc'])
     if a[:2] == ['pr', 'view']:
         pr = a[2]; print(json.dumps({'files': [{'path': p} for p in S['files'].get(pr, [])]} if 'files' in a else S['pr'].get(pr, {'state': 'OPEN', 'headRefOid': S['head'], 'mergeable': 'MERGEABLE', 'isDraft': False, 'statusCheckRollup': [{'name': 'rust', 'conclusion': 'SUCCESS'}], 'title': 'T', 'body': 'B', 'additions': 1, 'deletions': 0, 'changedFiles': 1, 'headRefName': 'b'})))
 elif cmd == 'ap':
@@ -23,6 +29,7 @@ elif cmd == 'ap':
     elif a[:2] == ['review', 'close']: print(json.dumps({'closed': True}))
     elif a[:2] == ['merge', 'request']: print(S['merge_req_out']); sys.exit(S['merge_req_rc'])
 elif cmd == 'ont':
+    if S.get('ont_rc'): sys.exit(S['ont_rc'])
     q = json.loads(body or '{}'); rows = S['reviews'] if q.get('object_type') == 'review' else S['merges']
     ok = lambda r, w: True if not w else all(ok(r, c) for c in w['all']) if 'all' in w else r.get(w['eq'][0]) == w['eq'][1]
     print(json.dumps({'result': {'objects': [{'id': {'object_type': q.get('object_type'), 'native_key': r['key']}, 'head': {'fields': {k: {'value': v} for k, v in r.items()}}} for r in rows if ok(r, q.get('where'))]}}))
@@ -135,4 +142,45 @@ class LeadLoopTest(unittest.TestCase):
         self._set_items([{"key": "study", "kind": "text", "brief": str(b), "model": "m", "author": "google"}]); self._run(LOOP, ["pass", "--floor", "15"]); self.assertFalse(any(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")))
         self.mem.write_text("MemAvailable: 4000000 kB\n"); self.cfg["agents"] = [{"pane_id": f"p{i}", "agent_status": "working"} for i in range(8)]; self._save()
         self._run(LOOP, ["pass", "--floor", "15"]); self.assertFalse(any(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")))
+    def test_11_close_failure_blocks_second_worker(self):
+        b = self.task / "b.md"; b.write_text("Work."); self._put("k", "STATUS: green\n#10\n")
+        self.cfg.update({"tabs": [{"tab_id": "t1", "label": "k-1"}], "panes": [{"pane_id": "p1", "tab_id": "t1"}], "agents": [{"pane_id": "p1", "agent_status": "working"}], "reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(b)}], "close_rc": 1}); self._save()
+        self._set_items([{"key": "k", "kind": "work", "brief": str(b), "model": "m", "author": "google", "n": 1, "label": "k-1", "pane": "p1", "pr": "10", "repo": "o/r"}])
+        self._run(LOOP, ["pass"]); it = self._items()[0]; self.assertEqual((it["pane"], it["label"]), ("p1", "k-1")); self.assertTrue(it.get("order"))
+        self.log.unlink(); self._run(LOOP, ["pass"]); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 0); self.assertEqual(self._items()[0]["label"], "k-1")
+        self.log.unlink(); self.cfg.update({"close_rc": 0, "close_sticky": True}); self._save(); self._run(LOOP, ["pass"]); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 0)
+        self.log.unlink(); self.cfg["close_sticky"] = False; self._save(); self._run(LOOP, ["pass"]); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 1)
+        self.log.unlink(); self.cfg.update({"tabs": [{"tab_id": "t2", "label": "k-1"}], "panes": [{"pane_id": "p2", "tab_id": "t2"}], "agents": [], "close_rc": 1}); self._save(); (self.task / "agy/k.result.md").unlink(missing_ok=True)
+        self._set_items([{"key": "k", "kind": "work", "brief": str(b), "model": "m", "author": "google", "n": 1, "label": "k-1", "pane": None, "launch_prompt": str(b)}]); self._run(LOOP, ["pass"]); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 0)
+    def test_12_silent_stops_end_in_ask(self):
+        b = self.task / "b.md"; b.write_text("Work."); t0 = int(time.time()); base = {"key": "k", "kind": "work", "brief": str(b), "model": "m", "author": "google", "pr": "10", "repo": "o/r"}
+        self.cfg["create_rc"] = 1; self._save(); self._set_items([{**base, "pr": None}])
+        self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0)}); self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1300)}); self.assertTrue(self._items()[0].get("asked"))
+        self.cfg["create_rc"] = 0; self._put("k", "STATUS: green\n#10\n")
+        for patch, item in [({"reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(b)}]}, {**base, "repaired_head": HEAD}),
+                            ({"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "FAILURE"}]}}}, {**base, "red_told": HEAD}),
+                            ({"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "CANCELLED"}]}}}, base),
+                            ({"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "TIMED_OUT"}]}}}, base)]:
+            self.cfg.update({"pr": {}, "reviews": [], "gh_rc": 0, "ont_rc": 0, **patch}); self._save(); self._set_items([item]); self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0)}); self.assertTrue(self._items()[0].get("asked"), patch)
+        for fail_k in ("gh_rc", "ont_rc"):
+            self.cfg.update({"pr": {}, "reviews": [], "gh_rc": 0, "ont_rc": 0, fail_k: 1}); self._save(); self._set_items([base])
+            self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0)}); self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1300)}); self.assertTrue(self._items()[0].get("asked"), fail_k)
+    def test_13_default_start_sets_nonempty_session(self):
+        env = {k: v for k, v in os.environ.items() if k != "LEAD_SESSION"}; env.update({"PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_REPO": "o/r"})
+        self.assertEqual(subprocess.run([sys.executable, str(LOOP), "start", "--dir", str(self.task)], cwd=self.task, env=env, text=True, capture_output=True, timeout=30).returncode, 0)
+        sd = self._calls("systemd-run")[0]["argv"]; self.assertIn("LEAD_SESSION=lead-loop", sd); self.assertIn("LEAD_REPO=o/r", sd)
+        self.log.unlink(); self._put("a", "STATUS: green\n#10\n"); self.cfg["reviews"] = [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "accept"}]; self._save()
+        self._set_items([{"key": "a", "kind": "work", "pr": "10", "model": "m", "author": "google", "repo": "o/r"}])
+        self._run(LOOP, ["pass"], {"LEAD_SESSION": ""}); req = next(c for c in self._calls("ap") if c["argv"][:2] == ["merge", "request"]); self.assertEqual(json.loads(req["extra"])["session"], "lead-loop")
+    def test_14_concurrent_answer_survives_pass(self):
+        self._put("a", "STATUS: green\n#10\n"); self.cfg["reviews"] = [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(self.task / "r.md")}]
+        self.cfg["add_hook"] = [sys.executable, str(LOOP), "answer", "a", "--drop", "--dir", str(self.task)]; self._save()
+        self._set_items([{"key": "a", "kind": "work", "pr": "10", "model": "m", "author": "google", "repo": "o/r"}]); self._run(LOOP, ["pass"]); it = self._items()[0]
+        self.assertEqual(it.get("done"), "dropped"); self.assertNotIn("order", it)
+        self.cfg["add_hook"] = [sys.executable, str(LOOP), "answer", "a", "Lead order", "--dir", str(self.task)]; self._save()
+        self._set_items([{"key": "a", "kind": "work", "pr": "10", "model": "m", "author": "google", "repo": "o/r"}]); self._run(LOOP, ["pass"]); self.assertEqual(self._items()[0].get("order"), "Lead order")
+        self.log.unlink(); self.cfg.update({"reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "accept"}], "add_hook": [sys.executable, str(LOOP), "answer", "a", "--drop", "--dir", str(self.task)]}); self._save()
+        self._set_items([{"key": "a", "kind": "work", "pr": "10", "model": "m", "author": "google", "repo": "o/r"}]); self._run(LOOP, ["pass"])
+        self.assertEqual(self._items()[0].get("done"), "dropped"); self.assertFalse(any(c["argv"][:2] == ["merge", "request"] for c in self._calls("ap")))
+        self._set_items([{"key": "t", "kind": "text", "done": "text", "asked": "ready"}]); self._run(LOOP, ["answer", "t", "More"]); it = self._items()[0]; self.assertEqual(it.get("order"), "More"); self.assertNotIn("done", it)
 if __name__ == "__main__": unittest.main()
