@@ -12,5 +12,5 @@ Corpus construct to `ont-sql` construct, in the order a decision reaches them. H
 | Function | `"kind": "sql"` (one read-only `SELECT`) or `"program"` | differs: no general DSL | the `sql_*` functions | fn.md#R23, fn.md#R30 |
 | View | `views` rendered by `ont render` | same | document views | render.md#R1 |
 | Security | `grants`: `principal`, `role`, `read`, `derive`, `actions`, `functions` | differs: names types, not properties | grants of `work` | schema-language.md#R28 |
-| Tested change | `ont schema plan`, `ont scenario` (directory store only, not PostgreSQL), `migrations` | same | each schema change | schema-plan.md#R1; scenario.md#R1 |
+| Tested change | `ont schema plan`; `ontology/try` on a copy of the live data; `ont scenario` (directory store only); `migrations` | same | each schema change | schema-plan.md#R1; scenario.md#R1 |
 | Automation, webhook, writeback | Not in the engine: data plus `ap orchestrate` | absent | a rule that lifts a hold | action.md#R8 |

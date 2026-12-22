@@ -9,8 +9,8 @@ Do not write model names or schemas into this gate by hand, and do not edit the 
 | Work | External review | Check that must pass |
 | --- | --- | --- |
 | Whole-host, orchestration or delivery design | Required | `ap intent check-design --strict <path>`, then `mark_design_reviewed` |
-| Schema, engine, security or policy | Required | `ci/check-ontology-pr.py` and `ci/check-schema-criteria.py` |
-| Skills or `AGENTS.md` | Required | `ci/check-content.py` and `ci/check-ontology-pr.py` |
+| Schema, engine, security or policy | Required | `ci/check-schema-criteria.py`; for the schema also `ci/check-ontology-pr.py`, with the table of `ontology/try` in the pull request |
+| Skills or `AGENTS.md` | Required | `ci/check-content.py` |
 | Medium or low risk | Optional | `ap check` |
 
 The first stage writes the design with `ap-adhoc-run --runtime agy --task design`. The second stage reviews it with `ap-adhoc-run --runtime auto --task review --author-sidecar <stage 1 sidecar> --target-artifact <design>`. Both also need `--trace-id`, `--prompt-file` and `--out`; see `ap-adhoc-run --help`.
