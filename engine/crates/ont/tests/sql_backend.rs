@@ -718,3 +718,104 @@ fn marker_refuses_academy_domain_or_schema_on_corpus_before_connecting() {
     }
     assert_eq!(mock.connections(), 0);
 }
+
+// spec: specs/ont/store-pg.md#R37
+// spec: specs/ont/store-pg.md#R40
+#[test]
+fn scenario_on_pg_requires_scratch_marker() {
+    let t = T::new();
+    let mock = Mock::new(&t, true);
+    let step = json!({"fn":"nope"});
+    let file = t.schema_file();
+
+    // Non-boolean scratch values and scratch on a sqlite marker are rejected before connecting.
+    for bad in [
+        br#"{"backend":"sqlite","scratch":true}"#.to_vec(),
+        {
+            let mut m = t.pg_marker();
+            m["scratch"] = json!("true");
+            serde_json::to_vec(&m).unwrap()
+        },
+        {
+            let mut m = t.pg_marker();
+            m["scratch"] = json!(1);
+            serde_json::to_vec(&m).unwrap()
+        },
+        {
+            let mut m = t.pg_marker();
+            m["scratch"] = Value::Null;
+            serde_json::to_vec(&m).unwrap()
+        },
+    ] {
+        t.mark(&bad);
+        let out = t.run(&["scenario"], &json!({"domain":"work","steps":[step]}));
+        let answer = answer_of(&out);
+        assert_eq!(answer["code"], "backend_marker_invalid", "{answer}");
+        assert_eq!(answer["detail"], "/scratch", "{answer}");
+    }
+    assert_eq!(mock.connections(), 0);
+
+    // Explicit `"scratch": false` stays valid for reads, but refuses scenario before any lock.
+    let mut non_scratch = t.pg_marker();
+    non_scratch["scratch"] = json!(false);
+    t.mark(&serde_json::to_vec(&non_scratch).unwrap());
+    let described = t.run(&["describe"], &json!({}));
+    assert_eq!(
+        described.code, 0,
+        "{} {}",
+        described.stdout, described.stderr
+    );
+    let after_describe = mock.sqls().len();
+    let out = t.run(&["scenario"], &json!({"domain":"work","steps":[step]}));
+    assert_eq!(out.code, 1, "{} {}", out.stdout, out.stderr);
+    assert!(out.stderr.starts_with("store_failure@"), "{}", out.stderr);
+
+    // `"scratch": true` with a candidate schema still refuses before any lock or file write.
+    let mut scratch = t.pg_marker();
+    scratch["scratch"] = json!(true);
+    t.mark(&serde_json::to_vec(&scratch).unwrap());
+    let before = listing(&t.dir());
+    let out = t.run(
+        &["scenario"],
+        &json!({"domain":"work","schema":file,"steps":[step]}),
+    );
+    assert_eq!(out.code, 1, "{} {}", out.stdout, out.stderr);
+    assert!(out.stderr.starts_with("store_failure@"), "{}", out.stderr);
+    assert_eq!(listing(&t.dir()), before);
+    for sql in &mock.sqls()[after_describe..] {
+        assert!(
+            sql == "SET search_path = ''"
+                || sql == "SELECT current_database()"
+                || sql.contains("schema_installs ORDER BY version DESC"),
+            "unexpected statement on refused scenario: {sql}"
+        );
+    }
+
+    // `"scratch": true` without a candidate schema runs through `store.trial` and rolls back.
+    let out = t.run(&["scenario"], &json!({"domain":"work","steps":[step]}));
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    let answer = answer_of(&out);
+    assert_eq!(answer["status"], "ok", "{answer}");
+    assert_eq!(answer["domain"], "work", "{answer}");
+    assert_eq!(answer["candidate"], false, "{answer}");
+    assert_eq!(answer["rolled_back"], true, "{answer}");
+    assert_eq!(answer["steps"][0]["outcome"], "refused", "{answer}");
+    assert_eq!(
+        answer["steps"][0]["refusal"]["code"], "unknown_function",
+        "{answer}"
+    );
+    assert_eq!(listing(&t.dir()), before);
+    let sqls = mock.sqls();
+    assert!(
+        sqls.iter()
+            .any(|s| s == "BEGIN ISOLATION LEVEL READ COMMITTED"),
+        "{sqls:#?}"
+    );
+    assert!(
+        sqls.iter()
+            .any(|s| s == "LOCK TABLE \"work_pg\".schema_installs IN EXCLUSIVE MODE"),
+        "{sqls:#?}"
+    );
+    assert!(sqls.iter().any(|s| s == "SAVEPOINT ont_step"), "{sqls:#?}");
+    assert!(sqls.iter().any(|s| s == "ROLLBACK"), "{sqls:#?}");
+}

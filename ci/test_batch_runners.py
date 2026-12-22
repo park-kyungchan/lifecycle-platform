@@ -2866,6 +2866,22 @@ class TestBatchInputScan(unittest.TestCase):
         self.assertEqual(reads["count"], 1)
         self.assertEqual(out["requests_sha256"], expected_sha)
 
+    def test_api_credit_readme_h3_matches_key_file_checks(self):
+        readme = (ROOT / "host" / "deployments" / "api-credit" / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("specs/ap/api.md", readme)
+        h3 = next((line for line in readme.splitlines() if line.startswith("- **H3.**")), "")
+        self.assertTrue(h3)
+        for phrase in (
+            "regular file",
+            "not a link",
+            "no group or other access",
+            "1 to 256 printable ASCII characters without spaces",
+            "at most one final newline",
+            "read_key_file",
+            "scripts/ap-batch-claude",
+        ):
+            self.assertIn(phrase, h3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,14 +27,15 @@ pub(crate) const FREEZE_FLAG: &str = "freeze.json";
 pub(crate) const SCHEMA_FREEZE_FLAG: &str = "schema-freeze.json";
 /// The bytes a marker or freeze flag holds at most (R36).
 pub(crate) const MARKER_MAX: u64 = 4096;
-/// The members of a marker naming PostgreSQL, each required (R37).
-const PG_MEMBERS: [&str; 6] = [
+/// The members of a marker naming PostgreSQL; all but `scratch` are required (R37).
+const PG_MEMBERS: [&str; 7] = [
     "backend",
     "socket_dir",
     "port",
     "database",
     "user",
     "domains",
+    "scratch",
 ];
 /// The members of one domain of the marker, each required (R37).
 const DOMAIN_MEMBERS: [&str; 2] = ["name", "pg_schema"];
@@ -43,6 +44,7 @@ const DOMAIN_MEMBERS: [&str; 2] = ["name", "pg_schema"];
 pub(crate) struct Store {
     dir: PathBuf,
     backend: Backend,
+    scratch: bool,
 }
 
 /// The backend a store directory serves its domains from. One is opened a
@@ -60,7 +62,7 @@ impl Store {
     pub(crate) fn open(dir: &Path) -> Result<Store, Failure> {
         match marker(dir)? {
             Marker::Sqlite => map_open(ont_sql::Store::open(dir), dir).map(Store::from_sql),
-            Marker::Pg(canonical, config) => Store::open_pg(canonical, *config),
+            Marker::Pg(canonical, config, scratch) => Store::open_pg(canonical, *config, scratch),
         }
     }
 
@@ -72,16 +74,17 @@ impl Store {
             Marker::Sqlite => {
                 map_open(ont_sql::Store::open_read_only(dir), dir).map(Store::from_sql)
             }
-            Marker::Pg(canonical, config) => Store::open_pg(canonical, *config),
+            Marker::Pg(canonical, config, scratch) => Store::open_pg(canonical, *config, scratch),
         }
     }
 
     #[track_caller]
-    fn open_pg(dir: PathBuf, config: PgStoreConfig) -> Result<Store, Failure> {
+    fn open_pg(dir: PathBuf, config: PgStoreConfig, scratch: bool) -> Result<Store, Failure> {
         let pg = PgStore::open(config).map_err(sql_err)?;
         Ok(Store {
             dir,
             backend: Backend::Pg(pg),
+            scratch,
         })
     }
 
@@ -91,6 +94,7 @@ impl Store {
         Store {
             dir: store.dir().to_path_buf(),
             backend: Backend::Sql(store),
+            scratch: false,
         }
     }
 
@@ -140,12 +144,29 @@ impl Store {
     }
 
     /// A command that writes files of the directory beside the domain files
-    /// (`ont backup`, `ont scenario`) runs on SQLite only: on PostgreSQL it
-    /// answers `store_failure` before any effect (`specs/ont/store-pg.md` R29, R40).
+    /// (`ont backup`, or `ont scenario` with a candidate schema) runs on SQLite
+    /// only: on PostgreSQL it answers `store_failure` before any effect
+    /// (`specs/ont/store-pg.md` R29, R40).
     #[track_caller]
     pub(crate) fn files_only(&self) -> Result<(), Failure> {
         match &self.backend {
             Backend::Sql(_) => Ok(()),
+            Backend::Pg(_) => Err(sql_err(ont_sql::Refusal {
+                code: "store_failure",
+                violations: Vec::new(),
+            })),
+        }
+    }
+
+    /// A scenario without a candidate schema runs on SQLite, or on a PostgreSQL
+    /// store whose marker sets `"scratch": true` (`specs/ont/store-pg.md` R37,
+    /// R40); any other PostgreSQL store answers `store_failure` before the
+    /// first write lock.
+    #[track_caller]
+    pub(crate) fn scenario_allowed(&self, has_candidate_schema: bool) -> Result<(), Failure> {
+        match &self.backend {
+            Backend::Sql(_) => Ok(()),
+            Backend::Pg(_) if !has_candidate_schema && self.scratch => Ok(()),
             Backend::Pg(_) => Err(sql_err(ont_sql::Refusal {
                 code: "store_failure",
                 violations: Vec::new(),
@@ -495,8 +516,9 @@ impl DomainWrite for Write<'_> {
 enum Marker {
     /// No marker, or one naming SQLite: the directory's SQLite files.
     Sqlite,
-    /// The canonical directory and the PostgreSQL store the marker names.
-    Pg(PathBuf, Box<PgStoreConfig>),
+    /// The canonical directory, the PostgreSQL store the marker names, and
+    /// whether the marker marks it as scratch.
+    Pg(PathBuf, Box<PgStoreConfig>, bool),
 }
 
 /// The marker of `dir`, read once (R36): none is SQLite and leaves the
@@ -524,7 +546,7 @@ fn marker(dir: &Path) -> Result<Marker, Failure> {
     }
     match parse_marker(&bytes)? {
         None => Ok(Marker::Sqlite),
-        Some(config) => Ok(Marker::Pg(canonical, Box::new(config))),
+        Some((config, scratch)) => Ok(Marker::Pg(canonical, Box::new(config), scratch)),
     }
 }
 
@@ -731,6 +753,7 @@ enum Json {
     Array(Vec<Json>),
     String(String),
     Integer(u64),
+    Bool(bool),
     Other,
 }
 
@@ -771,8 +794,8 @@ impl<'de> Deserialize<'de> for Json {
             fn visit_f64<E>(self, _: f64) -> Result<Json, E> {
                 Ok(Json::Other)
             }
-            fn visit_bool<E>(self, _: bool) -> Result<Json, E> {
-                Ok(Json::Other)
+            fn visit_bool<E>(self, v: bool) -> Result<Json, E> {
+                Ok(Json::Bool(v))
             }
             fn visit_unit<E>(self) -> Result<Json, E> {
                 Ok(Json::Other)
@@ -817,8 +840,8 @@ fn name_member(m: &BTreeMap<&str, &Json>, at: &str, name: &str) -> Result<String
 }
 
 /// The store a marker names (R37): none for `{"backend":"sqlite"}`, the
-/// PostgreSQL store of the marker's members otherwise.
-fn parse_marker(bytes: &[u8]) -> Result<Option<PgStoreConfig>, Failure> {
+/// PostgreSQL store and scratch flag of the marker's members otherwise.
+fn parse_marker(bytes: &[u8]) -> Result<Option<(PgStoreConfig, bool)>, Failure> {
     let Ok(top) = serde_json::from_slice::<Json>(bytes) else {
         return Err(invalid("", "one JSON object"));
     };
@@ -836,6 +859,11 @@ fn parse_marker(bytes: &[u8]) -> Result<Option<PgStoreConfig>, Failure> {
         Some(Json::String(s)) if s == "postgresql" => {}
         _ => return Err(invalid("/backend", "\"sqlite\" or \"postgresql\"")),
     }
+    let scratch = match m.get("scratch") {
+        None => false,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => return Err(invalid("/scratch", "a boolean")),
+    };
     let socket_dir = match m.get("socket_dir") {
         Some(Json::String(s)) if s.starts_with('/') && s.len() <= 255 && !s.contains('\0') => {
             s.clone()
@@ -887,6 +915,6 @@ fn parse_marker(bytes: &[u8]) -> Result<Option<PgStoreConfig>, Failure> {
     }
     let wire = PgConfig::new(&socket_dir, port, &user, &database);
     PgStoreConfig::with_domains(wire, domains)
-        .map(Some)
+        .map(|cfg| Some((cfg, scratch)))
         .map_err(|_| invalid("/domains", "a non-empty array of domains"))
 }
