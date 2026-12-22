@@ -163,11 +163,6 @@ Verify the served release vector check read-only:
 python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-storage-check | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["backend"], d["vectors"])'
 ```
 
-## Rollback window
-
-- **0–48 h after cutover** (schema kept frozen): export PostgreSQL back to SQLite at one snapshot, verify digests, and remove `/var/lib/ontology-platform/ont/v2/backend.json`.
-- **>48 h after cutover**: restore from the latest verified `ap-pg` dump (target `<=15 min` RPO once the 15-minute dump timer and tiered retention are installed).
-
 ## Undo
 
 ```sh

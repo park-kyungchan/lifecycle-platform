@@ -1885,14 +1885,6 @@ fn ingest_pass(
     observed
 }
 
-/// Offline check for `credit_pool` objects expiring within 5 days with `remaining_pct >= 20`.
-pub fn credit_expiry(
-    pools: &[super::credit_expiry::CreditPoolReading],
-    now: u64,
-) -> Vec<super::credit_expiry::CreditExpiryAlert> {
-    super::credit_expiry::detect_expiring_pools(pools, now)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
