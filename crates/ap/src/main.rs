@@ -66,7 +66,7 @@ const VERBS: [(&str, &str, &str); 19] = [
     ),
     (
         "measure",
-        "measure sessions [--since <YYYY-MM-DD>] [--accounts <dir>]... [--work-root <dir>] [--platforms-root <dir>] [--stage-dir <dir>]... [--prices <file>] [--store <path>], or ap measure routing [--day <YYYY-MM-DD>] [--store <path>], or ap measure catalog [--since <YYYY-MM-DD>] [--records <dir>]... [--store <path>]",
+        "measure sessions [--since <YYYY-MM-DD>] [--accounts <dir>]... [--work-root <dir>] [--platforms-root <dir>] [--stage-dir <dir>]... [--prices <file>] [--store <path>], or ap measure routing [--day <YYYY-MM-DD>] [--store <path>]",
         "Measures",
     ),
     (
