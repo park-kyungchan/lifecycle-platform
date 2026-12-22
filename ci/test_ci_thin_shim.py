@@ -80,8 +80,8 @@ CANONICAL_ONTOLOGY_GATES_13_LINES = (
     "exit 1",
     "fi",
     'if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then',
-    'if ! git fetch --no-tags --depth=1 origin "$base_sha" >&2; then',
-    'echo "base_sha_unreadable@.github/workflows/rust.yml: failed to fetch $base_sha" >&2',
+    'if ! git fetch -q --no-tags --depth=1 origin "$base_sha"; then',
+    'echo "base_sha_unreadable@.github/workflows/rust.yml: no commit $base_sha in the checkout" >&2',
     "exit 1",
     "fi",
     "fi",
@@ -256,7 +256,8 @@ def _validate_thin_shim_step(
         raise AssertionError(f"{job_name}: unknown ./check mode {mode!r}")
 
     if job_name == "lint":
-        if mode not in ("lint", "content") or flags != ():
+        # The light lane runs its Python steps as four processes, as the job `python` does by default.
+        if (mode, flags) not in (("lint", ()), ("content", ("--jobs", "4"))):
             raise AssertionError(f"{job_name}: disallowed ./check invocation: {cmd!r}")
         expected_if = (
             "needs.scope.outputs.run_rust == 'false'"

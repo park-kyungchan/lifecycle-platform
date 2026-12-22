@@ -77,6 +77,8 @@ struct F {
     describe_page: usize,
     /// The path of the host's policy file, read from `files`; none by default.
     policy: Option<String>,
+    /// An object a pause puts into the store: what changes while a wait sleeps.
+    later: Option<(&'static str, &'static str, Value)>,
 }
 impl F {
     fn empty() -> Self {
@@ -102,6 +104,7 @@ impl F {
             fn_refusals: BTreeMap::new(),
             describe_page: usize::MAX,
             policy: None,
+            later: None,
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -429,7 +432,11 @@ impl System for F {
             None => Err(std::io::ErrorKind::NotFound.into()),
         }
     }
-    fn pause(&mut self, _: std::time::Duration) {}
+    fn pause(&mut self, _: std::time::Duration) {
+        if let Some((kind, key, fields)) = self.later.take() {
+            self.put(kind, key, fields);
+        }
+    }
     fn policy_file(&self) -> Option<std::path::PathBuf> {
         self.policy.as_ref().map(std::path::PathBuf::from)
     }
@@ -1574,7 +1581,7 @@ fn r15_a_unit_is_printed_with_its_page_reviews_runs_holds_and_blockers() {
         "2026-11-17T03:00:00Z",
         json!({"subject": oid("unit", "u-dep")}),
     );
-    let v = run(&mut f, &key("u-dep"));
+    let v = run(&mut f, &Call::KeyFull("u-dep".into()));
     // Every property of the page whole, unchanged.
     assert_eq!(v["objective"], "A page | with \\ pipes\nand two lines.");
     assert_eq!(v["interface"], "line one\nline two");
@@ -1608,7 +1615,7 @@ fn r15_a_unit_is_printed_with_its_page_reviews_runs_holds_and_blockers() {
 fn r16_reviews_and_runs_come_through_views_then_get_and_a_cut_view_is_unqualified() {
     let mut f = fixture();
     f.put("review", "rv-1", json!({"kind": "page", "unit": oid("unit", "u-run"), "head": "h", "status": "closed", "started_at": "2026-11-17T09:00:00Z"}));
-    run(&mut f, &key("u-run"));
+    run(&mut f, &Call::KeyFull("u-run".into()));
     let seen: Vec<(String, String)> = f
         .calls
         .iter()
@@ -1636,7 +1643,7 @@ fn r16_reviews_and_runs_come_through_views_then_get_and_a_cut_view_is_unqualifie
             && ["review", "run"].contains(&c.1["object_type"].as_str().unwrap()))
     );
     f.truncated = true;
-    let e = refusal(&mut f, &key("u-run"));
+    let e = refusal(&mut f, &Call::KeyFull("u-run".into()));
     assert_eq!(
         (e.code, e.field.as_str()),
         ("store_answer_unqualified", "reviews_of_unit")
@@ -1644,7 +1651,7 @@ fn r16_reviews_and_runs_come_through_views_then_get_and_a_cut_view_is_unqualifie
     // A key the view lists and the store does not have is unreadable, not skipped.
     let mut f = fixture();
     f.ghost = Some("rv-ghost".into());
-    let e = refusal(&mut f, &key("u-run"));
+    let e = refusal(&mut f, &Call::KeyFull("u-run".into()));
     assert_eq!(
         (e.code, e.field.as_str()),
         ("store_answer_unreadable", "review")
@@ -1652,9 +1659,16 @@ fn r16_reviews_and_runs_come_through_views_then_get_and_a_cut_view_is_unqualifie
     // A view answer whose rows are not the count it states is unreadable too.
     let mut f = fixture();
     f.skew = true;
+    for call in [Call::KeyFull("u-run".into()), Call::Key("u-run".into())] {
+        assert_eq!(refusal(&mut f, &call).code, "store_answer_unreadable");
+    }
+    // The short answer refuses a listed review the store does not have, as the full one does.
+    let mut f = fixture();
+    f.ghost = Some("rv-ghost".into());
+    let e = refusal(&mut f, &Call::Key("u-run".into()));
     assert_eq!(
-        refusal(&mut f, &key("u-run")).code,
-        "store_answer_unreadable"
+        (e.code, e.field.as_str()),
+        ("store_answer_unreadable", "review")
     );
 }
 
@@ -1827,8 +1841,8 @@ fn r18_the_text_of_a_key_is_every_member_with_its_texts_whole() {
     let mut f = fixture();
     f.put("unit", "u-page", json!({"lane": "objective", "class": "plain", "state": "ready", "objective": "A page | with \\ pipes\n\nand blank line.",
         "interface": "one line", "intent": oid("intent", "alpha-report"), "write_set": ["a/**", "b"], "note": "x\u{7}y"}));
-    let v = run(&mut f, &key("u-page"));
-    let text = text_of(&key("u-page"), &v);
+    let v = run(&mut f, &Call::KeyFull("u-page".into()));
+    let text = text_of(&Call::KeyFull("u-page".into()), &v);
     assert!(
         text.contains("objective:\n  A page | with \\ pipes\n  \n  and blank line.\n"),
         "{text}"
@@ -1845,8 +1859,8 @@ fn r18_the_text_of_a_key_is_every_member_with_its_texts_whole() {
         "u-big",
         json!({"lane": "objective", "class": "plain", "state": "ready", "objective": big}),
     );
-    let v = run(&mut f, &key("u-big"));
-    assert!(text_of(&key("u-big"), &v).contains(&format!("objective: {big}\n")));
+    let v = run(&mut f, &Call::KeyFull("u-big".into()));
+    assert!(text_of(&Call::KeyFull("u-big".into()), &v).contains(&format!("objective: {big}\n")));
     let v = run(&mut f, &key("alpha-report"));
     let text = text_of(&key("alpha-report"), &v);
     assert!(text.contains("c1 holds.") && text.contains("u-merged") && text.contains("h-intent"));
@@ -6224,4 +6238,301 @@ fn sql_brief_marks_any_non_ok_or_silent_service_degraded() {
     assert_eq!(rows[0]["service_degraded"], true);
     assert_eq!(rows[1]["service"], "ap-watch.service");
     assert_eq!(rows[1]["service_degraded"], true);
+}
+
+fn merged(f: &mut F, key: &str, repository: &str, pr: u64, queued: &str, more: Value) {
+    let mut fields = json!({"repository": repository, "pull_request": pr, "queued_at": queued,
+        "status": "closed", "outcome": "landed", "check_conclusion": "success", "merged_commit": "c1",
+        "closed_at": "2026-11-17T11:00:00Z"});
+    for (k, v) in more.as_object().unwrap() {
+        fields[k] = v.clone();
+    }
+    f.put("merge", key, fields);
+}
+fn wait_pr(pr: u64, repository: Option<&str>, installed: bool) -> Call {
+    Call::WaitPr {
+        pull_request: pr,
+        repository: repository.map(str::to_owned),
+        installed,
+        timeout: 0,
+    }
+}
+
+// spec: specs/ap/status.md#R61
+#[test]
+fn r61_a_wait_on_a_pull_request_that_ended_answers_at_once() {
+    let mut f = fixture();
+    let at = "2026-11-17T10:00:00Z";
+    merged(&mut f, "m-1", "o/platform", 7, at, json!({}));
+    let v = run(&mut f, &wait_pr(7, None, false));
+    assert_eq!(v["reason"], "landed");
+    assert_eq!(
+        (
+            &v["merged_commit"],
+            &v["check"],
+            &v["outcome"],
+            &v["installed_at"]
+        ),
+        (
+            &json!("c1"),
+            &json!("success"),
+            &json!("landed"),
+            &Value::Null
+        )
+    );
+    assert!(f.names() == ["search"] && v.to_string().len() < 2048);
+    // With `--installed` a landed merge is not the end.
+    let v = run(&mut f, &wait_pr(7, Some("platform"), true));
+    assert_eq!(
+        (&v["reason"], &v["status"]),
+        (&json!("timeout"), &json!("closed"))
+    );
+    merged(
+        &mut f,
+        "m-1",
+        "o/platform",
+        7,
+        at,
+        json!({"installed_at": "2026-11-17T11:05:00Z"}),
+    );
+    let v = run(&mut f, &wait_pr(7, Some("o/platform"), false));
+    assert_eq!(
+        (&v["reason"], &v["installed_at"]),
+        (&json!("installed"), &json!("2026-11-17T11:05:00Z"))
+    );
+    // The newest request of the pull request is the one that counts: a refusal, then queued again.
+    merged(
+        &mut f,
+        "m-2",
+        "o/platform",
+        8,
+        at,
+        json!({"outcome": "check_failed", "detail": "rust"}),
+    );
+    let v = run(&mut f, &wait_pr(8, None, false));
+    assert_eq!(
+        (&v["reason"], &v["outcome"]),
+        (&json!("refused"), &json!("check_failed"))
+    );
+    merged(
+        &mut f,
+        "m-3",
+        "o/platform",
+        8,
+        "2026-11-17T10:30:00Z",
+        json!({"status": "queued", "outcome": "none"}),
+    );
+    let v = run(&mut f, &wait_pr(8, None, false));
+    assert_eq!(
+        (&v["reason"], &v["merge"]),
+        (&json!("timeout"), &json!("m-3"))
+    );
+}
+
+// spec: specs/ap/status.md#R61
+#[test]
+fn r61_the_wait_on_a_pull_request_sees_it_land_and_refuses_what_it_cannot_name() {
+    let mut f = fixture();
+    let at = "2026-11-17T10:00:00Z";
+    merged(
+        &mut f,
+        "m-1",
+        "o/a",
+        7,
+        at,
+        json!({"status": "started", "outcome": "none"}),
+    );
+    f.later = Some((
+        "merge",
+        "m-1",
+        json!({"repository": "o/a", "pull_request": 7, "queued_at": at,
+        "status": "closed", "outcome": "landed", "merged_commit": "c9"}),
+    ));
+    let call = Call::WaitPr {
+        pull_request: 7,
+        repository: None,
+        installed: false,
+        timeout: 60,
+    };
+    let v = run(&mut f, &call);
+    assert_eq!(
+        (&v["reason"], &v["merged_commit"]),
+        (&json!("landed"), &json!("c9"))
+    );
+    merged(&mut f, "m-2", "o/b", 7, at, json!({}));
+    let e = refusal(&mut f, &wait_pr(7, None, false));
+    assert_eq!((e.code, e.field.as_str()), ("ambiguous_repository", "repo"));
+    assert_eq!(run(&mut f, &wait_pr(7, Some("b"), false))["merge"], "m-2");
+    let e = refusal(&mut f, &wait_pr(99, None, false));
+    assert_eq!((e.code, e.field.as_str()), ("unknown_pull_request", "pr"));
+}
+
+// spec: specs/ap/status.md#R61
+#[test]
+fn r61_the_form_is_a_wait_with_a_pull_request_and_no_intent() {
+    for ok in [
+        vec!["--wait", "--pr", "7"],
+        vec![
+            "--wait",
+            "--pr",
+            "7",
+            "--repo",
+            "o/a",
+            "--installed",
+            "--timeout",
+            "60",
+            "--store",
+            "/s",
+        ],
+        vec!["--pr", "7", "--wait"],
+    ] {
+        assert!(
+            matches!(
+                args(&ok).unwrap().call,
+                Call::WaitPr {
+                    pull_request: 7,
+                    ..
+                }
+            ),
+            "{ok:?}"
+        );
+    }
+    for bad in [
+        vec!["--wait"],
+        vec!["--pr", "7"],
+        vec!["--wait", "walk", "--pr", "7"],
+        vec!["--wait", "walk", "--repo", "a"],
+        vec!["--wait", "walk", "--installed"],
+        vec!["--wait", "--pr", "0"],
+        vec!["--wait", "--pr", "x"],
+        vec!["--wait", "--pr", "7", "--since-seq", "1"],
+        vec!["--wait", "--pr", "7", "--text"],
+        vec!["--wait", "--pr", "7", "k"],
+        vec!["--full"],
+        vec!["k", "--full", "--requests"],
+    ] {
+        let e = args(&bad).err().unwrap_or_else(|| panic!("{bad:?}"));
+        assert_eq!((e.code, e.field.as_str()), ("usage", "args"), "{bad:?}");
+    }
+}
+
+// spec: specs/ap/status.md#R62
+#[test]
+fn r62_a_unit_is_answered_short_with_its_stop_and_its_last_review() {
+    let mut f = fixture();
+    let detail = "a \"quoted\" line\n".repeat(200);
+    f.put("unit", "u-st", json!({"state": "stopped", "class": "plain", "lane": "objective", "intent": oid("intent", "alpha-report"),
+        "stop_cause": "check_failed", "stop_detail": detail, "objective": "x".repeat(5000)}));
+    for (k, started, closed, verdict) in [
+        (
+            "rv-1",
+            "2026-11-17T08:00:00Z",
+            Some("2026-11-17T09:00:00Z"),
+            "repair",
+        ),
+        (
+            "rv-2",
+            "2026-11-17T07:00:00Z",
+            Some("2026-11-17T10:00:00Z"),
+            "accept",
+        ),
+        ("rv-3", "2026-11-17T11:00:00Z", None, ""),
+    ] {
+        let mut r = json!({"kind": "packet", "unit": oid("unit", "u-st"), "head": "h", "status": "closed",
+            "started_at": started, "report": format!("/r/{k}.md")});
+        if let Some(c) = closed {
+            r["closed_at"] = json!(c);
+            r["verdict"] = json!(verdict);
+        }
+        f.put("review", k, r);
+    }
+    let v = run(&mut f, &key("u-st"));
+    assert_eq!(v["stop_cause"], "check_failed");
+    assert!(
+        v["stop_detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("a \"quoted\" line ")
+    );
+    assert_eq!(v["stop_detail_cut"], true);
+    assert_eq!(
+        (&v["last_review"]["verdict"], &v["last_review"]["report"]),
+        (&json!("accept"), &json!("/r/rv-2.md"))
+    );
+    assert_eq!(v["full"], "ap status u-st --full");
+    assert!(
+        v.get("objective").is_none() && v.to_string().len() < 2048,
+        "{v}"
+    );
+}
+
+fn asked(f: &mut F, key: &str, at: &str, state: &str, to: &str) {
+    f.put("question", key, json!({"state": state, "to": to, "class": "decision", "asked_at": at, "text": "Which\nway? ".repeat(30)}));
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_the_brief_names_first_what_waits_for_the_owner_oldest_first() {
+    let mut f = fixture();
+    let plain = brief(&mut f, "alpha-report");
+    asked(&mut f, "q-new", "2026-11-17T09:00:00Z", "open", "user");
+    asked(&mut f, "q-old", "2026-11-10T09:00:00Z", "open", "user");
+    asked(
+        &mut f,
+        "q-lead",
+        "2026-11-01T09:00:00Z",
+        "open",
+        "design_lead",
+    );
+    asked(&mut f, "q-done", "2026-11-01T09:00:00Z", "answered", "user");
+    let lines = brief(&mut f, "alpha-report");
+    assert!(
+        lines[0].starts_with("owner 7d q-old decision: Which way? "),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with("owner 3h q-new decision: "),
+        "{}",
+        lines[1]
+    );
+    assert!(lines.iter().all(|l| l.len() < 120));
+    assert_eq!(lines[2], "");
+    assert_eq!(lines[3..], plain[..]);
+    // Without an open intent of the directory the owner's waits still come.
+    let lines = brief_of(&mut f, &Call::Open(Some("/nowhere".into())));
+    assert_eq!(
+        (lines.len(), lines[3].as_str()),
+        (4, "status no open intent of /nowhere")
+    );
+    // Past five, the rest are counted.
+    for n in 0..6 {
+        asked(
+            &mut f,
+            &format!("q-{n}"),
+            "2026-11-16T09:00:00Z",
+            "open",
+            "user",
+        );
+    }
+    let lines = brief(&mut f, "alpha-report");
+    assert_eq!(lines[5], "owner (+3 more)");
+}
+
+// spec: specs/ap/status.md#R63
+#[test]
+fn r63_the_brief_of_a_directory_stays_under_two_kilobytes() {
+    let mut f = fixture();
+    for n in 0..20 {
+        intent(
+            &mut f,
+            &format!("many-{n:02}"),
+            "confirmed",
+            json!({"directory": "/w/many"}),
+        );
+    }
+    let lines = brief_of(&mut f, &Call::Open(Some("/w/many".into())));
+    let bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+    assert!(bytes <= 2048, "{bytes}");
+    assert!(lines.last().unwrap().starts_with("status (+"), "{lines:?}");
 }

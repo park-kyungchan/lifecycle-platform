@@ -1,4 +1,4 @@
-"""Hermetic unit and security tests for Wave 19B (attestation, auto-prune, downgrade guard, R38)."""
+"""Hermetic unit and security tests for Wave 19B (attestation, upload metadata, downgrade guard, R38)."""
 from __future__ import annotations
 
 import base64
@@ -157,154 +157,13 @@ class TestWave19BAttestRecv(unittest.TestCase):
         self.assertEqual(ctx2.exception.code, "wildcard_keyid")
 
 
-# spec: specs/ap/archive.md#R51
-class TestWave19BAutoPrune(unittest.TestCase):
+class TestWave19BArchive(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
-        self.state = self.root / "state"
-        self.state.mkdir(mode=0o700)
-        self.prot = self.root / "protected-worktrees.json"
-        self.prot_dir = self.root / "protected-wt"
-        self.prot_dir.mkdir()
-        self.prot.write_text(json.dumps({
-            "schema_version": 1,
-            "source_hold": "test",
-            "updated_at": "2026-12-20T00:00:00Z",
-            "paths": [str(self.prot_dir)],
-        }), encoding="utf-8")
-        self.old_env = dict(os.environ)
-        os.environ["AP_PROTECTED_WORKTREES"] = str(self.prot)
-        self.mod = _load_script("ap-disk-auto-prune")
-        self.ap_arch = _load_script("ap-archive")
-        self.denylist = self.mod.ap_storage_denylist.build_protected_state(manifest_path=str(self.prot))
 
     def tearDown(self):
-        os.environ.clear()
-        os.environ.update(self.old_env)
         self.tmp.cleanup()
-
-    # spec: specs/ap/archive.md#R51
-    def test_kill_sentinel_halts_before_store(self):
-        sent = self.root / "auto-prune.kill"
-        sent.write_text("", encoding="utf-8")
-        called = []
-        self.mod._ONT_FN = lambda *a, **k: (called.append(a) or (0, {}))
-        summary, rc = self.mod.run(mode="dry_run", state_dir_override=str(self.state), kill_sentinel=str(sent))
-        self.assertEqual(rc, 2)
-        self.assertEqual(summary["skipped_reasons"].get("kill_switch_active"), 1)
-        self.assertEqual(called, [])
-
-    def test_legacy_parity_vs_state_divergent(self):
-        log_leg = {"id": "a1", "class": "evals-gt7d", "state": "verified", "md5": "d" * 32, "remote_bytes": 10, "sha256": "a" * 64}
-        pg_leg = {"archive_class": "evals-gt7d", "state": "verified", "md5": "d" * 32, "remote_bytes": 10, "sha256": "a" * 64}
-        ok, missing, code = self.mod.check_parity_with_legacy(log_leg, pg_leg)
-        self.assertTrue(ok)
-        self.assertIsNone(code)
-        self.assertEqual(set(missing), {"ciphertext_sha256", "recipient_keyid", "pipeline_digest"})
-
-        pg_bad = dict(pg_leg, md5="f" * 32)
-        ok2, _m2, code2 = self.mod.check_parity_with_legacy(log_leg, pg_bad)
-        self.assertFalse(ok2)
-        self.assertEqual(code2, "state_divergent")
-
-        # V2 attestation upgrades PG17 from verified -> restorable with attestation_id (allowed!).
-        pg_att = dict(pg_leg, state="restorable", attestation_id="att-v2-1")
-        ok3, _m3, code3 = self.mod.check_parity_with_legacy(log_leg, pg_att)
-        self.assertTrue(ok3)
-        self.assertIsNone(code3)
-
-    def test_search_all_reads_head_and_loader_loads_ap_archive(self):
-        ap_mod = self.mod._load_ap_archive_module()
-        self.assertTrue(hasattr(ap_mod, "parse_openpgp_ciphertext"))
-        self.mod._ONT_FN = lambda args, body: (0, {
-            "status": "ok",
-            "result": {
-                "objects": [{
-                    "id": {"object_type": "offload_archive", "namespace": {}, "native_key": "a1"},
-                    "title": "evals-gt7d",
-                    "head": {"revision": "rev-42", "fields": {"state": {"value": "verified"}}},
-                }],
-                "continuation": None,
-            },
-        })
-        rows = self.mod._search_all("offload_archive")
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["state"], "verified")
-        self.assertEqual(rows[0]["_revision"], "rev-42")
-
-    def test_denylist_blocks_forged_manifest_targeting_protected_dir(self):
-        target = self.prot_dir / "precious.txt"
-        target.write_text("keep me", encoding="utf-8")
-        st = os.stat(target)
-        row = {
-            "path": str(target).lstrip("/"),
-            "size": st.st_size,
-            "mtime_ns": st.st_mtime_ns,
-            "ctime_ns": st.st_ctime_ns,
-            "st_ino": st.st_ino,
-            "sha256": hashlib.sha256(b"keep me").hexdigest(),
-        }
-        ok, code = self.mod._unlink_verified_file(row["path"], row, True, self.denylist)
-        self.assertFalse(ok)
-        self.assertTrue(code.startswith("protected:"), code)
-        self.assertTrue(target.exists())
-
-    def test_v1_full_sha256_detects_same_mtime_content_swap(self):
-        f = self.root / "data.bin"
-        f.write_bytes(b"aaaa")
-        st = os.stat(f)
-        # Lie about sha256 while keeping size/mtime_ns/ctime_ns/st_ino identical.
-        row = {
-            "path": str(f).lstrip("/"),
-            "size": st.st_size,
-            "mtime_ns": st.st_mtime_ns,
-            "ctime_ns": st.st_ctime_ns,
-            "st_ino": st.st_ino,
-            "sha256": hashlib.sha256(b"bbbb").hexdigest(),
-        }
-        ok, code = self.mod._unlink_verified_file(row["path"], row, True, self.denylist)
-        self.assertFalse(ok)
-        self.assertEqual(code, "kept_changed")
-        self.assertTrue(f.exists())
-
-    def test_legacy_manifest_without_ino_forces_sha256_check(self):
-        f = self.root / "legacy.bin"
-        f.write_bytes(b"xxxx")
-        st = os.stat(f)
-        row = {
-            "path": str(f).lstrip("/"),
-            "size": st.st_size,
-            "mtime_ns": st.st_mtime_ns,
-            "sha256": hashlib.sha256(b"yyyy").hexdigest(),
-        }
-        # Even when require_full_sha256=False, missing st_ino/ctime_ns forces sha256!
-        ok, code = self.mod._unlink_verified_file(row["path"], row, False, self.denylist)
-        self.assertFalse(ok)
-        self.assertEqual(code, "kept_changed")
-        self.assertTrue(f.exists())
-
-    def test_unlink_verified_file_deletes_clean_file_ignoring_own_ffd(self):
-        # R7: use scratch AP_ARCHIVE_PROC so non-root CI runners never hit EACCES on /proc/<root-pid>/fd.
-        proc_dir = self.root / "proc"
-        (proc_dir / str(os.getpid()) / "fd").mkdir(parents=True)
-        os.environ["AP_ARCHIVE_PROC"] = str(proc_dir)
-        f = self.root / "clean.bin"
-        payload = b"clean-bytes-123"
-        f.write_bytes(payload)
-        st = os.stat(f)
-        row = {
-            "path": str(f).lstrip("/"),
-            "size": st.st_size,
-            "mtime_ns": st.st_mtime_ns,
-            "ctime_ns": st.st_ctime_ns,
-            "st_ino": st.st_ino,
-            "sha256": hashlib.sha256(payload).hexdigest(),
-        }
-        ok, code = self.mod._unlink_verified_file(row["path"], row, True, self.denylist)
-        self.assertTrue(ok, code)
-        self.assertEqual(code, "deleted")
-        self.assertFalse(f.exists())
 
     def test_ap_archive_forwards_wave19a_tee_metadata_params(self):
         rec = {
@@ -319,30 +178,14 @@ class TestWave19BAutoPrune(unittest.TestCase):
             "recipient_keyid": "0123456789ABCDEF",
             "pipeline_digest": "c" * 64,
         }
-        params = self.ap_arch.archive_params_from_rec(rec)
+        params = _load_script("ap-archive").archive_params_from_rec(rec)
         self.assertEqual(params.get("ciphertext_sha256"), "b" * 64)
         self.assertEqual(params.get("recipient_keyid"), "0123456789ABCDEF")
         self.assertEqual(params.get("pipeline_digest"), "c" * 64)
 
-    def test_wildcard_keyid_and_tag9_sed_refused_in_remote_stream(self):
-        # Construct old-format tag 9 SED packet header (0xA4 = 10100100 -> tag 9)
-        tag9 = bytes([0xA4, 0x05]) + b"hello"
-        self.mod._RCLONE_STREAM_FN = lambda _obj: tag9
-        ok, code, _ = self.mod.verify_remote_ciphertext_epipe_safe("r:obj", None, len(tag9), ["0123456789ABCDEF"], self.ap_arch)
-        self.assertFalse(ok)
-        self.assertEqual(code, "unsafe_packet_type")
-
-        # v3 PKESK with wildcard keyid 0000000000000000 + tag 18 SEIPD
-        pkesk_body = bytes([3]) + (b"\x00" * 8) + bytes([1, 0, 1])
-        pkt = bytes([0xC1, len(pkesk_body)]) + pkesk_body + bytes([0xD2, 0x04, 1, 0, 0, 0])
-        self.mod._RCLONE_STREAM_FN = lambda _obj: pkt
-        ok2, code2, _ = self.mod.verify_remote_ciphertext_epipe_safe("r:obj", None, len(pkt), ["0123456789ABCDEF"], self.ap_arch)
-        self.assertFalse(ok2)
-        self.assertEqual(code2, "wildcard_keyid")
-
     def test_r38_zero_remote_delete_across_wave19_scripts(self):
         bad_re = re.compile(r"\brclone\s+(delete|deletefile|purge|moveto|rmdir)\b")
-        for fname in ("ap-archive", "ap-disk-archive-hook", "ap-disk-auto-prune", "ap-attest-recv", "ap-archive-pc-verify", "ap-local-hygiene"):
+        for fname in ("ap-archive", "ap-disk-archive-hook", "ap-attest-recv", "ap-archive-pc-verify"):
             text = (SCRIPTS / fname).read_text(encoding="utf-8")
             self.assertIsNone(bad_re.search(text), f"R38 violation in {fname}")
 

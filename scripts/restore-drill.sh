@@ -12,9 +12,8 @@
 #   3. row counts of heads, history, and action_log are readable,
 #   4. compares SHA-256 and row counts with the newest local plain backup when one exists,
 #   5. when the store's archive directory (backup.json member `archive`; absent, /var/lib/agent-platform/store-archive
-#      for the default store and none for another) holds an archived row: reads one row back with
-#      `ap-store-archive --read` (scripts/ap-store-archive, beside this script, or AP_STORE_ARCHIVE_BIN) and compares
-#      it with the line of its file; a row it cannot read back fails the drill (archive_read_failed).
+#      for the default store and none for another) holds an archived row: reads one row back from the newest
+#      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed).
 # Cleans up /dev/shm, then records one eval_run (suite backup-restore-drill, effort deterministic)
 # through `ont action apply` (action record_eval_run, role from ONT_ROLE, default measure).
 #
@@ -32,7 +31,6 @@ shm_base=${AP_DRILL_SHM_BASE-/dev/shm}
 while [ "${shm_base%/}" != "$shm_base" ]; do shm_base=${shm_base%/}; done
 ont_bin=${ONT_BIN:-ont}
 ont_role=${ONT_ROLE:-measure}
-archive_bin=${AP_STORE_ARCHIVE_BIN:-$(dirname -- "${BASH_SOURCE[0]}")/ap-store-archive}
 pg_container=${AP_PG_CONTAINER:-ap-pg}
 pg_dir=${AP_PG_DIR:-/var/lib/agent-platform/pg}
 ap_pg_cmd=()
@@ -588,13 +586,16 @@ print("1" if d.get("ok") else "0", d.get("code") or "-", d.get("integrity") or "
   fi
 fi
 
-# 6b. Read one archived row back from the store's archive directory (scripts/ap-store-archive --read).
+# 6b. Read one archived row back from the store's archive directory. Its segments are the files
+# <stem>.<table>.jsonl.gz, one JSON row a line; no program writes new ones, and the old ones must stay readable.
+# The newest segment with a row is decompressed whole, so a cut or damaged file fails, and its first row must
+# parse and carry the key of its table.
 archive_json=""
 if [ -z "$fail_code" ] && [ -n "$archive_dir" ]; then
-  if ! archive_json=$(python3 -I - "$archive_dir" "$archive_bin" <<'PY'
-import gzip, json, os, re, subprocess, sys
+  if ! archive_json=$(python3 -I - "$archive_dir" <<'PY'
+import gzip, json, os, re, sys
 
-archive_dir, tool = sys.argv[1], sys.argv[2]
+archive_dir = sys.argv[1]
 KEYS = {"fn_calls": ("seq",), "action_log": ("seq",), "history": ("sequence",), "action_edits": ("action_seq", "ordinal")}
 NAME = re.compile(r"[a-z][a-z0-9_]*-archive-[0-9]{8}T[0-9]{6}Z(?:-[0-9]+)?\.(history|action_log|action_edits|fn_calls)\.jsonl\.gz")
 
@@ -612,20 +613,14 @@ for name in names:
     try:
         with gzip.open(os.path.join(archive_dir, name), "rt", encoding="utf-8") as gz:
             line = gz.readline()
+            for _ in gz:
+                pass
         if not line:
             continue
-        key = ":".join(str(int(json.loads(line)[c])) for c in KEYS[table])
+        row = json.loads(line)
+        key = ":".join(str(int(row[c])) for c in KEYS[table])
     except Exception:
         done(False, "unreadable_file", table)
-    try:
-        proc = subprocess.run(
-            ["python3", "-I", "-B", tool, "--read", f"{table}:{key}", "--out", archive_dir],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, check=False,
-        )
-    except Exception:
-        done(False, "read_failed", table, key)
-    if proc.returncode != 0 or proc.stdout != (line if line.endswith("\n") else line + "\n"):
-        done(False, "read_differs", table, key)
     done(True, "read", table, key)
 done(True, "no_rows")
 PY

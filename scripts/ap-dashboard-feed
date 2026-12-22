@@ -322,7 +322,6 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
     al6_total = int(al6.get("total", 0))
     al1_total = int(al1.get("total", 0))
     elapsed_pct = round((int(al1.get("elapsed_ms_populated", 0)) / al1_total) * 100.0, 1) if al1_total > 0 else 0.0
-    rcr_pct = round((int(al6.get("record_check_run", 0)) / al6_total) * 100.0, 1) if al6_total > 0 else 0.0
 
     sc = pg_data.get("ontology_schema_counts")
     pos_sc = ("object_type_count", "link_type_count", "action_type_count", "function_count")
@@ -437,7 +436,6 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
         },
         "telemetry_blind_spots": {
             "action_log_elapsed_ms_pct": elapsed_pct,
-            "record_check_run_share_6h_pct": rcr_pct,
             "batch_spend_untracked_pct": None,
             "agy_tool_calls_counted_pct": None,
         },

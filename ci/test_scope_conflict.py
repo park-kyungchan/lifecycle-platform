@@ -34,7 +34,7 @@ class ScopeConflictPrecheckTest(unittest.TestCase):
         text, data = _load_workflow()
         self.assertEqual(
             data["permissions"],
-            {"contents": "read", "checks": "read", "pull-requests": "read", "actions": "read"},
+            {"contents": "read", "pull-requests": "read"},
         )
         self.assertIn("concurrency", data)
         self.assertIn("cancel-in-progress", data["concurrency"])

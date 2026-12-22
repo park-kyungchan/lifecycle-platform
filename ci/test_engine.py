@@ -218,7 +218,7 @@ class CiEnginePgJob(unittest.TestCase):
     def test_engine_pg_runs_when_engine_runs_against_a_service_and_never_passes_by_skipping(self):
         pg = "\n".join(self.jobs["engine-pg"])
         engine = "\n".join(self.jobs["engine"])
-        cond = "if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.engine_changed == 'true'"
+        cond = "    if: needs.scope.outputs.engine_changed == 'true'\n"
         self.assertIn(cond, pg)
         self.assertIn(cond, engine)
         self.assertIn("image: pgvector/pgvector:pg17", pg)

@@ -194,14 +194,16 @@ if args[:2] in (["action", "validate"], ["action", "apply"]) and len(args) == 4 
 refused("invalid_request")
 FAKE
 chmod +x "$fake/rclone" "$fake/gpg" "$fake/gpgconf" "$fake/ont"
-# zstd: the real one when the host has it; else (or with TEST_FAKE_ZSTD=1) a fake that takes exactly the two argument
-# lists of the tool, `-q -c` (a line FAKEZSTD, then its input) and `-d -q -c` (the input without that line, else exit 1).
+# zstd: the real one when the host has it; else (or with TEST_FAKE_ZSTD=1) a fake that takes `--version` and the two
+# compression argument lists of the tool, `-q -c` (a line FAKEZSTD, then its input) and `-d -q -c` (the input without
+# that line, else exit 1).
 if [ -n "${TEST_FAKE_ZSTD:-}" ] || ! command -v zstd > /dev/null 2>&1; then
   echo "note: no zstd on this host: a fake zstd stands in"
   cat > "$fake/zstd" <<'FAKE'
 #!/usr/bin/env bash
 export LC_ALL=C
 case "$*" in
+  "--version") echo "*** zstd command line interface 64-bits v1.5.5-fake ***" ;;
   "-q -c") printf 'FAKEZSTD\n'; exec cat ;;
   "-d -q -c") IFS= read -r h; [ "$h" = FAKEZSTD ] || { cat > /dev/null; exit 1; }; exec cat ;;
   *) echo "fake zstd: unexpected: $*" >> "$FAKE_LOG"; exit 9 ;;
@@ -1984,7 +1986,7 @@ reset
 ! grep -q '^FORBIDDEN\|^OVERWRITE\|^fake gpg: bad home\|^fake zstd' "$t/calls-all.log" && [ "$(sed -n 's/^rclone \([a-z]*\) .*/\1/p' "$t/calls-all.log" | sort -u | tr '\n' ' ')" = "cat lsjson rcat " ] \
   && ! grep '^ont ' "$t/calls-all.log" | grep -qv '^ont \(get\|search\|action validate --client [^ ]*\|action apply --client [^ ]*\)$' \
   && ! grep '^action ' "$t/ont-bodies.log" | grep -qv '"action_type":"use_owner_word"' \
-  && ok "no rclone verb but lsjson, rcat and cat, no object overwritten; no ont call but get, search, and action validate and apply of use_owner_word" || bad "forbidden: $(grep '^FORBIDDEN\|^OVERWRITE\|^fake gpg' "$t/calls-all.log") $(grep '^ont ' "$t/calls-all.log" | sort -u)"
+  && ok "no rclone verb but lsjson, rcat and cat, no object overwritten; no ont call but get, search, and action validate and apply of use_owner_word" || bad "forbidden: $(grep '^FORBIDDEN\|^OVERWRITE\|^fake gpg\|^fake zstd' "$t/calls-all.log") $(grep '^ont ' "$t/calls-all.log" | sort -u)"
 ! grep -q SECRET_TOKEN "$t/all-output" "$state/log.jsonl" && ! grep -q 'PUBKEY-ONE\|KEY ' "$t/all-output" && ok "no output and no record holds what gpg or rclone printed, a key or a recipient" || bad "secret printed"
 tree_sums > "$t/tree.after"; cmp -s "$t/tree.before" "$t/tree.after" && ok "no file of the tree is changed or deleted by any run" || bad "tree changed at the end"
 [ -z "$(ls -A "$t/tmp")" ] && [ "$(ls -A "$state" | grep -v '\.manifest\.gz$' | tr '\n' ' ')" = "lock log.jsonl " ] && ok "after every run the state directory holds the lock, the log and manifests only" || bad "state: $(state_files)"
