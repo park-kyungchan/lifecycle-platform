@@ -1181,7 +1181,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
                 {"runtime": "claude", "model": "opus", "effort": "medium"},
                 {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
                 {"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"},
-                {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"}
+                {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"},
+                {"runtime": "claude", "model": "sonnet", "effort": "medium"}
             ]
         })
     );

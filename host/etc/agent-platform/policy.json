@@ -521,6 +521,11 @@
           "runtime": "agy",
           "model": "gemini-helium-medium",
           "effort": "medium"
+        },
+        {
+          "runtime": "claude",
+          "model": "sonnet",
+          "effort": "medium"
         }
       ]
     }
