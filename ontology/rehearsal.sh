@@ -2565,6 +2565,7 @@ merged = lambda pr, ago, outcome, **more: ins_head(db, "merge", "w60-m-%d-%d" % 
 merged(1, 90, "conflict"), merged(1, 60, "landed")
 merged(2, 90, "landed"), merged(2, 60, "failed", detail="pull_request_rule")
 merged(3, 60, "withdrawn"), merged(4, 4 * 86400, "conflict")
+merged(5, 90, "conflict"), ins_head(db, "merge", "w60-m-5-now", {"repository": "o/r", "pull_request": 5, "status": "started", "outcome": "pending", "queued_at": utc()})
 installed = lambda name, ago, outcome, **more: ins_head(db, "install", "w60-i-%s-%d" % (name, ago), dict(
     {"target": oid("installed_artifact", "/bin/" + name), "status": "closed", "outcome": outcome, "started_at": utc(NOW - ago), "closed_at": utc(NOW - ago + 5)}, **more))
 installed("ap", 50, "installed"), installed("ap", 40, "failed", code="pg_ddl_failed")
