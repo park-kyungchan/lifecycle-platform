@@ -16,7 +16,7 @@
 //! snapshot of its domain's file through `ont_sql::run_select`, its answer is
 //! built from the rows by its declared `returns`, and every call after the
 //! find appends one `fn_calls` row; the present core refuses it.
-use crate::action::{DeclaredParameter, check_parameter_values};
+use crate::action::{DeclaredParameter, base_type, check_parameter_values, valid_date};
 use crate::principal::{
     EngineIdentity, GrantView, Principal, RoleResolver, holding_roles, not_granted, role_checked,
 };
@@ -158,8 +158,90 @@ pub(crate) fn check_parameters(
             max_bytes: None,
         })
         .collect();
-    let supplied = req.parameters.clone().unwrap_or_else(|| json!({}));
+    let mut supplied = req.parameters.clone().unwrap_or_else(|| json!({}));
+    for d in &declared {
+        if let Some(value) = supplied.get_mut(d.name)
+            && let Some(first) = first_second(schema, d.ty, value)
+        {
+            *value = first;
+        }
+    }
     check_parameter_values(schema, &declared, &supplied, "describe")
+}
+
+/// A plain date given where a UTC time is declared, as the date's first
+/// second (`specs/ont/fn.md` R45): seconds for a timestamp, the
+/// `...T00:00:00Z` text for a string value type that admits that form and not
+/// the date.
+fn first_second(schema: &Schema, ty: &PropertyType, value: &Value) -> Option<Value> {
+    let date = value.as_str().filter(|s| valid_date(s))?;
+    match base_type(schema, ty)? {
+        ScalarType::Timestamp => Some(json!(epoch_seconds(date)?)),
+        ScalarType::String if matches!(ty, PropertyType::ValueType(_)) => {
+            let time = json!(format!("{date}T00:00:00Z"));
+            (schema.validate_value(ty, value).is_err() && schema.validate_value(ty, &time).is_ok())
+                .then_some(time)
+        }
+        _ => None,
+    }
+}
+
+/// The seconds from 1970 to the start of a valid `YYYY-MM-DD` of 1970 or later.
+fn epoch_seconds(date: &str) -> Option<u64> {
+    let mut parts = date.split('-').map(|p| p.parse::<u64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    // Days from civil, with the year starting in March.
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
+    let day_of_year = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + day_of_year;
+    Some(days.checked_sub(719_468)? * 86_400)
+}
+
+/// The `key=value` arguments of `ont fn NAME` (`specs/ont/fn.md` R44), each
+/// read by its declared type, added to the request's parameters. A function
+/// that is not found, or a name it does not declare, keeps the text, for the
+/// call to refuse.
+pub(crate) fn add_arguments(
+    req: &mut FnRequest,
+    pairs: &[String],
+    dir: &Path,
+) -> Result<(), Failure> {
+    let refuse = |rule| Failure::from(Refusal::input("invalid_request", "/parameters", rule));
+    let mut object = match req.parameters.take() {
+        None => serde_json::Map::new(),
+        Some(Value::Object(object)) => object,
+        Some(_) => return Err(refuse("a JSON object")),
+    };
+    let store = crate::sql::open_read_only(dir)?;
+    let set = store.schema_set();
+    let found = find(set, req).ok();
+    for pair in pairs {
+        let Some((key, text)) = pair.split_once('=') else {
+            return Err(refuse("key=value arguments"));
+        };
+        let base = found.as_ref().and_then(|(domain, def)| {
+            let ty = &def.parameters.get(key)?.ty;
+            let schema = set.schema(domain)?;
+            Some(base_type(schema, ty))
+        });
+        let parsed = match base {
+            // An array, a struct or a reference is written as JSON.
+            Some(None) => serde_json::from_str(text).ok(),
+            Some(Some(ScalarType::Integer | ScalarType::Timestamp)) => {
+                serde_json::from_str::<serde_json::Number>(text)
+                    .ok()
+                    .map(Value::Number)
+            }
+            Some(Some(ScalarType::Boolean)) => text.parse::<bool>().ok().map(Value::Bool),
+            _ => None,
+        };
+        let value = parsed.unwrap_or_else(|| json!(text));
+        if object.insert(key.to_string(), value).is_some() {
+            return Err(refuse("each parameter supplied once"));
+        }
+    }
+    req.parameters = Some(Value::Object(object));
+    Ok(())
 }
 
 /// The refusal of a call by its role and grant in a role-checked domain
@@ -452,15 +534,30 @@ fn pump(
     }
 }
 
-/// The error object of a program's last non-empty standard error line
-/// (`specs/ont/fn.md` R33): a JSON object of at most 4,096 compact bytes
-/// with a string `code`, else none.
+/// The error of a program's last non-empty standard error line
+/// (`specs/ont/fn.md` R33): from a JSON object of at most 4,096 compact bytes,
+/// the strings `code`, `field` and `hint` of it, or of its member `error`;
+/// none without a `code`. Nothing else the program wrote is relayed.
 fn stderr_error(tail: &[u8]) -> Option<Value> {
     let line = tail.split(|b| *b == b'\n').rev().find(|l| !l.is_empty())?;
     let value: Value = serde_json::from_slice(line).ok()?;
-    let ok = value.get("code").is_some_and(Value::is_string)
-        && value.to_string().len() <= STDERR_TAIL_BYTES;
-    ok.then_some(value)
+    if value.to_string().len() > STDERR_TAIL_BYTES {
+        return None;
+    }
+    let error = [Some(&value), value.get("error")]
+        .into_iter()
+        .flatten()
+        .find(|v| v.get("code").is_some_and(Value::is_string))?;
+    let kept: serde_json::Map<String, Value> = ["code", "field", "hint"]
+        .into_iter()
+        .filter_map(|k| {
+            Some((
+                k.to_string(),
+                error.get(k).filter(|v| v.is_string())?.clone(),
+            ))
+        })
+        .collect();
+    Some(Value::Object(kept))
 }
 
 /// Run the function `req` names on the SQL store directory `ctx.store`.

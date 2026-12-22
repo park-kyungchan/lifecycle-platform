@@ -149,7 +149,7 @@ fn refused(answer: &(i32, Value), code: &str) -> Value {
     assert_eq!(*exit, 2, "{body}");
     assert_eq!(body["status"], "refused", "{body}");
     assert_eq!(body["code"], code, "{body}");
-    assert!(body["trust_limit"].is_string(), "{body}");
+    assert!(body.get("trust_limit").is_none(), "{body}");
     body.clone()
 }
 
@@ -1221,7 +1221,7 @@ fn help_lists_the_form_of_fn() {
         .find(|c| c["command"] == "fn")
         .unwrap()
         .clone();
-    assert_eq!(entry["form"], "fn NAME");
+    assert_eq!(entry["form"], "fn NAME [key=value]...");
     assert_eq!(entry["stdin_json"], true);
     let out = ont::run(&["fn".to_string(), "--help".to_string()], &b""[..], 0, 0);
     assert!(out.stdout.contains("fn NAME"), "{}", out.stdout);
@@ -1237,4 +1237,154 @@ fn help_lists_the_form_of_fn() {
         0,
     );
     assert!(out.stdout.contains("invalid_argument"), "{}", out.stdout);
+}
+
+/// A store with one function `typed` that echoes its input, and one `fails`
+/// that writes `line` to standard error.
+fn typed(t: &Temp, line: &str) -> String {
+    let echo = t.program("echo.sh", "cat");
+    let fails = t.program("fails.sh", &format!("echo '{line}' >&2; exit 2"));
+    let entry = |program: &str, parameters: Value| json!({"parameters":parameters,"program":program,"answer_bytes":4096,"timeout_ms":10_000});
+    let mut s = schema(
+        "demo",
+        json!({
+            "typed":entry(&echo,json!({
+                "word":{"type":"string","required":true},
+                "count":{"type":"integer","required":true},
+                "flag":{"type":"boolean","required":false},
+                "since":{"type":{"value_type":"utc_time"},"required":false},
+                "at":{"type":"timestamp","required":false},
+                "day":{"type":"date","required":false},
+                "names":{"type":{"array":"string"},"required":false}
+            })),
+            "fails":entry(&fails,json!({}))
+        }),
+        true,
+    );
+    s["value_types"] = json!({"utc_time":{"base":"string",
+        "pattern":"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"}});
+    install(t, &[s])
+}
+
+#[test]
+fn one_refusal_names_every_bad_parameter() {
+    // spec: specs/ont/action.md#R122
+    let _g = serial();
+    let t = Temp::new();
+    let store = typed(&t, "{}");
+    let answer = call(
+        &store,
+        "typed",
+        json!({"parameters":{"nope":1,"flag":"x","day":"2026-01-02T03:04:05Z"}}),
+    );
+    let body = refused(&answer, "invalid_parameter");
+    assert_eq!(body["field"], "/parameters/nope", "{body}");
+    assert_eq!(body["parameter"], "nope", "{body}");
+    let names = |key: &str, member: &str| -> BTreeSet<String> {
+        body[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p[member].as_str().unwrap().to_string())
+            .collect()
+    };
+    let set = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(
+        names("problems", "parameter"),
+        set(&["nope", "word", "count", "flag", "day"]),
+        "{body}"
+    );
+    assert_eq!(
+        names("parameters", "name"),
+        set(&["word", "count", "flag", "since", "at", "day", "names"])
+    );
+    assert!(
+        body["hint"].as_str().unwrap().contains("not a time"),
+        "{body}"
+    );
+    assert_eq!(body["example"], json!({"word":"example","count":1}));
+    let (code, out) = call(&store, "typed", json!({"parameters":body["example"]}));
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn key_value_arguments_are_typed_by_the_declaration() {
+    // spec: specs/ont/fn.md#R44
+    // spec: specs/ont/fn.md#R45
+    let _g = serial();
+    let t = Temp::new();
+    let store = typed(&t, "{}");
+    let args = [
+        "fn",
+        "typed",
+        "word=12",
+        "count=3",
+        "flag=true",
+        "since=2026-01-02",
+        "at=2026-01-02",
+        "day=2026-01-02",
+        r#"names=["a"]"#,
+    ];
+    let (code, out) = sub(&store, &args, b"");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        out["answer"],
+        json!({"word":"12","count":3,"flag":true,"since":"2026-01-02T00:00:00Z",
+            "at":1_767_312_000,"day":"2026-01-02","names":["a"]})
+    );
+    // Standard input may give other parameters, not the same one twice.
+    let input = br#"{"parameters":{"count":1}}"#;
+    let (code, out) = sub(&store, &["fn", "typed", "word=a"], input);
+    assert_eq!(code, 0, "{out}");
+    refused(
+        &sub(&store, &["fn", "typed", "count=2"], input),
+        "invalid_request",
+    );
+    let body = refused(
+        &sub(&store, &["fn", "typed", "word=a", "count=many"], b""),
+        "invalid_parameter",
+    );
+    assert_eq!(body["parameter"], "count", "{body}");
+}
+
+#[test]
+fn a_program_error_shows_only_code_field_and_hint() {
+    // spec: specs/ont/fn.md#R33
+    let _g = serial();
+    for line in [
+        r#"{"code":"c","field":"/f","hint":"h","detail":"private"}"#,
+        r#"{"error":{"code":"c","field":"/f","hint":"h","detail":"private"},"trace":"private"}"#,
+    ] {
+        let t = Temp::new();
+        let store = typed(&t, line);
+        let body = refused(&call(&store, "fails", json!({})), "function_failed");
+        assert_eq!(body["error"], json!({"code":"c","field":"/f","hint":"h"}));
+    }
+}
+
+#[test]
+fn action_list_answers_one_line_each_unless_asked_for_more() {
+    // spec: specs/ont/action.md#R121
+    let _g = serial();
+    let t = Temp::new();
+    let store = typed(&t, "{}");
+    let list = |args: &[&str]| {
+        let (code, out) = sub(&store, args, b"");
+        assert_eq!(code, 0, "{out}");
+        out["result"]["actions"].clone()
+    };
+    assert_eq!(
+        list(&["action", "list"]),
+        json!([{"domain":"demo","name":"create_note","description":null}])
+    );
+    for args in [
+        &["action", "list", "create_note"][..],
+        &["action", "list", "--full"][..],
+    ] {
+        assert_eq!(list(args)[0]["parameters"][0]["name"], "label");
+    }
+    refused(
+        &sub(&store, &["action", "list", "nope"], b""),
+        "unknown_action",
+    );
 }

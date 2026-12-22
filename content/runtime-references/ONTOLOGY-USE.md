@@ -33,7 +33,7 @@ Full Id: `{"object_type","namespace":{"instance":"vps://palantirkc","account":"r
 ## 4. Lead writes
 
 - `ap request` (`specs/ap/request.md`); `ap intent` JSON `op: draft|clarify|amend|answer|note|lead|design|assume|confirm|criterion|close|retire|end_delegation` (`specs/ap/intent.md`; pre-check via `ap intent check-design <abs-path>`, structural only); `ap unit` (`specs/ap/unit.md`, `specs/ap/unit-run.md`).
-- `ont action apply --client <cli>` (`action validate` dry-run, `request_id`, `"role":"lead"`, `agent`, `session`); list live schemas via `ont action list <<< '{"domain":"work"}'`:
+- `ont action apply --client <cli>` (`action validate` dry-run, `request_id`, `"role":"lead"`, `agent`, `session`); list live schemas via `ont action list [NAME|--full] <<< '{"domain":"work"}'`:
   - Findings: `open_finding`, `see_finding_again`, `close_finding`, `reopen_finding`, `dismiss_finding`, `plan_finding_as_intent`, `plan_finding_as_unit`.
   - Holds/words/principles: `set_hold`, `lift_hold` (`hold_lift` word), `grant_owner_word`, `use_owner_word`, `revoke_owner_word`, `record_principle`, `amend_principle`, `retire_principle`, `set_intent_principles`.
   - Hosts/merges: `declare_host`, `declare_trunk`, `request_merge`, `withdraw_merge`, `start_merge`, `permit_landing`, `close_merge`, `refuse_merge`, `sync_trunk`, `mark_merge_installed`.

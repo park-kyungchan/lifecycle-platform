@@ -178,7 +178,11 @@ fn list_validate_apply_and_failed_criterion_writes_nothing() {
     // spec: specs/ont/action.md#R3
     // spec: specs/ont/action.md#R4
     let t = setup();
-    let (code, ans) = run_store(&t, &["action", "list"], &json!({"op":"list_actions"}));
+    let (code, ans) = run_store(
+        &t,
+        &["action", "list", "--full"],
+        &json!({"op":"list_actions"}),
+    );
     assert_eq!(code, 0, "{ans}");
     let names: Vec<&str> = ans["result"]["actions"]
         .as_array()
@@ -2050,7 +2054,11 @@ fn installed_schema_with_parameter_named_actor_still_opens() {
     assert_eq!(code, 0, "{ans}");
     install_bytes(&t, &bytes);
     // The store opens and the action is listed.
-    let (code, ans) = run_store(&t, &["action", "list"], &json!({"op":"list_actions"}));
+    let (code, ans) = run_store(
+        &t,
+        &["action", "list", "--full"],
+        &json!({"op":"list_actions"}),
+    );
     assert_eq!(code, 0, "{ans}");
     assert!(ans.to_string().contains("note_by_seat"), "{ans}");
     let (code, seat) = apply(

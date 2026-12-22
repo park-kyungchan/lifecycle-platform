@@ -172,7 +172,7 @@ fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {
             "Use 0 to 2 distinct declared properties from the available list (or {property, bucket: day|month})."
         }
         "invalid_parameter" => {
-            "Check parameter names and declared types with ont action list or ont describe."
+            "Check parameter names and declared types with ont action list NAME or ont describe."
         }
         "invalid_path" => "Use 1 to 3 forward or reverse link names declared in ont describe.",
         "invalid_request" => "ont help",
