@@ -1079,9 +1079,17 @@ fn causal_resume_verifies_all_three_evidence_kinds_and_rejects_bad_or_noop() {
     assert_eq!(e3.code, "evidence_ref_unverified");
 
     // 4. Valid installed_commit with closed installed object after paused_at succeeds even if
-    //    a later periodic deliver tick wrote deliver/last.json end=current.
+    //    a later periodic deliver tick wrote deliver/last.json end=current. The installed `ap` names a
+    //    source key here, so the commit is the one of the deploy state.
     let mut fake_ok = FakeTruthSystem::new();
-    fake_ok.ap_version = format!("ap 0.1.0 {sha}\n");
+    fake_ok.ap_version = format!("ap 0.1.0 {}\n", "5".repeat(64));
+    fake_ok.files.insert(
+        "/var/lib/agent-platform/deliver/deploy-state.json".to_owned(),
+        serde_json::to_vec(
+            &json!({"state": "committed", "from_commit": "9".repeat(40), "target_commit": sha}),
+        )
+        .unwrap(),
+    );
     fake_ok.files.insert(
         "/var/lib/agent-platform/deliver/last.json".to_owned(),
         serde_json::to_vec(&json!({"end": "current", "tip": sha})).unwrap(),

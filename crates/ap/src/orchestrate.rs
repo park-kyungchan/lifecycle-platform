@@ -8902,21 +8902,6 @@ fn ev_unverified(detail: impl Into<String>) -> OrchestrateError {
     OrchestrateError::new("evidence_ref_unverified", "evidence_ref", detail)
 }
 
-fn parse_ap_version_sha(stdout: &str) -> Option<String> {
-    let first = stdout.lines().next().unwrap_or_default();
-    let words: Vec<&str> = first.split_whitespace().collect();
-    let cand = match words.as_slice() {
-        ["ap", _, k] => Some(*k),
-        ["ap", k] => Some(*k),
-        _ => None,
-    }?;
-    if cand.len() == 40 && cand.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(cand.to_ascii_lowercase())
-    } else {
-        None
-    }
-}
-
 fn verify_finding_evidence(
     sys: &mut impl System,
     store_dir: &Path,
@@ -9059,11 +9044,14 @@ fn verify_installed_commit_evidence(
         return Err(ev_unverified("installed ap --version failed"));
     }
     let stdout = String::from_utf8_lossy(&ver_reply.stdout);
-    let installed_sha = parse_ap_version_sha(&stdout)
-        .ok_or_else(|| ev_unverified("installed ap --version names no 40-hex commit SHA"))?;
+    let installed_sha = crate::deliver::named(&stdout)
+        .and_then(|name| {
+            crate::deliver::delivered(&name, || sys.read(crate::deliver::HOST_STATE).ok())
+        })
+        .ok_or_else(|| ev_unverified("ap --version and the deploy state name no commit"))?;
     if installed_sha != sha {
         return Err(ev_unverified(format!(
-            "installed ap SHA {installed_sha} does not match {sha}"
+            "the delivered commit {installed_sha} does not match {sha}"
         )));
     }
 

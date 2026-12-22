@@ -200,6 +200,14 @@ fn args(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
 }
 
+/// What `git ls-tree` prints for the two paths a build of `source` reads, and the source key of it (R87).
+fn entries(source: &str) -> String {
+    let id = &sha(source.as_bytes())[..40];
+    format!("040000 tree {id}\tcrates/ap/src\n100644 blob {id}\tevals/prices.tsv\n")
+}
+fn source_key(source: &str) -> String {
+    sha(entries(source).as_bytes())
+}
 /// An entry of `deploy/`: its mode, its object type and its bytes.
 type Unit = (&'static str, &'static str, Vec<u8>);
 /// A setup of the fake and the `systemctl` calls it leads to.
@@ -394,6 +402,8 @@ struct W {
     gh_env_keys: Vec<Vec<String>>,
     /// Optional mock for PG DDL capability/check-ddl probes (R80 `pg_ddl` pass member).
     pg_ddl_mock: Option<PgDdlMock>,
+    /// The commits that hold `crates/ap/source-inputs`, each with the source its build reads (R87).
+    inputs: BTreeMap<String, &'static str>,
 }
 
 #[derive(Clone)]
@@ -568,6 +578,7 @@ impl W {
             gh_calls: vec![],
             gh_env_keys: vec![],
             pg_ddl_mock: None,
+            inputs: BTreeMap::new(),
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -1059,6 +1070,9 @@ impl W {
                 }
                 Self::text(true, &lines)
             }
+            ["ls-tree", k, "--", "crates/ap/src", "evals/prices.tsv"] => {
+                Self::text(true, &entries(self.inputs[*k]))
+            }
             ["ls-tree", tip, "--", "deploy/roles.json"] => {
                 assert_eq!(*tip, self.tip());
                 let entry = self.roles_blob.map_or(String::new(), |_| {
@@ -1101,6 +1115,10 @@ impl W {
                 let (commit, path) = spec.split_once(':').unwrap();
                 match path {
                     "content/SHA256SUMS" => Self::text(true, &self.sums(commit)),
+                    "crates/ap/source-inputs" => Self::text(
+                        self.inputs.contains_key(commit),
+                        "crates/ap/src\nevals/prices.tsv\n",
+                    ),
                     "deploy/roles.json" => {
                         Self::text(self.roles_blob.is_some(), self.roles_blob.unwrap_or(""))
                     }
@@ -3258,6 +3276,205 @@ fn d6_clone_that_cannot_answer_refuses() {
     }
 }
 
+// ---- R87 to R89 the source key ------------------------------------------------------------------
+
+impl W {
+    /// One merge c(1) after the installed c(0); a build of c(0) reads `from`, one of c(1) `tip`. The host
+    /// is at c(0) by delivery: the file names the source key and the deploy state names the commit.
+    fn keyed(from: &'static str, tip: &'static str) -> Self {
+        let mut w = Self::with(1);
+        w.inputs = BTreeMap::from([(c(0), from), (c(1), tip)]);
+        w.file = Some(source_key(from));
+        w.bytes = binary(&source_key(from));
+        w.set_state("committed", &other(), &c(0));
+        w.inst.get_mut("ap").unwrap().file = (from != tip).then(|| Some(source_key(tip)));
+        w.inst.get_mut("ap-rollback").unwrap().file = Some(Some(source_key(from)));
+        w
+    }
+    fn set_state(&self, state: &str, from: &str, target: &str) {
+        std::fs::create_dir_all(self.p("state")).unwrap();
+        let ds = json!({"schema": 1, "install_id": "act-earlier", "state": state, "from_commit": from,
+            "target_commit": target});
+        std::fs::write(self.p("state/deploy-state.json"), ds.to_string()).unwrap();
+    }
+    /// The state, the `from` and the target of the deploy state.
+    fn state(&self) -> (String, String, String) {
+        let ds = std::fs::read(self.p("state/deploy-state.json")).unwrap();
+        let ds: Value = serde_json::from_slice(&ds).unwrap();
+        let text = |k: &str| ds[k].as_str().unwrap().to_owned();
+        (text("state"), text("from_commit"), text("target_commit"))
+    }
+    /// The words of each call of `install-ap.sh install`.
+    fn ap_installs(&self) -> Vec<Vec<String>> {
+        let ap = self.p("state/r/scripts/install-ap.sh");
+        let calls = self.calls.iter().filter(|(p, _, _)| p == "bash");
+        calls
+            .filter(|(_, a, _)| a[0] == ap && a[1] == "install")
+            .map(|(_, a, _)| a[2..].to_vec())
+            .collect()
+    }
+    fn called(&self, program: &str) -> bool {
+        self.calls.iter().any(|(p, _, _)| p == program)
+    }
+}
+fn at(state: &str, from: &str, target: &str) -> (String, String, String) {
+    (state.into(), from.into(), target.into())
+}
+
+/// A tip of another source is built under its source key: the call asks for room and the build lock, and
+/// the deploy state names the tip. The next call reads the pair at the tip from both.
+// spec: specs/ap/deliver.md#R87
+// spec: specs/ap/deliver.md#R88
+#[test]
+fn r87_a_changed_source_is_built_under_its_key() {
+    let mut w = W::keyed("one", "two");
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!((&v["from"], &v["to"]), (&json!(c(0)), &json!(c(1))));
+    assert_eq!(w.ap_installs(), [vec![c(1), source_key("two")]]);
+    assert!(w.called("df") && w.called("flock"));
+    assert_eq!(w.state(), at("committed", &c(0), &c(1)));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
+    // The build of a call that failed leaves the file at the key of `from`, which is c(0) again.
+    let mut w = W::keyed("one", "two");
+    let ap = w.inst.get_mut("ap").unwrap();
+    (ap.file, ap.exit, ap.err) = (None, 1, "build_failed@install-ap.sh:151\n".into());
+    let (v, exit) = w.run();
+    assert_eq!(
+        (end(&v), exit),
+        (("failed_restored", "build_failed"), 3),
+        "{v}"
+    );
+    assert_eq!(w.state(), at("rolled_back", &c(0), &c(1)));
+    assert!(!w.launched().contains(&"ap-rollback".to_owned()), "{v}");
+}
+
+/// An unchanged source is installed on a full disk while the build lock is held: no call of `df` or
+/// `flock`, the same file, and the content, the deploy state and the attempt at the tip.
+// spec: specs/ap/deliver.md#R89
+#[test]
+fn r89_an_unchanged_source_needs_no_room_and_no_build_lock() {
+    for same_content in [false, true] {
+        let mut w = W::keyed("one", "one");
+        (w.free, w.build_busy, w.same_content) = (0, true, same_content);
+        let before = w.bytes.clone();
+        let (v, exit) = w.run();
+        assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+        assert_eq!((&v["from"], &v["to"]), (&json!(c(0)), &json!(c(1))));
+        assert!(!w.called("df") && !w.called("flock"), "{:?}", w.calls);
+        // The installer still runs: it applies the accounts of the tip's deploy/.
+        assert_eq!(w.ap_installs(), [vec![c(1), source_key("one")]]);
+        assert_eq!((&w.bytes, w.tree.clone()), (&before, Some(c(1))));
+        assert_eq!(w.state(), at("committed", &c(0), &c(1)));
+        // The next call is current, and a Lead's rollback goes back to the commit before.
+        assert_eq!(end(&w.run().0), ("current", ""));
+        let (v, exit) = rolls(&mut w);
+        assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+        assert_eq!((&v["from"], &v["to"]), (&json!(c(1)), &json!(c(0))));
+        assert_eq!(w.state(), at("committed", &c(1), &c(0)));
+        let (v, _) = w.run();
+        assert_eq!(
+            (end(&v), &v["from"]),
+            (("installed", ""), &json!(c(0))),
+            "{v}"
+        );
+    }
+}
+
+/// Without a build the file names the tip before and after, so an installer that fails decides the end.
+// spec: specs/ap/deliver.md#R89
+#[test]
+fn r89_a_failed_step_without_a_build_is_no_install() {
+    for (name, same_content) in [("ap", false), ("ap", true), ("content", true)] {
+        let mut w = W::keyed("one", "one");
+        w.same_content = same_content;
+        let step = w.inst.get_mut(name).unwrap();
+        (step.exit, step.err) = (1, "sysusers_failed@install-ap.sh:9\n".into());
+        let (v, exit) = w.run();
+        assert_eq!((end(&v).0, exit), ("failed_restored", 3), "{name}: {v}");
+        assert_eq!(v["to"], c(0));
+        assert_eq!(w.state(), at("rolled_back", &c(0), &c(1)));
+        assert_eq!(w.tree, Some(c(0)));
+    }
+}
+
+/// A file that names a source key says which commit it is only through the deploy state: without one, or
+/// with one whose commit has another source or another content, the pair is at no commit.
+// spec: specs/ap/deliver.md#R88
+#[test]
+fn r88_a_source_key_without_its_commit_is_pair_differs() {
+    type Setup = fn(&mut W);
+    let causes: [(&str, Setup); 3] = [
+        ("no state", |w| {
+            std::fs::remove_file(w.p("state/deploy-state.json")).unwrap();
+        }),
+        ("another source", |w| {
+            w.set_state("committed", &other(), &c(1))
+        }),
+        ("another content", |w| w.tree = Some(c(1))),
+    ];
+    for (what, setup) in causes {
+        let mut w = W::keyed("one", "two");
+        setup(&mut w);
+        let (v, exit) = w.run();
+        assert_eq!(
+            (end(&v), exit),
+            (("refused", "pair_differs"), 2),
+            "{what}: {v}"
+        );
+        assert!(w.applies("start_install").is_empty());
+    }
+    // After a rollback by hand a Lead sets the state to `rolled_back`: the pair is at its `from`.
+    let mut w = W::keyed("one", "two");
+    w.set_state("rolled_back", &c(0), &c(1));
+    let (v, _) = w.run();
+    assert_eq!(
+        (end(&v), &v["from"]),
+        (("installed", ""), &json!(c(0))),
+        "{v}"
+    );
+}
+
+/// The undo of the source key: a tip without `crates/ap/source-inputs` is built by its own installer,
+/// which takes the commit alone, and its build names the commit; so is the first install of the key, by a
+/// delivery that knows only commits.
+// spec: specs/ap/deliver.md#R87
+#[test]
+fn r87_a_tip_without_the_list_is_built_under_its_commit() {
+    let mut w = W::keyed("one", "two");
+    w.inputs.remove(&c(1));
+    w.inst.get_mut("ap").unwrap().file = Some(Some(c(1)));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(w.ap_installs(), [vec![c(1)]]);
+    assert!(w.called("df") && w.called("flock"));
+    assert_eq!(w.state(), at("committed", &c(0), &c(1)));
+    // A file that names a commit is built once more, under the key, also for the same source.
+    let mut w = W::keyed("one", "one");
+    (w.file, w.bytes) = (Some(c(0)), binary(&c(0)));
+    w.inst.get_mut("ap").unwrap().file = Some(Some(source_key("one")));
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(w.ap_installs(), [vec![c(1), source_key("one")]]);
+    assert!(w.called("df"));
+}
+
+/// A rollback killed after its installers is closed by the read, and the deploy state follows it.
+// spec: specs/ap/deliver.md#R21
+// spec: specs/ap/deliver.md#R88
+#[test]
+fn r88_a_dead_rollback_at_its_commit_moves_the_deploy_state() {
+    let mut w = W::keyed("one", "two");
+    w.set_state("committed", &other(), &c(1));
+    let id = w.dead_attempt(&c(0), &c(1), &sha(&binary(&source_key("two"))));
+    w.installs[0]["kind"] = json!("rollback");
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["closed"], json!({"install": id, "outcome": "installed"}));
+    assert_eq!(v["from"], c(0));
+}
+
 // ---- D12 a Lead's rollback ---------------------------------------------------------------------
 
 /// The pair at c(2), installed by attempt A (forward, from c(0)) that kept both handles.
@@ -4456,6 +4673,8 @@ fn d10_exact_calls_of_an_install() {
         env_clone(&["rev-parse", "--git-path", "objects"]),
         env_temp(&["merge-base", &c(1), &h(2)]),
         review(2),
+        // The tip lists no inputs of the build, so it has no source key and its build names it (R87).
+        git(&["show", &format!("{tip}:crates/ap/source-inputs")]),
         (
             "df".to_owned(),
             args(&["-BM", "--output=avail", &w.p("state")]),

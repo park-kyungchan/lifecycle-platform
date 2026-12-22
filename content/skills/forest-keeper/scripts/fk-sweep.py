@@ -26,6 +26,7 @@ FREEZE_PATH = Path(os.environ.get("FK_FREEZE_PATH", "/var/lib/ontology-platform/
 ADHOC_DIR = Path(os.environ.get("FK_ADHOC_DIR", f"{STATE_DIR}/runs/adhoc"))
 LEDGER_DIR = Path(os.environ.get("FK_LEDGER_DIR", f"{STATE_DIR}/api"))
 BUILD_LOCK = Path(f"{STATE_DIR}/build.lock")
+DEPLOY_STATE = Path(f"{STATE_DIR}/deliver/deploy-state.json")
 ARCHIVE_LOCK = Path(f"{STATE_DIR}/archive/lock")
 
 REPORT_LIMIT_BYTES = 4096
@@ -391,8 +392,16 @@ def probe_function(name):
     return len(rows), None
 
 
+def delivered_commit(name):
+    """The commit delivery installed: the one ap names, or for a source key the one the deploy state holds."""
+    if len(name) != 64:
+        return name
+    state = json.loads(DEPLOY_STATE.read_text("utf-8"))
+    return state["target_commit" if state["state"] == "committed" else "from_commit"]
+
+
 def probe_parity():
-    """Whether the installed ap was built from origin/main. Unknown (None) when either side cannot be read."""
+    """Whether delivery installed origin/main. Unknown (None) when either side cannot be read."""
     ap_code, version, ap_error = run(["ap", "--version"], 4)
     git_code, head, git_error = run(["git", "-C", str(RD), "rev-parse", "--short", "origin/main"], 4)
     errors = [
@@ -400,7 +409,12 @@ def probe_parity():
         for name, code, out, error in (("ap", ap_code, version, ap_error), ("git", git_code, head, git_error))
         if code or not out
     ]
-    installed = version.split()[-1][:8] if not ap_code and version else ""
+    installed = ""
+    if not ap_code and version:
+        try:
+            installed = delivered_commit(version.split()[-1])[:8]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            errors.append(probe_error("parity:ap", "deploy_state", error))
     return {
         "ap_sha": installed,
         "origin_main": head if not git_code else "",
