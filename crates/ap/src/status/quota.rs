@@ -2393,6 +2393,153 @@ mod tests {
         assert_eq!((host.reads, host.searches), (8, 1));
     }
 
+    // spec: specs/ap/status.md#R60
+    #[test]
+    fn no_call_gives_a_stale_reading_that_is_an_hour_old() {
+        let dir = std::env::temp_dir().join(format!(
+            "ap-usage-hour-test-{}",
+            new_session_id(&Host).unwrap()
+        ));
+        let account = dir.join("account");
+        fs::create_dir_all(&account).unwrap();
+        fs::write(account.join(".credentials.json"), "synthetic").unwrap();
+        let policy = json!({"accounts": {"claude": [account]}});
+        let mut host = Shared {
+            dir: ProbeHome(dir),
+            now: NOW,
+            answer: Ok(10.0),
+            reads: 0,
+            searches: 0,
+        };
+        report_with_store(&mut host, &policy, None);
+        host.answer = Err(1);
+        // A caller every 30 seconds for two hours, so that a failure lands just before the hour.
+        let mut stale = 0;
+        for step in 1..240 {
+            host.now = NOW + step * 30;
+            let row = report_with_store(&mut host, &policy, None)["accounts"][0].clone();
+            if row["status"] == "stale" {
+                stale += 1;
+                assert!(step * 30 < 3_600, "served after {} s: {row}", step * 30);
+            }
+        }
+        assert_eq!(stale, 116);
+        assert!(host.reads < 12, "{} reads", host.reads);
+    }
+
+    /// [`pooled_snapshot`] with the reading of each of `stale` made an hour's part ago.
+    fn stale_snapshot(mut snapshot: Value, stale: &[&str]) -> Value {
+        for row in snapshot["accounts"].as_array_mut().unwrap() {
+            let old = stale.iter().any(|account| row["account"] == *account);
+            row["status"] = json!(if old { "stale" } else { "live" });
+            row["reason"] = json!(old.then_some("rate_limited"));
+            row["read_at"] = json!("2026-12-11T14:10:00Z");
+        }
+        snapshot
+    }
+
+    fn routed(
+        policy: &Value,
+        snapshot: &Value,
+        role: &str,
+        requested: (&str, &str, &[&str]),
+        avoid: &Avoid<'_>,
+    ) -> Result<LiveRoute, Failure> {
+        let requested = SelectedRoute {
+            runtime: requested.0.into(),
+            model: requested.1.into(),
+            effort: "high".into(),
+            accounts: requested.2.iter().map(|a| (*a).to_owned()).collect(),
+        };
+        select_judged_route_with_snapshot(
+            &mut NoProbe,
+            policy,
+            None,
+            role,
+            &requested,
+            None,
+            false,
+            None,
+            avoid,
+            Some(snapshot),
+        )
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn a_strict_cross_family_look_takes_a_stale_account_only_when_no_live_one_has_room() {
+        let mut policy = sample_quota_policy();
+        policy["routing"] = json!({"cross_family": true});
+        let runtimes = ["agy".to_owned()];
+        let google = Avoid {
+            runtimes: &runtimes,
+            family: Some("google"),
+        };
+        let look = |snapshot: &Value| {
+            routed(
+                &policy,
+                snapshot,
+                "reviewer",
+                ("claude", "opus", &["/claude-a"]),
+                &google,
+            )
+        };
+        // Claude reads 95 but stale, Codex 20 and live: the live one is taken although it has less.
+        let codex = look(&stale_snapshot(
+            pooled_snapshot(90.0, 90.0, 20.0, 95.0),
+            &["/claude-a"],
+        ));
+        assert_eq!(codex.unwrap().route.accounts, ["/codex-a"]);
+        // The live one has no room: the stale one is all there is.
+        let claude = look(&stale_snapshot(
+            pooled_snapshot(90.0, 90.0, 5.0, 95.0),
+            &["/claude-a"],
+        ));
+        assert_eq!(claude.unwrap().route.accounts, ["/claude-a"]);
+        // A stale reading without room is no room.
+        let none = look(&stale_snapshot(
+            pooled_snapshot(90.0, 90.0, 5.0, 5.0),
+            &["/claude-a"],
+        ));
+        assert_eq!(none.unwrap_err().code, "cross_family_unavailable");
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn an_author_route_puts_live_accounts_with_room_before_stale_ones() {
+        let policy = sample_quota_policy();
+        let free = Avoid {
+            runtimes: &[],
+            family: None,
+        };
+        let model = "gemini-4-neon-high";
+        let route = |snapshot: &Value| {
+            routed(
+                &policy,
+                snapshot,
+                "implementer",
+                ("agy", model, &["/agy-a", "/agy-b"]),
+                &free,
+            )
+            .unwrap()
+            .route
+        };
+        let mut snapshot = stale_snapshot(pooled_snapshot(90.0, 90.0, 50.0, 50.0), &["/agy-a"]);
+        snapshot["accounts"][1]["windows"][0]["remaining_percent"] = json!(30.0);
+        // /agy-a reads 80 but stale, /agy-b 30 and live.
+        assert_eq!(route(&snapshot).accounts, ["/agy-b", "/agy-a"]);
+        // The live account is spent: the stale one first, and the route is kept.
+        snapshot["accounts"][1]["windows"][0]["remaining_percent"] = json!(1.0);
+        assert_eq!(route(&snapshot).accounts, ["/agy-a", "/agy-b"]);
+        // Both accounts of the route are spent: a live candidate with less room goes before a stale one with more.
+        let spent = |stale: &[&str]| stale_snapshot(pooled_snapshot(1.0, 90.0, 95.0, 20.0), stale);
+        assert_eq!(route(&spent(&["/codex-a"])).accounts, ["/claude-a"]);
+        assert_eq!(
+            route(&spent(&["/codex-a", "/claude-a"])).accounts,
+            ["/codex-a"]
+        );
+    }
+
     // spec: specs/ap/status.md#R57
     #[test]
     fn claude_falls_back_to_single_window_when_windows_object_is_empty() {

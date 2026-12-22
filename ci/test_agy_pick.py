@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PICK = ROOT / "content" / "skills" / "agy-print" / "scripts" / "agy-pick"
 
 
-def answer(homes, quota):
+def answer(homes, quota, stale=()):
     """What `ap status --quota` prints for the shares of `quota`: {"tok-a": {"gemini": [weekly, 5h], "other": [...]}, ...}."""
     def windows(pool, weekly, five):
         percent = lambda share: share * 100 if isinstance(share, (int, float)) and 0 <= share <= 1 else None
@@ -19,7 +19,8 @@ def answer(homes, quota):
     rows = [{"runtime": "claude", "account": "/claude", "status": "live", "read_at": "2039-12-31T00:00:00Z", "windows": []}]
     for name, home in zip("ab", homes):
         q = quota.get("tok-" + name)
-        rows.append({"runtime": "agy", "account": home, "status": "live" if q else "unavailable",
+        rows.append({"runtime": "agy", "account": home, "reason": "live_quota_unavailable" if name in stale else None,
+                     "status": "stale" if name in stale else "live" if q else "unavailable",
                      "read_at": "2039-12-31T00:00:00Z",
                      "windows": windows("Gemini Models", *q["gemini"]) + windows("Claude and GPT models", *q["other"]) if q else []})
     return json.dumps({"accounts": rows})
@@ -42,8 +43,8 @@ class AgyPick(unittest.TestCase):
             ]},
             "accounts": {"agy": self.homes}}))
 
-    def run_pick(self, quota, *args, min_weekly=None, min_5h=None):
-        env = dict(os.environ, AGY_PICK_POLICY=str(self.t / "policy.json"), AGY_PICK_QUOTA=answer(self.homes, quota))
+    def run_pick(self, quota, *args, min_weekly=None, min_5h=None, stale=()):
+        env = dict(os.environ, AGY_PICK_POLICY=str(self.t / "policy.json"), AGY_PICK_QUOTA=answer(self.homes, quota, stale))
         if min_weekly is not None:
             env["AGY_PICK_MIN_WEEKLY"] = str(min_weekly)
         if min_5h is not None:
@@ -157,6 +158,21 @@ class AgyPick(unittest.TestCase):
         self.assertEqual(out["account"], "b")
         self.assertEqual(out["accounts"][0]["error"], "agy_usage_unavailable")
         self.assertEqual((out["accounts"][1]["reading"], out["accounts"][1]["read_at"]), ("live", "2039-12-31T00:00:00Z"))
+
+    def test_a_stale_reading_is_taken_only_when_no_live_account_has_room_and_then_it_is_said(self):
+        room, less, spent = {"gemini": [0.9, 0.9], "other": [1, 1]}, {"gemini": [0.5, 0.5], "other": [1, 1]}, {"gemini": [0, 1], "other": [1, 1]}
+        code, out = self.run_pick({"tok-a": room, "tok-b": less}, "--task", "review", stale=("a",))
+        self.assertEqual((code, out["account"], out["stale"]), (0, "b", False))
+        code, out = self.run_pick({"tok-a": room, "tok-b": spent}, "--task", "review", stale=("a",))
+        self.assertEqual((code, out["account"], out["stale"]), (0, "a", True))
+        self.assertIn("no live account has room", out["reason"])
+        self.assertIn("2039-12-31T00:00:00Z", out["reason"])
+        code, out = self.run_pick({"tok-a": spent, "tok-b": spent}, "--task", "review", stale=("a", "b"))
+        self.assertEqual((code, out["status"]), (3, "exhausted"))
+        # An account the user names is taken, and its stale reading is said.
+        code, out = self.run_pick({"tok-a": room, "tok-b": less}, "--task", "review", "--account", "a", stale=("a",))
+        self.assertEqual((code, out["account"], out["stale"]), (0, "a", True))
+        self.assertIn("stale", out["reason"])
 
     def test_a_disabled_five_hour_window_counts_as_spent_and_a_bad_policy_is_refused(self):
         code, out = self.run_pick({"tok-a": {"gemini": [0.9, "disabled"], "other": [1, 1]},

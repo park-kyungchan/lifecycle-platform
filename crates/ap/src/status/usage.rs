@@ -321,6 +321,33 @@ mod tests {
 
     // spec: specs/ap/status.md#R60
     #[test]
+    fn a_stale_reading_is_read_again_after_an_hour_whatever_the_wait() {
+        let row = json!({"status": "stale", "read_at": at(NOW), "tried_at": at(NOW + 3_540), "failures": 5,
+            "windows": [{"resets_at": at(NOW + 90_000)}]});
+        assert!(!due(Some(&row), NOW + 3_599));
+        assert!(due(Some(&row), NOW + 3_600));
+    }
+
+    // spec: specs/ap/status.md#R60
+    #[test]
+    fn the_pace_starts_again_when_the_window_has_reset_even_if_more_is_used_than_before() {
+        let mut before = row(five_hour(5.0, NOW + 600));
+        pace(&mut before, None, NOW);
+        let mut after = row(five_hour(20.0, NOW + 5 * 3_600));
+        pace(&mut after, Some(&before), NOW + 1_200);
+        assert_eq!(after["windows"][0]["samples"].as_array().unwrap().len(), 1);
+        // A rate so small that the limit lies beyond any time is no limit, not an overflow.
+        let mut slow =
+            row(json!({"window": "other", "remaining_percent": 99.0, "resets_at": null}));
+        pace(&mut slow, None, NOW);
+        let mut next =
+            row(json!({"window": "other", "remaining_percent": 99.0 - 1e-13, "resets_at": null}));
+        pace(&mut next, Some(&slow), NOW + 1_200);
+        assert!(next["windows"][0]["full_at"].is_null());
+    }
+
+    // spec: specs/ap/status.md#R60
+    #[test]
     fn the_pace_says_whether_the_limit_comes_before_the_reset() {
         // One reading only: the average since the window began. 60% in two of five hours is full in 80 minutes.
         let mut first = row(five_hour(60.0, NOW + 3 * 3_600));
@@ -403,5 +430,16 @@ mod tests {
             "claude STALE 50m sign_in_expired: 5h 81/19% 25m ok"
         );
         assert_eq!(lines[6], "codex (119s ago): 7d 100/0% 2h05m SPENT");
+    }
+
+    // spec: specs/ap/status.md#R60
+    #[test]
+    fn the_week_of_one_model_is_named_apart_from_the_account_s_week() {
+        let window = |name: &str| json!({"window": name, "remaining_percent": 90.0, "used_percent_per_hour": 0.0});
+        assert_eq!(window_text(&window("seven_day"), NOW), "7d 10/90% - ok");
+        assert_eq!(
+            window_text(&window("seven_day_sonnet"), NOW),
+            "7d-sonnet 10/90% - ok"
+        );
     }
 }
