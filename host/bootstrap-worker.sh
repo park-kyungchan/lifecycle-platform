@@ -259,7 +259,8 @@ install_wsl() {
 # The settings file of tailscaled with the port and the mode of a second daemon, also where the file
 # had neither line or had them commented out.
 tailscaled_settings() {
-  grep -Ev '^[# ]*(PORT|FLAGS)=' "$1"
+  # sed, not grep: a file with no other line, or none at all, is no failure.
+  [ ! -f "$1" ] || sed -E '/^[# ]*(PORT|FLAGS)=/d' "$1"
   printf 'PORT=%s\nFLAGS=--tun=userspace-networking\n' "$wsl_port"
 }
 

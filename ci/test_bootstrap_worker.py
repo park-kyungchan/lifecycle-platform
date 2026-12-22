@@ -188,6 +188,13 @@ class BootstrapWorker(unittest.TestCase):
         run = self.machine.call('tailscaled_settings "$AP_ROOT/etc/default/tailscaled"')
         self.assertEqual(run.stdout, "OTHER=1\nPORT=41642\nFLAGS=--tun=userspace-networking\n")
 
+    def test_settings_with_no_other_line_or_no_file_do_not_stop_the_install(self):
+        own = "PORT=41642\nFLAGS=--tun=userspace-networking\n"
+        self.machine.put("etc/default/tailscaled", own)
+        for name in ("tailscaled", "absent"):
+            run = self.machine.call(f'set -e; tailscaled_settings "$AP_ROOT/etc/default/{name}"; echo end')
+            self.assertEqual((run.returncode, run.stdout), (0, own + "end\n"), run.stderr)
+
     def test_rustup_init_is_pinned_in_the_script(self):
         self.assertRegex(pin("rustup_init_sha256"), r"^[0-9a-f]{64}$")
         self.assertIn("rustup/archive/$rustup_init/", TEXT)
