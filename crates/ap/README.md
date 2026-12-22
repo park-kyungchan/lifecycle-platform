@@ -252,7 +252,7 @@ A look that the Lead starts (`ap unit review` with `unit`, the claim `lead`) of 
 
 ## The policy check
 
-`ap policy check [<file>]`: `specs/ap/policy.md` R12 to R16. Its reader `writer` reads the member `writer` of the page writer (`specs/ap/unit-write.md` R2, including optional `small`/`large` complexity tiers); `client` reads `store_url` (`specs/ap/policy.md` R19, `specs/ap/client.md`); `routing` reads `routing` (`specs/ap/policy.md` R21); `quota_routing` reads optional `quota_routing` (`specs/ap/policy.md` R22) for zero-token quota-aware dynamic model and account selection across `ap unit write`, `ap unit run` and `ap unit review`.
+`ap policy check [<file>]`: `specs/ap/policy.md` R12 to R16. Its reader `writer` reads the member `writer` of the page writer (`specs/ap/unit-write.md` R2, including optional `small`/`large` complexity tiers); `routing` reads `routing` (`specs/ap/policy.md` R21); `quota_routing` reads optional `quota_routing` (`specs/ap/policy.md` R22) for zero-token quota-aware dynamic model and account selection across `ap unit write`, `ap unit run` and `ap unit review`.
 
 After `merge` come the readers `roles`, `ontology` and `scheduling` (`specs/ap/policy.md` R25): the optional members of the lead roles (`context_window`, `compact_at`, `denied_tools`, `limits`, `effort`, `models`), of the models qualified for a schema decision (`ontology.qualified`) and of the models a Lead starts on (`scheduling.lead_preference`, `claude` or `agy` only), each list of `[cli, model]` pairs held to `models.allowed` and `models.never`. `ap policy guard` (`specs/ap/policy.md` R26) compares the guarded model lists of two policy files (`models.allowed`, `models.never`, `routing.map`, `quota_routing.tiers`, `reviews.models`; and the qualification lists `ontology.qualified`, `roles.<role>.models`): a change needs an owner request (`--request act-rq-...`, with `--verify-store` a current, verified request of the owner's word in the store), and a change of a qualification list also an eval run (`--eval-run`), else `model_list_requires_owner_request` or `qualification_requires_eval_run`, exit 2. The same rule runs in `./check` (`ci/check-policy-model-lists.py --git`, R27), in `host/scripts/install-etc.sh` before a write (R28) and in `ap unit approve` (`specs/ap/unit-run.md` R60), which reads the citations from the unit's page.
 
@@ -277,10 +277,6 @@ After `merge` come the readers `roles`, `ontology` and `scheduling` (`specs/ap/p
 ## Roles
 
 Every apply of `ap` names its role, and the work schema's grants give each role what it applies and calls: `specs/ap/roles.md` (R1 to R6; the claims of each verb are R3, the services' `ONT_ROLE` R4, the roles file R5; its install is `specs/ap/deliver.md` R58 and R59). The steps of the first delivery are in `deploy/README.md`.
-
-## Remote client
-
-`ap status`, `ap request` and `ap intent` talk directly over HTTP/1.1 to `ont serve` when configured with a tailnet `store_url` (`http://<tailnet-ip>:<port>`, IPv4 `100.64.0.0/10` or bracketed IPv6 `[fd7a:115c:a1e0::/48]`, port `1..=65535`) via `AP_STORE_URL` or the policy file's `store_url` member (`specs/ap/client.md`, `specs/ap/policy.md` R19). Explicit `--store <path>` always selects local `ont` subprocess mode; `AP_STORE_URL` takes precedence over policy `store_url`. In remote mode, `ap status` skips reading local VPS delivery and systemd unit files, and VPS-only driver verbs (`ap deliver`, `ap work`, `ap unit ready|run|review|write` without `--store`) refuse `remote_mode_unsupported` (exit 2).
 
 ## Orchestrator
 

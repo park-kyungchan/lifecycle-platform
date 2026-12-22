@@ -2,7 +2,6 @@
 //! Antigravity CLI, in a new Herdr tab, with its model held to the policy's model lists and its
 //! context profile from the policy's `roles` (`specs/ap/program.md` R4 to R10). It starts one new
 //! session and sends no input to any session that is already running.
-use crate::client;
 use crate::host::{Failure, Host, System, error, fail, new_session_id};
 use crate::store;
 use serde_json::{Map, Value, json};
@@ -211,11 +210,7 @@ pub fn profile(policy: &Value, role: &str) -> Result<Profile, Failure> {
 
 /// The wave as the store holds it (R6): absent `unknown_wave`, ended `wave_done`.
 fn wave(s: &mut impl System, store: Option<&str>, key: &str) -> Result<Value, Failure> {
-    let found = match client::resolve(s, store)? {
-        Some(endpoint) => store::get(&mut client::Transport::new(s, endpoint), None, "wave", key),
-        None => store::get(s, store, "wave", key),
-    };
-    let found = store::at(found, "wave")?;
+    let found = store::at(store::get(s, store, "wave", key), "wave")?;
     let w = found.ok_or_else(|| fail("unknown_wave", "wave", json!(key)))?;
     if w["state"] == "done" {
         return Err(fail("wave_done", "wave", json!(key)));
