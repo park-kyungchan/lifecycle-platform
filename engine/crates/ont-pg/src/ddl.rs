@@ -4,7 +4,7 @@
 //! time functions and the grants that leave a reader role the views only,
 //! plus the Wave 10 Track A `hot_fields` `STORAGE PLAIN` projection DDL.
 use ont_core::schema::{Cardinality, PropertyType, ScalarType, Schema, valid_name};
-use ont_sql::Refusal;
+use ont_sql::{PushdownForm, Refusal};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -260,7 +260,12 @@ fn base(schema: &Schema, ty: &PropertyType) -> Option<ScalarType> {
     }
 }
 
-fn indexed(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
+/// Whether the DDL gives `property` a partial expression index over the live
+/// heads of its type (`specs/ont/store-pg.md` R11), and so whether a pushed
+/// condition may compare it. A head of an earlier schema version can hold a
+/// value the expression cannot cast, so a query casts only inside a `CASE` on
+/// the value's `jsonb_typeof` (`specs/ont/read-sql.md` R46).
+pub fn indexed(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
     use ScalarType::{Boolean, Date, Timestamp};
     match ty {
         PropertyType::Scalar(Boolean | Timestamp | Date) | PropertyType::Ref(_) => true,
@@ -281,12 +286,25 @@ fn indexed(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
 /// base, `bigint` for integer and timestamp, 0 or 1 for boolean, `jsonb`
 /// for a reference, an array or a struct.
 pub fn column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String {
-    let text = format!("(fields #>> '{{{property},value}}')");
-    match base(schema, ty) {
+    typed_expr(base(schema, ty), "", property, false)
+}
+
+/// The expression of a property's value cast by `base` (R12), `jsonb` when it
+/// has none, its columns qualified with `prefix` (`""` in DDL, `"hd."` in
+/// runtime queries): the one text the views, the indexes and the pushed
+/// conditions share.
+fn typed_expr(base: Option<ScalarType>, prefix: &str, property: &str, is_hot: bool) -> String {
+    let text = if is_hot {
+        format!("({})", hot_text_base(prefix, property))
+    } else {
+        format!("({prefix}fields #>> '{{{property},value}}')")
+    };
+    match base {
         Some(ScalarType::Integer | ScalarType::Timestamp) => format!("CAST({text} AS bigint)"),
         Some(ScalarType::Boolean) => format!("CAST(CAST({text} AS boolean) AS integer)"),
         Some(_) => format!("({text} COLLATE \"C\")"),
-        None => format!("(fields #> '{{{property},value}}')"),
+        None if is_hot => format!("({})", hot_jsonb_base(prefix, property)),
+        None => format!("({prefix}fields #> '{{{property},value}}')"),
     }
 }
 
@@ -325,24 +343,42 @@ pub(crate) fn ref_nk_expr(prefix: &str, property: &str, is_hot: bool) -> Result<
     }
 }
 
+/// The indexed expression a pushed condition of `form` compares
+/// (`specs/ont/read-sql.md` R46), byte for byte the DDL's but for `prefix`.
+pub(crate) fn pushdown_expr(
+    prefix: &str,
+    property: &str,
+    form: PushdownForm,
+    is_hot: bool,
+) -> Result<String, Refusal> {
+    let base = match form {
+        PushdownForm::Ref => return ref_nk_expr(prefix, property, is_hot),
+        PushdownForm::Text => ScalarType::String,
+        PushdownForm::Integer => ScalarType::Integer,
+        PushdownForm::Boolean => ScalarType::Boolean,
+    };
+    Ok(typed_expr(Some(base), prefix, checked(property)?, is_hot))
+}
+
+/// The JSON type of a property's value (`jsonb_typeof`), null when the head
+/// holds no value of it.
+pub(crate) fn value_type_expr(
+    prefix: &str,
+    property: &str,
+    is_hot: bool,
+) -> Result<String, Refusal> {
+    Ok(format!(
+        "pg_catalog.jsonb_typeof({})",
+        typed_expr(None, prefix, checked(property)?, is_hot)
+    ))
+}
+
 /// The unified view/index expression over `hot_fields` with canonical
 /// fallback to `fields` (Wave 10 Track A §1.2.C). Uses exact R12 typed
 /// wrappers (including `CAST(CAST(... AS boolean) AS integer)` so invalid
 /// boolean text raises identical SQLSTATE `22P02` as legacy `column_expr`).
 pub fn hot_column_expr(schema: &Schema, property: &str, ty: &PropertyType) -> String {
-    match base(schema, ty) {
-        Some(ScalarType::Integer | ScalarType::Timestamp) => {
-            format!("CAST(({}) AS bigint)", hot_text_base("", property))
-        }
-        Some(ScalarType::Boolean) => {
-            format!(
-                "CAST(CAST(({}) AS boolean) AS integer)",
-                hot_text_base("", property)
-            )
-        }
-        Some(_) => format!("(({}) COLLATE \"C\")", hot_text_base("", property)),
-        None => format!("({})", hot_jsonb_base("", property)),
-    }
+    typed_expr(base(schema, ty), "", property, true)
 }
 
 /// Short hex SHA-256 tag helper.
