@@ -1178,7 +1178,7 @@ fn action_list_parameters_criteria_domain_and_unknown_argument() {
             "ont_action_list",
             &arguments,
             &store,
-            &["action", "list"],
+            &["action", "list", "--full"],
             false,
         );
         let answer: Value = serde_json::from_str(&text).unwrap();
@@ -1208,7 +1208,7 @@ fn action_list_parameters_criteria_domain_and_unknown_argument() {
             "ont_action_list",
             &arguments,
             &store,
-            &["action", "list"],
+            &["action", "list", "--full"],
             true,
         );
         let answer: Value = serde_json::from_str(&text).unwrap();

@@ -461,7 +461,7 @@ fn sql_list_validate_apply_and_failed_criterion_writes_nothing() {
     // spec: specs/ont/action-sql.md#R9
     let t = setup();
     // `action list` stays on the present core.
-    let (code, ans) = t.present(&["action", "list"], &json!({"op":"list_actions"}));
+    let (code, ans) = t.present(&["action", "list", "--full"], &json!({"op":"list_actions"}));
     assert_eq!(code, 0, "{ans}");
     let names: Vec<&str> = ans["result"]["actions"]
         .as_array()
@@ -1488,7 +1488,7 @@ fn sql_store_is_taken_by_action_validate_and_apply() {
     );
     assert_eq!(
         options("action list"),
-        json!(["--client", "--door-assertion-fd"])
+        json!(["--client", "--door-assertion-fd", "--full"])
     );
     assert_eq!(options("mcp"), json!(["--client", "--sql-store"]));
     let t = setup();

@@ -209,9 +209,9 @@ const SPECS: &[Spec] = &[
     Spec {
         command: ActionList,
         words: &["action", "list"],
-        files: &[0],
-        form: "action list",
-        options: &["--client", "--door-assertion-fd"],
+        files: &[0, 1],
+        form: "action list [NAME] [--full]",
+        options: &["--client", "--door-assertion-fd", "--full"],
         stdin: true,
         fields: "op?: list_actions|null; domain?: string|null",
         example: "echo '{}' | ont action list",
@@ -260,7 +260,7 @@ const SPECS: &[Spec] = &[
         command: Fn,
         words: &["fn"],
         files: &[1],
-        form: "fn NAME",
+        form: "fn NAME [key=value]...",
         options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
         fields: "parameters?: object (functions in describe); domain?: string",
@@ -408,6 +408,7 @@ pub(crate) const OPTIONS: &[(&str, &str)] = &[
         "nonempty relative PATH without a parent (..) component",
     ),
     ("--markdown", ""),
+    ("--full", ""),
     (
         "--accepted-by",
         "KEY: 1-128 of [A-Za-z0-9._:-], first alphanumeric",
@@ -456,7 +457,11 @@ pub(crate) fn resolve(words: &[String]) -> Result<Command, Refusal> {
         .iter()
         .find(|s| {
             words.starts_with(&s.words.iter().map(|w| w.to_string()).collect::<Vec<_>>())
-                && s.files.contains(&words.len().saturating_sub(s.words.len()))
+                && (s.files.contains(&words.len().saturating_sub(s.words.len()))
+                    // `fn NAME key=value ...` (`specs/ont/fn.md` R44).
+                    || s.command == Fn
+                        && words.len() > 2
+                        && words[2..].iter().all(|w| w.contains('=')))
         })
         .map(|s| s.command)
         .ok_or_else(|| invalid("command", "a command and argument form listed by ont help"))

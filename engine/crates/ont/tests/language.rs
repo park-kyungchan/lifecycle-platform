@@ -133,6 +133,9 @@ impl Temp {
     }
     fn call(&self, mcp: bool, op: &str, input: Value, now: u64) -> Value {
         if !mcp {
+            if op == "list" {
+                return self.cli(&["action", op, "--full"], input, now);
+            }
             return self.cli(&["action", op], input, now);
         }
         self.tool(&format!("ont_action_{op}"), input, now)
@@ -3059,7 +3062,7 @@ fn installed_ambiguous_key_preserves_store_and_allows_repair() {
             json!({"object_type":"record","metrics":["count"]}),
         ),
         (vec!["render"], json!({"view":"records"})),
-        (vec!["action", "list"], json!({})),
+        (vec!["action", "list", "--full"], json!({})),
         (vec!["backup"], json!({})),
     ] {
         let answer = t.cli(&cmd, body, NOW);
