@@ -90,6 +90,21 @@ VALID_MODEL_FAMILIES = ("anthropic", "google", "openai")
 VALID_RUNTIMES = ("agy", "claude", "codex")
 CLAUDE_PICK_TASKS = ("review", "lookup", "check", "design", "arch")
 READ_ONLY_TASKS = ("review", "design", "check", "lookup", "arch")
+AGY_READ_ONLY_SETTINGS = json.dumps(
+    {
+        "allowNonWorkspaceAccess": False,
+        "permissions": {
+            "deny": [
+                "write_file(*)",
+                "command(*)",
+                "mcp(*)",
+                "execute_url(*)",
+                "download_url(*)",
+            ]
+        },
+    },
+    separators=(",", ":"),
+)
 
 # Derived strictly from the canonical model identifiers in /etc/agent-platform/policy.json.
 # Canonical production identifiers ALWAYS take precedence and cannot be relabelled.
@@ -1630,6 +1645,12 @@ def run_attempt(
         if args.output_format == "text":
             agy_effective_format = "stream-json"
             agy_internal_stream_json = True
+        agy_read_only_args = [
+            "--mode",
+            "plan",
+            "--settings",
+            AGY_READ_ONLY_SETTINGS,
+        ]
         cmd = [
             "timeout",
             "-k",
@@ -1638,6 +1659,7 @@ def run_attempt(
             agy_bin,
             "--model",
             model,
+            *agy_read_only_args,
             "--output-format",
             agy_effective_format,
             "--print-timeout",
@@ -1672,6 +1694,7 @@ def run_attempt(
                     agy_bin,
                     "--model",
                     model,
+                    *agy_read_only_args,
                     "--output-format",
                     "text",
                     "--print-timeout",

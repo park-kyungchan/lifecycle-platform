@@ -1104,6 +1104,73 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertEqual(seen_home.read_text(encoding="utf-8"), os.path.realpath(str(low_dir)))
 
+    def test_agy_commands_enforce_read_only_mode_and_deny_settings(self) -> None:
+        argv_log = self.t / "agy-argv.jsonl"
+        spy = self.t / "spy-agy-ro"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['ARGV_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if os.environ.get('FAIL_STREAM_JSON') == '1' and 'stream-json' in sys.argv:\n"
+            "    sys.stderr.write('unknown option: --output-format stream-json\\n')\n"
+            "    sys.exit(2)\n"
+            "sys.stdout.write('ok\\n')\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        prompt = self.t / "ro-prompt.md"
+        prompt.write_text("Read and report.\n", encoding="utf-8")
+
+        def assert_ro_flags(argv: list[str], expected_format: str) -> None:
+            self.assertIn("--mode", argv)
+            self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+            self.assertIn("--settings", argv)
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            self.assertIs(settings.get("allowNonWorkspaceAccess"), False)
+            deny = set(settings.get("permissions", {}).get("deny", []))
+            self.assertTrue(
+                {"write_file(*)", "command(*)", "mcp(*)", "execute_url(*)", "download_url(*)"}.issubset(deny),
+                f"missing deny rules: {deny!r}",
+            )
+            self.assertEqual(argv[argv.index("--output-format") + 1], expected_format)
+
+        for task in ("review", "design", "check", "lookup", "arch", "extract", "debug", "bounded"):
+            with self.subTest(task=task):
+                if argv_log.exists():
+                    argv_log.unlink()
+                r = self._run(
+                    "--trace-id", f"ro-cmd-{task}",
+                    "--runtime", "agy",
+                    "--task", task,
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    env=self._env(AP_ADHOC_AGY_BIN=str(spy), ARGV_LOG=str(argv_log)),
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                calls = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(calls), 1)
+                assert_ro_flags(calls[0], "stream-json")
+
+        # Fallback text command must carry the exact same read-only flags.
+        if argv_log.exists():
+            argv_log.unlink()
+        r_fb = self._run(
+            "--trace-id", "ro-cmd-fallback",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(spy), ARGV_LOG=str(argv_log), FAIL_STREAM_JSON="1"),
+        )
+        self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+        calls = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 2)
+        assert_ro_flags(calls[0], "stream-json")
+        assert_ro_flags(calls[1], "text")
+
 
 if __name__ == "__main__":
     unittest.main()
