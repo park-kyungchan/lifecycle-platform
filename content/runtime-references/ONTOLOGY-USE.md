@@ -26,7 +26,9 @@ The Lead writes with `ap request`, `ap intent`, `ap unit` and `ont action apply 
 - Read `code`, `field`, `rule` and `hint` of a refusal and change what it names. `not_granted` means that your role may not do this, not that something is missing.
 - `ont action validate` checks a call without changing an object, but a refused check still leaves a line in the action log.
 
-Some actions are applied only by hand: `record_principle`, `amend_principle`, `retire_principle` and `set_intent_principles` for the user's standing wishes, where a new one names the request it comes from and retires the one it replaces; `revoke_owner_word` for a word that was recorded wrongly; `plan_finding_as_unit`; `answer_question` and `withdraw_question`; `set_suppression` and `end_suppression` for a pause of a quota pool; `declare_host` and `upsert_repository` for the inventory; `open_wave` and `close_wave`.
+Some actions are applied only by hand: `record_principle`, `amend_principle`, `retire_principle` and `set_intent_principles` for the user's standing wishes, where a new one names the request it comes from and retires the one it replaces; `revoke_owner_word` for a word that was recorded wrongly; `plan_finding_as_unit`; `answer_question` and `withdraw_question`; `set_suppression` and `end_suppression` for a pause of a quota pool; `declare_host` and `upsert_repository` for the inventory; and for archives `import_offload_archive`, `stamp_offload_verified_at`, `auto_prune_offload_archive`, `grant_standing_prune_policy`, `promote_standing_prune_policy` and `revoke_standing_prune_policy`, where every deletion needs the user's word.
+
+The schema still holds actions of the earlier way of orchestrating work: `open_wave`, `take_wave`, `block_wave`, `close_wave`, `upsert_automation_rule`, `start_agent_session` and `transition_agent_session`. Build nothing new on them.
 
 Only the Lead restores a backup of the store, as `deploy/README.md` of `lifecycle-platform` describes. After the engine was installed, reconnect the `ont` MCP server of a running session.
 
