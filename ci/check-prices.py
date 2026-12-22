@@ -78,20 +78,46 @@ def check_prices(
     rates, mismatch_ok, parse_errors = load_prices(prices_path)
     errors.extend(parse_errors)
 
+    def check_model(model: str, label: str) -> None:
+        if model in known_unpriced:
+            return
+        row = rates.get(model)
+        if row is None:
+            errors.append(f"missing price row for {label}: {model}")
+            return
+        if row.get("input", 0.0) <= 0.0:
+            errors.append(f"zero input price for {label}: {model}")
+        if "embedding" not in model and row.get("output", 0.0) <= 0.0:
+            errors.append(f"zero output price for generative {label}: {model}")
+
     for model in allowed:
         for pat in never:
             if fnmatch.fnmatchcase(model, pat):
                 errors.append(f"policy.json models.allowed contains banned model {model!r} (matches {pat!r})")
-        if model in known_unpriced:
-            continue
-        row = rates.get(model)
-        if row is None:
-            errors.append(f"missing price row for allowed model: {model}")
-            continue
-        if row.get("input", 0.0) <= 0.0:
-            errors.append(f"zero input price for allowed model: {model}")
-        if "embedding" not in model and row.get("output", 0.0) <= 0.0:
-            errors.append(f"zero output price for generative allowed model: {model}")
+        check_model(model, "allowed model")
+
+    # Check any other `model` string or `models` list entry in policy.json.
+    def walk_models(node: object, path: str) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if path == ".models" and k in ("allowed", "never"):
+                    continue
+                if (path == ".batch" and k == "vertex") or (path == ".api" and k == "jobs"):
+                    continue
+                child = f"{path}.{k}"
+                if k == "model" and isinstance(v, str):
+                    check_model(v, f"policy.json {child}")
+                elif k == "models" and isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, str):
+                            check_model(item, f"policy.json {child}")
+                else:
+                    walk_models(v, child)
+        elif isinstance(node, list):
+            for i, item in enumerate(node):
+                walk_models(item, f"{path}[{i}]")
+
+    walk_models(policy, "")
 
     # Check batch.vertex.models (<model>@<location>).
     vertex_models = policy.get("batch", {}).get("vertex", {}).get("models", [])

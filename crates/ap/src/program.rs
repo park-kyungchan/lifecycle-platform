@@ -1,7 +1,6 @@
 //! `ap program status`: the program in one read-only call — the live waves by state, the open
 //! questions to the design Lead and to the user, the unrouted requests, the active holds, the credit
 //! pools and the open findings of severity `act` or `urgent` (`specs/ap/program.md` R1 to R3).
-use crate::client;
 use crate::host::{Failure, Host, System, error};
 use crate::store::{self, Found, Seen, at};
 use serde_json::{Value, json};
@@ -123,12 +122,9 @@ fn finding_row((k, f): &Found) -> Value {
         "summary": f["summary"], "subject": subject(&f["subject"]), "last_seen_at": f["last_seen_at"]})
 }
 
-/// The overview (R2): one object, read only, remote mode resolved as `ap status` resolves it.
+/// The overview (R2): one object, read only.
 pub fn status(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
-    match client::resolve(s, store)? {
-        Some(endpoint) => overview(&mut client::Transport::new(s, endpoint), None),
-        None => overview(s, store),
-    }
+    overview(s, store)
 }
 
 fn overview(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {

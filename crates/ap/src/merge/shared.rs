@@ -8,7 +8,6 @@
 use crate::host::{Answer, Examined, Network, System, WayOut};
 use serde_json::Value;
 use std::{
-    ffi::OsString,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
@@ -139,11 +138,5 @@ impl<S: System> System for Shared<'_, S> {
     }
     fn way_out(&self) -> Arc<dyn WayOut> {
         self.port().way_out()
-    }
-    fn store_url_env(&self) -> Option<OsString> {
-        self.port().store_url_env()
-    }
-    fn client_policy_file(&self) -> Option<PathBuf> {
-        self.port().client_policy_file()
     }
 }

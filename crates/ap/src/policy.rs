@@ -14,7 +14,7 @@ use std::{
 };
 
 /// The readers, in the order the check runs them (R12).
-const READERS: [&str; 16] = [
+const READERS: [&str; 15] = [
     "models",
     "quota",
     "units",
@@ -23,7 +23,6 @@ const READERS: [&str; 16] = [
     "work",
     "check",
     "writer",
-    "client",
     "routing",
     "quota_routing",
     "measure",
@@ -1051,7 +1050,6 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
     at("work", work::work(&value).map(drop))?;
     at("check", crate::check::hosts(&value).map(drop))?;
     at("writer", page_write::writer(&value).map(drop))?;
-    at("client", crate::client::config(&value).map(drop))?;
     at("routing", reviewable(&value))?;
     at(
         "quota_routing",

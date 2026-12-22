@@ -312,11 +312,6 @@ pub trait System {
     fn way_out(&self) -> Arc<dyn WayOut> {
         Arc::new(HostWay)
     }
-    /// `AP_STORE_URL` for remote-enabled client verbs (`specs/ap/client.md` R1, R2): none on test
-    /// fakes unless overridden; `Host` reads `std::env::var_os("AP_STORE_URL")`.
-    fn store_url_env(&self) -> Option<OsString> {
-        None
-    }
     /// Whether stateless live CLI quota probes may run concurrently with `std::thread::scope`.
     /// Returning `true` asserts that probing on a fresh `Host` is behaviorally equivalent to
     /// calling `self`; defaults to `false` so `&mut` test fakes and wrappers stay serial.
@@ -326,12 +321,6 @@ pub trait System {
     /// The file that keeps the last usage reading of each account (`specs/ap/status.md` R60): none on test fakes,
     /// so that a fake neither reads nor changes the host's file.
     fn usage_file(&self) -> Option<PathBuf> {
-        None
-    }
-    /// The policy file path for remote client `store_url` resolution (`specs/ap/client.md` R1,
-    /// R3): none on test fakes unless overridden so fakes that set `policy_file()` for other rules
-    /// never trigger client policy reads; `Host` delegates to `self.policy_file()`.
-    fn client_policy_file(&self) -> Option<PathBuf> {
         None
     }
 }
@@ -494,12 +483,6 @@ impl System for Host {
             (None, Some(_)) => None,
             (None, None) => Some(PathBuf::from("/var/lib/agent-platform/usage.json")),
         }
-    }
-    fn store_url_env(&self) -> Option<OsString> {
-        std::env::var_os("AP_STORE_URL")
-    }
-    fn client_policy_file(&self) -> Option<PathBuf> {
-        self.policy_file()
     }
     fn git_hooks(&self) -> Option<PathBuf> {
         Some(PathBuf::from(GIT_HOOKS))

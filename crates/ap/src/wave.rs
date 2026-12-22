@@ -3,7 +3,6 @@
 //! deterministic wave-plan compilation from JSON (`add_unit` as draft, dependency-gated
 //! `ready_unit` via `ap unit ready`, and optional `ap unit write` without a page look for repo
 //! units) under Lead authority (`specs/ap/wave.md`).
-use crate::client;
 use crate::host::{
     Answer, Examined, Failure, Host, LIMIT, Network, System, WayOut, digest, error, fail,
 };
@@ -198,17 +197,6 @@ pub fn brief(s: &mut impl System, store: Option<&str>, wave: &str) -> Result<Val
     if !plain_key(wave) {
         return Err(error("invalid_input", "wave"));
     }
-    let remote = client::resolve(s, store)?;
-    match remote {
-        Some(endpoint) => {
-            let mut transport = client::Transport::new(s, endpoint);
-            brief_inner(&mut transport, None, wave)
-        }
-        None => brief_inner(s, store, wave),
-    }
-}
-
-fn brief_inner(s: &mut impl System, store: Option<&str>, wave: &str) -> Result<Value, Failure> {
     let briefs = at(
         store::function(s, store, "sql_wave_brief", &json!({"wave": wave})),
         "sql_wave_brief",
@@ -293,16 +281,6 @@ pub fn result(s: &mut impl System, store: Option<&str>, wave: &str) -> Result<Va
     if !plain_key(wave) {
         return Err(error("invalid_input", "wave"));
     }
-    match client::resolve(s, store)? {
-        Some(endpoint) => {
-            let mut transport = client::Transport::new(s, endpoint);
-            result_inner(&mut transport, None, wave)
-        }
-        None => result_inner(s, store, wave),
-    }
-}
-
-fn result_inner(s: &mut impl System, store: Option<&str>, wave: &str) -> Result<Value, Failure> {
     let briefs = at(
         store::function(s, store, "sql_wave_brief", &json!({"wave": wave})),
         "sql_wave_brief",
@@ -376,7 +354,7 @@ pub fn result_text(v: &Value) -> String {
 
 /// Enforces VPS Lead authority before any read or write of `ap wave plan` (`specs/ap/wave.md` R3,
 /// `specs/ap/roles.md` R8, R9).
-fn guard_lead(s: &impl System, store: Option<&str>) -> Result<(), Failure> {
+fn guard_lead(s: &impl System) -> Result<(), Failure> {
     if let Some(role) = env_var(s, "ONT_ROLE")
         && role != "lead"
     {
@@ -394,9 +372,6 @@ fn guard_lead(s: &impl System, store: Option<&str>) -> Result<(), Failure> {
     }
     if env_var(s, "AP_CHECK_HOST").as_deref() == Some("pc") {
         return Err(fail("role_not_admitted", "principal", json!("pc")));
-    }
-    if client::resolve(s, store)?.is_some() {
-        return Err(fail("remote_mode_unsupported", "verb", json!("wave plan")));
     }
     Ok(())
 }
@@ -499,12 +474,6 @@ impl<S: System> System for StripLeadRole<'_, S> {
     }
     fn way_out(&self) -> Arc<dyn WayOut> {
         self.0.way_out()
-    }
-    fn store_url_env(&self) -> Option<OsString> {
-        self.0.store_url_env()
-    }
-    fn client_policy_file(&self) -> Option<PathBuf> {
-        self.0.client_policy_file()
     }
 }
 
@@ -1035,7 +1004,7 @@ pub fn plan(s: &mut impl System, args: &PlanArgs) -> Result<(Value, u8), Failure
     if !plain_key(&args.wave) {
         return Err(error("invalid_input", "wave"));
     }
-    guard_lead(s, args.store.as_deref())?;
+    guard_lead(s)?;
     let session = resolve_session(s, args.session.as_deref(), args.dry_run)?;
     let agent = args.agent.as_deref().unwrap_or("lead");
     let mut parsed = load_plan(s, &args.wave, &args.plan_file)?;

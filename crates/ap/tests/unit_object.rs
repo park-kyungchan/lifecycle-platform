@@ -920,13 +920,12 @@ fn r1_the_five_words_and_their_arguments() {
         );
     }
     let help = String::from_utf8(ap(&["unit", "--help"]).stdout).unwrap();
-    // The page forms are gone (`specs/ap/verbs.md` R4); the request on standard input stays.
+    // The page and case forms are gone (`specs/ap/verbs.md` R4, `specs/ap/unit.md` R1).
     assert!(
-        help.starts_with("Usage: ap unit < request.json\n") && !help.contains("<page>"),
-        "{help}"
-    );
-    assert!(
-        help.contains("ap unit add|amend|ready|drop|done [--store <path>] < request.json"),
+        help.starts_with(
+            "Usage: ap unit add|amend|ready|drop|done [--store <path>] < request.json\n"
+        ) && !help.contains("<page>")
+            && !help.contains("ap unit < request.json"),
         "{help}"
     );
     assert!(help.contains("ap unit page <key> [--for implementer|verifier|reviewer] [--digest]"));
@@ -935,7 +934,12 @@ fn r1_the_five_words_and_their_arguments() {
         .lines()
         .find(|l| l.trim_start().starts_with("unit: "))
         .unwrap();
-    assert!(line.contains("unit < request.json |") && line.contains("unit page <key>"));
+    assert!(
+        line.contains("unit add|amend|ready|drop|done")
+            && line.contains("unit page <key>")
+            && !line.contains("unit < request.json"),
+        "{line}"
+    );
     assert!(!line.contains("<page>"), "{line}");
 }
 
