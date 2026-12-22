@@ -9,22 +9,14 @@ source-owned types; actions alone write the Ontology-owned types.
 Versions 2 to 29 and past rehearsal logs are kept in Git history; the present types and actions are declared in
 `ontology/work.schema.json` (version 60).
 
-Declared in version 1: `task` (STATE.md files), `packet` (TASK*.md at directory
-depth 1 to 3), `report` (REPORT*.md at the same depths), `installed_artifact`
-(four paths under `/usr/local/bin` are declared; only those that exist become
-objects) and `instruction_file` (shared instructions under `/root/.agents` and
-their sources under `content/`). An absent file has no object. Version 1 has no
-action or function. Packets and reports are keyed by their path below the work root.
-
-Links: `packet_task` and `report_task` (the first directory below the work root
-equals the task key), `report_packet` (`REPORT-<id>.md` points to
-`TASK-<id>.md` in the same directory) and the reference `source_copy` (an
-installed instruction file points to its source under `content/`).
-A reference has two special states. "No value": the rule could not build a key
-(a `REPORT.md` has no packet id; a source file has no source copy). "Dangling":
-the key is stored but no such object exists (the packet has another name, the
-directory has no STATE.md, the skill source is in another repository).
-`report.packet` is exact, with no fallback in version 1.
+In `work@60`, `installed_binaries` is the sole source and `installed_artifact`
+is the sole source-owned object type: four paths under `/usr/local/bin` are
+declared (`ap`, `vps-ops`, `ont`, `ont-program-pilot`), and only those that
+exist become objects. All other object types are owned by the Ontology and
+written only by actions. The version 1 file-indexed types, links, and
+`markdown_fields` sources (`task`, `packet`, `report`, `instruction_file`,
+`packet_task`, `report_task`, `report_packet`, `source_copy`, `task_states`,
+`packets`, `reports`) were retired in version 29 (see Git history).
 
 ## Who may change it
 Only a pull request to this repository, reviewed and merged like any source.
@@ -86,8 +78,10 @@ and without `ONT_AGENT` or `ONT_ROLE`, applies each version step in `(before, af
 - `ont_describe` and `ont_action_list` must stay within the MCP 262,144-byte response limit.
 
 ## Directories the sources must never read
-Each `markdown_fields` source carries an `exclude` list. A pattern prunes a
-directory only when it matches the directory itself, so it is written per depth:
+`work@60` has no glob or `markdown_fields` source under `work/` (the version 1
+sources were retired in version 29). Any future glob or `markdown_fields` source
+added under `work/` must carry an `exclude` list; a pattern prunes a directory
+only when it matches the directory itself, so write it per depth:
 - `ws-daniel-prayer-login`, `problem-edit/context`, `problem-edit/runs`,
   `ws-replan/preparation/slices`: private or custody content.
 - any directory named `wt`, `node_modules`, `.git`, or whose name starts with
@@ -95,9 +89,9 @@ directory only when it matches the directory itself, so it is written per depth:
   `private`, `custody`, `student`, `oracle`, `secret` or `credential`, at every depth.
 - any directory whose name begins with `edu-` (the Academy's entries, read only by the Academy's own task) at
   depth 1, 2 and 3: `/home/palantirkc/work/edu-*`, `/home/palantirkc/work/*/edu-*` and
-  `/home/palantirkc/work/*/*/edu-*`, in the lists of `task_states`, `packets` and `reports` (version 16).
-The list exists because a glob under `work/` would otherwise read those paths.
-Before changing a glob or the list, enumerate matched names (no content) and
+  `/home/palantirkc/work/*/*/edu-*`.
+This standing guard exists because a glob under `work/` would otherwise read those paths.
+Before adding or changing a glob or its `exclude` list, enumerate matched names (no content) and
 show none lies under an excluded path.
 
 ## Version 33: owner words, waste measures and relevels
@@ -834,7 +828,6 @@ Version 52 adds additive, non-breaking schema support for durable per-invocation
 - Action `record_service_pass`: enforces `host_unknown`, `members_empty` (`$members != []`), `ended_before_started` (`ended_at >= started_at`), and `outcome_mismatch` (`outcome == sql_pass_outcome_of(members)`). Granted to `lead` and `watch` only.
 - SQL functions: `sql_pass_outcome_of(members) -> string` (`failed` if `>=1` `failed` and `0` `ok`; `degraded` if `>=1` `failed` and `>=1` `ok`; else `ok` — legitimate `skipped`/`expected_offline` yield `ok`; held via `grants[0]` and `lead`) and `sql_service_health(service?) -> array<struct{service, last_outcome, last_ended_at, last_ok_at, next_due_by, silent, failed_reasons, repeated_failed_reasons}>` (sub-day UTC `silent` via `ont_day(:now)` arithmetic without `printf %02d`, `failed_reasons` from latest pass, `repeated_failed_reasons` in both last 2 passes; granted to `lead`, `watch`, and `grants[0]`). `sql_work_brief` is unchanged.
 - Criterion 3 (7-day pass-integrity read): count `service_pass` rows where `outcome = 'ok'` and any member has `member_result = 'failed'` (must be `0`).
-- `ontology/migrate` knows version 52 (`HIGHEST = 52`, `52: empty_step`); `51 52` carries nothing and `52 53` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@52` and ends with `v52 ont-sql rehearsal: ok`.
 
 ## Version 53: `rule` grant and `dispatch` `sql_service_health` (`ais-rule-uid`)
 
@@ -844,7 +837,6 @@ Version 53 adds additive, non-breaking grant updates (`designs/neon-ais-wave3-de
 - Adds 14th grant `role: "rule"` (right after `train`; `grants[0]` stays unchanged with all 39 `work` functions) holding all `work` functions (including `sql_service_health`) and narrow non-gate rule actions: `ask_question`, `block_wave`, `open_finding`, `record_use`, `reopen_finding`, `see_finding_again`. Lead-only gates (`approve_unit` etc.) stay `lead`-only.
 - Adds `sql_service_health` to `dispatch`'s granted functions so `ap status --sql-brief` works under `ONT_ROLE=dispatch`.
 - `deploy/roles.json` maps `uid:970` (`ap-rule`) to `["rule"]`; `uid:0` does not gain `rule`.
-- `ontology/migrate` knows version 53 (`HIGHEST = 53`, `53: empty_step`); `52 53` carries nothing and `53 54` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@53` and ends with `v53 ont-sql rehearsal: ok`.
 
 ## Version 54: G1 review lineage and additive telemetry hooks
 
@@ -855,7 +847,6 @@ Version 54 adds G1 review lineage enforcement and additive telemetry hooks prior
 - `close_unit_review.submission_criteria` `session_required`: requires `$session` whenever `$verdict != "abandoned"` and any of `$unit`, `$review.unit`, or `$review.intent` is present (preserving `writer_cannot_review` and leaving `abandoned` closes unobstructed).
 - `run` gains optional `trace_id` (`string`, `max_bytes: 128`); `start_run` gains optional `trace_id`; `record_session` gains optional `effort` (`string`, `max_bytes: 20`), `settled_usd_micros` (`integer`), and `trace_id` (`string`, `max_bytes: 128`); `extend_session` gains optional `effort` (`string`, `max_bytes: 20`) and `settled_usd_micros` (`integer`), each mapped in its rule.
 - `sql_cost_by_role` compares against `substr(:since, 1, 10)` and `substr(:until, 1, 10)` so both `YYYY-MM-DD` and RFC3339 timestamps evaluate identically on SQLite and PostgreSQL.
-- `ontology/migrate` knows version 54 (`HIGHEST = 54`, `54: empty_step`); `53 54` carries nothing and `54 55` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@54` and ends with `v54 ont-sql rehearsal: ok`.
 
 ## Version 55: Carbon+Opus-trimmed AP Orchestrator v2 additive migration
 
@@ -869,7 +860,6 @@ Version 55 adds strictly additive, non-breaking fields, criteria, and read-only 
 - `install.{duration_seconds, deliver_wait_seconds, build_seconds}` (optional integers, folded into `close_install`, with `duration_negative` submission criterion rejecting negative values).
 - `withdraw_question.submission_criteria` adds `user_question_cannot_be_withdrawn` rejecting withdrawal when `$question.to == "user"` (Opus `PRE-01`).
 - Read-only SQL functions `sql_forest_brief()` and `sql_orchestrator_queue()` (no raw PG views), added alphabetically to `grants[0]`, `lead`, `rule`, `dispatch`, and `watch`.
-- `ontology/migrate` knows version 55 (`HIGHEST = 55`, `55: empty_step`); `54 55` carries nothing and `55 56` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@55` and ends with `v55 ont-sql rehearsal: ok`.
 
 ## Version 56: Pacing policy, suppression brakes, and offload_archive lifecycle
 
@@ -883,7 +873,6 @@ Version 56 adds strictly additive, non-breaking schema support for `rs-pacing-po
 - SQL functions: `sql_active_suppressions`, `sql_archives_pending_prune`, `sql_pace`, and `sql_pool_daily_share` (using implicit `:now` and portable SQLite/PG SQL).
 - `sql_next_units` patched on the real 3-level `q`/`a`/`u` query (`MF-A`): adds `sup_key` (`constraint='suppressed'`, right after `held`), `reserve_key` (`constraint='pool_reserve'`, right after `pool_hard`), and `soft_busy` (in-flight `u2.state = 'running'` matching `json_extract(u2.implementer, '$.runtime')`) to both `decision` and `constraint`/`blocker`, keeping `pool_hard` and `pool_soft` intact.
 - Grants (`SF-B`): `offload_archive` and `suppression` added to base `read` and action-bearing roles; all 4 new functions added to `grants[0]`, `lead`, and `rule`; `sql_active_suppressions` and `sql_pace` added to `dispatch`; `sql_archives_pending_prune` and `record_offload_archive` added to `watch`; `import_offload_archive`, `prune_offload_archive`, and `close_offload_archive` stay `lead`-only.
-- `ontology/migrate` knows version 56 (`HIGHEST = 56`, `56: empty_step`); `55 56` carries nothing and `56 57` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` installs `work@56` and ends with `v56 ont-sql rehearsal: ok`.
 
 ## Version 57: Top-3 PG17 hotspot rewrites and Ontology Decision Ladder (`D1`/`D3`/`D5`)
 
@@ -898,7 +887,6 @@ Version 57 is strictly additive and non-breaking (`breaking: false, uncovered: [
 - **D3 `ready_unit` `objective_use_required`:** rejects missing, `""`, `"none:"`, and `"none: "` on `objective` drafts (`none: [case1, case2]` form); synced with `READY_CRITERIA` (12 items in exact schema order) and readiness-time trim check (`objective_use_present`) in `crates/ap/src/unit/object.rs` (`ready()` and `program_first()`, the only `ap` `ready_unit` paths) so stored `"none:   "` / whitespace-only values are refused on normal `ap` ready and review paths.
 - **D5 `sql_decisions_due([kind], [after_subject])`:** bounded priority queue (`LIMIT 80`, `detail` truncated to `substr(..., 1, 64)`, `answer_bytes: 262144` accommodating `Id::validate` 512-byte keys while keeping `<=100`-byte-subject pages `<= 58 KB <= 65,536 B`; `ORDER BY` branches on `:kind IS NOT NULL` so page 1 and continuation share identical `(kind, subject)` order; case-sensitive `substr(u.use, 1, 5) != 'none:'`; `coalesce(i.status, '')` prevents dropping `use_owed` on NULL intent status; `question_due` covers all open questions; future-window suppressions ending within 24h stay `expiring_24h` priority 3; `after_subject` fails closed without `kind`; `recommended_action` names verified `work@57` actions only).
 - **Grants:** both new read-only functions added to `grants[0]` (`base`), `lead`, and `rule` (`47` functions = `43` SQL + `4` program).
-- `ontology/migrate` knows version 57 (`HIGHEST = 57`, `57: empty_step`); `56 57` carries nothing and `57 58` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` reconstructs pinned `work@56`, installs `work@57`, verifies FX-1..FX-7, and ends with `v57 ont-sql rehearsal: ok`.
 
 ## Version 60: the front door, judged decisions and the third design round
 

@@ -8,6 +8,9 @@ README = ROOT / "ontology" / "README.md"
 
 RETIRED_HEADING_RE = re.compile(r"^## Version ([2-9]|1[0-9]|2[0-9])(:|\b)")
 REHEARSAL_HEADING_RE = re.compile(r"^### (The migration and the rehearsal|Install.*rehears)")
+STALE_MIGRATE_BULLET_RE = re.compile(
+    r"HIGHEST = \d+|ont-sql rehearsal: ok|`ontology/migrate` knows version \d+"
+)
 CITED_HEADING_RE = re.compile(r'ontology/README\.md`?,?\s+"([^"]+)"')
 CITED_VERSION_RE = re.compile(r'ontology/README\.md`?,?\s+[Vv]ersion (\d+)\b')
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$")
@@ -24,6 +27,38 @@ class TestOntologyReadme(unittest.TestCase):
         rehearsals = [line for line in self.lines if REHEARSAL_HEADING_RE.match(line)]
         self.assertEqual(retired, [], f"retired version headings remain: {retired[:5]}")
         self.assertEqual(rehearsals, [], f"past rehearsal headings remain: {rehearsals[:5]}")
+
+    def test_no_stale_migrate_or_rehearsal_bullets(self):
+        stale = [
+            f"{lineno}: {line}"
+            for lineno, line in enumerate(self.lines, 1)
+            if STALE_MIGRATE_BULLET_RE.search(line)
+        ]
+        self.assertEqual(stale, [], f"stale migrate/rehearsal bullets remain: {stale}")
+
+    def test_head_describes_only_live_source_and_standing_guard(self):
+        head_end = next(
+            (i for i, line in enumerate(self.lines) if line.startswith("## Version ")),
+            len(self.lines),
+        )
+        head = "\n".join(self.lines[:head_end])
+        for phrase in (
+            "Declared in version 1:",
+            "Links: `packet_task`",
+            "Each `markdown_fields` source carries an `exclude` list.",
+            "in the lists of `task_states`, `packets` and `reports`",
+        ):
+            self.assertNotIn(phrase, head)
+        for phrase in (
+            "`installed_binaries` is the sole source",
+            "`installed_artifact`",
+            "retired in version 29",
+            "Any future glob or `markdown_fields` source",
+            "ws-daniel-prayer-login",
+            "edu-*",
+            "`private`, `custody`, `student`, `oracle`, `secret` or `credential`",
+        ):
+            self.assertIn(phrase, head)
 
     def test_live_rules_present_in_head(self):
         head_end = next(
