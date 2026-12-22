@@ -1048,5 +1048,109 @@ class UnitFiles(unittest.TestCase):
                 self.assertEqual(self.lines(name).count(line), 1, (name, line))
 
 
+class RunbooksTest(unittest.TestCase):
+    """Contract checks for docs/runbooks/ap-pg.md, docs/runbooks/recover-host.md, and ONTOLOGY-USE.md."""
+
+    def test_ap_pg_restore_picks_full_dump_and_stops_writers(self):
+        text = (REPO_ROOT / "docs" / "runbooks" / "ap-pg.md").read_text(encoding="utf-8")
+        m = re.search(r"## Restore a dump\n+.*?```sh\n(.*?)\n```", text, flags=re.S)
+        self.assertIsNotNone(m, "Restore a dump shell block missing in docs/runbooks/ap-pg.md")
+        block = m.group(1)
+        f_lines = [line for line in block.splitlines() if line.startswith("F=")]
+        self.assertEqual(len(f_lines), 1, f"expected one F= line in Restore a dump, got {f_lines!r}")
+        with tempfile.TemporaryDirectory(prefix="test-ap-pg-restore-") as td:
+            dumps = Path(td)
+            full_dump = dumps / "ap-pg-20261222T022119Z.dump"
+            hot_dump = dumps / "ap-pg-hot-20261222T144818Z.dump"
+            partial = dumps / "ap-pg-20261222T022119Z.dump.partial.99"
+            for p in (full_dump, hot_dump, partial):
+                p.write_bytes(b"stub")
+            cmd = f_lines[0].replace("/var/lib/agent-platform/pg/dumps", str(dumps)) + '\nprintf "%s" "$F"'
+            cp = subprocess.run(["bash", "-euo", "pipefail", "-c", cmd], capture_output=True, text=True, check=False)
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertEqual(cp.stdout, str(full_dump))
+        stop_pos = block.find("systemctl stop")
+        restore_pos = block.find("pg_restore")
+        roles_pos = block.find("scripts/ap-pg roles")
+        start_pos = block.find("systemctl start")
+        self.assertNotEqual(stop_pos, -1, "Restore a dump must stop writers before pg_restore")
+        self.assertNotEqual(start_pos, -1, "Restore a dump must restart writers after restore")
+        self.assertLess(stop_pos, restore_pos, "systemctl stop must precede pg_restore")
+        self.assertLess(restore_pos, roles_pos, "pg_restore must precede scripts/ap-pg roles")
+        self.assertLess(roles_pos, start_pos, "scripts/ap-pg roles must precede systemctl start")
+
+    def test_recover_host_runbook_contract_and_guards(self):
+        path = REPO_ROOT / "docs" / "runbooks" / "recover-host.md"
+        self.assertTrue(path.is_file(), "docs/runbooks/recover-host.md must exist")
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        self.assertLessEqual(len(lines), 70, f"recover-host.md has {len(lines)} lines, limit is 70")
+        self.assertIn("not yet proven as a whole", text.lower())
+        self.assertIn("OWNER", text)
+        self.assertIn("40-60 min", text)
+        # No host IP address or email address in public runbook.
+        self.assertIsNone(re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text), "IP address found in recover-host.md")
+        self.assertIsNone(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text), "email found in recover-host.md")
+        # Every repo path named in the runbook must exist.
+        for rel in (
+            "host/etc/agent-platform/policy.json",
+            "deploy/deliver.json",
+            "deploy/ap-pg.service",
+            "deploy/roles.json",
+            "engine/scripts/install-ont.sh",
+            "scripts/install-ap.sh",
+            "deploy/ont-serve.service",
+        ):
+            self.assertIn(rel, text, f"expected {rel} in recover-host.md")
+            self.assertTrue((REPO_ROOT / rel).is_file(), f"missing repo file {rel}")
+        # Verify pg-hot selection pipeline chooses newest pg-hot over legacy SQLite backups.
+        m_sel = re.search(r"F=\$\(rclone lsf [^\n]+\| ([^\n]+)\)", text)
+        self.assertIsNotNone(m_sel, "pg-hot selection pipeline missing in recover-host.md")
+        listing = "\n".join([
+            "work-20261219T060000Z-aaaaaaaaaaaa.sqlite.gpg",
+            "work-frozen-cutover-20261219-ce3fe2bd61f7.sqlite.gpg",
+            "pg-hot-20261222T130000Z-111111111111.dump.gpg",
+            "pg-hot-20261222T140023Z-c92984fc9ecd.dump.gpg",
+        ]) + "\n"
+        cp = subprocess.run(["bash", "-euo", "pipefail", "-c", m_sel.group(1)], input=listing, capture_output=True, text=True, check=False)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        self.assertEqual(cp.stdout.strip(), "pg-hot-20261222T140023Z-c92984fc9ecd.dump.gpg")
+        # Verify bare-host guard rejects existing pg/data or backend.json and passes on empty host.
+        m_guard = re.search(r"^(test ! -e /var/lib/agent-platform/pg/data && test ! -e /var/lib/ontology-platform/ont/v2/backend\.json)", text, flags=re.M)
+        self.assertIsNotNone(m_guard, "bare-host store guard missing in recover-host.md")
+        with tempfile.TemporaryDirectory(prefix="test-recover-guard-") as td:
+            pg_data = Path(td) / "pg-data"
+            backend = Path(td) / "backend.json"
+            guard_cmd = (
+                m_guard.group(1)
+                .replace("/var/lib/agent-platform/pg/data", str(pg_data))
+                .replace("/var/lib/ontology-platform/ont/v2/backend.json", str(backend))
+            )
+            self.assertEqual(subprocess.run(["bash", "-c", guard_cmd]).returncode, 0)
+            pg_data.mkdir()
+            self.assertNotEqual(subprocess.run(["bash", "-c", guard_cmd]).returncode, 0)
+            pg_data.rmdir()
+            backend.write_text("{}\n", encoding="utf-8")
+            self.assertNotEqual(subprocess.run(["bash", "-c", guard_cmd]).returncode, 0)
+        # Verify backend.json literal parses with required fields.
+        m_json = re.search(r"(\{\"backend\":\"postgresql\"[^\n']+\})", text)
+        self.assertIsNotNone(m_json, "backend.json payload missing in recover-host.md")
+        payload = json.loads(m_json.group(1))
+        self.assertEqual(
+            set(payload.keys()),
+            {"backend", "socket_dir", "port", "database", "user", "domains"},
+        )
+        # Verify kcpalantir_ro role creation precedes pg_restore --exit-on-error and --clean is not used.
+        self.assertIn("kcpalantir_ro", text)
+        self.assertIn("--exit-on-error", text)
+        self.assertLess(text.find("kcpalantir_ro"), text.find("pg_restore"))
+        self.assertNotIn("pg_restore -U postgres -d corpus --clean", text)
+
+    def test_ontology_use_points_to_recover_host(self):
+        text = (REPO_ROOT / "content" / "runtime-references" / "ONTOLOGY-USE.md").read_text(encoding="utf-8")
+        self.assertIn("docs/runbooks/recover-host.md", text)
+        self.assertNotIn("deploy/README.md", text)
+
+
 if __name__ == "__main__":
     unittest.main()
