@@ -32,4 +32,4 @@ Purpose: what a model can do in Ontology Engineering from the corpus of design s
 - The host cases and their baselines: the Lead cuts them with `cases`, a later unit admits their digest, and the Lead runs them.
 - The paths file of a run after a move: the Lead writes it from the corpus's manifest and passes it as `--paths`.
 - A reader of another model or CLI, and `--record`: a later unit.
-- A place among the suites of the gate of `specs/content/agents-file.md` R9.
+- A gate on changes of `content/`: no evaluation suite gates them (`specs/content/agents-file.md` R9).

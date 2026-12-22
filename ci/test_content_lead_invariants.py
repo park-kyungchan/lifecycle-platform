@@ -1,7 +1,6 @@
 """Anchored safety-invariant tests for content/skills/lead/{SKILL.md,references/interview.md}.
 
-Reuses ci/check-content.py for the specs/content/lead-skill.md R4 Execution mode check
-and never lowers the content_bytes_limit policy cap in ci/volatile-facts-waivers.json.
+Reuses ci/check-content.py for the specs/content/lead-skill.md R4 Execution mode check.
 Run: python3 -I -B -m unittest discover -s ci -p 'test_content_lead_invariants.py'
 """
 from __future__ import annotations
@@ -150,8 +149,10 @@ class TestContentLeadInvariants(unittest.TestCase):
             self.assertIn("neutral framing, refute/test NO", text, rel)
             self.assertIn("student names", text, rel)
         ext = (ROOT / "content" / "skills" / "forest-keeper" / "references" / "external-gate.md").read_text(encoding="utf-8")
-        self.assertIn("Stage 1 tests NO/`construct=none`; Stage 2 flags framing bias or omitted NO as `[Must-Fix]`.", ext)
-        self.assertIn("SHA-256 proves local integrity.", ext)
+        self.assertIn("The first stage must test the answer NO", ext)
+        self.assertIn("The second stage marks a biased framing, or a missing NO answer, as `[Must-Fix]`.", ext)
+        self.assertIn("There are at most two external review rounds.", ext)
+        self.assertIn("SHA-256 proves only that the files on this host are the ones that were read.", ext)
         self.assertIn("NO (do not build)", self.skill_text)
         self.assertIn("ap check --verify-ready", self.skill_text)
         self.assertIn("exit 75", self.skill_text)
