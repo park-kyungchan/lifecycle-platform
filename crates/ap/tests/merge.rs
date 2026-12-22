@@ -3616,7 +3616,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
     assert_eq!(wd.exit, 0);
     assert_eq!(wd.value["outcome"], "withdrawn");
 
-    // 2. Request again and run -> guarded overlap closes `needs_approval`.
+    // 2. Request again and run -> guarded overlap closes `needs_approval` with the trunk tip.
     bed.env_role = None;
     let m_need = bed.req(&r).unwrap().value["merge"]
         .as_str()
@@ -3627,6 +3627,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
     assert_eq!(bed.store.merges[&m_need]["outcome"], "needs_approval");
     assert_eq!(bed.store.merges[&m_need]["overlap_files"], 1);
     assert_eq!(bed.store.merges[&m_need]["overlap_guarded"], true);
+    assert_eq!(bed.store.merges[&m_need]["detail"], tip);
 
     // 3. Approve by wrong session -> `not_the_lead`.
     assert_eq!(
@@ -3641,8 +3642,9 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
         "not_the_lead"
     );
 
-    // 4. Approve by intent's Lead -> re-queues with approved_by + approval_reason, then lands!
-    let app = bed
+    // 4. Approve by intent's Lead -> another guarded change on main asks again; a later unguarded
+    //    change on main after re-approval still lands.
+    let app_stale = bed
         .approve(&json!({
             "merge": m_need,
             "agent": "lead",
@@ -3650,8 +3652,97 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
             "reason": "disjoint lines in guarded.txt verified",
         }))
         .unwrap();
+    assert_eq!(app_stale.exit, 0);
+    let m_stale = app_stale.value["merge"].as_str().unwrap().to_owned();
+    let tip_moved = repo.commit_on(
+        "main",
+        "guarded.txt",
+        "line1\nline2\nline3-main\nline4\nline5-main\n",
+        "main edits line3 after approval",
+    );
+    bed.prs.get_mut(&50).unwrap().patch_syncs_to = Some(tip_moved.clone());
+    bed.clock += Duration::from_secs(5);
+    let run_stale = bed.run_all().unwrap();
+    assert_eq!(run_stale.exit, 11, "{}", run_stale.value);
+    assert_eq!(bed.store.merges[&m_stale]["outcome"], "needs_approval");
+    assert_eq!(bed.store.merges[&m_stale]["overlap_files"], 1);
+    assert_eq!(bed.store.merges[&m_stale]["overlap_guarded"], true);
+    assert_eq!(bed.store.merges[&m_stale]["detail"], tip_moved);
+
+    // Approving an older refusal after a newer refusal closed must be refused naming the newest key.
+    let stale_err = bed
+        .approve(&json!({
+            "merge": m_need,
+            "agent": "lead",
+            "session": "lead-sess-1",
+            "reason": "stale retry of older refusal",
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (stale_err.code, stale_err.field.as_str(), stale_err.detail),
+        ("merge_not_newest", "merge", json!(m_stale))
+    );
+    assert!(
+        bed.store.merges.values().all(|m| m["status"] == "closed"),
+        "refused stale approval must not queue a merge"
+    );
+
+    // A plain request refused at a newer tip also supersedes an earlier refusal.
+    let tip_plain = repo.commit_on(
+        "main",
+        "guarded.txt",
+        "line1\nline2\nline3-main2\nline4\nline5-main\n",
+        "main edits line3 again before plain request",
+    );
+    bed.prs.get_mut(&50).unwrap().patch_syncs_to = Some(tip_plain.clone());
+    bed.clock += Duration::from_secs(5);
+    let m_plain = bed.req(&r).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run_plain = bed.run_all().unwrap();
+    assert_eq!(run_plain.exit, 11, "{}", run_plain.value);
+    assert_eq!(bed.store.merges[&m_plain]["outcome"], "needs_approval");
+    assert_eq!(bed.store.merges[&m_plain]["detail"], tip_plain);
+
+    let superseded_err = bed
+        .approve(&json!({
+            "merge": m_stale,
+            "agent": "lead",
+            "session": "lead-sess-1",
+            "reason": "stale approval of refusal superseded by plain request",
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (
+            superseded_err.code,
+            superseded_err.field.as_str(),
+            superseded_err.detail
+        ),
+        ("merge_not_newest", "merge", json!(m_plain))
+    );
+    assert!(
+        bed.store.merges.values().all(|m| m["status"] == "closed"),
+        "refused superseded approval must not queue a merge"
+    );
+
+    let app = bed
+        .approve(&json!({
+            "merge": m_plain,
+            "agent": "lead",
+            "session": "lead-sess-1",
+            "reason": "line3-main2 edit in guarded.txt verified",
+        }))
+        .unwrap();
     assert_eq!(app.exit, 0);
     let m_ok = app.value["merge"].as_str().unwrap().to_owned();
+    let tip_unguarded = repo.commit_on(
+        "main",
+        "a.txt",
+        "base a\nmain unguarded\n",
+        "main edits unguarded file after approval",
+    );
+    bed.prs.get_mut(&50).unwrap().patch_syncs_to = Some(tip_unguarded);
     let run2 = bed.run_all().unwrap();
     assert_eq!(run2.exit, 0, "{}", run2.value);
     assert_eq!(bed.store.merges[&m_ok]["outcome"], "landed");
@@ -3661,13 +3752,13 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
         "main",
         "feat/guard2",
         "guarded.txt",
-        "line1-pr2\nline2\nline3\nline4\nline5-main\n",
+        "line1-pr2\nline2\nline3-main2\nline4\nline5-main\n",
         "pr2",
     );
     let tip2 = repo.commit_on(
         "main",
         "guarded.txt",
-        "line1-pr\nline2\nline3\nline4\nline5-main2\n",
+        "line1-pr\nline2\nline3-main2\nline4\nline5-main2\n",
         "main2",
     );
     bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip2);
@@ -3713,6 +3804,112 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
     for gh in &bed.gh_calls {
         assert!(!gh.iter().any(|a| a.starts_with("--ad")));
     }
+}
+
+// spec: specs/ap/merge.md#R5
+#[test]
+fn r5_two_merge_bases_and_identical_guarded_file_do_not_require_approval() {
+    let repo = BareRepo::new("r5-two-base");
+    // Build a two-base history where each base introduced a different guarded file, while the
+    // pull request itself edits only an unguarded file.
+    let _b2 = repo.commit_from(
+        "main",
+        "side",
+        "guarded/two.txt",
+        "from side\n",
+        "side adds guarded/two.txt",
+    );
+    let _b1 = repo.commit_on(
+        "main",
+        "guarded/one.txt",
+        "from main\n",
+        "main adds guarded/one.txt",
+    );
+    BareRepo::git(
+        &repo.work,
+        &["checkout", "--quiet", "-b", "feat/two-base", "side"],
+    );
+    BareRepo::git(
+        &repo.work,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "merge main into pr",
+            "main",
+        ],
+    );
+    fs::write(repo.work.join("a.txt"), "from pr\n").unwrap();
+    BareRepo::git(&repo.work, &["add", "a.txt"]);
+    BareRepo::git(&repo.work, &["commit", "--quiet", "-m", "pr edits a.txt"]);
+    BareRepo::git(&repo.work, &["push", "--quiet", "origin", "feat/two-base"]);
+    let head1 = BareRepo::git(&repo.work, &["rev-parse", "HEAD"]);
+
+    repo.merge_branch_into("main", "side", "merge side into main");
+    let tip1 = repo.commit_on(
+        "main",
+        "guarded/two.txt",
+        "from side\nmain update\n",
+        "main edits guarded/two.txt",
+    );
+    let bases = BareRepo::git(&repo.work, &["merge-base", "--all", &tip1, &head1]);
+    assert_eq!(
+        bases.lines().count(),
+        2,
+        "expected two merge bases: {bases}"
+    );
+
+    let mut bed = Bed::new(&repo);
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip1);
+    bed.add_pr(60, "feat/two-base", &head1, &tip1);
+    bed.add_accept_review("rev-60", 60, &head1);
+    bed.set_commit_check_success();
+    let m1 = bed.req(&req_body(60, &head1)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run1 = bed.run_all().unwrap();
+    assert_eq!(run1.exit, 0, "{}", run1.value);
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m1]["overlap_files"], 0);
+    assert_eq!(bed.store.merges[&m1]["overlap_guarded"], false);
+
+    // A guarded file edited identically on main and the pull request is not an overlap.
+    let _ = repo.commit_from(
+        "main",
+        "feat/same-guarded",
+        "guarded.txt",
+        "same guarded content\n",
+        "pr edits guarded.txt identically",
+    );
+    let head2 = repo.commit_from(
+        "feat/same-guarded",
+        "feat/same-guarded",
+        "a.txt",
+        "pr edits a.txt\n",
+        "pr edits a.txt",
+    );
+    assert_ne!(head2, tip1);
+    let tip2 = repo.commit_on(
+        "main",
+        "guarded.txt",
+        "same guarded content\n",
+        "main edits guarded.txt identically",
+    );
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip2);
+    bed.add_pr(61, "feat/same-guarded", &head2, &tip2);
+    bed.add_accept_review("rev-61", 61, &head2);
+    bed.set_commit_check_success();
+    let m2 = bed.req(&req_body(61, &head2)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run2 = bed.run_all().unwrap();
+    assert_eq!(run2.exit, 0, "{}", run2.value);
+    assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m2]["overlap_files"], 0);
+    assert_eq!(bed.store.merges[&m2]["overlap_guarded"], false);
 }
 
 // spec: specs/ap/merge.md#R1

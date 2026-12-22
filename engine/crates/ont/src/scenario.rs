@@ -207,8 +207,9 @@ fn run_scenario_sql_inner(
         None => None,
     };
     let mut store = crate::sql::open(dir)?;
-    // store-pg.md R40: a scenario copies files, which PostgreSQL has not.
-    store.files_only()?;
+    // store-pg.md R40: a candidate schema copies files, which PostgreSQL lacks;
+    // without one, PostgreSQL runs through `store.trial` only on a scratch store.
+    store.scenario_allowed(req.schema.is_some())?;
     if !store.domains().contains(&req.domain.as_str()) {
         return Err(Refusal::input(
             "unknown_domain",
