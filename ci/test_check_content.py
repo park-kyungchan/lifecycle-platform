@@ -456,7 +456,7 @@ class ModelNames(Scratch, unittest.TestCase):
         self.refresh_sum(root, name)
 
     def test_a_model_name_in_an_owned_file_fails(self):
-        for name in ("skills/lead/SKILL.md", "skills/lead/references/judging.md", "skills/lead/references/unit-page.md", "skills/report/SKILL.md", TARGET, "AGENTS.md"):
+        for name in ("skills/lead/SKILL.md", "skills/lead/references/forms.md", "skills/report/SKILL.md", TARGET, "AGENTS.md"):
             with self.subTest(name=name):
                 root = self.fixture()
                 self.append_to(root, name, "Run the verifier on Opus.")
@@ -491,8 +491,8 @@ class OwnerRules(Scratch, unittest.TestCase):
         for name, words, rule in (("skills/lead/SKILL.md", "An approval counts only", "an approval covers the act it names"),
                                   ("skills/lead/SKILL.md", "gets a reviewed design", "policy and whole-host designs are reviewed"),
                                   ("skills/lead/SKILL.md", "never stands in for the user", "a counsel does not replace the user's word"),
-                                  ("skills/lead/references/interview.md", "never through a question dialog", "confirmations come as typed messages"),
-                                  ("skills/lead/references/judging.md", "These always block", "what always blocks a change"),
+                                  ("skills/lead/references/forms.md", "never through a question dialog", "confirmations come as typed messages"),
+                                  ("skills/lead/references/forms.md", "These always block", "what always blocks a change"),
                                   ("skills/claude-print/SKILL.md", "is not optional", "a headless prompt is not recorded as the user's words")):
             with self.subTest(rule=rule):
                 root = self.fixture()
