@@ -1,0 +1,22 @@
+name: Cache
+# The one run on the trunk (specs/ap/ci.md R1): a run reads only the caches of its own branch and of the trunk, so the
+# trunk fills them again after a landing that changed what their keys are made of.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - rust-toolchain.toml
+      - '**/Cargo.toml'
+      - '.cargo/**'
+      - 'engine/**'
+      - .github/workflows/rust.yml
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: cache-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  cache:
+    uses: ./.github/workflows/rust.yml

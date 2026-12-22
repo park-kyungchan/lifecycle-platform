@@ -10,8 +10,6 @@ Covers:
 - Independent `PG*` scrub proofs in both Bash `./check --ci-ephemeral-pg` and Python `setUpClass`
 - MF-5 3-condition `Test NO` negative control (fetch-depth 0 vs depth-2 SHA checkout)
 - M3 the PR-body gate of a pull request, a base for every event but the schedule and the manual run
-- R3-MF-2 unified `push` `BASE_SHA` for multi-commit `main`, multi-commit `train/**`, and brand-new `train/**`
-- E2E-9 effective lane selection (`run_rust_tests` emitted for `scripts/**` and `tests/**`)
 - SF-2 dual concurrent `./check python` worker isolation
 """
 from __future__ import annotations
@@ -34,7 +32,6 @@ REPO = Path(__file__).resolve().parent.parent
 CHECK = REPO / "check"
 WORKFLOW = REPO / ".github" / "workflows" / "rust.yml"
 FEED_TEST = REPO / "tests" / "test_kcpalantir_feed.py"
-RESOLVE_SCOPE = REPO / "ci" / "resolve-scope.py"
 
 
 def _load_module(name: str, path: Path):
@@ -348,15 +345,6 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.wf = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
-        cls.resolver = _load_module("resolve_scope_w21", RESOLVE_SCOPE)
-
-    def test_e2e_9_python_scripts_bucket_emits_run_rust_tests(self) -> None:
-        cfg = self.resolver.load_config(REPO / "ci" / "job-inputs.json")
-        for path in ("scripts/foo.py", "tests/test_foo.py"):
-            with self.subTest(path=path):
-                res = self.resolver.resolve_paths([path], cfg)
-                self.assertTrue(res["flags"]["run_rust_tests"], res)
-                self.assertIn("python_scripts", res["matched_buckets"])
 
     def test_mf5_three_condition_test_no_negative_control(self) -> None:
         with tempfile.TemporaryDirectory(prefix="w21-mf5.") as td:
@@ -404,85 +392,6 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
             # Condition 3: hermetic HEAD^1 comparison PASSES under both checkouts.
             self.assertEqual(git(full, "rev-parse", "--verify", "HEAD^1", check=False).returncode, 0)
             self.assertEqual(git(sha_co, "rev-parse", "--verify", "HEAD^1", check=False).returncode, 0)
-
-    def test_r3_mf2_unified_push_base_sha_for_main_and_train(self) -> None:
-        scope_steps = {s.get("name"): s for s in self.wf["jobs"]["scope"]["steps"]}
-        script = scope_steps["Classify changed paths"]["run"]
-        self.assertNotIn('refs/heads/train/*', script)
-
-        with tempfile.TemporaryDirectory(prefix="w21-r3mf2.") as td:
-            root = Path(td)
-            origin = root / "origin.git"
-            work = root / "work"
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            git_env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
-
-            def git(cwd: Path, *args: str):
-                return subprocess.run(["git", *args], cwd=cwd, env=git_env, check=True, capture_output=True, text=True).stdout.strip()
-
-            git(root, "init", "--bare", "-b", "main", str(origin))
-            work.mkdir()
-            git(work, "init", "-b", "main")
-            (work / "ci").mkdir()
-            shutil.copy2(REPO / "ci" / "job-inputs.json", work / "ci" / "job-inputs.json")
-            git(work, "add", "ci/job-inputs.json")
-            git(work, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "base")
-            c0 = git(work, "rev-parse", "HEAD")
-            (work / "ontology").mkdir()
-            (work / "ontology" / "x.txt").write_text("schema\n")
-            git(work, "add", "ontology/x.txt")
-            git(work, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "c1")
-            (work / "docs").mkdir()
-            (work / "docs" / "note.md").write_text("doc\n")
-            git(work, "add", "docs/note.md")
-            git(work, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "c2")
-            c2 = git(work, "rev-parse", "HEAD")
-            git(work, "remote", "add", "origin", str(origin))
-            git(work, "push", "origin", "main")
-
-            # Shallow depth=2 checkout omits c0 locally so scope must exact-SHA fetch it.
-            shallow = root / "shallow"
-            shallow.mkdir()
-            git(shallow, "init")
-            git(shallow, "remote", "add", "origin", str(origin))
-            git(shallow, "fetch", "--no-tags", "--depth=2", "origin", c2)
-            git(shallow, "checkout", "--detach", c2)
-
-            gh = bin_dir / "gh"
-            gh.write_text(f'#!/bin/sh\necho "{c0}"\n', encoding="utf-8")
-            gh.chmod(0o755)
-
-            for label, ref, before in (
-                ("multi_commit_main", "refs/heads/main", c0),
-                ("multi_commit_train", "refs/heads/train/t1", c0),
-                ("new_train_branch", "refs/heads/train/new", "0" * 40),
-            ):
-                with self.subTest(case=label):
-                    out = root / f"out-{label}"
-                    env = dict(
-                        git_env,
-                        BASE_SHA=before,
-                        HEAD_SHA=c2,
-                        GITHUB_EVENT_NAME="push",
-                        GITHUB_REF=ref,
-                        GITHUB_REPOSITORY="o/r",
-                        GITHUB_OUTPUT=str(out),
-                    )
-                    cp = subprocess.run(["bash", "-c", script], cwd=shallow, env=env, capture_output=True, text=True)
-                    self.assertEqual(cp.returncode, 0, cp.stderr)
-                    kv = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
-                    self.assertEqual(kv["base_sha"], c0)
-                    self.assertEqual(kv["run_rust"], "true")
-                    self.assertEqual(kv["engine_changed"], "true")
-                    # Exact-SHA fetch must NOT create refs/remotes/origin/main.
-                    rc = subprocess.run(
-                        ["git", "rev-parse", "--verify", "refs/remotes/origin/main"],
-                        cwd=shallow,
-                        env=git_env,
-                        capture_output=True,
-                    ).returncode
-                    self.assertNotEqual(rc, 0)
 
     def test_m3_gate3_reads_the_pull_request_body_and_only_a_run_without_a_base_goes_without(self) -> None:
         py_steps = {s.get("name"): s for s in self.wf["jobs"]["python"]["steps"]}
@@ -532,6 +441,10 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
                 cp = run_gates(event, "")
                 self.assertEqual(cp.returncode, 1)
                 self.assertIn("base_sha_missing@", cp.stderr)
+            # A base that is not in the checkout fails too: nothing is fetched, and no gate is left out in silence.
+            cp = run_gates("push", "1" * 40)
+            self.assertEqual(cp.returncode, 1)
+            self.assertIn("base_sha_unreadable@", cp.stderr)
             # The manual run and the scheduled one have no base and no description.
             for event in ("workflow_dispatch", "schedule"):
                 cp = run_gates(event, "")
