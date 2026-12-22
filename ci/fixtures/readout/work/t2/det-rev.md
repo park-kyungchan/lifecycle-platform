@@ -1,2 +1,0 @@
-Verdict: repair
-SECRET-ANSWER

@@ -353,6 +353,20 @@ class SystemdTimersInvariantTest(unittest.TestCase):
             sections.get("Service", []),
         )
 
+    def test_retired_api_batch_units_absent_from_deploy(self) -> None:
+        # API-key batch timers are retired from deploy/ under hold-api-key-breach-20261126
+        # so ap deliver can never re-install or re-enable them.
+        for name in (
+            "ap-api-nightly.service",
+            "ap-api-nightly.timer",
+            "ap-api-weekly.service",
+            "ap-api-weekly.timer",
+        ):
+            self.assertFalse(
+                (DEPLOY_DIR / name).exists(),
+                f"retired API unit still present in deploy/: {name}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

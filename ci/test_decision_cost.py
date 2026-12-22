@@ -279,7 +279,6 @@ class TestProgram(Fixture):
         (scratch / "evals" / "decision-cost").mkdir(parents=True)
         (scratch / "specs" / "ap").mkdir(parents=True)
         shutil.copy(MINE, scratch / "evals" / "decision-cost" / "mine")
-        shutil.copy(REPO / "evals" / "readout.py", scratch / "evals" / "readout.py")
         shutil.copy(ANSWERS, scratch / "evals" / "decision-cost" / "answers.json")
         (scratch / "specs" / "ap" / "measure.md").write_text("x\n")
         git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
@@ -294,7 +293,6 @@ class TestProgram(Fixture):
         plain = self.tmp / "plain"
         (plain / "evals" / "decision-cost").mkdir(parents=True)
         shutil.copy(MINE, plain / "evals" / "decision-cost" / "mine")
-        shutil.copy(REPO / "evals" / "readout.py", plain / "evals" / "readout.py")
         out = self.run_mine("--records", str(self.records), "--map", str(ANSWERS), tree=False,
                             mine=plain / "evals" / "decision-cost" / "mine")
         self.assertEqual(out.returncode, 0, out.stderr)
