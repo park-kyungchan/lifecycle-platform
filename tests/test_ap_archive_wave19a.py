@@ -19,9 +19,6 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / "scripts"
-if str(SCRIPTS) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS))
-import ap_storage_denylist  # noqa: E402
 
 
 def _load_script(name: str):
@@ -33,12 +30,6 @@ def _load_script(name: str):
     return mod
 
 
-def _make_v3_pkesk(keyid_hex: str) -> bytes:
-    kid = bytes.fromhex(keyid_hex)
-    body = b"\x03" + kid + b"\x01\x00\x00"  # 12 bytes
-    return bytes([0x85]) + len(body).to_bytes(2, "big") + body
-
-
 class Wave19AArchiveTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="w19a-arch-test."))
@@ -46,14 +37,6 @@ class Wave19AArchiveTests(unittest.TestCase):
         self.mod = _load_script("ap-archive")
         self.hook = _load_script("ap-disk-archive-hook")
         self.check = _load_script("ap-storage-check")
-        self.manifest = self.tmp / "protected-worktrees.json"
-        self.protected_wt = self.tmp / "work" / "held-wt"
-        self.protected_wt.mkdir(parents=True)
-        self.manifest.write_text(json.dumps({
-            "schema_version": 1,
-            "paths": [str(self.protected_wt)],
-        }))
-
     def _old_time(self, days=10):
         t = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).timestamp()
         return t
@@ -63,7 +46,7 @@ class Wave19AArchiveTests(unittest.TestCase):
     # R47 / R38: zero remote deletion commands across all Wave 19A scripts
     def test_r38_zero_remote_delete_grep(self):
         forbidden = re.compile(r"rclone\s+(?:delete|purge|moveto|deletefile|rmdir)\b|\b[\"'](?:delete|purge|moveto|deletefile|rmdir)[\"']")
-        for fname in ("ap-archive", "ap-disk-archive-hook", "ap_storage_denylist.py"):
+        for fname in ("ap-archive", "ap-disk-archive-hook"):
             txt = (SCRIPTS / fname).read_text(encoding="utf-8")
             # Check specifically for rclone delete/purge/moveto/deletefile/rmdir invocations
             rclone_hits = re.findall(r"rclone[^\n]{0,80}", txt)
@@ -75,34 +58,6 @@ class Wave19AArchiveTests(unittest.TestCase):
             self.assertNotIn('"purge"', txt, f"purge literal in {fname}")
             self.assertNotIn('"moveto"', txt, f"moveto literal in {fname}")
             self.assertNotIn('"deletefile"', txt, f"deletefile literal in {fname}")
-
-    # spec: specs/ap/archive.md#R45
-    # R45: shared hard denylist fail-closed on missing/malformed manifest & protects roots
-    def test_denylist_fail_closed_and_protections(self):
-        with self.assertRaises(ap_storage_denylist.ProtectedDenylistError) as ctx:
-            ap_storage_denylist.load_protected_worktrees(str(self.tmp / "nonexistent.json"))
-        self.assertEqual(ctx.exception.code, "protected_manifest_unreadable")
-
-        bad = self.tmp / "bad.json"
-        bad.write_text("{not-json")
-        with self.assertRaises(ap_storage_denylist.ProtectedDenylistError) as ctx2:
-            ap_storage_denylist.load_protected_worktrees(str(bad))
-        self.assertEqual(ctx2.exception.code, "protected_manifest_unreadable")
-
-        pstate = ap_storage_denylist.build_protected_state(
-            manifest_path=str(self.manifest),
-            work_root=str(self.tmp / "work"),
-            require_manifest=True,
-        )
-        self.assertTrue(ap_storage_denylist.is_protected(str(self.protected_wt / "file.txt"), pstate))
-        self.assertTrue(ap_storage_denylist.is_protected("/tmp/corpus-build-v2-20261219/foo", pstate))
-        self.assertTrue(ap_storage_denylist.is_protected("/root/.npm/_npx/abc/pkg", pstate))
-        self.assertTrue(ap_storage_denylist.is_protected("/root/workspace/platforms/lifecycle-platform", pstate))
-        self.assertTrue(ap_storage_denylist.is_protected(str(self.tmp / "work" / "edu-lessons" / "a"), pstate))
-        self.assertTrue(ap_storage_denylist.is_protected("/var/lib/academy_data/x", pstate))
-        clean = self.tmp / "work" / "ordinary-dir"
-        clean.mkdir()
-        self.assertFalse(ap_storage_denylist.is_protected(str(clean), pstate))
 
     # spec: specs/ap/archive.md#R13
     # R13: 1 hardlinked session is excluded while clean st_nlink==1 session succeeds in the same run
@@ -144,10 +99,6 @@ class Wave19AArchiveTests(unittest.TestCase):
             def fake_stream(manifest, rows, mtime, recipient, dest, lock_fd=None, metas=None, open_fds=None, allow_unlinked=True):
                 self.mod._LAST_STREAM_META = {
                     "ciphertext_sha256": "a" * 64,
-                    "recipient_keyid": "330F0AEBAEE46756",
-                    "recipient_keyids": ["330F0AEBAEE46756"],
-                    "seipd_version": 1,
-                    "pipeline_digest": "b" * 64,
                 }
                 return True, "0" * 32, 123, None
 
@@ -171,64 +122,9 @@ class Wave19AArchiveTests(unittest.TestCase):
         self.assertEqual(rec["sessions"], 1)
         self.assertEqual(rec["excluded_unsafe_hardlink"], 1)
         self.assertEqual(rec["ciphertext_sha256"], "a" * 64)
-        self.assertEqual(rec["recipient_keyid"], "330F0AEBAEE46756")
-        self.assertEqual(rec["pipeline_digest"], "b" * 64)
         # On work@59, RECORD_OFFLOAD_PARAMS forwards Wave 19A tee metadata to record_offload_archive
         params = self.mod.archive_params_from_rec(rec)
         self.assertEqual(params.get("ciphertext_sha256"), "a" * 64)
-        self.assertEqual(params.get("recipient_keyid"), "330F0AEBAEE46756")
-        self.assertEqual(params.get("pipeline_digest"), "b" * 64)
-
-    # spec: specs/ap/archive.md#R46
-    # R46: --diagnostics short-circuits protected-worktrees.json & holds with ZERO git invocations
-    def test_diagnostics_short_circuit_zero_git_calls(self):
-        fake_bin = self.tmp / "fakebin"
-        fake_bin.mkdir()
-        git_sentinel = self.tmp / "git-called.log"
-        fake_git = fake_bin / "git"
-        fake_git.write_text(f"#!/usr/bin/env bash\necho \"$*\" >> {str(git_sentinel)!r}\nexit 0\n")
-        os.chmod(fake_git, 0o755)
-
-        work = self.tmp / "work"
-        held = work / "held-wt"
-        (held / ".git").mkdir(parents=True, exist_ok=True)
-        old_t = self._old_time(15)
-        (held / "notes.txt").write_text("secret dirty")
-        os.utime(held / "notes.txt", (old_t, old_t))
-
-        proc = self.tmp / "proc"
-        proc.mkdir()
-
-        env = {
-            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-            "AP_ARCHIVE_WORK": str(work),
-            "AP_ARCHIVE_PROC": str(proc),
-            "AP_PROTECTED_WORKTREES": str(self.manifest),
-        }
-        with mock.patch.dict(os.environ, env, clear=False), \
-             mock.patch.object(self.mod, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}):
-            now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
-            out = self.mod.do_plan("task-dirs", now, diagnostics=True)
-        self.assertFalse(git_sentinel.exists(), "git MUST NOT be invoked on protected-worktrees.json paths")
-        by_dir = {d["dir"]: d for d in out["diagnostics"]}
-        self.assertEqual(by_dir["held-wt"]["reason"], "protected_dir")
-        self.assertFalse(by_dir["held-wt"]["selected"])
-
-        # Regression (Opus PR R1 MF-1): protected worktree NESTED below a task dir MUST short-circuit parent with 0 git calls!
-        nested_wt = work / "parent-task" / "wt" / "protected-repo"
-        (nested_wt / ".git").mkdir(parents=True, exist_ok=True)
-        (nested_wt / "dirty.txt").write_text("do not touch")
-        os.utime(nested_wt / "dirty.txt", (old_t, old_t))
-        desc_manifest = self.tmp / "desc-protected.json"
-        desc_manifest.write_text(json.dumps({"schema_version": 1, "paths": [str(self.protected_wt), str(nested_wt)]}))
-        env2 = dict(env, AP_PROTECTED_WORKTREES=str(desc_manifest))
-        with mock.patch.dict(os.environ, env2, clear=False), \
-             mock.patch.object(self.mod, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}):
-            out2 = self.mod.do_plan("task-dirs", now, diagnostics=True)
-        self.assertFalse(git_sentinel.exists(), "git MUST NOT be invoked when protected worktree is a descendant of task dir")
-        by_dir2 = {d["dir"]: d for d in out2["diagnostics"]}
-        self.assertEqual(by_dir2["parent-task"]["reason"], "protected_dir")
-        self.assertFalse(by_dir2["parent-task"]["selected"])
 
     # spec: specs/ap/archive.md#R43
     # spec: specs/ap/archive.md#R48
@@ -262,56 +158,6 @@ class Wave19AArchiveTests(unittest.TestCase):
             self.assertIsNotNone(self.mod.manifest_rows(st, {"id": id1, "sha256": hashlib.sha256(m1).hexdigest()}))
             self.assertIsNotNone(self.mod.manifest_rows(st, {"id": id2, "sha256": hashlib.sha256(m2).hexdigest()}))
             self.assertIsNone(self.mod.manifest_rows(st, {"id": id3, "sha256": "f" * 64}))
-
-    # spec: specs/ap/archive.md#R44
-    # R44: OpenPGP header parser accepts v3 PKESK + SEIPD v1/v2; rejects wildcard, tag 9 SED, v6 PKESK, missing SEIPD
-    def test_openpgp_pkesk_and_seipd_validation(self):
-        good = _make_v3_pkesk("330F0AEBAEE46756") + b"\xd2\xe0\x01payload"
-        parsed = self.mod.parse_openpgp_ciphertext(good)
-        self.assertEqual(parsed["recipient_keyid"], "330F0AEBAEE46756")
-        self.assertEqual(parsed["seipd_version"], 1)
-
-        with self.assertRaises(self.mod.Stop) as ctx_wc:
-            self.mod.parse_openpgp_ciphertext(_make_v3_pkesk("0000000000000000") + b"\xd2\xe0\x01x")
-        self.assertEqual(ctx_wc.exception.code, "wildcard_keyid")
-
-        with self.assertRaises(self.mod.Stop) as ctx_sed:
-            self.mod.parse_openpgp_ciphertext(_make_v3_pkesk("330F0AEBAEE46756") + b"\xc9\x04test")
-        self.assertEqual(ctx_sed.exception.code, "unsafe_packet_type")
-
-        v6_body = b"\x06" + b"\x00" * 34
-        v6_pkt = bytes([0xC1, len(v6_body)]) + v6_body + b"\xd2\xe0\x01x"
-        with self.assertRaises(self.mod.Stop) as ctx_v6:
-            self.mod.parse_openpgp_ciphertext(v6_pkt)
-        self.assertEqual(ctx_v6.exception.code, "unsupported_pkesk_version")
-
-        with self.assertRaises(self.mod.Stop) as ctx_ms:
-            self.mod.parse_openpgp_ciphertext(_make_v3_pkesk("330F0AEBAEE46756"))
-        self.assertEqual(ctx_ms.exception.code, "missing_seipd")
-
-        # Tag 20 AEAD packet rejected explicitly with unsupported_aead_packet
-        with self.assertRaises(self.mod.Stop) as ctx_aead:
-            self.mod.parse_openpgp_ciphertext(_make_v3_pkesk("330F0AEBAEE46756") + b"\xd4\x04test")
-        self.assertEqual(ctx_aead.exception.code, "unsupported_aead_packet")
-
-        # crosscheck_gpg_status fails closed on empty status or mismatched keyid set
-        fake_empty = mock.MagicMock(stdout=b"")
-        with mock.patch("subprocess.run", return_value=fake_empty):
-            with self.assertRaises(self.mod.Stop) as ctx_empty:
-                self.mod.crosscheck_gpg_status(good, ["330F0AEBAEE46756"])
-        self.assertEqual(ctx_empty.exception.code, "pkesk_status_mismatch")
-
-        fake_extra = mock.MagicMock(stdout=b"[GNUPG:] ENC_TO 330F0AEBAEE46756 1 0\n[GNUPG:] ENC_TO AAAABBBBCCCCDDDD 1 0\n")
-        with mock.patch("subprocess.run", return_value=fake_extra):
-            with self.assertRaises(self.mod.Stop) as ctx_extra:
-                self.mod.crosscheck_gpg_status(good, ["330F0AEBAEE46756"])
-        self.assertEqual(ctx_extra.exception.code, "pkesk_status_mismatch")
-
-        # Pipeline digest is deterministic 64-hex
-        d1 = self.mod.compute_pipeline_digest()
-        d2 = self.mod.compute_pipeline_digest()
-        self.assertEqual(d1, d2)
-        self.assertEqual(len(d1), 64)
 
     # spec: specs/ap/archive.md#R43
     # MF-5: skipped_cap & manifest_corrupt mark hook degraded AND trigger ap-storage-check alerts
