@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const BY: [&str; 6] = ["role", "intent", "unit", "day", "runtime", "account"];
 const STAGES: [&str; 4] = ["implementer", "fixer", "verifier", "reviewer"];
 const LEAD: [&str; 2] = ["lead", "writer"];
+/// The tokens of a run that are its context: what each call reads.
+const CONTEXT: [&str; 3] = ["input_tokens", "cache_read_tokens", "cache_write_tokens"];
 pub(super) const DAY: u64 = 86_400;
 
 struct Window {
@@ -22,6 +24,14 @@ struct Window {
 /// The window of the parameters `o`: `since` and `until`, UTC days of the calendar, `since` not after `until`, at most
 /// 92 days (R9). `flow` and `share` read their window as `cost` does.
 pub(super) fn window(o: &serde_json::Map<String, Value>) -> Result<(String, String), Failure> {
+    bounded(o, false)
+}
+
+/// `window`, or with `exclusive` the window of `cost`, whose `until` is the day after its last.
+fn bounded(
+    o: &serde_json::Map<String, Value>,
+    exclusive: bool,
+) -> Result<(String, String), Failure> {
     let invalid = |f: &str| error("invalid_input", f);
     let day = |name: &str| -> Result<(String, u64), Failure> {
         let d = o
@@ -36,7 +46,7 @@ pub(super) fn window(o: &serde_json::Map<String, Value>) -> Result<(String, Stri
     };
     let (since, from) = day("since")?;
     let (until, to) = day("until")?;
-    if to < from || (to - from) / DAY + 1 > 92 {
+    if to < from || (to - from) / DAY + u64::from(!exclusive) > 92 {
         return Err(invalid("until"));
     }
     Ok((since, until))
@@ -51,7 +61,7 @@ fn parameters(p: &Value) -> Result<Window, Failure> {
     {
         return Err(invalid(k));
     }
-    let (since, until) = window(o)?;
+    let (since, until) = bounded(o, true)?;
     let by = match o.get("by") {
         None | Some(Value::Null) => "role".to_owned(),
         Some(Value::String(b)) if BY.contains(&b.as_str()) => b.clone(),
@@ -146,12 +156,24 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         .iter()
         .filter(|(_, f)| w.intent.is_none() || intent_of(f) == w.intent || led(f))
         .collect();
-    let in_window = |d: &str| w.since.as_str() <= d && d <= w.until.as_str();
+    let in_window = |d: &str| w.since.as_str() <= d && d < w.until.as_str();
     let mut groups: BTreeMap<Option<String>, Group> = BTreeMap::new();
-    let (mut total, mut stages, mut lead, mut subagent, mut lead_refusals) =
-        (0i64, 0i64, 0i64, 0i64, 0u64);
+    let (mut total, mut stages, mut lead, mut writer, mut subagent, mut lead_refusals) =
+        (0i64, 0i64, 0i64, 0i64, 0i64, 0u64);
+    let mut lead_context = 0f64;
     for (k, f) in &mine {
         let role = f["role"].as_str().unwrap_or_default();
+        if role == "lead" {
+            // A run's tokens are of its whole life: the window takes its share of the run's messages.
+            let messages = |all: bool| -> u64 {
+                (f["days"].as_array().into_iter().flatten())
+                    .filter(|d| all || d["day"].as_str().is_some_and(in_window))
+                    .map(|d| d["messages"].as_u64().unwrap_or(0))
+                    .sum()
+            };
+            let tokens: i64 = CONTEXT.iter().filter_map(|k| f[*k].as_i64()).sum();
+            lead_context += tokens as f64 * messages(false) as f64 / messages(true).max(1) as f64;
+        }
         for d in f["days"].as_array().into_iter().flatten() {
             let Some(day) = d["day"].as_str().filter(|d| in_window(d)) else {
                 continue;
@@ -173,8 +195,11 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
             if STAGES.contains(&role) {
                 stages += micros;
             }
-            if LEAD.contains(&role) {
+            if role == "lead" {
                 lead += micros;
+            }
+            if role == "writer" {
+                writer += micros;
             }
             if role == "subagent" {
                 subagent += micros;
@@ -207,8 +232,21 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
                 .is_some_and(in_window)
         })
         .count();
+    // A landed pull request is a merge object with outcome `landed`, with or without a unit.
+    let landed = (store::search_every(s, st, "merge", store::BULK_PAGE)?
+        .0
+        .iter())
+    .filter(|(_, m)| {
+        m["outcome"] == "landed"
+            && m["closed_at"]
+                .as_str()
+                .and_then(|t| t.get(..10))
+                .is_some_and(in_window)
+            && (w.intent.is_none() || intent_of(m) == w.intent)
+    })
+    .count();
     let from = day_start(&w.since).unwrap_or(0);
-    let to = day_start(&w.until).unwrap_or(0) + DAY;
+    let to = day_start(&w.until).unwrap_or(0);
     let batch: Vec<Value> = runs
         .iter()
         .filter(|(_, f)| f["role"] == "batch")
@@ -242,7 +280,8 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
                 .and_then(|t| t.get(..10))
                 .is_some_and(in_window)
                 && (f["measured_at"].is_null()
-                    || (holds_tokens(f) && !spends_in_window(f, &in_window)))
+                    || (holds_tokens(f) && !spends_in_window(f, &in_window))
+                    || (!holds_tokens(f) && seconds(f) > 10))
         })
         .count();
     let share = match total.saturating_sub(subagent) {
@@ -254,7 +293,9 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         "total_usd": usd(total), "merged": merged,
         "usd_a_pr": per_usd(total, merged), "usd_stages_a_pr": per_usd(stages, merged),
         "usd_lead_a_pr": per_usd(lead, merged), "usd_subagent_a_pr": per_usd(subagent, merged),
-        "lead_share": share,
+        "usd_writer_a_pr": per_usd(writer, merged), "lead_share": share,
+        "landed": landed, "usd_a_landed_pr": per_usd(total, landed),
+        "lead_context_tokens_a_landed_pr": per(lead_context.round(), landed),
         "lead_refusals_a_pr": per(lead_refusals as f64, merged),
         "api": {"settled_usd": usd(settled), "reserved_usd": usd(reserved)}, "unmeasured": unmeasured}),
     )
@@ -270,6 +311,16 @@ fn holds_tokens(run: &Value) -> bool {
     ]
     .iter()
     .any(|k| run[*k].as_i64().is_some_and(|n| n > 0))
+}
+
+/// How long the run took: its `duration_seconds`, else from `started_at` to `ended_at`, else 0.
+fn seconds(run: &Value) -> u64 {
+    let at = |k: &str| run[k].as_str().and_then(crate::watch::epoch);
+    run["duration_seconds"].as_u64().unwrap_or_else(|| {
+        at("started_at")
+            .zip(at("ended_at"))
+            .map_or(0, |(from, to)| to.saturating_sub(from))
+    })
 }
 
 /// A `days` entry of the run in the window holds spend.
