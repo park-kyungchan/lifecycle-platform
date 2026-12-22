@@ -1414,7 +1414,7 @@ struct IndexedLogs<'a> {
     stopped: (BTreeMap<&'a str, Vec<&'a Value>>, u64),
 }
 /// Where the cause of a stop lies (R36): the top-level string member `scope` of its detail when the detail
-/// is a JSON object that holds one (`specs/ap/unit-run.md` R56, R57), else a fixed table of causes;
+/// is a JSON object that holds one (those of the driver's retired local check), else a fixed table of causes;
 /// `lead_rejected`, the Lead's act and not a stop of the run, has none.
 fn stop_scope(stop: &Value) -> Value {
     let detail = serde_json::from_str::<Value>(text(&stop["detail"])).unwrap_or_default();
