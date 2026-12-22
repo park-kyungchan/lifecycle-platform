@@ -5,7 +5,7 @@ Decide what context to load, which source is authoritative, and who writes each 
 ## 1. Loading order
 
 Stop at the first step that answers:
-1. `ap status --sql-brief` (fallback `--brief`) in task dir.
+1. `ap status --brief` in task dir (`--sql-brief` for the whole host).
 2. Unit/packet `Read first:` paths (`path:a-b`).
 3. Matching skill/reference under `/root/.agents/` (`AGENTS.md` section 8).
 4. Repo `AGENTS.md` at `origin/main` (`git -C /root/workspace/platforms/<repo> show origin/main:AGENTS.md`) via `CODEBASE-ORIENTATION.md`.

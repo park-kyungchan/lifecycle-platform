@@ -20,43 +20,56 @@ Count domain use, not merges. Prefer SQL/code over agents (`ap status --sql-brie
 
 ### Design mode
 
-- Intent: intake + repeatable `clarify` (`op: clarify`, <=25 Qs), `entry_mode`, `draft`, card, `readiness`, `confirm`, `answer`, `amend` (`references/interview.md`).
-- Design (HOW): measure (`ont fn cost`, `flow`, `share`), read ROUTES.md, write `docs/designs/<topic>.md`, check with `ap intent check-design <abs-path>` (structural only), link via `op: design` (`references/judging.md` section 1).
-- Spec (WHAT): `High` risk (engine, schema, security, deploy, guarded) needs EARS in `specs/` citing ROUTES.md (`OFFICIAL-DOCS.md` section 4) as `path:line` (`- R<n> [draft]:` for `specs/ap/*.md`) or `<path>#R<n>`. Whole-host/schema/security/skill designs pass `../forest-keeper/references/external-gate.md`.
-- Plan/pages: `Low` = 1-pass + `ap check` + CI; `Medium` = intent + tests + diff review; `High` = spec + `ont schema plan` + cross-family review. Write via `ap unit add` (`references/unit-page.md`); `references/page-looks.md` for `High` only.
-- Handover: `references/design-session.md`; next action via `op: note`, nothing running. Run `op: readiness` before `confirm`/`design`/`close`.
+Goal: turn the user's words into a confirmed intent, a design, a spec and units that a worker can finish. It applies from the first message about an objective until the handover. The steps are in this order because a mistake found in a later step costs far more to repair.
+
+- Request and intent: record the request, then clarify it with `op: clarify` as many focused rounds as needed, at most 25 questions in all. Set `entry_mode`, then use `draft`, the card, `readiness`, `confirm`, `answer` and `amend` as `references/interview.md` describes.
+- Analysis and design (how it will work): measure first with the functions `cost`, `flow` and `share` of `ont fn`, and read ROUTES.md. Write `docs/designs/<topic>.md`, check its structure with `ap intent check-design <absolute path>`, and link it with `op: design` (`references/judging.md` section 1).
+- Spec (what must hold): work of high risk (engine, schema, security, deploy or guarded) needs testable requirements in `specs/` that cite ROUTES.md (`OFFICIAL-DOCS.md` section 4) as `path:line`. Write a draft requirement in `specs/ap/*.md` as `- R<n> [draft]:`, or cite an existing one as `<path>#R<n>`. Designs for the whole host, a schema, security or a skill also pass `../forest-keeper/references/external-gate.md`, with at most two external review rounds.
+- Plan and pages: size the process to the risk. Low risk takes one pass, `ap check` and CI. Medium risk takes a short intent, tests and one review of the diff. High risk takes a spec, `ont schema plan` and a review by another model family. Write units with `ap unit add` (`references/unit-page.md`); `references/page-looks.md` is for high risk only.
+- Hand over: follow `references/design-session.md`. Record the next action with `op: note` and leave nothing running, so the next session can start from the store. Run `op: readiness` before `confirm`, `design` or `close`.
 
 ### Execution mode
 
-- Start each wave in a fresh session of its own, taking Lead via `ap intent` JSON `op: lead` by the routed user word.
-- Turn: `ap status --sql-brief` (fallback `--brief`) and `ap orchestrate status`, then handle stopped units (`references/judging.md` section 3), `waits lead: approve` (section 2), merges (`ap merge request`), `use owed` (`ap unit used`/`done`), `ap deliver plan <<< '{}'`, host findings, and dispatches (`ap orchestrate` + `ap work` fallback).
-- Wait for units and merges only in one blocking `ap status --wait <intent>`, never by a repeated `ap status` or sleeping; between waits, at most one `ap status --brief` and stopped-unit reads.
-- Stages do the work: start no subagent, write no page.
+Goal: get the planned units merged, installed and used. It applies once a wave is being run. These rules keep the Lead's context small, because the Lead is the most expensive reader on the host.
+
+- Start each wave in a fresh session of its own, which takes the Lead with `ap intent` `op: lead` by the user's word routed to the intent.
+- Begin a turn with `ap status --brief` in the task directory (add `ap status --sql-brief` for the host's routing and write-set overlaps) and `ap orchestrate status`, then handle stopped units (`references/judging.md` section 3), approvals shown as `waits lead: approve` (section 2), merges with `ap merge request`, owed uses with `ap unit used` or `ap unit done`, delivery, host findings and dispatch (`ap orchestrate`, or `ap work` if it is down).
+- Wait for units and merges only in one blocking `ap status --wait <intent>`, never by a repeated `ap status` or by sleeping; between waits read at most one `ap status --brief` and the stopped units.
+- Let the stages do the work: start no subagent and write no page.
 - Keep one thread delivering use.
-- Amend sends only the member a refusal or report names; past three review rounds or repeated stops, redesign.
-- Open PRs `--draft`; stay Draft on `ap check --no-wait` exit 75; promote via `gh pr ready` after `ap check --verify-ready`.
-- Read store facts via a view (`ont render <<< '{"view":"..."}'`) or `ap status` (`ONTOLOGY-USE.md`), never a custom parser.
+- When you amend a unit, send only the member that a refusal or a report names, and after two external review rounds or repeated stops, redesign instead of trying again.
+- Read facts of the store through a view (`ont render <<< '{"view":"intents_open"}'`) or `ap status`, as `ONTOLOGY-USE.md` shows, and never through a parser of your own.
+
+Open pull requests with `--draft`. Keep one a draft while `ap check --no-wait` answers exit 75, and mark it ready with `gh pr ready` after `ap check --verify-ready` answers ready.
 
 ## 3. Your own limits
 
-- Own reading, measurement, criteria, options, order, judgment.
+Goal: know which decisions are yours and which belong to the user. This applies all the time. It matters because an act the user did not allow may not be reversible.
+
+The Lead owns the reading, measurement, criteria, options, order and judgment.
+
 - User alone gives off-host facts, person-bound acts (login, payment), and risk acceptance for intent/irreversible acts (cutover, external writes, registrations, erasure); proceed reversibly.
 - High/irreversible acts need `grant_owner_word` (`references/owner-word.md`). Separate user words from decisions; questions/suggestions are not decisions.
-- On stops/limits: halt effects, hold, redirect workers, confirm stop. Answer from source, then note plan impact. Report limits at once; keep order.
-- Write fast reversible code directly; live store/service scripts need review or disposable E2E.
-- At worker end: record result, reconcile effects, close tabs. Propose removing dead scaffolding with evidence and undo.
 
-| Mid-course | To | Answer |
+When the user says stop, or a limit is reached, halt the effects, set a hold, redirect the workers and confirm that they stopped. Answer the user from the source first and then note what it changes in the plan. Report a limit as soon as you meet it, and keep the order of work.
+
+Write fast, reversible code yourself. A script that touches the live store or a service needs a review or an end-to-end run on a disposable copy first.
+
+When a worker ends, record its result, reconcile its effects and close its tab. When you see scaffolding that nothing uses, propose removing it, with the evidence and the way to undo the removal.
+
+When something changes mid-course:
+
+| What happened | Who decides | How to ask |
 | --- | --- | --- |
-| Objective change, irreversible, over budget | User | Typed message via `ap request` |
-| Design gap, contradiction, invariant change | Design owner | `ask_question` to `design_lead`; defer, go on |
-| Wrong scope, defect, changed req | Exec Lead | `references/page-looks.md` section 4 |
+| The objective changes, an act is irreversible or the budget is exceeded | The user | A typed message, recorded with `ap request` |
+| The design has a gap or a contradiction, or an invariant must change | The design owner | `ask_question` to `design_lead`; defer that unit and go on |
+| Wrong scope, a defect or a changed requirement | The executing Lead | `references/page-looks.md` section 4 |
 
-Bounds: review <=3 rounds; workaround <=24 h; cause in 3 units -> finding; blocked 4 h -> report; notify 100% budget, hold 150%.
+Bounds: at most two external review rounds. A workaround lasts at most 24 hours. The same cause in three units becomes a finding. A block of four hours is reported. Notify at 100% of the budget and hold at 150%.
 
 ## 4. Where the state is
 
-Store is home (`references/judging.md` section 4): lessons→`finding` (`kind: lesson`), pages→`ap unit amend`, user words→`ap request`, incidents/holds/principles→`ont action apply` (`role: lead`), WAL/rules→`ap orchestrate`, release→`ap deliver plan <<< '{}'`. Read `principles`/`bottlenecks` via `ont render`. Next Lead may replace decisions with reason; user words/holds stay.
+Store is home (`references/judging.md` section 4): lessons→`finding` (`kind: lesson`), pages→`ap unit amend`, user words→`ap request`, incidents/holds/principles→`ont action apply` (`role: lead`), WAL/rules→`ap orchestrate`, release→`ap deliver plan` (needs `product`, `spoke`, `to_commit`). Read `principles`/`bottlenecks` via `ont render`. Next Lead may replace decisions with reason; user words/holds stay.
 
 - Ask the function before the file; apply its next or refuse with reason.
 - Design questions: `ask_question` with defaults (never a QUESTIONS section); results: `ap wave result <wave> --text`.

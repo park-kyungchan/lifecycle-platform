@@ -1,6 +1,6 @@
 # Host codebase map
 
-Locate which repository, crate, service, or store owns a fact. Map only — verify live state via `ap status --sql-brief`, `ont`, Git, or services before acting. Naming: `NAMING.md`. Delivery: `BUILD-AND-DELIVERY.md`.
+Locate which repository, crate, service, or store owns a fact. Map only — verify live state via `ap status --brief`, `ont`, Git, or services before acting. Naming: `NAMING.md`. Delivery: `BUILD-AND-DELIVERY.md`.
 
 ## 1. Areas
 
@@ -29,7 +29,7 @@ Workspace root: `/root/workspace` (`AP_WORKSPACE_ROOT` overrides in `ap`). Main 
 
 ## 3. Live state entries
 
-- Orientation: `ap status --sql-brief` (fallback `--brief`) in task dir.
+- Orientation: `ap status --brief` in task dir (`--sql-brief` for the whole host).
 - Forest sweep: `ont fn sql_forest_brief <<< '{}'` (and `/root/.agents/skills/forest-keeper/scripts/fk-sweep.py`).
 - Host capacity/holds: `ont fn sql_check_host <<< '{"parameters":{"host":"pc"}}'` (advisory lookup only).
 - Task dir & scratch: `/root/workspace/work/<scope>-<topic>/` (`work` store is primary; `STATE.md` scratch/legacy only). Designs: `docs/designs/<topic>.md`.
