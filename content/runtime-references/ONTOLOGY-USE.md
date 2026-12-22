@@ -50,7 +50,7 @@ A full Id is `{"object_type","namespace":{"instance":"vps://palantirkc","account
 - `ap request` records the user's words (`specs/ap/request.md`).
 - `ap intent` takes JSON with `op` set to `draft`, `clarify`, `amend`, `answer`, `note`, `lead`, `design`, `assume`, `confirm`, `criterion`, `close`, `retire` or `end_delegation` (`specs/ap/intent.md`). `ap intent check-design <absolute path>` checks a design's structure beforehand.
 - `ap unit` writes units (`specs/ap/unit.md`, `specs/ap/unit-run.md`).
-- `ont action apply --client <cli>` applies an action, with `request_id`, `"role":"lead"`, `agent` and `session`. `ont action validate` is its dry run. `ont action list <<< '{"domain":"work"}'` shows the live parameters.
+- `ont action apply --client <cli>` applies an action, with `request_id`, `"role":"lead"`, `agent` and `session`. `ont action validate` is its dry run. `ont action list NAME <<< '{"domain":"work"}'` shows an action's live parameters; without NAME it names the actions.
 
 The actions, by subject:
 

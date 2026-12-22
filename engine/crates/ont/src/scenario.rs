@@ -346,14 +346,13 @@ fn run_steps(
     })))
 }
 
-/// The object a refusal prints, less `status` and `trust_limit` (R7).
+/// The object a refusal prints, less `status` (R7).
 fn refusal_body(refusal: Refusal) -> Value {
     let refusal = crate::refusal::ensure_hint(refusal);
     let mut body = Map::new();
     body.insert("code".into(), json!(refusal.code));
     body.extend(refusal.extra);
     body.remove("status");
-    body.remove("trust_limit");
     Value::Object(body)
 }
 
