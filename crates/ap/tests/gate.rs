@@ -1065,9 +1065,8 @@ fn gate_judges_the_newest_run_of_a_check() {
 }
 
 // spec: specs/ap/merge.md#R7
-/// A SKIPPED check run is no evidence either way: a newer one does not hide an older SUCCESS (the
-/// dispatched run beside a draft's skipped `pull_request` run) nor an older FAILURE, and a name
-/// with only SKIPPED runs waits to the bound, in a draft and in a ready pull request.
+/// A SKIPPED check run is no evidence either way: a newer one does not hide an older SUCCESS nor an
+/// older FAILURE, and a name with only SKIPPED runs waits to the bound, in a draft and in a ready pull request.
 #[test]
 fn skipped_run_is_no_evidence() {
     // The newest run is SKIPPED, an older one SUCCESS: passed.

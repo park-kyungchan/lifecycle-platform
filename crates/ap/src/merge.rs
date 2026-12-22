@@ -45,7 +45,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub(crate) use github::rust_checks;
 use github::{CheckOutcome, PullRequest};
 
 const DEFAULT_LOCK: &str = "/var/lib/agent-platform/merge.lock";
@@ -538,6 +537,9 @@ pub(crate) fn request(
         }
         None => format!("{repository}:{}", pr.base_ref),
     };
+
+    // Only a head whose required check stands passed takes a turn of the train.
+    github::require_head_check(s, &repository, pull_request, head)?;
 
     // Find newest closed packet review of (repository, pull_request, head).
     let Some((review_key, review_fields)) =

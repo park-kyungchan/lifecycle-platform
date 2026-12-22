@@ -3314,9 +3314,9 @@ impl Run {
         }
     }
     /// The required check on the hosting service, without the automatic reviewer (R17,
-    /// `specs/ap/ci.md` R7): before a verifier round (`accepted` false) a draft stays a draft, its
-    /// check dispatched on the unit's branch when the head has none; after an accept a draft is marked
-    /// ready once and an unresolved review thread stops the unit. A failed required check returns
+    /// `specs/ap/ci.md` R7): before a verifier round (`accepted` false) a draft stays a draft, unless its
+    /// repository's workflow skips drafts; after an accept a draft is marked ready once and an
+    /// unresolved review thread stops the unit. A failed required check returns
     /// `GateEnd::CheckFailed` so the caller sends the unit back to its implementer.
     /// On a resume after `check_not_started`, allows one automatic `gh run rerun <id> --failed` before stopping.
     fn gate(
@@ -3332,7 +3332,7 @@ impl Run {
         loop {
             let gated = match accepted {
                 true => crate::gate::execute(s, &req),
-                false => crate::gate::execute_draft(s, &req, &self.branch),
+                false => crate::gate::execute_draft(s, &req),
             };
             let (a, _) = match gated {
                 Ok(v) => v,
@@ -5199,7 +5199,8 @@ impl Run {
                 let reply = f.detail.as_str().unwrap_or_default().to_owned();
                 said("github_unreadable", json!({"call": "pr view"}), reply)
             }
-            "held"
+            "check_not_passed"
+            | "held"
             | "unit_held"
             | "not_approved"
             | "head_not_reviewed"

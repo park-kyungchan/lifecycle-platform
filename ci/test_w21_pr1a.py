@@ -9,7 +9,7 @@ Covers:
   non-0600 mode, ONT_PG_TEST_DSN, URI/keyword DB, bad host, has_nonce=f, has_prod_dbs=t)
 - Independent `PG*` scrub proofs in both Bash `./check --ci-ephemeral-pg` and Python `setUpClass`
 - MF-5 3-condition `Test NO` negative control (fetch-depth 0 vs depth-2 SHA checkout)
-- E2E-7 dispatch null-metadata/SHA-mismatch + PR-body fetch failure guards
+- M3 the PR-body gate of a pull request, a base for every event but the schedule and the manual run
 - R3-MF-2 unified `push` `BASE_SHA` for multi-commit `main`, multi-commit `train/**`, and brand-new `train/**`
 - E2E-9 effective lane selection (`run_rust_tests` emitted for `scripts/**` and `tests/**`)
 - SF-2 dual concurrent `./check python` worker isolation
@@ -405,67 +405,6 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
             self.assertEqual(git(full, "rev-parse", "--verify", "HEAD^1", check=False).returncode, 0)
             self.assertEqual(git(sha_co, "rev-parse", "--verify", "HEAD^1", check=False).returncode, 0)
 
-    def test_e2e_7_dispatch_concurrency_and_identity_and_pr_body_guards(self) -> None:
-        conc = self.wf["concurrency"]["group"]
-        self.assertIn("rust-dispatch-{0}-{1}", conc)
-
-        scope_steps = {s.get("name"): s for s in self.wf["jobs"]["scope"]["steps"]}
-        id_script = scope_steps["Check the head identity of the dispatched run"]["run"]
-        # A draft is tested like any other pull request: its state is not read (specs/ap/ci.md R10).
-        self.assertNotIn(".draft", id_script)
-
-        py_steps = {s.get("name"): s for s in self.wf["jobs"]["python"]["steps"]}
-        g_script = py_steps["Ontology Gates 1-3 (fail-closed)"]["run"]
-        self.assertIn('workflow_dispatch', g_script)
-        self.assertIn('pr_body_unread@', g_script)
-
-        with tempfile.TemporaryDirectory(prefix="w21-e2e7.") as td:
-            root = Path(td)
-            repo = root / "repo"
-            repo.mkdir()
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            git_env = {"PATH": os.environ["PATH"], "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
-
-            def git(*args: str):
-                return subprocess.run(["git", *args], cwd=repo, env=git_env, check=True, capture_output=True, text=True).stdout.strip()
-
-            git("init", "-q", "-b", "main")
-            (repo / "a").write_text("base\n")
-            git("add", "a")
-            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "base")
-            git("checkout", "-q", "-b", "feat")
-            (repo / "b").write_text("head\n")
-            git("add", "b")
-            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "head")
-            head = git("rev-parse", "HEAD")
-            git("checkout", "-q", "main")
-            git("-c", "user.name=t", "-c", "user.email=t@e", "merge", "--no-ff", "-qm", "merge", head)
-
-            gh = bin_dir / "gh"
-            gh.write_text('#!/bin/sh\necho "$FAKE_GH"\n', encoding="utf-8")
-            gh.chmod(0o755)
-
-            for fake, expected_rc, needle in (
-                (f"{head}\tnull", 1, "head_unread"),
-                (f"{head}\tfalse", 1, "merge_conflict"),
-                (f"{head}\ttrue", 0, ""),
-            ):
-                with self.subTest(fake=fake):
-                    env = dict(
-                        git_env,
-                        PATH=f"{bin_dir}:{os.environ['PATH']}",
-                        FAKE_GH=fake,
-                        GITHUB_REPOSITORY="o/r",
-                        GITHUB_SHA=head,
-                        INPUT_PULL_REQUEST="5",
-                        INPUT_HEAD=head,
-                    )
-                    cp = subprocess.run(["bash", "-c", id_script], cwd=repo, env=env, capture_output=True, text=True)
-                    self.assertEqual(cp.returncode, expected_rc, cp.stderr)
-                    if needle:
-                        self.assertIn(needle, cp.stderr)
-
     def test_r3_mf2_unified_push_base_sha_for_main_and_train(self) -> None:
         scope_steps = {s.get("name"): s for s in self.wf["jobs"]["scope"]["steps"]}
         script = scope_steps["Classify changed paths"]["run"]
@@ -545,7 +484,7 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
                     ).returncode
                     self.assertNotEqual(rc, 0)
 
-    def test_m3_gate3_dispatch_pr_body_fetch_and_failure(self) -> None:
+    def test_m3_gate3_reads_the_pull_request_body_and_only_a_run_without_a_base_goes_without(self) -> None:
         py_steps = {s.get("name"): s for s in self.wf["jobs"]["python"]["steps"]}
         script = py_steps["Ontology Gates 1-3 (fail-closed)"]["run"]
         with tempfile.TemporaryDirectory(prefix="w21-m3.") as td:
@@ -580,42 +519,23 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
             (repo / "ontology" / "work.schema.json").write_text('{"v":2}\n', encoding="utf-8")
             git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "change")
 
-            gh = bin_dir / "gh"
-            gh.write_text('#!/bin/sh\nif [ "$FAKE_GH_FAIL" = "1" ]; then exit 1; fi\nprintf "mock-pr-body\\n"\n', encoding="utf-8")
-            gh.chmod(0o755)
+            def run_gates(event: str, base_sha: str):
+                env = dict(git_env, GITHUB_EVENT_NAME=event, BASE_SHA=base_sha, PR_BODY="the-body")
+                return subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
 
-            # Empty BASE_SHA on workflow_dispatch must fail closed (H1).
-            cp_empty = subprocess.run(
-                ["bash", "-c", script],
-                cwd=repo,
-                env=dict(git_env, GITHUB_EVENT_NAME="workflow_dispatch", BASE_SHA="", INPUT_PULL_REQUEST="9", GITHUB_REPOSITORY="o/r", FAKE_GH_FAIL="0"),
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(cp_empty.returncode, 1)
-            self.assertIn("base_sha_missing@", cp_empty.stderr)
-
-            # Successful PR body fetch invokes check-ontology-pr.py with fetched body.
-            cp_ok = subprocess.run(
-                ["bash", "-c", script],
-                cwd=repo,
-                env=dict(git_env, GITHUB_EVENT_NAME="workflow_dispatch", BASE_SHA=base, INPUT_PULL_REQUEST="9", GITHUB_REPOSITORY="o/r", FAKE_GH_FAIL="0"),
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr)
-            self.assertIn("PR_BODY_SEEN=mock-pr-body", cp_ok.stdout)
-
-            # Failed PR body fetch exits 1 with pr_body_unread@.
-            cp_fail = subprocess.run(
-                ["bash", "-c", script],
-                cwd=repo,
-                env=dict(git_env, GITHUB_EVENT_NAME="workflow_dispatch", BASE_SHA=base, INPUT_PULL_REQUEST="9", GITHUB_REPOSITORY="o/r", FAKE_GH_FAIL="1"),
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(cp_fail.returncode, 1)
-            self.assertIn("pr_body_unread@", cp_fail.stderr)
+            # A pull request that changes ontology/ has its description checked against its base.
+            cp = run_gates("pull_request", base)
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertIn("PR_BODY_SEEN=the-body", cp.stdout)
+            # Without a base its gates cannot run, so it fails (H1); a push fails the same way.
+            for event in ("pull_request", "push"):
+                cp = run_gates(event, "")
+                self.assertEqual(cp.returncode, 1)
+                self.assertIn("base_sha_missing@", cp.stderr)
+            # The manual run and the scheduled one have no base and no description.
+            for event in ("workflow_dispatch", "schedule"):
+                cp = run_gates(event, "")
+                self.assertEqual((cp.returncode, cp.stdout), (0, ""), cp.stderr)
 
     def test_sf2_dual_concurrent_default_jobs4_tmpdir_isolation(self) -> None:
         with tempfile.TemporaryDirectory(prefix="w21-sf2.") as td:

@@ -13,8 +13,9 @@ const GITHUB_ACTIONS_APP_ID: u64 = 15368;
 const REQUIRED_CHECK_NAME: &str = "rust";
 
 const PR_CHECKS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid
+timelineItems(last:1,itemTypes:[BASE_REF_CHANGED_EVENT,AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]){nodes{... on BaseRefChangedEvent{createdAt} ... on AutomaticBaseChangeSucceededEvent{createdAt}}}
 commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename
-... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
+... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url createdAt}}}
 ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}}}}";
 
 const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}}}}";
@@ -320,6 +321,8 @@ fn graphql_pr(
 struct PrChecksView {
     state: String,
     head: String,
+    /// The last change of the pull request's base branch, if any (`[{createdAt}]`).
+    base_changes: Value,
     checks: Vec<Value>,
 }
 
@@ -359,7 +362,8 @@ fn read_pr_checks(
             } else {
                 run
             };
-            let mut entry = json!({"name": name, "state": st, "run": run});
+            let mut entry = json!({"name": name, "state": st, "run": run,
+                "created": c["checkSuite"]["workflowRun"]["createdAt"]});
             if c["__typename"] == "CheckRun" {
                 entry["check_run"] = json!(true);
                 if let Some(started) = c["startedAt"].as_str() {
@@ -389,8 +393,42 @@ fn read_pr_checks(
     Ok(Some(PrChecksView {
         state: state.to_owned(),
         head: head.to_owned(),
+        base_changes: pr["timelineItems"]["nodes"].clone(),
         checks: crate::gate::latest_per_name(checks),
     }))
+}
+
+/// Refuses `check_not_passed` (field `head`) unless the required check `rust` stands passed on `head`
+/// as R7 judges it (R2, R22), and its workflow run was made after the last change of the pull request's
+/// base. A run tests the merge into the base of the time it was made, and so does every rerun of it.
+pub(super) fn require_head_check(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+    head: &str,
+) -> Result<(), Failure> {
+    let refuse = |detail: Value| Err(fail("check_not_passed", "head", detail));
+    let view = read_pr_checks(s, repository, number)?.ok_or_else(|| gh_error("no_answer"))?;
+    if view.head != head {
+        return Err(fail("head_differs", "head", json!({"head": view.head})));
+    }
+    let mut checks = view.checks;
+    checks.retain(|c| c["name"] == REQUIRED_CHECK_NAME);
+    if checks.is_empty() || checks.iter().any(|c| c["state"] != "SUCCESS") {
+        return refuse(json!({"checks": checks}));
+    }
+    let unread = || gh_error("missing_base_changes");
+    if let Some(change) = view.base_changes.as_array().ok_or_else(unread)?.last() {
+        // Both times are GitHub's RFC 3339 form in UTC, so their order as text is their order in time.
+        let changed = change["createdAt"].as_str().ok_or_else(unread)?;
+        if checks
+            .iter()
+            .any(|c| c["created"].as_str().is_none_or(|t| t <= changed))
+        {
+            return refuse(json!({"base_changed_at": changed}));
+        }
+    }
+    Ok(())
 }
 
 /// Waits for required checks on pull request `number` at commit `head` (`up_to_date` mode, R7).
@@ -496,50 +534,6 @@ fn read_commit_check_run(
         })
         .map(|(_, r)| r.clone());
     Ok(Some(latest.unwrap_or(Value::Null)))
-}
-
-/// The entries of the check `rust` of GitHub Actions among the REST check `runs` of a commit, as R7
-/// orders them (`gate::latest_per_name`).
-pub(crate) fn rust_checks(runs: &[Value]) -> Vec<Value> {
-    let entries = runs
-        .iter()
-        .filter(|r| r["name"] == REQUIRED_CHECK_NAME && is_github_actions_app(r))
-        .map(|r| {
-            let state = match (r["status"].as_str(), r["conclusion"].as_str()) {
-                (Some("completed"), Some(c)) => c.to_ascii_uppercase(),
-                _ => "PENDING".to_owned(),
-            };
-            let mut e = json!({"name": REQUIRED_CHECK_NAME, "state": state, "run": r["html_url"],
-                "check_run": true});
-            if let Some(t) = r["started_at"].as_str() {
-                e["started"] = json!(t);
-            }
-            e
-        })
-        .collect();
-    crate::gate::latest_per_name(entries)
-}
-/// Whether the check `rust` of GitHub Actions stands passed on `head` (break-glass, R22): the check
-/// runs of the head are read by REST, the `SKIPPED` ones are set aside and the newest by
-/// `started_at` decides as R7 orders them (`gate::latest_per_name`); only completed `success`
-/// entries pass, and no run at all is not passed. A failed read is `process_failed`.
-pub(super) fn head_rust_passed(
-    s: &mut impl System,
-    repository: &str,
-    head: &str,
-) -> Result<bool, Failure> {
-    let path = format!("repos/{repository}/commits/{head}/check-runs?per_page=100");
-    let reply = call_gh(s, repository, &args(&["api", &path]), 30_000)?;
-    if !reply.success {
-        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
-    }
-    let v: Value =
-        serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_check_runs_json"))?;
-    let runs = v["check_runs"]
-        .as_array()
-        .ok_or_else(|| gh_error("missing_check_runs"))?;
-    let latest = rust_checks(runs);
-    Ok(!latest.is_empty() && latest.iter().all(|e| e["state"] == "SUCCESS"))
 }
 
 fn gh_json(s: &mut impl System, repository: &str, path: &str) -> Option<Value> {

@@ -174,8 +174,6 @@ struct F {
     readies: Vec<Vec<String>>,
     /// When true, `gh pr ready` fails.
     ready_fails: bool,
-    /// Count of GraphQL statusCheckRollup polls made by `ap gate`.
-    gate_polls: usize,
     /// Further pull requests the list reports: a fork's of the same branch, or a second one.
     extra_prs: Vec<Value>,
     check: &'static str,
@@ -185,16 +183,12 @@ struct F {
     check_for_head: BTreeMap<String, &'static str>,
     /// The ready mark starts another run: its result for the head is read anew.
     recheck_on_ready: bool,
-    /// The hosting service refuses to dispatch the workflow of the branch.
-    dispatch_refused: bool,
-    /// Every `gh workflow run`: its words.
-    dispatches: Vec<Vec<String>>,
-    /// The heads whose hosted run a dispatch, or a run already in progress, gave a result.
-    dispatched: BTreeSet<String>,
-    /// How many reads of the head's workflow runs show one in progress before it has a result.
-    runs_open: usize,
-    /// The read of the head's workflow runs fails.
-    runs_unread: bool,
+    /// The repository's workflow skips a draft's head: `rust` runs only after the ready mark.
+    drafts_skipped: bool,
+    /// How many readings of a head's checks still leave `rust` out: the jobs it needs have not ended.
+    unlisted: usize,
+    /// When the base branch of the pull request last changed, if ever.
+    base_changed: Option<&'static str>,
     /// Optional check name for the required check (defaults to `"rust"`).
     check_name: Option<String>,
     /// Optional workflow run URL for the required check (defaults to `https://example.invalid/1`).
@@ -347,17 +341,14 @@ impl F {
             pr_draft: true,
             readies: vec![],
             ready_fails: false,
-            gate_polls: 0,
             extra_prs: vec![],
             check: "SUCCESS",
             check_queue: vec![],
             check_for_head: BTreeMap::new(),
             recheck_on_ready: false,
-            dispatch_refused: false,
-            dispatches: vec![],
-            dispatched: BTreeSet::new(),
-            runs_open: 0,
-            runs_unread: false,
+            drafts_skipped: false,
+            unlisted: 0,
+            base_changed: None,
             check_name: None,
             check_run_url: None,
             check_jobs: None,
@@ -1640,7 +1631,10 @@ impl F {
                 }
             },
         };
-        let name = self.check_name.clone().unwrap_or("rust".into());
+        let name = match conclusion {
+            "SUCCESS" => "rust".into(),
+            _ => self.check_name.clone().unwrap_or("rust".into()),
+        };
         let url = self.check_run_url.clone();
         (
             name,
@@ -1798,54 +1792,6 @@ impl F {
                 }
                 ok(json!({}))
             }
-            // The hosted run of a draft's head (R17, `specs/ap/ci.md` R10).
-            ("workflow", "run") => {
-                let head = head.unwrap();
-                let words = format!(
-                    "workflow run rust.yml --repo invented/widgets --ref unit/{KEY} -f pull_request=7 -f head={head}"
-                );
-                assert_eq!(a.join(" "), words);
-                self.dispatches.push(a.to_vec());
-                if self.dispatch_refused {
-                    return said("HTTP 422: Workflow does not have 'workflow_dispatch' trigger");
-                }
-                self.dispatched.insert(head);
-                ok(json!({}))
-            }
-            ("api", path) if path.contains("/actions/runs?head_sha=") => {
-                let head = head.unwrap();
-                assert!(path.ends_with(&format!("={head}&per_page=100")), "{a:?}");
-                if self.runs_unread {
-                    return said("HTTP 404: an invented failure");
-                }
-                // The draft's own run, whose jobs were skipped, then the one in progress.
-                let mut runs = vec![json!({"status": "completed", "conclusion": "skipped"})];
-                if self.runs_open > 0 {
-                    self.runs_open -= 1;
-                    runs.push(json!({"status": "in_progress", "conclusion": null}));
-                    if self.runs_open == 0 {
-                        self.dispatched.insert(head);
-                    }
-                }
-                ok(json!({"workflow_runs": runs}))
-            }
-            // The check runs of the head itself: the draft's skipped one, then the dispatched run's.
-            ("api", path) if path.contains("/check-runs?check_name=rust") => {
-                let head = head.unwrap();
-                assert!(path.contains(&format!("/commits/{head}/")), "{a:?}");
-                let run = |conclusion: &str, at: &str, url: &str| {
-                    json!({"name": "rust", "status": "completed", "conclusion": conclusion,
-                        "started_at": at, "html_url": url, "app": {"id": 15368}})
-                };
-                let skipped = "https://example.invalid/0";
-                let mut runs = vec![run("skipped", "2026-01-01T00:00:00Z", skipped)];
-                if self.dispatched.contains(&head) {
-                    let (_, conclusion, url) = self.concluded(Some(&head));
-                    let conclusion = conclusion.to_ascii_lowercase();
-                    runs.push(run(&conclusion, "2026-01-01T00:01:00Z", &url));
-                }
-                ok(json!({"check_runs": runs}))
-            }
             ("api", "graphql") => {
                 let query = a.last().unwrap();
                 if query.contains("reviewThreads") {
@@ -1854,10 +1800,7 @@ impl F {
                         "pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":self.threads}}}}}),
                     );
                 }
-                self.gate_polls += 1;
-                // A draft's own event skips every job (`specs/ap/ci.md` R4), and the list of a pull
-                // request leaves out the checks of a dispatched run.
-                let (name, conclusion, url) = match self.pr_draft {
+                let (name, conclusion, url) = match self.pr_draft && self.drafts_skipped {
                     true => (
                         "rust".to_owned(),
                         "SKIPPED",
@@ -1865,13 +1808,19 @@ impl F {
                     ),
                     false => self.concluded(head.as_deref()),
                 };
-                let nodes = [
+                let mut nodes = vec![
                     json!({"__typename":"CheckRun","name":name,"status":"COMPLETED",
                     "conclusion":conclusion,"isRequired":true,"checkSuite":{"workflowRun":{"url":url}}}),
                 ];
+                if self.unlisted > 0 {
+                    self.unlisted -= 1;
+                    nodes.clear();
+                }
+                let changes = self.base_changed.map(|t| json!({"createdAt": t}));
+                let changes: Vec<Value> = changes.into_iter().collect();
                 ok(
                     json!({"data":{"repository":{"pullRequest":{"state":self.pr_state,"isDraft":self.pr_draft,
-                    "headRefOid":head,"commits":{"nodes":[{"commit":{"oid":head,
+                    "headRefOid":head,"timelineItems":{"nodes":changes},"commits":{"nodes":[{"commit":{"oid":head,
                     "statusCheckRollup":{"contexts":{"nodes":nodes}}}}]},"comments":{"nodes":[]}}}}}),
                 )
             }
@@ -4261,7 +4210,7 @@ fn r17_the_required_check_and_the_review_threads() {
     let packets = f.packets();
     assert_eq!(packets.len(), 1);
     assert_eq!(packets[0].1["head"], a["head"], "only the repaired head");
-    assert_eq!((f.dispatches.len(), f.readies.len()), (2, 1));
+    assert_eq!(f.readies.len(), 1);
 
     // Unresolved review threads stop `unresolved_threads` at the gate after the verifier accepts,
     // before `accept_unit` is applied.
@@ -5458,6 +5407,18 @@ fn r31_a_merge_refused_at_the_validate_or_not_made() {
     );
     assert!(f.statuses.is_empty() && f.merges() == (0, 0));
 
+    // The base changed after the run that checked the head: nothing is requested.
+    let mut f = F::new();
+    f.base_changed = Some("2026-01-02T00:00:00Z");
+    f.steps(&["implement", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!(
+        (a["state"].as_str(), a["refused"].as_str(), status),
+        (Some("accepted"), Some("check_not_passed"), 3),
+        "{a}"
+    );
+    assert_eq!(f.merge_requests(), 0);
+
     // Non-landed closed outcomes leave the unit accepted with `refused merge_<outcome>`
     // (`merge_failed` for `failed` and `withdrawn`), and a repeat call requests nothing (Decision 1, 2, 6).
     for (outcome, expected) in [
@@ -6288,7 +6249,6 @@ fn r31_base_moved_retries_once_on_next_call_then_refuses_without_requesting() {
 // spec: specs/ap/merge.md#R15
 #[test]
 fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait() {
-    // Each first call also waits 30 s once for the dispatched check before the verifier (R17).
     let thirty = Duration::from_secs(30);
 
     // `worker: not_started` is waited on like any other, polling every 30 s until `landed`.
@@ -6300,7 +6260,7 @@ fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
     assert_eq!(f.merge_requests(), 1);
     let poll_count = f.pauses.iter().filter(|d| **d == thirty).count();
-    assert_eq!(poll_count, 1 + 2, "{:?}", f.pauses);
+    assert_eq!(poll_count, 2, "{:?}", f.pauses);
 
     // A later call that finds an already-`queued` or `started` merge waits on it and requests nothing.
     for open_status in ["queued", "started"] {
@@ -6353,7 +6313,7 @@ fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait
         "{a}"
     );
     let waited: Duration = f.pauses.iter().filter(|d| **d == thirty).copied().sum();
-    assert_eq!(waited, thirty + Duration::from_secs(31 * 60));
+    assert_eq!(waited, Duration::from_secs(31 * 60));
     // Lock released: a later call takes the lock and sees the open merge without re-requesting.
     let m_key = f
         .objects
@@ -6373,7 +6333,7 @@ fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait
     f.steps(&["implement", "accept"]);
     let (a, status) = f.ok();
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(f.pauses.iter().filter(|d| **d == thirty).count(), 1 + 2);
+    assert_eq!(f.pauses.iter().filter(|d| **d == thirty).count(), 2);
     assert!(!f.actions().contains(&"merge_unit".to_owned()));
 
     // `landed` wait: train's `merge_unit` never arrives within 5 min -> `refused merge_unconfirmed`,
@@ -6388,7 +6348,7 @@ fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait
         "{a}"
     );
     let waited: Duration = f.pauses.iter().filter(|d| **d == thirty).copied().sum();
-    assert_eq!(waited, thirty + Duration::from_secs(5 * 60));
+    assert_eq!(waited, Duration::from_secs(5 * 60));
     assert!(!f.actions().contains(&"merge_unit".to_owned()));
 }
 
@@ -9776,8 +9736,7 @@ fn gh_retry_a_transient_reply_then_success_goes_on() {
         .iter()
         .filter(|d| **d == ten || **d == thirty)
         .collect();
-    // The first wait is that of the hosted check before the verifier (R17).
-    assert_eq!(waits, [&thirty, &ten, &thirty]);
+    assert_eq!(waits, [&ten, &thirty]);
 }
 
 // spec: specs/ap/unit-run.md#R9
@@ -11073,54 +11032,33 @@ fn r17_a_verifier_round_waits_for_the_hosted_check_of_a_draft_head() {
         })
         .unwrap()
     }
-    // 1. A draft head without a check: one dispatch, before the round; the draft stays one until the
-    //    accept, and the run calls no `ap check`.
+    // 1. A draft's head is checked like any other: its check is waited for before the round, the draft
+    //    stays one until the accept, the ready mark waits for no further run, and the run calls no
+    //    `ap check`.
     let mut f = F::new();
+    f.unlisted = 3;
     f.steps(&["implement", "accept"]);
     let (a, status) = f.ok();
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!((f.dispatches.len(), f.readies.len()), (1, 1));
-    let login = f.env_calls.iter().find(|c| c.1[..2] == ["workflow", "run"]);
-    let login = &login.unwrap().3;
-    assert!(
-        login.len() == 1 && login[0].0 == "GH_CONFIG_DIR",
-        "the host's login, no stage token: {login:?}"
-    );
-    let (dispatch, ready) = (at(&f, &["workflow", "run"]), at(&f, &["pr", "ready"]));
-    assert!(dispatch.unwrap() < round(&f) && round(&f) < ready.unwrap());
+    assert_eq!((f.unlisted, f.readies.len()), (0, 1));
+    assert!(round(&f) < at(&f, &["pr", "ready"]).unwrap());
     assert!(at(&f, &["ap", "check"]).is_none());
 
-    // 2. A run of the head in progress is waited for, and nothing is dispatched beside it.
+    // 2. A repository whose workflow skips drafts: the pull request is marked ready before the round,
+    //    once, and the run the mark starts is waited for.
     let mut f = F::new();
-    f.runs_open = 3;
+    f.drafts_skipped = true;
     f.steps(&["implement", "accept"]);
     assert_eq!(f.ok().0["state"], "merged");
-    assert_eq!((f.dispatches.len(), f.runs_open), (0, 0));
-
-    // 3. A result the head has is used by a later call: the verifier's stage was cut.
-    let mut f = F::new();
-    f.die_at_launch = Some(2);
-    f.steps(&["implement", "accept", "accept"]);
-    assert_eq!(f.refusal().status, 3);
-    (f.die_at_launch, f.dead) = (None, false);
-    assert_eq!(f.ok().0["state"], "merged");
-    assert_eq!(f.dispatches.len(), 1);
-
-    // 4. A repository whose workflow cannot be dispatched: the pull request is marked ready before
-    //    the round, once, and its ordinary run is waited for.
-    let mut f = F::new();
-    f.dispatch_refused = true;
-    f.steps(&["implement", "accept"]);
-    assert_eq!(f.ok().0["state"], "merged");
-    assert_eq!((f.dispatches.len(), f.readies.len()), (1, 1));
+    assert_eq!(f.readies.len(), 1);
     assert!(at(&f, &["pr", "ready"]).unwrap() < round(&f));
 
-    // 5. Runs that cannot be read are no pass: nothing is dispatched, and no round starts.
+    // 3. A check that never comes is no pass: no round starts, and the draft stays one.
     let mut f = F::new();
-    f.runs_unread = true;
+    f.unlisted = usize::MAX;
     f.steps(&["implement"]);
     f.stopped("check_timeout");
-    assert!(f.dispatches.is_empty() && f.packets().is_empty());
+    assert!(f.readies.is_empty() && f.packets().is_empty());
     assert_eq!(f.launches, 1);
 }
 
@@ -12359,18 +12297,12 @@ fn actions_write_reruns_use_host_login_config_dir_without_home_or_stage_token() 
             rerun_calls[0].3
         );
 
-        let written = |a: &Vec<String>| {
-            [["run", "rerun"], ["workflow", "run"]].contains(&[a[0].as_str(), a[1].as_str()])
-        };
-        let dispatch = f.env_calls.iter().find(|c| c.1[0] == "workflow").unwrap();
-        assert_eq!(dispatch.3, rerun_calls[0].3, "the dispatch of R17 too");
-
         let stage_calls: Vec<_> = f
             .env_calls
             .iter()
             .filter(|(p, a, _, _)| {
                 p == "gh"
-                    && !written(a)
+                    && a.get(0..2) != Some(&["run".into(), "rerun".into()])
                     && !a
                         .iter()
                         .any(|w| w == "--version" || w.contains("/statuses/"))
@@ -12381,7 +12313,7 @@ fn actions_write_reruns_use_host_login_config_dir_without_home_or_stage_token() 
             assert_eq!(
                 env,
                 &vec![("GH_TOKEN".into(), tok.clone())],
-                "any other gh call must keep stage_tokens GH_TOKEN: {argv:?}"
+                "non-rerun gh call must keep stage_tokens GH_TOKEN: {argv:?}"
             );
         }
     };
