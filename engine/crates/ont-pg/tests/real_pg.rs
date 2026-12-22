@@ -9,7 +9,7 @@
 //! at the end (also when the test fails), so the tests run in parallel and
 //! leave nothing. The configured user must be allowed to `CREATE DATABASE`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use ont_core::schema::{JsonType, Schema};
+use ont_core::schema::{JsonType, PropertyType, Schema};
 use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
 use ont_pg::ddl::{derived_names, install_ddl, pg_ident};
 use ont_pg::store::{DOMAIN, sha256_hex};
@@ -1199,7 +1199,7 @@ fn work55_plan_install_and_sql_functions() {
             .install_planned(&v56_break_bytes, &install())
             .unwrap_err()
             .code,
-        "store_failure"
+        "plan_not_accepted"
     );
     // Confirm max(version) stayed base_v, pg_plan_probe was rolled back, and lane stayed on object_request.
     let mut check_conn = db.conn();
@@ -1246,17 +1246,15 @@ fn work55_plan_install_and_sql_functions() {
     // Re-installing the exact same bytes is a no-op.
     let noop = store.install_planned(&v56_bytes, &install()).unwrap();
     assert!(!noop.changed && noop.pin.version == next_v);
-    // Breaking next_v -> next2_v fails closed with store_failure.
-    assert_eq!(
-        store.plan_schema(&v57_bytes).unwrap_err().code,
-        "store_failure"
-    );
+    // Breaking next_v -> next2_v is planned, and refused without a request that accepted it.
+    let plan = store.plan_schema(&v57_bytes).unwrap();
+    assert!(plan.breaking && plan.uncovered.is_empty());
     assert_eq!(
         store
             .install_planned(&v57_bytes, &install())
             .unwrap_err()
             .code,
-        "store_failure"
+        "plan_not_accepted"
     );
     // Confirm latest install stayed at next_v after breaking next2_v refusal.
     assert_eq!(
@@ -1271,6 +1269,476 @@ fn work55_plan_install_and_sql_functions() {
     drop(check_conn);
     drop(store);
     drop(db);
+}
+
+/// The provenance of an install whose plan a request accepted.
+fn accepted() -> Install {
+    Install {
+        request: Some("req-rollback".into()),
+        ..install()
+    }
+}
+
+/// An observation of one object, `change` over the revision `supersedes`.
+fn observed(
+    object_type: &str,
+    key: &str,
+    scope: Scope,
+    revision: &str,
+    change: Change,
+    supersedes: Option<&str>,
+    fields: BTreeMap<String, Knowledge>,
+) -> Edit {
+    Edit {
+        object_type: object_type.into(),
+        key: key.into(),
+        scope,
+        observation: Observation {
+            revision: revision.into(),
+            source_revision: format!("src-{revision}"),
+            observed_at: 10,
+            fresh_until: 20,
+            change,
+            supersedes: supersedes.map(str::to_string),
+            coverage: Coverage::Complete,
+            fields,
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 30,
+    }
+}
+
+/// A value that `schema` admits for `ty`.
+fn sample(schema: &Schema, ty: &PropertyType) -> Value {
+    match ty {
+        PropertyType::Ref(r) => {
+            let target = schema
+                .object_types
+                .keys()
+                .find(|t| schema.reference_admits(&r.target, t))
+                .unwrap();
+            json!({"object_type": target, "namespace": schema.namespace, "native_key": "k1"})
+        }
+        PropertyType::Array(a) => json!([sample(schema, &a.array)]),
+        PropertyType::Struct(s) => s
+            .struct_
+            .iter()
+            .map(|(name, ty)| (name.clone(), sample(schema, ty)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        _ => {
+            let listed = match ty {
+                PropertyType::ValueType(v) => schema.value_types[&v.value_type].enum_values.clone(),
+                _ => None,
+            };
+            let plain = [
+                json!("x"),
+                json!(1),
+                json!(true),
+                json!("2026-01-01"),
+                json!("2026-01-01T00:00:00Z"),
+                json!("/x"),
+                json!("x.service"),
+                json!("a".repeat(32)),
+                json!("a".repeat(64)),
+                json!("A".repeat(16)),
+            ];
+            listed
+                .unwrap_or_default()
+                .into_iter()
+                .chain(plain)
+                .find(|v| schema.validate_value(ty, v).is_ok())
+                .unwrap_or_else(|| panic!("no sample of {ty:?}"))
+        }
+    }
+}
+
+/// Every object of the PostgreSQL schema `work` as one line a relation,
+/// column, index, view, statistics object, constraint, trigger and function,
+/// with its definition, partition bound, comment and grants.
+fn catalogue(conn: &mut PgConn) -> Vec<String> {
+    let rows = conn
+        .query(
+            "WITH rel AS (SELECT c.* FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'work') \
+SELECT o.line FROM ( \
+SELECT concat_ws(' ', 'relation', relname, relkind::text, pg_catalog.pg_get_expr(relpartbound, oid), reloptions::text, relacl::text, pg_catalog.obj_description(oid, 'pg_class')) FROM rel \
+UNION ALL SELECT concat_ws(' ', 'column', rel.relname, a.attnum, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull) FROM rel JOIN pg_catalog.pg_attribute a ON a.attrelid = rel.oid AND a.attnum > 0 AND NOT a.attisdropped \
+UNION ALL SELECT concat_ws(' ', 'index', pg_catalog.pg_get_indexdef(oid)) FROM rel WHERE relkind IN ('i', 'I') \
+UNION ALL SELECT concat_ws(' ', 'view', relname, pg_catalog.pg_get_viewdef(oid)) FROM rel WHERE relkind = 'v' \
+UNION ALL SELECT concat_ws(' ', 'statistics', pg_catalog.pg_get_statisticsobjdef(x.oid), pg_catalog.obj_description(x.oid, 'pg_statistic_ext')) FROM rel JOIN pg_catalog.pg_statistic_ext x ON x.stxrelid = rel.oid \
+UNION ALL SELECT concat_ws(' ', 'constraint', rel.relname, k.conname, pg_catalog.pg_get_constraintdef(k.oid)) FROM rel JOIN pg_catalog.pg_constraint k ON k.conrelid = rel.oid \
+UNION ALL SELECT concat_ws(' ', 'trigger', pg_catalog.pg_get_triggerdef(t.oid)) FROM rel JOIN pg_catalog.pg_trigger t ON t.tgrelid = rel.oid WHERE NOT t.tgisinternal \
+UNION ALL SELECT concat_ws(' ', 'function', p.proname, p.prosrc, p.proacl::text) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'work' \
+) AS o(line) ORDER BY o.line COLLATE \"C\"",
+            &[],
+        )
+        .unwrap();
+    rows.rows
+        .iter()
+        .map(|r| r.get(0).unwrap().to_string())
+        .collect()
+}
+
+/// What `schema` answers over one snapshot of the store: each function of
+/// kind sql with its required parameters sampled, and each type's objects.
+fn answers(store: &PgStore, schema: &Schema) -> Vec<String> {
+    let snap = store.snapshot("work").unwrap();
+    let mut out = Vec::new();
+    for (name, def) in &schema.functions {
+        if def.sql.is_empty() {
+            continue;
+        }
+        let args = def
+            .parameters
+            .iter()
+            .filter(|(_, p)| p.required)
+            .map(|(name, p)| (name.clone(), sample(schema, &p.ty)))
+            .collect();
+        let rows = snap
+            .run_select(schema, def, &args, 1_800_000_000)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        out.push(format!("{name}: {rows:?}"));
+    }
+    for name in schema.object_types.keys() {
+        let page = snap.object_view_page(name, None, 10).unwrap();
+        assert_eq!(page.len(), 1, "{name}");
+        out.push(format!("{name}: {page:?}"));
+    }
+    out
+}
+
+// spec: specs/ont/store-pg.md#R13
+// spec: specs/ont/store-pg.md#R29
+// spec: specs/ont/schema-language.md#R37
+#[test]
+fn a_work_schema_version_is_undone_by_its_earlier_content() {
+    let Some(db) = database() else { return };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ontology/work.schema.json");
+    let base: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let n = base["version"].as_u64().unwrap();
+    let earlier = |version: u64| {
+        let mut s = base.clone();
+        s["version"] = json!(version);
+        serde_json::to_vec(&s).unwrap()
+    };
+    // The next version adds one member of every kind, a property with an index
+    // on a type that holds objects, and a word of a value type in use.
+    let later = |version: u64| {
+        let mut s = base.clone();
+        s["version"] = json!(version);
+        s["value_types"]["hold_status"]["enum"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("undone"));
+        s["object_types"]["request"]["properties"]["undo_at"] =
+            json!({"type": "timestamp", "required": false});
+        s["object_types"]["undo_probe"] = json!({
+            "owner": "ontology",
+            "primary_key": {"from": "$action_id"},
+            "properties": {
+                "label": {"type": "string", "required": true},
+                "seen_at": {"type": "timestamp", "required": false},
+                "status": {"type": {"value_type": "hold_status"}, "required": true},
+                "request": {"type": {"ref": "request"}, "required": false}
+            }
+        });
+        s["link_types"]["undo_probe_request"] = json!({
+            "from": "undo_probe", "via": "request", "to": "request", "cardinality": "many_to_one",
+            "names": {"forward": "undo_request", "reverse": "undo_probes"}
+        });
+        s["action_types"]["record_undo_probe"] = json!({
+            "description": "Record a probe.",
+            "parameters": {"label": {"type": "string", "required": true}},
+            "rules": [{"create_object": "undo_probe", "set": {"label": "$label", "status": "active"}}]
+        });
+        s["functions"]["sql_undo_probes"] = json!({
+            "kind": "sql", "description": "The number of probes.", "parameters": {},
+            "returns": "integer", "answer_bytes": 64, "sql": "SELECT count(*) FROM object_undo_probe"
+        });
+        s["views"]["undo_probes"] = json!({
+            "object_type": "undo_probe", "args": [],
+            "filter": {"all": [{"eq": ["status", "active"]}]},
+            "order": [{"property": "label", "direction": "asc"}],
+            "columns": [{"header": "Label", "property": "label"}]
+        });
+        serde_json::to_vec(&s).unwrap()
+    };
+    let domain = PgDomain {
+        name: "work".to_string(),
+        pg_schema: "work".to_string(),
+        reader_role: None,
+    };
+    let config = PgStoreConfig::with_domains(db.wire(), vec![domain]).unwrap();
+    let mut store = PgStore::open(config).unwrap();
+    let schema = Schema::parse(&earlier(n)).unwrap();
+    store.install_planned(&earlier(n), &install()).unwrap();
+    // One object of every type, with every property.
+    let scope = Scope::domain(schema.namespace.clone(), "work", BTreeMap::new()).unwrap();
+    store
+        .write("work", |w| {
+            for (name, ty) in &schema.object_types {
+                let fields = ty
+                    .properties
+                    .iter()
+                    .map(|(p, def)| (p.clone(), Knowledge::Value(sample(&schema, &def.ty))))
+                    .collect();
+                w.append(&observed(
+                    name,
+                    "k1",
+                    scope.clone(),
+                    "r1",
+                    Change::Initial,
+                    None,
+                    fields,
+                ))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut conn = db.conn();
+    let (catalogue_n, answers_n) = (catalogue(&mut conn), answers(&store, &schema));
+
+    let added = store.install_planned(&later(n + 1), &install()).unwrap();
+    assert!(added.changed && !added.plan.breaking);
+    let catalogue_later = catalogue(&mut conn);
+    for made in [
+        "relation heads_t_undo_probe r",
+        "relation object_undo_probe v",
+        "relation link_undo_probe_request v",
+        "relation idx_ont_undo_probe_status i",
+        "relation idx_ont_request_undo_at i",
+        "statistics CREATE STATISTICS work.stat_ont_undo_probe",
+    ] {
+        assert!(
+            catalogue_later.iter().any(|line| line.starts_with(made)),
+            "{made}"
+        );
+    }
+
+    // The earlier content under the next number removes and narrows, and touches no head.
+    let plan = store.plan_schema(&earlier(n + 2)).unwrap();
+    let breaking: Vec<(&str, &str, u64)> = plan
+        .changes
+        .iter()
+        .filter(|c| c.breaking)
+        .map(|c| (c.kind, c.pointer.as_str(), c.heads))
+        .collect();
+    assert_eq!(
+        breaking,
+        [
+            ("removed", "/action_types/record_undo_probe", 0),
+            ("removed", "/functions/sql_undo_probes", 0),
+            ("removed", "/link_types/undo_probe_request", 0),
+            ("narrowed", "/object_types/hold/properties/status", 0),
+            ("removed", "/object_types/request/properties/undo_at", 0),
+            ("removed", "/object_types/undo_probe", 0),
+            ("removed", "/views/undo_probes", 0),
+        ]
+    );
+    assert!(plan.breaking && plan.uncovered.is_empty());
+    assert_eq!(
+        store
+            .install_planned(&earlier(n + 2), &install())
+            .unwrap_err()
+            .code,
+        "plan_not_accepted"
+    );
+    assert_eq!(catalogue(&mut conn), catalogue_later);
+    let undone = store.install_planned(&earlier(n + 2), &accepted()).unwrap();
+    assert!(undone.changed && undone.migrated == 0);
+    assert_eq!(
+        (undone.pin.version, undone.plan.sha256()),
+        (n + 2, plan.sha256())
+    );
+    assert_eq!(catalogue(&mut conn), catalogue_n);
+    assert_eq!(answers(&store, &schema), answers_n);
+
+    // An object of the added type keeps its version: the refusal changes nothing.
+    store.install_planned(&later(n + 3), &install()).unwrap();
+    assert_eq!(catalogue(&mut conn), catalogue_later);
+    let fields = [("label", "x"), ("status", "undone")]
+        .map(|(p, v)| (p.to_string(), Knowledge::Value(json!(v))));
+    store
+        .write("work", |w| {
+            w.append(&observed(
+                "undo_probe",
+                "k1",
+                scope.clone(),
+                "r1",
+                Change::Initial,
+                None,
+                BTreeMap::from(fields),
+            ))
+        })
+        .unwrap();
+    let plan = store.plan_schema(&earlier(n + 4)).unwrap();
+    assert_eq!(plan.uncovered, ["/object_types/undo_probe"]);
+    let removed = plan
+        .changes
+        .iter()
+        .find(|c| c.pointer == "/object_types/undo_probe")
+        .unwrap();
+    assert_eq!((removed.heads, &removed.keys), (1, &vec!["k1".to_string()]));
+    assert_eq!(
+        store
+            .install_planned(&earlier(n + 4), &accepted())
+            .unwrap_err()
+            .code,
+        "breaking_change_has_heads"
+    );
+    assert_eq!(catalogue(&mut conn), catalogue_later);
+    assert_eq!(store.schema_set().pin("work").unwrap().version, n + 3);
+}
+
+// spec: specs/ont/store-pg.md#R13
+// spec: specs/ont/store-pg.md#R29
+#[test]
+fn a_retyped_indexed_property_waits_for_its_old_values() {
+    let Some(db) = database() else { return };
+    // `note.due` has an index of its type; `other` stays when `note` is removed.
+    let schema = |version: u64, due: Option<Value>, more: Value| {
+        let mut s = json!({
+            "format": "ontology-schema/v1",
+            "domain": DOMAIN,
+            "version": version,
+            "namespace": {"instance": "test", "account": "root"},
+            "value_types": {"weekday": {"base": "string", "enum": ["mon", "tue"]}},
+            "object_types": {"other": {
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {"label": {"type": "string", "required": false}}
+            }}
+        });
+        if let Some(due) = due {
+            s["object_types"]["note"] = json!({
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "properties": {"due": {"type": due, "required": false}}
+            });
+        }
+        for (member, value) in more.as_object().unwrap() {
+            s[member] = value.clone();
+        }
+        s.to_string().into_bytes()
+    };
+    let (time, day) = (json!("timestamp"), json!({"value_type": "weekday"}));
+    let none = json!({});
+    let mut store = PgStore::open(db.config()).unwrap();
+    store
+        .install_planned(&schema(1, Some(time.clone()), none.clone()), &install())
+        .unwrap();
+    let scope = Scope::Domain {
+        namespace: Namespace {
+            instance: "test".into(),
+            account: "root".into(),
+        },
+        domain: DOMAIN.into(),
+        keys: BTreeMap::new(),
+    };
+    let put = |store: &mut PgStore, key: &str, due: Value| {
+        let fields = BTreeMap::from([("due".to_string(), Knowledge::Value(due))]);
+        let edit = observed(
+            "note",
+            key,
+            scope.clone(),
+            "r1",
+            Change::Initial,
+            None,
+            fields,
+        );
+        store.write(DOMAIN, |w| w.append(&edit)).unwrap();
+    };
+    let retract = |store: &mut PgStore, key: &str| {
+        let gone = Change::Retraction;
+        let fields = BTreeMap::new();
+        let edit = observed("note", key, scope.clone(), "r2", gone, Some("r1"), fields);
+        store.write(DOMAIN, |w| w.append(&edit)).unwrap();
+    };
+    let mut conn = db.conn();
+    let relations = |conn: &mut PgConn| -> Vec<(String, String)> {
+        let rows = conn
+            .query(
+                "SELECT c.relname, coalesce(pg_catalog.format_type(a.atttypid, NULL), '') FROM pg_catalog.pg_class c \
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = 1 AND c.relkind = 'i' \
+WHERE n.nspname = 'corpus' AND c.relname IN ('heads_t_note', 'object_note', 'idx_ont_note_due') ORDER BY c.relname COLLATE \"C\"",
+                &[],
+            )
+            .unwrap();
+        rows.rows
+            .iter()
+            .map(|r| (r.get(0).unwrap().into(), r.get(1).unwrap().into()))
+            .collect()
+    };
+    let with_index = |ty: &str| {
+        [
+            ("heads_t_note", ""),
+            ("idx_ont_note_due", ty),
+            ("object_note", ""),
+        ]
+        .map(|(name, ty)| (name.to_string(), ty.to_string()))
+        .to_vec()
+    };
+    let code = |store: &mut PgStore, bytes: &[u8], install: &Install| {
+        store.install_planned(bytes, install).unwrap_err().code
+    };
+
+    // A stored time is no weekday: refused by name, with or without a migration.
+    put(&mut store, "n1", json!(5));
+    let narrow = json!({"migrations": [
+        {"narrow": {"object_type": "note", "property": "due", "value": "mon"}}
+    ]});
+    for more in [none.clone(), narrow] {
+        let v2 = schema(2, Some(day.clone()), more);
+        let plan = store.plan_schema(&v2).unwrap();
+        assert_eq!(plan.uncovered, ["/object_types/note/properties/due"]);
+        assert_eq!(
+            plan.to_value()["changes"],
+            json!([{
+                "kind": "narrowed", "pointer": "/object_types/note/properties/due",
+                "breaking": true, "heads": 1, "keys": ["n1"], "migration": null
+            }])
+        );
+        assert_eq!(
+            code(&mut store, &v2, &accepted()),
+            "breaking_change_has_heads"
+        );
+    }
+    assert_eq!(relations(&mut conn), with_index("bigint"));
+
+    // Without a stored time the index follows the type, writes and ANALYZE work.
+    retract(&mut store, "n1");
+    let v2 = schema(2, Some(day.clone()), none.clone());
+    assert_eq!(code(&mut store, &v2, &install()), "plan_not_accepted");
+    store.install_planned(&v2, &accepted()).unwrap();
+    assert_eq!(relations(&mut conn), with_index("text"));
+    put(&mut store, "n2", json!("mon"));
+    conn.batch_execute("ANALYZE corpus.heads").unwrap();
+    let v3 = schema(3, Some(time), none.clone());
+    assert_eq!(
+        code(&mut store, &v3, &accepted()),
+        "breaking_change_has_heads"
+    );
+
+    // A removed type keeps the partition that holds its retracted heads.
+    let v3 = schema(3, None, none.clone());
+    assert_eq!(
+        code(&mut store, &v3, &accepted()),
+        "breaking_change_has_heads"
+    );
+    retract(&mut store, "n2");
+    store.install_planned(&v3, &accepted()).unwrap();
+    assert_eq!(
+        relations(&mut conn),
+        [("heads_t_note".to_string(), String::new())]
+    );
+    store
+        .install_planned(&schema(4, Some(day), none), &install())
+        .unwrap();
+    assert_eq!(relations(&mut conn), with_index("text"));
 }
 
 #[test]
