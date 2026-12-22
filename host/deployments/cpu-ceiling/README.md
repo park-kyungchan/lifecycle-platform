@@ -29,8 +29,8 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
 - In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-deliver.service`, `ont-backup.service`,
   `ap-measure-sessions.service`, `ap-storage-check.service`, `ap-restore-drill.service`,
   `ap-disk-series.service`, and every run `ap work` starts (a transient unit of the policy's `work.slice`).
-- In `system.slice`, under its 100 %: `ap-pg` (PostgreSQL), `ap-work.service`, `ap-watch.service`
-  (`deploy/ap-work.service:11`, `deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (no `Slice=`).
+- In `system.slice`, under its 100 %: `ap-pg` (PostgreSQL), `ap-work.service` (timer disabled), `ap-watch.service`
+  (`deploy/ap-work.service:11`, `deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (disabled, no `Slice=`).
 - `ap work` starts a `ready` unit only while the busy share of all CPUs is at or under `busy_limit` and
   `busy_limit` x CPUs - outside >= `floor` (`specs/ap/work.md` R13), with at most `work.slots` 4 units in flight.
 - `quota.ceiling` 120 equals the `agents.slice` drop-in. No running code sets the slice's quota at runtime: the

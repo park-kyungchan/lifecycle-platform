@@ -77,6 +77,10 @@ struct F {
     policy: Option<String>,
     /// An object a pause puts into the store: what changes while a wait sleeps.
     later: Option<(&'static str, &'static str, Value)>,
+    /// Pairs `(clone_path, head)` where `git merge-base --is-ancestor <head> <main>` succeeds.
+    git_ancestors: BTreeSet<(String, String)>,
+    /// Pairs `(clone_path, pr)` where `git log` finds a merge commit for `<pr>` on main.
+    git_merged_prs: BTreeSet<(String, u64)>,
 }
 impl F {
     fn empty() -> Self {
@@ -102,6 +106,8 @@ impl F {
             fn_refusals: BTreeMap::new(),
             policy: None,
             later: None,
+            git_ancestors: BTreeSet::new(),
+            git_merged_prs: BTreeSet::new(),
         }
     }
     fn put(&mut self, kind: &str, key: &str, fields: Value) {
@@ -267,6 +273,66 @@ impl F {
 }
 impl System for F {
     fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+        if program == "git" {
+            let strs: Vec<&str> = args.iter().map(String::as_str).collect();
+            match strs.as_slice() {
+                [
+                    "--no-replace-objects",
+                    "-C",
+                    clone,
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "merge-base",
+                    "--is-ancestor",
+                    head,
+                    "origin/main" | "main",
+                ] => {
+                    let ok = self
+                        .git_ancestors
+                        .contains(&((*clone).to_owned(), (*head).to_owned()));
+                    return Ok(Reply {
+                        success: ok,
+                        exit: Some(i32::from(!ok)),
+                        bytes: vec![],
+                        stdout: vec![],
+                    });
+                }
+                [
+                    "--no-replace-objects",
+                    "-C",
+                    clone,
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "log",
+                    "-n",
+                    "1",
+                    "--format=%H",
+                    "--extended-regexp",
+                    grep,
+                    "origin/main" | "main",
+                ] => {
+                    let matched = self.git_merged_prs.iter().any(|(c, pr)| {
+                        c == clone && grep.contains(&format!("Merge pull request #{pr}("))
+                    });
+                    let out = if matched {
+                        b"deadbeef12345678\n".to_vec()
+                    } else {
+                        vec![]
+                    };
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: out.clone(),
+                        stdout: out,
+                    });
+                }
+                other => panic!("unexpected git call: {other:?}"),
+            }
+        }
         assert_eq!(program, "ont", "only the store is called");
         let mut args = args.to_vec();
         let store = args.iter().position(|a| a == "--store").map(|i| {
@@ -846,6 +912,7 @@ fn r4_the_time_and_the_schema_are_the_first_answers_of_the_store() {
             "holds",
             "intents",
             "needs_lead",
+            "parked_findings",
             "requests_unrouted",
             "runs",
             "schema",
@@ -1598,6 +1665,8 @@ act drift open f-act-new: Summary of f-act-new.
 act drift planned f-act-planned: Summary of f-act-planned.
 act drift open f-act-old: Summary of f-act-old.
 info drift open f-info: Summary of f-info.
+PARKED FINDINGS
+none
 HOLDS
 effect of h-other until a condition intent beta-index
 effect of h-intent until a condition intent alpha-report
@@ -1657,7 +1726,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     let v = run(&mut f, &Call::Overview);
     let text = text_of(&Call::Overview, &v);
     let lines: Vec<&str> = text.lines().collect();
-    assert!(lines.len() <= 80, "{} lines", lines.len());
+    assert!(lines.len() <= 92, "{} lines", lines.len());
     let after = |h: &str| lines.iter().position(|l| *l == h).unwrap();
     // Each section: at most nine entries, then what it cut.
     let more = |from: &str, to: &str, total: usize| {
@@ -1673,7 +1742,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     more("INTENTS", "UNITS", 123);
     more("UNITS", "RUNNING", 5 + 120);
     more("RUNNING", "FINDINGS", 122);
-    more("FINDINGS", "HOLDS", 6 + 120);
+    more("FINDINGS", "PARKED FINDINGS", 6 + 120);
     more("HOLDS", "REQUESTS NOT ROUTED", 4 + 120);
     let requests = &lines[after("REQUESTS NOT ROUTED") + 1..after("DELIVERY")];
     assert_eq!(requests.len(), 7, "{requests:?}");
@@ -1688,6 +1757,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
         "UNITS",
         "RUNNING",
         "FINDINGS",
+        "PARKED FINDINGS",
         "HOLDS",
         "REQUESTS NOT ROUTED",
     ];
@@ -6326,4 +6396,338 @@ fn r66_a_store_that_does_not_answer_says_what_may_still_be_done() {
     ] {
         assert!(ap::host::STORE_DOWN.contains(word), "{word}");
     }
+}
+
+// spec: specs/ap/status.md#R4
+// spec: specs/ap/status.md#R17
+#[test]
+fn r4_r17_parked_findings_lists_non_private_and_counts_private_apart() {
+    let mut f = fixture();
+    intent(&mut f, "old-retired", "retired", json!({}));
+    intent(&mut f, "schedule-work", "retired", json!({}));
+    intent(&mut f, "reduce-cost", "met", json!({}));
+    intent(&mut f, "academy-ops-v4", "retired", json!({}));
+    intent(&mut f, "edu-lessons-flow", "retired", json!({}));
+    intent(&mut f, "phone-alerts", "met", json!({}));
+    // Non-private parked findings across retired and met intents (including `schedule`/`reduce`).
+    finding(
+        &mut f,
+        "fp-urgent",
+        "urgent",
+        "planned",
+        "2026-11-17T11:00:00Z",
+        json!({"intent": oid("intent", "old-retired")}),
+    );
+    finding(
+        &mut f,
+        "fp-act-sched",
+        "act",
+        "planned",
+        "2026-11-17T10:00:00Z",
+        json!({"intent": oid("intent", "schedule-work")}),
+    );
+    finding(
+        &mut f,
+        "fp-info-red",
+        "info",
+        "planned",
+        "2026-11-17T09:00:00Z",
+        json!({"intent": oid("intent", "reduce-cost")}),
+    );
+    // Open finding on a retired intent is not planned and must not be counted as parked.
+    finding(
+        &mut f,
+        "fp-open-retired",
+        "act",
+        "open",
+        "2026-11-17T11:30:00Z",
+        json!({"intent": oid("intent", "old-retired")}),
+    );
+    // Lessons, academy and phone parked findings are counted apart and never listed.
+    finding(
+        &mut f,
+        "fp-academy",
+        "act",
+        "planned",
+        "2026-11-17T11:10:00Z",
+        json!({"intent": oid("intent", "academy-ops-v4")}),
+    );
+    finding(
+        &mut f,
+        "fp-edu",
+        "urgent",
+        "planned",
+        "2026-11-17T11:20:00Z",
+        json!({"intent": oid("intent", "edu-lessons-flow")}),
+    );
+    finding(
+        &mut f,
+        "fp-phone",
+        "info",
+        "planned",
+        "2026-11-17T11:05:00Z",
+        json!({"intent": oid("intent", "phone-alerts")}),
+    );
+    let v = run(&mut f, &Call::Overview);
+    let p = &v["parked_findings"];
+    assert_eq!(p["count"], 6);
+    assert_eq!(p["act_or_urgent"], 4);
+    assert_eq!(p["excluded"], 3);
+    assert_eq!(
+        strs(&column(&p["items"], "finding")),
+        ["fp-urgent", "fp-act-sched", "fp-info-red"]
+    );
+    let text = text_of(&Call::Overview, &v);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| *l == "PARKED FINDINGS").unwrap();
+    let end = lines.iter().position(|l| *l == "HOLDS").unwrap();
+    assert_eq!(
+        &lines[start + 1..end],
+        [
+            "urgent drift fp-urgent (old-retired retired): Summary of fp-urgent.",
+            "act drift fp-act-sched (schedule-work retired): Summary of fp-act-sched.",
+            "info drift fp-info-red (reduce-cost met): Summary of fp-info-red.",
+            "3 lessons/academy/phone counted apart",
+        ]
+    );
+    for hidden in ["fp-academy", "fp-edu", "fp-phone"] {
+        assert!(
+            !text[text.find("PARKED FINDINGS").unwrap()..text.find("HOLDS").unwrap()]
+                .contains(hidden)
+        );
+    }
+    // Over 9 non-private parked findings: capped at 9 with `(+N more)`, staying within 92 lines.
+    for i in 0..12 {
+        finding(
+            &mut f,
+            &format!("fp-extra-{i:02}"),
+            "act",
+            "planned",
+            "2026-11-17T08:00:00Z",
+            json!({"intent": oid("intent", "old-retired")}),
+        );
+    }
+    let v = run(&mut f, &Call::Overview);
+    let text = text_of(&Call::Overview, &v);
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() <= 92, "{} lines", lines.len());
+    let start = lines.iter().position(|l| *l == "PARKED FINDINGS").unwrap();
+    let end = lines.iter().position(|l| *l == "HOLDS").unwrap();
+    let body = &lines[start + 1..end];
+    assert_eq!(body.len(), 11, "{body:?}");
+    assert_eq!(body[9], "(+6 more)");
+    assert_eq!(body[10], "3 lessons/academy/phone counted apart");
+}
+
+// spec: specs/ap/status.md#R67
+// spec: specs/ap/status.md#R64
+#[test]
+fn r67_brief_names_parked_findings_and_stays_under_two_kilobytes() {
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    intent(&mut f, "old-retired", "retired", json!({}));
+    finding(
+        &mut f,
+        "fp-1",
+        "urgent",
+        "planned",
+        "2026-11-17T10:00:00Z",
+        json!({"intent": oid("intent", "old-retired")}),
+    );
+    finding(
+        &mut f,
+        "fp-2",
+        "act",
+        "planned",
+        "2026-11-17T09:00:00Z",
+        json!({"intent": oid("intent", "gamma-done")}),
+    );
+    finding(
+        &mut f,
+        "fp-3",
+        "info",
+        "planned",
+        "2026-11-17T08:00:00Z",
+        json!({"intent": oid("intent", "old-retired")}),
+    );
+    // An open finding on a closed intent and a planned finding on an open intent are not parked.
+    finding(
+        &mut f,
+        "fp-open",
+        "urgent",
+        "open",
+        "2026-11-17T11:00:00Z",
+        json!({"intent": oid("intent", "old-retired")}),
+    );
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.cwd = Some("/w/one".into());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let expected = "parked: 3 planned findings on closed intents (2 act or urgent)";
+    let pos = lines
+        .iter()
+        .position(|l| l == expected)
+        .unwrap_or_else(|| panic!("missing parked line in {lines:#?}"));
+    assert!(lines[pos + 1].starts_with("installed: "), "{lines:#?}");
+    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
+    // Also appears on the fallback path without `sql_front_door`.
+    f.fns.remove("sql_front_door");
+    let fallback = brief_of(&mut f, &Call::Open(None));
+    assert!(fallback.iter().any(|l| l == expected), "{fallback:#?}");
+    assert!(bytes_of(&fallback) <= 2048, "{}", bytes_of(&fallback));
+    // Under heavy load, the parked line is never cut or dropped and total stays <= 2048 bytes.
+    let step = "x".repeat(120);
+    let step = step.as_str();
+    let heavy: Vec<Value> = ["intent", "owner", "broken", "hold"]
+        .into_iter()
+        .flat_map(|s| {
+            (0..20).map(move |i| front_row(s, &format!("{s}-{i:02}"), step, "2026-11-17T10:00:00Z"))
+        })
+        .collect();
+    f.fns.insert("sql_front_door".into(), json!(heavy));
+    let packed = brief_of(&mut f, &Call::Open(None));
+    assert!(bytes_of(&packed) <= 2048, "{}", bytes_of(&packed));
+    assert!(packed.iter().any(|l| l == expected), "{packed:#?}");
+}
+
+// spec: specs/ap/status.md#R67
+#[test]
+fn r67_broken_pr_already_landed_or_ancestor_of_main_is_omitted() {
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.cwd = Some("/w/one".into());
+    f.policy = Some("/etc/agent-platform/policy.json".into());
+    f.files.insert(
+        "/etc/agent-platform/policy.json".into(),
+        json!({
+            "repositories": {
+                "o/r": {"clone": "/repos/r"}
+            }
+        })
+        .to_string(),
+    );
+    // PR 958: merge recorded as conflict, but its head is an ancestor of main in the local clone.
+    f.put(
+        "merge",
+        "m-958",
+        json!({
+            "repository": "o/r",
+            "pull_request": 958,
+            "head": "075a29e255f3cff3d422d07425df797e1b162b14",
+            "outcome": "conflict",
+            "status": "closed",
+        }),
+    );
+    f.git_ancestors.insert((
+        "/repos/r".into(),
+        "075a29e255f3cff3d422d07425df797e1b162b14".into(),
+    ));
+    // PR 959: squash-merged (head is not an ancestor, but main's log records the PR merge).
+    f.put(
+        "merge",
+        "m-959",
+        json!({
+            "repository": "o/r",
+            "pull_request": 959,
+            "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "outcome": "failed",
+            "status": "closed",
+        }),
+    );
+    f.git_merged_prs.insert(("/repos/r".into(), 959));
+    // PR 960: another merge object for the same repo/PR landed, even without a mapped clone.
+    f.put(
+        "merge",
+        "m-960-old",
+        json!({
+            "repository": "o/other",
+            "pull_request": 960,
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "outcome": "conflict",
+            "status": "closed",
+        }),
+    );
+    f.put(
+        "merge",
+        "m-960-landed",
+        json!({
+            "repository": "o/other",
+            "pull_request": 960,
+            "head": "cccccccccccccccccccccccccccccccccccccccc",
+            "outcome": "landed",
+            "status": "closed",
+        }),
+    );
+    // PR 961: its unit is already in state `merged`.
+    unit(&mut f, "u-961", "merged", json!({}));
+    f.put(
+        "merge",
+        "m-961",
+        json!({
+            "repository": "o/other",
+            "pull_request": 961,
+            "head": "dddddddddddddddddddddddddddddddddddddddd",
+            "unit": oid("unit", "u-961"),
+            "outcome": "failed",
+            "status": "closed",
+        }),
+    );
+    // PR 962: genuinely broken (not landed, not merged, head not in main).
+    f.put(
+        "merge",
+        "m-962",
+        json!({
+            "repository": "o/r",
+            "pull_request": 962,
+            "head": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "outcome": "conflict",
+            "status": "closed",
+        }),
+    );
+    f.fns.insert(
+        "sql_front_door".into(),
+        json!([
+            front_row(
+                "broken",
+                "m-958",
+                "pull request 958 of o/r did not land: conflict",
+                "2026-11-17T05:32:36Z"
+            ),
+            front_row(
+                "broken",
+                "m-959",
+                "pull request 959 of o/r did not land: failed",
+                "2026-11-17T06:00:00Z"
+            ),
+            front_row(
+                "broken",
+                "m-960-old",
+                "pull request 960 of o/other did not land: conflict",
+                "2026-11-17T06:10:00Z"
+            ),
+            front_row(
+                "broken",
+                "m-961",
+                "pull request 961 of o/other did not land: failed",
+                "2026-11-17T06:20:00Z"
+            ),
+            front_row(
+                "broken",
+                "m-962",
+                "pull request 962 of o/r did not land: conflict",
+                "2026-11-17T06:30:00Z"
+            ),
+        ]),
+    );
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let joined = lines.join("\n");
+    for gone in ["958", "959", "960", "961"] {
+        assert!(
+            !joined.contains(gone),
+            "PR {gone} should be omitted:\n{joined}"
+        );
+    }
+    assert!(
+        joined.contains("pull request 962 of o/r did not land: conflict"),
+        "genuinely broken PR 962 must remain:\n{joined}"
+    );
 }

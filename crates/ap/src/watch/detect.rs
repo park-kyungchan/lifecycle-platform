@@ -1329,14 +1329,12 @@ struct JournalInvocation {
     last_cursor: Option<String>,
 }
 
-fn pass_member_always_covered(service: &str, member: &str, reason: &str) -> bool {
-    if service != "ap-deliver.service" {
-        return false;
-    }
-    if member == "spoke:pc" {
-        return reason != "stale_offline";
-    }
-    member == "deliver" || member == "checkouts" || member.starts_with("checkout:")
+fn pass_member_always_covered(service: &str, member: &str) -> bool {
+    service == "ap-deliver.service"
+        && (member == "deliver"
+            || member == "spoke:pc"
+            || member == "checkouts"
+            || member.starts_with("checkout:"))
 }
 
 fn pass_member_covered_by_end(
@@ -1603,7 +1601,7 @@ fn update_pass_active(
         let reason = clean_token(raw_reason, 128, "failed");
         let detail = m.get("detail").and_then(Value::as_str).unwrap_or("");
         let prefix = format!("pass {name} ");
-        if pass_member_always_covered(service, name, &reason) {
+        if pass_member_always_covered(service, name) {
             if res == "ok" && name == "spoke:pc" {
                 active.retain(|k, _| !k.starts_with(&prefix));
             }
@@ -1647,6 +1645,51 @@ fn update_pass_active(
     }
     if !is_unit_only {
         active.retain(|k, _| !k.starts_with("pass unit "));
+    }
+    let (mut has_ok, mut has_failed, mut has_busy) = (false, false, false);
+    let mut keep_prefixes: Vec<String> = Vec::new();
+    for m in members {
+        let Some(name) = m.get("member").and_then(Value::as_str) else {
+            continue;
+        };
+        let res = normalize_member_result(m.get("member_result").and_then(Value::as_str));
+        let reason = clean_token(
+            m.get("reason_code").and_then(Value::as_str).unwrap_or(""),
+            128,
+            "failed",
+        );
+        let spoke_unreachable = service == "ap-deliver.service"
+            && name.starts_with("spoke:")
+            && res == "failed"
+            && is_unreachable_reason(&reason);
+        has_ok |= res == "ok";
+        has_failed |= res == "failed" && !spoke_unreachable;
+        has_busy |= res != "ok" && (reason == "busy" || reason.ends_with("_busy"));
+        if matches!(res, "skipped" | "expected_offline") || spoke_unreachable {
+            keep_prefixes.push(format!("pass {name} "));
+            if service == "ap-deliver.service" && name == "etc" && res == "skipped" {
+                keep_prefixes.push("pass installer:etc ".into());
+                keep_prefixes.push("pass installer:etc-check ".into());
+            }
+        }
+    }
+    if !is_unit_only && has_ok && !has_failed && !has_busy {
+        // A clean non-busy AP_PASS pass is the source of truth: clear remembered failures of this
+        // service except members skipped/expected_offline, spokes unreachable in this pass, and for
+        // delivery: absent intermittent spokes (`spoke:pc_stage`, `spoke:cloud`) and absent
+        // install-only members (`units`, `roles`, `schema`, and non-`etc` `installer:*`).
+        active.retain(|k, _| {
+            keep_prefixes.iter().any(|p| k.starts_with(p))
+                || (service == "ap-deliver.service"
+                    && (k.starts_with("pass spoke:pc_stage ")
+                        || k.starts_with("pass spoke:cloud ")
+                        || k.starts_with("pass units ")
+                        || k.starts_with("pass roles ")
+                        || k.starts_with("pass schema ")
+                        || (k.starts_with("pass installer:")
+                            && !k.starts_with("pass installer:etc ")
+                            && !k.starts_with("pass installer:etc-check "))))
+        });
     }
 }
 
@@ -1930,24 +1973,16 @@ mod tests {
 
     // spec: specs/ap/watch.md#R52
     #[test]
-    fn pass_member_always_covered_exempts_stale_offline_and_closes_on_recovery() {
-        assert!(pass_member_always_covered(
-            "ap-deliver.service",
-            "spoke:pc",
-            "engine_differs"
-        ));
+    fn pass_member_always_covered_covers_spoke_pc_and_clears_on_recovery() {
+        assert!(pass_member_always_covered("ap-deliver.service", "spoke:pc"));
+        assert!(pass_member_always_covered("ap-deliver.service", "deliver"));
         assert!(!pass_member_always_covered(
             "ap-deliver.service",
-            "spoke:pc",
-            "stale_offline"
-        ));
-        assert!(pass_member_always_covered(
-            "ap-deliver.service",
-            "deliver",
-            "stale_offline"
+            "spoke:pc_stage"
         ));
 
         let mut active = serde_json::Map::new();
+        active.insert("pass spoke:pc pc_unreachable".into(), json!("prior"));
         update_pass_active(
             "ap-deliver.service",
             "inv-1",
@@ -1955,16 +1990,16 @@ mod tests {
             &[json!({
                 "member": "spoke:pc",
                 "member_result": "failed",
-                "reason_code": "stale_offline",
+                "reason_code": "pc_unreachable",
                 "detail": ""
             })],
             false,
             &[],
             &mut active,
         );
-        assert!(active.contains_key("pass spoke:pc stale_offline"));
+        assert!(active.contains_key("pass spoke:pc pc_unreachable"));
 
-        // Recovery clears the open stale_offline finding on spoke:pc.
+        // Recovery clears any prior open finding on spoke:pc.
         update_pass_active(
             "ap-deliver.service",
             "inv-2",
@@ -1979,6 +2014,6 @@ mod tests {
             &[],
             &mut active,
         );
-        assert!(!active.contains_key("pass spoke:pc stale_offline"));
+        assert!(!active.contains_key("pass spoke:pc pc_unreachable"));
     }
 }

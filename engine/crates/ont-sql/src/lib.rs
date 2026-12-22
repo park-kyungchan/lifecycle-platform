@@ -4,14 +4,12 @@
 //! (`specs/ont/schema-plan.md`).
 pub use rusqlite;
 
-mod carry;
 mod install;
 mod plan;
 mod read;
 mod select;
 mod write;
 
-pub use carry::{CarriedAction, CarriedEdit, CarriedInstall, Carry};
 pub use install::Install;
 pub use plan::{MAX_PLAN_KEYS, Plan, PlanChange, PlanHead, PlanHeads, PlanPin, Planned, plan_over};
 pub use read::{
