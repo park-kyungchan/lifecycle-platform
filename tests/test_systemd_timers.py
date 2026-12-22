@@ -17,7 +17,6 @@ CALENDAR_12 = (
     "ap-disk-series.timer",
     "ap-pg-dump.timer",
     "ap-storage-check.timer",
-    "ap-size-report.timer",
     "ap-pg-dump-hot.timer",
     "ap-watch-settings.timer",
     "ap-bypass-audit.timer",
