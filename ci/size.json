@@ -4,12 +4,12 @@
     "crates/ap": 73818,
     "engine": 54914,
     "ci": 3959,
-    "scripts": 21550
+    "scripts": 20952
   },
   "tests": {
     "crates/ap": 138367,
     "engine": 67141,
-    "ci": 30816,
-    "scripts": 7723
+    "ci": 30936,
+    "scripts": 7781
   }
 }
