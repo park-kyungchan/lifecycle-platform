@@ -1140,7 +1140,7 @@ fn names_unit(r: &Value) -> bool {
     r.get("unit").is_some_and(|u| !u.is_null())
 }
 /// The admission of a start of a pull request without a unit (`specs/ap/review.md` R6): whether the review records
-/// `same_family_admitted` `true`. With `routing.cross_family` true (for non-carry, non-dependabot PR reviews without
+/// `same_family_admitted` `true`. With `routing.cross_family` true (for non-carry PR reviews without
 /// a unit), both `author_family` and `family_of(model)` must be known and unequal (else `invalid_input`,
 /// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`), eligible runtimes
 /// for `model` are resolved strictly from reviewer-applicable tiers of `quota_routing.tiers` (`review_large`
@@ -1155,9 +1155,6 @@ fn start_admission(
     requested_account: Option<&str>,
 ) -> Result<bool, Failure> {
     if r.get("pull_request").is_none() || names_unit(r) {
-        return Ok(false);
-    }
-    if r.get("author_family").is_some_and(|v| v == "dependabot") {
         return Ok(false);
     }
     let policy = policy_of(s);
@@ -1246,192 +1243,6 @@ fn start_admission(
         ));
     }
     Ok(false)
-}
-/// The id and type of the account of Dependabot's own commits.
-const DEPENDABOT_ID: u64 = 49_699_333;
-/// The most commits of a pull request a Dependabot admission reads (`specs/ap/review.md` R9).
-const DEPENDABOT_COMMITS: usize = 250;
-const DEPENDABOT_PAGE: usize = 100;
-const DEPENDENCY_SECTION: &str = crate::merge::dependencies::SECTION;
-
-fn not_dependabot(reason: &str) -> Failure {
-    fail("author_not_dependabot", "author_family", json!(reason))
-}
-fn dependency_failed(step: &str) -> Failure {
-    fail("dependency_changes_failed", "task_dir", json!(step))
-}
-/// Whether one commit of the hosting service's list is Dependabot's own, signed by the service.
-fn dependabot_commit(c: &Value) -> bool {
-    c["author"]["id"].as_u64() == Some(DEPENDABOT_ID)
-        && c["author"]["type"] == "Bot"
-        && c["committer"]["login"] == "web-flow"
-        && c["commit"]["verification"]["verified"] == true
-}
-/// Every commit of the pull request, over its pages: at most `DEPENDABOT_COMMITS`, else `Ok(None)`.
-fn pull_commits(
-    s: &mut impl System,
-    policy: &Value,
-    repository: &str,
-    number: u64,
-) -> Result<Option<Vec<Value>>, Failure> {
-    let mut all: Vec<Value> = vec![];
-    for page in 1..=(DEPENDABOT_COMMITS / DEPENDABOT_PAGE + 1) {
-        let url = format!(
-            "repos/{repository}/pulls/{number}/commits?per_page={DEPENDABOT_PAGE}&page={page}"
-        );
-        let reply = match crate::gate::call_gh(
-            s,
-            policy,
-            Some(repository),
-            &args(&["api", &url]),
-            &Value::Null,
-            30_000,
-        ) {
-            Ok(r) if r.success => r,
-            Err(f) if f.code == "stage_token_unreadable" => return Err(f),
-            _ => return Ok(None),
-        };
-        let Ok(Value::Array(got)) = serde_json::from_slice(&reply.bytes) else {
-            return Ok(None);
-        };
-        let last = got.len() < DEPENDABOT_PAGE;
-        all.extend(got);
-        if all.len() > DEPENDABOT_COMMITS {
-            return Ok(None);
-        }
-        if last {
-            return Ok(Some(all));
-        }
-    }
-    Ok(None)
-}
-/// The admission of `author_family` `dependabot` and its `dependency-changes.md` (`specs/ap/review.md` R9):
-/// the path and SHA-256 of the file, written beside the prompt before the reviewer starts and named in the prompt.
-fn dependabot(s: &mut impl System, r: &Value) -> Result<(String, String), Failure> {
-    require!(r.get("pull_request").is_some() && !names_unit(r) => "author_not_dependabot", "author_family");
-    let repository = text(r, "repository")?;
-    let number = r["pull_request"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| error("invalid_input", "pull_request"))?;
-    let head = text(r, "head")?;
-    require!(hex40(head) => "invalid_input", "head");
-    let task_dir = text(r, "task_dir")?;
-    let prompt = text(r, "prompt")?;
-    let prompt_bytes = file(s, prompt, "prompt", "review_prompt_unreadable")?;
-    let dir = Path::new(task_dir);
-    require!(dir.starts_with(s.work_root())
-        && !dir.components().any(|c| matches!(c, Component::ParentDir)) => "invalid_input", "task_dir");
-
-    let policy = policy_of(s);
-    // The pull request: open, not from a fork, at the head.
-    let reply = match crate::gate::call_gh(
-        s,
-        &policy,
-        Some(repository),
-        &args(&[
-            "pr",
-            "view",
-            &number.to_string(),
-            "--repo",
-            repository,
-            "--json",
-            "state,baseRefName,headRefOid,isCrossRepository",
-        ]),
-        &Value::Null,
-        30_000,
-    ) {
-        Ok(r) if r.success => r,
-        Err(f) if f.code == "stage_token_unreadable" => return Err(f),
-        _ => return Err(not_dependabot("pull_request_unreadable")),
-    };
-    let p: Value = serde_json::from_slice(&reply.bytes)
-        .map_err(|_| not_dependabot("pull_request_unreadable"))?;
-    require!(p["state"] == "OPEN" && p["isCrossRepository"] == false => "author_not_dependabot", "author_family");
-    if p["headRefOid"] != head {
-        return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
-    }
-    // Every commit: the account's id and type (not its login), signed by the service.
-    let commits = pull_commits(s, &policy, repository, number)?
-        .ok_or_else(|| not_dependabot("commits_unreadable_or_too_many"))?;
-    require!(!commits.is_empty() && commits.iter().all(dependabot_commit)
-        && commits.last().is_some_and(|c| c["sha"] == head) => "author_not_dependabot", "author_family");
-
-    // The changes, from git at the merge base and at the head.
-    let wt = match r.get("worktree") {
-        Some(_) => text(r, "worktree")?.to_owned(),
-        None => crate::unit::object::clone_of(s, repository)?,
-    };
-    let branch = p["baseRefName"]
-        .as_str()
-        .filter(|b| !b.is_empty())
-        .ok_or_else(|| dependency_failed("base_ref"))?
-        .to_owned();
-    // A stale base only widens the list; a failed fetch of it is not a refusal.
-    let _ = git(
-        s,
-        &wt,
-        &[
-            "fetch",
-            "--no-tags",
-            "origin",
-            &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
-        ],
-    );
-    let have = format!("{head}^{{commit}}");
-    if git(s, &wt, &["cat-file", "-e", &have]).is_err() {
-        git(
-            s,
-            &wt,
-            &[
-                "fetch",
-                "--no-tags",
-                "origin",
-                &format!("refs/pull/{number}/head"),
-            ],
-        )
-        .map_err(|_| dependency_failed("fetch_head"))?;
-        git(s, &wt, &["cat-file", "-e", &have]).map_err(|_| dependency_failed("fetch_head"))?;
-    }
-    let requested = match r.get("base") {
-        None => None,
-        Some(_) => {
-            let b = text(r, "base")?;
-            require!(hex40(b) => "invalid_input", "base");
-            Some(b)
-        }
-    };
-    let base = resolve_base(s, &wt, requested, Some(&branch))?;
-    let merge_base = git(s, &wt, &["merge-base", &base, head])
-        .map_err(|_| dependency_failed("merge_base"))?
-        .trim()
-        .to_owned();
-    require!(hex40(&merge_base) => "dependency_changes_failed", "task_dir");
-    let changes =
-        crate::merge::dependencies::compute(&mut |c: &[&str]| git(s, &wt, c), &merge_base, head)?;
-    let sha = digest(changes.as_bytes());
-    let path = dir.join(crate::merge::dependencies::FILE);
-    std::fs::write(&path, changes.as_bytes()).map_err(|_| dependency_failed("write"))?;
-    let path = path.to_string_lossy().into_owned();
-
-    // The packet names the file: one section at the end of the prompt, replaced when it differs.
-    let section = format!("{DEPENDENCY_SECTION}\nPath: {path}\nSHA-256: {sha}\n");
-    let old =
-        String::from_utf8(prompt_bytes).map_err(|_| error("review_prompt_unreadable", "prompt"))?;
-    let kept = old
-        .rfind(DEPENDENCY_SECTION)
-        .map_or(old.as_str(), |at| &old[..at]);
-    let updated = format!("{kept}{section}");
-    if updated != old {
-        std::fs::write(prompt, updated.as_bytes())
-            .map_err(|_| dependency_failed("write_prompt"))?;
-    }
-    Ok((path, sha))
-}
-fn add_dependency_changes(answer: &mut Value, changes: &Option<(String, String)>) {
-    if let Some((path, sha256)) = changes {
-        answer["dependency_changes"] = json!({"path": path, "sha256": sha256});
-    }
 }
 /// When `ap review start` has a pull request with no `unit`, look for a unique open unit
 /// (not `dropped`, `merged`, or `done`) matching the PR's `headRefName` (and whose `repository`,
@@ -1530,11 +1341,6 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         ),
     };
     let admitted = start_admission(s, r, requested_account)?;
-    let dependency_changes = if r.get("author_family").is_some_and(|v| v == "dependabot") {
-        Some(dependabot(s, r)?)
-    } else {
-        None
-    };
     let prompt = text(r, "prompt")?;
     let prompt_sha256 = digest(&file(s, prompt, "prompt", "review_prompt_unreadable")?);
     let kind = text(r, "kind")?;
@@ -1547,7 +1353,7 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     if let Some(v) = r.get("author_family") {
         let af = v
             .as_str()
-            .filter(|s| matches!(*s, "anthropic" | "google" | "openai" | "dependabot"))
+            .filter(|s| matches!(*s, "anthropic" | "google" | "openai"))
             .ok_or_else(|| error("invalid_input", "author_family"))?;
         parameters["author_family"] = json!(af);
     }
@@ -1579,7 +1385,6 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
         }
         if !names_unit(r)
-            && r.get("author_family").is_none_or(|v| v != "dependabot")
             && p["isCrossRepository"].as_bool() == Some(false)
             && let Some(head_branch) = p["headRefName"].as_str().filter(|b| !b.is_empty())
             && let Some((unit_id, intent_id)) =
@@ -1614,13 +1419,13 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         if f["status"] != "running" {
             return Err(fail("review_already_closed", "review", review.clone()));
         }
-        let mut answer = json!({"status":"started","outcome":"already_applied","review":review,"prompt_sha256":prompt_sha256});
-        add_dependency_changes(&mut answer, &dependency_changes);
-        return Ok(answer);
+        return Ok(
+            json!({"status":"started","outcome":"already_applied","review":review,"prompt_sha256":prompt_sha256}),
+        );
     }
-    let mut answer = json!({"status":"started","outcome":"applied","review":edits[0]["id"],"prompt_sha256":prompt_sha256});
-    add_dependency_changes(&mut answer, &dependency_changes);
-    Ok(answer)
+    Ok(
+        json!({"status":"started","outcome":"applied","review":edits[0]["id"],"prompt_sha256":prompt_sha256}),
+    )
 }
 /// A repair report names a finding: some line after the second holds `<path>:<line>`, a path
 /// token with a slash or a dot extension, a colon and digits (`specs/ap/review.md` R8).
@@ -1987,19 +1792,8 @@ pub fn execute(s: &mut impl System, verb: &str, r: &Value) -> Result<(Value, u8)
     };
     Ok((value, 0))
 }
-/// The exit status of a refusal of `code` when it is not the host's 3: 10 for `author_not_dependabot`
-/// (`specs/ap/review.md` R9).
-fn refusal_exit(code: &str) -> Option<u8> {
-    (code == "author_not_dependabot").then_some(10)
-}
-/// The host's `json_cli` (the answer or the refusal is printed as for every command), with the exit status of
-/// `refusal_exit` for the refusals that have one.
 pub fn cli(args: &[OsString]) -> ExitCode {
-    let status = std::cell::Cell::new(None);
-    let exit = json_cli(args, |host, verb, r| {
-        execute(host, verb, r).inspect_err(|e| status.set(refusal_exit(e.code)))
-    });
-    status.get().map_or(exit, ExitCode::from)
+    json_cli(args, execute)
 }
 
 #[cfg(test)]
