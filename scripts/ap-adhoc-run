@@ -1646,8 +1646,6 @@ def run_attempt(
             agy_effective_format = "stream-json"
             agy_internal_stream_json = True
         agy_read_only_args = [
-            "--mode",
-            "plan",
             "--settings",
             AGY_READ_ONLY_SETTINGS,
         ]

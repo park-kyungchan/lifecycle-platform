@@ -1123,8 +1123,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         prompt.write_text("Read and report.\n", encoding="utf-8")
 
         def assert_ro_flags(argv: list[str], expected_format: str) -> None:
-            self.assertIn("--mode", argv)
-            self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+            self.assertNotIn("--mode", argv)  # plan mode of agy adds an instruction of its own to the prompt
             self.assertIn("--settings", argv)
             settings = json.loads(argv[argv.index("--settings") + 1])
             self.assertIs(settings.get("allowNonWorkspaceAccess"), False)
