@@ -59,8 +59,8 @@ Claude `~/.claude/projects/<project>/memory/`; Antigravity `~/.gemini/antigravit
 
 ## 9. Stages, pacing, and standing policy
 
-- Start stages via `ap run < request.json` (`crates/ap/README.md`, "One stage"); unit pipeline via `ap unit run <key>` (`specs/ap/unit-run.md`). Wrap headless runs in `bwrap`; `claude`/`codex` are **review-only** (`/etc/agent-platform/policy.json`, `AGENTS.md` section 6); `implementer`/`fixer` use `agy`. Cross-family reviews use `ap run`/`ap review`, never direct CLI on stage accounts.
-- The `ontology.qualified` key of `/etc/agent-platform/policy.json` is checked by `ap unit ready` for `kind == schema` only (passes when absent/empty); it does not replace policy allowlists or review-only rules.
+- Start stages via `ap run < request.json` (`crates/ap/README.md`, "One stage"); unit pipeline via `ap unit run <key>` (`specs/ap/unit-run.md`). Wrap headless runs in `bwrap`; authors and reviewers are those `/etc/agent-platform/policy.json` admits, and the reviewer is of another model family than the author (`AGENTS.md` section 6). Cross-family reviews use `ap run`/`ap review`, never direct CLI on stage accounts.
+- The `ontology.qualified` key of `/etc/agent-platform/policy.json` is checked by `ap unit ready` for `kind == schema` only (passes when absent/empty); it does not replace policy allowlists.
 - `codex` stages mount stripped `auth.json` under `CODEX_HOME`, cap effort (`low`/`medium`/`high`), ignore `compact_window`/`compact_percent`, and cannot resume (`specs/ap/run.md`). `env` refuses `CLAUDE_*`, `CODEX_*`, `OPENAI_*` (`env_forbidden`).
 - Live reads:
   - `ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'` (pacing / `in_flight_max` / `start_allowed`)
@@ -85,7 +85,7 @@ Claude `~/.claude/projects/<project>/memory/`; Antigravity `~/.gemini/antigravit
 
 - Safety/bounds: `AGY_CLI_DISABLE_AUTO_UPDATE=true`, `--print-timeout <dur>` (read result before retry), `--dangerously-skip-permissions` or `--mode auto|accept-edits|plan` (`auto` needs terminal sandbox, else `default` soft-denies exit 0), wrap in `bwrap`.
 - Isolation: disposable `HOME` linking only `.gemini/antigravity-cli/antigravity-oauth-token` + pointers (no `.gemini/config/`); never edit `mcp_config.json`, `agy mcp disable/remove`, or `HOME=` a stage home.
-- One-off runs: `scripts/ap-adhoc-run` (enforces `policy.json` allowlist and review-only rule; 3-tier cross-family review fallback via `--runtime auto --task review`), `agy-print` (`agy-pick --task ...`), `claude-print` (`claude-pick --task review`, `--allow-non-review` override, no API keys), bulk non-PII `ap-batch-vertex`.
+- One-off runs: `scripts/ap-adhoc-run` (enforces the `policy.json` allowlist; it still starts `claude`, `codex` and a Claude model through `agy` only for `task=review`; 3-tier cross-family review fallback via `--runtime auto --task review`), `agy-print` (`agy-pick --task ...`), `claude-print` (`claude-pick --task review` or `author`, no API keys), bulk non-PII `ap-batch-vertex`.
 - Quota: `agy usage --json` or `ap status --quota`.
 
 ## 12. Claude Code code mode

@@ -1,5 +1,5 @@
 """Tests of ci/check-content.py: the verbs of `ap` and the sections of crates/ap/README.md that content/ names,
-the model names and byte limits, the volatile operational values (specs/content/volatile-facts.md), the words of the Lead skill's execution mode, the paths and design routes, the form
+the model names, the volatile operational values (specs/content/volatile-facts.md), the words of the Lead skill's execution mode, the paths and design routes, the form
 of AGENTS.md, and the width check of the report skill's terminal visuals with its planted faults.
 
 Each test copies what the check reads into a scratch directory, changes one file of content/ there
@@ -53,12 +53,6 @@ class Scratch:
                 shutil.copytree(source, target)
             else:
                 shutil.copy2(source, target)
-        # The repository's limit of bytes is the base's total, which any test that appends text would pass: the copy has
-        # room, and the tests of the limit set their own.
-        waivers = scratch / "ci/volatile-facts-waivers.json"
-        data = json.loads(waivers.read_text(encoding="utf-8"))
-        data["content_bytes_limit"] = 10**9
-        waivers.write_text(json.dumps(data), encoding="utf-8")
         return scratch
 
     def commit(self, root, when="2026-12-11T12:00:00+00:00"):
@@ -154,7 +148,7 @@ class RetiredNames(Scratch, unittest.TestCase):
 
 
 class VolatileFacts(Scratch, unittest.TestCase):
-    """specs/content/volatile-facts.md: prose states no cloud location, amount or price; a value is held once; the bytes of content/ do not rise."""
+    """specs/content/volatile-facts.md: prose states no cloud location, amount or price; a value is held once; sizes are reported."""
 
     OTHER = "runtime-references/CONCURRENT-WORK.md"
     WAIVERS = "ci/volatile-facts-waivers.json"
@@ -168,13 +162,11 @@ class VolatileFacts(Scratch, unittest.TestCase):
         sums.write_text("".join(f"{digest}  {name}\n" if l.endswith("  " + name) else l + "\n" for l in sums.read_text().splitlines()))
         return text.count("\n") + 1
 
-    def set_waivers(self, root, waivers=None, limit=None):
+    def set_waivers(self, root, waivers=None):
         path = root / self.WAIVERS
         data = json.loads(path.read_text(encoding="utf-8"))
         if waivers is not None:
             data["waivers"] = waivers
-        if limit is not None:
-            data["content_bytes_limit"] = limit
         path.write_text(json.dumps(data), encoding="utf-8")
 
     def waiver(self, token, until="2027-01-31", file=TARGET):
@@ -183,7 +175,7 @@ class VolatileFacts(Scratch, unittest.TestCase):
     def test_the_waiver_file_of_the_repository_holds_at_most_five_waivers(self):
         """specs/content/volatile-facts.md R5."""
         data = json.loads((REPO / self.WAIVERS).read_text(encoding="utf-8"))
-        self.assertEqual(sorted(data), ["content_bytes_limit", "waivers"])
+        self.assertEqual(sorted(data), ["waivers"])
         self.assertLessEqual(len(data["waivers"]), 5)
 
     def test_a_location_in_a_sentence_fails_with_its_file_and_line(self):
@@ -397,9 +389,9 @@ class VolatileFacts(Scratch, unittest.TestCase):
 
     def test_a_malformed_waiver_file_fails(self):
         """specs/content/volatile-facts.md R5."""
-        bad = ['not json', '[]', '{"content_bytes_limit": 1}', '{"content_bytes_limit": "1", "waivers": []}',
-               '{"content_bytes_limit": 5000000, "waivers": [{"file": "a", "token": "b", "until": "2027-01-01"}]}',
-               '{"content_bytes_limit": 5000000, "waivers": [{"file": "a", "token": "b", "reason": "", "until": "2027-01-01"}]}']
+        bad = ['not json', '[]', '{}', '{"waivers": 1}', '{"content_bytes_limit": 1, "waivers": []}',
+               '{"waivers": [{"file": "a", "token": "b", "until": "2027-01-01"}]}',
+               '{"waivers": [{"file": "a", "token": "b", "reason": "", "until": "2027-01-01"}]}']
         for text in bad:
             with self.subTest(text=text):
                 root = self.fixture()
@@ -424,30 +416,24 @@ class VolatileFacts(Scratch, unittest.TestCase):
         self.assertIn("volatile_waiver_invalid@", out)
         self.assertIn("the commit date of HEAD is unreadable", out)
 
-    def test_the_bytes_of_content_may_stay_and_may_not_rise(self):
-        """specs/content/volatile-facts.md R7: the limit is the base's total; one byte more fails."""
+    def test_content_has_no_byte_limit_and_its_sizes_are_reported(self):
+        """specs/content/volatile-facts.md R7: a grown file, a grown directory and a grown total fail nothing."""
         root = self.fixture()
-        total = sum(p.stat().st_size for p in (root / "content").rglob("*") if p.is_file())
-        self.set_waivers(root, limit=total)
+        names = ("AGENTS.md", "skills/lead/SKILL.md", "skills/report/SKILL.md", "runtime-references/CONCURRENT-WORK.md")
+        for name in names[1:]:
+            self.append_to(root, name, "x" * 60000)
         code, out = run_check(root)
         self.assertEqual(code, 0, out)
-        self.append_to(root, "skills/herdr/references/native-control.md", "x")
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn(f"content_bytes_over_limit@content/: {total + 2} bytes, limit {total}", out)
-        self.set_waivers(root, limit=total + 2)
-        code, out = run_check(root)
-        self.assertEqual(code, 0, out)
-
-    def test_the_total_of_the_repository_is_within_its_limit(self):
-        """specs/content/volatile-facts.md R7."""
-        code, out = run_check(REPO)
-        self.assertEqual(code, 0, out)
-        self.assertNotIn("content_bytes_over_limit", out)
+        report = [l for l in out.splitlines() if l.startswith("content markdown: ")]
+        self.assertEqual(len(report), 1, out)
+        files = list((root / "content").rglob("*.md"))
+        self.assertIn(f"content markdown: {sum(p.stat().st_size for p in files)} bytes in {len(files)} files;", report[0])
+        for name in names:
+            self.assertIn(f" {name}={(root / 'content' / name).stat().st_size}", report[0])
 
 
-class ModelNamesAndLimits(Scratch, unittest.TestCase):
-    """Only the Lead's page form may name a model; the Lead's, report's and ontology-engineering's files have byte limits."""
+class ModelNames(Scratch, unittest.TestCase):
+    """Only the Lead's page form may name a model."""
 
     MODEL_FILE = "skills/lead/references/unit-page.md"
 
@@ -482,30 +468,6 @@ class ModelNamesAndLimits(Scratch, unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"model_name_in_content@content/{name}: 'Opus'", out)
                 self.assertEqual(out.count("model_name_in_content@"), 1, out)
-
-    def test_the_lead_skill_and_its_references_have_byte_limits(self):
-        for name, limit in (("skills/lead/SKILL.md", 5600), ("skills/report/SKILL.md", 6000), ("skills/lead/references/interview.md", 8000),
-                            ("skills/lead/references/unit-page.md", 7000), ("skills/lead/references/judging.md", 7200),
-                            ("skills/lead/references/page-looks.md", 3800),
-                            ("skills/lead/references/owner-word.md", 6000),
-                            ("skills/ontology-engineering/SKILL.md", 4500), ("skills/ontology-engineering/references/engine-map.md", 8000),
-                            ("skills/ontology-engineering/references/proposal-form.md", 6000)):
-            with self.subTest(name=name):
-                root = self.fixture()
-                size = len((root / "content" / name).read_bytes())
-                self.append_to(root, name, "x" * (limit - size))
-                code, out = run_check(root)
-                self.assertEqual(code, 1, out)
-                self.assertIn(f"file_over_limit@content/{name}: {limit + 1} bytes, limit {limit}", out)
-
-    def test_runtime_references_total_over_limit_fails(self):
-        root = self.fixture()
-        total = sum(len(p.read_bytes()) for p in (root / "content/runtime-references").glob("*.md"))
-        self.append_to(root, TARGET, "x" * (48000 - total))
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn("file_over_limit@content/runtime-references: 48001 bytes, limit 48000", out)
-
 
 class LeadExecutionMode(Scratch, unittest.TestCase):
     """specs/content/lead-skill.md R4: the execution mode of the Lead skill holds the fixed words of its five rules."""
@@ -727,14 +689,6 @@ class AgentsFile(Scratch, unittest.TestCase):
         self.write(root, text + "".join(line + "\n" for line in lines))
         return [first + n for n in range(len(lines))]
 
-    def test_over_the_byte_limit_fails(self):
-        root = self.fixture()
-        size = len((root / "content/AGENTS.md").read_bytes())
-        self.append_lines(root, *(["y" * 99] * ((4200 - size) // 100)), "z" * ((4200 - size) % 100))
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn("file_over_limit@content/AGENTS.md: 4201 bytes, limit 4200", out)
-
     def test_a_missing_section_fails(self):
         root = self.fixture()
         text = (root / "content/AGENTS.md").read_text(encoding="utf-8")
@@ -785,13 +739,6 @@ class AgentsFile(Scratch, unittest.TestCase):
     def test_without_the_host_the_paths_are_skipped_with_one_line(self):
         root = self.fixture(neutral=True)
         added = f"- Read `{root}/no-such-dir/file.md`."
-        # Cut the copy's last lines (section 8's body) so the added line fits the byte limit
-        # whatever headroom the real file leaves.
-        lines = (root / "content/AGENTS.md").read_text(encoding="utf-8").splitlines(keepends=True)
-        while len("".join(lines).encode()) + len(added.encode()) + 1 > 4200:
-            self.assertFalse(lines[-1].startswith("## "), "no body line of section 8 is left to cut")
-            lines.pop()
-        self.write(root, "".join(lines))
         self.append_lines(root, added)
         code, out = run_check(root)
         self.assertEqual(code, 0, out)

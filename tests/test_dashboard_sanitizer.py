@@ -10,7 +10,7 @@ Verifies EVERY negative fixture fails closed with 0 bytes emitted:
   - KRW- balance string
   - academy / student / dailyrecord / counseling terms
   - raw object_request.text / extra unknown JSON key
-Plus verifies delta-hash dedup (SF-06) and HMAC-SHA256 signing headers (SF-01).
+Plus verifies that every run pushes, that what is not measured is null, and the HMAC-SHA256 signing headers (SF-01).
 """
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import importlib.machinery
 import importlib.util
+import io
 import json
 import pathlib
 import socket
@@ -27,7 +28,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from unittest import mock
 
@@ -47,7 +47,8 @@ def valid_snapshot() -> dict:
         "schema_version_format": "lifecycle-arch-snapshot/v1",
         "snapshot_rev": 1797676800,
         "generated_at": "2026-12-19T10:40:00Z",
-        "freshness_sla_seconds": 60,
+        "freshness_sla_seconds": 600,
+        "alerts": [{"class": "disk", "unit": "filesystem", "code": "floor"}],
         "dashboard_target": {"domain": "kcpalantir.tech", "mode": "live-push-kv", "read_only": True},
         "binaries": {"ap_sha": "19a07dec", "ont_sha": "361ffdc4"},
         "host_health": {
@@ -231,232 +232,63 @@ class TestDashboardSanitizer(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertEqual(proc.stdout, "")
 
-    def test_delta_hash_dedup_and_heartbeat(self) -> None:
-        s1 = valid_snapshot()
-        s2 = copy.deepcopy(s1)
-        s2["generated_at"] = "2026-12-19T10:40:15Z"
-        s2["snapshot_rev"] += 15
-        h1 = feed.compute_delta_hash(s1)
-        h2 = feed.compute_delta_hash(s2)
-        self.assertEqual(h1, h2)
-        self.assertFalse(feed.should_push(h2, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1015, heartbeat_s=60))
-        self.assertTrue(feed.should_push(h2, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1060, heartbeat_s=60))
-        s3 = copy.deepcopy(s1)
-        s3["host_health"]["open_findings"] = 10
-        h3 = feed.compute_delta_hash(s3)
-        self.assertNotEqual(h1, h3)
-        self.assertTrue(feed.should_push(h3, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1005, heartbeat_s=60))
+    def test_every_run_pushes_the_same_snapshot_again(self) -> None:
+        posts: list[bytes] = []
 
-        # Default constants: 300s heartbeat and 900/day budget guard.
-        self.assertEqual(feed.HEARTBEAT_INTERVAL_S, 300)
-        self.assertEqual(feed.DEFAULT_MAX_DAILY_WRITES, 900)
-        self.assertFalse(feed.should_push(h2, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1299))
-        self.assertTrue(feed.should_push(h2, {"delta_hash": h1, "pushed_at": 1000}, now_epoch=1300))
+        class _OkResp:
+            status = 200
 
-    def test_daily_budget_guard_and_utc_day_rollover(self) -> None:
-        # 2026-12-19T23:59:00Z and 2026-12-20T00:01:00Z
-        day1 = 1797724740
-        day2 = day1 + 120
-        d1 = feed.utc_date_str(day1)
-        d2 = feed.utc_date_str(day2)
-        self.assertEqual(d1, "2026-12-19")
-        self.assertEqual(d2, "2026-12-20")
+            def __enter__(self):
+                return self
 
-        # Legacy state file without daily_date/daily_count starts at 0.
-        legacy = {"delta_hash": "abc", "pushed_at": day1 - 600}
-        self.assertEqual(feed.daily_write_count(legacy, day1), 0)
-        self.assertFalse(feed.budget_exhausted(legacy, day1, max_daily_writes=900))
-        st1 = feed.next_push_state("abc", legacy, day1)
-        self.assertEqual(st1["daily_date"], d1)
-        self.assertEqual(st1["daily_count"], 1)
+            def __exit__(self, *a):
+                return False
 
-        # At max_daily_writes on the same UTC date, budget is exhausted.
-        at_cap = {"delta_hash": "abc", "pushed_at": day1 - 600, "daily_date": d1, "daily_count": 900}
-        self.assertTrue(feed.budget_exhausted(at_cap, day1, max_daily_writes=900))
+        def urlopen(req, timeout=10):
+            posts.append(req.data)
+            return _OkResp()
 
-        # On UTC day rollover, counter resets cleanly to 0 (next push records 1).
-        self.assertEqual(feed.daily_write_count(at_cap, day2), 0)
-        self.assertFalse(feed.budget_exhausted(at_cap, day2, max_daily_writes=900))
-        st2 = feed.next_push_state("def", at_cap, day2)
-        self.assertEqual(st2["daily_date"], d2)
-        self.assertEqual(st2["daily_count"], 1)
-
-        # Pinned-clock in-process test with mocked transport (never hits network).
+        env = {"INGEST_HMAC_SECRET": "test-hmac", "CF_ACCESS_CLIENT_ID": "test-id", "CF_ACCESS_CLIENT_SECRET": "test-sec"}
         with tempfile.TemporaryDirectory() as td:
             snap_file = pathlib.Path(td) / "snap.json"
-            state_file = pathlib.Path(td) / "last_push.json"
             snap_file.write_text(json.dumps(valid_snapshot()), encoding="utf-8")
-            state_file.write_text(
-                json.dumps({"delta_hash": "different", "pushed_at": 0, "daily_date": d1, "daily_count": 900}),
-                encoding="utf-8",
-            )
-            import io
-            buf = io.StringIO()
             with (
-                mock.patch.object(feed.time, "time", return_value=float(day1)),
-                mock.patch.object(feed.urllib.request, "urlopen", side_effect=AssertionError("must not call network")),
-                mock.patch.object(sys, "argv", [
-                    str(FEED_PATH),
-                    "--input-json", str(snap_file),
-                    "--state-file", str(state_file),
-                    "--max-daily-writes", "900",
-                ]),
-                mock.patch.object(sys, "stdout", buf),
+                mock.patch.dict(feed.os.environ, env),
+                mock.patch.object(feed.urllib.request, "urlopen", side_effect=urlopen),
+                mock.patch.object(sys, "argv", [str(FEED_PATH), "--input-json", str(snap_file)]),
+                mock.patch.object(sys, "stdout", io.StringIO()),
             ):
-                rc = feed.main()
-            self.assertEqual(rc, 0)
-            out = json.loads(buf.getvalue().strip())
-            self.assertEqual(out["status"], "daily_budget_paused")
-            self.assertEqual(out["daily_count"], 900)
-            self.assertEqual(out["max_daily_writes"], 900)
+                self.assertEqual([feed.main(), feed.main()], [0, 0])
+        self.assertEqual(len(posts), 2)
 
-            # Corrupt state files fail closed with exit 2 (including impossible dates, empty object, null pushed_at, bad UTF-8).
-            for bad_body in (
-                "{broken",
-                '["list"]',
-                "{}",
-                '{"delta_hash":"abc","pushed_at":null}',
-                '{"daily_date":"2026-12-19"}',
-                '{"daily_date":"bad","daily_count":1}',
-                '{"daily_date":"2026-02-30","daily_count":1}',
-                '{"daily_date":"2026-12-19","daily_count":-1}',
-                '{"daily_date":"2026-12-19","daily_count":1,"pushed_at":null}',
-            ):
-                state_file.write_text(bad_body, encoding="utf-8")
-                err_buf = io.StringIO()
-                with (
-                    mock.patch.object(feed.time, "time", return_value=float(day1)),
-                    mock.patch.object(feed.urllib.request, "urlopen", side_effect=AssertionError("must not call network")),
-                    mock.patch.object(sys, "argv", [
-                        str(FEED_PATH),
-                        "--input-json", str(snap_file),
-                        "--state-file", str(state_file),
-                        "--max-daily-writes", "900",
-                    ]),
-                    mock.patch.object(sys, "stderr", err_buf),
-                ):
-                    rc_bad = feed.main()
-                self.assertEqual(rc_bad, 2, bad_body)
-                self.assertEqual(json.loads(err_buf.getvalue().strip())["reason"], "corrupt_state_file")
+    def _alerts(self, doc: object, now: int = 1797676800) -> object:
+        with tempfile.TemporaryDirectory() as td:
+            (pathlib.Path(td) / "alerts").write_text(json.dumps(doc), encoding="utf-8")
+            with mock.patch.dict(feed.os.environ, {"CREDENTIALS_DIRECTORY": td}):
+                return feed.read_alerts(now)
 
-            state_file.write_bytes(b"\xff\xfe\x00bad")
-            err_buf = io.StringIO()
-            with (
-                mock.patch.object(feed.time, "time", return_value=float(day1)),
-                mock.patch.object(feed.urllib.request, "urlopen", side_effect=AssertionError("must not call network")),
-                mock.patch.object(sys, "argv", [
-                    str(FEED_PATH),
-                    "--input-json", str(snap_file),
-                    "--state-file", str(state_file),
-                    "--max-daily-writes", "900",
-                ]),
-                mock.patch.object(sys, "stderr", err_buf),
-            ):
-                rc_utf8 = feed.main()
-            self.assertEqual(rc_utf8, 2)
-            self.assertEqual(json.loads(err_buf.getvalue().strip())["reason"], "corrupt_state_file")
+    def test_alerts_are_those_of_a_pass_of_the_last_15_minutes_else_not_measured(self) -> None:
+        at = "2026-12-19T10:40:00Z"  # 1797676800
+        alert = {"class": "delivery", "unit": "ap-deliver.service", "code": "disk_low"}
+        doc = {"at": at, "alerts": [alert]}
+        self.assertEqual(self._alerts(doc, 1797676800 + 900), [alert])
+        self.assertIsNone(self._alerts(doc, 1797676800 + 901))
+        self.assertEqual(self._alerts({"at": at, "alerts": []}), [])
+        for bad in (None, [], {}, {"at": at}, {"at": "today", "alerts": []}, {"at": at, "alerts": ["x"]}):
+            self.assertIsNone(self._alerts(bad), bad)
+        with mock.patch.dict(feed.os.environ):
+            feed.os.environ.pop("CREDENTIALS_DIRECTORY", None)
+            self.assertIsNone(feed.read_alerts(1797676800))
 
-            # Verify write_state_atomic fsyncs parent directory after replace.
-            with mock.patch.object(feed.os, "fsync", wraps=feed.os.fsync) as fsync_spy:
-                feed.write_state_atomic(state_file, {"daily_date": d1, "daily_count": 1})
-            self.assertGreaterEqual(fsync_spy.call_count, 2)
-
-            # Reserve happens BEFORE POST: on HTTP error, daily_count increments while old delta_hash stays.
-            state_file.write_text(
-                json.dumps({"delta_hash": "old-hash", "pushed_at": 100, "daily_date": d1, "daily_count": 899}),
-                encoding="utf-8",
-            )
-            seen_before_post: list[int] = []
-
-            def failing_urlopen(req, timeout=10):
-                st = json.loads(state_file.read_text(encoding="utf-8"))
-                seen_before_post.append(st["daily_count"])
-                raise feed.urllib.error.HTTPError(req.full_url, 500, "kv limit", {}, io.BytesIO(b""))
-
-            err_buf = io.StringIO()
-            with (
-                mock.patch.object(feed.time, "time", return_value=float(day1)),
-                mock.patch.dict(feed.os.environ, {
-                    "INGEST_HMAC_SECRET": "test-hmac",
-                    "CF_ACCESS_CLIENT_ID": "test-id",
-                    "CF_ACCESS_CLIENT_SECRET": "test-sec",
-                    "KCPALANTIR_INGEST_URL": "http://127.0.0.1:1/unreachable",
-                }),
-                mock.patch.object(feed.urllib.request, "urlopen", side_effect=failing_urlopen),
-                mock.patch.object(sys, "argv", [
-                    str(FEED_PATH),
-                    "--input-json", str(snap_file),
-                    "--state-file", str(state_file),
-                    "--max-daily-writes", "900",
-                ]),
-                mock.patch.object(sys, "stderr", err_buf),
-            ):
-                rc_fail = feed.main()
-            self.assertEqual(rc_fail, 4)
-            self.assertEqual(seen_before_post, [900])
-            after_fail = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(after_fail["daily_count"], 900)
-            self.assertEqual(after_fail["delta_hash"], "old-hash")
-            self.assertEqual(
-                json.loads(err_buf.getvalue().strip().splitlines()[0]),
-                {"status": "push_failed", "http_status": 500},
-            )
-
-            # Concurrent callers at daily_count=899 serialize via flock: EXACTLY 1 POST occurs.
-            state_file.write_text(
-                json.dumps({"delta_hash": "old-hash", "pushed_at": 100, "daily_date": d1, "daily_count": 899}),
-                encoding="utf-8",
-            )
-            post_calls = 0
-            post_lock = threading.Lock()
-
-            class _OkResp:
-                status = 200
-                def __enter__(self):
-                    return self
-                def __exit__(self, *a):
-                    return False
-
-            def ok_urlopen(req, timeout=10):
-                nonlocal post_calls
-                time.sleep(0.05)
-                with post_lock:
-                    post_calls += 1
-                return _OkResp()
-
-            results: list[int] = []
-            def invoke():
-                out_b = io.StringIO()
-                with mock.patch.object(sys, "stdout", out_b):
-                    results.append(feed.main())
-
-            with (
-                mock.patch.object(feed.time, "time", return_value=float(day1)),
-                mock.patch.dict(feed.os.environ, {
-                    "INGEST_HMAC_SECRET": "test-hmac",
-                    "CF_ACCESS_CLIENT_ID": "test-id",
-                    "CF_ACCESS_CLIENT_SECRET": "test-sec",
-                    "KCPALANTIR_INGEST_URL": "http://127.0.0.1:1/unreachable",
-                }),
-                mock.patch.object(feed.urllib.request, "urlopen", side_effect=ok_urlopen),
-                mock.patch.object(sys, "argv", [
-                    str(FEED_PATH),
-                    "--input-json", str(snap_file),
-                    "--state-file", str(state_file),
-                    "--max-daily-writes", "900",
-                ]),
-            ):
-                t1 = threading.Thread(target=invoke)
-                t2 = threading.Thread(target=invoke)
-                t1.start()
-                t2.start()
-                t1.join(timeout=5)
-                t2.join(timeout=5)
-            self.assertEqual(sorted(results), [0, 0])
-            self.assertEqual(post_calls, 1)
-            final_st = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(final_st["daily_count"], 900)
-            self.assertEqual(final_st["daily_date"], d1)
+    def test_a_code_that_may_not_leave_is_withheld_and_never_stops_the_heartbeat(self) -> None:
+        at = "2026-12-19T10:40:00Z"
+        for code in ("academy", "a b", "/root/.ssh", "alice@example.com", "x" * 65, ""):
+            alerts = self._alerts({"at": at, "alerts": [{"class": "backup", "unit": "ont-backup-2", "code": code}]})
+            self.assertEqual(alerts, [{"class": "backup", "unit": "ont-backup-2", "code": "withheld"}], code)
+            snap = valid_snapshot()
+            snap["alerts"] = alerts
+            ok, _raw, err = feed.sanitize_and_serialize(snap, self.schema)
+            self.assertTrue(ok, err)
 
     def test_hmac_signing_headers(self) -> None:
         body = '{"ok":true}'
@@ -585,6 +417,21 @@ class TestDashboardSanitizer(unittest.TestCase):
         self.assertEqual(snap["ontology_schema"]["action_type_count"], 104)
         self.assertEqual(snap["ontology_schema"]["actions_with_criteria"], 99)
         self.assertEqual(snap["ontology_schema"]["function_count"], 45)
+        # What the feed does not measure is null, and the time of the snapshot is the heartbeat.
+        self.assertEqual(snap["snapshot_rev"], 1797676800)
+        self.assertIsNone(snap["alerts"])
+        for section, names in {
+            "host_health": ("pc_online", "pc_cpus", "pc_load_1m", "write_set_overlaps"),
+            "ontology_schema": ("schema_freeze_until",),
+            "data_architecture": (
+                "rollback_sqlite_size_mb", "pg17_rehearsal_ok", "pg17_cutover_ok", "pin_equal",
+                "cold_archive_guarded", "effect_matches_active",
+            ),
+            "lead_caps": tuple(snap["lead_caps"]),
+            "session_liveness": ("idle_leads_with_work", "stalled_workers"),
+        }.items():
+            for name in names:
+                self.assertIsNone(snap[section][name], f"{section}.{name}")
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
         ok, raw, err = feed.sanitize_and_serialize(snap, schema)
         self.assertTrue(ok, err)

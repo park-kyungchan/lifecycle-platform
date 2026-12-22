@@ -41,7 +41,7 @@ Update `map.json` in the same PR when adding, removing, renaming, or shortening 
 
 ## The engine (`engine/`)
 
-Generic Ontology engine (`engine/README.md`, `engine-*` in `map.json`), built from `engine/` of the same commit (`engine/rust-toolchain.toml`, `engine/scripts/install-ont.sh`). Store core is `ont-sql` (per-domain WAL SQLite under `/var/lib/ontology-platform/ont/v2`, with `ont schema plan` and `ont scenario`). Used by CLIs (`ont`, `ont mcp`), `ap`, and domain crates (`ont`, `ont-core`, `ont-sql`, `ont-gen`). Contracts (`engine/specs/ont/`): schema language, JSON/MCP shapes, store format (`store-sql.md`), crate APIs. No daemon, scheduler, second action log, or domain parser (`ont serve` is the tailnet listener exception).
+Generic Ontology engine (`engine/README.md`, `engine-*` in `map.json`), built from `engine/` of the same commit (`engine/rust-toolchain.toml`, `engine/scripts/install-ont.sh`). The live `work` and `corpus` data are in PostgreSQL 17; `ont-sql` is the SQLite store core used by directory stores, tests and the rehearsal (`ont scenario` runs only there, not on the PostgreSQL store). Used by CLIs (`ont`, `ont mcp`), `ap`, and domain crates (`ont`, `ont-core`, `ont-sql`, `ont-gen`). Contracts (`engine/specs/ont/`): schema language, JSON/MCP shapes, store format (`store-sql.md`), crate APIs. No daemon, scheduler, second action log, or domain parser (`ont serve` is the tailnet listener exception).
 
 ## Why Rust
 
