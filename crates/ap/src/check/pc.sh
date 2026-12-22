@@ -130,6 +130,12 @@ else
   qbudget=$rem
 fi
 qdeadline=$(($(now) + qbudget))
+# One line says what the call waits for, when no slot is free at once.
+told=
+waiting() {
+  [ -n "$told" ] || say "waiting up to ${qbudget}s for a free slot"
+  told=1
+}
 exec 10>"$work/locks/queue.lock" || { say "queue lock"; exit 3; }
 if [ "$qbudget" -le 0 ]; then
   if ! flock -n 10; then
@@ -138,7 +144,7 @@ if [ "$qbudget" -le 0 ]; then
     queue_timeout
   fi
 else
-  if ! flock -w "$qbudget" 10; then
+  if ! flock -n 10 && { waiting; ! flock -w "$qbudget" 10; }; then
     exec 10>&-
     [ $(($(now) - start)) -lt "$limit" ] || out_of_time
     if [ "$(now)" -ge "$qdeadline" ]; then
@@ -171,6 +177,7 @@ while [ "$slot_acquired" -eq 0 ]; do
     exec 10>&-
     queue_timeout
   fi
+  waiting
   sleep 0.25
 done
 exec 10>&-

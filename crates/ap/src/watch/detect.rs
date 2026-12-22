@@ -640,6 +640,7 @@ fn host_read(
     }
     let busy = cpu_over(s, now, prior, policy, &mut r, &mut state)?;
     pc_down(s, now, policy, &mut r)?;
+    check_fallback(s, now, policy, &mut r)?;
     pc_flow(s, now, prior, policy, runs_cache, &mut r, &mut state)?;
     r.state = Some(state);
     Ok((r, busy))
@@ -929,6 +930,63 @@ fn pc_down(
                 evidence,
             ));
         }
+    }
+    Ok(())
+}
+
+/// `check fallback` (R58): more than two checks of the last 24 hours ran on this host because no worker
+/// took them, by the rows of the checks log. A hold (`pc_held`) is the owner's word, not a fallback.
+fn check_fallback(
+    s: &mut impl System,
+    now: u64,
+    policy: &Result<Option<Value>, String>,
+    r: &mut Read,
+) -> Result<(), String> {
+    if !matches!(policy, Ok(Some(p)) if p["hosts"]["pc"].is_object()) {
+        return Ok(());
+    }
+    let log = text(s, CHECKS_LOG)?.unwrap_or_default();
+    let since = now.saturating_sub(86_400);
+    let mut reasons: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    let mut newest = 0;
+    // Rows stand in the order of their ends, so the newest are read and no older day is parsed.
+    for line in log.lines().rev() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(end) = row["end"].as_str().and_then(epoch) else {
+            continue;
+        };
+        if end < since {
+            break;
+        }
+        // The first word of a reason: a floor's row names its pool and amount after it.
+        let word = row["reason"].as_str().and_then(|w| w.split(' ').next());
+        let Some(word) = word.filter(|_| row["host"] == "local") else {
+            continue;
+        };
+        let fell_back = ["pc_", "cloud_", "budget_floor", "floor_invalid"]
+            .iter()
+            .any(|p| word.starts_with(p));
+        if fell_back && word != "pc_held" {
+            *reasons.entry(clean_token(word, 40, "-")).or_default() += 1;
+            newest = newest.max(end);
+        }
+    }
+    let count: u64 = reasons.values().sum();
+    if count > 2 {
+        let by: Vec<String> = reasons.iter().map(|(w, n)| format!("{w} {n}")).collect();
+        r.signals.push(Signal::new(
+            "check fallback".into(),
+            Severity::Act,
+            "this host ran checks that no worker took; repair what the reasons name \
+             (`specs/ap/check.md` R4)",
+            format!(
+                "{count} in 24 hours: {}; the newest at {}",
+                by.join(", "),
+                utc(newest)
+            ),
+        ));
     }
     Ok(())
 }

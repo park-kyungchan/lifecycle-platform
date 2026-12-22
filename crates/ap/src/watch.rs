@@ -229,6 +229,7 @@ pub fn families(detector: &str) -> Vec<String> {
             "apt",
             "old cli",
             "pc down",
+            "check fallback",
             "pc flow port",
             "pc flow idle",
             "cpu over",

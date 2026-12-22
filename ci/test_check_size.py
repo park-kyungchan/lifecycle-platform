@@ -1,4 +1,4 @@
-"""Tests of ci/check-size.py (specs/ap/check.md R44) on a scratch repository."""
+"""Tests of ci/check-size.py (specs/ap/check.md R45) on a scratch repository."""
 import json
 import subprocess
 import sys
@@ -35,14 +35,14 @@ class CheckSizeTest(unittest.TestCase):
     def recorded(self):
         return json.loads((self.root / "ci" / "size.json").read_text())
 
-    # spec: specs/ap/check.md#R44
+    # spec: specs/ap/check.md#R45
     def test_source_and_tests_are_counted_apart(self):
         done = self.run_check("--write")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(self.recorded()["source"], {"crates/ap": 2, "engine": 0, "ci": 0, "scripts": 2})
         self.assertEqual(self.recorded()["tests"], {"crates/ap": 5, "engine": 0, "ci": 1, "scripts": 0})
 
-    # spec: specs/ap/check.md#R44
+    # spec: specs/ap/check.md#R45
     def test_source_above_its_room_fails_and_only_an_edit_raises_the_number(self):
         self.run_check("--write")
         self.put("crates/ap/tests/a.rs", "fn t() {}\n" * 900)
@@ -59,7 +59,7 @@ class CheckSizeTest(unittest.TestCase):
             (self.root / "ci" / "size.json").write_text(json.dumps(dict(record, reason=reason)))
             self.assertEqual(self.run_check().returncode, code, reason)
 
-    # spec: specs/ap/check.md#R44
+    # spec: specs/ap/check.md#R45
     def test_write_lowers_a_number(self):
         self.put("scripts/tool", "#!/bin/sh\n" + "true\n" * 50)
         self.run_check("--write")
