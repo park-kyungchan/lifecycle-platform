@@ -600,9 +600,13 @@ fn run_command(
             }
         }
     };
-    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| failed("stdin", None))?
+    let written = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| failed("stdin", None))?;
+    // A program that failed may end before it reads its input: what it printed says why.
+    if written.is_err() && status.success() {
+        return Err(failed("stdin", None));
+    }
     let mut out = vec![];
     let mut err = vec![];
     for _ in 0..2 {
