@@ -4,13 +4,11 @@
 Usage: python3 -I -B ci/check-ontology-pr.py --pr-body-env <VAR> [--schema <path>]
     [--base-ref <ref> | --base-schema <path>] [--corpus <dir>]
 
-When a base schema is given (--base-ref, --base-schema, or BASE_SHA), the script also prints the
-change class (`authority` or `ordinary`, never blocking) and refuses (exit 1) any added or
-non-description-changed object_types, link_types, action_types, functions, or interfaces entry
-without a valid palantir/docs/ line range in the body, checked on disk when --corpus exists.
-Exit 0: ok. Exit 1: refused. Exit 2: usage error or unreadable input.
+With a base schema (--base-ref, --base-schema, or BASE_SHA), also prints the non-blocking change
+class and refuses (exit 1) added or non-description-changed constructs lacking a valid
+palantir/docs/ line range (checked on disk when --corpus exists). Exit: 0 ok, 1 refused, 2 usage.
 """
-import argparse, hashlib, json, os, re, subprocess, sys
+import argparse, collections, hashlib, json, os, re, subprocess, sys
 from pathlib import Path
 
 HEADER = "| what | name | result | base | candidate |"
@@ -21,8 +19,7 @@ LAST = (r"ontology-try: (?P<state>complete|incomplete); candidate work@\d+ sha25
 TRIAL = re.compile(r"^(?:%s\n%s\n(?P<table>(?:\|(?:[^|\n]*\|){5}\n)+)\n*)?%s$" % (re.escape(HEADER), re.escape(SEPARATOR), LAST), re.MULTILINE)
 DEFAULT_CORPUS = "/root/workspace/external/reference-docs"
 AUTHORITY_TERMS = ("owner_word", "hold", "confirm", "waive", "install", "prune")
-RULE_TARGET_KEYS = ("create_object", "modify_object", "delete_object", "create_or_modify_object")
-CONSTRUCT_SECTIONS = ("object_types", "link_types", "action_types", "functions", "interfaces")
+CLASS_SECTIONS = (("object_types", "object"), ("link_types", "link"), ("action_types", "action"), ("functions", "function"), ("interfaces", "interface"))
 FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 DOCS_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])(?:/root/workspace/external/reference-docs/)?"
@@ -83,38 +80,51 @@ def load_git_schema(schema_path, ref):
     return parse_schema(shown.stdout, "%s:%s" % (ref, rel))
 
 
-def is_authority_action(name, decl):
-    if any(term in name for term in AUTHORITY_TERMS):
-        return True
-    rules = decl.get("rules") if isinstance(decl, dict) else None
-    return any(isinstance(r, dict) and isinstance(r.get(k), str) and any(t in r[k] for t in AUTHORITY_TERMS)
-               for r in (rules or ()) for k in RULE_TARGET_KEYS)
+def strip_prose(value, keys=("description",)):
+    if isinstance(value, dict):
+        return {k: strip_prose(v, keys) for k, v in value.items() if not (k in keys and isinstance(v, str))}
+    return [strip_prose(x, keys) for x in value] if isinstance(value, list) else value
+
+
+def has_authority(value):
+    if isinstance(value, dict):
+        return "restricted" in value or any(any(t in k for t in AUTHORITY_TERMS) or has_authority(v) for k, v in value.items())
+    return any(has_authority(x) for x in value) if isinstance(value, list) else any(t in json.dumps(value) for t in AUTHORITY_TERMS)
+
+
+def diff_authority(old, new):
+    if old == new:
+        return False
+    if isinstance(old, dict) and isinstance(new, dict):
+        return any(((k in old) != (k in new) or old.get(k) != new.get(k))
+                   and (k == "restricted" or any(t in k for t in AUTHORITY_TERMS) or diff_authority(old.get(k), new.get(k)))
+                   for k in old.keys() | new.keys())
+    if isinstance(old, list) and isinstance(new, list):
+        c_old, c_new = (collections.Counter(json.dumps(x, sort_keys=True) for x in seq) for seq in (old, new))
+        return any(has_authority(json.loads(s)) for s in (c_old - c_new) + (c_new - c_old))
+    return has_authority(old) or has_authority(new)
 
 
 def change_class(base, head):
     reasons = ["grants"] if base.get("grants") != head.get("grants") else []
-    ba, ha = base.get("action_types") or {}, head.get("action_types") or {}
-    if not isinstance(ba, dict) or not isinstance(ha, dict):
-        raise ValueError("action_types is not a JSON object")
-    for name in sorted(set(ba) | set(ha)):
-        if ba.get(name) != ha.get(name) and (is_authority_action(name, ha.get(name)) or is_authority_action(name, ba.get(name))):
-            reasons.append("action:%s" % name)
+    for section, kind in CLASS_SECTIONS:
+        bs, hs = base.get(section) or {}, head.get(section) or {}
+        if not isinstance(bs, dict) or not isinstance(hs, dict):
+            raise ValueError("%s is not a JSON object" % section)
+        for name in sorted(bs.keys() | hs.keys()):
+            old, new = (strip_prose(s.get(name), ("description", "message")) for s in (bs, hs))
+            if old != new and (any(t in name for t in AUTHORITY_TERMS) or diff_authority(old, new)):
+                reasons.append("%s:%s" % (kind, name))
     return ("authority", reasons) if reasons else ("ordinary", [])
-
-
-def strip_description(value):
-    if isinstance(value, dict):
-        return {k: strip_description(v) for k, v in value.items() if not (k == "description" and isinstance(v, str))}
-    return [strip_description(x) for x in value] if isinstance(value, list) else value
 
 
 def changed_constructs(base, head):
     out = []
-    for section in CONSTRUCT_SECTIONS:
+    for section, _ in CLASS_SECTIONS:
         bs, hs = base.get(section) or {}, head.get(section) or {}
         if not isinstance(bs, dict) or not isinstance(hs, dict):
             raise ValueError("%s is not a JSON object" % section)
-        out.extend((section, name) for name in sorted(hs) if name not in bs or strip_description(bs[name]) != strip_description(hs[name]))
+        out.extend((section, name) for name in sorted(hs) if name not in bs or strip_prose(bs[name]) != strip_prose(hs[name]))
     return out
 
 

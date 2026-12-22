@@ -146,6 +146,85 @@ class CheckOntologyPrTest(unittest.TestCase):
         self.assertIn("ontology-pr: class: authority", out)
         self.assertIn("action:clear_flag", out)
 
+    def test_change_class_authority_on_criteria_parameters_and_prose_ignored(self):
+        held = {"code": "held", "message": "Held.", "none": [{"linked": {"from": "$unit", "link": "subject_holds"}}]}
+        busy = {"code": "trunk_busy", "message": "Another merge holds this trunk.", "none": [{"present": "$trunk.active_merge"}]}
+        owner = {"code": "archive_close_owner_word", "message": "Needs word.", "any": [{"exists": "$owner_word"}]}
+        base = {
+            "version": 1,
+            "action_types": {
+                "merge_unit": {"parameters": {"unit": {"type": "string"}}, "submission_criteria": [held, busy], "rules": []},
+                "close_archive": {"parameters": {"owner_word": {"type": "string"}}, "submission_criteria": [owner], "rules": []},
+            },
+        }
+        # Removing held criterion is authority.
+        no_held = {"version": 2, "action_types": {**base["action_types"], "merge_unit": {**base["action_types"]["merge_unit"], "submission_criteria": [busy]}}}
+        raw = schema_bytes(no_held)
+        status, out, _ = self.check("- merge_unit: palantir/docs/foundry/action-types/overview.md:1-5", "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+        self.assertEqual(status, 0, out)
+        self.assertIn("ontology-pr: class: authority (action:merge_unit)", out)
+        # Removing owner_word criterion is authority.
+        no_owner_crit = {"version": 2, "action_types": {**base["action_types"], "close_archive": {"parameters": {"owner_word": {"type": "string"}}, "submission_criteria": [], "rules": []}}}
+        raw = schema_bytes(no_owner_crit)
+        status, out, _ = self.check("- close_archive: palantir/docs/foundry/action-types/overview.md:1-5", "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+        self.assertEqual(status, 0, out)
+        self.assertIn("ontology-pr: class: authority (action:close_archive)", out)
+        # Removing owner_word parameter (even with criteria unchanged) is authority.
+        no_owner_param = {"version": 2, "action_types": {**base["action_types"], "close_archive": {"parameters": {}, "submission_criteria": [owner], "rules": []}}}
+        raw = schema_bytes(no_owner_param)
+        status, out, _ = self.check("- close_archive: palantir/docs/foundry/action-types/overview.md:1-5", "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+        self.assertEqual(status, 0, out)
+        self.assertIn("ontology-pr: class: authority (action:close_archive)", out)
+        # Removing trunk_busy (whose message alone contains "holds") stays ordinary.
+        no_busy = {"version": 2, "action_types": {**base["action_types"], "merge_unit": {**base["action_types"]["merge_unit"], "submission_criteria": [held]}}}
+        raw = schema_bytes(no_busy)
+        status, out, _ = self.check("- merge_unit: palantir/docs/foundry/action-types/overview.md:1-5", "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+        self.assertEqual(status, 0, out)
+        self.assertIn("ontology-pr: class: ordinary\n", out)
+        # Editing only the message text of held stays ordinary.
+        edited_msg = {**held, "message": "Still held."}
+        msg_only = {"version": 2, "action_types": {**base["action_types"], "merge_unit": {**base["action_types"]["merge_unit"], "submission_criteria": [edited_msg, busy]}}}
+        raw = schema_bytes(msg_only)
+        status, out, _ = self.check("- merge_unit: palantir/docs/foundry/action-types/overview.md:1-5", "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+        self.assertEqual(status, 0, out)
+        self.assertIn("ontology-pr: class: ordinary\n", out)
+
+    def test_change_class_authority_on_functions_objects_links_and_restricted(self):
+        # Changing SQL of an authority gate function (by name or SQL body) is authority.
+        for fname, old_sql in (("sql_auto_prune_gate_ok", "SELECT 'ok'"), ("sql_gate_check", "SELECT count(*) FROM object_hold")):
+            with self.subTest(function=fname):
+                base = {"version": 1, "functions": {fname: {"kind": "sql", "sql": old_sql}}}
+                head = {"version": 2, "functions": {fname: {"kind": "sql", "sql": "SELECT 1"}}}
+                raw = schema_bytes(head)
+                status, out, _ = self.check(f"- {fname}: palantir/docs/foundry/functions/overview.md:1-5", "", *table_for(raw), schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+                self.assertEqual(status, 0, out)
+                self.assertIn(f"ontology-pr: class: authority (function:{fname})", out)
+        # Deleting authority object types and link types is authority.
+        for name in ("hold", "owner_word", "install", "standing_prune_policy"):
+            with self.subTest(object_type=name):
+                base = {"version": 1, "object_types": {name: {"properties": {}}}}
+                raw = schema_bytes({"version": 2, "object_types": {}})
+                status, out, _ = self.check(*table_for(raw), schema=raw, base=schema_bytes(base))
+                self.assertEqual(status, 0, out)
+                self.assertIn(f"ontology-pr: class: authority (object:{name})", out)
+        for name in ("hold_subject", "hold_lift_word", "install_owner_word", "criterion_waived_by", "intent_confirmed_by"):
+            with self.subTest(link_type=name):
+                base = {"version": 1, "link_types": {name: {"from": "a", "to": "b"}}}
+                raw = schema_bytes({"version": 2, "link_types": {}})
+                status, out, _ = self.check(*table_for(raw), schema=raw, base=schema_bytes(base))
+                self.assertEqual(status, 0, out)
+                self.assertIn(f"ontology-pr: class: authority (link:{name})", out)
+        # Adding, removing, or changing restricted on a neutral object property is authority.
+        plain = {"version": 1, "object_types": {"request": {"properties": {"words": {"type": "string"}}}}}
+        marked = {"version": 2, "object_types": {"request": {"properties": {"words": {"type": "string", "restricted": True}}}}}
+        unmarked = {"version": 2, "object_types": {"request": {"properties": {"words": {"type": "string", "restricted": False}}}}}
+        for b, h in ((plain, marked), (marked, plain), (marked, unmarked)):
+            with self.subTest(restricted=(b != plain)):
+                raw = schema_bytes(h)
+                status, out, _ = self.check("- request: palantir/docs/foundry/object-types/overview.md:1-5", "", *table_for(raw), schema=raw, base=schema_bytes(b), corpus="/nonexistent/corpus")
+                self.assertEqual(status, 0, out)
+                self.assertIn("ontology-pr: class: authority (object:request)", out)
+
     def test_citation_required_for_each_added_or_changed_construct(self):
         for section in ("object_types", "link_types", "action_types", "functions", "interfaces"):
             with self.subTest(section=section):
