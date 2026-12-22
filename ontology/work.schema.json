@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 59,
+ "version": 60,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -415,6 +415,14 @@
     "scope_split",
     "escalation",
     "depth"
+   ]
+  },
+  "decision_outcome": {
+   "base": "string",
+   "enum": [
+    "held",
+    "failed",
+    "unclear"
    ]
   },
   "depth_tier": {
@@ -1383,6 +1391,13 @@
      "max_bytes": 4000,
      "description": "The Lead's free text for the next Lead: the state, the next step, where things are. Replaced whole by note_intent.",
      "restricted": true
+    },
+    "noted_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "When note_intent last wrote the notes: how old the next step in them is (version 60)."
     },
     "closed_at": {
      "type": {
@@ -2584,7 +2599,7 @@
    }
   },
   "check_run": {
-   "description": "Recorded verification or repository check execution on a host (VPS or PC).",
+   "description": "A repository check on a host or a CI run, as history: the hourly pass that wrote them ended with pull request 958, so no row is newer. Read landing and check times from merge (sql_merge_flow), a failed CI run from GitHub.",
    "owner": "ontology",
    "primary_key": {
     "from": "$action_id"
@@ -3636,6 +3651,51 @@
      "type": "boolean",
      "required": false,
      "description": "Method flag used to compute proposed_depth."
+    },
+    "expected": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 600,
+     "description": "What the decision promises: a result that can be read later. Written once, by record_decision or set_decision_expectation."
+    },
+    "undo": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 400,
+     "description": "How the decision is undone."
+    },
+    "due_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "When the expected result can be judged; sql_decisions_due lists the decision from then on until it is judged."
+    },
+    "outcome": {
+     "type": {
+      "value_type": "decision_outcome"
+     },
+     "required": false,
+     "description": "Whether the expected result came: held, failed or unclear (judge_decision); absent until the decision is judged."
+    },
+    "outcome_note": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 600,
+     "description": "The evidence of the judgement: what was read, and where."
+    },
+    "outcome_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": false,
+     "description": "When judge_decision last applied."
     }
    }
   },
@@ -6696,7 +6756,7 @@
    ]
   },
   "note_intent": {
-   "description": "Replace the Lead's notes of an open intent for the next Lead; nothing else changes.",
+   "description": "Replace the Lead's notes of an open intent for the next Lead and stamp their time; nothing else changes. A line that begins with next: is the step sql_front_door shows.",
    "parameters": {
     "intent": {
      "type": {
@@ -6738,7 +6798,8 @@
     {
      "modify_object": "intent",
      "set": {
-      "notes": "$notes"
+      "notes": "$notes",
+      "noted_at": "$now"
      }
     }
    ]
@@ -11147,6 +11208,42 @@
        ]
       }
      ]
+    },
+    {
+     "code": "design_rounds_spent",
+     "message": "Two versions were reviewed since the intent's last amendment. Decide instead of asking again: go on with the design, amend the intent, or record why one more round is needed (record_decision, kind approval_with_reason, naming the intent) and start again.",
+     "none": [
+      {
+       "all": [
+        {
+         "in": [
+          "$kind",
+          [
+           "plan",
+           "design"
+          ]
+         ]
+        },
+        {
+         "present": "$intent"
+        },
+        {
+         "exists": "$intent"
+        },
+        {
+         "eq": [
+          {
+           "fn": "sql_design_rounds_spent",
+           "args": {
+            "intent": "$intent"
+           }
+          },
+          1
+         ]
+        }
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -13830,7 +13927,7 @@
    ]
   },
   "record_check_run": {
-   "description": "Record one repository check execution on a host; the ingest of checks.jsonl in the hourly measure pass (role measure) is its operational writer.",
+   "description": "Record one repository check execution on a host by hand. No program writes it any more: the hourly copy of CI runs and of the check log ended with pull request 958.",
    "parameters": {
     "unit": {
      "type": {
@@ -17569,7 +17666,7 @@
    ]
   },
   "record_decision": {
-   "description": "Record one decision of a wave or of an intent (exactly one of them), with its kind, reason and basis, by the deciding session; as design_lead only the kinds departure and choice_where_silent.",
+   "description": "Record one decision of a wave or of an intent (exactly one of them), with its kind, reason and basis, by the deciding session; as design_lead only the kinds departure and choice_where_silent; expected, undo and due_at say what it promises and when to judge it.",
    "parameters": {
     "decision": {
      "type": {
@@ -17661,6 +17758,26 @@
     },
     "depth_method": {
      "type": "boolean",
+     "required": false
+    },
+    "expected": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 600
+    },
+    "undo": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 400
+    },
+    "due_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
      "required": false
     }
    },
@@ -18218,6 +18335,26 @@
        ]
       }
      ]
+    },
+    {
+     "code": "due_without_expected",
+     "message": "A decision with a due date says what it promises: give expected.",
+     "none": [
+      {
+       "all": [
+        {
+         "present": "$due_at"
+        },
+        {
+         "none": [
+          {
+           "present": "$expected"
+          }
+         ]
+        }
+       ]
+      }
+     ]
     }
    ],
    "rules": [
@@ -18238,7 +18375,162 @@
       "request": "$request",
       "depth_intents": "$depth_intents",
       "depth_paths": "$depth_paths",
-      "depth_method": "$depth_method"
+      "depth_method": "$depth_method",
+      "expected": "$expected",
+      "undo": "$undo",
+      "due_at": "$due_at"
+     }
+    }
+   ]
+  },
+  "set_decision_expectation": {
+   "description": "Give a decision recorded without one its expected result, the time to judge it and how to undo it, once and before it is judged.",
+   "parameters": {
+    "decision": {
+     "type": {
+      "ref": "decision"
+     },
+     "required": true
+    },
+    "expected": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 600
+    },
+    "undo": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 400
+    },
+    "due_at": {
+     "type": {
+      "value_type": "utc_time"
+     },
+     "required": true
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "decision_unknown",
+     "message": "Name an existing decision (search decision).",
+     "all": [
+      {
+       "exists": "$decision"
+      }
+     ]
+    },
+    {
+     "code": "expectation_closed",
+     "message": "This decision has an expectation or an outcome already, and neither is rewritten: judge it (judge_decision), or record a new decision.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$decision"
+        },
+        {
+         "any": [
+          {
+           "present": "$decision.expected"
+          },
+          {
+           "present": "$decision.outcome"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "decision",
+     "set": {
+      "expected": "$expected",
+      "undo": "$undo",
+      "due_at": "$due_at"
+     }
+    }
+   ]
+  },
+  "judge_decision": {
+   "description": "Say whether a decision held, with the evidence. The first judgement needs no reason; a later one gives reason, which the action log keeps beside the earlier judgement.",
+   "parameters": {
+    "decision": {
+     "type": {
+      "ref": "decision"
+     },
+     "required": true
+    },
+    "outcome": {
+     "type": {
+      "value_type": "decision_outcome"
+     },
+     "required": true
+    },
+    "note": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": true,
+     "max_bytes": 600,
+     "description": "The evidence: what was read, and where."
+    },
+    "reason": {
+     "type": {
+      "value_type": "nonempty_text"
+     },
+     "required": false,
+     "max_bytes": 300,
+     "description": "Why a judged decision is judged again."
+    }
+   },
+   "submission_criteria": [
+    {
+     "code": "decision_unknown",
+     "message": "Name an existing decision (search decision).",
+     "all": [
+      {
+       "exists": "$decision"
+      }
+     ]
+    },
+    {
+     "code": "decision_judged",
+     "message": "This decision is judged already: give reason to judge it again.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$decision"
+        },
+        {
+         "present": "$decision.outcome"
+        },
+        {
+         "none": [
+          {
+           "present": "$reason"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ],
+   "rules": [
+    {
+     "modify_object": "decision",
+     "set": {
+      "outcome": "$outcome",
+      "outcome_note": "$note",
+      "outcome_at": "$now"
      }
     }
    ]
@@ -21071,7 +21363,7 @@
   },
   "sql_work_brief": {
    "kind": "sql",
-   "description": "Pre-filtered single-query work overview of open intents (draft, confirmed) with unit counts (merged, draft, owing_use), active holds, open findings, and top credit pool.",
+   "description": "Work overview of the open intents (draft, assumed, confirmed), the one with the newest activity first, with unit counts (merged, draft, owing_use), active holds, open findings, and top credit pool.",
    "parameters": {},
    "returns": {
     "array": {
@@ -21088,12 +21380,57 @@
      }
     }
    },
-   "sql": "SELECT\n  i._key AS intent_key,\n  i.status AS status,\n  substr(coalesce(i.outcome, ''), 1, 160) AS outcome,\n  coalesce(uc.units_merged, 0) AS units_merged,\n  coalesce(uc.units_draft, 0) AS units_draft,\n  coalesce(uc.units_owing_use, 0) AS units_owing_use,\n  coalesce(hc.active_holds, 0) AS active_holds,\n  coalesce(fc.open_findings, 0) AS open_findings,\n  coalesce(cp.top_credit_pool, '') AS top_credit_pool\nFROM object_intent AS i\nLEFT JOIN (\n  SELECT\n    json_extract(u.intent, '$.native_key') AS intent_key,\n    SUM(CASE WHEN u.state = 'merged' THEN 1 ELSE 0 END) AS units_merged,\n    SUM(CASE WHEN u.state = 'draft' THEN 1 ELSE 0 END) AS units_draft,\n    SUM(\n      CASE\n        WHEN u.state = 'merged'\n          AND u.use IS NOT NULL\n          AND u.use != ''\n          AND u.use NOT LIKE 'none:%'\n          AND u.used_at IS NULL\n        THEN 1\n        ELSE 0\n      END\n    ) AS units_owing_use\n  FROM object_unit AS u\n  WHERE u.state IN ('merged', 'draft')\n    AND u.intent IS NOT NULL\n  GROUP BY json_extract(u.intent, '$.native_key')\n) AS uc ON uc.intent_key = i._key\nLEFT JOIN (\n  SELECT count(*) AS active_holds\n  FROM object_hold AS h\n  WHERE h.status = 'active'\n) AS hc ON 1 = 1\nLEFT JOIN (\n  SELECT count(*) AS open_findings\n  FROM object_finding AS f\n  WHERE f.state = 'open'\n) AS fc ON 1 = 1\nLEFT JOIN (\n  SELECT p._key AS top_credit_pool\n  FROM object_credit_pool AS p\n  ORDER BY\n    CASE\n      WHEN p.pool_kind = 'rolling_5h' AND coalesce(p.remaining_pct, 100) >= 15 THEN 1\n      WHEN p.pool_kind = 'monthly_credit' AND coalesce(p.remaining_pct, 100) > 0 THEN 2\n      WHEN coalesce(p.remaining_pct, 100) >= 15 THEN 3\n      ELSE 4\n    END ASC,\n    CASE\n      WHEN p.pool_kind = 'monthly_credit' THEN coalesce(p.expires_at, '9999-12-31T23:59:59Z')\n      ELSE '9999-12-31T23:59:59Z'\n    END ASC,\n    p.priority ASC,\n    coalesce(p.remaining_pct, 100) DESC,\n    p._key ASC\n  LIMIT 1\n) AS cp ON 1 = 1\nWHERE i.status IN ('draft', 'confirmed')\nORDER BY i.amended_at ASC, i._key ASC",
+   "sql": "SELECT\n  i._key AS intent_key,\n  i.status AS status,\n  substr(coalesce(i.outcome, ''), 1, 160) AS outcome,\n  coalesce(uc.units_merged, 0) AS units_merged,\n  coalesce(uc.units_draft, 0) AS units_draft,\n  coalesce(uc.units_owing_use, 0) AS units_owing_use,\n  coalesce(hc.active_holds, 0) AS active_holds,\n  coalesce(fc.open_findings, 0) AS open_findings,\n  coalesce(cp.top_credit_pool, '') AS top_credit_pool\nFROM object_intent AS i\nLEFT JOIN (\n  SELECT\n    json_extract(u.intent, '$.native_key') AS intent_key,\n    SUM(CASE WHEN u.state = 'merged' THEN 1 ELSE 0 END) AS units_merged,\n    SUM(CASE WHEN u.state = 'draft' THEN 1 ELSE 0 END) AS units_draft,\n    MAX(coalesce(u.used_at, u.merged_at, u.amended_at, u.added_at)) AS at,\n    SUM(\n      CASE\n        WHEN u.state = 'merged'\n          AND u.use IS NOT NULL\n          AND u.use != ''\n          AND u.use NOT LIKE 'none:%'\n          AND u.used_at IS NULL\n        THEN 1\n        ELSE 0\n      END\n    ) AS units_owing_use\n  FROM object_unit AS u\n  WHERE u.state IN ('merged', 'draft')\n    AND u.intent IS NOT NULL\n  GROUP BY json_extract(u.intent, '$.native_key')\n) AS uc ON uc.intent_key = i._key\nLEFT JOIN (\n  SELECT count(*) AS active_holds\n  FROM object_hold AS h\n  WHERE h.status = 'active'\n) AS hc ON 1 = 1\nLEFT JOIN (\n  SELECT count(*) AS open_findings\n  FROM object_finding AS f\n  WHERE f.state = 'open'\n) AS fc ON 1 = 1\nLEFT JOIN (\n  SELECT p._key AS top_credit_pool\n  FROM object_credit_pool AS p\n  ORDER BY\n    CASE\n      WHEN p.pool_kind = 'rolling_5h' AND coalesce(p.remaining_pct, 100) >= 15 THEN 1\n      WHEN p.pool_kind = 'monthly_credit' AND coalesce(p.remaining_pct, 100) > 0 THEN 2\n      WHEN coalesce(p.remaining_pct, 100) >= 15 THEN 3\n      ELSE 4\n    END ASC,\n    CASE\n      WHEN p.pool_kind = 'monthly_credit' THEN coalesce(p.expires_at, '9999-12-31T23:59:59Z')\n      ELSE '9999-12-31T23:59:59Z'\n    END ASC,\n    p.priority ASC,\n    coalesce(p.remaining_pct, 100) DESC,\n    p._key ASC\n  LIMIT 1\n) AS cp ON 1 = 1\nWHERE i.status IN ('draft', 'assumed', 'confirmed')\nORDER BY max(i.amended_at, coalesce(i.confirmed_at, ''), coalesce(i.noted_at, ''), coalesce(uc.at, '')) DESC, i._key ASC",
    "answer_bytes": 65536
+  },
+  "sql_front_door": {
+   "kind": "sql",
+   "description": "What do I do next, and what waits for the owner: rows in print order by section (intent, owner, broken, hold, more). A text is at most 200 bytes; more counts what was left out.",
+   "parameters": {
+    "directory": {
+     "type": "string",
+     "required": false,
+     "description": "A task directory: the intents whose directory it is, or lies in, come first."
+    },
+    "limit": {
+     "type": "integer",
+     "required": false,
+     "description": "Rows of each section, 0 to 50 (default 20)."
+    }
+   },
+   "returns": {
+    "array": {
+     "struct": {
+      "section": "string",
+      "key": "string",
+      "text": "string",
+      "at": "string",
+      "rank": "integer"
+     }
+    }
+   },
+   "answer_bytes": 131072,
+   "sql": "SELECT\n  CASE WHEN r.place < 5 AND r.nth > r.shown THEN 'more' ELSE r.section END AS section,\n  CASE WHEN r.place < 5 AND r.nth > r.shown THEN r.section ELSE r.key END AS key,\n  CASE\n    WHEN r.place < 5 AND r.nth > r.shown THEN (r.n - r.shown) || ' not shown'\n    WHEN length(CAST(r.body AS BLOB)) <= r.width THEN r.body || r.tail\n    ELSE substr(r.body, 1, max((r.width - 3) / 4, r.width - 3 - length(CAST(substr(r.body, 1, r.width - 3) AS BLOB)) + length(substr(r.body, 1, r.width - 3)))) || '...' || r.tail\n  END AS text,\n  CASE WHEN r.place < 5 AND r.nth > r.shown THEN '' ELSE r.at END AS at,\n  CASE WHEN r.place = 5 THEN r.grp WHEN r.nth > r.shown THEN r.place ELSE r.nth END AS rank\nFROM (\n  SELECT a.place, a.section, a.key, a.grp, a.at, a.tail, a.width - length(a.tail) AS width,\n    substr(replace(replace(a.body, char(10), ' '), char(13), ' '), 1, 400) AS body,\n    max(0, min(coalesce(:limit, 20), 50)) AS shown,\n    count(*) OVER (PARTITION BY a.place) AS n,\n    count(*) OVER (PARTITION BY a.place ORDER BY a.grp ASC, a.older ASC, a.at DESC, a.key ASC) AS nth\n  FROM (\n    SELECT 1 AS place, 'intent' AS section, i._key AS key,\n      CASE WHEN substr(rtrim(coalesce(:directory, ''), '/') || '/', 1, length(rtrim(i.directory, '/')) + 1) = rtrim(i.directory, '/') || '/' THEN 0 ELSE 1 END AS grp,\n      '' AS older,\n      max(i.amended_at, coalesce(i.confirmed_at, ''), coalesce(i.noted_at, ''), coalesce(c.at, ''), coalesce(u.at, ''), coalesce(d.at, '')) AS at,\n      coalesce(nullif(trim(CASE WHEN lower(substr(i.line, 1, 5)) = 'next:' THEN substr(i.line, 6) ELSE i.line END), ''), 'no next step recorded') AS body,\n      ' (criteria: ' || coalesce(c.owed, 0) || ' open, ' || coalesce(c.passed, 0) || ' passed)' AS tail,\n      200 AS width\n    FROM (\n      SELECT n._key, n.directory, n.amended_at, n.confirmed_at, n.noted_at, substr(n.rest, 1, instr(n.rest || char(10), char(10)) - 1) AS line\n      FROM (\n        SELECT i._key, i.directory, i.amended_at, i.confirmed_at, i.noted_at,\n          substr(coalesce(i.notes, ''), min(coalesce(nullif(instr(lower(char(10) || coalesce(i.notes, '')), char(10) || 'next:'), 0), 9999), coalesce(nullif(instr(lower(char(10) || coalesce(i.notes, '')), char(10) || 'next '), 0), 9999), coalesce(nullif(instr(lower(char(10) || coalesce(i.notes, '')), char(10) || 'parked'), 0), 9999)), 1000) AS rest\n        FROM object_intent AS i\n        WHERE i.status IN ('confirmed', 'assumed')\n      ) AS n\n    ) AS i\n    LEFT JOIN (\n      SELECT json_extract(c.intent, '$.native_key') AS intent, sum(CASE WHEN c.state IN ('open', 'fail') THEN 1 ELSE 0 END) AS owed,\n        sum(CASE WHEN c.state = 'pass' THEN 1 ELSE 0 END) AS passed, max(coalesce(c.checked_at, c.added_at)) AS at\n      FROM object_criterion AS c GROUP BY json_extract(c.intent, '$.native_key')\n    ) AS c ON c.intent = i._key\n    LEFT JOIN (\n      SELECT json_extract(u.intent, '$.native_key') AS intent, max(coalesce(u.used_at, u.merged_at, u.ended_at, u.started_at, u.amended_at, u.added_at)) AS at\n      FROM object_unit AS u GROUP BY json_extract(u.intent, '$.native_key')\n    ) AS u ON u.intent = i._key\n    LEFT JOIN (\n      SELECT json_extract(d.intent, '$.native_key') AS intent, max(d.at) AS at FROM object_decision AS d GROUP BY json_extract(d.intent, '$.native_key')\n    ) AS d ON d.intent = i._key\n    UNION ALL\n    SELECT 2, 'owner', q._key, 0, q.asked_at, q.asked_at, 'question: ' || q.text, '', 200\n    FROM object_question AS q\n    WHERE q.state = 'open' AND q.\"to\" = 'user'\n    UNION ALL\n    SELECT 2, 'owner', min(r._key), 1, min(r.said_at), min(r.said_at), r.kind || ' not routed: ' || r.reading,\n      CASE WHEN count(*) > 1 THEN ' (' || count(*) || ' such requests)' ELSE '' END, 200\n    FROM object_request AS r\n    JOIN (SELECT ont_day(CAST((:now - 3600) AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST((:now - 3600) AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST((:now - 3600) AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST((:now - 3600) AS INTEGER) % 60), 2) || 'Z' AS t) AS hour_ago ON r.recorded_at < hour_ago.t\n    WHERE r.route = 'unrouted' AND r.status = 'current'\n    GROUP BY r.kind, r.reading\n    UNION ALL\n    SELECT 3, 'broken', f._key, g.grp, '', g.at, f.summary, CASE WHEN g.n > 1 THEN ' (' || g.n || ' such findings)' ELSE '' END, 200\n    FROM (\n      SELECT min(f._key) AS first_key, count(*) AS n, max(f.last_seen_at) AS at, min(CASE WHEN f.severity = 'urgent' THEN 0 ELSE 2 END) AS grp\n      FROM object_finding AS f\n      WHERE f.state = 'open' AND (f.severity = 'urgent' OR (f.severity = 'act' AND substr(f.detector, 1, 6) = 'watch:' AND f.detector NOT IN ('watch:bypass-audit', 'watch:compliance')))\n      GROUP BY f.detector, substr(f.summary, 1, instr(f.summary || ':', ':'))\n    ) AS g\n    JOIN object_finding AS f ON f._key = g.first_key\n    UNION ALL\n    SELECT 3, 'broken', m._key, 1, '', m.closed_at,\n      'pull request ' || m.pull_request || ' of ' || m.repository || ' did not land: ' || m.outcome || CASE WHEN coalesce(m.detail, '') = '' THEN '' ELSE ' (' || m.detail || ')' END, '', 200\n    FROM (SELECT max(m._sequence) AS last FROM object_merge AS m GROUP BY m.repository, m.pull_request) AS o\n    JOIN object_merge AS m ON m._sequence = o.last\n    JOIN (SELECT ont_day(CAST((:now - 259200) AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST((:now - 259200) AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST((:now - 259200) AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST((:now - 259200) AS INTEGER) % 60), 2) || 'Z' AS t) AS days_ago ON m.closed_at > days_ago.t\n    WHERE m.status = 'closed' AND m.outcome NOT IN ('landed', 'withdrawn', 'held')\n    UNION ALL\n    SELECT 3, 'broken', n._key, 1, '', n.closed_at,\n      'last install of ' || json_extract(n.target, '$.native_key') || ' ended ' || n.outcome || CASE WHEN coalesce(n.code, '') = '' THEN '' ELSE ' (' || n.code || ')' END, '', 200\n    FROM (SELECT max(n._sequence) AS last FROM object_install AS n WHERE n.status = 'closed' GROUP BY json_extract(n.target, '$.native_key'), json_extract(n.host, '$.native_key')) AS o\n    JOIN object_install AS n ON n._sequence = o.last\n    WHERE n.outcome <> 'installed'\n    UNION ALL\n    SELECT 4, 'hold', h._key, 0, '', h.set_at, h.effect, '', 120\n    FROM object_hold AS h\n    WHERE h.status = 'active'\n    UNION ALL\n    SELECT 5, 'more', o.key, o.grp, '', '', o.n || o.body, '', 200\n    FROM (\n      SELECT 'draft' AS key, 5 AS grp, count(*) AS n, ' not shown' AS body\n      FROM object_intent AS i WHERE i.status = 'draft'\n      UNION ALL\n      SELECT 'finding', 6, count(*), ' not shown, ' || coalesce(sum(CASE WHEN f.severity = 'act' THEN 1 ELSE 0 END), 0) || ' of them to act on: ont fn sql_decisions_due'\n      FROM object_finding AS f WHERE f.state = 'open' AND NOT (f.severity = 'urgent' OR (f.severity = 'act' AND substr(f.detector, 1, 6) = 'watch:' AND f.detector NOT IN ('watch:bypass-audit', 'watch:compliance')))\n      UNION ALL\n      SELECT 'decision', 7, count(*), ' due to be judged: ont fn sql_decisions_due'\n      FROM object_decision AS d\n      JOIN (SELECT ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS t) AS clk ON d.due_at <= clk.t\n      WHERE d.outcome IS NULL\n    ) AS o\n    WHERE o.n > 0\n  ) AS a\n) AS r\nWHERE r.place = 5 OR r.nth <= r.shown + 1\nORDER BY CASE WHEN r.place < 5 AND r.nth > r.shown THEN 5 ELSE r.place END ASC, rank ASC"
+  },
+  "sql_design_rounds_spent": {
+   "kind": "sql",
+   "description": "1 when a further plan or design review of an intent needs a decision: two reviewed versions (heads) are closed since its last amendment and no approval_with_reason decision names it after the last of them; else 0.",
+   "parameters": {
+    "intent": {
+     "type": {
+      "ref": "intent"
+     },
+     "required": true,
+     "description": "The intent, as a full Id."
+    }
+   },
+   "returns": "integer",
+   "answer_bytes": 64,
+   "sql": "SELECT CASE WHEN v.rounds >= 2 AND coalesce(d.at, '') < v.last_at THEN 1 ELSE 0 END AS spent\nFROM (\n  SELECT count(DISTINCT r.head) AS rounds, max(r.closed_at) AS last_at\n  FROM object_review AS r\n  JOIN object_intent AS i ON i._key = json_extract(:intent, '$.native_key')\n  WHERE json_extract(r.intent, '$.native_key') = json_extract(:intent, '$.native_key')\n    AND r.kind IN ('plan', 'design')\n    AND r.status = 'closed'\n    AND r.verdict <> 'abandoned'\n    AND r.closed_at > i.amended_at\n) AS v\nLEFT JOIN (\n  SELECT max(d.at) AS at\n  FROM object_decision AS d\n  WHERE json_extract(d.intent, '$.native_key') = json_extract(:intent, '$.native_key') AND d.kind = 'approval_with_reason'\n) AS d ON 1 = 1"
   },
   "sql_waste": {
    "kind": "sql",
-   "description": "The waste measures of a window of UTC times [since, until): timeout, cut and killed runs and their seconds, reviews by family pair, checks by host and fallback (version 33).",
+   "description": "The waste measures of a window of UTC times [since, until): timeout, cut and killed runs and their seconds, and reviews by family pair. Its rows checks_by_host read check_run, which nothing writes since pull request 958: none for a new window.",
    "parameters": {
     "since": {
      "type": "string",
@@ -21227,7 +21564,7 @@
   },
   "sql_ci_flow": {
    "kind": "sql",
-   "description": "The checks of the hosting service that ended in a window [since, until): seconds by event and conclusion, and the seconds of pull-request checks whose head is not the head its pull request landed with (version 34).",
+   "description": "History only: CI checks that ended in a window [since, until), seconds by event and conclusion, and pull-request seconds by whether the head landed. It reads check_run, which nothing writes since pull request 958; for a new window ask sql_merge_flow.",
    "parameters": {
     "since": {
      "type": "string",
@@ -22024,7 +22361,7 @@
   },
   "sql_decisions_due": {
    "kind": "sql",
-   "description": "Queue of pending decisions (LIMIT 80, detail<=64; kinds: approve_unit, packet_missing, use_owed, question_due, finding_open, archive_prune, suppression_review; expiring_24h P3; after_subject needs kind).",
+   "description": "Queue of pending decisions (LIMIT 80, detail<=64; kinds: judge_decision first, then approve_unit, packet_missing, use_owed, question_due, finding_open, archive_prune, suppression_review; expiring_24h P3; after_subject needs kind).",
    "parameters": {
     "kind": {
      "type": "string",
@@ -22051,7 +22388,7 @@
     }
    },
    "answer_bytes": 262144,
-   "sql": "SELECT\n  d.priority AS priority,\n  d.severity AS severity,\n  d.kind AS kind,\n  d.subject AS subject,\n  d.since_at AS since_at,\n  d.detail AS detail,\n  d.recommended_action AS recommended_action\nFROM (\n  SELECT\n    CASE\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NOT NULL\n        THEN 1\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NULL\n        THEN 1\n      WHEN u.state = 'merged'\n        AND u.use IS NOT NULL\n        AND u.use != ''\n        AND substr(u.use, 1, 5) != 'none:'\n        AND u.used_at IS NULL\n        AND (u.intent IS NULL OR i._key IS NULL OR coalesce(i.status, '') NOT IN ('met', 'retired'))\n        THEN 2\n      ELSE NULL\n    END AS priority,\n    CASE\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        THEN 'urgent'\n      WHEN u.state = 'merged'\n        AND u.use IS NOT NULL\n        AND u.use != ''\n        AND substr(u.use, 1, 5) != 'none:'\n        AND u.used_at IS NULL\n        AND (u.intent IS NULL OR i._key IS NULL OR coalesce(i.status, '') NOT IN ('met', 'retired'))\n        THEN 'act'\n      ELSE NULL\n    END AS severity,\n    CASE\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NOT NULL\n        THEN 'approve_unit'\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NULL\n        THEN 'packet_missing'\n      WHEN u.state = 'merged'\n        AND u.use IS NOT NULL\n        AND u.use != ''\n        AND substr(u.use, 1, 5) != 'none:'\n        AND u.used_at IS NULL\n        AND (u.intent IS NULL OR i._key IS NULL OR coalesce(i.status, '') NOT IN ('met', 'retired'))\n        THEN 'use_owed'\n      ELSE NULL\n    END AS kind,\n    u._key AS subject,\n    CASE\n      WHEN u.state = 'merged' THEN coalesce(u.merged_at, '')\n      ELSE coalesce(u.ready_at, '')\n    END AS since_at,\n    substr(\n      CASE\n        WHEN u.state = 'accepted' AND u.approval_packet_digest IS NOT NULL THEN u.approval_packet_digest\n        WHEN u.state = 'accepted' AND u.approval_packet_digest IS NULL THEN coalesce(u.head, '')\n        WHEN u.state = 'merged' THEN coalesce(u.use, '')\n        ELSE ''\n      END,\n      1,\n      64\n    ) AS detail,\n    CASE\n      WHEN u.state = 'accepted' AND u.approval_packet_digest IS NOT NULL THEN 'action:approve_unit'\n      WHEN u.state = 'accepted' AND u.approval_packet_digest IS NULL THEN 'action:record_approval_packet'\n      WHEN u.state = 'merged' THEN 'action:record_use'\n      ELSE ''\n    END AS recommended_action\n  FROM object_unit AS u\n  LEFT JOIN object_intent AS i\n    ON i._key = json_extract(u.intent, '$.native_key')\n  WHERE u.state IN ('accepted', 'merged')\n  UNION ALL\n  SELECT\n    CASE\n      WHEN q.due_at IS NOT NULL AND q.due_at < clk.now_ts THEN 1\n      ELSE 2\n    END AS priority,\n    CASE\n      WHEN q.due_at IS NOT NULL AND q.due_at < clk.now_ts THEN 'urgent'\n      ELSE 'act'\n    END AS severity,\n    'question_due' AS kind,\n    q._key AS subject,\n    coalesce(q.due_at, q.asked_at, '') AS since_at,\n    substr(coalesce(q.text, ''), 1, 64) AS detail,\n    'action:answer_question' AS recommended_action\n  FROM object_question AS q\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts\n  ) AS clk ON 1 = 1\n  WHERE q.state = 'open'\n  UNION ALL\n  SELECT\n    CASE\n      WHEN f.severity = 'urgent' THEN 1\n      WHEN f.severity = 'act' THEN 2\n      ELSE 3\n    END AS priority,\n    CASE\n      WHEN f.severity IN ('urgent', 'act', 'info') THEN f.severity\n      ELSE 'info'\n    END AS severity,\n    'finding_open' AS kind,\n    f._key AS subject,\n    coalesce(f.first_seen_at, '') AS since_at,\n    substr(coalesce(f.summary, ''), 1, 64) AS detail,\n    'action:plan_finding_as_unit|plan_finding_as_intent|close_finding|dismiss_finding' AS recommended_action\n  FROM object_finding AS f\n  WHERE f.state = 'open'\n  UNION ALL\n  SELECT\n    3 AS priority,\n    'info' AS severity,\n    'archive_prune' AS kind,\n    a._key AS subject,\n    coalesce(a.updated_at, a.cutoff, '') AS since_at,\n    substr(coalesce(a.archive_class, '') || ' ' || coalesce(a.state, '') || ' ' || coalesce(a.word_target, ''), 1, 64) AS detail,\n    'action:prune_offload_archive' AS recommended_action\n  FROM object_offload_archive AS a\n  WHERE a.state = 'restorable'\n     OR (a.state = 'planned' AND a.archive_class = 'rebuildable')\n  UNION ALL\n  SELECT\n    CASE\n      WHEN sp.until_at <= clk.now_ts THEN 1\n      ELSE 3\n    END AS priority,\n    CASE\n      WHEN sp.until_at <= clk.now_ts THEN 'urgent'\n      ELSE 'info'\n    END AS severity,\n    'suppression_review' AS kind,\n    sp._key AS subject,\n    coalesce(sp.until_at, '') AS since_at,\n    substr(\n      CASE WHEN sp.until_at <= clk.now_ts THEN 'expired_active ' ELSE 'expiring_24h ' END\n        || coalesce(sp.scope, '') || '/' || coalesce(sp.target, '') || ' ' || coalesce(sp.reason, ''),\n      1,\n      64\n    ) AS detail,\n    'action:end_suppression' AS recommended_action\n  FROM object_suppression AS sp\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts,\n      ont_day(CAST((:now + 86400) AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST((:now + 86400) AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST((:now + 86400) AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST((:now + 86400) AS INTEGER) % 60), 2) || 'Z' AS soon_ts\n  ) AS clk ON 1 = 1\n  WHERE sp.status = 'active'\n    AND sp.until_at IS NOT NULL\n    AND sp.until_at <= clk.soon_ts\n) AS d\nWHERE d.kind IS NOT NULL\n  AND (:kind IS NULL OR d.kind = :kind)\n  AND (:after_subject IS NULL OR (:kind IS NOT NULL AND d.subject > :after_subject))\nORDER BY\n  CASE WHEN :kind IS NOT NULL THEN 0 ELSE d.priority END ASC,\n  CASE WHEN :kind IS NOT NULL THEN '' ELSE d.since_at END ASC,\n  d.kind ASC,\n  d.subject ASC\nLIMIT 80"
+   "sql": "SELECT\n  d.priority AS priority,\n  d.severity AS severity,\n  d.kind AS kind,\n  d.subject AS subject,\n  d.since_at AS since_at,\n  d.detail AS detail,\n  d.recommended_action AS recommended_action\nFROM (\n  SELECT\n    0 AS priority,\n    'act' AS severity,\n    'judge_decision' AS kind,\n    j._key AS subject,\n    j.due_at AS since_at,\n    substr(coalesce(j.expected, j.statement), 1, 64) AS detail,\n    'action:judge_decision' AS recommended_action\n  FROM object_decision AS j\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts\n  ) AS clk ON j.due_at <= clk.now_ts\n  WHERE j.outcome IS NULL\n  UNION ALL\n  SELECT\n    CASE\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NOT NULL\n        THEN 1\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NULL\n        THEN 1\n      WHEN u.state = 'merged'\n        AND u.use IS NOT NULL\n        AND u.use != ''\n        AND substr(u.use, 1, 5) != 'none:'\n        AND u.used_at IS NULL\n        AND (u.intent IS NULL OR i._key IS NULL OR coalesce(i.status, '') NOT IN ('met', 'retired'))\n        THEN 2\n      ELSE NULL\n    END AS priority,\n    CASE\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        THEN 'urgent'\n      WHEN u.state = 'merged'\n        AND u.use IS NOT NULL\n        AND u.use != ''\n        AND substr(u.use, 1, 5) != 'none:'\n        AND u.used_at IS NULL\n        AND (u.intent IS NULL OR i._key IS NULL OR coalesce(i.status, '') NOT IN ('met', 'retired'))\n        THEN 'act'\n      ELSE NULL\n    END AS severity,\n    CASE\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NOT NULL\n        THEN 'approve_unit'\n      WHEN u.state = 'accepted'\n        AND coalesce(u.guarded, 0) = 1\n        AND coalesce(u.approved_head, '') != coalesce(u.head, '')\n        AND u.approval_packet_digest IS NULL\n        THEN 'packet_missing'\n      WHEN u.state = 'merged'\n        AND u.use IS NOT NULL\n        AND u.use != ''\n        AND substr(u.use, 1, 5) != 'none:'\n        AND u.used_at IS NULL\n        AND (u.intent IS NULL OR i._key IS NULL OR coalesce(i.status, '') NOT IN ('met', 'retired'))\n        THEN 'use_owed'\n      ELSE NULL\n    END AS kind,\n    u._key AS subject,\n    CASE\n      WHEN u.state = 'merged' THEN coalesce(u.merged_at, '')\n      ELSE coalesce(u.ready_at, '')\n    END AS since_at,\n    substr(\n      CASE\n        WHEN u.state = 'accepted' AND u.approval_packet_digest IS NOT NULL THEN u.approval_packet_digest\n        WHEN u.state = 'accepted' AND u.approval_packet_digest IS NULL THEN coalesce(u.head, '')\n        WHEN u.state = 'merged' THEN coalesce(u.use, '')\n        ELSE ''\n      END,\n      1,\n      64\n    ) AS detail,\n    CASE\n      WHEN u.state = 'accepted' AND u.approval_packet_digest IS NOT NULL THEN 'action:approve_unit'\n      WHEN u.state = 'accepted' AND u.approval_packet_digest IS NULL THEN 'action:record_approval_packet'\n      WHEN u.state = 'merged' THEN 'action:record_use'\n      ELSE ''\n    END AS recommended_action\n  FROM object_unit AS u\n  LEFT JOIN object_intent AS i\n    ON i._key = json_extract(u.intent, '$.native_key')\n  WHERE u.state IN ('accepted', 'merged')\n  UNION ALL\n  SELECT\n    CASE\n      WHEN q.due_at IS NOT NULL AND q.due_at < clk.now_ts THEN 1\n      ELSE 2\n    END AS priority,\n    CASE\n      WHEN q.due_at IS NOT NULL AND q.due_at < clk.now_ts THEN 'urgent'\n      ELSE 'act'\n    END AS severity,\n    'question_due' AS kind,\n    q._key AS subject,\n    coalesce(q.due_at, q.asked_at, '') AS since_at,\n    substr(coalesce(q.text, ''), 1, 64) AS detail,\n    'action:answer_question' AS recommended_action\n  FROM object_question AS q\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts\n  ) AS clk ON 1 = 1\n  WHERE q.state = 'open'\n  UNION ALL\n  SELECT\n    CASE\n      WHEN f.severity = 'urgent' THEN 1\n      WHEN f.severity = 'act' THEN 2\n      ELSE 3\n    END AS priority,\n    CASE\n      WHEN f.severity IN ('urgent', 'act', 'info') THEN f.severity\n      ELSE 'info'\n    END AS severity,\n    'finding_open' AS kind,\n    f._key AS subject,\n    coalesce(f.first_seen_at, '') AS since_at,\n    substr(coalesce(f.summary, ''), 1, 64) AS detail,\n    'action:plan_finding_as_unit|plan_finding_as_intent|close_finding|dismiss_finding' AS recommended_action\n  FROM object_finding AS f\n  WHERE f.state = 'open'\n  UNION ALL\n  SELECT\n    3 AS priority,\n    'info' AS severity,\n    'archive_prune' AS kind,\n    a._key AS subject,\n    coalesce(a.updated_at, a.cutoff, '') AS since_at,\n    substr(coalesce(a.archive_class, '') || ' ' || coalesce(a.state, '') || ' ' || coalesce(a.word_target, ''), 1, 64) AS detail,\n    'action:prune_offload_archive' AS recommended_action\n  FROM object_offload_archive AS a\n  WHERE a.state = 'restorable'\n     OR (a.state = 'planned' AND a.archive_class = 'rebuildable')\n  UNION ALL\n  SELECT\n    CASE\n      WHEN sp.until_at <= clk.now_ts THEN 1\n      ELSE 3\n    END AS priority,\n    CASE\n      WHEN sp.until_at <= clk.now_ts THEN 'urgent'\n      ELSE 'info'\n    END AS severity,\n    'suppression_review' AS kind,\n    sp._key AS subject,\n    coalesce(sp.until_at, '') AS since_at,\n    substr(\n      CASE WHEN sp.until_at <= clk.now_ts THEN 'expired_active ' ELSE 'expiring_24h ' END\n        || coalesce(sp.scope, '') || '/' || coalesce(sp.target, '') || ' ' || coalesce(sp.reason, ''),\n      1,\n      64\n    ) AS detail,\n    'action:end_suppression' AS recommended_action\n  FROM object_suppression AS sp\n  JOIN (\n    SELECT\n      ont_day(CAST(:now AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST(:now AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST(:now AS INTEGER) % 60), 2) || 'Z' AS now_ts,\n      ont_day(CAST((:now + 86400) AS INTEGER)) || 'T' || substr(printf('%d', 100 + (CAST((:now + 86400) AS INTEGER) % 86400) / 3600), 2) || ':' || substr(printf('%d', 100 + (CAST((:now + 86400) AS INTEGER) % 3600) / 60), 2) || ':' || substr(printf('%d', 100 + CAST((:now + 86400) AS INTEGER) % 60), 2) || 'Z' AS soon_ts\n  ) AS clk ON 1 = 1\n  WHERE sp.status = 'active'\n    AND sp.until_at IS NOT NULL\n    AND sp.until_at <= clk.soon_ts\n) AS d\nWHERE d.kind IS NOT NULL\n  AND (:kind IS NULL OR d.kind = :kind)\n  AND (:after_subject IS NULL OR (:kind IS NOT NULL AND d.subject > :after_subject))\nORDER BY\n  CASE WHEN :kind IS NOT NULL THEN 0 ELSE d.priority END ASC,\n  CASE WHEN :kind IS NOT NULL THEN '' ELSE d.since_at END ASC,\n  d.kind ASC,\n  d.subject ASC\nLIMIT 80"
   },
   "sql_policy_scope_valid": {
    "kind": "sql",
@@ -22363,8 +22700,10 @@
     "sql_design_depth_level",
     "sql_design_forest",
     "sql_design_ledger",
+    "sql_design_rounds_spent",
     "sql_first_units_valid",
     "sql_forest_brief",
+    "sql_front_door",
     "sql_handover_bytes",
     "sql_legacy_flag_ok",
     "sql_list_size",
@@ -22483,6 +22822,7 @@
     "grant_owner_word",
     "grant_standing_prune_policy",
     "import_offload_archive",
+    "judge_decision",
     "lift_hold",
     "mark_design_reviewed",
     "mark_merge_installed",
@@ -22527,6 +22867,7 @@
     "revoke_standing_prune_policy",
     "route_request",
     "see_finding_again",
+    "set_decision_expectation",
     "set_hold",
     "set_intent_principles",
     "set_request_aside",
@@ -22570,8 +22911,10 @@
     "sql_design_depth_level",
     "sql_design_forest",
     "sql_design_ledger",
+    "sql_design_rounds_spent",
     "sql_first_units_valid",
     "sql_forest_brief",
+    "sql_front_door",
     "sql_handover_bytes",
     "sql_legacy_flag_ok",
     "sql_list_size",
@@ -23056,8 +23399,10 @@
     "sql_design_depth_level",
     "sql_design_forest",
     "sql_design_ledger",
+    "sql_design_rounds_spent",
     "sql_first_units_valid",
     "sql_forest_brief",
+    "sql_front_door",
     "sql_handover_bytes",
     "sql_legacy_flag_ok",
     "sql_list_size",

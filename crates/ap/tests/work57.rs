@@ -108,11 +108,11 @@ fn work57_fx2_fx3_fx4_fx7_decisions_due_contract() {
     );
     assert!(sql.contains("LIMIT 80"));
 
-    // FX-4: all 5 arms truncate detail to 64 chars (whitespace-normalized check).
+    // FX-4: all 6 arms truncate detail to 64 chars (whitespace-normalized check).
     let norm: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
         norm.matches(", 1, 64 )").count() + norm.matches(", 1, 64)").count(),
-        5
+        6
     );
     assert!(!norm.contains(", 1, 80"));
 

@@ -3558,3 +3558,31 @@ Version 57 is strictly additive and non-breaking (`breaking: false, uncovered: [
 - **D5 `sql_decisions_due([kind], [after_subject])`:** bounded priority queue (`LIMIT 80`, `detail` truncated to `substr(..., 1, 64)`, `answer_bytes: 262144` accommodating `Id::validate` 512-byte keys while keeping `<=100`-byte-subject pages `<= 58 KB <= 65,536 B`; `ORDER BY` branches on `:kind IS NOT NULL` so page 1 and continuation share identical `(kind, subject)` order; case-sensitive `substr(u.use, 1, 5) != 'none:'`; `coalesce(i.status, '')` prevents dropping `use_owed` on NULL intent status; `question_due` covers all open questions; future-window suppressions ending within 24h stay `expiring_24h` priority 3; `after_subject` fails closed without `kind`; `recommended_action` names verified `work@57` actions only).
 - **Grants:** both new read-only functions added to `grants[0]` (`base`), `lead`, and `rule` (`47` functions = `43` SQL + `4` program).
 - `ontology/migrate` knows version 57 (`HIGHEST = 57`, `57: empty_step`); `56 57` carries nothing and `57 58` exits 2 (`unknown_pair`). `ontology/rehearsal.sh` reconstructs pinned `work@56`, installs `work@57`, verifies FX-1..FX-7, and ends with `v57 ont-sql rehearsal: ok`.
+
+## Version 60: the front door, judged decisions and the third design round
+
+Additive and not breaking. Owner orders: `act-rq-fcf665dd20cfd524336728041aff2f8b`, `act-rq-f1305108e1642520c6bf006d1dbf5d23`.
+
+- `sql_front_door([directory], [limit])` answers what to do next and what waits for the owner, in the order it is
+  printed, as rows of `section`, `key`, `text` (at most 200 bytes), `at` and `rank`:
+  - `intent`: every confirmed or assumed intent, those of `directory` first, then the newest activity (a time of the
+    intent, its criteria, units or decisions). The text is the first line of its notes that begins with `next`, or
+    with `parked`, and the counts of its criteria.
+  - `owner`: open questions to the user, and requests that nobody routed within an hour; the oldest first.
+  - `broken`: open findings that say something fails now. These are the urgent ones, and those of severity `act` of the
+    detectors `watch:*`, because `ap watch` closes such a finding at the first pass that no longer sees it. Not
+    `watch:bypass-audit` and `watch:compliance`: they speak of an event that is over. Findings of one detector with the
+    same words before the first colon are one row. Then the last merge of a pull request when it closed within three
+    days without landing (the store does not know whether the pull request is still open), and the last install of a
+    target when it did not succeed.
+  - `hold`: the active holds. `more`: what the limit, the drafts, the other findings and the due decisions add up to.
+- A decision can be judged. `record_decision` takes `expected`, `undo` and `due_at`; `set_decision_expectation` gives them,
+  once, to a decision recorded without them; `judge_decision` (role `lead`) writes `outcome` (`held`, `failed`,
+  `unclear`), `outcome_note` and `outcome_at`. A second judgement needs `reason`. `sql_decisions_due` lists the decisions
+  that are due and not judged first (kind `judge_decision`, priority 0).
+- `start_unit_review` refuses a plan or design review of an intent with `design_rounds_spent` when two versions (heads) of
+  it were reviewed since its last amendment and no decision of kind `approval_with_reason` names it after the last of
+  them. So each further round is decided on its own. `sql_design_rounds_spent` answers it beforehand.
+- `note_intent` stamps `intent.noted_at`; `sql_work_brief` lists assumed intents too, the newest activity first.
+- `check_run`, `record_check_run`, `sql_ci_flow` and `sql_waste` say that nothing writes check runs since pull request 958.
+- `ontology/migrate` carries nothing for the pair `59 60`.

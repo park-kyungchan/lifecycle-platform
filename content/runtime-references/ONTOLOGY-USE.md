@@ -19,6 +19,8 @@ Start with the question you have.
 | Question | Command |
 | --- | --- |
 | What should I do next in this task directory? | `ap status --brief` |
+| What waits for the owner, what is broken, and what is the next step of every open intent? | `ont fn sql_front_door <<< '{}'` |
+| Which decisions are due to be judged? | `ont fn sql_decisions_due <<< '{"parameters":{"kind":"judge_decision"}}'` |
 | What is open across the whole host? | `ap status --text` |
 | What does a word of the life cycle mean? | `ap status --term unit` |
 | Where is a unit, why did it stop, what did its last review say? | `ap status <unit>` |
@@ -42,7 +44,7 @@ The views and functions the schema installs are these:
 
 - Zero-arg views: `installs`, `requests_unrouted`, `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `bottlenecks`, `credit_pools`, `eval_runs`, `merge_queue`.
 - Views with args: `requests_by_topic` (`topic`), `criteria_of_intent` (`intent`), `units_of_intent` (`intent`), `waves_of_intent` (`intent`), `reviews_of_unit` (`unit`), `runs_of_unit` (`unit`), `wave_handover` (`selector`).
-- Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_wave_brief`, `sql_wave_result`, `sql_open_questions`, `sql_wave_exceptions`, `sql_next_units`, `sql_handover_bytes`, `sql_list_size`, `sql_list_widest`, `sql_wave_cap_room`, `sql_wave_key`, `sql_wave_paths_overlap`, `sql_write_set_overlap`, `sql_design_depth`, `sql_design_depth_level`, `sql_design_forest`, `sql_design_amendments`, `sql_design_ledger`, `sql_first_units_valid`, `sql_pass_outcome_of`, `sql_service_health`, `sql_forest_brief`, `sql_orchestrator_queue`, `sql_active_suppressions`, `sql_archives_pending_prune`, `sql_pace`, `sql_pool_daily_share`, `sql_ontology_governance_metrics`, `sql_decisions_due`, `sql_policy_scope_valid`, `sql_policy_expiry_valid`, `sql_policy_word_target`, `sql_policy_burnin_ready`, `sql_auto_prune_gate_ok`, `sql_attestation_fresh_for_class`, `sql_legacy_flag_ok`.
+- Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_front_door`, `sql_design_rounds_spent`, `sql_waste`, `sql_owner_words`, `sql_relevels`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_wave_brief`, `sql_wave_result`, `sql_open_questions`, `sql_wave_exceptions`, `sql_next_units`, `sql_handover_bytes`, `sql_list_size`, `sql_list_widest`, `sql_wave_cap_room`, `sql_wave_key`, `sql_wave_paths_overlap`, `sql_write_set_overlap`, `sql_design_depth`, `sql_design_depth_level`, `sql_design_forest`, `sql_design_amendments`, `sql_design_ledger`, `sql_first_units_valid`, `sql_pass_outcome_of`, `sql_service_health`, `sql_forest_brief`, `sql_orchestrator_queue`, `sql_active_suppressions`, `sql_archives_pending_prune`, `sql_pace`, `sql_pool_daily_share`, `sql_ontology_governance_metrics`, `sql_decisions_due`, `sql_policy_scope_valid`, `sql_policy_expiry_valid`, `sql_policy_word_target`, `sql_policy_burnin_ready`, `sql_auto_prune_gate_ok`, `sql_attestation_fresh_for_class`, `sql_legacy_flag_ok`.
 
 No pass copies CI runs or the check log into the store any more. `sql_ci_flow` and the `checks_by_host` rows of `sql_waste` have ended and answer nothing for a new window. Read check, queue, landing and install time from `merge` (`sql_merge_flow`), and a failed CI run from GitHub.
 
@@ -66,7 +68,7 @@ The actions, by subject:
 - Hosts and merges: `declare_host`, `declare_trunk`, `request_merge`, `withdraw_merge`, `start_merge`, `permit_landing`, `close_merge`, `refuse_merge`, `sync_trunk`, `mark_merge_installed`.
 - Operations and telemetry: `start_agent_session`, `transition_agent_session`, `upsert_automation_rule`, `record_check_run`, `record_eval_run`, `record_service_pass`, `upsert_credit_pool`, `record_approval_packet`.
 - Pacing and archives: `set_suppression`, `end_suppression`, `import_offload_archive`, `record_offload_archive`, `prune_offload_archive`, `close_offload_archive`, `grant_standing_prune_policy`, `promote_standing_prune_policy`, `revoke_standing_prune_policy`, `record_restore_attestation`, `record_key_canary`, `stamp_offload_verified_at`, `auto_prune_offload_archive`.
-- Waves and questions: `open_wave`, `take_wave`, `block_wave`, `close_wave`, `record_decision`, `ask_question`, `answer_question`, `withdraw_question`, `upsert_repository`.
+- Waves and questions: `open_wave`, `take_wave`, `block_wave`, `close_wave`, `record_decision`, `set_decision_expectation`, `judge_decision`, `ask_question`, `answer_question`, `withdraw_question`, `upsert_repository`.
 
 ## 5. Refusals
 
