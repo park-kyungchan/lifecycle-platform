@@ -4,7 +4,7 @@
 //!      `"event":"result"` tail line.
 //!   2. `idle_lead_with_pending_work`: any `agent_session` in `idle` / `waiting` state while
 //!      open `severity=act` findings remain.
-use super::{Read, Reading, Severity, Signal, epoch};
+use super::{Read, Reading, Severity, Signal};
 use crate::host::System;
 use crate::store;
 use serde_json::{Value, json};
