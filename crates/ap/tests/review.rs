@@ -1414,9 +1414,10 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
 // spec: specs/ap/review.md#R6
 #[test]
 fn start_admits_sonnet_under_repository_policy() {
-    let mut policy: Value =
-        serde_json::from_slice(include_bytes!("../../../host/etc/agent-platform/policy.json"))
-            .unwrap();
+    let mut policy: Value = serde_json::from_slice(include_bytes!(
+        "../../../host/etc/agent-platform/policy.json"
+    ))
+    .unwrap();
     // Keep only Claude accounts (and their capacity entries) so the quota snapshot probes no unrelated runtime.
     policy["accounts"]
         .as_object_mut()
@@ -1442,9 +1443,13 @@ fn start_admits_sonnet_under_repository_policy() {
     ])
     .with_policy(&policy);
     assert_eq!(
-        execute(&mut s, "start", &admission_request("sonnet", Some("google")))
-            .unwrap()
-            .1,
+        execute(
+            &mut s,
+            "start",
+            &admission_request("sonnet", Some("google"))
+        )
+        .unwrap()
+        .1,
         0
     );
     s.finish();
