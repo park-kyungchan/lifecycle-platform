@@ -1148,6 +1148,44 @@ fn g4_partial_or_old_pin_head_is_still_counted() {
     let ctx = Context::with_snapshot_bounds(t.store_path(), NOW, 2, 3);
     let err = lib_apply(&ctx, g4_request(task_id())).unwrap_err();
     assert_eq!(refusal_code(&err), "submission_criteria", "{err:?}");
+    let t = g4_setup();
+    g4_append_hold(&t, "a-old", task_id(), false);
+    g4_next_version(&t);
+    let ctx = Context::with_snapshot_bounds(t.store_path(), NOW, 2, 3);
+    let err = lib_apply(&ctx, g4_request(task_id())).unwrap_err();
+    assert_eq!(refusal_code(&err), "submission_criteria", "{err:?}");
+}
+/// The fixture's schema again, as version 2.
+fn g4_next_version(t: &Temp) {
+    let mut schema: Value = serde_json::from_slice(FIXTURE).unwrap();
+    schema["version"] = json!(2);
+    install_bytes(t, &serde_json::to_vec(&schema).unwrap());
+}
+#[test]
+fn g4_heads_of_an_older_version_with_another_target_are_not_loaded() {
+    // spec: specs/ont/action.md#R29
+    let t = g4_setup();
+    g4_next_version(&t);
+    // 40 holds of version 1 on task2; a snapshot of at most 3 heads.
+    let ctx = Context::with_snapshot_bounds(t.store_path(), NOW, 2, 3);
+    let result = lib_apply(&ctx, g4_request(task_id())).unwrap();
+    assert_eq!(result["outcome"], "applied");
+}
+#[test]
+fn g4_a_list_stored_before_the_property_became_one_reference_is_still_judged() {
+    // spec: specs/ont/action.md#R29
+    let t = Temp::new();
+    let mut listed: Value = serde_json::from_slice(FIXTURE).unwrap();
+    listed["object_types"]["hold"]["properties"]["task"]["type"] = json!({"array":{"ref":"task"}});
+    listed["link_types"]["hold_task"]["cardinality"] = json!("many_to_many");
+    listed["action_types"]["set_hold"]["rules"][0]["set"]["task"] = json!(["$task"]);
+    install_bytes(&t, &serde_json::to_vec(&listed).unwrap());
+    append_task(&t);
+    g4_append_hold(&t, "list", json!([task_id()]), false);
+    g4_next_version(&t);
+    let ctx = Context::with_snapshot_bounds(t.store_path(), NOW, 2, 3);
+    let err = lib_apply(&ctx, g4_request(task_id())).unwrap_err();
+    assert_eq!(refusal_code(&err), "submission_criteria", "{err:?}");
 }
 #[test]
 fn g4_reference_key_order() {

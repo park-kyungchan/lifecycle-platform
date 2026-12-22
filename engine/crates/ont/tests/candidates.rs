@@ -55,15 +55,20 @@ impl Fixture {
             })
             .unwrap();
     }
-    fn search(&self, filter: Value, continuation: Value) -> Value {
-        let request = json!({"object_type":"record", "where":filter,"limit":1000,"continuation":continuation});
+    fn install(&self, schema: &Value) {
+        ont_sql::Store::open(&self.path())
+            .unwrap()
+            .install_schema(schema.to_string().as_bytes(), &ont_sql::Install::default())
+            .unwrap();
+    }
+    fn ask(&self, command: &str, request: &Value) -> Value {
         let out = ont::run(
             &[
                 "--store".into(),
                 self.path().display().to_string(),
                 "--now".into(),
                 "10".into(),
-                "search".into(),
+                command.into(),
             ],
             request.to_string().as_bytes(),
             0,
@@ -71,6 +76,12 @@ impl Fixture {
         );
         assert!(out.stderr.is_empty(), "{}", out.stderr);
         serde_json::from_str(&out.stdout).unwrap()
+    }
+    fn search(&self, filter: Value, continuation: Value) -> Value {
+        self.ask(
+            "search",
+            &json!({"object_type":"record", "where":filter,"limit":1000,"continuation":continuation}),
+        )
     }
 }
 impl Drop for Fixture {
@@ -227,16 +238,180 @@ fn unresolved_stale_partial_and_historical_heads_remain_candidates() {
     let mut upgraded = schema(2);
     upgraded["object_types"]["record"]["properties"]["status"]["type"] = json!("integer");
     upgraded["views"]["ready_records"]["filter"] = json!({"eq":["status",1]});
-    ont_sql::Store::open(&f.path())
-        .unwrap()
-        .install_schema(
-            upgraded.to_string().as_bytes(),
-            &ont_sql::Install::default(),
-        )
-        .unwrap();
+    f.install(&upgraded);
     // Historical incompatible values still consume the bound, rather than disappearing.
     let ans = f.search(json!({"eq":["status",1]}), Value::Null);
     assert_eq!(ans["code"], "result_too_large", "{ans}");
+}
+
+/// More heads than the scan budget, every one written before the installed
+/// schema version, and a filter one of them matches.
+#[test]
+fn heads_of_an_older_schema_version_do_not_defeat_a_selective_filter() {
+    // spec: specs/ont/read.md#R32
+    // spec: specs/ont/read-sql.md#R6
+    for missing in [false, true] {
+        let mut kept = vec![row("a-ready", status("ready"), false, false)];
+        if missing {
+            // No value: the filter cannot be judged on it, whatever its version.
+            kept.push(row("b-missing", Knowledge::Missing, false, false));
+        }
+        let small = Fixture::new();
+        small.append(kept.clone());
+        let large = Fixture::new();
+        kept.extend(
+            (0..10_001).map(|i| row(&format!("z-{i:05}"), status("superseded"), false, false)),
+        );
+        large.append(kept);
+        for f in [&small, &large] {
+            f.install(&schema(2));
+        }
+        let ans = large.search(json!({"eq":["status","ready"]}), Value::Null);
+        assert_eq!(ans["status"], "ok", "{ans}");
+        assert_eq!(ans["result"]["objects"][0]["id"]["native_key"], "a-ready");
+        assert_eq!(
+            ans["result"]["basis"],
+            json!({"scanned":1 + u64::from(missing),"matched":1,"unresolved_excluded":u64::from(missing),
+                "oversized_excluded":0,"stale":0,"partial":0,"qualified":!missing,"stale_sources":[]})
+        );
+        for command in ["around", "aggregate", "render"] {
+            assert_eq!(
+                reader_text(&large, command, true),
+                reader_text(&small, command, true),
+                "{command}"
+            );
+        }
+        // A page that ends at the row limit continues only when a candidate
+        // follows it.
+        let page = json!({"object_type":"record","where":{"eq":["status","ready"]},"limit":1});
+        let page = large.ask("search", &page);
+        assert_eq!(page["result"]["basis"]["matched"], 1, "{page}");
+        assert_eq!(
+            page["result"]["continuation"].is_string(),
+            missing,
+            "{page}"
+        );
+    }
+}
+
+/// A head keeps the values its own schema version declared: only one whose
+/// used value has another JSON type today stays a candidate.
+#[test]
+fn a_value_of_a_changed_type_stays_a_candidate() {
+    // spec: specs/ont/read.md#R32
+    // spec: specs/ont/read.md#R89
+    // spec: specs/ont/read-sql.md#R6
+    let with_extra = |key: &str, state: Value, extra: &str| {
+        let mut r = row(key, Knowledge::Value(state), false, false);
+        r.observation
+            .fields
+            .insert("extra".into(), Knowledge::Value(json!(extra)));
+        r
+    };
+    let f = Fixture::new();
+    f.append(vec![
+        with_extra("a", json!("ready"), "x"),
+        with_extra("b", json!("superseded"), "y"),
+    ]);
+    let mut upgraded = schema(2);
+    upgraded["object_types"]["record"]["properties"]["status"] = json!({"type":"integer"});
+    upgraded["views"]["ready_records"]["filter"] = json!({"eq":["status",1]});
+    f.install(&upgraded);
+    f.append(vec![
+        with_extra("c", json!(1), "x"),
+        with_extra("d", json!(2), "y"),
+    ]);
+    for (filter, keys, scanned) in [
+        // `status` changed type: both old heads stay beside the match.
+        (json!({"eq":["status",1]}), vec!["c"], 3),
+        // `extra` did not: `b` and `d` are left out alike.
+        (json!({"eq":["extra","x"]}), vec!["a", "c"], 2),
+        // A used property beside the condition counts too.
+        (
+            json!({"all":[{"eq":["extra","x"]},{"eq":["status",1]}]}),
+            vec!["c"],
+            3,
+        ),
+    ] {
+        let ans = f.search(filter.clone(), Value::Null);
+        let found: Vec<&str> = ans["result"]["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"]["native_key"].as_str().unwrap())
+            .collect();
+        assert_eq!(found, keys, "{filter} {ans}");
+        let basis = &ans["result"]["basis"];
+        assert_eq!(basis["scanned"], scanned, "{filter} {ans}");
+        assert_eq!(basis["qualified"], true, "{filter} {ans}");
+    }
+    // Aggregate excludes and counts the values it cannot judge.
+    for (filter, count, excluded, scanned) in [
+        (json!({"eq":["status",1]}), 1, 2, 3),
+        (json!({"eq":["extra","x"]}), 2, 0, 2),
+    ] {
+        let ans = f.ask(
+            "aggregate",
+            &json!({"object_type":"record","where":filter,"metrics":["count"]}),
+        );
+        assert_eq!(
+            ans["result"]["groups"],
+            json!([{"key":{},"count":count}]),
+            "{ans}"
+        );
+        let basis = &ans["result"]["basis"];
+        assert_eq!(basis["unresolved_excluded"], excluded, "{ans}");
+        assert_eq!(basis["scanned"], scanned, "{ans}");
+        assert_eq!(basis["qualified"], excluded == 0, "{ans}");
+    }
+}
+
+/// Aggregate is unqualified by a stored value outside today's declaration even
+/// when its JSON type did not change and the filter does not match it.
+#[test]
+fn aggregate_still_counts_an_old_value_outside_its_declaration() {
+    // spec: specs/ont/read.md#R32
+    // spec: specs/ont/read.md#R89
+    let staged = |version: u64, members: Value| {
+        let mut s = schema(version);
+        s["value_types"]["stage"] = json!({"base":"string","enum":members});
+        s["object_types"]["record"]["properties"]["stage"] = json!({"type":{"value_type":"stage"}});
+        s
+    };
+    let f = Fixture::new();
+    f.install(&staged(2, json!(["open", "legacy", "closed"])));
+    f.append(
+        ["open", "legacy", "closed"]
+            .into_iter()
+            .map(|stage| {
+                let mut r = row(stage, status("ready"), false, false);
+                r.observation
+                    .fields
+                    .insert("stage".into(), Knowledge::Value(json!(stage)));
+                r
+            })
+            .collect(),
+    );
+    f.install(&staged(3, json!(["open", "closed"])));
+    let filter = json!({"eq":["stage","open"]});
+    let ans = f.ask(
+        "aggregate",
+        &json!({"object_type":"record","where":filter,"group_by":["stage"],"metrics":["count"]}),
+    );
+    assert_eq!(
+        ans["result"]["groups"],
+        json!([{"key":{"stage":"open"},"count":1},{"key":{"stage":"closed"},"count":0}]),
+        "{ans}"
+    );
+    let basis = &ans["result"]["basis"];
+    assert_eq!(basis["unresolved_excluded"], 1, "{ans}");
+    assert_eq!(basis["qualified"], false, "{ans}");
+    // `legacy` is read, `closed` is not.
+    assert_eq!(basis["scanned"], 2, "{ans}");
+    // Search judges the filter alone, so neither changes its answer.
+    let basis = &f.search(filter, Value::Null)["result"]["basis"];
+    assert_eq!(basis["scanned"], 1, "{basis}");
+    assert_eq!(basis["qualified"], true, "{basis}");
 }
 
 #[test]

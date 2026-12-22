@@ -1287,6 +1287,17 @@ fn range_search_past_the_scan_budget_on_both_cores() {
     assert_eq!(keys(&i), ["i05000", "i05001", "i05002"], "{i}");
     assert_eq!(i["result"]["continuation"], Value::Null, "{i}");
     assert_eq!(i["result"]["basis"], basis(9997, 3, 0, 0, 0), "{i}");
+
+    // j. After version 2 every head holds an older version, and the second
+    // scan still leaves out what the range excludes; i00003 has no value of
+    // `count`, now required, and stays.
+    p.install(V2);
+    let answer = sql(&a);
+    assert_eq!(answer["result"]["objects"], json!([]), "{answer}");
+    assert_eq!(answer["result"]["basis"], basis(4, 0, 2, 1, 1), "{answer}");
+    let answer = sql(&b);
+    assert_eq!(keys(&answer), ["i09998", "i09999", "i10000"], "{answer}");
+    assert_eq!(answer["result"]["basis"], basis(7, 3, 2, 1, 1), "{answer}");
 }
 
 #[test]

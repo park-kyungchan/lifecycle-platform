@@ -9,7 +9,7 @@
 //! at the end (also when the test fails), so the tests run in parallel and
 //! leave nothing. The configured user must be allowed to `CREATE DATABASE`.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-use ont_core::schema::Schema;
+use ont_core::schema::{JsonType, Schema};
 use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
 use ont_pg::ddl::{derived_names, install_ddl, pg_ident};
 use ont_pg::store::{DOMAIN, sha256_hex};
@@ -18,7 +18,7 @@ use ont_pg::{
     Password, PgConfig, PgConn, PgConnectionScope, PgDomain, PgParam, PgStore, PgStoreConfig,
     translate_select,
 };
-use ont_sql::{DomainRead, DomainWrite, Edit, Install, StoreBackend};
+use ont_sql::{DomainRead, DomainWrite, Edit, Install, PushdownForm, StoreBackend};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1715,7 +1715,8 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
                 "primary_key": {"from": "$action_id"},
                 "properties": {
                     "intent": {"type": {"ref": "intent"}, "required": false},
-                    "status": {"type": "string", "required": false}
+                    "status": {"type": "string", "required": false},
+                    "rank": {"type": "string", "required": false}
                 }
             }
         },
@@ -1729,8 +1730,10 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
     });
     let mut schema_v2 = schema_v1.clone();
     schema_v2["version"] = json!(2);
-    schema_v2["object_types"]["request"]["properties"]["note"] =
-        json!({"type": "string", "required": false});
+    let properties = &mut schema_v2["object_types"]["request"]["properties"];
+    properties["rank"]["type"] = json!("integer");
+    properties["flag"] = json!({"type": "boolean", "required": false});
+    properties["due"] = json!({"type": "timestamp", "required": false});
     let v1_bytes = serde_json::to_vec(&schema_v1).unwrap();
     let v2_bytes = serde_json::to_vec(&schema_v2).unwrap();
     let cfg = PgStoreConfig::with_domains(
@@ -1783,7 +1786,9 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
         },
         ingested_at: 30,
     };
-    // Insert an old-schema-version (v1) non-matching row before upgrading to v2.
+    // Two non-matching heads of v1 before the upgrade to v2: one whose values
+    // still have their declared types, one whose `rank` is a string v2 declares
+    // an integer.
     store
         .write("work", |w| {
             w.append(&mk_edit(
@@ -1793,6 +1798,16 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
                 BTreeMap::from([
                     ("intent".into(), ref_val("int-other")),
                     ("status".into(), Knowledge::Value(json!("open"))),
+                ]),
+            ))?;
+            w.append(&mk_edit(
+                "r11_old_type",
+                Coverage::Complete,
+                5000,
+                BTreeMap::from([
+                    ("intent".into(), ref_val("int-other")),
+                    ("status".into(), Knowledge::Value(json!("open"))),
+                    ("rank".into(), Knowledge::Value(json!("high"))),
                 ]),
             ))
         })
@@ -1809,7 +1824,9 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
                     5000,
                     BTreeMap::from([
                         ("intent".into(), ref_val("int-target")),
-                        ("status".into(), Knowledge::Value(json!("open"))),
+                        ("status".into(), Knowledge::Value(json!("closed"))),
+                        ("flag".into(), Knowledge::Value(json!(true))),
+                        ("due".into(), Knowledge::Value(json!(42))),
                     ]),
                 ),
                 mk_edit(
@@ -1890,6 +1907,9 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
                     BTreeMap::from([
                         ("intent".into(), ref_val("int-other")),
                         ("status".into(), Knowledge::Value(json!("open"))),
+                        ("rank".into(), Knowledge::Value(json!(1))),
+                        ("flag".into(), Knowledge::Value(json!(false))),
+                        ("due".into(), Knowledge::Value(json!(7))),
                     ]),
                 ))?;
             }
@@ -1938,71 +1958,99 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
 
         let reopened = PgStore::open(cfg.clone()).unwrap();
         let snap = reopened.snapshot("work").unwrap();
-        let pd = ont_sql::CandidatePushdown {
-            property: "intent".into(),
-            native_keys: vec!["int-target".into()],
-            is_ref: true,
-            current_schema_version: 2,
-            now_unix: now,
-            other_used_props: vec!["status".into()],
-        };
-        let pushed = snap
-            .object_view_projected_page("request", None, 500, &["intent", "status"], Some(&pd))
-            .unwrap()
-            .unwrap();
         let full = snap.object_view_page("request", None, 500).unwrap();
-        assert_eq!(full.len(), 210);
-        assert!(
-            pushed.len() < 20,
-            "is_hot={is_hot}: pushdown must filter 200 filler rows server-side, got {}",
-            pushed.len()
-        );
-        // Post-filter both pushed and full with identical R6 candidate predicate (with R11 nulls).
-        let r6_admit = |row: &ont_sql::ObjectViewRow| -> bool {
-            let exact = row.coverage == Coverage::Complete && row.schema.version == 2;
-            if exact
-                && matches!(row.fields.get("intent"), Some(Knowledge::Value(v)) if v == &target_id)
-            {
-                return true;
-            }
-            for p in ["intent", "status"] {
-                match row.fields.get(p) {
-                    Some(Knowledge::Value(_)) => {
-                        if !exact {
-                            return true;
+        assert_eq!(full.len(), 211);
+        // Pushes one condition down and asserts that the superset PostgreSQL
+        // answers holds every R6 candidate (R11 nulls excepted: every property
+        // is optional on the Ontology-owned request) and not the 200 fillers.
+        let check = |property: &str,
+                     form: PushdownForm,
+                     (pushed_value, value): (&str, &Value),
+                     used: &[(&str, JsonType)],
+                     expected: &[&str]| {
+            let pd = ont_sql::CandidatePushdown {
+                property: property.into(),
+                form,
+                values: vec![pushed_value.into()],
+                now_unix: now,
+                used: used.iter().map(|(p, t)| (p.to_string(), *t)).collect(),
+            };
+            let props: Vec<&str> = used.iter().map(|(p, _)| *p).collect();
+            let pushed = snap
+                .object_view_projected_page("request", None, 500, &props, Some(&pd))
+                .unwrap()
+                .unwrap();
+            assert!(
+                pushed.len() < 20,
+                "is_hot={is_hot} {property}: pushdown must filter 200 filler rows server-side, got {}",
+                pushed.len()
+            );
+            let r6_admit = |row: &ont_sql::ObjectViewRow| -> bool {
+                row.fresh_until < now
+                    || row.fields.get(property) == Some(&Knowledge::Value(value.clone()))
+                    || used.iter().any(|(p, json_type)| match row.fields.get(*p) {
+                        Some(Knowledge::Value(v)) => {
+                            row.coverage == Coverage::Partial || JsonType::of(v) != *json_type
                         }
-                    }
-                    Some(_) => return true,
-                    None => {} // both are optional on Ontology-owned request (R11 null)
-                }
-            }
-            row.fresh_until < now
+                        Some(_) => true,
+                        None => false,
+                    })
+            };
+            let admitted = |rows: &[ont_sql::ObjectViewRow]| -> Vec<String> {
+                rows.iter()
+                    .filter(|r| r6_admit(r))
+                    .map(|r| r.key.clone())
+                    .collect()
+            };
+            assert_eq!(
+                admitted(&pushed),
+                admitted(&full),
+                "is_hot={is_hot} {property}: R6 candidate set mismatch"
+            );
+            assert_eq!(admitted(&pushed), expected, "is_hot={is_hot} {property}");
         };
-        let pushed_keys: Vec<&str> = pushed
-            .iter()
-            .filter(|r| r6_admit(r))
-            .map(|r| r.key.as_str())
-            .collect();
-        let full_keys: Vec<&str> = full
-            .iter()
-            .filter(|r| r6_admit(r))
-            .map(|r| r.key.as_str())
-            .collect();
-        assert_eq!(
-            pushed_keys, full_keys,
-            "is_hot={is_hot}: R6 candidate set mismatch"
-        );
-        assert_eq!(
-            pushed_keys,
-            vec![
+        // The heads of v1 whose used values have their declared types are no
+        // candidates (r05); the one whose `rank` changed type is (r11).
+        check(
+            "intent",
+            PushdownForm::Ref,
+            ("int-target", &target_id),
+            &[("intent", JsonType::Object), ("status", JsonType::String)],
+            &[
                 "r01_match",
                 "r03_partial",
                 "r04_stale",
-                "r05_old_ver",
                 "r06_missing_ref",
                 "r07_unknown_ref",
                 "r09_missing_status",
-            ]
+            ],
+        );
+        check(
+            "status",
+            PushdownForm::Text,
+            ("closed", &json!("closed")),
+            &[("status", JsonType::String), ("rank", JsonType::Number)],
+            &[
+                "r01_match",
+                "r03_partial",
+                "r04_stale",
+                "r09_missing_status",
+                "r11_old_type",
+            ],
+        );
+        check(
+            "flag",
+            PushdownForm::Boolean,
+            ("1", &json!(true)),
+            &[("flag", JsonType::Boolean)],
+            &["r01_match", "r04_stale"],
+        );
+        check(
+            "due",
+            PushdownForm::Integer,
+            ("42", &json!(42)),
+            &[("due", JsonType::Number)],
+            &["r01_match", "r04_stale"],
         );
     };
 
