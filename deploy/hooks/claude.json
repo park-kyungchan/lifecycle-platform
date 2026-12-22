@@ -10,6 +10,9 @@
       ]
     }
   ],
+  "PreToolUse": [
+    {"matcher": "Bash|mcp__.*ont_action_apply", "hooks": [{"type": "command", "command": "/usr/local/bin/ap request || exit 1", "timeout": 20}]}
+  ],
   "Stop": [
     {
       "hooks": [

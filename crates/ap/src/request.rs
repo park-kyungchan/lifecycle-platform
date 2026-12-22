@@ -5,7 +5,7 @@ use crate::store::{self, Actor, Applied, Found, at, bad, only, shaped, sized};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
-    fs::{DirBuilder, OpenOptions},
+    fs::{self, DirBuilder, OpenOptions},
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -17,17 +17,20 @@ const SEEN_CACHE_DEFAULT: &str = "/var/lib/agent-platform/request-hook/seen.json
 const SEEN_CACHE_ENV: &str = "AP_REQUEST_SEEN_FILE";
 const SEEN_CACHE_CAP: usize = 512;
 const SEEN_LOCK_BUDGET: Duration = Duration::from_millis(100);
+const RULES_REMIND_SECS: u64 = 7_200;
+const RULES_REMIND_TOKENS: u64 = 100_000;
+const SESSION_START_FAILURE_NOTICE: &str = "The first rules and holds could not be read: do reversible work in Git only; do not merge, deliver or delete.";
+
+fn env_of(s: &impl System, key: &str) -> Option<String> {
+    let env = s.environment();
+    env.into_iter().rfind(|(k, _)| k == key).map(|(_, v)| v)
+}
 
 fn seen_cache_path(s: &impl System) -> Option<PathBuf> {
-    if let Some((_, v)) = s
-        .environment()
-        .into_iter()
-        .rev()
-        .find(|(k, _)| k == SEEN_CACHE_ENV)
-    {
-        return (!v.is_empty()).then(|| PathBuf::from(v));
+    match env_of(s, SEEN_CACHE_ENV) {
+        Some(v) => (!v.is_empty()).then(|| v.into()),
+        None => Some(SEEN_CACHE_DEFAULT.into()),
     }
-    Some(PathBuf::from(SEEN_CACHE_DEFAULT))
 }
 
 fn load_seen_entries(path: &Path) -> Vec<(String, String)> {
@@ -1042,46 +1045,255 @@ pub fn hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Strin
     if let Some(event) = r["hook_event_name"].as_str() {
         return match event {
             "UserPromptSubmit" => prompt_hook(s, store, r),
+            "PreToolUse" => pre_tool_deny(s, r, false).map(|e| {
+                json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":e}}).to_string()
+            }),
             "Stop" => stop_hook(s, store, r),
             _ => None,
         };
     }
-    let event = r["hookEventName"].as_str()?;
-    match event {
+    match r["hookEventName"].as_str()? {
+        "SessionStart" => Some(agy_session_start_hook(s, store, r)),
+        "PreToolUse" => Some(pre_tool_deny(s, r, true).map_or_else(
+            || "{}".into(),
+            |e| json!({"decision": "deny", "reason": e}).to_string(),
+        )),
         "PreInvocation" => Some(agy_prompt_hook(s, store, r)),
         "Stop" => Some(agy_stop_hook(s, store, r)),
         _ => None,
+    }
+}
+fn wall_secs(s: &impl System) -> u64 {
+    s.wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+fn agy_session_start_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
+    let dir = r["cwd"].as_str().or(r["workspacePaths"][0].as_str());
+    let sid = r["conversationId"].as_str().filter(|i| !i.is_empty());
+    if let (Some(id), Some(cp)) = (sid, seen_cache_path(s)) {
+        seen_cache_record(&cp, &format!("rules:{id}"), &format!("{}:0", wall_secs(s)));
+    }
+    let call = crate::status::Call::Open(dir.map(str::to_owned));
+    let ok = crate::status::execute(s, store, &call).ok();
+    let xs = ok.as_ref().and_then(|v| v["brief"].as_array());
+    let msg = xs.map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+    let text = msg.map(|v| v.join("\n"));
+    agy_inject_notice(text.as_deref().unwrap_or(SESSION_START_FAILURE_NOTICE))
+}
+fn transcript_tokens(b: &[u8]) -> u64 {
+    let one = |v: Value| -> u64 {
+        let u = v["message"]["usage"].as_object().or(v.as_object());
+        let tok = |(k, n): (&String, &Value)| {
+            (k.ends_with("_tokens") && k != "total_tokens").then(|| n.as_u64().unwrap_or(0))
+        };
+        u.into_iter().flatten().filter_map(tok).sum()
+    };
+    b.split(|&c| c == b'\n')
+        .filter_map(|l| serde_json::from_slice(l).ok())
+        .map(one)
+        .sum()
+}
+/// Emits a <=600-byte `00.*` rule reminder once >2h or >100k tokens pass (R34).
+fn maybe_rules_reminder(
+    s: &mut impl System,
+    st: Option<&str>,
+    id: &str,
+    p: Option<&str>,
+) -> Option<String> {
+    let (cp, now, key) = (seen_cache_path(s)?, wall_secs(s), format!("rules:{id}"));
+    let raw = p.and_then(|p| s.read(p).ok()).unwrap_or_default();
+    let tok = transcript_tokens(&raw);
+    let prev = load_seen_entries(&cp).into_iter().rev().find_map(|(k, v)| {
+        let (a, b) = (k == key).then(|| v.split_once(':'))??;
+        a.parse::<u64>().ok().zip(b.parse::<u64>().ok())
+    });
+    let due = prev.map_or(tok >= RULES_REMIND_TOKENS, |(t0, k0)| {
+        now >= t0 + RULES_REMIND_SECS || tok >= k0 + RULES_REMIND_TOKENS
+    });
+    let rem = due.then(|| crate::status::rules_reminder(s, st).ok().flatten());
+    let rem = rem.flatten();
+    if rem.is_some() || prev.is_none_or(|(_, k0)| tok < k0) {
+        seen_cache_record(&cp, &key, &format!("{now}:{tok}"));
+    }
+    rem
+}
+fn basis_of(v: &Value) -> Option<Option<String>> {
+    let at = v["action_type"].as_str()?;
+    Some((at == "record_decision").then(|| v["parameters"]["basis"].as_str().unwrap_or("").into()))
+}
+fn cmd_basis(s: &impl System, cmd: &str) -> Option<Result<String, &'static str>> {
+    let is_apply = |g: &str| {
+        let mut t = g
+            .split_whitespace()
+            .skip_while(|w| w.contains('=') && !w.starts_with('-'));
+        let ok = t.next().is_some_and(|b| b == "ont" || b.ends_with("/ont"));
+        let rest: Vec<_> = t.collect();
+        ok && rest.windows(2).any(|w| w == ["action", "apply"])
+    };
+    if !cmd.split([';', '|', '&', '\n']).any(is_apply) {
+        return None;
+    }
+    let scan = |t: &str| {
+        t.match_indices('{').find_map(|(i, _)| {
+            let mut it = serde_json::Deserializer::from_str(&t[i..]).into_iter();
+            basis_of(&it.next()?.ok()?)
+        })
+    };
+    let esc = cmd.contains("\\\"").then(|| cmd.replace("\\\"", "\""));
+    let from_file = || {
+        cmd.split('<').skip(1).find_map(|g| {
+            let p = g.split_whitespace().next()?.trim_matches(['\'', '"']);
+            basis_of(&serde_json::from_slice(&s.read(p).ok()?).ok()?)
+        })
+    };
+    let found = scan(cmd)
+        .or_else(|| scan(esc.as_deref()?))
+        .or_else(from_file);
+    if let Some(f) = found {
+        return f.map(Ok);
+    }
+    cmd.contains("record_decision")
+        .then_some(Err("record_decision payload unreadable"))
+}
+/// Checks `record_decision` `basis` before the write (R33): valid `palantir/<path>:<a>[-<b>]` or
+/// `corpus silent: <words>` (running `tools/find.py` once and showing up to three hits).
+pub fn check_decision_basis(s: &mut impl System, b: &str, sid: Option<&str>) -> Result<(), String> {
+    let env_dir = env_of(s, "AP_CORPUS_DIR").filter(|v| !v.is_empty());
+    let corpus = env_dir.map_or_else(|| s.external_root().join("reference-docs"), PathBuf::from);
+    let rc = fs::canonicalize(corpus.join("palantir")).ok();
+    let rc = rc.filter(|p| p.is_dir());
+    let mut errs = Vec::new();
+    for raw in b.split(|c: char| c.is_whitespace() || "\"'`()[]{},;".contains(c)) {
+        let tok = raw.trim_end_matches(['.', ':']);
+        if let Some(i) = tok.find("palantir/")
+            && (i == 0 || tok[..i].ends_with('/'))
+            && let Some((fp, rg)) = tok[i..].split_once(':')
+            && fp.ends_with(".md")
+        {
+            let (x, y) = rg.split_once('-').unwrap_or((rg, rg));
+            let ok = x.parse::<usize>().ok().zip(y.parse::<usize>().ok());
+            let ok = ok.filter(|&(l, h)| l >= 1 && h >= l && !fp.split('/').any(|c| c == ".."));
+            match (ok, &rc) {
+                (None, _) => errs.push(format!("{fp}:{rg} invalid range")),
+                (Some(_), None) => return Ok(()),
+                (Some((_, hi)), Some(r)) => match fs::canonicalize(corpus.join(fp)).ok() {
+                    Some(t) if t.starts_with(r) && t.is_file() => {
+                        let n = fs::read_to_string(&t).map_or(0, |s| s.lines().count());
+                        if hi <= n {
+                            return Ok(());
+                        }
+                        errs.push(format!("{fp}:{rg} exceeds {n} lines"));
+                    }
+                    _ => errs.push(format!("{fp} does not exist")),
+                },
+            }
+        }
+    }
+    if !errs.is_empty() {
+        return Err(format!("invalid citation: {}", errs.join("; ")));
+    }
+    let c = corpus.display();
+    let Some(i) = b.to_ascii_lowercase().find("corpus silent:") else {
+        return Err(format!(
+            "record_decision basis must cite palantir/<path>:<a>[-<b>] or 'corpus silent: <words>' (python3 -I -B {c}/tools/find.py --root palantir <words>)"
+        ));
+    };
+    let line = b[i + 14..].lines().next().unwrap_or("");
+    let ws = line
+        .split_whitespace()
+        .map(|w| w.trim_end_matches([',', ';', '.', ')']));
+    let words: Vec<_> = ws.filter(|w| !w.is_empty()).collect();
+    if words.is_empty() || words.iter().any(|w| w.starts_with('-')) {
+        return Err("corpus silent: requires non-flag search words".into());
+    }
+    let (q, s0) = (words.join(" "), sid.unwrap_or("_"));
+    let key = format!("silent:{s0}:{}", &digest(q.as_bytes())[..12]);
+    let (cp, fp) = (seen_cache_path(s), corpus.join("tools/find.py"));
+    if cp.as_ref().is_some_and(|p| seen_cache_contains(p, &key)) || !fp.is_file() {
+        return Ok(());
+    }
+    let fps = fp.to_string_lossy();
+    let head = ["-I", "-B", &fps, "--root", "palantir", "--max", "3"];
+    let args: Vec<String> = head.into_iter().chain(words).map(str::to_owned).collect();
+    let Ok(rep) = s.call("python3", &args, &Value::Null, 15_000) else {
+        return Err("find.py failed".into());
+    };
+    let out = String::from_utf8_lossy(&rep.stdout);
+    let lines = out.lines().filter(|l| l.starts_with("palantir/"));
+    let hits: Vec<_> = lines.take(3).collect();
+    if hits.is_empty() {
+        return Ok(());
+    }
+    if let Some(p) = cp {
+        seen_cache_record(&p, &key, &wall_secs(s).to_string());
+    }
+    Err(format!("corpus silent '{q}' matched:\n{}", hits.join("\n")))
+}
+fn pre_tool_deny(s: &mut impl System, r: &Value, agy: bool) -> Option<String> {
+    let tc = &r["toolCall"];
+    let (n, a, sid) = match agy {
+        true => (&tc["name"], &tc["args"], r["conversationId"].as_str()),
+        false => (&r["tool_name"], &r["tool_input"], r["session_id"].as_str()),
+    };
+    let res = match n.as_str()? {
+        x if x.ends_with("ont_action_apply") => basis_of(a)?.map(Ok)?,
+        "Bash" => cmd_basis(s, a["command"].as_str()?)?,
+        "run_command" => cmd_basis(s, a["CommandLine"].as_str()?)?,
+        _ => return None,
+    };
+    match res {
+        Err(e) => Some(e.into()),
+        Ok(b) => check_decision_basis(s, &b, sid).err(),
     }
 }
 /// Wraps a notice string into Antigravity's `PreInvocation` `injectSteps` JSON output.
 fn agy_inject_notice(message: &str) -> String {
     json!({"injectSteps": [{"systemMessage": {"systemMessage": message}}]}).to_string()
 }
-/// Antigravity `PreInvocation` (R30): records `lastUserInput` once per `(conversationId, lastUserInput)`
-/// (or per verified `(conversationId, at, lastUserInput)`), returning `{}` on skip or deduplication.
-fn agy_prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
-    let path = r["transcriptPath"].as_str().filter(|p| admitted(s, p));
-    match agy_prompt_recorded(s, store, r, path) {
-        Ok(None) => "{}".to_owned(),
+fn format_recorded_notice(
+    res: Result<Option<(String, Option<String>)>, String>,
+    path: Option<&str>,
+) -> Option<String> {
+    match res {
+        Ok(None) => None,
         Ok(Some((key, Some(at)))) => {
-            let path_json = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
-            agy_inject_notice(&format!(
+            let p = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
+            Some(format!(
                 "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
                  route it (op route, request {key}), or supersede it with your kind and reading and \
-                 \"words_from\":{{\"record\":{path_json},\"at\":\"{at}\"}}."
+                 \"words_from\":{{\"record\":{p},\"at\":\"{at}\"}}."
             ))
         }
-        Ok(Some((key, None))) => agy_inject_notice(&format!(
+        Ok(Some((key, None))) => Some(format!(
             "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
              route it (op route, request {key}), or supersede it with your kind and reading."
         )),
         Err(code) => {
-            let record = path.map_or(String::new(), |p| format!("; its session record is {p}"));
-            agy_inject_notice(&format!(
+            let rec = path.map_or(String::new(), |p| format!("; its session record is {p}"));
+            Some(format!(
                 "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
-                 with ap request{record}."
+                 with ap request{rec}."
             ))
         }
+    }
+}
+/// Antigravity `PreInvocation` (R30): records `lastUserInput` once per `(conversationId, lastUserInput)`
+/// (or per verified `(conversationId, at, lastUserInput)`), returning `{}` on skip or deduplication.
+fn agy_prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
+    let path = r["transcriptPath"].as_str().filter(|p| admitted(s, p));
+    let notice = format_recorded_notice(agy_prompt_recorded(s, store, r, path), path);
+    let p = r["lastUserInput"].as_str().unwrap_or("");
+    let ok = !p.is_empty() && !envelope(p) && !lead_message(p) && !slash_command(p);
+    let id = r["conversationId"].as_str().unwrap_or("");
+    let due = r["invocationNum"].as_u64().unwrap_or(0) == 0 && ok && !id.is_empty();
+    let rem = due
+        .then(|| maybe_rules_reminder(s, store, id, path))
+        .flatten();
+    match (notice, rem) {
+        (Some(n), Some(m)) => agy_inject_notice(&format!("{n}\n{m}")),
+        (Some(x), None) | (None, Some(x)) => agy_inject_notice(&x),
+        (None, None) => "{}".to_owned(),
     }
 }
 /// Records an Antigravity `PreInvocation` user input: `Ok(None)` when skipped or deduplicated,
@@ -1118,11 +1330,7 @@ fn agy_prompt_recorded(
             (true, at, rid)
         }
         None => {
-            let secs = s
-                .wall()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let at = crate::watch::utc(secs)[..19].to_owned();
+            let at = crate::watch::utc(wall_secs(s))[..19].to_owned();
             let rid = format!(
                 "hook-{}",
                 &digest(format!("agy\n{session}\n{prompt}").as_bytes())[..40]
@@ -1281,28 +1489,13 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
 /// message of the general Lead (`ORCH`), or why it is not recorded.
 fn prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
     let path = r["transcript_path"].as_str().filter(|p| admitted(s, p));
-    match prompt_recorded(s, store, r, path) {
-        Ok(None) => None,
-        Ok(Some((key, Some(at)))) => {
-            let path = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
-            Some(format!(
-                "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
-                 route it (op route, request {key}), or supersede it with your kind and reading and \
-                 \"words_from\":{{\"record\":{path},\"at\":\"{at}\"}}."
-            ))
-        }
-        Ok(Some((key, None))) => Some(format!(
-            "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
-             route it (op route, request {key}), or supersede it with your kind and reading."
-        )),
-        Err(code) => {
-            let record = path.map_or(String::new(), |p| format!("; its session record is {p}"));
-            Some(format!(
-                "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
-                 with ap request{record}."
-            ))
-        }
+    let mut out = format_recorded_notice(prompt_recorded(s, store, r, path), path)?;
+    if let Some(id) = r["session_id"].as_str().filter(|i| !i.is_empty())
+        && let Some(rem) = maybe_rules_reminder(s, store, id, path)
+    {
+        out = format!("{out} | {rem}");
     }
+    Some(out)
 }
 /// A prompt that is a slash command: its first token (up to the first ASCII whitespace byte) is `/` and
 /// one or more bytes of ASCII letters, digits, `_`, `:` or `-`.
@@ -1354,13 +1547,7 @@ fn prompt_recorded(
             }
             (true, at)
         }
-        None => {
-            let secs = s
-                .wall()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            (false, crate::watch::utc(secs)[..19].to_owned())
-        }
+        None => (false, crate::watch::utc(wall_secs(s))[..19].to_owned()),
     };
     let (text, truncated) = bound(prompt.to_owned());
     let w = Words {

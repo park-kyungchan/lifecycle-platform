@@ -1198,9 +1198,11 @@ fn omitted_rules_line(keys: &[&str], max: usize) -> String {
     }
     buf
 }
-/// Current principles whose `order_key` begins with `00.`, ordered by `order_key` then key and
-/// printed whole within `RULES_BYTES` bytes (R63, R64). Empty when the store holds none.
-fn rules_lines(s: &mut impl System, store: Option<&str>) -> Result<Vec<String>, Failure> {
+/// Current `00.` principles ordered by `order_key` then key as `(order_key, key, line)`.
+fn first_rules(
+    s: &mut impl System,
+    store: Option<&str>,
+) -> Result<Vec<(String, String, String)>, Failure> {
     let q = vec![eq("status", "current")];
     let cols = &["order_key", "statement"];
     let found = at(
@@ -1218,10 +1220,38 @@ fn rules_lines(s: &mut impl System, store: Option<&str>) -> Result<Vec<String>, 
             })
         })
         .collect();
+    rules.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(rules)
+}
+/// Short single-line reminder of current `00.` rule keys and first words, at most 600 bytes.
+pub fn rules_reminder(s: &mut impl System, st: Option<&str>) -> Result<Option<String>, Failure> {
+    let rules = first_rules(s, st)?;
+    if rules.is_empty() {
+        return Ok(None);
+    }
+    let mut out = "first rules (00.*): ".to_owned();
+    for (i, (_, _, line)) in rules.iter().enumerate() {
+        let (head, body) = line.split_once(": ").unwrap_or((line, ""));
+        let (sep, (h, c)) = (if i == 0 { "" } else { "; " }, cut(body, 36));
+        let item = format!("{sep}{head}: {h}{}", if c { "..." } else { "" });
+        let rem = rules.len() - i;
+        if out.len() + item.len() + usize::from(rem > 1) * 14 > 600 {
+            let more = format!("{sep}(+{rem} more)");
+            if out.len() + more.len() <= 600 {
+                out.push_str(&more);
+            }
+            break;
+        }
+        out.push_str(&item);
+    }
+    Ok(Some(out))
+}
+/// Current `00.` principles printed whole within `RULES_BYTES` (R63, R64); any omission stands first.
+fn rules_lines(s: &mut impl System, store: Option<&str>) -> Result<Vec<String>, Failure> {
+    let rules = first_rules(s, store)?;
     if rules.is_empty() {
         return Ok(vec![]);
     }
-    rules.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let head = "first rules:".to_owned();
     let head_bytes = head.len() + 1;
     let total: usize = head_bytes + rules.iter().map(|(_, _, l)| l.len() + 1).sum::<usize>();
@@ -1241,14 +1271,14 @@ fn rules_lines(s: &mut impl System, store: Option<&str>) -> Result<Vec<String>, 
         let note = format!("rules not shown: {}", keys[kept..].join(", "));
         if prefix[kept] + note.len() < RULES_BYTES {
             let mut out = Vec::with_capacity(kept + 2);
+            out.push(note);
             out.push(head);
             out.extend(rules.into_iter().take(kept).map(|(_, _, l)| l));
-            out.push(note);
             return Ok(out);
         }
     }
     let room = RULES_BYTES.saturating_sub(head_bytes + 1);
-    Ok(vec![head, omitted_rules_line(&keys, room)])
+    Ok(vec![omitted_rules_line(&keys, room), head])
 }
 /// One line naming how many planned findings belong to a `met` or `retired` intent, with how many
 /// of them are `act` or `urgent`; none when there are none (R67).

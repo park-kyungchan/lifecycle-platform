@@ -13,6 +13,7 @@ PSQL = ["docker", "exec", "-i", "--user", "postgres",
         "ap-pg", "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "corpus", "-At", "-F", "|"]
 EXTS = (".rs", ".py", ".sh", ".sql")
 TEST_PATH = re.compile(r"(^|/)(tests/|fixtures/|test[-_][^/]*$|tests\.rs$)")
+CORPUS_CITE = re.compile(r"(?<![A-Za-z0-9_./-])palantir/[A-Za-z0-9_./-]+\.md:[0-9]+(?:-[0-9]+)?(?![A-Za-z0-9_:-])")
 
 def parse_iso(text: str) -> datetime:
     """Parse an ISO-8601 timestamp with an explicit timezone into UTC."""
@@ -63,7 +64,8 @@ def query_store(since: str, until: str) -> list[str]:
         " AND coalesce(m.installed_at, '') <> '' AND coalesce(r.closed_at, '') <> '' GROUP BY m._key, m.installed_at;\n"
         "SELECT 'decision', d._key, coalesce(d.at, ''), coalesce(d.due_at, ''),"
         " CASE WHEN coalesce(d.expected, '') <> '' THEN 1 ELSE 0 END, coalesce(d.outcome, ''), coalesce(d.outcome_at, ''),"
-        " translate(coalesce(d.basis, ''), E'\\r\\n|', '   ') FROM work.object_decision d;\nSELECT 'done';\n"
+        " translate(coalesce(d.basis, ''), E'\\r\\n|', '   '),"
+        " translate(concat_ws(' ', d.basis, d.reason, d.statement), E'\\r\\n|', '   ') FROM work.object_decision d;\nSELECT 'done';\n"
     )
     try:
         proc = subprocess.run(PSQL, input=sql, text=True, capture_output=True, timeout=45)
@@ -92,7 +94,8 @@ def net_source_lines(repo: Path, since: str, until: str) -> int | None:
 
 def main(argv: list[str]) -> None:
     days, until_dt = parse_args(argv)
-    since, until = (until_dt - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ"), until_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    since_dt = until_dt - timedelta(days=days)
+    since, until = since_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), until_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     main_w = {"input": 0.0, "read": 0.0, "write": 0.0, "output": 0.0}
     by_rt, batch_rt, no_tok_rt = {}, {}, {}
     landings, waits, decs, unpriced = None, [], [], 0
@@ -123,7 +126,7 @@ def main(argv: list[str]) -> None:
         elif p[0] == "decision" and len(p) >= 8:
             at = parse_iso(p[2]) if p[2] else None
             if at is None or at <= until_dt:
-                decs.append((p[1], at, parse_iso(p[3]) if p[3] else None, p[4] == "1", p[5], parse_iso(p[6]) if p[6] else None, p[7]))
+                decs.append((p[1], at, parse_iso(p[3]) if p[3] else None, p[4] == "1", p[5], parse_iso(p[6]) if p[6] else None, p[7], p[8] if len(p) > 8 else p[7]))
     if landings is None:
         fail_store()
     m_raw, m_usd = round(sum(r["raw_millions"] for r in by_rt.values()), 4), round(sum(r["list_usd"] for r in by_rt.values()), 2)
@@ -135,9 +138,11 @@ def main(argv: list[str]) -> None:
     failed = [d for d in judged if d[4] == "failed"]
     succ = sum(1 for k, at, *_ in failed if at and any(
         sk != k and sat and sat > at and re.search(rf"(?<![A-Za-z0-9_-]){re.escape(k)}(?![A-Za-z0-9_-])", sb)
-        for sk, sat, _, _, _, _, sb in decs))
+        for sk, sat, _, _, _, _, sb, _ in decs))
+    in_win = [d for d in decs if d[1] is not None and since_dt <= d[1] < until_dt]
     result = {
         "decisions": {"due": sum(1 for d in decs if d[2] and d[2] <= until_dt), "failed": len(failed), "failed_with_successor": succ,
+                      "in_window": len(in_win), "in_window_with_corpus": sum(1 for d in in_win if CORPUS_CITE.search(d[7])),
                       "judged": len(judged), "judged_late": sum(1 for d in judged if d[2] and d[5] and (d[5] - d[2]) > timedelta(hours=48)),
                       "judged_untimed": sum(1 for d in judged if not (d[2] and d[5])), "total": len(decs), "with_expected": sum(1 for d in decs if d[3])},
         "net_source_lines": net_source_lines(Path(__file__).resolve().parent.parent.parent, since, until),

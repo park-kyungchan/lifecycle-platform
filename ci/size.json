@@ -1,7 +1,7 @@
 {
-  "reason": "ap explain and the short first answer of ap status (969) replace ap status --term and the directory brief; delivery takes the release that a train's run built and checks it (970); before that, 954 and 966 landed after the first record.",
+  "reason": "Ground record_decision basis in PreToolUse hooks, add long-session 00.* rules reminders and Antigravity SessionStart brief in ap request/status.",
   "source": {
-    "crates/ap": 90663,
+    "crates/ap": 91026,
     "engine": 55087,
     "ci": 3959,
     "scripts": 21551

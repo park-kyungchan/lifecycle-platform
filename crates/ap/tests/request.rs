@@ -69,6 +69,8 @@ struct F {
     wall: std::time::SystemTime,
     /// Controlled environment variables for the fake host.
     env: Vec<(String, String)>,
+    find_out: Option<(bool, String)>,
+    fail_fn: bool,
 }
 /// The bound of `Host::call`: an answer over 1 MiB is `process_failed`.
 const LIMIT: usize = 1_048_576;
@@ -113,7 +115,9 @@ impl F {
             reads: std::cell::Cell::new(0),
             wall: std::time::UNIX_EPOCH
                 + std::time::Duration::from_secs(ap::watch::epoch(NOW).unwrap()),
-            env: vec![],
+            env: vec![("AP_REQUEST_SEEN_FILE".into(), String::new())],
+            find_out: None,
+            fail_fn: false,
         };
         f.files.insert(PATH.into(), RECORD.to_vec());
         for (key, status) in [("open", "draft"), ("met", "met"), ("gone", "retired")] {
@@ -326,15 +330,20 @@ impl F {
     }
     fn search(&self, body: &Value) -> Answer {
         let all = body["where"]["all"].as_array().unwrap();
+        let kind = body["object_type"].as_str().unwrap();
         let matches = |o: &Value| {
-            o["object_type"] == body["object_type"]
-                && all
-                    .iter()
-                    .all(|c| o[c["eq"][0].as_str().unwrap()] == c["eq"][1])
+            o["object_type"] == kind
+                && all.iter().all(|c| match c.get("in") {
+                    Some(v) => v[1]
+                        .as_array()
+                        .unwrap()
+                        .contains(&o[v[0].as_str().unwrap()]),
+                    None => o[c["eq"][0].as_str().unwrap()] == c["eq"][1],
+                })
         };
         let found: Vec<_> = (self.objects.iter())
             .filter(|(_, o)| matches(o))
-            .map(|(k, o)| json!({"id": oid("request", k), "head": {"fields": Self::fields(o)}}))
+            .map(|(k, o)| json!({"id": oid(kind, k), "head": {"fields": Self::fields(o)}}))
             .map(|mut o| {
                 if self.heavy {
                     let size = o.to_string().len();
@@ -352,10 +361,11 @@ impl F {
         let next = (to < found.len()).then(|| to.to_string());
         // As the engine answers: a filter on a property that a scanned object of the type lacks is unqualified.
         let lacks = self.objects.values().any(|o| {
-            o["object_type"] == body["object_type"]
-                && all
-                    .iter()
-                    .any(|c| o.get(c["eq"][0].as_str().unwrap()).is_none())
+            o["object_type"] == kind
+                && all.iter().any(|c| {
+                    o.get(c.get("eq").or(c.get("in")).unwrap()[0].as_str().unwrap())
+                        .is_none()
+                })
         });
         ok(
             json!({"basis": {"qualified": !(self.unqualified || lacks)}, "objects": found[from..to],
@@ -365,6 +375,18 @@ impl F {
 }
 impl System for F {
     fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
+        if program == "python3" {
+            self.calls.push((args.to_vec(), input.clone()));
+            let (ok, s) = self.find_out.clone().unwrap_or_default();
+            let b = s.into_bytes();
+            let exit = Some(i32::from(!ok));
+            return Ok(Reply {
+                success: ok,
+                exit,
+                stdout: b.clone(),
+                bytes: b,
+            });
+        }
         assert_eq!(program, "ont", "only the store is called");
         let mut args = args.to_vec();
         let store = args.iter().position(|a| a == "--store").map(|i| {
@@ -383,6 +405,8 @@ impl System for F {
                 assert_eq!(args, ["action", "apply", "--client", "ap"]);
                 self.apply(input)
             }
+            "fn" if self.fail_fn => refused("store_failure"),
+            "fn" => reply(true, json!({"status":"ok","function":args[1],"answer":[]})),
             "get" => self.get(input),
             "log" => self.log(input),
             "search" => self.search(input),
@@ -3197,7 +3221,7 @@ fn r30_antigravity_transcript_verified_and_dual_hooks_with_dedup() {
 
     // Unknown Antigravity event prints nothing and calls no store.
     let calls_before = f.calls.len();
-    assert!(ap::request::hook(&mut f, None, &json!({"hookEventName": "SessionStart"})).is_none());
+    assert!(ap::request::hook(&mut f, None, &json!({"hookEventName": "PostToolUse"})).is_none());
     assert_eq!(f.calls.len(), calls_before);
 
     // Real CLI binary accepts Antigravity hook JSON with exit 0 and empty stderr.
@@ -4195,4 +4219,80 @@ fn r32_ap_request_and_hooks_mask_before_writing_and_preserve_verification_and_st
         assert!(!s.contains("Rq8Fake"), "raw google code sent to store: {s}");
         assert!(!s.contains(&gh_tok), "raw github token sent to store: {s}");
     }
+}
+
+// spec: specs/ap/request.md#R33
+// spec: specs/ap/request.md#R34
+// spec: specs/ap/request.md#R30
+#[test]
+fn r33_r34_r30_decision_grounding_reminder_and_agy_session_start() {
+    use std::fs;
+    let base = std::env::temp_dir().join(format!("ap-r33-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("palantir/docs")).unwrap();
+    fs::create_dir_all(base.join("tools")).unwrap();
+    fs::write(base.join("palantir/docs/a.md"), "l1\nl2\nl3\n").unwrap();
+    fs::write(base.join("tools/find.py"), "#\n").unwrap();
+    let mut f = holding(&[typed(T, "p1")]);
+    let d = base.to_str().unwrap();
+    let seen = format!("{d}/request-hook/seen.json");
+    f.env = vec![
+        ("AP_CORPUS_DIR".into(), d.into()),
+        ("AP_REQUEST_SEEN_FILE".into(), seen),
+    ];
+    let sh = |c: &str| json!({"hook_event_name":"PreToolUse","session_id":"s","tool_name":"Bash","tool_input":{"command":c}});
+    let mcp = |b: &str| json!({"hookEventName":"PreToolUse","conversationId":"c","toolCall":{"name":"ont_action_apply","args":{"action_type":"record_decision","parameters":{"basis":b}}}});
+    let go = |f: &mut F, q: Value| hook(f, None, &q);
+    let ok0 = Some("{}".to_owned());
+    assert_eq!(go(&mut f, sh("git commit -m 'record_decision'")), None);
+    let d = go(&mut f, sh("ont action apply <<< '{\"action_type\":\"record_decision\",\"parameters\":{\"basis\":\"guess\"}}'")).unwrap();
+    assert!(d.contains("\"permissionDecision\":\"deny\"") && d.contains("palantir/"));
+    let deny = |f: &mut F, b: &str, w: &str| {
+        let r = hook(f, None, &mcp(b)).unwrap();
+        assert!(r.contains("\"decision\":\"deny\"") && r.contains(w), "{r}");
+    };
+    deny(&mut f, "palantir/docs/a.md:1-9", "exceeds 3");
+    deny(&mut f, "palantir/docs/no.md:1", "does not exist");
+    deny(&mut f, "corpus silent: --hybrid", "non-flag");
+    assert!(f.calls.is_empty());
+    assert_eq!(go(&mut f, mcp("palantir/docs/a.md:1-2")), ok0);
+    let pay = br#"{"action_type":"record_decision","parameters":{"basis":"palantir/docs/a.md:2"}}"#;
+    f.files.insert("/tmp/d.json".into(), pay.to_vec());
+    assert_eq!(go(&mut f, sh("ont action apply < /tmp/d.json")), None);
+    let hs = "palantir/docs/a.md:1-2 · h1\npalantir/docs/a.md:2-3 · h2\npalantir/docs/a.md:3-3 · h3\npalantir/docs/a.md:1-1 · x\n";
+    f.find_out = Some((true, hs.into()));
+    let hd = go(&mut f, mcp("corpus silent: action hook")).unwrap();
+    assert!(hd.contains("h1") && hd.contains("h3") && !hd.contains("· x"));
+    assert_eq!(go(&mut f, mcp("corpus silent: action hook")), ok0);
+    assert_eq!(f.calls.len(), 1);
+    f.find_out = Some((false, String::new()));
+    assert_eq!(go(&mut f, mcp("corpus silent: absent")), ok0);
+    let rule = json!({"object_type":"principle","status":"current","order_key":"00.01","statement":"Start at the corpus."});
+    f.objects.insert("p-ground".into(), rule);
+    let step = |f: &mut F, p: &str, dt: u64, tok: u64, want: bool| {
+        f.wall += std::time::Duration::from_secs(dt);
+        if tok > 0 {
+            let l = json!({"type":"assistant","message":{"usage":{"input_tokens":tok}}});
+            f.files
+                .entry(hooked())
+                .or_default()
+                .extend(format!("{l}\n").bytes());
+        }
+        let out = hook(f, None, &submitted(p)).unwrap();
+        assert_eq!(out.contains("00.01 p-ground:"), want, "{out}");
+        assert!(!want || out.split_once(" | ").unwrap().1.len() <= 600);
+    };
+    step(&mut f, "p1", 0, 0, false);
+    step(&mut f, "p2", 1800, 20_000, false);
+    step(&mut f, "p3", 6000, 0, true);
+    step(&mut f, "p4", 10, 0, false);
+    step(&mut f, "p5", 10, 105_000, true);
+    step(&mut f, "p6", 10, 0, false);
+    let st = json!({"hookEventName":"SessionStart","conversationId":"c-ss","cwd":"/w/work/one"});
+    let s1 = go(&mut f, st.clone()).unwrap();
+    f.fail_fn = true;
+    let s2 = go(&mut f, st).unwrap();
+    assert!(s1.contains("first rules:\\n00.01 p-ground:"));
+    assert!(s2.contains("The first rules and holds could not be read:"));
+    let _ = fs::remove_dir_all(&base);
 }

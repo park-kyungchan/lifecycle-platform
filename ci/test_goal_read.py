@@ -233,6 +233,8 @@ class GoalReadTest(unittest.TestCase):
                 "due": 5,
                 "failed": 3,
                 "failed_with_successor": 1,
+                "in_window": 4,
+                "in_window_with_corpus": 0,
                 "judged": 5,
                 "judged_late": 1,
                 "judged_untimed": 1,
@@ -242,6 +244,15 @@ class GoalReadTest(unittest.TestCase):
         )
         self.assertIn("FROM work.object_decision d", logged["sql"])
         self.assertIn("translate(coalesce(d.basis, ''), E'\\r\\n|', '   ')", logged["sql"])
+
+    def test_decisions_in_window_corpus_citations(self):
+        items = [("old", "2026-12-14T23:59:59Z", "palantir/docs/a.md:1-2"), ("w1", "2026-12-15T00:00:00Z", "palantir/talks/devcon7/t.md:97-105"),
+                 ("w2", "2026-12-21T10:00:00Z", "local palantir/docs/b.md:20"), ("w3", "2026-12-21T11:00:00Z", "corpus silent: foo"), ("end", "2026-12-22T00:00:00Z", "palantir/docs/a.md:1")]
+        rows = "landings|1\n" + "\n".join(f"decision|{k}|{t}||0|||x|{c}" for k, t, c in items) + "\ndone\n"
+        proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        dec = json.loads(proc.stdout)["decisions"]
+        self.assertEqual((dec["in_window"], dec["in_window_with_corpus"]), (3, 2))
 
     def test_zero_landings_and_empty_store_no_division_error(self):
         proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows="landings|0\ndone\n")

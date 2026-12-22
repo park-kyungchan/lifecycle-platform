@@ -156,7 +156,7 @@ import stat
 import sys
 import tempfile
 
-MANAGED_CLAUDE_EVENTS = ("UserPromptSubmit", "Stop", "SessionStart")
+MANAGED_CLAUDE_EVENTS = ("UserPromptSubmit", "PreToolUse", "Stop", "SessionStart")
 
 # Preserve exact existing request-hook ownership regex from scripts/install-content.sh:126 (W11-R4-S6).
 AP_REQ_RE = re.compile(r"(?:^|[\s/])ap\s+request(?:$|\s|\|\||&&|;)")
@@ -181,7 +181,7 @@ SESSION_START_MANAGED_RE = re.compile(
 
 
 def is_managed_claude_hook(event: str, cmd: str) -> bool:
-    if event in ("UserPromptSubmit", "Stop"):
+    if event in ("UserPromptSubmit", "PreToolUse", "Stop"):
         return bool(AP_REQ_RE.search(cmd))
     if event == "SessionStart":
         return bool(SESSION_START_MANAGED_RE.match(cmd))

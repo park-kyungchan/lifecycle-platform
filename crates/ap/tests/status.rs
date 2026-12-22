@@ -6888,17 +6888,15 @@ fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
         "rest exceeded 2048: {}",
         bytes_of(rest_part)
     );
-    assert_eq!(rules_part[0], "first rules:");
-    let shown_rules = &rules_part[1..rules_part.len() - 1];
+    let miss = "rules not shown: p-rule-04, p-rule-05, p-rule-06";
+    assert_eq!(rules_part[0], miss);
+    assert_eq!(rules_part[1], "first rules:");
+    let shown_rules = &rules_part[2..];
     assert_eq!(shown_rules.len(), 3, "{rules_part:#?}");
     for (idx, line) in shown_rules.iter().enumerate() {
         let n = idx + 1;
         assert_eq!(line, &format!("00.{n:02} p-rule-{n:02}: {body}"));
     }
-    assert_eq!(
-        rules_part.last().unwrap(),
-        "rules not shown: p-rule-04, p-rule-05, p-rule-06"
-    );
 
     // Even an extreme set whose key names alone exceed 3,072 bytes stays within 3,072 bytes.
     let mut extreme = F::empty();
@@ -6924,7 +6922,15 @@ fn r64_oversize_first_rules_stay_under_three_kilobytes_and_name_missing_keys() {
         "extreme rules exceeded 3072: {}",
         bytes_of(erules)
     );
-    let last = erules.last().unwrap();
-    assert!(last.starts_with("rules not shown: "), "{last}");
-    assert!(last.ends_with("more)"), "{last}");
+    assert!(erules[0].starts_with("rules not shown: ") && erules[0].ends_with("more)"));
+    assert_eq!(erules[1], "first rules:");
+    let r1 = ap::status::rules_reminder(&mut f, None).unwrap().unwrap();
+    let r2 = ap::status::rules_reminder(&mut extreme, None)
+        .unwrap()
+        .unwrap();
+    assert!(
+        r1.len() <= 600 && r1.contains("00.01 p-rule-01:") && !r1.contains('\n'),
+        "{r1}"
+    );
+    assert!(r2.len() <= 600 && r2.ends_with("more)"), "{r2}");
 }
