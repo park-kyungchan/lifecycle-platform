@@ -137,6 +137,10 @@ The `ap` installed before this merge sends no role and puts no roles file, and t
 
 The undo: the schema is not lowered (deliver.md R40). A role refused for want of the file (`role_not_admitted`, `roles_file_absent`) comes back when the file is put back: point 2 again.
 
+## A train landing
+
+A commit that the merge train landed was built by its own hosted run, and delivery installs those binaries instead of compiling (`specs/ap/deliver.md` R87 to R89). `last.json` says so in the member `release`: `source` is `train`, or `build` with the reason in `why`. To turn it off, land a change that sets `deliver.train_release` to `false` in `host/etc/agent-platform/policy.json`: this host builds that commit and every later one itself. The refusal `release_differs` installs nothing and opens an urgent finding: read the run and the artifact that `detail` names before anything else.
+
 ## An engine change
 
 The engine is built, checked and delivered from `engine/` of the same commit as everything else (`specs/ap/deliver.md` R66 to R70, `specs/ap/check.md` R25, R26); it is the one rule, and no other file of a tree names an engine (a file of the retired pin that an older commit still holds is not read). The engine's identity is the Git tree id of `engine/` at the commit, which its `--version` prints as `ont <version> <id>` (`engine/crates/ont/build.rs`: `ONT_TREE_ID`, else Git at the top level when `engine/` is unmodified, else `unknown`). A merge that does not touch `engine/` keeps the id, so nothing is rebuilt.

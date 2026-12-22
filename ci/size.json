@@ -1,15 +1,15 @@
 {
-  "reason": "ap explain (~700 lines, specs/ap/explain.md) and the ap status front door with unit/omission accounting (R63-R65), replacing ap status --term and the directory brief.",
+  "reason": "ap explain and the short first answer of ap status (969) replace ap status --term and the directory brief; delivery takes the release that a train's run built and checks it (970); before that, 954 and 966 landed after the first record.",
   "source": {
-    "crates/ap": 93168,
-    "engine": 55063,
-    "ci": 3915,
-    "scripts": 25751
+    "crates/ap": 93713,
+    "engine": 55087,
+    "ci": 3959,
+    "scripts": 25851
   },
   "tests": {
-    "crates/ap": 161439,
-    "engine": 67089,
-    "ci": 37292,
-    "scripts": 7615
+    "crates/ap": 162326,
+    "engine": 67130,
+    "ci": 37229,
+    "scripts": 7772
   }
 }

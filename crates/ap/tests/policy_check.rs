@@ -1044,6 +1044,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "{answer}"
     );
     let p: Value = serde_json::from_slice(bytes).unwrap();
+    // The host installs what the train's run built (`specs/ap/deliver.md` R87).
+    assert!(ap::policy::train_release(&p).unwrap());
     // The Lead's preference: agy gemini-helium-high first (AI Ultra x20), then claude opus.
     let lead = ap::policy::scheduling(&p).unwrap().unwrap();
     let pair = |c: &str, m: &str| (c.to_owned(), m.to_owned());
@@ -1536,6 +1538,27 @@ fn r12_merge_member_is_validated_by_the_reader_merge_last() {
             detail.as_str().unwrap().starts_with(prefix),
             "{bad}: {detail}"
         );
+    }
+
+    // The switch of delivery (`specs/ap/deliver.md` R87) is validated with it; without the member it is off.
+    let on = |p: &Value| ap::policy::train_release(p).ok();
+    assert_eq!(on(&json!({"deliver": {"train_release": true}})), Some(true));
+    for off in [
+        json!({}),
+        json!({"deliver": {}}),
+        json!({"deliver": {"train_release": false}}),
+    ] {
+        assert_eq!(on(&off), Some(false), "{off}");
+    }
+    for bad in [
+        json!(true),
+        json!({"other": true}),
+        json!({"train_release": "true"}),
+    ] {
+        let mut p = host();
+        p["deliver"] = bad.clone();
+        let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!((reader, on(&p)), (Some("merge"), None), "{bad}");
     }
 
     // `merge` runs after `measure`: a fault in both is refused by `measure`.

@@ -135,15 +135,25 @@ pub(crate) fn call_gh(
     input: &Value,
     ms: u64,
 ) -> Answer {
-    let mapped = repository.and_then(|repo| {
-        policy
-            .pointer("/units/github/stage_tokens")
-            .and_then(Value::as_object)
-            .and_then(|m| crate::unit::object::member_of(m, repo))
-            .map(|(_, v)| v)
-    });
-    let Some(entry) = mapped else {
-        return s.call_env("gh", args, input, ms, &[]);
+    match repository.map_or(Ok(None), |repo| stage_token(s, policy, repo))? {
+        Some(token) => s.call_env("gh", args, input, ms, &[("GH_TOKEN", &token)]),
+        None => s.call_env("gh", args, input, ms, &[]),
+    }
+}
+
+/// The token that `units.github.stage_tokens` names for `repository`: none when it names none, and
+/// `stage_token_unreadable` when its file cannot be read or holds another form.
+pub(crate) fn stage_token(
+    s: &impl System,
+    policy: &Value,
+    repository: &str,
+) -> Result<Option<String>, Failure> {
+    let mapped = policy
+        .pointer("/units/github/stage_tokens")
+        .and_then(Value::as_object)
+        .and_then(|m| crate::unit::object::member_of(m, repository));
+    let Some((_, entry)) = mapped else {
+        return Ok(None);
     };
     let unreadable = |reason: &str| {
         Err(fail(
@@ -169,8 +179,7 @@ pub(crate) fn call_gh(
     if !ok {
         return unreadable("form");
     }
-    let token = String::from_utf8_lossy(text).into_owned();
-    s.call_env("gh", args, input, ms, &[("GH_TOKEN", &token)])
+    Ok(Some(String::from_utf8_lossy(text).into_owned()))
 }
 
 /// Calls `gh` using the host's `gh` login config directory without depending on `$HOME` and
