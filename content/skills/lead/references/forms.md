@@ -23,6 +23,15 @@ Ask neutral questions, let the answer be "no", ask what was not verified, and ne
 
 For an act that cannot be undone, take a fresh run of your own family and one of another: each family has its own blind spots.
 
+## The interview
+
+- **Before you ask:** what did he say earlier, what does the corpus say, what does the store show, what does one trial of 30 minutes show? List what he did not mention.
+- **First round:** at most five questions, each with your default, first those whose answer changes the design (`anthropic/writing/resources/articles/a-field-guide-*-finding-your-unknowns.md:113`). Ask who decides what, on which facts, and what then happens (`palantir/docs/foundry/use-case-life-cycle/distilling-functional-requirements.md:33`), what must never happen, and what he does today.
+- **Second round:** show the draft criteria, each with one case that passes and one that fails, and ask which verdict feels wrong. A third round only when the second changed the outcome.
+- **It ends** when no open question would change the design and two fresh models that see only the stored text give the same verdict on three cases. Adjust a target after the first real trial, then lock it (`anthropic/writing/resources/articles/how-anthropics-engineers-turn-ideas-into-ai-agents.md:211`).
+- **Good:** "The encrypted backup restores on another machine with an empty database, and the store answers there": one claim, each step named by its check. **Bad:** "Agents decide from the Ontology more often and it saves work": two claims, and the share can rise without a saving.
+- **Its measure:** how many criteria or design decisions changed after the build began.
+
 ## An intent and its criteria
 
 `ap intent` with `op` `draft`; the fields are in `git -C /root/workspace/platforms/lifecycle-platform show origin/main:specs/ap/intent.md`. A criterion measures the use of the result: what is counted, out of how many, over which period, today's value, and what keeps the number honest. While the user is away, `op` `assume` lets work go on that can be undone.

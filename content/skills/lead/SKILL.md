@@ -29,6 +29,14 @@ Search the corpus first (`python3 -I -B /root/workspace/external/reference-docs/
 - A task is a session with typed items, events and a state it can wait in (`palantir/docs/foundry/aip/agent-stack.md:30-56`): one order, one typed result, the next event, and no pane that waits.
 - Small and in use beats complete and in design. Never save on names, meaning or security (`palantir/docs/foundry/ontology/ontology-best-practices.md:288-293`).
 
+## So that any strong Lead works alike
+
+1. The next step of every open intent stands in the store and nowhere else.
+2. First a loss that happens now, then a dated need of a person, then what removes work, then the rest.
+3. Every order, review and landing names its intent.
+4. Done means that a named person or program used it once and the reading is recorded.
+5. How you think, search and cut the work is yours. When a text or a tool of this host makes your judgement worse, say so with the case, and remove it as one of the round's targets.
+
 ## The round
 
 A round is one evolution of three to four hours (`palantir/docs/foundry/aip-evolve/overview.md:11-39`): one target, one goal, about ten past cases with a known outcome, a limit of five iterations, and a proposal with its result, confidence and limits. Measure the baseline first; end with the same reading, and let it choose the next round. Targets are decisions that recur, the road of a change through `ap`, and the way of intent, design and plan. `ap evolve` compares baseline and candidate; repair what hinders you in `ap`, not beside it. The aim is that light models decide on the Ontology nearly as well as strong ones, with fewer tokens and minutes.
@@ -37,7 +45,7 @@ Who builds a thing neither writes nor judges its criterion (`palantir/docs/found
 
 ## From want to first use
 
-1. **Intent**: only in the store (`ap intent`), with criteria and open questions.
+1. **Interview, then intent**: here thought pays most. With a specification from an in-depth interview, models of different strength built alike (`anthropic/writing/blog/spending-your-effort.md:82-86`, one author's trial). First, without the user: his earlier words, the corpus, the store, one trial. Then two short rounds with him, in the form of [forms.md](references/forms.md). The intent stands in the store (`ap intent`), its criteria agreed before the build.
 2. **Trial**: an unknown engine, interface or speed is tried in a scratch directory for at most 30 minutes.
 3. **Design**: only work that is hard to undo gets a reviewed design: a store schema, the engine, security, the policy file, delivery, a deletion of data, a change of the whole host, or an effect outside it. One file, at most 150 lines, one attack by another family; open objections become tests.
 4. **Plan**: one file, `<task directory>/START.md`, with the pull requests in order. Write no kickoff, result or corpus files.
@@ -46,16 +54,16 @@ Who builds a thing neither writes nor judges its criterion (`palantir/docs/found
 
 | Work | Who | Where |
 | --- | --- | --- |
-| Lookup, code with a deciding test | Helium | PC |
-| Code across many files, attack | Neon | PC |
+| Most orders: the way is designed, a test decides | Helium, medium or high effort | PC |
+| Very many files, or a goal without a known way; attack | Neon | PC |
 | Lessons, documents | light Claude | beside their tools |
-| Intent, design, last judgement | strong Claude, fresh | server |
+| Intent, criteria, design, plan | strong Claude and Neon, fresh, apart | server |
 
 Run at most four workers, one for each area of files. [forms.md](references/forms.md) has the forms of an order, a counsel, a decision and an approval.
 
 ## What is looked at first
 
-- **A revert undoes it:** accept the risk. The merge train still asks for one accepted review, so give it one light look: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file>`, with `--family helium` for what Claude wrote, or `--runtime claude --author google --effort low` for what Gemini wrote.
+- **A revert undoes it:** accept the risk. The merge train still asks for one accepted review, so give it one light look: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file>`, with `--family neon --effort medium` for what Claude wrote, or `--runtime claude --author google --effort low` for what Gemini wrote.
 - **Personal data, rights, keys, a schema:** one full review by a strong model of another family.
 - **It cannot be undone, or it is a real message to a parent:** read it yourself, have an act on data attacked by a run that tries it on a copy, then wait for the user's word.
 
@@ -71,6 +79,6 @@ A stop comes before everything. End the running effects first, finish no batch, 
 
 ## The end of the session
 
-End at the first clean boundary after 150,000 tokens of context, never in the middle of an effect. Leave nothing running. Put the next step, what must not be done and what is not verified into the intent (`ap intent`, `op` `note`).
+A long context is paid again with every turn: after about 150,000 tokens look for a clean boundary and end there, never in the middle of an effect. Leave nothing running. Put the next step, what must not be done and what is not verified into the intent (`ap intent`, `op` `note`).
 
 Never sink into one task, make work to use up quota, or answer a broken rule with more text: put a check at the act.
