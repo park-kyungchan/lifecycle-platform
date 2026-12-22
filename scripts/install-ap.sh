@@ -396,40 +396,9 @@ apply_sysusers() {
   check_sysusers_entries post "$entries"
 }
 
-# The accounts and the directories of a commit's deploy/, applied by every install, with or without a build.
-apply_accounts() {
-  local tree="$1"
-  apply_sysusers "$tree/deploy/sysusers.d/agent-platform.conf"
-  local tmpfiles_src="$tree/deploy/tmpfiles.d/agent-platform-runs.conf"
-  if [[ -f "$tmpfiles_src" && ! -L "$tmpfiles_src" ]]; then
-    local tmpfiles_dest="${SYSUSERS_ROOT}/etc/tmpfiles.d/agent-platform-runs.conf"
-    install -d -m 0755 -- "$(dirname -- "$tmpfiles_dest")" || refuse "tmpfiles_install_failed" "$LINENO"
-    install -m 0644 -- "$tmpfiles_src" "$tmpfiles_dest" || refuse "tmpfiles_install_failed" "$LINENO"
-    if command -v systemd-tmpfiles >/dev/null 2>&1; then
-      if [[ -n "$SYSUSERS_ROOT" ]]; then
-        systemd-tmpfiles --root="$SYSUSERS_ROOT" --create /etc/tmpfiles.d/agent-platform-runs.conf || refuse "tmpfiles_failed" "$LINENO"
-      else
-        systemd-tmpfiles --create /etc/tmpfiles.d/agent-platform-runs.conf || refuse "tmpfiles_failed" "$LINENO"
-      fi
-    fi
-  fi
-}
-
-# What a line of `ap --version` names: the commit of the build's tree, or its source key.
-version_name() {
+version_commit() {
   local line="$1"
   printf '%s\n' "$line" | awk '{print $3}'
-}
-
-# The source key of a commit (specs/ap/deliver.md R87): the SHA-256 of the lines `git ls-tree` prints for the
-# paths the commit's own crates/ap/source-inputs lists. Prints nothing for a commit without that list.
-source_key() {
-  local commit="$1"
-  local listed=""
-  listed="$(git -C "$REPO_ROOT" show "$commit:crates/ap/source-inputs" 2>/dev/null)" || return 0
-  local -a inputs=()
-  mapfile -t inputs <<<"$listed"
-  git -C "$REPO_ROOT" ls-tree "$commit" -- "${inputs[@]}" | sha256sum | awk '{print $1}'
 }
 
 do_check() {
@@ -456,11 +425,11 @@ do_check() {
     origin_main="unknown"
   fi
   printf '%s\n' "$origin_main"
-  local installed_name=""
+  local installed_commit=""
   if [[ "$version_line" != "no_version_output" ]]; then
-    installed_name="$(version_name "$version_line")"
+    installed_commit="$(version_commit "$version_line")"
   fi
-  if [[ -n "$installed_name" && ( "$installed_name" == "$origin_main" || "$installed_name" == "$(source_key "$origin_main")" ) ]]; then
+  if [[ -n "$installed_commit" && "$installed_commit" == "$origin_main" ]]; then
     printf '%s\n' "equal"
   else
     printf '%s\n' "differs"
@@ -468,16 +437,11 @@ do_check() {
   exit 0
 }
 
-# install <commit> [<source key>]. With the key of the commit the build is named by it, and an installed `ap` that
-# already names it is not built again. Without a key the build names the commit: the form of a repair by hand, and
-# of a delivery older than the key, which reads its pair by the commit.
 do_install() {
-  if [[ $# -ne 1 && $# -ne 2 ]]; then
+  if [[ $# -ne 1 ]]; then
     refuse "install_requires_expected_commit" "$LINENO"
   fi
   local expected="$1"
-  local key="${2:-}"
-  local name="${key:-$expected}"
   if [[ ! "$expected" =~ ^[0-9a-f]{40}$ ]]; then
     refuse "invalid_expected_commit" "$LINENO"
   fi
@@ -508,9 +472,6 @@ do_install() {
   if [[ "$expected" != "$origin_main" ]]; then
     refuse "expected_not_origin_main" "$LINENO"
   fi
-  if [[ $# -eq 2 && ( -z "$key" || "$key" != "$(source_key "$expected")" ) ]]; then
-    refuse "source_key_differs" "$LINENO"
-  fi
   trap cleanup_worktree EXIT
   if ! WORKTREE_DIR="$(mktemp -d -- "$BUILD_BASE/ap.XXXXXXXXXX")"; then
     WORKTREE_DIR=""
@@ -524,15 +485,8 @@ do_install() {
   if [[ "$target_norm" == "$work_norm" || "$target_norm" == "$work_norm"/* ]]; then
     refuse "cargo_target_dir_inside_repo" "$LINENO"
   fi
-  if [[ -n "$key" && "$(version_name "$("$INSTALLED" --version 2>/dev/null || true)")" == "$key" ]]; then
-    apply_accounts "$WORKTREE_DIR"
-    trap - EXIT
-    cleanup_worktree
-    WORKTREE_DIR=""
-    return 0
-  fi
   rm -f "$target_norm/release/ap"
-  if ! (cd "$WORKTREE_DIR" && flock "$LOCK_FILE" env AP_SOURCE_KEY="$key" CARGO_TARGET_DIR="$target_norm" CARGO_BUILD_JOBS=2 cargo build --release -p ap --locked); then
+  if ! (cd "$WORKTREE_DIR" && flock "$LOCK_FILE" env CARGO_TARGET_DIR="$target_norm" CARGO_BUILD_JOBS=2 cargo build --release -p ap --locked); then
     refuse "build_failed" "$LINENO"
   fi
   local built="$target_norm/release/ap"
@@ -586,12 +540,27 @@ do_install() {
   local staged_version=""
   staged_version="$("$tmp" --version 2>/dev/null || true)"
   staged_version="${staged_version%%$'\n'*}"
-  if [[ "$(version_name "$staged_version")" != "$name" ]]; then
+  local staged_commit=""
+  staged_commit="$(version_commit "$staged_version")"
+  if [[ "$staged_commit" != "$expected" ]]; then
     rm -f "$tmp"
     STAGED_TMP=""
     refuse "staged_version_mismatch" "$LINENO"
   fi
-  apply_accounts "$WORKTREE_DIR"
+  apply_sysusers "$WORKTREE_DIR/deploy/sysusers.d/agent-platform.conf"
+  local tmpfiles_src="$WORKTREE_DIR/deploy/tmpfiles.d/agent-platform-runs.conf"
+  if [[ -f "$tmpfiles_src" && ! -L "$tmpfiles_src" ]]; then
+    local tmpfiles_dest="${SYSUSERS_ROOT}/etc/tmpfiles.d/agent-platform-runs.conf"
+    install -d -m 0755 -- "$(dirname -- "$tmpfiles_dest")" || refuse "tmpfiles_install_failed" "$LINENO"
+    install -m 0644 -- "$tmpfiles_src" "$tmpfiles_dest" || refuse "tmpfiles_install_failed" "$LINENO"
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+      if [[ -n "$SYSUSERS_ROOT" ]]; then
+        systemd-tmpfiles --root="$SYSUSERS_ROOT" --create /etc/tmpfiles.d/agent-platform-runs.conf || refuse "tmpfiles_failed" "$LINENO"
+      else
+        systemd-tmpfiles --create /etc/tmpfiles.d/agent-platform-runs.conf || refuse "tmpfiles_failed" "$LINENO"
+      fi
+    fi
+  fi
   if ! fsync_path "$tmp"; then
     rm -f "$tmp"
     STAGED_TMP=""
@@ -609,7 +578,9 @@ do_install() {
   local new_version=""
   new_version="$("$INSTALLED" --version 2>/dev/null || true)"
   new_version="${new_version%%$'\n'*}"
-  if [[ "$(version_name "$new_version")" != "$name" ]]; then
+  local new_commit=""
+  new_commit="$(version_commit "$new_version")"
+  if [[ "$new_commit" != "$expected" ]]; then
     if [[ "$had_previous" -eq 1 && -n "$backup" && -f "$backup" ]]; then
       local restored=0
       local restore_tmp=""

@@ -223,23 +223,6 @@ class Queue(unittest.TestCase):
         self.assertFalse(self.state.exists())
         self.assertEqual(self.calls(), [])
 
-    def test_source_key_reads_the_delivered_commit(self):
-        # A delivered `ap` names its source key: K is then in the deploy state beside the clone.
-        self.version = "ap 0.1.0 " + "5" * 64
-        state = self.clone.parent / "deploy-state.json"
-        other = "0" * 40
-        for text in [None, "{bad", "[]", json.dumps({"state": "committed", "from_commit": self.k}),
-                     json.dumps({"state": "committed", "from_commit": self.k, "target_commit": other}),
-                     json.dumps({"state": "staging", "from_commit": other, "target_commit": self.k})]:
-            with self.subTest(state=text):
-                if text is not None:
-                    state.write_text(text)
-                v, code = self.run_queue("--pass", "nightly", "--model", "claude-sonnet-5-5")
-                self.assertEqual((v, code), ({"status": "not_installed"}, 3))
-        state.write_text(json.dumps({"state": "committed", "from_commit": other, "target_commit": self.k}))
-        v, code = self.run_queue("--pass", "nightly", "--model", "claude-sonnet-5-5")
-        self.assertEqual((code, v["commit"]), (0, self.k), v)
-
     def test_programs_of_the_installed_commit(self):
         # A working tree changed after K is not run: the programs are those of K, copied into the pass directory.
         build = self.clone / "evals" / "batch" / "drift" / "build"

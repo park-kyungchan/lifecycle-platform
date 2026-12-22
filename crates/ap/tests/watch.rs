@@ -5412,36 +5412,10 @@ fn r28_unit_files_of_the_installed_commit_are_compared() {
 // spec: specs/ap/watch.md#R28
 // spec: specs/ap/watch.md#R34
 #[test]
-fn r28_a_source_key_reads_the_commit_of_the_deploy_state() {
-    let other = "9".repeat(40);
-    for (state, from, target) in [
-        ("committed", other.clone(), installed()),
-        ("staging", installed(), other.clone()),
-        ("rolled_back", installed(), other),
-    ] {
-        let mut f = F::quiet();
-        f.ap_version = ok(&format!("ap 0.1.0 {}\n", "5".repeat(64)));
-        let ds = json!({"state": state, "from_commit": from, "target_commit": target});
-        f.files.insert(
-            "/var/lib/agent-platform/deliver/deploy-state.json".into(),
-            ds.to_string().into(),
-        );
-        let v = f.pass();
-        assert_eq!(drift_state(&v), "ok", "{state}: {v}");
-        assert!(opened(&v).is_empty(), "{state}: {v}");
-    }
-}
-
-// spec: specs/ap/watch.md#R28
-// spec: specs/ap/watch.md#R34
-#[test]
 fn r28_each_cause_of_unreadable() {
     type Setup = fn(&mut F);
-    let causes: [(&str, Setup); 7] = [
+    let causes: [(&str, Setup); 6] = [
         ("no commit", |f| f.ap_version = ok("ap 0.1.0 unknown\n")),
-        ("a source key without a deploy state", |f| {
-            f.ap_version = ok(&format!("ap 0.1.0 {}\n", "5".repeat(64)))
-        }),
         ("no version", |f| f.ap_version = failed("")),
         ("two words", |f| {
             f.ap_version = ok(&format!("ap {}\n", installed()))

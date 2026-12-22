@@ -558,7 +558,6 @@ fi
 if [ "$mode" != test ]; then
   [ "$mode" = lint ] || cargo fmt --all -- --check
   CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked
-  bash ci/check-source-inputs.sh
 fi
 if [ "$mode" = lint ]; then say_skips; echo "check: ok (lint)"; exit 0; fi
 # The review tests need a private root that this check creates and removes.

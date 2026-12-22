@@ -8,7 +8,7 @@
 # installer variable, AP_DELIVER_LOCK and AP_UNIT_DIR. It never calls the host's systemctl: a `systemctl`
 # shim first on PATH records its arguments and answers `enabled` to is-enabled. The origin's install-content.sh is
 # this repository's file unchanged; its install-ap.sh differs only in the build lock's path; a `cargo`
-# shim writes a file that answers --version with the source key it is given, else the commit it is built from. Every call reads the engine:
+# shim writes a file that answers --version with the commit it is built from. Every call reads the engine:
 # the origin holds engine/, whose `scripts/install-ont.sh` is a fake (the real script's verbs: `install <T>`
 # makes the engine file answer --version with the Git tree id of engine/ at T, `rollback` puts the kept file
 # back), and the engine file, a wrapper of the scratch store under ONT_INSTALL_BIN_DIR, answers the tree id of
@@ -23,10 +23,7 @@
 # request an `etc` that names the origin itself: a merge adds host/ (the walk's installer at
 # host/scripts/install-etc.sh, the policy at host/etc/agent-platform/policy.json), and the step runs that installer
 # from the pair's clone, which has no remote, at T, with F read from <state>/etc.tip.
-# Pass n adds crates/ap/source-inputs: the next build is named by the source key, a merge that changes no listed path
-# is installed and rolled back without cargo while the build lock is held, and a merge that removes the list again
-# (the undo) is built under its commit.
-# One line `walk pass=<a..n> k=<k> pair=<commit or neither> outcome=<outcome>` per case, then
+# One line `walk pass=<a..m> k=<k> pair=<commit or neither> outcome=<outcome>` per case, then
 # `deliver-walk: ok`. Under CI=true it is skipped: the engine there has no object for the target's key.
 # Under AP_CHECK_HOST=pc it is skipped too (`deliver-walk: skipped (pc)`): the walk needs this host's engine
 # store and the installed `ap`, which the local PC lacks. AP_CHECK_HOST is `ap check`'s marker of a command
@@ -79,8 +76,7 @@ cat > "$W/bin/cargo" <<'EOF'
 #!/bin/sh
 [ -e "$WALK/slow" ] && { : > "$WALK/building"; while [ ! -e "$WALK/release" ]; do sleep 0.2; done; }
 sleep 1
-c=${AP_SOURCE_KEY:-$(git rev-parse HEAD)} || exit 1
-echo "$c" >> "$WALK/builds"
+c=$(git rev-parse HEAD) || exit 1
 mkdir -p "$CARGO_TARGET_DIR/release"
 printf '#!/bin/sh\necho "ap 0.1.0 %s"\n' "$c" > "$CARGO_TARGET_DIR/release/ap"
 chmod 0755 "$CARGO_TARGET_DIR/release/ap"
@@ -197,8 +193,6 @@ merge() {
   [ ! -e "$W/next-migrate" ] || install -m 0755 "$W/next-migrate" "$O/ontology/migrate"
   [ ! -e "$W/next-timer" ] || cp "$W/next-timer" "$O/deploy/walk.timer"
   [ ! -e "$W/next-service" ] || cp "$W/next-service" "$O/deploy/walk.service"
-  [ ! -e "$W/next-inputs" ] || { mkdir -p "$O/crates/ap/src"; cp "$W/next-inputs" "$O/crates/ap/source-inputs"; echo "$n" > "$O/crates/ap/src/main.rs"; }
-  [ ! -e "$W/no-inputs" ] || rm -r "$O/crates"
   [ ! -d "$W/next-host" ] || { rm -rf "$O/host"; cp -R "$W/next-host" "$O/host"; }
   git -C "$O" add -A && git -C "$O" commit -q -m "change $n"
   local head; head=$(git -C "$O" rev-parse HEAD)
@@ -241,11 +235,9 @@ CLONE=$W/state/origin
 # The subshell reports a killed call on its own stderr, which is discarded.
 call() { RC=$( (setsid -w "$AP" deliver < "$W/$1.json" > "$W/out.json" 2> "$W/err"; echo $?) 2> /dev/null); }
 member() { python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); v = eval(sys.argv[2], {"r": r}); print("null" if v is None else v)' "$W/out.json" "$1"; }
-# The commit the pair is at: the one `ap --version` names, or for a source key the one of the deploy state, when the
-# tree passes its manifest.
+# The commit the pair is at: the one `ap --version` names, when the tree passes its manifest.
 pair() {
   local c; c=$("$AP_INSTALL_DIR/ap" --version 2>/dev/null | awk '{print $3}') || true
-  [ "${#c}" != 64 ] || c=$(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["target_commit" if d["state"] == "committed" else "from_commit"])' "$W/state/deploy-state.json")
   if [ -n "$c" ] && git -C "$O" show "$c:content/SHA256SUMS" > "$W/sums" 2>/dev/null &&
      (cd "$AP_CONTENT_DST" && sha256sum -c --quiet "$W/sums" > /dev/null 2>&1); then echo "$c"; else echo neither; fi
 }
@@ -667,35 +659,6 @@ call own
   [ "$(member '(r["etc"]["result"], r["etc"]["from"], r["etc"]["tip"])')" = "('same', '$M', '$M')" ] &&
   [ "$(etc_rows)" = "[('etc-check', 0, None)]" ] || fail "pass m: the call after the install (exit $RC)"
 line m 1 "$(pair)" "$(member 'r["etc"]["result"]')"
-
-# spec: specs/ap/deliver.md#R87
-# spec: specs/ap/deliver.md#R88
-# spec: specs/ap/deliver.md#R89
-# (n) The source key.
-printf 'crates/ap/src\nengine\n' > "$W/next-inputs"
-M=$(merge); rm "$W/next-inputs"
-KEY=$(git -C "$O" ls-tree "$M" -- crates/ap/src engine | sha256sum | cut -d' ' -f1)
-call lead
-[ "$RC" = 0 ] && [ "$(member 'r["end"]')" = installed ] && [ "$(pair)" = "$M" ] &&
-  [ "$("$AP_INSTALL_DIR/ap" --version)" = "ap 0.1.0 $KEY" ] && [ "$(tail -n 1 "$W/builds")" = "$KEY" ] || fail "pass n: the build under the key (exit $RC)"
-line n 0 "$(pair)" "$(member 'r["outcome"]')"
-BUILDS=$(wc -l < "$W/builds"); FILE=$(sha256sum "$AP_INSTALL_DIR/ap"); FIRST=$M
-M=$(merge)
-exec 7> "$W/build.lock"; flock 7
-call lead
-[ "$RC" = 0 ] && [ "$(member 'r["end"]')" = installed ] && [ "$(pair)" = "$M" ] && [ "$(wc -l < "$W/builds")" = "$BUILDS" ] &&
-  [ "$(sha256sum "$AP_INSTALL_DIR/ap")" = "$FILE" ] || fail "pass n: an unchanged source (exit $RC)"
-line n 1 "$(pair)" "$(member 'r["outcome"]')"
-call rollback
-[ "$RC" = 0 ] && [ "$(member 'r["end"]')" = installed ] && [ "$(pair)" = "$FIRST" ] && [ "$(wc -l < "$W/builds")" = "$BUILDS" ] ||
-  fail "pass n: the rollback (exit $RC)"
-line n 2 "$(pair)" "$(member 'r["outcome"]')"
-flock -u 7; exec 7>&-
-: > "$W/no-inputs"; M=$(merge); rm "$W/no-inputs"
-call lead
-[ "$RC" = 0 ] && [ "$(member 'r["end"]')" = installed ] && [ "$(pair)" = "$M" ] &&
-  [ "$("$AP_INSTALL_DIR/ap" --version)" = "ap 0.1.0 $M" ] || fail "pass n: the undo (exit $RC)"
-line n 3 "$(pair)" "$(member 'r["outcome"]')"
 
 [ "$(host_count)" = "$host_before" ] || fail "the host store's install objects changed"
 echo "deliver-walk: ok"

@@ -24,7 +24,6 @@ PASSES = ("nightly", "weekly")
 REPOSITORIES = ("park-kyungchan/lifecycle-platform",)
 MODEL = re.compile(r"^claude-[a-z0-9.-]{1,57}$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
-SOURCE_KEY = re.compile(r"^[0-9a-f]{64}$")
 NOW = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 SOAK_DAYS = 6
 GIT_ENV = {"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_NOSYSTEM": "1"}
@@ -84,28 +83,18 @@ def git(clone, words, text=True):
                           stdin=subprocess.DEVNULL, capture_output=True, text=text, timeout=GIT_TIMEOUT)
 
 
-def delivered(clone):
-    """The commit delivery installed, from the deploy state beside its clone (specs/ap/deliver.md R88)."""
-    with open(os.path.join(os.path.dirname(clone), "deploy-state.json"), encoding="utf-8") as f:
-        state = json.load(f)
-    return state["target_commit" if state["state"] == "committed" else "from_commit"]
-
-
 def installed(ap_bin, clone):
-    """K, the commit the installed `ap` names, or for a source key the delivered one, which must be the HEAD of
-    delivery's clone; else `not_installed`."""
+    """K, the commit the installed `ap` names, which must be the HEAD of delivery's clone; else `not_installed`."""
     try:
         version = subprocess.run([ap_bin, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                  timeout=60)
         lines = version.stdout.splitlines()
         words = lines[0].split() if version.returncode == 0 and lines else []
         commit = words[2] if len(words) >= 3 and words[0] == "ap" else ""
-        if SOURCE_KEY.match(commit):
-            commit = delivered(clone)
         if not COMMIT.match(commit):
             raise Stop("not_installed")
         head = git(clone, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         raise Stop("not_installed") from None
     if head.returncode != 0 or head.stdout.strip() != commit:
         raise Stop("not_installed")
