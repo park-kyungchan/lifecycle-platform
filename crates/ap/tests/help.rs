@@ -141,6 +141,10 @@ fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
         &["install"][..],
         &["doctor"][..],
         &["render"][..],
+        &["orchestrate", "status"][..],
+        &["wave", "plan"][..],
+        &["program", "status"][..],
+        &["lead", "start"][..],
         &["no-such-verb"][..],
         &["--help", "run"][..],
         &["-h", "x"][..],
@@ -155,6 +159,23 @@ fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
         assert!(answer.stdout.is_empty(), "ap {args:?}");
         assert_eq!(answer.stderr, refusal, "ap {args:?}");
     }
+}
+
+// spec: specs/ap/verbs.md#R4
+#[test]
+fn verbs_r4_unit_write_is_refused_and_not_listed_in_help() {
+    let answer = ap(&["unit", "write", "u-example"]);
+    assert_eq!(answer.status.code(), Some(2));
+    assert!(answer.stdout.is_empty());
+    assert_eq!(
+        answer.stderr,
+        b"{\"error\":{\"code\":\"usage\",\"field\":\"args\"}}\n"
+    );
+    let help = String::from_utf8(ap(&["--help"]).stdout).unwrap();
+    assert!(!help.contains("unit write"), "{help}");
+    let unit_help = String::from_utf8(ap(&["unit", "--help"]).stdout).unwrap();
+    assert!(!unit_help.contains("unit write"), "{unit_help}");
+    assert!(!unit_help.contains("The page writer"), "{unit_help}");
 }
 
 // spec: specs/ap/verbs.md#R1
@@ -318,24 +339,6 @@ fn merge_r16_gate_help_omits_merge() {
     assert!(gate.contains("Usage: ap gate < request.json"), "{gate}");
     assert!(!gate.contains("ap gate merge"), "{gate}");
 }
-
-// spec: specs/ap/wave.md#R1
-// spec: specs/ap/verbs.md#R1
-// spec: specs/ap/verbs.md#R2
-#[test]
-fn wave_r1_the_help_names_wave_brief_and_plan() {
-    let all = String::from_utf8(ap(&["--help"]).stdout).unwrap();
-    let line = all
-        .lines()
-        .find(|l| l.trim_start().starts_with("wave: "))
-        .unwrap();
-    assert!(line.contains("wave brief <wave>"), "{line}");
-    assert!(line.contains("wave plan <wave> <plan-file>"), "{line}");
-    let wave = String::from_utf8(ap(&["wave", "--help"]).stdout).unwrap();
-    assert!(wave.contains("ap wave brief <wave>"), "{wave}");
-    assert!(wave.contains("ap wave plan <wave> <plan-file>"), "{wave}");
-}
-
 // spec: specs/ap/status.md#R63
 // spec: specs/ap/status.md#R64
 #[test]

@@ -220,7 +220,7 @@ pub fn execute(
 ) -> Result<(Value, u8), Box<Refusal>> {
     execute_as(s, store, r, "lead")
 }
-/// One call whose applies claim `claim`: `lead` for `ap unit review`, `dispatch` for the look of `ap unit write`.
+/// One call whose applies claim `claim`: `lead` for `ap unit review`.
 pub fn execute_as(
     s: &mut impl System,
     store: Option<&str>,
@@ -229,20 +229,10 @@ pub fn execute_as(
 ) -> Result<(Value, u8), Box<Refusal>> {
     look(s, store, r, claim, History::Request)
 }
-pub(super) fn for_writer(
-    s: &mut impl System,
-    store: Option<&str>,
-    r: &Value,
-    prior_repair: Option<&str>,
-) -> Result<(Value, u8), Box<Refusal>> {
-    let history = prior_repair.map_or(History::Request, History::AfterRepair);
-    look(s, store, r, "dispatch", history)
-}
 
-enum History<'a> {
+enum History {
     Request,
     Latest,
-    AfterRepair(&'a str),
 }
 
 fn look(
@@ -250,7 +240,7 @@ fn look(
     store: Option<&str>,
     r: &Value,
     claim: &str,
-    history: History<'_>,
+    history: History,
 ) -> Result<(Value, u8), Box<Refusal>> {
     let mut trace = Trace::default();
     let result = call(s, store, r, (claim, history), &mut trace);
@@ -275,7 +265,7 @@ fn call(
     s: &mut impl System,
     store: Option<&str>,
     r: &Value,
-    (claim, history): (&str, History<'_>),
+    (claim, history): (&str, History),
     trace: &mut Trace,
 ) -> Result<(Value, u8), Failure> {
     if !r.is_object() {
@@ -349,7 +339,7 @@ struct New<'a> {
     resume: Option<&'a str>,
     earlier: Vec<&'a str>,
     timeout: u64,
-    history: History<'a>,
+    history: History,
     /// Why the caller looks again at a digest that has a closed review (R33): one line of 1 to 600 bytes.
     again: Option<&'a str>,
     /// A routed user request key that lets a look past the cap (R34).
@@ -1179,7 +1169,6 @@ fn look_at(
         runtimes: &runtimes,
         family: avoid_family,
     };
-    let mut fresh_stage = None;
     let chosen;
     let (resume, mut earlier_keys) = match new.history {
         History::Latest => {
@@ -1188,35 +1177,6 @@ fn look_at(
                 chosen.0.as_deref(),
                 chosen.1.iter().map(String::as_str).collect(),
             )
-        }
-        History::AfterRepair(key) => {
-            // Choose the next route before deciding whether to inherit the previous session.
-            let stage = reviewer_stage(
-                s,
-                look.store,
-                &policy,
-                reviews,
-                &new.reviewer,
-                None,
-                allowed_models,
-                &avoid,
-                None,
-            )?;
-            let can_resume = stage["runtime"] != "codex"
-                && found(key)
-                    .and_then(|v| text_of(v, "report"))
-                    .and_then(|report| json_file(&format!("{report}.run.json")))
-                    .is_some_and(|rec| {
-                        rec["runtime"] == stage["runtime"]
-                            && rec["model"] == stage["model"]
-                            && rec["account"] == stage["account"]
-                    });
-            fresh_stage = Some(stage);
-            if can_resume {
-                (Some(key), vec![])
-            } else {
-                (None, vec![key])
-            }
         }
         History::Request => (new.resume, new.earlier),
     };
@@ -1316,7 +1276,6 @@ fn look_at(
         if !(cross_ok && quota_ok) {
             resumed = None;
             resumed_rec = None;
-            fresh_stage = None;
             if let Some(k) = resume
                 && !earlier_keys.contains(&k)
             {
@@ -1324,27 +1283,17 @@ fn look_at(
             }
         }
     }
-    let stage = match fresh_stage {
-        Some(mut stage) => {
-            if let Some(rec) = &resumed_rec {
-                // Keep the selected runtime's options. The session stays on the recorded route.
-                stage.remove("next_accounts");
-                inherit_route(&mut stage, rec);
-            }
-            stage
-        }
-        None => reviewer_stage(
-            s,
-            look.store,
-            &policy,
-            reviews,
-            &new.reviewer,
-            resumed_rec.as_ref(),
-            allowed_models,
-            &avoid,
-            resume_snapshot.as_ref(),
-        )?,
-    };
+    let stage = reviewer_stage(
+        s,
+        look.store,
+        &policy,
+        reviews,
+        &new.reviewer,
+        resumed_rec.as_ref(),
+        allowed_models,
+        &avoid,
+        resume_snapshot.as_ref(),
+    )?;
     let runtime = stage
         .get("runtime")
         .map_or(Some("claude"), Value::as_str)
@@ -2181,8 +2130,8 @@ fn ended_line(t: &str) -> String {
         false => format!("{t}\n"),
     }
 }
-/// The section of a page look's dependencies, with the bytes of the writer's
-/// (`specs/ap/unit-write.md` R5): each key of `depends_on` in its order with its state and its page
+/// The section of a page look's dependencies (`specs/ap/unit-review.md` R6): each key of
+/// `depends_on` in its order with its state and its page
 /// part, or `(not in the store)`; nothing for a unit without dependencies (R6).
 fn dependencies(s: &mut impl System, store: Option<&str>, u: &Value) -> Result<String, Failure> {
     let deps: Vec<&str> = u["depends_on"]

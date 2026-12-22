@@ -235,7 +235,6 @@ CONSUMERS: dict[str, tuple[tuple[str, str, str], ...]] = {
     "api": (_rust_anchor("crates/ap/src/run.rs", r'\.get\("api"\)'),),
     "batch": (_py_anchor("scripts/ap-batch-vertex", "get", "batch", "data"),),
     "routing": (_rust_anchor("crates/ap/src/policy.rs", r'\.get\("routing"\)'),),
-    "writer": (_rust_anchor("crates/ap/src/unit/page_write.rs", r'\.get\("writer"\)'),),
     "measure": (_rust_anchor("crates/ap/src/measure/count.rs", r'\.get\("measure"\)'),),
     "scheduling": (_rust_anchor("crates/ap/src/policy.rs", r'member_object\(\s*policy\s*,\s*"scheduling"\s*,'),),
     "scheduling.lead_preference": (
@@ -259,12 +258,6 @@ CONSUMERS: dict[str, tuple[tuple[str, str, str], ...]] = {
     ),
     "deliver": (_rust_anchor("crates/ap/src/policy.rs", r'member_object\(\s*policy\s*,\s*"deliver"\s*,'),),
     "deliver.train_release": (_rust_anchor("crates/ap/src/policy.rs", r'\.get\("train_release"\)'),),
-    "owing_use": (
-        _rust_anchor("crates/ap/src/orchestrate.rs", r'\.get\("owing_use"\)'),
-    ),
-    "owing_use.legacy_manual_cutoff": (
-        _rust_anchor("crates/ap/src/orchestrate.rs", r'\.get\("legacy_manual_cutoff"\)'),
-    ),
 }
 
 

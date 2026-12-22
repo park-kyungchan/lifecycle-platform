@@ -1,8 +1,9 @@
 //! The detector `accounts` of `ap watch` (`specs/ap/watch.md` R20 to R22 and R51): Claude sign-in
 //! expiry from `<dir>/.credentials.json` (the one exception to reading no credential file), recent
 //! `run` usage limits from the store, and the stage sign-ins no run used for 30 days, from the
-//! store's `run` objects and the policy's account directories only (no file of a sign-in is read).
-use super::{Read, Reading, Severity, Signal, epoch, utc};
+//! store's `run` objects and the policy's account directories only (no file of a sign-in is read),
+//! and the weekly windows the quota feed read as low (R40).
+use super::{Read, Reading, Severity, Signal, epoch, quota_feed, utc};
 use crate::host::System;
 use crate::store;
 use serde_json::{Value, json};
@@ -329,11 +330,12 @@ fn collect_limits(now: u64, runs: &[(String, Value, u64)], out: &mut Vec<Signal>
 }
 
 /// `accounts` (R20 to R22, R51): Claude sign-in expiry, recent `run` usage limits and sign-ins unused
-/// for 30 days, the last two from one search of `run`.
+/// for 30 days, the last two from one search of `run`, and the weekly quota the feed read as low (R40).
 pub(crate) type RunsCache = Option<Result<Vec<(String, Value, u64)>, String>>;
 
 pub(crate) fn detect(
     s: &mut impl System,
+    dir: &Path,
     now: u64,
     policy: &Result<Option<Value>, String>,
     runs_cache: &mut RunsCache,
@@ -343,7 +345,9 @@ pub(crate) fn detect(
         Ok(None) => {
             return Ok(Read {
                 signals: vec![],
-                unknown: vec!["sign-in".into(), "limit".into(), "unused".into()],
+                unknown: ["sign-in", "limit", "unused", "quota low"]
+                    .map(str::to_owned)
+                    .into(),
                 state: None,
             });
         }
@@ -373,6 +377,10 @@ pub(crate) fn detect(
         }
     };
     collect_limits(now, &runs, &mut r.signals);
+    match quota_feed::low_signals(s, dir, now) {
+        Some(low) => r.signals.extend(low),
+        None => r.unknown.push("quota low".into()),
+    }
     if !collect_unused(now, &named, &runs, &mut r.signals)
         && !r.unknown.iter().any(|u| u == "unused")
     {

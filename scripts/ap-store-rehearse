@@ -68,9 +68,8 @@ COMMANDS = ["ap status --sql-brief", "ap work", "ont action apply", "ont search"
 LONG = 4 * 3600
 SHORT = 900
 USAGE = "usage: ap-store-rehearse [--backup <file>] [--runs 5] [--keep]"
-# Variables of the caller that would point a child at a live store, a host policy or the orchestrator.
-DROPPED_ENV = ("AP_ORCHESTRATE_DIR", "AP_POLICY_FILE", "ONT_ROLE", "ONT_FN_STORE",
-               "ONT_FN_SQL_STORE", "ONT_BIN")
+# Variables of the caller that would point a child at a live store or a host policy.
+DROPPED_ENV = ("AP_POLICY_FILE", "ONT_ROLE", "ONT_FN_STORE", "ONT_FN_SQL_STORE", "ONT_BIN")
 
 
 class Failure(Exception):
@@ -370,10 +369,9 @@ class Rehearsal:
         path = os.path.join(self.root, "policy", f"{backend}-{i}.json")
         os.makedirs(os.path.dirname(path), 0o700, exist_ok=True)
         # No `repositories`: every candidate waits on `run refused` (work.md R10); the floor of 6400% admits no
-        # start on any host (R13); pages 0 starts no writer; the prefixes match no unit of the host.
+        # start on any host (R13); the prefix matches no unit of the host.
         write(path, json.dumps({
-            "work": {"slots": 1, "slice": "rehearse.slice", "prefix": "rehearse", "pages": 0,
-                     "page_prefix": "rehearsepage"},
+            "work": {"slots": 1, "slice": "rehearse.slice", "prefix": "rehearse"},
             "units": {"directory": units},
             "quota": {"slice": "rehearse.slice", "busy_limit": 10, "floor": 6400, "ceiling": 6400, "margin": 0},
         }) + "\n")
