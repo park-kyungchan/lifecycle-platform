@@ -860,9 +860,7 @@ pub(crate) fn deps_satisfied(
 const OWED_EVENT_MAX: usize = 200;
 /// The most bytes of a unit's `use` (the schema's bound), which holds a typed check as `use_check: <JSON>`.
 const USE_MAX: usize = 600;
-/// The effort words in rank order (`specs/ap/routing.md` R15).
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
-/// The effort a tier filled from the routing map names, unless a floor asks more (R10).
+/// The effort a tier filled from the routing map names (R10).
 const FILLED_EFFORT: &str = "high";
 
 fn not_compiled(field: &str, detail: Value) -> Failure {
@@ -913,11 +911,9 @@ fn tier(pair: &crate::unit::routing::Pair, effort: &str) -> Value {
 }
 /// The implementer and verifier tiers a block omits, filled from the routing map (R10): the row of the block's
 /// `kind` (else `default`), large when `estimate_lines` reaches `large_lines`; the implementer the row's lowest,
-/// the verifier the row's lowest or the floor of `claude_verifiers`, moved up the order to another runtime under
-/// `cross_family`; the effort `high`, or a floor's when it is higher, or the first of `implementer_efforts` when
-/// that list does not hold it.
+/// the verifier the row's lowest, moved up the order to another runtime under `cross_family`; the effort `high`, or
+/// for an implementer the first of `implementer_efforts` when that list does not hold it.
 fn fill_tiers(r: &crate::unit::routing::Routing, block: &mut Map<String, Value>) {
-    let rank = |e: &str| EFFORTS.iter().position(|w| *w == e);
     let kind = block
         .get("kind")
         .and_then(Value::as_str)
@@ -930,9 +926,9 @@ fn fill_tiers(r: &crate::unit::routing::Routing, block: &mut Map<String, Value>)
         .and_then(Value::as_u64)
         .is_some_and(|n| n >= r.large_lines);
     let lowest = if large { row.large } else { row.small };
-    let mut effort = FILLED_EFFORT.to_owned();
+    let effort = FILLED_EFFORT;
     if !block.get("implementer").is_some_and(Value::is_object) {
-        let mut e = effort.clone();
+        let mut e = effort.to_owned();
         if let Some(list) = &r.implementer_efforts
             && !list.contains(&e)
             && let Some(first) = list.first()
@@ -943,19 +939,13 @@ fn fill_tiers(r: &crate::unit::routing::Routing, block: &mut Map<String, Value>)
     }
     if !block.get("verifier").is_some_and(Value::is_object) {
         let u = Value::Object(block.clone());
-        let floor = crate::unit::routing::claude_floor(r, &u, large);
-        let mut at = floor.map_or(lowest.verifier, |f| f.verifier);
-        if let Some(f) = floor
-            && rank(&f.effort) > rank(&effort)
-        {
-            effort = f.effort.clone();
-        }
+        let mut at = lowest.verifier;
         let implementer = u["implementer"]["runtime"].as_str().unwrap_or_default();
         if r.cross_family {
             let other = (at..r.order.len()).find(|&i| r.order[i].0 != implementer);
             at = other.unwrap_or(at);
         }
-        block.insert("verifier".into(), tier(&r.order[at], &effort));
+        block.insert("verifier".into(), tier(&r.order[at], effort));
     }
 }
 /// The strict checks of a compiled plan (R9) and the tiers filled from the routing map (R10), each block in

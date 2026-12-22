@@ -252,6 +252,15 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertEqual(json.loads(r.stdout)["failure_reason"], "claude_result_error")
 
+    def test_a_failed_codex_turn_is_a_failure_that_keeps_its_thread_id(self) -> None:
+        failed = SPY_JSON_CODEX_BIN.replace('"type": "turn.completed", "usage"', '"type": "turn.failed", "error"')
+        self.spy_codex.write_text(failed, encoding="utf-8")
+        r = self._call("turn-failed", "codex", "review")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertEqual(side["failure_reason"], "codex_turn_failed")
+        self.assertEqual(side["attempts"][0]["native_session_id"], "0199a1b2-1111-2222-3333-444455556666")
+
     def test_time_limit_reaches_1800_seconds(self) -> None:
         r = self._call("t-1800", "agy", "bounded", "--timeout", "1800", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)

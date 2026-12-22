@@ -1145,12 +1145,13 @@ def _unwrap_claude_result(out_path: Path) -> tuple[dict[str, int | None], str | 
     return tokens, native_session, has_usage, obj.get("is_error") is True
 
 
-def _extract_codex_events(stdout: str) -> tuple[dict[str, int | None], str | None, bool, list[str]]:
-    """Read `codex exec --json` events: (tokens, thread id, has_usage, error messages)."""
+def _extract_codex_events(stdout: str) -> tuple[dict[str, int | None], str | None, bool, list[str], bool]:
+    """Read `codex exec --json` events: (tokens, thread id, has_usage, error messages, turn failed)."""
     tokens = _empty_tokens()
     native_session: str | None = None
     has_usage = False
     errors: list[str] = []
+    turn_failed = False
     for line in stdout.splitlines():
         try:
             obj = json.loads(line, parse_constant=_reject_json_constant)
@@ -1165,10 +1166,11 @@ def _extract_codex_events(stdout: str) -> tuple[dict[str, int | None], str | Non
             has_usage = True
             _merge_tokens(tokens, _extract_usage_fields(obj["usage"]))
         elif kind in ("error", "turn.failed"):
+            turn_failed = turn_failed or kind == "turn.failed"
             err = obj.get("error") if isinstance(obj.get("error"), dict) else obj
             if isinstance(err.get("message"), str):
                 errors.append(err["message"])
-    return tokens, native_session, has_usage, errors
+    return tokens, native_session, has_usage, errors, turn_failed
 
 
 def _extract_codex_diag_metadata(
@@ -1902,12 +1904,13 @@ def run_attempt(
                 assistant_text = out_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 assistant_text = ""
-        tokens, native_session, found_usage, _ = codex_events
+        tokens, native_session, found_usage, _, _ = codex_events
         if not found_usage:
             # A CLI that printed no usage event may still print the footer on stderr.
-            tokens, native_session, found_usage = _extract_codex_diag_metadata(
+            tokens, diag_session, found_usage = _extract_codex_diag_metadata(
                 diag, prompt_text, assistant_text
             )
+            native_session = diag_session or native_session
         token_telemetry_status = _token_status(tokens, unsupported=not found_usage)
 
     # Deterministic failure precedence:
@@ -1926,7 +1929,12 @@ def run_attempt(
                 f"=== output_invalid runtime={runtime} format={validate_format} reason=permission_auto_denied bytes={output_bytes} ===\n".encode("utf-8")
             )
     elif exit_code == 0:
-        invalid_reason = "claude_result_error" if claude_error else validate_attempt_output(runtime, validate_format, out_path, output_bytes, diag, prompt_text)
+        if claude_error:
+            invalid_reason = "claude_result_error"
+        elif codex_diag is not None and codex_events[4]:
+            invalid_reason = "codex_turn_failed"
+        else:
+            invalid_reason = validate_attempt_output(runtime, validate_format, out_path, output_bytes, diag, prompt_text)
         if invalid_reason is not None:
             exit_code = 1
             failure_reason = invalid_reason
