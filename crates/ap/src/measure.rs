@@ -3,10 +3,7 @@
 //! list-price spend, refusals, reads and writes by UTC day (`measure/sessions.rs`, the counts of a day in
 //! `measure/count.rs`), the functions `cost`, `flow` and `share`, which answer from those runs and the merged units (`measure/cost.rs`,
 //! `measure/flow.rs`, `measure/share.rs`), and the pass `routing`, which opens and closes the findings that bar a
-//! tier of the routing map from a kind of work (`measure/routing.rs`, `specs/ap/routing.md`), and the pass `catalog`,
-//! which opens at most three findings for the costliest rows of the question catalog no store call answers
-//! (`measure/catalog.rs`).
-mod catalog;
+//! tier of the routing map from a kind of work (`measure/routing.rs`, `specs/ap/routing.md`).
 mod cost;
 mod count;
 mod flow;
@@ -29,13 +26,12 @@ pub use count::{
 pub use sessions::{STAGE_DIRS, academy};
 
 /// The usage of every pass (R1).
-pub const HELP: &str = "Usage: ap measure sessions [--since <YYYY-MM-DD>] [--accounts <dir>]... [--work-root <dir>] [--platforms-root <dir>] [--stage-dir <dir>]... [--adhoc-dir <dir>]... [--vertex-ledger <file>] [--claude-ledger <file>] [--prices <file>] [--store <path>]\nOne pass: reads the Claude Code session records of each account (projects/**/*.jsonl and homes/*/projects/**/*.jsonl), the transcript of each agy Lead conversation (an intent's lead_session, or a request's session of runtime agy unless a request's topic of it is of the Academy or a phone) under the policy's agy accounts (.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl, a run of runtime agy and role lead), the stage records, optional adhoc sidecars (--adhoc-dir / AP_ADHOC_DIR, default /var/lib/agent-platform/runs/adhoc on live host), optional Vertex/Claude batch ledgers (--vertex-ledger / --claude-ledger or AP_VERTEX_LEDGER / AP_CLAUDE_LEDGER), the door's record, makes every session of route engineering (and of route lesson with role lesson, counts only, when AP_MEASURE_INCLUDE_ACADEMY=1) a run of the store (record_session with end_state, duration_seconds, effort, settled_usd_micros and trace_id where present; extend_session) with its list-price spend, refusals, reads and writes by UTC day (measure_run), counting ont (including --sql-store), AGY tool calls, and domain CLIs listed in the host policy's measure.domain_clis; one JSON line. Default --since: two days before today (UTC).\nUsage: ap measure routing [--day <YYYY-MM-DD>] [--store <path>]\nOne pass, with the policy's member routing: over the bar's window before --day (default: today, UTC), each tier's stop-and-repair rate on each kind of work from the function flow by tier over the confirmed intents, and the findings of the detector ap-routing that bar a tier above the rate (open_finding, see_finding_again, reopen_finding, close_finding); one JSON line.\nUsage: ap measure catalog [--since <YYYY-MM-DD>] [--records <dir>]... [--store <path>]\nOne pass: runs evals/decision-cost/mine of the installed checkout (python3 -I -B, --top 100000) over the records directories (default: projects and homes/*/projects of each $HOME/.claude* account) since --since (default: seven days before today, UTC), ranks the rows with no store answer by context tokens, and opens at most three findings of the detector measure:catalog (kind bottleneck, severity info) for rows no open finding holds; mine's failure is mine_failed; one JSON line. ap with no argument and ONT_FN_NAME=cost, flow or share answers that function of the store.\n";
+pub const HELP: &str = "Usage: ap measure sessions [--since <YYYY-MM-DD>] [--accounts <dir>]... [--work-root <dir>] [--platforms-root <dir>] [--stage-dir <dir>]... [--adhoc-dir <dir>]... [--vertex-ledger <file>] [--claude-ledger <file>] [--prices <file>] [--store <path>]\nOne pass: reads the Claude Code session records of each account (projects/**/*.jsonl and homes/*/projects/**/*.jsonl), the transcript of each agy Lead conversation (an intent's lead_session, or a request's session of runtime agy unless a request's topic of it is of the Academy or a phone) under the policy's agy accounts (.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl, a run of runtime agy and role lead), the stage records, optional adhoc sidecars (--adhoc-dir / AP_ADHOC_DIR, default /var/lib/agent-platform/runs/adhoc on live host), optional Vertex/Claude batch ledgers (--vertex-ledger / --claude-ledger or AP_VERTEX_LEDGER / AP_CLAUDE_LEDGER), the door's record, makes every session of route engineering (and of route lesson with role lesson, counts only, when AP_MEASURE_INCLUDE_ACADEMY=1) a run of the store (record_session with end_state, duration_seconds, effort, settled_usd_micros and trace_id where present; extend_session) with its list-price spend, refusals, reads and writes by UTC day (measure_run), counting ont (including --sql-store), AGY tool calls, and domain CLIs listed in the host policy's measure.domain_clis; one JSON line. Default --since: two days before today (UTC).\nUsage: ap measure routing [--day <YYYY-MM-DD>] [--store <path>]\nOne pass, with the policy's member routing: over the bar's window before --day (default: today, UTC), each tier's stop-and-repair rate on each kind of work from the function flow by tier over the confirmed intents, and the findings of the detector ap-routing that bar a tier above the rate (open_finding, see_finding_again, reopen_finding, close_finding); one JSON line. ap with no argument and ONT_FN_NAME=cost, flow or share answers that function of the store.\n";
 
 /// The exit status of a refusal or a failure: 2 for what the caller asked wrongly, 3 for the store (R2, R9).
 pub fn exit_of(f: &Failure) -> u8 {
     match f.code {
-        "usage" | "invalid_input" | "unknown_intent" | "input_too_large" | "policy_invalid"
-        | "mine_failed" => 2,
+        "usage" | "invalid_input" | "unknown_intent" | "input_too_large" | "policy_invalid" => 2,
         _ => 3,
     }
 }
@@ -46,7 +42,6 @@ pub fn run(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), Failur
     match argv.split_first() {
         Some((pass, rest)) if pass == "sessions" => sessions::pass(s, rest),
         Some((pass, rest)) if pass == "routing" => routing::pass(s, rest),
-        Some((pass, rest)) if pass == "catalog" => catalog::pass(s, rest),
         _ => Err(error("usage", "args")),
     }
 }
