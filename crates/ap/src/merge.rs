@@ -2305,38 +2305,33 @@ fn drive_from_r7(
             read_back_and_close(s, store, wt, &sm, Some(check_seconds), refusal.as_deref())
         }
         MergeMode::MachineMerge => {
+            let sync_or_close =
+                |s: &mut _, force_patch| -> Result<Option<(MergeOutcome, String)>, Failure> {
+                    match github::sync_pr_base(
+                        s,
+                        &sm.repository,
+                        sm.pull_request,
+                        &sm.trunk_branch,
+                        &sm.base,
+                        force_patch,
+                    )? {
+                        None => Ok(Some((MergeOutcome::Failed, "base_not_synced".to_owned()))),
+                        Some(st) if st.conflicting => Ok(Some((
+                            MergeOutcome::Conflict,
+                            github_conflict_detail("github_conflict", &sm.trunk_branch),
+                        ))),
+                        Some(_) => Ok(None),
+                    }
+                };
             // R9 steps (1) & (2): read .base.sha and PATCH if stale, up to 3 reads 5s apart.
-            let Some(pr_state) = github::sync_pr_base(
-                s,
-                &sm.repository,
-                sm.pull_request,
-                &sm.trunk_branch,
-                &sm.base,
-                false,
-            )?
-            else {
+            if let Some((outcome, detail)) = sync_or_close(s, false)? {
                 return finish_non_landed(
                     s,
                     store,
                     wt,
                     &sm,
                     NonLanded {
-                        outcome: MergeOutcome::Failed,
-                        detail: Some("base_not_synced"),
-                        check_conclusion: Some("success"),
-                        check_seconds: Some(check_seconds),
-                    },
-                );
-            };
-            if pr_state.is_conflicting() {
-                let detail = github_conflict_detail("github_conflict", &sm.trunk_branch);
-                return finish_non_landed(
-                    s,
-                    store,
-                    wt,
-                    &sm,
-                    NonLanded {
-                        outcome: MergeOutcome::Conflict,
+                        outcome,
                         detail: Some(&detail),
                         check_conclusion: Some("success"),
                         check_seconds: Some(check_seconds),
@@ -2388,38 +2383,14 @@ fn drive_from_r7(
                 if msg.contains("Changes must be made through a pull request.") {
                     if !retried_pr_rule {
                         retried_pr_rule = true;
-                        let Some(resynced) = github::sync_pr_base(
-                            s,
-                            &sm.repository,
-                            sm.pull_request,
-                            &sm.trunk_branch,
-                            &sm.base,
-                            true,
-                        )?
-                        else {
+                        if let Some((outcome, detail)) = sync_or_close(s, true)? {
                             return finish_non_landed(
                                 s,
                                 store,
                                 wt,
                                 &sm,
                                 NonLanded {
-                                    outcome: MergeOutcome::Failed,
-                                    detail: Some("base_not_synced"),
-                                    check_conclusion: Some("success"),
-                                    check_seconds: Some(check_seconds),
-                                },
-                            );
-                        };
-                        if resynced.is_conflicting() {
-                            let detail =
-                                github_conflict_detail("github_conflict", &sm.trunk_branch);
-                            return finish_non_landed(
-                                s,
-                                store,
-                                wt,
-                                &sm,
-                                NonLanded {
-                                    outcome: MergeOutcome::Conflict,
+                                    outcome,
                                     detail: Some(&detail),
                                     check_conclusion: Some("success"),
                                     check_seconds: Some(check_seconds),
@@ -2895,65 +2866,42 @@ fn process_queued_merge(
         };
 
         // R25: In machine_merge mode, ask GitHub whether the pull request is mergeable against
-        // `tip` and agrees with the local merge tree before asking for overlap approval or
-        // spending a hosted check run.
+        // `tip` and agrees with the local merge tree before overlap approval or a hosted run.
         if built.mode == MergeMode::MachineMerge {
-            match github::check_pr_mergeable(
+            let target = github::MergeTarget {
+                base: &tip,
+                head: &head,
+                tree: &built.candidate_tree,
+            };
+            let refusal = match github::check_pr_mergeable(
                 s,
                 &repository,
                 pull_request,
                 &trunk_branch,
-                &github::MergeTarget {
-                    base: &tip,
-                    head: &head,
-                    tree: &built.candidate_tree,
-                },
+                &target,
             )? {
-                github::PrMergeability::Mergeable => {}
-                github::PrMergeability::HeadMoved => {
-                    apply_refuse_merge(s, store, merge_key, MergeOutcome::HeadMoved, None, None)?;
-                    return Ok(Some(json!({
-                        "merge": merge_key,
-                        "trunk": trunk_key,
-                        "pull_request": pull_request,
-                        "outcome": "head_moved",
-                    })));
-                }
+                github::PrMergeability::Mergeable => None,
+                github::PrMergeability::HeadMoved => Some((MergeOutcome::HeadMoved, None)),
                 github::PrMergeability::BaseNotSynced => {
-                    apply_refuse_merge(
-                        s,
-                        store,
-                        merge_key,
-                        MergeOutcome::Failed,
-                        None,
-                        Some("base_not_synced"),
-                    )?;
-                    return Ok(Some(json!({
-                        "merge": merge_key,
-                        "trunk": trunk_key,
-                        "pull_request": pull_request,
-                        "outcome": "failed",
-                        "detail": "base_not_synced",
-                    })));
+                    Some((MergeOutcome::Failed, Some("base_not_synced".to_owned())))
                 }
-                github::PrMergeability::Conflict(kind) => {
-                    let detail = github_conflict_detail(kind, &trunk_branch);
-                    apply_refuse_merge(
-                        s,
-                        store,
-                        merge_key,
-                        MergeOutcome::Conflict,
-                        None,
-                        Some(&detail),
-                    )?;
-                    return Ok(Some(json!({
-                        "merge": merge_key,
-                        "trunk": trunk_key,
-                        "pull_request": pull_request,
-                        "outcome": "conflict",
-                        "detail": detail,
-                    })));
+                github::PrMergeability::Conflict(k) => Some((
+                    MergeOutcome::Conflict,
+                    Some(github_conflict_detail(k, &trunk_branch)),
+                )),
+            };
+            if let Some((outcome, detail)) = refusal {
+                apply_refuse_merge(s, store, merge_key, outcome, None, detail.as_deref())?;
+                let mut row = json!({
+                    "merge": merge_key,
+                    "trunk": trunk_key,
+                    "pull_request": pull_request,
+                    "outcome": outcome.as_str(),
+                });
+                if let Some(d) = detail {
+                    row["detail"] = json!(d);
                 }
+                return Ok(Some(row));
             }
         }
 
