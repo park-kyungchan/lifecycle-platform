@@ -1012,7 +1012,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
             repo, bin_dir = root / "repo", root / "bin"
             repo.mkdir()
             bin_dir.mkdir()
-            # The rule needs neither the hosting service nor a fetch: both would fail here.
+            # The rule needs no call of the hosting service: it would fail here.
             (bin_dir / "gh").write_text("#!/bin/sh\necho 'gh was called' >&2\nexit 1\n", encoding="utf-8")
             (bin_dir / "gh").chmod(0o755)
             git_env = {
@@ -1039,16 +1039,18 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
                 head = git("rev-parse", "HEAD")
                 return git("commit-tree", f"{head}^{{tree}}", "-p", parent, "-p", head, "-m", "merge")
 
-            def scope(event, checked_out):
+            def scope(event, checked_out, ref="refs/heads/train/m", trunk=None):
                 """The step on a checkout of depth 2 of one commit, as actions/checkout makes it."""
                 shutil.rmtree(root / "co", ignore_errors=True)
                 (root / "co").mkdir()
                 git("init", "-q", cwd=root / "co")
+                git("remote", "add", "origin", f"file://{repo}", cwd=root / "co")
+                git("update-ref", "refs/heads/main", trunk or tip)
                 git("fetch", "-q", "--depth=2", f"file://{repo}", checked_out, cwd=root / "co")
                 git("checkout", "-q", "--detach", "FETCH_HEAD", cwd=root / "co")
                 out = root / "gh.out"
                 out.unlink(missing_ok=True)
-                env = dict(git_env, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(out))
+                env = dict(git_env, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_OUTPUT=str(out))
                 r = subprocess.run(["bash", "-c", script], cwd=root / "co", env=env, capture_output=True, text=True)
                 self.assertEqual((r.returncode, "gh was called" in r.stderr), (0, False), (r.stdout, r.stderr))
                 self.assertEqual(r.stdout, out.read_text(encoding="utf-8"))
@@ -1067,6 +1069,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
             git("commit", "-qm", "init")
             # The trunk moved by an engine change before each change below: only the first parent is compared.
             tip = change(git("rev-parse", "HEAD"), "engine/earlier.rs")
+            git("checkout", "-q", "--detach", tip)
 
             light, plain, engine = ("false", "false"), ("true", "false"), ("true", "true")
             cases = [
@@ -1095,7 +1098,31 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
             (repo / "docs").mkdir(exist_ok=True)
             git("mv", "crates/moved.rs", "docs/moved.rs")
             git("commit", "-qm", "move")
-            self.assertEqual(scope("push", git("rev-parse", "HEAD")), answer("true", "false", tip))
+            moved = git("rev-parse", "HEAD")
+            moved = git("commit-tree", f"{moved}^{{tree}}", "-p", tip, "-p", moved, "-m", "merge")
+            self.assertEqual(scope("push", moved), answer("true", "false", tip))
+
+            # A pushed commit of another form than a merge on the trunk's tip could hide what its first parent brought,
+            # so it runs every job and its gates compare with the trunk.
+            hidden = change(tip, "engine/src/lib.rs")
+            stacked = change(hidden, "docs/note.md")
+            git("checkout", "-q", "--detach", hidden)
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs" / "late.md").write_text("late\n", encoding="utf-8")
+            git("add", "docs/late.md")
+            git("commit", "-qm", "linear")
+            linear = git("rev-parse", "HEAD")
+            back = git("commit-tree", f"{stacked}^{{tree}}", "-p", hidden, "-p", tip, "-m", "back-merge")
+            three = git("commit-tree", f"{moved}^{{tree}}", "-p", tip, "-p", moved, "-p", hidden, "-m", "octopus")
+            for name, commit in (("stacked", stacked), ("linear", linear), ("back-merge", back), ("three parents", three)):
+                with self.subTest(form=name):
+                    self.assertEqual(scope("push", commit), answer("true", "true", tip))
+            note = change(tip, "docs/note.md")
+            with self.subTest(form="the trunk moved"):
+                self.assertEqual(scope("push", note, trunk=hidden), answer("true", "true", hidden))
+            # The trunk's own run fills the caches, whatever its last commit shows.
+            with self.subTest(form="cache run"):
+                self.assertEqual(scope("push", note, ref="refs/heads/main", trunk=note), answer("true", "true", tip))
 
             # Only the schedule and the manual run are full whatever changed.
             docs = change(tip, "docs/note.md")
@@ -1112,7 +1139,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
             (repo / "ci" / "job-inputs.json").write_text("{", encoding="utf-8")
             git("commit", "-qam", "broken")
             broken = git("rev-parse", "HEAD")
-            self.assertEqual(scope("push", change(broken, "docs/note.md")), answer("true", "true", broken))
+            self.assertEqual(scope("push", change(broken, "docs/note.md"), trunk=broken), answer("true", "true", broken))
 
     # spec: specs/ap/ci.md#R4
     def test_r4_every_pushed_head_gets_one_run_whether_or_not_its_pull_request_is_a_draft(self):
