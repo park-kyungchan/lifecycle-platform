@@ -51,7 +51,7 @@ Take a fresh view before a decision that cannot be undone within a day, that cha
 
 Everything else you test, record if it binds later work, and do.
 
-To record a decision, apply `record_decision` with `ont action apply`: the intent, the statement, the reason and the basis. When later work depends on it, give it `expected`, `undo` and `due_at` as well: the result, the command that reads it with the value of today, and the first day on which it can be read, at most two weeks away. A result that holds already promises nothing. `ap status` names the decisions that are due; judge them with `judge_decision` and the value you read, and let a failed one change something. A landing of more than about a thousand new source lines names the decision that it serves. `ont action list record_decision <<< '{"domain":"work"}'` prints the exact form.
+To record a decision, apply `record_decision` with `ont action apply`: the intent, the statement, the reason and the basis. When later work depends on it, give it `expected`, `undo` and `due_at` as well: the result, the command that reads it with the value of today, and the first day on which it can be read, at most two weeks away. A result that holds already promises nothing. `set_decision_expectation` adds the three to a decision that was recorded without them. `ap status` names the decisions that are due; judge them with `judge_decision` and the value you read, and let a failed one change something. A landing of more than about a thousand new source lines names the decision that it serves. `ont action list record_decision <<< '{"domain":"work"}'` prints the exact form.
 
 ## What only the user can give
 
