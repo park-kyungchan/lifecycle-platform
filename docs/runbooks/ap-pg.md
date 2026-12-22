@@ -123,11 +123,12 @@ Stop all store writers before restoring a full dump (`ap-pg-2*.dump`, never a ho
 ```sh
 F=$(ls /var/lib/agent-platform/pg/dumps/ap-pg-2*.dump | LC_ALL=C sort | tail -n 1)
 W=$(mktemp -d) && tar -xf "$F" -C "$W" && ls "$W"                  # corpus.dump postgres.dump
+S=$(systemctl is-active --quiet ont-serve.service && echo ont-serve.service || true)
 T=$(systemctl list-unit-files --no-legend 'ap-*.timer' 'ont-backup.timer' | awk '$2=="enabled"{print $1}')
-systemctl stop ont-serve.service $T                                # wait until no timer service, ap-unit-*, or writer is active
+[ -z "$S$T" ] || systemctl stop $S $T                              # wait until no timer service, ap-unit-*, or writer is active
 docker exec -i --user postgres ap-pg pg_restore -U postgres -d corpus --clean --if-exists < "$W/corpus.dump"
 python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg roles   # grants and default privileges again
-systemctl start ont-serve.service $T
+[ -z "$S$T" ] || systemctl start $S $T
 rm -rf -- "$W"
 ```
 

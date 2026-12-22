@@ -288,6 +288,99 @@ class Wave19AArchiveTests(unittest.TestCase):
         uploads = [l for l in calls_file.read_text(encoding="utf-8").splitlines() if l == "upload pg-dumps-old"]
         self.assertEqual(len(uploads), 2)
 
+    # spec: specs/ap/archive.md#R43
+    # spec: specs/ap/archive.md#R48
+    def test_r43_pg_dumps_old_continues_daily_uploads_past_open_cap(self):
+        """pg-dumps-old is upload-only and locally rotated by ap-pg dump, so >= 8 open verified/restorable records must not cap daily uploads."""
+        state_dir = self.tmp / "pg-dumps-cap-state"
+        state_dir.mkdir(mode=0o700)
+        cfg = self.tmp / "backup.json"
+        cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:enc", "recipient": str(self.tmp / "r.asc")}))
+        stamp_file = self.tmp / "pg-cap-stamp.txt"
+        calls_file = self.tmp / "pg-cap-calls.log"
+        fake_arch = self.tmp / "fake-arch-pg-cap"
+        fake_arch.write_text(
+            "#!/usr/bin/env python3\n"
+            "import gzip, hashlib, json, os, sys\n"
+            f"stamp_file = {str(stamp_file)!r}\n"
+            f"calls_file = {str(calls_file)!r}\n"
+            f"state_dir = {str(state_dir)!r}\n"
+            "args = sys.argv[1:]\n"
+            "with open(calls_file, 'a') as f:\n"
+            "    f.write(' '.join(args) + '\\n')\n"
+            "if args[0] == 'plan':\n"
+            "    b = 2048 if args[1] == 'pg-dumps-old' else 0\n"
+            "    print(json.dumps({'class': args[1], 'bytes': b}))\n"
+            "    sys.exit(0)\n"
+            "if args[0] == 'upload' and len(args) == 2:\n"
+            "    cls = args[1]\n"
+            "    stamp = open(stamp_file).read().strip()\n"
+            "    m = (json.dumps({'path': f'dump/{stamp}.dump'}) + '\\n').encode()\n"
+            "    sha = hashlib.sha256(m).hexdigest()\n"
+            "    rid = f'{cls}-older-2d-{stamp}-{sha[:8]}'\n"
+            "    with open(os.path.join(state_dir, f'{rid}.manifest.gz'), 'wb') as mf:\n"
+            "        mf.write(gzip.compress(m))\n"
+            "    rec = {'id': rid, 'class': cls, 'state': 'verified', 'sha256': sha}\n"
+            "    with open(os.path.join(state_dir, 'log.jsonl'), 'a') as lf:\n"
+            "        lf.write(json.dumps(rec) + '\\n')\n"
+            "    print(json.dumps(rec))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_arch, 0o755)
+
+        # Seed 8 open pg-dumps-old records (4 restorable + 4 verified), ending on 2026-12-20 02:07:10Z.
+        seed_lines = []
+        base = dt.datetime(2026, 12, 13, 2, 7, 10, tzinfo=dt.timezone.utc)
+        for i in range(8):
+            stamp = (base + dt.timedelta(days=i)).strftime("%Y%m%dT%H%M%SZ")
+            m = (json.dumps({"path": f"dump/seed-{i}.dump"}) + "\n").encode()
+            sha = hashlib.sha256(m).hexdigest()
+            rid = f"pg-dumps-old-older-2d-{stamp}-{sha[:8]}"
+            (state_dir / f"{rid}.manifest.gz").write_bytes(gzip.compress(m))
+            st = "restorable" if i < 4 else "verified"
+            seed_lines.append(json.dumps({"id": rid, "class": "pg-dumps-old", "state": st, "sha256": sha}))
+        (state_dir / "log.jsonl").write_text("\n".join(seed_lines) + "\n", encoding="utf-8")
+
+        t0 = dt.datetime(2026, 12, 21, 2, 4, 10, tzinfo=dt.timezone.utc)
+        t1 = t0 + dt.timedelta(hours=24)
+        t2_soon = t1 + dt.timedelta(hours=1)
+        argv = [
+            "--config", str(cfg),
+            "--state", str(state_dir),
+            "--ap-archive", str(fake_arch),
+            "--free-bytes", str(10 * (1 << 30)),
+        ]
+
+        # Pass 1 with 8 open records: must upload 9th archive cleanly.
+        stamp_file.write_text((t0 + dt.timedelta(minutes=3)).strftime("%Y%m%dT%H%M%SZ"), encoding="utf-8")
+        with mock.patch.object(self.hook.time, "time", return_value=t0.timestamp()):
+            self.assertEqual(self.hook.main(argv), 0)
+        h1 = json.loads((state_dir / "hook-last.json").read_text(encoding="utf-8"))
+        self.assertEqual(h1["status"], "ok")
+        self.assertNotIn("pg-dumps-old", h1["skipped_cap"])
+        self.assertEqual([u["class"] for u in h1["uploaded"]], ["pg-dumps-old"])
+
+        # Pass 2 with 9 open records: must upload 10th archive cleanly.
+        stamp_file.write_text((t1 + dt.timedelta(minutes=3)).strftime("%Y%m%dT%H%M%SZ"), encoding="utf-8")
+        with mock.patch.object(self.hook.time, "time", return_value=t1.timestamp()):
+            self.assertEqual(self.hook.main(argv), 0)
+        h2 = json.loads((state_dir / "hook-last.json").read_text(encoding="utf-8"))
+        self.assertEqual(h2["status"], "ok")
+        self.assertNotIn("pg-dumps-old", h2["skipped_cap"])
+        self.assertEqual([u["class"] for u in h2["uploaded"]], ["pg-dumps-old"])
+
+        # Pass 3 at T1 + 1 h: still governed by the 20h cadence floor.
+        with mock.patch.object(self.hook.time, "time", return_value=t2_soon.timestamp()):
+            self.assertEqual(self.hook.main(argv), 0)
+        h3 = json.loads((state_dir / "hook-last.json").read_text(encoding="utf-8"))
+        self.assertNotIn("pg-dumps-old", h3["skipped_cap"])
+        self.assertIn("pg-dumps-old", h3["skipped_cadence"])
+        self.assertEqual(h3["uploaded"], [])
+        uploads = [l for l in calls_file.read_text(encoding="utf-8").splitlines() if l == "upload pg-dumps-old"]
+        self.assertEqual(len(uploads), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

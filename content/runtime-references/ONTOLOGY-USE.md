@@ -34,6 +34,6 @@ Some actions are applied only by hand: `record_principle`, `amend_principle`, `r
 
 The schema still holds actions of the earlier way of orchestrating work: `open_wave`, `take_wave`, `block_wave`, `close_wave`, `upsert_automation_rule`, `start_agent_session` and `transition_agent_session`. Build nothing new on them.
 
-Only the Lead restores a backup of the store, as `docs/runbooks/recover-host.md` of `lifecycle-platform` describes. After the engine was installed, reconnect the `ont` MCP server of a running session.
+Only the Lead restores a backup of the store: use `docs/runbooks/ap-pg.md` ("Restore a dump") of `lifecycle-platform` on a host that still has its store, and `docs/runbooks/recover-host.md` on a bare machine only. After the engine was installed, reconnect the `ont` MCP server of a running session.
 
 A change of the schema is designed with the skill `ontology-engineering` and tried on a copy of the live data with `ontology/try`.

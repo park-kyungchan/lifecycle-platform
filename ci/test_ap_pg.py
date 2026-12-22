@@ -1078,8 +1078,15 @@ class RunbooksTest(unittest.TestCase):
         self.assertLess(stop_pos, restore_pos, "systemctl stop must precede pg_restore")
         self.assertLess(restore_pos, roles_pos, "pg_restore must precede scripts/ap-pg roles")
         self.assertLess(roles_pos, start_pos, "scripts/ap-pg roles must precede systemctl start")
+        # ont-serve.service must only be started if it was active beforehand.
+        self.assertIn("systemctl is-active --quiet ont-serve.service", block)
+        self.assertNotIn("systemctl start ont-serve.service", block)
 
     def test_recover_host_runbook_contract_and_guards(self):
+        import hashlib
+        import shutil
+        import tarfile
+
         path = REPO_ROOT / "docs" / "runbooks" / "recover-host.md"
         self.assertTrue(path.is_file(), "docs/runbooks/recover-host.md must exist")
         text = path.read_text(encoding="utf-8")
@@ -1100,11 +1107,21 @@ class RunbooksTest(unittest.TestCase):
             "engine/scripts/install-ont.sh",
             "scripts/install-ap.sh",
             "deploy/ont-serve.service",
+            "scripts/backup-store.sh",
+            "deploy/ont-backup.service",
         ):
             self.assertIn(rel, text, f"expected {rel} in recover-host.md")
             self.assertTrue((REPO_ROOT / rel).is_file(), f"missing repo file {rel}")
+
+        # Extract the Steps 1-5 and Steps 6-8 fenced blocks.
+        m_b1 = re.search(r"## Steps 1-5:[^\n]*\n```(?:sh|bash)\n(.*?)\n```", text, flags=re.S)
+        m_b2 = re.search(r"## Steps 6-8:[^\n]*\n```(?:sh|bash)\n(.*?)\n```", text, flags=re.S)
+        self.assertIsNotNone(m_b1, "Steps 1-5 shell block missing in recover-host.md")
+        self.assertIsNotNone(m_b2, "Steps 6-8 shell block missing in recover-host.md")
+        b1, b2 = m_b1.group(1), m_b2.group(1)
+
         # Verify pg-hot selection pipeline chooses newest pg-hot over legacy SQLite backups.
-        m_sel = re.search(r"F=\$\(rclone lsf [^\n]+\| ([^\n]+)\)", text)
+        m_sel = re.search(r"F=\$\(rclone lsf [^\n]+\| ([^\n]+)\)", b1)
         self.assertIsNotNone(m_sel, "pg-hot selection pipeline missing in recover-host.md")
         listing = "\n".join([
             "work-20261219T060000Z-aaaaaaaaaaaa.sqlite.gpg",
@@ -1115,23 +1132,146 @@ class RunbooksTest(unittest.TestCase):
         cp = subprocess.run(["bash", "-euo", "pipefail", "-c", m_sel.group(1)], input=listing, capture_output=True, text=True, check=False)
         self.assertEqual(cp.returncode, 0, cp.stderr)
         self.assertEqual(cp.stdout.strip(), "pg-hot-20261222T140023Z-c92984fc9ecd.dump.gpg")
-        # Verify bare-host guard rejects existing pg/data or backend.json and passes on empty host.
-        m_guard = re.search(r"^(test ! -e /var/lib/agent-platform/pg/data && test ! -e /var/lib/ontology-platform/ont/v2/backend\.json)", text, flags=re.M)
-        self.assertIsNotNone(m_guard, "bare-host store guard missing in recover-host.md")
-        with tempfile.TemporaryDirectory(prefix="test-recover-guard-") as td:
-            pg_data = Path(td) / "pg-data"
-            backend = Path(td) / "backend.json"
-            guard_cmd = (
-                m_guard.group(1)
-                .replace("/var/lib/agent-platform/pg/data", str(pg_data))
-                .replace("/var/lib/ontology-platform/ont/v2/backend.json", str(backend))
+
+        # Execute Steps 4-5 in a non-`-e` bash -c shell: a hash mismatch MUST stop before tar extracts corpus.dump.
+        w_start = b1.find("W=$(")
+        self.assertNotEqual(w_start, -1, "W=$(...) missing in Steps 1-5 block")
+        steps_4_5 = b1[w_start:]
+        with tempfile.TemporaryDirectory(prefix="test-recover-hash-") as td:
+            root = Path(td)
+            shm = root / "shm"
+            shm.mkdir()
+            bins = root / "bin"
+            bins.mkdir()
+            tar_src = root / "payload.tar"
+            dump_src = root / "corpus.dump"
+            dump_src.write_bytes(b"synthetic-corpus-dump")
+            with tarfile.open(tar_src, "w") as tf:
+                tf.add(dump_src, arcname="corpus.dump")
+            good_hash = hashlib.sha256(tar_src.read_bytes()).hexdigest()[:12]
+            bad_hash = "000000000000" if good_hash != "000000000000" else "111111111111"
+            (bins / "rclone").write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "lsf" ]; then printf "%s\\n" "$STUB_REMOTE_FILE"; exit 0; fi\n'
+                'if [ "$1" = "copyto" ]; then printf "enc" > "$3"; exit 0; fi\n'
+                "exit 1\n",
+                encoding="utf-8",
             )
-            self.assertEqual(subprocess.run(["bash", "-c", guard_cmd]).returncode, 0)
-            pg_data.mkdir()
-            self.assertNotEqual(subprocess.run(["bash", "-c", guard_cmd]).returncode, 0)
-            pg_data.rmdir()
-            backend.write_text("{}\n", encoding="utf-8")
-            self.assertNotEqual(subprocess.run(["bash", "-c", guard_cmd]).returncode, 0)
+            (bins / "gcloud").write_text("#!/bin/sh\nprintf 'stub-key'\n", encoding="utf-8")
+            (bins / "gpg").write_text(
+                f"#!/bin/sh\n"
+                'out=""\n'
+                'while [ $# -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    --import) cat >/dev/null; exit 0 ;;\n'
+                '    -o) out="$2"; shift 2 ;;\n'
+                '    *) shift ;;\n'
+                '  esac\n'
+                'done\n'
+                f'cp "{tar_src}" "$out"\n',
+                encoding="utf-8",
+            )
+            (bins / "gpgconf").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            for p in bins.iterdir():
+                p.chmod(0o755)
+            script_4_5 = steps_4_5.replace("/dev/shm", str(shm))
+            base_env = {"PATH": f"{bins}:/usr/bin:/bin", "HOME": str(root)}
+
+            # Mismatch: must exit non-zero and never extract corpus.dump.
+            cp_bad = subprocess.run(
+                ["bash", "-c", script_4_5],
+                env={**base_env, "STUB_REMOTE_FILE": f"pg-hot-20261222T140023Z-{bad_hash}.dump.gpg"},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(cp_bad.returncode, 0, "hash mismatch must fail Steps 4-5 in plain bash -c")
+            self.assertEqual(list(shm.glob("r.*/corpus.dump")), [], "hash mismatch must not extract corpus.dump")
+
+            # Match: must succeed and extract corpus.dump.
+            cp_ok = subprocess.run(
+                ["bash", "-c", script_4_5],
+                env={**base_env, "STUB_REMOTE_FILE": f"pg-hot-20261222T140023Z-{good_hash}.dump.gpg"},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(cp_ok.returncode, 0, cp_ok.stderr)
+            extracted = list(shm.glob("r.*/corpus.dump"))
+            self.assertEqual(len(extracted), 1)
+            self.assertEqual(extracted[0].read_bytes(), b"synthetic-corpus-dump")
+
+        # Execute the entire Steps 6-8 block in a non-`-e` bash -c shell: guards MUST stop every later command.
+        with tempfile.TemporaryDirectory(prefix="test-recover-b2-") as td:
+            root = Path(td)
+            etc_ap = root / "etc" / "agent-platform"
+            var_ap = root / "var" / "lib" / "agent-platform"
+            var_ont = root / "var" / "lib" / "ontology-platform" / "ont"
+            systemd = root / "etc" / "systemd" / "system"
+            work_w = root / "w"
+            bins = root / "bin"
+            for d in (etc_ap, var_ap, var_ont / "v2", systemd, work_w, bins):
+                d.mkdir(parents=True, exist_ok=True)
+            (work_w / "corpus.dump").write_bytes(b"dump-bytes")
+            calls_log = root / "calls.log"
+            (bins / "systemctl").write_text(
+                f'#!/bin/sh\necho "systemctl $*" >> "{calls_log}"\nexit 0\n', encoding="utf-8"
+            )
+            (bins / "docker").write_text(
+                f'#!/bin/sh\necho "docker $*" >> "{calls_log}"\n'
+                'case "$*" in *pg_namespace*) echo "${STUB_NS_COUNT:-0}"; exit 0 ;; esac\n'
+                'cat >/dev/null 2>&1 || true\nexit 0\n',
+                encoding="utf-8",
+            )
+            for p in bins.iterdir():
+                p.chmod(0o755)
+            b2_sub = (
+                re.sub(r"(?<!host)/etc/agent-platform", str(etc_ap), b2)
+                .replace("/var/lib/agent-platform", str(var_ap))
+                .replace("/var/lib/ontology-platform/ont", str(var_ont))
+                .replace("/etc/systemd/system", str(systemd))
+            )
+            b2_env = {"PATH": f"{bins}:/usr/bin:/bin", "HOME": str(root), "W": str(work_w)}
+
+            # Subcase A: existing pg/data must stop the entire block without overwriting live deliver.json or roles.json.
+            (etc_ap / "deliver.json").write_text('{"pc":"keep-live"}\n', encoding="utf-8")
+            (var_ont / "roles.json").write_text('{"live":true}\n', encoding="utf-8")
+            (var_ap / "pg" / "data").mkdir(parents=True)
+            cp_a = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(cp_a.returncode, 0, "existing pg/data must fail Steps 6-8 in plain bash -c")
+            self.assertEqual((etc_ap / "deliver.json").read_text(encoding="utf-8"), '{"pc":"keep-live"}\n')
+            self.assertEqual((var_ont / "roles.json").read_text(encoding="utf-8"), '{"live":true}\n')
+            self.assertFalse((var_ont / "v2" / "backend.json").exists())
+            self.assertFalse(calls_log.exists(), "no systemctl/docker call may run when pg/data exists")
+            shutil.rmtree(var_ap / "pg")
+
+            # Subcase B: existing backend.json must stop the entire block without overwriting deliver.json or backend.json.
+            (var_ont / "v2" / "backend.json").write_text('{"live_backend":true}\n', encoding="utf-8")
+            cp_b = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(cp_b.returncode, 0, "existing backend.json must fail Steps 6-8 in plain bash -c")
+            self.assertEqual((etc_ap / "deliver.json").read_text(encoding="utf-8"), '{"pc":"keep-live"}\n')
+            self.assertEqual((var_ont / "v2" / "backend.json").read_text(encoding="utf-8"), '{"live_backend":true}\n')
+            self.assertFalse(calls_log.exists(), "no systemctl/docker call may run when backend.json exists")
+            (var_ont / "v2" / "backend.json").unlink()
+
+            # Subcase C: non-empty work schema at step 7 must stop before pg_restore and backend.json write.
+            cp_c = subprocess.run(
+                ["bash", "-c", b2_sub],
+                cwd=REPO_ROOT,
+                env={**b2_env, "STUB_NS_COUNT": "1"},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(cp_c.returncode, 0, "existing work schema must fail Steps 6-8 before pg_restore")
+            calls = calls_log.read_text(encoding="utf-8") if calls_log.exists() else ""
+            self.assertNotIn("pg_restore", calls)
+            self.assertFalse((var_ont / "v2" / "backend.json").exists())
+
+            # Subcase D: bare host (no pg/data, no backend.json, empty work schema) completes Steps 6-8 cleanly.
+            calls_log.unlink()
+            cp_d = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, capture_output=True, text=True, check=False)
+            self.assertEqual(cp_d.returncode, 0, cp_d.stderr)
+            self.assertTrue((etc_ap / "policy.json").is_file())
+            self.assertTrue((etc_ap / "deliver.json").is_file())
+            self.assertTrue((systemd / "ap-pg.service").is_file())
+            self.assertTrue((var_ont / "v2" / "backend.json").is_file())
+            self.assertIn("pg_restore", calls_log.read_text(encoding="utf-8"))
+
         # Verify backend.json literal parses with required fields.
         m_json = re.search(r"(\{\"backend\":\"postgresql\"[^\n']+\})", text)
         self.assertIsNotNone(m_json, "backend.json payload missing in recover-host.md")
@@ -1140,15 +1280,40 @@ class RunbooksTest(unittest.TestCase):
             set(payload.keys()),
             {"backend", "socket_dir", "port", "database", "user", "domains"},
         )
-        # Verify kcpalantir_ro role creation precedes pg_restore --exit-on-error and --clean is not used.
-        self.assertIn("kcpalantir_ro", text)
-        self.assertIn("--exit-on-error", text)
-        self.assertLess(text.find("kcpalantir_ro"), text.find("pg_restore"))
-        self.assertNotIn("pg_restore -U postgres -d corpus --clean", text)
+        # Verify pinned docker pull precedes systemctl start ap-pg, kcpalantir_ro precedes pg_restore --exit-on-error, no --clean.
+        self.assertIn(f"docker pull pgvector/pgvector@{DIGEST}", b2)
+        self.assertLess(b2.find("docker pull"), b2.find("systemctl start ap-pg"))
+        self.assertIn("kcpalantir_ro", b2)
+        self.assertIn("--exit-on-error", b2)
+        self.assertLess(b2.find("kcpalantir_ro"), b2.find("pg_restore"))
+        self.assertNotIn("pg_restore -U postgres -d corpus --clean", b2)
+
+        # Verify Step 13 installs ont-backup.service and states live backup.json retention/remote/recipient settings.
+        m_s13 = re.search(r"^- \*\*13:\*\* (.+)$", text, flags=re.M)
+        self.assertIsNotNone(m_s13, "Step 13 line missing in recover-host.md")
+        s13 = m_s13.group(1)
+        self.assertIn("deploy/ont-backup.service", s13)
+        self.assertIn("scripts/backup-store.sh", s13)
+        self.assertIn("systemctl daemon-reload", s13)
+        m_bcfg = re.search(r"(\{\"keep\":[^\n`]+\})", s13)
+        self.assertIsNotNone(m_bcfg, "backup.json JSON payload missing in Step 13")
+        bcfg = json.loads(m_bcfg.group(1))
+        self.assertEqual(
+            bcfg,
+            {
+                "keep": 24,
+                "keep_daily": 30,
+                "remote": "gdrive-lifecycle:vps-store-backup-enc",
+                "recipient": "/etc/agent-platform/backup-recipient.asc",
+            },
+        )
 
     def test_ontology_use_points_to_recover_host(self):
         text = (REPO_ROOT / "content" / "runtime-references" / "ONTOLOGY-USE.md").read_text(encoding="utf-8")
+        self.assertIn("docs/runbooks/ap-pg.md", text)
+        self.assertIn("Restore a dump", text)
         self.assertIn("docs/runbooks/recover-host.md", text)
+        self.assertIn("bare machine", text)
         self.assertNotIn("deploy/README.md", text)
 
 
