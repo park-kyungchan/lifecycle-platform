@@ -1,13 +1,13 @@
 {
-  "reason": "ap explain is a new verb of about 680 lines (specs/ap/explain.md), which replaces ap status --term; pull request 966 added the order of the hosts after the last record.",
+  "reason": "ap explain is a new verb of about 680 lines (specs/ap/explain.md), which replaces ap status --term and the brief of a directory.",
   "source": {
-    "crates/ap": 92920,
+    "crates/ap": 92924,
     "engine": 55063,
     "ci": 4015,
     "scripts": 25751
   },
   "tests": {
-    "crates/ap": 161147,
+    "crates/ap": 161177,
     "engine": 67089,
     "ci": 36837,
     "scripts": 7613
