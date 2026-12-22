@@ -1096,6 +1096,32 @@ class Texts(Case):
         mine = Path(__file__).read_text()
         self.assertIsNone(re.search(r"mkdir\([^)]*(edu-|education-)", mine))
 
+    def test_run_sequence_collects_every_results_file(self):
+        import shlex
+
+        runner = load("ap_batch_claude_evals_doc", REPO / "scripts" / "ap-batch-claude")
+        parser = runner.build_parser()
+        readme = (REPO / "evals" / "batch" / "evals" / "README.md").read_text(encoding="utf-8")
+        section = readme.split("## A pass by hand", 1)[1].split("\n## ", 1)[0]
+        blocks = re.findall(r"```\n(.*?)```", section, re.S)
+        self.assertEqual(len(blocks), 2)
+        for text in blocks:
+            collected = set()
+            for line in text.splitlines():
+                norm = re.sub(r"<([^>]+)>", lambda m: "<" + m.group(1).replace(" ", "_") + ">", line.strip())
+                parts = shlex.split(norm)
+                if not parts:
+                    continue
+                if parts[0] == "scripts/ap-batch-claude":
+                    args = parser.parse_args(parts[1:])
+                    if args.cmd == "collect":
+                        self.assertTrue(args.wait)
+                        collected.add(args.out)
+                else:
+                    for i, tok in enumerate(parts):
+                        if tok in ("--results", "--scores"):
+                            self.assertIn(parts[i + 1], collected, f"{parts[i + 1]} read before collect")
+
 
 if __name__ == "__main__":
     unittest.main()
