@@ -274,7 +274,7 @@ def rule_mode(name, rule, effective, modes, paused, health):
     return mode
 
 
-def probe_orch():
+def p_orch():
     """The automation rules. Any answer whose shape cannot be trusted is a probe error, not an empty set."""
     status, error = _rj("orch", ["ap", "orchestrate", "status"], 8)
     if error:
@@ -466,7 +466,7 @@ def run_probes(errors):
     probes = [
         ("herdr", probe_herdr, ([], None)),
         ("brief", json_probe("brief", ["ap", "status", "--sql-brief"], 10), ({}, None)),
-        ("orch", probe_orch, ({}, None)),
+        ("orch", p_orch, ({}, None)),
         ("pg17", json_probe("pg17", ["docker", "exec", "--user", "postgres", "ap-pg", "psql", "-U", "postgres", "-d", "corpus", "-Atc", PG_SQL], 6), ({}, None)),
         ("parity", probe_parity, ({"ap_sha": "", "origin_main": "", "installed_matches_main": None}, [])),
         ("ont_fn:sql_units_owing_use", lambda: probe_function("sql_units_owing_use"), (None, None)),
