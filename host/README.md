@@ -18,6 +18,7 @@ only the rules of these files.
 | `deployments/tsidp/` | Retired (`README.md` note only; compose copy removed from `host-artifacts.json`) |
 | `deployments/host-cron/` | The Docker prune cron files |
 | `deployments/host-firewall/` | The nftables table of the public interface `eth0` and the unit that loads it at boot; its `README.md` maps each file to its host path |
+| `deployments/line-gateway/` | The systemd narrowing drop-in `narrow.conf` for `line-gateway.service` and its install, read-back, and undo guide |
 | `deployments/api-credit/`, `deployments/pc-account/`, `deployments/pc-stage-account/` | Notes on the API credit's key file and the PC's accounts (`README.md` only) |
 | `etc/agent-platform/policy.json` | The source of the host's `/etc/agent-platform/policy.json` (section "The policy file") |
 | `scripts/install-etc.sh` | Installs the policy file from a merged commit, checks it against the host, or puts a kept copy back |
