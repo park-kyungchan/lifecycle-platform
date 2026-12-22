@@ -10372,11 +10372,13 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
         ),
     ]);
     let v = f.pass();
-    let rk = k("compliance", "review_unit_missing");
-    let mk = k("compliance", "banned_model_run");
+    let rk_bad = k("compliance", "review_unit_missing rev-bad");
+    let rk_orphan = k("compliance", "review_unit_missing rev-packet-orphan");
+    let mk_xhigh = k("compliance", "banned_model_run run-xhigh");
+    let mk_contrib = k("compliance", "banned_model_run run-contrib");
     assert_eq!(
         v["detectors"]["compliance"],
-        json!({"state": "ok", "signals": 2}),
+        json!({"state": "ok", "signals": 4}),
         "{v}"
     );
     let opened: BTreeSet<String> = v["opened"]
@@ -10385,23 +10387,27 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
         .iter()
         .map(|x| x.as_str().unwrap().to_owned())
         .collect();
-    assert!(opened.contains(&rk), "{v}");
-    assert!(opened.contains(&mk), "{v}");
-    let rev_ev = f.finding(&rk)["evidence"].as_str().unwrap().to_owned();
+    for expected in [&rk_bad, &rk_orphan, &mk_xhigh, &mk_contrib] {
+        assert!(opened.contains(expected), "{v}");
+    }
     assert!(
-        rev_ev.contains("rev-bad")
-            && rev_ev.contains("rev-packet-orphan")
-            && !rev_ev.contains("rev-packet-intent")
-            && !rev_ev.contains("rev-pre"),
-        "{rev_ev}"
+        !opened.contains(&k("compliance", "review_unit_missing rev-packet-intent"))
+            && !opened.contains(&k("compliance", "review_unit_missing rev-pre"))
+            && !opened.contains(&k("compliance", "banned_model_run run-good"))
+            && !opened.contains(&k("compliance", "banned_model_run run-pre-xhigh")),
+        "{v}"
     );
-    let mod_ev = f.finding(&mk)["evidence"].as_str().unwrap().to_owned();
     assert!(
-        mod_ev.contains("run-xhigh")
-            && mod_ev.contains("run-contrib")
-            && !mod_ev.contains("run-good")
-            && !mod_ev.contains("run-pre-xhigh"),
-        "{mod_ev}"
+        f.finding(&rk_bad)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("rev-bad")
+    );
+    assert!(
+        f.finding(&mk_xhigh)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("gemini-helium-xhigh")
     );
 
     // Search failure marks detector unreadable without closing open findings.
@@ -10411,10 +10417,10 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
         v_err["detectors"]["compliance"]["state"], "unreadable",
         "{v_err}"
     );
-    assert_eq!(f.finding(&rk)["state"], "open");
-    assert_eq!(f.finding(&mk)["state"], "open");
+    assert_eq!(f.finding(&rk_bad)["state"], "open");
+    assert_eq!(f.finding(&mk_xhigh)["state"], "open");
 
-    // Clearing offenders closes both compliance findings after M_close = 2 clean passes (R56).
+    // Clearing offenders closes compliance findings after M_close = 2 clean passes (R56).
     f.review_search_fails = false;
     f.reviews
         .retain(|(k, _)| k != "rev-bad" && k != "rev-packet-orphan");
@@ -10426,12 +10432,83 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
         json!({"state": "ok", "signals": 0}),
         "{v_ok}"
     );
-    assert_eq!(f.finding(&rk)["state"], "open");
-    assert_eq!(f.finding(&mk)["state"], "open");
+    assert_eq!(f.finding(&rk_bad)["state"], "open");
+    assert_eq!(f.finding(&mk_xhigh)["state"], "open");
     f.at(10);
     let _ = f.pass();
-    assert_eq!(f.finding(&rk)["state"], "closed");
-    assert_eq!(f.finding(&mk)["state"], "closed");
+    assert_eq!(f.finding(&rk_bad)["state"], "closed");
+    assert_eq!(f.finding(&rk_orphan)["state"], "closed");
+    assert_eq!(f.finding(&mk_xhigh)["state"], "closed");
+    assert_eq!(f.finding(&mk_contrib)["state"], "closed");
+}
+
+#[test]
+fn compliance_closes_offence_after_24h_and_opens_second_per_row() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let old_cutoff = utc(now - 48 * 3_600);
+    f.extra_env
+        .push(("AP_COMPLIANCE_REVIEW_CUTOFF".into(), old_cutoff.clone()));
+    f.extra_env
+        .push(("AP_COMPLIANCE_RUN_CUTOFF".into(), old_cutoff));
+
+    let at_23h = utc(now - 23 * 3_600);
+    let at_1h = utc(now - 3_600);
+    f.reviews = vec![("rev-1".into(), json!({"started_at": at_23h, "unit": null}))];
+    f.runs = BTreeMap::from([(
+        "run-1".into(),
+        json!({"started_at": at_23h, "model": "gemini-helium-xhigh"}),
+    )]);
+
+    let v1 = f.pass();
+    let r1 = k("compliance", "review_unit_missing rev-1");
+    let m1 = k("compliance", "banned_model_run run-1");
+    let opened1: BTreeSet<&str> = v1["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(opened1.contains(r1.as_str()), "{v1}");
+    assert!(opened1.contains(m1.as_str()), "{v1}");
+
+    // A second offence opens its own distinct finding while the first is still open.
+    f.reviews
+        .push(("rev-2".into(), json!({"started_at": at_1h, "unit": null})));
+    f.runs.insert(
+        "run-2".into(),
+        json!({"started_at": at_1h, "model": "gpt-5-contributor"}),
+    );
+    f.at(5);
+    let v2 = f.pass();
+    let r2 = k("compliance", "review_unit_missing rev-2");
+    let m2 = k("compliance", "banned_model_run run-2");
+    let opened2: BTreeSet<&str> = v2["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(opened2.contains(r2.as_str()), "{v2}");
+    assert!(opened2.contains(m2.as_str()), "{v2}");
+
+    // Two hours later the first offences are 25 hours old and close; the second offences stay open.
+    f.at(120);
+    let _ = f.pass();
+    f.at(125);
+    let v3 = f.pass();
+    let closed3: BTreeSet<&str> = v3["closed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(closed3.contains(r1.as_str()), "{v3}");
+    assert!(closed3.contains(m1.as_str()), "{v3}");
+    assert_eq!(f.finding(&r1)["state"], "closed");
+    assert_eq!(f.finding(&m1)["state"], "closed");
+    assert_eq!(f.finding(&r2)["state"], "open");
+    assert_eq!(f.finding(&m2)["state"], "open");
 }
 
 // spec: specs/ap/watch.md#R56
