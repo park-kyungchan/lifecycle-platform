@@ -1,8 +1,10 @@
-//! Account quota before dispatch. AGY and Codex are read through their CLI. Claude reports the
-//! newest recorded subscription-stage observation per account and window.
+//! Account quota before dispatch. AGY and Codex are read through their CLI, Claude through Anthropic's usage
+//! endpoint. One reading serves every caller for two minutes (`usage`); only when Claude's cannot be had does
+//! the newest recorded subscription-stage observation per account and window stand in.
+use super::usage;
 use crate::host::{Failure, Host, LIMIT, System, args, error, fail, new_session_id};
 use crate::{
-    run::{AGY_TOKEN, glob, stamp},
+    run::{AGY_TOKEN, glob, parse_rfc3339, stamp},
     store,
     unit::routing,
     watch::epoch,
@@ -26,9 +28,10 @@ use std::{
 };
 
 type ClaudeWindows = BTreeMap<String, BTreeMap<String, Value>>;
-type LiveProbe = (Option<Vec<Value>>, SystemTime);
+type LiveProbe = (Result<Vec<Value>, &'static str>, SystemTime);
 
-const PROBE: Duration = Duration::from_secs(25);
+const PROBE: Duration = Duration::from_secs(15);
+const UNAVAILABLE: &str = "live_quota_unavailable";
 const MAX_PARALLEL_PROBES: usize = 8;
 const CLAUDE_OBSERVATION_LOOKBACK: Duration = Duration::from_secs(8 * 24 * 3600);
 const CLAUDE_STALE_FALLBACK_AGE: Duration = Duration::from_secs(6 * 3600);
@@ -40,6 +43,30 @@ const CODEX_REQUESTS: &str = concat!(
     "{\"method\":\"initialized\",\"params\":{}}\n",
     "{\"id\":2,\"method\":\"account/rateLimits/read\"}\n",
 );
+
+/// Asks Anthropic's usage endpoint for the windows of the account whose sign-in file is the one argument. The token is
+/// read in this process only: it is never printed, stored, passed on or renewed, and no redirect is followed. The exit
+/// status is 2 when the sign-in is absent or has expired, 3 when the endpoint asks to wait, 1 for any other failure.
+const CLAUDE_USAGE: &str = r#"import http.client, json, sys, time
+try:
+    with open(sys.argv[1]) as file:
+        sign_in = json.load(file).get("claudeAiOauth") or {}
+    token = sign_in.get("accessToken")
+    if not token or sign_in.get("expiresAt", 0) / 1000 <= time.time():
+        raise SystemExit(2)
+    host = http.client.HTTPSConnection("api.anthropic.com", timeout=10)
+    host.request("GET", "/api/oauth/usage", headers={
+        "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20", "User-Agent": "ap-usage"})
+    answer = host.getresponse()
+    if answer.status != 200:
+        raise SystemExit({401: 2, 429: 3}.get(answer.status, 1))
+    windows = json.loads(answer.read(1 << 20))
+    print(json.dumps({name: {"utilization": window.get("utilization"), "resets_at": window.get("resets_at")}
+                      for name, window in windows.items()
+                      if name.startswith(("five_hour", "seven_day")) and isinstance(window, dict)}))
+except Exception:
+    raise SystemExit(1)
+"#;
 
 fn timestamp(value: &Value) -> Option<String> {
     let seconds = value.as_u64().filter(|seconds| *seconds > 0)?;
@@ -80,9 +107,40 @@ fn agy_windows(body: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// A quota call lets AGY create its CLI defaults in an isolated home. Only its sign-in path is
-/// Temporary private home for live CLI quota probes. Holds only a 0600 copy of the sign-in
-/// file so CLI-created config or SQLite state never mutates a live account template.
+/// The windows of a Claude account as the usage endpoint gives them; one without a percentage is left out.
+fn claude_live_windows(body: &Value) -> Vec<Value> {
+    let windows = body.as_object().into_iter().flatten();
+    windows
+        .filter_map(|(name, window)| {
+            let remaining = percent(&window["utilization"], 1.0).map(|used| 100.0 - used)?;
+            let reset = window["resets_at"].as_str().and_then(parse_rfc3339);
+            Some(json!({"window":name, "remaining_percent":remaining,
+                "resets_at":reset.map(|time| stamp(UNIX_EPOCH + Duration::from_secs(time)))}))
+        })
+        .collect()
+}
+
+fn claude(s: &mut impl System, account: &str) -> Result<Vec<Value>, &'static str> {
+    let sign_in = Path::new(account).join(".credentials.json");
+    if !sign_in.is_file() {
+        return Err(UNAVAILABLE);
+    }
+    let argv = args(&["-I", "-c", CLAUDE_USAGE, &sign_in.to_string_lossy()]);
+    let reply = s
+        .call("python3", &argv, &Value::Null, PROBE.as_millis() as u64)
+        .map_err(|_| UNAVAILABLE)?;
+    match reply.exit {
+        Some(0) => serde_json::from_slice(&reply.stdout)
+            .map(|body| claude_live_windows(&body))
+            .map_err(|_| UNAVAILABLE),
+        Some(2) => Err(usage::SIGN_IN_EXPIRED),
+        Some(3) => Err("rate_limited"),
+        _ => Err(UNAVAILABLE),
+    }
+}
+
+/// Temporary private home for live CLI quota probes. Holds only the sign-in file (a 0600 copy for AGY, a link for
+/// Codex) so CLI-created config or SQLite state never mutates a live account template.
 struct ProbeHome(PathBuf);
 
 impl Drop for ProbeHome {
@@ -215,7 +273,9 @@ fn codex(s: &mut impl System, account: &str, path: &str) -> io::Result<Value> {
     let root = std::env::temp_dir().join(format!("ap-codex-quota-{id}"));
     fs::DirBuilder::new().mode(0o700).create(&root)?;
     let home = ProbeHome(root);
-    copy_secret(&source, &home.0.join("auth.json"))?;
+    // A link, not a copy: when Codex renews the sign-in, the renewed one must reach the account. A renewal written to
+    // a copy would be lost, and the account's own refresh token would already be spent.
+    std::os::unix::fs::symlink(fs::canonicalize(&source)?, home.0.join("auth.json"))?;
     let home_str = home.0.to_string_lossy().into_owned();
     let (mut request, child_in) = UnixStream::pair()?;
     let (mut reply, child_out) = UnixStream::pair()?;
@@ -484,114 +544,199 @@ where
 
 fn probe_live_account(s: &mut impl System, runtime: &str, account: &str, path: &str) -> LiveProbe {
     let windows = match runtime {
-        "agy" => agy(s, account, path).as_ref().map(agy_windows),
-        "codex" => codex(s, account, path).ok().as_ref().map(codex_windows),
-        _ => None,
+        "agy" => agy(s, account, path)
+            .as_ref()
+            .map(agy_windows)
+            .ok_or(UNAVAILABLE),
+        "codex" => codex(s, account, path)
+            .as_ref()
+            .map(codex_windows)
+            .map_err(|_| UNAVAILABLE),
+        _ => claude(s, account),
     };
-    (windows, s.wall())
+    (
+        windows.and_then(|w| {
+            if w.is_empty() {
+                Err(UNAVAILABLE)
+            } else {
+                Ok(w)
+            }
+        }),
+        s.wall(),
+    )
 }
 
+/// The answer of R55: the kept reading of each account of `policy`, after the accounts whose reading is old have been
+/// read again (R60). One caller reads at a time; the others wait and take its reading.
 pub(crate) fn report_with_store(s: &mut impl System, policy: &Value, store: Option<&str>) -> Value {
     let configured = accounts(policy);
-    let path = s
-        .environment()
-        .into_iter()
-        .find(|(key, _)| key == "PATH")
-        .map_or_else(|| "/usr/bin:/bin".to_owned(), |(_, value)| value);
-    let observations = configured
-        .keys()
-        .any(|(runtime, _)| *runtime == "claude")
-        .then(|| claude_observed(s, store, s.wall()))
-        .transpose();
+    let file = s.usage_file();
+    let load = || {
+        let empty = || json!({"accounts": []});
+        file.as_deref().map_or_else(empty, usage::load)
+    };
+    let due = |kept: &Value, now: SystemTime| -> Vec<(&str, &str)> {
+        let old = |key: &(&str, &str)| usage::due(account_row(kept, key.0, key.1), seconds(now));
+        configured.keys().copied().filter(old).collect()
+    };
+    let mut kept = load();
+    if !due(&kept, s.wall()).is_empty() {
+        let lock = file.as_deref().and_then(usage::lock);
+        // The caller that held the lock before may have read what was due.
+        kept = load();
+        let targets = due(&kept, s.wall());
+        let read = read_accounts(s, &configured, &targets, &kept, store);
+        let rows: Vec<Value> = configured
+            .keys()
+            .filter_map(|key| {
+                let new = targets.iter().position(|target| target == key);
+                new.map(|n| read[n].clone())
+                    .or_else(|| account_row(&kept, key.0, key.1).cloned())
+            })
+            .collect();
+        kept = json!({"accounts": rows});
+        if let (Some(file), Some(_)) = (&file, &lock)
+            && !targets.is_empty()
+        {
+            usage::save(file, &kept);
+        }
+    }
+    let now = s.wall();
+    let mut rows = Vec::new();
+    for (&(runtime, account), routes) in &configured {
+        let Some(mut row) = account_row(&kept, runtime, account).cloned() else {
+            continue;
+        };
+        row["routes"] = json!(routes);
+        drop_passed_row(&mut row, now);
+        if let Some(row) = row.as_object_mut() {
+            row.remove("tried_at");
+            row.remove("failures");
+        }
+        for window in row["windows"].as_array_mut().into_iter().flatten() {
+            if let Some(window) = window.as_object_mut() {
+                window.remove("samples");
+            }
+        }
+        rows.push(row);
+    }
+    json!({"accounts": rows, "allowed_models": policy["models"]["allowed"]})
+}
+
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Reads `targets`, all at once on the real host, and gives a row for each in their order. After a failed read the last
+/// good reading of the hour stands, named `stale`; for a Claude account without one, the observations of past runs.
+fn read_accounts(
+    s: &mut impl System,
+    configured: &BTreeMap<(&str, &str), Vec<&str>>,
+    targets: &[(&str, &str)],
+    kept: &Value,
+    store: Option<&str>,
+) -> Vec<Value> {
+    let environment = s.environment();
+    let variable = |name: &str| {
+        let found = environment.iter().find(|(key, _)| key == name);
+        found.map(|(_, value)| value.as_str())
+    };
+    let mut path = variable("PATH").unwrap_or("/usr/bin:/bin").to_owned();
+    // The services that route work run with a system PATH, which does not hold the CLIs of the account's user.
+    if let Some(home) = variable("HOME") {
+        path.push_str(&format!(":{home}/.local/bin"));
+    }
+    let probes: Vec<LiveProbe> = if s.parallel_quota_probes() && targets.len() > 1 {
+        let results = probe_live_concurrently(targets, MAX_PARALLEL_PROBES, |runtime, account| {
+            probe_live_account(&mut Host, runtime, account, &path)
+        });
+        let failed = (Err(UNAVAILABLE), s.wall());
+        let results = results.into_iter();
+        results
+            .map(|r| r.unwrap_or_else(|| failed.clone()))
+            .collect()
+    } else {
+        let targets = targets.iter();
+        targets
+            .map(|(runtime, account)| probe_live_account(s, runtime, account, &path))
+            .collect()
+    };
     let claude_dirs: Vec<&str> = configured
         .keys()
         .filter(|(runtime, _)| *runtime == "claude")
         .map(|(_, path)| *path)
         .collect();
+    let mut observations = None;
+    let mut rows = Vec::new();
+    for (&(runtime, account), (windows, read)) in targets.iter().zip(probes) {
+        let prior = account_row(kept, runtime, account);
+        let now = seconds(read);
+        let row = |source: &str, status: &str, windows: Vec<Value>, reason: Option<&str>| {
+            json!({"runtime": runtime, "account": account, "source": source, "status": status,
+                "read_at": stamp(read), "windows": windows, "reason": reason})
+        };
+        let source = match runtime {
+            "agy" => "agy_usage",
+            "codex" => "codex_app_server",
+            _ => "anthropic_usage",
+        };
+        let mut row = match windows {
+            Ok(windows) => {
+                let mut row = row(source, "live", windows, None);
+                usage::pace(&mut row, prior, now);
+                row
+            }
+            Err(reason) => match usage::stale(prior, reason, now) {
+                Some(row) => row,
+                None if runtime == "claude" => {
+                    let observed =
+                        observations.get_or_insert_with(|| claude_observed(s, store, read));
+                    match claude_row(observed, &claude_dirs, account) {
+                        Ok(windows) => row("claude_stage_record", "observed", windows, None),
+                        Err(problem) => {
+                            row("claude_stage_record", "unavailable", vec![], Some(problem))
+                        }
+                    }
+                }
+                None => row(source, "unavailable", vec![], Some(reason)),
+            },
+        };
+        usage::tried(&mut row, prior, now);
+        rows.push(row);
+    }
+    rows
+}
+
+/// The observed windows of the policy Claude account `account`, or why it has none.
+fn claude_row(
+    observations: &Result<ClaudeWindows, Failure>,
+    claude_dirs: &[&str],
+    account: &str,
+) -> Result<Vec<Value>, &'static str> {
+    let base = |path: &&str| Path::new(path).file_name().and_then(|name| name.to_str());
     let basenames: Vec<&str> = claude_dirs
         .iter()
         .filter_map(|path| Path::new(path).file_name()?.to_str())
         .collect();
-    let live_targets: Vec<(&str, &str)> = configured
-        .keys()
-        .copied()
-        .filter(|(runtime, _)| matches!(*runtime, "agy" | "codex"))
-        .collect();
-    let mut live_results: BTreeMap<(&str, &str), LiveProbe> = if s.parallel_quota_probes()
-        && live_targets.len() > 1
-    {
-        let results = probe_live_concurrently(&live_targets, MAX_PARALLEL_PROBES, |rt, acct| {
-            let mut host = Host;
-            probe_live_account(&mut host, rt, acct, &path)
-        });
-        let fallback_time = s.wall();
-        live_targets
-            .into_iter()
-            .zip(results)
-            .map(|(k, v)| (k, v.unwrap_or((None, fallback_time))))
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
-    let mut rows = Vec::new();
-    for (&(runtime, account), routes) in &configured {
-        let (source, windows, problem, read) = match runtime {
-            "agy" | "codex" => {
-                let source = if runtime == "agy" {
-                    "agy_usage"
-                } else {
-                    "codex_app_server"
-                };
-                let (windows, read) = live_results
-                    .remove(&(runtime, account))
-                    .unwrap_or_else(|| probe_live_account(s, runtime, account, &path));
-                (source, windows, "live_quota_unavailable", read)
-            }
-            "claude" => {
-                let name = Path::new(account).file_name();
-                let unique = name.is_some()
-                    && claude_dirs
-                        .iter()
-                        .filter(|path| Path::new(path).file_name() == name)
-                        .count()
-                        == 1;
-                let observed = observations.as_ref().ok().and_then(Option::as_ref);
-                // A PC stage's runs count for the policy's Claude account only when it has one.
-                let sole = claude_dirs.len() == 1;
-                let pc_runs = observed.is_some_and(|o| o.keys().any(|l| pc_label(l, &basenames)));
-                let windows = name
-                    .and_then(|name| name.to_str())
-                    .filter(|_| unique)
-                    .zip(observed)
-                    .map(|(name, observed)| claude_account(observed, name, sole, &basenames))
-                    .filter(|windows| !windows.is_empty())
-                    .map(|windows| windows.into_values().collect());
-                let problem = if !unique || (pc_runs && !sole) {
-                    "ambiguous_account"
-                } else if observations.is_err() {
-                    "store_unavailable"
-                } else {
-                    "no_recent_observation"
-                };
-                ("claude_stage_record", windows, problem, s.wall())
-            }
-            _ => unreachable!(),
-        };
-        let mut row = json!({"runtime": runtime, "account": account, "routes": routes,
-            "source": source, "status": "unavailable", "read_at": stamp(read),
-            "windows": windows.unwrap_or_default(), "reason": problem});
-        if row["windows"].as_array().is_some_and(|w| !w.is_empty()) {
-            row["status"] = json!(if runtime == "claude" {
-                "observed"
-            } else {
-                "live"
-            });
-            row["reason"] = Value::Null;
-        }
-        drop_passed_row(&mut row, read);
-        rows.push(row);
-    }
-    json!({"accounts": rows, "allowed_models": policy["models"]["allowed"]})
+    let name = base(&account);
+    let unique =
+        name.is_some() && claude_dirs.iter().filter(|path| base(path) == name).count() == 1;
+    // A PC stage's runs count for the policy's Claude account only when it has one.
+    let sole = claude_dirs.len() == 1;
+    let observed = observations.as_ref().ok();
+    let pc_runs = observed.is_some_and(|o| o.keys().any(|label| pc_label(label, &basenames)));
+    name.filter(|_| unique)
+        .zip(observed)
+        .map(|(name, observed)| claude_account(observed, name, sole, &basenames))
+        .filter(|windows| !windows.is_empty())
+        .map(|windows| windows.into_values().collect())
+        .ok_or(if !unique || (pc_runs && !sole) {
+            "ambiguous_account"
+        } else if observations.is_err() {
+            "store_unavailable"
+        } else {
+            "no_recent_observation"
+        })
 }
 
 /// One candidate entry in `quota_routing.tiers.<tier>`.
@@ -1782,8 +1927,12 @@ fn refusal(f: Failure) -> Value {
     json!({"error":{"code":f.code,"field":f.field,"detail":f.detail}})
 }
 
-pub(super) fn cli() -> ExitCode {
+pub(super) fn cli(text: bool) -> ExitCode {
     let (result, code) = match report(&mut Host) {
+        Ok(value) if text => {
+            let text = usage::text(&value, seconds(SystemTime::now()));
+            (write!(io::stdout().lock(), "{text}"), 0)
+        }
         Ok(value) => (writeln!(io::stdout().lock(), "{value}"), 0),
         Err(f) => {
             let value = refusal(f);
@@ -1952,7 +2101,6 @@ mod tests {
     // spec: specs/ap/status.md#R56
     #[test]
     fn codex_probe_isolates_state_from_the_stage_template() {
-        use std::os::unix::fs::PermissionsExt;
         struct Probe {
             template: PathBuf,
             home: Option<PathBuf>,
@@ -1986,10 +2134,12 @@ mod tests {
                 );
                 assert_eq!(codex_home, home);
                 assert_ne!(codex_home, self.template);
+                // A renewed sign-in must reach the account, so the file is a link to the account's own.
                 let auth = codex_home.join("auth.json");
-                let meta = fs::symlink_metadata(&auth).unwrap();
-                assert!(meta.file_type().is_file());
-                assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+                assert_eq!(
+                    fs::read_link(&auth).unwrap(),
+                    fs::canonicalize(self.template.join("auth.json")).unwrap()
+                );
                 assert_eq!(
                     fs::read_to_string(&auth).unwrap(),
                     "{\"auth_mode\":\"chatgpt\"}"
@@ -2028,6 +2178,177 @@ mod tests {
         );
         assert!(!template.0.join("state_5.sqlite").exists());
         assert!(!probe.home.unwrap().exists());
+    }
+
+    // spec: specs/ap/status.md#R57
+    #[test]
+    fn claude_windows_of_the_usage_endpoint_are_what_is_left_with_their_reset() {
+        let body = json!({
+            "five_hour": {"utilization": 81.0, "resets_at": "2026-12-22T04:30:00.123+00:00"},
+            "seven_day": {"utilization": 10.0, "resets_at": null},
+            "seven_day_opus": {"utilization": null, "resets_at": null},
+        });
+        assert_eq!(
+            claude_live_windows(&body),
+            [
+                json!({"window": "five_hour", "remaining_percent": 19.0, "resets_at": "2026-12-22T04:30:00Z"}),
+                json!({"window": "seven_day", "remaining_percent": 90.0, "resets_at": null}),
+            ]
+        );
+    }
+
+    // spec: specs/ap/status.md#R57
+    #[test]
+    fn an_expired_claude_sign_in_makes_no_request_and_is_never_shown() {
+        let dir = std::env::temp_dir().join(format!(
+            "ap-claude-usage-test-{}",
+            new_session_id(&Host).unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let dir = ProbeHome(dir);
+        let sign_in = dir.0.join(".credentials.json");
+        for body in [
+            r#"{"claudeAiOauth":{"accessToken":"synthetic-token","expiresAt":1000}}"#,
+            "{}",
+        ] {
+            fs::write(&sign_in, body).unwrap();
+            assert_eq!(
+                claude(&mut Host, dir.0.to_str().unwrap()),
+                Err(usage::SIGN_IN_EXPIRED)
+            );
+        }
+        fs::write(&sign_in, "synthetic-token, not JSON").unwrap();
+        let out = std::process::Command::new("python3")
+            .args(["-I", "-c", CLAUDE_USAGE])
+            .arg(&sign_in)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    }
+
+    /// A host with a usage file, one Claude account that has a sign-in, and a usage endpoint that answers `answer`.
+    struct Shared {
+        dir: ProbeHome,
+        now: u64,
+        answer: Result<f64, i32>,
+        reads: usize,
+        searches: usize,
+    }
+
+    impl System for Shared {
+        fn call(&mut self, program: &str, _: &[String], _: &Value, _: u64) -> crate::host::Answer {
+            let (exit, body) = if program == "python3" {
+                self.reads += 1;
+                match self.answer {
+                    Ok(used) => (
+                        0,
+                        json!({"five_hour": {"utilization": used, "resets_at": stamp(at(NOW + 7_200))}}),
+                    ),
+                    Err(exit) => (exit, Value::Null),
+                }
+            } else {
+                assert_eq!(program, "ont");
+                self.searches += 1;
+                let run = claude_run(
+                    "account",
+                    NOW - 600,
+                    json!({"seven_day": {"utilization": 0.5, "resets_at": NOW + 90_000}}),
+                );
+                let fields: serde_json::Map<String, Value> = run
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), json!({"kind": "value", "value": v})))
+                    .collect();
+                let objects = json!([{"id": {"native_key": "run"}, "head": {"fields": fields}}]);
+                let basis = json!({"qualified": true});
+                let result = json!({"basis": basis, "objects": objects});
+                (0, json!({"status": "ok", "result": result}))
+            };
+            Ok(crate::host::Reply {
+                success: exit == 0,
+                exit: Some(exit),
+                bytes: body.to_string().into_bytes(),
+                stdout: body.to_string().into_bytes(),
+            })
+        }
+        fn wall(&self) -> SystemTime {
+            at(self.now)
+        }
+        fn usage_file(&self) -> Option<PathBuf> {
+            Some(self.dir.0.join("usage.json"))
+        }
+    }
+
+    fn at(seconds: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    // spec: specs/ap/status.md#R60
+    #[test]
+    fn one_reading_serves_every_caller_and_a_failed_read_leaves_it_named_stale() {
+        let dir =
+            std::env::temp_dir().join(format!("ap-usage-test-{}", new_session_id(&Host).unwrap()));
+        let account = dir.join("account");
+        fs::create_dir_all(&account).unwrap();
+        fs::write(account.join(".credentials.json"), "synthetic").unwrap();
+        let policy = json!({"accounts": {"claude": [account]}});
+        let mut host = Shared {
+            dir: ProbeHome(dir),
+            now: NOW,
+            answer: Ok(81.0),
+            reads: 0,
+            searches: 0,
+        };
+        let row = |host: &mut Shared| report_with_store(host, &policy, None)["accounts"][0].clone();
+
+        let first = row(&mut host);
+        assert_eq!(first["status"], "live", "{first}");
+        assert_eq!(first["source"], "anthropic_usage");
+        assert_eq!(first["windows"][0]["remaining_percent"], 19.0);
+        assert!(first["windows"][0].get("samples").is_none(), "{first}");
+        // Within two minutes every caller gets that reading, with the time it was made, and nothing is read.
+        host.now = NOW + 119;
+        host.answer = Ok(90.0);
+        assert_eq!(row(&mut host), first);
+        assert_eq!(host.reads, 1);
+        // A minute later it is old and read again.
+        host.now = NOW + 180;
+        let second = row(&mut host);
+        assert_eq!(second["windows"][0]["remaining_percent"], 10.0);
+        assert_eq!(second["read_at"], stamp(at(NOW + 180)));
+
+        // The endpoint asks to wait: the last good reading stands, never as live, and the next call does not ask again.
+        host.now = NOW + 400;
+        host.answer = Err(3);
+        for _ in 0..2 {
+            let stale = row(&mut host);
+            assert_eq!(stale["status"], "stale", "{stale}");
+            assert_eq!(stale["reason"], "rate_limited");
+            assert_eq!(stale["read_at"], second["read_at"]);
+            assert_eq!(stale["windows"], second["windows"]);
+        }
+        assert_eq!((host.reads, host.searches), (3, 0));
+
+        // After an hour only the runs of the past are left, searched once per half hour.
+        host.answer = Err(2);
+        for minute in [70, 73, 76] {
+            host.now = NOW + minute * 60;
+            let observed = row(&mut host);
+            assert_eq!(observed["status"], "observed", "{observed}");
+            assert_eq!(observed["windows"][0]["remaining_percent"], 50.0);
+        }
+        assert_eq!((host.reads, host.searches), (6, 1));
+
+        // The sign-in was renewed: live again. A damaged file costs one read and no more.
+        host.answer = Ok(5.0);
+        host.now += 180;
+        assert_eq!(row(&mut host)["status"], "live");
+        fs::write(host.usage_file().unwrap(), "{").unwrap();
+        assert_eq!(row(&mut host)["status"], "live");
+        assert_eq!(row(&mut host)["status"], "live");
+        assert_eq!((host.reads, host.searches), (8, 1));
     }
 
     // spec: specs/ap/status.md#R57
