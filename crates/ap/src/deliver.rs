@@ -23,7 +23,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud ci_gate ci_override";
+const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud ci_gate";
 const DEFAULT_CI_REPO: &str = "park-kyungchan/lifecycle-platform";
 const DEFAULT_CI_CHECK: &str = "rust";
 const DEFAULT_CI_APP_ID: u64 = 15368;
@@ -207,8 +207,6 @@ struct Call<'a> {
     install_lock: String,
     /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh`.
     lib_dir: String,
-    /// Validated single-use `owner_word` id for `ci_override` (E-1: attached ONLY to `deliver_pair` `TARGET`).
-    ci_override_word: Option<Value>,
     /// The build lock's file under a record lock, once the call is to build: checks on this host give way (R26).
     build_wanted: Option<File>,
     /// Pre-build lock/coalescing wait seconds measured in `room()`; `None` if unreached.
@@ -350,14 +348,6 @@ fn valid_ci_check_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
-/// Safe native key characters for `ci_override` (`owner_word` native key).
-fn valid_ci_override_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 512
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
-}
 /// Effective CI-gate policy `(required_check, app_id)` for a delivery request (E-2).
 fn effective_ci_policy(r: &Value) -> Option<(String, u64)> {
     if r["repository"]
@@ -442,15 +432,10 @@ fn check(r: &Value) -> Result<(), String> {
         // E-2: refuse explicit weakening of default repo policy.
         !is_default_ci_repo || (check_name == DEFAULT_CI_CHECK && app_id == DEFAULT_CI_APP_ID)
     });
-    // Three forms: a Lead's install, a Lead's rollback (no `past`), the timer's (none of the five).
-    let lead = ["by", "reason", "past", "rollback", "ci_override"]
+    // Three forms: a Lead's install, a Lead's rollback (no `past`), the timer's (none of the four).
+    let lead = ["by", "reason", "past", "rollback"]
         .iter()
         .any(|k| o.contains_key(*k));
-    let ci_override_ok = r.get("ci_override").is_none_or(|v| {
-        !o.contains_key("rollback")
-            && v.as_str().is_some_and(valid_ci_override_key)
-            && effective_ci_policy(r).is_some()
-    });
     let checks = [
         ("repository", named),
         ("url", url),
@@ -462,10 +447,7 @@ fn check(r: &Value) -> Result<(), String> {
                 .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 900)),
         ),
         ("rollback", r.get("rollback").is_none_or(|v| *v == true)),
-        // Validate `ci_gate` and `ci_override` before Lead fields so E-5 always reports
-        // `field: "ci_override"` on unconfigured repos even without `by`/`reason`.
         ("ci_gate", ci_gate_ok),
-        ("ci_override", ci_override_ok),
         ("by", !lead || text("by", 200).is_some()),
         ("reason", !lead || text("reason", 400).is_some()),
         (
@@ -2400,8 +2382,8 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     )?;
     c.step6_commits = step6_commits;
     c.step6_reviews = step6_reviews;
-    // Step 6.5: post-merge CI truth gate (`specs/ap/deliver.md` R82, R83, R85).
-    ci_gate_step(s, c, repository, &tip, &target)?;
+    // Step 6.5: post-merge CI truth gate (`specs/ap/deliver.md` R82, R83).
+    ci_gate_step(s, c, repository, &tip)?;
     let pin = pin.unwrap_or_default();
     if c.r.get("by").is_none() {
         limits(s, c, &target, Some(&tip))?;
@@ -2588,16 +2570,9 @@ fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) -> CiGateVe
     }
 }
 
-/// Step 6.5: the fail-closed CI gate (`specs/ap/deliver.md` R82, R83, R85). The train lands a commit
+/// Step 6.5: the fail-closed CI gate (`specs/ap/deliver.md` R82, R83). The train lands a commit
 /// only after its check passed and records that in `merge`; GitHub is asked for any other tip.
-fn ci_gate_step(
-    s: &mut impl System,
-    c: &mut Call,
-    repository: &str,
-    tip: &str,
-    target: &Value,
-) -> Step<()> {
-    c.ci_override_word = None;
+fn ci_gate_step(s: &mut impl System, c: &mut Call, repository: &str, tip: &str) -> Step<()> {
     // The record speaks for the train's own check only, so another configured check asks GitHub.
     let train_check = (DEFAULT_CI_CHECK.to_owned(), DEFAULT_CI_APP_ID);
     if effective_ci_policy(c.r) == Some(train_check)
@@ -2629,7 +2604,6 @@ fn ci_gate_step(
             required_check,
             app_id,
         } => {
-            // E-5: CI passed; do not consume `owner_word` even if `ci_override` was supplied.
             c.rec["ci_gate"] = json!({
                 "state": "passed",
                 "source": "github",
@@ -2638,7 +2612,6 @@ fn ci_gate_step(
                 "required_check": required_check,
                 "app_id": app_id
             });
-            c.ci_override_word = None;
             return Ok(());
         }
         CiGateVerdict::Pending {
@@ -2680,77 +2653,13 @@ fn ci_gate_step(
             app_id,
         ),
     };
-    let Some(override_key) = c.r.get("ci_override").and_then(Value::as_str) else {
-        c.rec["ci_gate"] = json!({
-            "state": state,
-            "check_run_id": check_run_id,
-            "required_check": required_check,
-            "app_id": app_id
-        });
-        return Err(No(code, detail));
-    };
-    let owner_word_id = id("owner_word", override_key);
-    let word = crate::review::fields(
-        s,
-        c.r,
-        &owner_word_id,
-        "deliver_ci_override_invalid",
-        "owner_word",
-    )
-    .map_err(|_| {
-        No(
-            "deliver_ci_override_invalid",
-            json!({"why": "missing_or_unreadable", "owner_word": override_key}),
-        )
-    })?;
-    if word["status"].as_str() != Some("granted") {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "status_not_granted", "owner_word": override_key}),
-        ));
-    }
-    if word["act_class"].as_str() != Some("host_install") {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "act_class_mismatch", "owner_word": override_key}),
-        ));
-    }
-    if word["artifact"] != *target {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "artifact_mismatch", "owner_word": override_key}),
-        ));
-    }
-    let expected_target = format!("ci_override:{repository}@{tip}");
-    if word["target"].as_str() != Some(expected_target.as_str()) {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "target_mismatch", "owner_word": override_key, "expected": expected_target}),
-        ));
-    }
-    let (prior, _) =
-        search(s, c, "install", &[("owner_word", owner_word_id.clone())]).map_err(|_| {
-            No(
-                "deliver_ci_override_invalid",
-                json!({"why": "store_unreadable", "owner_word": override_key}),
-            )
-        })?;
-    if !prior.is_empty() {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "already_used", "owner_word": override_key}),
-        ));
-    }
-    // E-5: record the overridden CI state and check_run_id in `last.json`.
     c.rec["ci_gate"] = json!({
-        "state": "overridden",
-        "overridden_state": state,
+        "state": state,
         "check_run_id": check_run_id,
-        "owner_word": override_key,
-        "target": expected_target
+        "required_check": required_check,
+        "app_id": app_id
     });
-    c.ci_override_word = Some(owner_word_id);
-    Ok(())
+    Err(No(code, detail))
 }
 /// The engine of a commit of the clone (R66): the Git tree id of its `engine/`, read from the clone's
 /// objects only (`git ls-tree <commit> -- engine`). Any other entry of the commit is not read: a file of an
@@ -2865,10 +2774,6 @@ fn deliver_pair(
     let past = strs(&c.r["past"]);
     if !past.is_empty() {
         p["past"] = json!(past.join(" "));
-    }
-    // E-1: attach `ci_override` owner_word ONLY to `deliver_pair` (`TARGET`), never `engine_install`.
-    if let Some(word) = &c.ci_override_word {
-        p["owner_word"] = word.clone();
     }
     start(
         s,
@@ -7867,7 +7772,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         scripts_at: None,
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
-        ci_override_word: None,
         build_wanted: None,
         deliver_wait_seconds: None,
         attempt_start_wall: None,
@@ -8224,7 +8128,6 @@ mod pg_ddl_tests {
             scripts_at: None,
             install_lock: "/tmp/ilock".into(),
             lib_dir: "/tmp/lib".into(),
-            ci_override_word: None,
             build_wanted: None,
             deliver_wait_seconds: None,
             attempt_start_wall: None,

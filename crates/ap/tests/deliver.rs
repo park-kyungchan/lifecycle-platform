@@ -11677,22 +11677,6 @@ fn hf2_set_repo(w: &mut W, repo: &str) {
     }
 }
 
-fn hf2_owner_word(
-    key: &str,
-    status: &str,
-    act_class: &str,
-    artifact: Value,
-    target: &str,
-) -> Value {
-    json!({
-        "id": oid("owner_word", key),
-        "status": status,
-        "act_class": act_class,
-        "artifact": artifact,
-        "target": target,
-    })
-}
-
 // spec: specs/ap/deliver.md#R82
 // spec: specs/ap/deliver.md#R83
 #[test]
@@ -11737,16 +11721,14 @@ fn r82_r83_ci_gate_passed_live_fixture_and_unconfigured() {
 }
 
 // spec: specs/ap/deliver.md#R83
-// spec: specs/ap/deliver.md#R85
 #[test]
 fn r83_the_landing_record_of_the_tip_passes_the_gate_without_github() {
     let gated = |w: &W, check: &str| {
         let mut r = w.request();
         r["ci_gate"] = json!({"required_check": check, "app_id": 15368});
-        r["ci_override"] = json!("ow-unread");
         r
     };
-    // The record of the tip passes: GitHub is not asked and the override is not read or used.
+    // The record of the tip passes: GitHub is not asked.
     let mut w = W::new();
     w.gh_ci = Some(GhCiMock::SpawnError);
     w.merge_row("closed", "landed", &c(2), "success", "o/r");
@@ -11756,11 +11738,6 @@ fn r83_the_landing_record_of_the_tip_passes_the_gate_without_github() {
     let want = json!({"state": "passed", "source": "merge", "conclusion": "success", "required_check": "rust", "app_id": 15368});
     assert_eq!(v["ci_gate"], want, "{v}");
     assert!(w.gh_calls.is_empty());
-    assert!(
-        w.applies("start_install")[0]["parameters"]
-            .get("owner_word")
-            .is_none()
-    );
 
     // No record, one that is not such a landing, or a gate on another check than the train's:
     // GitHub is asked, and its answer decides.
@@ -11787,8 +11764,7 @@ fn r83_the_landing_record_of_the_tip_passes_the_gate_without_github() {
         if let Some((status, outcome, commit, conclusion, repository)) = row {
             w.merge_row(status, outcome, commit, conclusion, repository);
         }
-        let mut r = gated(&w, check);
-        r.as_object_mut().unwrap().remove("ci_override");
+        let r = gated(&w, check);
         let (v, exit) = w.run_with(&r);
         assert_eq!(
             (exit, end(&v)),
@@ -12044,194 +12020,21 @@ fn r83_ci_gate_wrong_app_id_and_rerun_selection() {
     }
 }
 
+// spec: specs/ap/deliver.md#R13
 // spec: specs/ap/deliver.md#R85
 #[test]
-fn r85_ci_override_validation_and_non_consume_on_pass() {
-    let expected_target = format!("ci_override:o/r@{}", c(2));
-
-    // Reject ci_override on unconfigured repo (E-5), including timer form without by/reason.
+fn r85_ci_override_is_refused_as_unknown_member() {
     let w = W::new();
-    let mut r = w.request();
-    r["ci_override"] = json!("ow-1");
-    let (v, exit) = check_request(&r);
-    assert_eq!((exit, end(&v)), (2, ("refused", "invalid_input")), "{v}");
-    assert_eq!(v["detail"]["field"], "ci_override", "{v}");
-
-    let mut r_timer = w.request();
-    r_timer.as_object_mut().unwrap().remove("by");
-    r_timer.as_object_mut().unwrap().remove("reason");
-    r_timer["ci_override"] = json!("ow-1");
-    let (v, exit) = check_request(&r_timer);
-    assert_eq!((exit, end(&v)), (2, ("refused", "invalid_input")), "{v}");
-    assert_eq!(v["detail"]["field"], "ci_override", "{v}");
-
-    let mut r = w.request();
-    r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
-    r["ci_override"] = json!("ow-1");
-    r.as_object_mut().unwrap().remove("by");
-    let (v, exit) = check_request(&r);
-    assert_eq!((exit, end(&v)), (2, ("refused", "invalid_input")), "{v}");
-    assert_eq!(v["detail"]["field"], "by", "{v}");
-
-    let mut r = w.request();
-    r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
-    r["ci_override"] = json!("ow-1");
-    r["rollback"] = json!(true);
-    let (v, exit) = check_request(&r);
-    assert_eq!((exit, end(&v)), (2, ("refused", "invalid_input")), "{v}");
-    assert_eq!(v["detail"]["field"], "ci_override", "{v}");
-
-    // E-5: CI passed with ci_override supplied -> does NOT consume owner_word.
-    let mut w = W::new();
-    w.gh_ci = Some(GhCiMock::OkJson(hf2_live_rust_fixture()));
-    w.units_store.push(hf2_owner_word(
-        "ow-pass",
-        "granted",
-        "host_install",
-        target(),
-        &expected_target,
-    ));
-    let mut r = w.request();
-    r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
-    r["ci_override"] = json!("ow-pass");
-    let (v, exit) = w.run_with(&r);
-    assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
-    assert_eq!(v["ci_gate"]["state"], "passed", "{v}");
-    assert!(
-        w.applies("start_install")[0]["parameters"]
-            .get("owner_word")
-            .is_none()
-    );
-
-    // Valid override on failed CI records overridden_state + check_run_id and attaches owner_word.
-    let mut w = W::new();
-    w.gh_ci = Some(GhCiMock::OkJson(json!({
-        "total_count": 1,
-        "check_runs": [{"id": 77, "name": "rust", "status": "completed", "conclusion": "failure", "app": {"id": 15368}}]
-    })));
-    w.units_store.push(hf2_owner_word(
-        "ow-ok",
-        "granted",
-        "host_install",
-        target(),
-        &expected_target,
-    ));
-    let mut r = w.request();
-    r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
-    r["ci_override"] = json!("ow-ok");
-    let (v, exit) = w.run_with(&r);
-    assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
-    assert_eq!(v["ci_gate"]["state"], "overridden", "{v}");
-    assert_eq!(v["ci_gate"]["overridden_state"], "failed", "{v}");
-    assert_eq!(v["ci_gate"]["check_run_id"], 77);
-    assert_eq!(
-        w.applies("start_install")[0]["parameters"]["owner_word"],
-        oid("owner_word", "ow-ok")
-    );
-
-    // Invalid overrides refused with deliver_ci_override_invalid.
-    let cases = [
-        hf2_owner_word(
-            "ow-rev",
-            "revoked",
-            "host_install",
-            target(),
-            &expected_target,
-        ),
-        hf2_owner_word(
-            "ow-cls",
-            "granted",
-            "other_class",
-            target(),
-            &expected_target,
-        ),
-        hf2_owner_word(
-            "ow-art",
-            "granted",
-            "host_install",
-            etarget(),
-            &expected_target,
-        ),
-        hf2_owner_word(
-            "ow-sha",
-            "granted",
-            "host_install",
-            target(),
-            "ci_override:o/r@0000000000000000000000000000000000000000",
-        ),
-    ];
-    for word in cases {
-        let key = word["id"]["native_key"].as_str().unwrap().to_owned();
-        let mut w = W::new();
-        w.gh_ci = Some(GhCiMock::SpawnError);
-        w.units_store.push(word);
+    for with_gate in [false, true] {
         let mut r = w.request();
-        r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
-        r["ci_override"] = json!(key);
-        let (v, exit) = w.run_with(&r);
-        assert_eq!(
-            (exit, end(&v)),
-            (2, ("refused", "deliver_ci_override_invalid")),
-            "{key}: {v}"
-        );
-        assert!(w.applies("start_install").is_empty());
+        if with_gate {
+            r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
+        }
+        r["ci_override"] = json!("ow-1");
+        let (v, exit) = check_request(&r);
+        assert_eq!((exit, end(&v)), (2, ("refused", "invalid_input")), "{v}");
+        assert_eq!(v["detail"]["field"], "ci_override", "{v}");
     }
-}
-
-// spec: specs/ap/deliver.md#R85
-#[test]
-fn r85_ci_override_engine_moves_attaches_only_to_target() {
-    // E-1: engine_moves == true -> engine_install does NOT consume owner_word;
-    // deliver_pair attaches owner_word to TARGET; 3rd attempt fails closed.
-    let expected_target = format!("ci_override:o/r@{}", c(2));
-    let mut w = W::engine_tree();
-    w.gh_ci = Some(GhCiMock::OkJson(json!({
-        "total_count": 1,
-        "check_runs": [{"id": 88, "name": "rust", "status": "completed", "conclusion": "failure", "app": {"id": 15368}}]
-    })));
-    w.units_store.push(hf2_owner_word(
-        "ow-eng",
-        "granted",
-        "host_install",
-        target(),
-        &expected_target,
-    ));
-    let mut r = w.request();
-    r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
-    r["ci_override"] = json!("ow-eng");
-
-    let (v1, exit1) = w.run_with(&r);
-    assert_eq!((exit1, end(&v1)), (0, ("installed", "")), "{v1}");
-    assert_eq!(v1["target"], ENGINE, "{v1}");
-    assert_eq!(v1["ci_gate"]["state"], "overridden", "{v1}");
-    assert_eq!(
-        w.applies("start_install").last().unwrap()["parameters"].get("owner_word"),
-        None
-    );
-
-    // Second call: engine is now at pin, so deliver_pair runs and consumes owner_word.
-    let (v2, exit2) = w.run_with(&r);
-    assert_eq!((exit2, end(&v2)), (0, ("installed", "")), "{v2}");
-    assert_eq!(v2["target"], TARGET, "{v2}");
-    assert_eq!(
-        w.applies("start_install").last().unwrap()["parameters"]["owner_word"],
-        oid("owner_word", "ow-eng")
-    );
-    let refs = w
-        .installs
-        .iter()
-        .filter(|i| i["owner_word"] == oid("owner_word", "ow-eng"))
-        .count();
-    assert_eq!(refs, 1);
-
-    // Third call with same owner_word fails closed (already_used).
-    (w.file, w.tree, w.bytes) = (Some(c(0)), Some(c(0)), binary(&c(0)));
-    let (v3, exit3) = w.run_with(&r);
-    assert_eq!(
-        (exit3, end(&v3)),
-        (2, ("refused", "deliver_ci_override_invalid")),
-        "{v3}"
-    );
 }
 
 // spec: specs/ap/deliver.md#R85
