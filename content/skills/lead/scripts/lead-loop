@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Carry delegated pull requests and studies across sessions with one pass per process."""
+import argparse, fcntl, hashlib, json, os, re, subprocess, sys, time
+from pathlib import Path
+
+RISKY = re.compile(r"^(engine/|crates/ap/src/|ontology/|\.github/|scripts/|deploy/|host/|content/skills/(lead|ontology-engineering)/)")
+STATUS_RE, REVIEW_BIN = re.compile(r"^STATUS:\s*(green|red|blocked)$"), Path(__file__).resolve().with_name("lead-review")
+now_ts = lambda: float(os.environ["LEAD_NOW"]) if os.environ.get("LEAD_NOW") else time.time()
+unit_name = lambda d: f"lead-loop-{re.sub(r'[^A-Za-z0-9_.-]+', '-', Path(d).resolve().name)}-{hashlib.sha256(str(Path(d).resolve()).encode()).hexdigest()[:6]}"
+load_j = lambda p, d: json.loads(p.read_text()) if p.exists() else d
+res_path = lambda td, it: td / it["result"] if it.get("result") else td / "agy" / f"{it['key']}.result.md"
+sd_env = lambda ses, ex=(): ["-E", f"PATH={os.environ.get('PATH', '')}", "-E", f"HOME={os.environ.get('HOME', '/root')}", "-E", "ONT_ROLE=lead", "-E", f"LEAD_SESSION={ses}", *ex]
+def run(argv, timeout=60, **kw):
+    try: return subprocess.run(argv, text=True, errors="replace", capture_output=True, timeout=timeout, **kw)
+    except (subprocess.TimeoutExpired, OSError) as exc: return subprocess.CompletedProcess(argv, 124, "", str(exc))
+def js(argv, timeout=60, **kw):
+    r = run(argv, timeout=timeout, **kw)
+    try: return json.loads(r.stdout) if not r.returncode else None
+    except ValueError: return None
+unit_active = lambda u: (lambda r: r.returncode == 124 or r.stdout.strip() in ("active", "activating"))(run(["systemctl", "is-active", u], 15))
+def read_policy():
+    """Read the policy floor and whether the policy admits sonnet in reviewer tiers."""
+    try: qr = json.loads(Path(os.environ.get("AP_POLICY", "/etc/agent-platform/policy.json")).read_text()).get("quota_routing") or {}
+    except (OSError, ValueError): return 2.0, True
+    tiers = qr.get("tiers") or {}; models = {c.get("model") for k in ("review_large", "review_medium", "large", "medium") for c in (tiers.get(k) or []) if isinstance(c, dict)}
+    return float(qr.get("min_remaining_percent", 2.0)), (not tiers or "sonnet" in models)
+def mem_avail_mb():
+    try: m = re.search(r"^MemAvailable:\s*(\d+)\s*kB", Path(os.environ.get("LEAD_MEMINFO", "/proc/meminfo")).read_text(), re.M); return int(m.group(1)) / 1024.0 if m else 0.0
+    except OSError: return 0.0
+def edit_j(ld, name, default, fn):
+    """Read, transform, and atomically replace a JSON state file under flock."""
+    ld.mkdir(parents=True, exist_ok=True); p = ld / name
+    with open(ld / "items.lock", "a+") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX); data = fn(load_j(p, default))
+        if data is not None: tmp = p.with_suffix(f".tmp.{os.getpid()}"); tmp.write_text(json.dumps(data, indent=1) + "\n"); os.replace(tmp, p)
+        return data
+def patch_item(ld, key, set_f=None, del_f=(), orig_order=None, force=False, keep_stall=False):
+    """Merge changed fields into one item under flock; concurrent answer --drop or new order wins."""
+    ok = [False]
+    def _u(rows):
+        out = []
+        for r in rows:
+            if r["key"] != key or (not force and (r.get("done") or r.get("order") != orig_order)): out.append(r); continue
+            drop = set(del_f) | (set() if keep_stall else {"stall_sig", "stall_at"})
+            nr = {k: v for k, v in r.items() if k not in drop}; nr.update(set_f or {}); ok[0] = True; out.append(nr)
+        return out
+    edit_j(ld, "items.json", [], _u); return ok[0]
+item_open = lambda ld, key, orig_order: any(r["key"] == key and not r.get("done") and not r.get("asked") and r.get("order") == orig_order for r in load_j(ld / "items.json", []))
+def read_quota():
+    data, out = js(["ap", "status", "--quota"], 30), {}
+    if not isinstance(data, dict): return None
+    for acc in [a for a in data.get("accounts", []) if a.get("status") == "live"]:
+        rt, wins = acc.get("runtime"), acc.get("windows") or []
+        vals = [w["remaining_percent"] for w in wins if rt == "agy" and w.get("remaining_percent") is not None and "Gemini" in str(w.get("pool", ""))] or [w["remaining_percent"] for w in wins if w.get("remaining_percent") is not None]
+        if vals: out[rt] = max(out.get(rt, -1.0), min(vals))
+    return out
+def ont_rows(kind, where):
+    data = js(["ont", "search"], 30, input=json.dumps({"object_type": kind, "where": where, "limit": 50}))
+    return None if not isinstance(data, dict) else sorted([{**{k: v.get("value") for k, v in o.get("head", {}).get("fields", {}).items()}, "_id": o.get("id"), "_key": (o.get("id") or {}).get("native_key", "")} for o in data.get("result", {}).get("objects", [])], key=lambda r: r.get("closed_at") or r.get("started_at") or r.get("queued_at") or "")
+def reviewer_model(pr, repo):
+    """Opus reviews files that can break the store, delivery, or guards; Sonnet reviews the rest."""
+    files = [f["path"] for f in (js(["gh", "pr", "view", str(pr), "-R", repo, "--json", "files"], 30) or {}).get("files", [])]
+    return "opus" if not files or any(RISKY.match(f) for f in files) else "sonnet"
+def result_info(td, it, now):
+    p = res_path(td, it)
+    if not p.is_file() or p.name.endswith(".part") or p.stat().st_size == 0 or now - p.stat().st_mtime < 60: return None
+    text = p.read_text(encoding="utf-8", errors="replace")
+    if not text.strip(): return None
+    if it.get("kind", "work") != "work": return ("text", text)
+    m = STATUS_RE.match(text.splitlines()[0].strip()); return (m.group(1), text) if m else None
+def cmd_pass(a):
+    td, ld = Path(a.dir).resolve(), Path(a.dir).resolve() / "loop"; ld.mkdir(parents=True, exist_ok=True); lk = open(ld / "pass.lock", "a+")
+    try: fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError: return
+    now, (pfloor, sonnet_ok) = now_ts(), read_policy()
+    floor = float(a.floor if a.floor is not None else (os.environ.get("LEAD_FLOOR") or pfloor))
+    ws, ses = a.workspace or os.environ.get("HERDR_WORKSPACE_ID", ""), a.session or os.environ.get("LEAD_SESSION") or "lead-loop"
+    log = lambda *w: open(ld / "loop.log", "a").write(f"{int(now)} " + " ".join(map(str, w)) + "\n")
+    tj, pj, aj = js(["herdr", "tab", "list"], 20), js(["herdr", "pane", "list"], 20), js(["herdr", "agent", "list"], 20)
+    herdr_ok = all(isinstance(x, dict) for x in (tj, pj, aj))
+    tabs, panes, agents = ((tj or {}).get("result", {}).get("tabs", []) if herdr_ok else []), ((pj or {}).get("result", {}).get("panes", []) if herdr_ok else []), {g["pane_id"]: g.get("agent_status") for g in ((aj or {}).get("result", {}).get("agents", []) if herdr_ok else [])}
+    live_agents, tab_lbl, lbl_tab, pane_tab = {pid for pid, st in agents.items() if st != "done"}, {t["tab_id"]: t.get("label") for t in tabs}, {t.get("label"): t["tab_id"] for t in tabs if t.get("label")}, {p["pane_id"]: p.get("tab_id") for p in panes}
+    active_w, avail_mb, q, q_wait = sum(1 for pid in live_agents if pid != os.environ.get("HERDR_PANE_ID")), mem_avail_mb(), read_quota(), False
+    def tab_closed(tid):
+        if run(["herdr", "tab", "close", tid], 20).returncode: return False
+        fresh = js(["herdr", "tab", "list"], 20)
+        return isinstance(fresh, dict) and all(t.get("tab_id") != tid for t in fresh.get("result", {}).get("tabs", []))
+    def close_pane(it):
+        if not herdr_ok: return False
+        tids = {t["tab_id"] for t in tabs if it.get("label") and t.get("label") == it["label"]}
+        pt = pane_tab.get(it.get("pane"))
+        if pt and (not it.get("label") or tab_lbl.get(pt) == it.get("label")): tids.add(pt)
+        if any(not tab_closed(tid) for tid in tids): return False
+        if it.get("pane") is not None or it.get("label") is not None: patch_item(ld, it["key"], {"pane": None, "label": None}, force=True, keep_stall=not tids); it["pane"] = it["label"] = None
+        return True
+    def launch_pane(it, prompt):
+        nonlocal active_w
+        pid = (((js(["herdr", "tab", "create", "--workspace", ws, "--cwd", str(td), "--label", it["label"], "--no-focus"], 20) or {}).get("result") or {}).get("root_pane") or {}).get("pane_id")
+        if not pid: return False
+        run(["herdr", "pane", "run", pid, f'AP_REQUEST_SKIP=1 ag-a --model {it["model"]} -i "$(cat {prompt})"'], 20)
+        it["pane"], it["told"] = pid, now; active_w += 1; patch_item(ld, it["key"], {"pane": pid, "told": now}, force=True); return True
+    def can_worker(it):
+        nonlocal q_wait
+        if not herdr_ok or avail_mb < 1500 or active_w >= 8: return False
+        rt = "claude" if it.get("author") == "anthropic" and not str(it.get("model", "")).startswith("claude-opus-") else "agy"
+        if q is None or q.get(rt, -1) < floor: q_wait = True; return False
+        return True
+    def step_item(it):
+        nonlocal q_wait
+        key, orig_order, res, rp = it["key"], it.get("order"), result_info(td, it, now), res_path(td, it); fresh_rp = rp.is_file() and now - rp.stat().st_mtime < 60
+        ask = lambda msg: patch_item(ld, key, {"asked": msg}, orig_order=orig_order)
+        def stall(sig, why, limit):
+            if it.get("stall_sig") != sig: patch_item(ld, key, {"stall_sig": sig, "stall_at": now}, orig_order=orig_order, keep_stall=True)
+            elif now - it.get("stall_at", now) >= limit: ask(f"{it.get('pr') or key}: no progress ({why})")
+        if herdr_ok and it.get("label") and not it.get("pane") and not res and not orig_order:
+            tid = lbl_tab.get(it["label"]); live_p = next((p["pane_id"] for p in panes if p.get("tab_id") == tid and p["pane_id"] in agents), None) if tid else None
+            if live_p: patch_item(ld, key, {"pane": live_p, "told": it.get("told") or now}, force=True); return
+            if tid and not tab_closed(tid): stall(f"close:{it['label']}", "tab close failed", 1200); return
+            if not can_worker(it): (stall(f"guard:{it['label']}", "host guard blocked launch", 5400) if avail_mb < 1500 or active_w >= 8 else None); return
+            if not launch_pane(it, it.get("launch_prompt") or it["brief"]): stall(f"create:{it['label']}", "tab create failed", 1200)
+            return
+        if orig_order or (it.get("n", 0) == 0 and not it.get("pane") and not it.get("pr") and not res and it.get("brief")):
+            if not can_worker(it): (stall(f"guard:{it.get('n',0)}", "host guard blocked launch", 5400) if herdr_ok and (avail_mb < 1500 or active_w >= 8) else None); return
+            if (it.get("pane") or it.get("label")) and not close_pane(it): stall(f"close:{it.get('label')}", "tab close failed", 1200); return
+            if not item_open(ld, key, orig_order): return
+            n, lbl = it.get("n", 0) + 1, f"{key}-{it.get('n', 0) + 1}"; prompt = str(ld / f"{lbl}.prompt.md") if orig_order else it["brief"]
+            if orig_order:
+                Path(prompt).write_text(f"Work alone in {td}/wt/{it.get('wt', '')} (PR {it.get('pr', '')} of {it.get('repo', '')}). Read {it.get('brief', '')} first; its LIMITS hold.\nTASK: {orig_order}\nUse ap check, HOME=/root for gh/git push, end commits with 'Author-Model: {it.get('model', '')}', never force-push, and write {rp} starting with 'STATUS: green|red|blocked'.\n")
+                if rp.exists(): os.replace(rp, rp.with_name(f"{key}.result-{int(now)}.md"))
+            if not patch_item(ld, key, {"n": n, "label": lbl, "launch_prompt": prompt}, del_f=("order",) if orig_order else ("order", "restarted"), orig_order=orig_order): return
+            orig_order = None; it["n"], it["label"], it["launch_prompt"] = n, lbl, prompt
+            if not launch_pane(it, prompt): stall(f"create:{lbl}", "tab create failed", 1200)
+            return
+        if it.get("kind", "work") == "text":
+            if res: (close_pane(it) if (it.get("pane") or it.get("label")) and herdr_ok else None); patch_item(ld, key, {"done": "text", **({} if it.get("quiet") else {"asked": f"{key}: its result is ready to read"})}, orig_order=orig_order)
+            elif herdr_ok and it.get("pane") and it["pane"] not in live_agents and not fresh_rp and now - it.get("told", now) > 300: ask(f"{key}: worker gone without a result")
+            elif it.get("told") and now - it["told"] > 4500: ask(f"{key}: no result after 75 minutes")
+            elif not it.get("pane"): stall("no_worker", "no worker and no result", 1200)
+            return
+        if not res:
+            if herdr_ok and it.get("pane") and it["pane"] not in live_agents and not fresh_rp and now - it.get("told", now) > 180: patch_item(ld, key, {"asked": f"{key}: worker ended twice without a result"} if it.get("restarted") else {"restarted": now, "order": "Your session ended before its result. Continue from the worktree."}, orig_order=orig_order)
+            elif it.get("told") and now - it["told"] > 5400: ask(f"{key}: no result after 90 minutes")
+            elif not it.get("pane"): stall("no_worker", "no worker and no result", 1200)
+            return
+        status_w, text = res
+        if (it.get("pane") or it.get("label")) and herdr_ok: close_pane(it)
+        if status_w != "green": ask(f"{it.get('pr') or key}: {key} says STATUS: {status_w}"); return
+        if not it.get("pr"):
+            m = re.search(r"(?:#|pull/)(\d+)", text)
+            if not m: ask(f"{key}: result names no pull request"); return
+            it["pr"] = m.group(1); patch_item(ld, key, {"pr": it["pr"]}, orig_order=orig_order)
+        pr, repo = str(it["pr"]), it.get("repo") or os.environ.get("LEAD_REPO", "")
+        v = js(["gh", "pr", "view", pr, "-R", repo, "--json", "state,headRefOid,mergeable,isDraft,statusCheckRollup"], 60)
+        if not v: stall(f"gh:{pr}:{repo}", "gh pr view failed", 1200); return
+        if v["state"] != "OPEN": patch_item(ld, key, {"done": v["state"]}, orig_order=orig_order); return
+        head = v["headRefOid"]; revs = ont_rows("review", {"all": [{"eq": ["head", head]}, {"eq": ["pull_request", int(pr)]}]})
+        if revs is None: stall(f"store:{head}", "store unreadable", 1200); return
+        closed = [r for r in revs if r.get("status") == "closed" and r.get("verdict") in ("accept", "repair")]
+        if closed and closed[-1]["verdict"] == "accept":
+            merges = ont_rows("merge", {"all": [{"eq": ["head", head]}, {"eq": ["pull_request", int(pr)]}]})
+            if merges is None: stall(f"store_m:{head}", "store unreadable", 1200); return
+            if not merges and it.get("merge_refused_head") != head:
+                if not item_open(ld, key, orig_order): return
+                if v.get("isDraft"): run(["gh", "pr", "ready", pr, "-R", repo], 60)
+                mr = run(["ap", "merge", "request"], 60, input=json.dumps({"repository": repo, "pull_request": int(pr), "head": head, "agent": "forest-keeper", "session": ses}))
+                if mr.returncode or '"error"' in (mr.stdout + mr.stderr) or '"refused"' in (mr.stdout + mr.stderr): patch_item(ld, key, {"merge_refused_head": head, "asked": f"{pr}: merge request refused ({(mr.stderr or mr.stdout).strip()[:120]})"}, orig_order=orig_order)
+                else: patch_item(ld, key, {}, orig_order=orig_order)
+            elif merges and merges[-1].get("status") == "closed": outc = merges[-1].get("outcome", ""); patch_item(ld, key, {"done": "landed"} if outc == "landed" else {"asked": f"{pr}: merge {merges[-1]['_key']} ended {outc} {merges[-1].get('detail', '')}".strip()}, orig_order=orig_order)
+            else: stall(f"merge:{head}", f"merge pending on {head[:8]}", 5400)
+            return
+        if closed and closed[-1]["verdict"] == "repair":
+            if it.get("repaired_head") == head: ask(f"{pr}: repair ended green without a new head"); return
+            rounds = it.get("rounds", 0) + 1
+            patch_item(ld, key, {"rounds": rounds, "since": head, **({"asked": f"{pr}: a third repair is asked for"} if rounds > 2 else {"repaired_head": head, "order": f"The review of pull request {pr} asks for a repair. Read {closed[-1].get('report', '')}. Repair every blocking finding with a failing test first and push."})}, del_f=("restarted",), orig_order=orig_order); return
+        rust_c = [c for c in (v.get("statusCheckRollup") or []) if c.get("name") == "rust"]; rust = [c.get("conclusion") for c in rust_c]
+        if v.get("mergeable") == "CONFLICTING": (ask(f"{pr}: still conflicting on {head[:8]}") if it.get("conflict_told") == head else patch_item(ld, key, {"conflict_told": head, "order": f"Pull request {pr} conflicts with main. Merge origin/main and push."}, del_f=("restarted",), orig_order=orig_order)); return
+        if "SUCCESS" not in rust:
+            if "FAILURE" in rust: (ask(f"{pr}: check rust still red on {head[:8]}") if it.get("red_told") == head else patch_item(ld, key, {"red_told": head, "order": f"The hosted check of pull request {pr} is red. Find the cause and repair it."}, del_f=("restarted",), orig_order=orig_order)); return
+            bad = [c for c in rust if c and c != "SUCCESS"]
+            if bad and not any(not c.get("conclusion") for c in rust_c): ask(f"{pr}: check rust ended {bad[0]}"); return
+            stall(f"ci:{head}", f"check rust not green on {head[:8]}", 5400); return
+        runit, sf = f"lead-review-{pr}-{head[:8]}", ld / f"rev-{pr}-{head[:8]}.json"
+        if unit_active(runit): stall(f"rev:{head}", f"review running on {head[:8]}", 5400); return
+        if not item_open(ld, key, orig_order): return
+        for rr in [r for r in revs if r.get("status") == "running" and (not r.get("session") or r.get("session") == ses)]: run(["ap", "review", "close"], 60, input=json.dumps({"review": rr["_id"], "verdict": "abandoned", "role": "lead", "agent": "forest-keeper", "session": ses}))
+        if it.get("review_head") == head:
+            code = (load_j(sf, {}).get("code") if sf.is_file() else None) or "dead_review"
+            if code == "review_round_cap" or it.get("review_tries", 0) >= 2: ask(f"{pr}: review failed ({code})"); return
+        rrt = "agy" if it.get("author") == "anthropic" else "claude"
+        if q is None or q.get(rrt, -1) < pfloor: q_wait = True; return
+        tries, rnd = ((it.get("review_tries", 0) + 1) if it.get("review_head") == head else 1), it.get("round", 0) + 1
+        if not patch_item(ld, key, {"review_tries": tries, "review_head": head, "round": rnd}, orig_order=orig_order): return
+        sf.unlink(missing_ok=True); rm = reviewer_model(pr, repo) if rrt == "claude" else ""
+        rargs = (["--runtime", "agy", "--family", "neon", "--effort", "high"] if rrt == "agy" else ["--runtime", "claude", "--effort", "medium" if rm == "opus" or sonnet_ok else "low", "--model", rm if sonnet_ok else "opus"]) + (["--since", it["since"]] if it.get("since") else []) + (["--clone", it.get("clone") or os.environ["LEAD_CLONE"]] if it.get("clone") or os.environ.get("LEAD_CLONE") else [])
+        run(["systemd-run", f"--unit={runit}", "--collect", *sd_env(ses), sys.executable, str(REVIEW_BIN), pr, "--intent", it["intent"], "--goal-file", it["goal"], "--round", str(rnd), "--author", it["author"], "--repo", repo, "--session", ses, "--dir", str(td), "--status-file", str(sf), *rargs], 30)
+    for key in [r["key"] for r in load_j(ld / "items.json", [])]:
+        it = next((r for r in load_j(ld / "items.json", []) if r["key"] == key), None)
+        if not it or it.get("done") or it.get("asked"): continue
+        try: step_item(it)
+        except Exception as exc: patch_item(ld, key, {"asked": f"{key}: loop error ({exc})"}, orig_order=it.get("order"))
+    def _meta(m):
+        for flag, sk, ak, msg in [(not herdr_ok, "herdr_down_since", "herdr_asked", "Herdr silent for 20 minutes"), (q_wait, "quota_down_since", "quota_asked", "quota below the floor for 20 minutes")]:
+            if flag: m.setdefault(sk, now); (m.__setitem__(ak, msg) or log("ASK", msg) if now - m[sk] >= 1200 and not m.get(ak) else None)
+            else: m.pop(sk, None); m.pop(ak, None)
+        return m
+    edit_j(ld, "meta.json", {}, _meta)
+def main():
+    p = argparse.ArgumentParser(); sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("start", "stop", "status", "wait", "add", "answer", "pass"):
+        s = sub.add_parser(name); s.add_argument("--dir", default=os.getcwd())
+        if name in ("start", "pass"): s.add_argument("--floor", type=float); s.add_argument("--workspace"); s.add_argument("--session")
+        elif name == "wait": s.add_argument("--timeout", type=float, default=0)
+        elif name == "add":
+            s.add_argument("key"); s.add_argument("--kind", default="work", choices=("work", "text")); s.add_argument("--text", action="store_true"); s.add_argument("--quiet", action="store_true")
+            for f in ("brief", "model", "author", "wt", "intent", "goal", "pr", "repo", "clone", "result"): s.add_argument(f"--{f}")
+        elif name == "answer": s.add_argument("key"); s.add_argument("order", nargs="?"); s.add_argument("--drop", action="store_true")
+    a = p.parse_args(); td, ld = Path(a.dir).resolve(), Path(a.dir).resolve() / "loop"
+    if a.cmd == "start":
+        u = unit_name(td); ex = ["-E", f"HERDR_WORKSPACE_ID={a.workspace or os.environ.get('HERDR_WORKSPACE_ID', '')}"] + (["-E", f"LEAD_FLOOR={a.floor}"] if a.floor is not None else []) + [x for k in ("HERDR_PANE_ID", "LEAD_REPO", "LEAD_CLONE") if os.environ.get(k) for x in ("-E", f"{k}={os.environ[k]}")]
+        r = run(["systemd-run", f"--unit={u}", "--collect", "-p", "Restart=always", "-p", "RestartSec=30", "-p", f"WorkingDirectory={td}", *sd_env(a.session or os.environ.get("LEAD_SESSION") or "lead-loop", ex), sys.executable, str(Path(__file__).resolve()), "pass", "--dir", str(td)], 30)
+        if r.returncode and not ("already" in (r.stderr + r.stdout).lower() or unit_active(u)): sys.exit(r.stderr.strip() or f"systemd-run failed ({r.returncode})")
+        print(f"{u}: {'running' if r.returncode else 'started'}")
+    elif a.cmd == "stop": run(["systemctl", "stop", unit_name(td)], 30)
+    elif a.cmd == "pass": cmd_pass(a)
+    elif a.cmd == "add": edit_j(ld, "items.json", [], lambda rows: sys.exit(f"item already exists: {a.key}") if any(r["key"] == a.key for r in rows) else rows + [{"key": a.key, "kind": "text" if a.text else a.kind, "n": 0, "added_at": now_ts(), **{f: getattr(a, f) for f in ("brief", "model", "author", "wt", "intent", "goal", "pr", "repo", "clone", "result", "quiet") if getattr(a, f)}}])
+    elif a.cmd == "answer":
+        if a.key == "_loop": edit_j(ld, "meta.json", {}, lambda m: {k: v for k, v in m.items() if k not in ("herdr_asked", "quota_asked", "herdr_down_since", "quota_down_since")})
+        else:
+            drop = ("asked", "review_tries", "merge_refused_head", "stall_sig", "stall_at", "restarted") + (("done",) if a.order and not a.drop else ())
+            edit_j(ld, "items.json", [], lambda rows: [{**{k: v for k, v in r.items() if k not in drop}, **({"done": "dropped"} if a.drop else {"order": a.order} if a.order else {})} if r["key"] == a.key else r for r in rows])
+    elif a.cmd == "status":
+        print(f"unit: {unit_name(td)} ({run(['systemctl', 'is-active', unit_name(td)], 15).stdout.strip() or 'inactive'})")
+        for r in load_j(ld / "items.json", []): print(f"{r['key']} kind={r.get('kind','work')} pr={r.get('pr','-')} done={r.get('done','-')} asked={r.get('asked','-')}")
+    elif a.cmd == "wait":
+        deadline, poll = (now_ts() + a.timeout) if a.timeout else None, float(os.environ.get("LEAD_WAIT_POLL", "5"))
+        while True:
+            try: rows, meta = load_j(ld / "items.json", []), load_j(ld / "meta.json", {})
+            except (OSError, ValueError) as exc: print(f"loop state unreadable: {exc}", file=sys.stderr); sys.exit(1)
+            asks = [f"{r['key']}: {r['asked']}" for r in rows if r.get("asked")] + [meta[k] for k in ("herdr_asked", "quota_asked") if meta.get(k)]
+            if asks or (rows and all(r.get("done") for r in rows)): print("\n".join(asks) if asks else "all done"); return
+            if deadline and now_ts() >= deadline: sys.exit(124)
+            time.sleep(poll)
+if __name__ == "__main__": main()

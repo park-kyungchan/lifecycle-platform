@@ -5,7 +5,7 @@
 )]
 use ap::{
     host::{Answer, Reply, System},
-    review::{DIFF_OPTIONS, execute},
+    review::{DIFF_OPTIONS, KEPT_REPORTS, execute, keep_report_in, report_matches},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,6 +26,9 @@ const NOW: u64 = 1_794_648_600;
 const VERDICT: &[u8] = b"Verdict: accept\nEvidence\n";
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+fn kept(h: &str) -> String {
+    format!("{KEPT_REPORTS}/{h}.md")
 }
 fn id(kind: &str) -> Value {
     json!({"object_type":kind,"namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":if kind == "task" {"example"} else {kind}})
@@ -59,6 +62,7 @@ struct Script {
     env_calls: Vec<EnvCall>,
     policy: bool,
     env: Vec<(String, String)>,
+    keep_fail: bool,
 }
 impl Script {
     fn new(steps: Vec<Step>) -> Self {
@@ -73,6 +77,7 @@ impl Script {
             env_calls: vec![],
             policy: false,
             env: vec![],
+            keep_fail: false,
         }
     }
     /// The host's policy file holds `policy` (none without this call).
@@ -130,6 +135,22 @@ impl System for Script {
             .get(path)
             .cloned()
             .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
+    fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+        if self.keep_fail {
+            return Err(std::io::Error::other("disk full"));
+        }
+        let path = kept(sha);
+        if let Some(existing) = self.files.get(&path)
+            && existing != bytes
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "kept report mismatch",
+            ));
+        }
+        self.files.insert(path.clone(), bytes.to_vec());
+        Ok(path)
     }
     fn cwd(&self) -> std::io::Result<PathBuf> {
         Ok(self.cwd.clone())
@@ -252,7 +273,7 @@ fn close_exact_calls_and_store() {
                 "rv-close-{}",
                 &hash(format!("review\n{h}").as_bytes())[..40]
             ),
-            json!({"review":id("review"),"verdict":verdict,"report":REPORT,"report_sha256":h,"account":"b","session":"session"}),
+            json!({"review":id("review"),"verdict":verdict,"report":kept(&h),"report_sha256":h,"account":"b","session":"session"}),
         );
         // Wave 16 16.4: honest top-level session attribution flows from stdin `session`.
         a.body["session"] = json!("session");
@@ -283,7 +304,7 @@ fn close_forwards_unit_and_rejects_malformed_unit() {
             "rv-close-{}",
             &hash(format!("review\n{h}").as_bytes())[..40]
         ),
-        json!({"review":id("review"),"unit":unit,"verdict":"accept","report":REPORT,"report_sha256":h}),
+        json!({"review":id("review"),"unit":unit,"verdict":"accept","report":kept(&h),"report_sha256":h}),
     );
     let mut s = Script::new(vec![a]);
     s.files.insert(REPORT.into(), VERDICT.to_vec());
@@ -496,7 +517,7 @@ fn repair_with_location_closes_repair() {
                 "rv-close-{}",
                 &hash(format!("review\n{h}").as_bytes())[..40]
             ),
-            json!({"review":id("review"),"verdict":"repair","report":REPORT,"report_sha256":h}),
+            json!({"review":id("review"),"verdict":"repair","report":kept(&h),"report_sha256":h}),
         );
         let mut s = Script::new(vec![get("review", json!({"status": "running"})), a]);
         s.files.insert(REPORT.into(), bytes);
@@ -525,7 +546,7 @@ fn accept_without_location_closes_accept() {
             "rv-close-{}",
             &hash(format!("review\n{h}").as_bytes())[..40]
         ),
-        json!({"review":id("review"),"verdict":"accept","report":REPORT,"report_sha256":h}),
+        json!({"review":id("review"),"verdict":"accept","report":kept(&h),"report_sha256":h}),
     );
     let mut s = Script::new(vec![get("review", json!({"status": "running"})), a]);
     s.files.insert(REPORT.into(), VERDICT.to_vec());
@@ -650,7 +671,7 @@ fn usage_and_cli_envelope() {
     assert!(help.status.success());
     assert_eq!(
         help.stdout,
-        b"Usage: ap review <start|close|revoke> < request.json\n"
+        b"Usage: ap review <start|close|revoke|reap> < request.json\n"
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["review", "close"])
@@ -1408,6 +1429,50 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
     let mut req = admission_request("opus", None);
     req["unit"] = json!("u-1");
     assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn start_admits_sonnet_under_repository_policy() {
+    let mut policy: Value = serde_json::from_slice(include_bytes!(
+        "../../../host/etc/agent-platform/policy.json"
+    ))
+    .unwrap();
+    // Keep only Claude accounts (and their capacity entries) so the quota snapshot probes no unrelated runtime.
+    policy["accounts"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|k, _| k == "claude" || k.starts_with("claude/"));
+    let kept: std::collections::BTreeSet<String> = policy["accounts"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if let Some(cap) = policy["quota_routing"]["capacity"].as_object_mut() {
+        cap.retain(|k, _| kept.contains(k));
+    }
+    let mut s = Script::new(vec![
+        quota_search_accounts(&[(".claude", 0.40)]),
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply("sonnet", "anthropic", json!({"author_family": "google"})),
+    ])
+    .with_policy(&policy);
+    assert_eq!(
+        execute(
+            &mut s,
+            "start",
+            &admission_request("sonnet", Some("google"))
+        )
+        .unwrap()
+        .1,
+        0
+    );
     s.finish();
 }
 
@@ -2628,7 +2693,7 @@ fn r10_close_auto_carries_unit_from_running_review() {
         let mut a = apply(
             "close_unit_review",
             req_id.clone(),
-            json!({"review": id("review"), "unit": unit, "session": "reviewer-sess-1", "verdict": "accept", "report": REPORT, "report_sha256": h}),
+            json!({"review": id("review"), "unit": unit, "session": "reviewer-sess-1", "verdict": "accept", "report": kept(&h), "report_sha256": h}),
         );
         // Wave 16 16.4: honest top-level session attribution flows from stdin `session`.
         a.body["session"] = json!("reviewer-sess-1");
@@ -2656,7 +2721,7 @@ fn r10_close_auto_carries_unit_from_running_review() {
             "action_type": "close_unit_review",
             "request_id": req_id,
             "role": "lead",
-            "parameters": {"review": id("review"), "unit": unit, "verdict": "accept", "report": REPORT, "report_sha256": h},
+            "parameters": {"review": id("review"), "unit": unit, "verdict": "accept", "report": kept(&h), "report_sha256": h},
         }),
         json!({
             "status": "refused",
@@ -2886,5 +2951,380 @@ exec curl -sS --fail-with-body -K /dev/fd/3 -X POST --data-binary @- \"$1\"";
             assert!(!w.contains(&inst_token));
             assert!(!w.contains(&stage_token));
         }
+    }
+}
+
+// spec: specs/ap/review.md#R11
+#[test]
+fn r11_close_snapshots_report_so_post_close_edit_still_passes_deliver_digest() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct DiskSys {
+        work: PathBuf,
+        kept_dir: PathBuf,
+        steps: VecDeque<Step>,
+        closed_params: Option<Value>,
+    }
+    impl System for DiskSys {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, _ms: u64) -> Answer {
+            if program == "ont" && argv == ["action", "apply", "--client", "lead"] {
+                self.closed_params = Some(body["parameters"].clone());
+            }
+            let expected = self.steps.pop_front().expect("unexpected call");
+            assert_eq!(
+                (program, argv, body),
+                (expected.program, expected.argv.as_slice(), &expected.body)
+            );
+            Ok(Reply {
+                success: expected.success,
+                exit: None,
+                stdout: expected.bytes.clone(),
+                bytes: expected.bytes,
+            })
+        }
+        fn work_root(&self) -> PathBuf {
+            self.work.clone()
+        }
+        fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+            keep_report_in(&self.kept_dir, sha, bytes)
+        }
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("ap-review-kept-{}-{nanos}", std::process::id()));
+    let work = root.join("work");
+    let task = work.join("example");
+    let kept_dir = root.join("reviews/kept");
+    std::fs::create_dir_all(&task).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+
+    let src = task.join("report.md");
+    std::fs::write(&src, VERDICT).unwrap();
+    let h = hash(VERDICT);
+    let expected_kept = kept_dir.join(format!("{h}.md"));
+    let expected_kept_str = expected_kept.to_string_lossy().into_owned();
+
+    let mut sys = DiskSys {
+        work,
+        kept_dir: kept_dir.clone(),
+        steps: VecDeque::from([
+            get("review", json!({"status": "running"})),
+            apply(
+                "close_unit_review",
+                format!(
+                    "rv-close-{}",
+                    &hash(format!("review\n{h}").as_bytes())[..40]
+                ),
+                json!({
+                    "review": id("review"),
+                    "verdict": "accept",
+                    "report": expected_kept_str,
+                    "report_sha256": h,
+                }),
+            ),
+        ]),
+        closed_params: None,
+    };
+
+    let (ans, code) = execute(
+        &mut sys,
+        "close",
+        &json!({"review": id("review"), "report": src.to_string_lossy()}),
+    )
+    .unwrap();
+    assert_eq!(
+        (ans, code),
+        (
+            json!({"status": "closed", "verdict": "accept", "report_sha256": h}),
+            0
+        )
+    );
+    assert!(sys.steps.is_empty());
+
+    // The snapshot is read-only (0400) and contains the exact closed bytes.
+    let meta = std::fs::symlink_metadata(&expected_kept).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o400);
+
+    // Build the closed review object as `deliver` reads it from the store.
+    let params = sys.closed_params.as_ref().unwrap();
+    let stored_review = review_obj(
+        "review",
+        json!({
+            "status": "closed",
+            "verdict": "accept",
+            "report": params["report"],
+            "report_sha256": params["report_sha256"],
+        }),
+    );
+
+    // Mutating the original source report after close still passes `deliver`'s digest check.
+    std::fs::write(
+        &src,
+        b"Verdict: accept\nEdited after close by async reviewer\n",
+    )
+    .unwrap();
+    assert_eq!(report_matches(&sys, &stored_review), Ok(()));
+
+    // Removing the original source report completely still passes `deliver`'s digest check.
+    std::fs::remove_file(&src).unwrap();
+    assert_eq!(report_matches(&sys, &stored_review), Ok(()));
+
+    // Repeating `keep_report_in` with the same bytes is idempotent even when mode is 0400.
+    assert_eq!(
+        keep_report_in(&kept_dir, &h, VERDICT).unwrap(),
+        expected_kept_str
+    );
+
+    // Symlink targets and mismatched bytes at the target path are refused.
+    let other_bytes = b"Verdict: accept\nSecond\n";
+    let other_sha = hash(other_bytes);
+    symlink(&expected_kept, kept_dir.join(format!("{other_sha}.md"))).unwrap();
+    assert!(keep_report_in(&kept_dir, &other_sha, other_bytes).is_err());
+
+    let third_bytes = b"Verdict: accept\nThird\n";
+    let third_sha = hash(third_bytes);
+    std::fs::write(kept_dir.join(format!("{third_sha}.md")), b"tampered\n").unwrap();
+    assert!(keep_report_in(&kept_dir, &third_sha, third_bytes).is_err());
+
+    // An I/O error while snapshotting fails `io_error` (field `report`) before applying.
+    let mut failing = Script::new(vec![get("review", json!({"status": "running"}))]);
+    failing.keep_fail = true;
+    refusal(
+        &mut failing,
+        "close",
+        &json!({"review": id("review"), "report": REPORT}),
+        "io_error",
+        "report",
+    );
+}
+
+// spec: specs/ap/review.md#R12
+#[test]
+fn r12_close_accepts_plain_review_key_and_rejects_malformed_keys() {
+    let key = "act-rq-plainkey1234";
+    let rev_id = json!({
+        "object_type": "review",
+        "namespace": {"instance": "vps://palantirkc", "account": "root"},
+        "native_key": key,
+    });
+    let unit = id("unit");
+
+    // 1. Plain key with `verdict: abandoned` resolves to the full review id and carries `unit`.
+    let get_step = step(
+        "ont",
+        "get",
+        json!({"id": rev_id}),
+        json!({"status": "ok", "result": {"objects": [{
+            "id": rev_id,
+            "head": "current",
+            "observations": [{"revision": "current", "change": "initial", "fields": {
+                "status": {"kind": "value", "value": "running"},
+                "unit": {"kind": "value", "value": unit},
+            }}]
+        }]}}),
+    );
+    let close_abandon = apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("{key}\nabandoned").as_bytes())[..40]
+        ),
+        json!({"review": rev_id, "unit": unit, "verdict": "abandoned"}),
+    );
+    let mut s = Script::new(vec![get_step, close_abandon]);
+    assert_eq!(
+        execute(
+            &mut s,
+            "close",
+            &json!({"review": key, "verdict": "abandoned"})
+        )
+        .unwrap(),
+        (
+            json!({"status": "closed", "verdict": "abandoned", "report_sha256": null}),
+            0
+        )
+    );
+    s.finish();
+
+    // 2. Plain key with a report snapshots the report and closes cleanly.
+    let h = hash(VERDICT);
+    let get_step2 = step(
+        "ont",
+        "get",
+        json!({"id": rev_id}),
+        json!({"status": "ok", "result": {"objects": [{
+            "id": rev_id,
+            "head": "current",
+            "observations": [{"revision": "current", "change": "initial", "fields": {
+                "status": {"kind": "value", "value": "running"},
+            }}]
+        }]}}),
+    );
+    let close_accept = apply(
+        "close_unit_review",
+        format!("rv-close-{}", &hash(format!("{key}\n{h}").as_bytes())[..40]),
+        json!({"review": rev_id, "verdict": "accept", "report": kept(&h), "report_sha256": h}),
+    );
+    let mut s = Script::new(vec![get_step2, close_accept]);
+    assert_eq!(
+        execute(&mut s, "close", &json!({"review": key, "report": REPORT})).unwrap(),
+        (
+            json!({"status": "closed", "verdict": "accept", "report_sha256": h}),
+            0
+        )
+    );
+    s.finish();
+
+    // 3. Empty, whitespace, control, or oversized plain keys are refused before any call.
+    for bad in [
+        json!(""),
+        json!("   "),
+        json!("has space"),
+        json!("bad\nkey"),
+        json!("k".repeat(201)),
+    ] {
+        refusal(
+            &mut Script::new(vec![]),
+            "close",
+            &json!({"review": bad, "verdict": "abandoned"}),
+            "invalid_input",
+            "review",
+        );
+    }
+}
+
+// spec: specs/ap/review.md#R12
+#[test]
+fn r12_reap_abandons_stale_running_reviews_and_keeps_fresh_ones() {
+    // Script wall clock is NOW = 2026-11-14T09:30:00Z. Default stale age is 7200s (07:30:00Z).
+    let search_running = |objects: Vec<Value>| {
+        step(
+            "ont",
+            "search",
+            json!({
+                "object_type": "review",
+                "where": {"all": [{"eq": ["status", "running"]}]},
+                "limit": 200,
+            }),
+            json!({
+                "status": "ok",
+                "result": {
+                    "basis": {"qualified": true},
+                    "objects": objects,
+                    "continuation": null,
+                }
+            }),
+        )
+    };
+    let unit = id("unit");
+    let stale_plain = review_obj(
+        "rev-stale-plain",
+        json!({"status": "running", "started_at": "2026-11-14T07:00:00Z"}),
+    );
+    let stale_unit = review_obj(
+        "rev-stale-unit",
+        json!({"status": "running", "started_at": "2026-11-14T07:30:00Z", "unit": unit}),
+    );
+    let stale_raced = review_obj(
+        "rev-stale-raced",
+        json!({"status": "running", "started_at": "2026-11-14T01:00:00Z"}),
+    );
+    let fresh = review_obj(
+        "rev-fresh",
+        json!({"status": "running", "started_at": "2026-11-14T08:00:00Z"}),
+    );
+
+    let close_plain = apply(
+        "close_unit_review",
+        format!("rv-close-{}", &hash(b"rev-stale-plain\nabandoned")[..40]),
+        json!({"review": stale_plain["id"], "verdict": "abandoned"}),
+    );
+    let close_unit = apply(
+        "close_unit_review",
+        format!("rv-close-{}", &hash(b"rev-stale-unit\nabandoned")[..40]),
+        json!({"review": stale_unit["id"], "unit": unit, "verdict": "abandoned"}),
+    );
+    let mut close_raced = apply(
+        "close_unit_review",
+        format!("rv-close-{}", &hash(b"rev-stale-raced\nabandoned")[..40]),
+        json!({"review": stale_raced["id"], "verdict": "abandoned"}),
+    );
+    close_raced.success = false;
+    close_raced.bytes = serde_json::to_vec(&json!({
+        "status": "refused",
+        "code": "submission_criteria",
+        "failed": ["review_not_running"],
+    }))
+    .unwrap();
+
+    let mut s = Script::new(vec![
+        search_running(vec![stale_plain, stale_unit, stale_raced, fresh]),
+        close_plain,
+        close_unit,
+        close_raced,
+    ]);
+    let (v, code) = execute(&mut s, "reap", &json!({})).unwrap();
+    assert_eq!(
+        (v, code),
+        (
+            json!({
+                "status": "reaped",
+                "abandoned": ["rev-stale-plain", "rev-stale-unit"],
+                "kept": 1,
+            }),
+            0
+        )
+    );
+    s.finish();
+
+    // Custom `older_than_seconds` and `--store` forwarding.
+    let store_path = "/root/workspace/work/example/store.sqlite";
+    let custom_stale = review_obj(
+        "rev-10m",
+        json!({"status": "running", "started_at": "2026-11-14T09:20:00Z"}),
+    );
+    let mut sr = search_running(vec![custom_stale.clone()]);
+    sr.argv.extend(["--store".into(), store_path.into()]);
+    let mut ca = apply(
+        "close_unit_review",
+        format!("rv-close-{}", &hash(b"rev-10m\nabandoned")[..40]),
+        json!({"review": custom_stale["id"], "verdict": "abandoned"}),
+    );
+    ca.argv.extend(["--store".into(), store_path.into()]);
+    let mut s = Script::new(vec![sr, ca]);
+    let (v, code) = execute(
+        &mut s,
+        "reap",
+        &json!({"older_than_seconds": 300, "store": store_path}),
+    )
+    .unwrap();
+    assert_eq!(
+        (v, code),
+        (
+            json!({"status": "reaped", "abandoned": ["rev-10m"], "kept": 0}),
+            0
+        )
+    );
+    s.finish();
+
+    // Invalid `older_than_seconds` is refused before any store call.
+    for bad in [json!(0), json!(-1), json!("60"), Value::Null] {
+        refusal(
+            &mut Script::new(vec![]),
+            "reap",
+            &json!({"older_than_seconds": bad}),
+            "invalid_input",
+            "older_than_seconds",
+        );
     }
 }

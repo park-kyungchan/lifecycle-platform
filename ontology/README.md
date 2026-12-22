@@ -7,9 +7,9 @@ daily work, plus Ontology-owned program state. Files remain authoritative for
 source-owned types; actions alone write the Ontology-owned types.
 
 Versions 2 to 29 and past rehearsal logs are kept in Git history; the present types and actions are declared in
-`ontology/work.schema.json` (version 60).
+`ontology/work.schema.json` (version 61).
 
-In `work@60`, `installed_binaries` is the sole source and `installed_artifact`
+In `work@61`, `installed_binaries` is the sole source and `installed_artifact`
 is the sole source-owned object type: four paths under `/usr/local/bin` are
 declared (`ap`, `vps-ops`, `ont`, `ont-program-pilot`), and only those that
 exist become objects. All other object types are owned by the Ontology and
@@ -78,7 +78,7 @@ and without `ONT_AGENT` or `ONT_ROLE`, applies each version step in `(before, af
 - `ont_describe` and `ont_action_list` must stay within the MCP 262,144-byte response limit.
 
 ## Directories the sources must never read
-`work@60` has no glob or `markdown_fields` source under `work/` (the version 1
+`work@61` has no glob or `markdown_fields` source under `work/` (the version 1
 sources were retired in version 29). Any future glob or `markdown_fields` source
 added under `work/` must carry an `exclude` list; a pattern prunes a directory
 only when it matches the directory itself, so write it per depth:
@@ -918,3 +918,11 @@ Additive and not breaking. Owner orders: `act-rq-fcf665dd20cfd524336728041aff2f8
 - `note_intent` stamps `intent.noted_at`; `sql_work_brief` lists assumed intents too, the newest activity first.
 - `check_run`, `record_check_run`, `sql_ci_flow` and `sql_waste` say that nothing writes check runs since pull request 958.
 - `ontology/migrate` carries nothing for the pair `59 60`.
+
+## Version 61: planned findings settled before an intent ends
+
+Additive and not breaking. Owner orders: `act-rq-467e02530847046f132cb626dedeee2c`, `act-rq-fcf665dd20cfd524336728041aff2f8b`, `act-rq-f1305108e1642520c6bf006d1dbf5d23`.
+
+- `close_intent` and `retire_intent` append the criterion `findings_planned`: an intent cannot close or retire while any linked finding (`intent_findings`) is in state `planned`. Open findings whose `subject` is the intent do not block.
+- `plan_finding_as_intent` accepts a finding in state `open` or `planned` (criterion `finding_not_live`), keeps `unknown_intent`, and refuses a `met` or `retired` intent (`intent_closed`), so a planned finding can move to an open intent while keeping `first_seen_at` and clearing `unit`.
+- `ontology/migrate` carries nothing for the pair `60 61`.

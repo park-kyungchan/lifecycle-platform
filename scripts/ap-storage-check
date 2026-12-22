@@ -14,10 +14,8 @@ is retired by default and kept only as an explicit `--max-db-mib` override):
   - root_free_gib_critical < 15.0 GiB
   - vector_chunks >= 150,000
   - describe_bytes >= 235,930 (90% of 262,144 MCP answer limit; reclassified as a
-    discovery-paging trigger by ADR-001 amendment 2026-12-18): the largest domain's whole
-    describe answer, `whole_bytes` of that domain in the index `describe {}` answers
-    (engine/specs/ont/read-sql.md R40); an answer that is no index counts its own bytes.
-    `describe_answer_bytes` is the bytes of the `{}` answer itself (bounded at 131,072).
+    discovery-paging trigger by ADR-001 amendment 2026-12-18): the bytes of the `describe {}`
+    answer itself (`describe_answer_bytes`), not the unpaged `whole_bytes` total.
   - latency_p95_ms >= 500.0 ms when at least 20 samples are provided; fewer than 20 samples
     marks `latency_p95` as `telemetry_missing` (`unknown`) in `unknown_metrics` without
     suppressing `root_free_gib_critical` or other triggers.
@@ -499,27 +497,12 @@ def inspect_corpus_release_vectors(releases_dir: Path) -> dict:
     return inspect_vectors_db(index_path, source="corpus_release", release_id=release_id)
 
 
-def whole_describe_bytes(stdout: bytes) -> int:
-    """The largest domain's whole describe size: the largest `whole_bytes` of the index's domains
-    (0 without a domain); an answer that is no index (an engine before the bound) is whole, its own bytes."""
-    try:
-        answer = json.loads(stdout.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return len(stdout)
-    result = answer.get("result") if isinstance(answer, dict) else None
-    if not isinstance(result, dict) or result.get("form") != "index":
-        return len(stdout)
-    sizes = [d.get("whole_bytes") for d in result.get("domains") or [] if isinstance(d, dict)]
-    return max([n for n in sizes if type(n) is int] or [0])
-
-
 def measure_describe_bytes(
     ont_bin: str,
     store_dir: Path,
     timeout_seconds: float = DESCRIBE_TIMEOUT_SECONDS,
-) -> tuple[int | None, str | None, int | None]:
-    """Run `ont --sql-store <store> describe` with stdin `{}` and return
-    (largest domain whole bytes, cause, bytes of the answer)."""
+) -> tuple[int | None, str | None]:
+    """Run `ont --sql-store <store> describe` with stdin `{}` and return (answer bytes, cause)."""
     try:
         proc = subprocess.run(
             [ont_bin, "--sql-store", str(store_dir), "describe"],
@@ -529,9 +512,9 @@ def measure_describe_bytes(
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return None, f"timeout ({timeout_seconds:g}s)", None
+        return None, f"timeout ({timeout_seconds:g}s)"
     except OSError as exc:
-        return None, f"spawn: {exc}", None
+        return None, f"spawn: {exc}"
     if proc.returncode != 0:
         err_lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
         detail = err_lines[0][:160] if err_lines else ""
@@ -547,8 +530,8 @@ def measure_describe_bytes(
                     if code_lines:
                         detail = code_lines[0][:160]
         cause = f"exit {proc.returncode}: {detail}" if detail else f"exit {proc.returncode}"
-        return None, cause, None
-    return whole_describe_bytes(proc.stdout), None, len(proc.stdout)
+        return None, cause
+    return len(proc.stdout), None
 
 
 def append_record(path: Path, report: dict) -> None:
@@ -644,7 +627,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--max-describe-bytes",
         type=int,
         default=DEFAULT_MAX_DESCRIBE_BYTES,
-        help=f"Stage 3 threshold of the largest domain's whole describe bytes (default: {DEFAULT_MAX_DESCRIBE_BYTES})",
+        help=f"Stage 3 threshold of the describe answer bytes (default: {DEFAULT_MAX_DESCRIBE_BYTES})",
     )
     p.add_argument(
         "--describe-timeout",
@@ -1014,7 +997,7 @@ def main(argv: list[str]) -> int:
     else:
         vectors = inspect_corpus_release_vectors(Path(args.corpus_releases_dir))
 
-    describe_bytes, describe_cause, describe_answer_bytes = measure_describe_bytes(
+    describe_answer_bytes, describe_cause = measure_describe_bytes(
         args.ont, store_dir, timeout_seconds=args.describe_timeout
     )
 
@@ -1069,17 +1052,17 @@ def main(argv: list[str]) -> int:
                 "threshold": args.max_vector_chunks,
             }
         )
-    if describe_bytes is not None and describe_bytes >= args.max_describe_bytes:
+    if describe_answer_bytes is not None and describe_answer_bytes >= args.max_describe_bytes:
         triggers.append(
             {
                 "metric": "describe_bytes",
                 "target": "all_domains",
-                "value": describe_bytes,
+                "value": describe_answer_bytes,
                 "threshold": args.max_describe_bytes,
             }
         )
 
-    if describe_bytes is None:
+    if describe_answer_bytes is None:
         measurement_failed.append(
             {
                 "metric": "describe_bytes",
@@ -1210,7 +1193,7 @@ def main(argv: list[str]) -> int:
         "domains": domains,
         "vectors": vectors,
         "describe": {
-            "describe_bytes": describe_bytes,
+            "describe_bytes": describe_answer_bytes,
             "describe_answer_bytes": describe_answer_bytes,
             "cause": describe_cause,
         },
@@ -1223,7 +1206,7 @@ def main(argv: list[str]) -> int:
             "ont_db_mib": ont_db_mib,
             "max_db_mib": max_db_mib,
             "vector_chunks": vectors["vector_chunks"],
-            "describe_bytes": describe_bytes,
+            "describe_bytes": describe_answer_bytes,
             "describe_answer_bytes": describe_answer_bytes,
         },
     }
