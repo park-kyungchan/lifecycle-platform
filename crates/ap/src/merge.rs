@@ -1454,15 +1454,44 @@ pub fn build_candidate(
     }))
 }
 
-/// Counts re-level commits on `head`'s first-parent line since `tip` and files changed on both
-/// sides since their merge base (`specs/ap/merge.md` R5).
+/// Lists the paths whose tree entry differs between `from` and `to`.
+fn diff_paths(
+    s: &mut impl System,
+    wt: &str,
+    from: &str,
+    to: &str,
+) -> Result<BTreeSet<String>, Failure> {
+    let mut cmd = vec!["diff"];
+    cmd.extend_from_slice(&review::DIFF_OPTIONS);
+    cmd.push(from);
+    cmd.push(to);
+    let reply = git_call(s, Some(wt), &[], &cmd, 60_000)?;
+    if !reply.success {
+        return Err(fail(
+            "git_failed",
+            "diff",
+            json!(crate::unit::redact(&reply.bytes)),
+        ));
+    }
+    let mut set = BTreeSet::new();
+    for raw in reply.stdout.split(|b| *b == 0) {
+        if !raw.is_empty() {
+            set.insert(String::from_utf8_lossy(raw).into_owned());
+        }
+    }
+    Ok(set)
+}
+
+/// Counts re-level commits on `head`'s first-parent line since `tip`, files changed on both sides
+/// from every merge base that differ between `tip` and `head`, and which of those match `guarded`
+/// (`specs/ap/merge.md` R5).
 fn count_relevels_and_overlap(
     s: &mut impl System,
     wt: &str,
     tip: &str,
     head: &str,
     guarded: &[String],
-) -> Result<(i64, i64, bool), Failure> {
+) -> Result<(i64, i64, Vec<String>), Failure> {
     // Re-level commits: merge commits on `tip..head` (first-parent line) whose non-first parent
     // is an ancestor of `tip`.
     let range = format!("{tip}..{head}");
@@ -1484,47 +1513,86 @@ fn count_relevels_and_overlap(
         }
     }
 
-    let mb = git_stdout(s, wt, &["merge-base", tip, head], 30_000)?;
-    let mb = mb.trim();
-    if !hex40(mb) {
+    let raw_bases = git_stdout(s, wt, &["merge-base", "--all", tip, head], 30_000)?;
+    let bases: Vec<&str> = raw_bases
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if bases.is_empty() || bases.iter().any(|b| !hex40(b)) {
         return Err(fail("git_failed", "merge_base", json!("invalid_oid")));
     }
-    if mb == tip {
-        return Ok((relevels, 0, false));
+    if bases.contains(&tip) {
+        return Ok((relevels, 0, vec![]));
     }
 
-    let diff_paths = |s: &mut _, from: &str, to: &str| -> Result<BTreeSet<String>, Failure> {
-        let mut cmd = vec!["diff"];
-        cmd.extend_from_slice(&review::DIFF_OPTIONS);
-        cmd.push(from);
-        cmd.push(to);
-        let reply = git_call(s, Some(wt), &[], &cmd, 60_000)?;
-        if !reply.success {
-            return Err(fail(
-                "git_failed",
-                "diff",
-                json!(crate::unit::redact(&reply.bytes)),
-            ));
+    let mut overlap: Option<BTreeSet<String>> = None;
+    for mb in bases {
+        let trunk_paths = diff_paths(s, wt, mb, tip)?;
+        let pr_paths = diff_paths(s, wt, mb, head)?;
+        let base_overlap: BTreeSet<String> = trunk_paths.intersection(&pr_paths).cloned().collect();
+        overlap = Some(match overlap {
+            None => base_overlap,
+            Some(prev) => prev.intersection(&base_overlap).cloned().collect(),
+        });
+        if overlap.as_ref().is_some_and(BTreeSet::is_empty) {
+            return Ok((relevels, 0, vec![]));
         }
-        let mut set = BTreeSet::new();
-        for raw in reply.stdout.split(|b| *b == 0) {
-            if !raw.is_empty() {
-                set.insert(String::from_utf8_lossy(raw).into_owned());
-            }
-        }
-        Ok(set)
-    };
-    let trunk_paths = diff_paths(s, mb, tip)?;
-    let pr_paths = diff_paths(s, mb, head)?;
-    let overlap: Vec<&str> = trunk_paths
-        .intersection(&pr_paths)
-        .map(String::as_str)
-        .collect();
+    }
+    let mut overlap = overlap.unwrap_or_default();
+    let tip_head = diff_paths(s, wt, tip, head)?;
+    overlap.retain(|p| tip_head.contains(p));
     let overlap_files = overlap.len() as i64;
-    let overlap_guarded = !guarded.is_empty()
-        && !overlap.is_empty()
-        && review::outside(guarded, &overlap).len() != overlap.len();
-    Ok((relevels, overlap_files, overlap_guarded))
+    if guarded.is_empty() || overlap.is_empty() {
+        return Ok((relevels, overlap_files, vec![]));
+    }
+    let all: Vec<&str> = overlap.iter().map(String::as_str).collect();
+    let outside: BTreeSet<&str> = review::outside(guarded, &all).into_iter().collect();
+    let guarded_overlap = all
+        .into_iter()
+        .filter(|p| !outside.contains(p))
+        .map(str::to_owned)
+        .collect();
+    Ok((relevels, overlap_files, guarded_overlap))
+}
+
+/// Returns the trunk tip recorded in `detail` of the newest closed `needs_approval` merge
+/// of `(trunk_key, pull_request, head)`, if that refusal recorded one (`specs/ap/merge.md` R5).
+fn approved_overlap_tip(
+    s: &mut impl System,
+    store: Option<&str>,
+    trunk_key: &str,
+    pull_request: u64,
+    head: &str,
+    merge_key: &str,
+) -> Result<Option<String>, Failure> {
+    let found = store::search_bulk(
+        s,
+        store,
+        "merge",
+        vec![
+            json!({"eq": ["trunk", id("trunk", trunk_key)]}),
+            json!({"eq": ["head", head]}),
+            json!({"eq": ["status", "closed"]}),
+            json!({"eq": ["outcome", "needs_approval"]}),
+        ],
+    )?;
+    let latest = found
+        .into_iter()
+        .filter(|(k, f)| k != merge_key && f["pull_request"].as_u64() == Some(pull_request))
+        .max_by(|(k1, f1), (k2, f2)| {
+            (
+                f1["closed_at"].as_str().unwrap_or(""),
+                f1["queued_at"].as_str().unwrap_or(""),
+                k1.as_str(),
+            )
+                .cmp(&(
+                    f2["closed_at"].as_str().unwrap_or(""),
+                    f2["queued_at"].as_str().unwrap_or(""),
+                    k2.as_str(),
+                ))
+        });
+    Ok(latest.and_then(|(_, f)| f["detail"].as_str().filter(|d| hex40(d)).map(str::to_owned)))
 }
 
 /// Finds the landing commit on the first-parent line from `base` to `tip` (`specs/ap/merge.md` R10):
@@ -2790,17 +2858,33 @@ fn process_queued_merge(
             }
         };
 
-        // R5: Count re-levels and overlap files; refuse needs_approval on unapproved guarded overlap.
-        let (relevels, overlap_files, overlap_guarded) =
+        // R5: Count re-levels and overlap files; refuse needs_approval on unapproved guarded
+        // overlap, or when a guarded overlapping file changed on trunk after the approved tip.
+        let (relevels, overlap_files, guarded_overlap) =
             count_relevels_and_overlap(s, &wt, &tip, &head, &cfg.guarded)?;
-        if overlap_guarded && !approved {
+        let overlap_guarded = !guarded_overlap.is_empty();
+        let approval_covers = if !overlap_guarded {
+            true
+        } else if !approved {
+            false
+        } else {
+            match approved_overlap_tip(s, store, trunk_key, pull_request, &head, merge_key)? {
+                Some(atip) if atip == tip => true,
+                Some(atip) if commit_present(s, &wt, &atip) => {
+                    let changed = diff_paths(s, &wt, &atip, &tip)?;
+                    !guarded_overlap.iter().any(|p| changed.contains(p))
+                }
+                _ => false,
+            }
+        };
+        if overlap_guarded && !approval_covers {
             apply_refuse_merge(
                 s,
                 store,
                 merge_key,
                 MergeOutcome::NeedsApproval,
                 Some((overlap_files, true)),
-                None,
+                Some(&tip),
             )?;
             return Ok(Some(json!({
                 "merge": merge_key,
@@ -2809,6 +2893,7 @@ fn process_queued_merge(
                 "outcome": "needs_approval",
                 "overlap_files": overlap_files,
                 "overlap_guarded": true,
+                "detail": tip,
             })));
         }
 
@@ -2920,13 +3005,14 @@ fn process_queued_merge(
                             merge_key,
                             MergeOutcome::NeedsApproval,
                             Some((overlap_files, true)),
-                            None,
+                            Some(&tip),
                         )?;
                         return Ok(Some(json!({
                             "merge": merge_key,
                             "trunk": trunk_key,
                             "pull_request": pull_request,
                             "outcome": "needs_approval",
+                            "detail": tip,
                         })));
                     }
                     _ => return Err(fail("process_failed", "start_merge", json!(code))),
