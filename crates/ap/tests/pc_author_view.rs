@@ -694,6 +694,8 @@ fn r61_stage_ap_check_gates_builds_by_slots_memory_jobs_and_timeout() {
     // 4. `ap check <cwd> --timeout 2 -- cargo fmt --check` bounds a slow `ci/engine.sh` (8s) to ~2s
     //    and exits 124 (not 8s / exit 3).
     // 5. A fast-failing `ci/engine.sh` exits 3 without starting `cargo`.
+    // 6. Killing `ap check`'s process group with SIGKILL while its command still runs keeps the
+    //    build slot held until the orphaned command finishes, then frees it for later builds.
     let t = T::new("r61-build-gate");
     for d in [
         "bin",
@@ -852,6 +854,25 @@ case "$AP_TEST_MODE" in
   fail_engine)
     ap check "$PWD" --timeout 5 -- cargo fmt --check >"$AP_TEST_OUT/fail.out" 2>"$AP_TEST_OUT/fail.err"
     echo $? > "$AP_TEST_OUT/fail.rc"
+    ;;
+  sigkill_orphan)
+    setsid bash -c 'echo $$ > "$AP_TEST_OUT/ap.pgid"; exec ap check "$PWD" --timeout 15 -- bash -c '\''echo $$ > "$AP_TEST_OUT/orphan.pid"; echo ready > "$AP_TEST_OUT/orphan.ready"; for _ in $(seq 1 300); do [ -f "$AP_TEST_OUT/release" ] && break; sleep 0.05; done'\''' &
+    p1=$!
+    for _ in $(seq 1 200); do [ -f "$AP_TEST_OUT/orphan.ready" ] && break; sleep 0.05; done
+    pgid=$(cat "$AP_TEST_OUT/ap.pgid")
+    opid=$(cat "$AP_TEST_OUT/orphan.pid")
+    kill -KILL -- -"$pgid" 2>/dev/null || true
+    wait "$p1" 2>/dev/null || true
+    for _ in $(seq 1 100); do kill -0 "$pgid" 2>/dev/null || break; sleep 0.02; done
+    if kill -0 "$opid" 2>/dev/null; then echo 1 > "$AP_TEST_OUT/alive.before"; else echo 0 > "$AP_TEST_OUT/alive.before"; fi
+    ap check "$PWD" --timeout 5 -- true >"$AP_TEST_OUT/during.out" 2>"$AP_TEST_OUT/during.err"
+    echo $? > "$AP_TEST_OUT/during.rc"
+    if kill -0 "$opid" 2>/dev/null; then echo 1 > "$AP_TEST_OUT/alive.during"; else echo 0 > "$AP_TEST_OUT/alive.during"; fi
+    : > "$AP_TEST_OUT/release"
+    for _ in $(seq 1 200); do kill -0 "$opid" 2>/dev/null || break; sleep 0.05; done
+    ap check "$PWD" --timeout 5 -- true >"$AP_TEST_OUT/after.out" 2>"$AP_TEST_OUT/after.err"
+    echo $? > "$AP_TEST_OUT/after.rc"
+    kill -KILL "$opid" 2>/dev/null || true
     ;;
 esac
 exit 0
@@ -1067,6 +1088,53 @@ exit 0
         "3"
     );
     assert!(!Path::new(&format!("{out4}/cargo.ran")).exists());
+
+    // Case 5: SIGKILL to `ap check`'s process group while its build still runs keeps the build
+    // slot held until the orphaned command exits, then frees it for a later build.
+    let (code, err, out5, _) = run_case(
+        "sigkill",
+        "max_slots=1\ncargo_jobs=3\nmin_available_mb=0\nslot_wait_seconds=1\n",
+        "sigkill_orphan",
+        "ok",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(format!("{out5}/alive.before"))
+            .unwrap()
+            .trim(),
+        "1",
+        "orphaned build must still be running after SIGKILL to ap check"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{out5}/alive.during"))
+            .unwrap()
+            .trim(),
+        "1",
+        "orphaned build must still be running when the second ap check returns"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{out5}/during.rc"))
+            .unwrap()
+            .trim(),
+        "75",
+        "second ap check must not steal the slot while the orphaned build runs: err={}",
+        std::fs::read_to_string(format!("{out5}/during.err")).unwrap_or_default()
+    );
+    assert!(
+        std::fs::read_to_string(format!("{out5}/during.err"))
+            .unwrap()
+            .contains("pc_queue_timeout"),
+        "{}",
+        std::fs::read_to_string(format!("{out5}/during.err")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{out5}/after.rc"))
+            .unwrap()
+            .trim(),
+        "0",
+        "slot must be freed once the orphaned build exits: err={}",
+        std::fs::read_to_string(format!("{out5}/after.err")).unwrap_or_default()
+    );
 }
 
 // spec: specs/ap/run.md#R84
