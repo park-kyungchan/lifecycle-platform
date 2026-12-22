@@ -3869,6 +3869,8 @@ fn r32_mask_secrets_masks_google_codes_redirect_urls_and_scan_forms_only() {
     let gcode_encoded = ["4", "%2F", "0", &"Ge5Fake".repeat(4)].concat();
     let gcode_encoded_lower = ["4", "%2f", "0", &"Gl8Fake".repeat(4)].concat();
     let grefresh = ["1", "//", "0", &"Gr4Fake".repeat(4)].concat();
+    let grefresh_encoded = ["1", "%2F%2F", "0", &"Gr6Fake".repeat(4)].concat();
+    let grefresh_encoded_lower = ["1", "%2f%2f", "0", &"Gr9Fake".repeat(4)].concat();
     let opaque_code = ["Oq9Code", "AbCdEfGhIjKlMnOpQr"].concat();
     let gh_classic = ["gh", "p_", &invented_run(36)].concat();
     let gh_pat = ["github", "_pat_", &invented_run(22)].concat();
@@ -3892,10 +3894,6 @@ fn r32_mask_secrets_masks_google_codes_redirect_urls_and_scan_forms_only() {
             "코드입니다: [removed: google sign-in code] 감사합니다".to_owned(),
         ),
         (
-            format!("other {gcode_other_digit}!"),
-            "other [removed: google sign-in code]!".to_owned(),
-        ),
-        (
             format!("copied {gcode_encoded} done"),
             "copied [removed: google sign-in code] done".to_owned(),
         ),
@@ -3904,7 +3902,15 @@ fn r32_mask_secrets_masks_google_codes_redirect_urls_and_scan_forms_only() {
             "refresh [removed: google sign-in code] ok".to_owned(),
         ),
         (
+            format!("refresh {grefresh_encoded} and {grefresh_encoded_lower}"),
+            "refresh [removed: google sign-in code] and [removed: google sign-in code]".to_owned(),
+        ),
+        (
             format!("http://localhost:8085/?code={gcode}&scope=email"),
+            "http://localhost:8085/?code=[removed: google sign-in code]&scope=email".to_owned(),
+        ),
+        (
+            format!("http://localhost:8085/?code={gcode_other_digit}&scope=email"),
             "http://localhost:8085/?code=[removed: google sign-in code]&scope=email".to_owned(),
         ),
         (
@@ -3923,6 +3929,10 @@ fn r32_mask_secrets_masks_google_codes_redirect_urls_and_scan_forms_only() {
         (
             format!("http://localhost:8085/cb?code={opaque_code}&state=abc"),
             "http://localhost:8085/cb?code=[removed: sign-in code]&state=abc".to_owned(),
+        ),
+        (
+            format!("http://localhost:8085/cb?code={opaque_code}를 전달합니다"),
+            "http://localhost:8085/cb?code=[removed: sign-in code]를 전달합니다".to_owned(),
         ),
         (
             format!("gh {gh_classic} and {gh_pat}"),
@@ -3996,6 +4006,13 @@ fn r32_mask_secrets_masks_google_codes_redirect_urls_and_scan_forms_only() {
         format!("https://example.com/{gcode}"),
         format!("short {short_code} end"),
         "1/some-long-english-relative-path-name".to_owned(),
+        "/polkit-1/polkit-agent-helper-1".to_owned(),
+        "design-review/wave-2/page-lo-w2-declare-cloud-1.json".to_owned(),
+        "phase-2/1a9484a29fa58655409f76dd90a3edae0de4be9f".to_owned(),
+        "phase-4/0a9484a29fa58655409f76dd90a3edae0de4be9f".to_owned(),
+        "1/act-rq-0123456789abcdef0123".to_owned(),
+        format!("bare other digit {gcode_other_digit} stays"),
+        "4/012345678901234567890".to_owned(),
         "http://localhost:8085/?code=404&state=ok".to_owned(),
         "https://play.rust-lang.org/?code=fn%20main_12345678901234567890()".to_owned(),
         format!("token = \"{}\"", "a".repeat(32)),

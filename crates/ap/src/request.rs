@@ -315,24 +315,25 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         n => Err(fail("words_ambiguous", "words_from", json!(n))),
     }
 }
+/// Length of one slash (`/` or percent-encoded `%2F`/`%2f`) at `pos`, or `None`.
+fn one_slash(bytes: &[u8], pos: usize) -> Option<usize> {
+    let rest = bytes.get(pos..)?;
+    if rest.starts_with(b"/") {
+        Some(1)
+    } else if rest.len() >= 3
+        && rest[0] == b'%'
+        && rest[1] == b'2'
+        && (rest[2] == b'F' || rest[2] == b'f')
+    {
+        Some(3)
+    } else {
+        None
+    }
+}
 /// Length of one or two slashes (`/` or percent-encoded `%2F`/`%2f`) at `at`, or `None`.
 fn slash_len(bytes: &[u8], at: usize) -> Option<usize> {
-    let one = |pos: usize| -> Option<usize> {
-        let rest = bytes.get(pos..)?;
-        if rest.starts_with(b"/") {
-            Some(1)
-        } else if rest.len() >= 3
-            && rest[0] == b'%'
-            && rest[1] == b'2'
-            && (rest[2] == b'F' || rest[2] == b'f')
-        {
-            Some(3)
-        } else {
-            None
-        }
-    };
-    let first = one(at)?;
-    let second = one(at + first).unwrap_or(0);
+    let first = one_slash(bytes, at)?;
+    let second = one_slash(bytes, at + first).unwrap_or(0);
     Some(first + second)
 }
 fn is_code_byte(b: u8) -> bool {
@@ -341,17 +342,28 @@ fn is_code_byte(b: u8) -> bool {
 fn has_digit_and_letter(bytes: &[u8]) -> bool {
     bytes.iter().any(u8::is_ascii_digit) && bytes.iter().any(u8::is_ascii_alphabetic)
 }
-/// Exclusive end offset of a bare or slash-encoded Google authorization code starting at `i`: one
-/// ASCII digit, one or two slashes (`/` or `%2F`/`%2f`), and at least 21 bytes of `A-Z a-z 0-9 _ -`
-/// holding both a digit and a letter, standing apart from base64 on both sides.
+/// Exclusive end offset of a bare or slash-encoded Google authorization code (`4/0...`) or
+/// refresh token (`1//0...`, each with `/` or `%2F`/`%2f` slashes) starting at `i`: at least 21
+/// bytes of `A-Z a-z 0-9 _ -` beginning with `0` and holding a letter, standing apart from
+/// identifier and base64 bytes on both sides.
 fn google_code_end(bytes: &[u8], i: usize) -> Option<usize> {
-    let before = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+    let before = |b: u8| is_code_byte(b) || b == b'+' || b == b'/';
     let after = |b: u8| is_code_byte(b) || b"+/=".contains(&b);
-    if !bytes[i].is_ascii_digit() || (i > 0 && before(bytes[i - 1])) {
+    if i > 0 && before(bytes[i - 1]) {
         return None;
     }
-    let sl = slash_len(bytes, i + 1)?;
+    let sl = match bytes[i] {
+        b'4' => one_slash(bytes, i + 1)?,
+        b'1' => {
+            let s1 = one_slash(bytes, i + 1)?;
+            s1 + one_slash(bytes, i + 1 + s1)?
+        }
+        _ => return None,
+    };
     let start = i + 1 + sl;
+    if bytes.get(start) != Some(&b'0') {
+        return None;
+    }
     let n = bytes[start..]
         .iter()
         .take_while(|b| is_code_byte(**b))
@@ -417,7 +429,7 @@ fn url_code_span(bytes: &[u8], i: usize) -> Option<(usize, usize, u8, &'static s
     }
     if bytes
         .get(end)
-        .is_some_and(|b| !b"& \t\r\n#\"'>)],.;".contains(b))
+        .is_some_and(|b| b.is_ascii() && !b"& \t\r\n#\"'>)],.;".contains(b))
     {
         return None;
     }
