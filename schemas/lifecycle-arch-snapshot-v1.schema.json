@@ -232,7 +232,7 @@
         "action_log_1h": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["total", "refused", "req_reused", "record_check_run", "elapsed_ms_populated", "p95_ms"],
+          "required": ["total", "refused", "req_reused", "elapsed_ms_populated", "p95_ms"],
           "properties": {
             "total": { "type": "integer", "minimum": 0 },
             "refused": { "type": "integer", "minimum": 0 },
@@ -245,7 +245,7 @@
         "action_log_6h": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["total", "refused", "req_reused", "record_check_run"],
+          "required": ["total", "refused", "req_reused"],
           "properties": {
             "total": { "type": "integer", "minimum": 0 },
             "refused": { "type": "integer", "minimum": 0 },
@@ -282,7 +282,7 @@
         "object_counts": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["intent", "unit", "merge", "review", "install", "run", "check_run", "finding", "hold"],
+          "required": ["intent", "unit", "merge", "review", "install", "run", "finding", "hold"],
           "properties": {
             "intent": { "type": "integer", "minimum": 0 },
             "unit": { "type": "integer", "minimum": 0 },
@@ -413,7 +413,6 @@
       "additionalProperties": false,
       "required": [
         "action_log_elapsed_ms_pct",
-        "record_check_run_share_6h_pct",
         "batch_spend_untracked_pct",
         "agy_tool_calls_counted_pct"
       ],

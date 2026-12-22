@@ -129,7 +129,6 @@ BEGIN
     'review',    COUNT(*) FILTER (WHERE type = 'review'),
     'install',   COUNT(*) FILTER (WHERE type = 'install'),
     'run',       COUNT(*) FILTER (WHERE type = 'run'),
-    'check_run', COUNT(*) FILTER (WHERE type = 'check_run'),
     'finding',   COUNT(*) FILTER (WHERE type = 'finding'),
     'hold',      COUNT(*) FILTER (WHERE type = 'hold')
   )
@@ -199,7 +198,6 @@ BEGIN
       'total',                COUNT(*) FILTER (WHERE submitted_at >= v_1h),
       'refused',              COUNT(*) FILTER (WHERE submitted_at >= v_1h AND outcome = 'refused'),
       'req_reused',           COUNT(*) FILTER (WHERE submitted_at >= v_1h AND code = 'request_id_reused'),
-      'record_check_run',     COUNT(*) FILTER (WHERE submitted_at >= v_1h AND action_type = 'record_check_run'),
       'elapsed_ms_populated', COUNT(*) FILTER (WHERE submitted_at >= v_1h AND elapsed_ms IS NOT NULL),
       'p95_ms',               pg_catalog.percentile_cont(0.95) WITHIN GROUP (ORDER BY elapsed_ms)
                                 FILTER (WHERE submitted_at >= v_1h AND elapsed_ms IS NOT NULL)
@@ -207,8 +205,7 @@ BEGIN
     jsonb_build_object(
       'total',            COUNT(*),
       'refused',          COUNT(*) FILTER (WHERE outcome = 'refused'),
-      'req_reused',       COUNT(*) FILTER (WHERE code = 'request_id_reused'),
-      'record_check_run', COUNT(*) FILTER (WHERE action_type = 'record_check_run')
+      'req_reused',       COUNT(*) FILTER (WHERE code = 'request_id_reused')
     )
   INTO v_action_1h, v_action_6h
   FROM work.action_log
