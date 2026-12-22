@@ -680,7 +680,7 @@ pub struct Call {
     /// Fail immediately with exit 75 (`EX_TEMPFAIL`, `reason: "lock_busy"`) if `build.lock` is busy.
     pub no_wait: bool,
 }
-/// Scope label stored in `checks.jsonl` and read by both `ci/flake-ledger.py` and `--verify-ready`.
+/// Scope label stored in `checks.jsonl` and read by `--verify-ready`.
 pub(crate) fn command_scope(command: &[String]) -> &'static str {
     if matches!(
         command

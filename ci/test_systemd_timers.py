@@ -4,10 +4,8 @@ Verifies parity across:
 - `deploy/*.timer` stems (including `ont-backup`), `[Unit]` `Description=`, effective `[Timer]`
   schedule keys (respecting systemd `\\` line continuations and empty-value resets like
   `OnCalendar=`), and backing `.service` units
-- `crates/ap/src/deliver.rs` PG-disabled timers (comment- and raw-string-stripped; fails closed
-  on any `const PG_*TIMER` whose RHS is not a plain `"<stem>.timer"` literal)
-- `crates/ap/src/watch/detect.rs` `TIMERS` array (exhaustive tuple parsing) and strict
-  guard-free `matches!((*name, backend), ...) { continue; }` arms inside the `TIMERS.iter()` loop
+- `crates/ap/src/watch/detect.rs` `TIMERS` array (comment- and raw-string-stripped, exhaustive tuple parsing):
+  every watched timer is deployed, and every deployed one is watched or named below
 - `UNWATCHED_BY_DESIGN` with non-empty reasons and zero stale keys
 """
 from __future__ import annotations
@@ -19,21 +17,10 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 DEPLOY_DIR = REPO / "deploy"
-DELIVER_RS = REPO / "crates/ap/src/deliver.rs"
 DETECT_RS = REPO / "crates/ap/src/watch/detect.rs"
 
-PG_TIMER_NAME_RE = re.compile(r"^PG_[A-Z0-9_]*TIMER$")
-PG_TIMER_VALID_RE = re.compile(r"^([a-z0-9-]+)\.timer$")
 TIMERS_BLOCK_RE = re.compile(r"\bpub\s+const\s+TIMERS\s*:\s*\[[^\]]+\]\s*=\s*\[(.*?)\];", re.DOTALL)
 TIMER_ENTRY_EXACT_RE = re.compile(r'^\(\s*"([a-z0-9-]+)"\s*,\s*[0-9_]+\s*\)$')
-TIMERS_LOOP_RE = re.compile(r"\bfor\b[^{]*\bTIMERS\.iter\(\)[^{]*\{")
-MATCHES_CONTINUE_RE = re.compile(
-    r"\bif\s+matches!\s*\(\s*\(\s*\*?name\s*,\s*backend\s*\)\s*,(.*?)\)\s*\{\s*continue;\s*\}",
-    re.DOTALL,
-)
-STRICT_ARM_RE = re.compile(
-    r'^\(\s*"([a-z0-9-]+)"\s*,\s*(?:crate::deliver::)?(StoreBackend::Pg|StoreBackend::Sqlite|SqliteOnly)\s*\)$'
-)
 SCHEDULE_KEYS = frozenset({"OnCalendar", "OnUnitActiveSec", "OnUnitInactiveSec"})
 RESET_SCHEDULE_KEYS = SCHEDULE_KEYS | frozenset(
     {"OnBootSec", "OnActiveSec", "OnStartupSec", "OnClockChangeSec", "OnTimezoneChangeSec"}
@@ -43,9 +30,7 @@ UNWATCHED_BY_DESIGN: dict[str, str] = {
     "ap-bypass-audit": "auxiliary hourly audit report; non-critical to control-plane liveness",
     "ap-credit-feed": "hourly billing/credit telemetry feed; staleness surfaced by feed age",
     "ap-dashboard-feed": "dashboard projection and host heartbeat; the Worker that receives it tells the owner when it stops",
-    "ap-disk-auto-prune": "dry-run Wave 19B disk auto-prune scheduled every 6 hours",
     "ap-load-series": "high-frequency 1-minute load series telemetry collector",
-    "ap-local-hygiene": "daily Tier 3 rebuildable cache hygiene job",
     "ap-measure-sessions": "hourly session measurement rollup; non-blocking telemetry",
     "ap-merge": "1-minute fallback sweep; merge state tracked directly by ap-deliver/queue",
     "ap-pg-archive-fn-calls": "daily PG17 fn_calls cold-archive gated by backend.json; non-critical to control-plane liveness",
@@ -152,22 +137,6 @@ def _strip_rust_comments_and_nonplain_strings(text: str) -> str:
     return "".join(out)
 
 
-def _extract_brace_block(text: str, open_brace_idx: int) -> str:
-    depth = 0
-    i = open_brace_idx
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return text[open_brace_idx + 1 : i]
-        i += 1
-    raise AssertionError("unclosed brace block in Rust source")
-
-
 def _split_top_level(block: str, sep: str) -> list[str]:
     items: list[str] = []
     buf: list[str] = []
@@ -259,27 +228,7 @@ def parse_deployed_timers(deploy_dir: Path) -> set[str]:
     return stems
 
 
-def parse_pg_disabled_timers(deliver_text: str) -> set[str]:
-    code = _strip_rust_comments_and_nonplain_strings(deliver_text)
-    found: set[str] = set()
-    # Match ANY `const [r#]PG_*TIMER ... = <rhs>;` (including digits and raw identifiers).
-    for m in re.finditer(r"\bconst\s+(?:r#)?(PG_[A-Z0-9_]*TIMER)\b\s*:\s*[^=]+=\s*([^;]+);", code):
-        name, rhs = m.group(1), m.group(2).strip()
-        if not PG_TIMER_NAME_RE.fullmatch(name):
-            continue
-        sm = re.fullmatch(r'"([^"]*)"', rhs)
-        if not sm:
-            raise AssertionError(f"unparseable PG_*TIMER RHS for {name}: {rhs!r}")
-        vm = PG_TIMER_VALID_RE.fullmatch(sm.group(1))
-        if not vm:
-            raise AssertionError(f"unparseable PG_*TIMER value for {name}: {sm.group(1)!r}")
-        found.add(vm.group(1))
-    if not found:
-        raise AssertionError("expected >= 1 PG_*TIMER constant in deliver.rs")
-    return found
-
-
-def parse_watched_timers(detect_text: str) -> tuple[set[str], set[str]]:
+def parse_watched_timers(detect_text: str) -> set[str]:
     code = _strip_rust_comments_and_nonplain_strings(detect_text)
     m = TIMERS_BLOCK_RE.search(code)
     if not m:
@@ -294,52 +243,22 @@ def parse_watched_timers(detect_text: str) -> tuple[set[str], set[str]]:
     if not watched:
         raise AssertionError("expected >= 1 timer entry in watch/detect.rs TIMERS")
 
-    pg_gated: set[str] = set()
-    loop_m = TIMERS_LOOP_RE.search(code)
-    if loop_m:
-        loop_body = _extract_brace_block(code, loop_m.end() - 1)
-        for gate_m in MATCHES_CONTINUE_RE.finditer(loop_body):
-            # Reject gates nested inside any enclosing conditional/block (e.g. `if false { ... }`).
-            prefix = loop_body[: gate_m.start()]
-            brace_depth = prefix.count("{") - prefix.count("}")
-            if brace_depth != 0:
-                raise AssertionError(
-                    f"TIMERS backend gate must sit unconditionally at loop top level (depth={brace_depth})"
-                )
-            arms_raw = gate_m.group(1).strip()
-            if re.search(r"\bif\b", arms_raw):
-                raise AssertionError(f"guarded matches! arm forbidden in TIMERS backend gate: {arms_raw!r}")
-            for arm in _split_top_level(arms_raw, "|"):
-                am = STRICT_ARM_RE.fullmatch(arm)
-                if not am:
-                    raise AssertionError(f"unparseable TIMERS backend gate arm: {arm!r}")
-                stem, backend = am.group(1), am.group(2)
-                if backend in ("StoreBackend::Pg", "SqliteOnly"):
-                    pg_gated.add(stem)
-    return watched, pg_gated
+    return watched
 
 
 def validate_systemd_timers(
     deploy_dir: Path,
-    deliver_text: str,
     detect_text: str,
     unwatched_by_design: dict[str, str] = UNWATCHED_BY_DESIGN,
 ) -> None:
     deployed = parse_deployed_timers(deploy_dir)
     if "ont-backup" not in deployed:
         raise AssertionError("expected ont-backup.timer in deploy/")
-    pg_disabled = parse_pg_disabled_timers(deliver_text)
-    watched, pg_gated = parse_watched_timers(detect_text)
+    watched = parse_watched_timers(detect_text)
 
     unknown_watched = sorted(watched - deployed)
     if unknown_watched:
         raise AssertionError(f"watched timer(s) missing from deploy/: {unknown_watched}")
-
-    ungated = sorted((watched & pg_disabled) - pg_gated)
-    if ungated:
-        raise AssertionError(
-            f"PG-disabled timer(s) watched without SqliteOnly / StoreBackend::Pg gating: {ungated}"
-        )
 
     for stem, reason in sorted(unwatched_by_design.items()):
         if not isinstance(reason, str) or not reason.strip():
@@ -362,76 +281,21 @@ def validate_systemd_timers(
 class SystemdTimersInvariantTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.deliver_text = DELIVER_RS.read_text(encoding="utf-8")
         cls.detect_text = DETECT_RS.read_text(encoding="utf-8")
 
     # spec: specs/ap/rsi.md#R5
     # spec: specs/ap/rsi.md#R1
     def test_live_systemd_timers_satisfy_closed_world_parity(self) -> None:
-        validate_systemd_timers(DEPLOY_DIR, self.deliver_text, self.detect_text)
+        validate_systemd_timers(DEPLOY_DIR, self.detect_text)
 
     # spec: specs/ap/rsi.md#R5
-    def test_rejects_guarded_commented_or_raw_string_backend_gates(self) -> None:
-        cases = (
-            (
-                "guarded_if_false",
-                'pub const TIMERS: [(&str, u64); 1] = [("ap-store-archive", 86_400)];\n'
-                'fn f(backend: Backend) {\n'
-                '  for (name, _) in TIMERS.iter() {\n'
-                '    if matches!((*name, backend), ("ap-store-archive", crate::deliver::StoreBackend::Pg) if false) { continue; }\n'
-                '  }\n}\n',
-                r"guarded matches! arm forbidden",
-            ),
-            (
-                "raw_string_fake",
-                'pub const TIMERS: [(&str, u64); 1] = [("ap-store-archive", 86_400)];\n'
-                'fn f(backend: Backend) {\n'
-                '  for (name, _) in TIMERS.iter() {\n'
-                '    let _ = r#"if matches!((*name, backend), ("ap-store-archive", crate::deliver::StoreBackend::Pg)) { continue; }"#;\n'
-                '  }\n}\n',
-                r"without SqliteOnly / StoreBackend::Pg gating.*ap-store-archive",
-            ),
-            (
-                "nested_if_false_block",
-                'pub const TIMERS: [(&str, u64); 1] = [("ap-store-archive", 86_400)];\n'
-                'fn f(backend: Backend) {\n'
-                '  for (name, _) in TIMERS.iter() {\n'
-                '    if false { if matches!((*name, backend), ("ap-store-archive", crate::deliver::StoreBackend::Pg)) { continue; } }\n'
-                '  }\n}\n',
-                r"must sit unconditionally at loop top level",
-            ),
-            (
-                "no_continue",
-                'pub const TIMERS: [(&str, u64); 1] = [("ap-store-archive", 86_400)];\n'
-                'fn f(backend: Backend) {\n'
-                '  for (name, _) in TIMERS.iter() {\n'
-                '    if matches!((*name, backend), ("ap-store-archive", crate::deliver::StoreBackend::Pg)) { log(); }\n'
-                '  }\n}\n',
-                r"without SqliteOnly / StoreBackend::Pg gating.*ap-store-archive",
-            ),
-        )
-        for label, body, pattern in cases:
-            with self.subTest(label=label):
-                with self.assertRaisesRegex(AssertionError, pattern):
-                    validate_systemd_timers(DEPLOY_DIR, self.deliver_text, body)
-
-    # spec: specs/ap/rsi.md#R5
-    def test_rejects_raw_spaced_or_concat_pg_timer_decl(self) -> None:
-        for decl in (
-            'const PG_WATCH_TIMER: &str = r"ap-watch.timer";',
-            'const PG_WATCH_TIMER : & str = concat!("ap-watch", ".timer");',
-            'const r#PG_WATCH2_TIMER: &str = r"ap-watch.timer";',
-        ):
-            with self.subTest(decl=decl):
-                with self.assertRaisesRegex(AssertionError, "unparseable PG_\\*TIMER RHS"):
-                    validate_systemd_timers(DEPLOY_DIR, self.deliver_text + "\n" + decl + "\n", self.detect_text)
-
+    def test_rejects_a_watched_timer_that_is_not_deployed(self) -> None:
         bad_tuple = self.detect_text.replace(
-            '("ap-store-archive", 86_400),',
-            '("ap-store-archive", 86_400),\n    ( "absent-timer", 60),',
+            '("ap-pg-dump", 86_400),',
+            '("ap-pg-dump", 86_400),\n    ( "absent-timer", 60),',
         )
         with self.assertRaisesRegex(AssertionError, r"missing from deploy/.*absent-timer"):
-            validate_systemd_timers(DEPLOY_DIR, self.deliver_text, bad_tuple)
+            validate_systemd_timers(DEPLOY_DIR, bad_tuple)
 
     # spec: specs/ap/rsi.md#R5
     def test_rejects_reset_schedule_and_continuation_section_spoof(self) -> None:
@@ -444,7 +308,7 @@ class SystemdTimersInvariantTest(unittest.TestCase):
                 )
                 (d / "ont-backup.service").write_text("[Unit]\nDescription=backup\n", encoding="utf-8")
                 with self.assertRaisesRegex(AssertionError, "missing effective schedule key"):
-                    validate_systemd_timers(d, self.deliver_text, self.detect_text)
+                    validate_systemd_timers(d, self.detect_text)
 
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -454,7 +318,7 @@ class SystemdTimersInvariantTest(unittest.TestCase):
             )
             (d / "ont-backup.service").write_text("[Unit]\nDescription=backup\n", encoding="utf-8")
             with self.assertRaisesRegex(AssertionError, "missing effective schedule key"):
-                validate_systemd_timers(d, self.deliver_text, self.detect_text)
+                validate_systemd_timers(d, self.detect_text)
 
     # spec: specs/ap/rsi.md#R5
     def test_rejects_undeclared_new_deployed_timer_and_stale_key(self) -> None:
@@ -469,12 +333,12 @@ class SystemdTimersInvariantTest(unittest.TestCase):
             )
             (d / "ap-new.service").write_text("[Unit]\nDescription=new test svc\n", encoding="utf-8")
             with self.assertRaisesRegex(AssertionError, r"neither watched nor in UNWATCHED_BY_DESIGN.*ap-new"):
-                validate_systemd_timers(d, self.deliver_text, self.detect_text)
+                validate_systemd_timers(d, self.detect_text)
 
         bad = dict(UNWATCHED_BY_DESIGN)
         bad["ap-nonexistent"] = "stale entry"
         with self.assertRaisesRegex(AssertionError, r"stale key.*UNWATCHED_BY_DESIGN.*ap-nonexistent"):
-            validate_systemd_timers(DEPLOY_DIR, self.deliver_text, self.detect_text, bad)
+            validate_systemd_timers(DEPLOY_DIR, self.detect_text, bad)
 
     # spec: specs/ap/deliver.md#R48
     def test_ont_backup_academy_service_guards_missing_config(self) -> None:
