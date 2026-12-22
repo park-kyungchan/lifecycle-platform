@@ -914,7 +914,7 @@ fn the_role_has_the_bounds_of_agent() {
                 answer["rule"], "1 to 64 ASCII characters: letters, digits, '.', '_', ':', '-'",
                 "{verb} {role}: {answer}"
             );
-            assert_eq!(answer["trust_limit"], ont::TRUST_LIMIT);
+            assert!(answer.get("trust_limit").is_none(), "{answer}");
             assert!(
                 answer["hint"]
                     .as_str()

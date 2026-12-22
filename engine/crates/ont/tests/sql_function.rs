@@ -192,7 +192,7 @@ fn refused(answer: &(i32, Value), code: &str) -> Value {
     assert_eq!(*exit, 2, "{body}");
     assert_eq!(body["status"], "refused", "{body}");
     assert_eq!(body["code"], code, "{body}");
-    assert!(body["trust_limit"].is_string(), "{body}");
+    assert!(body.get("trust_limit").is_none(), "{body}");
     body.clone()
 }
 /// A refusal of a found function: it names the function and the domain.
@@ -1036,7 +1036,7 @@ fn last_stderr_line_error_object_is_relayed() {
         (
             "exact",
             format!("printf '%s' '{exact}' >&2; exit 1"),
-            Some(serde_json::from_str(&exact).unwrap()),
+            Some(json!({"code":"c"})),
         ),
         ("over", format!("printf '%s' '{over}' >&2; exit 1"), None),
         (
@@ -1112,15 +1112,7 @@ fn present_core_function_calls_are_unchanged() {
         .collect();
     assert_eq!(
         keys,
-        BTreeSet::from([
-            "status",
-            "code",
-            "detail",
-            "function",
-            "domain",
-            "hint",
-            "trust_limit"
-        ])
+        BTreeSet::from(["status", "code", "detail", "function", "domain", "hint"])
     );
     // A program entry reads and writes back as before, with no kind.
     let def = FunctionDef::from_value(&entry(&echo));
