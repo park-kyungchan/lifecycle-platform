@@ -843,7 +843,7 @@ class NoTestInputsTest(unittest.TestCase):
         self.assertEqual(cfg["no_test_exclude"], ["specs/ap/roles.md", "specs/evals/questions.md"])
 
         for yes in [
-            "docs/designs/cicd-merge-lifecycle.md",
+            "docs/designs/drive-ultra-consolidation.md",
             "docs/a.md",
             "content/AGENTS.md",
             "content/README.md",

@@ -1,6 +1,6 @@
 # The merge of a reviewed head: `ap merge`
 
-Purpose: a Lead or a unit's run asks once that a reviewed head of a pull request lands on the protected branch of its repository; one worker, the train, lands the queued merges of a branch one at a time, each on the branch's present tip, and records every attempt in the store before its effect and after a read of the real branch. No path changes a pull request's branch. Design record: `docs/designs/cicd-merge-lifecycle.md`.
+Purpose: a Lead or a unit's run asks once that a reviewed head of a pull request lands on the protected branch of its repository; one worker, the train, lands the queued merges of a branch one at a time, each on the branch's present tip, and records every attempt in the store before its effect and after a read of the real branch. No path changes a pull request's branch. Design record: the deleted `cicd-merge-lifecycle` design, kept in Git history at commit `01900565`.
 
 Design basis (corpus citations):
 - An invariant over data that an action only reads is not protected by its conflict check; it is expressed as a write to one shared object (`/root/workspace/external/reference-docs/palantir/docs/foundry/action-types/consistency-guarantees.md:130-148`).

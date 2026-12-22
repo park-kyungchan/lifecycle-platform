@@ -36,7 +36,7 @@ public repository); and no Actions secret (`actions_secrets` empty), since no wo
 The protection of `main` is split into `ruleset-main-checks.json` (checks, deletion, non-fast-forward) and
 `ruleset-main-pull-request.json` (the pull-request rule), both with no bypass actors (`bypass_actors: []`).
 The Admin bypass (`RepositoryRole` 5, `always`) switched on in 2026-12-08 (decision D4 of `meta-opt-loop`)
-was removed in answer to the user's review of 2026-12-22 (`docs/designs/cicd-merge-lifecycle.md` section 2.6):
+was removed in answer to the user's review of 2026-12-22 (section 2.6 of the deleted `cicd-merge-lifecycle` design, kept in Git history at commit `01900565`):
 `cml-drill` established that a checked merge candidate with a synced pull-request base pushes fast-forward
 through the pull-request rule with the host's login and no bypass actor. Keeping the live ruleset name
 `Protected main with exact native review` on `ruleset-main-checks.json` lets `github/apply` update the
@@ -47,7 +47,7 @@ followed by `PUT` of the previous combined ruleset.
 The archived repositories have no entry, and nothing here compares or writes their settings:
 `ontology-platform` (the engine's former repository, now `engine/`), `agent-vps-operations` (the former
 operations repository, now `host/`) and `education-dc-gang-a` (an Academy module), each archived by the Lead
-at the regroup cutover (`deploy/README.md`, "The regroup cutover", step (c)) on the user's decision of
+at the regroup cutover (step (c) of the deleted regroup cutover section of `deploy/README.md`, kept in Git history at commit `01900565`) on the user's decision of
 2026-11-24, after its branches and tags were read on GitHub; and `education-problem-edit`, archived before.
 An archive is undone with `gh repo unarchive`. `bible-commentary-station` is neither renamed nor archived.
 

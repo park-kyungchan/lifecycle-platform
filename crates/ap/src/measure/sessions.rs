@@ -1,5 +1,5 @@
 //! The pass `ap measure sessions` (`specs/ap/measure.md` R2 to R8): the session records of each account, the
-//! stage records, the door's record are read as the read-out `evals/readout.py` reads them; each
+//! stage records, and the door's record are read as specified in `specs/ap/measure.md`; each
 //! run of route `engineering` is matched to the store's runs, recorded when it has none (carrying stage `end_state`
 //! and `duration_seconds`), extended when it grew, and measured by UTC day; the transcript of an `agy` Lead's
 //! conversation (the `lead_session` of an intent) is a run of role `lead` the same way (R3). The pass copies no CI run and no

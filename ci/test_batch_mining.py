@@ -35,7 +35,6 @@ LIB = load("batch_lib", REPO / "evals" / "batch" / "lib.py")
 RESTRICTED = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted") is True)
               for t, o in json.loads((REPO / "ontology" / "work.schema.json").read_text())["object_types"].items()}
 RESTRICTED = {t: ps for t, ps in RESTRICTED.items() if ps}
-READOUT = load("readout", REPO / "evals" / "readout.py")
 CAUSES = [c["cause"] for c in json.loads((MINING / "causes.json").read_text())]
 
 # The fake engine: objects by type in ont-state.json beside its directory; log rows; every call recorded; request ids
@@ -467,11 +466,17 @@ class BatchMiningTest(Case):
         self.assertEqual((again["opened"], again["seen"], again["already_applied"], again["failed"]), ([], [], 0, []))
         self.assertEqual(len(self.applies()), before)
 
-    def test_patterns_are_those_of_readout(self):
+    def test_blocking_patterns_and_kinds(self):
         common = load("mining_common", MINING / "common.py")
-        self.assertEqual(common.BLOCKING_LINE.pattern, READOUT.BLOCKING_LINE.pattern)
-        self.assertEqual(common.BLOCKING_LINE.flags, READOUT.BLOCKING_LINE.flags)
-        self.assertEqual(common.BLOCKING_KINDS, READOUT.BLOCKING_KINDS)
+        self.assertEqual(common.BLOCKING_LINE.pattern, r"(?:[ \-*]|\d+\.)*blocking(?:[ ]([a-z_]+):)?")
+        self.assertEqual(common.BLOCKING_LINE.flags, re.UNICODE)
+        self.assertEqual(
+            common.BLOCKING_KINDS,
+            {
+                "page": ("unbuildable", "contradiction", "check", "write_set", "unguarded_effect"),
+                "plan": ("unreached_criterion", "dependency", "conflict", "unguarded_effect"),
+            },
+        )
         self.assertEqual(common.PREFIX, "bm-")
 
     def test_block_boundaries_and_cuts(self):
@@ -565,24 +570,34 @@ class BatchMiningTest(Case):
         for p in out.iterdir():
             self.assertNotIn(MARKER, p.read_text())
         self.assertNotIn(MARKER, canon(reqs))
-        # Every path argument of the three programs, as a string that names nothing.
+        # Every path argument of the three programs, as a string that names nothing or a symlink to one.
         refused = {"status": "academy_path"}
         before = self.calls()
         edu, education = self.tmp / "edu-x", self.tmp / "education-y" / "f"
+        link_edu, link_rel = self.tmp / "link-edu", self.tmp / "link-rel"
+        os.symlink(self.tmp / "edu-gone", link_edu)
+        os.symlink("education-gone", link_rel)
         plain = self.tmp / "plain-file"
         b = ["--since", SINCE, "--until", UNTIL, "--model", "m"]
         for extra in (["--out", edu], ["--out", plain, "--results", education], ["--out", plain, "--store", edu],
-                      ["--out", plain, "--results", self.tmp / "x" / "evals" / "lesson" / "r"]):
+                      ["--out", plain, "--results", self.tmp / "x" / "evals" / "lesson" / "r"],
+                      ["--out", link_edu / "out"], ["--out", plain, "--results", link_edu / "r.jsonl"],
+                      ["--out", plain, "--store", link_rel]):
             self.assertEqual(self.prog("build", b + extra, 2), refused, extra)
         for extra in (["--items", education, "--results", plain, "--out", plain],
                       ["--items", plain, "--results", edu, "--out", plain],
-                      ["--items", plain, "--results", plain, "--out", self.tmp / "evals" / "lesson" / "o"]):
+                      ["--items", plain, "--results", plain, "--out", self.tmp / "evals" / "lesson" / "o"],
+                      ["--items", link_edu / "items.json", "--results", plain, "--out", plain],
+                      ["--items", plain, "--results", link_rel, "--out", plain]):
             self.assertEqual(self.prog("synth", ["--model", "m", *extra], 2), refused, extra)
         for extra in (["--synthesis", edu, "--results", plain], ["--synthesis", plain, "--results", education],
-                      ["--synthesis", plain, "--results", plain, "--store", education]):
+                      ["--synthesis", plain, "--results", plain, "--store", education],
+                      ["--synthesis", link_edu / "s.json", "--results", plain],
+                      ["--synthesis", plain, "--results", link_rel]):
             self.assertEqual(self.prog("read", extra, 2), refused, extra)
         self.assertEqual(self.calls(), before)
         self.assertFalse(plain.exists())
+        self.assertFalse(link_edu.resolve().exists())
         self.assertFalse(any(p.name.startswith(("edu-", "education-")) for p in self.tmp.rglob("*")))
 
     def test_keys_and_settled_results(self):
