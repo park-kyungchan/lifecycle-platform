@@ -1,5 +1,5 @@
 """What the batch jobs share: the Academy rule, the key of a request, the request and result lines, the reading of an
-answer against a verdict schema, the calls of the store engine and the pass that keeps one detector's findings.
+answer against a verdict schema and the calls of the store engine.
 
 Each job's programs load this file by its path. The standard library only; no socket, no model. Contract:
 evals/batch/README.md.
@@ -386,73 +386,3 @@ class Engine:
         if ok and v.get("status") == "ok" and outcome in ("applied", "already_applied"):
             return outcome, None
         return "failed", "store_answer_unreadable"
-
-
-class Pass:
-    """The finding pass of one detector, as `ap watch` keeps a finding: per signal by its finding's state, closes,
-    the cap of ten opens and reopens answered applied, and request ids from the content of each action."""
-
-    def __init__(self, engine, detector, agent, prefix):
-        self.engine, self.detector, self.agent, self.prefix = engine, detector, agent, prefix
-        self.found = {}
-        self.applied_opens = 0
-        self.lists = {"opened": [], "seen": [], "reopened": [], "closed": []}
-        self.counts = {"dismissed": 0, "over_cap": 0, "already_applied": 0}
-        self.failed = []
-
-    def load(self):
-        found = self.engine.search("finding", [{"eq": ["detector", self.detector]}])
-        if found is None:
-            raise Refuse("store_failed", exit_code=3)
-        self.found = {k: f for k, f in found if f.get("detector") == self.detector}
-
-    def request_id(self, action, native_key, basis, parameters):
-        return self.prefix + sha256(canon([action, native_key, basis, parameters]))[:40]
-
-    def apply(self, action, native_key, basis, parameters, done):
-        capped = action in ("open_finding", "reopen_finding")
-        if capped and self.applied_opens >= CAP:
-            self.counts["over_cap"] += 1
-            return
-        body = {"action_type": action, "parameters": parameters, "agent": self.agent,
-                "request_id": self.request_id(action, native_key, basis, parameters)}
-        outcome, code = self.engine.apply(body)
-        if outcome == "applied":
-            self.lists[done].append(native_key)
-            if capped:
-                self.applied_opens += 1
-        elif outcome == "already_applied":
-            self.counts["already_applied"] += 1
-        else:
-            self.failed.append({"key": native_key, "code": code})
-
-    def signal(self, native_key, basis, fields):
-        """One signal: `fields` holds kind, summary, evidence and severity."""
-        f = self.found.get(native_key)
-        fid = finding_id(native_key)
-        state = f.get("state") if f else None
-        if f is None:
-            p = {"finding": fid, "kind": fields["kind"], "detector": self.detector, "summary": fields["summary"],
-                 "evidence": fields["evidence"], "severity": fields["severity"]}
-            self.apply("open_finding", native_key, basis, p, "opened")
-        elif state in ("open", "planned"):
-            if f.get("evidence") != fields["evidence"]:
-                self.apply("see_finding_again", native_key, basis, {"finding": fid, "evidence": fields["evidence"]},
-                           "seen")
-        elif state == "closed":
-            self.apply("reopen_finding", native_key, basis, {"finding": fid, "evidence": fields["evidence"]},
-                       "reopened")
-        elif state == "dismissed":
-            self.counts["dismissed"] += 1
-
-    def live(self, native_key):
-        f = self.found.get(native_key)
-        return bool(f) and f.get("state") in ("open", "planned")
-
-    def close(self, native_key, basis, reason):
-        if self.live(native_key):
-            p = {"finding": finding_id(native_key), "reason": cut(reason, 600)}
-            self.apply("close_finding", native_key, basis, p, "closed")
-
-    def answer(self):
-        return {**self.lists, **self.counts, "failed": self.failed}

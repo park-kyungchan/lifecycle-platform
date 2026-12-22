@@ -76,7 +76,6 @@ import argparse
 import collections
 import datetime
 import fnmatch
-import importlib.util
 import json
 import os
 import posixpath
@@ -89,7 +88,6 @@ from fractions import Fraction
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
-READOUT = os.path.join(HERE, os.pardir, "readout.py")
 
 AREAS = ("hosts_placement", "accounts_quota_credit", "storage_backups", "releases_installs", "sessions_requests", "other")
 NO_ANSWER = "no store answer"
@@ -146,12 +144,22 @@ HEREDOC = re.compile(r"(?<!<)<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
-def load_readout():
-    """The file helpers of evals/readout.py (`jsonl`, `num`), loaded by path; that file is not changed."""
-    spec = importlib.util.spec_from_file_location("decision_cost_readout", READOUT)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def num(x):
+    return x if isinstance(x, int) and not isinstance(x, bool) and x > 0 else 0
+
+
+def jsonl(path, lines):
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            lines["read"] += 1
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                o = None
+            if isinstance(o, dict):
+                yield o
+            else:
+                lines["unreadable"] += 1
 
 
 # ---- normalizing a path -------------------------------------------------------------------------------------------
@@ -654,14 +662,14 @@ def day_of(ms):
     return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%d")
 
 
-def read_records(dirs, since, ctx, readout):
+def read_records(dirs, since, ctx):
     """Messages by id, with the tool_use blocks, the usage and the occurrences of each, and the start of each session."""
     files = sorted({f.resolve() for d in dirs for f in sorted(d.rglob("*.jsonl")) if f.is_file()}, key=str)
     counts, msgs, start, first_cwd, seen = collections.Counter(), {}, {}, {}, set()
     skipped = 0
     for f in files:
         prev, last = None, 0
-        for n, o in enumerate(readout.jsonl(f, counts)):
+        for n, o in enumerate(jsonl(f, counts)):
             sid = o.get("sessionId") if isinstance(o.get("sessionId"), str) and o.get("sessionId") else "file:" + f.stem
             ms = time_ms(o.get("timestamp"))
             gap = max(0, ms - prev) if ms is not None and prev is not None else 0
@@ -680,9 +688,9 @@ def read_records(dirs, since, ctx, readout):
                 continue
             u = m.get("usage") if isinstance(m.get("usage"), dict) else {}
             cc = u.get("cache_creation")
-            w5, w1 = ((readout.num(cc.get("ephemeral_5m_input_tokens")), readout.num(cc.get("ephemeral_1h_input_tokens")))
-                      if isinstance(cc, dict) else (readout.num(u.get("cache_creation_input_tokens")), 0))
-            tokens = readout.num(u.get("input_tokens")) + readout.num(u.get("cache_read_input_tokens")) + w5 + w1
+            w5, w1 = ((num(cc.get("ephemeral_5m_input_tokens")), num(cc.get("ephemeral_1h_input_tokens")))
+                      if isinstance(cc, dict) else (num(u.get("cache_creation_input_tokens")), 0))
+            tokens = num(u.get("input_tokens")) + num(u.get("cache_read_input_tokens")) + w5 + w1
             rec = msgs.setdefault(m["id"], {"occ": [], "tokens": 0, "blocks": []})
             rec["occ"].append((sid, str(f), n, gap))
             rec["tokens"] = max(rec["tokens"], tokens)
@@ -917,8 +925,7 @@ def main(argv=None):
         tree = repository_tree(a.tree)
     except (Bad, OSError) as e:
         p.error(str(e) if isinstance(e, Bad) else "--tree cannot be read")
-    readout = load_readout()
-    msgs, start, skipped = read_records(dirs, a.since, Context(tree, repository_schema()), readout)
+    msgs, start, skipped = read_records(dirs, a.since, Context(tree, repository_schema()))
     out, cases = catalog(msgs, start, skipped, mapping, a.since, a.top)
     text = dump(out)
     try:

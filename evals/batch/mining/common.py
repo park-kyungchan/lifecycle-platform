@@ -27,7 +27,7 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 WORD = re.compile(r"^[a-z_]{1,32}$")
 
-# The pattern and the lists of evals/readout.py (a test fails when they differ).
+# The blocking finding line pattern and the closed lists of the frames reviewer.md and plan-reviewer.md.
 BLOCKING_KINDS = {
     "page": ("unbuildable", "contradiction", "check", "write_set", "unguarded_effect"),
     "plan": ("unreached_criterion", "dependency", "conflict", "unguarded_effect"),

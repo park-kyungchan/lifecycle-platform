@@ -731,7 +731,7 @@ systemctl is-active ap-watch.service ap-watch-settings.service ap-quota-feed.ser
 
 ## The API queue
 
-The scheduled systemd units `ap-api-nightly.{service,timer}` and `ap-api-weekly.{service,timer}` were retired and removed from `deploy/` under `hold-api-key-breach-20261126` so `ap deliver` can never re-install or re-enable API-key timers. Historical pass directories under `/var/lib/agent-platform/api/drift/` remain as records; `evals/batch/queue` (`evals/batch/README.md`, section "The queue") is not scheduled by systemd.
+The scheduled systemd units `ap-api-nightly.{service,timer}` and `ap-api-weekly.{service,timer}` were retired and removed from `deploy/` under `hold-api-key-breach-20261126` so `ap deliver` can never re-install or re-enable API-key timers. Historical pass directories under `/var/lib/agent-platform/api/drift/` remain as records; `evals/batch/queue` was removed with the unused batch evaluation code.
 
 Read historical spend if needed:
 

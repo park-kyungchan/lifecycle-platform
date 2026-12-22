@@ -7,4 +7,3 @@ function writer specs/ap/policy.md and specs/ap/work.md name the Rust function `
 function close specs/ap/work.md names the Rust function `close` of crates/ap/src/run.rs, no function of the schema.
 object_type rate_limit_event specs/ap/run.md names a line type of a launch's stream, no object type of the schema.
 object_type lesson_record evals/lesson/replay searches the lesson domain's store, whose schema is not this one.
-object_type component evals/route/run searches the object type `component`, which version 29 removed.
