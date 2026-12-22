@@ -33,7 +33,7 @@ Goal: turn the user's words into a confirmed intent, a design, a spec and units 
 Goal: get the planned units merged, installed and used. It applies once a wave is being run. These rules keep the Lead's context small, because the Lead is the most expensive reader on the host.
 
 - Start each wave in a fresh session of its own, which takes the Lead with `ap intent` `op: lead` by the user's word routed to the intent.
-- Begin a turn with `ap status --brief` in the task directory (add `ap status --sql-brief` for the host's routing and write-set overlaps) and `ap orchestrate status`, then handle stopped units (`references/judging.md` section 3), approvals shown as `waits lead: approve` (section 2), merges with `ap merge request`, owed uses with `ap unit used` or `ap unit done`, delivery, host findings and dispatch (`ap orchestrate`, or `ap work` if it is down).
+- Begin a turn with `ap status --brief` in the task directory (add `ap status --sql-brief` for the host's routing and write-set overlaps), then handle stopped units (`references/judging.md` section 3), approvals shown as `waits lead: approve` (section 2), merges with `ap merge request`, owed uses with `ap unit used` or `ap unit done`, delivery, host findings and dispatch (`ap-work.timer`, or `ap work` by hand).
 - Wait for units and merges only in one blocking `ap status --wait <intent>`, never by a repeated `ap status` or by sleeping; between waits read at most one `ap status --brief` and the stopped units.
 - Let the stages do the work: start no subagent and write no page.
 - Keep one thread delivering use.
@@ -69,7 +69,7 @@ Bounds: at most two external review rounds. A workaround lasts at most 24 hours.
 
 ## 4. Where the state is
 
-Store is home (`references/judging.md` section 4): lessons→`finding` (`kind: lesson`), pages→`ap unit amend`, user words→`ap request`, incidents/holds/principles→`ont action apply` (`role: lead`), WAL/rules→`ap orchestrate`, release→`ap deliver plan` (needs `product`, `spoke`, `to_commit`). Read `principles`/`bottlenecks` via `ont render`. Next Lead may replace decisions with reason; user words/holds stay.
+Store is home (`references/judging.md` section 4): lessons→`finding` (`kind: lesson`), pages→`ap unit amend`, user words→`ap request`, incidents/holds/principles→`ont action apply` (`role: lead`), releases→`ont render <<< '{"view":"installs"}'`. Read `principles`/`bottlenecks` via `ont render`. Next Lead may replace decisions with reason; user words/holds stay.
 
 - Ask the function before the file; apply its next or refuse with reason.
-- Design questions: `ask_question` with defaults (never a QUESTIONS section); results: `ap wave result <wave> --text`.
+- Design questions: `ask_question` with defaults (never a QUESTIONS section); results: `ont fn sql_wave_result <<< '{"parameters":{"wave":"<wave>"}}'`.

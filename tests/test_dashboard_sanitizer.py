@@ -432,6 +432,11 @@ class TestDashboardSanitizer(unittest.TestCase):
         }.items():
             for name in names:
                 self.assertIsNone(snap[section][name], f"{section}.{name}")
+        # The orchestrator is retired: its required members say that there is nothing.
+        self.assertEqual(snap["host_health"]["services"]["ap-orchestrate"], "inactive")
+        self.assertEqual(
+            snap["orchestrator"], {"rules_count": 0, "rules_synced_rows": 0, "sessions_count": 0, "rules": []}
+        )
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
         ok, raw, err = feed.sanitize_and_serialize(snap, schema)
         self.assertTrue(ok, err)

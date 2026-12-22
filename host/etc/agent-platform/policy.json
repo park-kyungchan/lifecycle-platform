@@ -200,7 +200,6 @@
         "specs/ap/run.md",
         "specs/ap/run-limits.md",
         "specs/ap/pc-egress.md",
-        "specs/ap/orchestrate.md",
         "specs/ap/door.md",
         "specs/ap/roles.md",
         "specs/ap/policy.md",
@@ -573,8 +572,5 @@
         "opus"
       ]
     ]
-  },
-  "owing_use": {
-    "legacy_manual_cutoff": "2026-12-21T00:00:00Z"
   }
 }

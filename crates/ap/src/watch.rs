@@ -234,7 +234,7 @@ pub fn families(detector: &str) -> Vec<String> {
             "cpu over",
         ],
         "records" => &["backup stale", "backup copy stale", "pass"],
-        "accounts" => &["sign-in", "limit", "unused"],
+        "accounts" => &["sign-in", "limit", "unused", "quota low"],
         "checks" => &[
             "main red",
             "dependabot",
@@ -413,7 +413,7 @@ pub fn execute(s: &mut impl System, dir: &Path, argv: &[OsString]) -> (Value, u8
         Mode::Pass => pass(s, dir),
         Mode::Record { totp, replace } => record(s, dir, &totp, replace),
         Mode::ReadSettings => read_settings(s, dir),
-        Mode::FeedQuota => quota_feed::run(s),
+        Mode::FeedQuota => quota_feed::run(s, dir),
         Mode::Triage => unreachable!("the triage is answered before the lock"),
     };
     drop(held);
@@ -949,7 +949,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
                 reading
             }
             "records" => detect::records(s, now, member(d), &mut pass_failed),
-            "accounts" => accounts::detect(s, now, &policy, &mut runs_cache),
+            "accounts" => accounts::detect(s, dir, now, &policy, &mut runs_cache),
             "checks" => checks::detect(s, dir, now, &policy),
             "runtimes" => runtimes::detect(s, member(d)),
             "drift" => drift::detect(s, &policy),

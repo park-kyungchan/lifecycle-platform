@@ -35,14 +35,13 @@ const PC_WINDOW: u64 = 3_600;
 /// The units `services` leaves to `delivery` and `records`.
 const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
 /// The timers `services` reads, each with its interval in seconds (R11); `ap-work`,
-/// `ap-orchestrate`, `ap-watch-settings`, `ap-quota-feed`, `ap-storage-check`,
+/// `ap-watch-settings`, `ap-quota-feed`, `ap-storage-check`,
 /// `ap-disk-series`, `ap-restore-drill`, `ap-pg-dump` and `ap-store-archive` only once installed.
-pub const TIMERS: [(&str, u64); 12] = [
+pub const TIMERS: [(&str, u64); 11] = [
     ("ap-deliver", 600),
     ("ont-backup", 3_600),
     ("ap-watch", 300),
     ("ap-work", 300),
-    ("ap-orchestrate", 300),
     ("ap-watch-settings", 3_600),
     ("ap-quota-feed", 3_600),
     ("ap-storage-check", 86_400),
@@ -442,7 +441,7 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
         .iter()
         .find(|(k, _)| k == "ONT_STORE_DIR")
         .map(|(_, v)| v.as_str())
-        .unwrap_or(crate::orchestrate::DEFAULT_STORE_DIR);
+        .unwrap_or(crate::deliver::DEFAULT_STORE_DIR);
     let backend = crate::deliver::detect_store_backend(s, store_dir);
     for ((name, interval), (t, u)) in TIMERS.iter().zip(&names) {
         let (timer, service) = (of(t), of(u));
@@ -456,7 +455,6 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
         if matches!(
             *name,
             "ap-work"
-                | "ap-orchestrate"
                 | "ap-watch-settings"
                 | "ap-quota-feed"
                 | "ap-storage-check"

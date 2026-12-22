@@ -420,23 +420,6 @@ impl W {
                     "objects": objects, "continuation": null}}),
                 )
             }
-            "search" if input["object_type"] == "wave" => {
-                // The waves of the wave advance (R30) by `state`.
-                let states = &input["where"]["all"][0]["in"];
-                assert_eq!(states[0], "state");
-                let states = states[1].as_array().unwrap();
-                let objects: Vec<Value> = self
-                    .others
-                    .iter()
-                    .filter(|((t, _), f)| t == "wave" && states.contains(&f["state"]))
-                    .map(|((_, k), f)| json!({"id": json!({"object_type": "wave", "native_key": k}), "head": {"fields": wrap(f)}}))
-                    .collect();
-                reply(
-                    true,
-                    &json!({"status": "ok", "result": {"basis": {"qualified": true},
-                    "objects": objects, "continuation": null}}),
-                )
-            }
             "search" => {
                 assert_eq!(input["object_type"], "unit");
                 let states = &input["where"]["all"][0]["in"];
@@ -467,26 +450,6 @@ impl W {
                     true,
                     &json!({"status": "ok", "result": {"objects": [{"id": id, "head": "r#1",
                     "observations": [{"revision": "r#1", "fields": wrap(f)}]}]}}),
-                )
-            }
-            "render" if input["view"] == "waves_of_intent" => {
-                // The waves of an intent (R29), keyed and numbered as the view's table holds them.
-                let intent = &input["args"]["intent"];
-                let mut table = "| Key | Number | State |\n| --- | --- | --- |\n".to_owned();
-                let mut rows = 0;
-                for ((t, k), f) in &self.others {
-                    if t == "wave" && f["intent"]["native_key"] == *intent {
-                        table.push_str(&format!(
-                            "| {k} | {} | {} |\n",
-                            f["number"],
-                            f["state"].as_str().unwrap()
-                        ));
-                        rows += 1;
-                    }
-                }
-                reply(
-                    true,
-                    &json!({"status": "ok", "markdown": table, "rows": rows, "truncated": false}),
                 )
             }
             "render" => {
@@ -546,31 +509,6 @@ impl W {
                     true,
                     &json!({"status": "ok", "result": {"outcome": "applied",
                     "edits": [{"change": "update", "id": input["parameters"]["run"], "revision": "r#2"}]}}),
-                )
-            }
-            "action" if input["action_type"] == "ready_unit" => {
-                // The wave advance's ready (R30): claimed by `dispatch`, a draft made ready.
-                assert_eq!(args[1], "apply");
-                assert_eq!(input["role"], "dispatch", "{input}");
-                self.applies += 1;
-                let key = input["parameters"]["unit"]["native_key"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
-                if self.f(&key)["state"] != "draft" {
-                    let refusal = json!({"status": "refused", "code": "submission_criteria",
-                        "failed": ["unit_not_draft"]});
-                    return reply(false, &refusal);
-                }
-                self.set(
-                    &key,
-                    json!({"state": "ready", "ready_at": "2026-11-18T10:00:30Z"}),
-                );
-                let r = self.revision(&key);
-                reply(
-                    true,
-                    &json!({"status": "ok", "result": {"outcome": "applied",
-                    "edits": [{"change": "update", "id": uid(&key), "revision": r}]}}),
                 )
             }
             "action" => {
@@ -656,22 +594,6 @@ impl System for W {
             ("systemctl", ["stop", unit]) => text(!self.stop_fails.contains(*unit), ""),
             ("systemctl", ["show", "-p", "ControlGroup", "--value", SLICE]) => {
                 text(true, &format!("/{SLICE}\n"))
-            }
-            (
-                "systemd-run",
-                [
-                    "--wait",
-                    "--pipe",
-                    "--collect",
-                    "--quiet",
-                    _,
-                    "--unit",
-                    unit,
-                    ..,
-                ],
-            ) if unit.starts_with("ap-check-") => {
-                // An acceptance check on the base of a draft the wave advance readies (R30): it passes.
-                text(true, "0\n")
             }
             ("systemd-run", ["--unit", unit, ..]) => {
                 let key = (unit.strip_prefix(&format!("{PAGES}-")))
@@ -1060,9 +982,7 @@ fn r5_the_reading_of_the_store_and_of_the_service_manager() {
         "aptest-q.service loaded activating start q",
     ]);
     let v = w.ok();
-    // The first search is the wave advance's (R30), the second the units'.
-    let search = w.calls.borrow()[1].clone();
-    assert_eq!(w.calls.borrow()[0].2["object_type"], "wave");
+    let search = w.calls.borrow()[0].clone();
     assert_eq!(search.0, "ont");
     assert_eq!(
         search.2["where"]["all"],
@@ -1533,7 +1453,6 @@ fn r13_a_start_waits_while_the_slice_is_full() {
         "busy",
         "outside",
         "runs",
-        "waves",
     ]
     .map(str::to_owned)
     .into();
@@ -1769,13 +1688,8 @@ fn r18_the_answer() {
             "outside",
             "runs",
             "started",
-            "waiting",
-            "waves"
+            "waiting"
         ]
-    );
-    assert_eq!(
-        v["waves"],
-        json!({"readied": [], "held": [], "stalled": [], "refused": []})
     );
     // A pass that reached R28 says what it closed (none here).
     assert_eq!(v["runs"], json!({"closed": [], "kept": [], "left": 0}));
@@ -1871,16 +1785,14 @@ fn r19_the_only_effects_and_no_call_of_a_test_reaches_the_real_service_manager()
         assert_eq!(v["started"], json!([]));
         let calls = std::fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = calls.lines().collect();
-        assert_eq!(lines.len(), 4, "{calls}");
-        // The search of the waves (R30), then of the units.
+        assert_eq!(lines.len(), 3, "{calls}");
         assert!(lines[0].starts_with("ont search --store "));
-        assert!(lines[1].starts_with("ont search --store "));
         assert_eq!(
-            lines[2],
+            lines[1],
             "systemctl list-units --all --plain --no-legend aptest-*"
         );
         // The search of the `running` runs (R28), which finds none: no close.
-        assert!(lines[3].starts_with("ont search --store "));
+        assert!(lines[2].starts_with("ont search --store "));
         assert_eq!(v["runs"], json!({"closed": [], "kept": [], "left": 0}));
         // The refusals and skips of the command make no call at all.
         std::fs::remove_file(&log).unwrap();
@@ -3319,8 +3231,7 @@ fn r28_the_three_oldest_orphans_are_closed_by_r14_and_the_next_pass_closes_the_r
     assert_eq!(
         v,
         json!({"started": [], "cut": [], "not_restarted": [], "waiting": [], "in_flight": [],
-            "busy": null, "outside": null, "runs": v["runs"],
-            "waves": {"readied": [], "held": [], "stalled": [], "refused": []}})
+            "busy": null, "outside": null, "runs": v["runs"]})
     );
     let bodies = w.closes();
     assert_eq!(bodies.len(), 3);
@@ -3644,18 +3555,9 @@ fn stopped_unit_holds_write_set_and_stops_live_service() {
 
 // spec: specs/ap/work.md#R7
 // spec: specs/ap/work.md#R9
-// spec: specs/ap/orchestrate.md#R7
 #[test]
-fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_emit_unit_stalled() {
+fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_stay_listed() {
     let mut w = W::new();
-    let orch_dir = w.dir.join("orchestrator");
-    w.env.push((
-        "AP_ORCHESTRATE_DIR".into(),
-        orch_dir.to_string_lossy().into_owned(),
-    ));
-    let orch = ap::orchestrate::Orchestrator::new(&orch_dir);
-    orch.upsert_rule(ap::orchestrate::default_unit_stalled_rule())
-        .unwrap();
 
     let head = "a".repeat(40);
     let merge_unit = || {
@@ -3696,8 +3598,8 @@ fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_emit_unit_stalled
     )
     .unwrap();
 
-    // Pass 1 (t=0): cut-u and m-retry record first-seen in retry.json (not started, no stalled event).
-    // m-fail is non-retryable: never retried, immediately emits unit_stalled.
+    // Pass 1 (t=0): cut-u and m-retry record first-seen in retry.json (not started).
+    // m-fail is non-retryable: never retried.
     let v1 = w.ok();
     assert_eq!(keys(&v1["started"]), Vec::<String>::new());
     assert_eq!(keys(&v1["cut"]), ["cut-u"]);
@@ -3706,21 +3608,12 @@ fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_emit_unit_stalled
     assert!(w.root().join("m-retry").join("retry.json").exists());
     assert!(!w.root().join("m-fail").join("retry.json").exists());
 
-    let st1: ap::orchestrate::DurableState =
-        serde_json::from_slice(&std::fs::read(orch_dir.join("state.json")).unwrap()).unwrap();
-    assert_eq!(st1.inbox.len(), 1);
-    assert_eq!(st1.inbox[0].id, format!("unit_stalled:m-fail:{rev_m_fail}"));
-    assert_eq!(st1.inbox[0].payload["cause"], "merge_check_failed");
-
-    // Pass 2 (t=30s): still under 60s delay -> no retry yet, still only m-fail in inbox.
+    // Pass 2 (t=30s): still under 60s delay -> no retry yet.
     w.clock.set(Duration::from_secs(30));
     w.reset();
     let v2 = w.ok();
     assert_eq!(keys(&v2["started"]), Vec::<String>::new());
     assert_eq!(keys(&v2["cut"]), ["cut-u"]);
-    let st2: ap::orchestrate::DurableState =
-        serde_json::from_slice(&std::fs::read(orch_dir.join("state.json")).unwrap()).unwrap();
-    assert_eq!(st2.inbox.len(), 1);
 
     // Pass 3 (t=60s): delay elapsed -> cut-u and m-retry each retry once via systemd-run.
     w.clock.set(Duration::from_secs(60));
@@ -3730,264 +3623,11 @@ fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_emit_unit_stalled
     assert_eq!(keys(&v3["cut"]), Vec::<String>::new());
     assert_eq!(keys(&v3["not_restarted"]), ["m-fail"]);
 
-    // Pass 4 (t=120s): still at same revision after single retry -> no second retry, emits unit_stalled.
+    // Pass 4 (t=120s): still at same revision after single retry -> no second retry.
     w.clock.set(Duration::from_secs(120));
     w.reset();
     let v4 = w.ok();
     assert_eq!(keys(&v4["started"]), Vec::<String>::new());
     assert_eq!(keys(&v4["cut"]), ["cut-u"]);
     assert_eq!(keys(&v4["not_restarted"]), ["m-fail", "m-retry"]);
-
-    let rev_cut = w.revision("cut-u");
-    let st4: ap::orchestrate::DurableState =
-        serde_json::from_slice(&std::fs::read(orch_dir.join("state.json")).unwrap()).unwrap();
-    let ids: BTreeSet<String> = st4.inbox.iter().map(|e| e.id.clone()).collect();
-    assert_eq!(
-        ids,
-        [
-            format!("unit_stalled:cut-u:{rev_cut}"),
-            format!("unit_stalled:m-fail:{rev_m_fail}"),
-            format!("unit_stalled:m-retry:{rev_m_retry}"),
-        ]
-        .into_iter()
-        .collect()
-    );
-
-    // Emit failure (unwritable orchestrator path) never fails an ap work pass.
-    let bad_orch = w.dir.join("not-a-dir");
-    std::fs::write(&bad_orch, "file").unwrap();
-    w.env.retain(|(k, _)| k != "AP_ORCHESTRATE_DIR");
-    w.env.push((
-        "AP_ORCHESTRATE_DIR".into(),
-        bad_orch.to_string_lossy().into_owned(),
-    ));
-    w.reset();
-    let v5 = w.ok();
-    assert_eq!(keys(&v5["cut"]), ["cut-u"]);
-}
-
-fn wid(key: &str) -> Value {
-    json!({"object_type": "wave", "native_key": key})
-}
-fn sha256(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
-}
-impl W {
-    /// The wave `key` of the intent `i1`, numbered `number`, in `state`; with `plan`, its plan file under the
-    /// units directory and the plan's digest stored as `plan_digest`.
-    fn wave(&mut self, key: &str, number: u64, state: &str, plan: Option<&[&str]>) {
-        let mut f = json!({"intent": iid("i1"), "number": number, "state": state});
-        if let Some(plan) = plan {
-            let units: Vec<Value> = plan.iter().map(|u| json!({"unit": u})).collect();
-            let bytes = serde_json::to_vec(&json!({"wave": key, "units": units})).unwrap();
-            let dir = self.root().join("waves");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("{key}.json")), &bytes).unwrap();
-            f["plan_digest"] = json!(sha256(&bytes));
-        }
-        self.others.insert(("wave".into(), key.into()), f);
-    }
-    /// A draft of the lane `small` without a repository in the wave `wave`, depending on `deps`.
-    fn wave_draft(&mut self, key: &str, wave: &str, deps: &[&str]) {
-        let deps: Vec<Value> = deps.iter().map(|d| uid(d)).collect();
-        self.put(
-            key,
-            json!({"lane": "small", "class": "plain", "objective": format!("invented {key}"),
-            "write_set": [format!("docs/{key}.md")], "state": "draft", "wave_ref": wid(wave),
-            "depends_on": deps, "acceptance": [{"check": "true", "kind": "invariant"}],
-            "implementer": {"runtime": "claude", "model": "opus", "effort": "high"},
-            "verifier": {"runtime": "claude", "model": "opus", "effort": "high"}}),
-        );
-    }
-    fn orchestrated(&mut self) -> PathBuf {
-        let dir = self.dir.join("orchestrator");
-        self.env.push((
-            "AP_ORCHESTRATE_DIR".into(),
-            dir.to_string_lossy().into_owned(),
-        ));
-        dir
-    }
-}
-fn inbox(dir: &Path) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(dir.join("state.json")) else {
-        return vec![];
-    };
-    let st: ap::orchestrate::DurableState = serde_json::from_slice(&bytes).unwrap();
-    st.inbox.iter().map(|e| e.id.clone()).collect()
-}
-
-// spec: specs/ap/work.md#R30
-#[test]
-fn r30_a_compiled_wave_readies_its_next_draft_under_dispatch() {
-    let mut w = W::new();
-    w.wave("w1", 1, "running", Some(&["d0", "d1", "d2"]));
-    w.put(
-        "d0",
-        json!({"state": "merged", "lane": "small", "wave_ref": wid("w1")}),
-    );
-    w.wave_draft("d1", "w1", &["d0"]);
-    // A draft whose dependency is not merged waits for a later pass.
-    w.wave_draft("d2", "w1", &["d1"]);
-    let v = w.ok();
-    assert_eq!(
-        v["waves"],
-        json!({"readied": ["d1"], "held": [], "stalled": [], "refused": []})
-    );
-    assert_eq!(w.f("d1")["state"], "ready");
-    assert_eq!(w.f("d2")["state"], "draft");
-    // The one ready applied claims `dispatch`, without a Lead's session (the fake asserts the role).
-    let readies: Vec<Value> = w
-        .bodies("apply")
-        .into_iter()
-        .filter(|b| b["action_type"] == "ready_unit")
-        .collect();
-    assert_eq!(readies.len(), 1);
-    assert_eq!(readies[0]["role"], "dispatch");
-    assert_eq!(readies[0]["parameters"]["unit"]["native_key"], "d1");
-    // Its check ran on the base under the service manager, as `ap unit ready`'s does.
-    let checks = w.calls_of("systemd-run");
-    assert!(
-        checks
-            .iter()
-            .any(|c| c.iter().any(|a| a.starts_with("ap-check-"))),
-        "{checks:?}"
-    );
-}
-
-// spec: specs/ap/work.md#R30
-#[test]
-fn r30_a_plan_file_missing_or_of_another_digest_stalls_once_and_readies_nothing() {
-    for cause in ["plan_missing", "plan_digest_mismatch"] {
-        let mut w = W::new();
-        let orch = w.orchestrated();
-        w.wave("w1", 1, "planned", Some(&["d1"]));
-        w.wave_draft("d1", "w1", &[]);
-        let file = w.root().join("waves").join("w1.json");
-        if cause == "plan_missing" {
-            std::fs::remove_file(&file).unwrap();
-        } else {
-            std::fs::write(
-                &file,
-                br#"{"wave": "w1", "units": [{"unit": "d1"}, {"unit": "d9"}]}"#,
-            )
-            .unwrap();
-        }
-        let v = w.ok();
-        assert_eq!(
-            v["waves"],
-            json!({"readied": [], "held": [], "stalled": [{"wave": "w1", "cause": cause}],
-                "refused": []})
-        );
-        assert_eq!(w.f("d1")["state"], "draft");
-        assert!(w.gets().is_empty(), "{:?}", w.gets());
-        assert!(w.bodies("apply").is_empty());
-        let digest = w.others[&("wave".to_owned(), "w1".to_owned())]["plan_digest"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let id = format!("wave_stalled:w1:{cause}:{}", &digest[..16]);
-        assert_eq!(inbox(&orch), std::slice::from_ref(&id));
-        // The next pass stalls again, and the event stays one.
-        w.reset();
-        let v = w.ok();
-        assert_eq!(v["waves"]["stalled"][0]["cause"], cause);
-        assert_eq!(inbox(&orch), [id]);
-    }
-}
-
-// spec: specs/ap/work.md#R30
-#[test]
-fn r30_a_leased_a_blocked_or_an_uncompiled_wave_readies_nothing() {
-    // A lease ahead: the wave is its Lead's.
-    let mut w = W::new();
-    w.wave("w1", 1, "running", Some(&["d1"]));
-    let wave = w.others.get_mut(&("wave".into(), "w1".into())).unwrap();
-    wave["lead_session"] = json!("lead-session");
-    wave["lead_lease_until"] = json!("2099-01-01T00:00:00Z");
-    w.wave_draft("d1", "w1", &[]);
-    let v = w.ok();
-    assert_eq!(v["waves"]["held"], json!(["w1"]));
-    assert_eq!(v["waves"]["readied"], json!([]));
-    assert_eq!(w.f("d1")["state"], "draft");
-    // A lease run out is no lease.
-    let wave = w.others.get_mut(&("wave".into(), "w1".into())).unwrap();
-    wave["lead_lease_until"] = json!("2001-01-01T00:00:00Z");
-    w.reset();
-    let v = w.ok();
-    assert_eq!(v["waves"]["held"], json!([]));
-    assert_eq!(v["waves"]["readied"], json!(["d1"]));
-    // A wave without a plan_digest, a blocked wave and a done wave: no read of their drafts.
-    for (state, plan) in [("running", false), ("blocked", true), ("done", true)] {
-        let mut w = W::new();
-        w.wave("w1", 1, state, plan.then_some(&["d1"][..]));
-        w.wave_draft("d1", "w1", &[]);
-        let v = w.ok();
-        assert_eq!(
-            v["waves"],
-            json!({"readied": [], "held": [], "stalled": [], "refused": []}),
-            "{state}"
-        );
-        assert!(w.gets().is_empty(), "{state}: {:?}", w.gets());
-        assert_eq!(w.f("d1")["state"], "draft");
-    }
-    // A draft of another wave the plan names is not this wave's.
-    let mut w = W::new();
-    w.wave("w1", 1, "running", Some(&["d1"]));
-    w.wave("w2", 2, "running", None);
-    w.wave_draft("d1", "w2", &[]);
-    let v = w.ok();
-    assert_eq!(v["waves"]["readied"], json!([]));
-    assert_eq!(w.f("d1")["state"], "draft");
-}
-
-// spec: specs/ap/work.md#R29
-// spec: specs/ap/work.md#R10
-#[test]
-fn r29_nothing_of_a_blocked_wave_starts_or_merges() {
-    let head = "a".repeat(40);
-    // The wave by `wave_ref`.
-    let mut w = W::new();
-    w.wave("wb", 1, "blocked", None);
-    w.ready("r", &["r/**"], 1);
-    w.set("r", json!({"wave_ref": wid("wb")}));
-    let mut m = accepted("plain", &head, None);
-    m["wave_ref"] = wid("wb");
-    w.put("m", m);
-    let v = w.ok();
-    assert_eq!(v["started"], json!([]));
-    assert!(w.calls_of("systemd-run").is_empty());
-    assert_eq!(
-        waiting(&v),
-        pairs(&[("m", "wave_blocked"), ("r", "wave_blocked")])
-    );
-    assert_eq!(w.notes(), pairs(&[("r", "wave_blocked")]));
-    // The wave of the intent with the unit's integer `wave`.
-    let mut w = W::new();
-    w.wave("wb", 2, "blocked", None);
-    w.wave("wr", 1, "running", None);
-    w.ready("r", &["r/**"], 1);
-    w.set("r", json!({"intent": iid("i1"), "wave": 2}));
-    w.ready("s", &["s/**"], 2);
-    w.set("s", json!({"intent": iid("i1"), "wave": 1}));
-    let v = w.ok();
-    assert_eq!(keys(&v["started"]), ["s"]);
-    assert_eq!(waiting(&v), pairs(&[("r", "wave_blocked")]));
-    // A wave in another state, or none: as without a wave.
-    for state in ["running", "planned", "done"] {
-        let mut w = W::new();
-        w.wave("wb", 1, state, None);
-        let mut m = accepted("plain", &head, None);
-        m["wave_ref"] = wid("wb");
-        w.put("m", m);
-        w.ready("r", &["r/**"], 1);
-        w.set("r", json!({"wave_ref": wid("wb")}));
-        let v = w.ok();
-        assert_eq!(keys(&v["started"]), ["m", "r"], "{state}");
-    }
-    let mut w = W::new();
-    w.ready("r", &["r/**"], 1);
-    w.set("r", json!({"wave_ref": wid("gone")}));
-    let v = w.ok();
-    assert_eq!(keys(&v["started"]), ["r"]);
 }

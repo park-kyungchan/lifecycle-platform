@@ -28,9 +28,7 @@ Start with the question you have.
 | Which units does an intent have? | `ont render <<< '{"view":"units_of_intent","args":{"intent":"<key>"}}'` |
 | Which merged units still owe a first use? | `ont fn sql_units_owing_use <<< '{}'` |
 | Is a merge waiting? | `ap merge status --text` |
-| Are the automation rules running? | `ap orchestrate status` |
 | What properties and actions does a type have? | `ont describe <<< '{"object_type":"unit"}'` |
-| What would a release do? | `ap deliver plan <<< '{"product":"ap","spoke":"vps","to_commit":"<commit>"}'` |
 | What would a schema file change? | `ont --sql-store /var/lib/ontology-platform/ont/v2 schema plan <schema file>` |
 
 `ont scenario` does not run on the PostgreSQL store (it answers `store_failure`), so do not rely on it to rehearse a change to live data.

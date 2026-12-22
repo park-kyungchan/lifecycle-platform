@@ -24,7 +24,6 @@ If a request skips a stage with no record, name it in one line, ask its question
 ## 3. Four commands
 
 - `ap status --brief` in task dir first: next step, stops, waits, owed uses, holds (`--term <word>`).
-- `ap orchestrate status`: orchestrator state, Automate rules, signals.
 - `ap status --sql-brief`: routing, write-set overlaps, next units and service health for the host (at most 6 intents; all open work: `ap status --text`).
 - `ont` & `ap request`: store reads/actions (`ont render`) and user intake (`specs/ap/request.md`).
 

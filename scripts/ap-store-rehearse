@@ -68,9 +68,8 @@ COMMANDS = ["ap status --sql-brief", "ap work", "ont action apply", "ont search"
 LONG = 4 * 3600
 SHORT = 900
 USAGE = "usage: ap-store-rehearse [--backup <file>] [--runs 5] [--keep]"
-# Variables of the caller that would point a child at a live store, a host policy or the orchestrator.
-DROPPED_ENV = ("AP_STORE_URL", "AP_ORCHESTRATE_DIR", "AP_POLICY_FILE", "ONT_ROLE", "ONT_FN_STORE",
-               "ONT_FN_SQL_STORE", "ONT_BIN")
+# Variables of the caller that would point a child at a live store or a host policy.
+DROPPED_ENV = ("AP_STORE_URL", "AP_POLICY_FILE", "ONT_ROLE", "ONT_FN_STORE", "ONT_FN_SQL_STORE", "ONT_BIN")
 
 
 class Failure(Exception):

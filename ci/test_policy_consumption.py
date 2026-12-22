@@ -257,12 +257,6 @@ CONSUMERS: dict[str, tuple[tuple[str, str, str], ...]] = {
     "quota_routing.tiers": (
         _rust_anchor("crates/ap/src/status/quota.rs", r'o\s*\.get\("tiers"\)'),
     ),
-    "owing_use": (
-        _rust_anchor("crates/ap/src/orchestrate.rs", r'\.get\("owing_use"\)'),
-    ),
-    "owing_use.legacy_manual_cutoff": (
-        _rust_anchor("crates/ap/src/orchestrate.rs", r'\.get\("legacy_manual_cutoff"\)'),
-    ),
 }
 
 

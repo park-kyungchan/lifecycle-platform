@@ -2623,39 +2623,12 @@ fn r5_models_never_rejects_xhigh_models() {
 
 // spec: specs/ap/check.md#R16
 #[test]
-fn policy_check_validates_availability_class_staleness_slo_and_owing_use() {
+fn policy_check_validates_availability_class_and_staleness_slo() {
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let base: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(base["hosts"]["pc"]["availability_class"], "intermittent");
     assert_eq!(base["hosts"]["cloud"]["availability_class"], "on_demand");
-    assert_eq!(
-        base["owing_use"]["legacy_manual_cutoff"],
-        "2026-12-21T00:00:00Z"
-    );
     assert_eq!(check(&Fake::json(&base), None).unwrap()["status"], "ok");
-
-    // Absent owing_use still passes.
-    let mut without_owing = base.clone();
-    without_owing.as_object_mut().unwrap().remove("owing_use");
-    assert_eq!(
-        check(&Fake::json(&without_owing), None).unwrap()["status"],
-        "ok"
-    );
-
-    // Invalid owing_use cutoff refused.
-    let mut bad_owing = base.clone();
-    bad_owing["owing_use"]["legacy_manual_cutoff"] = json!("not-a-timestamp");
-    let Refusal { failure, .. } = check(&Fake::json(&bad_owing), None).unwrap_err();
-    assert_eq!(failure.code, "policy_invalid");
-    assert!(
-        failure
-            .detail
-            .as_str()
-            .unwrap()
-            .starts_with("owing_use.legacy_manual_cutoff "),
-        "{}",
-        failure.detail
-    );
 
     // Invalid availability_class and staleness_slo_hours refused.
     let mut bad_class = base.clone();

@@ -166,7 +166,7 @@ def parse_report(output):
         return None
     if not isinstance(report, dict) or not isinstance(report.get("observed_at"), str) or not report["observed_at"]:
         return None
-    if not all(isinstance(report.get(k), dict) for k in ("parity", "brief", "orch")):
+    if not all(isinstance(report.get(k), dict) for k in ("parity", "brief")):
         return None
     if not all(isinstance(report.get(k), list) for k in ("alerts", "probe_errors")):
         return None
@@ -181,7 +181,6 @@ def summarise(status, code, report):
     report_or_empty = report or {}
     brief = member(report_or_empty, "brief", {})
     backlog = member(report_or_empty, "backlog", {})
-    orch = member(report_or_empty, "orch", {})
     parity = member(report_or_empty, "parity", {})
     disk = member(report_or_empty, "disk_root", {})
     locks = member(report_or_empty, "locks", {})
@@ -192,7 +191,6 @@ def summarise(status, code, report):
         key=lambda a: order.get(a["severity"], 3))
     probe_errors = [{"probe": token(e.get("probe")), "code": token(e.get("code"))}
                     for e in member(report_or_empty, "probe_errors", []) if isinstance(e, dict)]
-    disabled = [token(x) for x in member(orch, "disabled_rules", []) if isinstance(x, str)]
     probe_failed = any(a["code"] == "probe_failed" for a in alerts)
     if status == "ok" and (probe_errors or probe_failed or code):
         status = "degraded"
@@ -216,13 +214,6 @@ def summarise(status, code, report):
             "owing_use": integer(backlog.get("units_owing_use")),
             "overlaps": overlap_count,
         },
-        "orch": {
-            "rules_count": integer(orch.get("rules_count")),
-            "sessions_count": integer(orch.get("sessions_count")),
-            "inbox_depth": integer(orch.get("inbox_depth")),
-            "disabled_rules_count": len(disabled),
-            "disabled_rules": disabled,
-        },
         "alerts": alerts,
         "probe_errors": probe_errors,
         "parity": {
@@ -234,7 +225,6 @@ def summarise(status, code, report):
         "locks_count": len(locks),
         "omitted_alerts_count": 0,
         "omitted_probe_errors_count": 0,
-        "omitted_disabled_rules_count": 0,
         "truncated": False,
         "critical_overflow": False,
     }
@@ -244,7 +234,6 @@ def summarise(status, code, report):
         "active_holds": bounded(brief.get("active_holds")),
         "alerts_count": bounded(len(alerts)),
         "probe_errors_count": bounded(len(probe_errors)),
-        "disabled_rules_count": bounded(len(disabled)),
         "critical_overflow": True,
         "truncated": True,
         "action": "run_fk_sweep_manually",
@@ -264,8 +253,7 @@ def fit(summary, emergency, limit):
             summary.pop(key, None)
         summary["truncated"] = True
         text = encode(summary)
-    for entries, counter in ((summary["orch"]["disabled_rules"], "omitted_disabled_rules_count"),
-                             (summary["probe_errors"], "omitted_probe_errors_count"),
+    for entries, counter in ((summary["probe_errors"], "omitted_probe_errors_count"),
                              (summary["alerts"], "omitted_alerts_count")):
         while len(text) > limit and entries:
             entries.pop()

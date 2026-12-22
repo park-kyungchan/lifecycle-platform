@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One read-only pass over the host for the forest-keeper session.
 
-It asks the store, the orchestrator, the deployment and the local files what needs attention and prints one JSON
+It asks the store, the deployment and the local files what needs attention and prints one JSON
 report with the alerts first derived from those facts. The report is kept under REPORT_LIMIT_BYTES because it is read
 into a session's context. It writes nothing. With --strict it exits 1 when any probe failed, so that a missing fact is
 never read as a healthy one.
@@ -31,21 +31,17 @@ ARCHIVE_LOCK = Path(f"{STATE_DIR}/archive/lock")
 REPORT_LIMIT_BYTES = 4096
 LANE_TAG = re.compile(r"\[lane:(execution_order|design_intake|side_artifact|preference|stop)\]")
 ANY_LANE_TAG = re.compile(r"\[lane:([^\]]+)\]")
-RULE_NAME = re.compile(r"[A-Za-z0-9._:/#-]{1,128}")
 # Repositories that were renamed; a unit may still carry the old name.
 RENAMED_REPOSITORIES = {
     "park-kyungchan/agent-platform": "park-kyungchan/lifecycle-platform",
     "park-kyungchan/education-platform": "park-kyungchan/academy-platform",
 }
-# How restrictive each rule mode is. When two sources disagree, the more restrictive one wins.
-MODE_RANK = {"active": 0, "muted": 1, "paused": 2, "disabled": 3}
 ACTIVE_UNIT_STATES = ("draft", "ready", "running", "accepted")
 
 # One query for the facts that no single store function returns together.
 PG_SQL = """
 SELECT json_build_object(
   'agent_sessions', (SELECT count(*) FROM work.object_agent_session),
-  'automation_rules', (SELECT count(*) FROM work.object_automation_rule),
   'open_act_findings', (SELECT count(*) FROM work.object_finding WHERE state='open' AND severity='act'),
   'findings_by_state', coalesce((SELECT json_object_agg(state, c)
       FROM (SELECT state, count(*) c FROM work.object_finding GROUP BY 1) s), '{}'::json),
@@ -251,110 +247,6 @@ def probe_herdr():
     ], None
 
 
-def valid_rule_name(name):
-    return isinstance(name, str) and bool(RULE_NAME.fullmatch(name))
-
-
-def rule_mode(name, rule, effective, modes, paused, health):
-    """The mode a rule runs in. An explicit effective mode wins; otherwise the most restrictive record does."""
-    for source in (effective, health):
-        if source.get(name) in MODE_RANK:
-            return source[name]
-    mode = modes.get(name) if modes.get(name) in MODE_RANK else None
-    pause = paused.get(name)
-    pause_mode = None
-    if isinstance(pause, dict):
-        pause_mode = pause.get("mode") if pause.get("mode") in MODE_RANK else "paused"
-    if pause_mode is None:
-        if mode in (None, "active"):
-            return "active" if rule["enabled"] else "disabled"
-        return mode
-    if mode is None or MODE_RANK[pause_mode] > MODE_RANK[mode]:
-        return pause_mode
-    return mode
-
-
-def p_orch():
-    """The automation rules. Any answer whose shape cannot be trusted is a probe error, not an empty set."""
-    status, error = _rj("orch", ["ap", "orchestrate", "status"], 8)
-    if error:
-        return {}, error
-
-    def bad(what):
-        return {}, probe_error("orch", "bad_rules_schema", what)
-
-    rules, count = status.get("rules"), status.get("rules_count")
-    if not isinstance(rules, list) or type(count) is not int or count != len(rules):
-        return bad("rules")
-    effective = as_dict(status.get("effective_modes"))
-    modes = as_dict(status.get("rule_modes"))
-    paused = as_dict(status.get("paused_rules"))
-    health_rows = status.get("rule_health")
-    health = {
-        row["rule"]: row.get("effective_mode")
-        for row in (health_rows if isinstance(health_rows, list) else [])
-        if isinstance(row, dict) and isinstance(row.get("rule"), str)
-    }
-    disabled, resolved, automatic, stale, now = set(), {}, [], [], time.time()
-    for rule in rules:
-        name = rule.get("name") if isinstance(rule, dict) else None
-        if not valid_rule_name(name) or type(rule.get("enabled")) is not bool:
-            return bad("rule")
-        mode = rule_mode(name, rule, effective, modes, paused, health)
-        resolved[name] = mode
-        state = str(rule.get("state") or "").lower()
-        if mode != "active" or state in ("disabled", "paused", "auto_paused") or rule.get("paused") is True:
-            disabled.add(name)
-    if "disabled_rules" in status:
-        listed = status["disabled_rules"]
-        if not isinstance(listed, list) or not all(valid_rule_name(x) for x in listed):
-            return bad("disabled")
-        disabled.update(listed)
-    if "disabled_rules_count" in status:
-        listed_count = status["disabled_rules_count"]
-        if type(listed_count) is not int or listed_count != len(disabled):
-            return bad("count")
-    for name, pause in sorted(paused.items()):
-        if not valid_rule_name(name) or not isinstance(pause, dict):
-            return bad("paused_rules")
-        if pause.get("manual") is False:
-            paused_at = pause.get("paused_at")
-            since = parse_time(paused_at)
-            age = None if since is None else int(now - since)
-            item = {"rule": name, "mode": pause.get("mode"), "paused_at": paused_at, "age_s": age, "reason": pause.get("reason")}
-            automatic.append(item)
-            if age is None or age > 900:
-                stale.append(item)
-    owing = status.get("owing_use")
-    return {
-        "disabled_rules_count": len(disabled),
-        "disabled_rules": sorted(disabled),
-        "effective_modes": resolved,
-        "owing_use": owing if isinstance(owing, dict) else None,
-        "rules_count": count,
-        "sessions_count": status.get("sessions_count", 0),
-        "inbox_depth": status.get("inbox_depth", 0),
-        "mode_conflicts": as_dict(status.get("mode_conflicts")),
-        "paused_auto": automatic,
-        "paused_auto_over_15m": stale,
-    }, None
-
-
-def owing_use_summary(owing):
-    """The counts of merged units that owe a first use, and the names of only those somebody can act on now.
-
-    Manual units older than the legacy cutoff are counted but not named: nothing is expected of them.
-    """
-    if not isinstance(owing, dict):
-        return None
-    summary = {key: value for key, value in owing.items() if not key.endswith("_units")}
-    names = []
-    for key in ("typed_use_check_units", "manual_post_cutoff_units"):
-        names += [name for name in owing.get(key) or [] if name not in names]
-    summary["actionable_units"] = names
-    return summary
-
-
 def quota_report(pg, pg_error):
     """Pools whose figure cannot be trusted, then those below their reserve floor. No pool at all is a failure."""
     if pg_error:
@@ -467,7 +359,6 @@ def run_probes(errors):
     probes = [
         ("herdr", probe_herdr, ([], None)),
         ("brief", json_probe("brief", ["ap", "status", "--sql-brief"], 10), ({}, None)),
-        ("orch", p_orch, ({}, None)),
         ("pg17", json_probe("pg17", ["docker", "exec", "--user", "postgres", "ap-pg", "psql", "-U", "postgres", "-d", "corpus", "-Atc", PG_SQL], 6), ({}, None)),
         ("parity", probe_parity, ({"ap_sha": "", "origin_main": "", "installed_matches_main": None}, [])),
         ("ont_fn:sql_units_owing_use", lambda: probe_function("sql_units_owing_use"), (None, None)),
@@ -504,10 +395,10 @@ def build_alerts(facts):
 
 
 def trimmable_lists(value, path=""):
-    """Every list in the report that may be shortened. The alerts, probe errors and disabled rules are never shortened."""
+    """Every list in the report that may be shortened. The alerts and the probe errors are never shortened."""
     if isinstance(value, dict):
         for key, child in value.items():
-            if key not in ("alerts", "probe_errors", "disabled_rules"):
+            if key not in ("alerts", "probe_errors"):
                 yield from trimmable_lists(child, f"{path}.{key}" if path else key)
     elif isinstance(value, list):
         if value:
@@ -538,12 +429,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     started, errors = time.monotonic(), []
 
-    ((agents, herdr_error), (brief, brief_error), (orch, orch_error), (pg, pg_error),
+    ((agents, herdr_error), (brief, brief_error), (pg, pg_error),
      (parity, parity_errors), (owing_count, owing_error), (overlap_count, overlap_error)) = run_probes(errors)
     quota_issues, quota_alerts, quota_error = quota_report(pg, pg_error)
     planned, concurrent, overlap_shape_error = write_overlaps(None if pg_error else pg.get("active_units"), shared_documents())
     adhoc, file_errors = probe_files()
-    errors += [e for e in (herdr_error, brief_error, orch_error, pg_error, owing_error, overlap_error, quota_error, overlap_shape_error) if e]
+    errors += [e for e in (herdr_error, brief_error, pg_error, owing_error, overlap_error, quota_error, overlap_shape_error) if e]
     errors += parity_errors + file_errors
 
     freeze = {}
@@ -583,7 +474,6 @@ def main(argv=None):
         ("high", "services_unhealthy", brief.get("services_unhealthy"), brief.get("services")),
         ("high", "build_lock_contended", locks["build_lock"]["free"] is False, str(BUILD_LOCK)),
         ("high", "concurrent_write_set_overlaps", concurrent, concurrent),
-        ("high", "orchestrate_rules_disabled", orch.get("disabled_rules_count"), orch.get("disabled_rules", [])),
         ("high", "main_ci_red", pg.get("main_red"), pg.get("main_red")),
         ("medium", "root_disk_above_80pct", used_pct >= 80, f"{used_pct}% ({free_gib} GiB free, wt={worktree_count})"),
         ("medium", "quota_probe_unavailable", quota_issues, quota_issues),
@@ -592,10 +482,7 @@ def main(argv=None):
         ("medium", "installed_behind_main", behind, parity),
         ("medium", "deliver_drift_or_lag", drift["drifted"], drift),
     ])
-    alerts += [{"severity": "high", "code": "rule_paused_auto_over_15m", "detail": item} for item in orch.get("paused_auto_over_15m") or []]
 
-    # The unit names owed a use are reported once, in backlog.owing_use_summary.
-    owing = owing_use_summary(orch.pop("owing_use", None))
     brief_overlaps = brief.get("write_set_overlaps")
     moved = ("unrouted_readings", "findings_by_state", "open_findings_by_age", "quota_pools", "active_units", "deliver_drift")
     report = {
@@ -605,7 +492,6 @@ def main(argv=None):
         "schema_freeze_until": freeze.get("soak_until"),
         "disk_root": {"used_pct": used_pct, "free_gib": free_gib, "wt_dirs": worktree_count},
         "locks": locks,
-        "orch": orch,
         "pg17": {key: value for key, value in pg.items() if key not in moved},
         "backlog": {
             "write_set_overlaps": overlap_count,
@@ -614,8 +500,6 @@ def main(argv=None):
             "findings_by_state": pg.get("findings_by_state", {}),
             "open_findings_by_age": pg.get("open_findings_by_age", {}),
             "units_owing_use": owing_count,
-            "owing_use_summary": owing,
-            **{key: as_dict(owing).get(key) for key in ("actionable_owing_use", "manual_legacy_grandfathered", "manual_post_cutoff_owing")},
         },
         "brief": {
             **{key: brief.get(key) for key in ("active_holds", "open_findings", "services_unhealthy")},

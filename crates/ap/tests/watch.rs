@@ -8,7 +8,6 @@
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
 use ap::host::{Answer, Failure, Reply, System};
-use ap::orchestrate::{Orchestrator, default_quota_weekly_low_rule};
 use ap::watch::RUNTIMES;
 use ap::watch::checks::{GITHUB_REPOSITORIES, parse_token_expiry};
 use ap::watch::detect::{
@@ -1367,6 +1366,7 @@ impl System for F {
                 }
                 Ok(v.to_string().into_bytes())
             }
+            p if p.ends_with("/quota-weekly.json") => std::fs::read(p),
             _ => self
                 .files
                 .get(path)
@@ -2399,31 +2399,6 @@ fn r11_ap_work_is_read_once_installed() {
     let v = f.pass();
     assert_eq!(v["opened"], json!([]), "a closed finding reopens");
     assert_eq!(v["reopened"], json!([k("services", "timer ap-work")]));
-}
-
-// spec: specs/ap/watch.md#R11
-#[test]
-fn r11_ap_orchestrate_is_read_once_installed() {
-    let mut f = F::quiet();
-    f.show(
-        "ap-orchestrate.timer",
-        &[("LoadState", "loaded"), ("ActiveState", "active")],
-    );
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([k("services", "timer ap-orchestrate")]));
-    // 5-minute interval (300s): 3 intervals = 900s.
-    f.trigger_age.insert("ap-orchestrate.timer".into(), 800);
-    f.at(5);
-    let v = f.pass_close2();
-    assert_eq!(v["opened"], json!([]));
-    f.trigger_age.insert("ap-orchestrate.timer".into(), 901);
-    f.at(10);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]), "a closed finding reopens");
-    assert_eq!(
-        v["reopened"],
-        json!([k("services", "timer ap-orchestrate")])
-    );
 }
 
 // spec: specs/ap/watch.md#R11
@@ -6687,11 +6662,12 @@ fn r19_feed_quota_writes_no_state_file() {
     set_policy(&mut f, json!({"accounts": {}}));
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!(exit, 0, "{v}");
-    let files: Vec<String> = std::fs::read_dir(&f.dir)
+    let files: BTreeSet<String> = std::fs::read_dir(&f.dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(files, ["quota.lock"]);
+    let want = ["quota.lock", "quota-weekly.json"];
+    assert_eq!(files, want.map(str::to_owned).into());
 }
 
 // spec: specs/ap/watch.md#R39
@@ -6911,123 +6887,80 @@ fn weekly_low_fixture() -> F {
     f
 }
 
-fn inbox_ids(orch_dir: &std::path::Path) -> Vec<String> {
-    let state: Value =
-        serde_json::from_str(&std::fs::read_to_string(orch_dir.join("state.json")).unwrap())
-            .unwrap();
-    state["inbox"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["id"].as_str().unwrap().to_owned())
-        .collect()
-}
-
 // spec: specs/ap/watch.md#R40
 #[test]
-fn r40_quota_weekly_low_is_emitted_once_a_window_and_the_default_rule_gives_one_line_each() {
+fn r40_a_low_weekly_window_opens_one_finding_until_its_reset() {
     let mut f = weekly_low_fixture();
-    let orch_dir = f.dir.parent().unwrap().join("orchestrator");
-    f.extra_env.push((
-        "AP_ORCHESTRATE_DIR".into(),
-        orch_dir.to_string_lossy().into(),
-    ));
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!(exit, 0, "{v}");
     assert_eq!(v["outcome"], "applied");
-    assert_eq!(
-        v.as_object().unwrap().keys().collect::<Vec<_>>(),
-        ["at", "outcome", "pools", "retired"]
-    );
-    let first = inbox_ids(&orch_dir);
-    assert_eq!(first.len(), 3, "{first:?}");
-    let state: Value =
-        serde_json::from_str(&std::fs::read_to_string(orch_dir.join("state.json")).unwrap())
-            .unwrap();
-    let agy = state["inbox"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["payload"]["runtime"] == "agy")
-        .unwrap();
-    assert_eq!(agy["event_kind"], "quota_weekly_low");
-    assert_eq!(
-        agy["payload"],
-        json!({"runtime": "agy", "account": "c", "remaining_pct": 16, "resets_at": "2026-11-23T00:00:00Z"})
-    );
-    assert_eq!(agy["id"], "quota-weekly-low-agy-c-2026-11-23T00:00:00Z");
-    for e in state["inbox"].as_array().unwrap() {
-        assert!(
-            !e.to_string()
-                .contains(&*f.dir.parent().unwrap().to_string_lossy()),
-            "{e}"
-        );
-        assert!(
-            !e["payload"]["account"].as_str().unwrap().contains('/'),
-            "{e}"
-        );
-    }
-    let codex = state["inbox"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["payload"]["runtime"] == "codex")
-        .unwrap();
-    assert_eq!(codex["payload"]["remaining_pct"], 2);
-    let claude = state["inbox"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["payload"]["runtime"] == "claude")
-        .unwrap();
-    assert_eq!(claude["payload"]["account"], "claude-obs");
-    assert_eq!(claude["payload"]["remaining_pct"], 15);
-
-    let orch = Orchestrator::new(&orch_dir);
-    orch.upsert_rule(default_quota_weekly_low_rule()).unwrap();
-    let now = f.wall();
-    orch.tick_with(&mut f, now).unwrap();
-    let outbox = || {
-        std::fs::read_to_string(orch_dir.join("outbox.jsonl"))
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+    let read = |f: &F| -> Value {
+        serde_json::from_slice(&std::fs::read(f.dir.join("quota-weekly.json")).unwrap()).unwrap()
     };
-    assert_eq!(outbox().len(), 3, "{:?}", outbox());
+    assert_eq!(
+        read(&f),
+        json!({"read_at": utc(BASE), "low": [
+            {"runtime": "agy", "account": "c", "remaining_pct": 16, "resets_at": "2026-11-23T00:00:00Z"},
+            {"runtime": "codex", "account": "codex-template", "remaining_pct": 2, "resets_at": utc(BASE + 86_400)},
+            {"runtime": "claude", "account": "claude-obs", "remaining_pct": 15, "resets_at": utc(BASE + 172_800)}
+        ]})
+    );
+    let mode = std::fs::metadata(f.dir.join("quota-weekly.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
 
-    // A second pass over the same windows adds no event and no outbox line.
+    // An `info` signal opens on its second pass (R56); a later pass opens none again.
+    let low = |v: &Value, member: &str| -> Vec<String> {
+        let keys = ["agy c", "codex codex-template", "claude claude-obs"];
+        keys.iter()
+            .filter(|a| {
+                let key = k("accounts", &format!("quota low {a}"));
+                v[member].as_array().unwrap().contains(&json!(key))
+            })
+            .map(|a| (*a).to_owned())
+            .collect()
+    };
+    assert!(low(&f.pass(), "opened").is_empty());
+    assert_eq!(
+        low(&f.pass(), "opened"),
+        ["agy c", "codex codex-template", "claude claude-obs"]
+    );
+    assert!(low(&f.pass(), "opened").is_empty());
+    let finding = f.finding(&k("accounts", "quota low agy c"));
+    assert_eq!(finding["severity"], "info");
+    let summary = finding["summary"].as_str().unwrap();
+    assert!(summary.starts_with("quota low agy c: "), "{summary}");
+    assert_eq!(family("accounts", summary).as_deref(), Some("quota low"));
+    assert_eq!(
+        finding["evidence"],
+        "16 percent left, resets at 2026-11-23T00:00:00Z"
+    );
+
+    // An old file is no reading: nothing closes.
+    f.at(4 * 60);
+    for _ in 0..4 {
+        assert!(low(&f.pass(), "closed").is_empty());
+    }
+    // The feed runs again after the reset of Codex's window, whose account it cannot read any more.
+    f.at(24 * 60 + 1);
+    f.codex_quota = None;
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!(exit, 0, "{v}");
-    assert_eq!(inbox_ids(&orch_dir), first);
-    orch.tick_with(&mut f, now).unwrap();
-    assert_eq!(outbox().len(), 3, "{:?}", outbox());
+    let closed: Vec<String> = (0..3).flat_map(|_| low(&f.pass(), "closed")).collect();
     assert!(
-        outbox()
-            .iter()
-            .all(|l| l.contains("quota-weekly-low-notify"))
+        closed.contains(&"codex codex-template".to_owned()),
+        "{closed:?}"
     );
+    assert!(!closed.contains(&"agy c".to_owned()), "{closed:?}");
 }
 
 // spec: specs/ap/watch.md#R40
 #[test]
-fn r40_quota_weekly_low_emits_nothing_without_the_variable_or_at_twenty_and_a_failing_emit_keeps_the_feed()
- {
-    // No AP_ORCHESTRATE_DIR: no event, nothing written beside the store.
+fn r40_no_window_under_the_bound_yields_nothing_and_a_failing_write_keeps_the_feed() {
+    // Every weekly reading at or over 20.
     let mut f = weekly_low_fixture();
-    let orch_dir = f.dir.parent().unwrap().join("orchestrator");
-    let (v, exit) = f.run(&["--feed-quota"]);
-    assert_eq!(exit, 0, "{v}");
-    assert_eq!(v["outcome"], "applied");
-    assert!(!orch_dir.exists());
-
-    // Every weekly reading at or over 20: no event.
-    let mut f = weekly_low_fixture();
-    let orch_dir = f.dir.parent().unwrap().join("orchestrator");
-    f.extra_env.push((
-        "AP_ORCHESTRATE_DIR".into(),
-        orch_dir.to_string_lossy().into(),
-    ));
     f.agy_quota = json_reply(
         true,
         &json!({"command": {"data": {"groups": [{"name": "Gemini Models", "buckets": [
@@ -7040,16 +6973,12 @@ fn r40_quota_weekly_low_emits_nothing_without_the_variable_or_at_twenty_and_a_fa
     f.runs.clear();
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!(exit, 0, "{v}");
-    assert!(!orch_dir.exists(), "{:?}", inbox_ids(&orch_dir));
+    let written = std::fs::read_to_string(f.dir.join("quota-weekly.json")).unwrap();
+    assert!(written.contains("\"low\":[]"), "{written}");
 
-    // An emit that fails (the directory lies under a regular file) leaves the answer, the batch and the exit code.
+    // A file that cannot be written (a directory has its name) leaves the answer, the batch and the exit code.
     let mut f = weekly_low_fixture();
-    let blocker = f.dir.parent().unwrap().join("blocker");
-    std::fs::write(&blocker, "x").unwrap();
-    f.extra_env.push((
-        "AP_ORCHESTRATE_DIR".into(),
-        blocker.join("orchestrator").to_string_lossy().into(),
-    ));
+    std::fs::create_dir(f.dir.join("quota-weekly.json")).unwrap();
     let (v, exit) = f.run(&["--feed-quota"]);
     assert_eq!(exit, 0, "{v}");
     assert_eq!(v["outcome"], "applied");

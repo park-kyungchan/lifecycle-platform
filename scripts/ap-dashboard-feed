@@ -304,11 +304,12 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
             "ap-deliver",
             "ap-merge",
             "ap-watch",
-            "ap-orchestrate",
             "ap-pg-dump-hot",
             "ont-backup",
         )
     }
+    # The snapshot schema v1 still requires this service and the object `orchestrator`; both are retired.
+    svcs["ap-orchestrate"] = "inactive"
 
     def bin_sha(cmd: str) -> str:
         res = subprocess.run([cmd, "--version"], capture_output=True, text=True)
@@ -397,9 +398,9 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
             "service_passes": pg_data["service_passes"],
         },
         "orchestrator": {
-            "rules_count": int(pg_data["rules_synced_rows"]),
-            "rules_synced_rows": int(pg_data["rules_synced_rows"]),
-            "sessions_count": int(pg_data["sessions_count"]),
+            "rules_count": 0,
+            "rules_synced_rows": 0,
+            "sessions_count": 0,
             "rules": [],
         },
         "lead_caps": {

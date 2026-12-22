@@ -16,14 +16,6 @@ pub mod accept;
 
 pub mod merge;
 
-pub mod deliver_apollo;
-
-pub mod apollo_solver;
-
-pub mod orchestrate;
-
-pub mod evolve;
-
 pub mod store;
 
 pub mod request;
@@ -45,9 +37,3 @@ pub mod door;
 pub mod measure;
 
 pub mod client;
-
-pub mod wave;
-
-pub mod program;
-
-pub mod lead;

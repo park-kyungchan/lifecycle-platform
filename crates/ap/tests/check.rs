@@ -299,7 +299,6 @@ impl World {
             .env("AP_CHECKS_LOG", self.p("checks.jsonl"))
             .env("AP_CLOUD_USAGE_FILE", self.p("cloud-usage.json"))
             .env("AP_DELIVER_LOCK", self.p("ap-deliver.lock"))
-            .env("AP_ORCHESTRATE_DIR", self.p("orchestrator"))
             .env("HOST_CARGO_LOCK", self.p("build.lock"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.p("gitconfig"))
@@ -3776,7 +3775,7 @@ exit 2
     assert_eq!(cloud_rec["pc_min_wsl_available_mb"], 24576, "{cloud_rec}");
 
     // 2. PC down + whole check (`./check`, no command given), VM left running by part 1 -> runs on
-    // cloud without another start; steady-state repeat emits no second `check_host_switch` event.
+    // cloud without another start.
     let out = w.ap(&[&d]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     assert_eq!(
@@ -3787,17 +3786,6 @@ exit 2
     let cloud_rec = w.records().last().unwrap().clone();
     assert_eq!(cloud_rec["host"], "cloud", "{cloud_rec}");
     assert_eq!(cloud_rec["reason"], "pc_unreachable", "{cloud_rec}");
-    let orch_state: Value =
-        serde_json::from_str(&fs::read_to_string(w.p("orchestrator/state.json")).unwrap()).unwrap();
-    let inbox = orch_state["inbox"].as_array().unwrap();
-    assert_eq!(inbox.len(), 1, "{orch_state}");
-    let ev = &inbox[0];
-    assert_eq!(ev["event_kind"], "check_host_switch", "{orch_state}");
-    assert_eq!(
-        ev["payload"],
-        serde_json::json!({"reason": "pc_unreachable", "host": "cloud"}),
-        "{orch_state}"
-    );
 
     // 3. PC down + light command, VM stopped and its start failing -> runs here
     // (`cloud_start_failed`).

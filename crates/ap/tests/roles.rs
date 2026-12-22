@@ -316,8 +316,7 @@ fn grants_hold_the_roles_of_the_table() {
     ] {
         assert!(dispatch_actions.contains(&a.to_owned()), "{a}");
     }
-    // Schema version 48: `dispatch` readies the drafts of a compiled wave (`specs/ap/work.md` R30) and so holds
-    // `ready_unit`, but never adds or approves a unit; `ready_unit` is held by `lead` and `dispatch` alone.
+    // Schema version 48: `dispatch` holds `ready_unit`, but never adds or approves a unit; `ready_unit` is held by `lead` and `dispatch` alone.
     assert!(dispatch_actions.contains(&"ready_unit".to_owned()));
     for a in ["add_unit", "approve_unit"] {
         assert!(!dispatch_actions.contains(&a.to_owned()), "{a}");
@@ -486,7 +485,6 @@ fn roles_file_lists_every_role() {
 fn every_service_names_its_role() {
     let table: BTreeMap<&str, &str> = BTreeMap::from([
         ("ap-work", "dispatch"),
-        ("ap-orchestrate", "dispatch"),
         ("ap-deliver", "deliver"),
         ("ap-watch", "watch"),
         ("ap-watch-settings", "watch"),
@@ -662,7 +660,7 @@ fn every_apply_of_ap_claims_its_role() {
         ("review.rs", &["lead", "lead"]),
         ("watch.rs", &["watch"]),
         ("watch/quota_feed.rs", &["watch"]),
-        ("work.rs", &["dispatch", "dispatch", "dispatch"]),
+        ("work.rs", &["dispatch", "dispatch"]),
         ("deliver.rs", &["deliver"]),
         ("measure/checks.rs", &["measure"]),
         ("measure/sessions.rs", &["measure"]),

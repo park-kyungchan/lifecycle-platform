@@ -600,27 +600,6 @@ pub fn scheduling(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
     pairs(policy, "scheduling.lead_preference", l, &LEAD_CLIS).map(Some)
 }
 
-/// The optional top-level member `owing_use` (`legacy_manual_cutoff` RFC 3339 timestamp).
-pub fn owing_use(policy: &Value) -> Result<Option<String>, Failure> {
-    let Some(o) = member_object(policy, "owing_use", &["legacy_manual_cutoff"])? else {
-        return Ok(None);
-    };
-    match o.get("legacy_manual_cutoff") {
-        None => Ok(None),
-        Some(v) => {
-            let s = v
-                .as_str()
-                .filter(|s| crate::check::parse_rfc3339_utc_secs(s).is_some())
-                .ok_or_else(|| {
-                    invalid(
-                        "owing_use.legacy_manual_cutoff is not an RFC 3339 timestamp".to_owned(),
-                    )
-                })?;
-            Ok(Some(s.to_owned()))
-        }
-    }
-}
-
 /// The path of the host's policy file in this repository (R27, R28; `specs/ap/unit-run.md` R60).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
@@ -1057,7 +1036,6 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
         }),
     )?;
     at("scheduling", scheduling(&value).map(drop))?;
-    at("scheduling", owing_use(&value).map(drop))?;
     let path = w.file.to_str().unwrap_or_default();
     Ok(json!({"status": "ok", "path": path, "sha256": sha256, "readers": READERS}))
 }

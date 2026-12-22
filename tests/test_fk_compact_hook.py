@@ -10,7 +10,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 HOOK = ROOT / "content" / "skills" / "forest-keeper" / "scripts" / "fk-compact-hook.sh"
-SWEEP = ROOT / "content" / "skills" / "forest-keeper" / "scripts" / "fk-sweep.py"
 
 
 def valid_sweep_payload(**overrides):
@@ -19,7 +18,6 @@ def valid_sweep_payload(**overrides):
         "parity": {"ap_sha": "f01af09e", "origin_main": "f01af09e", "installed_matches_main": True},
         "disk_root": {"used_pct": 42.1, "free_gib": 50.0, "wt_dirs": 2},
         "locks": {"build_lock": {"exists": True, "free": True}, "archive_lock": {"exists": False, "free": None}},
-        "orch": {"rules_count": 7, "sessions_count": 0, "inbox_depth": 0, "disabled_rules_count": 0, "disabled_rules": []},
         "backlog": {"units_owing_use": 3, "write_set_overlaps": 0},
         "brief": {"active_holds": 5, "open_findings": 13, "services_unhealthy": 0, "write_set_overlaps": 0},
         "herdr_agents": [{"name": "SHOULD_NOT_LEAK"}],
@@ -179,7 +177,7 @@ class FkCompactHookTest(unittest.TestCase):
 
     def test_strict_passes_strict_flag_and_fails_on_probe_errors_with_exit_0(self):
         payload = valid_sweep_payload(
-            probe_errors=[{"probe": "orch", "code": "bad_rules_schema", "detail": "raw"}],
+            probe_errors=[{"probe": "pg17", "code": "parse_error", "detail": "raw"}],
             alerts=[{"severity": "high", "code": "probe_failed", "detail": "raw"}],
         )
         self._write_sweep(
@@ -225,7 +223,7 @@ class FkCompactHookTest(unittest.TestCase):
             self.assertGreater(out["omitted_alerts_count"], 0)
 
     def test_terminal_emergency_envelope_activates_when_step2_still_exceeds_cap(self):
-        # Huge integer values force even the empty-array envelope beyond 512 B? Use huge counters inside brief/orch.
+        # Huge integer values force even the empty-array envelope beyond 512 B? Use huge counters inside brief.
         big_int = int("9" * 250)
         payload = valid_sweep_payload(
             brief={"active_holds": big_int, "open_findings": big_int, "services_unhealthy": 0, "write_set_overlaps": big_int},
@@ -267,90 +265,6 @@ class FkCompactHookTest(unittest.TestCase):
         r2 = self._run_hook(args=["--strict"])
         self.assertEqual(r2.returncode, 1)
         self.assertEqual(json.loads(r2.stdout)["hook_status"], "capture_overflow")
-
-    def _load_sweep_mod(self):
-        import types
-        mod = types.ModuleType("fk_sweep_mod")
-        mod.__file__ = str(SWEEP)
-        exec(compile(SWEEP.read_text(encoding="utf-8"), str(SWEEP), "exec"), mod.__dict__)
-        return mod
-
-    def test_fk_sweep_orch_detects_disabled_paused_and_auto_paused(self):
-        mod = self._load_sweep_mod()
-        orig = mod._rj
-        mod._rj = lambda p, argv, t: ({
-            "rules_count": 3,
-            "sessions_count": 0,
-            "inbox_depth": 0,
-            "rules": [
-                {"name": "r1", "enabled": False},
-                {"name": "r2", "enabled": True, "state": "paused"},
-                {"name": "r3", "enabled": True, "state": "auto_paused"},
-            ],
-        }, None)
-        try:
-            oc, err = mod.p_orch()
-            self.assertIsNone(err)
-            self.assertEqual(oc["disabled_rules_count"], 3)
-            self.assertEqual(oc["disabled_rules"], ["r1", "r2", "r3"])
-        finally:
-            mod._rj = orig
-
-    def test_fk_sweep_orch_contradictory_empty_disabled_rules_still_alerts(self):
-        mod = self._load_sweep_mod()
-        orig = mod._rj
-        mod._rj = lambda p, argv, t: ({
-            "rules_count": 1,
-            "rules": [{"name": "deliver-run-on-merge", "enabled": False}],
-            "disabled_rules": [],
-        }, None)
-        try:
-            oc, err = mod.p_orch()
-            self.assertIsNone(err)
-            self.assertEqual(oc["disabled_rules"], ["deliver-run-on-merge"])
-            self.assertEqual(oc["disabled_rules_count"], 1)
-        finally:
-            mod._rj = orig
-
-    def test_fk_sweep_orch_positive_disabled_count_with_empty_set_fails_closed(self):
-        mod = self._load_sweep_mod()
-        orig = mod._rj
-        bad_payloads = [
-            {"rules_count": 1, "rules": [{"name": "ok", "enabled": True}], "disabled_rules": [], "disabled_rules_count": 2},
-            {"rules_count": 1},  # absent rules
-            {"rules_count": 2, "rules": [{"name": "ok", "enabled": True}]},  # count mismatch
-            {"rules_count": 1, "rules": [{"name": "ok", "enabled": "yes"}]},  # non-bool enabled
-            {"rules_count": 1, "rules": [{"name": "bad name!", "enabled": True}]},  # unsafe name
-            {"rules_count": 1, "rules": [{"name": "ok\n", "enabled": True}]},  # trailing newline rejected by fullmatch
-        ]
-        try:
-            for payload in bad_payloads:
-                mod._rj = lambda p, argv, t, _p=payload: (_p, None)
-                oc, err = mod.p_orch()
-                self.assertEqual(oc, {})
-                self.assertIsNotNone(err)
-                self.assertEqual((err["probe"], err["code"]), ("orch", "bad_rules_schema"))
-        finally:
-            mod._rj = orig
-
-    def test_fk_sweep_orch_healthy_rules_passes_strict(self):
-        mod = self._load_sweep_mod()
-        orig = mod._rj
-        mod._rj = lambda p, argv, t: ({
-            "rules_count": 2,
-            "sessions_count": 1,
-            "inbox_depth": 0,
-            "rules": [
-                {"name": "rule-a", "enabled": True},
-                {"name": "rule-b", "enabled": True},
-            ],
-        }, None)
-        try:
-            oc, err = mod.p_orch()
-            self.assertIsNone(err)
-            self.assertEqual((oc["rules_count"], oc["disabled_rules_count"], oc["disabled_rules"]), (2, 0, []))
-        finally:
-            mod._rj = orig
 
 
 if __name__ == "__main__":

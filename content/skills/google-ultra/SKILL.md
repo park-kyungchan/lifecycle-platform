@@ -20,7 +20,7 @@ Check live rankings via `ont fn sql_route_model <<< '{}'` and daily pool share v
 ## 2. Six GCP credit axes
 
 1. Multimodal PDF/OCR & media ingestion (`ap-yt-transcribe` for YouTube audio + visual frames).
-2. Batch eval & shadow hillclimbing (`ap evolve`).
+2. Batch evaluation (`ap-batch-vertex`).
 3. GCS & Drive cold archival (`gcloud storage`, managed remote MCP if configured, or `rclone` with dedicated user-owned GCP OAuth `client_id`).
 4. 24/7 PC-off VPS offload (overnight batch pipelines, indexing, verification).
 5. Contextual Hybrid embeddings & search (`tools/find.py --hybrid`).

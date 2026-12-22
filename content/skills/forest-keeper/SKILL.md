@@ -13,7 +13,7 @@ It applies to Session A, the session named `forest-keeper` in Herdr (or marked w
 
 Session A takes in requests with `ap request` and `ap intent`, runs the review gates and triages findings. It identifies itself as the agent named `forest-keeper` in Herdr, or with `AP_FK_SESSION=1` and `AP_FK_ROLE=forest-keeper`.
 
-Session B follows the skill `lead`. It runs the merges and `ap deliver plan`, which takes a JSON object with at least `product`, `spoke` and `to_commit`. Session B opens pull requests as drafts and keeps them drafts while `ap check --no-wait` answers exit 75 (the build lock is busy). It marks one ready only after `ap check --verify-ready` answers ready, because that proves the pushed head passed a clean check.
+Session B follows the skill `lead`. It runs the merges and reads the deliveries, which the merge train starts itself. Session B opens pull requests as drafts and keeps them drafts while `ap check --no-wait` answers exit 75 (the build lock is busy). It marks one ready only after `ap check --verify-ready` answers ready, because that proves the pushed head passed a clean check.
 
 Session A starts a new `ag-a` worker in its own Herdr tab. Pass the instruction with `-i` in single quotes and read `root_pane.pane_id` from the answer. To wait, use `ap status --wait <intent>`, which returns when a unit needs attention or has merged, or one timer of the runtime with a stated stop condition. Do not poll with `sleep`.
 
