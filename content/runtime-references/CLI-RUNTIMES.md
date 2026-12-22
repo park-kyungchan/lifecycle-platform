@@ -26,7 +26,7 @@ All of them load `/root/.agents/AGENTS.md` and the skills in `/root/.agents/skil
 
 A worktree separates files. It does not separate databases, ports, accounts, global configuration or shared build directories, so name one owner for each of those. When two pieces of work need the same file, agree on one integrator.
 
-What a hand-off holds is in `DELEGATION.md`.
+What an order to a worker holds is in `/root/.agents/skills/lead/references/forms.md`.
 
 When you take work, check the directory, the branch, the head and `git status` first. Keep and report changes that somebody else made. If you need a file outside your part, stop and say so.
 

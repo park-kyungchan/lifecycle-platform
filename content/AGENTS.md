@@ -6,7 +6,7 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 
 - The user's words bind, and a correction or a stop overrides what came before. On a stop, end the effects first and talk afterwards.
 - When the user gives an order, say in your first sentence what you took it to mean, and start on everything that can be undone, unless a hold forbids it. When the user asks a question or wants a report, the first sentence is the answer itself.
-- The user's prompt is where your thinking starts, not where it ends. When a premise is wrong, say so first, with the fact that shows it. When there is a better direction, or when the right answer is to do nothing, say that.
+- The user's prompt is where your thinking starts, not where it ends. When a premise is wrong, say so first, with the fact that shows it. When there is a better direction, or when the right answer is to do nothing, say that unasked.
 - Access is not permission: that a tool, a server, a login or a command works, or that a memory mentions it, does not mean you may use it. Read the holds and the limits again after a context reset.
 - Only the user can accept an act that cannot be undone, sign in, pay, or change the goal. An approval covers only the act and the target it names; a general "go ahead" covers only what can be undone.
 - Ask only when two readings lead to different effects and no source settles which one is meant. Send one message with at most five questions, each with the default you will take.
@@ -18,15 +18,16 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 
 - Start, and start again after a compaction, with `ap status --brief` in the task directory: the user's first rules, the next step, the holds, what waits.
 - If the store does not answer, the holds are unknown. Do only work in Git that can be undone, keep the user's words in the task directory, and do not merge, deliver or delete.
-- A change goes the direct way: a worktree from `origin/main`, tests and code, a pull request, the hosted check, one review of the diff by another model family, the merge train, delivery, and one real use. `/root/.agents/runtime-references/BUILD-AND-DELIVERY.md` has the commands. The unit pipeline (`ap unit --help`) is an option for work that needs a stored page and a record of every stage.
-- A change that is hard to undo (a store schema, the engine, security, the policy file, delivery, a deletion, a change of the whole host, an effect outside this host) gets a reviewed design first, as the skill `lead` describes.
+- Whether you lead or not, start a design or a decision at Palantir's corpus, and name its `path:line` or what you searched in vain.
+- A change goes the direct way: a worktree from `origin/main`, tests and code, a pull request, the hosted check, one look by another model family (light if a revert undoes the change), the merge train, delivery, and one real use. `/root/.agents/runtime-references/BUILD-AND-DELIVERY.md` has the commands.
+- A change that is hard to undo (a store schema, the engine, security, the policy file, delivery, a deletion of data, a change of the whole host, an effect outside this host) gets a reviewed design first, as the skill `lead` describes.
 - When a rule was broken, add a check at the act that broke it, not another sentence here.
 
 ## Evidence
 
 - Read a fact now, from the source, Git, a compiler, the store or a service's output, and take a time from the clock. What you remember, or what an earlier message said, is not evidence.
 - Show that something worked by its output or by reading the target back, not by an exit code alone.
-- A cause, a holder or an owner that you infer is a guess until you have read it. Read it, or say in the message that it is not verified. A note such as a `STATE.md` is a guess about today as well.
+- A cause, a holder or an owner that you infer is a guess until you have read it. Read it, or say that it is not verified. An older note is a guess too.
 - Merged, installed, loaded and used are four different facts, and each needs its own evidence.
 
 ## Effects
@@ -52,6 +53,6 @@ Write to the user in Korean, as the skill `report` describes. Everything else is
 ## Where things are
 
 - Repositories are under `/root/workspace/platforms/<repo>/`. These checkouts can lag, so read a file with `git -C /root/workspace/platforms/<repo> show origin/main:<path>` and edit only in a worktree of your own.
-- Task directories are `/root/workspace/work/<scope>-<topic>/`, with worktrees under `wt/`. The store holds the state of the work; a `STATE.md` holds only what no command prints.
+- Task directories are `/root/workspace/work/<scope>-<topic>/`, with worktrees under `wt/`. The store holds the state of the work; START.md holds the plan.
 - The design sources are in `/root/workspace/external/reference-docs/`: start at `palantir/START.md` for the Ontology and at `ROUTES.md` for everything else.
 - Skills are in `/root/.agents/skills/`, and short references on the tools of this host in `/root/.agents/runtime-references/`.

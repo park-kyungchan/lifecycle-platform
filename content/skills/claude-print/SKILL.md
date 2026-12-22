@@ -5,7 +5,7 @@ description: "One headless Claude Code run (\"claude -p\", \"claude로 리뷰\")
 
 # claude-print
 
-One prompt, one Claude Code run that is not interactive, usually one file as the answer. [DELEGATION.md](../../runtime-references/DELEGATION.md) says when a one-off run is the right way, and what a counsel, a proposal, an attack, a review and a lookup need in their prompt. This page holds only how to run it.
+One prompt, one Claude Code run that is not interactive, usually one file as the answer. [forms.md](../lead/references/forms.md) says when a one-off run is the right way, and what a counsel, a proposal, an attack and a review need in their prompt. This page holds only how to run it.
 
 ## Choose the model and the account
 
