@@ -175,6 +175,18 @@ pub trait System {
     ) -> Answer {
         self.call(program, args, input, ms)
     }
+    /// Like `call`, with both an explicit stdout byte bound and extra environment pairs.
+    fn call_env_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        limit: u64,
+        _env: &[(&str, &str)],
+    ) -> Answer {
+        self.call_limit(program, args, input, ms, limit)
+    }
     fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
         if !std::fs::metadata(path)?.is_file() {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -526,6 +538,17 @@ impl System for Host {
         out_limit: u64,
     ) -> Answer {
         run_command(program, args, input, ms, out_limit, &[])
+    }
+    fn call_env_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        input: &Value,
+        ms: u64,
+        out_limit: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
+        run_command(program, args, input, ms, out_limit, env)
     }
 }
 

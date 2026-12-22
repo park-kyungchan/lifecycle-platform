@@ -942,10 +942,7 @@ fn brief_block(
         format!("unit {} accepted {} {wait}", one(&u.0), class(u))
     });
     let owed = on("merged")
-        .filter(|u| {
-            let given = u.1["use"].as_str().filter(|t| !t.is_empty());
-            given.is_some_and(|t| !t.starts_with("none:")) && u.1["used_at"].is_null()
-        })
+        .filter(|u| owes_use(&u.1))
         .map(|u| format!("unit {} use owed", one(&u.0)));
     let running = on("running").map(|u| {
         let began = u.1["started_at"].as_str().and_then(epoch);
@@ -1093,11 +1090,15 @@ fn front_door(
     let door = store::function_with_default_role(s, store, "sql_front_door", &asked, "watch");
     let rows = match door {
         Err(f) if store::code(&f) == "unknown_function" => searched_rows(s, store, &dir)?,
-        answer => answer?,
+        answer => {
+            let mut rows = answer?
+                .as_array()
+                .ok_or_else(|| error("store_answer_unreadable", "fn"))?
+                .clone();
+            add_unit_rows(s, store, &mut rows)?;
+            rows
+        }
     };
-    let rows = rows
-        .as_array()
-        .ok_or_else(|| error("store_answer_unreadable", "fn"))?;
     let record = if remote { None } else { delivery(s) };
     let installed = match record {
         None => "installed: no record of a delivery can be read here".to_owned(),
@@ -1116,7 +1117,7 @@ fn front_door(
         .wall()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    Ok(json!({"brief": front_lines(rows, now, own, installed)}))
+    Ok(json!({"brief": front_lines(&rows, now, own, installed)}))
 }
 /// The `left out: ...` summary within `FRONT_WIDE` bytes, counting any entries that do not fit.
 fn left_line(items: &[String]) -> String {
@@ -1256,13 +1257,104 @@ fn front_lines(rows: &[Value], now: u64, own: bool, installed: String) -> Vec<St
         return all;
     }
 }
+/// Whether a merged unit owes a recorded use (R45).
+fn owes_use(u: &Value) -> bool {
+    let given = u["use"].as_str().filter(|t| !t.is_empty());
+    given.is_some_and(|t| !t.starts_with("none:")) && u["used_at"].is_null()
+}
+/// One row of the front door: `said` on one line, at most 200 bytes, ending with `...` if cut (R64).
+fn front_row(section: &str, key: &str, said: &str, at: &Value) -> Value {
+    let cleaned = one(said);
+    let (head, was_cut) = cut(&cleaned, 200);
+    let text = match was_cut {
+        true => format!("{}...", cut(&cleaned, 197).0),
+        false => head.to_owned(),
+    };
+    json!({"section": section, "key": key, "text": text, "at": at})
+}
+fn more_row(key: &str, said: &str) -> Value {
+    json!({"section": "more", "key": key, "text": said, "at": ""})
+}
+/// Add stopped units under `broken` and counts of accepted units and owed uses under `more`,
+/// deduplicated against any rows `sql_front_door` already gave.
+fn add_unit_rows(
+    s: &mut impl System,
+    store: Option<&str>,
+    rows: &mut Vec<Value>,
+) -> Result<(), Failure> {
+    let want = vec![any("state", &["stopped", "accepted"])];
+    let mut units = list(s, store, "unit", "units", want)?;
+    units.sort_by_key(|(k, _)| k.clone());
+    let (mut stopped, mut accepted) = (vec![], 0usize);
+    for (k, u) in &units {
+        if u["state"] == "stopped" {
+            let seen = rows
+                .iter()
+                .any(|r| r["section"] == "broken" && r["key"] == k.as_str());
+            if !seen {
+                let cause = u["stop_cause"].as_str().filter(|c| !c.is_empty());
+                let at = if u["ended_at"].is_string() {
+                    &u["ended_at"]
+                } else {
+                    &u["amended_at"]
+                };
+                let said = format!("unit stopped: {}", cause.unwrap_or("-"));
+                stopped.push(front_row("broken", k, &said, at));
+            }
+        } else if u["state"] == "accepted" {
+            accepted += 1;
+        }
+    }
+    if !stopped.is_empty() {
+        stopped.append(rows);
+        *rows = stopped;
+    }
+    if !rows
+        .iter()
+        .any(|r| r["section"] == "more" && r["key"] == "unit")
+    {
+        let owed = match store::function_with_default_role(
+            s,
+            store,
+            "sql_units_owing_use",
+            &json!({}),
+            "watch",
+        ) {
+            Ok(v) => v
+                .as_array()
+                .ok_or_else(|| error("store_answer_unreadable", "fn"))?
+                .len(),
+            Err(f) if store::code(&f) == "unknown_function" => {
+                list(s, store, "unit", "units", vec![eq("state", "merged")])?
+                    .iter()
+                    .filter(|(_, u)| owes_use(u))
+                    .count()
+            }
+            Err(f) => return Err(f),
+        };
+        let parts: Vec<String> = [(accepted, "accepted"), (owed, "owed use")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, w)| format!("{n} {w}"))
+            .collect();
+        if !parts.is_empty() {
+            rows.push(more_row("unit", &parts.join(", ")));
+        }
+    }
+    Ok(())
+}
 /// The rows of `sql_front_door` for a store whose schema does not have the function yet, by one search for each
-/// section. It goes when every store has the function.
-fn searched_rows(s: &mut impl System, store: Option<&str>, dir: &str) -> Result<Value, Failure> {
-    let row = |section: &str, key: &str, said: String, at: &Value| json!({"section": section, "key": key, "text": cut(&said, 200).0, "at": at});
+/// section, plus counts of what is left out or unread. It goes when every store has the function.
+fn searched_rows(
+    s: &mut impl System,
+    store: Option<&str>,
+    dir: &str,
+) -> Result<Vec<Value>, Failure> {
     let mut rows = vec![];
-    let open = vec![any("status", &["assumed", "confirmed"])];
-    let mut intents = list(s, store, "intent", "intents", open)?;
+    let open = vec![any("status", &["draft", "assumed", "confirmed"])];
+    let (drafts, mut intents): (Vec<_>, Vec<_>) = list(s, store, "intent", "intents", open)?
+        .into_iter()
+        .partition(|(_, i)| i["status"] == "draft");
     let inside = |i: &Value| {
         let of = i["directory"].as_str().map(|d| d.trim_end_matches('/'));
         of.filter(|d| !d.is_empty()).is_some_and(|d| {
@@ -1281,32 +1373,49 @@ fn searched_rows(s: &mut impl System, store: Option<&str>, dir: &str) -> Result<
             .split_once(':')
             .filter(|(w, _)| w.len() == 4)
             .map_or(step, |(_, t)| t);
-        rows.push(row("intent", k, step.trim().to_owned(), &i["amended_at"]));
+        rows.push(front_row("intent", k, step.trim(), &i["amended_at"]));
     }
     let open = vec![eq("state", "open"), eq("to", "user")];
     let mut questions = list(s, store, "question", "questions", open)?;
     questions.sort_by_key(|(k, q)| (text(&q["asked_at"]).to_owned(), k.clone()));
     for (k, q) in &questions {
         let said = format!("question: {}", text(&q["text"]));
-        rows.push(row("owner", k, said, &q["asked_at"]));
+        rows.push(front_row("owner", k, &said, &q["asked_at"]));
     }
-    let open = vec![eq("state", "open"), any("severity", &["urgent", "act"])];
-    let mut findings = list(s, store, "finding", "findings", open)?;
+    let (mut findings, hidden): (Vec<_>, Vec<_>) = open_findings(s, store)?
+        .into_iter()
+        .partition(|(_, f)| severe(f));
     sort_findings(&mut findings);
     for (k, f) in &findings {
-        rows.push(row(
+        rows.push(front_row(
             "broken",
             k,
-            text(&f["summary"]).to_owned(),
+            text(&f["summary"]),
             &f["last_seen_at"],
         ));
     }
     let mut holds = active_holds(s, store)?;
     sort_holds(&mut holds);
     for (k, h) in &holds {
-        rows.push(row("hold", k, text(&h["effect"]).to_owned(), &h["set_at"]));
+        rows.push(front_row("hold", k, text(&h["effect"]), &h["set_at"]));
     }
-    Ok(rows.into())
+    if !drafts.is_empty() {
+        rows.push(more_row("draft", &format!("{} not shown", drafts.len())));
+    }
+    add_unit_rows(s, store, &mut rows)?;
+    let reqs = vec![eq("status", "current"), eq("route", "unrouted")];
+    let unrouted = list(s, store, "request", "requests", reqs)?.len();
+    if unrouted > 0 {
+        rows.push(more_row("request", &format!("{unrouted} unrouted")));
+    }
+    if !hidden.is_empty() {
+        rows.push(more_row("finding", &format!("{} not shown", hidden.len())));
+    }
+    rows.push(more_row(
+        "not read",
+        "merges and installs (no sql_front_door)",
+    ));
+    Ok(rows)
 }
 
 fn execute_with(

@@ -142,7 +142,14 @@ fn grep(
     a.extend(args(words));
     a.extend([commit.clone(), "--".to_owned()]);
     a.extend(args(&PATHS));
-    s.call_limit("git", &a, &Value::Null, 10_000, READ_LIMIT)
+    s.call_env_limit(
+        "git",
+        &a,
+        &Value::Null,
+        10_000,
+        READ_LIMIT,
+        &[("GIT_NO_LAZY_FETCH", "1")],
+    )
 }
 /// What is installed; else, or with `here`, HEAD of the repository of the working directory.
 pub fn read(s: &mut impl System, here: bool) -> Result<Source, Failure> {

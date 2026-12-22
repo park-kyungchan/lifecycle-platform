@@ -1,15 +1,15 @@
 {
-  "reason": "ap explain is a new verb of about 680 lines (specs/ap/explain.md), which replaces ap status --term and the brief of a directory.",
+  "reason": "ap explain (~700 lines, specs/ap/explain.md) and the ap status front door with unit/omission accounting (R63-R65), replacing ap status --term and the directory brief.",
   "source": {
-    "crates/ap": 92924,
+    "crates/ap": 93168,
     "engine": 55063,
-    "ci": 4015,
+    "ci": 3915,
     "scripts": 25751
   },
   "tests": {
-    "crates/ap": 161177,
+    "crates/ap": 161439,
     "engine": 67089,
-    "ci": 36837,
-    "scripts": 7613
+    "ci": 37292,
+    "scripts": 7615
   }
 }

@@ -262,11 +262,28 @@ struct Git {
     files: BTreeMap<String, String>,
     answers: BTreeMap<String, (bool, String)>,
     calls: Vec<Vec<String>>,
+    envs: Vec<Vec<(String, String)>>,
 }
 impl System for Git {
     fn call(&mut self, program: &str, args: &[String], _: &Value, _: u64) -> Answer {
+        self.call_env_limit(program, args, &Value::Null, 0, 0, &[])
+    }
+    fn call_env_limit(
+        &mut self,
+        program: &str,
+        args: &[String],
+        _: &Value,
+        _: u64,
+        _: u64,
+        env: &[(&str, &str)],
+    ) -> Answer {
         assert_eq!(program, "git", "no store and no network is asked");
         self.calls.push(args.to_vec());
+        self.envs.push(
+            env.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        );
         let dir = &args[args.iter().position(|a| a == "-C").unwrap() + 1];
         let (success, text) = self.answers.get(dir).cloned().unwrap_or_default();
         Ok(Reply {
@@ -375,6 +392,12 @@ fn r6_the_source_is_the_installed_commit_else_head_of_the_working_directory() {
         ] {
             assert!(call.contains(&flag.to_owned()), "{flag}: {call:?}");
         }
+    }
+    for env in &g.envs {
+        assert!(
+            env.contains(&("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned())),
+            "{env:?}"
+        );
     }
 }
 

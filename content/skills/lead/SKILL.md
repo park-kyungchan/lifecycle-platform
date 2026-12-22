@@ -33,8 +33,8 @@ Goal: turn the user's words into a confirmed intent, a design, a spec and units 
 Goal: get the planned units merged, installed and used. It applies once a wave is being run. These rules keep the Lead's context small, because the Lead is the most expensive reader on the host.
 
 - Start each wave in a fresh session of its own, which takes the Lead with `ap intent` `op: lead` by the user's word routed to the intent.
-- Begin a turn with `ap status --brief` in the task directory (add `ap status --sql-brief` for the host's routing and write-set overlaps) and `ap orchestrate status`, then handle stopped units (`references/judging.md` section 3), approvals shown as `waits lead: approve` (section 2), merges with `ap merge request`, owed uses with `ap unit used` or `ap unit done`, delivery, host findings and dispatch (`ap orchestrate`, or `ap work` if it is down).
-- Wait for units and merges only in one blocking `ap status --wait <intent>`, never by a repeated `ap status` or by sleeping; between waits read at most one `ap status --brief` and the stopped units.
+- Begin a turn with `ap status --brief <intent>` (and `ap status --brief` in the task directory or `ap status --sql-brief` for the host's routing and write-set overlaps) and `ap orchestrate status`, then handle stopped units (`references/judging.md` section 3), approvals shown as `waits lead: approve` (section 2), merges with `ap merge request`, owed uses with `ap unit used` or `ap unit done`, delivery, host findings and dispatch (`ap orchestrate`, or `ap work` if it is down).
+- Wait for units and merges only in one blocking `ap status --wait <intent>`, never by a repeated `ap status` or by sleeping; between waits read at most one `ap status --brief <intent>` and the stopped units.
 - Let the stages do the work: start no subagent and write no page.
 - Keep one thread delivering use.
 - When you amend a unit, send only the member that a refusal or a report names, and after two external review rounds or repeated stops, redesign instead of trying again.

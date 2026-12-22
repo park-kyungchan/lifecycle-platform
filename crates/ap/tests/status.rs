@@ -5865,9 +5865,11 @@ fn r62_a_unit_is_answered_short_with_its_stop_and_its_last_review() {
 fn front_row(section: &str, key: &str, text: &str, at: &str) -> Value {
     json!({"section": section, "key": key, "text": text, "at": at, "rank": 1})
 }
-/// The answer of `ap status` in `dir` for a store whose `sql_front_door` answers `rows`.
+/// The answer of `ap status` in `dir` for a store whose `sql_front_door` answers `rows` and holds no
+/// units outside those rows.
 fn front(rows: &[Value], dir: &str) -> (F, Vec<String>) {
     let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
     f.fns.insert("sql_front_door".into(), json!(rows));
     f.cwd = Some(dir.into());
     let lines = brief_of(&mut f, &Call::Open(None));
@@ -5936,8 +5938,7 @@ fn r63_the_first_answer_is_one_call_and_its_sections_in_order() {
             "left out: intent: 3 not shown; finding: 21 not shown, 12 of them to act on: ont fn sql_decisions_due. Everything: ap status --all; one: ap status <key>",
         ]
     );
-    // One call of the store, with the working directory, or the one named.
-    assert_eq!(f.calls.len(), 1);
+    // `sql_front_door` is asked first with the working directory, or the one named.
     assert_eq!(f.calls[0].0, ["fn", "sql_front_door"]);
     assert_eq!(f.calls[0].1, json!({"parameters": {"directory": "/w/one"}}));
     let mut f = f;
@@ -5957,6 +5958,73 @@ fn r63_the_first_answer_is_one_call_and_its_sections_in_order() {
             "left out: nothing. Everything: ap status --all; one: ap status <key>",
         ]
     );
+    // While `sql_front_door` does not return units, stopped units still appear under `broken`, and
+    // accepted units and owed uses are counted in `left out:`.
+    let mut fu = fixture();
+    unit(
+        &mut fu,
+        "u-owed",
+        "merged",
+        json!({"intent": oid("intent", "beta-index"), "use": "run the command"}),
+    );
+    fu.fns.insert("sql_front_door".into(), json!([]));
+    fu.cwd = Some("/w/one".into());
+    let ulines = brief_of(&mut fu, &Call::Open(None));
+    assert!(
+        ulines.contains(&"u-stop 3h: unit stopped: ci_failed".to_owned()),
+        "{ulines:#?}"
+    );
+    assert!(
+        ulines
+            .last()
+            .unwrap()
+            .contains("unit: 1 accepted, 1 owed use"),
+        "{ulines:#?}"
+    );
+    // When `sql_front_door` already includes the stopped unit and unit count, neither is duplicated.
+    fu.fns.insert(
+        "sql_front_door".into(),
+        json!([
+            front_row(
+                "broken",
+                "u-stop",
+                "unit stopped: ci_failed",
+                "2026-11-17T09:00:00Z"
+            ),
+            front_row("more", "unit", "1 accepted, 1 owed use", ""),
+        ]),
+    );
+    let ulines = brief_of(&mut fu, &Call::Open(None));
+    assert_eq!(
+        ulines.iter().filter(|l| l.starts_with("u-stop ")).count(),
+        1,
+        "{ulines:#?}"
+    );
+    assert_eq!(
+        ulines.last().unwrap().matches("unit:").count(),
+        1,
+        "{ulines:#?}"
+    );
+    // When `sql_units_owing_use` is present on the store, its rows give the owed-use count directly;
+    // any error other than `unknown_function` is returned rather than hidden.
+    fu.fns.insert("sql_front_door".into(), json!([]));
+    fu.fns.insert(
+        "sql_units_owing_use".into(),
+        json!([{"unit_key": "u-1"}, {"unit_key": "u-2"}]),
+    );
+    let ulines = brief_of(&mut fu, &Call::Open(None));
+    assert!(
+        ulines
+            .last()
+            .unwrap()
+            .contains("unit: 1 accepted, 2 owed use"),
+        "{ulines:#?}"
+    );
+    fu.fns.remove("sql_units_owing_use");
+    fu.fn_refusals
+        .insert("sql_units_owing_use".into(), json!({"code": "not_granted"}));
+    let e = refusal(&mut fu, &Call::Open(None));
+    assert_eq!(ap::store::code(&e), "not_granted");
     // A working directory that cannot be read is `io_error`; an answer that is no list is unreadable.
     f.cwd = None;
     let e = refusal(&mut f, &Call::Open(None));
@@ -6083,6 +6151,12 @@ fn r65_a_store_without_the_function_is_read_by_a_search_for_each_section() {
         "beta-index",
         json!({"directory": "/w/two", "amended_at": "2026-11-17T10:00:00Z", "notes": "PARKED until the user's word."}),
     );
+    unit(
+        &mut f,
+        "u-owed",
+        "merged",
+        json!({"intent": oid("intent", "beta-index"), "use": "run the command"}),
+    );
     for (k, state, to, at) in [
         ("q-new", "open", "user", "2026-11-17T09:00:00Z"),
         ("q-old", "open", "user", "2026-11-10T09:00:00Z"),
@@ -6091,11 +6165,13 @@ fn r65_a_store_without_the_function_is_read_by_a_search_for_each_section() {
     ] {
         f.put("question", k, json!({"state": state, "to": to, "class": "decision", "asked_at": at, "text": "Which\nway?"}));
     }
-    // An intent of the directory, or of one above it, comes first; then the newest.
+    // An intent of the directory, or of one above it, comes first; then the newest. Stopped units
+    // appear under `broken`, and drafts, accepted units, owed uses, unrouted requests, hidden
+    // findings and unread merges/installs are counted in the `left out:` line.
     f.cwd = Some("/w/one/wt".into());
     let lines = brief_of(&mut f, &Call::Open(None));
     assert_eq!(
-        lines[..14],
+        lines[..15],
         [
             "next steps of the open intents:",
             "alpha-report 3h: write the page",
@@ -6104,6 +6180,7 @@ fn r65_a_store_without_the_function_is_read_by_a_search_for_each_section() {
             "q-old 7d: question: Which way?",
             "q-new 3h: question: Which way?",
             "broken:",
+            "u-stop 3h: unit stopped: ci_failed",
             "f-urgent 3h: Summary of f-urgent.",
             "f-act-new 1h: Summary of f-act-new.",
             "f-act-old 4h: Summary of f-act-old.",
@@ -6114,10 +6191,60 @@ fn r65_a_store_without_the_function_is_read_by_a_search_for_each_section() {
         ],
         "{lines:#?}"
     );
-    assert_eq!(f.names(), ["fn", "search", "search", "search", "search"]);
+    let last = lines.last().unwrap();
+    for expected in [
+        "draft: 1 not shown",
+        "unit: 1 accepted, 1 owed use",
+        "request: 3 unrouted",
+        "finding: 3 not shown",
+        "not read: merges and installs (no sql_front_door)",
+    ] {
+        assert!(last.contains(expected), "missing `{expected}` in `{last}`");
+    }
     f.cwd = Some("/w".into());
     let lines = brief_of(&mut f, &Call::Open(None));
     assert!(lines[1].starts_with("beta-index "), "{}", lines[1]);
+    // On an empty store without `sql_front_door`, `left out:` never falsely claims `nothing`.
+    let mut empty = F::empty();
+    empty.cwd = Some("/w".into());
+    let elines = brief_of(&mut empty, &Call::Open(None));
+    let elast = elines.last().unwrap();
+    assert!(!elast.contains("left out: nothing"), "{elast}");
+    assert!(
+        elast.contains("not read: merges and installs (no sql_front_door)"),
+        "{elast}"
+    );
+    // Any text cut at 200 bytes on the fallback path ends with `...`, even when spare bytes exist.
+    let long = "a".repeat(260);
+    let utf8_long = "\u{3042}".repeat(70);
+    intent(
+        &mut empty,
+        "i-long",
+        "confirmed",
+        json!({"notes": format!("NEXT: {long}")}),
+    );
+    empty.put(
+        "question",
+        "q-long",
+        json!({"state": "open", "to": "user", "class": "decision", "asked_at": "2026-11-17T10:00:00Z", "text": long}),
+    );
+    hold(
+        &mut empty,
+        "h-long",
+        "active",
+        "2026-11-17T10:00:00Z",
+        json!({"effect": utf8_long}),
+    );
+    let llines = brief_of(&mut empty, &Call::Open(None));
+    for prefix in ["i-long ", "q-long ", "h-long "] {
+        let line = llines
+            .iter()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix} in {llines:#?}"));
+        let text = line.split_once(": ").unwrap().1;
+        assert!(text.ends_with("..."), "cut text must end with ...: {line}");
+        assert!(text.len() <= 200, "cut text over 200 bytes: {}", text.len());
+    }
     // Any other refusal of the function is the verb's.
     f.fn_refusals
         .insert("sql_front_door".into(), json!({"code": "not_granted"}));
