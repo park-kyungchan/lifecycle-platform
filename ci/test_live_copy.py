@@ -1,5 +1,5 @@
 """Tests of scripts/ap-live-copy and deploy/ap-live-copy.{service,timer}."""
-import hashlib, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, tarfile, tempfile, unittest
+import hashlib, importlib.machinery, importlib.util, json, os, re, shutil, sqlite3, subprocess, tarfile, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -49,9 +49,11 @@ class LiveCopyTest(unittest.TestCase):
         (self.bin_dir / "rclone").write_text(FAKE_RCLONE, encoding="utf-8"); (self.bin_dir / "rclone").chmod(0o755)
         self.cfg = self.tmp / "backup.json"; self.cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:vps-store-backup-enc", "recipient": str(self.recipient)}), encoding="utf-8")
 
-    def run_copy(self, extra=None):
+    def run_copy(self, extra=None, args=(), cwd=None, state=None, academy_db=None):
         env = {**os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "AP_BACKUP_CONFIG": str(self.cfg), **(extra or {})}
-        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", str(self.state)], capture_output=True, text=True, env=env)
+        adb = str(self.tmp / "absent-academy.sqlite") if academy_db is None else str(academy_db)
+        st = str(self.state) if state is None else str(state)
+        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", st, "--academy-db", adb, *args], capture_output=True, text=True, env=env, cwd=cwd)
 
     def restore(self, enc: Path) -> Path:
         self.assertFalse(enc.read_bytes().startswith(b"\x1f\x8b"))
@@ -62,9 +64,11 @@ class LiveCopyTest(unittest.TestCase):
         with tarfile.open(plain, "r:gz") as tf: tf.extractall(out, filter="data")
         return out
 
-    def make_repo(self, name: str, unpushed: bool, detached_wt: bool = False) -> tuple[Path, str, str]:
-        bare, repo = self.tmp / f"origin-{name}.git", self.repos / name; bare.mkdir()
-        git(bare, "init", "--bare", "-b", "main"); git(self.repos, "clone", str(bare), name)
+    def make_repo(self, name: str, unpushed: bool, detached_wt: bool = False, parent: Path | None = None) -> tuple[Path, str, str]:
+        base = self.repos if parent is None else parent
+        base.mkdir(parents=True, exist_ok=True)
+        bare, repo = self.tmp / f"origin-{name}.git", base / name; bare.mkdir()
+        git(bare, "init", "--bare", "-b", "main"); git(base, "clone", str(bare), name)
         (repo / "a.txt").write_text("base\n", encoding="utf-8"); git(repo, "add", "a.txt"); git(repo, "commit", "-m", "base"); git(repo, "push", "-u", "origin", "main")
         det_sha = ""
         if unpushed:
@@ -81,7 +85,9 @@ class LiveCopyTest(unittest.TestCase):
         want = {r: sha256(self.write_work(r, b)) for r, b in {"ws-task-a/notes.md": "hello\n", "ws-task-a/sub/data.json": '{"ok":1}\n', "ap-task-b/secret-scan-notes.md": "doc\n", "ont-task-c/dedup.py": "pass\n"}.items()}
         bare, unpushed_sha, det_sha = self.make_repo("lifecycle-platform", True, detached_wt=True)
         self.make_repo("kcpalantir-dashboard", False)
-        self.assertEqual(self.run_copy().returncode, 0)
+        corpus_bare, corpus_sha, _ = self.make_repo("reference-docs", True, parent=self.tmp / "external")
+        res = self.run_copy(args=("--extra-repo", f"lifecycle-corpus={self.tmp / 'external' / 'reference-docs'}"), cwd=self.tmp, state="state")
+        self.assertEqual(res.returncode, 0, res.stderr)
         folder = self.remote / "gdrive-lifecycle" / "vps-live-copy-enc"; self.assertFalse((self.remote / "gdrive-lifecycle" / "vps-store-backup-enc").exists())
         out = self.restore(next(folder.iterdir()))
         self.assertEqual({str(p.relative_to(out / "work")): sha256(p) for p in (out / "work").rglob("*") if p.is_file()}, want)
@@ -89,6 +95,11 @@ class LiveCopyTest(unittest.TestCase):
         clone = self.tmp / "restore-clone"; git(self.tmp, "clone", str(bare), str(clone))
         git(clone, "bundle", "verify", str(bundle)); git(clone, "fetch", str(bundle), "refs/heads/feat:refs/heads/feat"); self.assertEqual(git(clone, "rev-parse", "refs/heads/feat"), unpushed_sha)
         git(clone, "fetch", str(bundle), "worktrees/wt-lifecycle-platform/HEAD:refs/heads/detached"); self.assertEqual(git(clone, "rev-parse", "refs/heads/detached"), det_sha)
+        cbundle = out / "bundles" / "lifecycle-corpus.bundle"; self.assertTrue(cbundle.is_file())
+        cclone = self.tmp / "restore-corpus"; git(self.tmp, "clone", str(corpus_bare), str(cclone))
+        git(cclone, "bundle", "verify", str(cbundle)); git(cclone, "fetch", str(cbundle), "refs/heads/feat:refs/heads/feat"); self.assertEqual(git(cclone, "rev-parse", "refs/heads/feat"), corpus_sha)
+        bad = self.run_copy(args=("--extra-repo", f"academy-platform={self.tmp / 'external' / 'reference-docs'}"))
+        self.assertEqual(bad.returncode, 2); self.assertIn("config_invalid", bad.stderr)
 
     def test_each_exclusion(self) -> None:
         outside = self.tmp / "outside.txt"; outside.write_text("no\n", encoding="utf-8"); self.write_work("ws-task-a/keep.txt", "keep\n")
@@ -98,6 +109,8 @@ class LiveCopyTest(unittest.TestCase):
             "node_modules": ("ws-task-a/node_modules/c.js",),
             "edu": ("edu-lessons/s.md", "edu-bak.tgz", "ws-edu-decision-evidence/exam.pdf", "ws-edu-host-ontology/plan.md"),
             "academy": ("academy-mcp-v2-backlog/scratch/roster-textbooks-20261207.jsonl", "academy-mcp-v2-backlog/scratch/prior-teacher-dailytest-20261207.jsonl", "academy-mcp-v2-backlog/scratch/sample-student-textbooks-20261207.md", "acad-reliability-review/note.md", "ws-task-a/store/academy_memory.sqlite", "ws-task-a/sub/student-notes.md", "ws-task-a/sub/roster-export.jsonl"),
+            "dumps": ("ws-task-a/checkpoint-20261218-full/request_unrouted_meta.jsonl", "ws-task-a/checkpoint-20261218/unit.jsonl", "ws-task-a/data/20261212T0204Z/store_unit.jsonl", "ws-task-a/evidence/e2e3/program-status.txt", "ws-task-a/batch/run-1/requests.jsonl", "ws-task-a/proof/store/work.sqlite"),
+            "archives": ("ws-task-a/scratch/rescued.bundle", "ws-task-a/scratch/snap.sqlite", "ws-task-a/scratch/schema.dump", "ws-task-a/scratch/nested.tar.gz", "ws-task-a/scratch/blob.zip"),
             "unlisted_work": ("unlisted-project/notes.md", "problem-edit/src/a.ts", "top-level.txt"),
             "phone": ("phone-ops/p.txt", "ws-task-a/phone/decisions.md"),
             "private": ("private/d.txt", "ws-task-a/private/n.txt", "ws-task-a/private-students/x.json"),
@@ -116,6 +129,39 @@ class LiveCopyTest(unittest.TestCase):
             with self.subTest(exclusion=kind): self.assertTrue(all(r not in restored for r in paths))
         with self.subTest(exclusion="repos"): self.assertFalse((out / "bundles").exists())
         self.assertEqual(restored, {"ws-task-a/keep.txt"})
+
+    def test_skips_student_content_from_academy_db_and_scratch_and_reports_count_only(self) -> None:
+        db = self.tmp / "academy_memory.sqlite"
+        con = sqlite3.connect(db)
+        con.execute("CREATE TABLE heads (type TEXT, key TEXT, fields TEXT)")
+        con.execute("CREATE TABLE history (type TEXT, key TEXT, fields TEXT)")
+        con.execute("INSERT INTO heads VALUES (?, ?, ?)", ("student", "synth-alpha-01", json.dumps({"name": {"kind": "text", "value": "가상학생갑"}, "slug": {"kind": "text", "value": "synth-alpha-01"}, "student_id": {"kind": "text", "value": "9001234"}})))
+        con.execute("INSERT INTO history VALUES (?, ?, ?)", ("student", "synth-beta-02", json.dumps({"name": {"kind": "text", "value": "가상학생을"}, "slug": {"kind": "text", "value": "synth-beta-02"}})))
+        con.commit(); con.close()
+        self.write_work("academy-backlog/scratch/roster.jsonl", json.dumps({"studentName": "가상학생병"}) + "\n")
+        self.write_work("ws-task-a/clean.md", "pure engineering notes\n")
+        self.write_work("ws-task-a/note-by-name.txt", "DailyRecord draft for 가상학생갑 score 90\n")
+        self.write_work("ws-task-a/note-by-slug.md", "follow-up on SYNTH_ALPHA_01 memo\n")
+        self.write_work("ws-task-a/note-by-history.md", "legacy note for 가상학생을\n")
+        self.write_work("ws-task-a/note-by-scratch.md", "homework note for 가상학생병\n")
+        self.write_work("ws-task-a/note-by-id.txt", "record id 9001234 pending\n")
+        self.write_work("ws-task-a/note-by-escaped.json", json.dumps({"note": "draft for 가상학생갑"}) + "\n")
+        self.write_work("ws-task-a/가상학생갑-memo.md", "plain body\n")
+        self.write_work("ws-task-a/note-by-boundary.txt", ("a" * 65532) + "가상학생갑\n")
+        res = self.run_copy(academy_db=db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("skipped=8", res.stdout)
+        for leak in ("가상학생갑", "가상학생을", "가상학생병", "synth-alpha-01", "synth-beta-02", "9001234", "note-by-name"):
+            self.assertNotIn(leak, res.stdout + res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
+        self.assertEqual(restored, {"ws-task-a/clean.md"})
+        bad_db = self.tmp / "corrupt.sqlite"; bad_db.write_bytes(b"not-a-sqlite-db")
+        fail_res = self.run_copy(academy_db=bad_db)
+        self.assertEqual(fail_res.returncode, 3); self.assertIn("student_terms_failed", fail_res.stderr)
+        link_db = self.tmp / "link.sqlite"; link_db.symlink_to(db)
+        link_res = self.run_copy(academy_db=link_db)
+        self.assertEqual(link_res.returncode, 3); self.assertIn("student_terms_failed", link_res.stderr)
 
     def test_vanished_and_shrunk_live_files_do_not_abort(self) -> None:
         keep = self.write_work("ws-task-a/keep.txt", "steady\n")
@@ -149,7 +195,7 @@ class LiveCopyTest(unittest.TestCase):
         names = sorted(p.name for p in folder.iterdir()); copies = [n for n in names if n.startswith("live-copy-")]
         self.assertEqual(len(copies), 7); self.assertIn("keep-me.txt", names); self.assertNotIn(seeded[0], copies); self.assertNotIn(seeded[1], copies)
         svc, tmr = (DEPLOY / "ap-live-copy.service").read_text(encoding="utf-8").splitlines(), (DEPLOY / "ap-live-copy.timer").read_text(encoding="utf-8").splitlines()
-        self.assertIn("ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-live-copy", svc)
+        self.assertIn("ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-live-copy --extra-repo lifecycle-corpus=/root/workspace/external/reference-docs", svc)
         self.assertFalse(any(l.startswith("Environment=ONT_ROLE=") for l in svc)); self.assertIn("ProtectSystem=full", svc); self.assertTrue(any(l.startswith("OnCalendar=*-*-* ") for l in tmr))
 
 if __name__ == "__main__": unittest.main()
