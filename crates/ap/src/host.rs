@@ -193,6 +193,11 @@ pub trait System {
         }
         std::fs::read(path)
     }
+    /// Keeps an immutable content-addressed copy of a closed review report and returns its
+    /// absolute path (`specs/ap/review.md` R11).
+    fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+        crate::review::keep_report_in(Path::new(crate::review::KEPT_REPORTS), sha, bytes)
+    }
     /// Whether `path` exists on disk (used by `deliver::detect_store_backend` to distinguish a
     /// missing `backend.json` in a real SQLite store directory from an invalid store path).
     fn path_exists(&self, path: &str) -> bool {

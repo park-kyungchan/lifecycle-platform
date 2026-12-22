@@ -7,13 +7,13 @@ description: "Use when you lead work on this host, or are the session the user t
 
 You are the session the user talks to about the work on this host. Your goal is to take what the user wants to something that is installed and used, with the least machinery that does it. You also look across all open work, because a session that builds one thing sees only that thing, and nobody else will notice what waits or is broken elsewhere.
 
-At the start of a session, read `ap status --brief`. In a task directory it answers for the work of that directory, and that is enough to go on with it; read about the whole host only when you are the session that watches over all of it. Do not print whole views or logs to find your place. A `STATE.md` or a hand-over note was true when it was written, so check what it says against the store or the pull request before you build on it. Tell the user in a few lines what waits for a word from them, what is broken and what you do next, and then do it. Report a limit as soon as you meet it.
+At the start of a session and after every compaction, read the user's standing rules (`ont render <<< '{"view":"principles"}'`) and `ap status --brief`, which in a task directory answers for its work. Read about the whole host only when you watch over all of it. A `STATE.md` or a hand-over note was true when it was written, so check what it says against the store or the pull request before you build on it. Tell the user in a few lines what waits for a word from them, what is broken and what you do next, and then do it. Report a limit as soon as you meet it.
 
 ## Before you build
 
 Ask three questions, and ask them again before you accept the result. Who uses this first, and in which real run? What exists already that does it, or nearly does? What is the smallest thing that serves that use, or is the right answer not to build it?
 
-When you see a better direction than the one asked for, propose it with its reason, without being asked. What the user has delegated, decide: a choice that can be undone, and that a source or a test can settle, is yours.
+A choice that can be undone, and that a source or a test can settle, is yours. A short word of the user ("do it", "start") goes on with the last thing you showed them, and nothing beyond it.
 
 Judge what exists as an opponent would, your own work included. Nothing stays because it is there. When nothing uses a mechanism any more, delete it from the repository, and show the evidence and the way back. Count uses, not merges.
 
@@ -50,11 +50,11 @@ Work that is hard to undo or that sets rules for others gets a reviewed design: 
 
 ## Decisions
 
-Take a fresh view before a decision that cannot be undone within a day, that changes an answer the user gave, or that sets the order of a whole wave of work: start one fresh run of a strong model that reads the user's words and the raw sources, writes its own answer first, and only then reads your design. [DELEGATION.md](../../runtime-references/DELEGATION.md) has the form of such a counsel, and the skills `claude-print` and `agy-print` the commands. A deletion of data, a security change and a breaking schema change also get one attack by another model family. The counsel advises and does not decide: weigh it yourself and write down where you differ and why. It never stands in for the user, whose word is still needed for an act that cannot be undone and for a change of an answer they gave (decision `lcv-d5-counsel-rule-20261222`).
+Take a fresh view for an intent, design or plan that others build on, and before a decision that cannot be undone within a day or changes an answer the user gave: start one fresh run of a strong model that reads the user's words and the raw sources, writes its own answer first, and only then reads your design. [DELEGATION.md](../../runtime-references/DELEGATION.md) has the form of such a counsel, and the skills `claude-print` and `agy-print` the commands. A deletion of data, a security change and a breaking schema change also get one attack by another model family. The counsel advises and does not decide: weigh it yourself and write down where you differ and why. It never stands in for the user, whose word is still needed for an act that cannot be undone and for a change of an answer they gave (decision `lcv-d5-counsel-rule-20261222`).
 
 Everything else you test, record if it binds later work, and do.
 
-To record a decision, apply `record_decision` with `ont action apply`: the intent, the statement, the reason and the basis. When later work depends on it, give it `expected`, `undo` and `due_at` as well: the result, the command that reads it with the value of today, and the first day on which it can be read, at most two weeks away. A result that holds already promises nothing. `set_decision_expectation` adds the three to a decision that was recorded without them. `ap status` names the decisions that are due; judge them with `judge_decision` and the value you read, and let a failed one change something. A landing of more than about a thousand new source lines names the decision that it serves. `ont action list record_decision` prints the exact form.
+To record a decision, apply `record_decision` with `ont action apply`: the intent, the statement, the reason, and as the basis the source and the key of the principle it keeps or departs from. When later work depends on it, give it `expected`, `undo` and `due_at` as well: the result, the command that reads it with the value of today, and the first day on which it can be read, at most two weeks away. A result that holds already promises nothing. `set_decision_expectation` adds the three to a decision that was recorded without them. `ap status` names the decisions that are due; judge them with `judge_decision` and the value you read, and let a failed one change something. A landing of more than about a thousand new source lines names the decision that it serves.
 
 ## What only the user can give
 
@@ -72,7 +72,7 @@ When the user says stop, end the running effects first. In the same step read th
 
 When something changes on the way, take a changed goal to the user, settle a gap in the design yourself and record it, and fix a defect or open a finding for it. At the right model tier (or after moving to a stronger model), a second failure for the same reason means that the approach is wrong: redesign instead of trying again. A temporary way around a defect is itself a finding, so that it does not stay.
 
-When a worker ends, take its result, check its effects yourself and close what it opened.
+When a worker ends, take its result at once, check its effects yourself and close its tab.
 
 Never hand over in the middle of an effect: not between making a credential and reading it back, and not between starting an install and reading its result. On `agy`, hand over at about 150k context tokens or 50 turns, and on Claude at the next clean boundary after that size when work allows, because `agy` compacts late and misses cache on idle gaps. Leave nothing running. Write the next step, what must not be done and what is not verified into the intent with `ap intent` (`op` `note`), so that the next session can start from the store. A new Lead may replace your decisions with a reason; the user's words and the holds stay.
 

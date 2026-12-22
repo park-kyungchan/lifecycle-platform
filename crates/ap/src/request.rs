@@ -315,8 +315,204 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         n => Err(fail("words_ambiguous", "words_from", json!(n))),
     }
 }
-/// The words within the bound whole; over it their first `CUT` bytes, cut back to a character boundary.
+/// Length of one slash (`/` or percent-encoded `%2F`/`%2f`) at `pos`, or `None`.
+fn one_slash(bytes: &[u8], pos: usize) -> Option<usize> {
+    let rest = bytes.get(pos..)?;
+    if rest.starts_with(b"/") {
+        Some(1)
+    } else if rest.len() >= 3
+        && rest[0] == b'%'
+        && rest[1] == b'2'
+        && (rest[2] == b'F' || rest[2] == b'f')
+    {
+        Some(3)
+    } else {
+        None
+    }
+}
+/// Length of one or two slashes (`/` or percent-encoded `%2F`/`%2f`) at `at`, or `None`.
+fn slash_len(bytes: &[u8], at: usize) -> Option<usize> {
+    let first = one_slash(bytes, at)?;
+    let second = one_slash(bytes, at + first).unwrap_or(0);
+    Some(first + second)
+}
+fn is_code_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+fn has_digit_and_letter(bytes: &[u8]) -> bool {
+    bytes.iter().any(u8::is_ascii_digit) && bytes.iter().any(u8::is_ascii_alphabetic)
+}
+/// Exclusive end offset of a bare or slash-encoded Google authorization code (`4/0...`) or
+/// refresh token (`1//0...`, each with `/` or `%2F`/`%2f` slashes) starting at `i`: at least 21
+/// bytes of `A-Z a-z 0-9 _ -` beginning with `0` and holding a letter, standing apart from
+/// identifier and base64 bytes on both sides.
+fn google_code_end(bytes: &[u8], i: usize) -> Option<usize> {
+    let before = |b: u8| is_code_byte(b) || b == b'+' || b == b'/';
+    let after = |b: u8| is_code_byte(b) || b"+/=".contains(&b);
+    if i > 0 && before(bytes[i - 1]) {
+        return None;
+    }
+    let sl = match bytes[i] {
+        b'4' => one_slash(bytes, i + 1)?,
+        b'1' => {
+            let s1 = one_slash(bytes, i + 1)?;
+            s1 + one_slash(bytes, i + 1 + s1)?
+        }
+        _ => return None,
+    };
+    let start = i + 1 + sl;
+    if bytes.get(start) != Some(&b'0') {
+        return None;
+    }
+    let n = bytes[start..]
+        .iter()
+        .take_while(|b| is_code_byte(**b))
+        .count();
+    let tok = &bytes[start..start + n];
+    (n >= 21 && has_digit_and_letter(tok) && bytes.get(start + n).is_none_or(|b| !after(*b)))
+        .then_some(start + n)
+}
+/// Strips trailing `=` or percent-encoded `%3D`/`%3d` padding bytes from a query value slice.
+fn strip_url_padding(mut s: &[u8]) -> &[u8] {
+    loop {
+        if let Some(rest) = s.strip_suffix(b"=") {
+            s = rest;
+        } else if s.len() >= 3
+            && s[s.len() - 3] == b'%'
+            && s[s.len() - 2] == b'3'
+            && (s[s.len() - 1] == b'D' || s[s.len() - 1] == b'd')
+        {
+            s = &s[..s.len() - 3];
+        } else {
+            return s;
+        }
+    }
+}
+/// Whether byte `i` lies inside an `http://` or `https://` token delimited by whitespace or URL
+/// framing characters.
+fn in_http_url(bytes: &[u8], i: usize) -> bool {
+    let mut start = i;
+    while start > 0 && !b" \t\r\n\"'<>()[],;".contains(&bytes[start - 1]) {
+        start -= 1;
+    }
+    let prefix = &bytes[start..i];
+    (prefix.len() >= 7 && prefix[..7].eq_ignore_ascii_case(b"http://"))
+        || (prefix.len() >= 8 && prefix[..8].eq_ignore_ascii_case(b"https://"))
+}
+/// Span `(start, end, priority, label)` of a `?code=` or `&code=` query parameter value at `i`.
+fn url_code_span(bytes: &[u8], i: usize) -> Option<(usize, usize, u8, &'static str)> {
+    let rest = bytes.get(i..)?;
+    if rest.len() < 6
+        || (rest[0] != b'?' && rest[0] != b'&')
+        || !rest[1..5].eq_ignore_ascii_case(b"code")
+        || rest[5] != b'='
+    {
+        return None;
+    }
+    let val_start = i + 6;
+    let mut end = val_start;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if is_code_byte(b) || b"/+=".contains(&b) {
+            end += 1;
+        } else if b == b'%'
+            && end + 2 < bytes.len()
+            && matches!(
+                (bytes[end + 1], bytes[end + 2].to_ascii_uppercase()),
+                (b'2', b'F' | b'B') | (b'3', b'D')
+            )
+        {
+            end += 3;
+        } else {
+            break;
+        }
+    }
+    if bytes
+        .get(end)
+        .is_some_and(|b| b.is_ascii() && !b"& \t\r\n#\"'>)],.;".contains(b))
+    {
+        return None;
+    }
+    let val = &bytes[val_start..end];
+    if val.first().is_some_and(u8::is_ascii_digit)
+        && let Some(sl) = slash_len(val, 1)
+    {
+        let core = strip_url_padding(&val[1 + sl..]);
+        if core.len() >= 21 && has_digit_and_letter(core) {
+            return Some((val_start, end, 4, "google sign-in code"));
+        }
+    }
+    if in_http_url(bytes, i) {
+        let core = strip_url_padding(val);
+        if core.len() >= 20 && has_digit_and_letter(core) {
+            return Some((val_start, end, 5, "sign-in code"));
+        }
+    }
+    None
+}
+/// Masks Google authorization codes (bare and in redirect URLs) and every secret shape recognised
+/// by `unit::scan` and `watch::record_scan`, replacing each span with `[removed: <kind>]` (R32).
+pub fn mask_secrets(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut found: Vec<(usize, usize, u8, &'static str)> = crate::unit::scan::spans(bytes)
+        .into_iter()
+        .map(|s| {
+            let (prio, label) = match s.form {
+                "private_key" => (0, "private key"),
+                "github_token" => (1, "github token"),
+                "model_key" => (2, "model key"),
+                "tailnet_key" => (3, "tailnet key"),
+                _ => (7, "secret value"),
+            };
+            (s.start, s.end, prio, label)
+        })
+        .collect();
+    for i in 0..bytes.len() {
+        if let Some(end) = google_code_end(bytes, i) {
+            found.push((i, end, 4, "google sign-in code"));
+        }
+        if let Some(span) = url_code_span(bytes, i) {
+            found.push(span);
+        }
+        if let Some(mut end) = crate::watch::record_scan::encoded_token_end(bytes, i) {
+            for _ in 0..2 {
+                if bytes.get(end) == Some(&b'=') {
+                    end += 1;
+                }
+            }
+            found.push((i, end, 6, "encoded token"));
+        }
+    }
+    if found.is_empty() {
+        return text.to_owned();
+    }
+    found.sort_by_key(|&(start, end, prio, _)| (start, prio, std::cmp::Reverse(end)));
+    let mut merged: Vec<(usize, usize, &'static str)> = Vec::with_capacity(found.len());
+    for (start, end, _, label) in found {
+        if let Some(last) = merged.last_mut()
+            && start < last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end, label));
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, label) in merged {
+        out.push_str(&text[cursor..start]);
+        out.push_str("[removed: ");
+        out.push_str(label);
+        out.push(']');
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+/// Masks secrets (R32), then keeps words within the bound whole; over it their first `CUT` bytes,
+/// cut back to a character boundary (R11).
 fn bound(text: String) -> (String, bool) {
+    let text = mask_secrets(&text);
     let json = serde_json::to_string(&text).map_or(usize::MAX, |j| j.len() - 2);
     if text.len() <= MAX_WORDS && json <= MAX_JSON {
         return (text, false);

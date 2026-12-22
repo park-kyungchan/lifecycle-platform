@@ -1141,14 +1141,10 @@ fn accepted(
             .iter()
             .max_by_key(closed)
             .ok_or_else(|| no(commit, "no_accepting_review"))?;
-        if commit == tip {
-            let report = field(review, "report")
-                .as_str()
-                .and_then(|p| s.read(p).ok());
-            let report = report.ok_or_else(|| no(commit, "report_missing"))?;
-            if field(review, "report_sha256").as_str() != Some(digest(&report).as_str()) {
-                return Err(no(commit, "report_differs"));
-            }
+        if commit == tip
+            && let Err(why) = crate::review::report_matches(s, review)
+        {
+            return Err(no(commit, why));
         }
         if kind == crate::accept::Tree::MachineMerge
             && checked_merge(s, c, repository, commit)?.is_none()

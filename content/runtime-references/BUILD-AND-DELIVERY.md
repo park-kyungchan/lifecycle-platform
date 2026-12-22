@@ -14,10 +14,9 @@ Each step proves only itself: a merged commit is not installed yet, and a sessio
 
 ## Changing these instructions
 
-Edit `content/` in a worktree, never the installed files in `/root/.agents/`. Then write the list of checksums again and run the check of the text:
+Edit `content/` in a worktree, never the installed files in `/root/.agents/`. Then run the check of the text:
 
 ```bash
-(cd content && find . -type f ! -name SHA256SUMS ! -name README.md | sed 's|^\./||' | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
 python3 -I -B ci/check-content.py
 ```
 
