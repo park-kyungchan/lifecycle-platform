@@ -845,6 +845,7 @@ fn pc_line(file: &'static str, line: &str) -> Option<PcReading> {
         Some("pc") if !door => "pc",
         Some("local") if !door => "local",
         Some("cloud") if !door => "cloud",
+        Some("not_run") if !door => "not_run",
         _ => "-",
     };
     Some(PcReading {
