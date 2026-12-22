@@ -1,29 +1,28 @@
 #!/usr/bin/env bash
-# Back up the Ontology store with `ont backup` and copy each new backup, encrypted, to an rclone remote
-# (deploy/README.md, "The store's backup"). No argument. Settings: the JSON file named by AP_BACKUP_CONFIG
-# (default /etc/agent-platform/backup.json; a missing default file means the defaults and no remote; a missing
-# non-default AP_BACKUP_CONFIG is refused with exit 2):
+# Back up the Ontology store with `ont backup` (or `ap-pg dump-hot` for PostgreSQL) and copy each new backup,
+# encrypted, to an rclone remote (deploy/README.md, "The store's backup"). Remote backups are append-only: this script
+# never deletes remote files. No argument except optional `--verify-restore`. Settings: the JSON file named by
+# AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json; a missing default file means the defaults and no remote;
+# a missing non-default AP_BACKUP_CONFIG is refused with exit 2):
 #   store     the store's path        (default /var/lib/ontology-platform/ont/v2)
 #   state     a directory             (default /var/lib/agent-platform/backup): lock, last.json
 #   remote    an rclone path such as name:dir/sub, or absent
-#   keep      files that stay on the remote per domain (or total for legacy single-file), 1 to 60 (default 14)
-#   keep_daily besides those, the newest file of each of the newest `keep_daily` UTC days that hold one stays,
-#             per domain, 0 to 400 (default 0: none)
 #   recipient an absolute path of a file that holds exactly one OpenPGP public key (binary or armored); required
 #             for a remote: only the backup encrypted with `gpg` to that key leaves the host, never the plain
 #             backup; no private key or passphrase is read, made or kept here
-# The name on the remote: `<domain>-<YYYYMMDDTHHMMSSZ>-<12 hex of the plain backup's sha256>.sqlite.gpg` for SQL-core
-# multi-domain backups (pruned per domain, newest `keep` each and the newest of each of `keep_daily` days), or `<YYYYMMDDTHHMMSSZ>-<12 hex>.sqlite.gpg` for a
-# legacy single-file backup (pruning keeps newest `keep` of `.sqlite.gpg` and `.sqlite` together). No other name is deleted.
+# Legacy `keep` and `keep_daily` settings are ignored when present so existing settings files keep working.
+# The name on the remote is `<domain>-<YYYYMMDDTHHMMSSZ>-<12 hex of the plain backup's sha256>.sqlite.gpg` for
+# SQL-core multi-domain backups, `pg-hot-<YYYYMMDDTHHMMSSZ>-<12 hex>.dump.gpg` for PostgreSQL hot dumps, or
+# `<YYYYMMDDTHHMMSSZ>-<12 hex>.sqlite.gpg` for a legacy single-file backup.
 # Exit 0: backup made, remote step copied, unchanged or none (also `backup: busy`). 3: backup made, a remote step
-# failed (code recipient_missing, encrypt_failed, remote_copy_failed, remote_list_failed, remote_verify_failed,
-# remote_prune_failed). remote_verify_failed: after the copies one listing (rclone lsf, hash MD5, size, path) must show
-# each new name with the size and MD5 of the local encrypted file; only then is an older file deleted.
-# 4: the backup failed. 2: the settings are refused (before the lock; nothing is run, no record written).
+# failed (code recipient_missing, encrypt_failed, remote_copy_failed, remote_list_failed, remote_verify_failed).
+# remote_verify_failed: after the copies one listing (rclone lsf, hash MD5, size, path) must show each new name with
+# the size and MD5 of the local encrypted file. 4: the backup failed. 2: the settings are refused (before the lock;
+# nothing is run, no record written).
 # One line on stdout: `backup: <code or ok> <backup path or ->`. The output of gpg is discarded. The standard error of
 # rclone goes to a file of the run's working directory (removed at the end) and is only matched against fixed patterns:
-# when copyto, the listing or deletefile fails, last.json gains `remote_detail` {"step": copyto|lsf|deletefile,
-# "exit": rclone's status, "class": auth|quota|not_found|rate_limit|network|other}; the member is absent otherwise.
+# when copyto or the listing fails, last.json gains `remote_detail` {"step": copyto|lsf, "exit": rclone's status,
+# "class": auth|quota|not_found|rate_limit|network|other}; the member is absent otherwise.
 # No credential or configuration text can reach an output or the record.
 set -euo pipefail
 
@@ -45,8 +44,6 @@ pass_list=""
 pass_list_code=""
 pass_verify=""
 pass_verify_code=""
-pass_prune=""
-pass_prune_code=""
 pass_finish=""
 pass_finish_code=""
 detail_step=""
@@ -54,7 +51,6 @@ detail_exit=""
 detail_class=""
 remote=""
 verify_restore=0
-ACADEMY_REMOTE_PRUNE_GATE_EPOCH=1797836220
 service_name=${AP_BACKUP_SERVICE:-ont-backup.service}
 
 _pass_clean() {
@@ -82,7 +78,7 @@ emit_pass() {
     line=$(python3 -I -c '
 import json, sys
 (inv, rc_s, svc_name, cfg_r, cfg_c, lock_r, lock_c, bkp_r, bkp_c, ret_r, ret_c,
- enc_r, enc_c, copy_r, copy_c, list_r, list_c, ver_r, ver_c, prn_r, prn_c,
+ enc_r, enc_c, copy_r, copy_c, list_r, list_c, ver_r, ver_c,
  fin_r, fin_c, dstep, dexit, dclass) = sys.argv[1:]
 MAX_BYTES = 32768
 MAX_LINE = MAX_BYTES - 1  # reserve 1 byte for trailing newline
@@ -113,7 +109,6 @@ add("remote_encrypt", enc_r, enc_c)
 add("remote_copy", copy_r, copy_c, rdetail if dstep == "copyto" else "")
 add("remote_list", list_r, list_c, rdetail if dstep == "lsf" else "")
 add("remote_verify", ver_r, ver_c)
-add("remote_prune", prn_r, prn_c, rdetail if dstep == "deletefile" else "")
 add("finish", fin_r, fin_c)
 rc = int(rc_s) if rc_s.isdigit() else 1
 if rc != 0 and not any(m["member_result"] == "failed" for m in members):
@@ -142,7 +137,6 @@ sys.stdout.write(line)
   "$pass_copy" "$pass_copy_code" \
   "$pass_list" "$pass_list_code" \
   "$pass_verify" "$pass_verify_code" \
-  "$pass_prune" "$pass_prune_code" \
   "$pass_finish" "$pass_finish_code" \
   "$detail_step" "$detail_exit" "$detail_class" 2>/dev/null) || line=""
   fi
@@ -178,7 +172,6 @@ sys.stdout.write(line)
   _add_fb remote_copy "$pass_copy" "$pass_copy_code" "$( [ "$detail_step" = copyto ] && printf '%s' "$rdetail" || true )"
   _add_fb remote_list "$pass_list" "$pass_list_code" "$( [ "$detail_step" = lsf ] && printf '%s' "$rdetail" || true )"
   _add_fb remote_verify "$pass_verify" "$pass_verify_code"
-  _add_fb remote_prune "$pass_prune" "$pass_prune_code" "$( [ "$detail_step" = deletefile ] && printf '%s' "$rdetail" || true )"
   _add_fb finish "$pass_finish" "$pass_finish_code"
   if [ "$rc" -ne 0 ] && [ "$any_failed" -eq 0 ]; then
     _add_fb exit failed "exit_${rc}"
@@ -207,7 +200,7 @@ if [ "$cfg" != "$default_cfg" ] && [ ! -e "$cfg" ]; then
   echo "refuse: AP_BACKUP_CONFIG does not exist" >&2
   exit 2
 fi
-# The settings, validated, one per line: store, state, remote (empty: none), keep, keep_daily, recipient (empty: none).
+# The settings, validated, one per line: store, state, remote (empty: none), recipient (empty: none).
 mapfile -t cfgv < <(python3 -I -c '
 import json, os, re, sys
 p, default_p = sys.argv[1], sys.argv[2]
@@ -225,15 +218,11 @@ store = text("store", "/var/lib/ontology-platform/ont/v2")
 state = text("state", "/var/lib/agent-platform/backup")
 remote = d.get("remote") or ""
 assert isinstance(remote, str) and (remote == "" or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*", remote) and ".." not in remote), "remote"
-keep = d.get("keep", 14)
-assert type(keep) is int and 1 <= keep <= 60, "keep"
-keep_daily = d.get("keep_daily", 0)
-assert type(keep_daily) is int and 0 <= keep_daily <= 400, "keep_daily"
 recipient = text("recipient", "/") if "recipient" in d else ""
-print(store, state, remote, keep, keep_daily, recipient, sep="\n")
+print(store, state, remote, recipient, sep="\n")
 ' "$cfg" "$default_cfg" 2> /dev/null) || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
-[ "${#cfgv[@]}" -eq 6 ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
-store=${cfgv[0]}; state=${cfgv[1]}; remote=${cfgv[2]}; keep=${cfgv[3]}; keep_daily=${cfgv[4]}; recipient=${cfgv[5]}
+[ "${#cfgv[@]}" -eq 4 ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: the settings file is not valid" >&2; exit 2; }
+store=${cfgv[0]}; state=${cfgv[1]}; remote=${cfgv[2]}; recipient=${cfgv[3]}
 [ -n "$store" ] && [ -n "$state" ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: a path setting is empty" >&2; exit 2; }
 # Parse `<store>/backend.json` using the `engine/crates/ont/src/backend.rs` R36-R37 contract.
 store_backend=$(python3 -I -c '
@@ -345,29 +334,8 @@ rm -rf -- "$state"/.last.json.* "$state"/.enc.* "$state"/.tier1.*   # files a ki
 
 now() { date -u "$1"; }
 
-# prune_names <keep> <keep_daily> <new name>: reads candidate names on stdin (sorted, oldest first) and prints the
-# ones to delete, oldest first: all but the newest `keep`, the newest name of each of the newest `keep_daily` UTC days
-# (the YYYYMMDD of the name) and the new name. The new name is the newest whatever its stamp: the clock may have
-# stepped back since an earlier run, whose name then sorts after it.
-prune_names() {
-  python3 -I -c '
-import re, sys
-keep, daily, new = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
-listed = [n for n in sys.stdin.read().split("\n") if n]
-names = [n for n in listed if n != new] + [new]
-stay = set(names[-keep:]) | {new}
-newest = {}
-for n in names:
-    newest[re.search(r"([0-9]{8})T[0-9]{6}Z-", n).group(1)] = n
-for day in (sorted(newest)[-daily:] if daily else []):
-    stay.add(newest[day])
-for n in listed:
-    if n not in stay:
-        print(n)
-' "$1" "$2" "$3"
-}
 at=$(now +%Y-%m-%dT%H:%M:%SZ)
-backup=""; sha=""; bytes=""; retention=null; remote_state=none; remote_name=""; rsha=""; code=""; deleted=()
+backup=""; sha=""; bytes=""; retention=null; remote_state=none; remote_name=""; rsha=""; code=""
 detail_step=""; detail_exit=""; detail_class=""
 
 # finish <exit status>: remove the working files, write last.json by a rename of a temporary file, print the line, exit.
@@ -378,14 +346,14 @@ finish() {
   tmp=$(mktemp "$state/.last.json.XXXXXX")
   python3 -I -c '
 import json, sys
-at, store, backup, sha, bytes_, retention, remote, name, rsha, code, dstep, dexit, dclass, *deleted = sys.argv[1:]
+at, store, backup, sha, bytes_, retention, remote, name, rsha, code, dstep, dexit, dclass = sys.argv[1:]
 rec = {"at": at, "store": store, "backup": backup or None, "sha256": sha or None,
   "bytes": int(bytes_) if bytes_ else None, "retention_failure": json.loads(retention), "remote": remote,
-  "remote_name": name or None, "recipient_sha256": rsha or None, "deleted": deleted, "code": code or None}
+  "remote_name": name or None, "recipient_sha256": rsha or None, "deleted": [], "code": code or None}
 if dstep:
     rec["remote_detail"] = {"step": dstep, "exit": int(dexit), "class": dclass}
 print(json.dumps(rec, indent=1))
-' "$at" "$store" "$backup" "$sha" "$bytes" "$retention" "$remote_state" "$remote_name" "$rsha" "$code" "$detail_step" "$detail_exit" "$detail_class" "${deleted[@]}" > "$tmp"
+' "$at" "$store" "$backup" "$sha" "$bytes" "$retention" "$remote_state" "$remote_name" "$rsha" "$code" "$detail_step" "$detail_exit" "$detail_class" > "$tmp"
   chmod 0644 "$tmp"
   mv -f -- "$tmp" "$state/last.json"
   pass_finish=ok; pass_finish_code=ok
@@ -729,17 +697,6 @@ copy_one() {
   if [ "$rc" -ne 0 ]; then pass_copy=failed; pass_copy_code=remote_copy_failed; step_failed copyto "$rc"; code=remote_copy_failed; finish 3; fi
 }
 
-# delete_one <name>: deletefile; a failure ends the run as remote_prune_failed.
-delete_one() {
-  local rc=0
-  rclone deletefile "$base$1" > /dev/null 2> "$work/rclone.err" || rc=$?
-  if [ "$rc" -ne 0 ]; then pass_prune=failed; pass_prune_code=remote_prune_failed; remote_state=failed; step_failed deletefile "$rc"; code=remote_prune_failed; finish 3; fi
-  deleted+=("$1")
-}
-
-# candidates <regex>: the path field of the listing that matches, sorted, oldest first.
-candidates() { sed -n 's/^[^;]*;[^;]*;//p' <<< "$listing" | grep -E "$1" | LC_ALL=C sort || true; }
-
 stamp=$(now +%Y%m%dT%H%M%SZ)
 base=$remote; case "$base" in *:|*/) ;; *) base=$base/ ;; esac
 
@@ -765,26 +722,6 @@ if [ "$mode" = sql ]; then
   pass_verify=ok; pass_verify_code=ok
   remote_state=copied
   remote_name=$(IFS=,; printf '%s' "${remote_names[*]}")
-  os_epoch=$(date -u +%s)
-  all_gated=1
-  for (( i = 0; i < ${#domains[@]}; i++ )); do
-    domain=${domains[i]}; name=${remote_names[i]}
-    if [[ "$domain" == academy* ]] && [ "$os_epoch" -lt "$ACADEMY_REMOTE_PRUNE_GATE_EPOCH" ]; then
-      continue
-    fi
-    all_gated=0
-    mapfile -t old < <(candidates "^${domain}-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$")
-    mapfile -t gone < <(printf '%s\n' "${old[@]}" | prune_names "$keep" "$keep_daily" "$name")
-    for g in "${gone[@]}"; do
-      [ -n "$g" ] || continue
-      delete_one "$g"
-    done
-  done
-  if [ "$all_gated" -eq 1 ] && [ "${#domains[@]}" -gt 0 ]; then
-    pass_prune=skipped; pass_prune_code=pre_gate_blocked
-  else
-    pass_prune=ok; pass_prune_code=ok
-  fi
 elif [ "$mode" = pg ]; then
   enc=$work/backup.gpg
   encrypt_one "$backup" "$enc" || { pass_encrypt=failed; pass_encrypt_code=encrypt_failed; code=encrypt_failed; finish 3; }
@@ -797,14 +734,6 @@ elif [ "$mode" = pg ]; then
   verify_listing "$name" "$enc_size" "$enc_md5" || { pass_verify=failed; pass_verify_code=remote_verify_failed; code=remote_verify_failed; finish 3; }
   pass_verify=ok; pass_verify_code=ok
   remote_state=copied; remote_name=$name
-  # Keep legacy .sqlite(.gpg) untouched; prune only pg-hot-*.dump.gpg with the same keep / keep_daily rules.
-  mapfile -t old < <(candidates '^pg-hot-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.dump\.gpg$')
-  mapfile -t gone < <(printf '%s\n' "${old[@]}" | prune_names "$keep" "$keep_daily" "$name")
-  for g in "${gone[@]}"; do
-    [ -n "$g" ] || continue
-    delete_one "$g"
-  done
-  pass_prune=ok; pass_prune_code=ok
 else
   enc=$work/backup.gpg
   encrypt_one "$backup" "$enc" || { pass_encrypt=failed; pass_encrypt_code=encrypt_failed; code=encrypt_failed; finish 3; }
@@ -817,14 +746,5 @@ else
   verify_listing "$name" "$enc_size" "$enc_md5" || { pass_verify=failed; pass_verify_code=remote_verify_failed; code=remote_verify_failed; finish 3; }
   pass_verify=ok; pass_verify_code=ok
   remote_state=copied; remote_name=$name
-  # Only names of the two forms this script writes or wrote are candidates; the newest `keep` and the daily ones stay;
-  # the new file never goes.
-  mapfile -t old < <(candidates '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')
-  mapfile -t gone < <(printf '%s\n' "${old[@]}" | prune_names "$keep" "$keep_daily" "$name")
-  for g in "${gone[@]}"; do
-    [ -n "$g" ] || continue
-    delete_one "$g"
-  done
-  pass_prune=ok; pass_prune_code=ok
 fi
 finish 0
