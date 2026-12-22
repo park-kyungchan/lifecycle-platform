@@ -775,6 +775,24 @@ class LeadSuite(unittest.TestCase):
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True)
             self.assertEqual((bad.returncode, err_code(bad)), (2, "usage"), extra)
 
+    def test_l2b_batch_vertex_without_sha256sums_skips_readme_and_keeps_space_paths(self):
+        w = self.w
+        (w.instr / "README.md").write_text("Repo doc not installed.\n")
+        (w.instr / "runtime-references").mkdir(exist_ok=True)
+        (w.instr / "runtime-references" / "note with space.md").write_text("Space guidance.\n")
+        out = w.t / "bv_nosums"
+        done = subprocess.run([str(w.run_path), "--batch-vertex", "--cache-base", "--dry-run",
+                               "--cases", str(w.cases), "--instructions", str(w.instr),
+                               "--out", str(out)],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        res = json.loads(done.stdout)
+        self.assertEqual(res["content_digest_source"], "tree_digest")
+        req = json.loads((out / "requests.jsonl").read_text().splitlines()[0])
+        sys_text = req["request"]["systemInstruction"]["parts"][0]["text"]
+        self.assertIn("=== runtime-references/note with space.md ===\nSpace guidance.\n", sys_text)
+        self.assertNotIn("Repo doc not installed.", sys_text)
+
     def test_l1b_a_prefix_of_an_allowed_root_is_outside(self):
         w = World(("c-one",))
         stream = ["cat @ROOT@/task/STATE.md", "cat /dev/null"]

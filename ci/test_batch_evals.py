@@ -463,6 +463,34 @@ class Builds(Case):
         gone.git("commit", "-q", "-m", "x")
         self.assertEqual(self.build(clone=gone, code=2), {"status": "repo_unreadable"})
 
+    def test_commit_without_sha256sums_computes_identical_manifest_from_git_tree(self):
+        files = {**CONTENT, "runtime-references/note with space.md": "Space note\n"}
+        with_sums = Repo(self.path("with-sums"), files)
+        (with_sums.root / "content" / "README.md").write_text("Repository documentation only.\n")
+        with_sums.git("add", "-A")
+        with_sums.git("commit", "-q", "-m", "readme")
+        with_sums.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+        no_sums = Repo(self.path("no-sums"), files)
+        (no_sums.root / "content" / "README.md").write_text("Repository documentation only.\n")
+        (no_sums.root / "content" / "SHA256SUMS").unlink()
+        no_sums.git("add", "-A")
+        no_sums.git("commit", "-q", "-m", "drop sums")
+        no_sums.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        # Dirty working tree must never enter the manifest computed from Git's tree.
+        (no_sums.root / "content" / "AGENTS.md").write_text("dirty checkout\n")
+        (no_sums.root / "content" / "runtime-references" / "untracked.md").write_text("untracked\n")
+
+        _, items_a, reqs_a, _ = self.build(clone=with_sums)
+        _, items_b, reqs_b, _ = self.build(clone=no_sums)
+        self.assertEqual(items_a["instructions"]["sums"], items_b["instructions"]["sums"])
+        self.assertEqual(reqs_a, reqs_b)
+        sys_text = reqs_b[0]["params"]["system"][0]["text"]
+        self.assertIn("=== runtime-references/note with space.md ===\nSpace note\n", sys_text)
+        self.assertNotIn("Repository documentation only.", sys_text)
+        self.assertNotIn("dirty checkout", sys_text)
+        self.assertNotIn("untracked", sys_text)
+
     def test_settled_results_are_not_requested_again(self):
         v, items, reqs, out = self.build()
         keys = [i["key"] for i in items["items"]]

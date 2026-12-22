@@ -236,9 +236,38 @@ CLONE=$W/state/origin
 call() { RC=$( (setsid -w "$AP" deliver < "$W/$1.json" > "$W/out.json" 2> "$W/err"; echo $?) 2> /dev/null); }
 member() { python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); v = eval(sys.argv[2], {"r": r}); print("null" if v is None else v)' "$W/out.json" "$1"; }
 # The commit the pair is at: the one `ap --version` names, when the tree passes its manifest.
+manifest_of() {
+  local c=$1 out=$2
+  if git -C "$O" show "$c:content/SHA256SUMS" > "$out" 2>/dev/null; then return 0; fi
+  python3 -I -B - "$O" "$c" "$out" <<'PY'
+import hashlib, subprocess, sys
+repo, commit, out = sys.argv[1:4]
+ls = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-z", commit, "content/"], capture_output=True)
+if ls.returncode != 0:
+    sys.exit(1)
+entries = []
+for raw in ls.stdout.split(b"\0"):
+    if not raw:
+        continue
+    meta, full = raw.decode("utf-8").split("\t", 1)
+    mode, kind, oid = meta.split(" ")
+    rel = full[len("content/"):]
+    if kind != "blob" or mode not in ("100644", "100755") or rel.rsplit("/", 1)[-1] in ("SHA256SUMS", "README.md"):
+        continue
+    entries.append((rel, oid))
+if not entries:
+    sys.exit(1)
+entries.sort()
+lines = []
+for rel, oid in entries:
+    b = subprocess.run(["git", "-C", repo, "cat-file", "blob", oid], capture_output=True, check=True).stdout
+    lines.append(f"{hashlib.sha256(b).hexdigest()}  {rel}\n")
+open(out, "w", encoding="utf-8").write("".join(lines))
+PY
+}
 pair() {
   local c; c=$("$AP_INSTALL_DIR/ap" --version 2>/dev/null | awk '{print $3}') || true
-  if [ -n "$c" ] && git -C "$O" show "$c:content/SHA256SUMS" > "$W/sums" 2>/dev/null &&
+  if [ -n "$c" ] && manifest_of "$c" "$W/sums" &&
      (cd "$AP_CONTENT_DST" && sha256sum -c --quiet "$W/sums" > /dev/null 2>&1); then echo "$c"; else echo neither; fi
 }
 line() { echo "walk pass=$1 k=$2 pair=$3 outcome=$4"; }

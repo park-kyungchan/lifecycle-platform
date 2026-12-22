@@ -177,7 +177,7 @@ struct Call<'a> {
     lock: Option<HostLock>,
     /// `AP_UNIT_DIR`: the host's directory of unit files (`specs/ap/deliver.md` R48).
     units: String,
-    /// `content/SHA256SUMS` of each commit read so far: a commit's file never changes.
+    /// The content manifest of each commit read so far: a commit's manifest never changes.
     sums: RefCell<HashMap<String, String>>,
     /// The engine installer's two directories, `ONT_INSTALL_BIN_DIR` and `ONT_INSTALL_STATE_DIR`, read
     /// with its own defaults on every call (R37).
@@ -591,14 +591,63 @@ fn version(s: &mut impl System, c: &Call) -> Option<String> {
     let words: Vec<&str> = out.lines().next()?.split_whitespace().collect();
     (words.len() == 3 && words[0] == "ap" && hex40(words[2])).then(|| words[2].to_owned())
 }
-/// `content/SHA256SUMS` of `commit`, read from the clone; a failed read is read again next time.
+/// The content manifest of `commit`: `content/SHA256SUMS` when the commit holds it, else the same
+/// sorted `<sha256>  <path>\n` lines computed from the commit's Git tree of `content/` (never the
+/// working checkout), with the rule of `ci/check-content.py`. A failed read is read again next time.
 fn manifest(s: &mut impl System, c: &Call, commit: &str) -> Option<String> {
     if let Some(m) = c.sums.borrow().get(commit) {
         return Some(m.clone());
     }
-    let m = git(s, c, &["show", &format!("{commit}:content/SHA256SUMS")])?;
+    let m = git(s, c, &["show", &format!("{commit}:content/SHA256SUMS")])
+        .or_else(|| manifest_from_tree(s, c, commit))?;
     c.sums.borrow_mut().insert(commit.into(), m.clone());
     Some(m)
+}
+/// Compute the content manifest of `commit` from its Git tree when `content/SHA256SUMS` is absent.
+fn manifest_from_tree(s: &mut impl System, c: &Call, commit: &str) -> Option<String> {
+    let listed = git_bytes(s, c, &["ls-tree", "-r", "-z", commit, "content/"])?;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for raw in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let line = std::str::from_utf8(raw).ok()?;
+        let (meta, full) = line.split_once('\t')?;
+        let parts: Vec<&str> = meta.split(' ').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let (mode, kind) = (parts[0], parts[1]);
+        let rel = full.strip_prefix("content/")?;
+        // If `content/SHA256SUMS` exists in the commit's tree, `git show` failed on a present file.
+        if rel == "SHA256SUMS" {
+            return None;
+        }
+        if kind != "blob" || (mode != "100644" && mode != "100755") {
+            return None;
+        }
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.bytes().any(|b| b < 32)
+            || rel
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return None;
+        }
+        let base = rel.rsplit('/').next().unwrap_or(rel);
+        if base == "SHA256SUMS" || base == "README.md" {
+            continue;
+        }
+        entries.push((rel.to_owned(), full.to_owned()));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::new();
+    for (rel, full) in entries {
+        let bytes = git_bytes(s, c, &["show", &format!("{commit}:{full}")])?;
+        out.push_str(&format!("{}  {rel}\n", digest(&bytes)));
+    }
+    Some(out)
 }
 /// Whether `digest_of(path)` is the digest of every line of the manifest of `commit` (at least one).
 fn passes<S: System>(
@@ -619,7 +668,7 @@ fn passes<S: System>(
             _ => false,
         })
 }
-/// Whether the content tree passes `content/SHA256SUMS` of `commit`, read from the clone.
+/// Whether the content tree passes the content manifest of `commit`, read from the clone.
 fn tree_at(s: &mut impl System, c: &Call, commit: &str) -> bool {
     let dst = c.dst.clone();
     passes(s, c, commit, |s, p| {
@@ -9945,5 +9994,92 @@ mod pg_ddl_tests {
         assert!(take(path).is_some());
         drop(copy);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn r15_real_git_manifest_matches_with_or_without_sha256sums_and_handles_spaces() {
+        use std::process::Command;
+        let root = std::env::temp_dir().join(format!("ap-manifest-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let dst = root.join("agents");
+        std::fs::create_dir_all(repo.join("content/runtime-references")).unwrap();
+        std::fs::create_dir_all(repo.join("content/skills/a")).unwrap();
+        std::fs::create_dir_all(dst.join("runtime-references")).unwrap();
+        std::fs::create_dir_all(dst.join("skills/a")).unwrap();
+
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(["-C", repo.to_str().unwrap()])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        git(&["init", "-q"]);
+        let files = [
+            ("AGENTS.md", b"# Agents\n" as &[u8]),
+            ("runtime-references/note with space.md", b"space body\n"),
+            ("skills/a/SKILL.md", b"skill body\n"),
+        ];
+        std::fs::write(repo.join("content/README.md"), b"repo doc\n").unwrap();
+        let mut sums = String::new();
+        for (rel, bytes) in files {
+            std::fs::write(repo.join("content").join(rel), bytes).unwrap();
+            std::fs::write(dst.join(rel), bytes).unwrap();
+            sums.push_str(&format!("{}  {rel}\n", digest(bytes)));
+        }
+        std::fs::write(repo.join("content/SHA256SUMS"), &sums).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "with sums"]);
+        let c_with = git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        std::fs::remove_file(repo.join("content/SHA256SUMS")).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "without sums"]);
+        let c_without = git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        // Dirty checkout must never affect the tree-computed manifest.
+        std::fs::write(repo.join("content/AGENTS.md"), b"dirty working tree\n").unwrap();
+        std::fs::write(
+            repo.join("content/runtime-references/untracked.md"),
+            b"untracked\n",
+        )
+        .unwrap();
+
+        let r = json!({});
+        let mut call = fake_call(&r);
+        call.clone = repo.to_str().unwrap().to_owned();
+        call.dst = dst.to_str().unwrap().to_owned();
+
+        let mut host = crate::host::Host;
+        let m_with = manifest(&mut host, &call, &c_with).unwrap();
+        let m_without = manifest(&mut host, &call, &c_without).unwrap();
+        assert_eq!(m_with, sums);
+        assert_eq!(m_without, m_with);
+        assert!(tree_at(&mut host, &call, &c_with));
+        assert!(tree_at(&mut host, &call, &c_without));
+
+        // Drifted installed file is detected.
+        std::fs::write(
+            dst.join("runtime-references/note with space.md"),
+            b"drifted\n",
+        )
+        .unwrap();
+        assert!(!tree_at(&mut host, &call, &c_without));
+
+        // Missing installed file is detected.
+        std::fs::remove_file(dst.join("runtime-references/note with space.md")).unwrap();
+        assert!(!tree_at(&mut host, &call, &c_without));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

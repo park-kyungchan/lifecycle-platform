@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Source check for content/: the shared instructions every coding CLI loads.
 
-Fails the build when (1) SHA256SUMS and the files disagree, (2) always-loaded text
+Fails the build when (1) SHA256SUMS (when present) and the files disagree, (2) always-loaded text
 (AGENTS.md, skill frontmatter) carries a value that changes over time, (3) an owned file
 names a model (the Lead's page form, which names the reviewers' models, alone excepted), (4) a file that content/ routes a reader to does not exist, (5) a path
 is elided or points into a main checkout's files, (6) on a host that has the corpus of
@@ -51,19 +51,21 @@ def fail(code, path, detail, where="content/"):
     errors.append(f"{code}@{where}{path}: {detail}")
 
 
-listed = {}
-for line in (ROOT / "SHA256SUMS").read_text().splitlines():
-    digest, name = line.split("  ", 1)
-    listed[name] = digest
 owned = sorted(str(p.relative_to(ROOT)) for p in ROOT.rglob("*") if p.is_file() and p.name not in ("SHA256SUMS", "README.md"))
-for name in owned:
-    if name not in listed:
-        fail("file_not_in_sha256sums", name, "add it to SHA256SUMS")
-    elif hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != listed[name]:
-        fail("sha256_mismatch", name, "regenerate SHA256SUMS")
-for name in listed:
-    if name not in owned:
-        fail("sha256sums_names_missing_file", name, "remove the line or restore the file")
+sums_file = ROOT / "SHA256SUMS"
+if sums_file.exists():
+    listed = {}
+    for line in sums_file.read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        listed[name] = digest
+    for name in owned:
+        if name not in listed:
+            fail("file_not_in_sha256sums", name, "add it to SHA256SUMS")
+        elif hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != listed[name]:
+            fail("sha256_mismatch", name, "regenerate SHA256SUMS")
+    for name in listed:
+        if name not in owned:
+            fail("sha256sums_names_missing_file", name, "remove the line or restore the file")
 
 texts = {name: (ROOT / name).read_text(encoding="utf-8") for name in owned if name.endswith((".md", ".json"))}
 # A file name of the corpus of design sources is a citation, not a model assignment.

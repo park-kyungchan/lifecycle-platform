@@ -61,6 +61,13 @@ class Scratch:
         for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "fixture"]):
             subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, env=env)
 
+    def refresh_sum(self, root, name):
+        sums = root / "content/SHA256SUMS"
+        if not sums.exists():
+            return
+        digest = hashlib.sha256((root / "content" / name).read_bytes()).hexdigest()
+        sums.write_text("".join(f"{digest}  {name}\n" if l.endswith("  " + name) else l + "\n" for l in sums.read_text().splitlines()))
+
     def append(self, root, line):
         """Append one line to a file of content/ and return its line number there."""
         path = root / "content" / TARGET
@@ -68,9 +75,7 @@ class Scratch:
         if not text.endswith("\n"):
             text += "\n"
         path.write_text(text + line + "\n", encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {TARGET}\n" if l.endswith("  " + TARGET) else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, TARGET)
         return text.count("\n") + 1
 
 
@@ -157,9 +162,7 @@ class VolatileFacts(Scratch, unittest.TestCase):
         path = root / "content" / name
         text = path.read_text(encoding="utf-8")
         path.write_text(text + ("" if text.endswith("\n") else "\n") + line + "\n", encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {name}\n" if l.endswith("  " + name) else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, name)
         return text.count("\n") + 1
 
     def set_waivers(self, root, waivers=None):
@@ -441,9 +444,7 @@ class ModelNames(Scratch, unittest.TestCase):
         path = root / "content" / name
         text = path.read_text(encoding="utf-8")
         path.write_text(text + ("" if text.endswith("\n") else "\n") + line + "\n", encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {name}\n" if l.endswith("  " + name) else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, name)
 
     def test_a_model_name_in_the_page_form_passes(self):
         root = self.fixture()
@@ -482,9 +483,7 @@ class LeadExecutionMode(Scratch, unittest.TestCase):
         start = text.index("### Execution mode\n")
         end = text.index("\n## 3. ", start)
         path.write_text(text[:start] + change(text[start:end]) + text[end:], encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {self.SKILL}\n" if l.endswith("  " + self.SKILL) else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, self.SKILL)
 
     def test_the_skill_holds_every_word(self):
         section = (REPO / "content" / self.SKILL).read_text(encoding="utf-8").split("### Execution mode\n", 1)[1].split("\n## ", 1)[0]
@@ -508,9 +507,7 @@ class LeadExecutionMode(Scratch, unittest.TestCase):
         path = root / "content" / self.SKILL
         text = path.read_text(encoding="utf-8").replace("### Design mode\n", "### Design mode\n\nRead the store by `ont render`.\n", 1)
         path.write_text(text, encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {self.SKILL}\n" if l.endswith("  " + self.SKILL) else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, self.SKILL)
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
         self.assertIn("lacks 'ont render'", out)
@@ -535,9 +532,7 @@ class PathsAndDesignRoutes(Scratch, unittest.TestCase):
         path = root / "content" / self.ROUTES
         head = path.read_text(encoding="utf-8").split("\n## 4. ", 1)[0]
         path.write_text(head + "\n## 4. Local copies of the design sources\n\n" + body, encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {self.ROUTES}\n" if l.endswith("  " + self.ROUTES) else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, self.ROUTES)
 
     def add_route(self, root, row):
         self.write_section(root, self.NAMES_THE_TABLE + "\n| Question | Start | Also |\n| --- | --- | --- |\n" + row + "\n")
@@ -665,9 +660,7 @@ class PathsAndDesignRoutes(Scratch, unittest.TestCase):
         root = self.fixture()
         path = root / "content" / self.ROUTES
         path.write_text(path.read_text(encoding="utf-8").replace("\n## 4. ", "\n## 9. "), encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {self.ROUTES}\n" if l.endswith("  " + self.ROUTES) else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, self.ROUTES)
         code, out = run_check(root, self.corpus(root))
         self.assertEqual(code, 1, out)
         self.assertIn("design_routes_section_missing@content/runtime-references/OFFICIAL-DOCS.md", out)
@@ -678,9 +671,7 @@ class AgentsFile(Scratch, unittest.TestCase):
     def write(self, root, text):
         path = root / "content/AGENTS.md"
         path.write_text(text, encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  AGENTS.md\n" if l.endswith("  AGENTS.md") else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, "AGENTS.md")
 
     def append_lines(self, root, *lines):
         """Append lines to AGENTS.md and return the line number of each."""
@@ -754,9 +745,7 @@ class OntologyUseSchemaLists(Scratch, unittest.TestCase):
     def write_doc(self, root, text):
         path = root / "content" / self.DOC
         path.write_text(text, encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {self.DOC}\n" if l.endswith("  " + self.DOC) else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, self.DOC)
 
     def test_a_function_or_view_added_to_the_schema_fails(self):
         root = self.fixture()
@@ -825,13 +814,48 @@ class ReportWidth(Scratch, unittest.TestCase):
         root = self.fixture()
         path = root / "content" / SAMPLE
         path.write_text(path.read_text(encoding="utf-8").replace("└─\n", "│ " + "가" * 40 + "\n└─\n", 1), encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {SAMPLE}\n" if l.endswith("  " + SAMPLE) else l + "\n" for l in sums.read_text().splitlines()))
+        self.refresh_sum(root, SAMPLE)
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
         self.assertIn(f"report_sample_width@content/{SAMPLE}: line ", out)
         self.assertIn("82 columns", out)
+
+
+class OptionalSha256Sums(Scratch, unittest.TestCase):
+    """ci/check-content.py works when content/SHA256SUMS is absent and still enforces it when present."""
+
+    def test_without_sha256sums_valid_content_and_path_with_space_pass(self):
+        root = self.fixture()
+        (root / "content/SHA256SUMS").unlink()
+        (root / "content/runtime-references/note with space.md").write_text("# Note\n\nPlain prose.\n", encoding="utf-8")
+        code, out = run_check(root)
+        self.assertEqual((code, out.splitlines()[-1].endswith(" 0 errors")), (0, True), out)
+
+    def test_without_sha256sums_content_rules_still_fail(self):
+        root = self.fixture()
+        (root / "content/SHA256SUMS").unlink()
+        line = self.append(root, "Start it with `ap frobnicate < request.json`.")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"unknown_ap_verb@content/{TARGET}:{line}: `ap frobnicate`", out)
+
+    def test_with_sha256sums_present_mismatch_and_space_path_are_checked(self):
+        root = self.fixture()
+        space_rel = "runtime-references/note with space.md"
+        space_file = root / "content" / space_rel
+        space_file.write_text("# Note\n\nPlain prose.\n", encoding="utf-8")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"file_not_in_sha256sums@content/{space_rel}:", out)
+        sums = root / "content/SHA256SUMS"
+        digest = hashlib.sha256(space_file.read_bytes()).hexdigest()
+        sums.write_text(sums.read_text(encoding="utf-8") + f"{digest}  {space_rel}\n", encoding="utf-8")
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+        space_file.write_text("# Note\n\nChanged prose.\n", encoding="utf-8")
+        code, out = run_check(root)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"sha256_mismatch@content/{space_rel}:", out)
 
 
 if __name__ == "__main__":
