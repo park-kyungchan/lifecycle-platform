@@ -3712,6 +3712,8 @@ pub(crate) enum StoreBackend {
     Unknown,
 }
 
+/// Retired in this tree; a rollback to a tree that still ships it must not start it on PostgreSQL.
+const PG_ARCHIVE_TIMER: &str = "ap-store-archive.timer";
 const SCHEMA_BACKUP_LOCK_WAIT_SEC: u64 = 180;
 
 const WORK_PG_DOMAIN: PgDomainSpec = PgDomainSpec {
@@ -6122,6 +6124,7 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
     // A reload only after a file was written or removed; one that fails ends the step.
     let reloaded = changed && systemctl(s, &["daemon-reload"]).is_some();
     failed |= changed && !reloaded;
+    let store_backend = detect_store_backend(s, &pg_store_dir(c));
     if reloaded {
         let present_timers: HashSet<String> = rows
             .iter()
@@ -6138,6 +6141,29 @@ fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: boo
                     .as_deref()
                     .is_some_and(|b| String::from_utf8_lossy(b).contains("[Install]"));
             if !is_timer && !is_standalone_installable {
+                continue;
+            }
+            if is_timer
+                && r.name == PG_ARCHIVE_TIMER
+                && matches!(store_backend, StoreBackend::Pg | StoreBackend::Unknown)
+            {
+                // M4: never enable SQLite archive timer on PG17 (or unknown backend);
+                // reversibly disable if currently enabled/active.
+                let was_enabled = systemctl(s, &["is-enabled", &r.name])
+                    .is_some_and(|o| o.trim_end() == "enabled");
+                let was_active =
+                    systemctl(s, &["is-active", &r.name]).is_some_and(|o| o.trim_end() == "active");
+                if was_enabled || was_active {
+                    let disabled = systemctl(s, &["disable", "--now", &r.name]).is_some();
+                    r.enabled = json!(if disabled {
+                        "disabled_pg_archive_timer"
+                    } else {
+                        "disable_failed"
+                    });
+                    failed |= !disabled;
+                } else {
+                    r.enabled = json!("skipped_pg_archive_timer");
+                }
                 continue;
             }
             if is_timer {
@@ -9434,12 +9460,15 @@ mod pg_ddl_tests {
 
     // spec: specs/ap/deliver.md#R50
     #[test]
-    fn w16_units_never_restarts_a_changed_active_timer() {
+    fn w16_units_pg_disables_archive_timer_and_never_restarts_changed_active_timer() {
         let tmp = format!("/tmp/w16-units-test-{}", std::process::id());
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
+        let old_archive = "[Timer]\nOnCalendar=*-*-* 04:10:00 UTC\n";
+        let new_archive = "[Timer]\nOnCalendar=*-*-* 04:10:00 UTC\nAccuracySec=1s\n";
         let old_watch = "[Timer]\nOnCalendar=*:0/5\n";
         let new_watch = "[Timer]\nOnCalendar=*-*-* *:01/5:30 UTC\nAccuracySec=1s\n";
+        std::fs::write(format!("{tmp}/{PG_ARCHIVE_TIMER}"), old_archive).unwrap();
         std::fs::write(format!("{tmp}/ap-watch.timer"), old_watch).unwrap();
 
         let r = json!({});
@@ -9451,22 +9480,80 @@ mod pg_ddl_tests {
             is_enabled: true,
             is_active: true,
             calls: vec![],
-            files_base: BTreeMap::from([("ap-watch.timer".to_owned(), old_watch.to_owned())]),
-            files_to: BTreeMap::from([("ap-watch.timer".to_owned(), new_watch.to_owned())]),
+            files_base: BTreeMap::from([
+                (PG_ARCHIVE_TIMER.to_owned(), old_archive.to_owned()),
+                ("ap-watch.timer".to_owned(), old_watch.to_owned()),
+            ]),
+            files_to: BTreeMap::from([
+                (PG_ARCHIVE_TIMER.to_owned(), new_archive.to_owned()),
+                ("ap-watch.timer".to_owned(), new_watch.to_owned()),
+            ]),
         };
 
         let code = units(&mut s, &mut c, "base", "to", false);
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(code.is_null(), "unexpected units code: {code}");
+        let sc: Vec<Vec<String>> = s
+            .calls
+            .iter()
+            .filter(|(p, _)| p == "systemctl")
+            .map(|(_, a)| a.clone())
+            .collect();
         assert!(
-            !s.calls.iter().any(|(p, a)| p == "systemctl"
-                && matches!(
-                    a.first().map(String::as_str),
-                    Some("restart" | "try-restart")
-                )),
-            "M4: changed active timers must NEVER be restarted or try-restarted: {:?}",
+            !sc.iter().any(|a| matches!(
+                a.first().map(String::as_str),
+                Some("restart" | "try-restart")
+            )),
+            "M4: changed active timers must NEVER be restarted or try-restarted: {sc:?}"
+        );
+        assert!(
+            sc.iter()
+                .any(|a| a == &["disable", "--now", PG_ARCHIVE_TIMER]),
+            "M4: enabled ap-store-archive.timer on PG must be disabled --now: {sc:?}"
+        );
+        assert!(
+            !sc.iter()
+                .any(|a| a == &["enable", "--now", PG_ARCHIVE_TIMER]),
+            "M4: ap-store-archive.timer on PG must NEVER be enabled --now: {sc:?}"
+        );
+        let archive_row = c.rec["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["name"] == PG_ARCHIVE_TIMER)
+            .unwrap();
+        assert_eq!(archive_row["enabled"], "disabled_pg_archive_timer");
+    }
+
+    // spec: specs/ap/deliver.md#R50
+    #[test]
+    fn a_rollback_to_a_tree_with_the_archive_timer_does_not_start_it_on_postgresql() {
+        let tmp = format!("/tmp/w16-units-rollback-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let r = json!({});
+        let mut c = fake_call(&r);
+        c.units = tmp.clone();
+        let mut s = UnitsFake {
+            backend: Some(Ok(br#"{"backend":"postgresql"}"#.to_vec())),
+            store_exists: true,
+            is_enabled: false,
+            is_active: false,
+            calls: vec![],
+            files_base: BTreeMap::new(),
+            files_to: BTreeMap::from([(PG_ARCHIVE_TIMER.to_owned(), "[Timer]\n".to_owned())]),
+        };
+        let code = units(&mut s, &mut c, "base", "to", true);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(code.is_null(), "unexpected units code: {code}");
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(p, a)| p == "systemctl" && a[0] == "enable"),
+            "{:?}",
             s.calls
         );
+        assert_eq!(c.rec["units"][0]["enabled"], "skipped_pg_archive_timer");
     }
 
     // spec: specs/ap/deliver.md#R50
