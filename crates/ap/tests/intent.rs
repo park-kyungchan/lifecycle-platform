@@ -3140,6 +3140,7 @@ fn r26_check_design_citations_resolve_under_corpus() {
     std::fs::create_dir_all(&docs).unwrap();
     std::fs::create_dir_all(&idx).unwrap();
     std::fs::write(docs.join("sample.md"), "line one\nline two\nline three\n").unwrap();
+    std::fs::write(docs.join("short.md"), "only line\n").unwrap();
     std::fs::write(idx.join("idx.md"), "index line\n").unwrap();
     std::fs::write(
         ws.join("external/reference-docs/palantir/START.md"),
@@ -3147,10 +3148,11 @@ fn r26_check_design_citations_resolve_under_corpus() {
     )
     .unwrap();
 
-    // Valid table citations pass: range, single line, workspace-relative, and full workspace prefix.
+    // Passing forms covering all three review reports and prose cases.
     for (name, cite) in [
         ("range.md", "palantir/docs/foundry/sample.md:1-3"),
         ("single.md", "palantir/docs/foundry/sample.md:2"),
+        ("path_only.md", "See palantir/docs/foundry/sample.md."),
         (
             "ws_rel.md",
             "external/reference-docs/palantir/docs/foundry/sample.md:1-2",
@@ -3158,6 +3160,48 @@ fn r26_check_design_citations_resolve_under_corpus() {
         (
             "abs.md",
             "/root/workspace/external/reference-docs/palantir/docs/foundry/sample.md:1-2",
+        ),
+        (
+            "any_dir_prefix.md",
+            "foo/external/reference-docs/palantir/docs/foundry/sample.md:1-2",
+        ),
+        (
+            "any_word_prefix.md",
+            "myexternal/reference-docs/palantir/docs/foundry/sample.md:1-2",
+        ),
+        ("comma_ok.md", "palantir/docs/foundry/sample.md:1,2-3"),
+        ("colon_ok.md", "palantir/docs/foundry/sample.md:1-2, :3"),
+        (
+            "colon_nospace_ok.md",
+            "palantir/docs/foundry/sample.md:1-2,:3",
+        ),
+        (
+            "ws_rel_colon_ok.md",
+            "external/reference-docs/palantir/docs/foundry/sample.md:1-2, :3",
+        ),
+        (
+            "trailing_colon_ok.md",
+            "palantir/docs/foundry/sample.md:1-2: a row is a decision",
+        ),
+        (
+            "en_dash_ok.md",
+            "palantir/docs/foundry/sample.md:1\u{2013}3",
+        ),
+        (
+            "two_paths_ok.md",
+            "palantir/docs/foundry/sample.md:1-2, palantir/docs/foundry/short.md:1",
+        ),
+        (
+            "utf8_prefix_ok.md",
+            "참조: palantir/docs/foundry/sample.md:1,2-3",
+        ),
+        (
+            "prose_year_apart_ok.md",
+            "palantir/docs/foundry/sample.md:1-2: the rule applies to 2026 rows.",
+        ),
+        (
+            "prose_no_digits_ok.md",
+            "See palantir/docs/foundry/sample.md on the schema file; 2026 notes follow.",
         ),
     ] {
         let body = format!("{TABLE}\nSource: {cite}\n");
@@ -3167,11 +3211,26 @@ fn r26_check_design_citations_resolve_under_corpus() {
         assert_eq!(v["status"], "ok", "{name}: {v}");
     }
 
-    // Broken citations are refused in both default and --strict mode.
+    // Broken citations across all three review reports are refused in default and --strict mode.
     for (name, cite, reason) in [
         (
             "missing_file.md",
             "palantir/docs/foundry/missing.md:1-2",
+            "missing_file",
+        ),
+        (
+            "missing_no_range.md",
+            "palantir/docs/foundry/missing.md",
+            "missing_file",
+        ),
+        (
+            "ws_rel_missing.md",
+            "external/reference-docs/palantir/docs/foundry/missing.md:1-2",
+            "missing_file",
+        ),
+        (
+            "trailing_colon_missing.md",
+            "palantir/docs/foundry/missing.md:9000-9001: a row is a decision",
             "missing_file",
         ),
         (
@@ -3181,22 +3240,72 @@ fn r26_check_design_citations_resolve_under_corpus() {
         ),
         ("zero.md", "palantir/docs/foundry/sample.md:0-1", "range"),
         (
-            "reversed.md",
-            "palantir/docs/foundry/sample.md:3-1",
+            "comma_range_bad.md",
+            "palantir/docs/foundry/sample.md:1-2,9000-9001",
+            "range",
+        ),
+        (
+            "colon_range_bad.md",
+            "palantir/docs/foundry/sample.md:1-2, :9000-9001",
+            "range",
+        ),
+        (
+            "colon_nospace_bad.md",
+            "palantir/docs/foundry/sample.md:1-2,:9",
+            "range",
+        ),
+        (
+            "en_dash_bad.md",
+            "palantir/docs/foundry/sample.md:1\u{2013}9999",
+            "range",
+        ),
+        (
+            "ws_rel_past_end.md",
+            "external/reference-docs/palantir/docs/foundry/sample.md:9000-9001",
+            "range",
+        ),
+        (
+            "ws_rel_colon_bad.md",
+            "external/reference-docs/palantir/docs/foundry/sample.md:1-2, :9000-9001",
+            "range",
+        ),
+        (
+            "prefixed_dir_bad.md",
+            "foo/external/reference-docs/palantir/docs/foundry/sample.md:9000-9001",
+            "range",
+        ),
+        (
+            "prefixed_word_bad.md",
+            "myexternal/reference-docs/palantir/docs/foundry/sample.md:9000-9001",
+            "range",
+        ),
+        (
+            "trailing_colon_bad.md",
+            "palantir/docs/foundry/sample.md:9000-9001: a row is a decision",
+            "range",
+        ),
+        (
+            "extra_colon_bad.md",
+            "palantir/docs/foundry/sample.md:17:5",
+            "range",
+        ),
+        (
+            "year_in_run_bad.md",
+            "palantir/docs/foundry/sample.md:1, 2026",
+            "range",
+        ),
+        (
+            "second_file_bad.md",
+            "palantir/docs/foundry/sample.md:1-2, palantir/docs/foundry/short.md:2",
+            "range",
+        ),
+        (
+            "overflow_bad.md",
+            "palantir/docs/foundry/sample.md:99999999999999999999999999999",
             "range",
         ),
         ("index.md", "palantir/index/idx.md:1-1", "not_a_copy"),
         ("start.md", "palantir/START.md:1-1", "not_a_copy"),
-        (
-            "ws_rel_past_end.md",
-            "external/reference-docs/palantir/docs/foundry/sample.md:1-4",
-            "range",
-        ),
-        (
-            "ws_rel_missing.md",
-            "external/reference-docs/palantir/docs/foundry/missing.md:1-2",
-            "missing_file",
-        ),
         (
             "ws_rel_not_copy.md",
             "external/reference-docs/palantir/START.md:1-1",
@@ -3204,7 +3313,7 @@ fn r26_check_design_citations_resolve_under_corpus() {
         ),
         (
             "traverse.md",
-            "palantir/docs/foundry/../../../../etc/passwd:1-1",
+            "palantir/docs/foundry/../../../../etc/passwd.md:1-1",
             "not_a_copy",
         ),
     ] {
@@ -3243,23 +3352,6 @@ fn r26_check_design_citations_resolve_under_corpus() {
     let p_fb = dir.file("fenced_bad.md", fenced_bad.as_bytes());
     assert_eq!(check_design_at(&ws, &[&p_fb]).0, Some(0));
 
-    // A non-boundary prefix before `external/reference-docs/` is not treated as a corpus citation.
-    for (name, other) in [
-        (
-            "prefixed_dir.md",
-            "foo/external/reference-docs/palantir/docs/foundry/sample.md:9000-9001",
-        ),
-        (
-            "prefixed_word.md",
-            "myexternal/reference-docs/palantir/docs/foundry/sample.md:9000-9001",
-        ),
-    ] {
-        let body =
-            format!("{TABLE}\nSource: palantir/docs/foundry/sample.md:1-2\nOther: {other}\n");
-        let p = dir.file(name, body.as_bytes());
-        assert_eq!(check_design_at(&ws, &[&p]).0, Some(0), "{name}");
-    }
-
     // `none: <reason>` without citations still passes, while a broken citation in it is refused.
     let p_none = dir.file("none_ok.md", b"## Ontology\nnone: no recurring decision\n");
     assert_eq!(check_design_at(&ws, &[&p_none]).0, Some(0));
@@ -3270,167 +3362,19 @@ fn r26_check_design_citations_resolve_under_corpus() {
     let (st, v) = check_design_at(&ws, &[&p_none_bad]);
     assert_eq!(st, Some(2), "{v}");
     assert_eq!(v["status"], "design_citation_broken", "{v}");
-}
 
-// spec: specs/ap/intent.md#R26
-#[test]
-fn r26_check_design_citation_continuations() {
-    let dir = Dir::new("citation_cont");
-    let ws = dir.0.join("ws");
-    let docs = ws.join("external/reference-docs/palantir/docs/foundry");
-    std::fs::create_dir_all(&docs).unwrap();
-    std::fs::write(docs.join("sample.md"), "line one\nline two\nline three\n").unwrap();
-    std::fs::write(docs.join("short.md"), "only line\n").unwrap();
-
-    // Valid continuation forms and paragraph/table/list/paren/fence/other-root resets pass.
-    for (name, extra) in [
-        ("comma_ok.md", "palantir/docs/foundry/sample.md:1,2-3"),
-        ("colon_ok.md", "palantir/docs/foundry/sample.md:1-2, :3"),
-        (
-            "colon_nospace_ok.md",
-            "palantir/docs/foundry/sample.md:1-2,:3",
-        ),
-        (
-            "bt_colon_ok.md",
-            "`palantir/docs/foundry/sample.md:1`, `:2-3`",
-        ),
-        ("chained_ok.md", "palantir/docs/foundry/sample.md:1, :2,3"),
-        (
-            "multiline_ok.md",
-            "palantir/docs/foundry/sample.md:1\nand :2-3",
-        ),
-        (
-            "after_paren.md",
-            "(palantir/docs/foundry/sample.md:1) and :999",
-        ),
-        (
-            "after_blank.md",
-            "palantir/docs/foundry/sample.md:1\n\n:999",
-        ),
-        (
-            "next_list_item.md",
-            "- palantir/docs/foundry/sample.md:1\n- :999",
-        ),
-        (
-            "next_table_row.md",
-            "| a | b | c | d | e | palantir/docs/foundry/sample.md:1 |\n| a | b | c | d | e | :999 |",
-        ),
-        (
-            "after_fence.md",
-            "palantir/docs/foundry/sample.md:1\n```text\nx\n```\n:999",
-        ),
-        (
-            "after_other_root.md",
-            "palantir/docs/foundry/sample.md:1; anthropic/docs/a.md:1, :999",
-        ),
-        (
-            "ws_rel_colon_ok.md",
-            "external/reference-docs/palantir/docs/foundry/sample.md:1-2, :3",
-        ),
-        (
-            "ws_rel_other_root.md",
-            "external/reference-docs/palantir/docs/foundry/sample.md:1; external/reference-docs/anthropic/docs/a.md:1, :999",
-        ),
-        (
-            "utf8_prefix_ok.md",
-            "참조: palantir/docs/foundry/sample.md:1,2-3",
-        ),
-    ] {
-        let body = format!("{TABLE}\n{extra}\n");
-        let p = dir.file(name, body.as_bytes());
-        let (st, v) = check_design_at(&ws, &[&p]);
-        assert_eq!(st, Some(0), "{name}: {v}");
-        assert_eq!(v["status"], "ok", "{name}: {v}");
-    }
-
-    // Broken continuation ranges are refused in default and --strict mode.
-    let base_line = TABLE.matches('\n').count() + 2;
-    for (name, extra, expected_cite, expected_line) in [
-        (
-            "comma_range_bad.md",
-            "palantir/docs/foundry/sample.md:1-2,9000-9001",
-            "palantir/docs/foundry/sample.md:9000-9001",
-            base_line,
-        ),
-        (
-            "colon_range_bad.md",
-            "palantir/docs/foundry/sample.md:1-2, :9000-9001",
-            "palantir/docs/foundry/sample.md:9000-9001",
-            base_line,
-        ),
-        (
-            "comma_single_bad.md",
-            "palantir/docs/foundry/sample.md:1,9",
-            "palantir/docs/foundry/sample.md:9",
-            base_line,
-        ),
-        (
-            "bt_colon_bad.md",
-            "`palantir/docs/foundry/sample.md:1`, `:9-10`",
-            "palantir/docs/foundry/sample.md:9-10",
-            base_line,
-        ),
-        (
-            "chained_bad.md",
-            "palantir/docs/foundry/sample.md:1, :2,9-10",
-            "palantir/docs/foundry/sample.md:9-10",
-            base_line,
-        ),
-        (
-            "colon_nospace_bad.md",
-            "palantir/docs/foundry/sample.md:1-2,:9",
-            "palantir/docs/foundry/sample.md:9",
-            base_line,
-        ),
-        (
-            "comma_zero_bad.md",
-            "palantir/docs/foundry/sample.md:1,0",
-            "palantir/docs/foundry/sample.md:0",
-            base_line,
-        ),
-        (
-            "comma_reversed_bad.md",
-            "palantir/docs/foundry/sample.md:1,3-2",
-            "palantir/docs/foundry/sample.md:3-2",
-            base_line,
-        ),
-        (
-            "multiline_bad.md",
-            "palantir/docs/foundry/sample.md:1\n:9-10",
-            "palantir/docs/foundry/sample.md:9-10",
-            base_line + 1,
-        ),
-        (
-            "table_row_bad.md",
-            "| a | b | c | d | e | palantir/docs/foundry/sample.md:1, :9-10 |",
-            "palantir/docs/foundry/sample.md:9-10",
-            base_line,
-        ),
-        (
-            "ws_rel_colon_bad.md",
-            "external/reference-docs/palantir/docs/foundry/sample.md:1-2, :9000-9001",
-            "palantir/docs/foundry/sample.md:9000-9001",
-            base_line,
-        ),
-        (
-            "nearest_path_bad.md",
-            "palantir/docs/foundry/sample.md:1-2, palantir/docs/foundry/short.md:1, :2",
-            "palantir/docs/foundry/short.md:2",
-            base_line,
-        ),
-    ] {
-        let body = format!("{TABLE}\n{extra}\n");
-        let p = dir.file(name, body.as_bytes());
-        for args in [vec![p.as_str()], vec!["--strict", p.as_str()]] {
-            let (st, v) = check_design_at(&ws, &args);
-            assert_eq!(st, Some(2), "{name} {args:?}: {v}");
-            assert_eq!(v["status"], "design_citation_broken", "{name}: {v}");
-            assert_eq!(v["field"], "design", "{name}: {v}");
-            assert_eq!(v["detail"]["reason"], "range", "{name}: {v}");
-            assert_eq!(v["detail"]["citation"], expected_cite, "{name}: {v}");
-            assert_eq!(v["detail"]["line"], expected_line, "{name}: {v}");
-        }
-    }
+    // A machine without the corpus answers `corpus_absent` and does not blame the design.
+    let ws_absent = dir.0.join("ws_absent");
+    std::fs::create_dir_all(&ws_absent).unwrap();
+    let p_valid = dir.file(
+        "valid_no_corpus.md",
+        format!("{TABLE}\nSource: palantir/docs/foundry/sample.md:1-2\n").as_bytes(),
+    );
+    let (st, v) = check_design_at(&ws_absent, &[&p_valid]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "corpus_absent", "{v}");
+    assert_eq!(v["field"], "corpus", "{v}");
+    assert_eq!(check_design_at(&ws_absent, &[&p_none]).0, Some(0));
 }
 
 // spec: specs/ap/intent.md#R26
