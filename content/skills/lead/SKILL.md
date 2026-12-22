@@ -27,13 +27,13 @@ The unit pipeline (`ap unit --help`) is there for work that needs a stored page 
 
 ## Designs that need a review
 
-Only work that is hard to undo gets a reviewed design: a store schema, the engine, security, delivery, a deletion, or an effect outside this host. Write one design, have it attacked once by another model family, and revise it once. Objections that remain become acceptance tests of the build, not another round of review.
+Work that is hard to undo or that sets rules for others gets a reviewed design: a store schema, the engine, security, the policy file, delivery, a deletion, a change of the whole host, or an effect outside it. Everything else needs none. Write one design, have it attacked once by another model family, and revise it once. Objections that remain become acceptance tests of the build, not another round of review.
 
 [judging.md](references/judging.md) says what a design answers, what blocks a change and what to do with findings.
 
 ## Decisions
 
-Take a fresh view before a decision that cannot be undone within a day, that changes an answer the user gave, or that sets the order of a whole wave of work: start one fresh Claude process that reads the user's words and the raw sources, writes its own answer first, and only then reads your design. The skill `claude-print` has the command. A deletion of data, a security change and a breaking schema change also get one attack by another model family. You still decide; write down where you differ from the counsel and why (decision `lcv-d5-counsel-rule-20261222`).
+Take a fresh view before a decision that cannot be undone within a day, that changes an answer the user gave, or that sets the order of a whole wave of work: start one fresh Claude process that reads the user's words and the raw sources, writes its own answer first, and only then reads your design. The skill `claude-print` has the command. A deletion of data, a security change and a breaking schema change also get one attack by another model family. The counsel advises and does not decide: weigh it yourself and write down where you differ and why. It never stands in for the user, whose word is still needed for an act that cannot be undone and for a change of an answer they gave (decision `lcv-d5-counsel-rule-20261222`).
 
 Everything else you test, record if it binds later work, and do.
 

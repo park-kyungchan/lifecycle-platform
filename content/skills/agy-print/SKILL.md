@@ -23,7 +23,7 @@ AP_REQUEST_SKIP=1 HOME=<home> AGY_CLI_DISABLE_AUTO_UPDATE=true timeout <seconds>
   --print-timeout <minutes>m > run.jsonl 2>&1
 ```
 
-Add `--dangerously-skip-permissions` only when the user asked for it and the task is bounded. The run makes no commit, pull request, message, store action or write to the learning system.
+A review or a design run is never started with an option that skips permission prompts. For another run, add `--dangerously-skip-permissions` only when the user asked for it and the task is bounded. The run makes no commit, pull request, message, store action or write to the learning system.
 
 ## The prompt and the answer
 
