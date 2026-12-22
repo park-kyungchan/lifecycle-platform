@@ -1307,7 +1307,7 @@ fn look_at(
             && quota::tier_for(cfg, "reviewer", r_runtime, m).is_some()
         {
             let snap = quota::report_with_store(s, &policy, look.store);
-            let ok = quota::route_measured_healthy(cfg, &snap, r_runtime, m, acct);
+            let ok = quota::review_account_ready(&policy, cfg, &snap, r_runtime, m, acct);
             resume_snapshot = Some(snap);
             ok
         } else {
