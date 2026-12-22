@@ -232,7 +232,7 @@ mod tests {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        assert_eq!(guarded.len(), 61, "the guarded list is read");
+        assert_eq!(guarded.len(), 60, "the guarded list is read");
         // The whole ap source tree is guarded by one pattern, with no narrower entry under it.
         assert!(
             guarded.iter().any(|g| g == "crates/ap/src/**"),
