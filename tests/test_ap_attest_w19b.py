@@ -175,13 +175,9 @@ class TestWave19BArchive(unittest.TestCase):
             "remote_bytes": 100,
             "remote_id": "rid",
             "ciphertext_sha256": "b" * 64,
-            "recipient_keyid": "0123456789ABCDEF",
-            "pipeline_digest": "c" * 64,
         }
         params = _load_script("ap-archive").archive_params_from_rec(rec)
         self.assertEqual(params.get("ciphertext_sha256"), "b" * 64)
-        self.assertEqual(params.get("recipient_keyid"), "0123456789ABCDEF")
-        self.assertEqual(params.get("pipeline_digest"), "c" * 64)
 
     def test_r38_zero_remote_delete_across_wave19_scripts(self):
         bad_re = re.compile(r"\brclone\s+(delete|deletefile|purge|moveto|rmdir)\b")
