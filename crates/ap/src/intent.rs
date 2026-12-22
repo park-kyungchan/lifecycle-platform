@@ -579,12 +579,97 @@ pub fn null_hypothesis(bytes: &[u8]) -> Result<NullHypothesisCheck, Failure> {
     })
 }
 const CITATION_PREFIXES: [&str; 3] = ["palantir/docs/", "palantir/writing/", "palantir/talks/"];
+const OTHER_CORPUS_PREFIXES: [&str; 3] = ["anthropic/", "youtube/", "official/"];
 const CORPUS_ABS_PREFIX: &str = "/root/workspace/external/reference-docs/";
 fn is_path_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-')
 }
 fn is_citation_tail_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-')
+}
+fn is_list_item(line: &str) -> bool {
+    let s = line.trim_start_matches([' ', '\t']);
+    if s.starts_with("- ") || s.starts_with("* ") {
+        return true;
+    }
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0
+        && s.as_bytes().get(digits) == Some(&b'.')
+        && s.as_bytes().get(digits + 1) == Some(&b' ')
+}
+fn parse_line_range(line: &str, start: usize) -> Option<(&str, Option<&str>, usize)> {
+    let bytes = line.as_bytes();
+    let mut a_end = start;
+    while a_end < bytes.len() && bytes[a_end].is_ascii_digit() {
+        a_end += 1;
+    }
+    if a_end == start {
+        return None;
+    }
+    let (mut end, mut b_str) = (a_end, None);
+    if bytes.get(a_end) == Some(&b'-') {
+        let b_start = a_end + 1;
+        let mut b_end = b_start;
+        while b_end < bytes.len() && bytes[b_end].is_ascii_digit() {
+            b_end += 1;
+        }
+        if b_end > b_start {
+            end = b_end;
+            b_str = Some(&line[b_start..b_end]);
+        }
+    }
+    if bytes.get(end).is_some_and(|&b| is_citation_tail_byte(b)) {
+        return None;
+    }
+    Some((&line[start..a_end], b_str, end))
+}
+fn match_prefixed_citation<'a>(
+    line: &'a str,
+    pos: usize,
+    prefix: &str,
+    require_md: bool,
+) -> Option<(&'a str, &'a str, Option<&'a str>, usize)> {
+    if !line[pos..].starts_with(prefix) {
+        return None;
+    }
+    let before = &line[..pos];
+    let abs_ok = before
+        .strip_suffix(CORPUS_ABS_PREFIX)
+        .is_some_and(|p| p.as_bytes().last().is_none_or(|&b| !is_path_byte(b)));
+    let left_ok = abs_ok || before.as_bytes().last().is_none_or(|&b| !is_path_byte(b));
+    if !left_ok {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let path_start = pos + prefix.len();
+    let mut path_end = path_start;
+    while path_end < bytes.len() && is_path_byte(bytes[path_end]) {
+        path_end += 1;
+    }
+    if bytes.get(path_end) != Some(&b':') || path_end == path_start {
+        return None;
+    }
+    let rel = &line[pos..path_end];
+    if require_md && !rel.ends_with(".md") {
+        return None;
+    }
+    let (a_str, b_str, end) = parse_line_range(line, path_end + 1)?;
+    Some((rel, a_str, b_str, end))
+}
+fn consume_comma_continuations<'a>(
+    line: &'a str,
+    pos: &mut usize,
+    rel: &'a str,
+    found: &mut Vec<(&'a str, &'a str, Option<&'a str>)>,
+) {
+    let bytes = line.as_bytes();
+    while bytes.get(*pos) == Some(&b',') {
+        let Some((ca, cb, cend)) = parse_line_range(line, *pos + 1) else {
+            break;
+        };
+        found.push((rel, ca, cb));
+        *pos = cend;
+    }
 }
 /// Counts lines in a regular file using the same rule as `ci/check-citations.py`.
 fn file_line_count(path: &std::path::Path) -> Option<usize> {
@@ -610,70 +695,96 @@ fn file_line_count(path: &std::path::Path) -> Option<usize> {
         newlines + usize::from(last != b'\n')
     })
 }
-/// Extracts `palantir/<path>:<a>[-<b>]` citations from a single non-fenced line.
-fn line_citations(line: &str) -> Vec<(&str, &str, Option<&str>)> {
+/// Extracts `palantir/<path>:<a>[-<b>]` citations and R30 continuations from one non-fenced line,
+/// tracking `current_path` across paragraph lines and resetting it at paragraph boundaries.
+fn line_citations<'a>(
+    line: &'a str,
+    current_path: &mut Option<&'a str>,
+) -> Vec<(&'a str, &'a str, Option<&'a str>)> {
+    if line.trim().is_empty() {
+        *current_path = None;
+        return vec![];
+    }
+    let is_table = line.trim_start_matches([' ', '\t']).starts_with('|');
+    if is_table || is_list_item(line) {
+        *current_path = None;
+    }
     let bytes = line.as_bytes();
     let mut found = vec![];
-    let mut search = 0;
-    while let Some(offset) = line[search..].find("palantir/") {
-        let start = search + offset;
-        search = start + "palantir/".len();
-        let before = &line[..start];
-        let abs_ok = before
-            .strip_suffix(CORPUS_ABS_PREFIX)
-            .is_some_and(|prefix| prefix.as_bytes().last().is_none_or(|&b| !is_path_byte(b)));
-        let left_ok = abs_ok || before.as_bytes().last().is_none_or(|&b| !is_path_byte(b));
-        if !left_ok {
-            continue;
-        }
-        let mut path_end = search;
-        while path_end < bytes.len() && is_path_byte(bytes[path_end]) {
-            path_end += 1;
-        }
-        if bytes.get(path_end) != Some(&b':') || path_end == search {
-            continue;
-        }
-        let a_start = path_end + 1;
-        let mut a_end = a_start;
-        while a_end < bytes.len() && bytes[a_end].is_ascii_digit() {
-            a_end += 1;
-        }
-        if a_end == a_start {
-            continue;
-        }
-        let (mut end, mut b_str) = (a_end, None);
-        if bytes.get(a_end) == Some(&b'-') {
-            let b_start = a_end + 1;
-            let mut b_end = b_start;
-            while b_end < bytes.len() && bytes[b_end].is_ascii_digit() {
-                b_end += 1;
+    let mut pos = 0;
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b')' => {
+                *current_path = None;
+                pos += 1;
             }
-            if b_end > b_start {
-                end = b_end;
-                b_str = Some(&line[b_start..b_end]);
+            b'p' => {
+                if let Some((rel, a_str, b_str, end)) =
+                    match_prefixed_citation(line, pos, "palantir/", false)
+                {
+                    *current_path = Some(rel);
+                    found.push((rel, a_str, b_str));
+                    pos = end;
+                    consume_comma_continuations(line, &mut pos, rel, &mut found);
+                } else {
+                    pos += 1;
+                }
             }
+            b'a' | b'y' | b'o' => {
+                if let Some((_, _, _, end)) = OTHER_CORPUS_PREFIXES
+                    .iter()
+                    .find_map(|p| match_prefixed_citation(line, pos, p, true))
+                {
+                    *current_path = None;
+                    pos = end;
+                } else {
+                    pos += 1;
+                }
+            }
+            b':' | b'`' => {
+                let range_start = if bytes[pos] == b':' {
+                    Some(pos + 1)
+                } else if bytes.get(pos + 1) == Some(&b':') {
+                    Some(pos + 2)
+                } else {
+                    None
+                };
+                let prev_ok = pos == 0 || matches!(bytes[pos - 1], b',' | b' ' | b'\t');
+                if let (true, Some(rel), Some(start)) = (prev_ok, *current_path, range_start) {
+                    if let Some((a_str, b_str, end)) = parse_line_range(line, start) {
+                        found.push((rel, a_str, b_str));
+                        pos = end;
+                        consume_comma_continuations(line, &mut pos, rel, &mut found);
+                    } else {
+                        pos += 1;
+                    }
+                } else {
+                    pos += 1;
+                }
+            }
+            _ => pos += 1,
         }
-        if bytes.get(end).is_some_and(|&b| is_citation_tail_byte(b)) {
-            continue;
-        }
-        found.push((&line[start..path_end], &line[a_start..a_end], b_str));
-        search = end;
+    }
+    if is_table {
+        *current_path = None;
     }
     found
 }
-/// Resolves every `palantir/<path>:<a>[-<b>]` citation outside fenced code blocks under `corpus`,
-/// and requires at least one when the `## Ontology` section is a table (R26).
+/// Resolves every `palantir/<path>:<a>[-<b>]` citation and R30 continuation outside fenced code
+/// blocks under `corpus`, and requires at least one when `## Ontology` is a table (R26).
 fn citations(bytes: &[u8], ontology_form: &str, corpus: &std::path::Path) -> Result<(), Failure> {
     let text = String::from_utf8_lossy(bytes);
     let mut fence: Option<(u8, usize)> = None;
+    let mut current_path: Option<&str> = None;
     let mut counts = std::collections::BTreeMap::new();
     let mut seen = 0usize;
     for (idx, raw) in text.split('\n').enumerate() {
         let line = raw.trim_end_matches('\r');
         if advance_fence(&mut fence, line) {
+            current_path = None;
             continue;
         }
-        for (rel, a_str, b_str) in line_citations(line) {
+        for (rel, a_str, b_str) in line_citations(line, &mut current_path) {
             seen += 1;
             let cite = match b_str {
                 Some(b) => format!("{rel}:{a_str}-{b}"),

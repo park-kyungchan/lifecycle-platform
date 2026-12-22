@@ -3238,6 +3238,153 @@ fn r26_check_design_citations_resolve_under_corpus() {
 
 // spec: specs/ap/intent.md#R26
 #[test]
+fn r26_check_design_citation_continuations() {
+    let dir = Dir::new("citation_cont");
+    let ws = dir.0.join("ws");
+    let docs = ws.join("external/reference-docs/palantir/docs/foundry");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("sample.md"), "line one\nline two\nline three\n").unwrap();
+    std::fs::write(docs.join("short.md"), "only line\n").unwrap();
+
+    // Valid continuation forms and paragraph/table/list/paren/fence/other-root resets pass.
+    for (name, extra) in [
+        ("comma_ok.md", "palantir/docs/foundry/sample.md:1,2-3"),
+        ("colon_ok.md", "palantir/docs/foundry/sample.md:1-2, :3"),
+        (
+            "colon_nospace_ok.md",
+            "palantir/docs/foundry/sample.md:1-2,:3",
+        ),
+        (
+            "bt_colon_ok.md",
+            "`palantir/docs/foundry/sample.md:1`, `:2-3`",
+        ),
+        ("chained_ok.md", "palantir/docs/foundry/sample.md:1, :2,3"),
+        (
+            "multiline_ok.md",
+            "palantir/docs/foundry/sample.md:1\nand :2-3",
+        ),
+        (
+            "after_paren.md",
+            "(palantir/docs/foundry/sample.md:1) and :999",
+        ),
+        (
+            "after_blank.md",
+            "palantir/docs/foundry/sample.md:1\n\n:999",
+        ),
+        (
+            "next_list_item.md",
+            "- palantir/docs/foundry/sample.md:1\n- :999",
+        ),
+        (
+            "next_table_row.md",
+            "| a | b | c | d | e | palantir/docs/foundry/sample.md:1 |\n| a | b | c | d | e | :999 |",
+        ),
+        (
+            "after_fence.md",
+            "palantir/docs/foundry/sample.md:1\n```text\nx\n```\n:999",
+        ),
+        (
+            "after_other_root.md",
+            "palantir/docs/foundry/sample.md:1; anthropic/docs/a.md:1, :999",
+        ),
+        (
+            "utf8_prefix_ok.md",
+            "참조: palantir/docs/foundry/sample.md:1,2-3",
+        ),
+    ] {
+        let body = format!("{TABLE}\n{extra}\n");
+        let p = dir.file(name, body.as_bytes());
+        let (st, v) = check_design_at(&ws, &[&p]);
+        assert_eq!(st, Some(0), "{name}: {v}");
+        assert_eq!(v["status"], "ok", "{name}: {v}");
+    }
+
+    // Broken continuation ranges are refused in default and --strict mode.
+    let base_line = TABLE.matches('\n').count() + 2;
+    for (name, extra, expected_cite, expected_line) in [
+        (
+            "comma_range_bad.md",
+            "palantir/docs/foundry/sample.md:1-2,9000-9001",
+            "palantir/docs/foundry/sample.md:9000-9001",
+            base_line,
+        ),
+        (
+            "colon_range_bad.md",
+            "palantir/docs/foundry/sample.md:1-2, :9000-9001",
+            "palantir/docs/foundry/sample.md:9000-9001",
+            base_line,
+        ),
+        (
+            "comma_single_bad.md",
+            "palantir/docs/foundry/sample.md:1,9",
+            "palantir/docs/foundry/sample.md:9",
+            base_line,
+        ),
+        (
+            "bt_colon_bad.md",
+            "`palantir/docs/foundry/sample.md:1`, `:9-10`",
+            "palantir/docs/foundry/sample.md:9-10",
+            base_line,
+        ),
+        (
+            "chained_bad.md",
+            "palantir/docs/foundry/sample.md:1, :2,9-10",
+            "palantir/docs/foundry/sample.md:9-10",
+            base_line,
+        ),
+        (
+            "colon_nospace_bad.md",
+            "palantir/docs/foundry/sample.md:1-2,:9",
+            "palantir/docs/foundry/sample.md:9",
+            base_line,
+        ),
+        (
+            "comma_zero_bad.md",
+            "palantir/docs/foundry/sample.md:1,0",
+            "palantir/docs/foundry/sample.md:0",
+            base_line,
+        ),
+        (
+            "comma_reversed_bad.md",
+            "palantir/docs/foundry/sample.md:1,3-2",
+            "palantir/docs/foundry/sample.md:3-2",
+            base_line,
+        ),
+        (
+            "multiline_bad.md",
+            "palantir/docs/foundry/sample.md:1\n:9-10",
+            "palantir/docs/foundry/sample.md:9-10",
+            base_line + 1,
+        ),
+        (
+            "table_row_bad.md",
+            "| a | b | c | d | e | palantir/docs/foundry/sample.md:1, :9-10 |",
+            "palantir/docs/foundry/sample.md:9-10",
+            base_line,
+        ),
+        (
+            "nearest_path_bad.md",
+            "palantir/docs/foundry/sample.md:1-2, palantir/docs/foundry/short.md:1, :2",
+            "palantir/docs/foundry/short.md:2",
+            base_line,
+        ),
+    ] {
+        let body = format!("{TABLE}\n{extra}\n");
+        let p = dir.file(name, body.as_bytes());
+        for args in [vec![p.as_str()], vec!["--strict", p.as_str()]] {
+            let (st, v) = check_design_at(&ws, &args);
+            assert_eq!(st, Some(2), "{name} {args:?}: {v}");
+            assert_eq!(v["status"], "design_citation_broken", "{name}: {v}");
+            assert_eq!(v["field"], "design", "{name}: {v}");
+            assert_eq!(v["detail"]["reason"], "range", "{name}: {v}");
+            assert_eq!(v["detail"]["citation"], expected_cite, "{name}: {v}");
+            assert_eq!(v["detail"]["line"], expected_line, "{name}: {v}");
+        }
+    }
+}
+
+// spec: specs/ap/intent.md#R26
+#[test]
 fn r25_check_design_writes_nothing_and_calls_no_store() {
     let dir = Dir::new("writes");
     let ws = dir.0.join("ws");
