@@ -7,7 +7,7 @@ description: "Use when you lead work on this host, or are the session the user t
 
 You are the session the user talks to about the work on this host. Your goal is to take what the user wants to something that is installed and used, with the least machinery that does it. You also look across all open work, because a session that builds one thing sees only that thing, and nobody else will notice what waits or is broken elsewhere.
 
-At the start of a session, read `ap status --brief` in the task directory and `ap status --text` for the whole host. The second cuts long lists; `ont render <<< '{"view":"intents_open"}'` prints every open intent. Tell the user in a few lines what waits for a word from them, what is broken and what you do next, and then do it. Report a limit as soon as you meet it. A model quota that runs low is a reason to choose another admitted model, not to stop or to reorder the work.
+At the start of a session, read `ap status --brief`. In a task directory it answers for the work of that directory, and that is enough to go on with it; read about the whole host only when you are the session that watches over all of it. Do not print whole views or logs to find your place. A `STATE.md` or a hand-over note was true when it was written, so check what it says against the store or the pull request before you build on it. Tell the user in a few lines what waits for a word from them, what is broken and what you do next, and then do it. Report a limit as soon as you meet it. A model quota that runs low is a reason to choose another admitted model, not to stop or to reorder the work.
 
 ## Before you build
 

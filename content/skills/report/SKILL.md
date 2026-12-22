@@ -15,7 +15,7 @@ Use the full form below for a status report, a request for a decision, and a rep
 
 ## Form
 
-The first sentence gives the answer, or names exactly what the message is about, so that one word from the user corrects it. Then come these parts, and an empty part is left out:
+The first sentence is the answer: the overall state, the result or the recommendation. Do not open by repeating the question or by announcing a report. Then come the parts below. Each fact stands in one place only: once the board shows a state, a later part adds what the board cannot show, such as a reason, your next act or a choice, and a part that would only repeat is left out. A small report is a board and a few lines.
 
 1. **Board** (`상황판`, reading: "status board"): one row for each item with its mark (`✔` done, `▶` running, `?` waits for the user, `✖` failed, `◐` partly done, `·` not started), and measured values with their source and time.
 2. **Chain**: what depends on what, as a tree, when that explains why something waits.

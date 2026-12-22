@@ -18,8 +18,9 @@ The values are invented. The samples show most of the form; these are the rules 
 └───────────────────┘
 ```
 
+`content-refit`은 설치까지 끝났고, 다음 단계인 review가 돌고 있습니다. 정하실 것은 host 밖 사본의 방식 하나입니다.
+
 ```text
-pull request 하나와 review 하나에 대한 보고입니다.
 ┌─ 상황판 · 10:30Z
 │ ✔ 설치 확인      installed = merged (checksum 3개)
 │ ▶ unit review    실행 12분째 / 90
