@@ -1,11 +1,11 @@
 # The evals job
 
-Job J5 of the API credit, run by hand: the routing suite and the Lead suite (`evals/README.md`) read through the Message Batches API, three samples a case or more, so that the effect of a change of `content/` on them is read with its spread (one sample cannot tell a change from noise). The three programs here only build requests and read results: they call no model, open no socket and hold no key. `ap api batch evals` (unit api-batch, policy unit api-policy) sends each batch. The suites' own runs on the subscription (`evals/routing/run`, `evals/lead/run`) are unchanged, and so is their gate; a pass of this job is a reading beside them. The reading of the specifications (J4) is not here. The shared rules of the Academy, the key, the request and result lines and the output form are those of `evals/batch/README.md`; `lib.py` holds them and `common.py` here holds what the three programs add.
+Job J5 of the API credit, run by hand: the routing suite and the Lead suite (`evals/README.md`) read through the Message Batches API, three samples a case or more, so that the effect of a change of `content/` on them is read with its spread (one sample cannot tell a change from noise). The three programs here only build requests and read results: they call no model, open no socket and hold no key. `scripts/ap-batch-claude submit --job evals` sends each batch. The suites' own runs on the subscription (`evals/routing/run`, `evals/lead/run`) are unchanged, and so is their gate; a pass of this job is a reading beside them. The reading of the specifications (J4) is not here. The shared rules of the Academy, the key, the request and result lines and the output form are those of `evals/batch/README.md`; `lib.py` holds them and `common.py` here holds what the three programs add.
 
 ## What a pass is
 
 - A pass is one suite, one commit of `content/` and one answering model. Its instruction text is read from Git's objects: `--clone <lifecycle-platform clone> [--rev <rev>]` (default `origin/main`, resolved once to a commit; `repo_unreadable` when the clone or the revision cannot be read). When the commit holds `content/SHA256SUMS`, the files are those it lists, read with `git cat-file`, and a file whose bytes differ from its listed SHA-256 is `content_sums_differ`; when the commit does not hold `content/SHA256SUMS`, the files are every regular blob under `content/` whose basename is neither `SHA256SUMS` nor `README.md`, sorted by path, and the manifest bytes are computed in the same `<sha256>  <path>\n` form from Git's tree. No file of a checkout is read, nothing is fetched and nothing in the clone changes. The text is `AGENTS.md` first, then the other files by path as bytes, each preceded by one line `=== <path below content/> ===`. The pass's instructions are `{"commit","sums"}`, `sums` the SHA-256 of those manifest bytes at that commit.
-- The text is the one block of `system` of every answer request, marked for the one-hour cache (`{"type":"ephemeral","ttl":"1h"}`), so that the requests of a pass share one cached prefix: `ap api batch` reserves such a request at the rate `cache_write_1h` and settles it by the results' usage. There is no tool and no harness: a reader answers from the text alone.
+- The text is the one block of `system` of every answer request, marked for the one-hour cache (`{"type":"ephemeral","ttl":"1h"}`), so that the requests of a pass share one cached prefix: `scripts/ap-batch-claude` checks the policy caps and reserves worst-case spend at `submit`, then settles usage at `collect` (using a single cache-write rate of 1.25 times input, not a separate one-hour rate). There is no tool and no harness: a reader answers from the text alone.
 - An answer request's `params` has exactly `model`, `max_tokens` (`--max-tokens`, 256 to 8000, default 4000), `system` and `messages` (one user message whose content is one string). The samples `s` = 1 to `--samples` (3 to 9, default 3) are requests of their own with equal params; the `custom_id` of sample `s` is the SHA-256 (64 hex) of the JSON, in the key's form, of `[params, s]`. A scoring request's `custom_id` is the key of its params. A request whose system and user text pass 300,000 bytes together is not written and its items take the state `too_large`.
 - Every path given (`--clone`, `--cases`, `--out`, `--results`, `--items`, `--blind`, `--scores`, `--baseline`, `--store`) is asked as the Academy rule says, all of them before any file is read or written; one of the Academy is refused `academy_path`. Before a Lead case directory is hashed or read its names are listed (no file opened), and a relative path the rule names, such as one below `TASK/evals/lesson/`, is refused `academy_path`.
 
@@ -54,7 +54,8 @@ From a checkout at the installed commit. A pass of the routing suite, once for e
 
 ```
 evals/batch/evals/build --suite routing --clone <clone> --model <model> --out <dir>
-ap api batch evals --requests <dir>/requests.jsonl --out <batch dir>
+scripts/ap-batch-claude submit --job evals --requests <dir>/requests.jsonl --out <batch dir>
+scripts/ap-batch-claude collect --batch-id <id> --wait --out <batch dir>/results.jsonl
 ONT_ROLE=lead evals/batch/evals/score --items <dir>/items.json --results <batch dir>/results.jsonl --out <score dir> --record <task key>
 ```
 
@@ -62,9 +63,11 @@ The Lead suite (the cases directory is a host directory the Lead names):
 
 ```
 evals/batch/evals/build --suite lead --clone <clone> --cases <cases> --model claude-sonnet-5-5 --out <dir>
-ap api batch evals --requests <dir>/requests.jsonl --out <batch dir>
+scripts/ap-batch-claude submit --job evals --requests <dir>/requests.jsonl --out <batch dir>
+scripts/ap-batch-claude collect --batch-id <id1> --wait --out <batch dir>/results.jsonl
 evals/batch/evals/blind --items <dir>/items.json --results <batch dir>/results.jsonl --cases <cases> --model claude-opus-5-5 --out <blind dir>
-ap api batch evals --requests <blind dir>/requests.jsonl --out <scores dir>
+scripts/ap-batch-claude submit --job evals --requests <blind dir>/requests.jsonl --out <scores dir>
+scripts/ap-batch-claude collect --batch-id <id2> --wait --out <scores dir>/results.jsonl
 ONT_ROLE=lead evals/batch/evals/score --items <dir>/items.json --results <batch dir>/results.jsonl --blind <blind dir>/blind.json --scores <scores dir>/results.jsonl --out <score dir> --record <task key>
 ```
 
