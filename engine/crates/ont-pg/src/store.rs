@@ -1766,9 +1766,10 @@ impl Reader<'_> {
         if let Some(pd) = pushdown {
             // Without the property's own type arm a head without a value of it
             // would be left out of the superset (read-sql.md R46).
-            if pd.used.len() > 4 || !pd.used.iter().any(|(p, _)| *p == pd.property) {
+            let compared = pd.used.iter().find(|(p, _)| *p == pd.property);
+            let Some(&(_, compared_type)) = compared.filter(|_| pd.used.len() <= 4) else {
                 return Err(failure());
-            }
+            };
             let is_hot = self.is_hot_fields_active()?;
             let expr = pushdown_expr("hd.", &pd.property, pd.form, is_hot)?;
             params.push(PgParam::text_array(&pd.values));
@@ -1790,8 +1791,14 @@ impl Reader<'_> {
                 PushdownForm::Integer => "::bigint[]",
                 PushdownForm::Boolean => "::integer[]",
             };
+            // A head of an earlier schema version can hold another type, and
+            // PostgreSQL does not evaluate OR arms in a fixed order: only the
+            // CASE keeps the cast away from such a value. No index serves this
+            // OR anyway, because its first arms read `history`.
             head.push_str(&format!(
-                " OR (({expr}) = ANY(${values_idx}::text[]{cast})))"
+                " OR CASE WHEN {} = '{}' THEN ({expr}) = ANY(${values_idx}::text[]{cast}) END)",
+                value_type_expr("hd.", &pd.property, is_hot)?,
+                compared_type.as_str()
             ));
         }
         let sql = match after_key {

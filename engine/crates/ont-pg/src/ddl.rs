@@ -261,8 +261,10 @@ fn base(schema: &Schema, ty: &PropertyType) -> Option<ScalarType> {
 }
 
 /// Whether the DDL gives `property` a partial expression index over the live
-/// heads of its type (`specs/ont/store-pg.md` R11). Every live head then holds
-/// a value the index expression can cast, so a query may evaluate it too.
+/// heads of its type (`specs/ont/store-pg.md` R11), and so whether a pushed
+/// condition may compare it. A head of an earlier schema version can hold a
+/// value the expression cannot cast, so a query casts only inside a `CASE` on
+/// the value's `jsonb_typeof` (`specs/ont/read-sql.md` R46).
 pub fn indexed(schema: &Schema, property: &str, ty: &PropertyType) -> bool {
     use ScalarType::{Boolean, Date, Timestamp};
     match ty {

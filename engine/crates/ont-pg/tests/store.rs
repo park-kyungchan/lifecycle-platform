@@ -2782,8 +2782,9 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
         };
         let expected_nk = indexed_expr("idx_ont_request_intent_nk");
         assert!(
-            q.sql
-                .contains(&format!("(({expected_nk}) = ANY($4::text[]))")),
+            q.sql.contains(&format!(
+                "= 'object' THEN ({expected_nk}) = ANY($4::text[]) END)"
+            )),
             "expected exact DDL _nk expr ({is_hot}):\n  want: {expected_nk}\n  got:  {}",
             q.sql
         );
@@ -2841,9 +2842,13 @@ fn object_view_projected_page_pushdown_sql_matches_ddl_hot_and_legacy() {
                 .unwrap();
             let q = mock.find("(hd.fields -> $2)::text");
             let expr = indexed_expr(&format!("idx_ont_request_{property}"));
+            // The comparison casts only a value of the declared JSON type.
             assert!(
-                q.sql
-                    .contains(&format!(" OR (({expr}) = ANY($3::text[]{cast})))")),
+                q.sql.contains(" OR CASE WHEN pg_catalog.jsonb_typeof(")
+                    && q.sql.contains(&format!(
+                        "= '{}' THEN ({expr}) = ANY($3::text[]{cast}) END)",
+                        json_type.as_str()
+                    )),
                 "expected the index expression ({is_hot}): {expr}\n  got: {}",
                 q.sql
             );

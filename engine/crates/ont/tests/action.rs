@@ -1141,7 +1141,7 @@ fn g4_linked_still_refuses_on_a_duplicate() {
     assert_eq!(refusal_code(&err), "submission_criteria", "{err:?}");
 }
 #[test]
-fn g4_partial_or_old_pin_head_is_still_counted() {
+fn g4_partial_head_and_old_version_head_of_the_target_are_judged() {
     // spec: specs/ont/action.md#R29
     let t = g4_setup();
     g4_append_hold(&t, "a-partial", task_id(), true);

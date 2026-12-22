@@ -2110,3 +2110,108 @@ fn ref_pushdown_differential_r6_parity_and_nk_index_match() {
     drop(conn);
     drop(db);
 }
+
+#[test]
+fn eq_pushdown_on_an_indexed_property_whose_type_changed_keeps_the_old_head() {
+    // spec: specs/ont/read-sql.md#R46
+    let Some(db) = database() else { return };
+    let schema = |version: u64, state: &str| {
+        serde_json::to_vec(&json!({
+            "format": "ontology-schema/v1",
+            "domain": "work",
+            "version": version,
+            "namespace": {"instance": "test", "account": "root"},
+            "scope_keys": [],
+            "object_types": {
+                "request": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {"state": {"type": state, "required": false}}
+                }
+            },
+            "grants": [{
+                "principal": "agent",
+                "scope": {},
+                "read": ["request"],
+                "derive": [],
+                "actions": []
+            }]
+        }))
+        .unwrap()
+    };
+    let cfg = PgStoreConfig::with_domains(
+        db.wire(),
+        vec![PgDomain {
+            name: "work".into(),
+            pg_schema: "work".into(),
+            reader_role: None,
+        }],
+    )
+    .unwrap();
+    let edit = |key: &str, state: Value| Edit {
+        object_type: "request".into(),
+        key: key.into(),
+        scope: Scope::Domain {
+            namespace: Namespace {
+                instance: "test".into(),
+                account: "root".into(),
+            },
+            domain: "work".into(),
+            keys: BTreeMap::new(),
+        },
+        observation: Observation {
+            revision: format!("r-{key}"),
+            source_revision: format!("s-{key}"),
+            observed_at: 10,
+            fresh_until: 5000,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields: BTreeMap::from([("state".into(), Knowledge::Value(state))]),
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 30,
+    };
+
+    let mut store = PgStore::open(cfg.clone()).unwrap();
+    store
+        .install_schema(&schema(1, "string"), &install())
+        .unwrap();
+    store
+        .write("work", |w| {
+            w.append(&edit("k1_old_text", json!("high")))?;
+            Ok(())
+        })
+        .unwrap();
+    store
+        .install_schema(&schema(2, "integer"), &install())
+        .unwrap();
+    store
+        .write("work", |w| {
+            w.append(&edit("k2_match", json!(7)))?;
+            w.append(&edit("k3_other", json!(3)))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let reopened = PgStore::open(cfg).unwrap();
+    let snap = reopened.snapshot("work").unwrap();
+    let pd = ont_sql::CandidatePushdown {
+        property: "state".into(),
+        form: PushdownForm::Integer,
+        values: vec!["7".into()],
+        now_unix: 1000,
+        used: vec![("state".into(), JsonType::Number)],
+    };
+    let keys: Vec<String> = snap
+        .object_view_projected_page("request", None, 500, &["state"], Some(&pd))
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.key)
+        .collect();
+    assert_eq!(keys, ["k1_old_text", "k2_match"]);
+}
