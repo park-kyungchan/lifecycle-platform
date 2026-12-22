@@ -386,8 +386,16 @@ fn execute_request(
     r: &Value,
 ) -> Result<(Value, u8), Failure> {
     let role = caller_role(s);
-    let result = request(s, store, r, &role, None);
+    let mut result = request(s, store, r, &role, None);
     record_request(s, r, &result);
+    // The answer names the one call that waits for the pull request (`specs/ap/status.md` R60).
+    if let (Ok((v, _)), Some(n), Some(repository)) = (
+        &mut result,
+        r["pull_request"].as_u64(),
+        r["repository"].as_str(),
+    ) {
+        v["wait"] = json!(format!("ap status --wait --pr {n} --repo {repository}"));
+    }
     result
 }
 

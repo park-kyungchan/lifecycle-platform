@@ -1560,6 +1560,11 @@ fn r2_request_queues_and_reports_worker_not_started_and_refusals() {
     assert_eq!(out.value["status"], "queued");
     assert_eq!(out.value["position"], 1);
     assert_eq!(out.value["worker"], "not_started");
+    // The answer names the call that waits for this pull request.
+    assert_eq!(
+        out.value["wait"],
+        format!("ap status --wait --pr 10 --repo {REPO}")
+    );
     assert_eq!(
         bed.systemctl_calls,
         vec![vec!["start", "--no-block", "ap-merge.service"]]
