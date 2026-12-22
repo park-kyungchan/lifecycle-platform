@@ -3582,8 +3582,10 @@ Additive and not breaking. Owner orders: `act-rq-fcf665dd20cfd524336728041aff2f8
   `unclear`), `outcome_note` and `outcome_at`. A second judgement needs `reason`. `sql_decisions_due` lists the decisions
   that are due and not judged first (kind `judge_decision`, priority 0).
 - `start_unit_review` refuses a plan or design review of an intent with `design_rounds_spent` when two versions (heads) of
-  it were reviewed since its last amendment and no decision of kind `approval_with_reason` names it after the last of
-  them. So each further round is decided on its own. `sql_design_rounds_spent` answers it beforehand.
+  it were reviewed since its last amendment, the review's `head` is not already one of them, and no decision of kind
+  `approval_with_reason` names it after the last of those versions was first closed. So a second reader of an already
+  reviewed version is no new round, and each further round is decided on its own. `sql_design_rounds_spent(intent, [head])`
+  answers it beforehand.
 - `note_intent` stamps `intent.noted_at`; `sql_work_brief` lists assumed intents too, the newest activity first.
 - `check_run`, `record_check_run`, `sql_ci_flow` and `sql_waste` say that nothing writes check runs since pull request 958.
 - `ontology/migrate` carries nothing for the pair `59 60`.

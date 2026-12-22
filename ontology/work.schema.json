@@ -11235,7 +11235,8 @@
           {
            "fn": "sql_design_rounds_spent",
            "args": {
-            "intent": "$intent"
+            "intent": "$intent",
+            "head": "$head"
            }
           },
           1
@@ -21414,7 +21415,7 @@
   },
   "sql_design_rounds_spent": {
    "kind": "sql",
-   "description": "1 when a further plan or design review of an intent needs a decision: two reviewed versions (heads) are closed since its last amendment and no approval_with_reason decision names it after the last of them; else 0.",
+   "description": "1 when a plan or design review of an intent needs a decision: two reviewed versions (heads) are closed since its last amendment, head is not already one of them, and no approval_with_reason decision names it after the last of them; else 0.",
    "parameters": {
     "intent": {
      "type": {
@@ -21422,11 +21423,18 @@
      },
      "required": true,
      "description": "The intent, as a full Id."
+    },
+    "head": {
+     "type": {
+      "value_type": "commit_or_digest"
+     },
+     "required": false,
+     "description": "The version being reviewed: a second reader of a head already reviewed since the last amendment is no new round."
     }
    },
    "returns": "integer",
    "answer_bytes": 64,
-   "sql": "SELECT CASE WHEN v.rounds >= 2 AND coalesce(d.at, '') < v.last_at THEN 1 ELSE 0 END AS spent\nFROM (\n  SELECT count(DISTINCT r.head) AS rounds, max(r.closed_at) AS last_at\n  FROM object_review AS r\n  JOIN object_intent AS i ON i._key = json_extract(:intent, '$.native_key')\n  WHERE json_extract(r.intent, '$.native_key') = json_extract(:intent, '$.native_key')\n    AND r.kind IN ('plan', 'design')\n    AND r.status = 'closed'\n    AND r.verdict <> 'abandoned'\n    AND r.closed_at > i.amended_at\n) AS v\nLEFT JOIN (\n  SELECT max(d.at) AS at\n  FROM object_decision AS d\n  WHERE json_extract(d.intent, '$.native_key') = json_extract(:intent, '$.native_key') AND d.kind = 'approval_with_reason'\n) AS d ON 1 = 1"
+   "sql": "SELECT CASE WHEN v.same_head = 0 AND v.rounds >= 2 AND coalesce(d.at, '') <= coalesce(v.last_round_at, '') THEN 1 ELSE 0 END AS spent\nFROM (\n  SELECT\n    count(*) AS rounds,\n    max(h.first_closed_at) AS last_round_at,\n    coalesce(max(CASE WHEN h.head = :head THEN 1 ELSE 0 END), 0) AS same_head\n  FROM (\n    SELECT r.head AS head, min(r.closed_at) AS first_closed_at\n    FROM object_review AS r\n    JOIN object_intent AS i ON i._key = json_extract(:intent, '$.native_key')\n    WHERE json_extract(r.intent, '$.native_key') = json_extract(:intent, '$.native_key')\n      AND r.kind IN ('plan', 'design')\n      AND r.status = 'closed'\n      AND r.verdict <> 'abandoned'\n      AND r.closed_at > i.amended_at\n    GROUP BY r.head\n  ) AS h\n) AS v\nLEFT JOIN (\n  SELECT max(d.at) AS at\n  FROM object_decision AS d\n  WHERE json_extract(d.intent, '$.native_key') = json_extract(:intent, '$.native_key') AND d.kind = 'approval_with_reason'\n) AS d ON 1 = 1"
   },
   "sql_waste": {
    "kind": "sql",

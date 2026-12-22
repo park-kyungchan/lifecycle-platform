@@ -2608,6 +2608,8 @@ apply("judge_decision", "w60-j-3", dict(judged, outcome="failed", reason="Two we
 assert fields(new)["outcome"] == "failed", fields(new)
 # A decision recorded before version 60 gets its promise by an action, once.
 promise = {"decision": old, "expected": "No fallback in a week.", "undo": "Revert it.", "due_at": utc(NOW + 50)}
+refused(["action", "apply", "--client", "rehearsal"], "not_granted", now=tick(),
+        body={"action_type": "set_decision_expectation", "request_id": "w60-e-role", "agent": "rehearsal", "role": "design_lead", "parameters": promise})
 apply("set_decision_expectation", "w60-e-1", promise)
 assert (fields(old)["expected"], fields(old)["due_at"], fields(old)["statement"]) == (promise["expected"], promise["due_at"], said["statement"]), fields(old)
 lead_refused("set_decision_expectation", "w60-e-2", dict(promise, expected="Something easier."), "expectation_closed")
@@ -2635,11 +2637,19 @@ round_of("design", "2", "abandoned")  # nor is a look that was given up
 round_of("design", "3")
 lead_refused("start_unit_review", "w60-r-third", round_p("plan", "4"), "design_rounds_spent")
 lead_refused("start_unit_review", "w60-r-third-design", round_p("design", "4"), "design_rounds_spent")
+# A second reader of round 2 is still allowed, and its close after a decision for round 3 does not block round 3.
+assert fn_at("sql_design_rounds_spent", {"intent": i_parked, "head": "3" * 40}, None, NOW) == 0
+assert fn_at("sql_design_rounds_spent", {"intent": i_parked, "head": "4" * 40}, None, NOW) == 1
+assert fn_at("sql_design_rounds_spent", {"intent": i_parked}, None, NOW) == 1
+r2_second = created(apply("start_unit_review", "w60-r2-second", round_p("design", "3"), role="dispatch"), "review")
 round_of("packet", "4", "accept")  # a review of a pull request's diff has its own limits
 allow("departure", "w60-allow-other")
 lead_refused("start_unit_review", "w60-r-other", round_p("plan", "4"), "design_rounds_spent")
 allow("approval_with_reason", "w60-allow")
+apply("close_unit_review", "w60-r2-second-close", {"review": r2_second, "verdict": "accept", "report": "/tmp/r.md", "report_sha256": "e" * 64,
+                                                   "session": "rehearsal-reviewer"}, role="dispatch")
 round_of("plan", "4")
+round_of("plan", "4", "accept")  # a second reader of an approved round 3 is no fourth round
 lead_refused("start_unit_review", "w60-r-fourth", round_p("plan", "5"), "design_rounds_spent")
 apply("amend_intent", "w60-amend", {"intent": i_parked, "constraints": "A smaller design."})
 round_of("plan", "5")

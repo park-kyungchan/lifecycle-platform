@@ -129,6 +129,7 @@ fn grants_hold_the_roles_of_the_table() {
         "mark_design_reviewed",
         "use_owner_word",
         "judge_decision",
+        "set_decision_expectation",
         "import_offload_archive",
         "prune_offload_archive",
         "grant_standing_prune_policy",
