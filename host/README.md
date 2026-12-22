@@ -24,6 +24,7 @@ only the rules of these files.
 | `scripts/test-install-etc.sh` | The tests of `install-etc.sh` |
 | `scripts/retire-hindsight.sh`, `scripts/retire-hindsight.json` | The retirement of the legacy long-term memory service and its list (section "Retiring the legacy memory service") |
 | `scripts/test-retire-hindsight.sh` | The tests of `retire-hindsight.sh` against a scratch root and a stand-in docker program |
+| `bootstrap-worker.sh` | Builds a check worker (`install`) and reads one back (`verify`); `deployments/pc-account/README.md` says how it is used |
 | `git/` | The system Git configuration: the roster check (`git/hooks/pre-commit`), the configuration files and the alias `git task-new` (section "Git configuration") |
 | `scripts/test-git-config.sh` | The tests of `git/` |
 

@@ -31,4 +31,4 @@ Required Design sections: `0.` verified facts, user decisions/plan rows, and dep
 - **Question**: `ont action apply` `ask_question` (`question`, `from`, `to` `user`|`design_lead`, `class`, `text`, `intent`/`wave`/`unit`, `default_answer`, `due_at`); never a QUESTIONS section.
 - **Result**: `ap wave result <wave> --text` (`specs/ap/wave.md` R8).
 - **Live functions** (`ont fn`): `sql_wave_exceptions`, `sql_next_units` (advisory), `sql_stop_disposition`, `sql_write_set_overlap` (advisory — keep concurrency/lease rules), `sql_units_owing_use` (advisory — keep closeout gate), `sql_waste` (`since`/`until`, `[since, until)`), `sql_pace` (`pool`), `sql_pool_daily_share`, `sql_active_suppressions`, `ap wave brief`, `ap wave result`. Not yet built, never called: `sql_decisions_due`, `sql_approval_route`, `sql_precedents`.
-- **Kickoff**: `ap wave brief <wave> --text`, `sql_pace` / `ap status --quota`, open questions.
+- **Kickoff**: `ap wave brief <wave> --text`, `ap status --quota --text`, open questions.

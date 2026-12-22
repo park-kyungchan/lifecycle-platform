@@ -2,6 +2,7 @@
 //! intent or unit in full; and what a word of the life cycle means (README "The status",
 //! `specs/ap/status.md`). It writes nothing.
 pub(crate) mod quota;
+mod usage;
 
 use crate::host::{Failure, Host, System, error};
 use crate::store::{self, Found, Seen, at};
@@ -1413,7 +1414,7 @@ struct IndexedLogs<'a> {
     stopped: (BTreeMap<&'a str, Vec<&'a Value>>, u64),
 }
 /// Where the cause of a stop lies (R36): the top-level string member `scope` of its detail when the detail
-/// is a JSON object that holds one (`specs/ap/unit-run.md` R56, R57), else a fixed table of causes;
+/// is a JSON object that holds one (those of the driver's retired local check), else a fixed table of causes;
 /// `lead_rejected`, the Lead's act and not a stop of the run, has none.
 fn stop_scope(stop: &Value) -> Value {
     let detail = serde_json::from_str::<Value>(text(&stop["detail"])).unwrap_or_default();
@@ -2554,8 +2555,8 @@ pub fn exit_code(waiting: bool, f: &Failure) -> u8 {
 }
 
 pub fn cli(argv: &[OsString]) -> ExitCode {
-    if argv == ["--quota"] {
-        return quota::cli();
+    if argv == ["--quota"] || argv == ["--quota", "--text"] {
+        return quota::cli(argv.len() == 2);
     }
     let parsed = parse(argv);
     let configured = parsed.and_then(|a| {
