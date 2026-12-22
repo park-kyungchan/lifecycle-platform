@@ -2167,6 +2167,128 @@ fn sessions_mtime_size_cache_skips_unchanged_and_invalidates_on_change() {
 }
 
 // The function `cost`: runs of every role, two merged units, a batch run and an intent.
+// spec: specs/ap/measure.md#R3
+#[test]
+fn r3_an_agy_session_of_a_request_is_read_unless_its_topic_bars_it() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    agy_policy(&bed, &mut f);
+    let request = |session: &str, runtime: &str, topic: &str| json!({"session": session, "runtime": runtime, "topic": topic});
+    f.put(
+        "request",
+        "q1",
+        request("conv-asked", "agy", "reduce the schedule"),
+    );
+    f.put("request", "q2", request("conv-none", "claude", "meter"));
+    // The topic `work` alone does not say that the session is engineering work.
+    f.put("request", "q3", request("conv-unnamed", "agy", "work"));
+    let barred = ["Edu memory", "academy-ops", "lesson day", "smartphone"];
+    for (n, topic) in barred.iter().enumerate() {
+        let session = format!("conv-barred-{n}");
+        f.put(
+            "request",
+            &format!("b{n}"),
+            request(&session, "agy", "meter"),
+        );
+        // One request of the session with such a topic bars it, whatever the others say.
+        f.put(
+            "request",
+            &format!("c{n}"),
+            request(&session, "claude", topic),
+        );
+        // Opening it would count an unreadable transcript.
+        let path = bed.dir.at(&agy_transcript("a", &session));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "not json\n").unwrap();
+    }
+    let neon = "gemini-4-neon-high";
+    for conversation in ["conv-asked", "conv-sub", "conv-none", "conv-unnamed"] {
+        let mut lines = vec![agy_line("2026-11-18T10:00:00Z", neon, [5, 5, 5])];
+        if conversation == "conv-asked" {
+            lines.push(agy_subagent_response("2026-11-18T10:00:01Z", "conv-sub"));
+        }
+        bed.file(
+            &agy_transcript("a", conversation),
+            &lines,
+            "2026-11-18T10:00:02Z",
+        );
+    }
+    let line = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(line["files"]["agy_read"], 2, "{line}");
+    assert_eq!(line["files"]["agy_unreadable"], 0, "{line}");
+    assert_eq!(line["files"]["skipped_academy"], 4, "{line}");
+    assert_eq!(f.runs().len(), 2, "{:?}", f.runs());
+    let asked = f.run_of("session", "conv-asked");
+    assert_eq!(asked["role"], "lead");
+    assert!(asked.get("intent").is_none(), "{asked}");
+    assert_eq!(f.run_of("session", "conv-sub")["role"], "subagent");
+}
+
+// spec: specs/ap/measure.md#R10
+#[test]
+fn r10_cost_per_landed_pull_request() {
+    let bed = Bed::new();
+    let mut f = cost_store(&bed);
+    let mut lead = f.objects[&("run".to_owned(), "r-lead".to_owned())].clone();
+    lead["input_tokens"] = json!(100);
+    lead["cache_read_tokens"] = json!(1900);
+    f.put("run", "r-lead", lead);
+    for (key, outcome, unit, at) in [
+        ("m1", "landed", Some("u1"), "2026-11-16T10:00:00Z"),
+        ("m2", "landed", None, "2026-11-16T11:00:00Z"),
+        ("m3", "failed", None, "2026-11-16T12:00:00Z"),
+        ("m4", "landed", None, "2026-11-17T00:00:00Z"),
+    ] {
+        let mut m = json!({"outcome": outcome, "closed_at": at});
+        if let Some(u) = unit {
+            m["unit"] = oid("unit", u);
+        }
+        f.put("merge", key, m);
+    }
+    // `until` is exclusive: the day 17 is out, and half of the Lead's messages are in.
+    let v = cost(
+        &mut f,
+        json!({"since": "2026-11-16", "until": "2026-11-17"}),
+    );
+    assert_eq!(v["landed"], 2, "{v}");
+    assert_eq!(v["total_usd"], 7.0);
+    assert_eq!(v["usd_a_landed_pr"], 3.5);
+    assert_eq!(v["lead_context_tokens_a_landed_pr"], 500.0);
+    let of = cost(
+        &mut f,
+        json!({"since": "2026-11-16", "until": "2026-11-18", "intent": "gadget"}),
+    );
+    assert_eq!(of["landed"], 1, "the merge of the intent's unit: {of}");
+}
+
+// spec: specs/ap/measure.md#R10
+#[test]
+fn r10_a_long_run_without_tokens_is_unmeasured() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    for (key, ended, duration) in [
+        ("long", None, Some(11)),
+        ("long-by-times", Some("2026-11-16T10:00:11Z"), None),
+        ("short", None, Some(10)),
+    ] {
+        let mut r = json!({"role": "reviewer", "runtime": "codex", "model": OPUS, "status": "closed",
+            "started_at": "2026-11-16T10:00:00Z", "measured_at": "2026-11-16T11:00:00Z",
+            "input_tokens": 0, "output_tokens": 0, "days": []});
+        if let Some(e) = ended {
+            r["ended_at"] = json!(e);
+        }
+        if let Some(d) = duration {
+            r["duration_seconds"] = json!(d);
+        }
+        f.put("run", key, r);
+    }
+    let v = cost(
+        &mut f,
+        json!({"since": "2026-11-16", "until": "2026-11-17"}),
+    );
+    assert_eq!(v["unmeasured"], 2, "{v}");
+}
+
 fn cost_store(bed: &Bed) -> Fake {
     let mut f = Fake::new(&bed.dir);
     let d = |day: &str, micros: i64, refusals: u64| {
@@ -2274,7 +2396,7 @@ fn r9_the_parameters_are_refused_by_member() {
             "until",
         ),
         (
-            json!({"since": "2026-08-01", "until": "2026-11-01"}),
+            json!({"since": "2026-08-01", "until": "2026-11-02"}),
             "invalid_input",
             "until",
         ),
@@ -2374,9 +2496,10 @@ fn r10_cost_by_role_per_merged_unit_and_the_leads_share() {
     assert_eq!(v["merged"], 1, "u2 merged after the window");
     assert_eq!(v["usd_a_pr"], 10.0);
     assert_eq!(v["usd_stages_a_pr"], 4.0);
-    assert_eq!(v["usd_lead_a_pr"], 6.0);
+    assert_eq!(v["usd_lead_a_pr"], 5.0);
+    assert_eq!(v["usd_writer_a_pr"], 1.0);
     assert_eq!(v["usd_subagent_a_pr"], 0.0);
-    assert_eq!(v["lead_share"], 60.0);
+    assert_eq!(v["lead_share"], 50.0);
     assert_eq!(v["lead_refusals_a_pr"], 3.0);
     assert_eq!(v["api"], json!({"settled_usd": 1.5, "reserved_usd": 0.25}));
     // r-cold and the two batch runs: a run of the credit is never measured by a pass.
@@ -2416,10 +2539,10 @@ fn r10_cost_separates_subagent_from_lead_share_and_stages() {
     assert_eq!(v["total_usd"], 12.0);
     assert_eq!(v["usd_a_pr"], 12.0);
     assert_eq!(v["usd_stages_a_pr"], 4.0);
-    assert_eq!(v["usd_lead_a_pr"], 6.0);
+    assert_eq!(v["usd_lead_a_pr"], 5.0);
     assert_eq!(v["usd_subagent_a_pr"], 2.0);
-    // subagent spend is excluded from the lead_share denominator (6 / (12 - 2) = 60.0%).
-    assert_eq!(v["lead_share"], 60.0);
+    // subagent spend is excluded from the lead_share denominator (5 / (12 - 2) = 50.0%).
+    assert_eq!(v["lead_share"], 50.0);
     let sub_group = v["groups"]
         .as_array()
         .unwrap()
@@ -2546,7 +2669,7 @@ fn cost_counts_a_token_run_without_spend_as_unmeasured() {
     );
     let v = cost(
         &mut f,
-        json!({"since": "2026-12-11", "until": "2026-12-11"}),
+        json!({"since": "2026-12-11", "until": "2026-12-12"}),
     );
     assert_eq!(
         v["unmeasured"], 5,
@@ -4066,7 +4189,7 @@ fn engine_a_pass_measures_a_stage_run_and_cost_answers_from_it() {
     );
     let v = ont_call(
         &["fn", "cost"],
-        r#"{"parameters": {"since": "2026-11-10", "until": "2026-11-10"}}"#,
+        r#"{"parameters": {"since": "2026-11-10", "until": "2026-11-11"}}"#,
     );
     assert_eq!(v["function"], "cost", "{v}");
     let answer = &v["answer"];
@@ -4965,7 +5088,7 @@ fn a_lesson_run_is_measured_when_the_academy_is_included() {
     // `cost` includes `lesson` as its own role group.
     let co = cost(
         &mut f,
-        json!({"since": "2026-11-18", "until": "2026-11-18", "by": "role"}),
+        json!({"since": "2026-11-18", "until": "2026-11-19", "by": "role"}),
     );
     let lesson_cost = co["groups"]
         .as_array()

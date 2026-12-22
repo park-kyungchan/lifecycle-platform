@@ -1,85 +1,300 @@
 #!/bin/sh
-# SessionStart[compact] hook (FK Session A). -c preserves stdin JSON.
+# SessionStart[compact] hook of the forest-keeper session (Session A): after a compaction it runs fk-sweep.py and
+# prints a short summary of the report, so the session starts again from current facts. With --strict it skips the
+# session gate and exits 1 on any failed or incomplete sweep. The program is given with -c, so that standard input
+# stays the hook JSON; it therefore contains no single quote.
 exec python3 -I -c '
-import os,re,selectors as S_,signal as G,subprocess as P,sys,time
-from json import loads as J,dumps as D
-E=os.environ.get;I=isinstance;L=len;T=type;SD=os.path.dirname(os.path.realpath(sys.argv[1]));ST="--strict"in sys.argv[2:]
-ci=lambda k,d,a,b:max(a,min(b,int(v,10)))if re.fullmatch(r"\d+",v:=E(k,""))else d
-bi=lambda v,a=0,b=999999:max(a,min(b,v))if T(v)is int else 0
-oi=lambda v:v if T(v)is int else None
-tk=lambda v,n=64:re.sub(r"[^A-Za-z0-9._:-]+","_",str(v or""))[:n]or"unknown"
-def ho(rc):
- if E("HERDR_ENV")!="1"or not(p:=E("HERDR_PANE_ID","")):return 0
- try:
-  c=P.run([E("HERDR_BIN","herdr"),"agent","list"],stdin=-3,capture_output=1,timeout=.5)
-  a=not c.returncode and L(c.stdout)<=262144 and J(c.stdout.decode()).get("result",{}).get("agents")
-  return I(a,list)and any(I(e,dict)and e.get("pane_id")==p and e.get("name")=="forest-keeper"and I(w:=e.get("cwd"),str)and w and os.path.realpath(w)==rc for e in a)
- except Exception:return 0
-def gt():
- r=0 if sys.stdin.isatty()else sys.stdin.buffer.read(65537)
- if not r or L(r)>65536:return 0
- try:h=J(r.decode("utf-8"))
- except Exception:return 0
- if not I(h,dict)or h.get("agent_id")or E("AP_ADHOC_ROLE")or h.get("hook_event_name")!="SessionStart"or h.get("source")!="compact":return 0
- pm=h.get("permission_mode");cw=h.get("cwd")
- if(pm is not None and(not I(pm,str)or pm=="plan"))or not I(cw,str)or not os.path.isdir(cw):return 0
- rc=os.path.realpath(cw);ps=rc.split("/")
- return L(ps)>=5 and ps[:4]==["","root","workspace","work"]and re.match(r"^ws-[A-Za-z0-9._-]+$",ps[4])and(ho(rc)or(E("AP_FK_SESSION")=="1"and E("AP_FK_ROLE")=="forest-keeper"))
-if not ST and not gt():sys.exit(0)
-TO=ci("FK_COMPACT_TIMEOUT_S",8,1,8);CAP=ci("FK_COMPACT_MAX_BYTES",4096,512,4096)
-p=P.Popen([sys.executable,"-I",E("FK_SWEEP_BIN",SD+"/fk-sweep.py")]+(["--strict"]if ST else[]),stdin=-3,stdout=-1,stderr=-1,start_new_session=1)
-for f in(p.stdout,p.stderr):os.set_blocking(f.fileno(),0)
-sl=S_.DefaultSelector();sl.register(p.stdout,1,"o");sl.register(p.stderr,1,"e")
-bf=bytearray();ec=ov=0;st="ok";dl=time.monotonic()+TO
-def kp(g):
- try:os.killpg(p.pid,g)
- except ProcessLookupError:pass
-while sl.get_map()and not ov:
- if(rm:=dl-time.monotonic())<=0:st="timeout";kp(G.SIGTERM);break
- for k,_ in sl.select(min(rm,.2)):
-  try:ch=os.read(k.fd,16384)
-  except BlockingIOError:continue
-  except OSError:sl.unregister(k.fileobj);continue
-  if not ch:sl.unregister(k.fileobj);continue
-  if k.data=="o":
-   if L(bf)+L(ch)>1048576:ov=1;st="capture_overflow";kp(G.SIGTERM);sl.unregister(k.fileobj)
-   else:bf.extend(ch)
-  elif(ec:=ec+L(ch))>4194304:ov=1;st="capture_overflow";kp(G.SIGTERM);sl.unregister(k.fileobj)
-sl.close()
-if st in("timeout","capture_overflow"):
- try:p.wait(2)
- except P.TimeoutExpired:
-  kp(G.SIGKILL);p.wait(2)
-  if st=="timeout":st="killed"
- rc=137 if st=="killed"else 124 if st=="timeout"else(p.returncode or 1)
-else:rc=p.wait(2)
-def bc(x):raise ValueError(x)
-dt=None
-if st=="ok":
- try:
-  d=J(bf.decode(),parse_constant=bc)
-  if I(d,dict)and I(d.get("observed_at"),str)and d["observed_at"]and all(I(d.get(k),dict)for k in("parity","brief","orch"))and all(I(d.get(k),list)for k in("alerts","probe_errors")):dt=d
-  else:st="invalid_json"
- except Exception:st="invalid_json"
-g=lambda k,df:v if I(v:=(dt or{}).get(k,df),T(df))else df
-br,bl,oc,pa,dk,lk=g("brief",{}),g("backlog",{}),g("orch",{}),g("parity",{}),g("disk_root",{}),g("locks",{})
-ra,rp=g("alerts",[]),g("probe_errors",[]);rd=oc.get("disabled_rules")if I(oc.get("disabled_rules"),list)else[]
-al=sorted([{"severity":tk(a.get("severity"),12),"code":tk(a.get("code"))}for a in ra if I(a,dict)],key=lambda x:{"high":0,"medium":1,"low":2}.get(x["severity"],3))
-pe=[{"probe":tk(e.get("probe")),"code":tk(e.get("code"))}for e in rp if I(e,dict)]
-dr=[tk(x)for x in rd if I(x,str)];pf=any(a["code"]=="probe_failed"for a in al)
-if st=="ok"and(pe or pf or rc):st="degraded"
-w=br.get("write_set_overlaps");ovl=oi(w)if T(w)is int else L(w)if I(w,list)else oi(bl.get("write_set_overlaps"))
-ap,om=pa.get("ap_sha"),pa.get("origin_main");du=dk.get("used_pct")
-o={"hook":"fk-compact-hook","hook_status":st,"sweep_rc":rc,"observed_at":tk(dt["observed_at"],32)if dt else None,"brief":{"active_holds":oi(br.get("active_holds")),"open_findings":oi(br.get("open_findings")),"owing_use":oi(bl.get("units_owing_use")),"overlaps":ovl},"orch":{"rules_count":oi(oc.get("rules_count")),"sessions_count":oi(oc.get("sessions_count")),"inbox_depth":oi(oc.get("inbox_depth")),"disabled_rules_count":L(dr),"disabled_rules":dr},"alerts":al,"probe_errors":pe,"parity":{"installed_matches_main":pa.get("installed_matches_main")if I(pa.get("installed_matches_main"),bool)else None,"ap_sha":tk(ap,16)if ap else"","origin_main":tk(om,16)if om else""},"disk_root_pct":du if I(du,(int,float))and not I(du,bool)else None,"locks_count":L(lk),"omitted_alerts_count":0,"omitted_probe_errors_count":0,"omitted_disabled_rules_count":0,"truncated":False,"critical_overflow":False}
-en=lambda x:(D(x,ensure_ascii=False,separators=(",",":"))+"\n").encode();b=en(o)
-if L(b)>CAP:
- for k in("parity","disk_root_pct","locks_count","observed_at"):o.pop(k,None)
- o["truncated"]=True;b=en(o)
-for f,c in((o["orch"]["disabled_rules"],"omitted_disabled_rules_count"),(o["probe_errors"],"omitted_probe_errors_count"),(o["alerts"],"omitted_alerts_count")):
- while L(b)>CAP and f:f.pop();o[c]+=1;b=en(o)
-if L(b)>CAP:
- st="degraded"if st=="ok"else st
- o={"hook":"fk-compact-hook","hook_status":st,"sweep_rc":bi(rc,-999,999),"active_holds":bi(br.get("active_holds")),"alerts_count":bi(L(al)),"probe_errors_count":bi(L(pe)),"disabled_rules_count":bi(L(dr)),"critical_overflow":True,"truncated":True,"action":"run_fk_sweep_manually"};b=en(o)
-sys.stdout.buffer.write(b);sys.stdout.buffer.flush()
-sys.exit(1 if ST and(rc or st!="ok"or pe or pf or o.get("critical_overflow"))else 0)
+import json
+import os
+import re
+import selectors
+import signal
+import subprocess
+import sys
+import time
+
+STRICT = "--strict" in sys.argv[2:]
+SCRIPT_DIR = os.path.dirname(os.path.realpath(sys.argv[1]))
+MAX_HOOK_INPUT = 65536
+MAX_STDOUT = 1048576
+MAX_STDERR = 4194304
+
+
+def env_number(name, default, low, high):
+    value = os.environ.get(name, "")
+    return max(low, min(high, int(value, 10))) if re.fullmatch(r"\d+", value) else default
+
+
+def bounded(value, low=0, high=999999):
+    return max(low, min(high, value)) if type(value) is int else 0
+
+
+def integer(value):
+    return value if type(value) is int else None
+
+
+def token(value, length=64):
+    """Text reduced to a harmless identifier, so that nothing from a probe is read as an instruction."""
+    return re.sub(r"[^A-Za-z0-9._:-]+", "_", str(value or ""))[:length] or "unknown"
+
+
+# The session gate: the summary is only for the forest-keeper session in a harness task directory.
+
+def herdr_names_this_pane(cwd):
+    pane = os.environ.get("HERDR_PANE_ID", "")
+    if os.environ.get("HERDR_ENV") != "1" or not pane:
+        return False
+    try:
+        listed = subprocess.run([os.environ.get("HERDR_BIN", "herdr"), "agent", "list"],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=0.5)
+        if listed.returncode or len(listed.stdout) > 262144:
+            return False
+        agents = json.loads(listed.stdout.decode()).get("result", {}).get("agents")
+        if not isinstance(agents, list):
+            return False
+        return any(
+            isinstance(a, dict) and a.get("pane_id") == pane and a.get("name") == "forest-keeper"
+            and isinstance(a.get("cwd"), str) and a["cwd"] and os.path.realpath(a["cwd"]) == cwd
+            for a in agents)
+    except Exception:
+        return False
+
+
+def gate_admits():
+    """True only for a compaction of the forest-keeper session itself: not a subagent, a headless run or plan mode."""
+    raw = None if sys.stdin.isatty() else sys.stdin.buffer.read(MAX_HOOK_INPUT + 1)
+    if not raw or len(raw) > MAX_HOOK_INPUT:
+        return False
+    try:
+        hook = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return False
+    if not isinstance(hook, dict) or hook.get("agent_id") or os.environ.get("AP_ADHOC_ROLE"):
+        return False
+    if hook.get("hook_event_name") != "SessionStart" or hook.get("source") != "compact":
+        return False
+    mode, cwd = hook.get("permission_mode"), hook.get("cwd")
+    if mode is not None and (not isinstance(mode, str) or mode == "plan"):
+        return False
+    if not isinstance(cwd, str) or not os.path.isdir(cwd):
+        return False
+    real = os.path.realpath(cwd)
+    parts = real.split("/")
+    if len(parts) < 5 or parts[:4] != ["", "root", "workspace", "work"]:
+        return False
+    if not re.match(r"^ws-[A-Za-z0-9._-]+$", parts[4]):
+        return False
+    declared = os.environ.get("AP_FK_SESSION") == "1" and os.environ.get("AP_FK_ROLE") == "forest-keeper"
+    return herdr_names_this_pane(real) or declared
+
+
+# The sweep runs in its own process group, with a time limit and a limit on what is read from it.
+
+def capture_sweep(timeout):
+    """Return (status, exit code, standard output) of one sweep."""
+    command = [sys.executable, "-I", os.environ.get("FK_SWEEP_BIN", SCRIPT_DIR + "/fk-sweep.py")]
+    if STRICT:
+        command.append("--strict")
+    child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             start_new_session=True)
+    selector = selectors.DefaultSelector()
+    for stream, name in ((child.stdout, "out"), (child.stderr, "err")):
+        os.set_blocking(stream.fileno(), False)
+        selector.register(stream, selectors.EVENT_READ, name)
+
+    def signal_group(number):
+        try:
+            os.killpg(child.pid, number)
+        except ProcessLookupError:
+            pass
+
+    output, error_bytes, status = bytearray(), 0, "ok"
+    deadline = time.monotonic() + timeout
+    while selector.get_map() and status == "ok":
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            status = "timeout"
+            signal_group(signal.SIGTERM)
+            break
+        for key, _ in selector.select(min(remaining, 0.2)):
+            try:
+                chunk = os.read(key.fd, 16384)
+            except BlockingIOError:
+                continue
+            except OSError:
+                selector.unregister(key.fileobj)
+                continue
+            if not chunk:
+                selector.unregister(key.fileobj)
+                continue
+            if key.data == "out" and len(output) + len(chunk) <= MAX_STDOUT:
+                output.extend(chunk)
+                continue
+            if key.data == "err":
+                error_bytes += len(chunk)
+                if error_bytes <= MAX_STDERR:
+                    continue
+            status = "capture_overflow"
+            signal_group(signal.SIGTERM)
+            selector.unregister(key.fileobj)
+    selector.close()
+    if status == "ok":
+        return status, child.wait(2), output
+    try:
+        child.wait(2)
+    except subprocess.TimeoutExpired:
+        signal_group(signal.SIGKILL)
+        child.wait(2)
+        if status == "timeout":
+            status = "killed"
+    if status == "killed":
+        return status, 137, output
+    if status == "timeout":
+        return status, 124, output
+    return status, child.returncode or 1, output
+
+
+def refuse_constant(value):
+    raise ValueError(value)
+
+
+def parse_report(output):
+    """The report, or None when it lacks what every sweep report holds."""
+    try:
+        report = json.loads(output.decode(), parse_constant=refuse_constant)
+    except Exception:
+        return None
+    if not isinstance(report, dict) or not isinstance(report.get("observed_at"), str) or not report["observed_at"]:
+        return None
+    if not all(isinstance(report.get(k), dict) for k in ("parity", "brief", "orch")):
+        return None
+    if not all(isinstance(report.get(k), list) for k in ("alerts", "probe_errors")):
+        return None
+    return report
+
+
+def summarise(status, code, report):
+    def member(source, key, default):
+        value = source.get(key, default)
+        return value if isinstance(value, type(default)) else default
+
+    report_or_empty = report or {}
+    brief = member(report_or_empty, "brief", {})
+    backlog = member(report_or_empty, "backlog", {})
+    orch = member(report_or_empty, "orch", {})
+    parity = member(report_or_empty, "parity", {})
+    disk = member(report_or_empty, "disk_root", {})
+    locks = member(report_or_empty, "locks", {})
+    order = {"high": 0, "medium": 1, "low": 2}
+    alerts = sorted(
+        ({"severity": token(a.get("severity"), 12), "code": token(a.get("code"))}
+         for a in member(report_or_empty, "alerts", []) if isinstance(a, dict)),
+        key=lambda a: order.get(a["severity"], 3))
+    probe_errors = [{"probe": token(e.get("probe")), "code": token(e.get("code"))}
+                    for e in member(report_or_empty, "probe_errors", []) if isinstance(e, dict)]
+    disabled = [token(x) for x in member(orch, "disabled_rules", []) if isinstance(x, str)]
+    probe_failed = any(a["code"] == "probe_failed" for a in alerts)
+    if status == "ok" and (probe_errors or probe_failed or code):
+        status = "degraded"
+    overlaps = brief.get("write_set_overlaps")
+    if type(overlaps) is int:
+        overlap_count = overlaps
+    elif isinstance(overlaps, list):
+        overlap_count = len(overlaps)
+    else:
+        overlap_count = integer(backlog.get("write_set_overlaps"))
+    installed, main = parity.get("ap_sha"), parity.get("origin_main")
+    matches, used = parity.get("installed_matches_main"), disk.get("used_pct")
+    summary = {
+        "hook": "fk-compact-hook",
+        "hook_status": status,
+        "sweep_rc": code,
+        "observed_at": token(report["observed_at"], 32) if report else None,
+        "brief": {
+            "active_holds": integer(brief.get("active_holds")),
+            "open_findings": integer(brief.get("open_findings")),
+            "owing_use": integer(backlog.get("units_owing_use")),
+            "overlaps": overlap_count,
+        },
+        "orch": {
+            "rules_count": integer(orch.get("rules_count")),
+            "sessions_count": integer(orch.get("sessions_count")),
+            "inbox_depth": integer(orch.get("inbox_depth")),
+            "disabled_rules_count": len(disabled),
+            "disabled_rules": disabled,
+        },
+        "alerts": alerts,
+        "probe_errors": probe_errors,
+        "parity": {
+            "installed_matches_main": matches if isinstance(matches, bool) else None,
+            "ap_sha": token(installed, 16) if installed else "",
+            "origin_main": token(main, 16) if main else "",
+        },
+        "disk_root_pct": used if isinstance(used, (int, float)) and not isinstance(used, bool) else None,
+        "locks_count": len(locks),
+        "omitted_alerts_count": 0,
+        "omitted_probe_errors_count": 0,
+        "omitted_disabled_rules_count": 0,
+        "truncated": False,
+        "critical_overflow": False,
+    }
+    emergency = {
+        "hook": "fk-compact-hook",
+        "sweep_rc": bounded(code, -999, 999),
+        "active_holds": bounded(brief.get("active_holds")),
+        "alerts_count": bounded(len(alerts)),
+        "probe_errors_count": bounded(len(probe_errors)),
+        "disabled_rules_count": bounded(len(disabled)),
+        "critical_overflow": True,
+        "truncated": True,
+        "action": "run_fk_sweep_manually",
+    }
+    return summary, emergency, bool(probe_errors or probe_failed)
+
+
+def encode(value):
+    return (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+def fit(summary, emergency, limit):
+    """Shorten the summary to the limit: first drop minor members, then list entries, then give only counts."""
+    text = encode(summary)
+    if len(text) > limit:
+        for key in ("parity", "disk_root_pct", "locks_count", "observed_at"):
+            summary.pop(key, None)
+        summary["truncated"] = True
+        text = encode(summary)
+    for entries, counter in ((summary["orch"]["disabled_rules"], "omitted_disabled_rules_count"),
+                             (summary["probe_errors"], "omitted_probe_errors_count"),
+                             (summary["alerts"], "omitted_alerts_count")):
+        while len(text) > limit and entries:
+            entries.pop()
+            summary[counter] += 1
+            text = encode(summary)
+    if len(text) <= limit:
+        return summary, text
+    emergency["hook_status"] = "degraded" if summary["hook_status"] == "ok" else summary["hook_status"]
+    return emergency, encode(emergency)
+
+
+def main():
+    if not STRICT and not gate_admits():
+        return 0
+    timeout = env_number("FK_COMPACT_TIMEOUT_S", 8, 1, 8)
+    limit = env_number("FK_COMPACT_MAX_BYTES", 4096, 512, 4096)
+    status, code, output = capture_sweep(timeout)
+    report = None
+    if status == "ok":
+        report = parse_report(output)
+        if report is None:
+            status = "invalid_json"
+    summary, emergency, failed = summarise(status, code, report)
+    result, text = fit(summary, emergency, limit)
+    sys.stdout.buffer.write(text)
+    sys.stdout.buffer.flush()
+    incomplete = code or result["hook_status"] != "ok" or failed or result.get("critical_overflow")
+    return 1 if STRICT and incomplete else 0
+
+
+sys.exit(main())
 ' "$0" "$@"
