@@ -145,12 +145,21 @@ pub(super) fn count_unresolved_threads(
 /// (DRILL.md, R9, R25).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PullState {
+    pub base_ref: Option<String>,
     pub base_sha: String,
     pub head_sha: Option<String>,
     pub mergeable: Option<bool>,
     pub mergeable_unknown: bool,
     pub conflicting: bool,
     pub merge_commit_sha: Option<String>,
+}
+
+/// Outcome of syncing GitHub's recorded `.base.sha` without changing the base branch (R9, R25).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BaseSync {
+    Synced(PullState),
+    NotSynced,
+    BaseDiffers,
 }
 
 /// Expected commits and merged tree for a pre-flight GitHub mergeability check (R25).
@@ -166,6 +175,7 @@ pub(super) struct MergeTarget<'a> {
 pub(super) enum PrMergeability {
     Mergeable,
     BaseNotSynced,
+    BaseDiffers,
     HeadMoved,
     Conflict(&'static str),
 }
@@ -195,6 +205,10 @@ pub(super) fn read_pr_state(
     let mergeable = v.get("mergeable").and_then(Value::as_bool);
     let state = v.get("mergeable_state").and_then(Value::as_str);
     Ok(PullState {
+        base_ref: v
+            .pointer("/base/ref")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         base_sha,
         head_sha: v
             .pointer("/head/sha")
@@ -232,7 +246,8 @@ pub(super) fn patch_pr_base(
     Ok(())
 }
 
-/// Ensures GitHub's recorded `.base.sha` for pull request `number` equals `expected_base` (R9).
+/// Ensures GitHub's recorded `.base.sha` for pull request `number` equals `expected_base` without
+/// ever retargeting a pull request whose `.base.ref` is no longer `trunk_branch` (R9, R25).
 pub(super) fn sync_pr_base(
     s: &mut impl System,
     repository: &str,
@@ -240,12 +255,13 @@ pub(super) fn sync_pr_base(
     trunk_branch: &str,
     expected_base: &str,
     force_patch: bool,
-) -> Result<Option<PullState>, Failure> {
-    if !force_patch {
-        let state = read_pr_state(s, repository, number)?;
-        if state.base_sha == expected_base {
-            return Ok(Some(state));
-        }
+) -> Result<BaseSync, Failure> {
+    let state = read_pr_state(s, repository, number)?;
+    if state.base_ref.as_deref().is_some_and(|b| b != trunk_branch) {
+        return Ok(BaseSync::BaseDiffers);
+    }
+    if !force_patch && state.base_sha == expected_base {
+        return Ok(BaseSync::Synced(state));
     }
     patch_pr_base(s, repository, number, trunk_branch)?;
     for attempt in 0..BASE_SYNC_TRIES {
@@ -253,11 +269,14 @@ pub(super) fn sync_pr_base(
             s.pause(BASE_SYNC_PAUSE);
         }
         let state = read_pr_state(s, repository, number)?;
+        if state.base_ref.as_deref().is_some_and(|b| b != trunk_branch) {
+            return Ok(BaseSync::BaseDiffers);
+        }
         if state.base_sha == expected_base {
-            return Ok(Some(state));
+            return Ok(BaseSync::Synced(state));
         }
     }
-    Ok(None)
+    Ok(BaseSync::NotSynced)
 }
 
 /// Re-syncs the pull request's recorded base to `target.base` and asks GitHub whether it can merge
@@ -269,24 +288,28 @@ pub(super) fn check_pr_mergeable(
     trunk_branch: &str,
     target: &MergeTarget<'_>,
 ) -> Result<PrMergeability, Failure> {
-    let Some(mut state) = sync_pr_base(s, repository, number, trunk_branch, target.base, false)?
-    else {
-        return Ok(PrMergeability::BaseNotSynced);
+    let mut state = match sync_pr_base(s, repository, number, trunk_branch, target.base, false)? {
+        BaseSync::Synced(st) => st,
+        BaseSync::NotSynced => return Ok(PrMergeability::BaseNotSynced),
+        BaseSync::BaseDiffers => return Ok(PrMergeability::BaseDiffers),
     };
     if state.head_sha.as_deref().is_some_and(|h| h != target.head) {
         return Ok(PrMergeability::HeadMoved);
     }
     for _ in 0..MERGEABLE_POLL_TRIES {
-        if !state.mergeable_unknown || state.mergeable.is_some() {
+        if !state.mergeable_unknown || state.conflicting {
             break;
         }
         s.pause(BASE_SYNC_PAUSE);
         state = read_pr_state(s, repository, number)?;
+        if state.base_ref.as_deref().is_some_and(|b| b != trunk_branch) {
+            return Ok(PrMergeability::BaseDiffers);
+        }
         if state.head_sha.as_deref().is_some_and(|h| h != target.head) {
             return Ok(PrMergeability::HeadMoved);
         }
         if state.base_sha != target.base {
-            return Ok(PrMergeability::Mergeable);
+            return Ok(PrMergeability::BaseNotSynced);
         }
     }
     if state.conflicting {

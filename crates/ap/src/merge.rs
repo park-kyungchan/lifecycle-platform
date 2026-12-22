@@ -2305,33 +2305,32 @@ fn drive_from_r7(
             read_back_and_close(s, store, wt, &sm, Some(check_seconds), refusal.as_deref())
         }
         MergeMode::MachineMerge => {
-            let sync_or_close =
-                |s: &mut _, force_patch| -> Result<Option<(MergeOutcome, String)>, Failure> {
-                    match github::sync_pr_base(
-                        s,
-                        &sm.repository,
-                        sm.pull_request,
-                        &sm.trunk_branch,
-                        &sm.base,
-                        force_patch,
-                    )? {
-                        None => Ok(Some((MergeOutcome::Failed, "base_not_synced".to_owned()))),
-                        Some(st) if st.conflicting => Ok(Some((
-                            MergeOutcome::Conflict,
-                            github_conflict_detail("github_conflict", &sm.trunk_branch),
-                        ))),
-                        Some(_) => Ok(None),
-                    }
-                };
+            let sync_or_close = |s: &mut _, force_patch| -> Result<Option<String>, Failure> {
+                match github::sync_pr_base(
+                    s,
+                    &sm.repository,
+                    sm.pull_request,
+                    &sm.trunk_branch,
+                    &sm.base,
+                    force_patch,
+                )? {
+                    github::BaseSync::NotSynced => Ok(Some("base_not_synced".to_owned())),
+                    github::BaseSync::BaseDiffers => Ok(Some("base_differs".to_owned())),
+                    github::BaseSync::Synced(st) if st.conflicting => Ok(Some(
+                        github_conflict_detail("github_conflict", &sm.trunk_branch),
+                    )),
+                    github::BaseSync::Synced(_) => Ok(None),
+                }
+            };
             // R9 steps (1) & (2): read .base.sha and PATCH if stale, up to 3 reads 5s apart.
-            if let Some((outcome, detail)) = sync_or_close(s, false)? {
+            if let Some(detail) = sync_or_close(s, false)? {
                 return finish_non_landed(
                     s,
                     store,
                     wt,
                     &sm,
                     NonLanded {
-                        outcome,
+                        outcome: MergeOutcome::Failed,
                         detail: Some(&detail),
                         check_conclusion: Some("success"),
                         check_seconds: Some(check_seconds),
@@ -2383,14 +2382,14 @@ fn drive_from_r7(
                 if msg.contains("Changes must be made through a pull request.") {
                     if !retried_pr_rule {
                         retried_pr_rule = true;
-                        if let Some((outcome, detail)) = sync_or_close(s, true)? {
+                        if let Some(detail) = sync_or_close(s, true)? {
                             return finish_non_landed(
                                 s,
                                 store,
                                 wt,
                                 &sm,
                                 NonLanded {
-                                    outcome,
+                                    outcome: MergeOutcome::Failed,
                                     detail: Some(&detail),
                                     check_conclusion: Some("success"),
                                     check_seconds: Some(check_seconds),
@@ -2765,6 +2764,23 @@ fn process_queued_merge(
                 "outcome": "head_moved",
             })));
         }
+        if pr.base_ref != trunk_branch {
+            apply_refuse_merge(
+                s,
+                store,
+                merge_key,
+                MergeOutcome::Failed,
+                None,
+                Some("base_differs"),
+            )?;
+            return Ok(Some(json!({
+                "merge": merge_key,
+                "trunk": trunk_key,
+                "pull_request": pull_request,
+                "outcome": "failed",
+                "detail": "base_differs",
+            })));
+        }
 
         // R4: Verify newest closed packet review still accepts and the recorded review is still closed accept.
         let newest = newest_closed_packet_review(s, store, &repository, pull_request, &head)?;
@@ -2884,6 +2900,9 @@ fn process_queued_merge(
                 github::PrMergeability::HeadMoved => Some((MergeOutcome::HeadMoved, None)),
                 github::PrMergeability::BaseNotSynced => {
                     Some((MergeOutcome::Failed, Some("base_not_synced".to_owned())))
+                }
+                github::PrMergeability::BaseDiffers => {
+                    Some((MergeOutcome::Failed, Some("base_differs".to_owned())))
                 }
                 github::PrMergeability::Conflict(k) => Some((
                     MergeOutcome::Conflict,

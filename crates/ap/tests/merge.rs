@@ -231,6 +231,8 @@ struct FakePr {
     mergeable_states: VecDeque<(Option<bool>, Option<String>)>,
     /// Optional `head.sha` returned by GET `repos/<r>/pulls/<n>` (defaults to `head_oid` when None).
     rest_head_sha: Option<String>,
+    /// Optional `base.ref` returned by GET `repos/<r>/pulls/<n>` (defaults to `base_ref` when None).
+    rest_base_ref: Option<String>,
     /// Optional `merge_commit_sha` returned by GET `repos/<r>/pulls/<n>`.
     merge_commit_sha: Option<String>,
     /// GraphQL required checks for `up_to_date` mode.
@@ -715,6 +717,12 @@ impl FakeStore {
                 if m["status"] != "started" {
                     return Self::refuse("merge_not_started");
                 }
+                if !matches!(
+                    outcome,
+                    "landed" | "check_failed" | "base_moved" | "review_missing" | "held" | "failed"
+                ) {
+                    return Self::refuse("outcome_not_a_close");
+                }
                 if outcome == "landed" {
                     if m["permitted_at"].is_null() {
                         return Self::refuse("landed_not_permitted");
@@ -765,6 +773,18 @@ impl FakeStore {
                 };
                 if m["status"] != "queued" {
                     return Self::refuse("merge_not_queued");
+                }
+                let outcome = p["outcome"].as_str().unwrap();
+                if !matches!(
+                    outcome,
+                    "conflict"
+                        | "head_moved"
+                        | "review_missing"
+                        | "needs_approval"
+                        | "held"
+                        | "failed"
+                ) {
+                    return Self::refuse("outcome_not_a_refusal");
                 }
                 m["status"] = json!("closed");
                 m["outcome"] = p["outcome"].clone();
@@ -995,6 +1015,7 @@ impl<'a> Bed<'a> {
                 patch_syncs_to: Some(self.repo.tip("main")),
                 mergeable_states: VecDeque::new(),
                 rest_head_sha: None,
+                rest_base_ref: None,
                 merge_commit_sha: None,
                 base_changed: None,
                 pr_checks: VecDeque::from([json!([{
@@ -1381,7 +1402,8 @@ impl System for Bed<'_> {
                     } else {
                         pr.base_shas.front().cloned().unwrap_or_default()
                     };
-                    let mut body = json!({"base": {"sha": sha}});
+                    let base_ref = pr.rest_base_ref.as_deref().unwrap_or(&pr.base_ref);
+                    let mut body = json!({"base": {"ref": base_ref, "sha": sha}});
                     if let Some(head) = &pr.rest_head_sha {
                         body["head"] = json!({"sha": head});
                     }
@@ -5521,8 +5543,9 @@ fn r25_github_tree_mismatch_stale_merge_commit_unknown_and_head_moved() {
     }
 
     // (c) GitHub stays `unknown` at R5, so the merge proceeds; at R9 after a GH013 refusal the
-    // re-sync reports `mergeable: false` -> closes `conflict` with the one-line detail without a
-    // second doomed push.
+    // re-sync reports `mergeable: false` -> closes `failed` (valid close_merge outcome per
+    // `ontology/work.schema.json`) with the one-line detail without a second doomed push, freeing
+    // the trunk and deleting the train branch.
     {
         let repo = BareRepo::new("r25-r9-conflict");
         let head = repo.commit_from("main", "feat/r9c", "a.txt", "pr\n", "pr");
@@ -5535,9 +5558,10 @@ fn r25_github_tree_mismatch_stale_merge_commit_unknown_and_head_moved() {
         bed.add_pr(23, "feat/r9c", &head, &tip);
         let pr = bed.prs.get_mut(&23).unwrap();
         pr.patch_syncs_to = Some(tip.clone());
-        // 1 initial read + 5 unknown polls at R5 + 1 read before R9 push = 7 unknowns, then dirty
-        // on the R9 GH013 re-sync read.
+        // 1 initial read + 5 unknown polls at R5 + 1 read before R9 push + 1 pre-PATCH read on
+        // GH013 re-sync (still unknown) -> PATCH -> post-PATCH read reports dirty.
         pr.mergeable_states = VecDeque::from([
+            (None, Some("unknown".to_owned())),
             (None, Some("unknown".to_owned())),
             (None, Some("unknown".to_owned())),
             (None, Some("unknown".to_owned())),
@@ -5555,9 +5579,11 @@ fn r25_github_tree_mismatch_stale_merge_commit_unknown_and_head_moved() {
             .to_owned();
         let out = bed.run_all().unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
-        assert_eq!(bed.store.merges[&m]["outcome"], "conflict");
+        assert_eq!(bed.store.merges[&m]["outcome"], "failed");
         let expected = "github_conflict: merge main into the branch, push, review and re-request";
         assert_eq!(bed.store.merges[&m]["detail"], expected);
+        assert!(bed.store.trunks[TRUNK_KEY]["active_merge"].is_null());
+        assert!(!repo.has_branch(&format!("train/{m}")));
         let main_pushes = bed
             .git_pushes
             .iter()
@@ -5587,6 +5613,166 @@ fn r25_github_tree_mismatch_stale_merge_commit_unknown_and_head_moved() {
         let out = bed.run_all().unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "head_moved");
+        assert!(bed.git_pushes.is_empty());
+    }
+
+    // (e) `.base.sha` changes while polling `unknown` mergeability -> refuses `base_not_synced`
+    // before starting a hosted run on the stale candidate.
+    {
+        let repo = BareRepo::new("r25-base-moved-poll");
+        let head = repo.commit_from("main", "feat/bmp", "a.txt", "pr\n", "pr");
+        let tip = repo.commit_on("main", "b.txt", "main\n", "main");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(25, "feat/bmp", &head, &tip);
+        let pr = bed.prs.get_mut(&25).unwrap();
+        pr.base_shas = VecDeque::from([tip.clone(), "8".repeat(40)]);
+        pr.mergeable_states = VecDeque::from([
+            (None, Some("unknown".to_owned())),
+            (Some(true), Some("behind".to_owned())),
+        ]);
+        bed.add_accept_review("rev-25", 25, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(25, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 11, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "failed");
+        assert_eq!(bed.store.merges[&m]["detail"], "base_not_synced");
+        assert!(bed.git_pushes.is_empty());
+        assert!(bed.store.trunks[TRUNK_KEY]["active_merge"].is_null());
+    }
+
+    // (f) Pull request base branch retargeted away from the trunk branch -> refuses `base_differs`
+    // and never sends a PATCH that would overwrite the pull request's base branch.
+    {
+        // (f1) Base branch changed before R4 (`gh pr view`).
+        let repo = BareRepo::new("r25-base-ref-r4");
+        let head = repo.commit_from("main", "feat/br4", "a.txt", "pr\n", "pr");
+        let tip = repo.commit_on("main", "b.txt", "main\n", "main");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(26, "feat/br4", &head, &tip);
+        bed.add_accept_review("rev-26", 26, &head);
+        let m = bed.req(&req_body(26, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        bed.prs.get_mut(&26).unwrap().base_ref = "release-v1".to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 11, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "failed");
+        assert_eq!(bed.store.merges[&m]["detail"], "base_differs");
+        assert!(!bed.gh_calls.iter().any(|c| c.contains(&"PATCH".to_owned())));
+        assert!(bed.git_pushes.is_empty());
+
+        // (f2) Base branch changed between R4 and R5 (`sync_pr_base` with stale base SHA).
+        let repo2 = BareRepo::new("r25-base-ref-r5");
+        let old_base = repo2.tip("main");
+        let head2 = repo2.commit_from("main", "feat/br5", "a.txt", "pr\n", "pr");
+        let tip2 = repo2.commit_on("main", "b.txt", "main\n", "main");
+        let mut bed2 = Bed::new(&repo2);
+        bed2.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip2);
+        bed2.add_pr(27, "feat/br5", &head2, &old_base);
+        bed2.add_accept_review("rev-27", 27, &head2);
+        let m2 = bed2.req(&req_body(27, &head2)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        bed2.prs.get_mut(&27).unwrap().rest_base_ref = Some("release-v1".to_owned());
+        let out2 = bed2.run_all().unwrap();
+        assert_eq!(out2.exit, 11, "{}", out2.value);
+        assert_eq!(bed2.store.merges[&m2]["outcome"], "failed");
+        assert_eq!(bed2.store.merges[&m2]["detail"], "base_differs");
+        assert!(
+            !bed2
+                .gh_calls
+                .iter()
+                .any(|c| c.contains(&"PATCH".to_owned()))
+        );
+        assert!(bed2.git_pushes.is_empty());
+
+        // (f3) Base branch changed during R7 check -> R9 GH013 force-sync must NOT PATCH it back.
+        let repo3 = BareRepo::new("r25-base-ref-r9");
+        let head3 = repo3.commit_from("main", "feat/br9", "a.txt", "pr\n", "pr");
+        let tip3 = repo3.commit_on("main", "b.txt", "main\n", "main");
+        repo3.install_pre_receive(
+            "#!/bin/sh\nwhile read o n r; do\n  if [ \"$r\" = \"refs/heads/main\" ]; then\n    echo 'remote: error: GH013: Changes must be made through a pull request.' >&2\n    exit 1\n  fi\ndone\nexit 0\n",
+        );
+        let mut bed3 = Bed::new(&repo3);
+        bed3.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip3);
+        bed3.add_pr(28, "feat/br9", &head3, &tip3);
+        bed3.add_accept_review("rev-28", 28, &head3);
+        bed3.set_commit_check_success();
+        let m3 = bed3.req(&req_body(28, &head3)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Change base ref on REST reads after the R5 check succeeds (simulated via on_check_poll
+        // is not able to touch prs, so start as already-started merge in FakeStore and hit R9).
+        let cand3 = match ap::merge::build_candidate(
+            &mut Host,
+            repo3.work.to_str().unwrap(),
+            &ap::merge::CandidateSpec {
+                repository: REPO,
+                pull_request: 28,
+                head_branch: "feat/br9",
+                merge_key: &m3,
+                tip: &tip3,
+                head: &head3,
+            },
+        )
+        .unwrap()
+        {
+            ap::merge::CandidateBuild::Built(b) => b,
+            ap::merge::CandidateBuild::Conflict => panic!("expected clean"),
+        };
+        let m_rec = bed3.store.merges.get_mut(&m3).unwrap();
+        m_rec["status"] = json!("started");
+        m_rec["mode"] = json!("machine_merge");
+        m_rec["base"] = json!(tip3);
+        m_rec["candidate"] = json!(cand3.candidate);
+        m_rec["candidate_tree"] = json!(cand3.candidate_tree);
+        m_rec["started_at"] = json!(format_utc(bed3.wall_base_secs));
+        bed3.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+            FakeStore::obj_id("merge", &m3);
+        bed3.prs.get_mut(&28).unwrap().rest_base_ref = Some("release-v1".to_owned());
+        let out3 = bed3.run_all().unwrap();
+        assert_eq!(out3.exit, 11, "{}", out3.value);
+        assert_eq!(bed3.store.merges[&m3]["outcome"], "failed");
+        assert_eq!(bed3.store.merges[&m3]["detail"], "base_differs");
+        assert!(
+            !bed3
+                .gh_calls
+                .iter()
+                .any(|c| c.contains(&"PATCH".to_owned()))
+        );
+        assert!(bed3.store.trunks[TRUNK_KEY]["active_merge"].is_null());
+    }
+
+    // (g) `mergeable_state: "unknown"` continues polling even if `mergeable` carries a boolean.
+    {
+        let repo = BareRepo::new("r25-unknown-state");
+        let head = repo.commit_from("main", "feat/unk", "a.txt", "pr\n", "pr");
+        let tip = repo.commit_on("main", "b.txt", "main\n", "main");
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(29, "feat/unk", &head, &tip);
+        bed.prs.get_mut(&29).unwrap().mergeable_states = VecDeque::from([
+            (Some(true), Some("unknown".to_owned())),
+            (Some(false), Some("dirty".to_owned())),
+        ]);
+        bed.add_accept_review("rev-29", 29, &head);
+        bed.set_commit_check_success();
+        let m = bed.req(&req_body(29, &head)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 11, "{}", out.value);
+        assert_eq!(bed.store.merges[&m]["outcome"], "conflict");
         assert!(bed.git_pushes.is_empty());
     }
 }
