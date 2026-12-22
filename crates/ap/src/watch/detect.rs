@@ -433,6 +433,7 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
             "ActiveState",
             "LastTriggerUSec",
             "ActiveEnterTimestamp",
+            "InactiveEnterTimestamp",
         ],
     )?;
     let of = |u: &str| {
@@ -471,7 +472,13 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
         {
             continue;
         }
-        let last = timestamp(timer["LastTriggerUSec"].as_str().unwrap_or_default())?;
+        let trigger = timestamp(timer["LastTriggerUSec"].as_str().unwrap_or_default())?;
+        let ended = timestamp(
+            service["InactiveEnterTimestamp"]
+                .as_str()
+                .unwrap_or_default(),
+        )?;
+        let last = trigger.max(ended);
         let active = ["active", "activating", "deactivating", "reloading"]
             .contains(&service["ActiveState"].as_str().unwrap_or_default());
         // A timer that never fired is measured from when it became active (its install or the
@@ -486,11 +493,12 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
             let what =
                 format!("the timer {t} did not fire within three intervals of {interval} seconds");
             let evidence = format!(
-                "{t} LoadState={} LastTriggerUSec={} ActiveEnterTimestamp={}; {u} ActiveState={}; uptime {} seconds",
+                "{t} LoadState={} LastTriggerUSec={} ActiveEnterTimestamp={}; {u} ActiveState={} InactiveEnterTimestamp={}; uptime {} seconds",
                 word(&timer["LoadState"]),
                 word(&timer["LastTriggerUSec"]),
                 word(&timer["ActiveEnterTimestamp"]),
                 word(&service["ActiveState"]),
+                word(&service["InactiveEnterTimestamp"]),
                 uptime as u64
             );
             r.signals.push(Signal::new(

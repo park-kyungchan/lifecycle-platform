@@ -2378,6 +2378,44 @@ fn r11_a_timer_that_did_not_fire_unless_its_service_is_active() {
 
 // spec: specs/ap/watch.md#R11
 #[test]
+fn r11_a_service_run_directly_within_three_intervals_suppresses_timer_alarm() {
+    let mut f = F::quiet();
+    f.trigger_age.insert("ap-deliver.timer".into(), 31 * 60);
+    let five_min_ago = shown(f.now() - 5 * 60);
+    f.show(
+        "ap-deliver.service",
+        &[
+            ("ActiveState", "inactive"),
+            ("InactiveEnterTimestamp", &five_min_ago),
+        ],
+    );
+    let v = f.pass();
+    assert_eq!(
+        v["opened"],
+        json!([]),
+        "a service ended 5 minutes ago must not fire timer alarm: {v}"
+    );
+
+    // Once both LastTriggerUSec and InactiveEnterTimestamp are over three intervals old, it fires.
+    let stale_end = shown(f.now() - 31 * 60);
+    f.show(
+        "ap-deliver.service",
+        &[
+            ("ActiveState", "inactive"),
+            ("InactiveEnterTimestamp", &stale_end),
+        ],
+    );
+    f.at(1);
+    let v = f.pass();
+    assert_eq!(
+        v["opened"],
+        json!([k("services", "timer ap-deliver")]),
+        "{v}"
+    );
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
 fn r11_a_timer_never_fired_signals_only_after_three_intervals_of_uptime() {
     let mut f = F::quiet();
     f.trigger_age.remove("ont-backup.timer");
