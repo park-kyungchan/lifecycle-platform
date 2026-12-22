@@ -58,21 +58,22 @@ fn name_byte(b: u8) -> bool {
 fn base64_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"+/-_".contains(&b)
 }
-/// `4/0` followed by at least 20 bytes of A-Z a-z 0-9 _ -, standing apart from base64 on both
+/// The exclusive end offset of a `4/0` OAuth code at `i`, standing apart from base64 on both
 /// sides: the byte before `4` is not one of A-Z a-z 0-9 + / (or the line begins there), and the run
 /// ends at a byte that is not one of A-Z a-z 0-9 _ - + / = (or the line ends). So `4/0` inside
 /// base64 data, such as a pasted image, is no hit.
-fn oauth_code(line: &[u8]) -> bool {
+fn oauth_code_end(line: &[u8], i: usize) -> Option<usize> {
     let before = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
     let after = |b: u8| name_byte(b) || b"+/=".contains(&b);
-    (0..line.len()).any(|i| {
-        if !line[i..].starts_with(b"4/0") || (i > 0 && before(line[i - 1])) {
-            return false;
-        }
-        let start = i + 3;
-        let n = line[start..].iter().take_while(|b| name_byte(**b)).count();
-        n >= 20 && line.get(start + n).is_none_or(|b| !after(*b))
-    })
+    if !line[i..].starts_with(b"4/0") || (i > 0 && before(line[i - 1])) {
+        return None;
+    }
+    let start = i + 3;
+    let n = line[start..].iter().take_while(|b| name_byte(**b)).count();
+    (n >= 20 && line.get(start + n).is_none_or(|b| !after(*b))).then_some(start + n)
+}
+fn oauth_code(line: &[u8]) -> bool {
+    (0..line.len()).any(|i| oauth_code_end(line, i).is_some())
 }
 /// The six bits of a base64 or base64url byte.
 fn sextet(b: u8) -> Option<u32> {
@@ -114,23 +115,23 @@ fn token_object(run: &[u8]) -> bool {
     serde_json::from_slice::<Map<String, Value>>(&decoded)
         .is_ok_and(|o| TOKEN_MEMBERS.iter().any(|m| o.contains_key(*m)))
 }
-/// A run of at least 40 base64 or base64url bytes beginning `eyJ` whose decoding is a JSON object
-/// with a member of `TOKEN_MEMBERS`. A run begins where the byte before is not of the alphabet, or
-/// after a JSON escape of one letter (`\n`, `\t`, `\r`, `\b`, `\f`), since a record holds pasted
-/// text as a JSON string.
+/// The exclusive end offset of an `encoded token` starting at `i`: a run of at least 40 base64 or
+/// base64url bytes beginning `eyJ` whose decoding is a JSON object with a member of
+/// `TOKEN_MEMBERS`. A run begins where the byte before is not of the alphabet, or after a JSON
+/// escape of one letter (`\n`, `\t`, `\r`, `\b`, `\f`), since a record holds pasted text as a JSON
+/// string.
+pub(crate) fn encoded_token_end(line: &[u8], i: usize) -> Option<usize> {
+    let begins = i == 0
+        || !base64_byte(line[i - 1])
+        || (i >= 2 && line[i - 2] == b'\\' && b"ntrbf".contains(&line[i - 1]));
+    if !line[i..].starts_with(b"eyJ") || !begins {
+        return None;
+    }
+    let n = line[i..].iter().take_while(|b| base64_byte(**b)).count();
+    (n >= 40 && token_object(&line[i..i + n])).then_some(i + n)
+}
 fn encoded_token(line: &[u8]) -> bool {
-    let begins = |i: usize| {
-        i == 0
-            || !base64_byte(line[i - 1])
-            || (i >= 2 && line[i - 2] == b'\\' && b"ntrbf".contains(&line[i - 1]))
-    };
-    (0..line.len()).any(|i| {
-        if !line[i..].starts_with(b"eyJ") || !begins(i) {
-            return false;
-        }
-        let n = line[i..].iter().take_while(|b| base64_byte(**b)).count();
-        n >= 40 && token_object(&line[i..i + n])
-    })
+    (0..line.len()).any(|i| encoded_token_end(line, i).is_some())
 }
 /// The form a line of a record holds: the first of `unit::scan::form`'s, else `oauth code`, else
 /// `encoded token`; a line yields at most one hit.
@@ -423,18 +424,44 @@ pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<
     })
 }
 
+/// The short digest of a record's path placed in a finding's signature so dismissing one record
+/// does not mute another, without making the path or any secret readable.
+pub fn path_digest(path: &str) -> String {
+    digest(path.as_bytes())[..16].to_owned()
+}
+/// The signature of a hit of `form` in `path`: `secret <form> <path_digest>`.
+pub fn signature(form: &str, path: &str) -> String {
+    format!("secret {form} {}", path_digest(path))
+}
+/// Pairs `(legacy_signature, record_signature)` for hits already kept in `prior` before the move to
+/// per-record signatures.
+pub(crate) fn prior_signatures(prior: Option<&Value>) -> Vec<(String, String)> {
+    let mut out = vec![];
+    let Some(records) = prior.and_then(Value::as_object) else {
+        return out;
+    };
+    for (path, v) in records {
+        let Some(e) = Entry::of(v) else {
+            continue;
+        };
+        for (_, f) in e.hits {
+            out.push((format!("secret {f}"), signature(f, path)));
+        }
+    }
+    out
+}
+
 fn counted(n: usize, one: &str) -> String {
     match n {
         1 => format!("1 {one}"),
         _ => format!("{n} {one}s"),
     }
 }
-/// One signal per form with a hit: `secret <form>`, severity `act`; the evidence counts the hits
-/// and the records, then names up to 10 hits as `<path>:<line>`, newest records first.
+/// One signal per form and record with a hit: `secret <form> <path_digest>`, severity `act`; the
+/// evidence counts the record's hits and names up to 10 as `<path>:<line>`.
 fn signals(scanned: &Scanned) -> Vec<Signal> {
     let mut out = vec![];
     for name in FORMS {
-        let (mut count, mut records, mut named) = (0, 0, vec![]);
         for path in &scanned.order {
             let Some(e) = scanned.state.get(path).and_then(Entry::of) else {
                 continue;
@@ -443,36 +470,23 @@ fn signals(scanned: &Scanned) -> Vec<Signal> {
             if lines.is_empty() {
                 continue;
             }
-            count += lines.len();
-            records += 1;
-            for line in lines {
-                if named.len() < NAMED {
-                    named.push(format!("{path}:{line}"));
+            let mut evidence = format!("{} in 1 record:", counted(lines.len(), "hit"));
+            for (i, line) in lines.iter().take(NAMED).enumerate() {
+                let hit = format!("{path}:{line}");
+                let sep = if i == 0 { " " } else { ", " };
+                if evidence.len() + sep.len() + hit.len() > EVIDENCE {
+                    break;
                 }
+                evidence.push_str(sep);
+                evidence.push_str(&hit);
             }
+            out.push(Signal::new(
+                signature(name, path),
+                Severity::Act,
+                "a session record of this host holds a secret of this form",
+                evidence,
+            ));
         }
-        if count == 0 {
-            continue;
-        }
-        let mut evidence = format!(
-            "{} in {}:",
-            counted(count, "hit"),
-            counted(records, "record")
-        );
-        for (i, hit) in named.iter().enumerate() {
-            let sep = if i == 0 { " " } else { ", " };
-            if evidence.len() + sep.len() + hit.len() > EVIDENCE {
-                break;
-            }
-            evidence.push_str(sep);
-            evidence.push_str(hit);
-        }
-        out.push(Signal::new(
-            format!("secret {name}"),
-            Severity::Act,
-            "a session record of this host holds a secret of this form",
-            evidence,
-        ));
     }
     out
 }
@@ -853,156 +867,33 @@ fn unescape(bytes: &[u8]) -> Secret {
     }
     Secret(out)
 }
-fn run_of(line: &[u8], from: usize, class: impl Fn(u8) -> bool) -> usize {
-    line.get(from..)
-        .map_or(0, |rest| rest.iter().take_while(|b| class(**b)).count())
-}
-fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    hay.get(from..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| from + p)
-}
-/// The words of a name that make a value a secret (`unit::scan`'s, form `assigned_value`).
-const NAMES: [&str; 9] = [
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "apikey",
-    "api_key",
-    "api-key",
-    "private_key",
-    "access_key",
-];
-fn value_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"+/=_.~-".contains(&b)
-}
-/// The values of the form `assigned_value` on a line: after each name that holds a word of
-/// `NAMES`, a quote, blanks, a separator, blanks and a quote, a run of at least 32 value bytes
-/// holding a digit and a letter.
-fn assigned_spans(line: &[u8], out: &mut Vec<Secret>) {
-    let blank = |b: u8| b == b' ' || b == b'\t';
-    let quote = |b: u8| b == b'"' || b == b'\'';
-    let mut i = 0;
-    while i < line.len() {
-        let n = run_of(line, i, |b| {
-            b.is_ascii_alphanumeric() || b"_.-".contains(&b)
-        });
-        if n == 0 {
-            i += 1;
-            continue;
-        }
-        let name = line[i..i + n].to_ascii_lowercase();
-        if NAMES
-            .iter()
-            .any(|w| name.windows(w.len()).any(|x| x == w.as_bytes()))
-        {
-            let mut at = i + n;
-            if line.get(at).is_some_and(|b| quote(*b)) {
-                at += 1;
-            }
-            at += run_of(line, at, blank);
-            for sep in [&b":="[..], b"=", b":"] {
-                if !line[at.min(line.len())..].starts_with(sep) {
-                    continue;
-                }
-                let mut v = at + sep.len();
-                v += run_of(line, v, blank);
-                if line.get(v).is_some_and(|b| quote(*b)) {
-                    v += 1;
-                }
-                let len = run_of(line, v, value_byte);
-                let value = &line[v..v + len];
-                if len >= 32
-                    && value.iter().any(u8::is_ascii_digit)
-                    && value.iter().any(u8::is_ascii_alphabetic)
-                {
-                    out.push(Secret(value.to_vec()));
-                }
-            }
-        }
-        i += n;
-    }
-}
-/// The hit bytes of a line: every span that any form of `form` finds on it (a private key from its
-/// header to the end of its footer, or of the line, also with its JSON escapes undone; a token of
-/// the prefixed forms; an assigned value; a pasted code; an encoded token and the string leaves of
-/// its decoding).
+/// The hit bytes of a line: every span that any form of `form` finds on it, reusing `unit::scan`
+/// for the five diff-scan forms and adding pasted sign-in codes and decoded token leaves.
 fn spans(line: &[u8]) -> Vec<Secret> {
     let mut out = vec![];
-    let boundary = |i: usize| i == 0 || !name_byte(line[i - 1]);
-    let alnum = |b: u8| b.is_ascii_alphanumeric();
-    let before = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-    let after = |b: u8| name_byte(b) || b"+/=".contains(&b);
+    for s in scan::spans(line) {
+        let slice = &line[s.start..s.end];
+        out.push(Secret(slice.to_vec()));
+        if s.form == "private_key" && slice.contains(&b'\\') {
+            out.push(unescape(slice));
+        }
+    }
     for i in 0..line.len() {
-        let rest = &line[i..];
-        let mut push = |end: usize| out.push(Secret(line[i..end].to_vec()));
-        if rest.starts_with(b"-----BEGIN ") {
-            let from = i + 11;
-            let n = run_of(line, from, |b| {
-                b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' '
-            });
-            if line[from..from + n]
-                .windows(11)
-                .any(|w| w == b"PRIVATE KEY")
-            {
-                let end = find(line, from + n, b"-----END ")
-                    .and_then(|e| find(line, e + 9, b"-----"))
-                    .map_or(line.len(), |e| e + 5);
-                push(end);
-                if line[i..end].contains(&b'\\') {
-                    out.push(unescape(&line[i..end]));
-                }
-            }
+        if let Some(end) = oauth_code_end(line, i) {
+            out.push(Secret(line[i..end].to_vec()));
             continue;
         }
-        if boundary(i) {
-            let ends = [
-                (rest.len() > 3
-                    && rest.starts_with(b"gh")
-                    && b"opsur".contains(&rest[2])
-                    && rest[3] == b'_')
-                    .then(|| (4, run_of(line, i + 4, alnum), 36)),
-                rest.starts_with(b"github_pat_")
-                    .then(|| (11, run_of(line, i + 11, |b| alnum(b) || b == b'_'), 22)),
-                rest.starts_with(b"sk-")
-                    .then(|| (3, run_of(line, i + 3, name_byte), 32)),
-                rest.starts_with(b"AIza")
-                    .then(|| (4, run_of(line, i + 4, name_byte), 35)),
-                rest.starts_with(b"tskey-")
-                    .then(|| (6, run_of(line, i + 6, |b| alnum(b) || b == b'-'), 20)),
-            ];
-            if let Some((p, n, _)) = ends.into_iter().flatten().find(|(_, n, min)| n >= min) {
-                push(i + p + n);
-                continue;
-            }
-        }
-        if rest.starts_with(b"4/0") && !(i > 0 && before(line[i - 1])) {
-            let n = run_of(line, i + 3, name_byte);
-            if n >= 20 && line.get(i + 3 + n).is_none_or(|b| !after(*b)) {
-                push(i + 3 + n);
-                continue;
-            }
-        }
-        let begins = i == 0
-            || !base64_byte(line[i - 1])
-            || (i >= 2 && line[i - 2] == b'\\' && b"ntrbf".contains(&line[i - 1]));
-        if rest.starts_with(b"eyJ") && begins {
-            let n = run_of(line, i, base64_byte);
-            if n >= 40 && token_object(&line[i..i + n]) {
-                push(i + n);
-                if let Some(decoded) = decode(&line[i..i + n]).map(Secret)
-                    && let Ok(v) = serde_json::from_slice::<Value>(&decoded.0)
-                {
-                    let mut found = vec![];
-                    leaves(&v, "", &mut found);
-                    out.extend(found.into_iter().map(|(_, s)| s));
-                }
+        if let Some(end) = encoded_token_end(line, i) {
+            out.push(Secret(line[i..end].to_vec()));
+            if let Some(decoded) = decode(&line[i..end]).map(Secret)
+                && let Ok(v) = serde_json::from_slice::<Value>(&decoded.0)
+            {
+                let mut found = vec![];
+                leaves(&v, "", &mut found);
+                out.extend(found.into_iter().map(|(_, s)| s));
             }
         }
     }
-    assigned_spans(line, &mut out);
     out
 }
 /// Whether `short` is in `long` and is at least `CONTAINED` bytes.
@@ -1026,20 +917,19 @@ fn matched(line: &[u8], values: &[Credential]) -> BTreeSet<usize> {
     found
 }
 
-/// The counts of one form's hits.
+/// The counts of one finding's hits (one form in one record).
 #[derive(Default)]
 struct Tally {
     hits: u64,
-    records: BTreeSet<String>,
     lost: u64,
     matches: u64,
 }
-/// The hits one credential value matched: their count, their records and their count per form.
+/// The hits one credential value matched: their count, their records and their count per R50 finding key.
 #[derive(Default)]
 struct Matched {
     hits: u64,
     records: BTreeSet<String>,
-    forms: BTreeMap<&'static str, u64>,
+    findings: BTreeMap<String, u64>,
 }
 /// The triage (R54): refused in an agent session or when not root; else the hits of the member
 /// `transcripts` of `dir/state.json` judged again and matched against the credential values of the
@@ -1070,7 +960,7 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
         Err(_) => return refusal("state_unreadable", "state", Value::Null, 3),
     };
     let creds = credentials(s, credentials_dir);
-    let mut tally: BTreeMap<&'static str, Tally> = BTreeMap::new();
+    let mut tally: BTreeMap<(&'static str, String), Tally> = BTreeMap::new();
     // Per credential value: the hits it matched and their records.
     let mut per: BTreeMap<usize, Matched> = BTreeMap::new();
     let records = state
@@ -1086,9 +976,7 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
             continue;
         };
         for (_, f) in &e.hits {
-            let t = tally.entry(*f).or_default();
-            t.hits += 1;
-            t.records.insert(path.clone());
+            tally.entry((*f, path.clone())).or_default().hits += 1;
         }
         let wanted: BTreeMap<u64, &'static str> = e.hits.iter().copied().collect();
         let judged: RefCell<BTreeMap<u64, Option<BTreeSet<usize>>>> = RefCell::default();
@@ -1104,34 +992,36 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
         }
         let judged = judged.into_inner();
         for (line, f) in &e.hits {
-            let t = tally.entry(*f).or_default();
+            let t = tally.entry((*f, path.clone())).or_default();
             match judged.get(line) {
                 Some(Some(found)) => {
                     if !found.is_empty() {
                         t.matches += 1;
                     }
+                    let fk = key("transcripts", &signature(f, path));
                     for i in found {
                         let p = per.entry(*i).or_default();
                         p.hits += 1;
                         p.records.insert(path.clone());
-                        *p.forms.entry(*f).or_default() += 1;
+                        *p.findings.entry(fk.clone()).or_default() += 1;
                     }
                 }
                 _ => t.lost += 1,
             }
         }
     }
-    let findings: Vec<Value> = FORMS
-        .iter()
-        .filter_map(|f| {
-            let t = tally.get(f)?;
-            Some(
-                json!({"finding": key("transcripts", &format!("secret {f}")), "form": f,
-                "hits": t.hits, "records": t.records.len(), "hits_lost": t.lost,
-                "matches": t.matches}),
-            )
-        })
-        .collect();
+    let mut findings = vec![];
+    for f in FORMS {
+        for (path, _) in &records {
+            let Some(t) = tally.get(&(f, path.clone())) else {
+                continue;
+            };
+            findings.push(json!({
+                "finding": key("transcripts", &signature(f, path)), "form": f,
+                "hits": t.hits, "records": 1, "hits_lost": t.lost, "matches": t.matches,
+            }));
+        }
+    }
     let mut answer = json!({"findings": findings, "credentials_read": creds.read,
         "credentials_unreadable": creds.unreadable, "matched_credentials": per.len()});
     if per.is_empty() {
@@ -1145,7 +1035,7 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
                 Matched {
                     hits: n,
                     records: recs,
-                    forms,
+                    findings,
                 },
             )| {
                 let label = &creds.values[*i].label;
@@ -1153,9 +1043,9 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
                     "credential match {label}: rotation owed ({n} hits in {} records)",
                     recs.len()
                 );
-                let of: Vec<String> = forms
+                let of: Vec<String> = findings
                     .iter()
-                    .map(|(f, k)| format!("{} ({k})", key("transcripts", &format!("secret {f}"))))
+                    .map(|(fk, k)| format!("{fk} ({k})"))
                     .collect();
                 let evidence = format!(
                     "{n} hits in {} records, of the findings {}",

@@ -1141,14 +1141,10 @@ fn accepted(
             .iter()
             .max_by_key(closed)
             .ok_or_else(|| no(commit, "no_accepting_review"))?;
-        if commit == tip {
-            let report = field(review, "report")
-                .as_str()
-                .and_then(|p| s.read(p).ok());
-            let report = report.ok_or_else(|| no(commit, "report_missing"))?;
-            if field(review, "report_sha256").as_str() != Some(digest(&report).as_str()) {
-                return Err(no(commit, "report_differs"));
-            }
+        if commit == tip
+            && let Err(why) = crate::review::report_matches(s, review)
+        {
+            return Err(no(commit, why));
         }
         if kind == crate::accept::Tree::MachineMerge
             && checked_merge(s, c, repository, commit)?.is_none()
@@ -2953,26 +2949,13 @@ fn deliver_pair(
         };
     let mut h = (bin_handle, cnt_handle);
     let mut code = first_code(&ran[content_idx..]);
+    let mut pg_err = None;
     let (outcome, to) = if pair_at(s, c, &file, &tip) {
-        // Activate/verify PG DDL before marking committed and closing installed.
+        // Activate or verify PostgreSQL DDL after the pair is at the tip. A failure still fsyncs,
+        // writes the committed marker, runs the unit step, and closes the attempt installed so the
+        // next call repairs it on the current path.
         if let Err(e) = pg_ddl_step(s, c, PgDdlStage::Activate) {
-            ds["state"] = json!("rollback_failed");
-            ds["rollback_binary"] = json!(h.0);
-            ds["rollback_content"] = json!(h.1);
-            if let Some(build) = c.build_seconds {
-                ds["build_seconds"] = json!(build);
-            }
-            if write_deploy_state(&c.state, &ds).is_err() {
-                return Err(No(
-                    "deploy_state_write_failed",
-                    json!({"stage": "pg_ddl_activate_failed"}),
-                ));
-            }
-            let p =
-                json!({"install": c.rec["install"], "outcome": "failed", "to": tip, "code": e.0});
-            close(s, c, &request, p, h);
-            c.rec["index"]["after"] = json!(index(s, c));
-            return Err(e);
+            pg_err = Some(e);
         }
         // Fsync swapped binary + swapped content/ files + parent dirs strictly before writing committed.
         // On fsync or terminal marker write failure, leave marker=staging and store=running so the next
@@ -3076,17 +3059,35 @@ fn deliver_pair(
     };
     // The unit files, only when the read found the pair at T (R48); then 11. the close, after the
     // read; 12. the index again.
+    let mut units_code = Value::Null;
     if outcome == "installed" {
         c.pair_installed = Some((tip.clone(), Some(from.clone())));
         c.scripts_at = Some((from.clone(), tip.clone()));
-        let units = units(s, c, &from, &tip, false);
+        units_code = units(s, c, &from, &tip, false);
         if code.is_null() {
-            code = units;
+            code = units_code.clone();
         }
+    }
+    if code.is_null()
+        && let Some(e) = &pg_err
+    {
+        code = json!(e.0);
     }
     let p = json!({"install": c.rec["install"], "outcome": outcome, "to": to, "code": code});
     close(s, c, &request, p, h);
     c.rec["index"]["after"] = json!(index(s, c));
+    if c.rec["end"] != "unrecorded"
+        && let Some(mut e) = pg_err
+    {
+        if let Some(uc) = units_code.as_str() {
+            if let Some(obj) = e.1.as_object_mut() {
+                obj.insert("units_code".to_owned(), json!(uc));
+            } else {
+                e.1 = json!({"units_code": uc});
+            }
+        }
+        return Err(e);
+    }
     Ok(())
 }
 /// `start_install` (absent members dropped); only an answer `applied` that names the created
@@ -7189,23 +7190,31 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
         for u in units {
             let res = u["result"].as_str().unwrap_or("");
             let enabled = u["enabled"].as_bool();
-            if res == "failed" || enabled == Some(false) {
+            if res == "failed"
+                || enabled == Some(false)
+                || u["enabled"].as_str() == Some("disable_failed")
+            {
                 failed_count += 1;
             } else if res == "host_differs" {
                 differs_count += 1;
             }
         }
-        let (mr, rc, detail) = if failed_count > 0 || code == "units_failed" {
-            ("failed", "units_failed", format!("failed={failed_count}"))
-        } else if differs_count > 0 || code == "units_host_differs" {
-            (
-                "failed",
-                "units_host_differs",
-                format!("host_differs={differs_count}"),
-            )
-        } else {
-            ("ok", "ok", String::new())
-        };
+        let units_detail_code = rec["detail"]["units_code"].as_str().unwrap_or("");
+        let (mr, rc, detail) =
+            if failed_count > 0 || code == "units_failed" || units_detail_code == "units_failed" {
+                ("failed", "units_failed", format!("failed={failed_count}"))
+            } else if differs_count > 0
+                || code == "units_host_differs"
+                || units_detail_code == "units_host_differs"
+            {
+                (
+                    "failed",
+                    "units_host_differs",
+                    format!("host_differs={differs_count}"),
+                )
+            } else {
+                ("ok", "ok", String::new())
+            };
         members.push(PassMember {
             member: "units".to_owned(),
             member_result: mr,
@@ -7404,6 +7413,17 @@ fn emit_pass_line(env: &[(String, String)], rec: &Value, is_rollback: bool) {
     }
 }
 
+/// Whether a call record shows a failed unit step, including when the call ended with a store
+/// refusal (`pg_ddl_failed` / `pg_pack_version_downgrade`) after installing the pair.
+fn record_units_failed(rec: &Value) -> bool {
+    rec["code"] == "units_failed"
+        || rec["detail"]["units_code"] == "units_failed"
+        || rec["units"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|u| u["result"] == "failed" || u["enabled"] == "disable_failed")
+        })
+}
+
 /// Whether `last.json` keeps the record of an earlier run of this systemd invocation (R84): that run
 /// installed and this one found nothing to do, or a unit file of that run failed, which a later run
 /// may leave as it is. A run that fails itself (exit 3, 4 or 5) is always written.
@@ -7418,7 +7438,7 @@ fn earlier_run_says_more(earlier: &Value, rec: &Value, exit: u8) -> bool {
     rec["by"].as_str().is_some_and(|b| b.starts_with("timer:"))
         && earlier["by"] == rec["by"]
         && exit <= 2
-        && (earlier["code"] == "units_failed" || (installed && nothing_to_do))
+        && (record_units_failed(earlier) || (installed && nothing_to_do))
 }
 
 /// One call: the record and the exit code. The record is in `<state>/last.json` for every end but
@@ -9105,6 +9125,26 @@ mod pg_ddl_tests {
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
             ("failed", "pg_pack_version_downgrade", "domain=corpus")
+        );
+
+        // 8b. `pg_ddl_failed` with `detail.units_code = units_failed` reports both `pg_ddl` and
+        // `units` as failed even when unit rows carry no per-row `failed` marker (e.g. daemon-reload).
+        let mut rec = record();
+        rec["end"] = json!("refused");
+        rec["outcome"] = json!("installed");
+        rec["code"] = json!("pg_ddl_failed");
+        rec["detail"] = json!({"why": "unknown_backend", "units_code": "units_failed"});
+        rec["units"] = json!([{"name": "s.service", "before": null, "after": "a", "result": "written", "enabled": null}]);
+        let ms = collect_pass_members(&rec, false);
+        let p = find(&ms, "pg_ddl").unwrap();
+        let u = find(&ms, "units").unwrap();
+        assert_eq!(
+            (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
+            ("failed", "pg_ddl_failed", "why=unknown_backend")
+        );
+        assert_eq!(
+            (u.member_result, u.reason_code.as_str(), u.detail.as_str()),
+            ("failed", "units_failed", "failed=0")
         );
 
         // 9. `pg_ddl_pre_schema` emitted when Activate never ran.

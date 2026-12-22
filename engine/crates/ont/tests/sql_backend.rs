@@ -128,14 +128,19 @@ impl Mock {
     /// A server on `<socket_dir>/.s.PGSQL.<PORT>` whose `work_pg` holds the
     /// fixture as its latest install (`installed`) or no install at all.
     fn new(t: &T, installed: bool) -> Self {
+        Self::with_handler(t, move |sql, database| rule(sql, database, installed))
+    }
+    fn with_handler(t: &T, handler: impl Fn(&str, &str) -> Reply + Send + Sync + 'static) -> Self {
         let listener = UnixListener::bind(t.root.join(format!(".s.PGSQL.{PORT}"))).unwrap();
         let seen = Arc::new(Mutex::new(Seen::default()));
         let log = Arc::clone(&seen);
+        let handler = Arc::new(handler);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
                 let log = Arc::clone(&log);
-                std::thread::spawn(move || serve(stream, installed, &log));
+                let handler = Arc::clone(&handler);
+                std::thread::spawn(move || serve(stream, &*handler, &log));
             }
         });
         Mock { seen }
@@ -260,8 +265,12 @@ fn answer(s: &mut UnixStream, reply: &Reply) {
 }
 
 /// Peer authentication (AuthenticationOk without SASL), then each simple
-/// and each extended query (at its Sync) answered by [`rule`] and noted.
-fn serve(mut s: UnixStream, installed: bool, log: &Mutex<Seen>) {
+/// and each extended query (at its Sync) answered by `handler` and noted.
+fn serve(
+    mut s: UnixStream,
+    handler: &(dyn Fn(&str, &str) -> Reply + Send + Sync),
+    log: &Mutex<Seen>,
+) {
     let mut len = [0u8; 4];
     if s.read_exact(&mut len).is_err() {
         return;
@@ -286,25 +295,40 @@ fn serve(mut s: UnixStream, installed: bool, log: &Mutex<Seen>) {
     send(&mut s, b'R', &0i32.to_be_bytes());
     send(&mut s, b'S', b"server_version\x0017.2\x00");
     send(&mut s, b'Z', b"I");
-    let mut sql = String::new();
+    let mut prepared: BTreeMap<String, String> = BTreeMap::new();
+    let mut bound = String::new();
+    let mut parsed_this_sync = false;
     while let Some((tag, body)) = read_msg(&mut s) {
         let mut at = 0;
         match tag {
             b'Q' => {
                 let text = cstr(&body, &mut at);
                 log.lock().unwrap().sqls.push(text.clone());
-                answer(&mut s, &rule(&text, &database, installed));
+                answer(&mut s, &handler(&text, &database));
                 send(&mut s, b'Z', b"I");
             }
             b'P' => {
-                cstr(&body, &mut at);
-                sql = cstr(&body, &mut at);
+                let name = cstr(&body, &mut at);
+                let text = cstr(&body, &mut at);
+                prepared.insert(name, text.clone());
+                bound = text;
+                parsed_this_sync = true;
+            }
+            b'B' => {
+                let _portal = cstr(&body, &mut at);
+                let name = cstr(&body, &mut at);
+                if let Some(text) = prepared.get(&name) {
+                    bound = text.clone();
+                }
             }
             b'S' => {
-                log.lock().unwrap().sqls.push(sql.clone());
-                send(&mut s, b'1', &[]);
+                log.lock().unwrap().sqls.push(bound.clone());
+                if parsed_this_sync {
+                    send(&mut s, b'1', &[]);
+                }
+                parsed_this_sync = false;
                 send(&mut s, b'2', &[]);
-                answer(&mut s, &rule(&sql, &database, installed));
+                answer(&mut s, &handler(&bound, &database));
                 send(&mut s, b'Z', b"I");
             }
             b'X' => return,
@@ -717,4 +741,253 @@ fn marker_refuses_academy_domain_or_schema_on_corpus_before_connecting() {
         assert_eq!(answer["detail"], "/domains/0", "{answer}");
     }
     assert_eq!(mock.connections(), 0);
+}
+
+// spec: specs/ont/store-pg.md#R37
+// spec: specs/ont/store-pg.md#R40
+#[test]
+fn scenario_on_pg_requires_scratch_marker() {
+    let t = T::new();
+    let mock = Mock::new(&t, true);
+    let step = json!({"fn":"nope"});
+    let file = t.schema_file();
+
+    // Non-boolean scratch values and scratch on a sqlite marker are rejected before connecting.
+    for bad in [
+        br#"{"backend":"sqlite","scratch":true}"#.to_vec(),
+        {
+            let mut m = t.pg_marker();
+            m["scratch"] = json!("true");
+            serde_json::to_vec(&m).unwrap()
+        },
+        {
+            let mut m = t.pg_marker();
+            m["scratch"] = json!(1);
+            serde_json::to_vec(&m).unwrap()
+        },
+        {
+            let mut m = t.pg_marker();
+            m["scratch"] = Value::Null;
+            serde_json::to_vec(&m).unwrap()
+        },
+    ] {
+        t.mark(&bad);
+        let out = t.run(&["scenario"], &json!({"domain":"work","steps":[step]}));
+        let answer = answer_of(&out);
+        assert_eq!(answer["code"], "backend_marker_invalid", "{answer}");
+        assert_eq!(answer["detail"], "/scratch", "{answer}");
+    }
+    assert_eq!(mock.connections(), 0);
+
+    // Explicit `"scratch": false` stays valid for reads, but refuses scenario before any lock.
+    let mut non_scratch = t.pg_marker();
+    non_scratch["scratch"] = json!(false);
+    t.mark(&serde_json::to_vec(&non_scratch).unwrap());
+    let described = t.run(&["describe"], &json!({}));
+    assert_eq!(
+        described.code, 0,
+        "{} {}",
+        described.stdout, described.stderr
+    );
+    let after_describe = mock.sqls().len();
+    let out = t.run(&["scenario"], &json!({"domain":"work","steps":[step]}));
+    assert_eq!(out.code, 1, "{} {}", out.stdout, out.stderr);
+    assert!(out.stderr.starts_with("store_failure@"), "{}", out.stderr);
+
+    // `"scratch": true` with a candidate schema still refuses before any lock or file write.
+    let mut scratch = t.pg_marker();
+    scratch["scratch"] = json!(true);
+    t.mark(&serde_json::to_vec(&scratch).unwrap());
+    let before = listing(&t.dir());
+    let out = t.run(
+        &["scenario"],
+        &json!({"domain":"work","schema":file,"steps":[step]}),
+    );
+    assert_eq!(out.code, 1, "{} {}", out.stdout, out.stderr);
+    assert!(out.stderr.starts_with("store_failure@"), "{}", out.stderr);
+    assert_eq!(listing(&t.dir()), before);
+    for sql in &mock.sqls()[after_describe..] {
+        assert!(
+            sql == "SET search_path = ''"
+                || sql == "SELECT current_database()"
+                || sql.contains("schema_installs ORDER BY version DESC"),
+            "unexpected statement on refused scenario: {sql}"
+        );
+    }
+
+    // `"scratch": true` without a candidate schema runs through `store.trial` and rolls back.
+    let out = t.run(&["scenario"], &json!({"domain":"work","steps":[step]}));
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    let answer = answer_of(&out);
+    assert_eq!(answer["status"], "ok", "{answer}");
+    assert_eq!(answer["domain"], "work", "{answer}");
+    assert_eq!(answer["candidate"], false, "{answer}");
+    assert_eq!(answer["rolled_back"], true, "{answer}");
+    assert_eq!(answer["steps"][0]["outcome"], "refused", "{answer}");
+    assert_eq!(
+        answer["steps"][0]["refusal"]["code"], "unknown_function",
+        "{answer}"
+    );
+    assert_eq!(listing(&t.dir()), before);
+    let sqls = mock.sqls();
+    assert!(
+        sqls.iter()
+            .any(|s| s == "BEGIN ISOLATION LEVEL READ COMMITTED"),
+        "{sqls:#?}"
+    );
+    assert!(
+        sqls.iter()
+            .any(|s| s == "LOCK TABLE \"work_pg\".schema_installs IN EXCLUSIVE MODE"),
+        "{sqls:#?}"
+    );
+    assert!(sqls.iter().any(|s| s == "SAVEPOINT ont_step"), "{sqls:#?}");
+    assert!(sqls.iter().any(|s| s == "ROLLBACK"), "{sqls:#?}");
+}
+
+// spec: specs/ont/read-sql.md#R7
+// spec: specs/ont/store-sql.md#R10
+#[test]
+fn get_head_after_history_prune_on_pg() {
+    let sha = ont_pg::store::sha256_hex(FIXTURE);
+    let ns = ont_core::Namespace {
+        instance: "vps://palantirkc".into(),
+        account: "root".into(),
+    };
+    let scope =
+        serde_json::to_string(&ont_core::Scope::domain(ns, "work", BTreeMap::new()).unwrap())
+            .unwrap();
+    let head_fields = json!({
+        "directory": {"kind": "value", "value": "/tmp/task1"},
+        "state_sha256": {"kind": "value", "value": "abc"},
+        "checkpoint_line": {"kind": "value", "value": "v2"}
+    });
+    let lineage = json!({"artifact_sha256": "a".repeat(64), "pointer": "/0"}).to_string();
+    let history_cols = vec![
+        ("sequence", 20),
+        ("type", 25),
+        ("key", 25),
+        ("revision", 25),
+        ("source_revision", 25),
+        ("observed_at", 20),
+        ("fresh_until", 20),
+        ("change", 25),
+        ("supersedes", 25),
+        ("coverage", 25),
+        ("fields", 25),
+        ("lineage", 25),
+        ("ingested_at", 20),
+        ("schema_version", 20),
+        ("sha256", 25),
+    ];
+    let head_cols = vec![
+        ("fields", 25),
+        ("revision", 25),
+        ("sequence", 20),
+        ("scope", 25),
+        ("retracted", 16),
+    ];
+    let make_row = |seq: &str, rev: &str, change: &str, sup: Option<&str>, delta: Value| {
+        vec![
+            Some(seq.to_string()),
+            Some("task".into()),
+            Some("task1".into()),
+            Some(rev.to_string()),
+            Some(format!("s-{rev}")),
+            Some("10".into()),
+            Some("2000".into()),
+            Some(change.to_string()),
+            sup.map(str::to_string),
+            Some("complete".into()),
+            Some(delta.to_string()),
+            Some(lineage.clone()),
+            Some("15".into()),
+            Some("1".into()),
+            Some(sha.clone()),
+        ]
+    };
+
+    // Case 1: pruned history whose first remaining row is an update; get
+    // returns only the head with all fields from heads and counts the other
+    // remaining row in older_omitted.
+    let t = T::new();
+    let pruned_rows = vec![
+        make_row(
+            "2",
+            "r2",
+            "update",
+            Some("r1"),
+            json!({"checkpoint_line": {"kind": "value", "value": "v1"}}),
+        ),
+        make_row(
+            "3",
+            "r3",
+            "update",
+            Some("r2"),
+            json!({"checkpoint_line": {"kind": "value", "value": "v2"}}),
+        ),
+    ];
+    let head_row = vec![
+        Some(head_fields.to_string()),
+        Some("r3".into()),
+        Some("3".into()),
+        Some(scope.clone()),
+        Some("f".into()),
+    ];
+    let (hc, hrow, hist_c, hrows) = (
+        head_cols.clone(),
+        head_row.clone(),
+        history_cols.clone(),
+        pruned_rows,
+    );
+    let _mock = Mock::with_handler(&t, move |sql, database| {
+        if sql.starts_with(
+            "SELECT fields::text,revision,sequence,scope,retracted FROM \"work_pg\".heads",
+        ) {
+            return Reply::Rows(hc.clone(), vec![hrow.clone()]);
+        }
+        if sql.contains("FROM \"work_pg\".history h") {
+            return Reply::Rows(hist_c.clone(), hrows.clone());
+        }
+        rule(sql, database, true)
+    });
+    t.mark(&serde_json::to_vec(&t.pg_marker()).unwrap());
+    let out = t.run(&["get"], &task_get());
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    let answer = answer_of(&out);
+    let obs = answer["result"]["objects"][0]["observations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(obs.len(), 1, "{answer}");
+    assert_eq!(obs[0]["fields"], head_fields, "{answer}");
+    assert_eq!(answer["result"]["basis"]["older_omitted"], 1, "{answer}");
+
+    // Case 2: first row is initial, but its fold differs from heads.fields;
+    // get refuses store_failure.
+    let t2 = T::new();
+    let bad_rows = vec![make_row(
+        "3",
+        "r3",
+        "initial",
+        None,
+        json!({
+            "directory": {"kind": "value", "value": "/tmp/task1"},
+            "state_sha256": {"kind": "value", "value": "abc"},
+            "checkpoint_line": {"kind": "value", "value": "stale"}
+        }),
+    )];
+    let _mock2 = Mock::with_handler(&t2, move |sql, database| {
+        if sql.starts_with(
+            "SELECT fields::text,revision,sequence,scope,retracted FROM \"work_pg\".heads",
+        ) {
+            return Reply::Rows(head_cols.clone(), vec![head_row.clone()]);
+        }
+        if sql.contains("FROM \"work_pg\".history h") {
+            return Reply::Rows(history_cols.clone(), bad_rows.clone());
+        }
+        rule(sql, database, true)
+    });
+    t2.mark(&serde_json::to_vec(&t2.pg_marker()).unwrap());
+    let out = t2.run(&["get"], &task_get());
+    assert_eq!(out.code, 1, "{} {}", out.stdout, out.stderr);
+    assert!(out.stderr.starts_with("store_failure@"), "{}", out.stderr);
 }

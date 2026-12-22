@@ -12,7 +12,7 @@ const VERBS: [(&str, &str, &str); 24] = [
     ("gate", "gate < request.json", "The gate"),
     (
         "review",
-        "review <start|close|revoke> < request.json",
+        "review <start|close|revoke|reap> < request.json",
         "One review",
     ),
     (
@@ -66,7 +66,7 @@ const VERBS: [(&str, &str, &str); 24] = [
     ),
     (
         "measure",
-        "measure sessions [--since <YYYY-MM-DD>] [--accounts <dir>]... [--work-root <dir>] [--platforms-root <dir>] [--stage-dir <dir>]... [--prices <file>] [--store <path>], or ap measure routing [--day <YYYY-MM-DD>] [--store <path>], or ap measure catalog [--since <YYYY-MM-DD>] [--records <dir>]... [--store <path>]",
+        "measure sessions [--since <YYYY-MM-DD>] [--accounts <dir>]... [--work-root <dir>] [--platforms-root <dir>] [--stage-dir <dir>]... [--prices <file>] [--store <path>], or ap measure routing [--day <YYYY-MM-DD>] [--store <path>]",
         "Measures",
     ),
     (
@@ -177,7 +177,7 @@ fn main() -> ExitCode {
         if args.len() == 2 && args[1] == "--help" {
             return match io::stdout()
                 .lock()
-                .write_all(b"Usage: ap review <start|close|revoke> < request.json\n")
+                .write_all(b"Usage: ap review <start|close|revoke|reap> < request.json\n")
             {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => fail("io_error", "stdout", 4),

@@ -30,6 +30,7 @@ UNWATCHED_BY_DESIGN: dict[str, str] = {
     "ap-bypass-audit": "auxiliary hourly audit report; non-critical to control-plane liveness",
     "ap-credit-feed": "hourly billing/credit telemetry feed; staleness surfaced by feed age",
     "ap-dashboard-feed": "dashboard projection and host heartbeat; the Worker that receives it tells the owner when it stops",
+    "ap-live-copy": "nightly encrypted copy of live work and unpushed commits; non-critical to control-plane liveness",
     "ap-load-series": "high-frequency 1-minute load series telemetry collector",
     "ap-measure-sessions": "hourly session measurement rollup; non-blocking telemetry",
     "ap-merge": "1-minute fallback sweep; merge state tracked directly by ap-deliver/queue",

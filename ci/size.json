@@ -1,15 +1,15 @@
 {
-  "reason": "ap explain and the short first answer of ap status (969) replace ap status --term and the directory brief; delivery takes the release that a train's run built and checks it (970); before that, 954 and 966 landed after the first record.",
+  "reason": "PR 1013 adds role-weighted PC memory admission, a sealed read-only cargo registry, and an outside build-gate daemon in crates/ap/src/{check.rs,run/pc.rs,check/stage.sh} (+340 source lines) after PR 993 lowered the crates/ap record to 90663.",
   "source": {
-    "crates/ap": 90895,
+    "crates/ap": 91032,
     "engine": 55087,
     "ci": 3959,
     "scripts": 21551
   },
   "tests": {
-    "crates/ap": 157636,
-    "engine": 67163,
-    "ci": 30601,
-    "scripts": 7768
+    "crates/ap": 160473,
+    "engine": 67533,
+    "ci": 30071,
+    "scripts": 7734
   }
 }

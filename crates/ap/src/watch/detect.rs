@@ -433,6 +433,7 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
             "ActiveState",
             "LastTriggerUSec",
             "ActiveEnterTimestamp",
+            "InactiveEnterTimestamp",
         ],
     )?;
     let of = |u: &str| {
@@ -471,7 +472,13 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
         {
             continue;
         }
-        let last = timestamp(timer["LastTriggerUSec"].as_str().unwrap_or_default())?;
+        let trigger = timestamp(timer["LastTriggerUSec"].as_str().unwrap_or_default())?;
+        let ended = timestamp(
+            service["InactiveEnterTimestamp"]
+                .as_str()
+                .unwrap_or_default(),
+        )?;
+        let last = trigger.max(ended);
         let active = ["active", "activating", "deactivating", "reloading"]
             .contains(&service["ActiveState"].as_str().unwrap_or_default());
         // A timer that never fired is measured from when it became active (its install or the
@@ -486,11 +493,12 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
             let what =
                 format!("the timer {t} did not fire within three intervals of {interval} seconds");
             let evidence = format!(
-                "{t} LoadState={} LastTriggerUSec={} ActiveEnterTimestamp={}; {u} ActiveState={}; uptime {} seconds",
+                "{t} LoadState={} LastTriggerUSec={} ActiveEnterTimestamp={}; {u} ActiveState={} InactiveEnterTimestamp={}; uptime {} seconds",
                 word(&timer["LoadState"]),
                 word(&timer["LastTriggerUSec"]),
                 word(&timer["ActiveEnterTimestamp"]),
                 word(&service["ActiveState"]),
+                word(&service["InactiveEnterTimestamp"]),
                 uptime as u64
             );
             r.signals.push(Signal::new(
@@ -1645,6 +1653,51 @@ fn update_pass_active(
     }
     if !is_unit_only {
         active.retain(|k, _| !k.starts_with("pass unit "));
+    }
+    let (mut has_ok, mut has_failed, mut has_busy) = (false, false, false);
+    let mut keep_prefixes: Vec<String> = Vec::new();
+    for m in members {
+        let Some(name) = m.get("member").and_then(Value::as_str) else {
+            continue;
+        };
+        let res = normalize_member_result(m.get("member_result").and_then(Value::as_str));
+        let reason = clean_token(
+            m.get("reason_code").and_then(Value::as_str).unwrap_or(""),
+            128,
+            "failed",
+        );
+        let spoke_unreachable = service == "ap-deliver.service"
+            && name.starts_with("spoke:")
+            && res == "failed"
+            && is_unreachable_reason(&reason);
+        has_ok |= res == "ok";
+        has_failed |= res == "failed" && !spoke_unreachable;
+        has_busy |= res != "ok" && (reason == "busy" || reason.ends_with("_busy"));
+        if matches!(res, "skipped" | "expected_offline") || spoke_unreachable {
+            keep_prefixes.push(format!("pass {name} "));
+            if service == "ap-deliver.service" && name == "etc" && res == "skipped" {
+                keep_prefixes.push("pass installer:etc ".into());
+                keep_prefixes.push("pass installer:etc-check ".into());
+            }
+        }
+    }
+    if !is_unit_only && has_ok && !has_failed && !has_busy {
+        // A clean non-busy AP_PASS pass is the source of truth: clear remembered failures of this
+        // service except members skipped/expected_offline, spokes unreachable in this pass, and for
+        // delivery: absent intermittent spokes (`spoke:pc_stage`, `spoke:cloud`) and absent
+        // install-only members (`units`, `roles`, `schema`, and non-`etc` `installer:*`).
+        active.retain(|k, _| {
+            keep_prefixes.iter().any(|p| k.starts_with(p))
+                || (service == "ap-deliver.service"
+                    && (k.starts_with("pass spoke:pc_stage ")
+                        || k.starts_with("pass spoke:cloud ")
+                        || k.starts_with("pass units ")
+                        || k.starts_with("pass roles ")
+                        || k.starts_with("pass schema ")
+                        || (k.starts_with("pass installer:")
+                            && !k.starts_with("pass installer:etc ")
+                            && !k.starts_with("pass installer:etc-check "))))
+        });
     }
 }
 

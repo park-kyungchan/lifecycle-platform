@@ -1670,16 +1670,20 @@ fn is_unhealthy_service(row: &Value) -> bool {
     row["last_outcome"].as_str().is_some_and(|s| s != "ok") || row["silent"].as_bool() == Some(true)
 }
 
-/// Keep only unhealthy `sql_service_health` rows, marking `service_degraded: true`, capped to
-/// `SERVICE_LIMIT`, preserving SQL order. Returns `(capped_unhealthy, services_total,
-/// services_unhealthy)`.
-fn cap_services(raw: Value) -> (Value, Value, Value) {
+/// Keep only unhealthy `sql_service_health` rows whose systemd unit is still installed, marking
+/// `service_degraded: true`, capped to `SERVICE_LIMIT`, preserving SQL order. Returns
+/// `(capped_unhealthy, services_total, services_unhealthy)`.
+fn cap_services(s: &impl System, raw: Value) -> (Value, Value, Value) {
     let Some(rows) = raw.as_array() else {
         return (raw, Value::Null, Value::Null);
     };
-    let total = rows.len();
-    let mut unhealthy: Vec<Value> = rows
+    let installed: Vec<&Value> = rows
         .iter()
+        .filter(|r| r["service"].as_str().is_some_and(|n| s.unit_installed(n)))
+        .collect();
+    let total = installed.len();
+    let mut unhealthy: Vec<Value> = installed
+        .into_iter()
         .filter(|r| is_unhealthy_service(r))
         .map(|r| {
             let mut row = r.clone();
@@ -1778,7 +1782,7 @@ fn sql_brief(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure>
         store::function_with_default_role(s, store, "sql_write_set_overlap", &json!({}), "watch")?;
     let next_units = next_units(s, store)?;
     let raw_services = service_health(s, store)?;
-    let (services, services_total, services_unhealthy) = cap_services(raw_services);
+    let (services, services_total, services_unhealthy) = cap_services(s, raw_services);
     let first_intent = intents.as_array().and_then(|rows| rows.first());
     let active_holds = first_intent
         .and_then(|row| row["active_holds"].as_u64())

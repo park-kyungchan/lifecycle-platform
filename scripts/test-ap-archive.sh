@@ -190,6 +190,16 @@ if args[:2] in (["action", "validate"], ["action", "apply"]) and len(args) == 4 
 refused("invalid_request")
 FAKE
 chmod +x "$fake/rclone" "$fake/gpg" "$fake/gpgconf" "$fake/ont"
+# fake gcloud: logs its call, prints a secret on standard error, and writes $FAKE_DIR/key.asc to standard output
+# unless GCLOUD_FAIL=1 (exit 1) or GCLOUD_EMPTY=1 (empty output).
+cat > "$fake/gcloud" <<'FAKE'
+#!/usr/bin/env bash
+echo "gcloud $*" >> "$FAKE_LOG"; echo SECRET_TOKEN >&2
+[ -z "${GCLOUD_FAIL:-}" ] || exit 1
+[ -z "${GCLOUD_EMPTY:-}" ] || exit 0
+cat -- "${GCLOUD_KEY:-$FAKE_DIR/key.asc}"
+FAKE
+chmod +x "$fake/gcloud"
 # zstd: the real one when the host has it; else (or with TEST_FAKE_ZSTD=1) a fake that takes `--version` and the two
 # compression argument lists of the tool, `-q -c` (a line FAKEZSTD, then its input) and `-d -q -c` (the input without
 # that line, else exit 1).
@@ -271,7 +281,8 @@ for args in "" "frobnicate" "restore x --key-file $key" "restore x --into $t/i -
   "prune-rebuildable --owner-word k --client c --agent a --session s" \
   "upload --verify" "upload session-records --verify x" "upload --verify a --verify b" "check-restore x" \
   "check-restore x --key-file" "check-restore x --key-file $key --key-file $key" "check-restore x y --key-file $key" \
-  "check-restore x --other v --key-file $key" "check-restore --key-file=$key x"; do
+  "check-restore x --other v --key-file $key" "check-restore --key-file=$key x" \
+  "prove" "prove x y" "prove x --key-file $key" "prove --key-file $key x"; do
   # shellcheck disable=SC2086
   run $args
   { [ "$rc" -eq 2 ] && err_is usage && [ ! -s "$t/out" ]; } || { allusage=0; echo "  usage form: [$args] rc=$rc $(cat "$t/err")"; }
@@ -307,10 +318,11 @@ AP_BACKUP_CONFIG=$t/absent.json run upload session-records; r2=$rc; e2=$(cat "$t
 AP_BACKUP_CONFIG=$t/c-noremote.json run upload session-records; r3=$rc; e3=$(cat "$t/err")
 AP_BACKUP_CONFIG=$t/c-noremote.json run upload --verify x; r4=$rc; e4=$(cat "$t/err")
 AP_BACKUP_CONFIG=$t/c-noremote.json run check-restore x --key-file "$key"; r5=$rc; e5=$(cat "$t/err")
-{ [ "$r1$r2$r3$r4$r5" = 22222 ] && [ "$e1" = '{"error":{"code":"recipient_missing"}}' ] && [ "$e2" = "$e1" ] \
-  && [ "$e3" = '{"error":{"code":"remote_missing"}}' ] && [ "$e4" = "$e3" ] && [ "$e5" = "$e3" ] && [ ! -s "$FAKE_LOG" ] \
+AP_BACKUP_CONFIG=$t/c-noremote.json run prove x; r6=$rc; e6=$(cat "$t/err")
+{ [ "$r1$r2$r3$r4$r5$r6" = 222222 ] && [ "$e1" = '{"error":{"code":"recipient_missing"}}' ] && [ "$e2" = "$e1" ] \
+  && [ "$e3" = '{"error":{"code":"remote_missing"}}' ] && [ "$e4" = "$e3" ] && [ "$e5" = "$e3" ] && [ "$e6" = "$e3" ] && [ ! -s "$FAKE_LOG" ] \
   && [ "$(state_files)" = "lock " ] && [ "$(stat -c %a "$state")" = 700 ]; } \
-  && ok "settings: recipient_missing, remote_missing (exit 2, no process); the state directory is made 0700 and holds the lock alone" || bad "settings $r1$r2$r3$r4$r5 $(state_files)"
+  && ok "settings: recipient_missing, remote_missing (exit 2, no process); the state directory is made 0700 and holds the lock alone" || bad "settings $r1$r2$r3$r4$r5$r6 $(state_files)"
 
 # spec: specs/ap/archive.md#R4
 holder() { python3 -I -c 'import fcntl, subprocess, sys; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); sys.exit(subprocess.run(sys.argv[2:]).returncode)' "$state/lock" "$@"; }
@@ -318,6 +330,8 @@ holder timeout 60 python3 -I -B "$tool" upload session-records > "$t/out" 2> "$t
 { [ "$rc" -eq 2 ] && err_is busy && [ ! -s "$t/out" ] && [ ! -s "$FAKE_LOG" ] && [ ! -e "$state/log.jsonl" ]; } && ok "busy: another run holds the lock: upload refused busy without waiting, nothing changed" || bad "busy rc=$rc"
 holder timeout 60 python3 -I -B "$tool" check-restore x --key-file "$key" > "$t/out" 2> "$t/err"; rc=$?
 { [ "$rc" -eq 2 ] && err_is busy; } && ok "busy: check-restore too" || bad "busy check-restore rc=$rc"
+holder timeout 60 python3 -I -B "$tool" prove x > "$t/out" 2> "$t/err"; rc=$?
+{ [ "$rc" -eq 2 ] && err_is busy; } && ok "busy: prove too" || bad "busy prove rc=$rc"
 holder timeout 60 python3 -I -B "$tool" plan session-records > "$t/out" 2> "$t/err"; rc=$?
 { [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ]; } && ok "plan takes no lock: it runs while another run holds it" || bad "plan under lock rc=$rc"
 
@@ -1620,7 +1634,7 @@ STUB
   printf '{"log":"%s/calls.log","state":"%s/state","plan_bytes":{"session-records":500,"task-dirs":500},"upload_state":"verified"}\n' "$hdir" "$hdir" > "$hdir/stub-cfg.json"
   python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out"
   python3 -I -B "$hook_script" --config "$hdir/cfg-lc.json" --state "$hdir/state" --ap-archive "$hdir/stub-ap-archive" --free-bytes $(( 20 * 1024 * 1024 * 1024 )) > "$hdir/out2"
-  # Hook case C (Wave 19A): running twice with free < 30 GiB uses 24h cadence floor so recent verified records aren't re-uploaded.
+  # Hook case C (Wave 19A): running twice with free < 30 GiB uses 20h cadence floor so recent verified records aren't re-uploaded.
   local hnow; hnow=$(date -u +%Y%m%dT%H%M%SZ)
   local up_sr up_td
   printf '{"id":"session-records-older-7d-%s-11111111","class":"session-records","state":"verified","sha256":"%s"}\n' "$hnow" "$(printf '{"path":"x"}\n' | sha256sum | cut -d' ' -f1)" > "$hdir/state/log.jsonl"
@@ -1632,7 +1646,7 @@ STUB
   up_sr=$(grep -c '^upload session-records$' "$hdir/calls.log" || true)
   up_td=$(grep -c '^upload task-dirs$' "$hdir/calls.log" || true)
   { [ "$up_sr" = 0 ] && [ "$up_td" = 0 ] && grep -q '"skipped_cadence":\["session-records","task-dirs"\]' "$hdir/state/hook-last.json"; } \
-    && ok "hook: 24h cadence floor prevents same-day re-upload of verified records (Wave 19A)" \
+    && ok "hook: 20h cadence floor prevents same-day re-upload of verified records (Wave 19A)" \
     || bad "hook duplicate upload check failed: up_sr=$up_sr up_td=$up_td calls=$(cat "$hdir/calls.log") out=$(cat "$hdir/state/hook-last.json")"
 
   # Hook case D (Wave 19A): uploaded record triggers --verify and skips new upload; restorable record does NOT stall task-dirs
@@ -1970,6 +1984,50 @@ assert by_cls["agy-sessions"].get("error_code") == "timeout", by_cls["agy-sessio
 ' "$h_out" && ok "w5: ap-disk-archive-hook parses valid error_code, rejects invalid codes, reports timeout, leaks nothing" || bad "w5 hook test failed: $h_out"
 }
 
+# spec: specs/ap/archive.md#R1
+# spec: specs/ap/archive.md#R21
+# spec: specs/ap/archive.md#R47
+test_prove_fetches_pinned_key_and_cleans_up() {
+  local pstate=$t/state-prove pshm
+  mkdir -m 0700 -p "$pstate"
+  pshm=$(mktemp -d /dev/shm/ap-prove-sh.XXXXXX)
+  # Clean up pshm even on failure.
+  local saved=$state
+  state=$pstate; export AP_ARCHIVE_STATE=$pstate
+  reset
+  AP_ARCHIVE_NOW=2026-12-11T14:20:00Z run upload session-records
+  local pid=$(js "$(out)" 'r["id"]')
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = verified ] || bad "prove setup upload rc=$rc"
+  # Unpinned latest version is refused usage without touching gcloud.
+  reset; AP_DRILL_VERSION=latest AP_DRILL_SHM_BASE=$pshm run prove "$pid"
+  { [ "$rc" -eq 2 ] && err_is usage && [ ! -s "$t/out" ] && [ "$(calls 'gcloud ')" -eq 0 ] && [ -z "$(ls -A "$pshm")" ]; } \
+    && ok "prove refuses unpinned version latest (usage) without calling gcloud" || bad "prove latest rc=$rc $(cat "$t/err")"
+  # Failing or empty gcloud leaves state verified and removes the /dev/shm directory.
+  reset; GCLOUD_FAIL=1 AP_DRILL_SHM_BASE=$pshm run prove "$pid"
+  local f1=$rc fe1=$(cat "$t/err") fo1=$(out)
+  reset; GCLOUD_EMPTY=1 AP_DRILL_SHM_BASE=$pshm run prove "$pid"
+  { [ "$f1" -eq 3 ] && [ "$fe1" = '{"error":{"code":"stream_failed"}}' ] && [ "$(js "$fo1" 'r["state"]')" = verified ] \
+    && [ "$rc" -eq 3 ] && err_is stream_failed && [ "$(js "$(out)" 'r["state"]')" = verified ] \
+    && [ "$(js "$(last "$pid")" 'r["state"]')" = verified ] && [ -z "$(ls -A "$pshm")" ]; } \
+    && ok "prove: failing or empty gcloud answers stream_failed (exit 3), keeps verified and cleans /dev/shm" || bad "prove gcloud fail $f1/$rc"
+  # Happy path: fetches pinned version 1, runs check-restore, writes restorable, cleans /dev/shm.
+  reset; AP_DRILL_SHM_BASE=$pshm run prove "$pid"
+  local prec=$(out) gc=$(grep '^gcloud ' "$FAKE_LOG" | head -n 1)
+  { [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [ "$(js "$prec" 'r["state"]')" = restorable ] && [ "$(last "$pid")" = "$prec" ] \
+    && [ "$gc" = "gcloud secrets versions access 1 --secret vps-store-backup-key-2026-12 --project project-7a7ef156-6ea9-43dd-a46" ] \
+    && [ "$(calls 'rclone cat ')" -eq 1 ] && [ "$(calls 'gpgconf ')" -ge 1 ] && [ -z "$(ls -A "$pshm")" ] && homes_gone; } \
+    && ok "prove: fetches pinned version 1, verifies archive to restorable, kills gpg-agent and cleans /dev/shm" || bad "prove ok rc=$rc gc=[$gc] shm=[$(ls -A "$pshm")]"
+  # Already restorable or unknown id refuses before gcloud.
+  reset; AP_DRILL_SHM_BASE=$pshm run prove "$pid"; local r1=$rc e1=$(cat "$t/err")
+  run prove no-such-id
+  { [ "$r1" -eq 2 ] && [ "$e1" = '{"error":{"code":"record_not_verified"}}' ] && [ "$rc" -eq 2 ] && err_is unknown_record \
+    && [ "$(calls 'gcloud ')" -eq 0 ] && [ -z "$(ls -A "$pshm")" ]; } \
+    && ok "prove refuses restorable (record_not_verified) and unknown id (unknown_record) without calling gcloud" || bad "prove refusals $r1 $rc"
+  rmdir -- "$pshm"
+  state=$saved; export AP_ARCHIVE_STATE=$state
+}
+
+test_prove_fetches_pinned_key_and_cleans_up
 test_task_dirs_plan_upload_verify_and_prune
 test_task_dirs_mid_prune_recheck_and_partial_git_retry
 test_rebuildable_plan_and_prune

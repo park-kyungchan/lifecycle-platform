@@ -1,7 +1,7 @@
 {
  "format": "ontology-schema/v1",
  "domain": "work",
- "version": 60,
+ "version": 61,
  "namespace": {
   "instance": "vps://palantirkc",
   "account": "root"
@@ -7424,6 +7424,28 @@
        }
       }
      ]
+    },
+    {
+     "code": "findings_planned",
+     "message": "Planned findings still wait on this intent. For each one: move it to an open intent (plan_finding_as_intent), close it with its evidence (close_finding), or dismiss it with a reason (dismiss_finding); then end the intent.",
+     "none": [
+      {
+       "linked": {
+        "from": "$intent",
+        "link": "intent_findings",
+        "where": {
+         "all": [
+          {
+           "eq": [
+            "state",
+            "planned"
+           ]
+          }
+         ]
+        }
+       }
+      }
+     ]
     }
    ],
    "rules": [
@@ -7484,6 +7506,28 @@
         "$reason",
         ""
        ]
+      }
+     ]
+    },
+    {
+     "code": "findings_planned",
+     "message": "Planned findings still wait on this intent. For each one: move it to an open intent (plan_finding_as_intent), close it with its evidence (close_finding), or dismiss it with a reason (dismiss_finding); then end the intent.",
+     "none": [
+      {
+       "linked": {
+        "from": "$intent",
+        "link": "intent_findings",
+        "where": {
+         "all": [
+          {
+           "eq": [
+            "state",
+            "planned"
+           ]
+          }
+         ]
+        }
+       }
       }
      ]
     }
@@ -12181,7 +12225,7 @@
    ]
   },
   "plan_finding_as_intent": {
-   "description": "Plan an open finding into an intent; the reference unit is cleared.",
+   "description": "Plan an open finding into an open intent, or move a planned one there; the reference unit is cleared.",
    "parameters": {
     "finding": {
      "type": {
@@ -12198,8 +12242,8 @@
    },
    "submission_criteria": [
     {
-     "code": "finding_not_open",
-     "message": "Choose an open finding.",
+     "code": "finding_not_live",
+     "message": "Choose an open or planned finding; reopen a closed or dismissed one (reopen_finding).",
      "all": [
       {
        "exists": "$finding"
@@ -12208,7 +12252,8 @@
        "in": [
         "$finding.state",
         [
-         "open"
+         "open",
+         "planned"
         ]
        ]
       }
@@ -12220,6 +12265,28 @@
      "all": [
       {
        "exists": "$intent"
+      }
+     ]
+    },
+    {
+     "code": "intent_closed",
+     "message": "This intent is met or retired, so nobody would read the finding there: name an open intent.",
+     "none": [
+      {
+       "all": [
+        {
+         "exists": "$intent"
+        },
+        {
+         "in": [
+          "$intent.status",
+          [
+           "met",
+           "retired"
+          ]
+         ]
+        }
+       ]
       }
      ]
     }

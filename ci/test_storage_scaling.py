@@ -647,14 +647,14 @@ class StorageScalingTests(unittest.TestCase):
             self.assertEqual(missing_ont_data["measurement_failed"][0]["metric"], "describe_bytes")
             self.assertIn("spawn:", missing_ont_data["measurement_failed"][0]["cause"])
 
-    def test_describe_bytes_is_the_largest_domain_whole(self):
+    def test_describe_bytes_checks_answer_bytes_not_whole_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             store_dir = root / "ont"
             store_dir.mkdir()
             create_ont_store(store_dir / "work.sqlite")
             vectors_db = root / "missing-vectors.sqlite"
-            # The index `describe {}` answers: each domain with the bytes of its whole answer.
+            # An indexed describe answer of 42,303 B with 349,012 B whole_bytes emits no trigger.
             index = {
                 "status": "ok",
                 "schema": {"lesson": {"version": 1}, "work": {"version": 2}},
@@ -662,20 +662,27 @@ class StorageScalingTests(unittest.TestCase):
                     "form": "index",
                     "domains": [
                         {"domain": "lesson", "whole_bytes": 40_000},
-                        {"domain": "work", "whole_bytes": 240_000},
+                        {"domain": "work", "whole_bytes": 349_012},
                     ],
-                    "whole_bytes": 280_000,
+                    "whole_bytes": 389_012,
                     "continuation": None,
                     "object_types": [],
                 },
             }
-            line = json.dumps(index) + "\n"
+            base = json.dumps(index)
             fake_ont = root / "fake-ont"
-            fake_ont.write_text(
-                "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n" f"sys.stdout.write({line!r})\n",
-                encoding="utf-8",
-            )
-            fake_ont.chmod(0o755)
+
+            def write_fake_ont(answer_bytes: int) -> None:
+                pad = answer_bytes - len(base.encode("utf-8")) - 1
+                self.assertGreaterEqual(pad, 0)
+                fake_ont.write_text(
+                    "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n"
+                    f"sys.stdout.write({base!r} + ' ' * {pad} + '\\n')\n",
+                    encoding="utf-8",
+                )
+                fake_ont.chmod(0o755)
+
+            write_fake_ont(42_303)
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -698,26 +705,17 @@ class StorageScalingTests(unittest.TestCase):
             data = json.loads(proc.stdout)
             self.assertEqual(
                 data["describe"],
-                {"describe_bytes": 240_000, "describe_answer_bytes": len(line.encode("utf-8")), "cause": None},
+                {"describe_bytes": 42_303, "describe_answer_bytes": 42_303, "cause": None},
             )
-            self.assertEqual(data["totals"]["describe_bytes"], 240_000)
-            self.assertEqual(data["totals"]["describe_answer_bytes"], len(line.encode("utf-8")))
-            # The threshold is unchanged and compares the largest domain's whole size.
+            self.assertEqual(data["totals"]["describe_bytes"], 42_303)
+            self.assertEqual(data["totals"]["describe_answer_bytes"], 42_303)
             self.assertEqual(data["thresholds"]["describe_bytes"], 235_930)
-            self.assertEqual(
-                data["stage3_triggers"],
-                [{"metric": "describe_bytes", "target": "all_domains", "value": 240_000, "threshold": 235_930}],
-            )
-            self.assertEqual(data["status"], "warn")
+            self.assertEqual(data["stage3_triggers"], [])
+            self.assertEqual(data["status"], "ok")
 
-            # An index without domains measures 0; the answer's own bytes stay apart.
-            index["result"]["domains"] = []
-            line = json.dumps(index) + "\n"
-            fake_ont.write_text(
-                "#!/usr/bin/env python3\nimport sys\nsys.stdin.read()\n" f"sys.stdout.write({line!r})\n",
-                encoding="utf-8",
-            )
-            empty_proc = subprocess.run(
+            # An indexed answer at or above 235,930 B triggers describe_bytes.
+            write_fake_ont(235_930)
+            warn_proc = subprocess.run(
                 [
                     sys.executable,
                     str(CHECK_BIN),
@@ -735,10 +733,19 @@ class StorageScalingTests(unittest.TestCase):
                 env=self.isolated_env,
                 check=False,
             )
-            empty = json.loads(empty_proc.stdout)
-            self.assertEqual(empty["describe"]["describe_bytes"], 0)
-            self.assertEqual(empty["describe"]["describe_answer_bytes"], len(line.encode("utf-8")))
-            self.assertEqual(empty["status"], "ok")
+            self.assertEqual(warn_proc.returncode, 0, warn_proc.stdout + warn_proc.stderr)
+            warn = json.loads(warn_proc.stdout)
+            self.assertEqual(
+                warn["describe"],
+                {"describe_bytes": 235_930, "describe_answer_bytes": 235_930, "cause": None},
+            )
+            self.assertEqual(warn["totals"]["describe_bytes"], 235_930)
+            self.assertEqual(warn["totals"]["describe_answer_bytes"], 235_930)
+            self.assertEqual(
+                warn["stage3_triggers"],
+                [{"metric": "describe_bytes", "target": "all_domains", "value": 235_930, "threshold": 235_930}],
+            )
+            self.assertEqual(warn["status"], "warn")
 
     def test_storage_check_service_and_explicit_ont_in_tests(self):
         service_text = STORAGE_CHECK_SERVICE.read_text(encoding="utf-8")

@@ -193,6 +193,11 @@ pub trait System {
         }
         std::fs::read(path)
     }
+    /// Keeps an immutable content-addressed copy of a closed review report and returns its
+    /// absolute path (`specs/ap/review.md` R11).
+    fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+        crate::review::keep_report_in(Path::new(crate::review::KEPT_REPORTS), sha, bytes)
+    }
     /// Whether `path` exists on disk (used by `deliver::detect_store_backend` to distinguish a
     /// missing `backend.json` in a real SQLite store directory from an invalid store path).
     fn path_exists(&self, path: &str) -> bool {
@@ -279,6 +284,11 @@ pub trait System {
     /// Whether systemd is this host's init (sd_booted: `/run/systemd/system` is a directory).
     fn units(&self) -> bool {
         Path::new("/run/systemd/system").is_dir()
+    }
+    /// Whether the named systemd unit file is installed on this host. Defaults to `true` on test
+    /// fakes that do not model unit files so existing store-only tests are unaffected.
+    fn unit_installed(&self, _name: &str) -> bool {
+        true
     }
     /// The host's policy file (`specs/ap/policy.md`): none unless the real host names one, so a
     /// test fake that reads the real file system is never subject to the host's file.
@@ -486,6 +496,20 @@ impl System for Host {
     }
     fn git_hooks(&self) -> Option<PathBuf> {
         Some(PathBuf::from(GIT_HOOKS))
+    }
+    fn unit_installed(&self, name: &str) -> bool {
+        if !self.units() {
+            return true;
+        }
+        unit_installed_in(
+            &[
+                Path::new("/etc/systemd/system"),
+                Path::new("/run/systemd/system"),
+                Path::new("/usr/lib/systemd/system"),
+                Path::new("/lib/systemd/system"),
+            ],
+            name,
+        )
     }
     fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         let out_limit =
@@ -771,9 +795,28 @@ pub(crate) fn refusal_json(e: &Failure) -> Value {
     json!({"error": {"code": e.code, "field": e.field, "detail": e.detail}})
 }
 
+/// Whether a systemd unit file exists and is not masked (linked to `/dev/null`) under `dirs`.
+fn unit_installed_in(dirs: &[&Path], name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+        return false;
+    }
+    let template = name.split_once('@').and_then(|(head, tail)| {
+        tail.rsplit_once('.')
+            .map(|(_, ext)| format!("{head}@.{ext}"))
+    });
+    let present = |unit: &str| {
+        dirs.iter().any(|dir| {
+            let path = dir.join(unit);
+            path.exists()
+                && std::fs::read_link(&path).ok().as_deref() != Some(Path::new("/dev/null"))
+        })
+    };
+    present(name) || template.as_deref().is_some_and(present)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::policy_path;
+    use super::{policy_path, unit_installed_in};
     use std::path::PathBuf;
     // spec: specs/ap/policy.md#R1
     #[test]
@@ -785,5 +828,22 @@ mod tests {
             policy_path(Some("/tmp/p.json".into())),
             PathBuf::from("/tmp/p.json")
         );
+    }
+
+    #[test]
+    fn unit_installed_checks_unit_files_templates_and_masks() {
+        let dir = std::env::temp_dir().join(format!("ap-unit-installed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ap-deliver.service"), b"[Unit]\n").unwrap();
+        std::fs::write(dir.join("worker@.service"), b"[Unit]\n").unwrap();
+        std::os::unix::fs::symlink("/dev/null", dir.join("masked.service")).unwrap();
+        let dirs = [dir.as_path()];
+        assert!(unit_installed_in(&dirs, "ap-deliver.service"));
+        assert!(unit_installed_in(&dirs, "worker@1.service"));
+        assert!(!unit_installed_in(&dirs, "ap-disk-auto-prune.service"));
+        assert!(!unit_installed_in(&dirs, "masked.service"));
+        assert!(!unit_installed_in(&dirs, "../etc/passwd"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
