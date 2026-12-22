@@ -1010,6 +1010,43 @@ class Programs(unittest.TestCase):
                          (15, "--judge-max-tokens")):
             self.assertIn(words, re.search(r"^- R%d \[draft\]: (.*)$" % n, text, re.M).group(1))
 
+    def test_exportable_parameters(self):
+        # The export rule of evals/batch/README.md lives in evals/batch/lib.py, which stays.
+        import importlib.machinery
+        import importlib.util
+
+        lib_path = REPO / "evals" / "batch" / "lib.py"
+        loader = importlib.machinery.SourceFileLoader("batch_lib_t", str(lib_path))
+        lib = importlib.util.module_from_spec(importlib.util.spec_from_loader("batch_lib_t", loader))
+        loader.exec_module(lib)
+        schema = lib.load_work_schema()
+        self.assertEqual(schema, json.loads((REPO / "ontology" / "work.schema.json").read_text()))
+        self.assertEqual(lib.EXPORT, {"export": True})
+        want = {"set_hold": {"subject", "until", "scope"}, "stop_unit": {"unit", "cause"},
+                "lift_hold": {"hold", "owner_word"}, "waive_criterion": {"criterion", "by", "reason"},
+                "approve_unit": {"unit", "head", "reason"}, "note_intent": {"intent"},
+                "withdraw_question": {"question", "session"}}
+        for action, params in want.items():
+            self.assertEqual(lib.exportable_parameters(schema, action), params, action)
+        rr = lib.exportable_parameters(schema, "record_request")
+        self.assertTrue(rr and not rr & {"words", "reading"})
+        self.assertEqual(rr, set(schema["action_types"]["record_request"]["parameters"]) - {"words", "reading"})
+        self.assertTrue(lib.names_parameter({"a": ["$p.sub"]}, "p"))
+        self.assertFalse(lib.names_parameter("$p2", "p"))
+        # Fail closed: an action the schema does not declare, or a rule on an undeclared type.
+        for action in ("no_such_action",):
+            with self.assertRaises(lib.Refuse) as e:
+                lib.exportable_parameters(schema, action)
+            self.assertEqual(e.exception.answer, {"status": "schema_unreadable"})
+        broken = json.loads(json.dumps(schema))
+        broken["action_types"]["set_hold"]["rules"][0]["create_object"] = "nothing"
+        with self.assertRaises(lib.Refuse) as e:
+            lib.exportable_parameters(broken, "set_hold")
+        self.assertEqual(e.exception.answer, {"status": "schema_unreadable"})
+        row = {"action_id": "a", "parameters": {"subject": 1, "effect": 2, "until": 3, "extra": 4}}
+        self.assertEqual(lib.scrub_parameters(row, lib.exportable_parameters(schema, "set_hold")),
+                         {"action_id": "a", "parameters": {"subject": 1, "until": 3}})
+
 
 if __name__ == "__main__":
     unittest.main()
