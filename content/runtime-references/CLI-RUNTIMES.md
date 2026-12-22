@@ -44,8 +44,8 @@ Claude `/autocompact <size>`, `autoCompactWindow`, or `--autocompact <tokens>` (
 
 Claude (`UserPromptSubmit`, `Stop`) and Antigravity (`PreInvocation`, `Stop` in `~/.gemini/config/hooks.json` and account profiles) run `/usr/local/bin/ap request || exit 1` (`timeout: 30`); `scripts/install-content.sh` merges `deploy/hooks/`. Hookless `ap request` remains first-class (`specs/ap/request.md`).
 
-- `UserPromptSubmit`: silent on envelope prompts (R27); verified (`words_from`) if flushed. `PreInvocation`: deduplicates `(conversationId, lastUserInput)`. `Stop`: upgrades unverified hook records (keeping route) and advises if unrouted.
-- `recorded <key>` -> route/supersede; `not recorded` -> record if human; `AP_REQUEST_SKIP=1` in hook mode exits 0 unread (R31). Grok/Codex lack hooks: call `ap request`. Never export global hook-disable vars; use per-run flags.
+- `UserPromptSubmit`: silent on envelope prompts (R27); verified (`words_from`) if flushed. `PreInvocation`: deduplicates `(conversationId, lastUserInput)`. `Stop`: upgrades unverified hook records, folds repeated unrouted hook texts into one with a count, routes answered hook requests to a session's single open intent, and advises if unrouted remain (R28, R30).
+- `recorded <key>` -> route/supersede; `not recorded` -> record if human; `AP_REQUEST_SKIP=1` exits 0 unread (R31); `AP_REQUEST_STARTED_BY=<origin>` records agent-started runs and sets them aside (R32). Grok/Codex lack hooks: call `ap request`. Never export global hook-disable vars; use per-run flags.
 
 ## 7. Skills
 

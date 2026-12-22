@@ -828,6 +828,54 @@ fn hook_actor(session: &str) -> Actor<'_> {
 /// The reading the hook stores: no agent has read the message yet.
 const HOOK_READING: &str =
     "Recorded by the hook of the CLI; kind and reading are not yet an agent's.";
+/// Environment variable naming the agent or launcher that started a non-owner session (R32).
+const AGENT_STARTED_ENV: &str = "AP_REQUEST_STARTED_BY";
+const AGENT_STARTED_MAX: usize = 80;
+/// Returns the trimmed agent-session origin from `AP_REQUEST_STARTED_BY` when valid printable ASCII
+/// within the byte bound; invalid or empty values fail open to normal user recording.
+fn started_by(s: &impl System) -> Option<String> {
+    let (_, raw) = s
+        .environment()
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == AGENT_STARTED_ENV)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > AGENT_STARTED_MAX
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+fn agent_started_reading(origin: &str) -> String {
+    format!(
+        "Recorded by the hook of a session started by an agent ({origin}); not a word of the user."
+    )
+}
+/// Whether `reading` was written by the prompt hook (with or without a repeat count).
+fn is_hook_reading(reading: &str) -> bool {
+    reading == HOOK_READING || parse_hook_repeat(reading).is_some()
+}
+fn parse_hook_repeat(reading: &str) -> Option<usize> {
+    reading
+        .strip_prefix(HOOK_READING)?
+        .strip_prefix(" (repeated ")?
+        .strip_suffix(" times)")?
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 2)
+}
+fn hook_repeat_count(reading: &str) -> usize {
+    parse_hook_repeat(reading).unwrap_or(1)
+}
+fn hook_reading_with_count(count: usize) -> String {
+    if count <= 1 {
+        HOOK_READING.to_owned()
+    } else {
+        format!("{HOOK_READING} (repeated {count} times)")
+    }
+}
 /// A hook's input (R26): one object with a string `hook_event_name` (Claude Code) or
 /// `hookEventName` (Antigravity) and no `op`.
 pub fn is_hook(r: &Value) -> bool {
@@ -996,7 +1044,11 @@ fn agy_prompt_recorded(
         said_at: format!("{at}Z"),
     };
     let topic = agy_hook_topic(s, r);
-    let p = params(&w, (HOOK_READING, "order", &topic), session, Some("agy"));
+    let origin = started_by(s);
+    let reading = origin
+        .as_deref()
+        .map_or_else(|| HOOK_READING.to_owned(), agent_started_reading);
+    let p = params(&w, (&reading, "order", &topic), session, Some("agy"));
     let actor = Actor {
         agent: "hook",
         session,
@@ -1059,6 +1111,20 @@ fn agy_prompt_recorded(
     if back["words"].as_str() != Some(w.text.as_str()) {
         return Err("readback_differs".to_owned());
     }
+    if let Some(origin) = origin {
+        let reason = format!("session started by agent ({origin})");
+        if store::set_request_aside(
+            s,
+            store,
+            &actor,
+            format!("{rid}-agent-aside"),
+            (&key, &reason),
+        )
+        .is_ok()
+        {
+            return Ok(None);
+        }
+    }
     Ok(Some((key, verified.then_some(at))))
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the last `USER_INPUT` line in an Antigravity
@@ -1095,10 +1161,9 @@ fn agy_hook_topic(s: &impl System, r: &Value) -> String {
     }
     "hook".to_owned()
 }
-/// Antigravity `Stop` (R30): upgrades current unverified hook records of `conversationId` when
-/// their `USER_INPUT` line is now in `transcriptPath`, then advises with
-/// `{"decision":"allow","reason":...}` when unrouted requests exist; `{}` when `continuationActive`
-/// is true, none exist, or on error.
+/// Antigravity `Stop` (R30): upgrades unverified hook records, folds repeated unrouted hook texts,
+/// routes answered hook requests to a single open intent of `conversationId`, and advises with
+/// `{"decision":"allow","reason":...}` when unrouted requests remain; `{}` otherwise.
 fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String {
     if r["continuationActive"] == true {
         return "{}".to_owned();
@@ -1106,33 +1171,10 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
     let Some(session) = r["conversationId"].as_str().filter(|id| !id.is_empty()) else {
         return "{}".to_owned();
     };
-    if upgrade_unverified_hook_records(s, store, session, r["transcriptPath"].as_str(), false)
-        .is_err()
-    {
-        return "{}".to_owned();
+    match stop_unrouted(s, store, session, r["transcriptPath"].as_str(), false) {
+        Some(reason) => json!({"decision": "allow", "reason": reason}).to_string(),
+        None => "{}".to_owned(),
     }
-    let eq = |k: &str, v: &str| json!({"eq": [k, v]});
-    let all = vec![eq("route", "unrouted"), eq("status", "current")];
-    let Ok(mut found) = store::search(s, store, "request", all) else {
-        return "{}".to_owned();
-    };
-    found.retain(|(_, f)| f["session"] == session);
-    if found.is_empty() {
-        return "{}".to_owned();
-    }
-    found.sort_by_key(|o| {
-        (
-            o.1["said_at"].as_str().unwrap_or_default().to_owned(),
-            o.0.clone(),
-        )
-    });
-    let keys: Vec<&str> = found.iter().take(5).map(|o| o.0.as_str()).collect();
-    let reason = format!(
-        "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",
-        found.len(),
-        keys.join(", ")
-    );
-    json!({"decision": "allow", "reason": reason}).to_string()
 }
 /// `UserPromptSubmit` (R27): the prompt recorded, verified or not, nothing for an envelope prompt or a
 /// message of the general Lead (`ORCH`), or why it is not recorded.
@@ -1228,7 +1270,11 @@ fn prompt_recorded(
         said_at: format!("{at}Z"),
     };
     let topic = hook_topic(s, r);
-    let p = params(&w, (HOOK_READING, "order", &topic), session, Some("claude"));
+    let origin = started_by(s);
+    let reading = origin
+        .as_deref()
+        .map_or_else(|| HOOK_READING.to_owned(), agent_started_reading);
+    let p = params(&w, (&reading, "order", &topic), session, Some("claude"));
     let rid = format!(
         "hook-{}",
         &digest(format!("{session}\n{at}").as_bytes())[..40]
@@ -1249,6 +1295,20 @@ fn prompt_recorded(
     let back = read_back(s, store, (&topic, &w.said_at), &key).map_err(failed)?;
     if back["words"].as_str() != Some(w.text.as_str()) {
         return Err("readback_differs".to_owned());
+    }
+    if let Some(origin) = origin {
+        let reason = format!("session started by agent ({origin})");
+        if store::set_request_aside(
+            s,
+            store,
+            &actor,
+            format!("{rid}-agent-aside"),
+            (&key, &reason),
+        )
+        .is_ok()
+        {
+            return Ok(None);
+        }
     }
     Ok(Some((key, verified.then_some(at))))
 }
@@ -1450,7 +1510,9 @@ fn upgrade_unverified_hook_records(
         json!({"eq": ["words_verified", false]}),
     ];
     let mut unverified = store::search(s, store, "request", all).map_err(|_| ())?;
-    unverified.retain(|(_, f)| f["session"] == session && f["reading"] == HOOK_READING);
+    unverified.retain(|(_, f)| {
+        f["session"] == session && f["reading"].as_str().is_some_and(is_hook_reading)
+    });
     if unverified.is_empty() {
         return Ok(());
     }
@@ -1487,8 +1549,9 @@ fn upgrade_unverified_hook_records(
             record: Some(path.to_owned()),
             said_at: said_at.to_owned(),
         };
+        let reading = f["reading"].as_str().unwrap_or(HOOK_READING);
         let runtime = f["runtime"].as_str();
-        let mut p = params(&w, (HOOK_READING, kind, topic), session, runtime);
+        let mut p = params(&w, (reading, kind, topic), session, runtime);
         p["request"] = id("request", &old_key);
         let rid_base = format!(
             "hook-v-{}",
@@ -1517,14 +1580,170 @@ fn upgrade_unverified_hook_records(
     }
     Ok(())
 }
-/// `Stop` (R28): upgrades current unverified hook records of the session when their line is now in
-/// `transcript_path`, then advises without blocking on any current unrouted requests; nothing on failure.
-fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
-    if r["stop_hook_active"] == true {
-        return None;
+/// Folds repeated current unrouted hook requests of `session` with identical `(words, truncated)`
+/// into one request whose `reading` carries the repeat count, setting the redundant copies aside.
+fn fold_repeated_hook_requests(
+    s: &mut impl System,
+    store: Option<&str>,
+    session: &str,
+    found: &mut Vec<Found>,
+) {
+    let mut groups: Vec<((String, bool), Vec<usize>)> = vec![];
+    for (idx, (_, f)) in found.iter().enumerate() {
+        if !f["reading"].as_str().is_some_and(is_hook_reading) {
+            continue;
+        }
+        let Some(words) = f["words"].as_str().filter(|w| !w.is_empty()) else {
+            continue;
+        };
+        let key = (words.to_owned(), f["truncated"] == true);
+        if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            indices.push(idx);
+        } else {
+            groups.push((key, vec![idx]));
+        }
     }
-    let session = r["session_id"].as_str()?;
-    upgrade_unverified_hook_records(s, store, session, r["transcript_path"].as_str(), true).ok()?;
+    let actor = hook_actor(session);
+    let mut drop_indices: Vec<usize> = vec![];
+    let mut replacements: Vec<(usize, Found)> = vec![];
+    for ((words, truncated), indices) in groups {
+        if indices.len() < 2 {
+            continue;
+        }
+        let total: usize = indices
+            .iter()
+            .map(|&i| hook_repeat_count(found[i].1["reading"].as_str().unwrap_or(HOOK_READING)))
+            .sum();
+        let first_idx = indices[0];
+        let (first_key, first_f) = &found[first_idx];
+        let (Some(said_at), Some(topic), Some(kind)) = (
+            first_f["said_at"].as_str().filter(|t| utc(t, true)),
+            first_f["topic"].as_str().filter(|t| !t.is_empty()),
+            first_f["kind"].as_str().filter(|k| KINDS.contains(k)),
+        ) else {
+            continue;
+        };
+        let verified_rec = indices.iter().find_map(|&i| {
+            let f = &found[i].1;
+            (f["words_verified"] == true)
+                .then(|| f["record"].as_str().filter(|r| !r.is_empty()))
+                .flatten()
+        });
+        let w = Words {
+            text: words.clone(),
+            verified: verified_rec.is_some(),
+            truncated,
+            record: verified_rec.map(str::to_owned),
+            said_at: said_at.to_owned(),
+        };
+        let reading = hook_reading_with_count(total);
+        let runtime = first_f["runtime"].as_str();
+        let mut p = params(&w, (&reading, kind, topic), session, runtime);
+        p["request"] = id("request", first_key);
+        let rid_base = format!(
+            "hook-d-{}",
+            &digest(format!("{session}\n{first_key}\n{total}").as_bytes())[..32]
+        );
+        let Ok(applied) = store::supersede_request(s, store, &actor, format!("{rid_base}-sup"), p)
+        else {
+            continue;
+        };
+        let Some(new_key) = applied
+            .created()
+            .and_then(|i| i["native_key"].as_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Ok(back) = read_back(s, store, (topic, said_at), &new_key) else {
+            continue;
+        };
+        if back["words"].as_str() != Some(words.as_str()) {
+            continue;
+        }
+        replacements.push((first_idx, (new_key.clone(), back)));
+        let reason =
+            format!("repeated text in same session; folded into {new_key} (count {total})");
+        for (n, &dup_idx) in indices[1..].iter().enumerate() {
+            let dup_key = &found[dup_idx].0;
+            if store::set_request_aside(
+                s,
+                store,
+                &actor,
+                format!("{rid_base}-a{n}"),
+                (dup_key, &reason),
+            )
+            .is_ok()
+            {
+                drop_indices.push(dup_idx);
+            }
+        }
+    }
+    for (idx, row) in replacements {
+        found[idx] = row;
+    }
+    drop_indices.sort_unstable();
+    for idx in drop_indices.into_iter().rev() {
+        found.remove(idx);
+    }
+}
+/// Routes current unrouted hook requests of `session` to that session's single unambiguous open
+/// intent (`lead_session == session` with `status` in `draft`, `assumed`, or `confirmed`).
+fn route_answered_hook_requests(
+    s: &mut impl System,
+    store: Option<&str>,
+    session: &str,
+    found: &mut Vec<Found>,
+) {
+    if !found
+        .iter()
+        .any(|(_, f)| f["reading"].as_str().is_some_and(is_hook_reading))
+    {
+        return;
+    }
+    let open = vec![json!({"in": ["status", ["draft", "assumed", "confirmed"]]})];
+    let Ok(intents) = store::search_selected(
+        s,
+        store,
+        "intent",
+        open,
+        &["status", "lead_session"],
+        store::BULK_PAGE,
+    ) else {
+        return;
+    };
+    let mut owned = intents
+        .into_iter()
+        .filter(|(_, f)| f["lead_session"].as_str() == Some(session));
+    let (Some((intent_key, _)), None) = (owned.next(), owned.next()) else {
+        return;
+    };
+    let Some(subject) = store::subject_of("intent", &intent_key) else {
+        return;
+    };
+    let actor = hook_actor(session);
+    found.retain(|(key, f)| {
+        if !f["reading"].as_str().is_some_and(is_hook_reading) {
+            return true;
+        }
+        let rid = format!(
+            "hook-r-{}-route",
+            &digest(format!("{session}\n{key}").as_bytes())[..32]
+        );
+        store::route_request(s, store, &actor, rid, (key, subject.clone())).is_err()
+    });
+}
+/// Shared `Stop` processing for Claude Code (R28) and Antigravity (R30): upgrades unverified hook
+/// records, folds repeated unrouted hook texts, routes answered hook requests to a single open
+/// intent of `session`, and formats the advisory message if any unrouted requests remain.
+fn stop_unrouted(
+    s: &mut impl System,
+    store: Option<&str>,
+    session: &str,
+    path: Option<&str>,
+    claude: bool,
+) -> Option<String> {
+    upgrade_unverified_hook_records(s, store, session, path, claude).ok()?;
     let eq = |k: &str, v: &str| json!({"eq": [k, v]});
     let all = vec![eq("route", "unrouted"), eq("status", "current")];
     let mut found: Vec<Found> = store::search(s, store, "request", all).ok()?;
@@ -1538,12 +1757,31 @@ fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Stri
             o.0.clone(),
         )
     });
+    fold_repeated_hook_requests(s, store, session, &mut found);
+    route_answered_hook_requests(s, store, session, &mut found);
+    if found.is_empty() {
+        return None;
+    }
+    found.sort_by_key(|o| {
+        (
+            o.1["said_at"].as_str().unwrap_or_default().to_owned(),
+            o.0.clone(),
+        )
+    });
     let keys: Vec<&str> = found.iter().take(5).map(|o| o.0.as_str()).collect();
-    let message = format!(
+    Some(format!(
         "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",
         found.len(),
         keys.join(", ")
-    );
+    ))
+}
+/// `Stop` (R28): runs shared Stop handling and advises without blocking when unrouted requests remain.
+fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
+    if r["stop_hook_active"] == true {
+        return None;
+    }
+    let session = r["session_id"].as_str()?;
+    let message = stop_unrouted(s, store, session, r["transcript_path"].as_str(), true)?;
     Some(json!({"systemMessage": message}).to_string())
 }
 fn run(

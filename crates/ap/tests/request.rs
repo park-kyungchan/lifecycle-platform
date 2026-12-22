@@ -325,16 +325,27 @@ impl F {
         ok(json!({"objects": [{"id": id, "head": format!("r#{n}"), "observations": observations}]}))
     }
     fn search(&self, body: &Value) -> Answer {
+        let kind = body["object_type"].as_str().unwrap();
         let all = body["where"]["all"].as_array().unwrap();
         let matches = |o: &Value| {
-            o["object_type"] == body["object_type"]
-                && all
-                    .iter()
-                    .all(|c| o[c["eq"][0].as_str().unwrap()] == c["eq"][1])
+            o["object_type"] == kind
+                && all.iter().all(|c| {
+                    if let Some(eq) = c.get("eq") {
+                        o[eq[0].as_str().unwrap()] == eq[1]
+                    } else if let Some(inc) = c.get("in") {
+                        inc[1]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|v| *v == o[inc[0].as_str().unwrap()])
+                    } else {
+                        false
+                    }
+                })
         };
         let found: Vec<_> = (self.objects.iter())
             .filter(|(_, o)| matches(o))
-            .map(|(k, o)| json!({"id": oid("request", k), "head": {"fields": Self::fields(o)}}))
+            .map(|(k, o)| json!({"id": oid(kind, k), "head": {"fields": Self::fields(o)}}))
             .map(|mut o| {
                 if self.heavy {
                     let size = o.to_string().len();
@@ -352,10 +363,13 @@ impl F {
         let next = (to < found.len()).then(|| to.to_string());
         // As the engine answers: a filter on a property that a scanned object of the type lacks is unqualified.
         let lacks = self.objects.values().any(|o| {
-            o["object_type"] == body["object_type"]
-                && all
-                    .iter()
-                    .any(|c| o.get(c["eq"][0].as_str().unwrap()).is_none())
+            o["object_type"] == kind
+                && all.iter().any(|c| {
+                    let k = c.get("eq").or_else(|| c.get("in")).unwrap()[0]
+                        .as_str()
+                        .unwrap();
+                    o.get(k).is_none()
+                })
         });
         ok(
             json!({"basis": {"qualified": !(self.unqualified || lacks)}, "objects": found[from..to],
@@ -3834,4 +3848,289 @@ fn r30_antigravity_unwraps_user_request_envelope_in_preinvocation_and_stop() {
     assert_eq!(upgraded.1["words_verified"], true);
     assert_eq!(upgraded.1["words"], stop_words);
     assert_eq!(upgraded.1["record"], agy_record_2);
+}
+
+// spec: specs/ap/request.md#R32
+// spec: specs/ap/request.md#R23
+#[test]
+fn r32_agent_started_session_records_and_sets_aside_without_hiding_errors() {
+    // 1. Claude Code UserPromptSubmit with AP_REQUEST_STARTED_BY records the prompt with that fact
+    // and sets it aside immediately, printing nothing and leaving zero unrouted requests.
+    let mut f = holding(&[typed(T, "Review PR diff")]);
+    f.env
+        .push(("AP_REQUEST_STARTED_BY".into(), "claude-print".into()));
+    assert_eq!(hook(&mut f, None, &submitted("Review PR diff")), None);
+    let r = f.request("rq3");
+    assert_eq!(r["words"], "Review PR diff");
+    assert_eq!(r["words_verified"], true);
+    assert_eq!(
+        r["reading"],
+        "Recorded by the hook of a session started by an agent (claude-print); not a word of the user."
+    );
+    assert_eq!(r["route"], "aside");
+    assert_eq!(r["route_reason"], "session started by agent (claude-print)");
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
+
+    // 2. Antigravity PreInvocation with AP_REQUEST_STARTED_BY records, sets aside, returns `{}`,
+    // and deduplicates repeated tool-loop invocations with zero extra writes.
+    let mut f = F::new();
+    f.env
+        .push(("AP_REQUEST_STARTED_BY".into(), "agy-print".into()));
+    let pre = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-agent-1",
+        "lastUserInput": "Run headless design review",
+        "cwd": "/work/ws-lifecycle-simplify"
+    });
+    assert_eq!(hook(&mut f, None, &pre).as_deref(), Some("{}"));
+    let r = f.request("rq3");
+    assert_eq!(r["words"], "Run headless design review");
+    assert_eq!(
+        r["reading"],
+        "Recorded by the hook of a session started by an agent (agy-print); not a word of the user."
+    );
+    assert_eq!(r["route"], "aside");
+    assert_eq!(r["route_reason"], "session started by agent (agy-print)");
+    let writes_before = f.writes();
+    assert_eq!(hook(&mut f, None, &pre).as_deref(), Some("{}"));
+    assert_eq!(f.writes(), writes_before);
+
+    // 3. Invalid AP_REQUEST_STARTED_BY values (empty, whitespace, control char, or >80 bytes)
+    // fail open and record normally as unrouted user words.
+    for bad_origin in [
+        "".to_owned(),
+        "   ".to_owned(),
+        "a\nb".to_owned(),
+        "x".repeat(81),
+    ] {
+        let mut f = F::new();
+        f.env.push(("AP_REQUEST_STARTED_BY".into(), bad_origin));
+        let out = hook(&mut f, None, &submitted("real owner order")).unwrap();
+        assert!(out.contains("(unverified, unrouted) by the hook"), "{out}");
+        assert_eq!(f.request("rq3")["route"], "unrouted");
+    }
+
+    // 4. When set_request_aside fails, the prompt stays recorded and unrouted and prints the notice.
+    let mut f = F::new();
+    f.env
+        .push(("AP_REQUEST_STARTED_BY".into(), "worker".into()));
+    f.cut = Some("set_request_aside");
+    let out = hook(&mut f, None, &submitted("worker brief")).unwrap();
+    assert!(out.contains("(unverified, unrouted) by the hook"), "{out}");
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+
+    // 5. Explicit `op: record` ignores AP_REQUEST_STARTED_BY completely.
+    let mut f = F::new();
+    f.env
+        .push(("AP_REQUEST_STARTED_BY".into(), "claude-print".into()));
+    let key = said(&mut f, "exp-1", "sess-1", "2026-11-16T01:00:00Z");
+    assert_eq!(f.request(&key)["route"], "unrouted");
+}
+
+// spec: specs/ap/request.md#R28
+// spec: specs/ap/request.md#R30
+#[test]
+fn r28_r30_stop_folds_repeated_unrouted_hook_texts_into_one_with_count() {
+    // 1. Two identical unrouted hook prompts in the same session fold into one current unrouted
+    // request whose reading records the count, while the duplicate copy is set aside.
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("continue with vertex")),
+        Some(unverified("rq3"))
+    );
+    f.wall -= std::time::Duration::from_secs(10);
+    assert_eq!(
+        hook(&mut f, None, &submitted("continue with vertex")),
+        Some(unverified("rq4"))
+    );
+    // Same text in a different session must never be folded with sess-1.
+    let other_sess = with(
+        submitted("continue with vertex"),
+        "session_id",
+        json!("sess-other"),
+    );
+    assert_eq!(hook(&mut f, None, &other_sess), Some(unverified("rq5")));
+
+    let stop_out = hook(&mut f, None, &stopped("sess-1")).unwrap();
+    let sj: Value = serde_json::from_str(&stop_out).unwrap();
+    let msg = sj["systemMessage"].as_str().unwrap();
+    assert!(
+        msg.contains("1 unrouted request(s) of this session"),
+        "{msg}"
+    );
+    let current_s1: Vec<_> = f
+        .requests()
+        .into_iter()
+        .filter(|(_, o)| {
+            o["session"] == "sess-1" && o["status"] == "current" && o["route"] == "unrouted"
+        })
+        .collect();
+    assert_eq!(current_s1.len(), 1, "{current_s1:?}");
+    let (kept_key, kept) = (current_s1[0].0.clone(), current_s1[0].1.clone());
+    assert_eq!(kept["words"], "continue with vertex");
+    assert_eq!(
+        kept["reading"],
+        "Recorded by the hook of the CLI; kind and reading are not yet an agent's. (repeated 2 times)"
+    );
+    // The redundant copy was set aside pointing to the kept key; the other session was untouched.
+    let aside_s1: Vec<_> = f
+        .requests()
+        .into_iter()
+        .filter(|(_, o)| {
+            o["session"] == "sess-1" && o["status"] == "current" && o["route"] == "aside"
+        })
+        .collect();
+    assert_eq!(aside_s1.len(), 1);
+    assert!(
+        aside_s1[0].1["route_reason"]
+            .as_str()
+            .unwrap()
+            .contains(&kept_key)
+    );
+    assert_eq!(f.request("rq5")["status"], "current");
+    assert_eq!(f.request("rq5")["route"], "unrouted");
+
+    // 2. Second Stop with no new prompt is idempotent (zero writes, count stays 2).
+    let writes_before = f.writes();
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), Some(stop_out));
+    assert_eq!(f.writes(), writes_before);
+
+    // 3. A third identical prompt increments the count to 3 while still keeping one unrouted request.
+    f.wall -= std::time::Duration::from_secs(10);
+    let out3 = hook(&mut f, None, &submitted("continue with vertex")).unwrap();
+    assert!(
+        out3.contains("(unverified, unrouted) by the hook"),
+        "{out3}"
+    );
+    let stop_out_3 = hook(&mut f, None, &stopped("sess-1")).unwrap();
+    assert!(stop_out_3.contains("1 unrouted request(s) of this session"));
+    let current_s1: Vec<_> = f
+        .requests()
+        .into_iter()
+        .filter(|(_, o)| {
+            o["session"] == "sess-1" && o["status"] == "current" && o["route"] == "unrouted"
+        })
+        .collect();
+    assert_eq!(current_s1.len(), 1);
+    assert_eq!(
+        current_s1[0].1["reading"],
+        "Recorded by the hook of the CLI; kind and reading are not yet an agent's. (repeated 3 times)"
+    );
+
+    // 4. An already-routed request with the same text is never folded with a later unrouted prompt.
+    let mut f2 = F::new();
+    assert_eq!(
+        hook(&mut f2, None, &submitted("go")),
+        Some(unverified("rq3"))
+    );
+    run(
+        &mut f2,
+        &json!({"op": "route", "request_id": "rt-go", "agent": "lead", "session": "sess-1", "request": "rq3", "intent": "open"}),
+    );
+    f2.wall -= std::time::Duration::from_secs(5);
+    assert_eq!(
+        hook(&mut f2, None, &submitted("go")),
+        Some(unverified("rq4"))
+    );
+    let msg2 = hook(&mut f2, None, &stopped("sess-1")).unwrap();
+    assert!(msg2.contains("rq4"), "{msg2}");
+    assert_eq!(f2.request("rq4")["route"], "unrouted");
+    assert_eq!(
+        f2.request("rq4")["reading"],
+        "Recorded by the hook of the CLI; kind and reading are not yet an agent's."
+    );
+}
+
+// spec: specs/ap/request.md#R28
+// spec: specs/ap/request.md#R30
+#[test]
+fn r28_r30_stop_routes_answered_hook_requests_to_sessions_single_open_intent() {
+    // 1. Session with exactly one open intent (lead_session == session): Stop routes unrouted hook
+    // requests to that intent and leaves explicit agent-recorded requests untouched.
+    let mut f = F::new();
+    f.objects.insert(
+        "sole-open".into(),
+        json!({"object_type": "intent", "status": "confirmed", "lead_session": "sess-1"}),
+    );
+    // Closed intent for the same session must not make the open intent ambiguous.
+    f.objects.insert(
+        "old-met".into(),
+        json!({"object_type": "intent", "status": "met", "lead_session": "sess-1"}),
+    );
+    assert_eq!(
+        hook(&mut f, None, &submitted("proceed with step 2")),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
+    assert_eq!(f.request("rq3")["route"], "subject");
+    assert_eq!(f.request("rq3")["subject"]["object_type"], "intent");
+    assert_eq!(f.request("rq3")["subject"]["native_key"], "sole-open");
+    // Second Stop is idempotent with zero writes.
+    let writes_before = f.writes();
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
+    assert_eq!(f.writes(), writes_before);
+
+    // Explicit agent-recorded unrouted request in the same session stays unrouted and is advised.
+    let manual = said(&mut f, "m1", "sess-1", "2026-11-16T01:00:00Z");
+    let adv = hook(&mut f, None, &stopped("sess-1")).unwrap();
+    assert!(adv.contains(&manual), "{adv}");
+    assert_eq!(f.request(&manual)["route"], "unrouted");
+
+    // 2. Antigravity Stop applies the same single-open-intent routing rule.
+    let mut f_agy = F::new();
+    f_agy.objects.insert(
+        "agy-intent".into(),
+        json!({"object_type": "intent", "status": "draft", "lead_session": "conv-sole"}),
+    );
+    let pre = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-sole",
+        "lastUserInput": "ship the patch",
+        "cwd": "/work/ws-lifecycle-simplify"
+    });
+    let out = hook(&mut f_agy, None, &pre).unwrap();
+    assert!(out.contains("(unverified, unrouted) by the hook"), "{out}");
+    let stop_agy = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-sole",
+        "continuationActive": false
+    });
+    assert_eq!(hook(&mut f_agy, None, &stop_agy).as_deref(), Some("{}"));
+    assert_eq!(f_agy.request("rq3")["route"], "subject");
+    assert_eq!(f_agy.request("rq3")["subject"]["native_key"], "agy-intent");
+
+    // 3. Ambiguous session with two open intents: when in doubt, keep unrouted and visible.
+    let mut f_amb = F::new();
+    f_amb.objects.insert(
+        "open-a".into(),
+        json!({"object_type": "intent", "status": "confirmed", "lead_session": "sess-amb"}),
+    );
+    f_amb.objects.insert(
+        "open-b".into(),
+        json!({"object_type": "intent", "status": "assumed", "lead_session": "sess-amb"}),
+    );
+    let sub_amb = with(
+        submitted("ambiguous follow-up"),
+        "session_id",
+        json!("sess-amb"),
+    );
+    assert_eq!(hook(&mut f_amb, None, &sub_amb), Some(unverified("rq3")));
+    let adv_amb = hook(&mut f_amb, None, &stopped("sess-amb")).unwrap();
+    assert!(adv_amb.contains("rq3"), "{adv_amb}");
+    assert_eq!(f_amb.request("rq3")["route"], "unrouted");
+
+    // 4. Session with only closed intents (met/retired): keep unrouted and visible.
+    let mut f_closed = F::new();
+    f_closed.objects.insert(
+        "done-only".into(),
+        json!({"object_type": "intent", "status": "met", "lead_session": "sess-done"}),
+    );
+    let sub_done = with(submitted("after close"), "session_id", json!("sess-done"));
+    assert_eq!(
+        hook(&mut f_closed, None, &sub_done),
+        Some(unverified("rq3"))
+    );
+    let adv_done = hook(&mut f_closed, None, &stopped("sess-done")).unwrap();
+    assert!(adv_done.contains("rq3"), "{adv_done}");
+    assert_eq!(f_closed.request("rq3")["route"], "unrouted");
 }
