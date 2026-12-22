@@ -3534,6 +3534,7 @@ fn r19_a_pass_only_reads_and_writes_only_its_directory() {
             "systemctl" => assert!(a[0] == "show" || a[0] == "--failed", "{a:?}"),
             "journalctl" => assert!(
                 a.windows(2).any(|w| w == ["-u", "ap-deliver.service"]
+                    || w == ["-u", "ap-merge.service"]
                     || w == ["-u", "ont-backup.service"]
                     || w == ["-u", "ap-pg-dump-hot.service"]
                     || w == ["-u", "ap-pg-dump.service"]),
@@ -9809,7 +9810,10 @@ fn pass_order_stays_thirteen_and_pass_family_registered_on_delivery_and_records(
         family("records", "pass remote_copy remote_copy_failed").as_deref(),
         Some("pass")
     );
-    assert_eq!(family("services", "pass unit exit-code"), None);
+    assert_eq!(
+        family("services", "pass merge:m-1 head_moved").as_deref(),
+        Some("pass")
+    );
 }
 
 // spec: specs/ap/watch.md#R10
@@ -11464,4 +11468,94 @@ fn delivery_current_pass_keeps_omitted_install_only_failures() {
     assert_eq!(v7["closed"], json!([]), "{v7}");
     assert_eq!(f.finding(&ek)["state"], "open");
     assert_eq!(f.finding(&iek)["state"], "open");
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
+fn services_ingests_merge_pass_members_opens_failed_keeps_across_idle_and_closes_on_landed() {
+    let mut f = F::quiet();
+    let t = f.now() - 120;
+    let inv1 = "ffff0000000044448888aaaaaaaa0001";
+    let journal1 = [
+        j_start("ap-merge.service", inv1, t, "m1"),
+        j_pass(
+            "ap-merge.service",
+            inv1,
+            t + 5,
+            "m2",
+            json!([
+                {"member": "merge:mrg-1", "member_result": "ok", "reason_code": "landed", "detail": "trunk=t-main"},
+                {"member": "merge:mrg-2", "member_result": "failed", "reason_code": "head_moved", "detail": "trunk=t-dev"}
+            ]),
+        ),
+        j_failed("ap-merge.service", inv1, t + 6, "m3", "exit-code"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-merge.service".into(), ok(&journal1));
+
+    let v1 = f.pass();
+    let mk = k("services", "pass merge:mrg-2 head_moved");
+    assert_eq!(v1["opened"], json!([mk]), "{v1}");
+    assert_eq!(f.finding(&mk)["severity"], "act");
+    assert_eq!(f.finding(&mk)["detector"], "watch:services");
+    let sp1 = f
+        .service_passes
+        .get(&format!("sp-merge-{inv1}"))
+        .expect("record_service_pass for ap-merge.service");
+    assert_eq!(sp1["service"], "ap-merge.service");
+    assert_eq!(sp1["outcome"], "degraded");
+    assert_eq!(sp1["members"].as_array().unwrap().len(), 2);
+
+    // Subsequent idle merge passes must NOT clear the open failed-merge finding.
+    let inv2 = "ffff0000000044448888aaaaaaaa0002";
+    let journal2 = [
+        j_start("ap-merge.service", inv2, t + 60, "m4"),
+        j_pass(
+            "ap-merge.service",
+            inv2,
+            t + 61,
+            "m5",
+            json!([
+                {"member": "train", "member_result": "skipped", "reason_code": "idle", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-merge.service", inv2, t + 62, "m6"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-merge.service".into(), ok(&journal2));
+    f.at(5);
+    let _ = f.pass();
+    f.journalctl_out.insert("ap-merge.service".into(), ok(""));
+    f.at(10);
+    let v_idle = f.pass();
+    assert_eq!(v_idle["closed"], json!([]), "{v_idle}");
+    assert_eq!(f.finding(&mk)["state"], "open");
+
+    // A later clean landing clears pass_active and closes the finding after M_close = 2 passes.
+    let inv3 = "ffff0000000044448888aaaaaaaa0003";
+    let journal3 = [
+        j_start("ap-merge.service", inv3, t + 120, "m7"),
+        j_pass(
+            "ap-merge.service",
+            inv3,
+            t + 125,
+            "m8",
+            json!([
+                {"member": "merge:mrg-3", "member_result": "ok", "reason_code": "landed", "detail": "trunk=t-dev"}
+            ]),
+        ),
+        j_finished("ap-merge.service", inv3, t + 126, "m9"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-merge.service".into(), ok(&journal3));
+    f.at(15);
+    let _ = f.pass();
+    f.journalctl_out.insert("ap-merge.service".into(), ok(""));
+    f.at(20);
+    let v_close = f.pass();
+    assert_eq!(v_close["closed"], json!([mk]), "{v_close}");
+    assert_eq!(f.finding(&mk)["state"], "closed");
 }

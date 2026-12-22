@@ -6836,11 +6836,11 @@ const PASS_MAX_MEMBER_BYTES: usize = 128;
 const PASS_MAX_REASON_BYTES: usize = 128;
 const PASS_MAX_DETAIL_BYTES: usize = 512;
 
-struct PassMember {
-    member: String,
-    member_result: &'static str,
-    reason_code: String,
-    detail: String,
+pub(crate) struct PassMember {
+    pub(crate) member: String,
+    pub(crate) member_result: &'static str,
+    pub(crate) reason_code: String,
+    pub(crate) detail: String,
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -6896,7 +6896,7 @@ fn invocation_id(env: &[(String, String)]) -> Option<&str> {
         .map(|(_, v)| v.as_str())
 }
 
-fn format_pass_line(invocation: &str, mut members: Vec<PassMember>) -> String {
+fn format_pass_line_for(service: &str, invocation: &str, mut members: Vec<PassMember>) -> String {
     let inv = sanitize_pass_str(invocation, PASS_MAX_INVOCATION_BYTES);
     for m in &mut members {
         m.member = sanitize_pass_str(&m.member, PASS_MAX_MEMBER_BYTES);
@@ -6917,7 +6917,7 @@ fn format_pass_line(invocation: &str, mut members: Vec<PassMember>) -> String {
             .collect();
         let obj = json!({
             "schema": 1,
-            "service": PASS_SERVICE,
+            "service": service,
             "invocation": inv,
             "members": items,
         });
@@ -7409,12 +7409,27 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
     members
 }
 
-fn emit_pass_line(env: &[(String, String)], rec: &Value, is_rollback: bool) {
+pub(crate) fn emit_pass_members(env: &[(String, String)], service: &str, members: Vec<PassMember>) {
     if let Some(inv) = invocation_id(env) {
-        let members = collect_pass_members(rec, is_rollback);
-        let line = format_pass_line(inv, members);
+        let line = format_pass_line_for(service, inv, members);
         let _ = writeln!(std::io::stderr(), "{line}");
     }
+}
+
+fn emit_pass_line(env: &[(String, String)], rec: &Value, is_rollback: bool, last_failed: bool) {
+    if invocation_id(env).is_none() {
+        return;
+    }
+    let mut members = collect_pass_members(rec, is_rollback);
+    if last_failed {
+        members.push(PassMember {
+            member: "last_json".to_owned(),
+            member_result: "failed",
+            reason_code: "last_json_write_failed".to_owned(),
+            detail: String::new(),
+        });
+    }
+    emit_pass_members(env, PASS_SERVICE, members);
 }
 
 /// Whether a call record shows a failed unit step, including when the call ended with a store
@@ -7451,7 +7466,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     let env = s.environment();
     if let Err(field) = check(r) {
         let out = invalid(&field);
-        emit_pass_line(&env, &out.0, false);
+        emit_pass_line(&env, &out.0, false, false);
         return out;
     }
     let text = |k: &str| r[k].as_str().unwrap_or_default().to_owned();
@@ -7651,13 +7666,23 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    if made && !earlier_run_says_more(&earlier, &c.rec, exit) {
-        let _ = write(&last, format!("{}\n", c.rec).as_bytes());
-    }
+    let last_failed = if !made {
+        true
+    } else if !earlier_run_says_more(&earlier, &c.rec, exit) {
+        write(&last, format!("{}\n", c.rec).as_bytes()).is_err()
+    } else {
+        false
+    };
+    let exit = if last_failed {
+        let _ = writeln!(std::io::stderr(), "last_json_write_failed@deliver");
+        if exit == 0 || exit == 2 { 5 } else { exit }
+    } else {
+        exit
+    };
     // The next call makes the same directory: it goes while this one holds the lock.
     drop(c.release.take());
     drop(c.lock);
-    emit_pass_line(&c.env, &c.rec, r.get("rollback").is_some());
+    emit_pass_line(&c.env, &c.rec, r.get("rollback").is_some(), last_failed);
     (c.rec, exit)
 }
 /// `ap deliver check`: the request check of `execute` and nothing after it: no state directory, no
@@ -7706,12 +7731,12 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         && bytes.len() as u64 <= LIMIT;
     let (rec, exit) = if !argv.is_empty() && !only_check && !only_plan {
         let out = invalid("args");
-        emit_pass_line(&Host.environment(), &out.0, false);
+        emit_pass_line(&Host.environment(), &out.0, false, false);
         out
     } else if !read {
         let out = invalid("stdin");
         if !only_check && !only_plan {
-            emit_pass_line(&Host.environment(), &out.0, false);
+            emit_pass_line(&Host.environment(), &out.0, false, false);
         }
         out
     } else if only_check {
@@ -9115,7 +9140,7 @@ mod pg_ddl_tests {
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
             ("failed", "pg_ddl_failed", "step=check-ddl,domain=work")
         );
-        let line = format_pass_line("inv-pg-ddl", ms);
+        let line = format_pass_line_for(PASS_SERVICE, "inv-pg-ddl", ms);
         assert!(!line.contains("SECRET_DATA"), "secret leaked: {line}");
         assert!(line.len() < PASS_MAX_BYTES, "line too long: {}", line.len());
 

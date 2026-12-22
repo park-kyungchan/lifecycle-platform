@@ -1993,11 +1993,11 @@ fn cloud_usage_lock_path(path: &str) -> PathBuf {
 
 /// Acquires an exclusive `flock` on `<usage_path>.lock` so concurrent `ap check` callers
 /// serialize read-modify-write updates of `cloud-usage.json` across atomic renames.
-fn lock_cloud_usage(path: &str) -> Option<File> {
+fn lock_cloud_usage(path: &str) -> std::io::Result<File> {
     use rustix::fs::{FlockOperation, flock};
     let target = Path::new(path);
     if let Some(parent) = target.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)?;
     }
     let lock_path = cloud_usage_lock_path(path);
     let file = OpenOptions::new()
@@ -2006,24 +2006,26 @@ fn lock_cloud_usage(path: &str) -> Option<File> {
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(&lock_path)
-        .ok()?;
+        .open(&lock_path)?;
     loop {
         match flock(&file, FlockOperation::LockExclusive) {
-            Ok(()) => return Some(file),
+            Ok(()) => return Ok(file),
             Err(rustix::io::Errno::INTR) => {}
-            Err(_) => return None,
+            Err(e) => return Err(e.into()),
         }
     }
 }
 
-fn load_cloud_usage_file(path: &str) -> CloudUsage {
-    let Ok(bytes) = fs::read(path) else {
-        return CloudUsage::default();
+fn load_cloud_usage_file(path: &str) -> Result<CloudUsage, &'static str> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CloudUsage::default()),
+        Err(_) => return Err("read_failed"),
     };
-    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return CloudUsage::default();
-    };
+    let v = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or("parse_failed")?;
     let mut u = CloudUsage::default();
     if let Some(obj) = v["spans"].as_object() {
         for (k, val) in obj {
@@ -2052,7 +2054,7 @@ fn load_cloud_usage_file(path: &str) -> CloudUsage {
     {
         u.finding_opened_months.insert(m.to_owned());
     }
-    u
+    Ok(u)
 }
 
 fn save_cloud_usage_file(
@@ -2061,14 +2063,14 @@ fn save_cloud_usage_file(
     month: &str,
     closed_seconds: f64,
     open_seconds: f64,
-) {
+) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let target = Path::new(path);
-    let Some(parent) = target.parent() else {
-        return;
-    };
-    let _ = fs::create_dir_all(parent);
+    let parent = target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no parent"))?;
+    fs::create_dir_all(parent)?;
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".cloud-usage.{}.{seq}.tmp", std::process::id()));
     let total_seconds = closed_seconds + open_seconds;
@@ -2093,25 +2095,29 @@ fn save_cloud_usage_file(
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
+    written
 }
 
-fn read_cloud_budget_closed(usage_path: &str, month: &str) -> CloudBudgetSnapshot {
-    let _lock = lock_cloud_usage(usage_path);
-    let u = load_cloud_usage_file(usage_path);
-    CloudBudgetSnapshot {
+fn read_cloud_budget_closed(
+    usage_path: &str,
+    month: &str,
+) -> Result<CloudBudgetSnapshot, &'static str> {
+    let _lock = lock_cloud_usage(usage_path).map_err(|_| "lock_failed")?;
+    let u = load_cloud_usage_file(usage_path)?;
+    Ok(CloudBudgetSnapshot {
         closed_seconds: u.month_closed_seconds(month),
         open_seconds: 0.0,
         finding_opened: u.finding_opened_months.contains(month),
-    }
+    })
 }
 
-fn record_cloud_started(usage_path: &str, wall: SystemTime) {
+fn record_cloud_started(usage_path: &str, wall: SystemTime) -> Result<(), &'static str> {
     let month = utc_month(wall);
-    let _lock = lock_cloud_usage(usage_path);
-    let mut u = load_cloud_usage_file(usage_path);
+    let _lock = lock_cloud_usage(usage_path).map_err(|_| "lock_failed")?;
+    let mut u = load_cloud_usage_file(usage_path)?;
     u.open_start = Some(stamp(wall));
     let closed_seconds = u.month_closed_seconds(&month);
-    save_cloud_usage_file(usage_path, &u, &month, closed_seconds, 0.0);
+    save_cloud_usage_file(usage_path, &u, &month, closed_seconds, 0.0).map_err(|_| "write_failed")
 }
 
 fn bounded_cloud_close_ts(prev_sec: f64, candidate_str: &str, candidate_sec: f64) -> String {
@@ -2127,14 +2133,14 @@ fn record_cloud_describe(
     usage_path: &str,
     wall: SystemTime,
     desc: &InstanceDescribe,
-) -> CloudBudgetSnapshot {
+) -> Result<CloudBudgetSnapshot, &'static str> {
     let month = utc_month(wall);
     let now_secs = wall
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    let _lock = lock_cloud_usage(usage_path);
-    let mut u = load_cloud_usage_file(usage_path);
+    let _lock = lock_cloud_usage(usage_path).map_err(|_| "lock_failed")?;
+    let mut u = load_cloud_usage_file(usage_path)?;
     let start_ts = desc
         .last_start
         .as_deref()
@@ -2196,20 +2202,25 @@ fn record_cloud_describe(
     };
     let closed_seconds = u.month_closed_seconds(&month);
     let open_seconds = CloudUsage::month_open_seconds(&month, open_span);
-    save_cloud_usage_file(usage_path, &u, &month, closed_seconds, open_seconds);
-    CloudBudgetSnapshot {
+    save_cloud_usage_file(usage_path, &u, &month, closed_seconds, open_seconds)
+        .map_err(|_| "write_failed")?;
+    Ok(CloudBudgetSnapshot {
         closed_seconds,
         open_seconds,
         finding_opened: u.finding_opened_months.contains(&month),
-    }
+    })
 }
 
 fn mark_cloud_budget_finding_opened(usage_path: &str, month: &str, open_seconds: f64) {
-    let _lock = lock_cloud_usage(usage_path);
-    let mut u = load_cloud_usage_file(usage_path);
+    let Ok(_lock) = lock_cloud_usage(usage_path) else {
+        return;
+    };
+    let Ok(mut u) = load_cloud_usage_file(usage_path) else {
+        return;
+    };
     u.finding_opened_months.insert(month.to_owned());
     let closed_seconds = u.month_closed_seconds(month);
-    save_cloud_usage_file(usage_path, &u, month, closed_seconds, open_seconds);
+    let _ = save_cloud_usage_file(usage_path, &u, month, closed_seconds, open_seconds);
 }
 
 /// Opens one `act` finding per UTC calendar month when `hosts.cloud` reaches `monthly_hours` (R4).
@@ -2620,7 +2631,16 @@ fn place_cloud<S: System>(
     let month = utc_month(s.wall());
     let usage_path = cloud_usage_path(env);
     let cap_seconds = (cloud.monthly_hours as f64) * 3600.0;
-    let pre = read_cloud_budget_closed(usage_path, &month);
+    let fail_closed = |note: &mut dyn FnMut(&str), why: &str| {
+        note(&format!(
+            "check: cloud usage ledger error ({why}); failing closed"
+        ));
+        Place::Here("cloud_budget", None)
+    };
+    let pre = match read_cloud_budget_closed(usage_path, &month) {
+        Ok(snap) => snap,
+        Err(why) => return fail_closed(note, why),
+    };
     if pre.total_seconds() >= cap_seconds {
         return finish_cloud_budget(
             s,
@@ -2678,7 +2698,10 @@ fn place_cloud<S: System>(
     let Some(mut desc) = describe(s) else {
         return Place::Here("cloud_start_failed", None);
     };
-    let snap = record_cloud_describe(usage_path, s.wall(), &desc);
+    let snap = match record_cloud_describe(usage_path, s.wall(), &desc) {
+        Ok(snap) => snap,
+        Err(why) => return fail_closed(note, why),
+    };
     if snap.total_seconds() >= cap_seconds {
         let now_month = utc_month(s.wall());
         return finish_cloud_budget(
@@ -2716,7 +2739,10 @@ fn place_cloud<S: System>(
         let Some(next) = describe(s) else {
             return Place::Here("cloud_start_failed", None);
         };
-        let snap = record_cloud_describe(usage_path, s.wall(), &next);
+        let snap = match record_cloud_describe(usage_path, s.wall(), &next) {
+            Ok(snap) => snap,
+            Err(why) => return fail_closed(note, why),
+        };
         if snap.total_seconds() >= cap_seconds {
             let now_month = utc_month(s.wall());
             return finish_cloud_budget(
@@ -2758,7 +2784,10 @@ fn place_cloud<S: System>(
         // Re-describe right after start/resume so `open_start` is recorded immediately and no VM
         // run is lost if the wait falls back and the VM later idle-stops before another describe.
         if let Some(post) = describe(s) {
-            let snap = record_cloud_describe(usage_path, s.wall(), &post);
+            let snap = match record_cloud_describe(usage_path, s.wall(), &post) {
+                Ok(snap) => snap,
+                Err(why) => return fail_closed(note, why),
+            };
             if snap.total_seconds() >= cap_seconds {
                 let now_month = utc_month(s.wall());
                 return finish_cloud_budget(
@@ -2773,11 +2802,12 @@ fn place_cloud<S: System>(
             if !matches!(
                 post.status.as_str(),
                 "RUNNING" | "PROVISIONING" | "STAGING" | "STOPPING"
-            ) {
-                record_cloud_started(usage_path, s.wall());
+            ) && let Err(why) = record_cloud_started(usage_path, s.wall())
+            {
+                return fail_closed(note, why);
             }
-        } else {
-            record_cloud_started(usage_path, s.wall());
+        } else if let Err(why) = record_cloud_started(usage_path, s.wall()) {
+            return fail_closed(note, why);
         }
     }
     loop {
@@ -7258,7 +7288,7 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
-        let u = load_cloud_usage_file(&usage_path);
+        let u = load_cloud_usage_file(&usage_path).unwrap();
         assert_eq!(
             u.spans.len(),
             40,
@@ -8141,7 +8171,7 @@ mod tests {
             },
         );
         assert_eq!(p, Place::Here("cloud_unreachable", None));
-        let u1 = load_cloud_usage_file(&usage_str);
+        let u1 = load_cloud_usage_file(&usage_str).unwrap();
         assert_eq!(
             u1.open_start.as_deref(),
             Some("2026-12-09T05:46:25Z"),
@@ -8174,7 +8204,7 @@ mod tests {
             },
         );
         assert!(matches!(p2, Place::Cloud { .. }), "{p2:?}");
-        let u2 = load_cloud_usage_file(&usage_str);
+        let u2 = load_cloud_usage_file(&usage_str).unwrap();
         assert_eq!(
             u2.spans.get("2026-12-09T05:46:25Z").map(String::as_str),
             Some("2026-12-09T06:10:52Z"),
@@ -8194,7 +8224,7 @@ mod tests {
         let wall3 = UNIX_EPOCH
             + Duration::from_secs(parse_rfc3339_utc_secs("2026-12-09T07:05:00Z").unwrap() as u64);
         let _ = record_cloud_describe(&usage_str, wall3, &desc_no_stop);
-        let u3 = load_cloud_usage_file(&usage_str);
+        let u3 = load_cloud_usage_file(&usage_str).unwrap();
         assert_eq!(
             u3.spans.get("2026-12-09T06:18:09Z").map(String::as_str),
             Some("2026-12-09T07:00:00Z")
@@ -8211,7 +8241,7 @@ mod tests {
         let wall4 = UNIX_EPOCH
             + Duration::from_secs(parse_rfc3339_utc_secs("2026-12-09T08:25:00Z").unwrap() as u64);
         let _ = record_cloud_describe(&usage_str, wall4, &desc_newer_stopped);
-        let u4 = load_cloud_usage_file(&usage_str);
+        let u4 = load_cloud_usage_file(&usage_str).unwrap();
         assert_eq!(
             u4.spans.get("2026-12-09T07:00:00Z").map(String::as_str),
             Some("2026-12-09T08:00:00Z")
@@ -8238,7 +8268,7 @@ mod tests {
         .unwrap();
         let w1 = UNIX_EPOCH
             + Duration::from_secs(parse_rfc3339_utc_secs("2026-12-09T11:00:00Z").unwrap() as u64);
-        let s1 = record_cloud_describe(&usage_path, w1, &running);
+        let s1 = record_cloud_describe(&usage_path, w1, &running).unwrap();
         assert!((s1.open_seconds - 3600.0).abs() < 1e-6);
 
         // 2. VM is suspended at 12:30:00Z: lastStopTimestamp is still 08:00:00Z (< start), while
@@ -8249,14 +8279,14 @@ mod tests {
         .unwrap();
         let w2 = UNIX_EPOCH
             + Duration::from_secs(parse_rfc3339_utc_secs("2026-12-09T13:00:00Z").unwrap() as u64);
-        let s2 = record_cloud_describe(&usage_path, w2, &suspended);
+        let s2 = record_cloud_describe(&usage_path, w2, &suspended).unwrap();
         assert!(
             (s2.closed_seconds - 9000.0).abs() < 1e-6,
             "got {}",
             s2.closed_seconds
         );
         assert_eq!(s2.open_seconds, 0.0);
-        let u = load_cloud_usage_file(&usage_path);
+        let u = load_cloud_usage_file(&usage_path).unwrap();
         assert_eq!(
             u.spans.get("2026-12-09T10:00:00Z").map(String::as_str),
             Some("2026-12-09T12:30:00Z")
@@ -8357,7 +8387,7 @@ mod tests {
             },
         );
         assert_eq!(p, Place::Here("cloud_unreachable", None));
-        let u1 = load_cloud_usage_file(&usage_str);
+        let u1 = load_cloud_usage_file(&usage_str).unwrap();
         assert_eq!(u1.open_start.as_deref(), Some("2026-12-09T05:46:50Z"));
 
         // Next describe at 07:00Z shows TERMINATED with real lastStart 05:46:25Z (< W) and
@@ -8370,8 +8400,8 @@ mod tests {
             last_stop: Some("2026-12-09T06:10:52Z".into()),
             last_suspended: None,
         };
-        let snap = record_cloud_describe(&usage_str, wall_stop, &desc);
-        let u2 = load_cloud_usage_file(&usage_str);
+        let snap = record_cloud_describe(&usage_str, wall_stop, &desc).unwrap();
+        let u2 = load_cloud_usage_file(&usage_str).unwrap();
         assert_eq!(u2.open_start, None);
         assert_eq!(u2.spans.len(), 2, "must not double-count: {:?}", u2.spans);
         assert_eq!(
@@ -8426,8 +8456,8 @@ mod tests {
             last_stop: Some("2026-12-11T06:10:00Z".into()),
             last_suspended: None,
         };
-        let snap = record_cloud_describe(&usage_str, at("2026-12-11T07:00:00Z"), &d2);
-        let u = load_cloud_usage_file(&usage_str);
+        let snap = record_cloud_describe(&usage_str, at("2026-12-11T07:00:00Z"), &d2).unwrap();
+        let u = load_cloud_usage_file(&usage_str).unwrap();
         assert_eq!(u.open_start, None);
         assert_eq!(
             u.spans.get("2026-12-09T05:46:25Z").map(String::as_str),
@@ -8462,7 +8492,7 @@ mod tests {
             last_suspended: None,
         };
         let _ = record_cloud_describe(&usage_str, at("2026-12-14T09:05:00Z"), &d4);
-        let u2 = load_cloud_usage_file(&usage_str);
+        let u2 = load_cloud_usage_file(&usage_str).unwrap();
         assert_eq!(
             u2.spans.get("2026-12-12T01:00:00Z").map(String::as_str),
             Some("2026-12-12T04:10:00Z"),

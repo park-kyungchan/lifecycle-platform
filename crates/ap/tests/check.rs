@@ -5367,3 +5367,73 @@ fn check_traceparent_validation_and_pc_env_prefix() {
         "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180"
     );
 }
+
+// spec: specs/ap/check.md#R4
+#[test]
+fn r4_cloud_usage_lock_and_ledger_io_errors_fail_closed() {
+    let w = World::new();
+    let gcloud = format!(
+        "#!/bin/sh\necho \"$*\" >> \"{}/gcloud-calls\"\necho '{{\"status\":\"TERMINATED\"}}'\nexit 0\n",
+        w.s("cloud")
+    );
+    fs::create_dir_all(w.p("cloud")).unwrap();
+    write(&w.p("bin/gcloud"), &gcloud, 0o755);
+    let ont = "#!/bin/sh\ncat >/dev/null\necho '{\"status\":\"refused\",\"code\":\"unavailable\"}'\nexit 2\n";
+    write(&w.p("bin/ont"), ont, 0o755);
+    w.policy(&format!(
+        r#"{{
+  "hosts": {{
+    "pc": {{"ssh": "apcheck@ap-checks", "work": "{}", "busy_load": 1.0}},
+    "cloud": {{
+      "ssh": "apcheck@gce-checks",
+      "work": "{}",
+      "busy_load": 1.0,
+      "min_available_mb": 2048,
+      "start": {{"project": "proj-1", "zone": "asia-northeast3-a", "instance": "gce-checks"}},
+      "wait_seconds": 30
+    }}
+  }}
+}}"#,
+        w.s("pc/work"),
+        w.s("cloud/work"),
+    ));
+    write(&w.p("pc/down"), "", 0o644);
+    let d = w.dir();
+
+    // 1. Block `cloud-usage.json.lock` with a directory so locking fails with EISDIR even as root.
+    fs::create_dir_all(w.p("cloud-usage.json.lock")).unwrap();
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo local-when-lock-broken"]);
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("cloud usage ledger error (lock_failed)"),
+        "stderr must report lock failure: {err}"
+    );
+    assert!(
+        err.contains("check: on this host (cloud_budget)"),
+        "lock failure must fail closed to cloud_budget: {err}"
+    );
+    assert!(
+        !w.p("cloud/gcloud-calls").exists(),
+        "lock failure must never invoke gcloud"
+    );
+
+    // 2. Corrupt `cloud-usage.json` must also fail closed instead of resetting usage to zero.
+    fs::remove_dir_all(w.p("cloud-usage.json.lock")).unwrap();
+    write(&w.p("cloud-usage.json"), "{not valid json", 0o600);
+    let out2 = w.ap(&[&d, "--", "sh", "-c", "echo local-when-ledger-corrupt"]);
+    assert!(out2.status.success(), "{out2:?}");
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        err2.contains("cloud usage ledger error (parse_failed)"),
+        "stderr must report parse failure: {err2}"
+    );
+    assert!(
+        err2.contains("check: on this host (cloud_budget)"),
+        "corrupt ledger must fail closed to cloud_budget: {err2}"
+    );
+    assert!(
+        !w.p("cloud/gcloud-calls").exists(),
+        "corrupt ledger must never invoke gcloud"
+    );
+}

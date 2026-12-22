@@ -13040,3 +13040,39 @@ fn r87_an_up_to_date_landing_installs_the_main_release_and_builds_nothing() {
     assert_eq!(w.hub.as_ref().unwrap().run_reads, 4);
     assert!(w.at("flock").is_some());
 }
+
+// spec: specs/ap/deliver.md#R35
+// spec: specs/ap/deliver.md#R36
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r35_r80_last_json_write_error_surfaces_exit_stderr_and_ap_pass() {
+    const CASE: &str = "AP_TEST_LAST_JSON_WRITE_ERR";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        w.invocation = Some("inv-last-err-1".into());
+        // Block `<state>/last.json` with a directory so atomic rename fails with EISDIR even as root.
+        std::fs::create_dir_all(w.t.join("state/last.json")).unwrap();
+        let (v, exit) = w.run();
+        assert_eq!(end(&v), ("current", ""), "{v}");
+        assert_eq!(
+            exit, 5,
+            "last.json write failure must exit 5 instead of 0: {v}"
+        );
+        return;
+    }
+    let err = run_pass_case(
+        "r35_r80_last_json_write_error_surfaces_exit_stderr_and_ap_pass",
+        CASE,
+        "1",
+    );
+    assert!(
+        err.contains("last_json_write_failed@deliver"),
+        "expected stderr error for failed last.json write: {err}"
+    );
+    let p = parse_one_pass_line(&err);
+    assert_eq!(p["invocation"], "inv-last-err-1", "{p}");
+    let m = pass_member(&p, "last_json");
+    assert_eq!(m["member_result"], "failed", "{p}");
+    assert_eq!(m["reason_code"], "last_json_write_failed", "{p}");
+}

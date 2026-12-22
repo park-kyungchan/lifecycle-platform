@@ -907,6 +907,7 @@ struct Bed<'a> {
     check_gate: Option<(u64, u64)>,
     env_role: Option<String>,
     env_home: Option<String>,
+    env_invocation: Option<String>,
     base_instant: Instant,
     clock: Duration,
     wall_base_secs: u64,
@@ -964,6 +965,7 @@ impl<'a> Bed<'a> {
             check_gate: None,
             env_role: None,
             env_home: None,
+            env_invocation: None,
             base_instant: Instant::now(),
             clock: Duration::ZERO,
             wall_base_secs: 1_796_860_800, // 2026-12-10T00:00:00Z
@@ -1487,6 +1489,9 @@ impl System for Bed<'_> {
         ];
         if let Some(role) = &self.env_role {
             env.push(("ONT_ROLE".to_owned(), role.clone()));
+        }
+        if let Some(inv) = &self.env_invocation {
+            env.push(("INVOCATION_ID".to_owned(), inv.clone()));
         }
         env
     }
@@ -4063,7 +4068,6 @@ fn r3_the_timer_and_its_service() {
     for line in [
         "Type=oneshot",
         "ExecStart=/usr/local/bin/ap merge run",
-        "SuccessExitStatus=10",
         "Environment=HOME=/root",
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
         "Environment=ONT_ROLE=train",
@@ -4088,6 +4092,10 @@ fn r3_the_timer_and_its_service() {
     assert!(
         !lines.iter().any(|l| l.starts_with("TimeoutStartSec=")),
         "ap-merge.service must omit TimeoutStartSec"
+    );
+    assert!(
+        !lines.iter().any(|l| l.starts_with("SuccessExitStatus=")),
+        "ap-merge.service must not mask exit 10 as success"
     );
 
     let timer = include_str!("../../../deploy/ap-merge.timer");
@@ -5305,4 +5313,125 @@ fn r18_rerun_failed_jobs_uses_host_login_config_dir_without_home_or_stage_token(
             "non-rerun gh call must keep stage_tokens GH_TOKEN: {argv:?}"
         );
     }
+}
+
+// spec: specs/ap/merge.md#R1
+#[test]
+fn r1_run_emits_per_attempt_ap_pass_lines_when_invocation_id_is_set() {
+    const CASE: &str = "AP_TEST_MERGE_PASS_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        match case.as_str() {
+            "partial" => {
+                let repo = BareRepo::new("merge-pass-partial");
+                let (mut bed, m1, m2) = two_trunk_bed(&repo);
+                bed.env_invocation = Some("inv-merge-partial".into());
+                bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
+                let out = bed.run_all().unwrap();
+                assert_eq!(out.exit, 10, "{}", out.value);
+                assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+                assert_eq!(bed.store.merges[&m2]["outcome"], "head_moved");
+            }
+            "all_failed" => {
+                let repo = BareRepo::new("merge-pass-all-failed");
+                let (mut bed, _, _) = two_trunk_bed(&repo);
+                bed.env_invocation = Some("inv-merge-failed".into());
+                bed.prs.get_mut(&1).unwrap().head_oid = "0".repeat(40);
+                bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
+                let out = bed.run_all().unwrap();
+                assert_eq!(out.exit, 11, "{}", out.value);
+            }
+            "idle" => {
+                let repo = BareRepo::new("merge-pass-idle");
+                let mut bed = Bed::new(&repo);
+                bed.env_invocation = Some("inv-merge-idle".into());
+                let out = bed.run_all().unwrap();
+                assert_eq!(out.exit, 0, "{}", out.value);
+            }
+            "unset" => {
+                let repo = BareRepo::new("merge-pass-unset");
+                let (mut bed, _, _) = two_trunk_bed(&repo);
+                bed.env_invocation = None;
+                bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
+                let out = bed.run_all().unwrap();
+                assert_eq!(out.exit, 10, "{}", out.value);
+            }
+            other => panic!("unexpected case {other}"),
+        }
+        return;
+    }
+
+    let run_case = |case: &str| -> String {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "r1_run_emits_per_attempt_ap_pass_lines_when_invocation_id_is_set",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "case={case} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let parse_one = |stderr: &str| -> Value {
+        let lines: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.starts_with("AP_PASS "))
+            .collect();
+        assert_eq!(lines.len(), 1, "expected 1 AP_PASS line: {stderr}");
+        let v: Value = serde_json::from_str(&lines[0]["AP_PASS ".len()..]).unwrap();
+        assert_eq!(v["schema"], 1, "{v}");
+        assert_eq!(v["service"], "ap-merge.service", "{v}");
+        v
+    };
+
+    let partial = parse_one(&run_case("partial"));
+    assert_eq!(partial["invocation"], "inv-merge-partial", "{partial}");
+    let members = partial["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2, "{partial}");
+    assert!(
+        members
+            .iter()
+            .any(|m| m["member"].as_str().unwrap_or("").starts_with("merge:")
+                && m["member_result"] == "ok"
+                && m["reason_code"] == "landed"),
+        "{partial}"
+    );
+    assert!(
+        members
+            .iter()
+            .any(|m| m["member"].as_str().unwrap_or("").starts_with("merge:")
+                && m["member_result"] == "failed"
+                && m["reason_code"] == "head_moved"),
+        "{partial}"
+    );
+
+    let failed = parse_one(&run_case("all_failed"));
+    assert_eq!(failed["invocation"], "inv-merge-failed", "{failed}");
+    let fmembers = failed["members"].as_array().unwrap();
+    assert_eq!(fmembers.len(), 2, "{failed}");
+    assert!(
+        fmembers
+            .iter()
+            .all(|m| m["member_result"] == "failed" && m["reason_code"] == "head_moved"),
+        "{failed}"
+    );
+
+    let idle = parse_one(&run_case("idle"));
+    assert_eq!(idle["invocation"], "inv-merge-idle", "{idle}");
+    assert_eq!(
+        idle["members"],
+        json!([{"member": "train", "member_result": "skipped", "reason_code": "idle", "detail": ""}])
+    );
+
+    let unset = run_case("unset");
+    assert!(
+        !unset.contains("AP_PASS "),
+        "must omit AP_PASS without INVOCATION_ID: {unset}"
+    );
 }

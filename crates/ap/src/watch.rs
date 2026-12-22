@@ -221,7 +221,7 @@ pub fn families(detector: &str) -> Vec<String> {
     let fixed: &[&str] = match detector {
         "delivery" => &["stale", "end", "checkout", "pc", "pass"],
         "login" => &["no baseline"],
-        "services" => &["failed", "timer"],
+        "services" => &["failed", "timer", "pass"],
         "host" => &[
             "disk floor",
             "slice memory high",
@@ -994,7 +994,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         let reading = match d {
             "delivery" => detect::delivery(s, now, member(d), &mut pass_failed),
             "login" => login::detect(s, dir),
-            "services" => detect::services(s, now),
+            "services" => detect::services(s, now, member(d), &mut pass_failed),
             "host" => {
                 let (reading, share) = detect::host(s, now, member(d), &policy, &mut runs_cache);
                 busy = share;

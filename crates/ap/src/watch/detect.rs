@@ -377,8 +377,13 @@ fn timestamp(t: &str) -> Result<Option<u64>, String> {
         _ => Err(format!("{t}: not a UTC time")),
     }
 }
-/// `services` (R11): the failed units and the timers that did not fire.
-pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
+/// `services` (R11): the failed units, the timers that did not fire, and `ap-merge.service` passes.
+pub(crate) fn services(
+    s: &mut impl System,
+    now: u64,
+    prior: Option<&Value>,
+    pass_failed: &mut Vec<Value>,
+) -> Reading {
     let mut r = Read::default();
     let failed = output(
         s,
@@ -509,7 +514,24 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
             ));
         }
     }
-    r.state = None;
+    let mut state = json!({});
+    let observed = ingest_pass(
+        s,
+        now,
+        prior,
+        "ap-merge.service",
+        "merge",
+        "",
+        60,
+        &[],
+        &mut r,
+        &mut state,
+        pass_failed,
+    );
+    if !observed {
+        mark_pass_unknown(&mut r);
+    }
+    r.state = (!state.as_object().is_some_and(serde_json::Map::is_empty)).then_some(state);
     Ok(r)
 }
 

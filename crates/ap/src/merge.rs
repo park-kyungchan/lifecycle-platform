@@ -3285,6 +3285,71 @@ fn execute_run(
     Ok((json!({"status": status, "merges": rows}), status_code))
 }
 
+fn emit_run_pass_line(env: &[(String, String)], res: &Result<(Value, u8), Failure>) {
+    let mut members = Vec::new();
+    match res {
+        Err(e) => members.push(crate::deliver::PassMember {
+            member: "train".to_owned(),
+            member_result: "failed",
+            reason_code: e.code.to_owned(),
+            detail: e.field.to_owned(),
+        }),
+        Ok((val, _)) => {
+            if let Some(rows) = val["merges"].as_array() {
+                for row in rows {
+                    let trunk = row["trunk"].as_str().unwrap_or("");
+                    if let Some(outcome) = row["outcome"].as_str() {
+                        let key = row["merge"].as_str().unwrap_or("unknown");
+                        members.push(crate::deliver::PassMember {
+                            member: format!("merge:{key}"),
+                            member_result: if outcome == "landed" { "ok" } else { "failed" },
+                            reason_code: outcome.to_owned(),
+                            detail: if trunk.is_empty() {
+                                String::new()
+                            } else {
+                                format!("trunk={trunk}")
+                            },
+                        });
+                    } else if row["status"] == "busy" {
+                        let name = if trunk.is_empty() { "unknown" } else { trunk };
+                        members.push(crate::deliver::PassMember {
+                            member: format!("trunk:{name}"),
+                            member_result: "skipped",
+                            reason_code: "busy".to_owned(),
+                            detail: String::new(),
+                        });
+                    } else if let Some(err) = row["error"].as_object() {
+                        let name = if trunk.is_empty() { "unknown" } else { trunk };
+                        members.push(crate::deliver::PassMember {
+                            member: format!("trunk:{name}"),
+                            member_result: "failed",
+                            reason_code: err
+                                .get("code")
+                                .and_then(Value::as_str)
+                                .unwrap_or("error")
+                                .to_owned(),
+                            detail: err
+                                .get("field")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned(),
+                        });
+                    }
+                }
+            }
+            if members.is_empty() {
+                members.push(crate::deliver::PassMember {
+                    member: "train".to_owned(),
+                    member_result: "skipped",
+                    reason_code: "idle".to_owned(),
+                    detail: String::new(),
+                });
+            }
+        }
+    }
+    crate::deliver::emit_pass_members(env, "ap-merge.service", members);
+}
+
 // ---- Public Entrypoints & CLI ------------------------------------------------------------------
 
 /// Parsed CLI command of `ap merge` (`specs/ap/merge.md` R1).
@@ -3344,7 +3409,10 @@ pub fn execute_in(
             })
         }
         Command::Run { once } => {
-            let (value, exit) = execute_run(s, store, once)?;
+            let env = s.environment();
+            let res = execute_run(s, store, once);
+            emit_run_pass_line(&env, &res);
+            let (value, exit) = res?;
             Ok(Output {
                 value,
                 text: None,
