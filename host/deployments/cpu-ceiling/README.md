@@ -9,22 +9,28 @@ of its row's `sha256` in one pull request, installed again from its merge.
 | Copy | Host path | Value |
 | --- | --- | --- |
 | `agents.slice.d/10-ceiling.conf` | `/etc/systemd/system/agents.slice.d/10-ceiling.conf` | `CPUQuota=120%` |
-| `system.slice.d/10-ceiling.conf` | `/etc/systemd/system/system.slice.d/10-ceiling.conf` | `CPUQuota=40%` |
+| `system.slice.d/10-ceiling.conf` | `/etc/systemd/system/system.slice.d/10-ceiling.conf` | `CPUQuota=100%` |
 
 Each file is the two lines `[Slice]` and its `CPUQuota=` line, nothing else: a changed byte is a new digest.
 
 ## The budget
 
-Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %. The host stays under 90 % of
-both (the policy's `quota.busy_limit` 90, i.e. 180 % of one CPU):
+Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %. The policy's `quota.busy_limit` is
+90, i.e. 180 % of one CPU:
 
-- `agents.slice` 120 % + `system.slice` 40 % = 160 %, which leaves 20 % of the 180 % for `user.slice` and
-  `init.scope`.
+- `agents.slice` 120 % + `system.slice` 100 % = 220 %, which exceeds 180 % for a while. This temporary overcommit is
+  accepted under decision `lcv-d10-store-cpu-20261222`. PostgreSQL (`ap-pg`) has run in `system.slice` since
+  2026-12-19, and a 40 % ceiling throttled about 9 % of scheduling periods. Measured on 2026-12-22 with eight calls
+  each, `ont fn sql_work_brief` median dropped from about 700 ms at 40 % to about 100 ms at 100 %, and
+  `ap status --brief` took 8.5 s at 40 % against 3.6 s at 120 %. Under contention, `agents.slice` has the lower
+  `CPUWeight` (30 against systemd's default 100 in `system.slice`), so the store and system services keep priority.
+  `agents.slice` stays at 120 % for now and will drop to 80 % when the release is no longer compiled on this host
+  (pull request 970), bringing the sum back to 180 %.
 - In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-deliver.service`, `ont-backup.service`,
   `ap-measure-sessions.service`, `ap-storage-check.service`, `ap-restore-drill.service`,
   `ap-disk-series.service`, and every run `ap work` starts (a transient unit of the policy's `work.slice`).
-- In `system.slice`, under its 40 %: `ap-work.service`, `ap-watch.service` (`deploy/ap-work.service:11`,
-  `deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (no `Slice=`).
+- In `system.slice`, under its 100 %: `ap-pg` (PostgreSQL), `ap-work.service`, `ap-watch.service`
+  (`deploy/ap-work.service:11`, `deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (no `Slice=`).
 - `ap work` starts a `ready` unit only while the busy share of all CPUs is at or under `busy_limit` and
   `busy_limit` x CPUs - outside >= `floor` (`specs/ap/work.md` R13), with at most `work.slots` 4 units in flight.
 - `quota.ceiling` 120 equals the `agents.slice` drop-in. No running code sets the slice's quota at runtime: the
@@ -49,7 +55,7 @@ The Lead, as root, from the merged commit `<merge>` (in delivery's clone or any 
 
    ```sh
    systemctl show -p CPUQuotaPerSecUSec agents.slice     # CPUQuotaPerSecUSec=1.200000s
-   systemctl show -p CPUQuotaPerSecUSec system.slice     # CPUQuotaPerSecUSec=400ms
+   systemctl show -p CPUQuotaPerSecUSec system.slice     # CPUQuotaPerSecUSec=1s
    ```
 
 Install the drop-ins before or at the delivery of the merge: from then on the watch reads the rows, and a host
@@ -71,7 +77,8 @@ This record removes none of them.
 
 ## Undo
 
-1. Remove both host files and reload; the slices answer `infinity`:
+1. Remove both host files and reload; the slices answer `infinity` (or restore the previous `system.slice` limit at
+   runtime with `systemctl set-property system.slice CPUQuota=40%` before removing or reverting):
 
    ```sh
    rm /etc/systemd/system/agents.slice.d/10-ceiling.conf /etc/systemd/system/system.slice.d/10-ceiling.conf

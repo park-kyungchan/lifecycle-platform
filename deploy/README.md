@@ -565,7 +565,7 @@ Undo: `systemctl disable --now ap-storage-check.timer`; the unit files and `/var
 
 ## The CPU quota
 
-The persistent CPU ceilings of `agents.slice` (`CPUQuota=120%`) and `system.slice` (`CPUQuota=40%`), their budget, their install and read-back and their undo are in `host/deployments/cpu-ceiling/README.md`. The turn of `ap quota`, with its `ap-quota.service` and `ap-quota.timer`, is retired: no running code sets a slice's quota at runtime, and the persistent `CPUQuota` of `agents.slice` and `system.slice` is those two drop-ins.
+The persistent CPU ceilings of `agents.slice` (`CPUQuota=120%`) and `system.slice` (`CPUQuota=100%`), their budget, their install and read-back and their undo are in `host/deployments/cpu-ceiling/README.md`. The turn of `ap quota`, with its `ap-quota.service` and `ap-quota.timer`, is retired: no running code sets a slice's quota at runtime, and the persistent `CPUQuota` of `agents.slice` and `system.slice` is those two drop-ins.
 
 The policy file (`/etc/agent-platform/policy.json`, or the path in `AP_POLICY_FILE`) names the slice in its member `quota`. The member is read by `ap work`, which bounds its starts by it (`specs/ap/work.md` R13), and by `ap policy check` (`specs/ap/policy.md` R12):
 
@@ -578,7 +578,7 @@ Only `slice` is required. The values are per cent: `busy_limit` of all CPUs, `ma
 Read the slices' ceilings:
 
 ```sh
-systemctl show -p CPUQuotaPerSecUSec agents.slice system.slice     # 1.200000s is 120 %, 400ms is 40 %
+systemctl show -p CPUQuotaPerSecUSec agents.slice system.slice     # 1.200000s is 120 %, 1s is 100 %
 ```
 
 ## The dispatch pass
