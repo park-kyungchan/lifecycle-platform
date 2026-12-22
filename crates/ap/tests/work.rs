@@ -43,8 +43,6 @@ fn skipped(var: &str, id: &str) {
 }
 const STORE: &str = "/invented/scratch/store.sqlite";
 const PREFIX: &str = "aptest";
-/// The prefix of the writers' units (R24).
-const PAGES: &str = "aptestpg";
 const SLICE: &str = "aptest.slice";
 const CPU_STAT: &str = "/sys/fs/cgroup/aptest.slice/cpu.stat";
 const UUID: &str = "0123abcd-4567-89ef-0123-456789abcdef";
@@ -126,8 +124,6 @@ struct W {
     held: Option<Held>,
     /// The objects of the store that are not units (intents, reviews), by kind and key.
     others: BTreeMap<(String, String), Value>,
-    /// The lines `systemctl list-units` prints for the writers' units.
-    listed_pages: String,
     /// Every call of `ont` fails.
     broken: bool,
     /// The bytes of the request of delivery (`/etc/agent-platform/deliver.json`); None: absent.
@@ -184,7 +180,6 @@ impl W {
             stop_fails: BTreeSet::new(),
             held: None,
             others: BTreeMap::new(),
-            listed_pages: String::new(),
             broken: false,
             deliver: None,
             ancestors: BTreeSet::new(),
@@ -569,11 +564,6 @@ impl System for W {
                 let pair = ((*clone).to_owned(), (*commit).to_owned(), (*tip).to_owned());
                 text(self.ancestors.contains(&pair), "")
             }
-            ("systemctl", ["list-units", "--all", "--plain", "--no-legend", pattern])
-                if *pattern == format!("{PAGES}-*") =>
-            {
-                text(true, &self.listed_pages)
-            }
             ("systemctl", ["list-units", "--all", "--plain", "--no-legend", pattern]) => {
                 assert_eq!(*pattern, format!("{PREFIX}-*"));
                 match &self.listed {
@@ -596,9 +586,7 @@ impl System for W {
                 text(true, &format!("/{SLICE}\n"))
             }
             ("systemd-run", ["--unit", unit, ..]) => {
-                let key = (unit.strip_prefix(&format!("{PAGES}-")))
-                    .or_else(|| unit.strip_prefix(&format!("{PREFIX}-")))
-                    .unwrap();
+                let key = unit.strip_prefix(&format!("{PREFIX}-")).unwrap();
                 assert!(!words.contains(&"--wait"), "the pass waited: {words:?}");
                 text(!self.run_fails.contains(key), "")
             }
@@ -2016,8 +2004,7 @@ fn iid(key: &str) -> Value {
 }
 impl W {
     /// A draft unit of the lane `objective` of the intent `intent`, added at second `at`, with
-    /// dependencies `deps` and the write set `ws`. Defaults to `kind: "schema"` (High risk) so
-    /// writer-dispatch tests exercise `ap unit write` launching; lean-pipeline tests override `kind`/`class`.
+    /// dependencies `deps` and the write set `ws`.
     fn draft(&mut self, key: &str, intent: &str, at: u32, deps: &[&str], ws: &[&str]) {
         let deps: Vec<Value> = deps.iter().map(|d| uid(d)).collect();
         self.put(
@@ -2049,13 +2036,6 @@ impl W {
     fn horizon(&mut self, p: Value) -> Result<Value, (String, u8)> {
         ap::work::horizon(self, STORE, &p)
             .map_err(|(f, status)| (format!("{}@{}", f.code, f.field), status))
-    }
-    /// The policy with a writer and `pages`.
-    fn writers(&mut self, pages: u64) {
-        let dir = self.p("pages");
-        self.policy_with(json!({
-            "writer": {"model": "opus", "effort": "high", "permission_mode": "auto", "directory": dir},
-            "work": {"prefix": PREFIX, "slice": SLICE, "page_prefix": PAGES, "pages": pages}}));
     }
 }
 fn horizon_units(v: &Value) -> Vec<(String, String)> {
@@ -2151,508 +2131,21 @@ fn r23_the_horizon_of_an_intent() {
     assert_eq!(w.horizon(json!({"intent": "i1"})).unwrap_err().1, 3);
 }
 
-// spec: specs/ap/work.md#R24
+// spec: specs/ap/work.md#R3
+// spec: specs/ap/work.md#R18
 #[test]
-fn r24_the_writers_of_the_pages() {
-    let pass_of = |w: &mut W| {
-        let v = w.ok();
-        v["pages"].clone()
-    };
-    // `pages` 2 and four candidates: two start, two wait.
-    let mut w = W::new();
-    w.writers(2);
-    for (i, key) in ["c1", "c2", "c3", "c4"].iter().enumerate() {
-        w.draft(key, "i1", i as u32, &[], &["a/**"]);
-    }
-    let p = pass_of(&mut w);
-    assert_eq!(keys(&p["started"]), ["c1", "c2"]);
-    assert_eq!(
-        waiting(&p),
-        pairs(&[("c3", "pages 2/2"), ("c4", "pages 2/2")])
-    );
-    let runs = w.calls_of("systemd-run");
-    assert_eq!(runs.len(), 2);
-    let first = &runs[0];
-    assert_eq!(first[..2], ["--unit".to_owned(), format!("{PAGES}-c1")]);
-    let at = first.iter().position(|a| a == "--").unwrap();
-    assert_eq!(
-        first[at + 2..],
-        ["unit", "write", "c1", "--store", STORE].map(str::to_owned)
-    );
-    for key in ["c1", "c2"] {
-        let started = w.dir.join("pages").join(key).join("started");
-        let mode = std::fs::metadata(&started).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-    assert!(!w.dir.join("pages/c3").exists());
-    // The next pass starts none again: `started` holds them.
-    w.reset();
-    let p = pass_of(&mut w);
-    assert_eq!(keys(&p["not_restarted"]), ["c1", "c2"]);
-    assert_eq!(keys(&p["started"]), ["c3", "c4"]);
-    // A live writer's unit, a held lock, a file `started` and an empty write set each keep a unit from a start.
-    let mut w = W::new();
-    w.writers(8);
-    for (i, key) in ["e1", "e2", "e3", "e4"].iter().enumerate() {
-        w.draft(key, "i1", i as u32, &[], &["a/**"]);
-    }
-    w.set("e4", json!({"write_set": []}));
-    w.listed_pages = format!("{PAGES}-e1.service loaded active running e1\n");
-    let _lock = hold(&w.dir.join("pages/e2/lock"));
-    std::fs::create_dir_all(w.dir.join("pages/e3")).unwrap();
-    std::fs::write(w.dir.join("pages/e3/started"), "").unwrap();
-    let p = pass_of(&mut w);
-    assert_eq!(p["started"], json!([]));
-    assert_eq!(keys(&p["in_flight"]), ["e1", "e2"]);
-    assert_eq!(keys(&p["not_restarted"]), ["e3"]);
-    assert_eq!(p["waiting"], json!([]));
-    assert!(w.calls_of("systemd-run").is_empty());
-    // A failed `systemd-run` leaves no file `started`.
-    let mut w = W::new();
-    w.writers(2);
-    w.draft("f1", "i1", 1, &[], &["a/**"]);
-    w.run_fails.insert("f1".into());
-    let p = pass_of(&mut w);
-    assert_eq!(waiting(&p), pairs(&[("f1", "start failed")]));
-    assert!(!w.dir.join("pages/f1/started").exists());
-    // A draft with a page, or whose dependency is a draft without one, is no candidate.
-    let mut w = W::new();
-    w.writers(2);
-    w.draft("g0", "i1", 1, &[], &["a/**"]);
-    w.set(
-        "g0",
-        json!({"acceptance": [{"check": "true", "kind": "invariant"}]}),
-    );
-    w.draft("g1", "i1", 2, &["g0"], &["a/**"]);
-    let p = pass_of(&mut w);
-    assert_eq!(p["started"], json!([]));
-    // A writer starts while every slot is taken, and while the load is over the limit.
-    let mut w = W::new();
-    w.writers(2);
-    w.ready("r", &["r/**"], 1);
-    w.draft("s1", "i1", 1, &[], &["a/**"]);
-    w.live(&[
-        "aptest-d1.service loaded active running d",
-        "aptest-d2.service loaded active running d",
-        "aptest-d3.service loaded active running d",
-    ]);
-    let v = w.ok();
-    assert_eq!(waiting(&v), pairs(&[("r", "slots 3/3")]));
-    assert_eq!(keys(&v["pages"]["started"]), ["s1"]);
-    assert_eq!(v["started"], json!([]));
-    let mut w = W::new();
-    w.writers(2);
-    let mut policy: Value =
-        serde_json::from_slice(&std::fs::read(w.dir.join("policy.json")).unwrap()).unwrap();
-    policy["quota"] = json!({"slice": SLICE, "busy_limit": 50});
-    std::fs::write(w.dir.join("policy.json"), policy.to_string()).unwrap();
-    w.ready("r", &["r/**"], 1);
-    w.draft("s1", "i1", 1, &[], &["a/**"]);
-    w.load(4, 60, 200);
-    let v = w.ok();
-    assert_eq!(waiting(&v), pairs(&[("r", "cpu over 50%")]));
-    assert_eq!(keys(&v["pages"]["started"]), ["s1"]);
-    // A writer of a wrong form refuses the pass before the lock, whatever `pages`.
-    let mut w = W::new();
-    w.policy_with(json!({"writer": {"model": "opus"},
-        "work": {"prefix": PREFIX, "slice": SLICE, "page_prefix": PAGES, "pages": 0}}));
-    assert_eq!(w.refused(), ("policy_invalid@policy".into(), 2));
-    assert!(!w.root().exists());
-    // `page_prefix` equal to `prefix`, or one beginning with the other and `-`: refused only with a writer.
-    for page_prefix in [PREFIX, "aptest-p"] {
+fn r3_work_rejects_retired_page_members_and_ignores_writer() {
+    for (field, value) in [("pages", json!(0)), ("page_prefix", json!("ap-page"))] {
         let mut w = W::new();
-        w.policy_with(
-            json!({"work": {"prefix": PREFIX, "slice": SLICE, "page_prefix": page_prefix}}),
-        );
-        w.ok();
-        w.writers(2);
-        let mut policy: Value =
-            serde_json::from_slice(&std::fs::read(w.dir.join("policy.json")).unwrap()).unwrap();
-        policy["work"]["page_prefix"] = json!(page_prefix);
-        std::fs::write(w.dir.join("policy.json"), policy.to_string()).unwrap();
-        let e = w.pass().unwrap_err();
-        assert_eq!((e.failure.code, e.status), ("policy_invalid", 2));
-        assert!(
-            e.failure
-                .detail
-                .as_str()
-                .unwrap()
-                .starts_with("work.page_prefix")
-        );
+        w.policy_with(json!({"work": {"prefix": PREFIX, "slice": SLICE, field: value}}));
+        assert_eq!(w.refused(), ("policy_invalid@policy".into(), 2), "{field}");
     }
-    // With `--store`, a writer needs `work.page_prefix` and `writer.directory`.
     let mut w = W::new();
-    w.policy_with(
-        json!({"writer": {"model": "opus", "effort": "high", "permission_mode": "auto"}}),
-    );
-    assert_eq!(w.refused(), ("invalid_input@policy".into(), 2));
-}
-
-/// The words after `<this ap>` of each `systemd-run` of a writer, joined.
-fn writes(w: &W) -> Vec<String> {
-    let runs = w.calls_of("systemd-run");
-    runs.iter()
-        .map(|a| {
-            let at = a.iter().position(|x| x == "--").unwrap();
-            a[at + 2..at + 5].join(" ")
-        })
-        .collect()
-}
-/// The text of the file `started` of the writer of `key`.
-fn started_of(w: &W, key: &str) -> String {
-    std::fs::read_to_string(w.dir.join("pages").join(key).join("started")).unwrap()
-}
-fn acceptance() -> Value {
-    json!({"acceptance": [{"check": "true", "kind": "invariant"}]})
-}
-
-// spec: specs/ap/work.md#R24
-#[test]
-fn r24_a_writer_is_started_again_once_for_a_new_revision() {
-    let mut w = W::new();
-    w.writers(2);
+    w.policy_with(json!({"writer": "ignored"}));
     w.draft("c1", "i1", 1, &[], &["a/**"]);
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["started"]), ["c1"]);
-    // The pass wrote the revision it read, by a write and a rename.
-    assert_eq!(started_of(&w, "c1"), w.revision("c1"));
-    assert_eq!(w.gets(), ["c1"]);
-    assert!(!w.dir.join("pages/c1/started.new").exists());
-    w.reset();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["not_restarted"]), ["c1"]);
-    assert!(w.calls_of("systemd-run").is_empty());
-    // A written page and a new revision: one start, the file holding the new revision first.
-    w.set("c1", acceptance());
-    let before = started_of(&w, "c1");
-    assert_ne!(before, w.revision("c1"));
-    w.reset();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["started"]), ["c1"]);
-    assert_eq!(writes(&w), ["unit write c1"]);
-    assert_eq!(started_of(&w, "c1"), w.revision("c1"));
-    assert!(!w.dir.join("pages/c1/started.new").exists());
-    w.reset();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["not_restarted"]), ["c1"]);
-    assert!(w.calls_of("systemd-run").is_empty());
-    // An amendment of `wave` alone, and one of `implementer` alone, each restart it once.
-    for set in [
-        json!({"wave": 2}),
-        json!({"implementer": {"runtime": "claude", "model": "opus", "effort": "max"}}),
-    ] {
-        w.set("c1", set);
-        w.reset();
-        let p = w.ok()["pages"].clone();
-        assert_eq!(keys(&p["started"]), ["c1"]);
-        assert_eq!(writes(&w), ["unit write c1"]);
-        assert_eq!(started_of(&w, "c1"), w.revision("c1"));
-        w.reset();
-        let p = w.ok()["pages"].clone();
-        assert_eq!(keys(&p["not_restarted"]), ["c1"]);
-        assert!(w.calls_of("systemd-run").is_empty());
-    }
-    // A page `none` whose file holds an older revision is started.
-    let mut w = W::new();
-    w.writers(2);
-    w.draft("n1", "i1", 1, &[], &["a/**"]);
-    w.set("n1", json!({"wave": 1}));
-    std::fs::create_dir_all(w.dir.join("pages/n1")).unwrap();
-    std::fs::write(w.dir.join("pages/n1/started"), "r#1").unwrap();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["started"]), ["n1"]);
-    assert_eq!(writes(&w), ["unit write n1"]);
-    assert_eq!(started_of(&w, "n1"), "r#2");
-    // A page whose look accepted it, with an older revision in its file, is no candidate.
-    let mut w = W::new();
-    w.writers(2);
-    w.draft("a1", "i1", 1, &[], &["a/**"]);
-    w.set("a1", acceptance());
-    w.accept_page("rv-a1", "a1");
-    std::fs::create_dir_all(w.dir.join("pages/a1")).unwrap();
-    std::fs::write(w.dir.join("pages/a1/started"), "r#1").unwrap();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(
-        p,
-        json!({"started": [], "not_restarted": [], "waiting": [], "in_flight": []})
-    );
-    assert!(w.calls_of("systemd-run").is_empty());
-    assert_eq!(started_of(&w, "a1"), "r#1");
-}
-
-// spec: specs/ap/work.md#R24
-#[test]
-fn r24_a_written_page_with_an_empty_or_no_file_started_gets_no_writer() {
-    let mut w = W::new();
-    w.writers(8);
-    // A page written by hand: no file `started`.
-    w.draft("h1", "i1", 1, &[], &["a/**"]);
-    w.set("h1", acceptance());
-    // An empty file, with a page and without one.
-    w.draft("e1", "i1", 2, &[], &["a/**"]);
-    w.set("e1", acceptance());
-    w.draft("e2", "i1", 3, &[], &["a/**"]);
-    for key in ["e1", "e2"] {
-        std::fs::create_dir_all(w.dir.join("pages").join(key)).unwrap();
-        std::fs::write(w.dir.join("pages").join(key).join("started"), "").unwrap();
-    }
-    // A file `started` that is a link to a file holding another revision.
-    w.draft("l1", "i1", 4, &[], &["a/**"]);
-    w.set("l1", acceptance());
-    let target = w.dir.join("elsewhere-started");
-    std::fs::write(&target, "r#1").unwrap();
-    std::fs::create_dir_all(w.dir.join("pages/l1")).unwrap();
-    std::os::unix::fs::symlink(&target, w.dir.join("pages/l1/started")).unwrap();
-    // A `<pages>/<key>` that is a link to a directory whose `started` holds another revision.
-    w.draft("l2", "i1", 5, &[], &["a/**"]);
-    w.set("l2", acceptance());
-    let real = w.dir.join("elsewhere-home");
-    std::fs::create_dir_all(&real).unwrap();
-    std::fs::write(real.join("started"), "r#1").unwrap();
-    std::os::unix::fs::symlink(&real, w.dir.join("pages/l2")).unwrap();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(p["started"], json!([]));
-    assert_eq!(keys(&p["not_restarted"]), ["e1", "e2", "l1", "l2"]);
-    assert_eq!(p["waiting"], json!([]));
-    assert!(w.calls_of("systemd-run").is_empty());
-    let gets = w.gets();
-    assert!(
-        !gets
-            .iter()
-            .any(|k| ["e1", "e2", "l1", "l2", "h1"].contains(&k.as_str())),
-        "{gets:?}"
-    );
-    let rendered: Vec<String> = w
-        .calls
-        .borrow()
-        .iter()
-        .filter(|c| c.0 == "ont" && c.1[0] == "render")
-        .map(|c| c.2["args"]["unit"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(!rendered.iter().any(|k| k == "h1"), "{rendered:?}");
-    assert!(!w.dir.join("pages/h1").exists());
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "r#1");
-    assert_eq!(
-        std::fs::read_to_string(real.join("started")).unwrap(),
-        "r#1"
-    );
-    assert!(!real.join("started.new").exists());
-    for key in ["e1", "e2"] {
-        assert_eq!(started_of(&w, key), "");
-    }
-}
-
-// spec: specs/ap/work.md#R24
-#[test]
-fn r24_a_restart_that_fails_leaves_the_file_started_as_it_was() {
-    let mut w = W::new();
-    w.writers(2);
-    w.draft("f1", "i1", 1, &[], &["a/**"]);
-    w.set("f1", acceptance());
-    let home = w.dir.join("pages/f1");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("started"), "r#1").unwrap();
-    std::fs::set_permissions(home.join("started"), std::fs::Permissions::from_mode(0o600)).unwrap();
-    // A leftover of a killed write is removed.
-    std::fs::write(home.join("started.new"), "left").unwrap();
-    w.run_fails.insert("f1".into());
-    let p = w.ok()["pages"].clone();
-    assert_eq!(waiting(&p), pairs(&[("f1", "start failed")]));
-    assert_eq!(writes(&w), ["unit write f1"]);
-    assert_eq!(started_of(&w, "f1"), "r#1");
-    let mode = std::fs::symlink_metadata(home.join("started"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
-    assert!(
-        std::fs::symlink_metadata(home.join("started"))
-            .unwrap()
-            .is_file()
-    );
-    assert!(!home.join("started.new").exists());
-    // The next pass tries again; a start leaves the revision and no `started.new`.
-    w.run_fails.clear();
-    w.reset();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["started"]), ["f1"]);
-    assert_eq!(started_of(&w, "f1"), w.revision("f1"));
-    let mode = std::fs::metadata(home.join("started"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
-    assert!(!home.join("started.new").exists());
-}
-
-// spec: specs/ap/work.md#R24
-#[test]
-fn r24_each_dependency_and_each_units_reviews_are_read_once_a_pass() {
-    let mut w = W::new();
-    w.writers(8);
-    // A dependency of three drafts of two intents: a draft with a page that is accepted.
-    w.draft("d0", "i1", 0, &[], &["a/**"]);
-    w.set(
-        "d0",
-        json!({"acceptance": [{"check": "true", "kind": "invariant"}]}),
-    );
-    w.accept_page("rv-d0", "d0");
-    w.draft("x1", "i1", 1, &["d0"], &["a/**"]);
-    w.draft("x2", "i1", 2, &["d0"], &["a/**"]);
-    w.draft("y1", "i2", 3, &["d0"], &["a/**"]);
-    // Drafts that can be no candidate: one with a page, one with an empty write set.
-    for (dep, at) in [("m1", 0), ("m3", 0)] {
-        w.draft(dep, "i9", at, &[], &["x/**"]);
-        w.set(dep, json!({"state": "merged"}));
-    }
-    w.draft("z1", "i1", 4, &["m1"], &["a/**"]);
-    w.set(
-        "z1",
-        json!({"acceptance": [{"check": "true", "kind": "invariant"}]}),
-    );
-    w.draft("z3", "i1", 5, &["m3"], &[]);
     let v = w.ok();
-    assert_eq!(
-        v["pages"],
-        json!({"started": ["x1", "x2", "y1"], "not_restarted": [], "waiting": [], "in_flight": []})
-    );
-    let gets = w.gets();
-    assert_eq!(gets.iter().filter(|k| *k == "d0").count(), 1, "{gets:?}");
-    assert!(!gets.iter().any(|k| k == "m1" || k == "m3"), "{gets:?}");
-    let rendered: Vec<String> = w
-        .calls
-        .borrow()
-        .iter()
-        .filter(|c| c.0 == "ont" && c.1[0] == "render")
-        .map(|c| {
-            assert_eq!(c.2["view"], "reviews_of_unit");
-            c.2["args"]["unit"].as_str().unwrap().to_owned()
-        })
-        .collect();
-    let named: BTreeSet<&String> = rendered.iter().collect();
-    assert_eq!(named.len(), rendered.len(), "{rendered:?}");
-    assert!(rendered.iter().any(|k| k == "d0"), "{rendered:?}");
-    assert!(
-        !rendered.iter().any(|k| k == "z1" || k == "z3"),
-        "{rendered:?}"
-    );
-}
-
-// spec: specs/ap/work.md#R25
-#[test]
-fn r25_the_member_pages_only_in_a_pass_of_the_writers() {
-    // Without a writer, and with a writer and `pages` 0, the same calls and the same answer.
-    let run = |writer: bool| {
-        let mut w = W::new();
-        match writer {
-            true => w.writers(0),
-            false => w.policy_with(json!({})),
-        }
-        w.ready("r", &["r/**"], 1);
-        w.draft("c1", "i1", 1, &[], &["a/**"]);
-        let v = w.ok();
-        let calls: Vec<(String, Vec<String>)> = w
-            .calls
-            .borrow()
-            .iter()
-            .map(|c| (c.0.clone(), c.1.clone()))
-            .collect();
-        (v, calls)
-    };
-    let (without, calls) = run(false);
-    let (with, calls_with) = run(true);
-    assert_eq!(without, with);
-    assert!(without.get("pages").is_none());
-    assert_eq!(calls.len(), calls_with.len());
-    // A pass of R24: the member `pages` with its four lists; its files are the directories and `started`.
-    let mut w = W::new();
-    w.writers(1);
-    w.draft("c1", "i1", 1, &[], &["a/**"]);
-    w.draft("c2", "i1", 2, &[], &["a/**"]);
-    w.listed_pages = format!("{PAGES}-gone.service loaded active running x\n");
-    let v = w.ok();
-    let p = &v["pages"];
-    let members: BTreeSet<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(
-        members,
-        BTreeSet::from(["started", "not_restarted", "waiting", "in_flight"])
-    );
-    assert_eq!(keys(&p["in_flight"]), [format!("{PAGES}-gone.service")]);
-    assert_eq!(
-        waiting(p),
-        pairs(&[("c1", "pages 1/1"), ("c2", "pages 1/1")])
-    );
-    assert!(w.bodies("apply").is_empty(), "no action for a writer");
-    assert_eq!(tree(&w.dir.join("pages")), BTreeSet::new());
-    let mut w = W::new();
-    w.writers(1);
-    w.draft("c1", "i1", 1, &[], &["a/**"]);
-    w.ok();
-    assert_eq!(
-        tree(&w.dir.join("pages")),
-        BTreeSet::from(["c1/".to_owned(), "c1/started".to_owned()])
-    );
-}
-
-// spec: specs/ap/work.md#R24
-#[test]
-fn r24_lean_pipeline_auto_launches_page_writer_only_for_high_risk_drafts() {
-    let mut w = W::new();
-    let dir = w.p("pages");
-    let units_dir = w.p("units");
-    w.policy_with(json!({
-        "units": {
-            "directory": units_dir,
-            "approval": {
-                "contract": "verifier",
-                "guarded": ["ontology/**", "deploy/**"],
-                "sample": 10
-            }
-        },
-        "writer": {"model": "opus", "effort": "high", "permission_mode": "auto", "directory": dir},
-        "work": {"prefix": PREFIX, "slice": SLICE, "page_prefix": PAGES, "pages": 8}
-    }));
-    // Low-risk plain draft -> skipped.
-    w.draft("low-plain", "i1", 1, &[], &["crates/ap/src/a.rs"]);
-    w.set(
-        "low-plain",
-        json!({"class": "plain", "kind": "rust", "estimate_lines": 100}),
-    );
-    // Low-risk docs contract draft -> skipped.
-    w.draft("low-docs", "i1", 2, &[], &["docs/guide.md"]);
-    w.set("low-docs", json!({"kind": "docs", "estimate_lines": 120}));
-    // Medium-risk standard code contract draft -> skipped.
-    w.draft("med-rust", "i1", 3, &[], &["crates/ap/src/work.rs"]);
-    w.set("med-rust", json!({"kind": "rust", "estimate_lines": 250}));
-    // High-risk by kind ("schema") -> launched.
-    w.draft("high-kind", "i1", 4, &[], &["crates/ap/src/auth.rs"]);
-    w.set("high-kind", json!({"kind": "schema"}));
-    // High-risk by class ("effect") -> launched.
-    w.draft("high-effect", "i1", 5, &[], &["scripts/run.sh"]);
-    w.set("high-effect", json!({"class": "effect", "kind": "script"}));
-    // High-risk by guarded pattern ("ontology/**") -> launched.
-    w.draft("high-guarded", "i1", 6, &[], &["ontology/work.schema.json"]);
-    w.set(
-        "high-guarded",
-        json!({"kind": "rust", "estimate_lines": 40}),
-    );
-
-    let v = w.ok();
-    let p = &v["pages"];
-    assert_eq!(
-        keys(&p["started"]),
-        ["high-kind", "high-effect", "high-guarded"]
-    );
-    assert_eq!(p["waiting"], json!([]));
-    assert_eq!(p["not_restarted"], json!([]));
-    assert_eq!(
-        writes(&w),
-        [
-            "unit write high-kind",
-            "unit write high-effect",
-            "unit write high-guarded"
-        ]
-    );
+    assert!(v.get("pages").is_none(), "{v}");
+    assert!(w.calls_of("systemd-run").is_empty());
 }
 
 /// The commits of the delivery trials: a dependency's merge, and the tips of the record.

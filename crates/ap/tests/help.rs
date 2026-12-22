@@ -162,6 +162,23 @@ fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
     }
 }
 
+// spec: specs/ap/verbs.md#R4
+#[test]
+fn verbs_r4_unit_write_is_refused_and_not_listed_in_help() {
+    let answer = ap(&["unit", "write", "u-example"]);
+    assert_eq!(answer.status.code(), Some(2));
+    assert!(answer.stdout.is_empty());
+    assert_eq!(
+        answer.stderr,
+        b"{\"error\":{\"code\":\"usage\",\"field\":\"args\"}}\n"
+    );
+    let help = String::from_utf8(ap(&["--help"]).stdout).unwrap();
+    assert!(!help.contains("unit write"), "{help}");
+    let unit_help = String::from_utf8(ap(&["unit", "--help"]).stdout).unwrap();
+    assert!(!unit_help.contains("unit write"), "{unit_help}");
+    assert!(!unit_help.contains("The page writer"), "{unit_help}");
+}
+
 // spec: specs/ap/verbs.md#R1
 // spec: specs/ap/verbs.md#R2
 #[test]

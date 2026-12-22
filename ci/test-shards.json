@@ -19,7 +19,6 @@
   "unit-run": [
     "unit_run",
     "unit_object",
-    "unit_write",
     "unit",
     "routing",
     "gate",

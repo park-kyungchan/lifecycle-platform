@@ -664,7 +664,6 @@ fn driver_verb(args: &[OsString]) -> Option<&'static str> {
             Some("ready") => Some("unit ready"),
             Some("run") => Some("unit run"),
             Some("review") => Some("unit review"),
-            Some("write") => Some("unit write"),
             _ => None,
         },
         _ => None,

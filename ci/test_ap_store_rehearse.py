@@ -302,7 +302,8 @@ class Rehearsal(Bed):
             policy = c["policy"]
             self.assertTrue(c["env"]["AP_POLICY_FILE"].startswith(str(self.scratch)))
             self.assertNotIn("repositories", policy)
-            self.assertEqual(policy["work"]["pages"], 0)
+            self.assertNotIn("pages", policy["work"])
+            self.assertNotIn("page_prefix", policy["work"])
             self.assertEqual(policy["quota"]["floor"], 6400)
             self.assertTrue(policy["units"]["directory"].startswith(str(self.scratch)))
             self.assertTrue(c["units_exists"])

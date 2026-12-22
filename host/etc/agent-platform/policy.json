@@ -233,8 +233,7 @@
   "work": {
     "slots": 5,
     "slice": "agents.slice",
-    "prefix": "ap-unit",
-    "pages": 0
+    "prefix": "ap-unit"
   },
   "hosts": {
     "pc": {
@@ -410,23 +409,6 @@
       "rate": 0.34,
       "window_days": 14,
       "min_merged": 5
-    }
-  },
-  "writer": {
-    "runtime": "agy",
-    "model": "gemini-helium-medium",
-    "effort": "medium",
-    "permission_mode": "bypassPermissions",
-    "timeout_seconds": 2400,
-    "small": {
-      "runtime": "agy",
-      "model": "gemini-helium-medium",
-      "effort": "medium"
-    },
-    "large": {
-      "runtime": "agy",
-      "model": "gemini-4-neon-high",
-      "effort": "high"
     }
   },
   "quota_routing": {

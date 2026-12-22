@@ -3,7 +3,7 @@
 //! held to an owner request and, for a qualification list, an eval run (R26).
 use crate::host::{Answer, Failure, Host, System, error, fail};
 use crate::store::{self, work::objects};
-use crate::unit::{drive, object, page_review, page_write, routing};
+use crate::unit::{drive, object, page_review, routing};
 use crate::{run, work};
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +14,7 @@ use std::{
 };
 
 /// The readers, in the order the check runs them (R12).
-const READERS: [&str; 16] = [
+const READERS: [&str; 15] = [
     "models",
     "quota",
     "units",
@@ -22,7 +22,6 @@ const READERS: [&str; 16] = [
     "repositories",
     "work",
     "check",
-    "writer",
     "client",
     "routing",
     "quota_routing",
@@ -1015,7 +1014,6 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
     }
     at("work", work::work(&value).map(drop))?;
     at("check", crate::check::hosts(&value).map(drop))?;
-    at("writer", page_write::writer(&value).map(drop))?;
     at("client", crate::client::config(&value).map(drop))?;
     at("routing", reviewable(&value))?;
     at(

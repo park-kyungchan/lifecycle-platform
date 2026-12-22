@@ -73,9 +73,8 @@ fn host() -> Value {
             "park-kyungchan/lifecycle-platform": {"clone": "/srv/lifecycle-platform"},
             "park-kyungchan/other": {"clone": "/srv/other"}
         },
-        "work": {"slots": 3, "slice": "agents.slice", "prefix": "ap-unit", "pages": 2, "page_prefix": "ap-page"},
+        "work": {"slots": 3, "slice": "agents.slice", "prefix": "ap-unit"},
         "hosts": {"pc": {"ssh": "u@pc", "work": "/home/u/work/ap-checks", "busy_load": 0.75}},
-        "writer": {"model": "opus", "effort": "high", "permission_mode": "auto", "directory": "/var/lib/pages"},
         "api": {"key_file": "/etc/agent-platform/credentials/anthropic-api-key",
             "stops_usd": {"standard": 160, "soak": 185}, "day_cap_usd": 40,
             "jobs": {
@@ -139,7 +138,7 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
     assert_eq!(
         answer,
         json!({"status": "ok", "path": PATH, "sha256": digest,
-            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "client", "routing", "quota_routing", "measure", "merge", "roles", "ontology", "scheduling"]})
+            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "client", "routing", "quota_routing", "measure", "merge", "roles", "ontology", "scheduling"]})
     );
     assert_eq!(fake.reads.get(), 1);
     assert!(fake.calls.is_empty());
@@ -152,7 +151,6 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
         "repositories",
         "work",
         "hosts",
-        "writer",
         "api",
         "store_url",
     ] {
@@ -259,16 +257,6 @@ fn r14_one_planted_fault_per_reader_is_refused_by_that_reader() {
         )
     );
     assert_eq!(
-        refused(
-            "writer",
-            json!({"model": "opus", "effort": "high", "permission_mode": "auto", "timeout_seconds": 0})
-        ),
-        policy_invalid(
-            "writer",
-            "writer.timeout_seconds is not 1 to 86,400 seconds"
-        )
-    );
-    assert_eq!(
         refused("store_url", json!("http://127.0.0.1:7432")),
         policy_invalid("client", "store_url is not http://<tailnet-ip>:<port>")
     );
@@ -327,12 +315,12 @@ fn r19_store_url_is_validated_by_client_after_api() {
             "{bad}: {detail}"
         );
     }
-    // `client` runs after `writer`: a fault in both `writer` and `store_url` is refused by `writer`.
+    // `client` runs after `check`: a fault in both `hosts` and `store_url` is refused by `check`.
     let mut p = host();
-    p["writer"] = json!("bad");
+    p["hosts"] = json!({"vps": {}});
     p["store_url"] = json!("http://127.0.0.1:7432");
     let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("writer"));
+    assert_eq!(reader, Some("check"));
 }
 
 // spec: specs/ap/policy.md#R17
@@ -481,26 +469,26 @@ fn stage_tokens_of_each_form() {
 }
 
 // spec: specs/ap/policy.md#R12
-// spec: specs/ap/policy.md#R12
 // spec: specs/ap/policy.md#R13
 #[test]
-fn r12_the_reader_writer_runs_last() {
-    // A writer of a wrong form beside a fault of `hosts`: the reader `check` comes first.
+fn r12_writer_is_retired_and_work_rejects_page_fields() {
+    // Top-level `writer` is no longer read by any policy check reader.
     let mut p = host();
     p["writer"] = json!("opus");
-    let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("writer"));
-    assert_eq!(failure.detail, json!("writer is not an object"));
-    p["hosts"] = json!({"vps": {}});
-    let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("check"));
-    // The prefix of the writers' units is judged by the reader `work`, only with a writer.
-    let mut p = host();
-    p["work"]["page_prefix"] = json!("ap-unit");
-    let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("work"));
-    p.as_object_mut().unwrap().remove("writer");
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+    // The retired `work.pages` and `work.page_prefix` members are rejected by the reader `work`.
+    for (field, value) in [("pages", json!(0)), ("page_prefix", json!("ap-page"))] {
+        let mut p = host();
+        p["work"][field] = value;
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!(reader, Some("work"), "{field}");
+        assert_eq!(failure.code, "policy_invalid", "{field}");
+        assert!(
+            failure.detail.as_str().unwrap().starts_with("work "),
+            "{field}: {}",
+            failure.detail
+        );
+    }
 }
 
 // spec: specs/ap/policy.md#R12
@@ -1031,7 +1019,6 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             "repositories",
             "work",
             "check",
-            "writer",
             "client",
             "routing",
             "quota_routing",
@@ -1297,26 +1284,8 @@ fn r12_the_repository_policy_sets_every_stage_compaction() {
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(
-        p["writer"],
-        json!({
-            "runtime": "agy",
-            "model": "gemini-helium-medium",
-            "effort": "medium",
-            "permission_mode": "bypassPermissions",
-            "timeout_seconds": 2400,
-            "small": {
-                "runtime": "agy",
-                "model": "gemini-helium-medium",
-                "effort": "medium"
-            },
-            "large": {
-                "runtime": "agy",
-                "model": "gemini-4-neon-high",
-                "effort": "high"
-            }
-        })
-    );
+    assert!(p.get("writer").is_none());
+    assert!(p["work"].get("pages").is_none());
     for member in ["units", "reviews"] {
         assert_eq!(
             (&p[member]["compact_window"], &p[member]["compact_percent"]),

@@ -1007,15 +1007,14 @@ fn r12_r13_cli_refuses_vps_drivers_in_remote_mode_and_preserves_bypasses() {
         c.output().unwrap()
     };
 
-    // All six VPS-only driver verbs refuse exit 2 with `remote_mode_unsupported` under both
+    // All five VPS-only driver verbs refuse exit 2 with `remote_mode_unsupported` under both
     // `AP_STORE_URL` and policy `store_url`.
-    let drivers: [(&[&str], &str); 6] = [
+    let drivers: [(&[&str], &str); 5] = [
         (&["deliver"], "deliver"),
         (&["work"], "work"),
         (&["unit", "ready"], "unit ready"),
         (&["unit", "run", "k"], "unit run"),
         (&["unit", "review"], "unit review"),
-        (&["unit", "write", "k"], "unit write"),
     ];
     for (argv, verb) in drivers {
         for (env_url, pol) in [(Some(TAILNET_V4), &empty_policy), (None, &valid_policy)] {

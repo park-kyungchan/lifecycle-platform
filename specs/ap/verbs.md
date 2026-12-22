@@ -18,7 +18,7 @@ Purpose: an agent of any CLI learns from `ap` itself which verbs it has, the req
 | --- | --- |
 | `version` | this file |
 | `run` | `specs/ap/run.md`, with `specs/ap/run-limits.md`, `specs/ap/door.md`, `specs/ap/run-object.md` and `specs/ap/policy.md` |
-| `unit` (the store forms `add`, `amend`, `ready`, `drop`, `done`, `defer`, `undefer`, `used`, `page`, `review`, `run`, `write`, `approve`, `reject`; with a request on standard input, the case call of section "One case" of `crates/ap/README.md` and the refusal of a member `op`, `specs/ap/unit.md` R1) | `specs/ap/unit.md`, `specs/ap/unit-review.md`, `specs/ap/unit-run.md`, `specs/ap/unit-write.md` |
+| `unit` (the store forms `add`, `amend`, `ready`, `drop`, `done`, `defer`, `undefer`, `used`, `page`, `review`, `run`, `approve`, `reject`; with a request on standard input, the case call of section "One case" of `crates/ap/README.md` and the refusal of a member `op`, `specs/ap/unit.md` R1) | `specs/ap/unit.md`, `specs/ap/unit-review.md`, `specs/ap/unit-run.md` |
 | `deliver` | `specs/ap/deliver.md` |
 | `request` | `specs/ap/request.md` |
 | `intent` | `specs/ap/intent.md` |

@@ -101,7 +101,7 @@ pub struct Call {
     pub key: Option<String>,
     pub role: Option<Role>,
     pub digest: bool,
-    /// The role its applies claim: `lead` for the verb, `dispatch` for the amendment of `ap unit write`.
+    /// The role its applies claim: `lead` for the verb.
     pub claim: &'static str,
 }
 /// The arguments after `unit` (R1): any other form is `usage`.

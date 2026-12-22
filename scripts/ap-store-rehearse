@@ -369,10 +369,9 @@ class Rehearsal:
         path = os.path.join(self.root, "policy", f"{backend}-{i}.json")
         os.makedirs(os.path.dirname(path), 0o700, exist_ok=True)
         # No `repositories`: every candidate waits on `run refused` (work.md R10); the floor of 6400% admits no
-        # start on any host (R13); pages 0 starts no writer; the prefixes match no unit of the host.
+        # start on any host (R13); the prefix matches no unit of the host.
         write(path, json.dumps({
-            "work": {"slots": 1, "slice": "rehearse.slice", "prefix": "rehearse", "pages": 0,
-                     "page_prefix": "rehearsepage"},
+            "work": {"slots": 1, "slice": "rehearse.slice", "prefix": "rehearse"},
             "units": {"directory": units},
             "quota": {"slice": "rehearse.slice", "busy_limit": 10, "floor": 6400, "ceiling": 6400, "margin": 0},
         }) + "\n")

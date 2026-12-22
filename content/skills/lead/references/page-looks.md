@@ -1,6 +1,6 @@
 # High-risk review and mid-course triage
 
-Read only for `High`-risk (`contract`/`effect`/engine/schema/security/deploy/guarded) work or when a unit stops mid-course. `Low` and `Medium` work skip separate page writer and page look steps (risk-tiered lean pipeline).
+Read only for `High`-risk (`contract`/`effect`/engine/schema/security/deploy/guarded) work or when a unit stops mid-course. `Low` and `Medium` work skip separate page look steps (risk-tiered lean pipeline).
 
 ## 1. High-risk review discipline
 

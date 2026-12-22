@@ -255,7 +255,7 @@ The readers of `hosts.pc.stages`, none of them changed by this:
 - A verifier round of `ap unit run` (`specs/ap/unit-run.md` R45) reads the store's `capacity` and asks for `host` `pc` when the PC can start a look and this host is loaded; else its look runs here.
 - Delivery (`specs/ap/deliver.md` R60 to R63) works as before: it pushes `ont` to the PC checks account only, never to the stage account (section "The PC checks engine").
 
-The compaction windows: by request `act-rq-69b5b2d2` the policy sets `writer.compact_window` and `reviews.compact_window` to 500000 tokens and `writer.compact_percent` and `reviews.compact_percent` to 90 (`specs/ap/unit-write.md` R2, `specs/ap/unit-review.md` R4, `specs/ap/run.md` R5), so the page writer and the review looks run with a window of 500,000 tokens and compact automatically at 90 percent of it: the CLI starts with `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` in the `env` of its settings (`specs/ap/run.md` R12). Two limits hold:
+The compaction windows: by request `act-rq-69b5b2d2` the policy sets `reviews.compact_window` and `reviews.compact_percent` (`specs/ap/unit-review.md` R4, `specs/ap/run.md` R5), so review looks compact automatically at their configured window and percent: the CLI starts with `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` in the `env` of its settings (`specs/ap/run.md` R12). Two limits hold:
 
 - A Claude look uses `reviews.compact_window` unless the look sets its own `reviewer.compact_window`, and `reviews.compact_percent` unless it sets `reviewer.compact_percent` (`specs/ap/unit-review.md` R4); the policy has no window by model. Both `fable` and `sonnet` are retired from interactive `models.allowed` / `reviews.models` (Anthropic Batch API IDs `claude-fable-5-2` and `claude-sonnet-5-5` remain only in `api.jobs` for `ap-batch-claude`). Note `ap gate merge` is retired (`specs/ap/merge.md#R16`).
 - By request `act-rq-69b5b2d2`, the implementers, verifiers, fixers and settling stages of `ap unit run` on Claude take `units.compact_window` and `units.compact_percent` (500000 and 90; `specs/ap/unit-run.md` R3, R4); a stage on `agy` gets neither.
@@ -443,7 +443,7 @@ the six tables, then rows, count and SHA-256 of each type's heads, highest keys 
 `restore` (`pg_dump -Fc`, `pg_restore` into `rehearse_<stamp>_restore`, then an export of it verified equal); then, per
 command, `--runs` runs on a SQLite scratch copy and as many on a scratch directory whose `backend.json` names the
 scratch database: `ap status --sql-brief`, one `ap work` pass under a scratch policy that admits no start (units
-directory under the scratch directory, `work.pages` 0, no `repositories`, a quota floor of 6400; `systemd-run` on
+directory under the scratch directory, no `repositories`, a quota floor of 6400; `systemd-run` on
 `PATH` a stub that records and exits 1, `systemctl` one that passes only reading verbs: a start, a recorded call or an
 answer that is not a pass fails the rehearsal), one `ont action apply` of `record_check_run` and one `ont search` of
 units. `cleanup` drops both databases and removes the scratch directory (`--keep` keeps the directory), also on
