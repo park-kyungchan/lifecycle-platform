@@ -26,5 +26,4 @@ The grants are `ontology/work.schema.json`'s member `grants`, the roles file `de
 - Removing the `role_in_environment` refusals; `ONT_ROLE` in a session's or an MCP server's settings.
 - Any change of the engine or its MCP tools, and of a stage's MCP configuration.
 - An action for a stage role; a function list of the door's own.
-- A member `role` in the requests of `evals/route/run`, which calls only `route`.
 - A rollback of the roles file by `ap deliver`: by hand from its kept copy.

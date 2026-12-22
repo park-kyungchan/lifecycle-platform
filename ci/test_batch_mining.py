@@ -35,7 +35,6 @@ LIB = load("batch_lib", REPO / "evals" / "batch" / "lib.py")
 RESTRICTED = {t: sorted(p for p, d in o["properties"].items() if d.get("restricted") is True)
               for t, o in json.loads((REPO / "ontology" / "work.schema.json").read_text())["object_types"].items()}
 RESTRICTED = {t: ps for t, ps in RESTRICTED.items() if ps}
-READOUT = load("readout", REPO / "evals" / "readout.py")
 CAUSES = [c["cause"] for c in json.loads((MINING / "causes.json").read_text())]
 
 # The fake engine: objects by type in ont-state.json beside its directory; log rows; every call recorded; request ids
@@ -467,11 +466,17 @@ class BatchMiningTest(Case):
         self.assertEqual((again["opened"], again["seen"], again["already_applied"], again["failed"]), ([], [], 0, []))
         self.assertEqual(len(self.applies()), before)
 
-    def test_patterns_are_those_of_readout(self):
+    def test_blocking_patterns_and_kinds(self):
         common = load("mining_common", MINING / "common.py")
-        self.assertEqual(common.BLOCKING_LINE.pattern, READOUT.BLOCKING_LINE.pattern)
-        self.assertEqual(common.BLOCKING_LINE.flags, READOUT.BLOCKING_LINE.flags)
-        self.assertEqual(common.BLOCKING_KINDS, READOUT.BLOCKING_KINDS)
+        self.assertEqual(common.BLOCKING_LINE.pattern, r"(?:[ \-*]|\d+\.)*blocking(?:[ ]([a-z_]+):)?")
+        self.assertEqual(common.BLOCKING_LINE.flags, re.UNICODE)
+        self.assertEqual(
+            common.BLOCKING_KINDS,
+            {
+                "page": ("unbuildable", "contradiction", "check", "write_set", "unguarded_effect"),
+                "plan": ("unreached_criterion", "dependency", "conflict", "unguarded_effect"),
+            },
+        )
         self.assertEqual(common.PREFIX, "bm-")
 
     def test_block_boundaries_and_cuts(self):
