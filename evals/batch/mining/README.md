@@ -2,7 +2,7 @@
 
 The question: why was work blocked or stopped this week, and could a deterministic check have refused it earlier? The job reads the closed page, plan and verifier reviews and the stops of units of a UTC date window from the store, asks a model to give each item one cause from a closed list and to say whether a machine check could have refused it, counts the items by cause, asks a second question about the three largest causes, and opens at most three findings (detector `batch:mining`, kind `lesson`, severity `info`) with their counts and their items' keys. Its first user is the Lead at the end of a wave: a cause a machine could have refused becomes a unit that builds the check; any other becomes one changed sentence of the page reference (`content/skills/lead/references/unit-page.md`).
 
-Three programs carry it by hand: `build`, `synth` and `read`. None calls a model or the network and none holds a key; `scripts/ap-batch-claude submit --job mining` sends both batches and writes the result lines. What the jobs share is in `evals/batch/README.md` and `lib.py` (the Academy rule, the output and refusal form, the request and result lines, the key, the reading of a result line, the calls of the engine); this job's own shared code is `common.py`, loaded by its path. Standard library only.
+Three programs carry it by hand: `build`, `synth` and `read`. None calls a model or the network and none holds a key; `scripts/ap-batch-claude` sends both batches (`submit --job mining`) and collects the result lines (`collect`). What the jobs share is in `evals/batch/README.md` and `lib.py` (the Academy rule, the output and refusal form, the request and result lines, the key, the reading of a result line, the calls of the engine); this job's own shared code is `common.py`, loaded by its path. Standard library only.
 
 ## Shared rules
 
@@ -66,8 +66,10 @@ From a checkout at the installed commit, by hand, in this order:
 ```
 build --since <d> --until <d> --model claude-sonnet-5-5 --out <dir1> [--results <earlier result files>...]
 scripts/ap-batch-claude submit --job mining --requests <dir1>/requests.jsonl --out <dir2>
+scripts/ap-batch-claude collect --batch-id <id1> --wait --out <dir2>/results.jsonl
 synth --items <dir1>/items.json --results <dir2>/results.jsonl --model claude-fable-5-2 --out <dir3>
 scripts/ap-batch-claude submit --job mining --requests <dir3>/requests.jsonl --out <dir4>
+scripts/ap-batch-claude collect --batch-id <id2> --wait --out <dir4>/results.jsonl
 read --synthesis <dir3>/synthesis.json --results <dir4>/results.jsonl
 ```
 

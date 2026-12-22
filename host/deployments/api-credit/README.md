@@ -44,7 +44,7 @@ What each job reads:
 
 The models are Claude API identifiers, not the CLI's names: `fable`, `opus`, `sonnet` and `haiku` stay in `models.allowed` alone.
 
-The pairs that can never send a full batch. At the batch output price, half the list price (`claude-fable-5-2` 20, `claude-opus-5-5` 10, `claude-sonnet-5-5` 5, `claude-haiku-5-5` 0.25 USD a million tokens), `max_requests` × `max_tokens` of output alone is 64 USD for `mining` and 48 USD for `evals` on `claude-fable-5-2`. Both are above their caps (18 and 39), and 48 is also above the day's cap (40). `scripts/ap-batch-claude` therefore refuses such a full batch before any call. A batch of either job on that model is smaller: mining's one synthesis request, evals' spec reading.
+The pairs that can never send a full batch. At the batch output rate in `scripts/ap-batch-claude` (`claude-fable-5-2` 50, `claude-opus-5-5` 37.50, `claude-sonnet-5-5` 7.50, `claude-haiku-5-5` 2 USD a million tokens), `max_requests` × `max_tokens` of output alone is 160 USD for `mining` and 120 USD for `evals` on `claude-fable-5-2`. Both are above their caps (15 and 60) and above the day's cap (25). `scripts/ap-batch-claude` therefore refuses such a full batch before any call. A batch of either job on that model is smaller: mining's one synthesis request, evals' spec reading.
 
 ## The hand steps
 
@@ -52,7 +52,7 @@ The user acts in H1 and H3, the Lead in H2. No agent opens the Console or handle
 
 - **H1.** In the Console, a workspace of its own for the host's batches, with a monthly spend limit of 190 USD, and auto-reload off. Readback: the user reads both in the Console and tells the Lead, who records the user's words. Undo: the user's, in the Console.
 - **H2** (the Lead, before H3). The directory: `install -d -m 0700 -o root -g root /etc/agent-platform/credentials`, which makes it, or sets an existing one to that owner and mode (no change where it already is so). Readback: `stat -c '%a %U:%G' /etc/agent-platform/credentials` prints `700 root:root`. Undo: `chmod <the mode read before H2> /etc/agent-platform/credentials`, or `rmdir` of a directory H2 made while it is empty.
-- **H3.** A key of that workspace, written by the user into `/etc/agent-platform/credentials/anthropic-api-key` (owner and group root, mode `0600`), in the form lifecycle-platform `specs/ap/api.md` states. Readback (the Lead): `stat -c '%a %U:%G' /etc/agent-platform/credentials/anthropic-api-key` prints `600 root:root`, and H2's readback still prints `700 root:root`. Undo: the user disables the key in the Console, then the file is removed.
+- **H3.** A key of that workspace, written by the user into `/etc/agent-platform/credentials/anthropic-api-key` (a regular file that is not a link, owner and group root, mode `0600`, no group or other access), as one line of 1 to 256 printable ASCII characters without spaces and with at most one final newline (the form `read_key_file` in `scripts/ap-batch-claude` enforces). Readback (the Lead): `stat -c '%a %U:%G' /etc/agent-platform/credentials/anthropic-api-key` prints `600 root:root`, and H2's readback still prints `700 root:root`. Undo: the user disables the key in the Console, then the file is removed.
 
 The key is never in an argument, an environment variable, a record, a prompt, a chat message or a file of a repository, and no command of this README prints, copies or reads a byte of it.
 
