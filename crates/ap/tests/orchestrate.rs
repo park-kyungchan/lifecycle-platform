@@ -7578,15 +7578,40 @@ fn r15_rule_effect_role_uses_lead_as_root_and_rule_as_non_root() {
     assert_eq!(rule_effect_role(), expected);
 }
 
+/// The variable that names the file of the skips of `./check` (`specs/ap/check.md` R22).
+const CHECK_SKIPS: &str = "CHECK_SKIPS";
+
+/// Records a skipped test's declared row id (`ci/skips.json`) when `var` is set and non-empty.
+fn skipped(var: &str, id: &str) {
+    let Some(path) = std::env::var_os(var).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .expect(var);
+    std::io::Write::write_all(&mut file, format!("{id}\n").as_bytes()).expect(var);
+}
+
 // spec: specs/ap/orchestrate.md#R9
 #[test]
 fn r9_save_state_atomic_matches_non_root_dir_owner() {
     use std::os::unix::fs::MetadataExt;
     if rustix::process::geteuid().as_raw() != 0 {
+        skipped(CHECK_SKIPS, "orchestrate-owner-root");
         return;
     }
     let dir = TempDir::new("fchown-owner");
-    std::os::unix::fs::chown(dir.path(), Some(65_534), Some(65_534)).unwrap();
+    match std::os::unix::fs::chown(dir.path(), Some(65_534), Some(65_534)) {
+        Ok(()) => {}
+        // uid 65534 is not mapped in this user namespace (the PC check sandbox).
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            skipped(CHECK_SKIPS, "orchestrate-owner-root");
+            return;
+        }
+        Err(e) => panic!("chown: {e}"),
+    }
     let orch = Orchestrator::new(dir.path());
     orch.emit_event(
         &EmitRequest {
