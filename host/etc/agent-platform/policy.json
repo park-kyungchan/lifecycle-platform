@@ -17,7 +17,8 @@
       "opus",
       "haiku",
       "gpt-6.1-terra",
-      "claude-opus-5-5-high"
+      "claude-opus-5-5-high",
+      "sonnet"
     ],
     "never": [
       "*-contributor",
@@ -61,6 +62,9 @@
       "/root/.codex-template"
     ],
     "claude/opus": [
+      "/root/.claude"
+    ],
+    "claude/sonnet": [
       "/root/.claude"
     ],
     "claude/reviewer": [
@@ -331,23 +335,6 @@
   },
   "routing": {
     "cross_family": true,
-    "claude_verifiers": {
-      "guarded": [
-        "claude",
-        "opus",
-        "high"
-      ],
-      "large": [
-        "claude",
-        "opus",
-        "high"
-      ],
-      "small": [
-        "claude",
-        "opus",
-        "high"
-      ]
-    },
     "order": [
       [
         "agy",
@@ -362,6 +349,10 @@
         "gemini-helium-high"
       ],
       [
+        "claude",
+        "sonnet"
+      ],
+      [
         "agy",
         "gemini-4-neon-low"
       ],
@@ -374,16 +365,16 @@
         "gemini-4-neon-high"
       ],
       [
+        "claude",
+        "opus"
+      ],
+      [
         "codex",
         "gpt-6.2-sol"
       ],
       [
         "agy",
         "claude-opus-5-5-high"
-      ],
-      [
-        "claude",
-        "opus"
       ]
     ],
     "large_lines": 500,
@@ -400,8 +391,8 @@
             "gemini-helium-medium"
           ],
           "verifier": [
-            "claude",
-            "opus"
+            "agy",
+            "gemini-4-neon-high"
           ]
         },
         "large": {
@@ -410,184 +401,8 @@
             "gemini-helium-high"
           ],
           "verifier": [
-            "claude",
-            "opus"
-          ]
-        }
-      },
-      "schema": {
-        "small": {
-          "implementer": [
             "agy",
-            "gemini-helium-medium"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        },
-        "large": {
-          "implementer": [
-            "agy",
-            "gemini-helium-high"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        }
-      },
-      "instructions": {
-        "small": {
-          "implementer": [
-            "agy",
-            "gemini-helium-medium"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        },
-        "large": {
-          "implementer": [
-            "agy",
-            "gemini-helium-high"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        }
-      },
-      "removal": {
-        "small": {
-          "implementer": [
-            "agy",
-            "gemini-helium-low"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        },
-        "large": {
-          "implementer": [
-            "agy",
-            "gemini-helium-medium"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        }
-      },
-      "config": {
-        "small": {
-          "implementer": [
-            "agy",
-            "gemini-helium-low"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        },
-        "large": {
-          "implementer": [
-            "agy",
-            "gemini-helium-medium"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        }
-      },
-      "import": {
-        "small": {
-          "implementer": [
-            "agy",
-            "gemini-helium-low"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        },
-        "large": {
-          "implementer": [
-            "agy",
-            "gemini-helium-medium"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        }
-      },
-      "typescript": {
-        "small": {
-          "implementer": [
-            "agy",
-            "gemini-helium-medium"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        },
-        "large": {
-          "implementer": [
-            "agy",
-            "gemini-helium-high"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        }
-      },
-      "script": {
-        "small": {
-          "implementer": [
-            "agy",
-            "gemini-helium-low"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        },
-        "large": {
-          "implementer": [
-            "agy",
-            "gemini-helium-medium"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        }
-      },
-      "python": {
-        "small": {
-          "implementer": [
-            "agy",
-            "gemini-helium-medium"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
-          ]
-        },
-        "large": {
-          "implementer": [
-            "agy",
-            "gemini-helium-high"
-          ],
-          "verifier": [
-            "claude",
-            "opus"
+            "gemini-4-neon-high"
           ]
         }
       }

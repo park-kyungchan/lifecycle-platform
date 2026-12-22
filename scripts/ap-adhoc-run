@@ -4,7 +4,7 @@
 Enforces (Opus S6 Phase-0 spec, Carbon FK-Skill MF-01/MF-02, Wave 7 cross-family fallback,
 Wave 11 Stage 1 provenance binding & immutable canonical family gating):
 1. stdin=DEVNULL for agy runs (prevents ont fn stdin hangs); prompt passed via file/stdin for claude & codex.
-2. timeout -k 15 <cap> with a protected hard ceiling (default 300s, max 900s; timeout/kill counts as failure).
+2. timeout -k 15 <cap> with a protected hard ceiling (default 300s, max 1800s; timeout/kill counts as failure).
 3. Atomic JSON sidecar written strictly to /var/lib/agent-platform/runs/adhoc/<trace_id>.run.json
    (refuses any --runs-dir inside /root/workspace/work/).
 4. Strips ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, AP_FK_SESSION, and AP_FK_ROLE unconditionally
@@ -24,6 +24,9 @@ Wave 11 Stage 1 provenance binding & immutable canonical family gating):
      Tier 3: agy (claude-opus-5-5-high, account a, policy-allowed, no Anthropic API key)
      Tier 4: agy (agy-pick, evaluated strictly by resolved model family)
    Explicit `--runtime claude|codex|agy` never silently switches runtimes.
+8. Token counts of codex and claude runs are read from the CLI's own JSON output, as agy's are.
+9. A third external review of one design is refused unless the call names a Lead decision (--lead-decision).
+   The design is keyed by its --target-artifact path without the revision suffix, never by --role.
 """
 from __future__ import annotations
 
@@ -58,7 +61,10 @@ DEFAULT_AGY_OPUS_HOME = "/root/.agy-accounts/a"
 DEFAULT_AGY_OPUS_ACCOUNT = ".agy-accounts/a"
 DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 DEFAULT_TIMEOUT_SECONDS = 300
-MAX_TIMEOUT_SECONDS = 900
+MAX_TIMEOUT_SECONDS = 1800
+MAX_DESIGN_REVIEWS = 2
+REVISION_SUFFIX_RE = re.compile(r"(?:[-_.](?:r|v|rev|round)\d+[a-z]?)+$", re.I)
+LEAD_DECISION_RE = re.compile(r"act-[A-Za-z0-9._-]{1,116}")
 KILL_GRACE_SECONDS = 15
 # Linux MAX_ARG_STRLEN is 128 KiB per argv element; stay safely below it.
 MAX_AGY_PROMPT_BYTES = 120 * 1024
@@ -97,14 +103,16 @@ HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 VALID_LANES = ("execution_order", "design_intake", "side_artifact", "preference", "stop")
 VALID_MODEL_FAMILIES = ("anthropic", "google", "openai")
 VALID_RUNTIMES = ("agy", "claude", "codex")
+CLAUDE_PICK_TASKS = ("review", "lookup", "check", "design", "arch")
 READ_ONLY_TASKS = ("review", "design", "check", "lookup", "arch")
 
-# Derived strictly from the 17 canonical model identifiers in /etc/agent-platform/policy.json.
+# Derived strictly from the canonical model identifiers in /etc/agent-platform/policy.json.
 # Canonical production identifiers ALWAYS take precedence and cannot be relabelled.
 CANONICAL_MODEL_FAMILIES: dict[str, str] = {
     # Anthropic (native Claude CLI aliases + AGY-hosted review model)
     "opus": "anthropic",
     "haiku": "anthropic",
+    "sonnet": "anthropic",
     "claude-opus-5-5-high": "anthropic",
     # Google (AGY / Gemini)
     "gemini-4-neon-low": "google",
@@ -365,6 +373,28 @@ def run_design_strict_gate(
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def design_review_key(target: Path) -> str:
+    """One key for every revision of a design: its resolved path without the revision suffix."""
+    p = target.resolve(strict=False)
+    return str(p.with_name(REVISION_SUFFIX_RE.sub("", p.stem) + p.suffix))
+
+
+def count_design_reviews(key: str, runs_dirs: set[Path]) -> int:
+    """The completed reviews of one design that the sidecars record."""
+    count = 0
+    for runs_dir in runs_dirs:
+        for sidecar in runs_dir.glob("*.run.json"):
+            obj = _load_policy_dict(sidecar)
+            if (
+                obj.get("design_key") == key
+                and obj.get("task_class") == "review"
+                and obj.get("exit_code") == 0
+                and obj.get("dry_run") is False
+            ):
+                count += 1
+    return count
 
 
 def _norm_account_path(raw: str) -> str:
@@ -1097,6 +1127,50 @@ def _extract_claude_result_envelope(text: str) -> tuple[dict[str, int | None], s
     return tokens, native_session, found_usage
 
 
+def _unwrap_claude_result(out_path: Path) -> tuple[dict[str, int | None], str | None, bool, bool]:
+    """Replace the CLI's JSON result envelope in out_path by its result text.
+
+    Returns (tokens, native_session, has_usage, is_error); any other output stays as it is.
+    """
+    try:
+        raw = out_path.read_text(encoding="utf-8")
+        obj = json.loads(raw, parse_constant=_reject_json_constant)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return _empty_tokens(), None, False, False
+    tokens, native_session, has_usage = _extract_claude_result_envelope(raw)
+    if not isinstance(obj, dict) or obj.get("type") != "result":
+        return tokens, native_session, has_usage, False
+    text = obj.get("result")
+    write_atomic_bytes(out_path, (text if isinstance(text, str) else "").encode("utf-8"))
+    return tokens, native_session, has_usage, obj.get("is_error") is True
+
+
+def _extract_codex_events(stdout: str) -> tuple[dict[str, int | None], str | None, bool, list[str]]:
+    """Read `codex exec --json` events: (tokens, thread id, has_usage, error messages)."""
+    tokens = _empty_tokens()
+    native_session: str | None = None
+    has_usage = False
+    errors: list[str] = []
+    for line in stdout.splitlines():
+        try:
+            obj = json.loads(line, parse_constant=_reject_json_constant)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        kind = obj.get("type")
+        if kind == "thread.started":
+            native_session = _validated_session_id(obj.get("thread_id"))
+        elif kind == "turn.completed" and isinstance(obj.get("usage"), dict):
+            has_usage = True
+            _merge_tokens(tokens, _extract_usage_fields(obj["usage"]))
+        elif kind in ("error", "turn.failed"):
+            err = obj.get("error") if isinstance(obj.get("error"), dict) else obj
+            if isinstance(err.get("message"), str):
+                errors.append(err["message"])
+    return tokens, native_session, has_usage, errors
+
+
 def _extract_codex_diag_metadata(
     diag: str,
     prompt_text: str = "",
@@ -1351,7 +1425,11 @@ def _pick_agy(args: argparse.Namespace, task: str, *, include_account: bool) -> 
 
 def _pick_claude(args: argparse.Namespace, task: str) -> tuple[int, dict]:
     claude_pick = os.environ.get("AP_ADHOC_CLAUDE_PICK", DEFAULT_CLAUDE_PICK)
-    cmd = ["python3", "-I", claude_pick, "--task", task]
+    # claude-pick knows five task classes and is review-only unless told otherwise.
+    pick_task = task if task in CLAUDE_PICK_TASKS else "check"
+    cmd = ["python3", "-I", claude_pick, "--task", pick_task]
+    if pick_task != "review":
+        cmd.append("--allow-non-review")
     if args.effort:
         cmd += ["--effort", args.effort]
     if args.floor is not None:
@@ -1363,6 +1441,10 @@ def _pick_claude(args: argparse.Namespace, task: str) -> tuple[int, dict]:
 
 def _agy_size_error_code(args: argparse.Namespace) -> str:
     return "context_size_exceeded"
+
+
+def _size_detail(prompt_len: int) -> str:
+    return f"prompt is {prompt_len} bytes; limit {MAX_AGY_PROMPT_BYTES} bytes (MAX_ARG_STRLEN guard)"
 
 
 def check_candidate_eligible(
@@ -1381,7 +1463,7 @@ def check_candidate_eligible(
     home = str(route.get("home") or "").strip()
     if not model or not home:
         return False, f"{runtime}_incomplete_route", 2
-    if runtime in ("claude", "codex") and args.task != "review":
+    if runtime == "codex" and args.task != "review":
         return False, f"{runtime}_review_only", 2
     if runtime == "agy" and _is_opus_model(model) and args.task != "review":
         return False, "opus_review_only", 2
@@ -1448,7 +1530,8 @@ def resolve_candidates(
         )
         if not ok:
             code = "model_not_allowed" if why == "model_denied_by_never" else (why or "agy_ineligible")
-            refuse(code, f"runtime=agy reason={why}", exit_code=ec)
+            size = f" {_size_detail(agy_prompt_len or prompt_len)}" if why == "context_size_exceeded" else ""
+            refuse(code, f"runtime=agy reason={why}{size}", exit_code=ec)
         return [("agy", route)], skipped, initial_fallback
 
     if args.runtime == "codex":
@@ -1465,8 +1548,6 @@ def resolve_candidates(
         return [("codex", route)], skipped, initial_fallback
 
     if args.runtime == "claude":
-        if args.task != "review":
-            refuse("claude_review_only", f"task={args.task} requires task=review", exit_code=2)
         rc, info = _pick_claude(args, args.task)
         if rc == -1:
             refuse("picker_failed", "claude-pick execution error or timeout", exit_code=2)
@@ -1571,7 +1652,7 @@ def resolve_candidates(
 
     if not candidates:
         if any(s.endswith(":context_size_exceeded") for s in skipped):
-            refuse("context_size_exceeded", f"agy prompt exceeds {MAX_AGY_PROMPT_BYTES} bytes; skipped={skipped}", exit_code=2)
+            refuse("context_size_exceeded", f"{_size_detail(agy_prompt_len or prompt_len)}; skipped={skipped}", exit_code=2)
         code = "no_cross_family_reviewer" if effective_author_family is not None else "no_runnable_candidate"
         refuse(code, f"author_family={effective_author_family} skipped={skipped}", exit_code=3)
 
@@ -1695,22 +1776,25 @@ def run_attempt(
         if args.cwd:
             cmd += ["-C", args.cwd]
         cmd += [
+            "--json",
             "--ephemeral",
             "--skip-git-repo-check",
             "-o",
             str(out_path),
             "-",
         ]
-        with open(prompt_path, "rb") as in_fh, open(log_path, "ab") as log_fh, tempfile.TemporaryFile() as err_fh:
+        with open(prompt_path, "rb") as in_fh, open(log_path, "ab") as log_fh, tempfile.TemporaryFile() as ev_fh, tempfile.TemporaryFile() as err_fh:
             log_fh.write(f"=== attempt runtime=codex model={model} ===\n".encode("utf-8"))
             log_fh.flush()
-            cp = subprocess.run(cmd, stdin=in_fh, stdout=log_fh, stderr=err_fh, env=env)
+            cp = subprocess.run(cmd, stdin=in_fh, stdout=ev_fh, stderr=err_fh, env=env)
+            ev_fh.seek(0)
+            ev_bytes = ev_fh.read()
             err_fh.seek(0)
             err_bytes = err_fh.read()
-            if err_bytes:
-                log_fh.write(err_bytes)
-                log_fh.flush()
-            codex_diag = err_bytes.decode("utf-8", errors="replace")
+            log_fh.write(ev_bytes + err_bytes)
+            log_fh.flush()
+            codex_events = _extract_codex_events(ev_bytes.decode("utf-8", errors="replace"))
+            codex_diag = "\n".join([err_bytes.decode("utf-8", errors="replace"), *codex_events[3]])
     else:
         claude_bin = os.environ.get("AP_ADHOC_CLAUDE_BIN", DEFAULT_CLAUDE_BIN)
         env["CLAUDE_CONFIG_DIR"] = home
@@ -1731,11 +1815,17 @@ def run_attempt(
             "plan",
             "--allowedTools",
             "Read,Glob,Grep",
+            "--output-format",
+            "json",
         ]
         with open(prompt_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
             log_fh.write(f"=== attempt runtime=claude model={model} ===\n".encode("utf-8"))
             log_fh.flush()
             cp = subprocess.run(cmd, stdin=in_fh, stdout=out_fh, stderr=log_fh, env=env)
+
+    claude_tokens, claude_session, claude_measured, claude_error = _empty_tokens(), None, False, False
+    if runtime == "claude" and out_path.is_file():
+        claude_tokens, claude_session, claude_measured, claude_error = _unwrap_claude_result(out_path)
 
     attempt_duration_seconds = int(round(time.monotonic() - attempt_t0))
     exit_code = cp.returncode
@@ -1803,12 +1893,8 @@ def run_attempt(
             token_telemetry_status = "unsupported_by_cli"
             validate_format = "text"
     elif runtime == "claude":
-        # Claude is invoked in plain text mode (-p without --output-format json),
-        # so out_path contains model text rather than a CLI JSON envelope. Never parse
-        # arbitrary JSON out of model text as telemetry; native transcripts backfill tokens.
-        tokens = _empty_tokens()
-        native_session = None
-        token_telemetry_status = "unsupported_by_cli"
+        tokens, native_session = claude_tokens, claude_session
+        token_telemetry_status = _token_status(tokens, unsupported=not claude_measured)
     else:
         assistant_text = ""
         if out_path.is_file() and output_bytes > 0:
@@ -1816,9 +1902,12 @@ def run_attempt(
                 assistant_text = out_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 assistant_text = ""
-        tokens, native_session, found_usage = _extract_codex_diag_metadata(
-            diag, prompt_text, assistant_text
-        )
+        tokens, native_session, found_usage, _ = codex_events
+        if not found_usage:
+            # A CLI that printed no usage event may still print the footer on stderr.
+            tokens, native_session, found_usage = _extract_codex_diag_metadata(
+                diag, prompt_text, assistant_text
+            )
         token_telemetry_status = _token_status(tokens, unsupported=not found_usage)
 
     # Deterministic failure precedence:
@@ -1837,7 +1926,7 @@ def run_attempt(
                 f"=== output_invalid runtime={runtime} format={validate_format} reason=permission_auto_denied bytes={output_bytes} ===\n".encode("utf-8")
             )
     elif exit_code == 0:
-        invalid_reason = validate_attempt_output(runtime, validate_format, out_path, output_bytes, diag, prompt_text)
+        invalid_reason = "claude_result_error" if claude_error else validate_attempt_output(runtime, validate_format, out_path, output_bytes, diag, prompt_text)
         if invalid_reason is not None:
             exit_code = 1
             failure_reason = invalid_reason
@@ -1881,6 +1970,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--author-family", choices=VALID_MODEL_FAMILIES, default=None, help="Stage 1 author model family to exclude for independent cross-family review.")
     p.add_argument("--author-sidecar", default=None, help="Path to verified Stage 1 design ap-adhoc-run sidecar JSON.")
     p.add_argument("--target-artifact", default=None, help="Path to the artifact under review; required with --author-sidecar.")
+    p.add_argument("--lead-decision", default=None, help=f"Store key of the Lead decision that admits a review of a design already reviewed {MAX_DESIGN_REVIEWS} times.")
     p.add_argument("--prompt-file", required=True, help="Path to UTF-8 prompt file.")
     p.add_argument("--context-file", action="append", default=[], help="Optional UTF-8 context file assembled into prompt (repeatable).")
     p.add_argument("--check-design-strict", action="store_true", help="Run `ap intent check-design --strict` on --target-artifact before LLM execution.")
@@ -1956,6 +2046,29 @@ def main(argv: list[str] | None = None) -> int:
     effective_author_family, author_sidecar_ref, author_provenance, target_artifact_sha256, target_bytes = (
         resolve_author_family(args, policy_path, policy_families)
     )
+
+    if args.lead_decision is not None and not LEAD_DECISION_RE.fullmatch(args.lead_decision):
+        refuse("invalid_lead_decision", args.lead_decision, exit_code=2)
+    design_key: str | None = None
+    if (
+        args.task == "review"
+        and args.target_artifact
+        and (
+            author_provenance == "verified_sidecar"
+            or _is_design_markdown(Path(args.target_artifact), target_bytes=target_bytes)
+        )
+    ):
+        design_key = design_review_key(Path(args.target_artifact))
+        runs_dirs = {runs_dir.resolve()}
+        if is_production_policy(policy_path):
+            runs_dirs.add(Path(DEFAULT_RUNS_DIR).resolve())
+        done = count_design_reviews(design_key, runs_dirs)
+        if done >= MAX_DESIGN_REVIEWS and args.lead_decision is None:
+            refuse(
+                "design_review_limit",
+                f"{done} reviews of {design_key} recorded; another needs --lead-decision <key>",
+                exit_code=2,
+            )
 
     # 0-token pre-LLM strict design gate (explicit flag or auto-enabled for design reviews).
     should_check_design = bool(args.check_design_strict) or (
@@ -2091,7 +2204,7 @@ def main(argv: list[str] | None = None) -> int:
                     if idx + 1 < len(candidates):
                         _append_bounded(fallback_transitions, "agy_prompt_too_large")
                         continue
-                    refuse(_agy_size_error_code(args), f"{len(agy_prompt_bytes)} bytes > {MAX_AGY_PROMPT_BYTES} (MAX_ARG_STRLEN guard)", exit_code=2)
+                    refuse(_agy_size_error_code(args), _size_detail(len(agy_prompt_bytes)), exit_code=2)
                 if cand_rt == "codex":
                     q_ok, q_why = check_codex_5h_quota(cand_home, args, policy_path)
                     if not q_ok:
@@ -2227,6 +2340,8 @@ def main(argv: list[str] | None = None) -> int:
             "author_provenance": author_provenance,
             "author_sidecar": author_sidecar_ref,
             "target_artifact_sha256": target_artifact_sha256,
+            "design_key": design_key,
+            "lead_decision": args.lead_decision,
             "candidates_skipped": skipped,
             "fallback_reason": fallback_reason,
         }

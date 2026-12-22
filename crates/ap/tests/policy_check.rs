@@ -1090,7 +1090,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         lead,
         [pair("agy", "gemini-helium-high"), pair("claude", "opus")]
     );
-    // Multi-provider allowed models (codex, agy, claude sonnet/opus/haiku), no *-xhigh, no fable.
+    // Multi-provider allowed models (codex, agy, claude opus, sonnet and haiku), no *-xhigh, no fable.
+    // sonnet is allowed as an author (owner request act-rq-fcf665dd20cfd524336728041aff2f8b).
     // opus is allowed as the cross-family top-tier verifier/reviewer of agy work (user's word, 2026-12-08).
     let allowed = p["models"]["allowed"]
         .as_array()
@@ -1102,6 +1103,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "gemini-helium-medium",
         "gemini-helium-high",
         "opus",
+        "sonnet",
         "haiku",
     ] {
         assert!(
@@ -1113,7 +1115,6 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         let m = model.as_str().expect("model name is a string");
         assert!(
             m != "fable"
-                && m != "sonnet"
                 && (!m.starts_with("claude") || m == "claude-opus-5-5-high")
                 && !m.ends_with("-xhigh"),
             "models.allowed holds disallowed model {m}"
@@ -1149,11 +1150,12 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     );
     // claude/opus is admitted for the implementer, fixer and writer roles too: this lifts the earlier
     // guard "opus for review only" by the user's word that stages run mainly on Claude.
-    assert!(
-        accounts.get("claude/sonnet").is_none(),
-        "accounts.claude/sonnet is removed"
-    );
-    for key in ["claude/opus", "claude/haiku", "claude/reviewer"] {
+    for key in [
+        "claude/opus",
+        "claude/sonnet",
+        "claude/haiku",
+        "claude/reviewer",
+    ] {
         assert_eq!(
             accounts.get(key),
             Some(&json!(["/root/.claude"])),
@@ -1179,47 +1181,22 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ["agy", "gemini-helium-low"],
             ["agy", "gemini-helium-medium"],
             ["agy", "gemini-helium-high"],
+            ["claude", "sonnet"],
             ["agy", "gemini-4-neon-low"],
             ["agy", "gemini-4-neon-medium"],
             ["agy", "gemini-4-neon-high"],
+            ["claude", "opus"],
             ["codex", "gpt-6.2-sol"],
-            ["agy", "claude-opus-5-5-high"],
-            ["claude", "opus"]
+            ["agy", "claude-opus-5-5-high"]
         ])
     );
-    let map = p["routing"]["map"]
-        .as_object()
-        .expect("routing.map is an object");
-    assert!(!map.is_empty(), "routing.map is empty");
-    assert!(
-        map.contains_key("default"),
-        "routing.map has no default: {map:?}"
+    // One row for every kind (owner requests act-rq-fcf665dd20cfd524336728041aff2f8b,
+    // act-rq-f1305108e1642520c6bf006d1dbf5d23): the verifier is another family than each author the row admits.
+    let tier = |implementer: &str| json!({"implementer": ["agy", implementer], "verifier": ["agy", "gemini-4-neon-high"]});
+    assert_eq!(
+        p["routing"]["map"],
+        json!({"default": {"small": tier("gemini-helium-medium"), "large": tier("gemini-helium-high")}})
     );
-    let mut tiers = 0;
-    for (kind, row) in map {
-        for size in ["small", "large"] {
-            for role in ["implementer", "verifier"] {
-                let tier = &row[size][role];
-                // AGY-first routing (owner requests act-rq-74a3227f5cf2b0bee7e56753532ae12f,
-                // act-rq-a2f181b69f94c6855525e42f4b7c59ac): implementers run on AGY helium; verifiers stay claude/opus.
-                let lowest = match (kind.as_str(), size, role) {
-                    (_, _, "verifier") => json!(["claude", "opus"]),
-                    ("removal" | "config" | "import" | "script", "small", "implementer") => {
-                        json!(["agy", "gemini-helium-low"])
-                    }
-                    ("removal" | "config" | "import" | "script", "large", "implementer") => {
-                        json!(["agy", "gemini-helium-medium"])
-                    }
-                    (_, "small", "implementer") => json!(["agy", "gemini-helium-medium"]),
-                    (_, "large", "implementer") => json!(["agy", "gemini-helium-high"]),
-                    _ => json!(["claude", "opus"]),
-                };
-                assert_eq!(tier, &lowest, "routing.map.{kind}.{size}.{role} is {tier}");
-                tiers += 1;
-            }
-        }
-    }
-    assert_eq!(tiers, 4 * map.len(), "tiers visited of {} kinds", map.len());
     // Page looks judge agy-written pages: they default to claude/opus (effort high), cross-family top tier.
     assert_eq!(p["reviews"]["runtime"], json!("claude"));
     assert_eq!(p["reviews"]["model"], json!("opus"));
@@ -1271,27 +1248,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             && models.contains(&json!("gemini-4-carbon-high")),
         "reviews.models lacks expected models: {models:?}"
     );
-    // The verifier of a Claude-authored unit (`specs/ap/routing.md` R15): claude opus at effort high for a guarded,
-    // a large or a small unit (owner request act-rq-ffbbfe514d36e92f76533af66d847a12); each pair is of the order.
-    assert_eq!(
-        p["routing"]["claude_verifiers"],
-        json!({"guarded": ["claude", "opus", "high"],
-            "large": ["claude", "opus", "high"],
-            "small": ["claude", "opus", "high"]})
-    );
+    assert!(p["routing"].get("claude_verifiers").is_none());
     let r = ap::unit::routing::routing(&p).unwrap().unwrap();
-    let cv = r
-        .claude_verifiers
-        .as_ref()
-        .expect("claude_verifiers is read");
-    assert_eq!(
-        (&r.order[cv.guarded.verifier], cv.guarded.effort.as_str()),
-        (&("claude".to_owned(), "opus".to_owned()), "high")
-    );
-    assert_eq!(
-        (&r.order[cv.small.verifier], cv.small.effort.as_str()),
-        (&("claude".to_owned(), "opus".to_owned()), "high")
-    );
     // A large unit with an agy/gemini-helium-high implementer and a claude/opus verifier, both at effort high, is accepted.
     let large = json!({"kind": "rust", "estimate_lines": 900, "write_set": ["src/list/**"],
         "implementer": {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"},
@@ -2782,4 +2740,37 @@ fn policy_check_validates_availability_class_staleness_slo_and_owing_use() {
         "{}",
         failure.detail
     );
+}
+
+// spec: specs/ap/routing.md#R17
+#[test]
+fn r17_every_author_the_map_admits_has_a_verifier_of_another_family() {
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let repo: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(check(&Fake::json(&repo), None).unwrap()["status"], "ok");
+    // The floors the policy held before: claude/opus was the one verifier a Claude-authored unit could name.
+    let mut before = repo.clone();
+    let floor = json!(["claude", "opus", "high"]);
+    before["routing"]["claude_verifiers"] =
+        json!({"guarded": floor, "large": floor, "small": floor});
+    let Refusal { reader, failure } = check(&Fake::json(&before), None).unwrap_err();
+    assert_eq!((reader, failure.code), (Some("routing"), "policy_invalid"));
+    assert_eq!(
+        failure.detail,
+        json!(
+            "routing: a small unit of kind default on src/a.rs written by claude/sonnet at effort low has no admissible verifier of another family"
+        )
+    );
+    // Without a model of another family in the lists, no verifier is left for a Google author.
+    let mut alone = repo.clone();
+    alone["routing"]["order"] =
+        json!([["agy", "gemini-helium-high"], ["agy", "gemini-4-neon-high"]]);
+    alone["routing"]["map"]["default"] = json!({
+        "small": {"implementer": ["agy", "gemini-helium-high"], "verifier": ["agy", "gemini-4-neon-high"]},
+        "large": {"implementer": ["agy", "gemini-helium-high"], "verifier": ["agy", "gemini-4-neon-high"]}});
+    let Refusal { reader, .. } = check(&Fake::json(&alone), None).unwrap_err();
+    assert_eq!(reader, Some("routing"));
+    // Without `cross_family` the test does not apply.
+    alone["routing"]["cross_family"] = json!(false);
+    assert_eq!(check(&Fake::json(&alone), None).unwrap()["status"], "ok");
 }

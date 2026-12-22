@@ -517,6 +517,55 @@ pub fn family(r: &Routing, u: &Value, _admit: impl FnOnce(&str) -> bool) -> Resu
     Ok(())
 }
 
+/// The satisfiability test of R17 over the member alone: with `cross_family`, every author tier the map admits, at
+/// every admitted effort, has at least one admitted verifier that [`judge`] accepts. `admit` answers whether the
+/// policy's model lists admit a model. The first author without a verifier, as the text of the refusal, or None.
+pub fn unreviewable(r: &Routing, admit: impl Fn(&str) -> bool) -> Option<String> {
+    if !r.cross_family {
+        return None;
+    }
+    let efforts: Vec<&str> = match &r.implementer_efforts {
+        Some(list) => list.iter().map(String::as_str).collect(),
+        None => EFFORT_WORDS[..3].to_vec(),
+    };
+    let order: Vec<&Pair> = r.order.iter().filter(|p| admit(&p.1)).collect();
+    let live = BTreeSet::new();
+    let tier = |p: &Pair, effort: &str| json!({"runtime": p.0, "model": p.1, "effort": effort});
+    for (kind, row) in &r.map {
+        for (size, lines, lowest) in [("small", 0, row.small), ("large", r.large_lines, row.large)]
+        {
+            // An engine path makes a unit guarded (R15); the other path is one no list guards.
+            for path in ["src/a.rs", "engine/**"] {
+                for author in &order {
+                    let at = r.order.iter().position(|p| p == *author);
+                    if at < Some(lowest.implementer) {
+                        continue;
+                    }
+                    for effort_word in &efforts {
+                        let mut u = json!({"kind": kind, "estimate_lines": lines,
+                            "write_set": [path], "implementer": tier(author, effort_word)});
+                        if effort(r, &u).is_err() || family(r, &u, |_| false).is_err() {
+                            continue;
+                        }
+                        // A verifier's effort is tested by a floor alone, which the highest word meets.
+                        let judged = order.iter().any(|v| {
+                            u["verifier"] = tier(v, "max");
+                            judge(r, &live, &u).is_ok()
+                        });
+                        if !judged {
+                            return Some(format!(
+                                "routing: a {size} unit of kind {kind} on {path} written by {}/{} at effort {effort_word} has no admissible verifier of another family",
+                                author.0, author.1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Same-family admission override is disabled under fail-closed `routing.cross_family == true`
 /// (`specs/ap/routing.md` R5, `specs/ap/policy.md` R22): never admits same-family via `others_short`.
 pub fn admitted(

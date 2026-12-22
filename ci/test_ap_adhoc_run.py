@@ -49,6 +49,8 @@ ADDITIVE_SIDECAR_KEYS = frozenset({
     "tokens",
     "token_telemetry_status",
     "attempts",
+    "design_key",
+    "lead_decision",
 })
 
 FAKE_AGY_PICK = """#!/usr/bin/env python3
@@ -93,6 +95,35 @@ if capture:
 out_path = sys.argv[sys.argv.index("-o") + 1]
 with open(out_path, "w", encoding="utf-8") as fh:
     fh.write("spy codex ok\\n")
+"""
+
+
+SPY_JSON_CODEX_BIN = """#!/usr/bin/env python3
+import json, sys
+assert "--json" in sys.argv
+sys.stdin.read()
+with open(sys.argv[sys.argv.index("-o") + 1], "w", encoding="utf-8") as fh:
+    fh.write("codex answer\\n")
+print(json.dumps({"type": "thread.started", "thread_id": "0199a1b2-1111-2222-3333-444455556666"}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 120, "cached_input_tokens": 20, "output_tokens": 7}}))
+"""
+
+SPY_CLAUDE_BIN = """#!/usr/bin/env python3
+import json, os, sys
+assert sys.argv[sys.argv.index("--output-format") + 1] == "json"
+sys.stdin.read()
+failed = os.environ.get("CLAUDE_FAILS") == "1"
+print(json.dumps({"type": "result", "is_error": failed, "result": "claude answer",
+                  "session_id": "0199a1b2-aaaa-bbbb-cccc-444455556666",
+                  "usage": {"input_tokens": 31, "output_tokens": 9, "cache_read_input_tokens": 5}}))
+"""
+
+FAKE_CLAUDE_PICK = """#!/usr/bin/env python3
+import json, os, sys
+if sys.argv[sys.argv.index("--task") + 1] != "review":
+    assert "--allow-non-review" in sys.argv
+print(json.dumps({"status": "ok", "account": ".claude", "home": os.environ["FAKE_HOME"],
+                  "model": "opus", "effort": "high"}))
 """
 
 
@@ -186,6 +217,71 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+    def _claude_env(self, **extra: str) -> dict[str, str]:
+        for name, body in (("claude", SPY_CLAUDE_BIN), ("claude-pick", FAKE_CLAUDE_PICK)):
+            (self.t / name).write_text(body, encoding="utf-8")
+            (self.t / name).chmod(0o755)
+        return self._env(AP_ADHOC_CLAUDE_BIN=str(self.t / "claude"),
+                         AP_ADHOC_CLAUDE_PICK=str(self.t / "claude-pick"), **extra)
+
+    def _call(self, trace: str, runtime: str, task: str, *extra: str, env=None):
+        prompt = self.t / "call.md"
+        if not prompt.exists():
+            prompt.write_text("Answer.\n", encoding="utf-8")
+        return self._run("--trace-id", trace, "--runtime", runtime, "--task", task,
+                         "--prompt-file", str(prompt), "--out", str(self.out),
+                         "--runs-dir", str(self.runs), *extra, env=env)
+
+    def test_codex_and_claude_runs_record_their_tokens(self) -> None:
+        self.spy_codex.write_text(SPY_JSON_CODEX_BIN, encoding="utf-8")
+        r = self._call("tok-codex", "codex", "review")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertEqual((side["tokens"]["input"], side["tokens"]["output"]), (120, 7))
+        self.assertEqual(side["token_telemetry_status"], "measured")
+
+        r = self._call("tok-claude", "claude", "bounded", env=self._claude_env())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        side = json.loads(r.stdout)
+        self.assertEqual((side["tokens"]["input"], side["tokens"]["output"]), (31, 9))
+        self.assertEqual(side["token_telemetry_status"], "measured")
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "claude answer")
+
+        r = self._call("tok-claude-err", "claude", "review", env=self._claude_env(CLAUDE_FAILS="1"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["failure_reason"], "claude_result_error")
+
+    def test_time_limit_reaches_1800_seconds(self) -> None:
+        r = self._call("t-1800", "agy", "bounded", "--timeout", "1800", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_size_refusal_names_the_limit_and_the_prompt_size(self) -> None:
+        (self.t / "call.md").write_bytes(b"x" * (121 * 1024))
+        size = len(self.mod.apply_agy_no_tools_preamble("x" * (121 * 1024)).encode("utf-8"))
+        r = self._call("big", "agy", "bounded", "--dry-run")
+        detail = json.loads(r.stderr)["detail"]
+        self.assertIn(f"prompt is {size} bytes", detail)
+        self.assertIn(f"limit {self.mod.MAX_AGY_PROMPT_BYTES} bytes", detail)
+
+    def test_third_review_of_one_design_needs_a_lead_decision(self) -> None:
+        def review(trace: str, name: str, *extra: str):
+            target = self.t / name
+            target.write_text(f"## Ontology\n\n{name}\n", encoding="utf-8")
+            return self._call(trace, "agy", "review", "--target-artifact", str(target),
+                              "--role", trace, *extra,
+                              env=self._env(AP_ADHOC_AP_BIN="/bin/true"))
+
+        for trace, name in (("d1", "design-x-r1.md"), ("d2", "design-x-r2.md")):
+            r = review(trace, name)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        r = review("d3", "design-x-r3b.md")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(json.loads(r.stderr)["code"], "design_review_limit")
+        self.assertEqual(review("d4", "design-y.md").returncode, 0)
+        r = review("d5", "design-x-r3.md", "--lead-decision", "act-synthetic-1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["lead_decision"], "act-synthetic-1")
 
     # spec: specs/ap/rsi.md#R5
     def test_single_source_preamble_matches_rsi_spec_verbatim(self) -> None:
