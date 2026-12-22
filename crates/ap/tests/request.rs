@@ -3851,25 +3851,98 @@ fn r30_antigravity_unwraps_user_request_envelope_in_preinvocation_and_stop() {
 }
 
 // spec: specs/ap/request.md#R32
+// spec: specs/ap/request.md#R28
 // spec: specs/ap/request.md#R23
 #[test]
 fn r32_agent_started_session_records_and_sets_aside_without_hiding_errors() {
-    // 1. Claude Code UserPromptSubmit with AP_REQUEST_STARTED_BY records the prompt with that fact
-    // and sets it aside immediately, printing nothing and leaving zero unrouted requests.
-    let mut f = holding(&[typed(T, "Review PR diff")]);
+    let headless = |t: &str, words: &str| {
+        json!({"type": "user", "timestamp": t, "sessionId": "sess-1",
+            "message": {"role": "user", "content": words}})
+    };
+
+    // 1. Claude Code UserPromptSubmit with AP_REQUEST_STARTED_BY on a headless line (no `origin`)
+    // records the prompt with that fact and sets it aside immediately; Stop leaves it aside.
+    let mut f = holding(&[headless(T, "Review PR diff")]);
     f.env
         .push(("AP_REQUEST_STARTED_BY".into(), "claude-print".into()));
     assert_eq!(hook(&mut f, None, &submitted("Review PR diff")), None);
     let r = f.request("rq3");
     assert_eq!(r["words"], "Review PR diff");
-    assert_eq!(r["words_verified"], true);
+    assert_eq!(r["words_verified"], false);
     assert_eq!(
         r["reading"],
         "Recorded by the hook of a session started by an agent (claude-print); not a word of the user."
     );
     assert_eq!(r["route"], "aside");
     assert_eq!(r["route_reason"], "session started by agent (claude-print)");
+    let writes_before = f.writes();
     assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
+    assert_eq!(f.writes(), writes_before);
+
+    // 1b. Claude Code interactive session that inherited AP_REQUEST_STARTED_BY: a flushed human
+    // line (`origin.kind == "human"`) overrides the env var and stays visible as verified user words.
+    let mut f_human = holding(&[typed(T, "Owner typed order")]);
+    f_human
+        .env
+        .push(("AP_REQUEST_STARTED_BY".into(), "claude-print".into()));
+    let out = hook(&mut f_human, None, &submitted("Owner typed order")).unwrap();
+    assert!(out.contains("(verified, unrouted) by the hook"), "{out}");
+    let r_human = f_human.request("rq3");
+    assert_eq!(r_human["words_verified"], true);
+    assert_eq!(
+        r_human["reading"],
+        "Recorded by the hook of the CLI; kind and reading are not yet an agent's."
+    );
+    assert_eq!(r_human["route"], "unrouted");
+
+    // 1c. Pre-flush interactive prompt with inherited AP_REQUEST_STARTED_BY: initially set aside
+    // when the transcript is absent, then restored to verified unrouted at Stop once the human line
+    // (`origin.kind == "human"`) appears. A headless line flushing later must NOT restore it.
+    let mut f_restore = F::new();
+    f_restore
+        .env
+        .push(("AP_REQUEST_STARTED_BY".into(), "claude-print".into()));
+    assert_eq!(
+        hook(&mut f_restore, None, &submitted("Pre-flush human order")),
+        None
+    );
+    assert_eq!(f_restore.request("rq3")["route"], "aside");
+    // Flushing a headless line without `origin.kind == "human"` leaves it aside.
+    f_restore
+        .files
+        .insert(hooked(), lines(&[headless(T, "Pre-flush human order")]));
+    assert_eq!(hook(&mut f_restore, None, &stopped("sess-1")), None);
+    assert_eq!(f_restore.request("rq3")["status"], "current");
+    assert_eq!(f_restore.request("rq3")["route"], "aside");
+    // Flushing the actual human line restores it as verified + unrouted and advises on Stop.
+    f_restore.files.insert(
+        hooked(),
+        lines(&[
+            typed(T, "Pre-flush human order"),
+            answer("2026-11-16T03:04:06.000Z"),
+        ]),
+    );
+    let restored_out = hook(&mut f_restore, None, &stopped("sess-1")).unwrap();
+    assert!(
+        restored_out.contains("1 unrouted request(s) of this session: rq4"),
+        "{restored_out}"
+    );
+    assert_eq!(f_restore.request("rq3")["status"], "superseded");
+    let r4 = f_restore.request("rq4");
+    assert_eq!(r4["words"], "Pre-flush human order");
+    assert_eq!(r4["words_verified"], true);
+    assert_eq!(
+        r4["reading"],
+        "Recorded by the hook of the CLI; kind and reading are not yet an agent's."
+    );
+    assert_eq!(r4["route"], "unrouted");
+    // Second Stop is idempotent (zero writes).
+    let writes_after = f_restore.writes();
+    assert_eq!(
+        hook(&mut f_restore, None, &stopped("sess-1")),
+        Some(restored_out)
+    );
+    assert_eq!(f_restore.writes(), writes_after);
 
     // 2. Antigravity PreInvocation with AP_REQUEST_STARTED_BY records, sets aside, returns `{}`,
     // and deduplicates repeated tool-loop invocations with zero extra writes.
@@ -3931,17 +4004,31 @@ fn r32_agent_started_session_records_and_sets_aside_without_hiding_errors() {
 // spec: specs/ap/request.md#R30
 #[test]
 fn r28_r30_stop_folds_repeated_unrouted_hook_texts_into_one_with_count() {
-    // 1. Two identical unrouted hook prompts in the same session fold into one current unrouted
-    // request whose reading records the count, while the duplicate copy is set aside.
-    let mut f = F::new();
-    assert_eq!(
-        hook(&mut f, None, &submitted("continue with vertex")),
-        Some(unverified("rq3"))
+    let t1 = "2026-11-16T03:04:05.000Z";
+    let t2 = "2026-11-16T03:04:07.000Z";
+    let t_ans = "2026-11-16T03:04:10.000Z";
+    let t3 = "2026-11-16T03:04:20.000Z";
+    let t_ans2 = "2026-11-16T03:04:22.000Z";
+
+    // 1. Two identical prompts with no main-thread answer or Stop between them (true resend)
+    // fold into one current unrouted request with a count; another session stays untouched.
+    let mut f = holding(&[typed(t1, "continue with vertex")]);
+    assert!(
+        hook(&mut f, None, &submitted("continue with vertex"))
+            .unwrap()
+            .contains("(verified, unrouted)")
     );
-    f.wall -= std::time::Duration::from_secs(10);
-    assert_eq!(
-        hook(&mut f, None, &submitted("continue with vertex")),
-        Some(unverified("rq4"))
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed(t1, "continue with vertex"),
+            typed(t2, "continue with vertex"),
+        ]),
+    );
+    assert!(
+        hook(&mut f, None, &submitted("continue with vertex"))
+            .unwrap()
+            .contains("(verified, unrouted)")
     );
     // Same text in a different session must never be folded with sess-1.
     let other_sess = with(
@@ -3949,8 +4036,16 @@ fn r28_r30_stop_folds_repeated_unrouted_hook_texts_into_one_with_count() {
         "session_id",
         json!("sess-other"),
     );
-    assert_eq!(hook(&mut f, None, &other_sess), Some(unverified("rq5")));
+    assert!(hook(&mut f, None, &other_sess).is_some());
 
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed(t1, "continue with vertex"),
+            typed(t2, "continue with vertex"),
+            answer(t_ans),
+        ]),
+    );
     let stop_out = hook(&mut f, None, &stopped("sess-1")).unwrap();
     let sj: Value = serde_json::from_str(&stop_out).unwrap();
     let msg = sj["systemMessage"].as_str().unwrap();
@@ -3972,7 +4067,6 @@ fn r28_r30_stop_folds_repeated_unrouted_hook_texts_into_one_with_count() {
         kept["reading"],
         "Recorded by the hook of the CLI; kind and reading are not yet an agent's. (repeated 2 times)"
     );
-    // The redundant copy was set aside pointing to the kept key; the other session was untouched.
     let aside_s1: Vec<_> = f
         .requests()
         .into_iter()
@@ -3995,15 +4089,37 @@ fn r28_r30_stop_folds_repeated_unrouted_hook_texts_into_one_with_count() {
     assert_eq!(hook(&mut f, None, &stopped("sess-1")), Some(stop_out));
     assert_eq!(f.writes(), writes_before);
 
-    // 3. A third identical prompt increments the count to 3 while still keeping one unrouted request.
-    f.wall -= std::time::Duration::from_secs(10);
-    let out3 = hook(&mut f, None, &submitted("continue with vertex")).unwrap();
+    // 3. A third identical prompt AFTER Stop and an answer must NOT fold into the earlier row:
+    // both requests stay visible so the later answer keeps its own said_at.
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed(t1, "continue with vertex"),
+            typed(t2, "continue with vertex"),
+            answer(t_ans),
+            typed(t3, "continue with vertex"),
+        ]),
+    );
     assert!(
-        out3.contains("(unverified, unrouted) by the hook"),
-        "{out3}"
+        hook(&mut f, None, &submitted("continue with vertex"))
+            .unwrap()
+            .contains("(verified, unrouted)")
+    );
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed(t1, "continue with vertex"),
+            typed(t2, "continue with vertex"),
+            answer(t_ans),
+            typed(t3, "continue with vertex"),
+            answer(t_ans2),
+        ]),
     );
     let stop_out_3 = hook(&mut f, None, &stopped("sess-1")).unwrap();
-    assert!(stop_out_3.contains("1 unrouted request(s) of this session"));
+    assert!(
+        stop_out_3.contains("2 unrouted request(s) of this session"),
+        "{stop_out_3}"
+    );
     let current_s1: Vec<_> = f
         .requests()
         .into_iter()
@@ -4011,13 +4127,171 @@ fn r28_r30_stop_folds_repeated_unrouted_hook_texts_into_one_with_count() {
             o["session"] == "sess-1" && o["status"] == "current" && o["route"] == "unrouted"
         })
         .collect();
-    assert_eq!(current_s1.len(), 1);
+    assert_eq!(current_s1.len(), 2, "{current_s1:?}");
+
+    // 4. Separate turns ("yes", Stop, "yes", Stop) with a main-thread answer between them keep
+    // both visible with their distinct said_at timestamps.
+    let mut f_yes = holding(&[typed(t1, "yes")]);
+    assert!(hook(&mut f_yes, None, &submitted("yes")).is_some());
+    f_yes
+        .files
+        .insert(hooked(), lines(&[typed(t1, "yes"), answer(t_ans)]));
+    let s1 = hook(&mut f_yes, None, &stopped("sess-1")).unwrap();
+    assert!(s1.contains("1 unrouted request(s)"), "{s1}");
+    f_yes.files.insert(
+        hooked(),
+        lines(&[typed(t1, "yes"), answer(t_ans), typed(t3, "yes")]),
+    );
+    assert!(hook(&mut f_yes, None, &submitted("yes")).is_some());
+    f_yes.files.insert(
+        hooked(),
+        lines(&[
+            typed(t1, "yes"),
+            answer(t_ans),
+            typed(t3, "yes"),
+            answer(t_ans2),
+        ]),
+    );
+    let s2 = hook(&mut f_yes, None, &stopped("sess-1")).unwrap();
+    assert!(s2.contains("2 unrouted request(s)"), "{s2}");
+    let yes_rows: Vec<_> = f_yes
+        .requests()
+        .into_iter()
+        .filter(|(_, o)| {
+            o["session"] == "sess-1" && o["status"] == "current" && o["route"] == "unrouted"
+        })
+        .collect();
+    assert_eq!(yes_rows.len(), 2, "{yes_rows:?}");
+    assert_ne!(yes_rows[0].1["said_at"], yes_rows[1].1["said_at"]);
+
+    // 5. Without a readable transcript ("yes", Stop, "yes", Stop), fail safe and keep both visible.
+    let mut f_no_tr = F::new();
     assert_eq!(
-        current_s1[0].1["reading"],
-        "Recorded by the hook of the CLI; kind and reading are not yet an agent's. (repeated 3 times)"
+        hook(&mut f_no_tr, None, &submitted("yes")),
+        Some(unverified("rq3"))
+    );
+    let _ = hook(&mut f_no_tr, None, &stopped("sess-1"));
+    f_no_tr.wall -= std::time::Duration::from_secs(10);
+    assert_eq!(
+        hook(&mut f_no_tr, None, &submitted("yes")),
+        Some(unverified("rq4"))
+    );
+    let s_no_tr = hook(&mut f_no_tr, None, &stopped("sess-1")).unwrap();
+    assert!(s_no_tr.contains("2 unrouted request(s)"), "{s_no_tr}");
+
+    // 6. Partial failure: if set_request_aside fails after supersede, the next Stop does NOT
+    // re-fold the already-folded row or inflate the count to 3.
+    let mut f_partial = holding(&[typed(t1, "retry me")]);
+    assert!(hook(&mut f_partial, None, &submitted("retry me")).is_some());
+    f_partial.files.insert(
+        hooked(),
+        lines(&[typed(t1, "retry me"), typed(t2, "retry me")]),
+    );
+    assert!(hook(&mut f_partial, None, &submitted("retry me")).is_some());
+    f_partial.files.insert(
+        hooked(),
+        lines(&[typed(t1, "retry me"), typed(t2, "retry me"), answer(t_ans)]),
+    );
+    f_partial.cut = Some("set_request_aside");
+    let _ = hook(&mut f_partial, None, &stopped("sess-1"));
+    let writes_before_retry = f_partial.writes();
+    let _ = hook(&mut f_partial, None, &stopped("sess-1"));
+    assert_eq!(f_partial.writes(), writes_before_retry);
+    let readings: Vec<_> = f_partial
+        .requests()
+        .into_iter()
+        .filter(|(_, o)| o["status"] == "current" && o["route"] == "unrouted")
+        .map(|(_, o)| o["reading"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        !readings.iter().any(|r| r.contains("(repeated 3 times)")),
+        "{readings:?}"
     );
 
-    // 4. An already-routed request with the same text is never folded with a later unrouted prompt.
+    // 7. Intervening different user prompt ("yes", "wait", "yes" before answer) breaks a resend
+    // burst and leaves both "yes" visible.
+    let mut f_inter = holding(&[typed(t1, "yes")]);
+    assert!(hook(&mut f_inter, None, &submitted("yes")).is_some());
+    f_inter
+        .files
+        .insert(hooked(), lines(&[typed(t1, "yes"), typed(t2, "wait")]));
+    assert!(hook(&mut f_inter, None, &submitted("wait")).is_some());
+    f_inter.files.insert(
+        hooked(),
+        lines(&[typed(t1, "yes"), typed(t2, "wait"), typed(t3, "yes")]),
+    );
+    assert!(hook(&mut f_inter, None, &submitted("yes")).is_some());
+    let s_inter = hook(&mut f_inter, None, &stopped("sess-1")).unwrap();
+    assert!(s_inter.contains("3 unrouted request(s)"), "{s_inter}");
+
+    // 8. Antigravity Stop: true resend (no MODEL/PLANNER_RESPONSE between USER_INPUTs) folds,
+    // while separate turns ("yes", PLANNER_RESPONSE, "yes", PLANNER_RESPONSE) stay two visible rows.
+    let mut f_agy = F::new();
+    let home = f_agy.home.as_ref().unwrap().to_str().unwrap().to_owned();
+    let agy_tr = format!(
+        "{home}/.gemini/antigravity-cli/brain/conv-fold/.system_generated/logs/transcript.jsonl"
+    );
+    let u_line = |idx: usize, ts: &str, text: &str| {
+        json!({"step_index": idx, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": ts, "content": text})
+    };
+    let m_line = |idx: usize, ts: &str| {
+        json!({"step_index": idx, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": ts})
+    };
+    let agy_pre = |text: &str| {
+        json!({"hookEventName": "PreInvocation", "conversationId": "conv-fold",
+            "lastUserInput": text, "transcriptPath": agy_tr, "cwd": "/work/ws-lifecycle-simplify"})
+    };
+    let agy_stop = json!({"hookEventName": "Stop", "conversationId": "conv-fold",
+        "transcriptPath": agy_tr, "continuationActive": false});
+    f_agy
+        .files
+        .insert(agy_tr.clone(), lines(&[u_line(0, t1, "retry agy")]));
+    assert!(
+        hook(&mut f_agy, None, &agy_pre("retry agy"))
+            .unwrap()
+            .contains("recorded")
+    );
+    f_agy.files.insert(
+        agy_tr.clone(),
+        lines(&[u_line(0, t1, "retry agy"), u_line(1, t2, "retry agy")]),
+    );
+    assert!(
+        hook(&mut f_agy, None, &agy_pre("retry agy"))
+            .unwrap()
+            .contains("recorded")
+    );
+    f_agy.files.insert(
+        agy_tr.clone(),
+        lines(&[
+            u_line(0, t1, "retry agy"),
+            u_line(1, t2, "retry agy"),
+            m_line(2, t_ans),
+        ]),
+    );
+    let agy_out1 = hook(&mut f_agy, None, &agy_stop).unwrap();
+    assert!(agy_out1.contains("1 unrouted request(s)"), "{agy_out1}");
+    // Separate turn after PLANNER_RESPONSE stays visible as a second unrouted row.
+    f_agy.files.insert(
+        agy_tr.clone(),
+        lines(&[
+            u_line(0, t1, "retry agy"),
+            u_line(1, t2, "retry agy"),
+            m_line(2, t_ans),
+            u_line(3, t3, "retry agy"),
+            m_line(4, t_ans2),
+        ]),
+    );
+    assert!(
+        hook(&mut f_agy, None, &agy_pre("retry agy"))
+            .unwrap()
+            .contains("recorded")
+    );
+    let agy_out2 = hook(&mut f_agy, None, &agy_stop).unwrap();
+    assert!(agy_out2.contains("2 unrouted request(s)"), "{agy_out2}");
+
+    // 9. An already-routed request with the same text is never folded with a later unrouted prompt.
     let mut f2 = F::new();
     assert_eq!(
         hook(&mut f2, None, &submitted("go")),
@@ -4046,7 +4320,8 @@ fn r28_r30_stop_folds_repeated_unrouted_hook_texts_into_one_with_count() {
 #[test]
 fn r28_r30_stop_routes_answered_hook_requests_to_sessions_single_open_intent() {
     // 1. Session with exactly one open intent (lead_session == session): Stop routes unrouted hook
-    // requests to that intent and leaves explicit agent-recorded requests untouched.
+    // requests to that intent, prints a one-line notice naming the routed key, and leaves explicit
+    // agent-recorded requests untouched.
     let mut f = F::new();
     f.objects.insert(
         "sole-open".into(),
@@ -4061,11 +4336,15 @@ fn r28_r30_stop_routes_answered_hook_requests_to_sessions_single_open_intent() {
         hook(&mut f, None, &submitted("proceed with step 2")),
         Some(unverified("rq3"))
     );
-    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
+    let routed_out = hook(&mut f, None, &stopped("sess-1")).unwrap();
+    assert!(
+        routed_out.contains("routed 1 hook request(s) to intent sole-open: rq3"),
+        "{routed_out}"
+    );
     assert_eq!(f.request("rq3")["route"], "subject");
     assert_eq!(f.request("rq3")["subject"]["object_type"], "intent");
     assert_eq!(f.request("rq3")["subject"]["native_key"], "sole-open");
-    // Second Stop is idempotent with zero writes.
+    // Second Stop is idempotent with zero writes and prints nothing.
     let writes_before = f.writes();
     assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     assert_eq!(f.writes(), writes_before);
@@ -4076,7 +4355,7 @@ fn r28_r30_stop_routes_answered_hook_requests_to_sessions_single_open_intent() {
     assert!(adv.contains(&manual), "{adv}");
     assert_eq!(f.request(&manual)["route"], "unrouted");
 
-    // 2. Antigravity Stop applies the same single-open-intent routing rule.
+    // 2. Antigravity Stop applies the same single-open-intent routing rule and prints notice.
     let mut f_agy = F::new();
     f_agy.objects.insert(
         "agy-intent".into(),
@@ -4095,9 +4374,14 @@ fn r28_r30_stop_routes_answered_hook_requests_to_sessions_single_open_intent() {
         "conversationId": "conv-sole",
         "continuationActive": false
     });
-    assert_eq!(hook(&mut f_agy, None, &stop_agy).as_deref(), Some("{}"));
+    let agy_out = hook(&mut f_agy, None, &stop_agy).unwrap();
+    assert!(
+        agy_out.contains("routed 1 hook request(s) to intent agy-intent: rq3"),
+        "{agy_out}"
+    );
     assert_eq!(f_agy.request("rq3")["route"], "subject");
     assert_eq!(f_agy.request("rq3")["subject"]["native_key"], "agy-intent");
+    assert_eq!(hook(&mut f_agy, None, &stop_agy).as_deref(), Some("{}"));
 
     // 3. Ambiguous session with two open intents: when in doubt, keep unrouted and visible.
     let mut f_amb = F::new();

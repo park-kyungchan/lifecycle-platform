@@ -257,6 +257,60 @@ fn unwrap_agy_user_request(content: &str) -> &str {
         })
         .unwrap_or(content)
 }
+/// Extracts `(time_str, words_str)` from a session record user line (R7(a)-(d)).
+/// `claude_only`: `None` admits both Claude and Antigravity (`from_record`), `Some(true)` Claude
+/// only, `Some(false)` Antigravity only. `require_human` requires explicit `origin.kind == "human"`.
+fn record_user_text(
+    v: &Value,
+    claude_only: Option<bool>,
+    require_human: bool,
+) -> Option<(&str, &str)> {
+    if ["isMeta", "isCompactSummary", "isSidechain"]
+        .iter()
+        .any(|k| v[*k] == true)
+    {
+        return None;
+    }
+    let (time, said, by_user, agy_user) = match v["type"].as_str() {
+        Some("user") if claude_only != Some(false) => {
+            let human = match &v["origin"] {
+                Value::Null => !require_human,
+                o => o["kind"] == "human",
+            };
+            if !human || matches!(v["rowSource"].as_str(), Some("harness" | "local" | "hook")) {
+                return None;
+            }
+            (&v["timestamp"], &v["message"]["content"], true, false)
+        }
+        Some("queue-operation")
+            if claude_only != Some(false) && !require_human && v["operation"] == "enqueue" =>
+        {
+            (&v["timestamp"], &v["content"], false, false)
+        }
+        Some("attachment")
+            if claude_only != Some(false)
+                && v["attachment"]["type"] == "queued_command"
+                && v["attachment"]["origin"]["kind"] == "human" =>
+        {
+            (&v["timestamp"], &v["attachment"]["prompt"], false, false)
+        }
+        Some("USER_INPUT")
+            if claude_only != Some(true)
+                && !require_human
+                && (v["source"].is_null() || v["source"] == "USER_EXPLICIT") =>
+        {
+            (&v["created_at"], &v["content"], true, true)
+        }
+        _ => return None,
+    };
+    let (time, raw) = (time.as_str()?, said.as_str()?);
+    let w = if agy_user {
+        unwrap_agy_user_request(raw)
+    } else {
+        raw
+    };
+    (by_user || !envelope(w)).then_some((time, w))
+}
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
 /// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once; exactly one is the words.
 fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
@@ -265,47 +319,10 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        if ["isMeta", "isCompactSummary", "isSidechain"]
-            .iter()
-            .any(|k| v[*k] == true)
+        if let Some((time, w)) = record_user_text(&v, None, false)
+            && time.starts_with(at)
+            && !found.iter().any(|f| f == w)
         {
-            continue;
-        }
-        let (time, said, by_user, agy_user) = match v["type"].as_str() {
-            Some("user") => {
-                let human = match &v["origin"] {
-                    Value::Null => true,
-                    o => o["kind"] == "human",
-                };
-                let row = v["rowSource"].as_str();
-                if !human || matches!(row, Some("harness" | "local" | "hook")) {
-                    continue;
-                }
-                (&v["timestamp"], &v["message"]["content"], true, false)
-            }
-            Some("queue-operation") if v["operation"] == "enqueue" => {
-                (&v["timestamp"], &v["content"], false, false)
-            }
-            Some("attachment")
-                if v["attachment"]["type"] == "queued_command"
-                    && v["attachment"]["origin"]["kind"] == "human" =>
-            {
-                (&v["timestamp"], &v["attachment"]["prompt"], false, false)
-            }
-            Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                (&v["created_at"], &v["content"], true, true)
-            }
-            _ => continue,
-        };
-        let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
-            continue;
-        };
-        let w = if agy_user {
-            unwrap_agy_user_request(w)
-        } else {
-            w
-        };
-        if (by_user || !envelope(w)) && time.starts_with(at) && !found.iter().any(|f| f == w) {
             found.push(w.to_owned());
         }
     }
@@ -847,6 +864,12 @@ fn agent_started_reading(origin: &str) -> String {
         "Recorded by the hook of a session started by an agent ({origin}); not a word of the user."
     )
 }
+fn agent_started_origin(reading: &str) -> Option<&str> {
+    reading
+        .strip_prefix("Recorded by the hook of a session started by an agent (")?
+        .strip_suffix("); not a word of the user.")
+        .filter(|o| !o.is_empty())
+}
 /// Sets an agent-started prompt aside when `origin` is present; returns true on success (R32).
 fn aside_agent_started(
     s: &mut impl System,
@@ -1289,7 +1312,8 @@ fn prompt_recorded(
         said_at: format!("{at}Z"),
     };
     let topic = hook_topic(s, r);
-    let origin = started_by(s);
+    // Ignore AP_REQUEST_STARTED_BY when the prompt is already verified against a human line (R32).
+    let origin = (!verified).then(|| started_by(s)).flatten();
     let reading = origin
         .as_deref()
         .map_or_else(|| HOOK_READING.to_owned(), agent_started_reading);
@@ -1427,82 +1451,63 @@ fn route_from_fields(old: &Value) -> Result<Option<Route>, ()> {
         _ => Err(()),
     }
 }
-/// Returns true when the session record `bytes` holds a user line matching `(words, truncated)`
-/// after `bound()`: R7(a)-(c) for Claude Code (`claude == true`), R7(d) for Antigravity (`claude == false`).
-fn record_has_user_words(bytes: &[u8], claude: bool, words: &str, truncated: bool) -> bool {
+/// Returns true when `v` is a main-thread assistant/model answer line in the session record.
+fn is_answer_line(v: &Value, claude: bool) -> bool {
+    v["isSidechain"] != true
+        && if claude {
+            v["type"] == "assistant"
+        } else {
+            v["source"] == "MODEL" || v["type"] == "PLANNER_RESPONSE"
+        }
+}
+fn user_line(v: &Value, claude: bool, require_human: bool) -> Option<(String, String, bool)> {
+    let (time, w) = record_user_text(v, Some(claude), require_human)?;
+    let at = std::str::from_utf8(time.as_bytes().get(..19)?).ok()?;
+    utc(at, false).then(|| {
+        let (bounded, truncated) = bound(w.to_owned());
+        (format!("{at}Z"), bounded, truncated)
+    })
+}
+fn record_has_user_words(
+    bytes: &[u8],
+    claude: bool,
+    require_human: bool,
+    words: &str,
+    truncated: bool,
+) -> bool {
+    bytes.split(|b| *b == b'\n').any(|line| {
+        serde_json::from_slice::<Value>(line)
+            .ok()
+            .and_then(|v| user_line(&v, claude, require_human))
+            .is_some_and(|(_, w, t)| w == words && t == truncated)
+    })
+}
+/// Parses user lines from a session record into `(at_z, words, truncated, burst)` tuples where
+/// `burst` advances on every main-thread answer line and every change in `(words, truncated)`.
+fn transcript_user_bursts(bytes: &[u8], claude: bool) -> Vec<(String, String, bool, usize)> {
+    let (mut out, mut burst, mut last): (Vec<_>, usize, Option<(String, bool)>) = (vec![], 0, None);
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        if ["isMeta", "isCompactSummary", "isSidechain"]
-            .iter()
-            .any(|k| v[*k] == true)
-        {
-            continue;
-        }
-        let (time, said, by_user) = if claude {
-            match v["type"].as_str() {
-                Some("user") => {
-                    let human = match &v["origin"] {
-                        Value::Null => true,
-                        o => o["kind"] == "human",
-                    };
-                    let row = v["rowSource"].as_str();
-                    if !human || matches!(row, Some("harness" | "local" | "hook")) {
-                        continue;
-                    }
-                    (&v["timestamp"], &v["message"]["content"], true)
-                }
-                Some("queue-operation") if v["operation"] == "enqueue" => {
-                    (&v["timestamp"], &v["content"], false)
-                }
-                Some("attachment")
-                    if v["attachment"]["type"] == "queued_command"
-                        && v["attachment"]["origin"]["kind"] == "human" =>
-                {
-                    (&v["timestamp"], &v["attachment"]["prompt"], false)
-                }
-                _ => continue,
+        if is_answer_line(&v, claude) {
+            burst += 1;
+            last = None;
+        } else if let Some((at_z, w, trunc)) = user_line(&v, claude, false) {
+            if last.as_ref().is_some_and(|l| l.0 != w || l.1 != trunc) {
+                burst += 1;
             }
-        } else {
-            match v["type"].as_str() {
-                Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                    (&v["created_at"], &v["content"], true)
-                }
-                _ => continue,
-            }
-        };
-        let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
-            continue;
-        };
-        let w = if claude {
-            w
-        } else {
-            unwrap_agy_user_request(w)
-        };
-        if !by_user && envelope(w) {
-            continue;
-        }
-        let Some(at) = time
-            .as_bytes()
-            .get(..19)
-            .and_then(|b| std::str::from_utf8(b).ok())
-        else {
-            continue;
-        };
-        if !utc(at, false) {
-            continue;
-        }
-        let (bounded, is_trunc) = bound(w.to_owned());
-        if bounded == words && is_trunc == truncated {
-            return true;
+            last = Some((w.clone(), trunc));
+            out.push((at_z, w, trunc, burst));
         }
     }
-    false
+    out
 }
 /// Re-reads the admitted session record at Stop and supersedes each current unverified hook record
 /// of `session` whose user line is now present in the record with a verified one (same words, same
-/// `said_at`, carrying over any existing route). Returns `Err(())` only when the store search fails.
+/// `said_at`, carrying over any existing route). On the Claude path, also restores an agent-started
+/// row once a line with explicit `origin.kind == "human"` appears, clearing the hook's agent-aside
+/// route. Returns `Err(())` only when the store search fails.
 fn upgrade_unverified_hook_records(
     s: &mut impl System,
     store: Option<&str>,
@@ -1519,7 +1524,10 @@ fn upgrade_unverified_hook_records(
     ];
     let mut unverified = store::search(s, store, "request", all).map_err(|_| ())?;
     unverified.retain(|(_, f)| {
-        f["session"] == session && f["reading"].as_str().is_some_and(is_hook_reading)
+        f["session"] == session
+            && f["reading"].as_str().is_some_and(|r| {
+                is_hook_reading(r) || (claude && agent_started_origin(r).is_some())
+            })
     });
     if unverified.is_empty() {
         return Ok(());
@@ -1539,12 +1547,24 @@ fn upgrade_unverified_hook_records(
             continue;
         };
         let truncated = f["truncated"] == true;
-        let Ok(route) = route_from_fields(&f) else {
-            continue;
-        };
-        if !record_has_user_words(&bytes, claude, words, truncated) {
+        let agent_origin = claude
+            .then(|| f["reading"].as_str().and_then(agent_started_origin))
+            .flatten();
+        if !record_has_user_words(&bytes, claude, agent_origin.is_some(), words, truncated) {
             continue;
         }
+        let route = if let Some(origin) = agent_origin
+            && f["route"] == "aside"
+            && f["route_reason"].as_str()
+                == Some(format!("session started by agent ({origin})").as_str())
+        {
+            None
+        } else {
+            let Ok(r) = route_from_fields(&f) else {
+                continue;
+            };
+            r
+        };
         let w = Words {
             text: words.to_owned(),
             verified: true,
@@ -1552,7 +1572,11 @@ fn upgrade_unverified_hook_records(
             record: Some(path.to_owned()),
             said_at: said_at.to_owned(),
         };
-        let reading = f["reading"].as_str().unwrap_or(HOOK_READING);
+        let reading = if agent_origin.is_some() {
+            HOOK_READING
+        } else {
+            f["reading"].as_str().unwrap_or(HOOK_READING)
+        };
         let rid_base = format!(
             "hook-v-{}",
             &digest(format!("{session}\n{old_key}").as_bytes())[..32]
@@ -1574,19 +1598,22 @@ fn upgrade_unverified_hook_records(
     }
     Ok(())
 }
-/// Folds repeated current unrouted hook requests of `session` with identical `(words, truncated)`
-/// into one request whose `reading` carries the repeat count, setting the redundant copies aside.
+/// Folds true resends among current unrouted plain-hook requests of `session`: copies with equal
+/// `(words, truncated)` that the admitted session record shows occurred in the same unanswered
+/// burst (no main-thread answer, intervening prompt, or prior `Stop` fold between them).
 fn fold_repeated_hook_requests(
     s: &mut impl System,
     store: Option<&str>,
     session: &str,
+    path: Option<&str>,
+    claude: bool,
     found: &mut Vec<Found>,
 ) {
     let mut groups: Vec<((String, bool), Vec<usize>)> = vec![];
     for (idx, (_, f)) in found.iter().enumerate() {
         let Some(words) = f["words"]
             .as_str()
-            .filter(|w| !w.is_empty() && f["reading"].as_str().is_some_and(is_hook_reading))
+            .filter(|w| !w.is_empty() && f["reading"].as_str() == Some(HOOK_READING))
         else {
             continue;
         };
@@ -1597,57 +1624,106 @@ fn fold_repeated_hook_requests(
             groups.push((key, vec![idx]));
         }
     }
+    let groups: Vec<_> = groups.into_iter().filter(|(_, v)| v.len() >= 2).collect();
+    if groups.is_empty() {
+        return;
+    }
+    let Some(bytes) = path.filter(|p| admitted(s, p)).and_then(|p| s.read(p).ok()) else {
+        return;
+    };
+    let bursts = transcript_user_bursts(&bytes, claude);
     let actor = hook_actor(session);
     let (mut drops, mut swaps): (Vec<usize>, Vec<(usize, Found)>) = (vec![], vec![]);
-    for ((words, truncated), idxs) in groups.into_iter().filter(|(_, v)| v.len() >= 2) {
-        let total: usize = idxs
+    for ((words, truncated), idxs) in groups {
+        let mut occs: Vec<(&str, Option<u64>, usize, bool)> = bursts
             .iter()
-            .map(|&i| parse_hook_repeat(found[i].1["reading"].as_str().unwrap_or("")).unwrap_or(1))
-            .sum();
-        let (first_key, first_f) = &found[idxs[0]];
-        let (Some(said_at), Some(topic), Some(kind)) = (
-            first_f["said_at"].as_str().filter(|t| utc(t, true)),
-            first_f["topic"].as_str().filter(|t| !t.is_empty()),
-            first_f["kind"].as_str().filter(|k| KINDS.contains(k)),
-        ) else {
-            continue;
-        };
-        let rec = idxs.iter().find_map(|&i| {
-            let f = &found[i].1;
-            (f["words_verified"] == true)
-                .then(|| f["record"].as_str().filter(|r| !r.is_empty()))
-                .flatten()
-        });
-        let w = Words {
-            text: words,
-            verified: rec.is_some(),
-            truncated,
-            record: rec.map(str::to_owned),
-            said_at: said_at.to_owned(),
-        };
-        let reading = format!("{HOOK_READING} (repeated {total} times)");
-        let rid_base = format!(
-            "hook-d-{}",
-            &digest(format!("{session}\n{first_key}\n{total}").as_bytes())[..32]
-        );
-        let Some((new_key, back)) = supersede_hook_row(
-            s,
-            store,
-            &actor,
-            format!("{rid_base}-sup"),
-            first_key,
-            &w,
-            (&reading, kind, topic, first_f["runtime"].as_str()),
-        ) else {
-            continue;
-        };
-        swaps.push((idxs[0], (new_key.clone(), back)));
-        let reason =
-            format!("repeated text in same session; folded into {new_key} (count {total})");
-        for (n, &dup) in idxs[1..].iter().enumerate() {
-            let rid = format!("{rid_base}-a{n}");
-            if store::set_request_aside(s, store, &actor, rid, (&found[dup].0, &reason)).is_ok() {
-                drops.push(dup);
+            .filter(|(_, w, t, _)| *w == words && *t == truncated)
+            .map(|(at_z, _, _, b)| (at_z.as_str(), crate::watch::epoch(at_z), *b, false))
+            .collect();
+        let mut assigned: Vec<Option<usize>> = vec![None; idxs.len()];
+        for (slot, &idx) in idxs.iter().enumerate() {
+            if let Some(said) = found[idx].1["said_at"].as_str().filter(|t| utc(t, true))
+                && let Some(p) = occs.iter().position(|(a, _, _, u)| !*u && *a == said)
+            {
+                occs[p].3 = true;
+                assigned[slot] = Some(occs[p].2);
+            }
+        }
+        for (slot, &idx) in idxs.iter().enumerate() {
+            if assigned[slot].is_some() {
+                continue;
+            }
+            if let Some(sec) = found[idx].1["said_at"]
+                .as_str()
+                .and_then(crate::watch::epoch)
+                && let Some(p) = occs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(p, (_, e, _, u))| {
+                        let diff = (!*u).then_some((*e)?.abs_diff(sec))?;
+                        (diff <= 5).then_some((p, diff))
+                    })
+                    .min_by_key(|(_, diff)| *diff)
+                    .map(|(p, _)| p)
+            {
+                occs[p].3 = true;
+                assigned[slot] = Some(occs[p].2);
+            }
+        }
+        let mut by_burst: Vec<(usize, Vec<usize>)> = vec![];
+        for (&idx, b) in idxs.iter().zip(assigned) {
+            let Some(b) = b else { continue };
+            if let Some((_, list)) = by_burst.iter_mut().find(|(k, _)| *k == b) {
+                list.push(idx);
+            } else {
+                by_burst.push((b, vec![idx]));
+            }
+        }
+        for (_, bidxs) in by_burst.into_iter().filter(|(_, v)| v.len() >= 2) {
+            let total = bidxs.len();
+            let (first_key, first_f) = &found[bidxs[0]];
+            let (Some(said_at), Some(topic), Some(kind)) = (
+                first_f["said_at"].as_str().filter(|t| utc(t, true)),
+                first_f["topic"].as_str().filter(|t| !t.is_empty()),
+                first_f["kind"].as_str().filter(|k| KINDS.contains(k)),
+            ) else {
+                continue;
+            };
+            let rec = (first_f["words_verified"] == true)
+                .then(|| first_f["record"].as_str().filter(|r| !r.is_empty()))
+                .flatten();
+            let w = Words {
+                text: words.clone(),
+                verified: rec.is_some(),
+                truncated,
+                record: rec.map(str::to_owned),
+                said_at: said_at.to_owned(),
+            };
+            let reading = format!("{HOOK_READING} (repeated {total} times)");
+            let rid_base = format!(
+                "hook-d-{}",
+                &digest(format!("{session}\n{first_key}\n{total}").as_bytes())[..32]
+            );
+            let Some((new_key, back)) = supersede_hook_row(
+                s,
+                store,
+                &actor,
+                format!("{rid_base}-sup"),
+                first_key,
+                &w,
+                (&reading, kind, topic, first_f["runtime"].as_str()),
+            ) else {
+                continue;
+            };
+            swaps.push((bidxs[0], (new_key.clone(), back)));
+            let reason =
+                format!("repeated text in same session; folded into {new_key} (count {total})");
+            for (n, &dup) in bidxs[1..].iter().enumerate() {
+                let rid = format!("{rid_base}-a{n}");
+                if store::set_request_aside(s, store, &actor, rid, (&found[dup].0, &reason)).is_ok()
+                {
+                    drops.push(dup);
+                }
             }
         }
     }
@@ -1660,40 +1736,39 @@ fn fold_repeated_hook_requests(
     }
 }
 /// Routes current unrouted hook requests of `session` to that session's single unambiguous open
-/// intent (`lead_session == session` with `status` in `draft`, `assumed`, or `confirmed`).
+/// intent (`lead_session == session` with `status` in `draft`, `assumed`, or `confirmed`),
+/// returning `(intent_key, routed_keys)` when at least one request was routed.
 fn route_answered_hook_requests(
     s: &mut impl System,
     store: Option<&str>,
     session: &str,
     found: &mut Vec<Found>,
-) {
+) -> Option<(String, Vec<String>)> {
     if !found
         .iter()
         .any(|(_, f)| f["reading"].as_str().is_some_and(is_hook_reading))
     {
-        return;
+        return None;
     }
     let open = vec![json!({"in": ["status", ["draft", "assumed", "confirmed"]]})];
-    let Ok(intents) = store::search_selected(
+    let intents = store::search_selected(
         s,
         store,
         "intent",
         open,
         &["status", "lead_session"],
         store::BULK_PAGE,
-    ) else {
-        return;
-    };
+    )
+    .ok()?;
     let mut owned = intents
         .into_iter()
         .filter(|(_, f)| f["lead_session"].as_str() == Some(session));
     let (Some((intent_key, _)), None) = (owned.next(), owned.next()) else {
-        return;
+        return None;
     };
-    let Some(subject) = store::subject_of("intent", &intent_key) else {
-        return;
-    };
+    let subject = store::subject_of("intent", &intent_key)?;
     let actor = hook_actor(session);
+    let mut routed = vec![];
     found.retain(|(key, f)| {
         if !f["reading"].as_str().is_some_and(is_hook_reading) {
             return true;
@@ -1702,12 +1777,18 @@ fn route_answered_hook_requests(
             "hook-r-{}-route",
             &digest(format!("{session}\n{key}").as_bytes())[..32]
         );
-        store::route_request(s, store, &actor, rid, (key, subject.clone())).is_err()
+        if store::route_request(s, store, &actor, rid, (key, subject.clone())).is_ok() {
+            routed.push(key.clone());
+            false
+        } else {
+            true
+        }
     });
+    (!routed.is_empty()).then_some((intent_key, routed))
 }
 /// Shared `Stop` processing for Claude Code (R28) and Antigravity (R30): upgrades unverified hook
-/// records, folds repeated unrouted hook texts, routes answered hook requests to a single open
-/// intent of `session`, and formats the advisory message if any unrouted requests remain.
+/// records (and restores human-verified agent-started rows on Claude), folds true resends, routes
+/// hook requests to a single open intent of `session`, and formats any notice/advisory.
 fn stop_unrouted(
     s: &mut impl System,
     store: Option<&str>,
@@ -1724,18 +1805,27 @@ fn stop_unrouted(
         return None;
     }
     sort_oldest(&mut found);
-    fold_repeated_hook_requests(s, store, session, &mut found);
-    route_answered_hook_requests(s, store, session, &mut found);
-    if found.is_empty() {
-        return None;
+    fold_repeated_hook_requests(s, store, session, path, claude, &mut found);
+    let routed = route_answered_hook_requests(s, store, session, &mut found);
+    let mut parts = vec![];
+    if let Some((intent, keys)) = routed {
+        let shown: Vec<&str> = keys.iter().take(5).map(String::as_str).collect();
+        parts.push(format!(
+            "routed {} hook request(s) to intent {intent}: {}.",
+            keys.len(),
+            shown.join(", ")
+        ));
     }
-    sort_oldest(&mut found);
-    let keys: Vec<&str> = found.iter().take(5).map(|o| o.0.as_str()).collect();
-    Some(format!(
-        "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",
-        found.len(),
-        keys.join(", ")
-    ))
+    if !found.is_empty() {
+        sort_oldest(&mut found);
+        let keys: Vec<&str> = found.iter().take(5).map(|o| o.0.as_str()).collect();
+        parts.push(format!(
+            "{} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",
+            found.len(),
+            keys.join(", ")
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("ap request: {}", parts.join(" ")))
 }
 /// `Stop` (R28): runs shared Stop handling and advises without blocking when unrouted requests remain.
 fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
