@@ -68,14 +68,30 @@ jobs:
         run: |
           set -euo pipefail
           # One rule for every event (specs/ap/ci.md R3). The schedule and the manual run compare nothing and run every
-          # job, and so does a run whose comparison fails or is empty.
+          # job, and so does a run whose comparison fails or is empty. GitHub makes the merge commit of a pull request
+          # on its base. A pushed commit proves its own form: only a merge of two parents on the trunk's present tip is
+          # compared, and every other candidate, as well as the trunk's own cache run, runs every job.
           scope=$'run_rust=true\nengine_changed=true'
           base=""
           case "$GITHUB_EVENT_NAME" in
             schedule|workflow_dispatch) ;;
             *) base=$(git rev-parse --verify --quiet 'HEAD^1' || true) ;;
           esac
-          if [ -n "$base" ] && changed=$(git -c core.quotePath=false diff --no-renames --name-only -z "$base" HEAD | python3 -I -B -c '
+          compare=$base
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            if [ "${GITHUB_REF:-}" = refs/heads/main ]; then
+              compare=""
+            else
+              trunk=$(git ls-remote origin refs/heads/main | cut -f1 || true)
+              if ! [[ "$trunk" =~ ^[0-9a-f]{40}$ ]]; then
+                compare=""
+              elif [ "$base" != "$trunk" ] || ! git rev-parse --verify --quiet 'HEAD^2' >/dev/null || git rev-parse --verify --quiet 'HEAD^3' >/dev/null; then
+                compare=""
+                base=$trunk
+              fi
+            fi
+          fi
+          if [ -n "$compare" ] && changed=$(git -c core.quotePath=false diff --no-renames --name-only -z "$compare" HEAD | python3 -I -B -c '
           import json, sys
           cfg = json.load(open("ci/job-inputs.json", encoding="utf-8"))
           def matches(path, patterns):
