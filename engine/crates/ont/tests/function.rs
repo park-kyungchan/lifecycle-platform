@@ -1508,3 +1508,78 @@ fn action_list_with_name_does_not_wait_on_open_pipe() {
         );
     }
 }
+
+/// Run the real `ont` binary with `input` written to a pipe, optionally kept
+/// open without EOF, and require it to exit within 5 seconds.
+fn run_with_pipe_bytes(store: &str, args: &[&str], input: &[u8], close: bool) -> (i32, Value) {
+    let mut cmd = Command::new(ONT);
+    cmd.args(["--store", store, "--now", &NOW.to_string()])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input).unwrap();
+    let keep_open = if close {
+        drop(stdin);
+        None
+    } else {
+        Some(stdin)
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("ont hung on pipe for {args:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(keep_open);
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let value = serde_json::from_str(&stdout).unwrap_or_else(|_| {
+        panic!(
+            "stdout {stdout:?} stderr {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (status.code().unwrap_or(-1), value)
+}
+
+#[test]
+fn padded_body_behind_whitespace_is_refused() {
+    // spec: specs/ont/fn.md#R44
+    // spec: specs/ont/action.md#R121
+    let _g = serial();
+    let t = Temp::new();
+    let store = typed(&t, "{}");
+    if !is_root() {
+        return;
+    }
+    for pad in [300usize, 9000] {
+        for (args, tail) in [
+            (
+                &["fn", "typed", "word=a"][..],
+                br#"{"parameters":{"count":1}}"#.as_slice(),
+            ),
+            (
+                &["action", "list", "create_note"][..],
+                br#"{"domain":"demo"}"#.as_slice(),
+            ),
+        ] {
+            let mut input = vec![b' '; pad];
+            input.extend_from_slice(tail);
+            for close in [true, false] {
+                let (code, out) = run_with_pipe_bytes(&store, args, &input, close);
+                assert_eq!(code, 2, "pad={pad} close={close} args={args:?} out={out}");
+                assert_eq!(out["code"], "invalid_request", "{out}");
+                assert_eq!(out["field"], "", "{out}");
+            }
+        }
+    }
+}

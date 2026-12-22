@@ -213,7 +213,7 @@ const SPECS: &[Spec] = &[
         form: "action list [NAME] [--full]",
         options: &["--client", "--door-assertion-fd", "--full"],
         stdin: true,
-        fields: "op?: list_actions|null; domain?: string|null; no stdin with NAME",
+        fields: "op?: list_actions|null; domain?: string|null; no stdin with NAME (late input ignored)",
         example: "echo '{}' | ont action list",
     },
     Spec {
@@ -263,7 +263,7 @@ const SPECS: &[Spec] = &[
         form: "fn NAME [key=value]...",
         options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "parameters?: object (functions in describe); domain?: string; no stdin with key=value",
+        fields: "parameters?: object (functions in describe); domain?: string; no stdin with key=value (late input ignored)",
         example: "echo '{\"parameters\":{\"word\":\"demo\"}}' | ont fn lookup",
     },
     Spec {

@@ -456,6 +456,9 @@ fn reads_request(cli: &Cli, command: crate::usage::Command) -> bool {
 /// Refuse a non-whitespace body on standard input when arguments already
 /// supply the command's inputs, reading only while `ready` says data is
 /// available without waiting (`specs/ont/fn.md` R44, `specs/ont/action.md` R121).
+/// Callers pairing `ready` with a descriptor poll must pass an unbuffered
+/// reader so unread bytes stay on the descriptor; input written after `ready`
+/// returns false is ignored.
 fn check_no_body(mut stdin: impl Read, mut ready: impl FnMut() -> bool) -> Result<(), Refusal> {
     let mut buf = [0u8; 256];
     let mut seen = 0usize;
