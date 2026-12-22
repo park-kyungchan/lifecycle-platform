@@ -10,13 +10,13 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 - Access is not permission: that a tool, a server, a login or a command works, or that a memory mentions it, does not mean you may use it. Read the holds and the limits again after a context reset.
 - Only the user can accept an act that cannot be undone, sign in, pay, or change the goal. An approval covers only the act and the target it names; a general "go ahead" covers only what can be undone.
 - Ask only when two readings lead to different effects and no source settles which one is meant. Send one message with at most five questions, each with the default you will take.
-- A question gets an answer from the sources and changes nothing.
+- A question gets its answer first. Repair a defect that it names; change nothing else.
 - When you do a part of a larger piece of work, stay inside that part, and report a rule you cannot keep instead of weakening it.
 - When you lead work or are the session the user talks to about it, follow the skill `lead`.
 
 ## How work is done
 
-- Start with `ap status --brief` in the task directory: it gives the next step, the holds and what waits. `ap status --all --text` shows the whole host.
+- Start, and start again after a compaction, with `ap status --brief` in the task directory: the user's first rules, the next step, the holds, what waits.
 - If the store does not answer, the holds are unknown. Do only work in Git that can be undone, keep the user's words in the task directory, and do not merge, deliver or delete.
 - A change goes the direct way: a worktree from `origin/main`, tests and code, a pull request, the hosted check, one review of the diff by another model family, the merge train, delivery, and one real use. `/root/.agents/runtime-references/BUILD-AND-DELIVERY.md` has the commands. The unit pipeline (`ap unit --help`) is an option for work that needs a stored page and a record of every stage.
 - A change that is hard to undo (a store schema, the engine, security, the policy file, delivery, a deletion, a change of the whole host, an effect outside this host) gets a reviewed design first, as the skill `lead` describes.

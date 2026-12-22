@@ -20,7 +20,7 @@ Write it into a file, in English. It holds the goal and why it matters; the repo
 
 Ask neutral questions, let the answer be "no", and ask what was not verified.
 
-- **Counsel**: judges a decision before it is made. It gets the user's own words by the keys of the requests, with the read-only command that prints them, and not your summary; the raw sources; and for each question the wish for a recommendation, the strongest argument against it, what would change the answer, and whether it can be undone. Your own design comes last, to be read only after the counsel has written its answers, or is not named at all. Take a strong model at high effort and allow 45 minutes.
+- **Counsel**: judges a decision before it is made. It gets the user's own words by the keys of the requests, with the read-only command that prints them, and not your summary; the raw sources; and for each question the wish for a recommendation, the strongest argument against it, the principle it would break, and whether it can be undone. Your own design comes last, to be read only after the counsel has written its answers, or is not named at all. Take a strong model at high effort and allow 45 minutes.
 - **Proposal**: a design from the same words and sources, written without a sight of yours. Two proposals from different families cost little next to a wrong design. Where they agree you can go on; where they differ is the question that you must settle.
 - **Attack**: gets your design and tries to break it. It belongs to work that is hard to undo.
 - **Review**: judges a finished diff against its goal. The reviewer is of another family than the author and gets no expected verdict.

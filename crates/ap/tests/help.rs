@@ -335,3 +335,34 @@ fn wave_r1_the_help_names_wave_brief_and_plan() {
     assert!(wave.contains("ap wave brief <wave>"), "{wave}");
     assert!(wave.contains("ap wave plan <wave> <plan-file>"), "{wave}");
 }
+
+// spec: specs/ap/status.md#R63
+// spec: specs/ap/status.md#R64
+#[test]
+fn r63_r64_status_help_and_readme_name_first_rules_and_bounds() {
+    let help = String::from_utf8(ap(&["status", "--help"]).stdout).unwrap();
+    assert!(
+        help.contains("3,072") && help.contains("2,048") && help.contains("00."),
+        "ap status --help must describe the 00. first-rules 3,072-byte block and 2,048-byte brief:\n{help}"
+    );
+    assert!(
+        !help.contains("in at most 2 KB"),
+        "ap status --help must not claim the whole brief fits in at most 2 KB:\n{help}"
+    );
+    let readme = include_str!("../README.md");
+    let section = readme
+        .split("## The status\n")
+        .nth(1)
+        .unwrap()
+        .split("\n## ")
+        .next()
+        .unwrap();
+    assert!(
+        section.contains("3,072") && section.contains("2,048") && section.contains("00."),
+        "crates/ap/README.md ## The status must describe the 00. first-rules 3,072-byte block and 2,048-byte brief:\n{section}"
+    );
+    assert!(
+        !section.contains("prints in at most 2 KB"),
+        "crates/ap/README.md ## The status must not claim the whole brief fits in at most 2 KB:\n{section}"
+    );
+}
