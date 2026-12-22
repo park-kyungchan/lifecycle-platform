@@ -327,7 +327,7 @@ fn weekly_window<'a>(runtime: &str, windows: &'a [RoutedWindow]) -> Option<&'a R
 
 /// The label of an account path for a finding: its last component without a leading dot and without
 /// a template prefix (`/root/.agy-accounts/b` gives `b`, `/root/.agy-template-c` gives `c`), cut to identifier characters; never a path.
-fn account_label(account: &str) -> String {
+pub(crate) fn account_label(account: &str) -> String {
     let last = account
         .trim_end_matches('/')
         .rsplit('/')

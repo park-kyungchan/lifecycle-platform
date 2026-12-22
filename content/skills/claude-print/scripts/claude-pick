@@ -97,7 +97,7 @@ def read_quota():
 
 
 def claude_windows(quota, home):
-    """Extract (weekly_frac|None, five_hour_frac|None) for a Claude account dir."""
+    """Extract (weekly_frac|None, five_hour_frac|None, row|None) for a Claude account dir."""
     if not isinstance(quota, dict):
         raise ValueError("quota_not_object")
     accounts = quota.get("accounts")
@@ -136,8 +136,8 @@ def claude_windows(quota, home):
                 wk = val
             elif w.get("window") == "five_hour":
                 fh = val
-        return wk, fh
-    return None, None
+        return wk, fh, row
+    return None, None, None
 
 
 def main(argv):
@@ -180,7 +180,8 @@ def main(argv):
         quota = read_quota()
         rows = []
         for h in homes:
-            wk, fh = claude_windows(quota, h)
+            wk, fh, row = claude_windows(quota, h)
+            row = row or {}
             usable = wk is not None and wk > min_weekly and (fh is None or fh > 0)
             rows.append({
                 "account": label(h),
@@ -188,23 +189,32 @@ def main(argv):
                 "weekly": float(wk) if wk is not None else None,
                 "five_hour": float(fh) if fh is not None else None,
                 "usable": usable,
+                "reading": row.get("status", "live"),
+                "read_at": row.get("read_at"),
             })
     except Exception:  # noqa: BLE001
         refuse("quota_unreadable")
     base = {"model": model, "effort": effort, "task": task, "min_weekly": float(min_weekly), "accounts": rows}
+
+    def ok(r, reason):
+        stale = r["reading"] != "live"
+        if stale:
+            reason += f"; its reading of {r['read_at']} is {r['reading']}"
+        out(dict(base, status="ok", account=r["account"], home=r["home"], weekly=r["weekly"],
+                 five_hour=r["five_hour"], stale=stale, reason=reason))
     if forced is not None:
         r = next(r for r in rows if forced_norm in (os.path.normpath(r["home"]), r["account"]))
         if not r["usable"]:
             out(dict(base, status="exhausted", account=r["account"], home=r["home"],
                      weekly=r["weekly"], five_hour=r["five_hour"]), 3)
-        out(dict(base, status="ok", account=r["account"], home=r["home"], weekly=r["weekly"],
-                 five_hour=r["five_hour"], reason="named by the user"))
+        ok(r, "named by the user")
     usable = [r for r in rows if r["usable"]]
     if not usable:
         out(dict(base, status="exhausted"), 3)
-    best = max(usable, key=lambda r: (r["weekly"], -rows.index(r)))
-    out(dict(base, status="ok", account=best["account"], home=best["home"], weekly=best["weekly"],
-             five_hour=best["five_hour"], reason="largest weekly share above floor with 5h room"))
+    # A reading that is not live says only that there was room: it counts when no live account has any.
+    live = [r for r in usable if r["reading"] == "live"]
+    best = max(live or usable, key=lambda r: (r["weekly"], -rows.index(r)))
+    ok(best, "largest weekly share above floor with 5h room" if live else "no live account has room")
 
 
 if __name__ == "__main__":
