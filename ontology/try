@@ -47,7 +47,7 @@ NAME = re.compile(r"rehearse_[a-z0-9_]{1,54}")  # the names scripts/ap-pg create
 LOGS = ("action_log", "action_edits", "fn_calls", "history")  # not restored; history only for the current heads
 HEADER = "| what | name | result | base | candidate |"
 MIN_FREE_BYTES = 10 * 1024**3
-LIMIT_SECONDS = 280  # submissions are validated while a trial can still end by then; the candidate takes the base's time again
+LIMIT_SECONDS = 285  # no submission is validated after it, and the base side stops where the candidate needs its half
 ALIASES = {"pool": "credit_pool"}  # a parameter that takes the key of an object under another name
 
 
@@ -266,8 +266,9 @@ def role_of(schema, function):
     return "lead" if "lead" in roles or not roles else roles[0]
 
 
-def ask(copy, schema, keys, samples, deadline=None):
-    """Every answer of one side: {(what, name): [call, ...]}, and the digests of the SQL views."""
+def ask(copy, schema, keys, samples, deadline):
+    """Every answer of one side: {(what, name): [call, ...]}, the validations in the order of the samples as far as the
+    deadline allowed, and the digests of the SQL views."""
     values, answers = Values(schema, keys, copy.now), {}
     for name, declared in sorted(schema.get("functions", {}).items()):
         if declared.get("kind") == "sql":
@@ -279,12 +280,12 @@ def ask(copy, schema, keys, samples, deadline=None):
         answers["view", name] = [copy.call(["render"], {"view": name, "args": p}) for p in values.calls(wanted)]
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         def validate(sample):
-            if deadline and time.monotonic() > deadline:
+            if time.monotonic() > deadline:
                 return None
             action, role, parameters = sample
             return copy.call(["action", "validate"], {"action_type": action, "parameters": parameters}, role)
         validated = list(pool.map(validate, samples))
-    return answers, validated, sql_views(copy)
+    return answers, validated[:validated.index(None)] if None in validated else validated, sql_views(copy)
 
 
 def sql_views(copy):
@@ -363,7 +364,7 @@ def verdict(call):
     return ("valid" if result.get("valid") else "refused " + " ".join(failed)), json.dumps(result.get("edits"), sort_keys=True)
 
 
-def compare(candidate_schema, base, candidate, samples, untried):
+def compare(candidate_schema, base, candidate, samples):
     """The rows of the table after the plan, the number of differences and the number of errors."""
     rows, differences, errors = [], 0, 0
 
@@ -412,7 +413,7 @@ def compare(candidate_schema, base, candidate, samples, untried):
             else:
                 alike += 1
     add("action", "%d submissions of %d types" % (alike, len(groups)), "same", "%d valid" % valid, "", False)
-    late = sorted({sample[0] for sample in untried} - set(groups))
+    late = sorted({sample[0] for sample in samples[len(candidate[1]):]} - set(groups))
     silent = sorted(set(candidate_schema["action_types"]) - set(groups) - set(late))
     for names, why in ((late, "no time left"), (silent, "no submission in the log")):
         if names:
@@ -464,16 +465,14 @@ def trial(copy, args, candidate_file, candidate_schema, started):
     old, new = base_schema["action_types"], candidate_schema["action_types"]
     logged = sorted((s for s in logged if s[0] in old), key=lambda s: old[s[0]] == new.get(s[0]))  # changed actions first
     begun = time.monotonic()
-    answers, validated, views = ask(copy, base_schema, keys, logged, (started + LIMIT_SECONDS + begun) / 2)
-    base = answers, validated[:validated.index(None) if None in validated else None], views
-    samples = logged[:len(base[1])]  # what the time allowed
+    base = ask(copy, base_schema, keys, logged, (started + LIMIT_SECONDS + begun) / 2)
     install = copy.call(["schema", "install", str(candidate_file), "--accepted-by", "ontology-try"])
     if install["error"] or install["code"]:
         raise Stop("install", install["error"] or install["code"])
     # The base side left refused submissions and calls in the logs of the copy: both sides start with empty logs.
     copy.sql("prepare", "TRUNCATE %s" % ", ".join("%s.%s" % (DOMAIN, t) for t in LOGS[:3]))
-    candidate = ask(copy, candidate_schema, keys, samples)
-    rows, differences, errors = compare(candidate_schema, base, candidate, samples, logged[len(samples):])
+    candidate = ask(copy, candidate_schema, keys, logged[:len(base[1])], started + LIMIT_SECONDS)
+    rows, differences, errors = compare(candidate_schema, base, candidate, logged)
     print_rows(rows)
     print("\nThe copy was ready after %d s; the candidate was installed in %.1f s; the trial took %d s." % (
         restored, install["ms"] / 1000, time.monotonic() - started))
