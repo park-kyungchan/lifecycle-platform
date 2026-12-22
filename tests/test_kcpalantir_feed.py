@@ -490,6 +490,10 @@ class KcPalantirFeedPg17Test(unittest.TestCase):
         self.assertEqual(snap["finding_resurrection_14d"], {"resurrected_count": 1, "closed_count": 2, "rate_pct": 50.0})
         self.assertEqual(snap["action_log_1h"]["req_reused"], 1)
         self.assertEqual(snap["action_log_6h"]["req_reused"], 1)
+        # The feed counts no CI copies any more (specs/ap/measure.md R20).
+        self.assertNotIn("check_run", snap["object_counts"])
+        self.assertNotIn("record_check_run", snap["action_log_1h"])
+        self.assertNotIn("record_check_run", snap["action_log_6h"])
 
         # Ensure private fields are stripped from quota_routes.
         self.assertEqual(snap["top_pool_provider"], "agy")

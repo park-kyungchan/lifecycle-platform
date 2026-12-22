@@ -1,11 +1,10 @@
-//! The pass `ap measure sessions` (`specs/ap/measure.md` R2 to R8, R20): the session records of each account, the
-//! stage records, the door's record and the checks log are read as the read-out `evals/readout.py` reads them; each
+//! The pass `ap measure sessions` (`specs/ap/measure.md` R2 to R8): the session records of each account, the
+//! stage records, the door's record are read as the read-out `evals/readout.py` reads them; each
 //! run of route `engineering` is matched to the store's runs, recorded when it has none (carrying stage `end_state`
 //! and `duration_seconds`), extended when it grew, and measured by UTC day; the transcript of an `agy` Lead's
-//! conversation (the `lead_session` of an intent) is a run of role `lead` the same way (R3); `checks.jsonl` is ingested via
-//! `record_check_run`. Nothing is written but the four actions; no path, cwd, text or input leaves this file but a
-//! run's `record` and `check_run.command`.
-use super::checks;
+//! conversation (the `lead_session` of an intent) is a run of role `lead` the same way (R3). The pass copies no CI run and no
+//! line of the check log (R20). Nothing is written but the three actions; no path, cwd, text or input leaves this file but a
+//! run's `record`.
 use super::count::{Counts, DomainClis, of_agy_tool, of_tool_with, policy_domain_clis, refusals};
 use crate::host::{Failure, System, error, id};
 use crate::run::{MAX_TIMEOUT, parse_rfc3339};
@@ -91,7 +90,6 @@ struct Options {
     adhoc_explicit: bool,
     vertex_ledger: Option<String>,
     claude_ledger: Option<String>,
-    no_checks: bool,
     rates: Rates,
     store: Option<String>,
 }
@@ -130,13 +128,8 @@ fn options(s: &impl System, argv: &[OsString]) -> Result<Options, Failure> {
     }
     let mut once: BTreeMap<&str, String> = BTreeMap::new();
     let (mut accounts, mut stage_dirs, mut adhoc_dirs) = (vec![], vec![], vec![]);
-    let mut no_checks = false;
     let mut it = words.iter();
     while let Some(w) = it.next() {
-        if w == "--no-checks" {
-            no_checks = true;
-            continue;
-        }
         let name = match w.as_str() {
             n @ ("--since" | "--accounts" | "--work-root" | "--platforms-root" | "--stage-dir"
             | "--adhoc-dir" | "--vertex-ledger" | "--claude-ledger" | "--prices"
@@ -222,9 +215,6 @@ fn options(s: &impl System, argv: &[OsString]) -> Result<Options, Failure> {
     let claude_ledger = once
         .remove("--claude-ledger")
         .or_else(|| variable(s, "AP_CLAUDE_LEDGER"));
-    let no_checks = no_checks
-        || variable(s, "AP_MEASURE_SKIP_CHECKS")
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     Ok(Options {
         since,
         accounts,
@@ -240,7 +230,6 @@ fn options(s: &impl System, argv: &[OsString]) -> Result<Options, Failure> {
         adhoc_explicit,
         vertex_ledger,
         claude_ledger,
-        no_checks,
         rates,
         store: once.remove("--store"),
     })
@@ -2949,17 +2938,6 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         found.extend(extra_found);
     }
     let intents = store::search_every_where(s, st, "intent", None, store::PAGE)?.0;
-    let mut checks_store = if o.no_checks {
-        checks::ChecksStore {
-            latest_local_end: None,
-            known_external_ids: BTreeSet::new(),
-            repositories: vec![],
-            held_by_external_id: BTreeMap::new(),
-            held_local: BTreeSet::new(),
-        }
-    } else {
-        checks::read_store(s, st)?
-    };
     let (domain_clis, domain_clis_sha256, agy_accounts) = load_policy(s);
     let walked = session_files(&o.accounts, include_academy);
     let mut skipped = walked.skipped + adhoc_skipped;
@@ -3508,19 +3486,6 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             Err(_) => *t.failed.entry("measure_run".into()).or_default() += 1,
         }
     }
-    let checks_tally = if o.no_checks {
-        checks::ChecksTally::default()
-    } else {
-        checks::ingest(
-            s,
-            st,
-            &actor_session,
-            &o.since,
-            since_epoch,
-            &mut checks_store,
-            &mut t.failed,
-        )
-    };
     if !p.unpriced_models.is_empty() {
         let _ = writeln!(
             std::io::stderr(),
@@ -3535,8 +3500,6 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         "skipped_route": p.skipped_route.len(),
         "unpriced_models": p.unpriced_models,
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
-        "checks": {"read": checks_tally.read, "recorded": checks_tally.recorded, "already_applied": checks_tally.already_applied, "unparsed": checks_tally.unparsed, "failed": checks_tally.failed},
-        "checks_breakdown": {"local_recorded": checks_tally.local_recorded, "github_runs_recorded": checks_tally.github_runs_recorded, "github_jobs_recorded": checks_tally.github_jobs_recorded, "deduped_in_pass": checks_tally.deduped_in_pass},
         "failed": t.failed});
     let status = if t.failed.is_empty() { 0 } else { 3 };
     Ok((line, status))

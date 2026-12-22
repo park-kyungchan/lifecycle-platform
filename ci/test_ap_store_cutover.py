@@ -82,7 +82,7 @@ class CutoverTestBase(unittest.TestCase):
         (self.questions_dir / "cases.json").write_text(json.dumps([{"id": "q1"}]), encoding="utf-8")
 
         # All 4 consumer scripts with executable backend.json reference (not just a comment).
-        for name in ("ap-storage-check", "ap-store-archive", "backup-store.sh", "restore-drill.sh"):
+        for name in ("ap-storage-check", "backup-store.sh", "restore-drill.sh"):
             (self.scripts_dir / name).write_text('#!/bin/sh\nMARKER="backend.json"\n', encoding="utf-8")
 
         # Three store units: ont-serve.service (active), ap-work.service (active), ap-work.timer (active),

@@ -828,35 +828,46 @@ fn hook_actor(session: &str) -> Actor<'_> {
 /// The reading the hook stores: no agent has read the message yet.
 const HOOK_READING: &str =
     "Recorded by the hook of the CLI; kind and reading are not yet an agent's.";
-/// Environment variable naming the agent or launcher that started a non-owner session (R32).
-const AGENT_STARTED_ENV: &str = "AP_REQUEST_STARTED_BY";
-const AGENT_STARTED_MAX: usize = 80;
 /// Returns the trimmed agent-session origin from `AP_REQUEST_STARTED_BY` when valid printable ASCII
-/// within the byte bound; invalid or empty values fail open to normal user recording.
+/// within 80 bytes; invalid or empty values fail open to normal user recording (R32).
 fn started_by(s: &impl System) -> Option<String> {
     let (_, raw) = s
         .environment()
         .into_iter()
         .rev()
-        .find(|(k, _)| k == AGENT_STARTED_ENV)?;
+        .find(|(k, _)| k == "AP_REQUEST_STARTED_BY")?;
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > AGENT_STARTED_MAX
-        || !trimmed.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
-    {
-        return None;
-    }
-    Some(trimmed.to_owned())
+    (!trimmed.is_empty()
+        && trimmed.len() <= 80
+        && trimmed.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+    .then(|| trimmed.to_owned())
 }
 fn agent_started_reading(origin: &str) -> String {
     format!(
         "Recorded by the hook of a session started by an agent ({origin}); not a word of the user."
     )
 }
-/// Whether `reading` was written by the prompt hook (with or without a repeat count).
-fn is_hook_reading(reading: &str) -> bool {
-    reading == HOOK_READING || parse_hook_repeat(reading).is_some()
+/// Sets an agent-started prompt aside when `origin` is present; returns true on success (R32).
+fn aside_agent_started(
+    s: &mut impl System,
+    store: Option<&str>,
+    actor: &Actor,
+    rid: &str,
+    key: &str,
+    origin: Option<&str>,
+) -> bool {
+    let Some(origin) = origin else { return false };
+    let reason = format!("session started by agent ({origin})");
+    store::set_request_aside(
+        s,
+        store,
+        actor,
+        format!("{rid}-agent-aside"),
+        (key, &reason),
+    )
+    .is_ok()
 }
+/// Parses the repeat count (`>= 2`) from a hook reading, or none for a plain/non-hook reading.
 fn parse_hook_repeat(reading: &str) -> Option<usize> {
     reading
         .strip_prefix(HOOK_READING)?
@@ -866,15 +877,34 @@ fn parse_hook_repeat(reading: &str) -> Option<usize> {
         .ok()
         .filter(|&n| n >= 2)
 }
-fn hook_repeat_count(reading: &str) -> usize {
-    parse_hook_repeat(reading).unwrap_or(1)
+fn is_hook_reading(reading: &str) -> bool {
+    reading == HOOK_READING || parse_hook_repeat(reading).is_some()
 }
-fn hook_reading_with_count(count: usize) -> String {
-    if count <= 1 {
-        HOOK_READING.to_owned()
-    } else {
-        format!("{HOOK_READING} (repeated {count} times)")
-    }
+fn sort_oldest(rows: &mut [Found]) {
+    rows.sort_by_key(|o| {
+        (
+            o.1["said_at"].as_str().unwrap_or_default().to_owned(),
+            o.0.clone(),
+        )
+    });
+}
+/// Supersedes one hook request and verifies its stored `words` via read-back.
+fn supersede_hook_row(
+    s: &mut impl System,
+    store: Option<&str>,
+    actor: &Actor,
+    rid: String,
+    old_key: &str,
+    w: &Words,
+    meta: (&str, &str, &str, Option<&str>),
+) -> Option<Found> {
+    let (reading, kind, topic, runtime) = meta;
+    let mut p = params(w, (reading, kind, topic), actor.session, runtime);
+    p["request"] = id("request", old_key);
+    let applied = store::supersede_request(s, store, actor, rid, p).ok()?;
+    let new_key = applied.created()?.get("native_key")?.as_str()?.to_owned();
+    let back = read_back(s, store, (topic, &w.said_at), &new_key).ok()?;
+    (back["words"].as_str() == Some(w.text.as_str())).then_some((new_key, back))
 }
 /// A hook's input (R26): one object with a string `hook_event_name` (Claude Code) or
 /// `hookEventName` (Antigravity) and no `op`.
@@ -1111,19 +1141,8 @@ fn agy_prompt_recorded(
     if back["words"].as_str() != Some(w.text.as_str()) {
         return Err("readback_differs".to_owned());
     }
-    if let Some(origin) = origin {
-        let reason = format!("session started by agent ({origin})");
-        if store::set_request_aside(
-            s,
-            store,
-            &actor,
-            format!("{rid}-agent-aside"),
-            (&key, &reason),
-        )
-        .is_ok()
-        {
-            return Ok(None);
-        }
+    if aside_agent_started(s, store, &actor, &rid, &key, origin.as_deref()) {
+        return Ok(None);
     }
     Ok(Some((key, verified.then_some(at))))
 }
@@ -1296,19 +1315,8 @@ fn prompt_recorded(
     if back["words"].as_str() != Some(w.text.as_str()) {
         return Err("readback_differs".to_owned());
     }
-    if let Some(origin) = origin {
-        let reason = format!("session started by agent ({origin})");
-        if store::set_request_aside(
-            s,
-            store,
-            &actor,
-            format!("{rid}-agent-aside"),
-            (&key, &reason),
-        )
-        .is_ok()
-        {
-            return Ok(None);
-        }
+    if aside_agent_started(s, store, &actor, &rid, &key, origin.as_deref()) {
+        return Ok(None);
     }
     Ok(Some((key, verified.then_some(at))))
 }
@@ -1519,12 +1527,7 @@ fn upgrade_unverified_hook_records(
     let Ok(bytes) = s.read(path) else {
         return Ok(());
     };
-    unverified.sort_by_key(|o| {
-        (
-            o.1["said_at"].as_str().unwrap_or_default().to_owned(),
-            o.0.clone(),
-        )
-    });
+    sort_oldest(&mut unverified);
     let actor = hook_actor(session);
     for (old_key, f) in unverified {
         let (Some(words), Some(said_at), Some(topic), Some(kind)) = (
@@ -1550,30 +1553,21 @@ fn upgrade_unverified_hook_records(
             said_at: said_at.to_owned(),
         };
         let reading = f["reading"].as_str().unwrap_or(HOOK_READING);
-        let runtime = f["runtime"].as_str();
-        let mut p = params(&w, (reading, kind, topic), session, runtime);
-        p["request"] = id("request", &old_key);
         let rid_base = format!(
             "hook-v-{}",
             &digest(format!("{session}\n{old_key}").as_bytes())[..32]
         );
-        let Ok(applied) = store::supersede_request(s, store, &actor, format!("{rid_base}-sup"), p)
-        else {
+        let Some((new_key, _)) = supersede_hook_row(
+            s,
+            store,
+            &actor,
+            format!("{rid_base}-sup"),
+            &old_key,
+            &w,
+            (reading, kind, topic, f["runtime"].as_str()),
+        ) else {
             continue;
         };
-        let Some(new_key) = applied
-            .created()
-            .and_then(|i| i["native_key"].as_str())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let Ok(back) = read_back(s, store, (topic, said_at), &new_key) else {
-            continue;
-        };
-        if back["words"].as_str() != Some(words) {
-            continue;
-        }
         if let Some(route) = route {
             let _ = apply_route(s, store, &actor, &rid_base, &new_key, &route);
         }
@@ -1590,32 +1584,27 @@ fn fold_repeated_hook_requests(
 ) {
     let mut groups: Vec<((String, bool), Vec<usize>)> = vec![];
     for (idx, (_, f)) in found.iter().enumerate() {
-        if !f["reading"].as_str().is_some_and(is_hook_reading) {
-            continue;
-        }
-        let Some(words) = f["words"].as_str().filter(|w| !w.is_empty()) else {
+        let Some(words) = f["words"]
+            .as_str()
+            .filter(|w| !w.is_empty() && f["reading"].as_str().is_some_and(is_hook_reading))
+        else {
             continue;
         };
         let key = (words.to_owned(), f["truncated"] == true);
-        if let Some((_, indices)) = groups.iter_mut().find(|(k, _)| *k == key) {
-            indices.push(idx);
+        if let Some((_, list)) = groups.iter_mut().find(|(k, _)| *k == key) {
+            list.push(idx);
         } else {
             groups.push((key, vec![idx]));
         }
     }
     let actor = hook_actor(session);
-    let mut drop_indices: Vec<usize> = vec![];
-    let mut replacements: Vec<(usize, Found)> = vec![];
-    for ((words, truncated), indices) in groups {
-        if indices.len() < 2 {
-            continue;
-        }
-        let total: usize = indices
+    let (mut drops, mut swaps): (Vec<usize>, Vec<(usize, Found)>) = (vec![], vec![]);
+    for ((words, truncated), idxs) in groups.into_iter().filter(|(_, v)| v.len() >= 2) {
+        let total: usize = idxs
             .iter()
-            .map(|&i| hook_repeat_count(found[i].1["reading"].as_str().unwrap_or(HOOK_READING)))
+            .map(|&i| parse_hook_repeat(found[i].1["reading"].as_str().unwrap_or("")).unwrap_or(1))
             .sum();
-        let first_idx = indices[0];
-        let (first_key, first_f) = &found[first_idx];
+        let (first_key, first_f) = &found[idxs[0]];
         let (Some(said_at), Some(topic), Some(kind)) = (
             first_f["said_at"].as_str().filter(|t| utc(t, true)),
             first_f["topic"].as_str().filter(|t| !t.is_empty()),
@@ -1623,67 +1612,50 @@ fn fold_repeated_hook_requests(
         ) else {
             continue;
         };
-        let verified_rec = indices.iter().find_map(|&i| {
+        let rec = idxs.iter().find_map(|&i| {
             let f = &found[i].1;
             (f["words_verified"] == true)
                 .then(|| f["record"].as_str().filter(|r| !r.is_empty()))
                 .flatten()
         });
         let w = Words {
-            text: words.clone(),
-            verified: verified_rec.is_some(),
+            text: words,
+            verified: rec.is_some(),
             truncated,
-            record: verified_rec.map(str::to_owned),
+            record: rec.map(str::to_owned),
             said_at: said_at.to_owned(),
         };
-        let reading = hook_reading_with_count(total);
-        let runtime = first_f["runtime"].as_str();
-        let mut p = params(&w, (&reading, kind, topic), session, runtime);
-        p["request"] = id("request", first_key);
+        let reading = format!("{HOOK_READING} (repeated {total} times)");
         let rid_base = format!(
             "hook-d-{}",
             &digest(format!("{session}\n{first_key}\n{total}").as_bytes())[..32]
         );
-        let Ok(applied) = store::supersede_request(s, store, &actor, format!("{rid_base}-sup"), p)
-        else {
+        let Some((new_key, back)) = supersede_hook_row(
+            s,
+            store,
+            &actor,
+            format!("{rid_base}-sup"),
+            first_key,
+            &w,
+            (&reading, kind, topic, first_f["runtime"].as_str()),
+        ) else {
             continue;
         };
-        let Some(new_key) = applied
-            .created()
-            .and_then(|i| i["native_key"].as_str())
-            .map(str::to_owned)
-        else {
-            continue;
-        };
-        let Ok(back) = read_back(s, store, (topic, said_at), &new_key) else {
-            continue;
-        };
-        if back["words"].as_str() != Some(words.as_str()) {
-            continue;
-        }
-        replacements.push((first_idx, (new_key.clone(), back)));
+        swaps.push((idxs[0], (new_key.clone(), back)));
         let reason =
             format!("repeated text in same session; folded into {new_key} (count {total})");
-        for (n, &dup_idx) in indices[1..].iter().enumerate() {
-            let dup_key = &found[dup_idx].0;
-            if store::set_request_aside(
-                s,
-                store,
-                &actor,
-                format!("{rid_base}-a{n}"),
-                (dup_key, &reason),
-            )
-            .is_ok()
-            {
-                drop_indices.push(dup_idx);
+        for (n, &dup) in idxs[1..].iter().enumerate() {
+            let rid = format!("{rid_base}-a{n}");
+            if store::set_request_aside(s, store, &actor, rid, (&found[dup].0, &reason)).is_ok() {
+                drops.push(dup);
             }
         }
     }
-    for (idx, row) in replacements {
+    for (idx, row) in swaps {
         found[idx] = row;
     }
-    drop_indices.sort_unstable();
-    for idx in drop_indices.into_iter().rev() {
+    drops.sort_unstable();
+    for idx in drops.into_iter().rev() {
         found.remove(idx);
     }
 }
@@ -1751,23 +1723,13 @@ fn stop_unrouted(
     if found.is_empty() {
         return None;
     }
-    found.sort_by_key(|o| {
-        (
-            o.1["said_at"].as_str().unwrap_or_default().to_owned(),
-            o.0.clone(),
-        )
-    });
+    sort_oldest(&mut found);
     fold_repeated_hook_requests(s, store, session, &mut found);
     route_answered_hook_requests(s, store, session, &mut found);
     if found.is_empty() {
         return None;
     }
-    found.sort_by_key(|o| {
-        (
-            o.1["said_at"].as_str().unwrap_or_default().to_owned(),
-            o.0.clone(),
-        )
-    });
+    sort_oldest(&mut found);
     let keys: Vec<&str> = found.iter().take(5).map(|o| o.0.as_str()).collect();
     Some(format!(
         "ap request: {} unrouted request(s) of this session: {}. Route each (op route) or set it aside.",

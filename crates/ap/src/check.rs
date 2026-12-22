@@ -684,7 +684,7 @@ pub struct Call {
     /// `--here`: run on this host at once, without asking a worker (R1).
     pub here: bool,
 }
-/// Scope label stored in `checks.jsonl` and read by both `ci/flake-ledger.py` and `--verify-ready`.
+/// Scope label stored in `checks.jsonl` and read by `--verify-ready`.
 pub(crate) fn command_scope(command: &[String]) -> &'static str {
     if matches!(
         command
