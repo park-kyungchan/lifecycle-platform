@@ -65,6 +65,18 @@ pub fn academy(name: &str, project: bool) -> bool {
                 || name.contains("-education-platform")))
 }
 
+/// Whether a request's topic keeps its session's `agy` conversation unopened (R3): it holds `academy`,
+/// `lesson` or `phone`, or a word that begins with `edu` (so that `schedule` and `reduce` do not).
+fn barred_topic(topic: &str) -> bool {
+    let topic = topic.to_lowercase();
+    ["academy", "lesson", "phone"]
+        .iter()
+        .any(|w| topic.contains(w))
+        || topic
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w.starts_with("edu"))
+}
+
 // The options (R2).
 
 type Rates = BTreeMap<String, BTreeMap<String, f64>>;
@@ -1830,8 +1842,8 @@ struct AgyConvData {
 struct AgyRead {
     /// By Lead conversation: the account directory's last component, calls, and per-day tool/refusal counts.
     conversations: BTreeMap<String, AgyConvData>,
-    /// By discovered subagent conversation: parent Lead's intent and its `AgyConvData`.
-    subagents: BTreeMap<String, (String, AgyConvData)>,
+    /// By discovered subagent conversation: parent Lead's intent, if any, and its `AgyConvData`.
+    subagents: BTreeMap<String, (Option<String>, AgyConvData)>,
     /// By adhoc AGY native session id: role from sidecar and its `AgyConvData`.
     adhoc: BTreeMap<String, (String, AgyConvData)>,
     read: u64,
@@ -1933,10 +1945,11 @@ fn read_agy_transcript(
     None
 }
 /// The transcripts of the `agy` Lead conversations and any subagents they spawned via `invoke_subagent`:
-/// for each `lead_session` of an intent that no stage record names as its `session`, reads the first account
-/// (by path) that holds its transcript when modified at or after `since_epoch`, then follows validated
-/// `invoke_subagent` `conversationId`s breadth-first (deduplicated; skipping staged, Lead, and academy ids).
-/// No unreferenced conversation is opened.
+/// first each `lead_session` of an intent, then each session of `asked` (the `agy` sessions a request names),
+/// none that a stage record names as its `session` or that `barred` holds. Each is read from the first account
+/// (by path) that holds its transcript when modified at or after `since_epoch`, and validated
+/// `invoke_subagent` `conversationId`s are followed breadth-first (deduplicated; skipping staged, Lead, barred
+/// and academy ids). No unreferenced conversation is opened.
 #[allow(
     clippy::too_many_arguments,
     reason = "passes policy, window, and counting context without adding a single-use struct"
@@ -1944,6 +1957,8 @@ fn read_agy_transcript(
 fn read_agy_leads(
     accounts: &[PathBuf],
     leads: &BTreeMap<String, String>,
+    asked: &BTreeSet<String>,
+    barred: &BTreeSet<String>,
     adhoc_agy: &BTreeMap<String, String>,
     staged: &BTreeSet<&str>,
     since_epoch: u64,
@@ -1956,67 +1971,73 @@ fn read_agy_leads(
     if accounts.is_empty() {
         return r;
     }
+    let skip = |id: &str| barred.contains(id) || (!include_academy && academy(id, false));
     let mut seen: BTreeSet<String> = leads.keys().cloned().collect();
-    let mut pending: VecDeque<(String, String)> = VecDeque::new();
-    for (conversation, intent) in leads {
-        if staged.contains(conversation.as_str()) || !conversation_id(conversation) {
-            continue;
-        }
-        if !include_academy && academy(conversation, false) {
-            *skipped += 1;
-            continue;
-        }
-        let Some((data, subs)) = read_agy_transcript(
-            accounts,
-            conversation,
-            since_epoch,
-            since,
-            domain_clis,
-            false,
-            &mut r,
-        ) else {
-            continue;
-        };
-        r.conversations.insert(conversation.clone(), data);
-        for sub in subs {
-            if staged.contains(sub.as_str())
-                || leads.contains_key(&sub)
-                || !seen.insert(sub.clone())
+    let mut pending: VecDeque<(String, Option<String>)> = VecDeque::new();
+    let led = leads.iter().map(|(c, i)| (c, Some(i)));
+    let unled = asked
+        .iter()
+        .filter(|c| !leads.contains_key(*c))
+        .map(|c| (c, None));
+    for group in [led.collect::<Vec<_>>(), unled.collect()] {
+        for (conversation, intent) in group {
+            // A request's session already reached as a subagent keeps that role.
+            if staged.contains(conversation.as_str())
+                || !conversation_id(conversation)
+                || (intent.is_none() && !seen.insert(conversation.clone()))
             {
                 continue;
             }
-            if !include_academy && academy(&sub, false) {
+            if skip(conversation) {
                 *skipped += 1;
                 continue;
             }
-            pending.push_back((sub, intent.clone()));
+            let Some((data, subs)) = read_agy_transcript(
+                accounts,
+                conversation,
+                since_epoch,
+                since,
+                domain_clis,
+                false,
+                &mut r,
+            ) else {
+                continue;
+            };
+            r.conversations.insert(conversation.clone(), data);
+            for sub in subs {
+                if staged.contains(sub.as_str()) || !seen.insert(sub.clone()) {
+                    continue;
+                }
+                if skip(&sub) {
+                    *skipped += 1;
+                    continue;
+                }
+                pending.push_back((sub, intent.cloned()));
+            }
         }
-    }
-    while let Some((sub_conv, parent_intent)) = pending.pop_front() {
-        let Some((data, nested)) = read_agy_transcript(
-            accounts,
-            &sub_conv,
-            since_epoch,
-            since,
-            domain_clis,
-            true,
-            &mut r,
-        ) else {
-            continue;
-        };
-        r.subagents.insert(sub_conv, (parent_intent.clone(), data));
-        for child in nested {
-            if staged.contains(child.as_str())
-                || leads.contains_key(&child)
-                || !seen.insert(child.clone())
-            {
+        while let Some((sub_conv, parent_intent)) = pending.pop_front() {
+            let Some((data, nested)) = read_agy_transcript(
+                accounts,
+                &sub_conv,
+                since_epoch,
+                since,
+                domain_clis,
+                true,
+                &mut r,
+            ) else {
                 continue;
+            };
+            r.subagents.insert(sub_conv, (parent_intent.clone(), data));
+            for child in nested {
+                if staged.contains(child.as_str()) || !seen.insert(child.clone()) {
+                    continue;
+                }
+                if skip(&child) {
+                    *skipped += 1;
+                    continue;
+                }
+                pending.push_back((child, parent_intent.clone()));
             }
-            if !include_academy && academy(&child, false) {
-                *skipped += 1;
-                continue;
-            }
-            pending.push_back((child, parent_intent.clone()));
         }
     }
     for (conversation, role) in adhoc_agy {
@@ -2027,7 +2048,7 @@ fn read_agy_leads(
         {
             continue;
         }
-        if !include_academy && academy(conversation, false) {
+        if skip(conversation) {
             *skipped += 1;
             continue;
         }
@@ -2111,7 +2132,7 @@ fn add_agy_leads(p: &mut Pass<'_>, agy: AgyRead, leads: &BTreeMap<String, String
         insert_agy_run(p, conversation, LEAD, lead_of, data);
     }
     for (conversation, (parent_intent, data)) in agy.subagents {
-        insert_agy_run(p, conversation, SUBAGENT, Some(parent_intent), data);
+        insert_agy_run(p, conversation, SUBAGENT, parent_intent, data);
     }
     for (conversation, (role, data)) in agy.adhoc {
         insert_agy_run(p, conversation, &role, None, data);
@@ -2967,6 +2988,22 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
                 .or_insert_with(|| er.role.clone());
         }
     }
+    // The `agy` sessions that requests name, and every session a request's topic bars (R3); a request's words are
+    // never looked at.
+    let (mut asked, mut barred) = (BTreeSet::new(), BTreeSet::new());
+    if !agy_accounts.is_empty() {
+        for (_, f) in store::search_every(s, st, "request", store::BULK_PAGE)?.0 {
+            let Some(session) = f["session"].as_str().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            if barred_topic(f["topic"].as_str().unwrap_or_default()) {
+                barred.insert(session.to_owned());
+            }
+            if f["runtime"].as_str() == Some(RUNTIME_AGY) && !adhoc_agy.contains_key(session) {
+                asked.insert(session.to_owned());
+            }
+        }
+    }
     // Also retain previously recorded AGY sessions across the `--since` boundary so multi-day
     // adhoc AGY sessions whose sidecar ended before `--since` still discover newer native turns.
     for (_, f) in &found {
@@ -2987,6 +3024,8 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let agy = read_agy_leads(
         &agy_accounts,
         &leads,
+        &asked,
+        &barred,
         &adhoc_agy,
         &staged,
         since_epoch,
