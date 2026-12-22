@@ -793,6 +793,62 @@ class LeadSuite(unittest.TestCase):
         self.assertIn("=== runtime-references/note with space.md ===\nSpace guidance.\n", sys_text)
         self.assertNotIn("Repo doc not installed.", sys_text)
 
+    def test_l2c_batch_vertex_refuses_dirty_git_checkout_without_sha256sums(self):
+        w = self.w
+        repo = w.t / "instr_repo"
+        instr = repo / "content"
+        (instr / "skills" / "lead").mkdir(parents=True)
+        (instr / "AGENTS.md").write_text("agents v1\n")
+        (instr / "skills" / "lead" / "SKILL.md").write_text("lead v1\n")
+        env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+        def git(*args):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
+        git("init", "-q")
+        git("add", "-A")
+        git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "initial")
+
+        def run_bv(out):
+            return subprocess.run(
+                [str(w.run_path), "--batch-vertex", "--cache-base", "--dry-run",
+                 "--cases", str(w.cases), "--instructions", str(instr),
+                 "--cache-dir", str(w.t / "vcache_git"), "--out", str(out)],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            )
+
+        clean = run_bv(w.t / "bv_clean")
+        self.assertEqual(clean.returncode, 0, clean.stderr)
+        self.assertEqual(json.loads(clean.stdout)["content_digest_source"], "tree_digest")
+
+        # Modified tracked file is refused before writing requests.jsonl or META.json.
+        (instr / "AGENTS.md").write_text("agents dirty\n")
+        dirty_out = w.t / "bv_mod"
+        dirty = run_bv(dirty_out)
+        self.assertEqual((dirty.returncode, err_code(dirty)), (2, "instructions_dirty"), dirty.stderr)
+        self.assertFalse((dirty_out / "requests.jsonl").exists())
+        self.assertFalse((dirty_out / "META.json").exists())
+        git("checkout", "-q", "--", "content")
+
+        # Untracked file inside a subdirectory is refused.
+        extra = instr / "skills" / "lead" / "extra.md"
+        extra.write_text("untracked\n")
+        untracked = run_bv(w.t / "bv_untracked")
+        self.assertEqual((untracked.returncode, err_code(untracked)), (2, "instructions_dirty"), untracked.stderr)
+        extra.unlink()
+
+        # Staged file is refused until committed, then accepted once clean.
+        staged_dir = instr / "runtime-references"
+        staged_dir.mkdir()
+        (staged_dir / "note.md").write_text("committed note\n")
+        git("add", "content/runtime-references/note.md")
+        staged = run_bv(w.t / "bv_staged")
+        self.assertEqual((staged.returncode, err_code(staged)), (2, "instructions_dirty"), staged.stderr)
+        git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "add note")
+        clean2 = run_bv(w.t / "bv_clean2")
+        self.assertEqual(clean2.returncode, 0, clean2.stderr)
+        req = json.loads((w.t / "bv_clean2" / "requests.jsonl").read_text().splitlines()[0])
+        self.assertIn("=== runtime-references/note.md ===\ncommitted note\n",
+                      req["request"]["systemInstruction"]["parts"][0]["text"])
+
     def test_l1b_a_prefix_of_an_allowed_root_is_outside(self):
         w = World(("c-one",))
         stream = ["cat @ROOT@/task/STATE.md", "cat /dev/null"]
