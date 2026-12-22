@@ -442,14 +442,50 @@ pub(crate) fn now_seconds() -> u64 {
 fn reads_request(cli: &Cli, command: crate::usage::Command) -> bool {
     use crate::usage::Command::*;
     match command {
-        Describe | Get | Search | Around | Aggregate | Log | ActionList | ActionValidate
-        | ActionApply | ActionBatch | Scenario | Fn => true,
+        Describe | Get | Search | Around | Aggregate | Log | ActionValidate | ActionApply
+        | ActionBatch | Scenario => true,
+        ActionList | Fn => cli.command.len() < 3,
         Render => cli.render_options.is_empty() && cli.render_args.is_empty(),
         SchemaCheck | SchemaInstall | SchemaPlan | SchemaGen | Backup | BackupRetireStaleV2
         | Index | Mcp | Serve | PgCheckDdl | PgRefreshDdl | PgRollbackDdl | PgReconcileIndexes => {
             false
         }
     }
+}
+
+/// Refuse a non-whitespace body on standard input when arguments already
+/// supply the command's inputs, reading only while `ready` says data is
+/// available without waiting (`specs/ont/fn.md` R44, `specs/ont/action.md` R121).
+/// Callers pairing `ready` with a descriptor poll must pass an unbuffered
+/// reader so unread bytes stay on the descriptor; input written after `ready`
+/// returns false is ignored.
+fn check_no_body(mut stdin: impl Read, mut ready: impl FnMut() -> bool) -> Result<(), Refusal> {
+    let mut buf = [0u8; 256];
+    let mut seen = 0usize;
+    while ready() {
+        match stdin.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                if buf[..n].iter().any(|b| !b.is_ascii_whitespace()) || seen + n > MAX_REQUEST {
+                    return Err(Refusal::input(
+                        "invalid_request",
+                        "",
+                        "no standard input body when arguments are given",
+                    ));
+                }
+                seen += n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return Err(Refusal::input(
+                    "invalid_request",
+                    "",
+                    "no standard input body when arguments are given",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read at most `MAX_REQUEST + 1` bytes; a longer request is refused.
@@ -640,9 +676,14 @@ fn check_options(cli: &Cli, command: crate::usage::Command) -> Result<(), Refusa
     }
 }
 
-fn dispatch(cli: &Cli, stdin: impl Read, ctx: &Context) -> Result<Answer, Failure> {
+fn dispatch(
+    cli: &Cli,
+    stdin: impl Read,
+    stdin_ready: impl FnMut() -> bool,
+    ctx: &Context,
+) -> Result<Answer, Failure> {
     let command = crate::usage::resolve(&cli.command)?;
-    dispatch_command(cli, command, stdin, ctx)
+    dispatch_command(cli, command, stdin, stdin_ready, ctx)
         .map_err(|f| crate::usage::attach_command_hint(command, f))
 }
 
@@ -650,14 +691,12 @@ fn dispatch_command(
     cli: &Cli,
     command: crate::usage::Command,
     stdin: impl Read,
+    stdin_ready: impl FnMut() -> bool,
     ctx: &Context,
 ) -> Result<Answer, Failure> {
     check_options(cli, command)?;
     check_legacy_default(cli)?;
-    if cli.stdin_terminal
-        && reads_request(cli, command)
-        && !(command == crate::usage::Command::Fn && cli.command.len() > 2)
-    {
+    if cli.stdin_terminal && reads_request(cli, command) {
         return Err(Refusal::input(
             "invalid_request",
             "",
@@ -739,12 +778,15 @@ fn dispatch_command(
             );
         }
         ActionList => {
-            let answer = crate::action::list_actions_sql(
-                ctx,
-                &ListActionsRequest::parse(&read_request(stdin)?)?,
-                dir,
-            )?;
-            return narrow_actions(answer, cli.command.get(2).map(String::as_str), cli.full);
+            let name = cli.command.get(2).map(String::as_str);
+            let req = if name.is_some() {
+                check_no_body(stdin, stdin_ready)?;
+                ListActionsRequest::parse(b"{}")?
+            } else {
+                ListActionsRequest::parse(&read_request(stdin)?)?
+            };
+            let answer = crate::action::list_actions_sql(ctx, &req, dir)?;
+            return narrow_actions(answer, name, cli.full);
         }
         ActionValidate => {
             let (request, ctx) = action_request(stdin, ctx)?;
@@ -776,9 +818,9 @@ fn dispatch_command(
         }
         Fn => {
             let pairs = cli.command.get(2..).unwrap_or_default();
-            // With `key=value` arguments a terminal holds no request.
-            let input = if cli.stdin_terminal && !pairs.is_empty() {
-                Vec::new()
+            let input = if !pairs.is_empty() {
+                check_no_body(stdin, stdin_ready)?;
+                b"{}".to_vec()
             } else {
                 read_request(stdin)?
             };
@@ -947,6 +989,27 @@ pub fn run_from(
     real_uid: u32,
     effective_uid: u32,
 ) -> Outcome {
+    run_from_ready(
+        args,
+        stdin,
+        stdin_terminal,
+        || !stdin_terminal,
+        real_uid,
+        effective_uid,
+    )
+}
+
+/// [`run_from`] with a non-blocking readiness probe for standard input, used
+/// by the binary so `fn NAME key=value` and `action list NAME` refuse a ready
+/// body without waiting on an open pipe (`specs/ont/fn.md` R44).
+pub fn run_from_ready(
+    args: &[String],
+    stdin: impl Read,
+    stdin_terminal: bool,
+    stdin_ready: impl FnMut() -> bool,
+    real_uid: u32,
+    effective_uid: u32,
+) -> Outcome {
     let mut cli = match parse_args(args) {
         Ok(c) => c,
         Err(r) => return render(Err(r.into()), 0),
@@ -1112,7 +1175,7 @@ pub fn run_from(
     if cli.markdown
         && crate::usage::resolve(&cli.command).is_ok_and(|c| c == crate::usage::Command::SchemaPlan)
     {
-        return match dispatch(&cli, stdin, &ctx) {
+        return match dispatch(&cli, stdin, stdin_ready, &ctx) {
             Ok(Answer::Plain(plan)) => Outcome {
                 stdout: crate::schema_sql::plan_markdown(&plan),
                 stderr: String::new(),
@@ -1121,7 +1184,7 @@ pub fn run_from(
             other => render(other, now),
         };
     }
-    render(dispatch(&cli, stdin, &ctx), now)
+    render(dispatch(&cli, stdin, stdin_ready, &ctx), now)
 }
 
 /// `ont render` in its three forms on the SQL store core under `dir`

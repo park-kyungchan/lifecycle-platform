@@ -256,8 +256,10 @@ fn url_password(b: &[u8], i: usize) -> Option<(usize, usize)> {
 /// `[A-Z_]*TOKEN=[^[:space:]]+`: `GH_TOKEN=…`, `GITHUB_TOKEN=…`.
 fn token_variable(b: &[u8], i: usize) -> Option<(usize, usize)> {
     let name = run_of(b, i, |c| c.is_ascii_uppercase() || c == b'_');
-    let named = name >= i + 5 && &b[name - 5..name] == b"TOKEN" && b.get(name) == Some(&b'=');
-    let end = some(b, name + 1, |c| !space(c)).filter(|_| named)?;
+    if name < i + 5 || &b[name - 5..name] != b"TOKEN" || b.get(name) != Some(&b'=') {
+        return None;
+    }
+    let end = some(b, name + 1, |c| !space(c))?;
     Some((i, end))
 }
 /// The run of non-space characters after `token` or `Bearer` (any case) and a run of spaces, `:`,
