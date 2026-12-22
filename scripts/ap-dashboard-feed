@@ -5,15 +5,14 @@ Security invariants (Carbon MF-06, SF-01, SF-06; Opus S3):
   - Reads ONLY kcpalantir_feed.read_snapshot() (ZERO SELECT on work.*) + safe OS counters.
   - Stage 2: Strict JSON Schema validation (`additionalProperties: false` at every level).
   - Stage 3: Fail-closed PII / secret / KRW / private-domain regex tripwire (aborts with 0 bytes emitted).
-  - Delta-hash dedup (SF-06): pushes only on state change OR >=300s liveness heartbeat, with a UTC daily KV budget guard (`--max-daily-writes 900`).
+  - Every run pushes: the snapshot's time is the host's heartbeat, and the Worker tells the owner when it stops
+    (specs/ap/watch.md R57). A value this program does not measure is null, never a constant.
   - Outbound HTTPS POST with CF-Access-Client-Id/Secret + X-Dashboard-Timestamp + HMAC-SHA256.
 """
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-import datetime
-import fcntl
+import calendar
 import hashlib
 import hmac
 import json
@@ -31,10 +30,8 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMA = REPO_ROOT / "schemas" / "lifecycle-arch-snapshot-v1.schema.json"
-DEFAULT_STATE_FILE = pathlib.Path("/var/lib/kcpalantir-feed/last_push.json")
-HEARTBEAT_INTERVAL_S = 300
-DEFAULT_MAX_DAILY_WRITES = 900
-_UTC_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+WATCH_MAX_AGE_S = 900  # three passes of ap watch
+_ALERT_CODE_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 
 TRIPWIRE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("anthropic_or_openai_key", re.compile(r"sk-ant-|sk-[A-Za-z0-9]{20,}")),
@@ -136,139 +133,6 @@ def sanitize_and_serialize(snapshot: dict[str, Any], schema: dict[str, Any]) -> 
     if hit is not None:
         return False, "", f"tripwire_blocked:{hit}"
     return True, raw, ""
-
-
-def compute_delta_hash(snapshot: dict[str, Any]) -> str:
-    """SHA-256 of canonical snapshot minus volatile timestamps (`generated_at`, `snapshot_rev`)."""
-    stripped = {k: v for k, v in snapshot.items() if k not in ("generated_at", "snapshot_rev")}
-    canonical = json.dumps(stripped, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-def should_push(delta_hash: str, last_state: dict[str, Any] | None, now_epoch: int, heartbeat_s: int = HEARTBEAT_INTERVAL_S) -> bool:
-    if not last_state:
-        return True
-    if last_state.get("delta_hash") != delta_hash:
-        return True
-    last_push_at = int(last_state.get("pushed_at", 0))
-    return (now_epoch - last_push_at) >= heartbeat_s
-
-
-def utc_date_str(now_epoch: int) -> str:
-    return time.strftime("%Y-%m-%d", time.gmtime(now_epoch))
-
-
-def daily_write_count(last_state: dict[str, Any] | None, now_epoch: int) -> int:
-    if not isinstance(last_state, dict):
-        return 0
-    if last_state.get("daily_date") != utc_date_str(now_epoch):
-        return 0
-    raw = last_state.get("daily_count", 0)
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        return 0
-    return max(0, raw)
-
-
-def budget_exhausted(
-    last_state: dict[str, Any] | None,
-    now_epoch: int,
-    max_daily_writes: int = DEFAULT_MAX_DAILY_WRITES,
-) -> bool:
-    return daily_write_count(last_state, now_epoch) >= max_daily_writes
-
-
-def next_push_state(delta_hash: str, last_state: dict[str, Any] | None, now_epoch: int) -> dict[str, Any]:
-    return {
-        "delta_hash": delta_hash,
-        "pushed_at": now_epoch,
-        "daily_date": utc_date_str(now_epoch),
-        "daily_count": daily_write_count(last_state, now_epoch) + 1,
-    }
-
-
-def _valid_utc_date(val: Any) -> bool:
-    if not isinstance(val, str) or not _UTC_DATE_RE.fullmatch(val):
-        return False
-    try:
-        datetime.date.fromisoformat(val)
-    except ValueError:
-        return False
-    return True
-
-
-def _valid_legacy_or_base_fields(data: dict[str, Any], *, require_present: bool) -> bool:
-    has_hash = "delta_hash" in data
-    has_pushed = "pushed_at" in data
-    if require_present and not (has_hash and has_pushed):
-        return False
-    if has_hash:
-        h = data["delta_hash"]
-        if not isinstance(h, str) or not h:
-            return False
-    if has_pushed:
-        p = data["pushed_at"]
-        if isinstance(p, bool) or not isinstance(p, int) or p < 0:
-            return False
-    return True
-
-
-def load_push_state(state_file: pathlib.Path) -> tuple[dict[str, Any] | None, str | None]:
-    """Load state file distinguishing absent/legacy migration from corrupt budget state."""
-    try:
-        raw = state_file.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None, None
-    except (OSError, UnicodeDecodeError):
-        return None, "corrupt_state_file"
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return None, "corrupt_state_file"
-    if not isinstance(data, dict):
-        return None, "corrupt_state_file"
-    has_date = "daily_date" in data
-    has_count = "daily_count" in data
-    if not has_date and not has_count:
-        if not _valid_legacy_or_base_fields(data, require_present=True):
-            return None, "corrupt_state_file"
-        return data, None
-    if has_date != has_count:
-        return None, "corrupt_state_file"
-    if not _valid_utc_date(data.get("daily_date")):
-        return None, "corrupt_state_file"
-    c = data.get("daily_count")
-    if isinstance(c, bool) or not isinstance(c, int) or c < 0:
-        return None, "corrupt_state_file"
-    if not _valid_legacy_or_base_fields(data, require_present=False):
-        return None, "corrupt_state_file"
-    return data, None
-
-
-def write_state_atomic(state_file: pathlib.Path, state: dict[str, Any]) -> None:
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_file.with_name(f".{state_file.name}.tmp.{os.getpid()}")
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, state_file)
-    dir_fd = os.open(str(state_file.parent), os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
-
-
-@contextmanager
-def state_lock(state_file: pathlib.Path):
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = state_file.with_name(f"{state_file.name}.lock")
-    with open(lock_path, "a+", encoding="utf-8") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def build_signed_headers(
@@ -410,6 +274,24 @@ def read_pg_snapshot_json() -> dict[str, Any]:
     return json.loads(raw.strip())
 
 
+def read_alerts(now_epoch: int) -> list[dict[str, str]] | None:
+    """The open alerts of ap watch's last pass, or None (not measured) without a pass of the last 15 minutes."""
+    try:
+        path = pathlib.Path(os.environ["CREDENTIALS_DIRECTORY"]) / "alerts"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        at = calendar.timegm(time.strptime(doc["at"], "%Y-%m-%dT%H:%M:%SZ"))
+        if now_epoch - at > WATCH_MAX_AGE_S:
+            return None
+        alerts = [{k: a[k] for k in ("class", "unit", "code")} for a in doc["alerts"][:16]]
+        for a in alerts:
+            # A code that may not leave the host must not stop the snapshot, which is the heartbeat.
+            if not _ALERT_CODE_RE.fullmatch(a["code"]) or scan_tripwire(a["code"]):
+                a["code"] = "withheld"
+        return alerts
+    except (KeyError, OSError, TypeError, ValueError):
+        return None
+
+
 def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]:
     load_vals = pathlib.Path("/proc/loadavg").read_text(encoding="utf-8").split()[:3]
     l1, l5, l15 = float(load_vals[0]), float(load_vals[1]), float(load_vals[2])
@@ -456,7 +338,8 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
         "schema_version_format": "lifecycle-arch-snapshot/v1",
         "snapshot_rev": now_epoch,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch)),
-        "freshness_sla_seconds": 60,
+        "freshness_sla_seconds": 600,
+        "alerts": read_alerts(now_epoch),
         "dashboard_target": {
             "domain": "kcpalantir.tech",
             "mode": "live-push-kv",
@@ -468,15 +351,15 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
             "vps_load_5m": round(l5, 2),
             "vps_load_15m": round(l15, 2),
             "vps_load": f"{l1:.2f}, {l5:.2f}, {l15:.2f}",
-            "pc_online": True,
-            "pc_cpus": 22,
+            "pc_online": None,
+            "pc_cpus": None,
             "pc_load_1m": None,
             "services": svcs,
             "active_holds": int(pg_data["active_holds"]),
             "open_findings": int(pg_data["open_findings"]),
             "services_unhealthy": sum(1 for v in svcs.values() if v == "failed"),
             "intents_total": int(pg_data["intents_total"]),
-            "write_set_overlaps": 0,
+            "write_set_overlaps": None,
             "top_pool_provider": pg_data["top_pool_provider"],
             "top_pool_remaining_pct": int(pg_data["top_pool_remaining_pct"]),
             "quota_routes": pg_data["quota_routes"],
@@ -484,7 +367,7 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
         "ontology_schema": {
             "domain": "work",
             "live_version": int(pg_data["live_version"]),
-            "schema_freeze_until": "2026-12-21T06:53:31Z",
+            "schema_freeze_until": None,
             "object_type_count": int(sc["object_type_count"]),
             "link_type_count": int(sc["link_type_count"]),
             "action_type_count": int(sc["action_type_count"]),
@@ -496,13 +379,13 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
         "data_architecture": {
             "backend_kind": "postgresql",
             "work_schema_size_mb": float(pg_data["work_schema_size_mb"]),
-            "rollback_sqlite_size_mb": 443.5,
+            "rollback_sqlite_size_mb": None,
             "core_tables": pg_data["core_tables"],
-            "pg17_rehearsal_ok": True,
-            "pg17_cutover_ok": True,
-            "pin_equal": True,
-            "cold_archive_guarded": True,
-            "effect_matches_active": True,
+            "pg17_rehearsal_ok": None,
+            "pg17_cutover_ok": None,
+            "pin_equal": None,
+            "cold_archive_guarded": None,
+            "effect_matches_active": None,
             "cli_gates": [],
         },
         "live_metrics": {
@@ -520,36 +403,36 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
             "rules": [],
         },
         "lead_caps": {
-            "max_lead_messages": 150,
-            "max_merged_prs": 4,
-            "merged_prs_this_session": 0,
-            "max_concurrent_subagents": 3,
+            "max_lead_messages": None,
+            "max_merged_prs": None,
+            "merged_prs_this_session": None,
+            "max_concurrent_subagents": None,
         },
         "session_liveness": {
             "tracked_sessions": int(pg_data["sessions_count"]),
             "active_leads": int(pg_data["active_leads"]),
-            "idle_leads_with_work": 0,
-            "stalled_workers": 0,
+            "idle_leads_with_work": None,
+            "stalled_workers": None,
         },
         "counter_kpis": {
             "units_owing_use": {
                 "canonical_count": int(pg_data["units_owing_use_count"]),
                 "source_fn": "sql_units_owing_use",
-                "recorded_use_post_merge_14d": 0,
+                "recorded_use_post_merge_14d": None,
                 "none_excluded": True,
             },
             "finding_resurrection_14d": pg_data["finding_resurrection_14d"],
             "adhoc_timeout_fixed_cap": {
-                "cap_seconds": 300,
-                "failed_or_salvaged_count": 0,
-                "total_runs": 0,
+                "cap_seconds": None,
+                "failed_or_salvaged_count": None,
+                "total_runs": None,
                 "rate_pct": None,
             },
             "eval_drill_objective_pass": {
-                "passed_count": 0,
-                "total_cases": 0,
+                "passed_count": None,
+                "total_cases": None,
                 "pass_rate_pct": None,
-                "max_store_calls": 2,
+                "max_store_calls": None,
             },
         },
         "telemetry_blind_spots": {
@@ -564,14 +447,9 @@ def assemble_snapshot(pg_data: dict[str, Any], now_epoch: int) -> dict[str, Any]
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fail-closed push publisher for kcpalantir.tech")
     ap.add_argument("--schema", type=pathlib.Path, default=DEFAULT_SCHEMA)
-    ap.add_argument("--state-file", type=pathlib.Path, default=DEFAULT_STATE_FILE)
     ap.add_argument("--input-json", type=pathlib.Path, help="Optional pre-assembled snapshot JSON (dry-run/test)")
-    ap.add_argument("--max-daily-writes", type=int, default=DEFAULT_MAX_DAILY_WRITES, help="Skip pushes cleanly once UTC daily KV write count reaches this limit")
     ap.add_argument("--dry-run", action="store_true", help="Validate & print summary without network POST")
     args = ap.parse_args()
-    if args.max_daily_writes < 0:
-        print(json.dumps({"status": "error", "reason": "invalid_max_daily_writes"}), file=sys.stderr)
-        return 2
 
     schema = json.loads(args.schema.read_text(encoding="utf-8"))
     now_epoch = int(time.time())
@@ -587,70 +465,35 @@ def main() -> int:
         print(json.dumps({"status": "blocked", "reason": err}), file=sys.stderr)
         return 2
 
-    delta_hash = compute_delta_hash(snapshot)
-
-    with state_lock(args.state_file):
-        last_state, state_err = load_push_state(args.state_file)
-        if state_err is not None:
-            print(json.dumps({"status": "error", "reason": state_err}), file=sys.stderr)
-            return 2
-
-        attempt_epoch = int(time.time())
-        if not should_push(delta_hash, last_state, attempt_epoch):
-            print(json.dumps({"status": "skipped_unchanged", "delta_hash": delta_hash[:12]}))
-            return 0
-
-        if budget_exhausted(last_state, attempt_epoch, args.max_daily_writes):
-            print(
-                json.dumps(
-                    {
-                        "status": "daily_budget_paused",
-                        "daily_date": utc_date_str(attempt_epoch),
-                        "daily_count": daily_write_count(last_state, attempt_epoch),
-                        "max_daily_writes": args.max_daily_writes,
-                    }
-                )
-            )
-            return 0
-
-        if args.dry_run:
-            print(json.dumps({"status": "dry_run_ok", "bytes": len(raw_payload.encode("utf-8")), "delta_hash": delta_hash[:12]}))
-            return 0
-
-        endpoint = os.environ.get("KCPALANTIR_INGEST_URL", "https://kcpalantir.tech/_internal/ingest").strip()
-        hmac_secret = read_secret_from_cred_or_env("ingest_hmac_secret", "INGEST_HMAC_SECRET")
-        cf_id = read_secret_from_cred_or_env("cf_access_client_id", "CF_ACCESS_CLIENT_ID")
-        cf_secret = read_secret_from_cred_or_env("cf_access_client_secret", "CF_ACCESS_CLIENT_SECRET")
-        if not (hmac_secret and cf_id and cf_secret):
-            print(json.dumps({"status": "error", "reason": "missing_credentials"}), file=sys.stderr)
-            return 3
-
-        # Reserve one daily write durably BEFORE POST, preserving previous delta_hash/pushed_at
-        # so a failed/lost POST still counts against the budget without marking the snapshot pushed.
-        reserved = dict(last_state) if isinstance(last_state, dict) else {}
-        reserved["daily_date"] = utc_date_str(attempt_epoch)
-        reserved["daily_count"] = daily_write_count(last_state, attempt_epoch) + 1
-        write_state_atomic(args.state_file, reserved)
-
-        headers = build_signed_headers(raw_payload, hmac_secret, cf_id, cf_secret, attempt_epoch)
-        req = urllib.request.Request(endpoint, data=raw_payload.encode("utf-8"), headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                if resp.status < 200 or resp.status >= 300:
-                    print(json.dumps({"status": "push_failed", "http_status": resp.status}), file=sys.stderr)
-                    return 4
-        except urllib.error.HTTPError as exc:
-            print(json.dumps({"status": "push_failed", "http_status": exc.code}), file=sys.stderr)
-            return 4
-        except Exception as exc:
-            print(json.dumps({"status": "push_error", "type": type(exc).__name__}), file=sys.stderr)
-            return 4
-
-        reserved["delta_hash"] = delta_hash
-        reserved["pushed_at"] = attempt_epoch
-        write_state_atomic(args.state_file, reserved)
-        print(json.dumps({"status": "pushed", "bytes": len(raw_payload.encode("utf-8")), "delta_hash": delta_hash[:12]}))
+    size = len(raw_payload.encode("utf-8"))
+    if args.dry_run:
+        print(json.dumps({"status": "dry_run_ok", "bytes": size}))
         return 0
+
+    endpoint = os.environ.get("KCPALANTIR_INGEST_URL", "https://kcpalantir.tech/_internal/ingest").strip()
+    hmac_secret = read_secret_from_cred_or_env("ingest_hmac_secret", "INGEST_HMAC_SECRET")
+    cf_id = read_secret_from_cred_or_env("cf_access_client_id", "CF_ACCESS_CLIENT_ID")
+    cf_secret = read_secret_from_cred_or_env("cf_access_client_secret", "CF_ACCESS_CLIENT_SECRET")
+    if not (hmac_secret and cf_id and cf_secret):
+        print(json.dumps({"status": "error", "reason": "missing_credentials"}), file=sys.stderr)
+        return 3
+
+    headers = build_signed_headers(raw_payload, hmac_secret, cf_id, cf_secret, int(time.time()))
+    req = urllib.request.Request(endpoint, data=raw_payload.encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                print(json.dumps({"status": "push_failed", "http_status": resp.status}), file=sys.stderr)
+                return 4
+    except urllib.error.HTTPError as exc:
+        print(json.dumps({"status": "push_failed", "http_status": exc.code}), file=sys.stderr)
+        return 4
+    except Exception as exc:
+        print(json.dumps({"status": "push_error", "type": type(exc).__name__}), file=sys.stderr)
+        return 4
+
+    print(json.dumps({"status": "pushed", "bytes": size}))
+    return 0
 
 
 if __name__ == "__main__":
