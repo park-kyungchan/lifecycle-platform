@@ -518,6 +518,7 @@ fn every_service_names_its_role() {
                 | "ont-backup-academy"
                 | "ont-serve"
                 | "ap-disk-series"
+                | "ap-live-copy"
                 | "ap-load-series"
                 | "ap-pg"
                 | "ap-pg-dump"
