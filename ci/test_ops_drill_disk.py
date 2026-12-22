@@ -1097,17 +1097,7 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("Persistent=true", tmr)
         self.assertIn("OnCalendar=*-*-* 02:04:10 UTC", tmr)
 
-    def _extract_manual_restore_block(self) -> str:
-        text = DEPLOY_README.read_text(encoding="utf-8")
-        m = re.search(
-            r"restores the \*\*`work` domain\*\*.*?```sh\n(.*?)\n```",
-            text,
-            flags=re.S,
-        )
-        self.assertIsNotNone(m, "manual work-domain restore code block missing in deploy/README.md")
-        return m.group(1)
-
-    def test_deploy_readme_documents_backup_key_and_manual_work_restore(self) -> None:
+    def test_deploy_readme_documents_backup_key_and_units(self) -> None:
         text = DEPLOY_README.read_text(encoding="utf-8")
         self.assertIn(SECRET_NAME, text)
         self.assertIn(PROJECT_ID, text)
@@ -1120,136 +1110,8 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("/var/lib/agent-platform/measure/disk.jsonl", text)
         self.assertIn("authorized Lead restores only", text)
         self.assertIn("content/runtime-references/ONTOLOGY-USE.md", text)
-        self.assertIn("restores the **`work` domain**", text)
-
-        # Verify the manual restore block stops/waits/restarts ont-serve.service and EVERY deploy/*.timer
-        # and moves -wal/-shm sidecars with work.sqlite rather than deleting them.
-        block = self._extract_manual_restore_block()
-        all_timers = sorted(p.name for p in DEPLOY_DIR.glob("*.timer"))
-        all_timer_services = [t.removesuffix(".timer") + ".service" for t in all_timers]
-        self.assertIn("ap-watch.timer", all_timers)
-        self.assertIn("ap-quota-feed.timer", all_timers)
-        self.assertIn("ap-measure-sessions.timer", all_timers)
-        self.assertIn("ap-restore-drill.timer", all_timers)
-
-        expected_stop = "systemctl stop ont-serve.service " + " ".join(all_timers)
-        expected_is_active = "systemctl is-active ont-serve.service " + " ".join(all_timer_services)
-        expected_start = "systemctl start ont-serve.service " + " ".join(all_timers)
-
-        for required in (
-            "S=/var/lib/ontology-platform/ont/v2",
-            expected_stop,
-            expected_is_active,
-            'mv -- "$S/work.sqlite" "$S/work.sqlite.pre-restore.$TS"',
-            'for ext in -wal -shm; do if [ -e "$S/work.sqlite$ext" ]; then mv -- "$S/work.sqlite$ext" "$S/work.sqlite.pre-restore.$TS$ext"; fi; done',
-            'install -m 0600 -o root -g root "$W/work.sqlite" "$S/work.sqlite"',
-            'ont --store "$S" describe',
-            expected_start,
-            'rm -rf -- "$W"',
-        ):
-            self.assertIn(required, block)
-        self.assertNotIn('rm -f -- "$S/work.sqlite-wal"', block)
-
-    def test_manual_restore_readme_preserves_uncheckpointed_wal_in_kept_aside_copy(self) -> None:
-        block = self._extract_manual_restore_block()
-        swap_lines = [
-            line
-            for line in block.splitlines()
-            if line.startswith("TS=") or line.startswith("for ext in -wal -shm;")
-        ]
-        self.assertEqual(len(swap_lines), 2, f"expected 2 swap lines in README block, got {swap_lines!r}")
-        swap_snippet = "\n".join(swap_lines)
-
-        with tempfile.TemporaryDirectory(prefix="test-readme-wal-") as td:
-            store = Path(td) / "store"
-            store.mkdir()
-            db_path = store / "work.sqlite"
-
-            # Crash a WAL-mode writer with wal_autocheckpoint=0 after committing one row so the row
-            # lives only in work.sqlite-wal (the exact state after SIGKILL/OOM).
-            writer = subprocess.run(
-                [
-                    sys.executable,
-                    "-I",
-                    "-c",
-                    (
-                        "import os, sqlite3, sys; "
-                        "c = sqlite3.connect(sys.argv[1]); "
-                        "c.execute('PRAGMA journal_mode=WAL'); "
-                        "c.execute('PRAGMA wal_autocheckpoint=0'); "
-                        "c.execute('CREATE TABLE t (v TEXT)'); "
-                        "c.execute('INSERT INTO t VALUES (?)', ('committed-in-wal',)); "
-                        "c.commit(); "
-                        "os._exit(0)"
-                    ),
-                    str(db_path),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(writer.returncode, 0, msg=writer.stderr)
-            self.assertTrue(db_path.is_file())
-            self.assertTrue((store / "work.sqlite-wal").is_file())
-            self.assertGreater((store / "work.sqlite-wal").stat().st_size, 0)
-            self.assertTrue((store / "work.sqlite-shm").is_file())
-
-            proc = subprocess.run(
-                ["bash", "-euo", "pipefail", "-c", f'S="$1"\n{swap_snippet}\n', "_", str(store)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
-            self.assertFalse((store / "work.sqlite").exists())
-            self.assertFalse((store / "work.sqlite-wal").exists())
-            self.assertFalse((store / "work.sqlite-shm").exists())
-
-            kept = [p for p in store.iterdir() if re.fullmatch(r"work\.sqlite\.pre-restore\.\d{8}T\d{6}Z", p.name)]
-            self.assertEqual(len(kept), 1, msg=f"entries={list(store.iterdir())}")
-            kept_db = kept[0]
-            self.assertTrue((store / f"{kept_db.name}-wal").is_file())
-            self.assertTrue((store / f"{kept_db.name}-shm").is_file())
-
-            con = sqlite3.connect(str(kept_db))
-            try:
-                rows = con.execute("SELECT v FROM t").fetchall()
-            finally:
-                con.close()
-            self.assertEqual(rows, [("committed-in-wal",)], "kept-aside copy must preserve committed WAL rows")
-
-            # Installing a separate restored database at $S/work.sqlite sees only restored rows (no WAL replay).
-            restored = Path(td) / "restored.sqlite"
-            rcon = sqlite3.connect(str(restored))
-            try:
-                rcon.execute("CREATE TABLE t (v TEXT)")
-                rcon.execute("INSERT INTO t VALUES ('from-backup')")
-                rcon.commit()
-            finally:
-                rcon.close()
-            shutil.copy2(restored, db_path)
-            check_con = sqlite3.connect(str(db_path))
-            try:
-                self.assertEqual(check_con.execute("SELECT v FROM t").fetchall(), [("from-backup",)])
-            finally:
-                check_con.close()
-
-            # Clean-shutdown case (no -wal or -shm files present) must also succeed under set -euo pipefail.
-            clean_store = Path(td) / "clean_store"
-            clean_store.mkdir()
-            shutil.copy2(restored, clean_store / "work.sqlite")
-            proc_clean = subprocess.run(
-                ["bash", "-euo", "pipefail", "-c", f'S="$1"\n{swap_snippet}\n', "_", str(clean_store)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(proc_clean.returncode, 0, msg=f"out={proc_clean.stdout} err={proc_clean.stderr}")
-            self.assertFalse((clean_store / "work.sqlite").exists())
-            clean_kept = [
-                p for p in clean_store.iterdir() if re.fullmatch(r"work\.sqlite\.pre-restore\.\d{8}T\d{6}Z", p.name)
-            ]
-            self.assertEqual(len(clean_kept), 1)
+        self.assertIn("docs/runbooks/ap-pg.md:154-157", text)
+        self.assertIn("pg-hot-*.dump.gpg", text)
 
 
 class TestRestoreDrillPg(unittest.TestCase):
