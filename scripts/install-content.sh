@@ -9,7 +9,8 @@
 #   scripts/install-content.sh verify-symlinks <json>     checksum-verified readback of live host symlinks vs snapshot
 #   scripts/install-content.sh check                      read-only read-back of content/, hook keys, and skill symlinks;
 #                                                         prints `same` (exit 0) or `differs <path> <reason>` (exit 1)
-# The file list is content/SHA256SUMS (no fixed skill list). Target ${AP_CONTENT_DST:-/root/.agents}; kept copies
+# The file list is content/SHA256SUMS when the commit holds it, or computed from the commit's Git tree of content/
+# (no fixed skill list). Target ${AP_CONTENT_DST:-/root/.agents}; kept copies
 # in ${AP_CONTENT_BACKUP_DIR:-/var/backups/agent-platform-content} (mode 0700; kept files mode 0600).
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
@@ -1196,6 +1197,82 @@ paths_of() {
   cut -c67- "$1" | awk -F/ '$1=="skills"{print "skills/"$2; next} {print $1}' | sort -u
 }
 
+# Write the content manifest of <commit> into <out_file>, reading content/SHA256SUMS when the commit
+# holds it or computing the same sorted SHA-256 lines from the Git tree of <commit> (never the
+# working tree).
+content_manifest() {
+  local commit=$1 out=$2
+  python3 -I -B - "$REPO" "$commit" "$out" <<'PY'
+import hashlib, subprocess, sys
+
+repo, commit, out_path = sys.argv[1:4]
+
+def git(*args, data=None):
+    return subprocess.run(
+        ["git", "-C", repo, *args],
+        input=data, capture_output=True, check=False,
+    )
+
+show = git("show", f"{commit}:content/SHA256SUMS")
+if show.returncode == 0:
+    with open(out_path, "wb") as fh:
+        fh.write(show.stdout)
+    sys.exit(0)
+
+ls = git("ls-tree", "-r", "-z", commit, "content/")
+if ls.returncode != 0:
+    sys.exit(1)
+entries = []
+for raw in ls.stdout.split(b"\0"):
+    if not raw:
+        continue
+    try:
+        meta, full = raw.decode("utf-8").split("\t", 1)
+    except ValueError:
+        sys.exit(1)
+    parts = meta.split(" ")
+    if len(parts) != 3 or not full.startswith("content/"):
+        sys.exit(1)
+    mode, kind, oid = parts
+    rel = full[len("content/"):]
+    if rel == "SHA256SUMS":
+        sys.exit(1)
+    if kind != "blob" or mode not in ("100644", "100755"):
+        sys.exit(1)
+    if not rel or rel.startswith("/") or any(ord(c) < 32 for c in rel) or any(p in ("", ".", "..") for p in rel.split("/")):
+        sys.exit(1)
+    base = rel.rsplit("/", 1)[-1]
+    if base in ("SHA256SUMS", "README.md"):
+        continue
+    entries.append((rel, oid))
+if not entries:
+    sys.exit(1)
+entries.sort(key=lambda item: item[0])
+batch_in = "".join(f"{oid}\n" for _, oid in entries).encode("ascii")
+cat = git("cat-file", "--batch", data=batch_in)
+if cat.returncode != 0:
+    sys.exit(1)
+buf = cat.stdout
+pos = 0
+lines = []
+for rel, _ in entries:
+    nl = buf.find(b"\n", pos)
+    if nl < 0:
+        sys.exit(1)
+    hdr = buf[pos:nl].split(b" ")
+    if len(hdr) != 3 or hdr[1] != b"blob" or not hdr[2].isdigit():
+        sys.exit(1)
+    size = int(hdr[2])
+    body = buf[nl + 1:nl + 1 + size]
+    if len(body) != size:
+        sys.exit(1)
+    pos = nl + 1 + size + 1
+    lines.append(f"{hashlib.sha256(body).hexdigest()}  {rel}\n")
+with open(out_path, "wb") as fh:
+    fh.write("".join(lines).encode("utf-8"))
+PY
+}
+
 tar_has_member() {
   tar -tf "$1" | grep -qxF -- "$2"
 }
@@ -1356,6 +1433,9 @@ case "${1:-}" in
 backup|--backup-only)
   [ "$#" -le 2 ] || refuse "usage: backup [<commit>]"
   SRC=$REPO/content
+  meta_stage=""
+  sums_file=""
+  trap 'rm -rf -- "${meta_stage:-}" "${sums_file:-}"' EXIT
   if [ "$#" -eq 2 ]; then
     want=$2
     [ "$(git -C "$REPO" rev-parse HEAD)" = "$want" ] || refuse "checkout is not at $want"
@@ -1364,8 +1444,10 @@ backup|--backup-only)
       [ -z "$(git -C "$REPO" status --porcelain -- deploy/hooks)" ] || refuse "deploy/hooks/ has uncommitted changes"
     fi
     git -C "$REPO" merge-base --is-ancestor "$want" origin/main || refuse "$want is not on origin/main"
-    (cd "$SRC" && sha256sum -c --quiet SHA256SUMS) || refuse "content/ does not match its SHA256SUMS"
-    mapfile -t new < <(paths_of "$SRC/SHA256SUMS")
+    sums_file=$(mktemp)
+    content_manifest "$want" "$sums_file" || refuse "content/ manifest unreadable for $want"
+    (cd "$SRC" && sha256sum -c --quiet "$sums_file") || refuse "content/ does not match its SHA256SUMS"
+    mapfile -t new < <(paths_of "$sums_file")
   else
     new=()
   fi
@@ -1375,10 +1457,8 @@ backup|--backup-only)
   collect_managed_skill_dirs
   collect_skill_names "${paths[@]:-}"
   preflight_skill_collisions
-  meta_stage=""
-  trap 'rm -rf -- "${meta_stage:-}"' EXIT
   prepare_backup_bundle
-  rm -rf -- "$meta_stage"; meta_stage=""
+  rm -rf -- "$meta_stage" "$sums_file"; meta_stage=""; sums_file=""
   trap - EXIT
   echo "backup=$tarball"
   echo "sha256=$tarball_sha256"
@@ -1386,14 +1466,18 @@ backup|--backup-only)
 install)
   [ "$#" -eq 2 ] || refuse "usage: install <commit>"
   want=$2; SRC=$REPO/content
+  stage=""; meta_stage=""; sums_file=""
+  trap 'rm -rf -- "${stage:-}" "${meta_stage:-}" "${sums_file:-}"' EXIT
   [ "$(git -C "$REPO" rev-parse HEAD)" = "$want" ] || refuse "checkout is not at $want"
   [ -z "$(git -C "$REPO" status --porcelain -- content)" ] || refuse "content/ has uncommitted changes"
   if [ -d "$REPO/deploy/hooks" ]; then
     [ -z "$(git -C "$REPO" status --porcelain -- deploy/hooks)" ] || refuse "deploy/hooks/ has uncommitted changes"
   fi
   git -C "$REPO" merge-base --is-ancestor "$want" origin/main || refuse "$want is not on origin/main"
-  (cd "$SRC" && sha256sum -c --quiet SHA256SUMS) || refuse "content/ does not match its SHA256SUMS"
-  mapfile -t new < <(paths_of "$SRC/SHA256SUMS")
+  sums_file=$(mktemp)
+  content_manifest "$want" "$sums_file" || refuse "content/ manifest unreadable for $want"
+  (cd "$SRC" && sha256sum -c --quiet "$sums_file") || refuse "content/ does not match its SHA256SUMS"
+  mapfile -t new < <(paths_of "$sums_file")
   prev=(); [ -f "$DST/.content-paths" ] && mapfile -t prev < "$DST/.content-paths"
   mapfile -t paths < <(printf '%s\n' "${new[@]}" "${prev[@]:-}" | grep . | sort -u)
   for p in "${paths[@]}"; do owned_ok "$p" || refuse "unexpected owned path: $p"; done
@@ -1403,9 +1487,8 @@ install)
   mkdir -p -- "$DST" "$BK"; chmod 0700 "$BK"
   stage=$DST/.new-$stamp; meta_stage=$BK/.meta-$stamp
   rm -rf -- "$stage" "$meta_stage"; mkdir -p -- "$stage/skills" "$meta_stage"
-  trap 'rm -rf -- "$stage" "$meta_stage"' EXIT
   for p in "${new[@]}"; do cp -a -- "$SRC/$p" "$stage/$p"; done
-  (cd "$stage" && sha256sum -c --quiet "$SRC/SHA256SUMS") || refuse "the staged copy does not match"
+  (cd "$stage" && sha256sum -c --quiet "$sums_file") || refuse "the staged copy does not match"
   prepare_backup_bundle
 
   rollback_install() {
@@ -1424,7 +1507,7 @@ install)
   }
 
   # Keep .old-$stamp until content, ownership manifest, hooks, and symlinks ALL pass readback (W11-R4-S3).
-  if ! swap "$stage" "${paths[@]}" || ! (cd "$DST" && sha256sum -c --quiet "$SRC/SHA256SUMS") || ! printf '%s\n' "${new[@]}" > "$DST/.content-paths"; then
+  if ! swap "$stage" "${paths[@]}" || ! (cd "$DST" && sha256sum -c --quiet "$sums_file") || ! printf '%s\n' "${new[@]}" > "$DST/.content-paths"; then
     rollback_install
   fi
   hooks_status=""
@@ -1438,9 +1521,9 @@ install)
   fi
   rm -rf -- "$DST/.old-$stamp"
   if [ "$hooks_active" -eq 1 ]; then
-    echo "installed $want files=$(grep -c . "$SRC/SHA256SUMS") paths=${#paths[@]} hooks=$hooks_status backup=$tarball"
+    echo "installed $want files=$(grep -c . "$sums_file") paths=${#paths[@]} hooks=$hooks_status backup=$tarball"
   else
-    echo "installed $want files=$(grep -c . "$SRC/SHA256SUMS") paths=${#paths[@]} backup=$tarball"
+    echo "installed $want files=$(grep -c . "$sums_file") paths=${#paths[@]} backup=$tarball"
   fi
   ;;
 rollback)
@@ -1583,9 +1666,11 @@ verify-symlinks)
   ;;
 check)
   [ "$#" -eq 1 ] || refuse "usage: check"
-  SRC=$REPO/content
+  sums_file=$(mktemp)
+  trap 'rm -f -- "${sums_file:-}"' EXIT
+  head_commit=$(git -C "$REPO" rev-parse --verify HEAD 2>/dev/null || true)
   content_ok=1
-  if [ ! -d "$DST" ] || ! (cd "$DST" && sha256sum -c --quiet "$SRC/SHA256SUMS" 2>/dev/null); then
+  if [ ! -d "$DST" ] || [ -z "$head_commit" ] || ! content_manifest "$head_commit" "$sums_file" || ! (cd "$DST" && sha256sum -c --quiet "$sums_file" 2>/dev/null); then
     echo "differs $DST content_drift"
     content_ok=0
   fi

@@ -154,26 +154,62 @@ class Clone:
         return got
 
     def instructions(self):
-        """(the files the list names as [(path below content/, bytes)] with AGENTS.md first, the instructions
-        {"commit", "sums"}). Refuses `repo_unreadable` and `content_sums_differ`."""
-        sums = self.blobs([SUMS_PATH])[0]
-        listed = []
-        for line in sums.decode("utf-8", "replace").split("\n"):
-            if not line:
-                continue
-            m = SUMS_LINE.match(line)
-            if not m or m.group(2).startswith("/") or any(p in ("", ".", "..") for p in m.group(2).split("/")) \
-                    or any(ord(c) < 32 for c in m.group(2)):
+        """(the owned content files as [(path below content/, bytes)] with AGENTS.md first, the instructions
+        {"commit", "sums"}). Reads `content/SHA256SUMS` when present at the commit, or computes the same
+        sorted manifest from the commit's Git tree of `content/`. Refuses `repo_unreadable` and
+        `content_sums_differ`."""
+        kind = self.git(["cat-file", "-t", "%s:%s" % (self.commit, SUMS_PATH)])
+        if kind == b"blob\n":
+            sums = self.blobs([SUMS_PATH])[0]
+            listed = []
+            for line in sums.decode("utf-8", "replace").split("\n"):
+                if not line:
+                    continue
+                m = SUMS_LINE.match(line)
+                if not m or m.group(2).startswith("/") or any(p in ("", ".", "..") for p in m.group(2).split("/")) \
+                        or any(ord(c) < 32 for c in m.group(2)):
+                    raise L.Refuse("repo_unreadable")
+                listed.append((m.group(2), m.group(1)))
+            names = [p for p, _ in listed]
+            if len(set(names)) != len(names) or "AGENTS.md" not in names:
                 raise L.Refuse("repo_unreadable")
-            listed.append((m.group(2), m.group(1)))
-        names = [p for p, _ in listed]
-        if len(set(names)) != len(names) or "AGENTS.md" not in names:
-            raise L.Refuse("repo_unreadable")
-        for p in names:
-            L.refuse_academy("content/" + p)
-        data = self.blobs(["content/" + p for p in names])
-        if any(sha_bytes(b) != d for b, (_, d) in zip(data, listed)):
-            raise L.Refuse("content_sums_differ")
+            for p in names:
+                L.refuse_academy("content/" + p)
+            data = self.blobs(["content/" + p for p in names])
+            if any(sha_bytes(b) != d for b, (_, d) in zip(data, listed)):
+                raise L.Refuse("content_sums_differ")
+        else:
+            out = self.git(["ls-tree", "-r", "-z", self.commit, "content/"])
+            if out is None:
+                raise L.Refuse("repo_unreadable")
+            rels = []
+            for raw in out.split(b"\0"):
+                if not raw:
+                    continue
+                try:
+                    meta, full = raw.decode("utf-8").split("\t", 1)
+                except ValueError:
+                    raise L.Refuse("repo_unreadable")
+                parts = meta.split(" ")
+                if len(parts) != 3 or not full.startswith("content/"):
+                    raise L.Refuse("repo_unreadable")
+                mode, obj_kind, _ = parts
+                rel = full[len("content/"):]
+                if rel == "SHA256SUMS" or obj_kind != "blob" or mode not in ("100644", "100755"):
+                    raise L.Refuse("repo_unreadable")
+                if not rel or rel.startswith("/") or any(ord(c) < 32 for c in rel) \
+                        or any(p in ("", ".", "..") for p in rel.split("/")):
+                    raise L.Refuse("repo_unreadable")
+                if rel.rsplit("/", 1)[-1] in ("SHA256SUMS", "README.md"):
+                    continue
+                rels.append(rel)
+            names = sorted(rels)
+            if len(set(names)) != len(names) or "AGENTS.md" not in names:
+                raise L.Refuse("repo_unreadable")
+            for p in names:
+                L.refuse_academy("content/" + p)
+            data = self.blobs(["content/" + p for p in names])
+            sums = "".join("%s  %s\n" % (sha_bytes(b), p) for p, b in zip(names, data)).encode("utf-8")
         files = sorted(zip(names, data), key=lambda f: (f[0] != "AGENTS.md", f[0].encode("utf-8")))
         return files, {"commit": self.commit, "sums": sha_bytes(sums)}
 
