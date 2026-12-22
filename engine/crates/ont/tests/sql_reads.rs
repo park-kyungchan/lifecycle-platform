@@ -2118,6 +2118,7 @@ fn search_and_around_support_dollar_key_filters() {
 #[test]
 fn get_head_after_history_prune() {
     // spec: specs/ont/read-sql.md#R7
+    // spec: specs/ont/read-sql.md#R8
     // spec: specs/ont/store-sql.md#R10
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
@@ -2295,7 +2296,9 @@ fn get_head_after_history_prune() {
     for req in [
         json!({"id": note_id}),
         json!({"id": note_id, "history": 100}),
+        json!({"id": note_id, "history": 2}),
         json!({"id": note_id, "history": 1}),
+        json!({"id": note_id, "history": 0}),
     ] {
         let out = get(req);
         assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
