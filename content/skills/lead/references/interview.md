@@ -10,7 +10,7 @@ Read when clarifying a user word or drafting/clarifying/amending/confirming an i
 
 ## 2. Intake and repeatable `clarify`
 
-Recon first: run `ap status --sql-brief`, `ap deliver plan <<< '{}'`, `ont render` (`principles`, `findings_open`), and `ap request` (`op: list`); never ask what live store/source answers.
+Recon first: run `ap status --brief`, `ap status --sql-brief`, `ont render` (`principles`, `findings_open`), and `ap request` (`op: list`); never ask what live store/source answers.
 Canonical `focus` (in `questions[].focus`): `niche_problem | host_lifecycle | edge_failure | ontology_fit | criteria_lock | other` (axis defs in specs).
 Risk (irreversible effects, private data, external targets, login paths) is always asked under `edge_failure`.
 Satisfy each axis via user Q, `[recon:<path:line>]`, or `n/a: <reason>`; tag provenance (`owner`, `default_taken`, `recon`, `delegated`; defs in specs).

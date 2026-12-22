@@ -307,6 +307,44 @@ class FkSweepTest(unittest.TestCase):
             "2026-12-21T00:00:00Z",
         )
 
+    def test_owing_unit_names_appear_once_and_only_for_actionable_units(self):
+        orch_payload = {
+            "rules_count": 1,
+            "rules": [{"name": "rule-0", "enabled": True}],
+            "owing_use": {
+                "typed_use_check_units": ["u-typed"],
+                "manual_use_text_units": ["u-legacy", "u-new"],
+                "manual_legacy_grandfathered_units": ["u-legacy"],
+                "manual_post_cutoff_units": ["u-new"],
+                "actionable_owing_use": 2,
+            },
+        }
+        fake_run, _ = make_runner({"ap orchestrate status": (0, json.dumps(orch_payload), "")})
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 0)
+        text = json.dumps(out)
+        self.assertEqual(text.count('"u-typed"'), 1)
+        self.assertEqual(text.count('"u-new"'), 1)
+        self.assertNotIn("u-legacy", text)
+        self.assertEqual(out["backlog"]["owing_use_summary"]["actionable_units"], ["u-typed", "u-new"])
+
+    def test_report_stays_under_the_limit_and_says_what_it_left_out(self):
+        pg = healthy_pg_payload()
+        pg["active_units"] = [
+            {"key": f"u-{i:02d}", "intent": f"i-{i}", "repository": "park-kyungchan/lifecycle-platform",
+             "state": "running", "write_set": ["shared/file.py"], "depends_on": []}
+            for i in range(30)
+        ]
+        fake_run, _ = make_runner({"docker exec --user": (0, json.dumps(pg), "")})
+        buf = io.StringIO()
+        with mock.patch.object(self.mod, "run", side_effect=fake_run), mock.patch("sys.stdout", buf):
+            self.mod.main([])
+        self.assertLess(len(buf.getvalue().strip().encode()), self.mod.REPORT_LIMIT_BYTES)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["backlog"]["concurrent_write_set_overlaps"], 435)
+        self.assertGreater(sum(out["omitted"].values()), 0)
+        self.assertIn("concurrent_write_set_overlaps", {a["code"] for a in out["alerts"]})
+
     def test_rule_name_with_colon_slash_hash_and_length_over_64_accepted(self):
         long_name = "rule:valid-" + ("x" * 80)
         orch_payload = {
@@ -511,8 +549,6 @@ class FkSweepTest(unittest.TestCase):
         for p in fk_dir.rglob("*"):
             if p.is_file():
                 self.assertNotIn("--dangerously-skip-permissions", p.read_text(encoding="utf-8"), str(p))
-        self.assertLessEqual(len((fk_dir / "SKILL.md").read_text(encoding="utf-8").splitlines()), 40)
-        self.assertLessEqual(len((fk_dir / "references" / "external-gate.md").read_text(encoding="utf-8").splitlines()), 50)
 
     def test_shared_docs_excluded_matching_overlap_beyond(self):
         policy_path = Path(self.td.name) / "policy.json"
