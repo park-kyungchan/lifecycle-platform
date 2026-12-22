@@ -682,3 +682,536 @@ exit 0
         ]
     ));
 }
+
+// spec: specs/ap/run.md#R61
+#[test]
+fn r61_stage_ap_check_gates_builds_by_slots_memory_jobs_and_timeout() {
+    // Runs the stage's generated `ap` shim inside a simulated sandbox (with the real outside build
+    // gate running over `$run/sock/ap-build.sock` and zero new writable paths in bwrap):
+    // 1. CARGO_BUILD_JOBS is exported in both the stage environment and inside `ap check` / `ci/engine.sh`.
+    // 2. Two concurrent `ap check` builds serialize when `max_slots = 1`.
+    // 3. `ap check` refuses with exit 75 (`pc_memory_low`) when `min_available_mb` exceeds MemAvailable.
+    // 4. `ap check <cwd> --timeout 2 -- cargo fmt --check` bounds a slow `ci/engine.sh` (8s) to ~2s
+    //    and exits 124 (not 8s / exit 3).
+    // 5. A fast-failing `ci/engine.sh` exits 3 without starting `cargo`.
+    let t = T::new("r61-build-gate");
+    for d in [
+        "bin",
+        "home",
+        "repo/engine",
+        "repo/ci",
+        "payload/in",
+        "payload/extra",
+    ] {
+        std::fs::create_dir_all(t.p(d)).unwrap();
+    }
+    let exe = |name: &str, text: &str| {
+        let p = t.p(&format!("bin/{name}"));
+        std::fs::write(&p, text).unwrap();
+        run(Command::new("chmod").args(["0755", &p]));
+    };
+    // Build a one-commit repo with `engine/` and `ci/engine.sh`.
+    let repo = t.p("repo");
+    git(&repo, &["init", "-q"]);
+    std::fs::write(format!("{repo}/a.txt"), "a\n").unwrap();
+    std::fs::write(format!("{repo}/engine/marker"), "ok\n").unwrap();
+    let engine_sh = r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "${CARGO_BUILD_JOBS:-unset}" > "${AP_TEST_OUT}/engine.jobs"
+case "${AP_TEST_ENGINE_MODE:-ok}" in
+  slow) sleep 8; exit 3 ;;
+  fail) exit 3 ;;
+  ok) echo "/bin/true" ;;
+esac
+"#;
+    std::fs::write(format!("{repo}/ci/engine.sh"), engine_sh).unwrap();
+    run(Command::new("chmod").args(["0755", &format!("{repo}/ci/engine.sh")]));
+    git(&repo, &["add", "a.txt", "engine/marker", "ci/engine.sh"]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
+    let inp = t.p("payload/in");
+    std::fs::write(format!("{inp}/head"), head.trim()).unwrap();
+    git(
+        &repo,
+        &["bundle", "create", &format!("{inp}/head.bundle"), "HEAD"],
+    );
+    tar_of(
+        &repo,
+        &["a.txt", "engine/marker", "ci/engine.sh"],
+        &format!("{inp}/tree.tar"),
+    );
+    for f in ["index-info", "exclude", "global-excludes"] {
+        std::fs::write(format!("{inp}/{f}"), "").unwrap();
+    }
+    let first = tar_of(
+        &inp,
+        &[
+            "head",
+            "head.bundle",
+            "tree.tar",
+            "index-info",
+            "exclude",
+            "global-excludes",
+        ],
+        &t.p("payload/first.tar"),
+    );
+
+    let make_payload = |extra_limits: &str| -> Vec<u8> {
+        let extra = t.p("payload/extra");
+        std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
+        std::fs::write(format!("{extra}/build-limits"), extra_limits).unwrap();
+        let second = tar_of(
+            &extra,
+            &["egress.py", "build-limits"],
+            &t.p("payload/second.tar"),
+        );
+        let mut payload = format!("tar {}\n", first.len()).into_bytes();
+        payload.extend(&first);
+        payload.extend(format!("extra {}\n", second.len()).bytes());
+        payload.extend(&second);
+        payload.extend(b"prompt\n");
+        payload
+    };
+
+    // Stand-in bwrap that maps `/ap-bin` and `/ap-egress` via env for the stand-in CLI, logs its
+    // own words, and runs the stand-in CLI while the outside build gate is alive.
+    let bwrap_exec = r#"#!/bin/bash
+set -euo pipefail
+printf '%s\n' "$@" > "$AP_TEST_BWRAP_LOG"
+declare -A map
+setenvs=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --) shift; break ;;
+    --ro-bind | --bind) map["$3"]=$2; shift 3 ;;
+    --symlink) shift 3 ;;
+    --setenv) setenvs+=("$2=$3"); shift 3 ;;
+    --chdir | --tmpfs | --dev | --proc | --uid | --gid | --remount-ro) shift 2 ;;
+    *) shift ;;
+  esac
+done
+ap_bin=${map[/ap-bin]}
+ap_egress=${map[/ap-egress]}
+cwd_real=${map["$AP_TEST_CWD"]}
+for i in "${!setenvs[@]}"; do
+  case ${setenvs[$i]} in PATH=/ap-bin:*) setenvs[$i]="PATH=${ap_bin}:${setenvs[$i]#PATH=/ap-bin:}" ;; esac
+done
+# Wrap python3 only so `/ap-egress/ap-build.sock` maps to `$ap_egress/ap-build.sock` without
+# altering production stage.sh or requiring user-ns bwrap inside the test harness.
+wrap_dir="$AP_TEST_OUT/pywrap"
+mkdir -p "$wrap_dir"
+real_py=$(command -v python3)
+cat > "$wrap_dir/python3" <<PYEOF
+#!/bin/bash
+args=()
+for a in "\$@"; do
+  if [ "\$a" = /ap-egress/ap-build.sock ]; then
+    args+=("${ap_egress}/ap-build.sock")
+  else
+    args+=("\$a")
+  fi
+done
+exec "${real_py}" "\${args[@]}"
+PYEOF
+chmod 0755 "$wrap_dir/python3"
+# Rewrite `cwd` in the generated `ap` only? No: bind cwd_real at AP_TEST_CWD by symlinking?
+# Instead, invoke ap with cwd_real by passing AP_TEST_CWD == work/trees/$KEY!
+for i in "${!setenvs[@]}"; do
+  case ${setenvs[$i]} in PATH=*) setenvs[$i]="PATH=${wrap_dir}:${setenvs[$i]#PATH=}" ;; esac
+done
+cd -- "$cwd_real"
+exec env -i "${setenvs[@]}" AP_TEST_OUT="$AP_TEST_OUT" AP_TEST_MODE="$AP_TEST_MODE" \
+  AP_TEST_ENGINE_MODE="${AP_TEST_ENGINE_MODE:-ok}" "$AP_TEST_CLI"
+"#;
+    exe("bwrap", bwrap_exec);
+    exe(
+        "cargo",
+        r#"#!/bin/bash
+printf '%s\n' "${CARGO_BUILD_JOBS:-unset}" > "${AP_TEST_OUT}/cargo.jobs"
+printf '%s\n' "${ONT_BIN:-unset}" > "${AP_TEST_OUT}/cargo.ont"
+printf 'ran\n' > "${AP_TEST_OUT}/cargo.ran"
+exit 0
+"#,
+    );
+    exe(
+        "claude",
+        r#"#!/bin/bash
+set -u
+case "$AP_TEST_MODE" in
+  jobs_and_serialize)
+    printf '%s\n' "${CARGO_BUILD_JOBS:-unset}" > "$AP_TEST_OUT/stage.jobs"
+    cp -- "$(dirname "$PWD")/../locks/0123456789abcdef.role" "$AP_TEST_OUT/live.role" 2>/dev/null || true
+    ap check "$PWD" -- cargo fmt --check >"$AP_TEST_OUT/c1.out" 2>"$AP_TEST_OUT/c1.err"
+    echo $? > "$AP_TEST_OUT/c1.rc"
+    # Two concurrent builds under max_slots=1 must serialize (no overlap).
+    ap check "$PWD" -- bash -c 'echo "s1 $(date +%s.%N)" >> "$AP_TEST_OUT/trace"; sleep 0.6; echo "e1 $(date +%s.%N)" >> "$AP_TEST_OUT/trace"' &
+    p1=$!
+    sleep 0.15
+    ap check "$PWD" -- bash -c 'echo "s2 $(date +%s.%N)" >> "$AP_TEST_OUT/trace"; sleep 0.2; echo "e2 $(date +%s.%N)" >> "$AP_TEST_OUT/trace"' &
+    p2=$!
+    wait "$p1"; echo $? > "$AP_TEST_OUT/s1.rc"
+    wait "$p2"; echo $? > "$AP_TEST_OUT/s2.rc"
+    ;;
+  mem_low)
+    ap check "$PWD" --timeout 5 -- cargo fmt --check >"$AP_TEST_OUT/mem.out" 2>"$AP_TEST_OUT/mem.err"
+    echo $? > "$AP_TEST_OUT/mem.rc"
+    ;;
+  slow_engine)
+    t0=$(date +%s)
+    ap check "$PWD" --timeout 2 -- cargo fmt --check >"$AP_TEST_OUT/slow.out" 2>"$AP_TEST_OUT/slow.err"
+    rc=$?
+    t1=$(date +%s)
+    echo "$rc" > "$AP_TEST_OUT/slow.rc"
+    echo $((t1 - t0)) > "$AP_TEST_OUT/slow.elapsed"
+    ;;
+  fail_engine)
+    ap check "$PWD" --timeout 5 -- cargo fmt --check >"$AP_TEST_OUT/fail.out" 2>"$AP_TEST_OUT/fail.err"
+    echo $? > "$AP_TEST_OUT/fail.rc"
+    ;;
+esac
+exit 0
+"#,
+    );
+
+    let run_case = |name: &str,
+                    limits: &str,
+                    mode: &str,
+                    eng_mode: &str|
+     -> (i32, String, String, Vec<String>) {
+        let out_dir = t.p(&format!("out-{name}"));
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let log = t.p(&format!("bwrap-{name}.words"));
+        let work = t.p("work");
+        let cwd = format!("{work}/trees/{KEY}");
+        let scratch = t.p(&format!("scratch-{name}"));
+        let path = format!(
+            "{}:{}",
+            t.p("bin"),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let payload = make_payload(limits);
+        let mut side = Command::new("bash");
+        side.args([
+            "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
+        ])
+        .args([
+            "outside",
+            "/ap-egress.sock",
+            NONCE,
+            "reviewer",
+            "api.anthropic.com",
+            "-",
+            "0",
+        ])
+        .args(["claude", "--print"])
+        .env_clear()
+        .env("HOME", t.p("home"))
+        .env("PATH", path)
+        .env("AP_TEST_BWRAP_LOG", &log)
+        .env("AP_TEST_OUT", &out_dir)
+        .env("AP_TEST_MODE", mode)
+        .env("AP_TEST_ENGINE_MODE", eng_mode)
+        .env("AP_TEST_CWD", &cwd)
+        .env("AP_TEST_CLI", t.p("bin/claude"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = side.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let words = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            out_dir,
+            words,
+        )
+    };
+
+    // Case 1: CARGO_BUILD_JOBS propagated to stage, ci/engine.sh, and cargo; max_slots=1 serializes.
+    let (code, err, out1, words1) = run_case(
+        "jobs",
+        "max_slots=1\ncargo_jobs=3\nmin_available_mb=0\nslot_wait_seconds=10\n",
+        "jobs_and_serialize",
+        "ok",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(env(&words1, "CARGO_BUILD_JOBS"), Some("3"), "{words1:?}");
+    // No new writable host path in bwrap (only cwd, scratch, home).
+    let writable: Vec<&str> = words1
+        .windows(3)
+        .filter(|x| x[0] == "--bind")
+        .map(|x| x[2].as_str())
+        .collect();
+    assert_eq!(
+        writable,
+        vec![
+            t.p(&format!("work/trees/{KEY}")),
+            t.p("scratch-jobs"),
+            t.p(&format!("work/homes/{SESSION}")),
+        ],
+        "{words1:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{out1}/stage.jobs"))
+            .unwrap()
+            .trim(),
+        "3"
+    );
+    let live_role = std::fs::read_to_string(format!("{out1}/live.role")).unwrap();
+    let role_parts: Vec<&str> = live_role.split_whitespace().collect();
+    assert_eq!(role_parts.len(), 2, "live .role: {live_role:?}");
+    assert!(
+        role_parts[0].bytes().all(|b| b.is_ascii_digit()),
+        "live .role pid: {live_role:?}"
+    );
+    assert_eq!(role_parts[1], "reviewer", "live .role role: {live_role:?}");
+    assert!(
+        !Path::new(&t.p(&format!("work/locks/{KEY}.role"))).exists(),
+        ".role file must be cleaned up when stage.sh exits"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{out1}/c1.rc"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{out1}/engine.jobs"))
+            .unwrap()
+            .trim(),
+        "3"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{out1}/cargo.jobs"))
+            .unwrap()
+            .trim(),
+        "3"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{out1}/cargo.ont"))
+            .unwrap()
+            .trim(),
+        "/bin/true"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{out1}/s1.rc"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{out1}/s2.rc"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
+    let trace = std::fs::read_to_string(format!("{out1}/trace")).unwrap();
+    let order: Vec<&str> = trace
+        .lines()
+        .map(|l| l.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        vec!["s1", "e1", "s2", "e2"],
+        "builds overlapped: {trace}"
+    );
+
+    // Case 2: min_available_mb above MemAvailable refuses the build with exit 75 (`pc_memory_low`).
+    let (code, err, out2, _) = run_case(
+        "mem",
+        "max_slots=2\ncargo_jobs=3\nmin_available_mb=1048576\nslot_wait_seconds=1\n",
+        "mem_low",
+        "ok",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(format!("{out2}/mem.rc"))
+            .unwrap()
+            .trim(),
+        "75"
+    );
+    let mem_err = std::fs::read_to_string(format!("{out2}/mem.err")).unwrap();
+    assert!(mem_err.contains("pc_memory_low"), "{mem_err}");
+    assert!(
+        !Path::new(&format!("{out2}/cargo.ran")).exists(),
+        "cargo must not start when memory is low"
+    );
+
+    // Case 3: slow ci/engine.sh (8s) under `--timeout 2` is cut at ~2s with exit 124.
+    let (code, err, out3, _) = run_case(
+        "slow",
+        "max_slots=2\ncargo_jobs=3\nmin_available_mb=0\nslot_wait_seconds=5\n",
+        "slow_engine",
+        "slow",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(format!("{out3}/slow.rc"))
+            .unwrap()
+            .trim(),
+        "124"
+    );
+    let elapsed: u64 = std::fs::read_to_string(format!("{out3}/slow.elapsed"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        elapsed < 6,
+        "engine build escaped --timeout 2: took {elapsed}s"
+    );
+    assert!(!Path::new(&format!("{out3}/cargo.ran")).exists());
+
+    // Case 4: failing ci/engine.sh exits 3 without starting cargo.
+    let (code, err, out4, _) = run_case(
+        "fail",
+        "max_slots=2\ncargo_jobs=3\nmin_available_mb=0\nslot_wait_seconds=5\n",
+        "fail_engine",
+        "fail",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(format!("{out4}/fail.rc"))
+            .unwrap()
+            .trim(),
+        "3"
+    );
+    assert!(!Path::new(&format!("{out4}/cargo.ran")).exists());
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn r84_failed_fetch_falls_back_to_account_registry() {
+    // If online `cargo fetch` fails after creating a partial `<work>/cargo-home/registry`,
+    // `stage.sh` must not hide a readable `<own_cargo>/registry` behind the partial cache.
+    let t = T::new("failed-fetch-fallback");
+    for d in ["bin", "home", "repo", "payload/in", "payload/extra"] {
+        std::fs::create_dir_all(t.p(d)).unwrap();
+    }
+    let exe = |name: &str, text: &str| {
+        let p = t.p(&format!("bin/{name}"));
+        std::fs::write(&p, text).unwrap();
+        run(Command::new("chmod").args(["0755", &p]));
+    };
+    let bwrap_script = r#"#!/bin/bash
+set -euo pipefail
+cargo_home=
+is_cargo=0
+prev=
+for a in "$@"; do
+  if [ "$prev" = CARGO_HOME ]; then cargo_home=$a; prev=; continue; fi
+  if [ "$a" = CARGO_HOME ]; then prev=CARGO_HOME; continue; fi
+  if [ "$a" = cargo ]; then is_cargo=1; fi
+done
+if [ "$is_cargo" -eq 1 ]; then
+  mkdir -p "$cargo_home/registry/index"
+  exit 101
+fi
+printf '%s\n' "$@" > "$AP_TEST_BWRAP_LOG"
+cat > /dev/null
+exit 0
+"#;
+    exe("bwrap", bwrap_script);
+    exe("cargo", "#!/bin/sh\nexit 0\n");
+    exe("claude", "#!/bin/sh\nexit 0\n");
+    let own = own_home(&t, "account/cargo");
+
+    let repo = t.p("repo");
+    git(&repo, &["init", "-q"]);
+    std::fs::write(format!("{repo}/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+    std::fs::write(format!("{repo}/Cargo.lock"), "version = 4\n").unwrap();
+    git(&repo, &["add", "Cargo.toml", "Cargo.lock"]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
+    let inp = t.p("payload/in");
+    std::fs::write(format!("{inp}/head"), head.trim()).unwrap();
+    git(
+        &repo,
+        &["bundle", "create", &format!("{inp}/head.bundle"), "HEAD"],
+    );
+    tar_of(
+        &repo,
+        &["Cargo.toml", "Cargo.lock"],
+        &format!("{inp}/tree.tar"),
+    );
+    for f in ["index-info", "exclude", "global-excludes"] {
+        std::fs::write(format!("{inp}/{f}"), "").unwrap();
+    }
+    let first = tar_of(
+        &inp,
+        &[
+            "head",
+            "head.bundle",
+            "tree.tar",
+            "index-info",
+            "exclude",
+            "global-excludes",
+        ],
+        &t.p("payload/first.tar"),
+    );
+    let extra = t.p("payload/extra");
+    std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
+    let second = tar_of(&extra, &["egress.py"], &t.p("payload/second.tar"));
+    let mut payload = format!("tar {}\n", first.len()).into_bytes();
+    payload.extend(&first);
+    payload.extend(format!("extra {}\n", second.len()).bytes());
+    payload.extend(&second);
+    payload.extend(b"prompt\n");
+
+    let log = t.p("bwrap.words");
+    let path = format!(
+        "{}:{}",
+        t.p("bin"),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
+    let mut side = Command::new("bash");
+    side.args([
+        "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
+    ])
+    .args([
+        "outside",
+        "/ap-egress.sock",
+        NONCE,
+        "reviewer",
+        "api.anthropic.com",
+        "-",
+        "0",
+    ])
+    .args(["claude", "--print"])
+    .env_clear()
+    .env("HOME", t.p("home"))
+    .env("CARGO_HOME", &own)
+    .env("PATH", path)
+    .env("AP_TEST_BWRAP_LOG", &log)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = side.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&payload).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("cargo: fetch failed for Cargo.toml"), "{err}");
+    let words: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        has(
+            &words,
+            &[
+                "--ro-bind",
+                &format!("{own}/registry"),
+                &format!("{scratch}/cargo/registry")
+            ]
+        ),
+        "must fall back to account registry instead of partial shared cache: {words:?}"
+    );
+}
