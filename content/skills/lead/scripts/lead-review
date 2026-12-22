@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Run one cross-family review of a pull request head and record its verdict in the store."""
-import argparse, concurrent.futures as cf, json, os, re, subprocess, sys
+import argparse, concurrent.futures as cf, fcntl, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
-p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True)
-for f, d in [("--unit", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--author", "anthropic"), ("--session", os.environ.get("LEAD_SESSION") or "lead-loop"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
-p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="agy", choices=("agy", "claude")); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
+
+p = argparse.ArgumentParser()
+p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True)
+for f, d in [("--unit", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--author", "anthropic"), ("--session", os.environ.get("LEAD_SESSION") or "lead-loop"), ("--again", None), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]:
+    p.add_argument(f, default=d)
+p.add_argument("--skip", action="append", default=[]); p.add_argument("--round", type=int, default=1)
+p.add_argument("--runtime", default="agy", choices=("agy", "claude")); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
 def run(argv, timeout=60, **kw):
     try: return subprocess.run(argv, text=True, errors="replace", capture_output=True, timeout=timeout, **kw)
@@ -30,6 +34,16 @@ def split_diff(diff, limit):
             piece += ln; body = True
         parts.append(piece)
     return parts + ([cur] if cur else [])
+def parse_verdict(text, head):
+    """Accept a verdict standing on its own line (optionally after a preface) with the head on the next line."""
+    m = list(re.finditer(rf"(?m)^(?:\*\*)?Verdict: (accept|repair)(?:\*\*)?[ \t]*\n[ \t]*[`*_]{{0,2}}{re.escape(head)}[`*_]{{0,2}}[ \t]*(?:\n|$)([\s\S]*)", text.replace("\r\n", "\n")))
+    return (m[-1].group(1), m[-1].group(2).strip()) if m else None
+
+# Hold one host-wide lock for the life of the review so concurrent loops cannot overlap reviews.
+lock_fh = open(os.environ.get("LEAD_REVIEW_LOCK") or os.path.join(tempfile.gettempdir(), f"lead-review-{os.geteuid()}.lock"), "a+")
+try: fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError: fail("review_busy", "another review is already running on this host")
+
 git, repo = ["git", "-C", a.clone], a.repo
 if not repo:
     m = re.search(r"[:/]([^/:]+/[^/.]+?)(?:\.git)?$", run(git + ["config", "--get", "remote.origin.url"]).stdout.strip())
@@ -40,34 +54,69 @@ info = json.loads(pr_r.stdout); head = info["headRefOid"]
 if run(git + ["fetch", "-q", "origin", "main", info["headRefName"]], timeout=120).returncode: fail("fetch_failed", "git fetch failed")
 mb_r = run(git + ["merge-base", "origin/main", head]); base = mb_r.stdout.strip()
 if mb_r.returncode or not base: fail("merge_base_failed", mb_r.stderr.strip())
-# Narrow the diff to what came after --since only when main was not merged in between.
+diff_del = lambda x, y: (lambda r: [p for p in r.stdout.splitlines() if p] if r.returncode == 0 else [])(run(git + ["diff", "--no-renames", "--diff-filter=D", "--name-only", x, y]))
+
+# Narrow to commits after --since; when main was merged in between, send each later commit and combined diffs for trunk merges.
 s_mb = run(git + ["merge-base", "origin/main", a.since]) if a.since else None
-narrow = bool(s_mb and s_mb.returncode == 0 and s_mb.stdout.strip() == base and run(git + ["merge-base", "--is-ancestor", a.since, head]).returncode == 0)
-diff_r = run(git + ["diff", "--no-color", a.since if narrow else base, head])
-if diff_r.returncode or not diff_r.stdout.strip(): fail("empty_diff" if not diff_r.returncode else "diff_failed", diff_r.stderr.strip() or "diff is empty")
-earlier = ""
+is_anc = bool(a.since and run(git + ["merge-base", "--is-ancestor", a.since, head]).returncode == 0)
+narrow = bool(is_anc and s_mb and s_mb.returncode == 0 and s_mb.stdout.strip() == base)
+steps, deleted_pairs = [], []
+if a.since and not narrow and is_anc:
+    chain = run(git + ["rev-list", "--reverse", "--first-parent", f"{a.since}..{head}"]).stdout.split()
+    first = run(git + ["show", "-s", "--format=%P", chain[0]]).stdout.split()[:1] if chain else []
+    if first == [a.since]:
+        for c in chain:
+            ps = run(git + ["show", "-s", "--format=%P", c]).stdout.split()
+            if len(ps) > 2 or (len(ps) == 2 and run(git + ["merge-base", "--is-ancestor", ps[1], "origin/main"]).returncode != 0): steps, deleted_pairs = [], []; break
+            sh = run(git + ["show", "--cc", "--no-color", "--irreversible-delete", "--format=commit %H%n%s%n%b%n", c])
+            if sh.returncode != 0: steps, deleted_pairs = [], []; break
+            steps.append(sh.stdout)
+            gone = diff_del(ps[0], c) if len(ps) == 1 else sorted(set(diff_del(ps[0], c)) & set(diff_del(ps[1], c))) if len(ps) == 2 else []
+            deleted_pairs += [(ps[0], x) for x in gone]
+if steps:
+    diff_text = "diff --git a/COMMITS b/COMMITS\nOnly the commits after the accepted or reviewed head " + a.since + "; a merge of the trunk shows what differs from both sides.\n" + "\n".join(steps).replace("\ndiff --cc ", "\ndiff --git --cc ")
+else:
+    span = (a.since if narrow else base, head)
+    diff_r = run(git + ["diff", "--no-color", "--irreversible-delete", *span])
+    if diff_r.returncode or not diff_r.stdout.strip(): fail("empty_diff" if not diff_r.returncode else "diff_failed", diff_r.stderr.strip() or "diff is empty")
+    diff_text, deleted_pairs = diff_r.stdout, [(span[0], x) for x in diff_del(*span)]
+
+rdir = Path(a.dir) / "reviews"; rdir.mkdir(parents=True, exist_ok=True); extra_notes = ""
+if deleted_pairs:
+    store, seen = (rdir / "deleted" / f"pr{a.pr}-{head[:8]}").resolve(), []
+    for rev, rel in deleted_pairs:
+        dst = (store / rel).resolve()
+        if rel in seen or not dst.is_relative_to(store): continue
+        dst.parent.mkdir(parents=True, exist_ok=True); dst.write_bytes(subprocess.run(git + ["show", f"{rev}:{rel}"], capture_output=True, timeout=60).stdout); seen.append(rel)
+    if seen: extra_notes += f"\n\n## Deleted files\nThe diff names {len(seen)} deleted file(s) without their text ({', '.join(seen)}). The old text is under {store}/<path>. Look for what still calls them, and for a guard or test lost with them.\n"
+if a.skip:
+    diff_text = "".join(ch for ch in re.split(r"(?m)^(?=diff --git )", diff_text) if ch.strip() and not any(ch.splitlines()[0].rstrip("\r\n").endswith((f" b/{s}", f" --cc {s}")) for s in a.skip))
+    extra_notes += f"\n\n## Data files not sent\nNot sent in the diff; read at will in {a.clone}: {', '.join(a.skip)}\n"
 if a.since:
-    or_r = run(["ont", "search"], input=json.dumps({"object_type": "review", "where": {"all": [{"eq": ["head", a.since]}, {"eq": ["verdict", "repair"]}]}, "limit": 20}))
+    or_r = run(["ont", "search"], input=json.dumps({"object_type": "review", "where": {"eq": ["head", a.since]}, "limit": 20}))
     if or_r.returncode or not or_r.stdout.strip(): fail("earlier_report_missing", f"store lookup failed for {a.since}")
-    reps = sorted([o["head"]["fields"] for o in json.loads(or_r.stdout).get("result", {}).get("objects", []) if o.get("head", {}).get("fields", {}).get("report", {}).get("value")], key=lambda f: f.get("closed_at", {}).get("value") or f.get("started_at", {}).get("value") or "")
-    old = reps[-1]["report"]["value"] if reps else ""
-    if not old or not os.path.isfile(old): fail("earlier_report_missing", f"repair report missing for {a.since}")
-    earlier = "\n\n## The review before this one asked for a repair\nCheck each of its blocking findings: each finding still open is blocking and must be repeated. Any finding outside the diff below that you cannot judge stays open.\n" + Path(old).read_text(encoding="utf-8", errors="replace")
-parts = split_diff(diff_r.stdout, a.part)
+    revs = sorted([o["head"]["fields"] for o in json.loads(or_r.stdout).get("result", {}).get("objects", []) if (o.get("head", {}).get("fields", {}).get("verdict") or {}).get("value") in ("repair", "accept")], key=lambda f: (f.get("closed_at") or {}).get("value") or (f.get("started_at") or {}).get("value") or "")
+    if not revs: fail("earlier_report_missing", f"earlier review missing for {a.since}")
+    if (revs[-1].get("verdict") or {}).get("value") == "repair":
+        old = (revs[-1].get("report") or {}).get("value") or ""
+        if not old or not os.path.isfile(old): fail("earlier_report_missing", f"repair report missing for {a.since}")
+        extra_notes += "\n\n## The review before this one asked for a repair\nCheck each of its blocking findings: each finding still open is blocking and must be repeated. Any finding outside the diff below that you cannot judge stays open.\n" + Path(old).read_text(encoding="utf-8", errors="replace")
+
+parts = split_diff(diff_text, a.part)
 if not parts: fail("empty_diff", "diff split produced no parts")
+if len(parts) > 8: fail("too_many_parts", f"{len(parts)} parts exceed the limit of 8")
 pol_r = run(git + ["show", "origin/main:REVIEW.md"]); policy = pol_r.stdout if pol_r.returncode == 0 else (Path(a.clone, "REVIEW.md").read_text(encoding="utf-8") if Path(a.clone, "REVIEW.md").is_file() else "")
-goal = Path(a.goal_file).read_text(encoding="utf-8") + earlier; rdir = Path(a.dir) / "reviews"; rdir.mkdir(parents=True, exist_ok=True); stem = str(rdir / f"pr{a.pr}-r{a.round}-{head[:8]}")
+goal, stem = Path(a.goal_file).read_text(encoding="utf-8") + extra_notes, str(rdir / f"pr{a.pr}-r{a.round}-{head[:8]}")
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
-prompt = lambda note, body: f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author family: {a.author}. Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\n\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
+prompt = lambda note, body: f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author family: {a.author}. Judge the finished diff against its goal. Put 'Verdict: accept' or 'Verdict: repair' on its own line and {head} on the next line. For repair, each blocking finding names path:line and what shows it. Start no background command.{note}\n\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
 Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))"), encoding="utf-8")
 model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if a.family == "neon" else "gemini-helium-") + a.effort)
-rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "model": model, "effort": a.effort, "prompt": stem + ".prompt.md", "author_family": a.author, "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"attempt": a.round} if a.round > 1 else {})})
+rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "model": model, "effort": a.effort, "prompt": stem + ".prompt.md", "author_family": a.author, "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"attempt": a.round} if a.round > 1 else {}), **({"again": a.again} if a.again else {})})
 if rc or "review" not in started: fail((started.get("error") or {}).get("code", "start_refused"), json.dumps(started))
 def ask_part(i):
     src, out = f"{stem}.p{i + 1}.md", f"{stem}.p{i + 1}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt(f" Part {i + 1} of {len(parts)}." if len(parts) > 1 else "", parts[i]), encoding="utf-8")
     r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-p{i + 1}-{head[:8]}", "--runtime", a.runtime, "--effort", a.effort, "--task", "review", "--role", "cross_family_review", "--lane", "execution_order", "--author-family", a.author, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
-    lines = (Path(out).read_text(encoding="utf-8", errors="replace") if os.path.isfile(out) else "").splitlines()
-    return (lines[0].split()[1], "\n".join(lines[2:]).strip()) if r.returncode == 0 and len(lines) >= 2 and lines[0] in ("Verdict: accept", "Verdict: repair") and lines[1].strip() == head else None
+    return parse_verdict(Path(out).read_text(encoding="utf-8", errors="replace"), head) if r.returncode == 0 and os.path.isfile(out) else None
 with cf.ThreadPoolExecutor(3) as pool: answers = list(pool.map(ask_part, range(len(parts))))
 who = {"review": started["review"], "role": "lead", "agent": "forest-keeper", "session": a.session}
 if any(x is None for x in answers): ap("close", {**who, "verdict": "abandoned"}); fail("no_verdict", "invalid reviewer output")

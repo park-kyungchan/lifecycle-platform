@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Carry delegated pull requests and studies across sessions with one pass per process."""
-import argparse, fcntl, hashlib, json, os, re, subprocess, sys, time
+import argparse, fcntl, hashlib, json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
 RISKY = re.compile(r"^(engine/|crates/ap/src/|ontology/|\.github/|scripts/|deploy/|host/|content/skills/(lead|ontology-engineering)/)")
 STATUS_RE, REVIEW_BIN = re.compile(r"^STATUS:\s*(green|red|blocked)$"), Path(__file__).resolve().with_name("lead-review")
+PROC_RE = re.compile(r"^(?:(?:\S*/)?python3(?:\.\d+)?\s+(?:-[A-Za-z]+\s+)*)?\S*(?:lead-review|scripts/review\.py)\s+(\d+)(?:\s|$)")
+SECOND_REPAIR = " THIS IS THE SECOND REPAIR (decision lcv-d32): read the first report too. Where a finding is of the same kind as an earlier one, do not patch it again: remove what makes the kind possible (the option, the source, the own parser, the list that must be complete), even when the change then does less, and say what it no longer does. The change must not be longer than before."
 now_ts = lambda: float(os.environ["LEAD_NOW"]) if os.environ.get("LEAD_NOW") else time.time()
 unit_name = lambda d: f"lead-loop-{re.sub(r'[^A-Za-z0-9_.-]+', '-', Path(d).resolve().name)}-{hashlib.sha256(str(Path(d).resolve()).encode()).hexdigest()[:6]}"
 load_j = lambda p, d: json.loads(p.read_text()) if p.exists() else d
 res_path = lambda td, it: td / it["result"] if it.get("result") else td / "agy" / f"{it['key']}.result.md"
-sd_env = lambda ses, ex=(): ["-E", f"PATH={os.environ.get('PATH', '')}", "-E", f"HOME={os.environ.get('HOME', '/root')}", "-E", "ONT_ROLE=lead", "-E", f"LEAD_SESSION={ses}", *ex]
+order_ts = lambda it: max(float(it.get("order_at") or 0), float(it.get("told") or 0))
+sd_env = lambda ses, ex=(): ["-E", f"PATH={os.environ.get('PATH', '')}", "-E", f"HOME={os.environ.get('HOME', '/root')}", "-E", "ONT_ROLE=lead", "-E", f"LEAD_SESSION={ses}", *(["-E", f"LEAD_REVIEW_LOCK={os.environ['LEAD_REVIEW_LOCK']}"] if os.environ.get("LEAD_REVIEW_LOCK") else []), *ex]
 def run(argv, timeout=60, **kw):
     try: return subprocess.run(argv, text=True, errors="replace", capture_output=True, timeout=timeout, **kw)
     except (subprocess.TimeoutExpired, OSError) as exc: return subprocess.CompletedProcess(argv, 124, "", str(exc))
@@ -18,12 +21,28 @@ def js(argv, timeout=60, **kw):
     try: return json.loads(r.stdout) if not r.returncode else None
     except ValueError: return None
 unit_active = lambda u: (lambda r: r.returncode == 124 or r.stdout.strip() in ("active", "activating"))(run(["systemctl", "is-active", u], 15))
+def running_reviews():
+    """Return active review units, running review processes across loops, and whether the host review lock is held."""
+    ur = run(["systemctl", "list-units", "--type=service", "--state=active,activating", "--no-legend", "--no-pager", "lead-review-*"], 15)
+    units = [ln.split()[0].removesuffix(".service") for ln in ur.stdout.splitlines() if ln.strip()] if ur.returncode == 0 else []
+    pr_r = run(["pgrep", "-af", r"lead-review|review\.py"], 15); procs = []
+    for ln in (pr_r.stdout.splitlines() if pr_r.returncode == 0 else []):
+        sp = ln.strip().split(None, 1)
+        m = len(sp) == 2 and sp[0].isdigit() and int(sp[0]) != os.getpid() and PROC_RE.match(sp[1])
+        if m: procs.append(m.group(1))
+    lp = os.environ.get("LEAD_REVIEW_LOCK") or os.path.join(tempfile.gettempdir(), f"lead-review-{os.geteuid()}.lock")
+    with open(lp, "a+") as lk:
+        try: fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB); locked = False
+        except BlockingIOError: locked = True
+    return units, procs, locked
 def read_policy():
-    """Read the policy floor and whether the policy admits sonnet in reviewer tiers."""
-    try: qr = json.loads(Path(os.environ.get("AP_POLICY", "/etc/agent-platform/policy.json")).read_text()).get("quota_routing") or {}
-    except (OSError, ValueError): return 2.0, True
-    tiers = qr.get("tiers") or {}; models = {c.get("model") for k in ("review_large", "review_medium", "large", "medium") for c in (tiers.get(k) or []) if isinstance(c, dict)}
-    return float(qr.get("min_remaining_percent", 2.0)), (not tiers or "sonnet" in models)
+    """Read the quota floor, whether sonnet is admitted for reviews, and repository clone paths."""
+    try: pol = json.loads(Path(os.environ.get("AP_POLICY", "/etc/agent-platform/policy.json")).read_text())
+    except (OSError, ValueError): return 2.0, True, {}
+    qr = pol.get("quota_routing") or {}; tiers = qr.get("tiers") or {}
+    models = {c.get("model") for k in ("review_large", "review_medium", "large", "medium") for c in (tiers.get(k) or []) if isinstance(c, dict)}
+    repos = {k: v["clone"] for k, v in (pol.get("repositories") or {}).items() if isinstance(v, dict) and v.get("clone")}
+    return float(qr.get("min_remaining_percent", 2.0)), (not tiers or "sonnet" in models), repos
 def mem_avail_mb():
     try: m = re.search(r"^MemAvailable:\s*(\d+)\s*kB", Path(os.environ.get("LEAD_MEMINFO", "/proc/meminfo")).read_text(), re.M); return int(m.group(1)) / 1024.0 if m else 0.0
     except OSError: return 0.0
@@ -63,16 +82,29 @@ def reviewer_model(pr, repo):
     return "opus" if not files or any(RISKY.match(f) for f in files) else "sonnet"
 def result_info(td, it, now):
     p = res_path(td, it)
-    if not p.is_file() or p.name.endswith(".part") or p.stat().st_size == 0 or now - p.stat().st_mtime < 60: return None
+    if not p.is_file() or p.name.endswith(".part") or p.stat().st_size == 0 or p.stat().st_mtime < order_ts(it) or now - p.stat().st_mtime < 60: return None
     text = p.read_text(encoding="utf-8", errors="replace")
     if not text.strip(): return None
     if it.get("kind", "work") != "work": return ("text", text)
     m = STATUS_RE.match(text.splitlines()[0].strip()); return (m.group(1), text) if m else None
+def overlap_ask(ld, clone, pr, head, mkey):
+    """Write both diffs of overlapping guarded files for the Lead; never approve automatically."""
+    if not clone: return f"{pr}: merge {mkey} ended needs_approval; read both diffs before deciding"
+    git = ["git", "-C", clone]; run(git + ["fetch", "-q", "origin"], 60)
+    base = run(git + ["merge-base", "origin/main", head], 30).stdout.strip()
+    if not base: return f"{pr}: merge {mkey} ended needs_approval; read both diffs in {clone} before deciding"
+    mine = set(run(git + ["diff", "--name-only", base, head], 30).stdout.splitlines())
+    both = [f for f in run(git + ["diff", "--name-only", base, "origin/main"], 30).stdout.splitlines() if f and f in mine]
+    clean = run(git + ["merge-tree", "--write-tree", "origin/main", head], 30).returncode == 0
+    d = lambda rev, f: ("\n".join(l for l in run(git + ["diff", "-U0", "--word-diff=porcelain", base, rev, "--", f], 30).stdout.splitlines() if l[:1] in "+-@") if f.endswith(".md") else run(git + ["diff", "-U4", base, rev, "--", f], 30).stdout)[:14000]
+    out = ld / f"overlap-{pr}-{head[:8]}.md"
+    out.write_text("\n".join(f"##### {f}\n### what main changed\n{d('origin/main', f)}\n### what the pull request changes\n{d(head, f)}\n" for f in both)[:150000], encoding="utf-8")
+    return f"{pr}: merge {mkey} needs_approval — guarded files {'changed on both sides' if clean else 'conflict'} ({', '.join(both) or 'none'}); read both diffs in {out}"
 def cmd_pass(a):
     td, ld = Path(a.dir).resolve(), Path(a.dir).resolve() / "loop"; ld.mkdir(parents=True, exist_ok=True); lk = open(ld / "pass.lock", "a+")
     try: fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError: return
-    now, (pfloor, sonnet_ok) = now_ts(), read_policy()
+    now, (pfloor, sonnet_ok, repos_map) = now_ts(), read_policy()
     floor = float(a.floor if a.floor is not None else (os.environ.get("LEAD_FLOOR") or pfloor))
     ws, ses = a.workspace or os.environ.get("HERDR_WORKSPACE_ID", ""), a.session or os.environ.get("LEAD_SESSION") or "lead-loop"
     log = lambda *w: open(ld / "loop.log", "a").write(f"{int(now)} " + " ".join(map(str, w)) + "\n")
@@ -80,7 +112,7 @@ def cmd_pass(a):
     herdr_ok = all(isinstance(x, dict) for x in (tj, pj, aj))
     tabs, panes, agents = ((tj or {}).get("result", {}).get("tabs", []) if herdr_ok else []), ((pj or {}).get("result", {}).get("panes", []) if herdr_ok else []), {g["pane_id"]: g.get("agent_status") for g in ((aj or {}).get("result", {}).get("agents", []) if herdr_ok else [])}
     live_agents, tab_lbl, lbl_tab, pane_tab = {pid for pid, st in agents.items() if st != "done"}, {t["tab_id"]: t.get("label") for t in tabs}, {t.get("label"): t["tab_id"] for t in tabs if t.get("label")}, {p["pane_id"]: p.get("tab_id") for p in panes}
-    active_w, avail_mb, q, q_wait = sum(1 for pid in live_agents if pid != os.environ.get("HERDR_PANE_ID")), mem_avail_mb(), read_quota(), False
+    active_w, avail_mb, q, q_wait, review_started = sum(1 for pid in live_agents if pid != os.environ.get("HERDR_PANE_ID")), mem_avail_mb(), read_quota(), False, False
     def tab_closed(tid):
         if run(["herdr", "tab", "close", tid], 20).returncode: return False
         fresh = js(["herdr", "tab", "list"], 20)
@@ -106,8 +138,9 @@ def cmd_pass(a):
         if q is None or q.get(rt, -1) < floor: q_wait = True; return False
         return True
     def step_item(it):
-        nonlocal q_wait
-        key, orig_order, res, rp = it["key"], it.get("order"), result_info(td, it, now), res_path(td, it); fresh_rp = rp.is_file() and now - rp.stat().st_mtime < 60
+        nonlocal q_wait, review_started
+        key, orig_order, res, rp = it["key"], it.get("order"), result_info(td, it, now), res_path(td, it)
+        fresh_rp = rp.is_file() and rp.stat().st_mtime >= order_ts(it) and now - rp.stat().st_mtime < 60
         ask = lambda msg: patch_item(ld, key, {"asked": msg}, orig_order=orig_order)
         def stall(sig, why, limit):
             if it.get("stall_sig") != sig: patch_item(ld, key, {"stall_sig": sig, "stall_at": now}, orig_order=orig_order, keep_stall=True)
@@ -125,7 +158,8 @@ def cmd_pass(a):
             if not item_open(ld, key, orig_order): return
             n, lbl = it.get("n", 0) + 1, f"{key}-{it.get('n', 0) + 1}"; prompt = str(ld / f"{lbl}.prompt.md") if orig_order else it["brief"]
             if orig_order:
-                Path(prompt).write_text(f"Work alone in {td}/wt/{it.get('wt', '')} (PR {it.get('pr', '')} of {it.get('repo', '')}). Read {it.get('brief', '')} first; its LIMITS hold.\nTASK: {orig_order}\nUse ap check, HOME=/root for gh/git push, end commits with 'Author-Model: {it.get('model', '')}', never force-push, and write {rp} starting with 'STATUS: green|red|blocked'.\n")
+                wt = it.get("wt", ""); wt_dir = wt if wt and Path(wt).is_absolute() else str(td / "wt" / wt)
+                Path(prompt).write_text(f"Work alone in {wt_dir} (PR {it.get('pr', '')} of {it.get('repo', '')}). Read {it.get('brief', '')} first; its LIMITS hold.\nTASK: {orig_order}\nUse ap check, HOME=/root for gh/git push, end commits with 'Author-Model: {it.get('model', '')}', never force-push. Do NOT wait for the hosted checks after the push: the loop reads them and sends a fresh worker if one is red. Right after the push write {rp} starting with 'STATUS: green|red|blocked'.\n")
                 if rp.exists(): os.replace(rp, rp.with_name(f"{key}.result-{int(now)}.md"))
             if not patch_item(ld, key, {"n": n, "label": lbl, "launch_prompt": prompt}, del_f=("order",) if orig_order else ("order", "restarted"), orig_order=orig_order): return
             orig_order = None; it["n"], it["label"], it["launch_prompt"] = n, lbl, prompt
@@ -138,7 +172,7 @@ def cmd_pass(a):
             elif not it.get("pane"): stall("no_worker", "no worker and no result", 1200)
             return
         if not res:
-            if herdr_ok and it.get("pane") and it["pane"] not in live_agents and not fresh_rp and now - it.get("told", now) > 180: patch_item(ld, key, {"asked": f"{key}: worker ended twice without a result"} if it.get("restarted") else {"restarted": now, "order": "Your session ended before its result. Continue from the worktree."}, orig_order=orig_order)
+            if herdr_ok and it.get("pane") and it["pane"] not in live_agents and not fresh_rp and now - it.get("told", now) > 180: patch_item(ld, key, {"asked": f"{key}: worker ended twice without a result"} if it.get("restarted") else {"restarted": now, "order": "Your session ended before its result. Continue from the worktree.", "order_at": now}, orig_order=orig_order)
             elif it.get("told") and now - it["told"] > 5400: ask(f"{key}: no result after 90 minutes")
             elif not it.get("pane"): stall("no_worker", "no worker and no result", 1200)
             return
@@ -150,6 +184,7 @@ def cmd_pass(a):
             if not m: ask(f"{key}: result names no pull request"); return
             it["pr"] = m.group(1); patch_item(ld, key, {"pr": it["pr"]}, orig_order=orig_order)
         pr, repo = str(it["pr"]), it.get("repo") or os.environ.get("LEAD_REPO", "")
+        clone = it.get("clone") or repos_map.get(repo) or os.environ.get("LEAD_CLONE", "")
         v = js(["gh", "pr", "view", pr, "-R", repo, "--json", "state,headRefOid,mergeable,isDraft,statusCheckRollup"], 60)
         if not v: stall(f"gh:{pr}:{repo}", "gh pr view failed", 1200); return
         if v["state"] != "OPEN": patch_item(ld, key, {"done": v["state"]}, orig_order=orig_order); return
@@ -163,36 +198,46 @@ def cmd_pass(a):
                 if not item_open(ld, key, orig_order): return
                 if v.get("isDraft"): run(["gh", "pr", "ready", pr, "-R", repo], 60)
                 mr = run(["ap", "merge", "request"], 60, input=json.dumps({"repository": repo, "pull_request": int(pr), "head": head, "agent": "forest-keeper", "session": ses}))
-                if mr.returncode or '"error"' in (mr.stdout + mr.stderr) or '"refused"' in (mr.stdout + mr.stderr): patch_item(ld, key, {"merge_refused_head": head, "asked": f"{pr}: merge request refused ({(mr.stderr or mr.stdout).strip()[:120]})"}, orig_order=orig_order)
+                comb = mr.stdout + mr.stderr
+                if "check_not_passed" in comb: stall(f"check:{head}", f"check_not_passed on {head[:8]}", 5400)
+                elif mr.returncode or '"error"' in comb or '"refused"' in comb: patch_item(ld, key, {"merge_refused_head": head, "asked": f"{pr}: merge request refused ({(mr.stderr or mr.stdout).strip()[:120]})"}, orig_order=orig_order)
                 else: patch_item(ld, key, {}, orig_order=orig_order)
-            elif merges and merges[-1].get("status") == "closed": outc = merges[-1].get("outcome", ""); patch_item(ld, key, {"done": "landed"} if outc == "landed" else {"asked": f"{pr}: merge {merges[-1]['_key']} ended {outc} {merges[-1].get('detail', '')}".strip()}, orig_order=orig_order)
+            elif merges and merges[-1].get("status") == "closed":
+                outc = merges[-1].get("outcome", "")
+                if outc == "landed": patch_item(ld, key, {"done": "landed"}, orig_order=orig_order)
+                else: ask(overlap_ask(ld, clone, pr, head, merges[-1]["_key"]) if outc == "needs_approval" else f"{pr}: merge {merges[-1]['_key']} ended {outc} {merges[-1].get('detail', '')}".strip())
             else: stall(f"merge:{head}", f"merge pending on {head[:8]}", 5400)
             return
         if closed and closed[-1]["verdict"] == "repair":
             if it.get("repaired_head") == head: ask(f"{pr}: repair ended green without a new head"); return
             rounds = it.get("rounds", 0) + 1
-            patch_item(ld, key, {"rounds": rounds, "since": head, **({"asked": f"{pr}: a third repair is asked for"} if rounds > 2 else {"repaired_head": head, "order": f"The review of pull request {pr} asks for a repair. Read {closed[-1].get('report', '')}. Repair every blocking finding with a failing test first and push."})}, del_f=("restarted",), orig_order=orig_order); return
+            rep_order = f"The review of pull request {pr} asks for a repair. Read {closed[-1].get('report', '')}. Repair every blocking finding completely, with a failing test first, or refute it with proof; weaken no guard; push; correct the pull request text." + (SECOND_REPAIR if rounds == 2 else "")
+            patch_item(ld, key, {"rounds": rounds, "since": head, **({"asked": f"{pr}: a third repair is asked for"} if rounds > 2 else {"repaired_head": head, "order": rep_order, "order_at": now})}, del_f=("restarted",), orig_order=orig_order); return
         rust_c = [c for c in (v.get("statusCheckRollup") or []) if c.get("name") == "rust"]; rust = [c.get("conclusion") for c in rust_c]
-        if v.get("mergeable") == "CONFLICTING": (ask(f"{pr}: still conflicting on {head[:8]}") if it.get("conflict_told") == head else patch_item(ld, key, {"conflict_told": head, "order": f"Pull request {pr} conflicts with main. Merge origin/main and push."}, del_f=("restarted",), orig_order=orig_order)); return
+        if v.get("mergeable") == "CONFLICTING": (ask(f"{pr}: still conflicting on {head[:8]}") if it.get("conflict_told") == head else patch_item(ld, key, {"conflict_told": head, "order": f"Pull request {pr} conflicts with main. Merge origin/main and push.", "order_at": now}, del_f=("restarted",), orig_order=orig_order)); return
         if "SUCCESS" not in rust:
-            if "FAILURE" in rust: (ask(f"{pr}: check rust still red on {head[:8]}") if it.get("red_told") == head else patch_item(ld, key, {"red_told": head, "order": f"The hosted check of pull request {pr} is red. Find the cause and repair it."}, del_f=("restarted",), orig_order=orig_order)); return
+            if "FAILURE" in rust: (ask(f"{pr}: check rust still red on {head[:8]}") if it.get("red_told") == head else patch_item(ld, key, {"red_told": head, "order": f"The hosted check of pull request {pr} is red. Find the cause and repair it.", "order_at": now}, del_f=("restarted",), orig_order=orig_order)); return
             bad = [c for c in rust if c and c != "SUCCESS"]
             if bad and not any(not c.get("conclusion") for c in rust_c): ask(f"{pr}: check rust ended {bad[0]}"); return
             stall(f"ci:{head}", f"check rust not green on {head[:8]}", 5400); return
         runit, sf = f"lead-review-{pr}-{head[:8]}", ld / f"rev-{pr}-{head[:8]}.json"
-        if unit_active(runit): stall(f"rev:{head}", f"review running on {head[:8]}", 5400); return
-        if not item_open(ld, key, orig_order): return
+        units, procs, locked = running_reviews()
+        if unit_active(runit) or runit in units or pr in procs or any(r.get("status") == "running" and r.get("session") not in (None, "", ses) for r in revs): stall(f"rev:{head}", f"review running on {head[:8]}", 5400); return
+        if review_started or units or procs or locked or not item_open(ld, key, orig_order): return
         for rr in [r for r in revs if r.get("status") == "running" and (not r.get("session") or r.get("session") == ses)]: run(["ap", "review", "close"], 60, input=json.dumps({"review": rr["_id"], "verdict": "abandoned", "role": "lead", "agent": "forest-keeper", "session": ses}))
         if it.get("review_head") == head:
             code = (load_j(sf, {}).get("code") if sf.is_file() else None) or "dead_review"
-            if code == "review_round_cap" or it.get("review_tries", 0) >= 2: ask(f"{pr}: review failed ({code})"); return
+            if code in ("review_round_cap", "too_many_parts") or it.get("review_tries", 0) >= 2: ask(f"{pr}: review failed ({code})"); return
         rrt = "agy" if it.get("author") == "anthropic" else "claude"
         if q is None or q.get(rrt, -1) < pfloor: q_wait = True; return
+        goal = next((str(p) for p in (Path(it["goal"]) if it.get("goal") else None, td / "reviews" / f"goal-{pr}.md", td / "reviews" / f"goal-{key}.md") if p and p.is_file()), "")
+        if not goal: ask(f"{pr}: goal file missing"); return
         tries, rnd = ((it.get("review_tries", 0) + 1) if it.get("review_head") == head else 1), it.get("round", 0) + 1
         if not patch_item(ld, key, {"review_tries": tries, "review_head": head, "round": rnd}, orig_order=orig_order): return
         sf.unlink(missing_ok=True); rm = reviewer_model(pr, repo) if rrt == "claude" else ""
-        rargs = (["--runtime", "agy", "--family", "neon", "--effort", "high"] if rrt == "agy" else ["--runtime", "claude", "--effort", "medium" if rm == "opus" or sonnet_ok else "low", "--model", rm if sonnet_ok else "opus"]) + (["--since", it["since"]] if it.get("since") else []) + (["--clone", it.get("clone") or os.environ["LEAD_CLONE"]] if it.get("clone") or os.environ.get("LEAD_CLONE") else [])
-        run(["systemd-run", f"--unit={runit}", "--collect", *sd_env(ses), sys.executable, str(REVIEW_BIN), pr, "--intent", it["intent"], "--goal-file", it["goal"], "--round", str(rnd), "--author", it["author"], "--repo", repo, "--session", ses, "--dir", str(td), "--status-file", str(sf), *rargs], 30)
+        rargs = (["--runtime", "agy", "--family", "neon", "--effort", "high"] if rrt == "agy" else ["--runtime", "claude", "--effort", "medium" if rm == "opus" or sonnet_ok else "low", "--model", rm if sonnet_ok else "opus"]) + (["--since", it["since"]] if it.get("since") else []) + (["--clone", clone] if clone else []) + (["--again", it["again"]] if it.get("again") else []) + [x for s in (it.get("skip") or []) for x in ("--skip", s)]
+        run(["systemd-run", f"--unit={runit}", "--collect", *sd_env(ses), sys.executable, str(REVIEW_BIN), pr, "--intent", it["intent"], "--goal-file", goal, "--round", str(rnd), "--author", it["author"], "--repo", repo, "--session", ses, "--dir", str(td), "--status-file", str(sf), *rargs], 30)
+        review_started = True
     for key in [r["key"] for r in load_j(ld / "items.json", [])]:
         it = next((r for r in load_j(ld / "items.json", []) if r["key"] == key), None)
         if not it or it.get("done") or it.get("asked"): continue
@@ -204,16 +249,37 @@ def cmd_pass(a):
             else: m.pop(sk, None); m.pop(ak, None)
         return m
     edit_j(ld, "meta.json", {}, _meta)
+def cmd_import(a, td, ld):
+    """Take over open items from a legacy items.json list once without altering the source file."""
+    src, counts = json.loads(Path(a.source).read_text(encoding="utf-8")), [0, 0]
+    def _merge(rows):
+        have, out = {r["key"] for r in rows}, list(rows)
+        for r in src:
+            key = r.get("key")
+            if not key or r.get("done") or key in have: counts[1] += 1; continue
+            is_text = bool(r.get("text")) or r.get("kind") == "text"; pr = None if is_text else (str(r["pr"]) if r.get("pr") else None)
+            nr = {"key": key, "kind": "text" if is_text else "work", "n": int(r.get("n", 0)), "brief": r.get("brief") or str(td / "agy" / f"{key}.prompt.md"), "added_at": now_ts(), **{k: r[k] for k in ("model", "author", "wt", "intent", "pane", "quiet", "round", "rounds", "since", "told", "again", "asked", "conflict_told", "red_told", "order", "order_at", "result", "skip") if r.get(k) not in (None, "", [])}}
+            if pr: nr["pr"] = pr
+            if not is_text:
+                cands = ([td / "reviews" / f"goal-{pr}.md"] if pr else []) + [td / "reviews" / f"goal-{key}.md"]
+                nr["goal"] = r.get("goal") or next((str(p) for p in cands if p.is_file()), str(cands[0]))
+                for k, v in (("repo", r.get("repo") or a.repo or os.environ.get("LEAD_REPO", "")), ("clone", r.get("clone") or a.clone or os.environ.get("LEAD_CLONE", ""))):
+                    if v: nr[k] = v
+            if r.get("hold") and not nr.get("asked"): nr["asked"] = f"{key}: held ({r['hold']})"
+            out.append(nr); have.add(key); counts[0] += 1
+        return out
+    edit_j(ld, "items.json", [], _merge); print(f"imported {counts[0]}, skipped {counts[1]}")
 def main():
     p = argparse.ArgumentParser(); sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("start", "stop", "status", "wait", "add", "answer", "pass"):
+    for name in ("start", "stop", "status", "wait", "add", "answer", "pass", "import"):
         s = sub.add_parser(name); s.add_argument("--dir", default=os.getcwd())
         if name in ("start", "pass"): s.add_argument("--floor", type=float); s.add_argument("--workspace"); s.add_argument("--session")
         elif name == "wait": s.add_argument("--timeout", type=float, default=0)
         elif name == "add":
-            s.add_argument("key"); s.add_argument("--kind", default="work", choices=("work", "text")); s.add_argument("--text", action="store_true"); s.add_argument("--quiet", action="store_true")
-            for f in ("brief", "model", "author", "wt", "intent", "goal", "pr", "repo", "clone", "result"): s.add_argument(f"--{f}")
-        elif name == "answer": s.add_argument("key"); s.add_argument("order", nargs="?"); s.add_argument("--drop", action="store_true")
+            s.add_argument("key"); s.add_argument("--kind", default="work", choices=("work", "text")); s.add_argument("--quiet", action="store_true"); s.add_argument("--skip", action="append", default=[])
+            for f in ("brief", "model", "author", "wt", "intent", "goal", "pr", "repo", "clone", "result", "again"): s.add_argument(f"--{f}")
+        elif name == "answer": s.add_argument("key"); s.add_argument("order", nargs="?"); s.add_argument("--drop", action="store_true"); s.add_argument("--again")
+        elif name == "import": s.add_argument("source"); s.add_argument("--repo"); s.add_argument("--clone")
     a = p.parse_args(); td, ld = Path(a.dir).resolve(), Path(a.dir).resolve() / "loop"
     if a.cmd == "start":
         u = unit_name(td); ex = ["-E", f"HERDR_WORKSPACE_ID={a.workspace or os.environ.get('HERDR_WORKSPACE_ID', '')}"] + (["-E", f"LEAD_FLOOR={a.floor}"] if a.floor is not None else []) + [x for k in ("HERDR_PANE_ID", "LEAD_REPO", "LEAD_CLONE") if os.environ.get(k) for x in ("-E", f"{k}={os.environ[k]}")]
@@ -222,12 +288,14 @@ def main():
         print(f"{u}: {'running' if r.returncode else 'started'}")
     elif a.cmd == "stop": run(["systemctl", "stop", unit_name(td)], 30)
     elif a.cmd == "pass": cmd_pass(a)
-    elif a.cmd == "add": edit_j(ld, "items.json", [], lambda rows: sys.exit(f"item already exists: {a.key}") if any(r["key"] == a.key for r in rows) else rows + [{"key": a.key, "kind": "text" if a.text else a.kind, "n": 0, "added_at": now_ts(), **{f: getattr(a, f) for f in ("brief", "model", "author", "wt", "intent", "goal", "pr", "repo", "clone", "result", "quiet") if getattr(a, f)}}])
+    elif a.cmd == "import": cmd_import(a, td, ld)
+    elif a.cmd == "add": edit_j(ld, "items.json", [], lambda rows: sys.exit(f"item already exists: {a.key}") if any(r["key"] == a.key for r in rows) else rows + [{"key": a.key, "kind": a.kind, "n": 0, "added_at": now_ts(), **{f: getattr(a, f) for f in ("brief", "model", "author", "wt", "intent", "goal", "pr", "repo", "clone", "result", "quiet", "again", "skip") if getattr(a, f)}}])
     elif a.cmd == "answer":
         if a.key == "_loop": edit_j(ld, "meta.json", {}, lambda m: {k: v for k, v in m.items() if k not in ("herdr_asked", "quota_asked", "herdr_down_since", "quota_down_since")})
         else:
             drop = ("asked", "review_tries", "merge_refused_head", "stall_sig", "stall_at", "restarted") + (("done",) if a.order and not a.drop else ())
-            edit_j(ld, "items.json", [], lambda rows: [{**{k: v for k, v in r.items() if k not in drop}, **({"done": "dropped"} if a.drop else {"order": a.order} if a.order else {})} if r["key"] == a.key else r for r in rows])
+            upd = {"done": "dropped"} if a.drop else {**({"order": a.order, "order_at": now_ts()} if a.order else {}), **({"again": a.again} if a.again else {})}
+            edit_j(ld, "items.json", [], lambda rows: [{**{k: v for k, v in r.items() if k not in drop}, **upd} if r["key"] == a.key else r for r in rows])
     elif a.cmd == "status":
         print(f"unit: {unit_name(td)} ({run(['systemctl', 'is-active', unit_name(td)], 15).stdout.strip() or 'inactive'})")
         for r in load_j(ld / "items.json", []): print(f"{r['key']} kind={r.get('kind','work')} pr={r.get('pr','-')} done={r.get('done','-')} asked={r.get('asked','-')}")
