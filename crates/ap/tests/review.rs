@@ -1413,6 +1413,45 @@ fn start_enforces_cross_family_and_measured_quota_fail_closed() {
 
 // spec: specs/ap/review.md#R6
 #[test]
+fn start_admits_sonnet_under_repository_policy() {
+    let mut policy: Value =
+        serde_json::from_slice(include_bytes!("../../../host/etc/agent-platform/policy.json"))
+            .unwrap();
+    // Keep only Claude accounts (and their capacity entries) so the quota snapshot probes no unrelated runtime.
+    policy["accounts"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|k, _| k == "claude" || k.starts_with("claude/"));
+    let kept: std::collections::BTreeSet<String> = policy["accounts"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if let Some(cap) = policy["quota_routing"]["capacity"].as_object_mut() {
+        cap.retain(|k, _| kept.contains(k));
+    }
+    let mut s = Script::new(vec![
+        quota_search_accounts(&[(".claude", 0.40)]),
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply("sonnet", "anthropic", json!({"author_family": "google"})),
+    ])
+    .with_policy(&policy);
+    assert_eq!(
+        execute(&mut s, "start", &admission_request("sonnet", Some("google")))
+            .unwrap()
+            .1,
+        0
+    );
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
 fn start_always_refuses_same_family_under_cross_family_without_others_short_override() {
     let policy = admission_policy(Some(true));
     let want = json!({"family": "anthropic", "author_family": "anthropic"});
