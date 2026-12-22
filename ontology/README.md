@@ -47,9 +47,9 @@ dump into a scratch database `rehearse_ontology_try`, asks the copy every SQL fu
 submissions of each action type under the installed schema, installs the candidate there and asks again. It prints one
 table of the installed schema against the candidate: the changes and the heads they touch, the rows, verdicts and edits
 that differ, the times, and each error by its code. It prints no stored value, opens no live store, and drops the copy
-at the end and after a failure. It takes two to five minutes and says what it left out.
-A pull request that changes `ontology/work.schema.json` carries that table in its body (`specs/ap/ci.md` R16). A row
-that differs is either what the change is for, and the pull request says so, or a fault to fix first.
+at the end and after a failure. It takes two to five minutes. Its last line says `incomplete` when the time limit left
+submissions out: run it again with a higher `--limit`. A pull request that changes `ontology/work.schema.json` carries the
+table in its body (`specs/ap/ci.md` R16), complete and without an error. A row that differs is what the change is for, or a fault.
 
 `ontology/rehearsal.sh /path/to/ont` installs the file as it is in a new directory store and holds its behaviour cases:
 the criteria that refuse, the edits, the answers of functions. A new version adds its cases there and rebuilds no earlier

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ontology/try: try a candidate work schema on a copy of the live data and see what differs, before it ships.
 
-Usage: ontology/try <candidate schema file> [--ont PATH] [--dump FILE] [--database rehearse_NAME] [--samples N]
+Usage: ontology/try <candidate schema file> [--ont PATH] [--dump FILE] [--database rehearse_NAME] [--samples N] [--limit S]
 
 It restores the domain work from the newest hot dump into a scratch PostgreSQL database, asks the copy everything
 below under its installed schema (the base), installs the candidate into the copy and asks again. It then prints one
@@ -11,24 +11,28 @@ body (ci/check-ontology-pr.py):
   plan       each change of the schema, whether it breaks something, and the heads it touches
   function   every SQL function, called with the newest keys of the copy: the rows that differ and the time
   view       every document view: the lines that differ and the time
-  sql view   every object_ and link_ view: its rows, and each column of both schemas by a digest
-  action     the newest applied and refused submissions of each action type, validated again: verdict, criteria, edits
+  sql view   every object_ and link_ view: its columns, its rows, and each column by a digest over key and value
+  action     the newest applied and refused submissions of each action type, validated again: verdict, criteria and
+             edited objects; the engine does not show the values an edit would write, so they are not compared
 
-The table holds names, codes, counts and times, never a stored value. A row "same" with 0 rows, or with the same
-refusal on both sides, proves little: the call found nothing to compare.
+The table holds names, codes, counts and times, never a stored value. "same" is said of what was answered in full on
+both sides with at least one row and does not differ. A failure is an error, on both sides too; a call without a row,
+a refused call, a view cut by its own limit and a submission the time limit left out are each named as that.
 
 The live store is never opened: every statement goes to the one database named in --database, and a name that does not
 begin with rehearse_ is refused before anything runs. The copy is dropped at the end, after a failure and after a
 signal too; what a killed run left behind is dropped by the next one. One trial runs at a time.
 
-Exit 0: the trial ran to its end; read the table. 1: it ran to its end and the candidate fails where the base answers.
-2: it did not run to its end (usage, a refused plan or install, a failure); the last line names the step and code.
+Exit 0: the trial ran to its end; read the table. 1: it ran to its end and a call fails on the candidate. 2: it did not
+run to its end: the last line names the step and code (usage, a refused plan or install, a failure), or it says
+"incomplete" because the time limit left submissions out; --limit gives a busy host more seconds.
 """
 import argparse
 import collections
 import concurrent.futures
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -48,6 +52,14 @@ LOGS = ("action_log", "action_edits", "fn_calls", "history")  # not restored; hi
 HEADER = "| what | name | result | base | candidate |"
 MIN_FREE_BYTES = 10 * 1024**3
 LIMIT_SECONDS = 285  # no submission is validated after it, and the base side stops where the candidate needs its half
+# The codes with which the store refuses a call for what it asks: that is an answer. Every other code is a failure (a
+# broken function, a bound, a busy store), so a code that is missing here shows as an error and never as the same.
+REFUSALS = frozenset("""action_edits_source_owned action_forbidden criterion_not_evaluable derive_forbidden invalid_argument
+    invalid_parameter invalid_request not_granted reference_argument_unrepresentable revision_conflict role_not_admitted
+    rule_reference_unavailable rule_value_stale rule_value_unavailable schema_violation scope_conflict submission_criteria
+    unavailable undeclared_property unknown_action unknown_type value_out_of_range wrong_value_type""".split())
+ANSWERS = {"fn": "answer", "render": "markdown", "action": "result", "schema": "status"}  # the member each answer has
+INSTALLED = "SELECT encode(bytes, 'hex'), sha256 FROM %s.schema_installs ORDER BY version DESC LIMIT 1" % DOMAIN
 ALIASES = {"pool": "credit_pool"}  # a parameter that takes the key of an object under another name
 
 
@@ -124,12 +136,20 @@ class Copy:
         return self.submissions(archive, wanted)
 
     def table_lines(self, archive, table):
-        """The lines pg_restore writes for the data of one table, as they leave the dump."""
+        """The lines pg_restore writes for the data of one table, as they leave the dump; read them to the last one."""
+        inside = ended = False
         with subprocess.Popen([*self.exec, "pg_restore", "-a", "-n", DOMAIN, "-t", table, "-f", "-"],
                               stdin=archive.open("rb"), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as source:
-            yield from source.stdout
+            for line in source.stdout:
+                if inside and line.startswith(b"\\."):
+                    inside, ended = False, True
+                elif line.startswith(b"COPY "):
+                    inside = True
+                yield line
         if source.returncode != 0:
             raise Stop("read_" + table, "exit_%d" % source.returncode)
+        if inside or not ended:
+            raise Stop("read_" + table, "data_is_cut")
 
     def restore_history(self, archive):
         current = set(self.sql("heads", "SELECT sequence FROM %s.heads" % DOMAIN).split())
@@ -147,23 +167,25 @@ class Copy:
             raise Stop("restore_history", "exit_%d" % target.returncode)
 
     def submissions(self, archive, wanted):
-        """The newest wanted submissions of each action type and outcome, newest first: [(action type, role, parameters)]."""
+        """The newest wanted submissions of each action type and outcome, newest first:
+        [(action type, outcome, role, parameters)]."""
         columns, newest = None, collections.defaultdict(list)
         for line in self.table_lines(archive, "action_log"):
+            if columns is None and line.startswith(b"COPY "):
+                columns = re.search(r"\((.*?)\)", line.decode())[1].split(", ")
+                continue
             if line.startswith(b"\\."):
-                break
-            if columns is None:
-                if line.startswith(b"COPY "):
-                    columns = re.search(r"\((.*?)\)", line.decode())[1].split(", ")
+                columns = ()
+            if not columns:
                 continue
             row = dict(zip(columns, line.rstrip(b"\n").split(b"\t")))
             kept = newest[(row["action_type"], row["outcome"])]
             kept.append((int(row["seq"]), row["actor"], row["parameters"]))
             kept.sort(key=lambda item: -item[0])
             del kept[wanted:]
-        found = sorted(((seq, action, actor, parameters) for (action, _), kept in newest.items() for seq, actor, parameters in kept), reverse=True)
-        return [(action.decode(), json.loads(copy_text(actor)).get("role"), json.loads(copy_text(parameters)))
-                for _, action, actor, parameters in found]
+        found = sorted(((seq, *of, actor, parameters) for of, kept in newest.items() for seq, actor, parameters in kept), reverse=True)
+        return [(action.decode(), outcome.decode(), json.loads(copy_text(actor)).get("role"), json.loads(copy_text(parameters)))
+                for _, action, outcome, actor, parameters in found]
 
     def make_store(self, schemas):
         self.store.mkdir(mode=0o700)
@@ -176,23 +198,26 @@ class Copy:
         (self.store / "roles.json").write_text(json.dumps(principals), encoding="utf-8")
 
     def call(self, command, body=None, role=None):
-        """One call of the engine on the copy: {"code": None or the refusal, "error": None or a code, "answer", "ms"}."""
+        """One call of the engine on the copy: {"asked", "code": None or the refusal, "error": None or a code, "answer", "ms"}."""
+        asked = json.dumps([body, role], sort_keys=True)
         env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(self.root), **({"ONT_ROLE": role} if role else {})}
         start = time.monotonic()
         try:
             done = subprocess.run([self.ont, "--store", str(self.store), "--now", str(self.now), *command], env=env,
                                   input=json.dumps(body or {}), text=True, capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
-            return {"code": None, "error": "timeout", "answer": {}, "ms": 60000}
+            return {"asked": asked, "code": None, "error": "timeout", "answer": {}, "ms": 60000}
         ms = round((time.monotonic() - start) * 1000)
         try:
             answer = json.loads(done.stdout)
         except ValueError:
-            answer = {}
+            answer = None
+        answer = answer if isinstance(answer, dict) else {}
         code = printable(answer.get("code") or done.stderr.strip().split(" ")[0] or "no_answer")
-        # A refusal is an answer of the store, except where the engine says that the function itself is broken.
-        failed = done.returncode not in (0, 2) or done.returncode == 2 and code.startswith("function_")
-        return {"code": code if done.returncode == 2 and not failed else None, "error": code if failed else None,
+        if done.returncode == 0:
+            code = None if ANSWERS[command[0]] in answer else "unreadable_answer"
+        refused = done.returncode == 2 and code in REFUSALS
+        return {"asked": asked, "code": code if refused else None, "error": None if refused else code,
                 "answer": answer, "ms": answer.get("elapsed_ms", ms)}
 
 
@@ -282,25 +307,31 @@ def ask(copy, schema, keys, samples, deadline):
         def validate(sample):
             if time.monotonic() > deadline:
                 return None
-            action, role, parameters = sample
+            action, _, role, parameters = sample
             return copy.call(["action", "validate"], {"action_type": action, "parameters": parameters}, role)
         validated = list(pool.map(validate, samples))
     return answers, validated[:validated.index(None)] if None in validated else validated, sql_views(copy)
 
 
 def sql_views(copy):
-    """{view: (rows, {column: digest})} of the views object_ and link_, computed inside PostgreSQL."""
+    """{view: (rows, {column: (type, digest)})} of the views object_ and link_, computed inside PostgreSQL. The first column
+    of each is the key of the object, and a value is digested with its key: rows that swap their values are not the same."""
     listed = copy.sql("sql_views", """SELECT json_object_agg(view, columns) FROM (SELECT c.relname AS view,
-        json_agg(a.attname ORDER BY a.attnum) AS columns FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+        json_agg(json_build_array(a.attname, format_type(a.atttypid, a.atttypmod)) ORDER BY a.attnum) AS columns FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
         WHERE c.relnamespace = '%s'::regnamespace AND c.relkind = 'v' AND a.attnum > 0 AND NOT a.attisdropped
         GROUP BY c.relname) v""" % DOMAIN)
-    views = json.loads(listed or "null") or {}
+    views = json.loads(listed or "null")
+    if not views:
+        raise Stop("sql_views", "no_view")
     query = "\nUNION ALL ".join(
         "SELECT json_build_array('%s', count(*), ARRAY[%s])" % (view, ", ".join(
-            'sum(hashtextextended("%s"::text, 0)::numeric)::text' % column for column in columns))
-        + ' FROM %s."%s"' % (DOMAIN, view) for view, columns in sorted(views.items()))
-    rows = [json.loads(line) for line in copy.sql("sql_views", query).splitlines()] if views else []
-    return {view: (count, dict(zip(views[view], digests))) for view, count, digests in rows}
+            'sum(hashtextextended("%s"::text, hashtextextended("%s"::text, 0))::numeric)::text' % (column, columns[0][0])
+            for column, _ in columns)) + ' FROM %s."%s"' % (DOMAIN, view) for view, columns in sorted(views.items()))
+    rows = [json.loads(line) for line in copy.sql("sql_views", query).splitlines()]
+    if len(rows) != len(views):
+        raise Stop("sql_views", "a_view_did_not_answer")
+    return {view: (count, {column: (kind, digest) for (column, kind), digest in zip(views[view], digests, strict=True)})
+            for view, count, digests in rows}
 
 
 # ---- what differs ----------------------------------------------------------------------------------------------------
@@ -310,62 +341,86 @@ def rows_of(call):
     answer = call["answer"]
     if "markdown" in answer:  # its first line names the version of the schema
         return [line for line in answer["markdown"].splitlines() if not line.startswith("<!-- ont:render ")]
-    found = answer.get("answer")
-    return found if isinstance(found, list) else [found]
+    found = answer["answer"]
+    return found if isinstance(found, list) else [] if found is None else [found]
+
+
+def count_of(call):
+    """How many stored rows the answer shows; the lines of a view hold its headings too."""
+    return call["answer"]["rows"] if "markdown" in call["answer"] else len(rows_of(call))
 
 
 def shown(calls):
     """One side of a function or view: its refusals or errors by code, else its rows and its time."""
     codes = sorted({c["error"] or c["code"] for c in calls if c["error"] or c["code"]})
-    rows = sum(len(rows_of(c)) for c in calls if not (c["error"] or c["code"]))
+    rows = sum(count_of(c) for c in calls if not (c["error"] or c["code"]))
     return "%s%d rows, %d ms" % ("".join(code + "; " for code in codes), rows, sum(c["ms"] for c in calls))
 
 
+def signed(old, new):
+    """The names only one side has: +new -old."""
+    return " ".join(["+" + printable(n) for n in sorted(new - old)] + ["-" + printable(n) for n in sorted(old - new)])
+
+
 def differing_rows(base, candidate):
-    """How many rows differ in the members both sides have, and the members only one side has."""
-    sides, members = [rows_of(base), rows_of(candidate)], []
+    """What differs between two answers: the rows in the members both sides have, their order, the members of one side."""
+    sides, names = [rows_of(base), rows_of(candidate)], ""
     if all(rows and all(isinstance(r, dict) for r in rows) for rows in sides):
         members = [set().union(*rows) for rows in sides]
-        both = members[0] & members[1]
-        sides = [[{k: v for k, v in r.items() if k in both} for r in rows] for rows in sides]
-    counts = [collections.Counter(json.dumps(r, sort_keys=True) for r in rows) for rows in sides]
+        names = signed(*members)
+        sides = [[{k: v for k, v in r.items() if k in members[0] & members[1]} for r in rows] for rows in sides]
+    texts = [[json.dumps(r, sort_keys=True) for r in rows] for rows in sides]
+    counts = [collections.Counter(rows) for rows in texts]
     changed = max(sum((counts[0] - counts[1]).values()), sum((counts[1] - counts[0]).values()))
-    if not changed and [json.dumps(r, sort_keys=True) for r in sides[0]] != [json.dumps(r, sort_keys=True) for r in sides[1]]:
-        return "another order", []
-    names = ["+" + printable(n) for n in sorted(members[1] - members[0])] + ["-" + printable(n) for n in sorted(members[0] - members[1])] if members else []
-    return "%d rows differ" % changed if changed else "", names
+    found = ["%d rows differ" % changed] if changed else ["another order"] if texts[0] != texts[1] else []
+    return found + (["members " + names] if names else [])
 
 
 def compare_calls(base, candidate):
-    """(result, error): the verdict on one function or view, called the same number of times on both sides."""
-    if len(base) != len(candidate):
-        return "called with other parameters", any(c["error"] for c in candidate)
-    found, error = [], False
-    for b, c in zip(base, candidate):
-        if c["error"] and c["error"] != b["error"]:
-            found, error = [*found, "error " + c["error"]], True
-        elif (b["error"], b["code"]) != (c["error"], c["code"]):
+    """(result, differs, error): the verdict on one function or view. Only calls that ask the same are compared."""
+    old, new = ({call["asked"]: call for call in calls} for calls in (base, candidate))
+    errors, found, refused, rows, cut, one_sided = [], [], 0, 0, False, False
+    if old.keys() != new.keys():
+        found.append("asked with other parameters or another role")
+    for asked, c in new.items():
+        b = old.get(asked)
+        if c["error"]:
+            both = b is not None and b["error"] == c["error"]
+            errors.append("error " + c["error"] + (" on both sides" if both else ""))
+            one_sided = one_sided or not both
+        elif b is None:
+            continue
+        elif b["error"] or b["code"] != c["code"]:
             found.append("refused " + c["code"] if c["code"] else "answers now")
-        elif not (b["error"] or b["code"]):
-            changed, names = differing_rows(b, c)
-            found += [changed] if changed else []
-            found += ["members " + " ".join(names)] if names else []
-    if found:
-        return "; ".join(dict.fromkeys(found)), error
-    return ("same" if any(not (c["error"] or c["code"]) for c in candidate) else "same refusal"), False
+        elif c["code"]:
+            refused += 1
+        else:
+            found += differing_rows(b, c)
+            rows += count_of(b) + count_of(c)
+            cut = cut or bool(b["answer"].get("truncated") or c["answer"].get("truncated"))
+    differs, said = bool(found) or one_sided, errors + found
+    if refused:
+        said.append("refused on both sides" if refused == len(new) else "%d of %d calls refused on both sides" % (refused, len(new)))
+    if cut:
+        said.append("its limit cuts the rest" if said else "no difference in the rows shown, its limit cuts the rest")
+    if not said and not rows:
+        said.append("no rows on both sides")
+    return "; ".join(dict.fromkeys(said)) or "same", differs, bool(errors)
 
 
 def verdict(call):
-    """What a validation says: a code, or valid or not with the criteria that failed, and the edits it would make."""
+    """What a validation says: (its text, the criteria it held against the submission, the objects it would edit)."""
     if call["error"] or call["code"]:
-        return call["error"] or call["code"], None
-    result = call["answer"].get("result") or {}
-    failed = sorted({printable(c.get("code")) for c in result.get("criteria") or [] if c.get("passed") is not True})
-    return ("valid" if result.get("valid") else "refused " + " ".join(failed)), json.dumps(result.get("edits"), sort_keys=True)
+        return ("error " + call["error"] if call["error"] else "refused " + call["code"]), None, None
+    result = call["answer"]["result"]
+    criteria = sorted((printable(c["code"]), c["passed"] is True, printable(c.get("precondition", "-"))) for c in result["criteria"])
+    failed = {code for code, passed, _ in criteria if not passed} | {printable(p["code"]) for p in result.get("preconditions", [])}
+    text = "valid" if result["valid"] else " ".join(["refused", *sorted(failed)])
+    return text, criteria, json.dumps(result["edits"], sort_keys=True)
 
 
-def compare(candidate_schema, base, candidate, samples):
-    """The rows of the table after the plan, the number of differences and the number of errors."""
+def compare(base_schema, candidate_schema, base, candidate, samples, gone=frozenset()):
+    """The rows of the table after the plan, the differences, the errors and the submissions the time limit left out."""
     rows, differences, errors = [], 0, 0
 
     def add(what, name, result, old="", new="", differs=True, error=False):
@@ -374,54 +429,74 @@ def compare(candidate_schema, base, candidate, samples):
         differences += differs
         errors += error
 
+    def add_names(what, names, result):
+        if names:
+            add(what, " ".join(names), result, differs=False)
+
     for what, name in sorted(set(base[0]) | set(candidate[0])):
         old, new = base[0].get((what, name)), candidate[0].get((what, name))
         if new is None:
-            add(what, name, "removed", shown(old), "")
+            add(what, name, "no longer SQL" if name in candidate_schema.get(what + "s", {}) else "removed", shown(old), "")
         elif old is None:
-            error = any(c["error"] for c in new)
-            add(what, name, "error" if error else "new", "", shown(new), error=error)
+            codes = sorted({"error " + c["error"] if c["error"] else "refused " + c["code"] for c in new if c["error"] or c["code"]})
+            add(what, name, ", ".join(["new", *codes]), "", shown(new), error=any(c["error"] for c in new))
         else:
-            result, error = compare_calls(old, new)
-            add(what, name, result, shown(old), shown(new), not result.startswith("same"), error)
+            result, differs, error = compare_calls(old, new)
+            add(what, name, result, shown(old), shown(new), differs, error)
 
-    alike = 0
+    alike, empty = [], []
     for name in sorted(set(base[2]) | set(candidate[2])):
         old, new = base[2].get(name), candidate[2].get(name)
         if old is None or new is None:
             add("sql view", name, "new" if old is None else "removed", "%d rows" % old[0] if old else "", "%d rows" % new[0] if new else "")
             continue
-        columns = sorted(c for c in old[1].keys() & new[1].keys() if old[1][c] != new[1][c])
-        if old[0] == new[0] and not columns:
-            alike += 1
+        (count, before), (new_count, after) = old, new
+        both = sorted(before.keys() & after.keys())
+        types = [printable(c) for c in both if before[c][0] != after[c][0]]
+        values = [printable(c) for c in both if before[c][1] != after[c][1]]
+        found = [text for text, differs in (
+            ("columns " + signed(before.keys(), after.keys()), before.keys() != after.keys()), ("other type in " + " ".join(types), types),
+            ("other rows", count != new_count), ("other values in " + " ".join(values), values and count == new_count)) if differs]
+        if found:
+            add("sql view", name, "; ".join(found), "%d rows" % count, "%d rows" % new_count)
+        elif count:
+            alike.append(count)
         else:
-            add("sql view", name, "other values in " + " ".join(map(printable, columns)) if columns else "other rows",
-                "%d rows" % old[0], "%d rows" % new[0])
-    total = [sum(view[0] for view in side[2].values()) for side in (base, candidate)]
-    add("sql view", "%d others" % alike, "same", "%d rows in all" % total[0], "%d rows in all" % total[1], False)
+            empty.append(name)
+    add_names("sql view", empty, "no rows on both sides")
+    if alike:
+        add("sql view", "%d others" % len(alike), "same", *["%d rows in all" % sum(alike)] * 2, differs=False)
 
-    groups, alike, valid = collections.defaultdict(list), 0, 0
-    for (action, _, _), old, new in zip(samples, base[1], candidate[1]):
-        groups[action].append((old, new))
-    for action, pairs in sorted(groups.items()):
-        for old, new in pairs:
-            (before, edits), (after, new_edits) = verdict(old), verdict(new)
-            valid += before == "valid"
-            error = bool(new["error"]) and new["error"] != old["error"]
-            if before != after or edits != new_edits:
-                add("action", action, "error" if error else "another verdict" if before != after else "other edits", before, after, error=error)
-            else:
-                alike += 1
-    add("action", "%d submissions of %d types" % (alike, len(groups)), "same", "%d valid" % valid, "", False)
-    late = sorted({sample[0] for sample in samples[len(candidate[1]):]} - set(groups))
-    silent = sorted(set(candidate_schema["action_types"]) - set(groups) - set(late))
-    for names, why in ((late, "no time left"), (silent, "no submission in the log")):
-        if names:
-            add("action", " ".join(names), "not tried: " + why, differs=False)
-    programs = sorted(n for n, f in candidate_schema.get("functions", {}).items() if f.get("kind") != "sql")
-    if programs:
-        add("function", " ".join(programs), "not tried: a program, not SQL", differs=False)
-    return rows, differences, errors
+    installed, declared = base_schema["action_types"], candidate_schema["action_types"]
+    alike, redefined = collections.defaultdict(list), set()
+    for (action, *_), old, new in sorted(zip(samples, base[1], candidate[1]), key=lambda one: one[0][0]):
+        (before, criteria, edits), (after, new_criteria, new_edits) = verdict(old), verdict(new)
+        if new["error"]:
+            both = before == after
+            add("action", action, after + (" on both sides" if both else ""), before, after, not both, True)
+        elif before != after:
+            add("action", action, "another verdict", before, after)
+        elif criteria != new_criteria or edits != new_edits:
+            add("action", action, "other criteria" if criteria != new_criteria else "other edits", before, after)
+        elif criteria is None:  # the validation ended with a code before it came to the criteria
+            alike["refused on both sides"].append((action, old["code"]))
+        elif installed[action] != declared.get(action):
+            redefined.add(action)
+        else:
+            alike["same"].append((action, "valid" if before == "valid" else "refused by criteria"))
+    for result, found in sorted(alike.items(), reverse=True):
+        counts = collections.Counter(text for _, text in found).most_common()
+        add("action", "%d submissions of %d types" % (len(found), len({action for action, _ in found})), result,
+            ", ".join("%d %s" % (n, text) for text, n in counts), differs=False)
+    add_names("action", sorted(redefined), "its definition differs; same verdict, criteria and edited objects, written values are not compared")
+    left_out = collections.Counter("%s %s" % (action, printable(outcome)) for action, outcome, *_ in samples[len(candidate[1]):])
+    if left_out:
+        add("action", ", ".join("%s %d" % one for one in sorted(left_out.items())), "not tried: no time left", differs=False)
+    add_names("action", sorted(map(printable, gone)), "not tried: not in the installed schema")
+    add_names("action", sorted(set(declared) - gone - {sample[0] for sample in samples}), "not tried: no submission in the log")
+    add_names("function", sorted(n for n, f in candidate_schema.get("functions", {}).items() if f.get("kind") != "sql"),
+              "not tried: a program, not SQL")
+    return rows, differences, errors, sum(left_out.values())
 
 
 def plan_rows(plan):
@@ -438,9 +513,9 @@ def print_rows(rows):
 # ---- the trial -------------------------------------------------------------------------------------------------------
 
 def trial(copy, args, candidate_file, candidate_schema, started):
+    digest = hashlib.sha256(candidate_file.read_bytes()).hexdigest()
     logged = copy.restore(args.dump, args.samples)
-    installed = copy.sql("base", "SELECT encode(bytes, 'hex'), sha256 FROM %s.schema_installs ORDER BY version DESC LIMIT 1" % DOMAIN)
-    base_bytes, base_sha = installed.strip().split("|")
+    base_bytes, base_sha = copy.sql("base", INSTALLED).strip().split("|")
     base_schema = json.loads(bytes.fromhex(base_bytes))
     copy.make_store((base_schema, candidate_schema))
     restored = time.monotonic() - started
@@ -448,11 +523,11 @@ def trial(copy, args, candidate_file, candidate_schema, started):
     plan = copy.call(["schema", "plan", str(candidate_file)])
     if plan["error"] or plan["code"]:
         raise Stop("plan", plan["error"] or plan["code"])
-    plan = plan["answer"]
+    changes = plan_rows(plan["answer"])
     print("ontology-try: base work@%d sha256 %s; dump %s; engine %s" % (
         base_schema["version"], base_sha[:12], printable(Path(args.dump).name), engine(copy.ont)))
     print("\n%s\n| --- | --- | --- | --- | --- |" % HEADER, flush=True)
-    print_rows(plan_rows(plan))
+    print_rows(changes)
 
     newest = "\nUNION ALL ".join(
         "(SELECT json_build_array('%s', _key) FROM %s.object_%s ORDER BY _sequence DESC LIMIT 2)" % (t, DOMAIN, t)
@@ -463,22 +538,26 @@ def trial(copy, args, candidate_file, candidate_schema, started):
         keys[object_type].append(key)
 
     old, new = base_schema["action_types"], candidate_schema["action_types"]
-    logged = sorted((s for s in logged if s[0] in old), key=lambda s: old[s[0]] == new.get(s[0]))  # changed actions first
+    samples = sorted((s for s in logged if s[0] in old), key=lambda s: old[s[0]] == new.get(s[0]))  # changed actions first
     begun = time.monotonic()
-    base = ask(copy, base_schema, keys, logged, (started + LIMIT_SECONDS + begun) / 2)
+    base = ask(copy, base_schema, keys, samples, (started + args.limit + begun) / 2)
     install = copy.call(["schema", "install", str(candidate_file), "--accepted-by", "ontology-try"])
     if install["error"] or install["code"]:
         raise Stop("install", install["error"] or install["code"])
+    if copy.sql("install", INSTALLED).strip().split("|")[1] != digest:
+        raise Stop("install", "another_schema_is_installed")
     # The base side left refused submissions and calls in the logs of the copy: both sides start with empty logs.
     copy.sql("prepare", "TRUNCATE %s" % ", ".join("%s.%s" % (DOMAIN, t) for t in LOGS[:3]))
-    candidate = ask(copy, candidate_schema, keys, logged[:len(base[1])], started + LIMIT_SECONDS)
-    rows, differences, errors = compare(candidate_schema, base, candidate, logged)
+    candidate = ask(copy, candidate_schema, keys, samples[:len(base[1])], started + args.limit)
+    rows, differences, errors, left_out = compare(base_schema, candidate_schema, base, candidate, samples, {s[0] for s in logged} - set(old))
+    rows.append(("time", "the trial", "%d s" % (time.monotonic() - started), "copy ready after %d s" % restored,
+                 "candidate installed in %.1f s" % (install["ms"] / 1000)))
     print_rows(rows)
-    print("\nThe copy was ready after %d s; the candidate was installed in %.1f s; the trial took %d s." % (
-        restored, install["ms"] / 1000, time.monotonic() - started))
-    print("ontology-try: complete; candidate work@%d sha256 %s; plan changes %d; differences %d; errors %d" % (
-        candidate_schema["version"], plan["to"]["sha256"], len(plan["changes"]), differences, errors), flush=True)
-    return 1 if errors else 0
+    # The last line stands directly after the table and counts its rows: ci/check-ontology-pr.py reads both.
+    print("\nontology-try: %s; candidate work@%d sha256 %s; rows %d; plan changes %d; differences %d; errors %d" % (
+        "incomplete" if left_out else "complete", candidate_schema["version"], digest, len(changes) + len(rows),
+        len(plan["answer"]["changes"]), differences, errors), flush=True)
+    return 2 if left_out else 1 if errors else 0
 
 
 def engine(ont):
@@ -497,8 +576,10 @@ def newest_dump():
     return dumps[-1]
 
 
-def check_candidate(ont, path):
+def check_candidate(ont, source, path):
+    """The schema of the source, read once into path: what is saved to the source later is not what is tried."""
     try:
+        path.write_bytes(source.read_bytes())
         schema = json.loads(path.read_bytes())
     except (OSError, ValueError):
         raise Stop("candidate", "unreadable") from None
@@ -523,17 +604,21 @@ def main(argv):
     parser.add_argument("--dump", type=Path, help="a hot dump (default: the newest)")
     parser.add_argument("--database", default="rehearse_ontology_try")
     parser.add_argument("--samples", type=int, default=1, help="submissions of each action type and outcome (default 1)")
+    parser.add_argument("--limit", type=int, default=LIMIT_SECONDS,
+                        help="seconds after which no submission is validated any more (default %(default)s)")
     args = parser.parse_args(argv)
+    if args.samples < 1 or args.limit < 0:
+        parser.error("--samples takes 1 or more, --limit 0 or more")
     started, signals = time.monotonic(), (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
     for signum in signals:
         signal.signal(signum, interrupted)
     try:
         with tempfile.TemporaryDirectory(prefix="ontology-try.") as root:
             copy = Copy(args.database, Path(root), args.ont)
-            candidate = args.candidate.resolve()
-            schema = check_candidate(args.ont, candidate)
+            candidate = Path(root) / "candidate.json"
+            schema = check_candidate(args.ont, args.candidate, candidate)
             args.dump = args.dump or newest_dump()
-            if shutil.disk_usage(root).free < MIN_FREE_BYTES:
+            if min(shutil.disk_usage(place).free for place in (root, pg_dir())) < MIN_FREE_BYTES:
                 raise Stop("start", "less_than_10_GiB_free")
             with open(pg_dir() / "ontology-try.lock", "a") as lock:
                 try:
