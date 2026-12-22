@@ -225,6 +225,60 @@ class CheckOntologyPrTest(unittest.TestCase):
                 self.assertEqual(status, 0, out)
                 self.assertIn("ontology-pr: class: authority (object:request)", out)
 
+    def test_change_class_authority_on_value_types_and_referenced_functions(self):
+        base = {
+            "version": 1,
+            "value_types": {
+                "act_class": {"base": "string", "enum": ["deletion", "hold_lift"]},
+                "hold_status": {"base": "string", "enum": ["active", "lifted"]},
+                "model_family": {"base": "string", "enum": ["anthropic", "google"]},
+                "window_days": {"base": "integer"},
+            },
+            "object_types": {
+                "owner_word": {"properties": {"act_class": {"type": {"value_type": "act_class"}}}},
+                "hold": {"properties": {"status": {"type": {"value_type": "hold_status"}}}},
+                "review": {"properties": {"family": {"type": {"value_type": "model_family"}}}},
+            },
+            "action_types": {
+                "grant_standing_prune_policy": {"rules": [{"check": {"fn": "sql_policy_expiry_valid"}}]},
+                "grant_owner_word": {"rules": [{"check": {"fn": "sql_outer"}}]},
+                "plain_action": {"rules": [{"check": {"fn": "sql_plain"}}]},
+            },
+            "functions": {
+                "sql_policy_expiry_valid": {"kind": "sql", "sql": "SELECT CASE WHEN :expires_at > :now THEN 1 ELSE 0 END"},
+                "sql_outer": {"kind": "sql", "sql": "SELECT 1", "helper": {"fn": "sql_inner"}},
+                "sql_inner": {"kind": "sql", "sql": "SELECT 1", "parameters": {"days": {"type": {"value_type": "window_days"}}}},
+                "sql_plain": {"kind": "sql", "sql": "SELECT 1"},
+            },
+        }
+        mutations = [
+            ("act_class_add", {"value_types": {**base["value_types"], "act_class": {"base": "string", "enum": ["deletion", "hold_lift", "store_delete"]}}}, "value_type:act_class", True),
+            ("act_class_drop", {"value_types": {**base["value_types"], "act_class": {"base": "string", "enum": ["hold_lift"]}}}, "value_type:act_class", True),
+            ("hold_status_add", {"value_types": {**base["value_types"], "hold_status": {"base": "string", "enum": ["active", "lifted", "paused"]}}}, "value_type:hold_status", True),
+            ("hold_status_delete", {"value_types": {k: v for k, v in base["value_types"].items() if k != "hold_status"}}, "value_type:hold_status", True),
+            ("expiry_fn_sql", {"functions": {**base["functions"], "sql_policy_expiry_valid": {"kind": "sql", "sql": "SELECT 1"}}}, "function:sql_policy_expiry_valid", False),
+            ("transitive_fn_sql", {"functions": {**base["functions"], "sql_inner": {**base["functions"]["sql_inner"], "sql": "SELECT 0"}}}, "function:sql_inner", False),
+            ("transitive_vt", {"value_types": {**base["value_types"], "window_days": {"base": "string"}}}, "value_type:window_days", True),
+        ]
+        for label, patch, reason, needs_no_cite in mutations:
+            with self.subTest(case=label):
+                raw = schema_bytes({**base, "version": 2, **patch})
+                lines = table_for(raw) if needs_no_cite else [f"- {reason.split(':', 1)[1]}: palantir/docs/foundry/functions/overview.md:1-5", "", *table_for(raw)]
+                status, out, _ = self.check(*lines, schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+                self.assertEqual(status, 0, out)
+                self.assertIn(f"ontology-pr: class: authority ({reason})", out)
+        # Unrelated value_type and function edits stay ordinary.
+        for label, patch, lines in (
+            ("model_family", {"value_types": {**base["value_types"], "model_family": {"base": "string", "enum": ["anthropic", "google", "openai"]}}}, None),
+            ("sql_plain", {"functions": {**base["functions"], "sql_plain": {"kind": "sql", "sql": "SELECT 2"}}}, "- sql_plain: palantir/docs/foundry/functions/overview.md:1-5"),
+        ):
+            with self.subTest(ordinary=label):
+                raw = schema_bytes({**base, "version": 2, **patch})
+                body = [lines, "", *table_for(raw)] if lines else table_for(raw)
+                status, out, _ = self.check(*body, schema=raw, base=schema_bytes(base), corpus="/nonexistent/corpus")
+                self.assertEqual(status, 0, out)
+                self.assertIn("ontology-pr: class: ordinary\n", out)
+
     def test_citation_required_for_each_added_or_changed_construct(self):
         for section in ("object_types", "link_types", "action_types", "functions", "interfaces"):
             with self.subTest(section=section):

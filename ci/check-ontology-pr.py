@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """Check a pull request that changes ontology/work.schema.json.
-
 Usage: python3 -I -B ci/check-ontology-pr.py --pr-body-env <VAR> [--schema <path>]
     [--base-ref <ref> | --base-schema <path>] [--corpus <dir>]
-
-With a base schema (--base-ref, --base-schema, or BASE_SHA), also prints the non-blocking change
+With a base schema (--base-ref, --base-schema, or BASE_SHA), prints the non-blocking change
 class and refuses (exit 1) added or non-description-changed constructs lacking a valid
-palantir/docs/ line range (checked on disk when --corpus exists). Exit: 0 ok, 1 refused, 2 usage.
-"""
+palantir/docs/ line range (checked on disk when --corpus exists). Exit: 0 ok, 1 refused, 2 usage."""
 import argparse, collections, hashlib, json, os, re, subprocess, sys
 from pathlib import Path
 
@@ -19,12 +16,10 @@ LAST = (r"ontology-try: (?P<state>complete|incomplete); candidate work@\d+ sha25
 TRIAL = re.compile(r"^(?:%s\n%s\n(?P<table>(?:\|(?:[^|\n]*\|){5}\n)+)\n*)?%s$" % (re.escape(HEADER), re.escape(SEPARATOR), LAST), re.MULTILINE)
 DEFAULT_CORPUS = "/root/workspace/external/reference-docs"
 AUTHORITY_TERMS = ("owner_word", "hold", "confirm", "waive", "install", "prune")
-CLASS_SECTIONS = (("object_types", "object"), ("link_types", "link"), ("action_types", "action"), ("functions", "function"), ("interfaces", "interface"))
+CITE_SECTIONS = (("object_types", "object"), ("link_types", "link"), ("action_types", "action"), ("functions", "function"), ("interfaces", "interface"))
+CLASS_SECTIONS = CITE_SECTIONS + (("value_types", "value_type"),)
 FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
-DOCS_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_./-])(?:/root/workspace/external/reference-docs/)?"
-    r"(?P<fpath>palantir/docs/[A-Za-z0-9_./-]+\.md)(?::(?P<range>[0-9A-Za-z_-]*))?(?![A-Za-z0-9_:-])"
-)
+DOCS_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:/root/workspace/external/reference-docs/)?(?P<fpath>palantir/docs/[A-Za-z0-9_./-]+\.md)(?::(?P<range>[0-9A-Za-z_-]*))?(?![A-Za-z0-9_:-])")
 RANGE_RE = re.compile(r"^(?P<a>[0-9]+)(?:-(?P<b>[0-9]+))?$")
 
 
@@ -61,22 +56,16 @@ def parse_schema(raw, label):
 
 
 def load_git_schema(schema_path, ref):
-    if ref.startswith("-"):
-        raise ValueError("invalid base ref %r" % ref)
+    if ref.startswith("-"): raise ValueError("invalid base ref %r" % ref)
     resolved = Path(schema_path).resolve()
-    top = subprocess.run(["git", "-C", str(resolved.parent if resolved.parent.is_dir() else Path.cwd()), "rev-parse", "--show-toplevel"],
-                         capture_output=True, text=True)
-    if top.returncode != 0:
-        raise ValueError("cannot locate git repository for %s" % schema_path)
+    top = subprocess.run(["git", "-C", str(resolved.parent if resolved.parent.is_dir() else Path.cwd()), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode != 0: raise ValueError("cannot locate git repository for %s" % schema_path)
     root = Path(top.stdout.strip()).resolve()
     rel = resolved.relative_to(root).as_posix()
-    if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "%s^{commit}" % ref], capture_output=True).returncode != 0:
-        raise ValueError("cannot resolve base ref %s" % ref)
-    if subprocess.run(["git", "-C", str(root), "cat-file", "-e", "%s:%s" % (ref, rel)], capture_output=True).returncode != 0:
-        return {}
+    if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "%s^{commit}" % ref], capture_output=True).returncode != 0: raise ValueError("cannot resolve base ref %s" % ref)
+    if subprocess.run(["git", "-C", str(root), "cat-file", "-e", "%s:%s" % (ref, rel)], capture_output=True).returncode != 0: return {}
     shown = subprocess.run(["git", "-C", str(root), "show", "%s:%s" % (ref, rel)], capture_output=True)
-    if shown.returncode != 0:
-        raise ValueError("cannot read %s:%s" % (ref, rel))
+    if shown.returncode != 0: raise ValueError("cannot read %s:%s" % (ref, rel))
     return parse_schema(shown.stdout, "%s:%s" % (ref, rel))
 
 
@@ -105,22 +94,40 @@ def diff_authority(old, new):
     return has_authority(old) or has_authority(new)
 
 
+def authority_refs(schemas):
+    refs, seen = {"function": set(), "value_type": set()}, set()
+    stack = [v for s in schemas for sec, _ in CLASS_SECTIONS if isinstance(s.get(sec), dict)
+             for n, v in s[sec].items() if any(t in n for t in AUTHORITY_TERMS)]
+    while stack or (todo := refs["function"] - seen):
+        if not stack:
+            seen |= todo
+            stack = [s["functions"][n] for s in schemas if isinstance(s.get("functions"), dict) for n in todo & s["functions"].keys()]
+            continue
+        item = stack.pop()
+        if isinstance(item, dict):
+            for k, v in item.items():
+                if k in ("fn", "value_type") and isinstance(v, str): refs["function" if k == "fn" else k].add(v)
+                stack.append(v)
+        elif isinstance(item, list): stack.extend(item)
+    return refs
+
+
 def change_class(base, head):
-    reasons = ["grants"] if base.get("grants") != head.get("grants") else []
+    reasons, refs = ["grants"] if base.get("grants") != head.get("grants") else [], authority_refs((base, head))
     for section, kind in CLASS_SECTIONS:
         bs, hs = base.get(section) or {}, head.get(section) or {}
         if not isinstance(bs, dict) or not isinstance(hs, dict):
             raise ValueError("%s is not a JSON object" % section)
         for name in sorted(bs.keys() | hs.keys()):
             old, new = (strip_prose(s.get(name), ("description", "message")) for s in (bs, hs))
-            if old != new and (any(t in name for t in AUTHORITY_TERMS) or diff_authority(old, new)):
+            if old != new and (any(t in name for t in AUTHORITY_TERMS) or name in refs.get(kind, ()) or diff_authority(old, new)):
                 reasons.append("%s:%s" % (kind, name))
     return ("authority", reasons) if reasons else ("ordinary", [])
 
 
 def changed_constructs(base, head):
     out = []
-    for section, _ in CLASS_SECTIONS:
+    for section, _ in CITE_SECTIONS:
         bs, hs = base.get(section) or {}, head.get(section) or {}
         if not isinstance(bs, dict) or not isinstance(hs, dict):
             raise ValueError("%s is not a JSON object" % section)
@@ -131,21 +138,14 @@ def changed_constructs(base, head):
 def validate_ref(match, corpus_dir, docs_root, cache):
     raw, fpath, span = match.group(0), match.group("fpath"), match.group("range")
     parsed = RANGE_RE.match(span) if span is not None and ".." not in fpath.split("/") else None
-    if not parsed:
-        return "citation_form", "%s is not a valid palantir/docs/ line range" % raw
-    start = int(parsed.group("a"))
-    end = int(parsed.group("b")) if parsed.group("b") is not None else start
-    if start < 1 or end < start:
-        return "citation_range", "%s is not a valid line range" % raw
-    if docs_root is None:
-        return None
+    if not parsed: return "citation_form", "%s is not a valid palantir/docs/ line range" % raw
+    start, end = int(parsed.group("a")), int(parsed.group("b") or parsed.group("a"))
+    if start < 1 or end < start: return "citation_range", "%s is not a valid line range" % raw
+    if docs_root is None: return None
     target = (Path(corpus_dir) / fpath).resolve()
-    try:
-        inside = os.path.commonpath([str(docs_root), str(target)]) == str(docs_root)
-    except ValueError:
-        inside = False
-    if not inside or not target.is_file():
-        return "citation_missing_file", "%s does not exist in %s" % (fpath, corpus_dir)
+    try: inside = os.path.commonpath([str(docs_root), str(target)]) == str(docs_root)
+    except ValueError: inside = False
+    if not inside or not target.is_file(): return "citation_missing_file", "%s does not exist in %s" % (fpath, corpus_dir)
     if target not in cache:
         data = target.read_bytes()
         cache[target] = (data.count(b"\n") + (0 if data.endswith(b"\n") else 1)) if data else 0
