@@ -3568,9 +3568,10 @@ Additive and not breaking. Owner orders: `act-rq-fcf665dd20cfd524336728041aff2f8
   - `intent`: every confirmed or assumed intent, those of `directory` first, then the newest activity (a time of the
     intent, its criteria, units or decisions). The text is the first line of its notes that begins with `next`, or
     with `parked`, and the counts of its criteria.
-  - `owner`: open questions to the user, and requests that nobody routed within an hour; the oldest first.
+  - `owner`: open questions to the user, then requests that nobody routed within an hour, those with one reading as one
+    row with their count; the oldest first.
   - `broken`: open findings that say something fails now. These are the urgent ones, and those of severity `act` of the
-    detectors `watch:*`, because `ap watch` closes such a finding at the first pass that no longer sees it. Not
+    detectors `watch:*`, because `ap watch` closes such a finding once its passes no longer see it. Not
     `watch:bypass-audit` and `watch:compliance`: they speak of an event that is over. Findings of one detector with the
     same words before the first colon are one row. Then the last merge of a pull request when it closed within three
     days without landing (the store does not know whether the pull request is still open), and the last install of a
