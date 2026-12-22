@@ -1647,7 +1647,8 @@ fn update_pass_active(
     if !is_unit_only {
         active.retain(|k, _| !k.starts_with("pass unit "));
     }
-    let (mut has_ok, mut has_failed) = (false, false);
+    let (mut has_ok, mut has_failed, mut has_busy) = (false, false, false);
+    let mut keep_prefixes: Vec<String> = Vec::new();
     for m in members {
         let Some(name) = m.get("member").and_then(Value::as_str) else {
             continue;
@@ -1660,14 +1661,25 @@ fn update_pass_active(
         );
         let spoke_unreachable = service == "ap-deliver.service"
             && name.starts_with("spoke:")
+            && res == "failed"
             && is_unreachable_reason(&reason);
         has_ok |= res == "ok";
         has_failed |= res == "failed" && !spoke_unreachable;
+        has_busy |= res != "ok" && (reason == "busy" || reason.ends_with("_busy"));
+        if matches!(res, "skipped" | "expected_offline") || spoke_unreachable {
+            keep_prefixes.push(format!("pass {name} "));
+        }
     }
-    if has_ok && !has_failed {
-        // A clean pass is the source of truth: clear remembered failures of this service except
-        // those of a spoke that could not be reached in this pass.
-        active.retain(|k, _| service == "ap-deliver.service" && k.starts_with("pass spoke:"));
+    if !is_unit_only && has_ok && !has_failed && !has_busy {
+        // A clean non-busy AP_PASS pass is the source of truth: clear remembered failures of this
+        // service except members skipped/expected_offline, spokes unreachable in this pass, and
+        // absent intermittent delivery spokes (`spoke:pc_stage`, `spoke:cloud`).
+        active.retain(|k, _| {
+            keep_prefixes.iter().any(|p| k.starts_with(p))
+                || (service == "ap-deliver.service"
+                    && (k.starts_with("pass spoke:pc_stage ")
+                        || k.starts_with("pass spoke:cloud ")))
+        });
     }
 }
 

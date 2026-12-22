@@ -10587,7 +10587,7 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
     let mut f = F::quiet();
     let t = f.now() - 120;
 
-    // Pass 1: a removable member and two intermittent spokes fail on delivery.
+    // Pass 1: a removable member, backup_script, two intermittent spokes, and a retired spoke fail.
     let inv1 = "ffff0000000044448888aaaaaaaa0001";
     let journal1 = [
         j_start("ap-deliver.service", inv1, t, "v1"),
@@ -10599,8 +10599,10 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
             json!([
                 {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
                 {"member": "archive_scripts:prune", "member_result": "failed", "reason_code": "write_failed", "detail": ""},
+                {"member": "backup_script", "member_result": "failed", "reason_code": "write_failed", "detail": ""},
                 {"member": "spoke:cloud", "member_result": "failed", "reason_code": "engine_differs", "detail": ""},
-                {"member": "spoke:pc_stage", "member_result": "failed", "reason_code": "engine_differs", "detail": ""}
+                {"member": "spoke:pc_stage", "member_result": "failed", "reason_code": "engine_differs", "detail": ""},
+                {"member": "spoke:retired", "member_result": "failed", "reason_code": "engine_differs", "detail": ""}
             ]),
         ),
         j_finished("ap-deliver.service", inv1, t + 3, "v3"),
@@ -10610,8 +10612,10 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
         .insert("ap-deliver.service".into(), ok(&journal1));
     let v1 = f.pass();
     let ak = k("delivery", "pass archive_scripts:prune write_failed");
+    let bsk = k("delivery", "pass backup_script write_failed");
     let ck = k("delivery", "pass spoke:cloud engine_differs");
     let pk = k("delivery", "pass spoke:pc_stage engine_differs");
+    let sk = k("delivery", "pass spoke:retired engine_differs");
     let opened: BTreeSet<String> = v1["opened"]
         .as_array()
         .unwrap()
@@ -10620,7 +10624,7 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
         .collect();
     assert_eq!(
         opened,
-        BTreeSet::from([ak.clone(), ck.clone(), pk.clone()]),
+        BTreeSet::from([ak.clone(), bsk.clone(), ck.clone(), pk.clone(), sk.clone()]),
         "{v1}"
     );
     assert_eq!(
@@ -10628,8 +10632,39 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
         json!([{"class": "delivery", "unit": "ap-deliver.service", "code": "write_failed"}])
     );
 
-    // Pass 2: an ok pass drops archive_scripts:prune while both spokes cannot be reached.
-    // The vanished member's signal clears and closes, the delivery alert ends, and the spokes stay.
+    // Pass 1b: deliver is ok, but backup_script is skipped/busy -> not a clean pass, so nothing clears.
+    let inv1b = "ffff0000000044448888aaaaaaaa001b";
+    let journal1b = [
+        j_start("ap-deliver.service", inv1b, t + 30, "v3a"),
+        j_pass(
+            "ap-deliver.service",
+            inv1b,
+            t + 32,
+            "v3b",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "backup_script", "member_result": "skipped", "reason_code": "busy", "detail": ""},
+                {"member": "spoke:cloud", "member_result": "failed", "reason_code": "cloud_unreachable", "detail": ""},
+                {"member": "spoke:pc_stage", "member_result": "expected_offline", "reason_code": "deferred_offline", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv1b, t + 33, "v3c"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal1b));
+    let _ = f.pass();
+    let v1b = f.pass();
+    assert_eq!(v1b["closed"], json!([]), "{v1b}");
+    assert_eq!(f.finding(&ak)["state"], "open");
+    assert_eq!(f.finding(&bsk)["state"], "open");
+    assert_eq!(f.finding(&ck)["state"], "open");
+    assert_eq!(f.finding(&pk)["state"], "open");
+    assert_eq!(f.finding(&sk)["state"], "open");
+
+    // Pass 2: a clean non-busy pass drops archive_scripts:prune and spoke:retired, reports
+    // backup_script ok, while both intermittent spokes cannot be reached. The vanished members
+    // and backup_script close, the delivery alert ends, and the two unreachable spokes stay.
     let inv2 = "ffff0000000044448888aaaaaaaa0002";
     let journal2 = [
         j_start("ap-deliver.service", inv2, t + 60, "v4"),
@@ -10640,6 +10675,7 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
             "v5",
             json!([
                 {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "backup_script", "member_result": "ok", "reason_code": "same", "detail": ""},
                 {"member": "spoke:cloud", "member_result": "failed", "reason_code": "cloud_unreachable", "detail": ""},
                 {"member": "spoke:pc_stage", "member_result": "expected_offline", "reason_code": "deferred_offline", "detail": ""}
             ]),
@@ -10650,8 +10686,20 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
     f.journalctl_out
         .insert("ap-deliver.service".into(), ok(&journal2));
     let v2 = f.pass_close2();
-    assert_eq!(v2["closed"], json!([ak]), "{v2}");
+    let closed2: BTreeSet<String> = v2["closed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        closed2,
+        BTreeSet::from([ak.clone(), bsk.clone(), sk.clone()]),
+        "{v2}"
+    );
     assert_eq!(f.finding(&ak)["state"], "closed");
+    assert_eq!(f.finding(&bsk)["state"], "closed");
+    assert_eq!(f.finding(&sk)["state"], "closed");
     assert_eq!(f.finding(&ck)["state"], "open");
     assert_eq!(f.finding(&pk)["state"], "open");
     assert_eq!(f.alerts(), json!([]));
@@ -10717,8 +10765,9 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
     assert_eq!(v5["reopened"], json!([]), "{v5}");
     assert_eq!(f.finding(&lk)["state"], "closed");
 
-    // Non-delivery service: a busy-skipped run preserves a remembered failure, while an ok pass
-    // without the vanished member clears it and never reopens it.
+    // Non-delivery service: a real busy-skipped run (with config=ok) preserves remembered
+    // failures including unmentioned later steps (remote_prune); a non-busy clean pass preserves
+    // explicitly skipped members while clearing vanished ones, and a full ok pass clears the rest.
     let inv_b1 = "ffff0000000044448888bbbbbbbb0001";
     f.journalctl_out.insert(
         "ont-backup.service".into(),
@@ -10728,14 +10777,29 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
             t + 200,
             "vb1",
             json!([
-                {"member": "backup", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "config", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "backup", "member_result": "failed", "reason_code": "backup_failed", "detail": ""},
+                {"member": "remote_prune", "member_result": "failed", "reason_code": "remote_prune_failed", "detail": ""},
                 {"member": "old_step", "member_result": "failed", "reason_code": "old_err", "detail": ""}
             ]),
         )),
     );
+    let bk = k("records", "pass backup backup_failed");
+    let rpk = k("records", "pass remote_prune remote_prune_failed");
     let rk = k("records", "pass old_step old_err");
-    assert_eq!(f.pass()["opened"], json!([rk]));
+    let opened_b1: BTreeSet<String> = f.pass()["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        opened_b1,
+        BTreeSet::from([bk.clone(), rpk.clone(), rk.clone()])
+    );
 
+    // Real busy member list from scripts/backup-store.sh: config is ok while lock/backup/remote_copy
+    // are skipped/busy, and remote_prune is not emitted at all. Nothing may close.
     let inv_b2 = "ffff0000000044448888bbbbbbbb0002";
     f.journalctl_out.insert(
         "ont-backup.service".into(),
@@ -10745,16 +10809,22 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
             t + 240,
             "vb2",
             json!([
+                {"member": "config", "member_result": "ok", "reason_code": "ok", "detail": ""},
                 {"member": "lock", "member_result": "skipped", "reason_code": "busy", "detail": ""},
-                {"member": "backup", "member_result": "skipped", "reason_code": "busy", "detail": ""}
+                {"member": "backup", "member_result": "skipped", "reason_code": "busy", "detail": ""},
+                {"member": "remote_copy", "member_result": "skipped", "reason_code": "busy", "detail": ""}
             ]),
         )),
     );
     let _ = f.pass();
     let vb2 = f.pass();
     assert_eq!(vb2["closed"], json!([]), "{vb2}");
+    assert_eq!(f.finding(&bk)["state"], "open");
+    assert_eq!(f.finding(&rpk)["state"], "open");
     assert_eq!(f.finding(&rk)["state"], "open");
 
+    // Non-busy clean pass: backup is ok and old_step vanished -> both close, while remote_prune
+    // is named skipped (pre_gate_blocked) and must stay open.
     let inv_b3 = "ffff0000000044448888bbbbbbbb0003";
     f.journalctl_out.insert(
         "ont-backup.service".into(),
@@ -10765,15 +10835,50 @@ fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
             "vb3",
             json!([
                 {"member": "config", "member_result": "ok", "reason_code": "ok", "detail": ""},
-                {"member": "backup", "member_result": "ok", "reason_code": "ok", "detail": ""}
+                {"member": "lock", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "backup", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "remote_prune", "member_result": "skipped", "reason_code": "pre_gate_blocked", "detail": ""},
+                {"member": "finish", "member_result": "ok", "reason_code": "ok", "detail": ""}
             ]),
         )),
     );
     let vb3 = f.pass_close2();
-    assert_eq!(vb3["closed"], json!([rk]), "{vb3}");
+    let closed_b3: BTreeSet<String> = vb3["closed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(closed_b3, BTreeSet::from([bk.clone(), rk.clone()]), "{vb3}");
+    assert_eq!(f.finding(&bk)["state"], "closed");
     assert_eq!(f.finding(&rk)["state"], "closed");
+    assert_eq!(f.finding(&rpk)["state"], "open");
+
+    // Full clean pass: remote_prune is ok -> closes, and a quiet journal never reopens anything.
+    let inv_b4 = "ffff0000000044448888bbbbbbbb0004";
+    f.journalctl_out.insert(
+        "ont-backup.service".into(),
+        ok(&j_pass(
+            "ont-backup.service",
+            inv_b4,
+            t + 360,
+            "vb4",
+            json!([
+                {"member": "config", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "lock", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "backup", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "remote_prune", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "finish", "member_result": "ok", "reason_code": "ok", "detail": ""}
+            ]),
+        )),
+    );
+    let vb4 = f.pass_close2();
+    assert_eq!(vb4["closed"], json!([rpk]), "{vb4}");
+    assert_eq!(f.finding(&rpk)["state"], "closed");
     f.journalctl_out.insert("ont-backup.service".into(), ok(""));
-    let vb4 = f.pass();
-    assert_eq!(vb4["reopened"], json!([]), "{vb4}");
+    let vb5 = f.pass();
+    assert_eq!(vb5["reopened"], json!([]), "{vb5}");
+    assert_eq!(f.finding(&bk)["state"], "closed");
+    assert_eq!(f.finding(&rpk)["state"], "closed");
     assert_eq!(f.finding(&rk)["state"], "closed");
 }
