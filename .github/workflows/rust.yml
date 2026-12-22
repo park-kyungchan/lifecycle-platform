@@ -399,6 +399,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Lint
         if: needs.scope.outputs.run_rust == 'true'
+        env:
+          CARGO_BUILD_JOBS: '4'
         run: ./check lint
   test:
     name: test
@@ -463,6 +465,8 @@ jobs:
           shared-key: test-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
+        env:
+          CARGO_BUILD_JOBS: '4'
         run: ./check test --shard ${{ matrix.shard }}
   engine:
     name: engine
