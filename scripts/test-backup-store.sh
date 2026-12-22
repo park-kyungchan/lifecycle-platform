@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Test of scripts/backup-store.sh with a fake `ont`, a fake `rclone` and (but for the round trip) a fake `gpg` on PATH,
 # every path under one temporary directory: each exit and each `code`, the name form, the encryption and the rule that
-# a plain file never leaves, the pruning of a remote that holds foreign files and both name forms, an unchanged digest
-# and key, a busy lock, the settings refusals, the working files, and last.json after a kill. The round trip makes its
-# own key pair with the real gpg of the PATH the test started with (skipped, and printed, when there is none).
-# Run by ./check.
+# a plain file never leaves, append-only remote uploads (zero `rclone deletefile` calls, all prior remote files kept),
+# an unchanged digest and key, a busy lock, the settings refusals, the working files, and last.json after a kill. The
+# round trip makes its own key pair with the real gpg of the PATH the test started with (skipped, and printed, when
+# there is none). Run by ./check.
 set -uo pipefail
 script=${1:-$(cd "$(dirname "$0")" && pwd -P)/backup-store.sh}
 origpath=$PATH; realgpg=$(command -v gpg || true)
@@ -156,7 +156,8 @@ sha=$(rec 'r["sha256"]'); path=$(rec 'r["backup"]')
   && [ "$(cat "$t/out")" = "backup: ok $path" ] && [ "$(rec 'r["retention_failure"]')" = null ] && [ "$(rec 'r["deleted"]')" = '[]' ] && [ "$(rec 'r["recipient_sha256"]')" = "$rcp_sha" ] \
   && [ "$(rec 'list(r)')" = "['at', 'store', 'backup', 'sha256', 'bytes', 'retention_failure', 'remote', 'remote_name', 'recipient_sha256', 'deleted', 'code']" ]; } \
   && ok "record: exactly the members, digest, bytes, path, recipient digest, line 'backup: ok <path>'" || bad "record $(cat "$state/last.json")"
-! grep -rq SECRET_TOKEN "$t/out" "$t/err" "$state" && ! grep -v '^rclone \(copyto\|lsf\|deletefile\) \|^ont \|^gpg ' "$t/calls.log" | grep -q . && ok "no credential in output or record; only copyto, lsf, deletefile, gpg and ont backup run" || bad "secret or verb"
+! grep -rq SECRET_TOKEN "$t/out" "$t/err" "$state" && ! grep -v '^rclone \(copyto\|lsf\) \|^ont \|^gpg ' "$t/calls.log" | grep -q . && [ "$(calls deletefile)" -eq 0 ] && ok "no credential in output or record; only copyto, lsf, gpg and ont backup run (zero deletefile)" || bad "secret or verb"
+! grep -v '^[[:space:]]*#' "$script" | grep -Eq 'rclone[[:space:]]+(delete|deletefile|purge|moveto|rmdir)\b|delete_one' && ok "script contains no remote delete verb or delete_one helper" || bad "script still references remote delete"
 # the gpg call: public-key encryption to the recipient file, a home of this run under state, no passphrase, no symmetric key, no import.
 gl=$(grep '^gpg ' "$t/calls.log" | head -n 1)
 { [ "$(gcalls)" -eq 1 ] && [[ "$gl" == *" --batch "* ]] && [[ "$gl" == *" --encrypt "* ]] && [[ "$gl" == *" --recipient-file $rcp "* ]] && [[ "$gl" == *" --homedir $state/.enc."* ]] \
@@ -187,57 +188,26 @@ echo PUBKEY-TWO > "$rcp"; : > "$t/calls.log"; run
   && [ "$(rec 'r["recipient_sha256"]')" = "$(sha256sum < "$rcp" | cut -d' ' -f1)" ]; } && ok "another recipient file: the unchanged store is copied again" || bad "3c other key rc=$rc"
 echo PUBKEY-ONE > "$rcp"
 
-# pruning: sixteen files of the script's form and foreign names; the newest fourteen of the form stay, foreigners stay.
+# append-only remote: preexisting .sqlite and .sqlite.gpg copies and foreign names all stay even when legacy keep/keep_daily are configured; zero rclone deletefile calls run.
 rm -rf "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir/subdir"; cd "$t/remote/r/dir"
 for i in $(seq 1 16); do : > "$(printf '2020%02d01T000000Z-0123456789ab.sqlite' "$i")"; done
-: > 'notes.txt'; : > '20200101T000000Z-short.sqlite'; : > 'a b.sqlite'; : > '$(touch pwn).sqlite'; cd "$OLDPWD"
-echo three > "$store"; run; name=$(rec 'r["remote_name"]')
+: > 20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg; : > 'notes.txt'; : > '20200101T000000Z-short.sqlite'; : > 'a b.sqlite'; : > '$(touch pwn).sqlite'; cd "$OLDPWD"
+conf "$R,\"keep\":1,\"keep_daily\":0"; echo three > "$store"; : > "$t/calls.log"; run; name=$(rec 'r["remote_name"]')
 form=$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')
-{ [ "$rc" -eq 0 ] && [ "$form" -eq 14 ] && [ -e "$t/remote/r/dir/$name" ] && [ -e "$t/remote/r/dir/notes.txt" ] && [ -e "$t/remote/r/dir/a b.sqlite" ] \
-  && [ -e "$t/remote/r/dir/\$(touch pwn).sqlite" ] && [ -e "$t/remote/r/dir/20200101T000000Z-short.sqlite" ] && [ -d "$t/remote/r/dir/subdir" ] \
-  && [ ! -e "$t/remote/r/dir/20200101T000000Z-0123456789ab.sqlite" ] && [ -e "$t/remote/r/dir/20200401T000000Z-0123456789ab.sqlite" ] \
-  && [ ! -e "$t/remote/r/dir/pwn" ] && [ ! -e "$PWD/pwn" ] \
-  && [ "$(rec 'r["deleted"]')" = "['20200101T000000Z-0123456789ab.sqlite', '20200201T000000Z-0123456789ab.sqlite', '20200301T000000Z-0123456789ab.sqlite']" ]; } \
-  && ok "pruning: 16 old of the form + 2 foreign (and odd) names: newest 14 stay, only the 3 oldest of the form deleted, foreign kept" || bad "prune rc=$rc form=$form $(cat "$state/last.json")"
-# a keep of 1 keeps only the new file of the form.
-sleep 1; conf "$R,\"keep\":1"; echo four > "$store"; run
-{ [ "$rc" -eq 0 ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -eq 1 ] && [ -e "$t/remote/r/dir/notes.txt" ]; } && ok "keep 1 leaves the newest file of the form" || bad "keep 1 rc=$rc"
-
-# keep_daily: besides the newest keep=2, the newest file of each of the newest 3 UTC days stays; the rest of the form goes.
-mkdir -p "$t/remote/r/daily"
-for day in 01 02 03 04 05; do for hh in 01 02 03; do echo old > "$t/remote/r/daily/202001${day}T${hh}0000Z-aaaaaaaaaaaa.sqlite.gpg"; done; done
-echo x > "$t/remote/r/daily/notes.txt"
-printf '{"store":"%s","state":"%s","remote":"r:daily","recipient":"%s","keep":2,"keep_daily":3}\n' "$store" "$state" "$rcp" > "$t/c.json"
-echo daily > "$store"; run; name=$(rec 'r["remote_name"]')
-left=$(ls "$t/remote/r/daily" | tr '\n' ' ')
-{ [ "$rc" -eq 0 ] && [ "$left" = "20200104T030000Z-aaaaaaaaaaaa.sqlite.gpg 20200105T030000Z-aaaaaaaaaaaa.sqlite.gpg $name notes.txt " ] \
-  && [ "$(rec 'len(r["deleted"])')" -eq 13 ]; } \
-  && ok "keep_daily 3 with keep 2: the new file, the newest of 2020-01-05 and of 2020-01-04 stay; 13 older deleted; foreign kept" || bad "keep_daily rc=$rc left=$left"
-conf "$R"
-# a listing of more than 64 KiB after the new name: the name is still found (no SIGPIPE of the match), the run ends 0 and prunes.
-conf "$R,\"keep\":2"; echo big > "$store"
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$form" -eq 18 ] && [ "$(calls deletefile)" -eq 0 ] \
+  && [ -e "$t/remote/r/dir/$name" ] && [ -e "$t/remote/r/dir/20200101T000000Z-0123456789ab.sqlite" ] \
+  && [ -e "$t/remote/r/dir/20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg" ] && [ -e "$t/remote/r/dir/notes.txt" ] \
+  && [ -e "$t/remote/r/dir/a b.sqlite" ] && [ -e "$t/remote/r/dir/\$(touch pwn).sqlite" ] \
+  && [ -e "$t/remote/r/dir/20200101T000000Z-short.sqlite" ] && [ -d "$t/remote/r/dir/subdir" ] \
+  && [ ! -e "$t/remote/r/dir/pwn" ] && [ ! -e "$PWD/pwn" ] && [ "$(rec 'r["deleted"]')" = '[]' ] \
+  && ! grep -v '^rclone \(copyto\|lsf\) \|^ont \|^gpg ' "$t/calls.log" | grep -q .; } \
+  && ok "append-only: 17 old copies + foreign names all stay with keep=1, zero rclone deletefile calls" \
+  || bad "append-only rc=$rc form=$form del=$(calls deletefile) $(cat "$state/last.json")"
+# a listing of more than 64 KiB after the new name: the name is still found (no SIGPIPE of the match), the run ends 0 with zero deletes.
+conf "$R"; echo big > "$store"; : > "$t/calls.log"
 LSF_EXTRA=4000 run
-{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec 'r["code"]')" = null ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -le 2 ]; } \
-  && ok "a remote listing over 64 KiB: the name is found, exit 0, pruned" || bad "big listing rc=$rc $(cat "$t/out")"
-
-# pruning over both name forms: the plain copies of the base's script and the encrypted ones, newest keep=3 together.
-rm -rf "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir/subdir"; cd "$t/remote/r/dir"
-: > 20200101T000000Z-aaaaaaaaaaaa.sqlite; : > 20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg; : > 20200301T000000Z-cccccccccccc.sqlite
-: > 20200401T000000Z-dddddddddddd.sqlite.gpg; : > 20200501T000000Z-eeeeeeeeeeee.sqlite
-: > notes.txt; : > 20200101T000000Z-short.sqlite.gpg; : > x.sqlite.gpg; : > 20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg.bak; cd "$OLDPWD"
-conf "$R,\"keep\":3"; echo both > "$store"; : > "$t/calls.log"; run; name=$(rec 'r["remote_name"]')
-order=$(grep '^rclone deletefile ' "$t/calls.log" | sed 's|.*/||' | tr '\n' ' ')
-{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ -e "$t/remote/r/dir/$name" ] \
-  && [ ! -e "$t/remote/r/dir/20200101T000000Z-aaaaaaaaaaaa.sqlite" ] && [ ! -e "$t/remote/r/dir/20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg" ] && [ ! -e "$t/remote/r/dir/20200301T000000Z-cccccccccccc.sqlite" ] \
-  && [ -e "$t/remote/r/dir/20200401T000000Z-dddddddddddd.sqlite.gpg" ] && [ -e "$t/remote/r/dir/20200501T000000Z-eeeeeeeeeeee.sqlite" ] \
-  && [ -e "$t/remote/r/dir/notes.txt" ] && [ -e "$t/remote/r/dir/20200101T000000Z-short.sqlite.gpg" ] && [ -e "$t/remote/r/dir/x.sqlite.gpg" ] \
-  && [ -e "$t/remote/r/dir/20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg.bak" ] && [ -d "$t/remote/r/dir/subdir" ] \
-  && [ "$order" = "20200101T000000Z-aaaaaaaaaaaa.sqlite 20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg 20200301T000000Z-cccccccccccc.sqlite " ] \
-  && [ "$(rec 'r["deleted"]')" = "['20200101T000000Z-aaaaaaaaaaaa.sqlite', '20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg', '20200301T000000Z-cccccccccccc.sqlite']" ] \
-  && ! grep -q '^rclone [^cld]' "$t/calls.log"; } \
-  && ok "prune both forms: the newest 3 of .sqlite and .sqlite.gpg together stay, the older are deleted oldest first, the new file and foreign names stay, deleted lists exactly those" \
-  || bad "prune both forms rc=$rc order=$order $(remote_files) $(cat "$state/last.json")"
-conf "$R"
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec 'r["code"]')" = null ] && [ "$(calls deletefile)" -eq 0 ] && [ "$(ls "$t/remote/r/dir" | grep -cE '^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite(\.gpg)?$')" -eq 19 ]; } \
+  && ok "a remote listing over 64 KiB: the name is found, exit 0, zero deletes" || bad "big listing rc=$rc $(cat "$t/out")"
 
 # a missing recipient: the remote step ends recipient_missing before any gpg or rclone call; the local backup stays.
 conf ',"remote":"r:dir"'; echo norecipient > "$store"; : > "$t/calls.log"; run; p=$(rec 'r["backup"]')
@@ -278,12 +248,10 @@ conf ',"remote":""'; : > "$t/calls.log"; run
 ONT_RETENTION='"prune_failed"' run
 { [ "$rc" -eq 0 ] && [ "$(rec 'r["retention_failure"]')" = prune_failed ]; } && ok "retention_failure is recorded as the engine answered" || bad "retention"
 
-# the four failures of the remote step and the failed backup.
+# the remote step failures and the failed backup.
 conf "$R"; echo five > "$store"
-for pair in "copyto remote_copy_failed" "lsf remote_list_failed" "deletefile remote_prune_failed"; do
+for pair in "copyto remote_copy_failed" "lsf remote_list_failed"; do
   set -- $pair; echo "x$1" > "$store"; : > "$t/calls.log"
-  [ "$1" = deletefile ] && for i in 1 2 3; do : > "$t/remote/r/dir/2020010${i}T000000Z-0123456789ab.sqlite"; done
-  [ "$1" = deletefile ] && conf "$R,\"keep\":1"
   RCLONE_FAIL=$1 run; p=$(rec 'r["backup"]')
   { [ "$rc" -eq 3 ] && [ "$(rec 'r["code"]')" = "$2" ] && [ "$(rec 'r["remote"]')" = failed ] && [ -f "$p" ] && [ "$(cat "$t/out")" = "backup: $2 $p" ]; } \
     && ok "$2: exit 3, the local backup stays, line 'backup: $2 <path>'" || bad "$2 rc=$rc $(cat "$t/out" "$t/err")"
@@ -322,14 +290,14 @@ LSF_BAD=md5 LSF_BAD_RE='^work-2026' run
 { [ "$rc" -eq 3 ] && [ "$(rec 'r["code"]')" = remote_verify_failed ] && [ "$(calls copyto)" -eq 2 ] && [ "$(calls lsf)" -eq 1 ] && [ "$(calls deletefile)" -eq 0 ] \
   && [ "$(ls "$t/remote/r/dir" | grep -c '^work-2020')" -eq 2 ] && state_clean && leak_free; } \
   && ok "remote_verify_failed, two domains: one wrong MD5 stops every deletion" || bad "verify sql rc=$rc $(cat "$t/out" "$t/err")"
-sleep 1; : > "$t/calls.log"; run   # a new second: new names; the files of the failed run above are older candidates too
-{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec '"remote_detail" in r')" = False ] && [ "$(calls lsf)" -eq 1 ] && [ "$(calls deletefile)" -eq 4 ] \
-  && grep -q '^rclone lsf --format hsp --hash MD5 r:dir$' "$t/calls.log" && [ "$(rec 'len(r["deleted"])')" -eq 4 ] && [ "$(ls "$t/remote/r/dir" | wc -l)" -eq 2 ]; } \
-  && ok "two domains verified: one listing (hash, size, path), the older files of both domains deleted, no remote_detail" || bad "verify sql ok rc=$rc del=$(calls deletefile) lsf=$(calls lsf) $(grep '^rclone' "$t/calls.log") $(cat "$state/last.json")"
+sleep 1; : > "$t/calls.log"; run   # a new second: new names; older files stay untouched
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(rec '"remote_detail" in r')" = False ] && [ "$(calls lsf)" -eq 1 ] && [ "$(calls deletefile)" -eq 0 ] \
+  && grep -q '^rclone lsf --format hsp --hash MD5 r:dir$' "$t/calls.log" && [ "$(rec 'r["deleted"]')" = '[]' ] && [ "$(ls "$t/remote/r/dir" | wc -l)" -eq 6 ]; } \
+  && ok "two domains verified: one listing (hash, size, path), zero deletes, older files preserved, no remote_detail" || bad "verify sql ok rc=$rc del=$(calls deletefile) lsf=$(calls lsf) $(grep '^rclone' "$t/calls.log") $(cat "$state/last.json")"
 
-# a failed copy, listing or deletefile: remote_detail {step, exit, class}, the class from rclone's error text, which is
+# a failed copy or listing: remote_detail {step, exit, class}, the class from rclone's error text, which is
 # printed nowhere and kept in no file; the decoy secret neither.
-conf "$R,\"keep\":1"
+conf "$R"
 cls() { # <error text> <expected class>
   local txt=$1 want=$2
   vclean; echo "detail-$want-$RANDOM" > "$store"; : > "$t/calls.log"
@@ -346,15 +314,11 @@ cls 'Failed to copy: directory not found' not_found
 cls 'Failed to copy: Put "https://example.invalid/upload": dial tcp: lookup example.invalid: no such host' network
 cls 'Failed to copy: something odd happened' other
 cls '' other
-# the listing and the deletefile fail with their own step, exit and class.
+# the listing fails with its own step, exit and class.
 vclean; echo detail-lsf > "$store"; : > "$t/calls.log"
 RCLONE_FAIL=lsf RCLONE_ERR='error listing: i/o timeout' RCLONE_EXIT=5 run
 { [ "$rc" -eq 3 ] && [ "$(rec 'r["code"]')" = remote_list_failed ] && [ "$(rec 'r["remote_detail"]')" = "{'step': 'lsf', 'exit': 5, 'class': 'network'}" ] && state_clean && leak_free 'i/o timeout'; } \
   && ok "remote_detail lsf: step lsf, exit 5, class network" || bad "detail lsf rc=$rc $(cat "$state/last.json")"
-vclean; echo detail-del > "$store"; : > "$t/calls.log"
-RCLONE_FAIL=deletefile RCLONE_ERR='object not found: 404' RCLONE_EXIT=4 run
-{ [ "$rc" -eq 3 ] && [ "$(rec 'r["code"]')" = remote_prune_failed ] && [ "$(rec 'r["remote_detail"]')" = "{'step': 'deletefile', 'exit': 4, 'class': 'not_found'}" ] && state_clean && leak_free 'object not found'; } \
-  && ok "remote_detail deletefile: step deletefile, exit 4, class not_found" || bad "detail deletefile rc=$rc $(cat "$state/last.json")"
 # a run that does not fail the remote step has no remote_detail (absent: null to a reader).
 vclean; echo detail-none > "$store"; run
 { [ "$rc" -eq 0 ] && [ "$(rec 'r.get("remote_detail")')" = null ] && [ "$(rec '"remote_detail" in r')" = False ]; } && ok "no remote failure: remote_detail absent (null)" || bad "detail none rc=$rc"
@@ -384,10 +348,10 @@ run; { [ "$rc" -eq 0 ] && state_clean; } && ok "the first run after that kill le
 
 # settings that are refused: exit 2 before the lock; nothing runs, no record, nothing under a bad path.
 rm -rf "$state"; : > "$t/calls.log"
-for bad_conf in ',"remote":"r:../x"' ',"remote":"r:dir; touch pwn"' ',"remote":"-r:dir"' ',"remote":"r:dir x"' ',"remote":"dir"' ',"remote":"r:$(id)"' ',"remote":5' ',"keep":0' ',"keep":61' ',"keep":"5"' ',"keep":true' ',"keep":1.5' ',"keep_daily":-1' ',"keep_daily":401' ',"keep_daily":"3"' ',"keep_daily":true'; do
-  conf ",\"remote\":\"r:dir\"$bad_conf"; case "$bad_conf" in *remote*) conf "$bad_conf" ;; esac
+for bad_conf in ',"remote":"r:../x"' ',"remote":"r:dir; touch pwn"' ',"remote":"-r:dir"' ',"remote":"r:dir x"' ',"remote":"dir"' ',"remote":"r:$(id)"' ',"remote":5'; do
+  conf "$bad_conf"
   run; { [ "$rc" -eq 2 ] && [ ! -e "$state" ] && [ ! -s "$t/calls.log" ] && [ ! -e "$PWD/pwn" ] && [ -z "$(cat "$t/out")" ]; } || bad "refuse $bad_conf rc=$rc"
-done; ok "refused settings (shell characters, spaces, a leading dash, no colon, wrong types, keep out of 1..60, keep_daily out of 0..400): exit 2, nothing run"
+done; ok "refused settings (shell characters, spaces, a leading dash, no colon, wrong types): exit 2, nothing run"
 good=1
 for bad_rcp in '"rel/path"' '5' '"/a\u0001b"' '"/a\nb"' '""' 'null' '["/x"]' 'true'; do
   conf ",\"remote\":\"r:dir\",\"recipient\":$bad_rcp"; : > "$t/calls.log"; run
@@ -437,6 +401,7 @@ else
         && [ "$(head -c 16 "$f" | od -An -v -tx1 | tr -d ' \n')" != 53514c69746520666f726d6174203300 ] \
         && g --output "$t/rt.dec" --decrypt "$f" > /dev/null 2>&1 && cmp -s "$t/rt.dec" "$path" && cmp -s "$t/rt.dec" "$store" \
         && [ "$(sha256sum < "$t/rt.dec" | cut -c1-12)" = "$(sed -E 's/^[0-9]{8}T[0-9]{6}Z-([0-9a-f]{12})\.sqlite\.gpg$/\1/' <<< "$name")" ] \
+        && [ "$(calls deletefile)" -eq 0 ] && [ "$(rec 'r["deleted"]')" = '[]' ] \
         && state_clean && ! grep -q PLAIN_COPIED "$t/calls.log"; } || { good=0; bad "round trip ($kind) rc=$rc name=$name $(cat "$t/out" "$t/err")"; gpg_said "$t/rt.$kind"; }
       rm -f "$t/rt.dec"
     done
@@ -488,7 +453,7 @@ IFS=, read -r n1 n2 <<< "$rnames"
 { [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = unchanged ] && nothing_left; } \
   && ok "sql multi-domain unchanged: no gpg and no rclone calls" || bad "sql unchanged rc=$rc"
 
-# Changing one domain triggers re-copy, and per-domain pruning keeps newest keep=2 per domain.
+# Changing one domain triggers re-copy, and append-only remote keeps all preexisting copies and foreign files.
 : > "$t/remote/r/dir/notes-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg"
 : > "$t/remote/r/dir/notes-20200201T000000Z-bbbbbbbbbbbb.sqlite.gpg"
 : > "$t/remote/r/dir/work-20200101T000000Z-cccccccccccc.sqlite.gpg"
@@ -499,12 +464,13 @@ printf 'SQLite format 3\0work-v2' > "$sqldir/work.sqlite"
 : > "$t/calls.log"; run
 notes_cnt=$(ls "$t/remote/r/dir" | grep -cE '^notes-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$')
 work_cnt=$(ls "$t/remote/r/dir" | grep -cE '^work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$')
-{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$notes_cnt" -eq 2 ] && [ "$work_cnt" -eq 2 ] \
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(calls deletefile)" -eq 0 ] && [ "$(rec 'r["deleted"]')" = '[]' ] \
+  && [ "$notes_cnt" -eq 4 ] && [ "$work_cnt" -eq 4 ] \
   && [ -e "$t/remote/r/dir/foreign.txt" ] \
-  && [ ! -e "$t/remote/r/dir/notes-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg" ] \
-  && [ ! -e "$t/remote/r/dir/work-20200101T000000Z-cccccccccccc.sqlite.gpg" ]; } \
-  && ok "sql multi-domain pruning: keeps newest keep=2 per domain independently, foreign kept" \
-  || bad "sql prune rc=$rc notes=$notes_cnt work=$work_cnt $(remote_files)"
+  && [ -e "$t/remote/r/dir/notes-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg" ] \
+  && [ -e "$t/remote/r/dir/work-20200101T000000Z-cccccccccccc.sqlite.gpg" ]; } \
+  && ok "sql multi-domain append-only: zero deletefile calls, all prior copies and foreign files kept" \
+  || bad "sql append-only rc=$rc del=$(calls deletefile) notes=$notes_cnt work=$work_cnt $(remote_files)"
 
 # Mismatched sha256 or empty files[] refuses with backup_failed (exit 4) and runs no gpg/rclone.
 : > "$t/calls.log"; ONT_BAD_SHA=1 run
@@ -547,10 +513,10 @@ for item in spec.split(","):
 # unset INVOCATION_ID emits no AP_PASS line
 conf "$R"; echo pass-unset > "$store"; env -u INVOCATION_ID AP_BACKUP_CONFIG="$t/c.json" bash "$script" > "$t/out" 2> "$t/err"; rc=$?
 { [ "$rc" -eq 0 ] && ! grep -q '^AP_PASS ' "$t/err"; } && ok "AP_PASS omitted when INVOCATION_ID unset" || bad "AP_PASS unset rc=$rc $(cat "$t/err")"
-# ok remote copy + prune (includes config, lock, backup, retention, remote_encrypt, remote_copy, remote_list, remote_verify, remote_prune, finish — all unique)
+# ok remote copy (includes config, lock, backup, retention, remote_encrypt, remote_copy, remote_list, remote_verify, finish — all unique, no remote_prune)
 vclean; conf "$R,\"keep\":1"; echo pass-ok > "$store"; INVOCATION_ID=bk-ok run
-{ [ "$rc" -eq 0 ] && check_pass bk-ok "config=ok=ok,lock=ok=ok,backup=ok=ok,retention=ok=ok,remote_encrypt=ok=ok,remote_copy=ok=ok,remote_list=ok=ok,remote_verify=ok=ok,remote_prune=ok=ok,finish=ok=ok" && ! grep -q SECRET_TOKEN "$t/err"; } \
-  && ok "AP_PASS ok copy+prune: single bounded line, all 10 unique members ok, no secrets" || bad "AP_PASS ok rc=$rc $(cat "$t/err")"
+{ [ "$rc" -eq 0 ] && check_pass bk-ok "config=ok=ok,lock=ok=ok,backup=ok=ok,retention=ok=ok,remote_encrypt=ok=ok,remote_copy=ok=ok,remote_list=ok=ok,remote_verify=ok=ok,finish=ok=ok" && ! grep -q 'remote_prune' "$t/err" && ! grep -q SECRET_TOKEN "$t/err"; } \
+  && ok "AP_PASS ok copy: single bounded line, all 9 unique members ok, no remote_prune, no secrets" || bad "AP_PASS ok rc=$rc $(cat "$t/err")"
 # unchanged remote
 INVOCATION_ID=bk-unchanged run
 { [ "$rc" -eq 0 ] && check_pass bk-unchanged "config=ok=ok,lock=ok=ok,backup=ok=ok,retention=ok=ok,remote_copy=skipped=unchanged,finish=ok=ok"; } \
@@ -567,10 +533,6 @@ vclean; echo pass-copy-fail > "$store"; INVOCATION_ID=bk-copy-fail RCLONE_FAIL=c
 vclean; echo pass-lsf-fail > "$store"; INVOCATION_ID=bk-lsf-fail RCLONE_FAIL=lsf RCLONE_ERR='not found' run
 { [ "$rc" -eq 3 ] && check_pass bk-lsf-fail "config=ok=ok,lock=ok=ok,backup=ok=ok,retention=ok=ok,remote_encrypt=ok=ok,remote_copy=ok=ok,remote_list=failed=remote_list_failed,finish=ok=ok" && ! grep -q SECRET_TOKEN "$t/err"; } \
   && ok "AP_PASS lsf fail: copy/finish ok, remote_list failed" || bad "AP_PASS lsf fail rc=$rc $(cat "$t/err")"
-# remote prune failure
-vclean; echo pass-prune-fail > "$store"; INVOCATION_ID=bk-prune-fail RCLONE_FAIL=deletefile RCLONE_ERR='404' run
-{ [ "$rc" -eq 3 ] && check_pass bk-prune-fail "config=ok=ok,lock=ok=ok,backup=ok=ok,retention=ok=ok,remote_encrypt=ok=ok,remote_copy=ok=ok,remote_list=ok=ok,remote_verify=ok=ok,remote_prune=failed=remote_prune_failed,finish=ok=ok" && ! grep -q SECRET_TOKEN "$t/err"; } \
-  && ok "AP_PASS prune fail: copy/list/verify/finish ok, remote_prune failed" || bad "AP_PASS prune fail rc=$rc $(cat "$t/err")"
 # backup failure
 INVOCATION_ID=bk-bkp-fail ONT_FAIL=1 run
 { [ "$rc" -eq 4 ] && check_pass bk-bkp-fail "config=ok=ok,lock=ok=ok,backup=failed=backup_failed,remote_copy=skipped=backup_failed,finish=ok=ok"; } \
@@ -658,7 +620,7 @@ printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s"}\n' "$sq_ma
   && ok "explicit backend.json sqlite: uses ont backup, never ap-pg" || bad "sqlite marker rc=$rc $(cat "$t/calls.log")"
 
 # Valid postgresql marker: calls `ap-pg dump-hot` (never `ont backup`), uploads pg-hot-*.dump.gpg,
-# prunes only pg-hot-*.dump.gpg while leaving legacy .sqlite.gpg untouched.
+# and leaves all preexisting pg-hot-*.dump.gpg and legacy .sqlite.gpg copies untouched (zero deletefile calls).
 printf '%s\n' "$valid_pg_marker" > "$pgstore/backend.json"
 rm -rf "$state" "$t/remote/r/dir"; mkdir -p "$t/remote/r/dir"
 : > "$t/remote/r/dir/work-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg"
@@ -671,17 +633,18 @@ printf '{"store":"%s","state":"%s","remote":"r:dir","recipient":"%s","keep":2}\n
   && [[ "$pg_name" =~ ^pg-hot-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.dump\.gpg$ ]] \
   && [[ "$pg_name" == *"-${pg_sha:0:12}.dump.gpg" ]] \
   && grep -qxF 'ap-pg dump-hot' "$t/calls.log" && ! grep -q '^ont ' "$t/calls.log" \
+  && [ "$(calls deletefile)" -eq 0 ] \
   && [ "$(rec 'list(r)')" = "['at', 'store', 'backup', 'sha256', 'bytes', 'retention_failure', 'remote', 'remote_name', 'recipient_sha256', 'deleted', 'code']" ] \
   && [ -e "$t/remote/r/dir/$pg_name" ] \
-  && [ ! -e "$t/remote/r/dir/pg-hot-20200101T000000Z-bbbbbbbbbbbb.dump.gpg" ] \
+  && [ -e "$t/remote/r/dir/pg-hot-20200101T000000Z-bbbbbbbbbbbb.dump.gpg" ] \
   && [ -e "$t/remote/r/dir/pg-hot-20200201T000000Z-cccccccccccc.dump.gpg" ] \
   && [ -e "$t/remote/r/dir/work-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg" ] \
   && [ -e "$t/remote/r/dir/notes.txt" ] \
-  && [ "$(rec 'r["deleted"]')" = "['pg-hot-20200101T000000Z-bbbbbbbbbbbb.dump.gpg']" ] \
+  && [ "$(rec 'r["deleted"]')" = '[]' ] \
   && ! grep -rq SECRET_TOKEN "$t/out" "$t/err" "$state" \
   && state_clean; } \
-  && ok "pg dump-hot: calls ap-pg (not ont), uploads pg-hot-*.dump.gpg, prunes pg-hot only, preserves legacy .sqlite.gpg and exact last.json schema" \
-  || bad "pg dump-hot rc=$rc name=$pg_name $(cat "$t/out" "$t/err" "$t/calls.log" "$state/last.json")"
+  && ok "pg dump-hot: calls ap-pg (not ont), uploads pg-hot-*.dump.gpg, zero deletefile calls, preserves all prior remote files and exact last.json schema" \
+  || bad "pg dump-hot rc=$rc del=$(calls deletefile) name=$pg_name $(cat "$t/out" "$t/err" "$t/calls.log" "$state/last.json")"
 
 # Unchanged PG dump digest -> remote unchanged, 0 gpg, 0 rclone.
 : > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg run
@@ -725,8 +688,8 @@ env -u AP_PG_BIN AP_BACKUP_CONFIG="$t/c.json" bash "$sib/backup-store.sh" > "$t/
   && ok "pg dump-hot invalid dump basename: exit 4, backup_failed, nothing encrypted or copied" || bad "pg bad path name rc=$rc"
 
 # Academy SQLite store: Tier-1 `ONT_ROLE=academy ont --sql-store <dir> describe == ok`,
-# `--verify-restore` closes the same-digest unchanged bypass, and OS clock remote prune gate (< 1797836220)
-# blocks `rclone deletefile` for academy* domains while preserving older remote copies.
+# `--verify-restore` closes the same-digest unchanged bypass, and remote uploads are append-only
+# (zero `rclone deletefile` calls; older remote copies stay intact).
 acad_store=$t/acad-store; mkdir -p "$acad_store"
 printf 'SQLite format 3\0acad-mem-1' > "$acad_store/academy_memory.sqlite"
 printf 'SQLite format 3\0acad-read-1' > "$acad_store/academy_read.sqlite"
@@ -782,26 +745,16 @@ chmod 0644 "$acad_store/roles.json"
   && ok "academy Tier-1 describe failure: exit 4, tier1_verify_failed, nothing encrypted or copied" \
   || bad "academy tier1 fail rc=$rc $(cat "$t/out" "$t/err" "$t/calls.log")"
 
-# 2. Academy Tier-1 describe == ok -> uploads encrypted copies; before 2026-12-21T06:57:00Z (1797836220)
-# remote deletefile is blocked on academy* domains even with keep=1.
+# 2. Academy Tier-1 describe == ok -> uploads encrypted copies with zero remote deletefile calls even with keep=1.
 : > "$t/calls.log"; run
-now_epoch=$(date -u +%s)
-if [ "$now_epoch" -lt 1797836220 ]; then
-  { [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] \
-    && grep -q '^ont --role=academy --sql-store ' "$t/calls.log" \
-    && [ "$(calls deletefile)" -eq 0 ] \
-    && [ -e "$t/remote/r/dir/academy_memory-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg" ] \
-    && [ -e "$t/remote/r/dir/academy_read-20200101T000000Z-cccccccccccc.sqlite.gpg" ] \
-    && state_clean; } \
-    && ok "academy Tier-1 ok + pre-gate OS clock (< 1797836220) blocks remote deletefile" \
-    || bad "academy pre-gate rc=$rc deletes=$(calls deletefile) $(cat "$t/calls.log" "$state/last.json")"
-else
-  { [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] \
-    && grep -q '^ont --role=academy --sql-store ' "$t/calls.log" \
-    && state_clean; } \
-    && ok "academy Tier-1 ok (post-gate OS clock >= 1797836220)" \
-    || bad "academy post-gate rc=$rc $(cat "$t/calls.log" "$state/last.json")"
-fi
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] \
+  && grep -q '^ont --role=academy --sql-store ' "$t/calls.log" \
+  && [ "$(calls deletefile)" -eq 0 ] && [ "$(rec 'r["deleted"]')" = '[]' ] \
+  && [ -e "$t/remote/r/dir/academy_memory-20200101T000000Z-aaaaaaaaaaaa.sqlite.gpg" ] \
+  && [ -e "$t/remote/r/dir/academy_read-20200101T000000Z-cccccccccccc.sqlite.gpg" ] \
+  && state_clean; } \
+  && ok "academy Tier-1 ok: append-only remote upload calls zero deletefile and keeps prior copies" \
+  || bad "academy append-only rc=$rc deletes=$(calls deletefile) $(cat "$t/calls.log" "$state/last.json")"
 
 # 3. Same digest WITHOUT --verify-restore -> unchanged (0 gpg, 0 rclone);
 # same digest WITH --verify-restore -> closes bypass (runs encrypt + copy + verify!).

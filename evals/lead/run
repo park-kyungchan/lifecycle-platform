@@ -202,6 +202,30 @@ def content_sums_info(instructions_dir):
         return sha(read(sums_path)), "SHA256SUMS"
     return tree_digest(instructions_dir), "tree_digest"
 
+def refuse_dirty_instructions(instructions_dir):
+    """Refuse a dirty Git checkout (including ignored files) when content/SHA256SUMS is absent."""
+    sums_path = os.path.join(instructions_dir, "SHA256SUMS")
+    if os.path.isfile(sums_path) and not os.path.islink(sums_path):
+        return
+    inside = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "-C", instructions_dir, "rev-parse", "--is-inside-work-tree"],
+        capture_output=True, text=True,
+    )
+    if inside.returncode != 0:
+        if "not a git repository" in inside.stderr.lower():
+            return
+        detail = inside.stderr.strip().splitlines()
+        refuse("instructions_dirty", detail[0][:200] if detail else "git rev-parse failed")
+    if inside.stdout.strip() != "true":
+        return
+    status = subprocess.run(
+        ["git", "-c", "core.quotePath=false", "-C", instructions_dir, "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", "."],
+        capture_output=True, text=True,
+    )
+    if status.returncode != 0 or status.stdout:
+        detail = (status.stdout or status.stderr).strip().splitlines()
+        refuse("instructions_dirty", detail[0][:200] if detail else "git status failed")
+
 def load_system_instructions(instructions_dir):
     """Concatenate instruction files with AGENTS.md first, then sorted relative paths."""
     sums_path = os.path.join(instructions_dir, "SHA256SUMS")
@@ -217,6 +241,7 @@ def load_system_instructions(instructions_dir):
                     refuse("content_sums_differ", rel)
                 rels.append(rel)
     else:
+        refuse_dirty_instructions(instructions_dir)
         for d, _, files in os.walk(instructions_dir):
             for f in files:
                 if f in ("SHA256SUMS", "README.md"):
@@ -439,6 +464,7 @@ def cmd_answers_batch_vertex(a):
     ids = check_cases_tree(a)
     if not os.path.isdir(a.instructions):
         refuse("usage", "--instructions is not a directory")
+    refuse_dirty_instructions(a.instructions)
     instr_tree = tree_digest(a.instructions)
     content_sha, content_source = content_sums_info(a.instructions)
     sel = sorted(a.case or ids)
