@@ -394,6 +394,12 @@ struct W {
     gh_env_keys: Vec<Vec<String>>,
     /// Optional mock for PG DDL capability/check-ddl probes (R80 `pg_ddl` pass member).
     pg_ddl_mock: Option<PgDdlMock>,
+    /// GitHub's answers about the run of the train that tested the tip (R87).
+    hub: Option<Hub>,
+    /// The policy of the tip has the switch of R87 on.
+    tip_switch: bool,
+    /// The call dies at its n-th program, before the program did anything.
+    kill_at: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -568,6 +574,9 @@ impl W {
             gh_calls: vec![],
             gh_env_keys: vec![],
             pg_ddl_mock: None,
+            hub: None,
+            tip_switch: true,
+            kill_at: None,
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -1101,6 +1110,10 @@ impl W {
                 let (commit, path) = spec.split_once(':').unwrap();
                 match path {
                     "content/SHA256SUMS" => Self::text(true, &self.sums(commit)),
+                    "host/etc/agent-platform/policy.json" => Self::text(
+                        true,
+                        &json!({"deliver": {"train_release": self.tip_switch}}).to_string(),
+                    ),
                     "deploy/roles.json" => {
                         Self::text(self.roles_blob.is_some(), self.roles_blob.unwrap_or(""))
                     }
@@ -1574,6 +1587,10 @@ impl System for W {
             return Self::text(!self.old_script && !self.refused.contains(&a[2]), "");
         }
         self.calls.push((program.into(), a.to_vec(), body.clone()));
+        self.dies();
+        if program.starts_with(&self.p("state/release/")) {
+            return released(program, a, body);
+        }
         if program == self.p("ont-bin/ont") {
             if let Some(mock) = &self.pg_ddl_mock {
                 if a == ["help"] {
@@ -1709,6 +1726,27 @@ impl System for W {
                 }
             }
             "docker" if self.pg_ddl_mock.is_some() => Self::text(true, ""),
+            "gh" if self.hub.is_some() => {
+                self.gh_calls.push(a.to_vec());
+                let hub = self.hub.clone().unwrap();
+                let runs = format!(
+                    "repos/o/r/actions/workflows/rust.yml/runs?branch=train/mg-1&event=push&head_sha={}&per_page=20",
+                    self.tip()
+                );
+                let artifacts = "repos/o/r/actions/runs/7001/artifacts?per_page=100";
+                assert_eq!((a.len(), a[0].as_str()), (2, "api"));
+                match a[1].as_str() {
+                    p if p == runs => {
+                        let found: Vec<Value> =
+                            Some(hub.run).filter(Value::is_object).into_iter().collect();
+                        Self::text(!hub.down, &json!({"workflow_runs": found}).to_string())
+                    }
+                    p if p == artifacts => {
+                        Self::text(true, &json!({"artifacts": hub.artifacts}).to_string())
+                    }
+                    p => panic!("unexpected read of GitHub: {p}"),
+                }
+            }
             "gh" => {
                 self.gh_calls.push(a.to_vec());
                 match self.gh_ci.clone() {
@@ -1796,6 +1834,10 @@ impl System for W {
             argv[1..].to_vec(),
             json!({"cwd": cwd, "env": env_map}),
         ));
+        self.dies();
+        if argv[0] == "prlimit" {
+            return self.launch_download(argv, files);
+        }
         if argv[0] == "tailscale" {
             assert_eq!(argv.len(), 4, "tailscale argv: {argv:?}");
             assert_eq!(argv[1], "ssh");
@@ -7642,6 +7684,7 @@ fn x_etc_is_checked() {
         json!({"repository": "o/.", "url": XURL}),
         json!({"repository": "o/..", "url": XURL}),
         json!({"repository": "o/target", "url": XURL}),
+        json!({"repository": "o/release", "url": XURL}),
         json!({"repository": "o/last.json", "url": XURL}),
         json!(null),
     ];
@@ -12889,4 +12932,483 @@ fn r82_ci_gate_uses_stage_tokens_and_fails_closed_on_bad_token() {
         "{v2}"
     );
     assert!(w2.gh_calls.is_empty());
+}
+
+// ---- The release of a train landing (R87 to R89) ------------------------------------------------
+
+/// What GitHub says about the run of the train that tested the tip, and the archive it sends. A case changes one
+/// thing of the right answer.
+#[derive(Clone)]
+struct Hub {
+    down: bool,
+    run: Value,
+    artifacts: Vec<Value>,
+    /// The entries of the archive: name, Unix mode, bytes.
+    files: Vec<(String, u32, Vec<u8>)>,
+    archive: Vec<u8>,
+    download_exit: i32,
+}
+impl Hub {
+    fn right(tip: &str, engine: &str) -> Self {
+        let home = json!({"id": 1, "full_name": "o/r"});
+        let mut hub = Self {
+            down: false,
+            run: json!({"id": 7001, "path": ".github/workflows/rust.yml", "event": "push", "status": "completed",
+                "conclusion": "success", "head_branch": "train/mg-1", "head_sha": tip,
+                "repository": home, "head_repository": home}),
+            artifacts: vec![json!({"id": 9001, "name": "release", "expired": false,
+                "workflow_run": {"id": 7001, "head_branch": "train/mg-1", "head_sha": tip,
+                    "repository_id": 1, "head_repository_id": 1}})],
+            files: vec![],
+            archive: vec![],
+            download_exit: 0,
+        };
+        for (name, text) in [
+            ("ap", format!("ap 0.1.0 {tip}\n")),
+            ("ont", format!("ont 0.1.0 {engine}\n")),
+            ("ont-pg-corpus", "corpus\n".to_owned()),
+        ] {
+            hub.files.push((name.into(), 0o100_644, text.into_bytes()));
+        }
+        hub.files.push(("manifest.json".into(), 0o100_644, vec![]));
+        hub.manifest(json!({"schema": 1, "commit": tip, "engine_tree": engine, "run_id": 7001}));
+        hub
+    }
+    /// The manifest with these members and the digests of the files as they are; then the archive.
+    fn manifest(&mut self, mut with: Value) {
+        for (name, _, bytes) in &self.files[..3] {
+            with["files"][name] = json!(sha(bytes));
+        }
+        self.files[3].2 = with.to_string().into_bytes();
+        self.pack();
+    }
+    /// Other bytes of one file, which the manifest names.
+    fn file(&mut self, n: usize, text: &str) {
+        self.files[n].2 = text.as_bytes().to_vec();
+        let old: Value = serde_json::from_slice(&self.files[3].2).unwrap();
+        self.manifest(old);
+    }
+    /// The archive of the files, with the digest and the size GitHub states of it.
+    fn pack(&mut self) {
+        self.archive = zip(&self.files);
+        self.artifacts[0]["digest"] = json!(format!("sha256:{}", sha(&self.archive)));
+        self.artifacts[0]["size_in_bytes"] = json!(self.archive.len());
+    }
+}
+/// A ZIP file whose entries are stored without compression, as the workflow uploads them.
+fn zip(files: &[(String, u32, Vec<u8>)]) -> Vec<u8> {
+    let (mut out, mut directory) = (vec![], vec![]);
+    let two = |n: usize| u16::try_from(n).unwrap().to_le_bytes();
+    let four = |n: usize| u32::try_from(n).unwrap().to_le_bytes();
+    for (name, mode, bytes) in files {
+        let at = out.len();
+        out.extend(b"PK\x03\x04");
+        out.extend([0; 22]);
+        out.extend(two(name.len()));
+        out.extend(two(0));
+        out.extend(name.as_bytes());
+        out.extend(bytes);
+        directory.extend(b"PK\x01\x02");
+        directory.extend([0; 16]);
+        directory.extend(four(bytes.len()));
+        directory.extend(four(bytes.len()));
+        directory.extend(two(name.len()));
+        directory.extend([0; 8]);
+        directory.extend((mode << 16).to_le_bytes());
+        directory.extend(four(at));
+        directory.extend(name.as_bytes());
+    }
+    let at = out.len();
+    let size = directory.len();
+    out.extend(directory);
+    out.extend(b"PK\x05\x06\0\0\0\0");
+    out.extend(two(files.len()));
+    out.extend(two(files.len()));
+    out.extend(four(size));
+    out.extend(four(at));
+    out.extend(two(0));
+    out
+}
+/// A binary of the release as the fake runs it: its bytes are the line of its `--version`, then `broken` when it
+/// does nothing else; `crash` does not run at all.
+fn released(program: &str, a: &[String], body: &Value) -> Answer {
+    let text = std::fs::read_to_string(program).unwrap();
+    let (dir, name) = program.rsplit_once('/').unwrap();
+    if text.starts_with("crash") {
+        return W::reply(127, "");
+    }
+    if a == ["--version"] {
+        return W::text(true, text.lines().next().unwrap());
+    }
+    match name {
+        "ap" => assert!(a == ["deliver", "check"] && body["repository"] == "o/r"),
+        "ont" => {
+            assert_eq!(
+                a,
+                args(&["schema", "gen", &format!("{dir}/work.schema.json")])
+            );
+            assert!(std::fs::read_to_string(&a[2]).unwrap().contains("version"));
+        }
+        other => assert_eq!((other, a), ("ont-pg-corpus", &args(&["help"])[..])),
+    }
+    W::text(!text.contains("broken"), "ok\n")
+}
+impl W {
+    fn dies(&self) {
+        assert!(
+            self.kill_at != Some(self.calls.len()),
+            "the call is killed here"
+        );
+    }
+    fn launch_download(
+        &mut self,
+        argv: &[String],
+        [stdin, mut stdout, stderr]: [std::fs::File; 3],
+    ) -> std::io::Result<Child> {
+        let hub = self.hub.clone().unwrap();
+        assert_eq!(
+            argv,
+            args(&[
+                "prlimit",
+                "--fsize=134217728",
+                "timeout",
+                "--kill-after=5",
+                "120",
+                "gh",
+                "api",
+                "repos/o/r/actions/artifacts/9001/zip"
+            ])
+        );
+        std::io::Write::write_all(&mut stdout, &hub.archive)?;
+        marked("sh")
+            .args(["-c", "exit \"$1\"", "sh", &hub.download_exit.to_string()])
+            .stdin(stdin)
+            .stdout(stdout)
+            .stderr(stderr)
+            .spawn_marked()
+    }
+    /// The policy's switch is on, and the store's record of the tip's landing names a run of the train.
+    fn train(mut self) -> Self {
+        let policy = self.t.join("policy.json");
+        std::fs::write(
+            &policy,
+            json!({"deliver": {"train_release": true}}).to_string(),
+        )
+        .unwrap();
+        self.policy = Some(policy);
+        let tip = self.tip();
+        self.merge_row("closed", "landed", &tip, "success", "o/r");
+        self.merges[0]["mode"] = json!("machine_merge");
+        self.hub = Some(Hub::right(&tip, &self.pin));
+        self
+    }
+    /// The words of each `install` of the script `name` (`install-ap.sh`, `install-ont.sh`).
+    fn installs_of(&self, name: &str) -> Vec<Vec<String>> {
+        let runs = self
+            .calls
+            .iter()
+            .filter(|(p, a, _)| p == "bash" && a[0].ends_with(name) && a[1] == "install");
+        runs.map(|(_, a, _)| a[1..].to_vec()).collect()
+    }
+    /// The words that hand an installer the file `n` of the release.
+    fn release_words(&self, n: usize) -> Vec<String> {
+        let (name, _, bytes) = &self.hub.as_ref().unwrap().files[n];
+        args(&[
+            "install",
+            &self.tip(),
+            "--file",
+            &self.p(&format!("state/release/{name}")),
+            &sha(bytes),
+        ])
+    }
+}
+
+// spec: specs/ap/deliver.md#R87
+// spec: specs/ap/deliver.md#R89
+#[test]
+fn r87_a_train_landing_installs_the_release_and_builds_nothing() {
+    let mut w = W::new().train();
+    // No room for a build, and another build holds the lock: neither is asked for.
+    (w.free, w.build_busy) = (2_000, true);
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    let digest = w.hub.as_ref().unwrap().artifacts[0]["digest"].clone();
+    assert_eq!(
+        v["release"],
+        json!({"source": "train", "why": null, "run": 7001, "artifact": 9001, "digest": digest})
+    );
+    assert_eq!(w.installs_of("install-ap.sh"), [w.release_words(0)]);
+    assert!(
+        !w.calls.iter().any(|(p, _, _)| p == "flock"),
+        "{:?}",
+        w.calls
+    );
+    // It was tried out before the attempt began, and nothing of it is left.
+    assert!(w.at("state/release/ap").unwrap() < w.at("start_install").unwrap());
+    assert!(!w.t.join("state/release").exists());
+    // The copies still need room.
+    let mut w = W::new().train();
+    w.free = 1_000;
+    let (v, exit) = w.run();
+    refused(&w, &v, exit, "disk_low");
+    assert!(!w.t.join("state/release").exists());
+}
+
+// spec: specs/ap/deliver.md#R89
+#[test]
+fn r89_the_engine_and_the_corpus_program_come_from_the_release_of_the_same_commit() {
+    let mut w = W::engine_tree().train();
+    w.pg_corpus_present = true;
+    w.pg_corpus_mode = Some("install");
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        (v["target"].as_str(), v["to"].as_str()),
+        (Some(ENGINE), Some(etree().as_str()))
+    );
+    assert_eq!(w.installs_of("install-ont.sh"), [w.release_words(1)]);
+    assert_eq!(v["ont_pg_corpus"]["result"], "installed", "{v}");
+    let step = w
+        .calls
+        .iter()
+        .find(|(p, a, _)| p == "bash" && a[0] == "-c")
+        .unwrap();
+    let words = step.1.clone();
+    assert_eq!(words[11..], w.release_words(2)[3..]);
+    // The next call installs the pair from the same run.
+    w.settle();
+    let (v, exit) = w.run();
+    assert_eq!(
+        (end(&v), exit, v["target"].as_str()),
+        (("installed", ""), 0, Some(TARGET)),
+        "{v}"
+    );
+    assert_eq!(w.installs_of("install-ap.sh"), [w.release_words(0)]);
+    // The step itself, run: it copies the file and asks neither Git nor Cargo (the clone is no repository).
+    let (file, target) = (PathBuf::from(&words[11]), w.t.join("ont-bin/ont-pg-corpus"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"corpus\n").unwrap();
+    let ran = call_locked("bash", &words, &Value::Null).unwrap();
+    let said = String::from_utf8(ran.stdout).unwrap();
+    assert!(
+        ran.success && said.starts_with(&format!("OK {} ", sha(b"corpus\n"))),
+        "{said}"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"corpus\n");
+    // A file that is another than its digest says is taken back.
+    std::fs::write(&file, b"other\n").unwrap();
+    assert!(!call_locked("bash", &words, &Value::Null).unwrap().success);
+    assert_eq!(std::fs::read(&target).unwrap(), b"corpus\n");
+}
+
+// spec: specs/ap/deliver.md#R88
+#[test]
+fn r88_a_release_that_is_another_than_it_must_be_is_refused() {
+    type Case = (&'static str, &'static str, fn(&mut Hub));
+    let cases: [Case; 22] = [
+        ("another repository", "run", |h| {
+            h.run["repository"]["full_name"] = json!("x/r")
+        }),
+        ("a fork's run", "run", |h| {
+            h.run["head_repository"]["full_name"] = json!("x/r")
+        }),
+        ("another workflow", "run", |h| {
+            h.run["path"] = json!(".github/workflows/other.yml")
+        }),
+        ("a pull request's run", "run", |h| {
+            h.run["event"] = json!("pull_request")
+        }),
+        ("another branch", "run", |h| {
+            h.run["head_branch"] = json!("train/mg-2")
+        }),
+        ("another commit", "run", |h| h.run["head_sha"] = json!(c(1))),
+        ("another run's artifact", "artifact", |h| {
+            h.artifacts[0]["workflow_run"]["id"] = json!(7000)
+        }),
+        ("an artifact of another commit", "artifact", |h| {
+            h.artifacts[0]["workflow_run"]["head_sha"] = json!(c(1))
+        }),
+        ("an artifact of another branch", "artifact", |h| {
+            h.artifacts[0]["workflow_run"]["head_branch"] = json!("main")
+        }),
+        ("a fork's artifact", "artifact", |h| {
+            h.artifacts[0]["workflow_run"]["head_repository_id"] = json!(2)
+        }),
+        ("other bytes than GitHub states", "digest", |h| {
+            h.archive[40] ^= 1
+        }),
+        ("a path out of the directory", "archive", |h| {
+            h.files[0].0 = "../ap".into();
+            h.pack();
+        }),
+        ("a link", "archive", |h| {
+            h.files[0].1 = 0o120_777;
+            h.pack();
+        }),
+        ("a file nobody expects", "archive", |h| {
+            h.files.push(("extra".into(), 0o100_644, vec![]));
+            h.pack();
+        }),
+        ("a file twice", "archive", |h| {
+            h.files.push(h.files[0].clone());
+            h.pack();
+        }),
+        ("a file missing", "archive", |h| {
+            h.files.remove(2);
+            h.pack();
+        }),
+        ("a manifest of another commit", "manifest", |h| {
+            h.manifest(json!({"commit": c(1), "engine_tree": "e".repeat(40), "run_id": 7001}));
+        }),
+        ("a manifest of another engine", "manifest", |h| {
+            h.manifest(json!({"commit": c(2), "engine_tree": "d".repeat(40), "run_id": 7001}));
+        }),
+        ("a manifest of another run", "manifest", |h| {
+            h.manifest(json!({"commit": c(2), "engine_tree": "e".repeat(40), "run_id": 7000}));
+        }),
+        ("a file the manifest does not name", "manifest", |h| {
+            h.files[1].2 = b"ont 0.1.0 other\n".to_vec();
+            h.pack();
+        }),
+        ("an ap of another commit", "version", |h| {
+            h.file(0, &format!("ap 0.1.0 {}\n", c(1)))
+        }),
+        ("an engine of another tree", "version", |h| {
+            h.file(1, &format!("ont 0.1.0 {}\n", c(1)))
+        }),
+    ];
+    for (name, why, change) in cases {
+        let mut w = W::new().train();
+        change(w.hub.as_mut().unwrap());
+        let (v, exit) = w.run();
+        refused(&w, &v, exit, "release_differs");
+        assert_eq!(
+            (v["detail"]["why"].as_str(), &v["release"]),
+            (Some(why), &v["detail"]),
+            "{name}: {v}"
+        );
+        assert!(!w.t.join("state/release").exists(), "{name}");
+        assert!(!w.t.join("state/ap").exists(), "{name}");
+        // A tip whose own policy has the switch off is built here, whatever the host's policy still says.
+        w.settle();
+        w.tip_switch = false;
+        let (v, exit) = w.run();
+        assert_eq!((end(&v), exit), (("installed", ""), 0), "{name}: {v}");
+    }
+}
+
+// spec: specs/ap/deliver.md#R88
+#[test]
+fn r88_without_a_release_this_host_builds_and_the_record_says_why() {
+    type Case = (&'static str, fn(&mut W));
+    fn hub(w: &mut W) -> &mut Hub {
+        w.hub.as_mut().unwrap()
+    }
+    let cases: [Case; 17] = [
+        ("no_train_run", |w| {
+            w.merges[0]["mode"] = json!("up_to_date")
+        }),
+        ("no_train_run", |w| w.merges.clear()),
+        ("github_unreadable", |w| hub(w).down = true),
+        ("no_run", |w| hub(w).run = Value::Null),
+        ("run_not_completed", |w| {
+            hub(w).run["status"] = json!("in_progress")
+        }),
+        ("run_not_successful", |w| {
+            hub(w).run["conclusion"] = json!("failure")
+        }),
+        ("no_artifact", |w| hub(w).artifacts.clear()),
+        ("no_artifact", |w| {
+            hub(w).artifacts[0]["name"] = json!("logs")
+        }),
+        ("artifact_expired", |w| {
+            hub(w).artifacts[0]["expired"] = json!(true)
+        }),
+        ("artifact_too_large", |w| {
+            hub(w).artifacts[0]["size_in_bytes"] = json!(134_217_729)
+        }),
+        ("artifact_without_digest", |w| {
+            hub(w).artifacts[0]["digest"] = Value::Null
+        }),
+        ("download_failed", |w| hub(w).download_exit = 153),
+        ("archive_unreadable", |w| {
+            hub(w).archive = b"no archive".to_vec();
+            hub(w).artifacts[0]["digest"] = json!(format!("sha256:{}", sha(b"no archive")));
+        }),
+        ("not_written", |w| {
+            std::fs::create_dir_all(w.p("state")).unwrap();
+            std::fs::write(w.p("state/release"), "a file").unwrap();
+        }),
+        ("does_not_run", |w| hub(w).file(1, "crash\n")),
+        ("self_test_failed", |w| {
+            hub(w).file(0, &format!("ap 0.1.0 {}\nbroken\n", c(2)))
+        }),
+        ("self_test_failed", |w| hub(w).file(2, "corpus\nbroken\n")),
+    ];
+    for (why, change) in cases {
+        let mut w = W::new().train();
+        w.advance_on_pause = std::time::Duration::from_secs(5);
+        change(&mut w);
+        let (v, exit) = w.run();
+        assert_eq!((end(&v), exit), (("installed", ""), 0), "{why}: {v}");
+        assert_eq!(
+            (&v["release"]["source"], &v["release"]["why"]),
+            (&json!("build"), &json!(why)),
+            "{v}"
+        );
+        assert_eq!(
+            w.installs_of("install-ap.sh"),
+            [args(&["install", &c(2)])],
+            "{why}"
+        );
+        assert!(
+            w.at("flock").is_some(),
+            "{why}: a build asks for the build lock"
+        );
+        assert!(!w.t.join("state/release/ap").exists(), "{why}");
+    }
+    // Without the switch GitHub is not asked, and the record has no word of a release.
+    let mut w = W::new().train();
+    w.policy = None;
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert!(v.get("release").is_none() && w.gh_calls.is_empty(), "{v}");
+}
+
+/// A call that dies at any one of its programs leaves the pair at one commit or the other. The calls after it
+/// install the tip, still without a build, whatever the dead one left in the directory of the release.
+// spec: specs/ap/deliver.md#R89
+#[test]
+fn r89_a_call_killed_at_any_step_is_made_up_by_the_next_ones() {
+    let mut whole = W::new().train();
+    whole.run();
+    for n in 1..=whole.calls.len() {
+        let mut w = W::new().train();
+        w.kill_at = Some(n);
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run()));
+        assert!(died.is_err(), "program {n}");
+        w.kill_at = None;
+        w.settle();
+        let (left, outside) = (w.t.join("state/release"), w.t.join("outside"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(&outside, "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, left.join("ap")).unwrap();
+        let ended = (0..3).any(|_| {
+            let (v, _) = w.run();
+            w.settle();
+            matches!(v["end"].as_str(), Some("installed" | "current"))
+        });
+        assert!(
+            ended && w.file == Some(c(2)) && w.tree == Some(c(2)),
+            "program {n}: {:?}",
+            w.last()
+        );
+        assert!(
+            w.installs_of("install-ap.sh")
+                .iter()
+                .all(|a| *a == w.release_words(0)),
+            "program {n}"
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"kept", "program {n}");
+    }
 }

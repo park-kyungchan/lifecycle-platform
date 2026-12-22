@@ -7,7 +7,8 @@ Enforces:
   (explicitly rejecting `${{` / `}}` across the ENTIRE raw script BEFORE comment stripping,
   command/process substitution, redirections, chaining) + one `./check` invocation.
 - Closed exception set:
-  - Exempt infrastructure jobs: `{"scope", "engine-tree", "rust"}` (sentinel still forbidden globally).
+  - Exempt infrastructure jobs: `{"scope", "engine-tree", "release", "rust"}` (sentinel still forbidden globally);
+    `release` runs no test, and `ci/test_ci_lists.py` runs its build step.
   - Transitional `"Ontology Gates 1-3 (fail-closed)"`: `<= 1` in `python` job ONLY, no `if:`,
     no `continue-on-error`, requires `set -euo pipefail`, forbids `set +e`/`+u`/`+o pipefail`,
     forbids failure masking (`|| true`, `; true`, `|| :`, `exit 0`), and invokes the exact
@@ -40,7 +41,7 @@ REPO = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO / ".github" / "workflows" / "rust.yml"
 CHECK_SCRIPT = REPO / "check"
 
-EXEMPT_INFRA_JOBS = frozenset({"scope", "engine-tree", "rust"})
+EXEMPT_INFRA_JOBS = frozenset({"scope", "engine-tree", "release", "rust"})
 PG_SENTINEL_JOBS = frozenset({"python-pg", "engine-pg"})
 ALLOWED_SETUP_STEP_NAMES = frozenset({
     "Verify the pinned commit",

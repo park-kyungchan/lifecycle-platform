@@ -5,6 +5,8 @@
 # R67): `install <commit>` builds engine/ of that commit of the repository
 # around it, named by the Git tree id of engine/. It fetches nothing and makes
 # no ancestor test: the review that accepted the commit accepted its engine.
+# `install <commit> --file <path> <sha256>` takes a binary that delivery verified
+# (specs/ap/deliver.md R89) and builds nothing; every later step is the same.
 set -euo pipefail
 
 # Never let the caller redirect git away from the checkout named by -C.
@@ -213,8 +215,12 @@ make_build_dir() {
 }
 
 do_install() {
-  local commit=${1:-}
+  # $1 = commit; $2 and $3 = a file that delivery verified and its sha256, or empty: then engine/ is built.
+  local commit=${1:-} file=${2:-} file_sha=${3:-}
   [[ $commit =~ ^[0-9a-f]{40}$ ]] || refuse "commit must be 40 lowercase hex"
+  if [ -n "$file$file_sha" ]; then
+    [ -f "$file" ] && [ ! -L "$file" ] && [[ $file_sha =~ ^[0-9a-f]{64}$ ]] || refuse "invalid_file: $file"
+  fi
   [ -n "$REPO_ROOT" ] || refuse "git_unavailable: the repository around the script has no top level"
   local commit_type
   commit_type=$(printf '%s\n' "$commit" | git -C "$REPO_ROOT" cat-file --batch-check='%(objecttype)' 2>/dev/null) \
@@ -229,7 +235,9 @@ do_install() {
   [[ $tree =~ ^[0-9a-f]{40}$ ]] || refuse "git_unavailable: engine lookup failed"
   if [ "$DRY_RUN" = "1" ]; then
     printf 'dry-run: engine/ of %s is the tree %s; no fetch and no ancestor check\n' "$commit" "$tree"
-    if [ -n "${ONT_INSTALL_PREBUILT:-}" ]; then
+    if [ -n "$file" ]; then
+      printf 'dry-run: use the file %s when its sha256 is %s (build skipped)\n' "$file" "$file_sha"
+    elif [ -n "${ONT_INSTALL_PREBUILT:-}" ]; then
       printf 'dry-run: create %s with mode 0700 when absent, take %s with flock -n, remove its other entries and make a new 0700 directory in it\n' "$BUILD_BASE" "$BUILD_BASE/.lock"
       printf 'dry-run: use prebuilt binary %s (build skipped)\n' "$ONT_INSTALL_PREBUILT"
     else
@@ -255,6 +263,10 @@ do_install() {
   if [ -n "${ONT_INSTALL_PREBUILT:-}" ]; then
     [ -f "$ONT_INSTALL_PREBUILT" ] || refuse "prebuilt binary not found: $ONT_INSTALL_PREBUILT"
     built=$ONT_INSTALL_PREBUILT
+  elif [ -n "$file" ]; then
+    built=$tmp/ont
+    install -m 0755 -- "$file" "$built"
+    [ "$(sha256_of "$built")" = "$file_sha" ] || refuse "file_digest_differs: $file"
   else
     local avail_gib
     avail_gib=$(df -BG --output=avail "$tmp" | tail -n 1 | tr -dc '0-9')
@@ -365,8 +377,8 @@ prune_previous() {
 
 case ${1:-} in
   install)
-    [ $# -eq 2 ] || refuse "usage: install <commit>"
-    do_install "$2"
+    [ $# -eq 2 ] || { [ $# -eq 5 ] && [ "$3" = --file ]; } || refuse "usage: install <commit> [--file <path> <sha256>]"
+    do_install "$2" "${4:-}" "${5:-}"
     ;;
   check)
     [ $# -eq 1 ] || refuse "usage: check"
@@ -377,7 +389,7 @@ case ${1:-} in
     do_rollback
     ;;
   *)
-    printf 'usage: %s (install <commit>|check|rollback) [--dry-run]\n' "$SCRIPT_PATH" >&2
+    printf 'usage: %s (install <commit> [--file <path> <sha256>]|check|rollback) [--dry-run]\n' "$SCRIPT_PATH" >&2
     exit 2
     ;;
 esac

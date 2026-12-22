@@ -1,15 +1,15 @@
 {
-  "reason": "The engine holds the complete refusals of pull request 954, which landed after the first record was taken.",
+  "reason": "Delivery takes the release that a train's run built and checks it (crates/ap/src/deliver/release.rs), beside the build it falls back to.",
   "source": {
-    "crates/ap": 92075,
+    "crates/ap": 92558,
     "engine": 55063,
     "ci": 4015,
     "scripts": 25751
   },
   "tests": {
-    "crates/ap": 160619,
-    "engine": 67089,
-    "ci": 36837,
-    "scripts": 7613
+    "crates/ap": 161177,
+    "engine": 67125,
+    "ci": 36921,
+    "scripts": 7666
   }
 }

@@ -1,6 +1,7 @@
 """Tests of ci/test-shards.json, ci/job-inputs.json, the workflows rust.yml and cache.yml, and ./check test --shard."""
 import ast
 import fnmatch
+import hashlib
 import json
 import os
 import posixpath
@@ -61,8 +62,8 @@ def gha_format(template, *args):
 def gha_eval(expr, ctx):
     """Evaluate the small subset of GitHub Actions expressions the workflow uses (no PyYAML, no network).
 
-    Supports `&&`, `||`, `==`, `!=`, parentheses, quoted strings, `true`/`false`/`null`, `always()`, `format()`
-    and dotted contexts looked up in `ctx` (a missing one is null).
+    Supports `&&`, `||`, `==`, `!=`, parentheses, quoted strings, `true`/`false`/`null`, `always()`, `format()`,
+    `startsWith()` and dotted contexts looked up in `ctx` (a missing one is null).
     """
     expr = expr.strip()
     if expr.startswith("${{") and expr.endswith("}}"):
@@ -71,7 +72,7 @@ def gha_eval(expr, ctx):
     for i in range(0, len(parts), 2):
         s = parts[i]
         s = s.replace("||", " or ").replace("&&", " and ")
-        s = s.replace("always()", "True").replace("format(", "_format(")
+        s = s.replace("always()", "True").replace("format(", "_format(").replace("startsWith(", "_starts(")
         s = re.sub(r"\btrue\b", "True", s)
         s = re.sub(r"\bfalse\b", "False", s)
         s = re.sub(r"\bnull\b", "_NULL", s)
@@ -81,7 +82,7 @@ def gha_eval(expr, ctx):
     return eval(
         "".join(parts),
         {"__builtins__": {}},
-        {"_format": gha_format, "_NULL": null, "_ctx": lambda key: ctx.get(key, null)},
+        {"_format": gha_format, "_starts": str.startswith, "_NULL": null, "_ctx": lambda key: ctx.get(key, null)},
     )
 
 
@@ -251,7 +252,7 @@ class CiShardListsTest(unittest.TestCase):
         self.assertIn("shared-key: test-${{ matrix.shard }}", test_job)
         self.assertIn("run: ./check test --shard ${{ matrix.shard }}", test_job)
         rust_job = "\n".join(jobs["rust"])
-        self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg]", rust_job)
+        self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg, release]", rust_job)
         self.assertIn("TEST_RESULT: ${{ needs.test.result }}", rust_job)
         self.assertIn('expect test "$TEST_RESULT" "$rust_result"', rust_job)
         self.assertIn("PYTHON_PG_RESULT: ${{ needs.python-pg.result }}", rust_job)
@@ -1147,7 +1148,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
         self.assertFalse(any(line.startswith("    if: ") for line in self.jobs["scope"]))
         self.assertEqual(job_if(self.jobs["rust"]), "always()")
         for name, lines in self.jobs.items():
-            if name in ("scope", "rust"):
+            if name in ("scope", "rust", "release"):
                 continue
             with self.subTest(job=name):
                 self.assertTrue(any("needs:" in line and "scope" in line for line in lines))
@@ -1157,18 +1158,21 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
     def test_r5_aggregate_requires_exact_scope_results(self):
         rust = self.jobs["rust"]
         self.assertIn("    name: rust", rust)
-        self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg]", rust)
+        self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg, release]", rust)
         self.assertEqual([s[0] for s in job_steps(rust)], ["      - name: Require the results decided by scope"])
         self.assertIn("          COMMIT: ${{ needs.scope.outputs.commit }}", rust)
         script = step_script(rust, "Require the results decided by scope")
-        jobs = ("SCOPE", "ENGINE_TREE", "PYTHON", "PYTHON_PG", "LINT", "TEST", "ENGINE", "ENGINE_PG")
+        jobs = ("SCOPE", "ENGINE_TREE", "PYTHON", "PYTHON_PG", "LINT", "TEST", "ENGINE", "ENGINE_PG", "RELEASE")
+        light = ("success", "skipped", "skipped", "skipped", "success", "skipped", "skipped", "skipped")
+        plain = ("success", "success", "success", "success", "success", "success", "skipped", "skipped")
+        full = ("success",) * 8
         scenarios = [
-            ("false", "false", ("success", "skipped", "skipped", "skipped", "success", "skipped", "skipped", "skipped")),
-            ("true", "false", ("success", "success", "success", "success", "success", "success", "skipped", "skipped")),
-            ("true", "true", ("success",) * 8),
+            (*flags, train, (*results, release))
+            for train, release in (("false", "skipped"), ("true", "success"))
+            for flags, results in ((("false", "false"), light), (("true", "false"), plain), (("true", "true"), full))
         ]
-        for run_rust, engine_changed, results in scenarios:
-            env = dict(os.environ, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed, COMMIT="3" * 40)
+        for run_rust, engine_changed, train, results in scenarios:
+            env = dict(os.environ, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed, TRAIN=train, COMMIT="3" * 40)
             env.update({job + "_RESULT": result for job, result in zip(jobs, results)})
 
             def run(overrides):
@@ -1177,9 +1181,9 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
             self.assertEqual(run({}).returncode, 0)
             for job, expected in zip(jobs, results):
                 for wrong in {"success", "skipped", "failure", "cancelled", ""} - {expected}:
-                    with self.subTest(run_rust=run_rust, engine_changed=engine_changed, job=job, result=wrong):
+                    with self.subTest(run_rust=run_rust, engine_changed=engine_changed, train=train, job=job, result=wrong):
                         self.assertNotEqual(run({job + "_RESULT": wrong}).returncode, 0)
-            for missing in ({"RUN_RUST": ""}, {"ENGINE_CHANGED": ""}, {"COMMIT": ""}, {"COMMIT": "3" * 39}, {"COMMIT": "G" * 40}):
+            for missing in ({"RUN_RUST": ""}, {"ENGINE_CHANGED": ""}, {"TRAIN": ""}, {"COMMIT": ""}, {"COMMIT": "3" * 39}, {"COMMIT": "G" * 40}):
                 self.assertNotEqual(run(missing).returncode, 0, missing)
 
 
@@ -1267,7 +1271,7 @@ class WorkflowRunTest(unittest.TestCase):
                         ctx = dict(ctx_for(event, draft=False), **{"needs.scope.outputs.commit": pin})
                         self.assertEqual(gha_eval(ref, ctx), pin, event)
                     self.assertEqual(steps[i + 1][0], "      - name: Verify the pinned commit")
-        self.assertEqual(checkouts, 8)
+        self.assertEqual(checkouts, 9)
 
     # spec: specs/ap/ci.md#R10
     def test_scope_outputs_the_commit_it_checked_out_for_every_event_and_later_jobs_fail_on_another(self):
@@ -1313,7 +1317,7 @@ class WorkflowRunTest(unittest.TestCase):
                     r = run_verify(bad)
                     self.assertNotEqual(r.returncode, 0)
                     self.assertIn("commit_differs", r.stderr)
-        for name in ("engine-tree", "python", "python-pg", "lint", "test", "engine", "engine-pg"):
+        for name in ("engine-tree", "python", "python-pg", "lint", "test", "engine", "engine-pg", "release"):
             self.assertEqual(step_script(self.jobs[name], "Verify the pinned commit"), verify, name)
 
     # spec: specs/ap/ci.md#R10
@@ -1341,6 +1345,82 @@ class WorkflowRunTest(unittest.TestCase):
         for needle in ("github.event.before", ".base.sha", "check-runs", "git fetch", "GITHUB_STEP_SUMMARY", "outputs.skip"):
             self.assertNotIn(needle, self.text)
         self.assertEqual(self.text.count("gh api"), 1)  # the conflict check of a pull request
+
+    # spec: specs/ap/ci.md#R17
+    def test_only_a_train_builds_a_release_and_from_no_cache(self):
+        release = self.jobs["release"]
+        train = "refs/heads/train/act-rq-1"
+        aggregate = next(ln for ln in self.jobs["rust"] if ln.startswith("          TRAIN: ")).split(": ", 1)[1]
+        for event, ref, expected in (
+            ("push", train, True),
+            ("push", "refs/heads/main", False),  # cache.yml calls this workflow there
+            ("push", "refs/heads/not/train/x", False),
+            ("pull_request", train, False),
+            ("workflow_dispatch", train, False),
+            ("schedule", "refs/heads/main", False),
+        ):
+            for expression in (job_if(release), aggregate):
+                self.assertIs(gha_eval(expression, ctx_for(event, ref=ref)), expected, (event, ref))
+        text = "\n".join(release)
+        self.assertNotIn("cache", text.replace("no cache", "").lower())
+        self.assertIn("    runs-on: ubuntu-24.04", release)
+        uses = [ln.split("uses: ")[1].split("@")[0] for ln in release if "uses: " in ln]
+        self.assertEqual(uses, ["actions/checkout", "actions/upload-artifact"])
+        self.assertIn("          compression-level: 0", release)
+        self.assertIn("          name: release", release)
+
+    # spec: specs/ap/ci.md#R17
+    def test_the_release_holds_the_binaries_of_the_commit_and_a_manifest_that_names_them(self):
+        script = step_script(self.jobs["release"], "Build the release")
+        with tempfile.TemporaryDirectory(prefix="release.") as td:
+            root = Path(td)
+            repo, bin_dir, temp = root / "repo", root / "bin", root / "temp"
+            for d in (repo / "engine", bin_dir, temp):
+                d.mkdir(parents=True)
+            # A build writes a program that names what the step told it; the build of ap needs the engine before it.
+            (bin_dir / "cargo").write_text(
+                "#!/bin/sh\nset -eu\necho \"$(basename \"$PWD\"): $*\" >> \"$LOG\"\nmkdir -p \"$CARGO_TARGET_DIR/release\"\n"
+                "for name; do :; done\nid=${ONT_TREE_ID:-}\n"
+                'if [ "$name" = ap ]; then "$ONT_BIN" --version > /dev/null; id=${WRONG:-$(git rev-parse HEAD)}; fi\n'
+                'printf \'#!/bin/sh\\necho "%s 0.1.0 %s"\\n\' "$name" "$id" > "$CARGO_TARGET_DIR/release/$name"\n'
+                'chmod +x "$CARGO_TARGET_DIR/release/$name"\n',
+                encoding="utf-8",
+            )
+            (bin_dir / "rustc").write_text("#!/bin/sh\necho 'rustc 1.0.0'\n", encoding="utf-8")
+            for tool in ("cargo", "rustc"):
+                (bin_dir / tool).chmod(0o755)
+            env = {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null", "RUNNER_TEMP": str(temp), "GITHUB_RUN_ID": "7001", "LOG": str(root / "log"),
+            }
+
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e", *args], cwd=repo, env=env,
+                                      check=True, capture_output=True, text=True).stdout.strip()
+
+            git("init", "-q")
+            (repo / "engine" / "a").write_text("1\n")
+            git("add", ".")
+            git("commit", "-qm", "one")
+            r = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((root / "log").read_text().splitlines(), [
+                "engine: build --locked --release -p ont",
+                "engine: build --locked --release -p ont-pg --bin ont-pg-corpus",
+                "repo: build --locked --release -p ap",
+            ])
+            names = ("ap", "ont", "ont-pg-corpus")
+            self.assertEqual(sorted(p.name for p in (temp / "release").iterdir()), sorted((*names, "manifest.json")))
+            digests = {n: hashlib.sha256((temp / "release" / n).read_bytes()).hexdigest() for n in names}
+            self.assertEqual(json.loads((temp / "release" / "manifest.json").read_text()), {
+                "schema": 1, "commit": git("rev-parse", "HEAD"), "engine_tree": git("rev-parse", "HEAD:engine"),
+                "toolchain": "rustc 1.0.0", "run_id": 7001, "files": digests,
+            })
+            # A binary that names another commit ends the job.
+            shutil.rmtree(temp / "release")
+            r = subprocess.run(["bash", "-c", script], cwd=repo, env=dict(env, WRONG="0" * 40), capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("release_version_differs", r.stderr)
 
     # spec: specs/ap/ci.md#R11
     def test_permissions_are_read_only_and_no_secret_or_variable_reaches_any_step(self):

@@ -95,6 +95,42 @@ ONT_INSTALL_TEST=1 ONT_INSTALL_BIN_DIR="$BIN1" ONT_INSTALL_STATE_DIR="$STATE1" \
 ONT_INSTALL_TEST=1 ONT_INSTALL_BIN_DIR="$BIN1" ONT_INSTALL_STATE_DIR="$STATE1" \
   "$INSTALL" check >/dev/null || fail "check failed after rollback"
 
+# spec: specs/ont/cli.md#R1
+# A verified file instead of a build: the same steps, and no cargo (a build would find none that works).
+mkdir "$TMP/no-cargo"
+printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$TMP/cargo-was-called" >"$TMP/no-cargo/cargo"
+chmod +x "$TMP/no-cargo/cargo"
+install_file() {
+  env PATH="$TMP/no-cargo:$PATH" ONT_INSTALL_TEST=1 ONT_INSTALL_BIN_DIR="$BIN1" ONT_INSTALL_STATE_DIR="$STATE1" \
+    ONT_INSTALL_TEST_TRUST="$TMP" "$INSTALL" install "$COMMIT" --file "$@"
+}
+refuse_file() {
+  want=$1
+  shift
+  set +e
+  install_file "$@" >"$TMP/file.err" 2>&1
+  code=$?
+  set -e
+  [ "$code" -eq 2 ] || fail "$want exited $code, want 2"
+  grep -q "$want" "$TMP/file.err" || fail "no $want: $(cat "$TMP/file.err")"
+  [ "$(sha256sum "$BIN1/ont" | awk '{print $1}')" = "$SHA_V1" ] || fail "$want changed the installed binary"
+}
+ln -s "$TMP/ont-v2" "$TMP/ont-link"
+refuse_file file_digest_differs "$TMP/ont-v2" "$SHA_V1"
+refuse_file invalid_file "$TMP/ont-link" "$SHA_V2"
+refuse_file invalid_file "$TMP/ont-v2" short
+refuse_file 'usage: install' "$TMP/ont-v2"
+install_file "$TMP/ont-v2" "$SHA_V2" --dry-run >/dev/null || fail "dry-run of a file failed"
+[ "$(sha256sum "$BIN1/ont" | awk '{print $1}')" = "$SHA_V1" ] || fail "dry-run of a file changed the installed binary"
+install_file "$TMP/ont-v2" "$SHA_V2" >/dev/null || fail "the install of a file failed"
+[ "$(sha256sum "$BIN1/ont" | awk '{print $1}')" = "$SHA_V2" ] || fail "the file was not installed"
+[ ! -e "$TMP/cargo-was-called" ] || fail "the install of a file called cargo"
+ONT_INSTALL_TEST=1 ONT_INSTALL_BIN_DIR="$BIN1" ONT_INSTALL_STATE_DIR="$STATE1" \
+  "$INSTALL" check >/dev/null || fail "check failed after the install of a file"
+ONT_INSTALL_TEST=1 ONT_INSTALL_BIN_DIR="$BIN1" ONT_INSTALL_STATE_DIR="$STATE1" \
+  "$INSTALL" rollback >/dev/null || fail "rollback of the install of a file failed"
+[ "$(sha256sum "$BIN1/ont" | awk '{print $1}')" = "$SHA_V1" ] || fail "rollback did not restore the binary before the file"
+
 # spec: specs/ont/cli.md#R10
 # Refusals.
 set +e
