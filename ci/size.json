@@ -1,7 +1,7 @@
 {
-  "reason": "The engine holds the complete refusals of pull request 954, which landed after the first record was taken.",
+  "reason": "Two changes landed after the first record: the complete refusals of the engine (954) and the order of the check hosts in ap (966).",
   "source": {
-    "crates/ap": 92075,
+    "crates/ap": 92378,
     "engine": 55063,
     "ci": 4015,
     "scripts": 25751
