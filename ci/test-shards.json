@@ -4,6 +4,7 @@
     "version",
     "host",
     "help",
+    "evolve",
     "unit_scan",
     "roles",
     "policy_check",

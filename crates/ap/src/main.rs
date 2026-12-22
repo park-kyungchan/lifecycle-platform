@@ -6,7 +6,7 @@ use serde::Serialize;
 const HELP: &str = "Usage: ap <verb> [< request.json]\n";
 /// Every verb the dispatch below knows: the verb, its request form, the heading of the section of
 /// `crates/ap/README.md` that documents it. `ap --help` prints one line of this table per verb.
-const VERBS: [(&str, &str, &str); 19] = [
+const VERBS: [(&str, &str, &str); 20] = [
     ("version", "version | --version", "The older verbs"),
     ("run", "run < request.json", "One stage"),
     ("gate", "gate < request.json", "The gate"),
@@ -70,6 +70,11 @@ const VERBS: [(&str, &str, &str); 19] = [
         "Measures",
     ),
     (
+        "evolve",
+        "evolve --target <path> --goal <reduce_cost|improve_accuracy|reduce_latency> --suite <runner_path> [--candidate <path>] [--max-iterations <1..5>] [--record] [--store <path>]",
+        "Evolve",
+    ),
+    (
         "merge",
         "merge request|run|status|withdraw|approve",
         "The merge train",
@@ -88,6 +93,7 @@ const WORK_HELP: &str = "Usage: ap work [--store <path>]\nOne dispatch pass: sta
 const POLICY_HELP: &str = "Usage: ap policy check [<file>]\nRuns the policy file (the given one, else AP_POLICY_FILE, else /etc/agent-platform/policy.json) through every reader ap has of it and prints {\"status\":\"ok\",...} or the first refusal with its reader; it writes nothing.\n";
 const WATCH_HELP: &str = "Usage: ap watch [--read-settings | --feed-quota | --record-login --totp-file <path> [--replace]]\nOne pass of the detectors delivery, login, services, host, records, accounts, checks, runtimes and drift: opens, sees again, reopens and closes the findings of the store whose detector is watch:<name>, and prints one JSON answer. With --read-settings it runs github/apply --check under settings.lock and writes settings.json. With --feed-quota it reads live and observed account quota under quota.lock and updates credit_pool rows (quota-agy, quota-codex, quota-claude) in one ont action batch. With --record-login it records the login reading the detector login compares with (login.json) and prints it.\n";
 const CHECK_HELP: &str = "Usage: ap check <dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [-- <command> [<arg>...]]\nRuns a repository's check (default ./check; a given command without a shell) for the worktree <dir>: on the local PC when the policy file names it in hosts.pc and it answers, is not busy and has at least hosts.pc.min_available_mb (default 2048) MB available (the smaller of its Linux's MemAvailable and Windows' free memory). A PC that answers and cannot take the call yet is waited for within hosts.pc.slot_wait_seconds (default 180); then hosts.cloud is asked. When no worker takes the call under a policy with hosts.pc and without --here, a whole check (./check, ./check --jobs <N>, ./check all, or ./check test without --shard) is not run on this host (host not_run, exit 75); any other command runs in <dir> on this host at the lowest CPU priority and giving way to a delivery. --here runs it on this host at once. The output streams back, the exit status is the command's (124 at the timeout, 1 to 14400 seconds, default 2700; 75 when not run because no worker took a whole check or --no-wait met a busy lock), and one record line is appended to AP_CHECKS_LOG (default /var/lib/agent-platform/checks.jsonl), with what the probe read of the PC, the lowest MemAvailable of its Linux while the command ran there and the seconds a command run here waited for the host's build lock. Inside a stage with limits (AP_DOOR) every call asks the stage's door: a verifier's whole check needs --reason <text> (1 to 500 bytes, one line), else the door refuses it reason_required (exit 2, nothing runs).\n";
+const EVOLVE_HELP: &str = "Usage: ap evolve --target <path> --goal <reduce_cost|improve_accuracy|reduce_latency> --suite <runner_path> [--candidate <path>] [--max-iterations <1..5>] [--record] [--store <path>]\nEvaluates baseline vs candidate against a deterministic evaluation suite under a strict 1..=5 iteration cap, emitting a structured JSON Proposal (accept or reject) and optionally recording an eval_run via record_eval_run.\n";
 const MERGE_HELP: &str = "Usage: ap merge request < request.json\n       ap merge run [--once]\n       ap merge status [--text]\n       ap merge withdraw < request.json\n       ap merge approve < request.json\nQueues, serves, inspects, withdraws and approves merge-train attempts on declared trunks without bypass or force push (specs/ap/merge.md).\n";
 const BUILD_REVISION: &str = match option_env!("AP_BUILD_REVISION") {
     Some(value) => value,
@@ -298,6 +304,15 @@ fn main() -> ExitCode {
             };
         }
         return ap::deliver::cli(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "evolve") {
+        if args.len() == 2 && args[1] == "--help" {
+            return match io::stdout().lock().write_all(EVOLVE_HELP.as_bytes()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => fail("io_error", "stdout", 4),
+            };
+        }
+        return ap::evolve::cli(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "merge") {
         if args.len() == 2 && args[1] == "--help" {

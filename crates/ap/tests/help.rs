@@ -142,7 +142,6 @@ fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
         &["doctor"][..],
         &["render"][..],
         &["orchestrate", "status"][..],
-        &["evolve"][..],
         &["wave", "plan"][..],
         &["program", "status"][..],
         &["lead", "start"][..],
