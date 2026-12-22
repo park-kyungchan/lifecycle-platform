@@ -12,6 +12,7 @@ This host adds these rules:
 - Touch only panes, tabs and sessions that you made, unless the user asks for another one. Reading a pane gives no right to type into it, and a session that is teaching is never typed into or closed. Find your target by the id from a JSON answer, not by its title or position.
 - Give every worker its own tab in its own worktree, not a pane beside yours: `herdr tab create --cwd <worktree> --label <name> --no-focus`.
 - Start an interactive Antigravity session with `ag-a` in that tab (`herdr pane run <pane> "ag-a -i '<instruction>'"`), never with plain `agy` or `herdr agent start --kind agy`: without the wrapper it stops at every permission prompt where nobody sees it.
+- A CLI that starts in a directory it does not know first asks whether to trust it, and waits. For a directory that you made for the worker, read the pane and answer with `herdr pane send-keys <pane> Enter`; the user should not have to.
 - `idle` and `done` do not mean finished. Antigravity shows `idle` while work goes on in the background. Judge by the files, the commits and the target, and read the state before you send a prompt a second time.
 - A login, a payment or an approval that a pane asks for goes to the user.
 - Never stop the Herdr server or its main process: every session on this host lives in it.
