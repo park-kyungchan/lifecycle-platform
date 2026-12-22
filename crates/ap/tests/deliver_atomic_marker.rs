@@ -145,6 +145,7 @@ struct Mock {
     close_fails: bool,
     timer_mode: bool,
     invocation: Option<String>,
+    base_deploy_units: Vec<(String, String)>,
     deploy_units: Vec<(String, String)>,
     systemctl_fails: Vec<String>,
     systemctl_disabled: Vec<String>,
@@ -190,6 +191,7 @@ impl Mock {
             close_fails: false,
             timer_mode: false,
             invocation: None,
+            base_deploy_units: vec![],
             deploy_units: vec![],
             systemctl_fails: vec![],
             systemctl_disabled: vec![],
@@ -361,12 +363,19 @@ impl System for Mock {
                     }
                     ["ls-tree", _, "--", "deploy/roles.json"] => Self::text(true, ""),
                     ["ls-tree", commit, "deploy/"] => {
-                        if *commit == c(1) && !self.deploy_units.is_empty() {
+                        let list = if *commit == c(0) {
+                            &self.base_deploy_units
+                        } else if *commit == c(1) {
+                            &self.deploy_units
+                        } else {
+                            &[][..]
+                        };
+                        if !list.is_empty() {
+                            let blob_id = if *commit == c(0) { 0xabdu32 } else { 0xabcu32 };
                             let mut out = String::new();
-                            for (name, _) in &self.deploy_units {
+                            for (name, _) in list {
                                 out.push_str(&format!(
-                                    "100644 blob {:040x}\tdeploy/{name}\n",
-                                    0xabcu32
+                                    "100644 blob {blob_id:040x}\tdeploy/{name}\n"
                                 ));
                             }
                             Self::text(true, &out)
@@ -374,15 +383,29 @@ impl System for Mock {
                             Self::text(true, "")
                         }
                     }
+                    ["ls-tree", commit, path] if path.starts_with("deploy/") => {
+                        let name = path.strip_prefix("deploy/").unwrap();
+                        if *commit == c(0) && self.base_deploy_units.iter().any(|(n, _)| n == name)
+                        {
+                            Self::text(true, &format!("100644 blob {:040x}\t{path}\n", 0xabdu32))
+                        } else {
+                            Self::text(true, "")
+                        }
+                    }
                     ["ls-tree", _, "--", ..] => Self::text(true, ""),
                     ["show", spec] => {
                         if let Some((commit, path)) = spec.split_once(':') {
-                            if let Some(name) = path.strip_prefix("deploy/")
-                                && commit == c(1)
-                                && let Some((_, body)) =
-                                    self.deploy_units.iter().find(|(n, _)| n == name)
-                            {
-                                return Self::text(true, body);
+                            if let Some(name) = path.strip_prefix("deploy/") {
+                                let list = if commit == c(0) {
+                                    &self.base_deploy_units
+                                } else if commit == c(1) {
+                                    &self.deploy_units
+                                } else {
+                                    &[][..]
+                                };
+                                if let Some((_, body)) = list.iter().find(|(n, _)| n == name) {
+                                    return Self::text(true, body);
+                                }
                             }
                             match path {
                                 "content/SHA256SUMS" => {
@@ -397,6 +420,16 @@ impl System for Mock {
                             }
                         } else {
                             Self::text(false, "")
+                        }
+                    }
+                    ["rev-list", "--first-parent", base, "--", path] => {
+                        if *base == c(0)
+                            && let Some(name) = path.strip_prefix("deploy/")
+                            && self.base_deploy_units.iter().any(|(n, _)| n == name)
+                        {
+                            Self::text(true, &format!("{}\n", c(0)))
+                        } else {
+                            Self::text(true, "")
                         }
                     }
                     ["rev-list", "--first-parent", "--parents", _range] => Self::text(
@@ -1714,6 +1747,86 @@ fn r2_2_pg_ddl_activate_failure_preserves_units_failed_across_second_run() {
     assert!(
         matches!(class, DeliverClass::Success { .. }),
         "classify_deliver must report Success after clean recovery, got {class:?}"
+    );
+
+    // 4. Existing operator-disabled timer whose file changes at T: `units()` records
+    //    `enabled: false` without failing the unit step (R50, R51). When run 1 hits a store
+    //    failure and run 2 of the same invocation repairs DDL cleanly, `last.json` must hold run 2
+    //    and `classify_deliver` must report Success.
+    let mut m = Mock::new("r2-pg-ddl-existing-disabled-timer");
+    m.timer_mode = true;
+    m.invocation = Some("inv-pg-units-4".into());
+    let old_timer = "[Timer]\nOnCalendar=daily\n";
+    let new_timer = "[Timer]\nOnCalendar=hourly\n";
+    m.base_deploy_units = vec![("existing.timer".into(), old_timer.into())];
+    m.deploy_units = vec![("existing.timer".into(), new_timer.into())];
+    fs::write(m.t.join("units/existing.timer"), old_timer).unwrap();
+    m.systemctl_disabled = vec!["existing.timer".into()];
+    m.on_ap_hook = Some(Box::new(|t| {
+        fs::write(t.join("ont-state/ont/v2/backend.json"), "{corrupt").unwrap();
+    }));
+    let (v1, exit1) = m.run();
+    assert_eq!(exit1, 2, "{v1}");
+    assert_eq!(v1["end"], "refused", "{v1}");
+    assert_eq!(v1["outcome"], "installed", "{v1}");
+    assert_eq!(v1["code"], "pg_ddl_failed", "{v1}");
+    assert!(v1["detail"].get("units_code").is_none(), "{v1}");
+    assert_eq!(v1["units"][0]["result"], "written", "{v1}");
+    assert_eq!(v1["units"][0]["enabled"], false, "{v1}");
+    assert_eq!(m.closes[0]["parameters"]["code"], "pg_ddl_failed");
+    assert_eq!(m.read_last().unwrap(), v1);
+
+    fs::remove_file(m.t.join("ont-state/ont/v2/backend.json")).unwrap();
+    m.on_ap_hook = None;
+    let (v2, exit2) = m.run();
+    assert_eq!(exit2, 0, "{v2}");
+    assert!(
+        matches!(v2["end"].as_str(), Some("current" | "ddl_activated")),
+        "{v2}"
+    );
+    assert_eq!(
+        m.read_last().unwrap(),
+        v2,
+        "an existing operator-disabled timer must not pin run 1 over clean run 2"
+    );
+    let class = classify_deliver(Some(0), &m.read_last_bytes().unwrap());
+    assert!(
+        matches!(class, DeliverClass::Success { .. }),
+        "classify_deliver must report Success after clean recovery, got {class:?}"
+    );
+
+    // 5. Same existing operator-disabled timer changed in a clean run 1 (`installed`, `code: null`)
+    //    followed by a failing run 2 on a newer tip T2 (`refused:not_accepted`, exit 2): run 2's
+    //    refusal must overwrite `last.json` rather than staying hidden behind run 1.
+    let mut m = Mock::new("r2-existing-disabled-timer-then-run2-refused");
+    m.timer_mode = true;
+    m.invocation = Some("inv-pg-units-5".into());
+    m.base_deploy_units = vec![("existing.timer".into(), old_timer.into())];
+    m.deploy_units = vec![("existing.timer".into(), new_timer.into())];
+    fs::write(m.t.join("units/existing.timer"), old_timer).unwrap();
+    m.systemctl_disabled = vec!["existing.timer".into()];
+    let (v1, exit1) = m.run();
+    assert_eq!(exit1, 0, "{v1}");
+    assert_eq!(v1["end"], "installed", "{v1}");
+    assert!(v1["code"].is_null(), "{v1}");
+    assert_eq!(v1["units"][0]["result"], "written", "{v1}");
+    assert_eq!(v1["units"][0]["enabled"], false, "{v1}");
+    assert_eq!(m.read_last().unwrap(), v1);
+
+    m.tip_num = 2;
+    let (v2, exit2) = m.run();
+    assert_eq!(exit2, 2, "{v2}");
+    assert_eq!(v2["end"], "refused", "{v2}");
+    assert_eq!(v2["code"], "not_accepted", "{v2}");
+    assert_eq!(
+        m.read_last().unwrap(),
+        v2,
+        "run 2 refusal must overwrite run 1 when run 1 only changed an operator-disabled timer"
+    );
+    let class = classify_deliver(None, &m.read_last_bytes().unwrap());
+    assert!(
+        matches!(class, DeliverClass::Terminal(_)),
+        "classify_deliver must see run 2 refusal, got {class:?}"
     );
 }
 

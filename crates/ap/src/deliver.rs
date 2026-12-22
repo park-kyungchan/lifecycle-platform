@@ -8190,9 +8190,8 @@ fn record_units_failed(rec: &Value) -> bool {
     rec["code"] == "units_failed"
         || rec["detail"]["units_code"] == "units_failed"
         || rec["units"].as_array().is_some_and(|rows| {
-            rows.iter().any(|u| {
-                u["result"] == "failed" || u["enabled"] == false || u["enabled"] == "disable_failed"
-            })
+            rows.iter()
+                .any(|u| u["result"] == "failed" || u["enabled"] == "disable_failed")
         })
 }
 
