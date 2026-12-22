@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Clean only registered resources (pane, worktree, branch, temp files) of one worker item."""
+import argparse, datetime as dt, json, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+POLICY = Path(os.environ.get("AP_WORKER_POLICY", "/etc/agent-platform/policy.json"))
+STATE_DIR = Path(os.environ.get("AP_WORKER_DIR", "/var/lib/agent-platform/workers"))
+WORK_ROOT = Path(os.environ.get("AP_WORKER_WORK_ROOT", "/root/workspace/work"))
+PROTECTED_BRANCHES = frozenset({"main", "master"})
+
+def die(message, code=2): print(f"ap-worker-clean: {message}", file=sys.stderr); sys.exit(code)
+def run(args):
+    try: return subprocess.run(args, text=True, capture_output=True)
+    except OSError: return subprocess.CompletedProcess(args, 127, "", "exec failed")
+def now_iso(): return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def under(path, root):
+    try: path.resolve().relative_to(root.resolve()); return True
+    except ValueError: return False
+
+def live_panes():
+    proc = run(["herdr", "pane", "list"])
+    try:
+        panes = json.loads(proc.stdout)["result"]["panes"] if proc.returncode == 0 else None
+        return {p["pane_id"] for p in panes if isinstance(p, dict) and isinstance(p.get("pane_id"), str)}
+    except (ValueError, KeyError, TypeError): return None
+
+def save_record(key, rec):
+    tmp = STATE_DIR / f".{key}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    tmp.replace(STATE_DIR / f"{key}.json")
+
+def repo_clone(repo):
+    try:
+        data = json.loads(POLICY.read_text(encoding="utf-8"))
+        return (data.get("repositories") or {}).get(repo, {}).get("clone")
+    except (OSError, ValueError, TypeError): return None
+
+def archive_evidence(rec):
+    arch = Path(rec.get("archive_dir") or (STATE_DIR / "archive" / f"{rec['key']}-a{rec.get('attempts', 1)}"))
+    arch.mkdir(parents=True, exist_ok=True)
+    for field in ("brief", "result", "log_file"):
+        src = Path(rec[field]) if rec.get(field) else None
+        if src and src.is_file():
+            dst = arch / src.name
+            if not dst.exists(): shutil.copy2(src, dst)
+    rec["archive_dir"] = str(arch)
+    return arch
+
+def close_registered_pane(rec):
+    pane = rec.get("pane")
+    if not pane: return True, None
+    if rec.get("keep"): return True, "kept"
+    panes = live_panes()
+    if panes is None: return False, "herdr unavailable"
+    if pane in panes:
+        if run(["herdr", "pane", "close", pane]).returncode != 0:
+            return False, f"failed to close registered pane {pane}"
+    rec["pane"] = ""
+    rec["pane_closed_at"] = now_iso()
+    return True, "closed"
+
+def main():
+    p = argparse.ArgumentParser(prog="ap-worker-clean")
+    p.add_argument("--key", required=True)
+    p.add_argument("--pane-only", action="store_true")
+    args = p.parse_args()
+    if not KEY_RE.match(args.key): die("invalid worker key")
+    path = STATE_DIR / f"{args.key}.json"
+    try: rec = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError): rec = None
+    if not isinstance(rec, dict): die(f"unknown worker key: {args.key}")
+    if args.pane_only:
+        ok, status = close_registered_pane(rec)
+        save_record(args.key, rec)
+        if not ok: die(status, 1)
+        print(f"{args.key} pane={status}")
+        return
+    archive_evidence(rec)
+    issues = []
+    wt = Path(rec["worktree"]) if rec.get("worktree") else None
+    if wt and wt.exists():
+        if not under(wt, WORK_ROOT):
+            issues.append(f"worktree outside AP_WORKER_WORK_ROOT: {wt}")
+        else:
+            st = run(["git", "-C", str(wt), "status", "--porcelain"])
+            if st.returncode != 0:
+                issues.append("worktree git status failed")
+            elif st.stdout.strip():
+                issues.append("unsaved files in worktree")
+            else:
+                clone = repo_clone(rec.get("repository", "")) or str(wt)
+                rm = run(["git", "-C", clone, "worktree", "remove", str(wt)])
+                if rm.returncode != 0: issues.append("failed to remove worktree")
+                else: rec["worktree_removed_at"] = now_iso()
+    branch = rec.get("branch")
+    if branch and branch not in PROTECTED_BRANCHES and not issues:
+        clone = repo_clone(rec.get("repository", ""))
+        if clone and Path(clone).is_dir():
+            flag = "-D" if rec.get("dropped") else "-d"
+            br = run(["git", "-C", clone, "branch", flag, branch])
+            if br.returncode == 0 or "not found" in br.stderr.lower():
+                rec["branch_removed_at"] = now_iso()
+            else: issues.append(f"branch {branch} not merged")
+    for raw in list(rec.get("temp_files") or []):
+        tf = Path(raw)
+        if tf.exists() and (under(tf, WORK_ROOT) or under(tf, STATE_DIR)):
+            try: tf.unlink()
+            except OSError: issues.append(f"cannot remove temp file {tf}")
+    ok_pane, pane_msg = close_registered_pane(rec)
+    if not ok_pane: issues.append(pane_msg)
+    if issues:
+        rec["clean_blocked"] = "; ".join(issues)
+        save_record(args.key, rec)
+        print(f"{args.key} blocked: {rec['clean_blocked']}", file=sys.stderr)
+        sys.exit(1)
+    rec.pop("clean_blocked", None)
+    rec["state"], rec["state_at"], rec["gone_at"] = "gone", now_iso(), now_iso()
+    rec["done"] = rec.get("done") or "gone"
+    save_record(args.key, rec)
+    print(f"{args.key} gone")
+
+if __name__ == "__main__": main()

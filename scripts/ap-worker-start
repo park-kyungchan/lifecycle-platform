@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Prepare and start one registered Antigravity worker in an unfocused Herdr tab."""
+import argparse, datetime as dt, fnmatch, json, os, re, shlex, subprocess, sys, time
+from pathlib import Path
+
+KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+POLICY = Path(os.environ.get("AP_WORKER_POLICY", "/etc/agent-platform/policy.json"))
+STATE_DIR = Path(os.environ.get("AP_WORKER_DIR", "/var/lib/agent-platform/workers"))
+WORK_ROOT = Path(os.environ.get("AP_WORKER_WORK_ROOT", "/root/workspace/work"))
+CLI_SETTINGS = Path(os.environ.get("AP_WORKER_CLI_SETTINGS", "/root/.agy-accounts/a/.gemini/antigravity-cli/settings.json"))
+
+def die(message, code=2): print(f"ap-worker-start: {message}", file=sys.stderr); sys.exit(code)
+def run(args):
+    try: return subprocess.run(args, text=True, capture_output=True)
+    except OSError: return subprocess.CompletedProcess(args, 127, "", "exec failed")
+def now_iso(): return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def live_panes():
+    proc = run(["herdr", "pane", "list"])
+    try:
+        panes = json.loads(proc.stdout)["result"]["panes"] if proc.returncode == 0 else None
+        return {p["pane_id"] for p in panes if isinstance(p, dict) and isinstance(p.get("pane_id"), str)}
+    except (ValueError, KeyError, TypeError): return None
+
+def model_allowed(model):
+    try:
+        data = json.loads(POLICY.read_text(encoding="utf-8"))
+        allowed, never = data["models"]["allowed"], data["models"].get("never", [])
+        if not (isinstance(allowed, list) and isinstance(never, list) and all(isinstance(x, str) for x in allowed + never)):
+            return False
+    except (OSError, ValueError, KeyError, TypeError): return False
+    return model in allowed and not any(fnmatch.fnmatchcase(model, pat) for pat in never)
+
+def under_work_root(path):
+    try: path.resolve().relative_to(WORK_ROOT.resolve()); return True
+    except ValueError: return False
+
+def trust_workspace(cwd):
+    """Add cwd to CLI trustedWorkspaces beforehand; never scrape a screen prompt."""
+    cwd_s = str(cwd)
+    try:
+        data = json.loads(CLI_SETTINGS.read_text(encoding="utf-8")) if CLI_SETTINGS.exists() else {}
+    except (OSError, ValueError): die("CLI settings file is unreadable", 1)
+    if not isinstance(data, dict): die("CLI settings file is malformed", 1)
+    trusted = data.get("trustedWorkspaces")
+    if trusted is None: trusted = []
+    if not isinstance(trusted, list): die("CLI trustedWorkspaces is malformed", 1)
+    if cwd_s in trusted: return
+    if not under_work_root(cwd): die("directory is untrusted and outside AP_WORKER_WORK_ROOT", 2)
+    trusted.append(cwd_s)
+    data["trustedWorkspaces"] = trusted
+    CLI_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CLI_SETTINGS.with_name(f".{CLI_SETTINGS.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(CLI_SETTINGS)
+
+def check_login():
+    """Verify the agy runtime has at least one live account when quota answers."""
+    if os.environ.get("AP_WORKER_SKIP_LOGIN_CHECK") == "1": return
+    proc = run(["ap", "status", "--quota"])
+    if proc.returncode != 0: return
+    try: accounts = json.loads(proc.stdout).get("accounts")
+    except ValueError: return
+    if isinstance(accounts, list) and accounts:
+        agy = [a for a in accounts if isinstance(a, dict) and a.get("runtime") == "agy"]
+        if agy and not any(a.get("status") == "live" for a in agy):
+            die("model account login is not live", 1)
+
+def load_record(key):
+    path = STATE_DIR / f"{key}.json"
+    try: return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError): return None
+
+def save_record(key, rec):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_DIR / f".{key}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    tmp.replace(STATE_DIR / f"{key}.json")
+
+def main():
+    p = argparse.ArgumentParser(prog="ap-worker-start")
+    for n in ("key", "model", "brief", "result"): p.add_argument(f"--{n}", required=True)
+    for n in ("cwd", "worktree", "branch", "repo", "intent", "goal-file", "author-family", "hold", "session", "base"):
+        p.add_argument(f"--{n}")
+    p.add_argument("--pr", type=int); p.add_argument("--rounds", type=int); p.add_argument("--deadline", type=float)
+    p.add_argument("--keep", action="store_true"); p.add_argument("--headless", action="store_true")
+    args = p.parse_args()
+    if not args.headless and os.environ.get("HERDR_ENV") != "1": die("start requires HERDR_ENV=1")
+    if not KEY_RE.match(args.key): die("invalid worker key")
+    if not MODEL_RE.match(args.model) or not model_allowed(args.model): die(f"model not allowed: {args.model}")
+    brief, result = Path(args.brief).resolve(), Path(args.result).resolve()
+    cwd = Path(args.cwd or args.worktree or os.getcwd()).resolve()
+    if not brief.is_file() or not os.access(brief, os.R_OK): die("brief file is missing or unreadable")
+    if result.exists() or result.is_symlink(): die("result file already exists")
+    if not cwd.is_dir(): die("working directory does not exist")
+    existing = load_record(args.key)
+    if existing is not None and existing.get("pane"):
+        panes = live_panes()
+        if panes is None or existing.get("pane") in panes: die(f"worker key already running: {args.key}")
+    trust_workspace(cwd)
+    check_login()
+    tab = ["herdr", "tab", "create"] + (["--workspace", ws] if (ws := os.environ.get("HERDR_WORKSPACE_ID")) else [])
+    proc = run(tab + ["--cwd", str(cwd), "--label", args.key, "--no-focus"])
+    try: pane = json.loads(proc.stdout)["result"]["root_pane"]["pane_id"] if proc.returncode == 0 else None
+    except (ValueError, KeyError, TypeError): pane = None
+    if not isinstance(pane, str) or not pane: die("failed to create Herdr tab", 1)
+    ts = now_iso()
+    rec = dict(existing or {})
+    rec.setdefault("original_brief", str(brief))
+    rec.update({"key": args.key, "model": args.model, "pane": pane, "brief": str(brief), "result": str(result),
+                "cwd": str(cwd), "state": "ready", "started_at": rec.get("started_at") or ts, "state_at": ts,
+                "step_started_at": ts, "attempts": int(rec.get("attempts", 0)) + 1})
+    for attr, field in (("worktree", "worktree"), ("branch", "branch"), ("pr", "pull_request"), ("repo", "repository"),
+                        ("intent", "intent"), ("author_family", "author_family"), ("hold", "hold"), ("rounds", "rounds"),
+                        ("session", "session"), ("deadline", "deadline_seconds"), ("base", "base")):
+        if (val := getattr(args, attr, None)) is not None:
+            rec[field] = str(Path(val).resolve()) if field == "worktree" else val
+    if args.goal_file: rec["goal_file"] = str(Path(args.goal_file).resolve())
+    if args.keep: rec["keep"] = True
+    rec.pop("exception", None); rec.pop("done", None)
+    # Write the ready record with pane BEFORE launching the CLI so a crash never loses the pane id.
+    save_record(args.key, rec)
+    launch = f'env -u GH_TOKEN -u GITHUB_TOKEN AP_REQUEST_SKIP=1 ag-a --model {shlex.quote(args.model)} -i "$(cat -- {shlex.quote(str(brief))})"'
+    if run(["herdr", "pane", "run", pane, launch]).returncode != 0: die("failed to start worker in Herdr pane", 1)
+    rec["state"], rec["state_at"] = "running", now_iso()
+    save_record(args.key, rec)
+    print(f"{args.key} {args.model} {pane}")
+
+if __name__ == "__main__": main()

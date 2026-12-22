@@ -1,140 +1,145 @@
 #!/usr/bin/env python3
-"""Start, wait for, and list Antigravity workers in their own Herdr tabs."""
-import argparse, datetime as dt, fnmatch, json, math, os, re, shlex, subprocess, sys, time
+"""CLI entrypoint for delegated workers: start, clean, advance, wait, list, and stats."""
+import argparse, datetime as dt, json, math, os, re, subprocess, sys, time
 from pathlib import Path
 
 KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-TRUST_WORDS = ("folder", "directory", "workspace", "project")
-POLICY = Path(os.environ.get("AP_WORKER_POLICY", "/etc/agent-platform/policy.json"))
+SELF_DIR = Path(__file__).resolve().parent
+SUB_BINS = {k: SELF_DIR / f"ap-worker-{k}" for k in ("start", "clean", "advance")}
 STATE_DIR = Path(os.environ.get("AP_WORKER_DIR", "/var/lib/agent-platform/workers"))
-WORK_ROOT = Path(os.environ.get("AP_WORKER_WORK_ROOT", "/root/workspace/work"))
+HEARTBEAT = Path(os.environ.get("AP_WORKER_HEARTBEAT", str(STATE_DIR / "advance.heartbeat")))
 POLL = max(0.01, float(os.environ.get("AP_WORKER_POLL", "2")))
+SHELLS = frozenset({"bash", "sh", "zsh", "fish", "dash", "-bash", "-sh", "-zsh"})
+LIMITS = {"wanted": 1800, "ready": 120, "running": 5400, "handed_in": 120,
+          "checked": 1200, "in_review": 1200, "landing": 900, "cleaning": 600}
 
-def die(message, code=2): print(f"ap-worker: {message}", file=sys.stderr); sys.exit(code)
-def run(args): return subprocess.run(args, text=True, capture_output=True)
-def live_panes():
-    proc = run(["herdr", "pane", "list"])
-    try:
-        panes = json.loads(proc.stdout)["result"]["panes"] if proc.returncode == 0 else None
-        return {p["pane_id"] for p in panes if isinstance(p, dict) and isinstance(p.get("pane_id"), str)}
+def die(msg, code=2): print(f"ap-worker: {msg}", file=sys.stderr); sys.exit(code)
+def run(args):
+    try: return subprocess.run(args, text=True, capture_output=True)
+    except OSError: return subprocess.CompletedProcess(args, 127, "", "exec failed")
+def parse_iso(text):
+    try: return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, AttributeError): return None
+def limit_of(name): return float(os.environ.get(f"AP_WORKER_LIMIT_{name.upper()}", LIMITS[name]))
+def herdr_ids(kind, field):
+    p = run(["herdr", kind, "list"])
+    try: return {r["pane_id"] for r in json.loads(p.stdout)["result"][field] if isinstance(r, dict) and isinstance(r.get("pane_id"), str)} if p.returncode == 0 else None
     except (ValueError, KeyError, TypeError): return None
-
-def model_allowed(model):
+def pane_has_proc(pane):
+    p = run(["herdr", "pane", "process-info", "--pane", pane])
     try:
-        data = json.loads(POLICY.read_text(encoding="utf-8"))
-        allowed, never = data["models"]["allowed"], data["models"].get("never", [])
-        if not (isinstance(allowed, list) and isinstance(never, list)): return False
-        if not all(isinstance(x, str) for x in allowed + never): return False
-    except (OSError, ValueError, KeyError, TypeError): return False
-    return model in allowed and not any(fnmatch.fnmatchcase(model, pat) for pat in never)
-
-def under_work_root(path):
-    try: path.resolve().relative_to(WORK_ROOT.resolve()); return True
-    except ValueError: return False
-
+        info = json.loads(p.stdout)["result"]["process_info"] if p.returncode == 0 else None
+        return any(isinstance(x, dict) and x.get("pid") != info.get("shell_pid") and x.get("name") not in SHELLS for x in (info.get("foreground_processes") or [])) if isinstance(info, dict) else None
+    except (ValueError, KeyError, TypeError): return None
 def first_line(path):
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh: return fh.readline().rstrip("\r\n")
+    try: return path.open("r", encoding="utf-8", errors="replace").readline().rstrip("\r\n")
     except OSError: return ""
-
-def format_age(started_at):
-    try:
-        ts = dt.datetime.fromisoformat(started_at.replace("Z", "+00:00"))
-        secs = max(0, int((dt.datetime.now(dt.timezone.utc) - ts).total_seconds()))
-    except (ValueError, TypeError, AttributeError): return "?"
-    return f"{secs}s" if secs < 60 else (f"{secs // 60}m" if secs < 3600 else f"{secs // 3600}h{(secs % 3600) // 60}m")
-
-def load_record(key):
-    path = STATE_DIR / f"{key}.json"
-    try: return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+def fmt_age(ts_s):
+    if (ts := parse_iso(ts_s)) is None: return "?"
+    s = max(0, int(time.time() - ts))
+    return f"{s}s" if s < 60 else (f"{s // 60}m" if s < 3600 else f"{s // 3600}h{(s % 3600) // 60}m")
+def load_rec(key):
+    p = STATE_DIR / f"{key}.json"
+    try: return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
     except (OSError, ValueError): return None
-
-def cmd_start(args):
-    if os.environ.get("HERDR_ENV") != "1": die("start requires HERDR_ENV=1")
-    if not KEY_RE.match(args.key): die("invalid worker key")
-    if not MODEL_RE.match(args.model) or not model_allowed(args.model): die(f"model not allowed: {args.model}")
-    brief, result, cwd = Path(args.brief).resolve(), Path(args.result).resolve(), Path(args.cwd or os.getcwd()).resolve()
-    if not brief.is_file() or not os.access(brief, os.R_OK): die("brief file is missing or unreadable")
-    if result.exists() or result.is_symlink(): die("result file already exists")
-    if not cwd.is_dir(): die("working directory does not exist")
-    existing = load_record(args.key)
-    if existing is not None:
-        panes = live_panes()
-        if panes is None or existing.get("pane") in panes: die(f"worker key already running: {args.key}")
-    tab_cmd = ["herdr", "tab", "create"]
-    if ws := os.environ.get("HERDR_WORKSPACE_ID"): tab_cmd += ["--workspace", ws]
-    proc = run(tab_cmd + ["--cwd", str(cwd), "--label", args.key, "--no-focus"])
-    try: pane = json.loads(proc.stdout)["result"]["root_pane"]["pane_id"] if proc.returncode == 0 else None
-    except (ValueError, KeyError, TypeError): pane = None
-    if not isinstance(pane, str) or not pane: die("failed to create Herdr tab", 1)
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    rec = {"key": args.key, "model": args.model, "pane": pane, "brief": str(brief), "result": str(result),
-           "cwd": str(cwd), "started_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-    tmp = STATE_DIR / f".{args.key}.tmp.{os.getpid()}"
-    tmp.write_text(json.dumps(rec) + "\n", encoding="utf-8")
-    tmp.replace(STATE_DIR / f"{args.key}.json")
-    launch = f'AP_REQUEST_SKIP=1 ag-a --model {shlex.quote(args.model)} -i "$(cat -- {shlex.quote(str(brief))})"'
-    if run(["herdr", "pane", "run", pane, launch]).returncode != 0: die("failed to start worker in Herdr pane", 1)
-    if under_work_root(cwd):
-        for _ in range(15):
-            time.sleep(POLL)
-            seen = run(["herdr", "pane", "read", pane, "--source", "visible", "--lines", "40"]).stdout.lower()
-            if "trust" in seen and any(w in seen for w in TRUST_WORDS):
-                run(["herdr", "pane", "send-keys", pane, "Enter"]); break
-            if "esc to cancel" in seen: break
-    print(f"{args.key} {args.model} {pane}")
+def all_recs():
+    out = []
+    for p in (sorted(STATE_DIR.glob("*.json")) if STATE_DIR.is_dir() else ()):
+        if not p.name.startswith(".") and isinstance((r := load_rec(p.stem)), dict) and isinstance(r.get("key"), str): out.append(r)
+    return out
+def active_exc(rec): return e if isinstance((e := rec.get("exception")), dict) and not e.get("taken") else None
+def state_of(rec): return rec.get("state") or ("exception" if active_exc(rec) else ("gone" if rec.get("done") else "running"))
+def pid_alive(pid):
+    try: return isinstance(pid, int) and pid > 0 and os.kill(pid, 0) is None
+    except OSError: return False
 
 def cmd_wait(args):
     keys = [k.strip() for k in args.keys.split(",") if k.strip()]
     if not keys or any(not KEY_RE.match(k) for k in keys): die("invalid --keys list")
     if not math.isfinite(args.timeout) or args.timeout < 0: die("invalid --timeout")
-    recs = {k: load_record(k) for k in keys}
+    recs = {k: load_rec(k) for k in keys}
     if any(r is None for r in recs.values()): die("unknown worker key")
-    deadline, panes = time.monotonic() + args.timeout, None
+    deadline, panes, agents, timed_out = time.monotonic() + args.timeout, None, None, False
     while True:
-        missing = [k for k in keys if not Path(recs[k]["result"]).exists()]
-        if not missing: break
-        panes = live_panes()
-        if panes is not None and any(recs[k]["pane"] not in panes for k in missing): break
-        left = deadline - time.monotonic()
-        if left <= 0: break
+        recs = {k: load_rec(k) or recs[k] for k in keys}
+        panes, agents = herdr_ids("pane", "panes"), herdr_ids("agent", "agents")
+        dead_cli = {k for k in keys if panes is not None and agents is not None and recs[k].get("pane") in panes
+                    and recs[k].get("pane") not in agents and pane_has_proc(recs[k]["pane"]) is False}
+        if any(active_exc(recs[k]) or Path(recs[k]["result"]).exists() or state_of(recs[k]) == "gone"
+               or (panes is not None and recs[k].get("pane") and recs[k]["pane"] not in panes) or k in dead_cli for k in keys):
+            break
+        if (left := deadline - time.monotonic()) <= 0: timed_out = True; break
         time.sleep(min(POLL, left))
-    failed = False
+    failed, finished = False, 0
     for k in keys:
-        res = Path(recs[k]["result"])
-        if res.exists(): print(f"{k}: {first_line(res)}")
-        elif panes is not None and recs[k]["pane"] not in panes: print(f"{k}: GONE (pane {recs[k]['pane']})"); failed = True
-        else: print(f"{k}: TIMEOUT (pane {recs[k]['pane']})"); failed = True
-    sys.exit(1 if failed else 0)
+        rec, res, pane = recs[k], Path(recs[k]["result"]), recs[k].get("pane", "")
+        if exc := active_exc(rec): print(f"{k}: EXCEPTION ({exc.get('at', '?')}) {exc.get('reason', '?')}"); failed = True
+        elif res.exists(): print(f"{k}: {first_line(res)}"); finished += 1
+        elif state_of(rec) == "gone": print(f"{k}: GONE_ITEM"); finished += 1
+        elif panes is not None and pane and pane not in panes: print(f"{k}: GONE (pane {pane})"); failed = True
+        elif k in dead_cli: print(f"{k}: DEAD_CLI (pane {pane})"); failed = True
+        elif timed_out: print(f"{k}: TIMEOUT (pane {pane})"); failed = True
+        else: print(f"{k}: RUNNING (pane {pane})")
+    sys.exit(1 if failed or finished == 0 else 0)
 
-def win_text(win):
-    name = f"{win['pool']}/{win['window']}" if win.get("pool") else win.get("window", "?")
-    rem = win.get("remaining_percent")
-    val = "disabled" if win.get("disabled") else (f"{rem:.0f}%" if isinstance(rem, (int, float)) and not isinstance(rem, bool) else "?")
+def win_text(w):
+    name, rem = (f"{w['pool']}/{w['window']}" if w.get("pool") else w.get("window", "?")), w.get("remaining_percent")
+    val = "disabled" if w.get("disabled") else (f"{rem:.0f}%" if isinstance(rem, (int, float)) and not isinstance(rem, bool) else "?")
     return f"{name}={val}"
 
 def cmd_list(_args):
-    if STATE_DIR.is_dir():
-        for path in sorted(STATE_DIR.glob("*.json")):
-            try:
-                rec = json.loads(path.read_text(encoding="utf-8"))
-                print(f"worker {rec['key']} {rec['model']} age={format_age(rec.get('started_at'))} result={'yes' if Path(rec['result']).exists() else 'no'}")
-            except (OSError, ValueError, KeyError, TypeError): continue
-    proc = run(["ap", "status", "--quota"])
-    try:
-        accounts = json.loads(proc.stdout)["accounts"] if proc.returncode == 0 else None
-    except (ValueError, KeyError, TypeError): accounts = None
-    if not isinstance(accounts, list): print("quota unavailable"); return
-    for acc in accounts:
-        print(f"quota {acc.get('account', '?')} ({acc.get('status', '?')}): {' '.join(win_text(w) for w in acc.get('windows', []))}")
+    recs = all_recs()
+    for r in recs:
+        if exc := active_exc(r):
+            f_s = f" finding={exc['finding_key']}" if exc.get("finding_opened") and exc.get("finding_key") else ""
+            print(f"exception {r['key']} at={exc.get('at', '?')} age={fmt_age(exc.get('at'))} reason={exc.get('reason', '?')}{f_s}")
+    for r in recs:
+        print(f"worker {r['key']} state={state_of(r)} {r.get('model', '?')} age={fmt_age(r.get('started_at'))} result={'yes' if Path(r.get('result', '')).exists() else 'no'}")
+    if HEARTBEAT.is_file():
+        try: hb = json.loads(HEARTBEAT.read_text(encoding="utf-8")); print(f"heartbeat at={hb.get('at', '?')} age={fmt_age(hb.get('at'))}")
+        except (OSError, ValueError): pass
+    p = run(["ap", "status", "--quota"])
+    try: accs = json.loads(p.stdout)["accounts"] if p.returncode == 0 else None
+    except (ValueError, KeyError, TypeError): accs = None
+    if not isinstance(accs, list): print("quota unavailable"); return
+    for a in accs: print(f"quota {a.get('account', '?')} ({a.get('status', '?')}): {' '.join(win_text(w) for w in a.get('windows', []))}")
+
+def pct(vals, p):
+    if not vals: return None
+    s = sorted(vals); return s[min(len(s) - 1, max(0, math.ceil((p / 100.0) * len(s)) - 1))]
+
+def cmd_stats(args):
+    if not math.isfinite(args.hours) or args.hours <= 0: die("invalid --hours")
+    now_ts, cutoff = time.time(), time.time() - args.hours * 3600.0
+    delays, orphans, max_past, owner_faults, hb_stale = [], 0, 0.0, 0, 0
+    for r in all_recs():
+        last_ho, st = 0.0, state_of(r)
+        for ev in r.get("handovers") or []:
+            if (at := parse_iso(ev.get("at"))) is not None:
+                last_ho = max(last_ho, at)
+                if at >= cutoff and isinstance(ev.get("delay_seconds"), (int, float)): delays.append(float(ev["delay_seconds"]))
+        if st in LIMITS and not active_exc(r):
+            age = now_ts - (parse_iso(r.get("state_at") or r.get("started_at")) or now_ts)
+            lim = float(r.get("deadline_seconds", limit_of(st))) if st == "running" else limit_of(st)
+            if age > lim: max_past = max(max_past, round(age - lim, 1))
+        if st not in ("gone", "exception") and (rp := Path(r.get("result", ""))).is_file():
+            mt = rp.stat().st_mtime
+            if (now_ts - mt) > 300.0 and last_ho < mt and not pid_alive(r.get("review_pid")): orphans += 1
+        if r.get("owner_found_first"): owner_faults += 1
+    if HEARTBEAT.is_file():
+        try: hb_stale = int((now_ts - float(json.loads(HEARTBEAT.read_text(encoding="utf-8"))["epoch"])) > 180)
+        except (OSError, ValueError, KeyError, TypeError): hb_stale = 1
+    fmt = lambda v: "n/a" if v is None else f"{v:.1f}s"
+    print(f"stats hours={args.hours:g} count={len(delays)} p50={fmt(pct(delays, 50))} p95={fmt(pct(delays, 95))} orphans={orphans} max_past_limit={max_past:.1f}s owner_first_faults={owner_faults} timer_stale={hb_stale}")
 
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] in SUB_BINS:
+        sys.exit(subprocess.call([sys.executable, str(SUB_BINS[sys.argv[1]]), *sys.argv[2:]]))
     p = argparse.ArgumentParser(prog="ap-worker")
     s = p.add_subparsers(dest="cmd", required=True)
-    ps = s.add_parser("start"); [ps.add_argument(f"--{n}", required=True) for n in ("key", "model", "brief", "result")]; ps.add_argument("--cwd"); ps.set_defaults(func=cmd_start)
     pw = s.add_parser("wait"); pw.add_argument("--keys", required=True); pw.add_argument("--timeout", required=True, type=float); pw.set_defaults(func=cmd_wait)
     s.add_parser("list").set_defaults(func=cmd_list)
+    pst = s.add_parser("stats"); pst.add_argument("--hours", required=True, type=float); pst.set_defaults(func=cmd_stats)
     args = p.parse_args(); args.func(args)
 
 if __name__ == "__main__": main()

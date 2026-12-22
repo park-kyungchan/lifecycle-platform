@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""One deterministic, re-entrant handover pass over all registered delegated items."""
+import datetime as dt, fcntl, fnmatch, json, os, re, shlex, shutil, subprocess, sys, time
+from pathlib import Path
+
+NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
+SELF_DIR = Path(__file__).resolve().parent
+START_BIN, CLEAN_BIN = SELF_DIR / "ap-worker-start", SELF_DIR / "ap-worker-clean"
+POLICY = Path(os.environ.get("AP_WORKER_POLICY", "/etc/agent-platform/policy.json"))
+STATE_DIR = Path(os.environ.get("AP_WORKER_DIR", "/var/lib/agent-platform/workers"))
+LOCK_PATH = Path(os.environ.get("AP_WORKER_LOCK", str(STATE_DIR / "advance.lock")))
+HEARTBEAT = Path(os.environ.get("AP_WORKER_HEARTBEAT", str(STATE_DIR / "advance.heartbeat")))
+GRACE = max(0.0, float(os.environ.get("AP_WORKER_GRACE", "180")))
+ESCALATE = max(0.0, float(os.environ.get("AP_WORKER_ESCALATE", "600")))
+REVIEW_CMD = os.environ.get("AP_WORKER_REVIEW_CMD", "ap-review")
+DEFAULT_SESSION = os.environ.get("AP_WORKER_SESSION", "ap-worker")
+SHELLS = frozenset({"bash", "sh", "zsh", "fish", "dash", "-bash", "-sh", "-zsh"})
+LIMITS = {"wanted": 1800, "ready": 120, "running": 5400, "idle": 900, "handed_in": 120,
+          "checked": 1200, "in_review": 1200, "landing": 900, "cleaning": 600}
+MAX_TOTAL, REVIEW_RESERVE = 6, 2
+
+def run(args, body=None, env=None):
+    try: return subprocess.run(args, input=body, text=True, capture_output=True, env=env)
+    except OSError: return subprocess.CompletedProcess(args, 127, "", "exec failed")
+def iso_of(ts): return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def parse_iso(text):
+    try: return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, AttributeError): return None
+def limit_of(name): return float(os.environ.get(f"AP_WORKER_LIMIT_{name.upper()}", LIMITS[name]))
+def herdr_ids(kind, field):
+    p = run(["herdr", kind, "list"])
+    try: return {r["pane_id"] for r in json.loads(p.stdout)["result"][field] if isinstance(r, dict) and isinstance(r.get("pane_id"), str)} if p.returncode == 0 else None
+    except (ValueError, KeyError, TypeError): return None
+def pane_has_proc(pane):
+    p = run(["herdr", "pane", "process-info", "--pane", pane])
+    try:
+        info = json.loads(p.stdout)["result"]["process_info"] if p.returncode == 0 else None
+        return any(isinstance(x, dict) and x.get("pid") != info.get("shell_pid") and x.get("name") not in SHELLS for x in (info.get("foreground_processes") or [])) if isinstance(info, dict) else None
+    except (ValueError, KeyError, TypeError): return None
+def load_policy():
+    try: return json.loads(POLICY.read_text(encoding="utf-8"))
+    except (OSError, ValueError): return None
+def model_ok(model, data):
+    try:
+        al, nv = data["models"]["allowed"], data["models"].get("never", [])
+        return isinstance(al, list) and isinstance(nv, list) and model in al and not any(fnmatch.fnmatchcase(model, pat) for pat in nv)
+    except (KeyError, TypeError): return False
+def model_fam(model):
+    m = (model or "").lower()
+    return "anthropic" if ("claude" in m or m in ("opus", "sonnet", "haiku")) else ("google" if "gemini" in m else ("openai" if ("gpt" in m or m.startswith(("o1", "o3", "o4"))) else ""))
+def first_line(path):
+    try: return path.open("r", encoding="utf-8", errors="replace").readline().rstrip("\r\n")
+    except OSError: return ""
+def load_rec(key):
+    p = STATE_DIR / f"{key}.json"
+    try: return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+    except (OSError, ValueError): return None
+def save_rec(key, rec):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_DIR / f".{key}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(rec) + "\n", encoding="utf-8"); tmp.replace(STATE_DIR / f"{key}.json")
+def all_recs():
+    return [r for p in (sorted(STATE_DIR.glob("*.json")) if STATE_DIR.is_dir() else ())
+            if not p.name.startswith(".") and isinstance((r := load_rec(p.stem)), dict) and isinstance(r.get("key"), str)]
+def active_exc(rec): return e if isinstance((e := rec.get("exception")), dict) and not e.get("taken") else None
+def state_of(rec): return rec.get("state") or ("exception" if active_exc(rec) else ("gone" if rec.get("done") else "running"))
+def fv(obj, name): return obj.get("head", {}).get("fields", {}).get(name, {}).get("value")
+def ont_call(args, body):
+    p = run(["ont", *args], json.dumps(body), env={k: v for k, v in os.environ.items() if k not in ("ONT_ROLE", "ONT_AGENT")})
+    try: ans = json.loads(p.stdout or "{}")
+    except ValueError: return p.returncode, None
+    return p.returncode, ans if isinstance(ans, dict) else None
+def ont_search(otype, where):
+    rc, ans = ont_call(["search"], {"object_type": otype, "where": where, "limit": 100})
+    return (ans.get("result") or {}).get("objects") if rc == 0 and ans and ans.get("status") == "ok" else None
+def newest(objs): return max(objs, key=lambda o: (fv(o, "closed_at") or fv(o, "queued_at") or "", o.get("head", {}).get("observed_at") or 0)) if objs else None
+def pid_alive(pid):
+    try: return isinstance(pid, int) and pid > 0 and os.kill(pid, 0) is None
+    except OSError: return False
+def note_ho(rec, ended_ts, kind, now_ts, now_iso):
+    base = ended_ts if ended_ts is not None else now_ts
+    rec.setdefault("handovers", []).append({"at": now_iso, "ended_at": iso_of(base), "delay_seconds": max(0.0, round(now_ts - base, 3)), "kind": kind}); return True
+def set_exc(rec, reason, default_act, ended_ts, now_ts, now_iso):
+    rec["state"], rec["state_at"] = "exception", now_iso
+    rec["exception"] = {"reason": reason, "default": default_act, "at": now_iso, "finding_opened": False}
+    return note_ho(rec, ended_ts, "exception", now_ts, now_iso)
+def escalate(rec, now_ts):
+    exc = active_exc(rec)
+    at_ts = parse_iso(exc.get("at")) if exc and not exc.get("finding_opened") else None
+    if at_ts is None or (now_ts - at_ts) < ESCALATE: return False
+    fkey = f"worker-exc-{re.sub(r'[^A-Za-z0-9._-]', '-', rec['key'])[:36]}-{int(at_ts)}"[:64]
+    pr_s = f" PR #{rec['pull_request']}" if rec.get("pull_request") else ""
+    req = {"action_type": "open_finding", "agent": "ap-worker", "session": "ap-worker", "role": "dispatch", "request_id": fkey,
+           "parameters": {"finding": {"object_type": "finding", "namespace": NAMESPACE, "native_key": fkey}, "kind": "incident", "severity": "act",
+                          "detector": "ap-worker:advance", "summary": f"ap-worker exception on {rec['key']}{pr_s}: {exc['reason']} (default: {exc.get('default', 'wait')})"[:600],
+                          "evidence": f"record={STATE_DIR / (rec['key'] + '.json')} at={exc['at']} reason={exc['reason']}"[:2000]}}
+    rc, ans = ont_call(["action", "apply"], req)
+    if rc == 0 and ans and ans.get("status") == "ok": exc["finding_opened"], exc["finding_key"] = True, fkey; return True
+    return False
+def read_quota(qbox):
+    if "accounts" not in qbox:
+        p = run(["ap", "status", "--quota"])
+        try: qbox["accounts"] = json.loads(p.stdout)["accounts"] if p.returncode == 0 else None
+        except (ValueError, KeyError, TypeError): qbox["accounts"] = None
+    return qbox["accounts"] if isinstance(qbox["accounts"], list) else None
+def check_rust(checks):
+    rows = [c for c in (checks or []) if isinstance(c, dict) and (c.get("name") or c.get("context")) == "rust" and (c.get("conclusion") or "").upper() != "SKIPPED"]
+    if not rows or any(c.get("conclusion") is None or (c.get("status") or "").upper() in ("IN_PROGRESS", "QUEUED", "PENDING") for c in rows): return "pending"
+    return "green" if any((c.get("conclusion") or "").upper() == "SUCCESS" for c in rows) else "red"
+def pick_reviewer(policy, accounts, author_fam, skip=()):
+    if not policy or not author_fam or not accounts: return None
+    qr = policy.get("quota_routing") or {}
+    min_rem, tiers = qr.get("min_remaining_percent", 2), qr.get("tiers") or {}
+    for cand in tiers.get("review_large") or tiers.get("review_medium") or []:
+        m, rt, fam = cand.get("model", ""), cand.get("runtime", ""), model_fam(cand.get("model", ""))
+        if not fam or fam == author_fam or rt in skip or not model_ok(m, policy): continue
+        for a in accounts:
+            if a.get("status") != "live" or a.get("runtime") != rt: continue
+            wins = [w for w in (a.get("windows") or []) if rt != "agy" or not w.get("pool") or w.get("pool") == ("Gemini Models" if fam == "google" else "Claude and GPT models")]
+            vals = [w["remaining_percent"] for w in wins if not w.get("disabled") and isinstance(w.get("remaining_percent"), (int, float)) and not isinstance(w.get("remaining_percent"), bool)]
+            if vals and all(v >= min_rem for v in vals): return cand
+    return None
+def invoke_start(rec, brief_path=None):
+    argv = [sys.executable, str(START_BIN), "--headless", "--key", rec["key"], "--model", rec["model"], "--brief", str(brief_path or rec["brief"]), "--result", rec["result"], "--cwd", rec["cwd"]]
+    for field, flag in (("worktree", "--worktree"), ("branch", "--branch"), ("pull_request", "--pr"), ("repository", "--repo"), ("intent", "--intent"),
+                        ("goal_file", "--goal-file"), ("author_family", "--author-family"), ("hold", "--hold"), ("rounds", "--rounds"), ("session", "--session"), ("deadline_seconds", "--deadline"), ("base", "--base")):
+        if rec.get(field) is not None: argv += [flag, str(rec[field])]
+    return run(argv + (["--keep"] if rec.get("keep") else []))
+def invoke_clean(key, pane_only=False): return run([sys.executable, str(CLEAN_BIN), "--key", key] + (["--pane-only"] if pane_only else []))
+def archive_files(rec):
+    arch = Path(STATE_DIR / "archive" / f"{rec['key']}-a{rec.get('attempts', 1)}"); arch.mkdir(parents=True, exist_ok=True)
+    for f in ("brief", "result", "log_file"):
+        if rec.get(f) and Path(rec[f]).is_file(): shutil.copy2(rec[f], arch / Path(rec[f]).name)
+    rec["archive_dir"] = str(arch)
+def last_activity(rec):
+    ts = parse_iso(rec.get("step_started_at") or rec.get("started_at")) or 0.0
+    for p in (rec.get("log_file"), rec.get("cwd"), f"{rec.get('cwd', '')}/.git/HEAD"):
+        try: ts = max(ts, Path(p).stat().st_mtime) if p and Path(p).exists() else ts
+        except OSError: pass
+    return ts
+def merge_err(proc):
+    try: return json.loads(proc.stderr)["error"]["code"]
+    except (ValueError, KeyError, TypeError): return f"exit_{proc.returncode}"
+def launch_review(rec, pr, repo, head, author_fam, cand, ended_ts, now_ts, now_iso):
+    rnd = int(rec.get("review_round", 0)) + 1
+    argv = [*shlex.split(REVIEW_CMD), str(pr), "--repo", repo, "--author", author_fam, "--runtime", cand["runtime"], "--effort", cand.get("effort", "high"), "--round", str(rnd)]
+    if cand["runtime"] == "agy": argv += ["--family", "neon" if "neon" in cand["model"] else ("helium" if "helium" in cand["model"] else "opus")]
+    elif cand["runtime"] == "codex": argv += ["--worktree", rec["cwd"]]
+    for k, fl in (("intent", "--intent"), ("goal_file", "--goal-file")):
+        if rec.get(k): argv += [fl, rec[k]]
+    if rec.get("last_reviewed_head") and rec["last_reviewed_head"] != head: argv += ["--since", rec["last_reviewed_head"]]
+    try: proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError: return False
+    rec.update({"state": "in_review", "state_at": now_iso, "review_pid": proc.pid, "review_head": head, "review_round": rnd, "review_runtime": cand["runtime"]})
+    return note_ho(rec, ended_ts, "review", now_ts, now_iso)
+def adopt_fresh(rec, kind, ended_ts, now_ts, now_iso):
+    if fresh := load_rec(rec["key"]): rec.clear(); rec.update(fresh); return note_ho(rec, ended_ts, kind, now_ts, now_iso)
+    return False
+
+def advance_item(rec, panes, agents, policy, qbox, slots, now_ts, now_iso):
+    st, st_ts = state_of(rec), parse_iso(rec.get("state_at") or rec.get("started_at")) or now_ts
+    if st == "gone": return False
+    if st == "exception": return escalate(rec, now_ts)
+    res_path, pane = Path(rec["result"]), rec.get("pane") or ""
+    if st == "wanted":
+        if slots["authors"] >= (MAX_TOTAL - REVIEW_RESERVE) or slots["total"] >= MAX_TOTAL: rec["wait_reason"] = "worker slot cap reached"; return True
+        af = (rec.get("author_family") or model_fam(rec.get("model", ""))).lower()
+        if (accs := read_quota(qbox)) is None: return False
+        if pick_reviewer(policy, accs, af) is None: rec["wait_reason"] = "no cross-family review quota"; return True
+        p = invoke_start(rec)
+        if p.returncode == 0: slots["authors"] += 1; slots["total"] += 1; return adopt_fresh(rec, "start", st_ts, now_ts, now_iso)
+        rec["wait_reason"] = p.stderr.strip()[:160] or "start failed"
+        return set_exc(rec, f"wanted limit passed: {rec['wait_reason']}", "retry or drop", st_ts, now_ts, now_iso) if (now_ts - st_ts) > limit_of("wanted") else True
+    if st == "ready":
+        if pane and pane in panes and pane in agents: rec["state"], rec["state_at"] = "running", now_iso; return True
+        if (now_ts - st_ts) <= limit_of("ready") and pane and pane in panes: return False
+        if pane: invoke_clean(rec["key"], pane_only=True); rec["pane"] = ""
+        if int(rec.get("ready_retries", 0)) >= 1: return set_exc(rec, "ready failed twice", "inspect directory trust and login", st_ts, now_ts, now_iso)
+        rec["ready_retries"] = int(rec.get("ready_retries", 0)) + 1; save_rec(rec["key"], rec); p = invoke_start(rec)
+        return adopt_fresh(rec, "ready_retry", st_ts, now_ts, now_iso) if p.returncode == 0 else set_exc(rec, f"ready preflight failed: {p.stderr.strip()[:160]}", "fix trust or login", st_ts, now_ts, now_iso)
+    if st == "running":
+        if res_path.exists(): rec["state"], rec["state_at"] = "handed_in", now_iso; st, st_ts = "handed_in", res_path.stat().st_mtime
+        else:
+            start_ts, total_lim = parse_iso(rec.get("step_started_at") or rec.get("started_at")) or now_ts, float(rec.get("deadline_seconds", limit_of("running")))
+            has_cli = bool(pane) and pane in panes and pane in agents
+            has_proc = (pane_has_proc(pane) if pane and pane in panes and not has_cli else False)
+            if has_proc is None: return False
+            dead = (not has_cli) and (not has_proc) and (now_ts - start_ts) >= GRACE
+            stalled = (now_ts - last_activity(rec)) > limit_of("idle") or (now_ts - start_ts) > total_lim
+            if not (dead or stalled): return False
+            archive_files(rec)
+            if pane: invoke_clean(rec["key"], pane_only=True); rec["pane"] = ""
+            if int(rec.get("attempts", 1)) >= 2: return set_exc(rec, "worker CLI ended twice without a result" if dead else "worker timed out twice without a result", "inspect archived logs and restart", now_ts, now_ts, now_iso)
+            save_rec(rec["key"], rec); p = invoke_start(rec)
+            return adopt_fresh(rec, "restart", now_ts, now_ts, now_iso) if p.returncode == 0 else set_exc(rec, "worker restart failed", "restart manually", now_ts, now_ts, now_iso)
+    if st == "handed_in":
+        res_mtime, first = (res_path.stat().st_mtime if res_path.exists() else st_ts), (first_line(res_path) if res_path.exists() else "")
+        archive_files(rec)
+        if pane:
+            if invoke_clean(rec["key"], pane_only=True).returncode != 0: return False
+            if not rec.get("keep"): rec["pane"] = ""
+        if "green" not in first.lower(): return set_exc(rec, f"worker result not green: {first or 'empty'}", "inspect result and retry", res_mtime, now_ts, now_iso)
+        if not rec.get("pull_request") and not rec.get("branch"): rec["state"], rec["state_at"] = "cleaning", now_iso; return note_ho(rec, res_mtime, "handed_in", now_ts, now_iso)
+        if rec.get("cwd") and Path(rec["cwd"]).is_dir():
+            gst = run(["git", "-C", rec["cwd"], "status", "--porcelain"])
+            if gst.returncode == 0 and gst.stdout.strip(): return set_exc(rec, "unsaved files in worktree at hand-in", "commit or discard files", res_mtime, now_ts, now_iso)
+            if (ghd := run(["git", "-C", rec["cwd"], "rev-parse", "HEAD"])).returncode == 0 and ghd.stdout.strip(): rec["head"] = ghd.stdout.strip()
+        repo, host_env = rec.get("repository") or "park-kyungchan/lifecycle-platform", {**os.environ, "HOME": os.environ.get("AP_WORKER_HOST_HOME", "/root")}
+        if rec.get("branch") and rec.get("pushed_head") != rec.get("head"):
+            if run(["git", "-C", rec["cwd"], "push", "-u", "origin", rec["branch"]], env=host_env).returncode != 0:
+                return set_exc(rec, "host push failed past hand-in limit", "check remote and push", res_mtime, now_ts, now_iso) if (now_ts - res_mtime) > limit_of("handed_in") else False
+            rec["pushed_head"] = rec.get("head", "pushed")
+        if rec.get("branch") and not rec.get("pull_request"):
+            pr_p = run(["gh", "pr", "create", "--draft", "-R", repo, "--head", rec["branch"], "--title", f"Worker {rec['key']}", "--body", f"Delegated item {rec['key']}"], env=host_env)
+            if pr_p.returncode != 0: return set_exc(rec, "host pull request creation failed", "open pull request", res_mtime, now_ts, now_iso) if (now_ts - res_mtime) > limit_of("handed_in") else False
+            if m_pr := re.search(r"/pull/(\d+)", pr_p.stdout): rec["pull_request"] = int(m_pr.group(1))
+        rec["state"], rec["state_at"] = "checked", now_iso; return note_ho(rec, res_mtime, "handed_in", now_ts, now_iso)
+    if st == "repair":
+        rounds = int(rec.get("rounds", 0))
+        if rounds >= 2: return set_exc(rec, "repair limit reached (at most two repair rounds)", "take over manually", st_ts, now_ts, now_iso)
+        if res_path.exists(): res_path.rename(res_path.with_name(f"{res_path.stem}-r{rounds}{res_path.suffix}"))
+        rb = STATE_DIR / f"{rec['key']}.repair-{rounds + 1}.brief.md"
+        rb.write_text(f"Repair round {rounds + 1} for {rec['key']}.\nOriginal brief: {rec.get('original_brief') or rec['brief']}\nCause: {rec.get('repair_reason', 'review repair')}\nReport: {rec.get('repair_report', 'none')}\n", encoding="utf-8")
+        rec.setdefault("temp_files", []).append(str(rb)); rec["rounds"] = rounds + 1; save_rec(rec["key"], rec); p = invoke_start(rec, brief_path=rb)
+        return adopt_fresh(rec, "repair", st_ts, now_ts, now_iso) if p.returncode == 0 else set_exc(rec, "fresh repair worker failed to start", "start repair worker", st_ts, now_ts, now_iso)
+    if st == "cleaning":
+        if (cp := invoke_clean(rec["key"])).returncode == 0: return adopt_fresh(rec, "clean", st_ts, now_ts, now_iso)
+        return set_exc(rec, f"cleaning blocked: {cp.stderr.strip()[:160]}", "inspect worktree before cleanup", st_ts, now_ts, now_iso) if (now_ts - st_ts) > limit_of("cleaning") else False
+    pr, repo = rec.get("pull_request"), rec.get("repository") or "park-kyungchan/lifecycle-platform"
+    gh_p = run(["gh", "pr", "view", str(pr), "-R", repo, "--json", "state,headRefOid,mergeable,isDraft,statusCheckRollup"])
+    try: view = json.loads(gh_p.stdout) if gh_p.returncode == 0 else None
+    except ValueError: view = None
+    if not isinstance(view, dict) or not view.get("headRefOid"): return False
+    if view.get("state") != "OPEN": rec["state"], rec["state_at"], rec["done"] = "cleaning", now_iso, str(view.get("state")); return note_ho(rec, st_ts, "pr_closed", now_ts, now_iso)
+    head, where = view["headRefOid"], {"all": [{"eq": ["repository", repo]}, {"eq": ["pull_request", int(pr)]}, {"eq": ["head", view["headRefOid"]]}]}
+    if st == "checked":
+        if view.get("mergeable") == "CONFLICTING": rec.update({"state": "repair", "state_at": now_iso, "repair_reason": "merge conflict with origin/main", "repair_report": "none"}); return note_ho(rec, st_ts, "conflict", now_ts, now_iso)
+        if (rust := check_rust(view.get("statusCheckRollup"))) == "pending": return set_exc(rec, "hosted check rust timed out", "rerun check", st_ts, now_ts, now_iso) if (now_ts - st_ts) > limit_of("checked") else False
+        if rust == "red": rec.update({"state": "repair", "state_at": now_iso, "repair_reason": "hosted check rust failed", "repair_report": "none"}); return note_ho(rec, st_ts, "check_red", now_ts, now_iso)
+        if not (af := (rec.get("author_family") or model_fam(rec.get("model", ""))).lower()): return set_exc(rec, "unknown author family for cross-family review", "set author_family", st_ts, now_ts, now_iso)
+        if slots["reviews"] >= REVIEW_RESERVE or slots["total"] >= MAX_TOTAL or (accs := read_quota(qbox)) is None or (cand := pick_reviewer(policy, accs, af)) is None: return False
+        slots["reviews"] += 1; slots["total"] += 1; return launch_review(rec, pr, repo, head, af, cand, st_ts, now_ts, now_iso)
+    if st == "in_review":
+        if (reviews := ont_search("review", where)) is None: return False
+        if rev := newest([r for r in reviews if fv(r, "status") == "closed" and fv(r, "verdict") in ("accept", "repair")]):
+            rev_ts = parse_iso(fv(rev, "closed_at")) or rev.get("head", {}).get("observed_at") or now_ts; rec.pop("review_pid", None)
+            if fv(rev, "verdict") == "accept": rec.update({"state": "landing", "state_at": now_iso, "accepted_head": head}); return note_ho(rec, rev_ts, "accept", now_ts, now_iso)
+            rec.update({"state": "repair", "state_at": now_iso, "last_reviewed_head": head, "repair_reason": "review verdict repair", "repair_report": fv(rev, "report") or "review report"}); return note_ho(rec, rev_ts, "repair_verdict", now_ts, now_iso)
+        if pid_alive(rec.get("review_pid")) and (now_ts - st_ts) <= limit_of("in_review"): return False
+        if int(rec.get("review_retries", 0)) >= 1: return set_exc(rec, "review failed or timed out twice", "start review manually", st_ts, now_ts, now_iso)
+        af = (rec.get("author_family") or model_fam(rec.get("model", ""))).lower()
+        if (accs := read_quota(qbox)) is None or not (cand := pick_reviewer(policy, accs, af, skip=(rec.get("review_runtime", ""),)) or pick_reviewer(policy, accs, af)): return False
+        rec["review_retries"] = int(rec.get("review_retries", 0)) + 1; return launch_review(rec, pr, repo, head, af, cand, st_ts, now_ts, now_iso)
+    if st == "landing":
+        if rec.get("accepted_head") and head != rec["accepted_head"]: return set_exc(rec, f"new commit {head[:12]} pushed after acceptance of {rec['accepted_head'][:12]}", "review new head", st_ts, now_ts, now_iso)
+        if rec.get("hold"): return set_exc(rec, f"accepted with hold: {rec['hold']}", "lift hold to land", st_ts, now_ts, now_iso)
+        if (merges := ont_search("merge", where)) is None: return False
+        m, session = newest(merges), rec.get("session") or DEFAULT_SESSION
+        if m is None:
+            if view.get("isDraft") and run(["gh", "pr", "ready", str(pr), "-R", repo]).returncode != 0: return False
+            body = {"repository": repo, "pull_request": int(pr), "head": head, "agent": "ap-worker", "session": session}
+            if rec.get("intent"): body["intent"] = rec["intent"]
+            mp = run(["ap", "merge", "request"], json.dumps(body))
+            return note_ho(rec, st_ts, "merge_request", now_ts, now_iso) if mp.returncode == 0 else (False if mp.returncode == 12 else set_exc(rec, f"merge request refused: {merge_err(mp)}", "inspect merge refusal", st_ts, now_ts, now_iso))
+        if fv(m, "status") in ("queued", "started"): return set_exc(rec, "landing timed out in merge train", "inspect ap merge status", st_ts, now_ts, now_iso) if (now_ts - st_ts) > limit_of("landing") else False
+        outcome, m_key, m_ts = fv(m, "outcome"), m.get("id", {}).get("native_key", ""), parse_iso(fv(m, "closed_at")) or m.get("head", {}).get("observed_at") or now_ts
+        if outcome == "landed": rec["state"], rec["state_at"], rec["done"] = "cleaning", now_iso, "MERGED"; return note_ho(rec, m_ts, "landed", now_ts, now_iso)
+        if outcome == "needs_approval":
+            if rec.get("needs_owner") or fv(m, "detail") == "dependabot" or not (bool(fv(m, "overlap_guarded")) or (fv(m, "overlap_files") or 0) > 0): return set_exc(rec, "merge needs owner approval", "approve or hold", m_ts, now_ts, now_iso)
+            clone = ((policy or {}).get("repositories") or {}).get(repo, {}).get("clone") or rec["cwd"]
+            if run(["git", "-C", clone, "fetch", "-q", "origin", "main"]).returncode != 0: return False
+            if run(["git", "-C", clone, "merge-tree", "--write-tree", "origin/main", head]).returncode != 0: return set_exc(rec, "overlap does not merge cleanly", "merge main in fresh worker", m_ts, now_ts, now_iso)
+            if rec.get("approved_merge") == m_key: return set_exc(rec, "overlap approval repeated", "inspect merge train", m_ts, now_ts, now_iso)
+            ap_p = run(["ap", "merge", "approve"], json.dumps({"merge": m_key, "agent": "ap-worker", "session": session, "reason": "Trial merge with origin/main is clean; train checks merged tree."}), env=({k: v for k, v in os.environ.items() if k != "ONT_ROLE"} if not rec.get("intent") else None))
+            return (rec.__setitem__("approved_merge", m_key) or note_ho(rec, m_ts, "approve", now_ts, now_iso)) if ap_p.returncode == 0 else (False if ap_p.returncode == 12 else set_exc(rec, f"merge approve refused: {merge_err(ap_p)}", "approve manually", m_ts, now_ts, now_iso))
+        if outcome in ("conflict", "failed", "base_moved", "check_failed") and int(rec.get("merge_failures", 0)) < 1:
+            rec.update({"state": "repair", "state_at": now_iso, "merge_failures": int(rec.get("merge_failures", 0)) + 1, "repair_reason": f"landing ended {outcome}; merge origin/main", "repair_report": "none"})
+            return note_ho(rec, m_ts, "landing_repair", now_ts, now_iso)
+        return set_exc(rec, f"landing ended {outcome}", "inspect merge failure", m_ts, now_ts, now_iso)
+    return False
+
+def main():
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK_PATH.open("w", encoding="utf-8") as fh:
+        try: fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: return
+        panes, agents = herdr_ids("pane", "panes"), herdr_ids("agent", "agents")
+        if panes is None or agents is None: return
+        policy, qbox, now_ts, recs = load_policy(), {}, time.time(), all_recs()
+        now_iso = iso_of(now_ts)
+        slots = {"authors": sum(1 for r in recs if state_of(r) in ("ready", "running")), "reviews": sum(1 for r in recs if state_of(r) == "in_review")}
+        slots["total"] = slots["authors"] + slots["reviews"]
+        for rec in recs:
+            if advance_item(rec, panes, agents, policy, qbox, slots, now_ts, now_iso): save_rec(rec["key"], rec)
+        HEARTBEAT.write_text(json.dumps({"at": now_iso, "epoch": int(now_ts)}) + "\n", encoding="utf-8")
+
+if __name__ == "__main__": main()

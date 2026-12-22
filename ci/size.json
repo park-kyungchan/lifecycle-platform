@@ -1,10 +1,10 @@
 {
-  "reason": "Two changes landed after the first record: the complete refusals of the engine (954) and the order of the check hosts in ap (966).",
+  "reason": "Add ap-worker, ap-worker-start, ap-worker-clean, and ap-worker-advance lifecycle commands (PR 976).",
   "source": {
     "crates/ap": 92378,
     "engine": 55063,
     "ci": 4015,
-    "scripts": 25751
+    "scripts": 26448
   },
   "tests": {
     "crates/ap": 161098,
