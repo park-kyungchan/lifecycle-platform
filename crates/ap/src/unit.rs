@@ -1,8 +1,7 @@
 //! `ap unit`: the unit object and its runs (`object`, `drive`, `page_review`, `page_write`), and with a
-//! request on standard input the case call (README "One case") or the refusal of a request of the unit
-//! object (`specs/ap/unit.md` R1). Any other form is refused as an argument list that reaches no verb
-//! (`specs/ap/verbs.md` R4).
-use crate::host::{Failure, Host, LIMIT, System, error, fail, new_session_id, require};
+//! request on standard input the refusal of a request of the unit object (`specs/ap/unit.md` R1). Any
+//! other form is refused as an argument list that reaches no verb (`specs/ap/verbs.md` R4).
+use crate::host::{Failure, LIMIT, System, error, fail, new_session_id, require};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -11,7 +10,6 @@ use std::{
     process::ExitCode,
 };
 
-mod case;
 pub mod drive;
 pub mod object;
 pub mod packet;
@@ -272,20 +270,14 @@ fn token_value(b: &[u8], i: usize) -> Option<(usize, usize)> {
     Some((value, end))
 }
 
-/// One request of `ap unit < request.json`: a request with `op` is refused before any other check
-/// of it, a request with `case` is a case call, any other is `usage` (field `args`). A refusal (exit
-/// 2) comes before any effect and writes no file.
-pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
-    // A request of the unit object sent without its word: its op is the first argument (R1 of
-    // `specs/ap/unit.md`), before any other check, a case call's included.
+/// One request of `ap unit < request.json`: a request with `op` is refused with a hint that the op
+/// is the first argument (`specs/ap/unit.md` R1); any other is `usage` (field `args`).
+pub fn execute(r: &Value) -> Failure {
     if r.get("op").is_some() {
         let said = "ap unit <op> < request.json: the op is the first argument";
-        return Err(fail("usage", "op", json!(said)));
+        return fail("usage", "op", json!(said));
     }
-    if r.get("case").is_some() {
-        return case::execute(s, r);
-    }
-    Err(error("usage", "args"))
+    error("usage", "args")
 }
 /// The refusal of `specs/ap/verbs.md` R4 on stderr, exit 2 (4 when it cannot be written).
 fn unknown() -> ExitCode {
@@ -295,35 +287,27 @@ fn unknown() -> ExitCode {
         4
     })
 }
-/// No argument: one JSON request on stdin, the answer on stdout and a refusal on stderr in the form of
-/// `ap run`; a request that is no JSON, or one with neither `op` nor `case`, is refused as R4 says.
+/// No argument: one JSON request on stdin; a request with `op` is refused with `usage` (field `op`),
+/// and any other request or non-JSON input is refused as R4 says.
 fn on_stdin() -> ExitCode {
     let mut bytes = vec![];
     let read = std::io::stdin().take(LIMIT + 1).read_to_end(&mut bytes);
-    let result = match read {
-        Err(_) => Err(fail("io_error", "stdin", Value::Null)),
-        Ok(_) if bytes.len() as u64 > LIMIT => Err(error("input_too_large", "stdin")),
+    let e = match read {
+        Err(_) => fail("io_error", "stdin", Value::Null),
+        Ok(_) if bytes.len() as u64 > LIMIT => error("input_too_large", "stdin"),
         Ok(_) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(r) => execute(&mut Host, &r),
-            Err(_) => Err(error("usage", "args")),
+            Ok(r) => execute(&r),
+            Err(_) => error("usage", "args"),
         },
     };
-    match result {
-        Ok((v, status)) => {
-            if writeln!(std::io::stdout(), "{v}").is_err() {
-                return ExitCode::from(4);
-            }
-            ExitCode::from(status)
-        }
-        Err(e) if e.code == "usage" && e.field == "args" => unknown(),
-        Err(e) => {
-            let v = json!({"error":{"code":e.code,"field":e.field,"detail":e.detail}});
-            if crate::host::say_refusal(v).is_err() {
-                return ExitCode::from(4);
-            }
-            ExitCode::from(2)
-        }
+    if e.code == "usage" && e.field == "args" {
+        return unknown();
     }
+    let v = json!({"error":{"code":e.code,"field":e.field,"detail":e.detail}});
+    if crate::host::say_refusal(v).is_err() {
+        return ExitCode::from(4);
+    }
+    ExitCode::from(2)
 }
 /// No argument: a request on stdin (`on_stdin`). `add`, `amend`, `ready`, `drop`, `defer`, `undefer`,
 /// `used` or `page` first: the unit object (`specs/ap/unit.md`); `review` first: a review of a page or a
