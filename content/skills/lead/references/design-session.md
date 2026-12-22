@@ -9,7 +9,7 @@ Whole-host design (engine, door, cutover, breaking schema, guarded paths, wave o
 ## 2. Gather before reading
 
 1. Pools: `ap status --quota | scripts/pool-room.py` (ranks by remaining % x policy capacity, never % alone) and `ont fn sql_pool_daily_share <<< '{}'`.
-2. Measures: `ap status --sql-brief`; `ont fn` `sql_cost_by_role`, `sql_waste` (`{"parameters":{"since":"<iso>","until":"<iso>"}}`, `[since, until)`), `sql_merge_flow`, `sql_ci_flow`, `sql_relevels` (`since`/`until`), `sql_units_owing_use` (advisory), `sql_open_questions`, `sql_pace` (`{"parameters":{"pool":"<pool>"}}`).
+2. Measures: `ap status --sql-brief`; `ont fn` `sql_cost_by_role`, `sql_waste` (`{"parameters":{"since":"<iso>","until":"<iso>"}}`, `[since, until)`; its `checks_by_host` rows ended with the CI ingest), `sql_merge_flow`, `sql_relevels` (`since`/`until`), `sql_units_owing_use` (advisory), `sql_open_questions`, `sql_pace` (`{"parameters":{"pool":"<pool>"}}`).
 3. Evidence: `scripts/journal-extract.sh <evidence-dir>` and bounded read-only `scripts/sweep.py` sweeps (low tier for counts, high tier for judgment; guard short window; change prompt rather than retrying unchanged).
 4. Read answers, then open only ranges a decision rests on; never dump unit descriptions or full JSON answers.
 
