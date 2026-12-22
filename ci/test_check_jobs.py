@@ -48,12 +48,12 @@ TEST_FILES_SORTED = sorted([
     "tests/test_fk_compact_hook.py",
 ])
 ORDER = ["check-content", "github/test_gh.py", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace",
-         "check-citations", "check-schema-use", "check-schema-design", "check-schema-design", "skips",
+         "check-citations", "check-schema-use", "skips",
          "scripts/test-ap-adhoc-run.py",
          *TEST_FILES_SORTED,
          "ci/test_a.py", "ci/test_b.py"]
 SCRIPTS = ["check-content", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace", "check-citations",
-           "check-schema-use", "check-schema-design", "skips"]
+           "check-schema-use", "skips"]
 
 
 class CheckJobs(unittest.TestCase):

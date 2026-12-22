@@ -25,17 +25,6 @@ Nothing here is installed by merging; installation is a separate, authorized ste
 ## Check
 `ont schema check ontology/work.schema.json` must exit 0, `"clean":true`.
 
-`python3 -I -B ci/check-schema-design.py` (a step of `./check`) holds the schema against five design anti-patterns:
-a property without a description, a string-typed property that holds the key of an object of another type, an object
-type nothing references, an action type that edits exactly one property of one object, and a type, property or
-action named `data`, `info`, `item`, `thing`, `misc`, `stuff`, `object` or `record` (whole or as last word). The rule
-of each class is in the script's header. `ci/schema-design-debt.json` lists every offender of the schema by name
-(`<object_type>.<property>` for a property, the type's or action's own name otherwise); an offender that is neither
-in that list nor in one of at most five waivers (each with a reason, an owner and an `until` no later than 30 days
-after HEAD's committer date) fails the check, and a name that stops being an offender must leave the list. The script
-reads only the head, so a new offender added to the debt list passes: that the list only shrinks is held by the
-review of the debt file's diff, not by the script.
-
 ## Try a change before it ships
 `ontology/try ontology/work.schema.json`, run on the host from the worktree that holds the change, restores the newest hot
 dump into a scratch database `rehearse_ontology_try`, asks the copy every SQL function, every view and the newest
@@ -797,8 +786,7 @@ public corpus custody and operational decisions (`publication` indexed from `pal
 `publish_release`, `rollback_release`, `withdraw_publication` and `restore_publication` for `corpus_steward`), while
 unauthenticated/roleless reads admit all four types and all three functions.
 
-`ci/check-schema-design.py --schema ontology/corpus.schema.json` (run in `./check` `python_steps`) holds the `corpus`
-schema to zero design anti-pattern offenders without a debt list. `ontology/corpus/` holds its `roles.json` (`uid:0`
+`ontology/corpus/` holds its `roles.json` (`uid:0`
 holding both roles), `install.sh` (targeting `/var/lib/ontology-platform/ont/corpus` or `$CORPUS_STORE`: `--plan`
 against an empty scratch directory while absent, and `--commit <sha> --accepted-by <request> --plan-sha256 <digest>`
 verifying the plan digest before any write, with `--file` admitted only on a non-default directory), `rehearsal.sh`

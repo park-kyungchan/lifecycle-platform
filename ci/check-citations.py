@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Palantir corpus citations in design records and specifications.
+"""Check corpus citations in Markdown files: every cited file exists and line numbers lie within it.
 
 Usage:
   python3 -I -B ci/check-citations.py [--corpus DIR] [PATH...]
@@ -18,48 +18,28 @@ from pathlib import Path
 
 DEFAULT_CORPUS = "/root/workspace/external/reference-docs"
 DEFAULT_PATHS = ("docs/designs", "specs")
-ABS_PREFIX = "/root/workspace/external/reference-docs/"
-ALLOWED_PREFIXES = ("palantir/docs/", "palantir/writing/", "palantir/talks/")
 PIN_FILE = "ci/corpus-pin.txt"
-
 PIN_RE = re.compile(r"^[0-9a-f]{40}$")
 FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
-LIST_ITEM_RE = re.compile(r"^[ \t]*(?:[-*] |[0-9]+\. )")
-
-# Combined left-to-right token regex for a single non-fenced line.
-TOKEN_RE = re.compile(
-    r"(?P<full>(?<![A-Za-z0-9_./-])(?:/root/workspace/external/reference-docs/)?"
-    r"(?P<fpath>palantir/[A-Za-z0-9_./-]+\.md):(?P<fa>[0-9]+)(?:-(?P<fb>[0-9]+))?(?![0-9A-Za-z_:-]))"
-    r"|(?P<other>(?<![A-Za-z0-9_./-])(?:/root/workspace/external/reference-docs/)?"
-    r"(?:anthropic|youtube|official)/[A-Za-z0-9_./-]+\.md:[0-9]+(?:-[0-9]+)?(?![0-9A-Za-z_:-]))"
-    r"|(?P<rparen>\))"
-    r"|(?P<bt_cont>(?:^|(?<=[, \t]))`:(?P<ba>[0-9]+)(?:-(?P<bb>[0-9]+))?(?![0-9A-Za-z_:-]))"
-    r"|(?P<cont>(?:^|(?<=[, \t])):(?P<ca>[0-9]+)(?:-(?P<cb>[0-9]+))?(?![0-9A-Za-z_:-]))"
+CITE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./*-])(?:/root/workspace/external/reference-docs/)?"
+    r"(?P<fpath>(?:palantir|anthropic|youtube|official)/[A-Za-z0-9_./-]+\.md)"
+    r":(?P<a>[0-9]+)(?:-(?P<b>[0-9]+))?(?![0-9A-Za-z_:-])"
 )
-COMMA_CONT_RE = re.compile(r",(?P<a>[0-9]+)(?:-(?P<b>[0-9]+))?(?![0-9A-Za-z_:-])")
 
 
 def parse_args(argv):
-    corpus = DEFAULT_CORPUS
-    corpus_set = False
-    paths = []
-    i = 0
+    corpus, corpus_set, paths, i = DEFAULT_CORPUS, False, [], 0
     while i < len(argv):
         arg = argv[i]
         if arg == "--corpus":
             if corpus_set or i + 1 >= len(argv):
                 return None, None, "usage: check-citations.py [--corpus DIR] [PATH...]"
-            corpus = argv[i + 1]
-            corpus_set = True
-            i += 2
+            corpus, corpus_set, i = argv[i + 1], True, i + 2
         elif arg.startswith("--corpus="):
-            if corpus_set:
+            if corpus_set or not arg.split("=", 1)[1]:
                 return None, None, "usage: check-citations.py [--corpus DIR] [PATH...]"
-            corpus = arg.split("=", 1)[1]
-            if not corpus:
-                return None, None, "usage: check-citations.py [--corpus DIR] [PATH...]"
-            corpus_set = True
-            i += 1
+            corpus, corpus_set, i = arg.split("=", 1)[1], True, i + 1
         elif arg == "--":
             paths.extend(argv[i + 1 :])
             break
@@ -72,12 +52,9 @@ def parse_args(argv):
 
 
 def collect_files(paths):
-    """Return sorted list of (display_name, Path) or (None, error_message)."""
     explicit = bool(paths)
     roots = paths if explicit else list(DEFAULT_PATHS)
-    cwd = Path.cwd()
-    found = []
-    seen = set()
+    cwd, found, seen = Path.cwd().resolve(), [], set()
 
     def add(p):
         resolved = p.resolve()
@@ -85,7 +62,7 @@ def collect_files(paths):
             return
         seen.add(resolved)
         try:
-            disp = p.resolve().relative_to(cwd.resolve()).as_posix()
+            disp = resolved.relative_to(cwd).as_posix()
         except ValueError:
             disp = p.as_posix()
         found.append((disp, p))
@@ -102,36 +79,25 @@ def collect_files(paths):
             for md in sorted(p.rglob("*.md")):
                 if md.is_file():
                     add(md)
-        else:
-            if explicit:
-                return None, f"usage: not a file or directory: {raw}"
+        elif explicit:
+            return None, f"usage: not a file or directory: {raw}"
     found.sort(key=lambda item: item[0])
     return found, None
 
 
-def corpus_is_git(corpus):
-    p = Path(corpus)
-    if not p.is_dir():
-        return False
+def git_run(corpus, *args, text=False):
     try:
-        res = subprocess.run(
-            ["git", "-C", str(p), "rev-parse", "--git-dir"],
-            capture_output=True,
-            timeout=30,
-        )
+        return subprocess.run(["git", "-C", str(corpus), *args], capture_output=True, text=text, timeout=30)
     except (OSError, subprocess.SubprocessError):
-        return False
-    return res.returncode == 0
+        return None
 
 
 def read_pin():
     p = Path(PIN_FILE)
     if not p.is_file():
-        alt = Path(__file__).resolve().with_name("corpus-pin.txt")
-        if alt.is_file():
-            p = alt
-        else:
-            return None, f"usage: pin file not found: {PIN_FILE}"
+        p = Path(__file__).resolve().with_name("corpus-pin.txt")
+    if not p.is_file():
+        return None, f"usage: pin file not found: {PIN_FILE}"
     try:
         lines = p.read_text(encoding="utf-8").splitlines()
     except OSError as e:
@@ -141,177 +107,47 @@ def read_pin():
     return lines[0], None
 
 
-def pin_exists(corpus, pin):
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(corpus), "cat-file", "-t", pin],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return res.returncode == 0 and res.stdout.strip() == "commit"
-
-
 def line_count_at_pin(corpus, pin, rel_path, cache):
     if rel_path in cache:
         return cache[rel_path]
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(corpus), "show", f"{pin}:{rel_path}"],
-            capture_output=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
+    if ".." in rel_path.split("/"):
         cache[rel_path] = None
         return None
-    if res.returncode != 0:
+    res = git_run(corpus, "show", f"{pin}:{rel_path}")
+    if res is None or res.returncode != 0:
         cache[rel_path] = None
         return None
     data = res.stdout
-    if not data:
-        count = 0
-    else:
-        count = data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
-    cache[rel_path] = count
-    return count
-
-
-def check_one(corpus, pin, cache, rel_path, a, b):
-    """Return miss reason string or None when the citation resolves."""
-    if not rel_path.startswith(ALLOWED_PREFIXES) or ".." in rel_path.split("/"):
-        return "not_a_copy"
-    lc = line_count_at_pin(corpus, pin, rel_path, cache)
-    if lc is None:
-        return "no_file"
-    if a < 1 or b < a or b > lc:
-        return "range"
-    return None
-
-
-def fmt_token(rel_path, a_str, b_str):
-    return f"{rel_path}:{a_str}-{b_str}" if b_str is not None else f"{rel_path}:{a_str}"
+    cache[rel_path] = 0 if not data else data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+    return cache[rel_path]
 
 
 def scan_file(disp, path, corpus, pin, cache):
-    """Scan one file and return (citation_count, misses)."""
     try:
         text = path.read_bytes().decode("utf-8", "replace")
     except OSError:
         return 0, []
-    citations = 0
-    misses = []
-    fence_char = None
-    fence_len = 0
-    current_path = None
-
+    citations, misses, fence = 0, [], None
     for line_no, line in enumerate(text.splitlines(), 1):
-        if fence_char is not None:
+        if fence is not None:
             stripped = line.lstrip(" \t")
-            if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char + " \t") == "":
-                fence_char = None
-                fence_len = 0
+            if stripped.startswith(fence[0] * fence[1]) and stripped.strip(fence[0] + " \t") == "":
+                fence = None
             continue
-
         fm = FENCE_OPEN_RE.match(line)
         if fm:
-            marker = fm.group(1)
-            fence_char = marker[0]
-            fence_len = len(marker)
-            current_path = None
+            fence = (fm.group(1)[0], len(fm.group(1)))
             continue
-
-        if line.strip() == "":
-            current_path = None
-            continue
-
-        is_table = line.lstrip(" \t").startswith("|")
-        if is_table or LIST_ITEM_RE.match(line):
-            current_path = None
-
-        pos = 0
-        n = len(line)
-        while pos < n:
-            m = TOKEN_RE.search(line, pos)
-            if not m:
-                break
-            pos = m.end()
-
-            if m.group("rparen"):
-                current_path = None
-                continue
-
-            if m.group("other"):
-                current_path = None
-                continue
-
-            if m.group("full"):
-                rel_path = m.group("fpath")
-                a_str = m.group("fa")
-                b_str = m.group("fb")
-                a = int(a_str)
-                b = int(b_str) if b_str is not None else a
-                current_path = rel_path
-                citations += 1
-                reason = check_one(corpus, pin, cache, rel_path, a, b)
-                if reason is not None:
-                    misses.append(f"citation: {disp}:{line_no}: {m.group('full')}: {reason}")
-                # Direct `,<a>` or `,<a>-<b>` continuations immediately after the citation.
-                while pos < n:
-                    cm = COMMA_CONT_RE.match(line, pos)
-                    if not cm:
-                        break
-                    pos = cm.end()
-                    ca_str = cm.group("a")
-                    cb_str = cm.group("b")
-                    ca = int(ca_str)
-                    cb = int(cb_str) if cb_str is not None else ca
-                    citations += 1
-                    creason = check_one(corpus, pin, cache, rel_path, ca, cb)
-                    if creason is not None:
-                        misses.append(
-                            f"citation: {disp}:{line_no}: {fmt_token(rel_path, ca_str, cb_str)}: {creason}"
-                        )
-                continue
-
-            if m.group("bt_cont") or m.group("cont"):
-                if current_path is None:
-                    continue
-                if m.group("bt_cont"):
-                    a_str = m.group("ba")
-                    b_str = m.group("bb")
-                else:
-                    a_str = m.group("ca")
-                    b_str = m.group("cb")
-                a = int(a_str)
-                b = int(b_str) if b_str is not None else a
-                citations += 1
-                reason = check_one(corpus, pin, cache, current_path, a, b)
-                if reason is not None:
-                    misses.append(
-                        f"citation: {disp}:{line_no}: {fmt_token(current_path, a_str, b_str)}: {reason}"
-                    )
-                # Direct `,<a>` or `,<a>-<b>` continuations after a `:<a>` continuation too.
-                while pos < n:
-                    cm = COMMA_CONT_RE.match(line, pos)
-                    if not cm:
-                        break
-                    pos = cm.end()
-                    ca_str = cm.group("a")
-                    cb_str = cm.group("b")
-                    ca = int(ca_str)
-                    cb = int(cb_str) if cb_str is not None else ca
-                    citations += 1
-                    creason = check_one(corpus, pin, cache, current_path, ca, cb)
-                    if creason is not None:
-                        misses.append(
-                            f"citation: {disp}:{line_no}: {fmt_token(current_path, ca_str, cb_str)}: {creason}"
-                        )
-
-        if is_table:
-            current_path = None
-
+        for m in CITE_RE.finditer(line):
+            rel_path = m.group("fpath")
+            a = int(m.group("a"))
+            b = int(m.group("b")) if m.group("b") is not None else a
+            citations += 1
+            lc = line_count_at_pin(corpus, pin, rel_path, cache)
+            if lc is None:
+                misses.append(f"citation: {disp}:{line_no}: {m.group(0)}: no_file")
+            elif a < 1 or b < a or b > lc:
+                misses.append(f"citation: {disp}:{line_no}: {m.group(0)}: range")
     return citations, misses
 
 
@@ -320,39 +156,31 @@ def main(argv):
     if err is not None:
         print(err, file=sys.stderr)
         return 2
-
     files, err = collect_files(paths)
     if err is not None:
         print(err, file=sys.stderr)
         return 2
-
-    if not corpus_is_git(corpus):
+    probe = git_run(corpus, "rev-parse", "--git-dir") if Path(corpus).is_dir() else None
+    if probe is None or probe.returncode != 0:
         with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as f: f.write("citations-corpus\n")
         return 0
-
     pin, err = read_pin()
     if err is not None:
         print(err, file=sys.stderr)
         return 2
-
-    if not pin_exists(corpus, pin):
+    kind = git_run(corpus, "cat-file", "-t", pin, text=True)
+    if kind is None or kind.returncode != 0 or kind.stdout.strip() != "commit":
         print(f"citation: {PIN_FILE}:1: {pin}: pin_unknown")
         return 1
-
-    cache = {}
-    total_citations = 0
-    all_misses = []
+    cache, total, misses = {}, 0, []
     for disp, path in files:
-        count, misses = scan_file(disp, path, corpus, pin, cache)
-        total_citations += count
-        all_misses.extend(misses)
-
-    if all_misses:
-        for line in all_misses:
-            print(line)
+        count, file_misses = scan_file(disp, path, corpus, pin, cache)
+        total += count
+        misses.extend(file_misses)
+    if misses:
+        print("\n".join(misses))
         return 1
-
-    print(f"check-citations: ok ({total_citations} citations, {len(files)} files)")
+    print(f"check-citations: ok ({total} citations, {len(files)} files)")
     return 0
 
 

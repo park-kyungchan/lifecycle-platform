@@ -34,7 +34,6 @@ Update `map.json` in the same PR when adding, removing, renaming, or shortening 
 ## Rules & pull requests
 
 - Work only in a task Git worktree on a branch from `origin/main`, never in a main checkout.
-- No model name, date, version, token count, effort, session/pane id, or git SHA in `content/AGENTS.md` or any `SKILL.md` frontmatter.
 - No credentials and no student/private data anywhere; fixtures are synthetic.
 - One PR per unit (plan + proof); never force-push (repairs are new commits).
 - Required check: `rust`; required status: `lead-review` (`REVIEW.md`). `ap deliver` installs `ap`, `content/`, `engine/`, `host/etc/`, and `deploy/` after merge (`merged` != `installed`).
