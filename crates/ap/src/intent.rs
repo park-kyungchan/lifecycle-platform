@@ -587,34 +587,15 @@ fn is_run_char(c: char) -> bool {
 }
 /// Counts lines in a regular file using the same rule as `ci/check-citations.py`.
 fn file_line_count(path: &std::path::Path) -> Option<usize> {
-    use std::io::Read;
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = [0u8; 8192];
-    let (mut newlines, mut total, mut last) = (0usize, 0usize, 0u8);
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        newlines += buf[..n].iter().filter(|&&b| b == b'\n').count();
-        total += n;
-        last = buf[n - 1];
-    }
-    Some(if total == 0 {
-        0
-    } else {
-        newlines + usize::from(last != b'\n')
-    })
+    std::fs::metadata(path).ok()?.is_file().then_some(())?;
+    let data = std::fs::read(path).ok()?;
+    let n = data.iter().filter(|&&b| b == b'\n').count();
+    Some(n + usize::from(data.last().is_some_and(|&b| b != b'\n')))
 }
 /// Resolves every non-fenced `palantir/<path>.md` citation under `corpus` (R26).
 fn citations(bytes: &[u8], ontology_form: &str, corpus: &std::path::Path) -> Result<(), Failure> {
     let text = String::from_utf8_lossy(bytes);
-    let mut fence: Option<(u8, usize)> = None;
-    let mut counts = std::collections::BTreeMap::new();
-    let mut seen = 0usize;
+    let (mut fence, mut counts, mut seen) = (None, std::collections::BTreeMap::new(), 0usize);
     for (idx, raw) in text.split('\n').enumerate() {
         let line = raw.trim_end_matches('\r');
         if advance_fence(&mut fence, line) {
@@ -622,34 +603,30 @@ fn citations(bytes: &[u8], ontology_form: &str, corpus: &std::path::Path) -> Res
         }
         let mut pos = 0;
         while let Some(off) = line[pos..].find("palantir/") {
-            let start = pos + off;
-            let tail = &line[start..];
+            let tail = &line[pos + off..];
             let len = tail.bytes().take_while(|&b| is_path_byte(b)).count();
-            pos = start + len;
+            pos += off + len;
             let rel = tail[..len].trim_end_matches('.');
             if !rel.ends_with(".md") {
                 continue;
             }
             seen += 1;
             if !corpus.is_dir() {
-                return Err(fail(
-                    "corpus_absent",
-                    "corpus",
-                    json!(corpus.display().to_string()),
-                ));
+                let dir = corpus.display().to_string();
+                return Err(fail("corpus_absent", "corpus", json!(dir)));
             }
-            let broken = |citation: String, reason: &str| {
+            let broken = |c: String, r: &str| {
                 fail(
                     "design_citation_broken",
                     "design",
-                    json!({"line": idx + 1, "citation": citation, "reason": reason}),
+                    json!({"line": idx + 1, "citation": c, "reason": r}),
                 )
             };
-            let safe_rel = CITATION_PREFIXES.iter().any(|p| rel.starts_with(p))
+            let ok_rel = CITATION_PREFIXES.iter().any(|p| rel.starts_with(p))
                 && !rel
                     .split('/')
                     .any(|c| c.is_empty() || c == "." || c == "..");
-            if !safe_rel {
+            if !ok_rel {
                 return Err(broken(rel.to_owned(), "not_a_copy"));
             }
             let lc = *counts
@@ -658,15 +635,36 @@ fn citations(bytes: &[u8], ontology_form: &str, corpus: &std::path::Path) -> Res
             let Some(lc) = lc else {
                 return Err(broken(rel.to_owned(), "missing_file"));
             };
-            let after = &tail[rel.len()..];
-            let run = &after[..after.find(|c| !is_run_char(c)).unwrap_or(after.len())];
-            for num in run
-                .split(|c: char| !c.is_ascii_digit())
-                .filter(|s| !s.is_empty())
-            {
-                if !num.parse::<usize>().is_ok_and(|n| (1..=lc).contains(&n)) {
-                    return Err(broken(format!("{rel}:{num}"), "range"));
+            let seg = tail[rel.len()..].split("palantir/").next().unwrap_or("");
+            let run_end = seg.find(|c| !is_run_char(c)).unwrap_or(seg.len());
+            let check = |s: &str| -> Result<(), Failure> {
+                for num in s
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter(|t| !t.is_empty())
+                {
+                    if !num.parse::<usize>().is_ok_and(|n| (1..=lc).contains(&n)) {
+                        return Err(broken(format!("{rel}:{num}"), "range"));
+                    }
                 }
+                Ok(())
+            };
+            check(&seg[..run_end])?;
+            let rest = &seg[run_end..];
+            for (i, _) in rest.match_indices(':') {
+                let prev = rest[..i].chars().next_back();
+                let attached = prev.is_some_and(|c| {
+                    c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | '"' | '\'')
+                });
+                let after = &rest[i + 1..];
+                if attached || !after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    continue;
+                }
+                let end = after
+                    .find(|c: char| {
+                        !(c.is_ascii_digit() || matches!(c, ',' | ':' | '-' | '\u{2013}'))
+                    })
+                    .unwrap_or(after.len());
+                check(&after[..end])?;
             }
         }
     }

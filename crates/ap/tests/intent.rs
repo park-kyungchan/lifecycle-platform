@@ -3203,6 +3203,26 @@ fn r26_check_design_citations_resolve_under_corpus() {
             "prose_no_digits_ok.md",
             "See palantir/docs/foundry/sample.md on the schema file; 2026 notes follow.",
         ),
+        (
+            "bt_cont_ok.md",
+            "`palantir/docs/foundry/sample.md:1`, `:2` and `:3`",
+        ),
+        (
+            "bt_bare_num_ok.md",
+            "`palantir/docs/foundry/sample.md:1-2`, 40 lines",
+        ),
+        (
+            "other_file_line_ok.md",
+            "`palantir/docs/foundry/sample.md:1-2`, `other/file.rs:900`",
+        ),
+        (
+            "json_colon_ok.md",
+            "`palantir/docs/foundry/sample.md:1-2`, `{\"a\":900}`",
+        ),
+        (
+            "kr_label_colon_ok.md",
+            "`palantir/docs/foundry/sample.md:1-2`, 참고:2026",
+        ),
     ] {
         let body = format!("{TABLE}\nSource: {cite}\n");
         let p = dir.file(name, body.as_bytes());
@@ -3252,6 +3272,46 @@ fn r26_check_design_citations_resolve_under_corpus() {
         (
             "colon_nospace_bad.md",
             "palantir/docs/foundry/sample.md:1-2,:9",
+            "range",
+        ),
+        (
+            "bt_cont_bad.md",
+            "`palantir/docs/foundry/sample.md:1`, `:9000-9001`",
+            "range",
+        ),
+        (
+            "bt_and_bad.md",
+            "`palantir/docs/foundry/sample.md:1` and `:9000-9001`",
+            "range",
+        ),
+        (
+            "bt_before_colon_bad.md",
+            "`palantir/docs/foundry/sample.md`:9000",
+            "range",
+        ),
+        (
+            "bt_prose_gap_bad.md",
+            "`palantir/docs/foundry/sample.md:1`, specifically `:9000-9001`",
+            "range",
+        ),
+        (
+            "bt_comma_bad.md",
+            "`palantir/docs/foundry/sample.md:1`, `:2,9000`",
+            "range",
+        ),
+        (
+            "bt_second_file_bad.md",
+            "`palantir/docs/foundry/sample.md:1-2`, `palantir/docs/foundry/short.md:1`, `:2`",
+            "range",
+        ),
+        (
+            "bt_en_dash_bad.md",
+            "`palantir/docs/foundry/sample.md:1`, `:1\u{2013}9000`",
+            "range",
+        ),
+        (
+            "bt_extra_colon_bad.md",
+            "`palantir/docs/foundry/sample.md:1` and `:1:9000`",
             "range",
         ),
         (
