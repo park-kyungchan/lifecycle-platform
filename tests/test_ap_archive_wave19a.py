@@ -381,6 +381,122 @@ class Wave19AArchiveTests(unittest.TestCase):
         uploads = [l for l in calls_file.read_text(encoding="utf-8").splitlines() if l == "upload pg-dumps-old"]
         self.assertEqual(len(uploads), 2)
 
+    # spec: specs/ap/archive.md#R43
+    # spec: specs/ap/archive.md#R48
+    def test_r43_pg_dumps_old_uploads_above_free_floor_with_zero_reclaimable_and_first(self):
+        """pg-dumps-old must upload even when free >= 30 GiB and reclaimable == 0 (including when prunable classes are capped), and upload before other classes."""
+        state_dir = self.tmp / "pg-dumps-gate-state"
+        state_dir.mkdir(mode=0o700)
+        cfg = self.tmp / "backup.json"
+        cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:enc", "recipient": str(self.tmp / "r.asc")}))
+        plan_cfg_file = self.tmp / "pg-gate-plan.json"
+        stamp_file = self.tmp / "pg-gate-stamp.txt"
+        calls_file = self.tmp / "pg-gate-calls.log"
+        fake_arch = self.tmp / "fake-arch-pg-gate"
+        fake_arch.write_text(
+            "#!/usr/bin/env python3\n"
+            "import gzip, hashlib, json, os, sys\n"
+            f"plan_cfg_file = {str(plan_cfg_file)!r}\n"
+            f"stamp_file = {str(stamp_file)!r}\n"
+            f"calls_file = {str(calls_file)!r}\n"
+            f"state_dir = {str(state_dir)!r}\n"
+            "args = sys.argv[1:]\n"
+            "with open(calls_file, 'a') as f:\n"
+            "    f.write(' '.join(args) + '\\n')\n"
+            "plan_map = json.loads(open(plan_cfg_file).read())\n"
+            "if args[0] == 'plan':\n"
+            "    print(json.dumps({'class': args[1], 'bytes': int(plan_map.get(args[1], 0))}))\n"
+            "    sys.exit(0)\n"
+            "if args[0] == 'upload' and len(args) == 2:\n"
+            "    cls = args[1]\n"
+            "    stamp = open(stamp_file).read().strip()\n"
+            "    m = (json.dumps({'path': f'{cls}/{stamp}.dat'}) + '\\n').encode()\n"
+            "    sha = hashlib.sha256(m).hexdigest()\n"
+            "    rid = f'{cls}-older-2d-{stamp}-{sha[:8]}'\n"
+            "    with open(os.path.join(state_dir, f'{rid}.manifest.gz'), 'wb') as mf:\n"
+            "        mf.write(gzip.compress(m))\n"
+            "    rec = {'id': rid, 'class': cls, 'state': 'verified', 'sha256': sha}\n"
+            "    with open(os.path.join(state_dir, 'log.jsonl'), 'a') as lf:\n"
+            "        lf.write(json.dumps(rec) + '\\n')\n"
+            "    print(json.dumps(rec))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_arch, 0o755)
+
+        t0 = dt.datetime(2026, 12, 21, 2, 4, 10, tzinfo=dt.timezone.utc)
+        high_free = str(35 * (1 << 30))
+
+        # Case 1: free >= 30 GiB, 0 reclaimable bytes (session-records/task-dirs empty), evals-gt7d non-empty,
+        # pg-dumps-old non-empty -> ONLY pg-dumps-old uploads; other classes stay gated.
+        plan_cfg_file.write_text(json.dumps({"pg-dumps-old": 4096, "evals-gt7d": 8192}), encoding="utf-8")
+        stamp_file.write_text((t0 + dt.timedelta(minutes=2)).strftime("%Y%m%dT%H%M%SZ"), encoding="utf-8")
+        argv_high = ["--config", str(cfg), "--state", str(state_dir), "--ap-archive", str(fake_arch), "--free-bytes", high_free]
+        with mock.patch.object(self.hook.time, "time", return_value=t0.timestamp()):
+            self.assertEqual(self.hook.main(argv_high), 0)
+        h1 = json.loads((state_dir / "hook-last.json").read_text(encoding="utf-8"))
+        self.assertEqual(h1["status"], "ok")
+        self.assertIsNone(h1["skip_reason"])
+        self.assertEqual([u["class"] for u in h1["uploaded"]], ["pg-dumps-old"])
+
+        # Case 2: free >= 30 GiB, BOTH prunable classes capped at 8 (so total_reclaimable == 0) AND pg-dumps-old
+        # has 8 open records -> pg-dumps-old still uploads past cap and above the free-space floor.
+        seed_lines = []
+        base = dt.datetime(2026, 12, 13, 2, 7, 10, tzinfo=dt.timezone.utc)
+        for cls in ("session-records", "task-dirs", "pg-dumps-old"):
+            for i in range(8):
+                stamp = (base + dt.timedelta(days=i)).strftime("%Y%m%dT%H%M%SZ")
+                m = (json.dumps({"path": f"{cls}/seed-{i}.dat"}) + "\n").encode()
+                sha = hashlib.sha256(m).hexdigest()
+                rid = f"{cls}-older-2d-{stamp}-{sha[:8]}"
+                (state_dir / f"{rid}.manifest.gz").write_bytes(gzip.compress(m))
+                seed_lines.append(json.dumps({"id": rid, "class": cls, "state": "verified", "sha256": sha}))
+        (state_dir / "log.jsonl").write_text("\n".join(seed_lines) + "\n", encoding="utf-8")
+        calls_file.write_text("", encoding="utf-8")
+        t1 = t0 + dt.timedelta(hours=24)
+        stamp_file.write_text((t1 + dt.timedelta(minutes=2)).strftime("%Y%m%dT%H%M%SZ"), encoding="utf-8")
+        with mock.patch.object(self.hook.time, "time", return_value=t1.timestamp()):
+            self.assertEqual(self.hook.main(argv_high), 0)
+        h2 = json.loads((state_dir / "hook-last.json").read_text(encoding="utf-8"))
+        self.assertEqual(h2["status"], "degraded")
+        self.assertEqual(h2["skip_reason"], "skipped_cap")
+        self.assertIn("session-records", h2["skipped_cap"])
+        self.assertIn("task-dirs", h2["skipped_cap"])
+        self.assertNotIn("pg-dumps-old", h2["skipped_cap"])
+        self.assertEqual([u["class"] for u in h2["uploaded"]], ["pg-dumps-old"])
+
+        # Case 3: free >= 30 GiB, reclaimable < 1 GiB, pg-dumps-old == 0 -> threshold_unmet (0 uploads).
+        (state_dir / "log.jsonl").write_text("", encoding="utf-8")
+        plan_cfg_file.write_text(json.dumps({"session-records": 1000, "task-dirs": 1000, "pg-dumps-old": 0}), encoding="utf-8")
+        calls_file.write_text("", encoding="utf-8")
+        with mock.patch.object(self.hook.time, "time", return_value=t1.timestamp()):
+            self.assertEqual(self.hook.main(argv_high), 0)
+        h3 = json.loads((state_dir / "hook-last.json").read_text(encoding="utf-8"))
+        self.assertEqual(h3["status"], "skipped")
+        self.assertEqual(h3["skip_reason"], "threshold_unmet")
+        self.assertEqual(h3["uploaded"], [])
+
+        # Case 4: gate open (free < 30 GiB) with multiple classes ready -> pg-dumps-old uploads FIRST.
+        plan_cfg_file.write_text(
+            json.dumps({"session-records": 1024, "evals-gt7d": 2048, "pg-dumps-old": 4096}),
+            encoding="utf-8",
+        )
+        calls_file.write_text("", encoding="utf-8")
+        t2 = t1 + dt.timedelta(hours=24)
+        stamp_file.write_text((t2 + dt.timedelta(minutes=2)).strftime("%Y%m%dT%H%M%SZ"), encoding="utf-8")
+        argv_low = [
+            "--config", str(cfg), "--state", str(state_dir),
+            "--ap-archive", str(fake_arch), "--free-bytes", str(10 * (1 << 30)),
+        ]
+        with mock.patch.object(self.hook.time, "time", return_value=t2.timestamp()):
+            self.assertEqual(self.hook.main(argv_low), 0)
+        h4 = json.loads((state_dir / "hook-last.json").read_text(encoding="utf-8"))
+        self.assertEqual(h4["status"], "ok")
+        self.assertEqual([u["class"] for u in h4["uploaded"]], ["pg-dumps-old", "session-records", "evals-gt7d"])
+        upload_calls = [l for l in calls_file.read_text(encoding="utf-8").splitlines() if l.startswith("upload ")]
+        self.assertEqual(upload_calls, ["upload pg-dumps-old", "upload session-records", "upload evals-gt7d"])
+
 
 if __name__ == "__main__":
     unittest.main()

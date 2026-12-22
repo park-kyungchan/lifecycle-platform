@@ -1081,6 +1081,9 @@ class RunbooksTest(unittest.TestCase):
         # ont-serve.service must only be started if it was active beforehand.
         self.assertIn("systemctl is-active --quiet ont-serve.service", block)
         self.assertNotIn("systemctl start ont-serve.service", block)
+        # Daily dump schedule in docs/runbooks/ap-pg.md must match deploy/ap-pg-dump.timer (02:21:15 UTC).
+        self.assertNotIn("03:40", text)
+        self.assertIn("02:21:15 UTC", text)
 
     def test_recover_host_runbook_contract_and_guards(self):
         import hashlib
@@ -1092,9 +1095,19 @@ class RunbooksTest(unittest.TestCase):
         text = path.read_text(encoding="utf-8")
         lines = text.splitlines()
         self.assertLessEqual(len(lines), 70, f"recover-host.md has {len(lines)} lines, limit is 70")
-        self.assertIn("not yet proven as a whole", text.lower())
+        self.assertIn(
+            "proven on 2026-12-22 up to step 10 in 13 minutes on an empty cloud machine; steps 11 to 14 not yet",
+            text,
+        )
+        self.assertNotIn("not yet proven as a whole", text.lower())
         self.assertIn("OWNER", text)
-        self.assertIn("40-60 min", text)
+        self.assertIn("--no-address", text)
+        self.assertIn("gcloud compute ssh --tunnel-through-iap", text)
+        self.assertIn("OS Login", text)
+        self.assertIn("gcloud auth login --enable-gdrive-access", text)
+        self.assertIn("12.0 min", text)
+        self.assertIn("13.2 min", text)
+        self.assertNotIn("40-60 min", text)
         # No host IP address or email address in public runbook.
         self.assertIsNone(re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text), "IP address found in recover-host.md")
         self.assertIsNone(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text), "email found in recover-host.md")
@@ -1287,6 +1300,28 @@ class RunbooksTest(unittest.TestCase):
         self.assertIn("--exit-on-error", b2)
         self.assertLess(b2.find("kcpalantir_ro"), b2.find("pg_restore"))
         self.assertNotIn("pg_restore -U postgres -d corpus --clean", b2)
+
+        # Verify Step 1 installs curl + rustup 1.100.0, Step 9 exports cargo PATH, Step 10 exports backup-recipient.asc
+        # before removing $W, partial-failure reset is documented, and all three shell blocks pass bash -n.
+        self.assertIn("apt-get install -y curl ", b1)
+        self.assertIn("https://sh.rustup.rs", b1)
+        self.assertIn("--default-toolchain 1.100.0", b1)
+        m_b3 = re.search(r"## Steps 9-14:[^\n]*\n```(?:sh|bash)\n(.*?)\n```", text, flags=re.S)
+        self.assertIsNotNone(m_b3, "Steps 9-14 shell block missing in recover-host.md")
+        b3 = m_b3.group(1)
+        path_pos = b3.find('export PATH="$HOME/.cargo/bin:$PATH"')
+        ont_pos = b3.find("install-ont.sh")
+        self.assertNotEqual(path_pos, -1, 'Step 9 must export PATH="$HOME/.cargo/bin:$PATH"')
+        self.assertLess(path_pos, ont_pos, "cargo PATH export must precede install-ont.sh")
+        exp_pos = b3.find("--armor --export")
+        rm_pos = b3.find('rm -rf -- "$W"')
+        self.assertNotEqual(exp_pos, -1, "Step 10 must export backup-recipient.asc with gpg --armor --export")
+        self.assertIn("/etc/agent-platform/backup-recipient.asc", b3)
+        self.assertLess(exp_pos, rm_pos, "backup-recipient.asc export must precede rm -rf -- \"$W\"")
+        self.assertIn("scripts/ap-pg undo --remove-data --confirm", text)
+        for label, block in (("Steps 1-5", b1), ("Steps 6-8", b2), ("Steps 9-14", b3)):
+            syn = subprocess.run(["bash", "-n"], input=block, capture_output=True, text=True, check=False)
+            self.assertEqual(syn.returncode, 0, f"{label} bash -n failed: {syn.stderr}")
 
         # Verify Step 13 installs ont-backup.service and states live backup.json retention/remote/recipient settings.
         m_s13 = re.search(r"^- \*\*13:\*\* (.+)$", text, flags=re.M)

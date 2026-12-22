@@ -4,7 +4,7 @@
 (`sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061`, PostgreSQL 17 with pgvector):
 data in `/var/lib/agent-platform/pg/data`, port 5432 published on `127.0.0.1` only, `--memory 1536m --memory-swap 1536m`
 (1.5 GiB, no swap beyond it), `--oom-score-adj -500`, `--cpus 1`, `shared_buffers=384MB`, `maintenance_work_mem=256MB`. `deploy/ap-pg-dump.timer` starts
-`deploy/ap-pg-dump.service` daily at 03:40 UTC. `scripts/ap-pg` (Python 3, standard library, the docker CLI) is the
+`deploy/ap-pg-dump.service` daily at 02:21:15 UTC. `scripts/ap-pg` (Python 3, standard library, the docker CLI) is the
 one tool of the service; each verb prints one JSON line on stdout and exits 0 done, 1 failed, 2 usage.
 
 | Verb | What it does |
@@ -151,7 +151,7 @@ A rehearsal that was killed (SIGKILL) leaves its databases: drop each name the l
 | Consumer | Status | Behavior with `backend.json` on `postgresql` |
 | --- | --- | --- |
 | `scripts/ap-storage-check` | PG-aware | Reads `<store_dir>/backend.json` (same R36–R37 contract as `engine/crates/ont/src/backend.rs`). PG domains are queried over the marker's Unix socket (peer auth, no password) for `pg_database_size`, schema bytes (`pg_total_relation_size` over `relkind IN ('r','m')`), `heads`/`active_heads`/`history`/`action_log` counts, and `idx_ont_%` index count; frozen `*.sqlite` files whose domain is in the marker are skipped. Without a marker, SQLite behavior is unchanged. Vector telemetry defaults to the served corpus release (`<CORPUS_RELEASES>/current.json` -> `<release_id>/index.sqlite`), returning explicit `present: false` and `reason` if absent (never falling back to stale `corpus-vectors.sqlite`). |
-| `deploy/ap-pg-dump.timer` | Daily full (`03:40:00 UTC`) | Runs `scripts/ap-pg dump` daily at `03:40:00 UTC` with `KEEP = 3` (~1.65 GiB total, including `public.corpus_chunks`). |
+| `deploy/ap-pg-dump.timer` | Daily full (`02:21:15 UTC`) | Runs `scripts/ap-pg dump` daily at `02:21:15 UTC` with `KEEP = 3` (~1.65 GiB total, including `public.corpus_chunks`). |
 | `deploy/ap-pg-dump-hot.timer` | Every 15m (`*:00,15,30,45:00 UTC`) | Runs `scripts/ap-pg dump-hot` (`pg_dump -Fc -N public`, excluding `rehearse_*`) with tiered retention (`8` recent, `24` hourly, `3` daily) and a 10 GiB free-space floor. Hot dumps exclude `public`, so Ontology schemas must not reference non-extension objects in `public`. |
 | `scripts/ap-pg` | Split full + hot | `dump` keeps flat `KEEP = 3` for full backups; `dump-hot` keeps tiered `8/24/3` for hot (`-N public`) backups. Both refuse with `low_disk` when free space on `dumps/` is below 10 GiB. |
 | `scripts/backup-store.sh` | Follow-up (PR #828) | Not edited in `pgm-store-consumers-pg`; make PG-aware after PR #828 merges. |

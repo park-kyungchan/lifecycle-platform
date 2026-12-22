@@ -61,7 +61,8 @@ UPLOAD_ONLY_PENDING_STATES = frozenset({"uploaded"})
 CLASS_UPLOAD_CADENCE_SECONDS = 72000
 MAX_OPEN_VERIFIED_PER_CLASS = 8
 # Locally rotated upload-only dump classes are never pruned by ap-archive (`upload_only_class`),
-# so open verified/restorable records stay capped by the 20h cadence floor rather than MAX_OPEN_VERIFIED_PER_CLASS.
+# so open verified/restorable records stay capped by the 20h cadence floor rather than
+# MAX_OPEN_VERIFIED_PER_CLASS, and non-empty plans upload first regardless of the disk/reclaimable gate.
 UNCAPPED_ROTATING_CLASSES = frozenset({"pg-dumps-old"})
 FREE_FLOOR_BYTES = 30 * (1 << 30)
 RECLAIM_FLOOR_BYTES = 1 << 30
@@ -777,11 +778,17 @@ def main(argv):
             deadline_hit = True
             summary["plan_errors"].append({"step": "deadline", "error_code": "deadline_exceeded"})
 
+        gate_open = free_bytes < FREE_FLOOR_BYTES or total_reclaimable >= RECLAIM_FLOOR_BYTES
+        upload_classes = [
+            cls for cls in plans
+            if int(plans[cls].get("bytes", 0)) > 0
+            and (cls in UNCAPPED_ROTATING_CLASSES or gate_open)
+        ]
+        upload_classes.sort(key=lambda c: 0 if c in UNCAPPED_ROTATING_CLASSES else 1)
+
         did_upload = False
-        if not deadline_hit and (free_bytes < FREE_FLOOR_BYTES or total_reclaimable >= RECLAIM_FLOOR_BYTES):
-            for cls, plan in plans.items():
-                if int(plan.get("bytes", 0)) <= 0:
-                    continue
+        if not deadline_hit and upload_classes:
+            for cls in upload_classes:
                 budget = step_budget(args.upload_timeout)
                 if budget is None:
                     summary["upload_errors"].append({"class": cls, "error_code": "deadline_exceeded"})
@@ -866,7 +873,7 @@ def main(argv):
             else:
                 summary["skip_reason"] = None
             summary["consecutive_degraded_cycles"] = min(MAX_DEGRADED_COUNTER, prev_consec + 1)
-        elif not did_upload and not (free_bytes < FREE_FLOOR_BYTES or total_reclaimable >= RECLAIM_FLOOR_BYTES):
+        elif not did_upload and not gate_open:
             summary["status"] = "skipped"
             summary["skip_reason"] = "threshold_unmet"
             summary["consecutive_degraded_cycles"] = 0

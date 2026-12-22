@@ -1,16 +1,16 @@
 # Recover the host on a bare machine
 
-Status: **not yet proven as a whole** (commands checked without a new VM; likeliest breaks: steps 7 and 9).
-- **OWNER (before step 1):** new Ubuntu 24.04 VM (2+ CPU, 8 GB RAM, 100 GB disk); remove the old node in Tailscale; revoke the old host's GitHub, Google, Anthropic, and Cloudflare tokens.
+Status: **proven on 2026-12-22 up to step 10 in 13 minutes on an empty cloud machine; steps 11 to 14 not yet**.
+- **OWNER (before step 1):** new Ubuntu 24.04 VM (2+ CPU, 8 GB RAM, 100 GB disk; in this Google project a VM gets no outside address: create it with `--no-address` and reach it by `gcloud compute ssh --tunnel-through-iap` with OS Login); remove the old node in Tailscale; revoke the old host's GitHub, Google, Anthropic, and Cloudflare tokens.
 
 ## Steps 1-5: fetch and verify the newest hot backup
 ```bash
-# 1. Packages and tools (plus gcloud, tailscale, rustup 1.100.0):
-apt-get update && apt-get install -y git python3 gnupg rclone docker.io build-essential zstd
-# 2. OWNER: gcloud auth login; configure rclone remote "d" (type drive, scope drive.readonly).
+# 1. Packages and tools (plus gcloud, tailscale):
+apt-get update && apt-get install -y curl git python3 gnupg rclone docker.io build-essential zstd
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.0
+# 2. OWNER: one Google sign-in is enough because the key and backup are in the same account (gcloud auth login --enable-gdrive-access gives both); configure rclone remote "d" (type drive, scope drive.readonly).
 # 3. Clone this public repository:
-P=/root/workspace/platforms/lifecycle-platform
-git clone https://github.com/park-kyungchan/lifecycle-platform "$P" && cd "$P"
+P=/root/workspace/platforms/lifecycle-platform; git clone https://github.com/park-kyungchan/lifecycle-platform "$P" && cd "$P"
 # 4-5. Fetch, decrypt, verify 12-hex SHA-256 prefix, and extract corpus.dump:
 W=$(umask 077 && mktemp -d /dev/shm/r.XXXXXX)
 ( set -euo pipefail
@@ -28,8 +28,7 @@ W=$(umask 077 && mktemp -d /dev/shm/r.XXXXXX)
 ## Steps 6-8: bare host only (never run on a host that has a store)
 ```bash
 ( set -euo pipefail
-  # Guard: abort the block if PostgreSQL data or backend.json exists, or corpus.dump is missing.
-  test ! -e /var/lib/agent-platform/pg/data; test ! -e /var/lib/ontology-platform/ont/v2/backend.json; test -s "$W/corpus.dump"
+  test ! -e /var/lib/agent-platform/pg/data; test ! -e /var/lib/ontology-platform/ont/v2/backend.json; test -s "$W/corpus.dump"   # bare-host guard
   # 6. Install host config, pull pinned image, and start empty ap-pg (roles + empty corpus):
   install -d -m 755 /etc/agent-platform /var/lib/agent-platform
   install -m 644 host/etc/agent-platform/policy.json deploy/deliver.json /etc/agent-platform/
@@ -45,25 +44,27 @@ W=$(umask 077 && mktemp -d /dev/shm/r.XXXXXX)
   printf '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"corpus","user":"ont_engine","domains":[{"name":"work","pg_schema":"work"}]}\n' > "$S/v2/backend.json"; chmod 600 "$S/v2/backend.json"
 )
 ```
+Reset after a partial failure in steps 6-8 (known-new machine only): `python3 -I -B scripts/ap-pg undo --remove-data --confirm && rm -f /var/lib/ontology-platform/ont/v2/backend.json`.
 
 ## Steps 9-14: build, read back, and reconnect services
 ```bash
-# 9. Build and install ont, then ap (with cargo from rustup 1.100.0 on PATH):
-C=$(git rev-parse origin/main); bash engine/scripts/install-ont.sh install "$C"
+# 9. Build and install ont, then ap:
+export PATH="$HOME/.cargo/bin:$PATH"; C=$(git rev-parse origin/main); bash engine/scripts/install-ont.sh install "$C"
 CARGO_TARGET_DIR=/var/tmp/ap bash scripts/install-ap.sh install "$C"
-# 10. Confirm the Brain reads, then remove ephemeral key material:
+# 10. Confirm the Brain reads, export public recipient key for step 13, then remove ephemeral key material:
 printf '{}' | ont describe && ap status --brief
+GNUPGHOME="$W/g" gpg --batch --no-tty --armor --export > /etc/agent-platform/backup-recipient.asc && chmod 644 /etc/agent-platform/backup-recipient.asc
 GNUPGHOME="$W/g" gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf -- "$W"
 ```
 - **11 (OWNER):** `tailscale up`; on the Windows PC run `tailscale lock sign <node-key>`; assign the previous address in the admin console or update `deploy/ont-serve.service`.
 - **12 (OWNER):** sign in to `gh`, `claude`, and `agy`; configure rclone remote `gdrive-lifecycle` rooted at `00-system`.
-- **13:** install `/etc/agent-platform/backup-recipient.asc` (armored public key of `vps-store-backup-key-2026-12`; `deploy/README.md`, "The store's backup"), write `/etc/agent-platform/backup.json` (`{"keep":24,"keep_daily":30,"remote":"gdrive-lifecycle:vps-store-backup-enc","recipient":"/etc/agent-platform/backup-recipient.asc"}`), run `install -d -m 755 /usr/local/lib/agent-platform && install -m 755 scripts/backup-store.sh /usr/local/lib/agent-platform/ && install -m 644 deploy/ont-backup.service /etc/systemd/system/ && systemctl daemon-reload && systemctl start ont-backup.service`, and verify the new `pg-hot-*` file on Drive.
+- **13:** verify `/etc/agent-platform/backup-recipient.asc` (exported in step 10; `deploy/README.md`, "The store's backup"), write `/etc/agent-platform/backup.json` (`{"keep":24,"keep_daily":30,"remote":"gdrive-lifecycle:vps-store-backup-enc","recipient":"/etc/agent-platform/backup-recipient.asc"}`), run `install -d -m 755 /usr/local/lib/agent-platform && install -m 755 scripts/backup-store.sh /usr/local/lib/agent-platform/ && install -m 644 deploy/ont-backup.service /etc/systemd/system/ && systemctl daemon-reload && systemctl start ont-backup.service`, and verify the new `pg-hot-*` file on Drive.
 - **14:** only after step 13, run `deploy/README.md` "Enable"; then restore the Academy store, `public` corpus vectors, firewall, LINE gateway, and phone access.
 
-| Step | Time |
+| Step | Time (measured on 2026-12-22 empty 2-vCPU VM, unless noted) |
 | --- | --- |
-| 1-3 | 20-25 min, half owner (projected) |
-| 4-7 | 163 s drill (measured); plus 686 MB image pull, 5-8 min (projected) |
-| 9 | `ap` median 242 s (max 463 s), `ont` max 638 s (measured); cold 10-20 min (projected) |
-| To step 10 | **40-60 min** (projected) |
-| 11-14 | 2-4 h, mostly sign-ins (projected) |
+| 1-3 | 1.0 min active / 2.4 min wall (`apt-get` 30 s, `rustup 1.100.0` 25 s, clone 5 s); step 2 owner sign-in excluded |
+| 4-8 | 0.9 min (`rclone` 12 s, decrypt/verify/extract 2 s, pull+`ap-pg` 19 s, `pg_restore` 24 s, configs 1 s) |
+| 9-10 | 5.7 min build (`ont` 2m48s, `ap` 2m51s) + 1.3 min read-back/cleanup (`describe`+`status` <1 s) |
+| To step 10 | **12.0 min** wall to read-back (**13.2 min** through `ont get` and cleanup; **9.1 min** active) |
+| 11-14 | 2-4 h, mostly sign-ins (projected; not yet drilled) |
