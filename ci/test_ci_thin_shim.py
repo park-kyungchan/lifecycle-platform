@@ -82,10 +82,8 @@ CANONICAL_ONTOLOGY_GATES_13_LINES = (
     "exit 1",
     "fi",
     'if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then',
-    'if ! git fetch --no-tags --depth=1 origin "$base_sha" >&2; then',
-    'echo "base_sha_unreadable@.github/workflows/rust.yml: failed to fetch $base_sha" >&2',
+    'echo "base_sha_unreadable@.github/workflows/rust.yml: no commit $base_sha in the checkout" >&2',
     "exit 1",
-    "fi",
     "fi",
     "fi",
     'if [ -n "$base_sha" ] && git cat-file -e "$base_sha:ci/schema-design-debt.json" 2>/dev/null; then',
@@ -112,9 +110,6 @@ CANONICAL_ONTOLOGY_GATES_13_LINES = (
 CANONICAL_ONTOLOGY_GATES_45_LINES = (
     "set -euo pipefail",
     'base_sha="${BASE_SHA:-}"',
-    'if [ -n "$base_sha" ] && ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then',
-    'git fetch --no-tags --depth=1 origin "$base_sha" >&2',
-    "fi",
     'if [ -z "$base_sha" ] || git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then',
     'echo "gates 4-5 (observe-only): ontology/work.schema.json unchanged"',
     "exit 0",
@@ -281,7 +276,8 @@ def _validate_thin_shim_step(
         raise AssertionError(f"{job_name}: unknown ./check mode {mode!r}")
 
     if job_name == "lint":
-        if mode not in ("lint", "content") or flags != ():
+        # The light lane runs its Python steps as four processes, as the job `python` does by default.
+        if (mode, flags) not in (("lint", ()), ("content", ("--jobs", "4"))):
             raise AssertionError(f"{job_name}: disallowed ./check invocation: {cmd!r}")
         expected_if = (
             "needs.scope.outputs.run_rust == 'false'"
