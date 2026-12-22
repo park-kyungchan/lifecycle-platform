@@ -8499,7 +8499,7 @@ fn r45_a_look_asks_for_the_pc_while_this_host_is_idle() {
         "{}",
         records[0]
     );
-    let wanted = f.home().join("2.description.md");
+    let wanted = f.home().join("3.description.md");
     assert_eq!(
         records[0]["limits"]["read_only"],
         json!([wanted.to_str().unwrap()])
@@ -8900,12 +8900,13 @@ fn r59_a_fixer_of_an_author_on_the_pc_starts_fresh_with_the_report_inline() {
 // spec: specs/ap/unit-run.md#R59
 #[test]
 fn r59_an_author_that_asked_and_ran_here_runs_once_more_without_host_as_today() {
-    // The implementer's launch on the PC is lost; R62's launch here, its worktree read-only on the
-    // real host, changes nothing (the fake step `nothing`). The run publishes nothing of it and runs
-    // the round once more without `host`: that author commits, pushes and opens its pull request.
+    // The implementer's launch on the PC is lost; `ap run` never falls back to this host for an
+    // author (`specs/ap/run.md` R84), so the record keeps `host: "pc"` with `host_reason: "pc_lost"`
+    // and zero local launches. The run publishes nothing of it and runs the round once more without
+    // `host`: that author commits, pushes and opens its pull request.
     let mut f = F::new();
     pc_answers(&mut f, &["lost", "accept"]);
-    f.steps(&["nothing", "implement"]);
+    f.steps(&["implement"]);
     let base = f.origin(&["rev-parse", "refs/heads/main"]);
     let (a, _) = f.ok();
     assert_eq!(a["state"], "merged", "{a}");
@@ -8915,11 +8916,17 @@ fn r59_an_author_that_asked_and_ran_here_runs_once_more_without_host_as_today() 
     let (first, _, asked) = &authors[0];
     assert_eq!(
         (
+            &asked["state"],
             &asked["host"],
             &asked["host_reason"],
             &asked["patch_reason"]
         ),
-        (&json!("local"), &json!("pc_lost"), &json!("launch")),
+        (
+            &json!("failed"),
+            &json!("pc"),
+            &json!("pc_lost"),
+            &json!("launch")
+        ),
         "{asked}"
     );
     let (second, _, again) = &authors[1];
@@ -8943,14 +8950,19 @@ fn r59_an_author_that_asked_and_ran_here_runs_once_more_without_host_as_today() 
     // A fixer that asked and was lost runs once more here as today, and pushes to the open one.
     let mut f = F::new();
     pc_answers(&mut f, &["change", "repair", "lost", "accept"]);
-    f.steps(&["nothing", "fix"]);
+    f.steps(&["fix"]);
     let base = f.origin(&["rev-parse", "refs/heads/main"]);
     let (a, _) = f.ok();
     assert_eq!(a["state"], "merged", "{a}");
     let authors = author_records(&f);
     let roles: Vec<&str> = authors.iter().map(|(_, r, _)| r.as_str()).collect();
     assert_eq!(roles, ["implementer", "fixer", "fixer"]);
-    assert_eq!(authors[1].2["host"], "local", "{}", authors[1].2);
+    assert_eq!(
+        (&authors[1].2["host"], &authors[1].2["host_reason"]),
+        (&json!("pc"), &json!("pc_lost")),
+        "{}",
+        authors[1].2
+    );
     assert!(authors[2].2.get("host").is_none(), "{}", authors[2].2);
     let commits = branch_commits(&f, &base);
     assert_eq!(commits.len(), 2, "{commits:?}");
@@ -8963,16 +8975,26 @@ fn r59_an_author_that_asked_and_ran_here_runs_once_more_without_host_as_today() 
         "{commits:?}"
     );
     assert_eq!(f.creates.len(), 1);
-    // A launch here that moved the branch's head (an author that could write here) did today's
-    // work itself: it is neither run again nor published by the run.
+    // When the PC is unreachable, `ap run` makes zero local launches (`attempts` empty,
+    // `host_reason: "pc_unreachable"`), and the run launches the round once more without `host`.
     let mut f = F::new();
-    pc_answers(&mut f, &["lost", "accept"]);
-    f.steps(&["implement"]);
+    pc_world(&mut f, None);
+    f.steps(&["implement", "accept"]);
     let (a, _) = f.ok();
     assert_eq!(a["state"], "merged", "{a}");
     let authors = author_records(&f);
-    assert_eq!(authors.len(), 1);
-    assert_eq!(authors[0].2["host"], "local");
+    assert_eq!(authors.len(), 2);
+    assert_eq!(
+        (
+            &authors[0].2["host"],
+            &authors[0].2["host_reason"],
+            authors[0].2["attempts"].as_array().unwrap().len()
+        ),
+        (&json!("pc"), &json!("pc_unreachable"), 0),
+        "{}",
+        authors[0].2
+    );
+    assert!(authors[1].2.get("host").is_none(), "{}", authors[1].2);
     assert!(f.creates.is_empty());
 }
 
