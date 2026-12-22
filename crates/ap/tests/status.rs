@@ -73,8 +73,6 @@ struct F {
     fns: BTreeMap<String, Value>,
     /// Pre-canned `ont fn <name>` refusals keyed by function name, before `fns`.
     fn_refusals: BTreeMap<String, Value>,
-    /// Entries to a page of a scoped `ont describe` (`{}` answers the index).
-    describe_page: usize,
     /// The path of the host's policy file, read from `files`; none by default.
     policy: Option<String>,
     /// An object a pause puts into the store: what changes while a wait sleeps.
@@ -102,7 +100,6 @@ impl F {
             cwd: None,
             fns: BTreeMap::new(),
             fn_refusals: BTreeMap::new(),
-            describe_page: usize::MAX,
             policy: None,
             later: None,
         }
@@ -267,124 +264,6 @@ impl F {
             "skipped": 0, "withheld": withheld}),
         )
     }
-    /// `ont describe` as the engine bounds it (`engine/specs/ont/read-sql.md` R40, R41): `{}` is the
-    /// index of the one domain `work`; `{"domain": "work"}` its whole entries, `describe_page` to a
-    /// page, by kind in page order, with a continuation of the next position.
-    fn describe(&self, b: &Value) -> Answer {
-        const LISTS: [&str; 7] = [
-            "object_types",
-            "interfaces",
-            "link_types",
-            "action_types",
-            "functions",
-            "sources",
-            "views",
-        ];
-        let whole = self.whole();
-        if b.get("domain").is_none() {
-            assert_eq!(b, &json!({}), "only the index is read without a domain");
-            let mut index = json!({"form": "index", "domains": [{"domain": "work", "whole_bytes": 1}],
-                "continuation": null});
-            for list in LISTS {
-                index[list] = whole[list]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|e| json!({"domain": "work", "name": e["name"]}))
-                    .collect();
-            }
-            return self.ok(index);
-        }
-        assert_eq!(b["domain"], "work");
-        let flat: Vec<(&str, &Value)> = LISTS
-            .iter()
-            .flat_map(|l| {
-                whole[*l]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(move |e| (*l, e))
-            })
-            .collect();
-        let from: usize = b["continuation"].as_str().map_or(0, |c| c.parse().unwrap());
-        let to = from.saturating_add(self.describe_page).min(flat.len());
-        let mut page = json!({"form": "entries", "domains": [{"domain": "work"}],
-            "continuation": (to < flat.len()).then(|| to.to_string())});
-        for list in LISTS {
-            page[list] = json!([]);
-        }
-        for (list, entry) in &flat[from..to] {
-            page[*list].as_array_mut().unwrap().push((*entry).clone());
-        }
-        self.ok(page)
-    }
-    /// The whole describe answer of the schema, as the engine lists it before the bound.
-    fn whole(&self) -> Value {
-        let map = |kind: &str| -> Vec<Value> {
-            let all = self.schema[kind].as_object().unwrap().iter();
-            all.map(|(name, v)| {
-                let mut v = v.clone();
-                v["name"] = json!(name);
-                v
-            })
-            .collect()
-        };
-        let list = |v: &Value| -> Value {
-            let all = v.as_object().unwrap().iter();
-            all.map(|(k, p)| json!({"name": k, "description": p["description"], "type": p["type"], "required": p["required"]}))
-                .collect()
-        };
-        let types: Vec<Value> = map("object_types")
-            .into_iter()
-            .map(|t| json!({"name": t["name"], "description": t["description"], "properties": list(&t["properties"])}))
-            .collect();
-        let actions: Vec<Value> = map("action_types")
-            .into_iter()
-            .map(|a| {
-                let criteria = a["submission_criteria"].as_array().unwrap();
-                let criteria: Vec<Value> = criteria.iter().map(|c| json!({"code": c["code"], "message": c["message"]})).collect();
-                json!({"name": a["name"], "description": a["description"], "parameters": list(&a["parameters"]), "criteria": criteria})
-            })
-            .collect();
-        let views: Vec<Value> = map("views")
-            .into_iter()
-            .map(|v| json!({"name": v["name"], "args": v["args"], "object_type": v["object_type"]}))
-            .collect();
-        json!({"object_types": types, "action_types": actions, "link_types": map("link_types"),
-            "views": views, "functions": [], "sources": [], "domains": []})
-    }
-    fn aggregate(&self, b: &Value) -> Answer {
-        let (kind, property) = (
-            b["object_type"].as_str().unwrap(),
-            b["group_by"][0].as_str().unwrap(),
-        );
-        assert_eq!(b["metrics"], json!(["count"]));
-        assert_eq!(
-            b["where"],
-            json!({"in": [property, []]}),
-            "an aggregate that scans no object"
-        );
-        if !self.schema["grants"][0]["derive"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d == kind)
-        {
-            return refused(json!({"code": "derive_forbidden"}));
-        }
-        let t = &self.schema["object_types"][kind]["properties"][property]["type"]["value_type"];
-        let enumerated = &self.schema["value_types"][t.as_str().unwrap()]["enum"];
-        match enumerated.as_array() {
-            Some(members) => {
-                let groups: Vec<Value> = members
-                    .iter()
-                    .map(|m| json!({"count": 0, "key": {property: m}}))
-                    .collect();
-                self.ok(json!({"kind": "aggregation", "groups": groups}))
-            }
-            None => self.ok(json!({"kind": "aggregation"})),
-        }
-    }
 }
 impl System for F {
     fn call(&mut self, program: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
@@ -406,8 +285,6 @@ impl System for F {
             "get" => self.get(input),
             "search" => self.search(input),
             "render" => self.render(input),
-            "describe" => self.describe(input),
-            "aggregate" => self.aggregate(input),
             "log" => self.log(input),
             "fn" => {
                 let name = args.get(1).map_or("", String::as_str);
@@ -440,6 +317,9 @@ impl System for F {
     fn policy_file(&self) -> Option<std::path::PathBuf> {
         self.policy.as_ref().map(std::path::PathBuf::from)
     }
+    fn wall(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW)
+    }
     fn cwd(&self) -> std::io::Result<std::path::PathBuf> {
         match &self.cwd {
             Some(d) => Ok(d.into()),
@@ -463,9 +343,6 @@ fn refusal(f: &mut F, call: &Call) -> Failure {
 }
 fn key(k: &str) -> Call {
     Call::Key(k.into())
-}
-fn term(w: &str) -> Call {
-    Call::Term(w.into())
 }
 fn column(v: &Value, member: &str) -> Vec<Value> {
     v.as_array()
@@ -762,7 +639,7 @@ fn status(args: &[&str]) -> (Option<i32>, Vec<u8>, Value) {
 
 // spec: specs/ap/status.md#R1
 #[test]
-fn r1_arguments_are_store_text_term_and_one_key_else_usage() {
+fn r1_arguments_are_store_text_all_and_one_key_else_usage() {
     // `PATH` names no program: none of these reaches a store.
     let long = "k".repeat(513);
     for a in [
@@ -771,11 +648,10 @@ fn r1_arguments_are_store_text_term_and_one_key_else_usage() {
         vec!["--store", "relative"],
         vec!["--store", "/a", "--store", "/b"],
         vec!["--text", "--text"],
-        vec!["--term"],
-        vec!["--term", "a b"],
-        vec!["--term", ""],
-        vec!["--term", "a", "--term", "b"],
-        vec!["--term", "unit", "some-key"],
+        vec!["--all", "--all"],
+        vec!["--all", "some-key"],
+        vec!["--all", "--brief"],
+        vec!["--all", "--requests"],
         vec!["one", "two"],
         vec!["-x"],
         vec![long.as_str()],
@@ -795,11 +671,28 @@ fn r1_arguments_are_store_text_term_and_one_key_else_usage() {
         vec![],
         vec!["--text"],
         vec!["u-run", "--text", "--store", "/s"],
-        vec!["--term", "head_not_reviewed"],
-        vec!["--store", "/s", "--term", "A.b-c_1", "--text"],
+        vec!["--all"],
+        vec!["--store", "/s", "--all", "--text"],
     ] {
         assert!(args(&ok).is_ok(), "{ok:?}");
     }
+    // Without a form it is the brief of the working directory; the whole answer has a flag of its own.
+    for brief in [vec![], vec!["--text"], vec!["--store", "/s"]] {
+        assert!(matches!(args(&brief).unwrap().call, Call::Open(None)));
+    }
+    assert!(matches!(args(&["--all"]).unwrap().call, Call::Overview));
+    // The retired form names the command that answers its question.
+    let (code, _, e) = status(&["--term", "unit"]);
+    assert_eq!(
+        (code, e["error"]["code"].as_str()),
+        (Some(2), Some("usage"))
+    );
+    assert!(
+        e["error"]["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with("ap explain <word>")
+    );
     // The store is forwarded to every call, and the verb reads no standard input.
     let mut f = fixture();
     execute(&mut f, Some("/tmp/scratch/store.sqlite"), &Call::Overview).unwrap();
@@ -814,19 +707,14 @@ fn r1_arguments_are_store_text_term_and_one_key_else_usage() {
 // spec: specs/ap/status.md#R2
 #[test]
 fn r2_the_verb_only_reads() {
-    for call in [
-        Call::Overview,
-        key("alpha-report"),
-        key("u-run"),
-        term("unit"),
-    ] {
+    for call in [Call::Overview, key("alpha-report"), key("u-run")] {
         let mut f = fixture();
         run(&mut f, &call); // the fake panics on any command that is not a read
         let names = f.names();
         assert!(
             names
                 .iter()
-                .all(|n| ["get", "search", "render", "describe", "aggregate"].contains(n)),
+                .all(|n| ["get", "search", "render"].contains(n)),
             "{names:?}"
         );
         // Only the host's two files are read, and nothing is written (the host trait has no write).
@@ -843,7 +731,7 @@ fn r2_the_verb_only_reads() {
 fn r2_the_log_is_read_by_the_indicators_only() {
     let mut f = indicator_store();
     indicators_of(&mut f, None);
-    let reads = ["get", "search", "render", "describe", "aggregate", "log"];
+    let reads = ["get", "search", "render", "log"];
     assert!(
         f.names().iter().all(|n| reads.contains(n)),
         "{:?}",
@@ -851,7 +739,7 @@ fn r2_the_log_is_read_by_the_indicators_only() {
     );
     assert!(f.names().contains(&"log"));
     assert!(f.reads.borrow().is_empty(), "no file is read");
-    for call in [Call::Overview, key("u-a"), key("vps"), term("unit")] {
+    for call in [Call::Overview, key("u-a"), key("vps")] {
         let mut f = indicator_store();
         f.put(
             "request",
@@ -946,7 +834,7 @@ fn r4_the_time_and_the_schema_are_the_first_answers_of_the_store() {
     let v = run(&mut f, &Call::Overview);
     // The fake's clock moves with every answer: the first one is the verb's `at`.
     assert_eq!(v["at"], "2026-11-17T12:00:00Z");
-    assert_eq!(v["schema"], 59);
+    assert_eq!(v["schema"], 60);
     let first_schema = v["schema"].clone();
     let members: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(
@@ -1682,7 +1570,7 @@ fn r17_the_overview_text_is_one_golden_text() {
     assert!(text.is_ascii());
 }
 const GOLDEN: &str = "\
-status 2026-11-17T12:00:00Z schema work@59
+status 2026-11-17T12:00:00Z schema work@60
 NEEDS THE LEAD
 finding f-urgent: Summary of f-urgent.
 unit u-stop: ci_failed
@@ -1810,7 +1698,7 @@ fn r17_the_text_stays_within_80_lines_and_says_what_it_cut() {
     assert!(text.ends_with("DELIVERY\nunreadable\n"), "{text}");
     assert_eq!(
         text.lines().next(),
-        Some("status 2026-11-17T12:00:00Z schema work@59")
+        Some("status 2026-11-17T12:00:00Z schema work@60")
     );
 }
 
@@ -1866,439 +1754,6 @@ fn r18_the_text_of_a_key_is_every_member_with_its_texts_whole() {
     assert!(text.contains("c1 holds.") && text.contains("u-merged") && text.contains("h-intent"));
 }
 
-// spec: specs/ap/status.md#R19
-#[test]
-fn r19_a_word_matches_names_exact_first_and_at_most_twelve() {
-    let mut f = fixture();
-    let v = run(&mut f, &term("unit"));
-    assert_eq!(v["word"], "unit");
-    let m = v["matches"].as_array().unwrap();
-    assert_eq!(m.len(), 12);
-    assert_eq!(
-        (
-            m[0]["kind"].as_str(),
-            m[0]["name"].as_str(),
-            m[0]["of"].clone()
-        ),
-        (Some("type"), Some("unit"), Value::Null)
-    );
-    assert!(
-        m[0]["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("One piece of work")
-    );
-    let total = v["more"].as_u64().unwrap() as usize;
-    assert!(total > 12);
-    // Exact names: kinds in order, then `of`, then name; then the names that contain the word.
-    let exact: Vec<(String, String)> = m
-        .iter()
-        .take_while(|x| x["name"] == "unit")
-        .map(|x| {
-            (
-                x["kind"].as_str().unwrap().to_owned(),
-                x["of"].as_str().unwrap_or("").to_owned(),
-            )
-        })
-        .collect();
-    assert!(
-        exact.len() >= 3
-            && exact
-                .windows(2)
-                .all(|w| w[0] <= w[1] || w[0].0 != w[1].0 || w[0].1 <= w[1].1),
-        "{exact:?}"
-    );
-    // The names that contain the word follow the exact ones, by kind, `of` and name.
-    let v2 = run(&mut f, &term("route_request"));
-    let binding = column(&v2["matches"], "name");
-    let names = strs(&binding);
-    // Schema 24 removed `route_request_to_finding` and `route_request_to_unit`: the action alone is left.
-    assert_eq!(names, ["route_request"]);
-    assert!(
-        v2["matches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|x| x["name"].as_str().unwrap().contains("route_request"))
-    );
-    // Upper case is the same word; a type, an action and a criterion's code.
-    assert_eq!(run(&mut f, &term("UNIT"))["matches"], v["matches"]);
-    let v = run(&mut f, &term("accept_unit"));
-    assert_eq!(
-        (
-            v["matches"][0]["kind"].as_str(),
-            v["matches"][0]["name"].as_str()
-        ),
-        (Some("action"), Some("accept_unit"))
-    );
-    // Schema 34 added `head_not_reviewed` on `request_merge` beside `accept_unit` and `merge_unit`.
-    let v = run(&mut f, &term("head_not_reviewed"));
-    let m = v["matches"].as_array().unwrap();
-    assert!(
-        m.len() == 3
-            && m.iter()
-                .all(|x| x["kind"] == "criterion" && x["name"] == "head_not_reviewed")
-    );
-    assert_eq!(strs(&column(&v["matches"], "of"))[0], "accept_unit");
-    assert!(
-        m[0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("must be closed accept")
-    );
-    // A link and a view.
-    let v = run(&mut f, &term("unit_intent"));
-    assert_eq!(
-        (
-            v["matches"][0]["kind"].as_str(),
-            v["matches"][0]["text"].as_str()
-        ),
-        (Some("link"), Some("unit.intent -> intent"))
-    );
-    let v = run(&mut f, &term("reviews_of_unit"));
-    assert_eq!(
-        (
-            v["matches"][0]["kind"].as_str(),
-            v["matches"][0]["text"].as_str()
-        ),
-        (Some("view"), Some("review (unit)"))
-    );
-    // A word that matches nothing is no error.
-    let v = run(&mut f, &term("nothing-like-it"));
-    assert_eq!(
-        (v["matches"].clone(), v["more"].clone()),
-        (json!([]), json!(0))
-    );
-}
-
-// spec: specs/ap/status.md#R19
-#[test]
-fn r19_the_name_of_a_value_type_matches_the_properties_and_parameters_it_types() {
-    let mut f = fixture();
-    let v = run(&mut f, &term("finding_severity"));
-    let at: Vec<(&str, &str)> = v["matches"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| (m["kind"].as_str().unwrap(), m["of"].as_str().unwrap()))
-        .collect();
-    assert_eq!(at[0], ("property", "finding"));
-    assert!(at.contains(&("parameter", "open_finding")));
-    assert!(
-        v["matches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| ["property", "parameter"].contains(&m["kind"].as_str().unwrap()))
-    );
-    let severity = &f.schema["object_types"]["finding"]["properties"]["severity"]["description"];
-    assert_eq!(&v["matches"][0]["text"], severity);
-}
-
-// spec: specs/ap/status.md#R20
-#[test]
-fn r20_the_members_of_an_enumerated_property_are_read_by_aggregates_that_scan_nothing() {
-    let mut f = fixture();
-    let v = run(&mut f, &term("urgent"));
-    let severity =
-        f.schema["object_types"]["finding"]["properties"]["severity"]["description"].clone();
-    assert_eq!(
-        v["matches"][0],
-        json!({"kind": "value", "name": "urgent", "of": "finding.severity", "text": severity})
-    );
-    let aggregates: Vec<&Value> = f
-        .calls
-        .iter()
-        .filter(|c| c.0[0] == "aggregate")
-        .map(|c| &c.1)
-        .collect();
-    assert!(aggregates.len() > 20);
-    for b in &aggregates {
-        let p = b["group_by"][0].as_str().unwrap();
-        assert_eq!(b["where"], json!({"in": [p, []]}));
-    }
-    // At most one answered per distinct value type; a second property of it only after a refusal of
-    // the first one's type (no derive).
-    let value_type = |b: &Value| {
-        let (t, p) = (
-            b["object_type"].as_str().unwrap(),
-            b["group_by"][0].as_str().unwrap(),
-        );
-        f.schema["object_types"][t]["properties"][p]["type"]["value_type"].clone()
-    };
-    let derives = |t: &Value| {
-        let grants = f.schema["grants"][0]["derive"].as_array().unwrap();
-        grants.iter().any(|d| d == t)
-    };
-    let mut answered = std::collections::BTreeSet::new();
-    for b in &aggregates {
-        let answers = derives(&b["object_type"]);
-        assert!(
-            !answers || answered.insert(value_type(b).to_string()),
-            "{b}"
-        );
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    assert!(
-        aggregates
-            .iter()
-            .all(|b| seen.insert((b["object_type"].to_string(), b["group_by"][0].to_string())))
-    );
-    let denied: Vec<&str> = f.schema["object_types"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .filter(|t| {
-            !f.schema["grants"][0]["derive"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|d| d == t)
-        })
-        .collect();
-    for t in denied {
-        assert!(
-            aggregates.iter().filter(|b| b["object_type"] == t).count() <= 1,
-            "{t}"
-        );
-    }
-    // A member of a value type that is not an enumeration is not found; a refusal is no error.
-    assert!(run(&mut f, &term("on")).get("matches").is_some());
-    let mut f = fixture();
-    f.refuse = Some(("aggregate", json!({"code": "unsupported_group_property"})));
-    let v = run(&mut f, &term("urgent"));
-    assert!(
-        v["matches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| m["kind"] != "value")
-    );
-    assert_eq!(v["matches"], json!([]));
-    let v = run(&mut f, &term("severity"));
-    assert!(
-        v["matches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|m| m["kind"] != "value")
-    );
-}
-
-// spec: specs/ap/status.md#R20
-#[test]
-fn r20_a_term_makes_one_aggregate_per_value_type_and_answers_the_same_matches() {
-    let mut f = fixture();
-    // The matches the per-property reading gave: every member of every property typed by an
-    // enumeration, of a type whose grant gives a derive.
-    let schema = f.schema.clone();
-    let mut today = vec![];
-    for (t, o) in schema["object_types"].as_object().unwrap() {
-        if !schema["grants"][0]["derive"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d == t)
-        {
-            continue;
-        }
-        for (p, v) in o["properties"].as_object().unwrap() {
-            let Some(vt) = v["type"]["value_type"].as_str() else {
-                continue;
-            };
-            for m in schema["value_types"][vt]["enum"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                today.push((m.as_str().unwrap().to_owned(), format!("{t}.{p}")));
-            }
-        }
-    }
-    for word in ["urgent", "waived", "planned", "stopped"] {
-        let v = run(&mut f, &term(word));
-        assert_eq!(v["more"], 0, "{word}: every match is shown");
-        let found: std::collections::BTreeSet<(String, String)> = v["matches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| m["kind"] == "value")
-            .map(|m| {
-                (
-                    m["name"].as_str().unwrap().to_owned(),
-                    m["of"].as_str().unwrap().to_owned(),
-                )
-            })
-            .collect();
-        let expected: std::collections::BTreeSet<_> = today
-            .iter()
-            .filter(|(n, _)| n.contains(word))
-            .cloned()
-            .collect();
-        assert!(!expected.is_empty(), "{word}");
-        assert_eq!(found, expected, "{word}");
-        // Calls: one `aggregate` per value type that has a property of a type with a derive, and one
-        // more for each type without it that was asked before.
-        let aggregates: Vec<&Value> = f
-            .calls
-            .iter()
-            .filter(|c| c.0[0] == "aggregate")
-            .map(|c| &c.1)
-            .collect();
-        let mut types = std::collections::BTreeSet::new();
-        let mut typed = 0;
-        for (t, o) in schema["object_types"].as_object().unwrap() {
-            for (_, v) in o["properties"].as_object().unwrap() {
-                if let Some(vt) = v["type"]["value_type"].as_str() {
-                    typed += 1;
-                    types.insert((vt.to_owned(), t.clone()));
-                }
-            }
-        }
-        let distinct: std::collections::BTreeSet<_> = types.iter().map(|(v, _)| v).collect();
-        let denied: std::collections::BTreeSet<_> = schema["object_types"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .filter(|t| {
-                !schema["grants"][0]["derive"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|d| d == *t)
-            })
-            .collect();
-        assert!(
-            aggregates.len() <= distinct.len() + denied.len(),
-            "{} {}",
-            aggregates.len(),
-            distinct.len()
-        );
-        assert!(
-            aggregates.len() < typed,
-            "{} of {typed} properties",
-            aggregates.len()
-        );
-    }
-}
-// spec: specs/ap/status.md#R21
-#[test]
-fn r21_a_match_without_a_description_prints_no_description_and_its_json_text_stays_empty() {
-    let mut f = fixture();
-    f.schema["object_types"]["finding"]["properties"]["severity"]["description"] = json!("");
-    let call = term("severity");
-    let v = run(&mut f, &call);
-    let m = &v["matches"][0];
-    assert_eq!(
-        (m["kind"].as_str(), m["of"].as_str(), m["text"].as_str()),
-        (Some("property"), Some("finding"), Some(""))
-    );
-    let lines = text_of(&call, &v);
-    assert!(
-        lines.starts_with("property finding.severity: (no description)\n"),
-        "{lines}"
-    );
-    // Its values have the property's description.
-    let call = term("urgent");
-    let v = run(&mut f, &call);
-    assert_eq!(v["matches"][0]["text"], "");
-    assert!(text_of(&call, &v).starts_with("value finding.severity.urgent: (no description)\n"));
-    // A control character in a text is a space.
-    f.schema["object_types"]["finding"]["properties"]["severity"]["description"] =
-        json!("a\nb\u{1}c");
-    let call = term("urgent");
-    let v = run(&mut f, &call);
-    assert!(text_of(&call, &v).starts_with("value finding.severity.urgent: a b c\n"));
-}
-// spec: specs/ap/status.md#R21
-#[test]
-fn r21_the_text_of_a_word_is_one_line_per_match_and_never_the_whole_description() {
-    let mut f = fixture();
-    let v = run(&mut f, &term("unit"));
-    let text = text_of(&term("unit"), &v);
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 13);
-    assert!(
-        lines[0].starts_with("type unit: One piece of work"),
-        "{text}"
-    );
-    assert!(lines[1].starts_with("property ") && lines[1].contains(".unit: "));
-    assert_eq!(lines[12], format!("(+{} more)", v["more"]));
-    // The index, then the one domain's single page.
-    let described = f.calls.iter().filter(|c| c.0[0] == "describe").count();
-    assert_eq!(described, 2);
-    assert!(text.len() < 5_000 && v.to_string().len() < 5_000);
-    let v = run(&mut f, &term("urgent"));
-    assert!(
-        text_of(&term("urgent"), &v)
-            .starts_with("value finding.severity.urgent: info, act (plan it) or urgent")
-    );
-    let v = run(&mut f, &term("zzzz"));
-    assert_eq!(text_of(&term("zzzz"), &v), "");
-    let v = run(&mut f, &term("unit_state"));
-    assert!(!text_of(&term("unit_state"), &v).contains("(+"));
-    let v = run(&mut f, &term("reviews_of_unit"));
-    assert_eq!(
-        text_of(&term("reviews_of_unit"), &v),
-        "view reviews_of_unit: review (unit)\n"
-    );
-    let v = run(&mut f, &term("units_live"));
-    assert_eq!(
-        text_of(&term("units_live"), &v),
-        "view units_live: unit (no arguments)\n"
-    );
-}
-
-// spec: specs/ap/status.md#R19
-#[test]
-fn term_reads_describe_through_its_pages() {
-    // The whole answer in one page, and in pages of three entries: the same matches and text.
-    let mut f = fixture();
-    let words = [
-        "unit",
-        "urgent",
-        "finding",
-        "reviews_of_unit",
-        "finding_severity",
-    ];
-    let whole: Vec<Value> = words.iter().map(|w| run(&mut f, &term(w))).collect();
-    f.describe_page = 3;
-    for (word, before) in words.iter().zip(&whole) {
-        let v = run(&mut f, &term(word));
-        assert_eq!(&v, before, "{word}");
-        assert!(!v["matches"].as_array().unwrap().is_empty(), "{word}");
-        let described: Vec<&Value> = (f.calls.iter())
-            .filter(|c| c.0[0] == "describe")
-            .map(|c| &c.1)
-            .collect();
-        assert_eq!(described[0], &json!({}), "the index first");
-        assert!(described.len() > 10, "{}", described.len());
-        assert_eq!(described[1], &json!({"domain": "work"}));
-        for (n, body) in described.iter().enumerate().skip(2) {
-            assert_eq!(body["domain"], "work");
-            assert_eq!(body["continuation"], json!(((n - 1) * 3).to_string()));
-        }
-    }
-    // An engine whose `{}` is no index is read whole, once.
-    let mut f = fixture();
-    let whole = f.whole();
-    let read = ap::store::describe(&mut OldEngine(&mut f, whole.clone()), None).unwrap();
-    assert_eq!(read, whole);
-    assert_eq!(f.calls.len(), 1);
-}
-
-/// An engine before the bound: `describe` answers the whole schema to `{}`.
-struct OldEngine<'a>(&'a mut F, Value);
-impl System for OldEngine<'_> {
-    fn call(&mut self, _: &str, args: &[String], input: &Value, _ms: u64) -> Answer {
-        assert_eq!(args.last().map(String::as_str), Some("describe"));
-        assert_eq!(input, &json!({}));
-        self.0.calls.push((args.to_vec(), input.clone()));
-        self.0.ok(self.1.clone())
-    }
-}
-
 // spec: specs/ap/status.md#R22
 #[test]
 fn r22_every_call_to_the_store_goes_through_the_module_store() {
@@ -2322,13 +1777,6 @@ fn r22_a_refusal_of_the_store_keeps_its_code_and_names_the_step() {
         ("store_refused", "requests", json!("store_unavailable"))
     );
     assert_eq!(ap::store::code(&e), "store_unavailable");
-    let mut f = fixture();
-    f.refuse = Some(("describe", json!({"code": "no_schema"})));
-    let e = refusal(&mut f, &term("unit"));
-    assert_eq!(
-        (ap::store::code(&e).as_str(), e.field.as_str()),
-        ("no_schema", "describe")
-    );
     // An answer that is not the engine's is unreadable, never printed.
     let mut f = fixture();
     f.refuse = None;
@@ -4874,8 +4322,6 @@ fn r43_the_brief_takes_an_intent_or_a_directory_and_a_store_and_only_reads() {
         vec!["--brief", "a", "--text"],
         vec!["--brief", "--text"],
         vec!["--brief", "a", "b"],
-        vec!["--brief", "--term", "unit"],
-        vec!["--brief", "a", "--term", "unit"],
         vec!["--brief", "a", "--wait", "b"],
         vec!["--brief", "a", "--timeout", "40"],
         vec!["--brief", "a", "--indicators"],
@@ -4920,7 +4366,7 @@ fn r43_the_brief_takes_an_intent_or_a_directory_and_a_store_and_only_reads() {
         );
         let names = f.names();
         assert!(
-            names.iter().all(|n| ["get", "search"].contains(n)),
+            names.iter().all(|n| ["get", "search", "fn"].contains(n)),
             "{names:?}"
         );
     }
@@ -4938,58 +4384,6 @@ fn r43_the_brief_takes_an_intent_or_a_directory_and_a_store_and_only_reads() {
     }
 }
 
-// spec: specs/ap/status.md#R43
-#[test]
-fn r43_the_brief_directory_form_takes_the_open_intents_of_one_directory() {
-    let mut f = fixture();
-    for (k, d) in [
-        ("alpha-report", "/w/one"),
-        ("beta-index", "/w/one/"),
-        ("delta-draft", "/w/two"),
-        ("gamma-done", "/w/one"),
-    ] {
-        let mut o = f_object(&f, "intent", k);
-        o["directory"] = json!(d);
-        f.put("intent", k, o);
-    }
-    // The working directory is the default; a final `/` is dropped from each side, by key; a closed intent
-    // (gamma-done is met) is not there.
-    f.cwd = Some("/w/one".into());
-    for call in [Call::Open(None), Call::Open(Some("/w/one/".into()))] {
-        let lines = brief_of(&mut f, &call);
-        let heads: Vec<&String> = lines.iter().filter(|l| l.starts_with("status ")).collect();
-        assert_eq!(
-            heads,
-            [
-                "status alpha-report assumed, confirmed no",
-                "status lead -",
-                "status beta-index confirmed, confirmed by delegation",
-                "status lead s-lead",
-            ]
-        );
-        // Two blocks, one empty line between them, at most 40 lines each.
-        let at = lines.iter().position(String::is_empty).unwrap();
-        assert!((1..=40).contains(&at) && (1..=40).contains(&(lines.len() - at - 1)));
-        assert_eq!(lines.iter().filter(|l| l.is_empty()).count(), 1);
-        assert!(lines.last().unwrap().starts_with("delivery "));
-        assert!(!lines.iter().any(|l| l.contains("delta-draft")));
-    }
-    // Compared byte for byte: a sub-directory or another case is not the directory.
-    for d in ["/w/one/x", "/w/ONE", "/w", "/w/one//", ""] {
-        let lines = brief_of(&mut f, &Call::Open(Some(d.into())));
-        assert_eq!(lines, [format!("status no open intent of {d}")], "{d}");
-    }
-    // No intent: the one line, cut at 120 bytes with its break, a control character a space.
-    let long = format!("/{}\u{3042}", "d".repeat(150));
-    let lines = brief_of(&mut f, &Call::Open(Some(long)));
-    assert_eq!(lines.len(), 1);
-    assert!(lines[0].len() < 120 && lines[0].starts_with("status no open intent of /ddd"));
-    // A working directory that cannot be read is `io_error` (field directory).
-    f.cwd = None;
-    let e = refusal(&mut f, &Call::Open(None));
-    assert_eq!((e.code, e.field.as_str()), ("io_error", "directory"));
-    assert_eq!(ap::status::exit_code(false, &e), 2);
-}
 fn f_object(f: &F, kind: &str, key: &str) -> Value {
     f.objects[&(kind.to_owned(), key.to_owned())].clone()
 }
@@ -5015,7 +4409,7 @@ fn r45_the_brief_has_the_sections_in_their_order_with_their_lines() {
             "unit running 1, ready 1, draft 1, merged 1",
             "unit u-run running plain - min",
             "unit u-ready ready contract waits on a unit; a limit",
-            "needs (+3 elsewhere: ap status)",
+            "needs (+3 elsewhere: ap status --all)",
             "hold effect of h-intent until a condition intent alpha-report",
             "hold effect of h-unit until a condition unit u-run scope one unit",
             "hold (+2 elsewhere)",
@@ -5048,7 +4442,7 @@ fn r45_the_brief_has_the_sections_in_their_order_with_their_lines() {
             "next -",
             "criterion none",
             "unit none",
-            "needs (+3 elsewhere: ap status)",
+            "needs (+3 elsewhere: ap status --all)",
             "hold (+4 elsewhere)",
             "delivery 2026-11-17T11:30:00Z current tip 0123abc target /usr/local/bin/ap",
         ]
@@ -5384,7 +4778,7 @@ fn r46_the_brief_names_the_findings_and_holds_of_the_intent_and_counts_the_other
             "needs finding f-m3 act: Summary of f-m3.",
             "needs finding f-m2 urgent: Summary of f-m2.",
             "needs finding f-m1 info: Summary of f-m1.",
-            "needs (+4 elsewhere: ap status)",
+            "needs (+4 elsewhere: ap status --all)",
         ]
     );
     // Eight own findings against six lines: four, the line that counts the other four, and the elsewhere line.
@@ -5408,7 +4802,7 @@ fn r46_the_brief_names_the_findings_and_holds_of_the_intent_and_counts_the_other
             "needs finding f-m1 info: Summary of f-m1.",
             "needs finding f-x4 info: Summary of f-x4.",
             "needs (+4 more)",
-            "needs (+4 elsewhere: ap status)",
+            "needs (+4 elsewhere: ap status --all)",
         ]
     );
     // Without a finding elsewhere the section has no such line and gives its line to its own entries.
@@ -6466,73 +5860,470 @@ fn r62_a_unit_is_answered_short_with_its_stop_and_its_last_review() {
     );
 }
 
-fn asked(f: &mut F, key: &str, at: &str, state: &str, to: &str) {
-    f.put("question", key, json!({"state": state, "to": to, "class": "decision", "asked_at": at, "text": "Which\nway? ".repeat(30)}));
+// ---- the first answer of a session (R63 to R66) ----
+
+fn front_row(section: &str, key: &str, text: &str, at: &str) -> Value {
+    json!({"section": section, "key": key, "text": text, "at": at, "rank": 1})
+}
+/// The answer of `ap status` in `dir` for a store whose `sql_front_door` answers `rows` and holds no
+/// units outside those rows.
+fn front(rows: &[Value], dir: &str) -> (F, Vec<String>) {
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit");
+    f.fns.insert("sql_front_door".into(), json!(rows));
+    f.cwd = Some(dir.into());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    (f, lines)
+}
+fn bytes_of(lines: &[String]) -> usize {
+    lines.iter().map(|l| l.len() + 1).sum()
 }
 
 // spec: specs/ap/status.md#R63
 #[test]
-fn r63_the_brief_names_first_what_waits_for_the_owner_oldest_first() {
-    let mut f = fixture();
-    let plain = brief(&mut f, "alpha-report");
-    asked(&mut f, "q-new", "2026-11-17T09:00:00Z", "open", "user");
-    asked(&mut f, "q-old", "2026-11-10T09:00:00Z", "open", "user");
-    asked(
-        &mut f,
-        "q-lead",
-        "2026-11-01T09:00:00Z",
-        "open",
-        "design_lead",
-    );
-    asked(&mut f, "q-done", "2026-11-01T09:00:00Z", "answered", "user");
-    let lines = brief(&mut f, "alpha-report");
-    assert!(
-        lines[0].starts_with("owner 7d q-old decision: Which way? "),
-        "{}",
-        lines[0]
-    );
-    assert!(
-        lines[1].starts_with("owner 3h q-new decision: "),
-        "{}",
-        lines[1]
-    );
-    assert!(lines.iter().all(|l| l.len() < 120));
-    assert_eq!(lines[2], "");
-    assert_eq!(lines[3..], plain[..]);
-    // Without an open intent of the directory the owner's waits still come.
-    let lines = brief_of(&mut f, &Call::Open(Some("/nowhere".into())));
+fn r63_the_first_answer_is_one_call_and_its_sections_in_order() {
+    let rows = [
+        front_row(
+            "intent",
+            "beta-index",
+            "install the reader (criteria: 1 open, 2 passed)",
+            "2026-11-17T10:00:00Z",
+        ),
+        front_row(
+            "intent",
+            "alpha-report",
+            "write\nthe page",
+            "2026-11-14T10:00:00Z",
+        ),
+        front_row(
+            "owner",
+            "q-old",
+            "question: Which way?",
+            "2026-11-10T09:00:00Z",
+        ),
+        front_row(
+            "broken",
+            "act-rq-1",
+            "pull request 9 of o/r did not land: failed",
+            "2026-11-17T11:15:00Z",
+        ),
+        front_row(
+            "hold",
+            "act-rq-2",
+            "Use of the stage key",
+            "2026-11-17T11:59:30Z",
+        ),
+        front_row("more", "intent", "3 not shown", ""),
+        front_row(
+            "more",
+            "finding",
+            "21 not shown, 12 of them to act on: ont fn sql_decisions_due",
+            "",
+        ),
+    ];
+    let (f, lines) = front(&rows, "/w/one");
     assert_eq!(
-        (lines.len(), lines[3].as_str()),
-        (4, "status no open intent of /nowhere")
+        lines,
+        [
+            "next steps of the open intents:",
+            "beta-index 2h: install the reader (criteria: 1 open, 2 passed)",
+            "alpha-report 3d: write the page",
+            "waits for the owner:",
+            "q-old 7d: question: Which way?",
+            "broken:",
+            "- 45m: pull request 9 of o/r did not land: failed",
+            "active holds:",
+            "- 0m: Use of the stage key",
+            "installed: the last delivery ended current at 2026-11-17T11:30:00Z, main 0123abc",
+            "left out: intent: 3 not shown; finding: 21 not shown, 12 of them to act on: ont fn sql_decisions_due. Everything: ap status --all; one: ap status <key>",
+        ]
     );
-    // Past five, the rest are counted.
-    for n in 0..6 {
-        asked(
-            &mut f,
-            &format!("q-{n}"),
-            "2026-11-16T09:00:00Z",
-            "open",
-            "user",
-        );
-    }
-    let lines = brief(&mut f, "alpha-report");
-    assert_eq!(lines[5], "owner (+3 more)");
+    // `sql_front_door` is asked first with the working directory, or the one named.
+    assert_eq!(f.calls[0].0, ["fn", "sql_front_door"]);
+    assert_eq!(f.calls[0].1, json!({"parameters": {"directory": "/w/one"}}));
+    let mut f = f;
+    run(&mut f, &Call::Open(Some("/w/two".into())));
+    assert_eq!(f.calls[0].1["parameters"]["directory"], "/w/two");
+    // A section without a row says so, and a host without a record of delivery too.
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.files.remove(LAST);
+    assert_eq!(
+        brief_of(&mut f, &Call::Open(None)),
+        [
+            "next steps of the open intents: none",
+            "waits for the owner: none",
+            "broken: none",
+            "active holds: none",
+            "installed: no record of a delivery can be read here",
+            "left out: nothing. Everything: ap status --all; one: ap status <key>",
+        ]
+    );
+    // While `sql_front_door` does not return units, stopped units still appear under `broken`, and
+    // accepted units and owed uses are counted in `left out:`.
+    let mut fu = fixture();
+    unit(
+        &mut fu,
+        "u-owed",
+        "merged",
+        json!({"intent": oid("intent", "beta-index"), "use": "run the command"}),
+    );
+    fu.fns.insert("sql_front_door".into(), json!([]));
+    fu.cwd = Some("/w/one".into());
+    let ulines = brief_of(&mut fu, &Call::Open(None));
+    assert!(
+        ulines.contains(&"u-stop 3h: unit stopped: ci_failed".to_owned()),
+        "{ulines:#?}"
+    );
+    assert!(
+        ulines
+            .last()
+            .unwrap()
+            .contains("unit: 1 accepted, 1 owed use"),
+        "{ulines:#?}"
+    );
+    // When `sql_front_door` already includes the stopped unit and unit count, neither is duplicated.
+    fu.fns.insert(
+        "sql_front_door".into(),
+        json!([
+            front_row(
+                "broken",
+                "u-stop",
+                "unit stopped: ci_failed",
+                "2026-11-17T09:00:00Z"
+            ),
+            front_row("more", "unit", "1 accepted, 1 owed use", ""),
+        ]),
+    );
+    let ulines = brief_of(&mut fu, &Call::Open(None));
+    assert_eq!(
+        ulines.iter().filter(|l| l.starts_with("u-stop ")).count(),
+        1,
+        "{ulines:#?}"
+    );
+    assert_eq!(
+        ulines.last().unwrap().matches("unit:").count(),
+        1,
+        "{ulines:#?}"
+    );
+    // When `sql_units_owing_use` is present on the store, its rows give the owed-use count directly;
+    // any error other than `unknown_function` is returned rather than hidden.
+    fu.fns.insert("sql_front_door".into(), json!([]));
+    fu.fns.insert(
+        "sql_units_owing_use".into(),
+        json!([{"unit_key": "u-1"}, {"unit_key": "u-2"}]),
+    );
+    let ulines = brief_of(&mut fu, &Call::Open(None));
+    assert!(
+        ulines
+            .last()
+            .unwrap()
+            .contains("unit: 1 accepted, 2 owed use"),
+        "{ulines:#?}"
+    );
+    fu.fns.remove("sql_units_owing_use");
+    fu.fn_refusals
+        .insert("sql_units_owing_use".into(), json!({"code": "not_granted"}));
+    let e = refusal(&mut fu, &Call::Open(None));
+    assert_eq!(ap::store::code(&e), "not_granted");
+    // A working directory that cannot be read is `io_error`; an answer that is no list is unreadable.
+    f.cwd = None;
+    let e = refusal(&mut f, &Call::Open(None));
+    assert_eq!((e.code, e.field.as_str()), ("io_error", "directory"));
+    f.fns.insert("sql_front_door".into(), json!("a word"));
+    let e = refusal(&mut f, &Call::Open(Some("/w".into())));
+    assert_eq!(e.code, "store_answer_unreadable");
 }
 
-// spec: specs/ap/status.md#R63
+// spec: specs/ap/status.md#R64
 #[test]
-fn r63_the_brief_of_a_directory_stays_under_two_kilobytes() {
+fn r64_the_first_answer_stays_under_two_kilobytes_and_counts_what_it_leaves_out() {
+    let step = "\u{3042}".repeat(50) + " and so on (criteria: 1 open, 2 passed)";
+    let many = |section: &str, n: usize| -> Vec<Value> {
+        let row = |i| {
+            front_row(
+                section,
+                &format!("{section}-{i:02}"),
+                &step,
+                "2026-11-17T10:00:00Z",
+            )
+        };
+        (0..n).map(row).collect()
+    };
+    let with = |intents: usize| {
+        [
+            many("intent", intents),
+            many("owner", 9),
+            many("broken", 20),
+            many("hold", 5),
+        ]
+        .concat()
+    };
+    let shown = |lines: &[String], section: &str| {
+        lines
+            .iter()
+            .filter(|l| l.starts_with(&format!("{section}-")))
+            .count()
+    };
+    // At the work root: a line for each of fifteen intents, and three at least of every other section.
+    let root = fixture().work_root().to_str().unwrap().to_owned();
+    let (_, lines) = front(&with(15), &root);
+    assert!(bytes_of(&lines) <= 2048, "{} {lines:?}", bytes_of(&lines));
+    assert_eq!(shown(&lines, "intent"), 15);
+    for (section, all) in [("owner", 9), ("broken", 20), ("hold", 5)] {
+        let n = shown(&lines, section);
+        assert!(n >= 3, "{section} {n}");
+        let last = lines.last().unwrap();
+        let left = format!("{section}: {} not shown", all - n);
+        assert_eq!(last.contains(&left), n < all, "{last}");
+    }
+    assert!(lines[1].ends_with("..."), "{}", lines[1]);
+    // In a task directory the first intents, which are its own, keep their whole step and criteria.
+    let (_, lines) = front(&with(15), &format!("{root}/ws-one/wt/x"));
+    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
+    assert!(
+        lines[1..=4]
+            .iter()
+            .all(|l| l.ends_with("(criteria: 1 open, 2 passed)"))
+    );
+    let n = shown(&lines, "intent");
+    assert!((4..15).contains(&n), "{n}");
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .contains(&format!("intent: {} not shown", 15 - n))
+    );
+    // Whatever the store holds.
+    let (_, lines) = front(&[with(50), with(50)].concat(), &root);
+    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
+    // A section with omitted rows but zero shown rows never claims `none`; an unknown section whose
+    // key matches a section name is not miscounted into `out`; and `left out:` counts dropped entries.
+    let rows = [
+        front_row("more", "hold", "3 not shown", ""),
+        front_row("unexpected", "broken", "something odd", ""),
+        front_row(
+            "more",
+            "finding",
+            "21 not shown, 12 of them to act on: ont fn sql_decisions_due",
+            "",
+        ),
+        front_row(
+            "more",
+            "decision",
+            "4 due to be judged: ont fn sql_decisions_due",
+            "",
+        ),
+        front_row("more", "alpha", &"x".repeat(80), ""),
+        front_row("more", "beta", &"y".repeat(80), ""),
+    ];
+    let (_, lines) = front(&rows, &root);
+    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
+    assert!(
+        lines.contains(&"active holds: 3 not shown".to_owned()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"broken: none".to_owned()),
+        "unknown section must not count as broken: {lines:?}"
+    );
+    let last = lines.last().unwrap();
+    assert!(last.contains("hold: 3 not shown"), "{last}");
+    assert!(last.contains("broken: something odd"), "{last}");
+    assert!(last.contains("; (+2 more). Everything:"), "{last}");
+}
+
+// spec: specs/ap/status.md#R65
+#[test]
+fn r65_a_store_without_the_function_is_read_by_a_search_for_each_section() {
     let mut f = fixture();
-    for n in 0..20 {
-        intent(
-            &mut f,
-            &format!("many-{n:02}"),
-            "confirmed",
-            json!({"directory": "/w/many"}),
+    let mut put = |k: &str, more: Value| {
+        let mut o = f_object(&f, "intent", k);
+        o.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        f.put("intent", k, o);
+    };
+    put(
+        "alpha-report",
+        json!({"directory": "/w/one/", "amended_at": "2026-11-17T09:00:00Z", "notes": "Wave 2.\nNEXT: write the page\nmore"}),
+    );
+    put(
+        "beta-index",
+        json!({"directory": "/w/two", "amended_at": "2026-11-17T10:00:00Z", "notes": "PARKED until the user's word."}),
+    );
+    unit(
+        &mut f,
+        "u-owed",
+        "merged",
+        json!({"intent": oid("intent", "beta-index"), "use": "run the command"}),
+    );
+    for (k, state, to, at) in [
+        ("q-new", "open", "user", "2026-11-17T09:00:00Z"),
+        ("q-old", "open", "user", "2026-11-10T09:00:00Z"),
+        ("q-lead", "open", "design_lead", "2026-11-01T09:00:00Z"),
+        ("q-done", "answered", "user", "2026-11-01T09:00:00Z"),
+    ] {
+        f.put("question", k, json!({"state": state, "to": to, "class": "decision", "asked_at": at, "text": "Which\nway?"}));
+    }
+    // An intent of the directory, or of one above it, comes first; then the newest. Stopped units
+    // appear under `broken`, and drafts, accepted units, owed uses, unrouted requests, hidden
+    // findings and unread merges/installs are counted in the `left out:` line.
+    f.cwd = Some("/w/one/wt".into());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    assert_eq!(
+        lines[..15],
+        [
+            "next steps of the open intents:",
+            "alpha-report 3h: write the page",
+            "beta-index 2h: PARKED until the user's word.",
+            "waits for the owner:",
+            "q-old 7d: question: Which way?",
+            "q-new 3h: question: Which way?",
+            "broken:",
+            "u-stop 3h: unit stopped: ci_failed",
+            "f-urgent 3h: Summary of f-urgent.",
+            "f-act-new 1h: Summary of f-act-new.",
+            "f-act-old 4h: Summary of f-act-old.",
+            "active holds:",
+            "h-other 7h: effect of h-other",
+            "h-intent 6h: effect of h-intent",
+            "h-user 5h: effect of h-user",
+        ],
+        "{lines:#?}"
+    );
+    let last = lines.last().unwrap();
+    for expected in [
+        "draft: 1 not shown",
+        "unit: 1 accepted, 1 owed use",
+        "request: 3 unrouted",
+        "finding: 3 not shown",
+        "not read: merges and installs (no sql_front_door)",
+    ] {
+        assert!(last.contains(expected), "missing `{expected}` in `{last}`");
+    }
+    f.cwd = Some("/w".into());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    assert!(lines[1].starts_with("beta-index "), "{}", lines[1]);
+    // On an empty store without `sql_front_door`, `left out:` never falsely claims `nothing`.
+    let mut empty = F::empty();
+    empty.cwd = Some("/w".into());
+    let elines = brief_of(&mut empty, &Call::Open(None));
+    let elast = elines.last().unwrap();
+    assert!(!elast.contains("left out: nothing"), "{elast}");
+    assert!(
+        elast.contains("not read: merges and installs (no sql_front_door)"),
+        "{elast}"
+    );
+    // Any text cut at 200 bytes on the fallback path ends with `...`, even when spare bytes exist.
+    let long = "a".repeat(260);
+    let utf8_long = "\u{3042}".repeat(70);
+    intent(
+        &mut empty,
+        "i-long",
+        "confirmed",
+        json!({"notes": format!("NEXT: {long}")}),
+    );
+    empty.put(
+        "question",
+        "q-long",
+        json!({"state": "open", "to": "user", "class": "decision", "asked_at": "2026-11-17T10:00:00Z", "text": long}),
+    );
+    hold(
+        &mut empty,
+        "h-long",
+        "active",
+        "2026-11-17T10:00:00Z",
+        json!({"effect": utf8_long}),
+    );
+    let llines = brief_of(&mut empty, &Call::Open(None));
+    for prefix in ["i-long ", "q-long ", "h-long "] {
+        let line = llines
+            .iter()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix} in {llines:#?}"));
+        let text = line.split_once(": ").unwrap().1;
+        assert!(text.ends_with("..."), "cut text must end with ...: {line}");
+        assert!(text.len() <= 200, "cut text over 200 bytes: {}", text.len());
+    }
+    // Any other refusal of the function is the verb's.
+    f.fn_refusals
+        .insert("sql_front_door".into(), json!({"code": "not_granted"}));
+    let e = refusal(&mut f, &Call::Open(None));
+    assert_eq!(ap::store::code(&e), "not_granted");
+    assert_eq!(f.calls.len(), 1);
+}
+
+// spec: specs/ap/status.md#R66
+#[test]
+fn r66_a_store_that_does_not_answer_says_what_may_still_be_done() {
+    // What the engine prints and how it ends when its store cannot be reached; the real one, with a socket that
+    // does not exist, is asked by `the_real_engine_without_its_store_is_said_to_be_down` of tests/measure.rs.
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("ap-status-down-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    let ont = dir.join("bin/ont");
+    std::fs::write(
+        &ont,
+        "#!/bin/sh\necho store_failure@/a/function.rs:250 >&2\nexit 1\n",
+    )
+    .unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&ont, mode).unwrap();
+    let ap = |args: &[&str], input: &str| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ap"))
+            .args(args)
+            .arg("--store")
+            .arg(&dir)
+            .env("PATH", dir.join("bin"))
+            .env_remove("AP_STORE_URL")
+            .env("AP_POLICY_FILE", dir.join("no-policy.json"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let mut seen = vec![];
+    for (args, input) in [
+        (&["status"][..], ""),
+        (&["status", "--brief"], ""),
+        (&["status", "--brief", "k"], ""),
+        (&["status", "--all"], ""),
+        (&["status", "k"], ""),
+        (&["status", "--sql-brief"], ""),
+        (&["status", "--indicators"], ""),
+        (&["request"], "{\"op\":\"list\"}"),
+    ] {
+        let out = ap(args, input);
+        let said = String::from_utf8(out.stderr).unwrap();
+        seen.push((args, out.status.code(), out.stdout.len(), said));
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    for (args, code, printed, said) in seen {
+        assert_eq!(
+            (code, printed, said.lines().count()),
+            (Some(2), 0, 1),
+            "{args:?} {said}"
+        );
+        let e: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(
+            e["error"]["code"], "store_answer_unreadable",
+            "{args:?} {said}"
+        );
+        assert_eq!(
+            e["error"]["detail"],
+            ap::host::STORE_DOWN,
+            "{args:?} {said}"
         );
     }
-    let lines = brief_of(&mut f, &Call::Open(Some("/w/many".into())));
-    let bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
-    assert!(bytes <= 2048, "{bytes}");
-    assert!(lines.last().unwrap().starts_with("status (+"), "{lines:?}");
+    for word in [
+        "holds are unknown",
+        "Git only",
+        "task directory",
+        "do not merge, deliver or delete",
+    ] {
+        assert!(ap::host::STORE_DOWN.contains(word), "{word}");
+    }
 }

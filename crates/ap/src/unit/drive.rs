@@ -893,7 +893,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         Ok((v, status)) => (writeln!(std::io::stdout(), "{v}"), status),
         Err(e) => {
             let v = json!({"error": {"code": e.code, "field": e.field, "detail": e.detail, "unit": key}});
-            (writeln!(std::io::stderr(), "{v}"), e.status)
+            (crate::host::say_refusal(v), e.status)
         }
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })
@@ -6001,7 +6001,7 @@ pub fn decide_cli(op: &str, argv: &[OsString]) -> ExitCode {
             let code = store::code(&f);
             let v = json!({"error": {"code": code, "field": f.field, "detail": f.detail,
                 "after": after, "unit": unit}});
-            (writeln!(std::io::stderr(), "{v}"), 2)
+            (crate::host::say_refusal(v), 2)
         }
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })

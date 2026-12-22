@@ -1,6 +1,6 @@
 ---
 name: egress-tunnel
-description: PC browser exiting via this host's public IP (해외 IP, 프록시, SOCKS, 터널): one loopback SOCKS tunnel over the tailnet, exit check from the PC, browser flags, close.
+description: "PC browser exiting via this host's public IP (해외 IP, 프록시, SOCKS, 터널): one loopback SOCKS tunnel over the tailnet, exit check from the PC, browser flags, close."
 ---
 
 # Egress tunnel
@@ -9,7 +9,7 @@ Loopback SSH SOCKS proxy over Tailscale so the PC browser exits via this host's 
 
 ## Preconditions
 
-1. Requested by user in this task. Keep Tailscale boundary and SSH host-key checking (`AGENTS.md` section 5): never `StrictHostKeyChecking=no`, password prompts, non-loopback binds, or any key not already used for this peer.
+1. Requested by user in this task. Keep the Tailscale boundary and SSH host-key checking: never `StrictHostKeyChecking=no`, password prompts, non-loopback binds, or any key not already used for this peer.
 2. Check exit via `curl -s https://ipinfo.io/json` (`country`, `org` only); tell the user the country, warn about data-centre `org` fraud checks and mismatched card countries, and promise nothing.
 3. Find PC browser peer via `tailscale status` (Windows vs WSL are separate loopbacks).
 4. Find SSH user from user words, `STATE.md`, or repo `<user>@<peer>`, tested via `ssh -o BatchMode=yes -o ConnectTimeout=8 <user>@<peer> whoami`; never guess or try passwords; if no candidate works, ask once.

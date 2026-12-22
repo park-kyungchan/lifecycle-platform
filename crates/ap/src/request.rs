@@ -1621,7 +1621,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         Ok((out, status)) => (std::io::stdout().write_all(out.as_bytes()), status),
         Err(e) => {
             let v = refusal_json(&e);
-            (writeln!(std::io::stderr(), "{v}"), 2)
+            (crate::host::say_refusal(v), 2)
         }
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })

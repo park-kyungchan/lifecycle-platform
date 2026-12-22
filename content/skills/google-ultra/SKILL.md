@@ -1,6 +1,6 @@
 ---
 name: google-ultra
-description: Use Google Ultra and cloud credits (coding CLIs, Drive, Colab GPUs, GCS offload) without shared-quota stalls or credential leaks.
+description: "Use Google Ultra and cloud credits (coding CLIs, Drive, Colab GPUs, GCS offload) without shared-quota stalls or credential leaks."
 ---
 
 # Google Ultra
@@ -9,18 +9,18 @@ Route workloads across Google Ultra subscription pools, GCP/GenAI cloud credits,
 
 ## 1. Pool priority order
 
-Check live rankings via `ont fn sql_route_model <<< '{}'` and daily pool share via `ont fn sql_pool_daily_share <<< '{}'`:
+Check live rankings via `ont fn sql_route_model <<< '{"parameters":{"risk_tier":"high"}}'` and daily pool share via `ont fn sql_pool_daily_share <<< '{}'`:
 
-1. **Rolling-window pools first**: route coding/reasoning bursts to `agy` before weekly caps or metered API credits (models and accounts are those the policy file admits, `AGENTS.md` section 6); read windows with `ap status --quota --text`.
+1. **Rolling-window pools first**: route coding/reasoning bursts to `agy` before weekly caps or metered API credits (models and accounts are those the policy file admits); read windows with `ap status --quota --text`.
 2. **Monthly expiring GCP/GenAI credits**: spend earliest-expiring pools first across the six axes below.
 3. **Colab GPU units**: use only when `ont render <<< '{"view":"credit_pools"}'` lists a Colab row.
-4. **Cloud storage offload (GCS / Drive)**: move cold archives off VPS root to stay above the 10,240 MiB disk floor (`BUILD-AND-DELIVERY.md` section 2). Check archive ledger via `ont fn sql_archives_pending_prune <<< '{}'` and `ont search <<< '{"object_type":"offload_archive","limit":20}'`.
+4. **Cloud storage offload (GCS / Drive)**: move cold archives off VPS root to stay above the 10,240 MiB below which `./check` stops. Check archive ledger via `ont fn sql_archives_pending_prune <<< '{}'` and `ont search <<< '{"object_type":"offload_archive","limit":20}'`.
 5. **Creative studio tools**: user-directed multimedia tasks only.
 
 ## 2. Six GCP credit axes
 
 1. Multimodal PDF/OCR & media ingestion (`ap-yt-transcribe` for YouTube audio + visual frames).
-2. Batch eval & shadow hillclimbing (`ap evolve`).
+2. Batch evaluations.
 3. GCS & Drive cold archival (`gcloud storage`, managed remote MCP if configured, or `rclone` with dedicated user-owned GCP OAuth `client_id`).
 4. 24/7 PC-off VPS offload (overnight batch pipelines, indexing, verification).
 5. Contextual Hybrid embeddings & search (`tools/find.py --hybrid`).
@@ -37,10 +37,10 @@ For async non-urgent workloads, run `describe` first (fallback: `/var/lib/agent-
 
 - `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/ap-archive` auto-sets `RCLONE_CONFIG` and tracks ledgers in `work.object_offload_archive` (`sql_archives_pending_prune`).
 - **Upload-only safety boundary**: the 6 cold offload classes defined in `ap-archive` (separate from section 2's six axes) are **upload-only** (`ap-archive` refuses prune). Any deletion requires offline GPG `check-restore` verification AND explicit `owner_word` (`act_class=deletion`).
-- Never rely on built-in shared `rclone` OAuth clients (`403`/`429` stalls): use managed remote MCP where configured (`CLI-RUNTIMES.md` sections 1, 5), `gcloud storage` for bulk GCS, or a dedicated user-owned GCP OAuth `client_id` for scheduled Drive sync.
+- Never rely on built-in shared `rclone` OAuth clients (`403`/`429` stalls): use managed remote MCP where configured, `gcloud storage` for bulk GCS, or a dedicated user-owned GCP OAuth `client_id` for scheduled Drive sync.
 
 ## 5. Safety boundaries
 
-- Never print, log, commit, or write to store records any OAuth tokens, client secrets, service-account keys, `rclone` configs, or ADC files (`AGENTS.md` section 5).
+- Never print, log, commit, or write to store records any OAuth tokens, client secrets, service-account keys, `rclone` configs, or ADC files.
 - Never modify, move, or delete external shared Drive/GCS folders without explicit user instruction in the current task.
 - Verify remote object presence, checksum/size, and required recovery copy before deleting local files after offload; for the 6 cold offload classes, section 4's upload-only gate (`check-restore` + `owner_word`) also applies.

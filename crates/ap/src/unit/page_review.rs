@@ -174,7 +174,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         Err(e) => {
             let v = json!({"error": {"code": e.code, "field": e.field, "detail": e.detail,
                 "after": e.after, "unit": e.unit, "intent": e.intent, "reviews": e.reviews}});
-            (writeln!(std::io::stderr(), "{v}"), 2)
+            (crate::host::say_refusal(v), 2)
         }
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })
@@ -1858,7 +1858,7 @@ fn judge(rec: Option<&Value>, out: &str, head: &str, caller: &str, converge: boo
     }
 }
 /// A line of a plan repair look's report that keeps it `repair` (R14): `earlier <kind>: open` of a plan kind,
-/// or `blocking <kind>:` of an always-blocking kind, after the list marks `evals/readout.py` skips.
+/// or `blocking <kind>:` of an always-blocking kind, after leading list marks.
 fn holds_repair(line: &str) -> bool {
     let mut l = line.trim_end_matches('\r');
     loop {

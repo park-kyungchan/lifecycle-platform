@@ -16,7 +16,7 @@ Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it route
 
 ## The command `ap`
 
-Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver`, `request`, `intent`, `status`, `work`, `policy`, `watch`, `check`, `fn`, `hook`, `measure`, `orchestrate`, `evolve`, `merge`, `wave`, `program`, `lead`. Documented in `crates/ap/README.md` and `specs/ap/`. Keeps no registry of what Git, GitHub, Herdr, or the filesystem already list; grows only for a named domain use.
+Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver`, `request`, `intent`, `status`, `explain`, `work`, `policy`, `watch`, `check`, `fn`, `hook`, `measure`, `orchestrate`, `evolve`, `merge`, `wave`, `program`, `lead`. Documented in `crates/ap/README.md` and `specs/ap/`; `ap explain --here deliver R83` prints one rule, `ap explain <code>` a refusal. Keeps no registry of what Git, GitHub, Herdr, or the filesystem already list; grows only for a named domain use.
 
 ## Contracts you can break
 

@@ -32,6 +32,8 @@ pub mod intent;
 
 pub mod status;
 
+pub mod explain;
+
 pub mod work;
 
 pub mod policy;

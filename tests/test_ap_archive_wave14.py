@@ -22,7 +22,7 @@ AP_ARCHIVE = REPO / "scripts" / "ap-archive"
 HOOK = REPO / "scripts" / "ap-disk-archive-hook"
 WORK_SCHEMA = REPO / "ontology" / "work.schema.json"
 
-# Exact literal 33-code allowlist (29 existing Wave 12 codes + 4 new Wave 14 ap-archive codes).
+# Exact literal allowlist of the hook.
 # Note: Design v3 §9 wrote "30 existing"; live scripts/ap-disk-archive-hook lines 66-94 hold 29 strings.
 EXPECTED_HOOK_ERROR_CODES = frozenset({
     "unknown_class",
@@ -59,6 +59,27 @@ EXPECTED_HOOK_ERROR_CODES = frozenset({
     "wal_nonzero_refused",
     "frozen_preconditions_unmet",
     "source_in_use",
+    # The other codes ap-archive names (tests/test_ap_archive_openpgp.py).
+    "build_busy",
+    "build_lock_unavailable",
+    "close_other_actor",
+    "delete_failed",
+    "into_not_empty",
+    "record_not_planned",
+    "record_not_pruned",
+    "record_not_restorable",
+    "record_not_uploaded",
+    "record_not_verified",
+    "restore_mismatch",
+    "unknown_record",
+    "upload_only_class",
+    "usage",
+    "word_missing",
+    "word_not_granted",
+    "word_other_act",
+    "word_other_target",
+    "word_use_refused",
+    "work_root_differs",
 })
 
 HEALTHY_MOUNTINFO = (
@@ -800,7 +821,6 @@ class ApArchiveWave14Tests(unittest.TestCase):
     # W14-T21 (SF-R2-7): exact literal ALLOWED_ERROR_CODES check (excludes protected_git_config_unverified)
     def test_w14_t21_hook_allowed_error_codes_exact_set(self):
         self.assertEqual(self.hook.ALLOWED_ERROR_CODES, EXPECTED_HOOK_ERROR_CODES)
-        self.assertEqual(len(self.hook.ALLOWED_ERROR_CODES), 33)
         self.assertNotIn("protected_git_config_unverified", self.hook.ALLOWED_ERROR_CODES)
         self.assertNotIn("hardlink_refused", self.hook.ALLOWED_ERROR_CODES)
         self.assertNotIn("cross_mount_refused", self.hook.ALLOWED_ERROR_CODES)

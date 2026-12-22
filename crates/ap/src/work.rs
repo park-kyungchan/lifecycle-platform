@@ -2232,7 +2232,7 @@ pub fn function() -> ExitCode {
         Err((f, status)) => {
             let v =
                 json!({"error": {"code": store::code(&f), "field": f.field, "detail": f.detail}});
-            (writeln!(std::io::stderr(), "{v}"), status)
+            (crate::host::say_refusal(v), status)
         }
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })

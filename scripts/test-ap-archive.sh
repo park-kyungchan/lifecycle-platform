@@ -68,21 +68,17 @@ export LC_ALL=C
 echo "gpg $*" >> "$FAKE_LOG"; echo SECRET_TOKEN >&2
 home=""; rf=""; mode=""; key=""
 while [ $# -gt 0 ]; do
-  case "$1" in --homedir) home=$2; shift ;; --recipient-file) rf=$2; shift ;; --encrypt) mode=enc ;; --decrypt) mode=dec ;; --import) mode=imp; key=$2; shift ;; --list-packets) mode=list ;; --status-fd) shift ;; --version) mode=ver ;; esac
+  case "$1" in --homedir) home=$2; shift ;; --recipient-file) rf=$2; shift ;; --encrypt) mode=enc ;; --decrypt) mode=dec ;; --import) mode=imp; key=$2; shift ;; --version) mode=ver ;; esac
   shift
 done
 if [ "$mode" = ver ]; then echo "gpg (GnuPG) 2.4.4-fake"; exit 0; fi
 [ -d "$home" ] && [ "$(stat -c %a "$home")" = 700 ] && [[ "$home" == /dev/shm/* ]] || { echo "fake gpg: bad home $home" >> "$FAKE_LOG"; exit 9; }
 echo "home $home" >> "$FAKE_LOG"
 case "$mode" in
-  list)
-    cat > /dev/null
-    printf '[GNUPG:] ENC_TO 330F0CEBAEE46756 1 0\n'
-    exit 2 ;;
   enc)
     [ -f "$rf" ] || exit 9
     case "${GPG_MODE:-}" in fail) cat > /dev/null; exit 1 ;; plain) cat; exit 0 ;; esac
-    # Minimal valid RFC 4880 v3 PKESK (tag 1, first byte 0x85, keyid 330F0CEBAEE46756) + tag 18 SEIPD v1 header.
+    # The first byte 0x85 is that of an OpenPGP packet; the rest of the header is never read by the tool.
     printf '\205\000\014\003\063\017\014\353\256\344\147\126\001\000\000\322\340\001FAKEPGP %s\n' "$(sha256sum < "$rf" | cut -d' ' -f1)"; tr '\000-\377' '\200-\377\000-\177'
     [ "${GPG_MODE:-}" != late ] || exit 1 ;;
   imp) cp -- "$key" "$home/imported" ;;
@@ -361,7 +357,7 @@ for p in sys.argv[1:]:
 rows.sort(key=lambda r: r["path"])
 sys.stdout.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))' "$A/s1.jsonl" "$A/s1/sub/tool.txt" "$A/s2.jsonl" "$B/s7.jsonl")
 [ "$(cat "$t/manifest")" = "$want_manifest" ] && ok "the manifest: one line a file, sorted by path (absolute without its first /), size, mtime_ns, st_ino, ctime_ns, sha256; nothing outside the three sessions" || bad "manifest $(cat "$t/manifest")"
-{ [ "$(js "$rec" 'list(r)')" = "['id', 'class', 'cutoff', 'sessions', 'files', 'bytes', 'links_skipped', 'remote', 'remote_id', 'md5', 'remote_bytes', 'sha256', 'recipient_sha256', 'state', 'stable_stream', 'ciphertext_sha256', 'pipeline_digest', 'recipient_keyid', 'recipient_keyids', 'seipd_version']" ] \
+{ [ "$(js "$rec" 'list(r)')" = "['id', 'class', 'cutoff', 'sessions', 'files', 'bytes', 'links_skipped', 'remote', 'remote_id', 'md5', 'remote_bytes', 'sha256', 'recipient_sha256', 'state', 'stable_stream', 'ciphertext_sha256']" ] \
   && [ "$(js "$rec" '(r["class"], r["cutoff"], r["sessions"], r["files"], r["links_skipped"], r["recipient_sha256"])')" = "('session-records', '2026-12-04T14:00:00Z', 3, 4, 1, '$rcp_sha')" ] \
   && [ "$(js "$rec" 'r["bytes"]')" = "$(js "$plan_want" 'r["bytes"]')" ] \
   && [ "$(js "$rec" 'r["remote"]')" = "r:vps-session-records-enc/$id.tar.zst.gpg" ] && [ "$(js "$rec" 'r["remote_id"]')" = "id-$id.tar.zst.gpg" ] \
@@ -778,7 +774,7 @@ test_no_gpg_agent_outlives_the_verb() {
   mkdir -p "$t/into-g"; run restore "$rid" --into "$t/into-g" --key-file "$key"; r=$rc
   PATH=$P0
   local homes; homes=$(sed -n 's|^home ||p' "$FAKE_LOG" | sort -u)
-  { [ "$u$c$r" = 000 ] && [ "$(printf '%s\n' "$homes" | grep -c .)" -eq 4 ] \
+  { [ "$u$c$r" = 000 ] && [ "$(printf '%s\n' "$homes" | grep -c .)" -eq 3 ] \
     && ! printf '%s\n' "$homes" | while read -r h; do grep -qx "gpgconf-call --homedir $h --kill all present" "$FAKE_LOG" && [ ! -e "$h" ] || echo "$h"; done | grep -q .; } \
     && ok "upload, check-restore and restore: gpgconf --homedir <home> --kill all before each GnuPG home of the run is removed; no home left" || bad "gpg agent $u$c$r $(grep gpgconf-call "$FAKE_LOG")"
 }

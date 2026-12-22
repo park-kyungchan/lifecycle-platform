@@ -84,7 +84,6 @@
   "single_property_action": [
    "end_delegation",
    "answer_questions",
-   "note_intent",
    "name_design",
    "mark_plan_reviewed",
    "mark_design_reviewed",

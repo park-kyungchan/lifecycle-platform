@@ -1,55 +1,30 @@
-# The interview and the intent
+# Talking with the user about what they want
 
-Read when clarifying a user word or drafting/clarifying/amending/confirming an intent.
+Read this when the user's words leave something open, or when you write down a goal as an intent.
 
-## 1. Hearing a message
+## Reading a message
 
-1. Resolve words (section 6, recent context, nearest host name); link to open objectives.
-2. State exact target in sentence 1; proceed reversibly. Ask only when two readings cause different effects and no source decides (give both + default).
-3. Lanes: question = source-only; stop = hold; one revertible `plain` unit = `small`; else = `objective`.
+The user's words are short, and often narrower than the wish behind them. Complete them from the context, the open intents and the sources, and name in your first sentence the exact thing you took them to mean (the file, the repository, the command, the value), so that one word is enough to correct you. Do not ask what a source or the store can answer.
 
-## 2. Intake and repeatable `clarify`
+Ask only when two readings lead to different effects and no source decides. Give both readings and the one you will take. One subject is always worth a question when the words leave it open: risk, meaning an effect that cannot be undone, private data, a target outside this host, or a login.
 
-Recon first: run `ap status --brief`, `ap status --sql-brief`, `ont render` (`principles`, `findings_open`), and `ap request` (`op: list`); never ask what live store/source answers.
-Canonical `focus` (in `questions[].focus`): `niche_problem | host_lifecycle | edge_failure | ontology_fit | criteria_lock | other` (axis defs in specs).
-Risk (irreversible effects, private data, external targets, login paths) is always asked under `edge_failure`.
-Satisfy each axis via user Q, `[recon:<path:line>]`, or `n/a: <reason>`; tag provenance (`owner`, `default_taken`, `recon`, `delegated`; defs in specs).
-Mode branch: `requirements_first` locks criteria & Spec before Design;
-`design_first` runs recon & Design before Spec, clarifying unresolved deltas only.
-Short-reply & exploratory rule:
-- Round count is an upper bound (min 1 message with defaults for all axes, <=5 questions per round).
-- `"기본대로"` records remaining axes as `[default_taken]` and proceeds within reversible scope.
-- Exploratory conversation has no round cap and tracks axis coverage only.
+Put everything into one message with at most five questions, each with its default and with what you will do if no answer comes, and go on with the work that does not depend on the answers. "기본대로" (reading: "as the defaults") accepts all the defaults, for work that can be undone. A talk that explores an idea needs no list of questions at all.
 
-Run repeatable `clarify` (`op: clarify`, `questions[].round`/`focus`, optional `append: true`) before Design/Spec/Plan; keeps `status`. Unasked ambiguities go into `questions` with defaults taken. End dead ideas via `retire` + reason.
+## Writing down the goal
 
-## 3. Intent, criteria, card
+An objective that outlives one session is recorded as an intent, so that the next session finds the outcome, its first user and the criteria: `ap intent` with `op` `draft`. The fields, limits and other operations are in `git -C /root/workspace/platforms/lifecycle-platform show origin/main:specs/ap/intent.md`.
 
-`ap intent` JSON `op: draft` sets `outcome`, `first_user`, `origin`, optional `entry_mode`, `why`, `not_included`, `constraints`, `directory`, `questions` (<=25), <=12 `criteria` (`statement`, `check`, optional `baseline`). Full field bounds: specs pointer below.
+A good criterion measures the use of the result and not the work that was done. It says what is counted, out of how many and over which period, what the value is today, and what keeps the number honest. For example: "Of the next 20 pull requests that land, at least 18 are installed within five minutes of landing (12 of the last 20 were). No installation counts without a read of the installed version." The one who did the work does not answer the criterion: a report about oneself is no evidence.
 
-- Criteria measure domain use (rates need denominators; counts need windows; measured baseline; targets need reasons; one executable guardrail per gaming path, distinct from functional check + breach baseline; state what any proxy misses); never self-answer. Self-reports are not evidence. Never print or write credentials or sensitive PII.
-- Card (5 parts): outcome, criteria, irreversible steps, budget/wave, escalation departures (+ entry mode, exclusions, defaults taken). Budget formula in `constraints` before `confirm`; wave in `notes`.
-- Record user replies via `ap request` routed to the intent; ask `confirm` and irreversible acceptances as **typed messages** (hook verifies), never AskUserQuestion.
-- `op: answer` and metadata-only `op: amend` (`directory`, `entry_mode`, `notes`, `design`) keep `confirmed`; substantive `amend` resets to `draft` and needs fresh `confirm`. Record multi-intent messages once per intent.
+Ask for the confirmation of an intent, and for the acceptance of an act that cannot be undone, as a message that the user types, never through a question dialog, because only typed words are recorded and verified. A change of the outcome or the criteria needs a new confirmation.
 
-## 4. Assumed and delegated intents
+While the user is away you may go on under an intent that is only assumed (`op` `assume`, with the reason), as long as the work can be undone. When the user has delegated the decision, confirm it yourself with that message as the `delegation`.
 
-- While user is away, Lead may set `assume` + `reason`: `plain` starts; `contract`/`effect` wait for `confirmed` (board marks `?`).
-- A `delegation` request lets Lead `confirm` (`delegation` + `reason`; all classes may start; flagged until seen) until `end_delegation`. Non-Leads draft/wait or use lane `small`.
+## Words that are easily misread
 
-## 5. Stage-skipping rule
-
-> When a request skips an earlier stage's record, name it in one line, ask its questions with defaults, and state fallback (one message, <=5 questions; not for questions, stops, incidents, or ordered work).
-
-`add_unit` in lane `objective` refuses without an intent (`intent_required`).
-
-## 6. High-risk Korean host terms
-
-- `메모리`: store objects vs CLI private memory (ask which).
-- `온톨로지`: Palantir-style objects/links/actions (`engine/`), not taxonomy.
-- `수업 세션`: live teaching CLI session; never send input or close.
-- `라우팅`: file routing (`AGENTS.md` section 8) vs model tiers.
-- `컷오버`: switch live consumers (verify consumers + rollback).
-- `지표/KPI`: write as intent criterion (denominator + window).
-
-Full 13-row glossary and provenance definitions: `git -C /root/workspace/platforms/lifecycle-platform show origin/main:specs/ap/intent.md`. Record new resolutions in `ap request` reading.
+- `메모리` (reading: "memory"): objects of the store, or the private memory of a CLI. Ask which one.
+- `온톨로지` (reading: "ontology"): objects, links and actions as Palantir means them, not a taxonomy.
+- `수업 세션` (reading: "class session"): a session that is teaching at this moment. Never type into it and never close it.
+- `라우팅` (reading: "routing"): which file a reader is sent to, or which model a task goes to.
+- `컷오버` (reading: "cutover"): moving live consumers to the new thing, after checking every consumer and the way back.
+- `지표` or KPI (reading: "indicator"): write it as a criterion, with what it is counted out of and the period.
