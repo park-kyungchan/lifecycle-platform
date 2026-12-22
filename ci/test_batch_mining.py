@@ -570,24 +570,34 @@ class BatchMiningTest(Case):
         for p in out.iterdir():
             self.assertNotIn(MARKER, p.read_text())
         self.assertNotIn(MARKER, canon(reqs))
-        # Every path argument of the three programs, as a string that names nothing.
+        # Every path argument of the three programs, as a string that names nothing or a symlink to one.
         refused = {"status": "academy_path"}
         before = self.calls()
         edu, education = self.tmp / "edu-x", self.tmp / "education-y" / "f"
+        link_edu, link_rel = self.tmp / "link-edu", self.tmp / "link-rel"
+        os.symlink(self.tmp / "edu-gone", link_edu)
+        os.symlink("education-gone", link_rel)
         plain = self.tmp / "plain-file"
         b = ["--since", SINCE, "--until", UNTIL, "--model", "m"]
         for extra in (["--out", edu], ["--out", plain, "--results", education], ["--out", plain, "--store", edu],
-                      ["--out", plain, "--results", self.tmp / "x" / "evals" / "lesson" / "r"]):
+                      ["--out", plain, "--results", self.tmp / "x" / "evals" / "lesson" / "r"],
+                      ["--out", link_edu / "out"], ["--out", plain, "--results", link_edu / "r.jsonl"],
+                      ["--out", plain, "--store", link_rel]):
             self.assertEqual(self.prog("build", b + extra, 2), refused, extra)
         for extra in (["--items", education, "--results", plain, "--out", plain],
                       ["--items", plain, "--results", edu, "--out", plain],
-                      ["--items", plain, "--results", plain, "--out", self.tmp / "evals" / "lesson" / "o"]):
+                      ["--items", plain, "--results", plain, "--out", self.tmp / "evals" / "lesson" / "o"],
+                      ["--items", link_edu / "items.json", "--results", plain, "--out", plain],
+                      ["--items", plain, "--results", link_rel, "--out", plain]):
             self.assertEqual(self.prog("synth", ["--model", "m", *extra], 2), refused, extra)
         for extra in (["--synthesis", edu, "--results", plain], ["--synthesis", plain, "--results", education],
-                      ["--synthesis", plain, "--results", plain, "--store", education]):
+                      ["--synthesis", plain, "--results", plain, "--store", education],
+                      ["--synthesis", link_edu / "s.json", "--results", plain],
+                      ["--synthesis", plain, "--results", link_rel]):
             self.assertEqual(self.prog("read", extra, 2), refused, extra)
         self.assertEqual(self.calls(), before)
         self.assertFalse(plain.exists())
+        self.assertFalse(link_edu.resolve().exists())
         self.assertFalse(any(p.name.startswith(("edu-", "education-")) for p in self.tmp.rglob("*")))
 
     def test_keys_and_settled_results(self):
