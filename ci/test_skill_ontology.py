@@ -83,20 +83,65 @@ class DecisionTables(unittest.TestCase):
         self.assertEqual(heads[:4], HEADINGS)
         self.assertTrue(TABLES.read_text().startswith("## Entity or event"))
 
-    def test_every_row_has_a_corpus_range_and_an_engine_clause_or_says_none(self):
+    def test_every_row_has_a_valid_source_and_engine_clause(self):
         t = tables()
-        for h in HEADINGS:
-            self.assertGreaterEqual(len(t[h]), 4, h)
+        for h in HEADINGS + ["Stored, derived or read"]:
+            if h in HEADINGS:
+                self.assertGreaterEqual(len(t[h]), 4, h)
             for row in t[h]:
-                m = RANGE.search(row)
-                self.assertTrue(m, row)
-                self.assertLessEqual(int(m.group(1)), int(m.group(2)), row)
-                if row.rstrip().endswith("| none |"):  # the engine has no such construct
+                cols = [c.strip() for c in row.strip().strip("|").split("|")]
+                self.assertEqual(len(cols), 4, row)
+                corpus_col, engine_col = cols[2], cols[3]
+                m = RANGE.search(corpus_col)
+                if m:
+                    self.assertLessEqual(int(m.group(1)), int(m.group(2)), row)
+                else:
+                    self.assertIn(corpus_col, ("engine clause", "host decision"), row)
+                if corpus_col == "engine clause":
+                    self.assertNotEqual(engine_col, "none", row)
+                if engine_col == "none":
                     continue
-                c = CLAUSE.search(row)
-                self.assertTrue(c, row)
-                spec = (SPECS / c.group(1)).read_text()
-                self.assertRegex(spec, r"(?m)^- R%s\b" % c.group(2), row)
+                clauses_found = CLAUSE.findall(engine_col)
+                self.assertTrue(clauses_found, row)
+                for spec_file, num in clauses_found:
+                    spec = (SPECS / spec_file).read_text()
+                    self.assertRegex(spec, r"(?m)^- R%s\b" % num, row)
+        for row in t["Where the engine differs from Palantir"]:
+            cols = [c.strip() for c in row.strip().strip("|").split("|")]
+            engine_col = cols[2]
+            if engine_col == "none":
+                continue
+            clauses_found = CLAUSE.findall(engine_col)
+            self.assertTrue(clauses_found, row)
+            for spec_file, num in clauses_found:
+                spec = (SPECS / spec_file).read_text()
+                self.assertRegex(spec, r"(?m)^- R%s\b" % num, row)
+
+    def test_repaired_citations_and_rules(self):
+        skill_text = (SKILL / "SKILL.md").read_text()
+        tables_text = TABLES.read_text()
+        self.assertIn("ontology-system.md:25-35", skill_text)
+        self.assertNotIn("ontology-system.md:13", skill_text)
+        self.assertIn("ontology-best-practices.md:39-47,288-293", skill_text)
+        self.assertNotIn("the first row that fits decides", skill_text)
+        for bad in (
+            "ontology-anti-patterns.md:53-60",
+            "ontology-best-practices.md:157-162",
+            "ontology-structural-guidance.md:343-358",
+            "ontology-design-validation.md:102-118",
+            "submission-criteria.md:15-17",
+            "schema-plan.md#R1",
+        ):
+            self.assertNotIn(bad, tables_text)
+        crit = norm(" ".join(tables()["Criteria that hold an invariant"]))
+        self.assertIn("action.md#r4", crit)
+        self.assertIn("action.md#r5", crit)
+        self.assertIn("action.md#r65", crit)
+        self.assertIn("action.md#r71", crit)
+        self.assertIn("action.md#r108", crit)
+        self.assertIn("invalid_parameter", crit)
+        self.assertIn("fn.md#r35", crit)
+        self.assertIn("action-sql.md#r22", crit)
 
     def test_the_misses_of_the_cut_briefs_are_encoded(self):
         t = tables()
