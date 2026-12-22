@@ -9677,6 +9677,7 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
                 {"member": "spoke:pc_stage", "member_result": "failed", "reason_code": "pc_unreachable", "detail": ""}
             ]),
         ),
+        j_finished("ap-deliver.service", inv2, t + 303, "d6"),
     ]
     .join("\n");
     f.journalctl_out
@@ -9687,10 +9688,9 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
     assert_eq!(f.finding(&ck)["state"], "open");
     assert_eq!(f.finding(&pk)["state"], "open");
 
-    // Gap 2: spoke:cloud skipped (and trailing Finished of inv2 ignored) -> stays open.
+    // Gap 2: spoke:cloud skipped -> stays open.
     let inv3 = "22222222222244448888aaaaaaaa0003";
     let journal3 = [
-        j_finished("ap-deliver.service", inv2, t + 303, "d6"),
         j_start("ap-deliver.service", inv3, t + 600, "d7"),
         j_pass(
             "ap-deliver.service",
@@ -9702,6 +9702,7 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
                 {"member": "spoke:cloud", "member_result": "skipped", "reason_code": "pc_held", "detail": ""}
             ]),
         ),
+        j_finished("ap-deliver.service", inv3, t + 603, "d9"),
     ]
     .join("\n");
     f.journalctl_out
@@ -9715,18 +9716,19 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
     // Recovery: spoke:cloud and spoke:pc_stage ok -> close cleanly.
     let inv4 = "22222222222244448888aaaaaaaa0004";
     let journal4 = [
-        j_start("ap-deliver.service", inv4, t + 900, "d9"),
+        j_start("ap-deliver.service", inv4, t + 900, "d10"),
         j_pass(
             "ap-deliver.service",
             inv4,
             t + 902,
-            "d10",
+            "d11",
             json!([
                 {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
                 {"member": "spoke:cloud", "member_result": "ok", "reason_code": "same", "detail": ""},
                 {"member": "spoke:pc_stage", "member_result": "ok", "reason_code": "same", "detail": ""}
             ]),
         ),
+        j_finished("ap-deliver.service", inv4, t + 903, "d12"),
     ]
     .join("\n");
     f.journalctl_out
@@ -9741,6 +9743,53 @@ fn delivery_pass_preserves_intermittent_cloud_spoke_finding_across_gaps() {
     assert_eq!(closed, BTreeSet::from([ck.clone(), pk.clone()]), "{v4}");
     assert_eq!(f.finding(&ck)["state"], "closed");
     assert_eq!(f.finding(&pk)["state"], "closed");
+}
+
+// spec: specs/ap/watch.md#R10
+#[test]
+fn delivery_pass_reads_both_lines_of_a_run_once_it_has_ended() {
+    let mut f = F::quiet();
+    let inv = "99999999999944448888aaaaaaaa0001";
+    let t = f.now() - 60;
+    // The first run installed the pair with a unit file that failed; the second found it current.
+    let first = j_pass(
+        "ap-deliver.service",
+        inv,
+        t + 20,
+        "e2",
+        json!([
+            {"member": "deliver", "member_result": "ok", "reason_code": "installed", "detail": ""},
+            {"member": "units", "member_result": "failed", "reason_code": "units_failed", "detail": "failed=1"},
+            {"member": "etc", "member_result": "failed", "reason_code": "fetch_failed", "detail": ""}
+        ]),
+    );
+    let second = j_pass(
+        "ap-deliver.service",
+        inv,
+        t + 30,
+        "e3",
+        json!([
+            {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+            {"member": "units", "member_result": "skipped", "reason_code": "not_run", "detail": ""},
+            {"member": "etc", "member_result": "ok", "reason_code": "same", "detail": ""}
+        ]),
+    );
+    let mut journal = vec![j_start("ap-deliver.service", inv, t, "e1"), first];
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal.join("\n")));
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "still running: {v}");
+    assert!(f.service_passes.is_empty());
+
+    journal.push(second);
+    journal.push(j_finished("ap-deliver.service", inv, t + 31, "e4"));
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal.join("\n")));
+    let v = f.pass();
+    let units = k("delivery", "pass units units_failed");
+    assert_eq!(v["opened"], json!([units]), "{v}");
+    let pass = &f.service_passes["sp-deliver-99999999999944448888aaaaaaaa0001"];
+    assert_eq!(pass["ended_at"], utc(t + 30));
 }
 
 // spec: specs/ap/watch.md#R13
@@ -9847,15 +9896,17 @@ fn unit_only_failure_without_ap_pass_opens_pass_unit_and_recovers() {
     // Next invocation emits AP_PASS -> clears `pass unit ...`.
     let inv_d2 = "44444444444444448888aaaaaaaa0002";
     let inv_b2 = "55555555555544448888aaaaaaaa0002";
+    let pass_d2 = j_pass(
+        "ap-deliver.service",
+        inv_d2,
+        t + 60,
+        "u3",
+        json!([{"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""}]),
+    );
+    let finished_d2 = j_finished("ap-deliver.service", inv_d2, t + 61, "u4");
     f.journalctl_out.insert(
         "ap-deliver.service".into(),
-        ok(&j_pass(
-            "ap-deliver.service",
-            inv_d2,
-            t + 60,
-            "u3",
-            json!([{"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""}]),
-        )),
+        ok(&format!("{pass_d2}\n{finished_d2}")),
     );
     f.journalctl_out.insert(
         "ont-backup.service".into(),
@@ -9988,8 +10039,11 @@ fn journalctl_uses_all_and_preserves_ap_pass_over_4kib_and_skips_bad_member() {
         "expected >4 KiB AP_PASS line, got {}",
         line.len()
     );
-    f.journalctl_out
-        .insert("ap-deliver.service".into(), ok(&line));
+    let finished = j_finished("ap-deliver.service", inv, t + 3, "l2");
+    f.journalctl_out.insert(
+        "ap-deliver.service".into(),
+        ok(&format!("{line}\n{finished}")),
+    );
     let v = f.pass();
     assert!(f.programs().iter().any(|(p, a)| {
         p == "journalctl"

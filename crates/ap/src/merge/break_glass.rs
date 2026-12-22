@@ -94,9 +94,7 @@ pub(super) fn execute(
         return refuse("head_differs", "head", json!({"head": pr.head_oid}));
     }
     // It replaces lead-review only, never the check.
-    if !github::head_rust_passed(s, &repository, head)? {
-        return refuse("check_not_passed", "head", Value::Null);
-    }
+    github::require_head_check(s, &repository, pull_request, head)?;
 
     // 1: the word is used (the Lead's role); 2: the status through the Lead's App; 3: the debt.
     let actor = Actor {
