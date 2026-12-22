@@ -411,9 +411,7 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
             git("init", "-q", "-b", "main")
             for stub in (
                 "check-schema-use.py",
-                "check-schema-design.py",
                 "check-schema-downgrade.py",
-                "check-schema-criteria.py",
                 "check-policy-model-lists.py",
             ):
                 (repo / "ci" / stub).write_text("import sys; sys.exit(0)\n", encoding="utf-8")
@@ -480,7 +478,7 @@ with open({str(log_file)!r}, "a", encoding="utf-8") as f:
     f.write(json.dumps(rec) + "\\n")
 time.sleep(0.25)
 """
-            for name in ("check-content", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace", "check-citations", "check-schema-use", "check-schema-design", "skips"):
+            for name in ("check-content", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace", "check-citations", "check-schema-use", "skips"):
                 (repo / "ci" / f"{name}.py").write_text(stub, encoding="utf-8")
             (repo / "scripts" / "test-ap-adhoc-run.py").write_text(stub, encoding="utf-8")
             (repo / "tests" / "test_a.py").write_text(
