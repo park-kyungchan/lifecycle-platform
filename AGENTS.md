@@ -26,10 +26,10 @@ Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver
 | `engine/` Git tree id | `specs/ap/deliver.md` R66; `engine/` changes need passing `ontology/rehearsal.sh` and PR answer shapes | `ap`, `ontology/rehearsal.sh` |
 | `content/` | Sorted SHA-256 manifest computed from the Git tree of `content/` (or `content/SHA256SUMS` on older commits); `ci/check-content.py` | Every CLI loading `/root/.agents/` |
 | `github/` rulesets & settings | `github/repositories.json`, `ruleset-main-checks.json`, `ruleset-main-pull-request.json`, `ruleset-tags.json`; `github/apply` | Named repos, `./check` |
-| `map.json` component map | `ci/check-map.py` across all coverage roots (`crates/`, `ci/`, `content/`, `deploy/`, `engine/`, `evals/`, `github/`, `host/`, `ontology/`, `scripts/`, `specs/`, `.github/`, root files) | `ap unit page`, `./check` |
+| `map.json` component map | `ci/check-map.py` (directory-level components; no single-file lists) | `ap unit page`, `crates/ap/src/check/scoped.py` |
 | `host/` host configuration | `host/README.md`, `host/etc/agent-platform/policy.json`, recorded copies, system Git config (`specs/ap/deliver.md` R71–R74) | `ap run`, `ap policy check`, `ap watch` |
 
-Update `map.json` in the same PR when adding, removing, renaming, or shortening coverage-root files. Never edit `/root/.agents/`.
+Never edit `/root/.agents/`.
 
 ## Rules & pull requests
 

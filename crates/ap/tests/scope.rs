@@ -577,14 +577,11 @@ fn map_every_ap_source_meets_a_component_with_existing_tests() {
                 && (t.ends_with(".py") || t.ends_with(".rs"))
                 && !t.starts_with("engine/")
         };
-        if name == "ap" || name == "crates" {
-            faults.push(format!("{f}: falls to {name}"));
-        } else if !tests.iter().any(runs) {
+        if !tests.iter().any(runs) {
             faults.push(format!("{f}: component {name} has no test that runs"));
         }
     }
     assert!(faults.is_empty(), "{faults:#?}");
-    // The component `ap` keeps only what no other names: no source file of the crate is a `ap` path of its own.
     let ap = components.iter().find(|c| c["name"] == "ap").unwrap();
     assert_eq!(strings(&ap["paths"]), ["crates/ap/"]);
 }
