@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Start, wait for, and list Antigravity workers in their own Herdr tabs."""
+import argparse, datetime as dt, fnmatch, json, math, os, re, shlex, subprocess, sys, time
+from pathlib import Path
+
+KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+TRUST_WORDS = ("folder", "directory", "workspace", "project")
+POLICY = Path(os.environ.get("AP_WORKER_POLICY", "/etc/agent-platform/policy.json"))
+STATE_DIR = Path(os.environ.get("AP_WORKER_DIR", "/var/lib/agent-platform/workers"))
+WORK_ROOT = Path(os.environ.get("AP_WORKER_WORK_ROOT", "/root/workspace/work"))
+POLL = max(0.01, float(os.environ.get("AP_WORKER_POLL", "2")))
+
+def die(message, code=2): print(f"ap-worker: {message}", file=sys.stderr); sys.exit(code)
+def run(args): return subprocess.run(args, text=True, capture_output=True)
+def live_panes():
+    proc = run(["herdr", "pane", "list"])
+    try:
+        panes = json.loads(proc.stdout)["result"]["panes"] if proc.returncode == 0 else None
+        return {p["pane_id"] for p in panes if isinstance(p, dict) and isinstance(p.get("pane_id"), str)}
+    except (ValueError, KeyError, TypeError): return None
+
+def model_allowed(model):
+    try:
+        data = json.loads(POLICY.read_text(encoding="utf-8"))
+        allowed, never = data["models"]["allowed"], data["models"].get("never", [])
+        if not (isinstance(allowed, list) and isinstance(never, list)): return False
+        if not all(isinstance(x, str) for x in allowed + never): return False
+    except (OSError, ValueError, KeyError, TypeError): return False
+    return model in allowed and not any(fnmatch.fnmatchcase(model, pat) for pat in never)
+
+def under_work_root(path):
+    try: path.resolve().relative_to(WORK_ROOT.resolve()); return True
+    except ValueError: return False
+
+def first_line(path):
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh: return fh.readline().rstrip("\r\n")
+    except OSError: return ""
+
+def format_age(started_at):
+    try:
+        ts = dt.datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+        secs = max(0, int((dt.datetime.now(dt.timezone.utc) - ts).total_seconds()))
+    except (ValueError, TypeError, AttributeError): return "?"
+    return f"{secs}s" if secs < 60 else (f"{secs // 60}m" if secs < 3600 else f"{secs // 3600}h{(secs % 3600) // 60}m")
+
+def load_record(key):
+    path = STATE_DIR / f"{key}.json"
+    try: return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError): return None
+
+def cmd_start(args):
+    if os.environ.get("HERDR_ENV") != "1": die("start requires HERDR_ENV=1")
+    if not KEY_RE.match(args.key): die("invalid worker key")
+    if not MODEL_RE.match(args.model) or not model_allowed(args.model): die(f"model not allowed: {args.model}")
+    brief, result, cwd = Path(args.brief).resolve(), Path(args.result).resolve(), Path(args.cwd or os.getcwd()).resolve()
+    if not brief.is_file() or not os.access(brief, os.R_OK): die("brief file is missing or unreadable")
+    if result.exists() or result.is_symlink(): die("result file already exists")
+    if not cwd.is_dir(): die("working directory does not exist")
+    existing = load_record(args.key)
+    if existing is not None:
+        panes = live_panes()
+        if panes is None or existing.get("pane") in panes: die(f"worker key already running: {args.key}")
+    tab_cmd = ["herdr", "tab", "create"]
+    if ws := os.environ.get("HERDR_WORKSPACE_ID"): tab_cmd += ["--workspace", ws]
+    proc = run(tab_cmd + ["--cwd", str(cwd), "--label", args.key, "--no-focus"])
+    try: pane = json.loads(proc.stdout)["result"]["root_pane"]["pane_id"] if proc.returncode == 0 else None
+    except (ValueError, KeyError, TypeError): pane = None
+    if not isinstance(pane, str) or not pane: die("failed to create Herdr tab", 1)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    rec = {"key": args.key, "model": args.model, "pane": pane, "brief": str(brief), "result": str(result),
+           "cwd": str(cwd), "started_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    tmp = STATE_DIR / f".{args.key}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    tmp.replace(STATE_DIR / f"{args.key}.json")
+    launch = f'AP_REQUEST_SKIP=1 ag-a --model {shlex.quote(args.model)} -i "$(cat -- {shlex.quote(str(brief))})"'
+    if run(["herdr", "pane", "run", pane, launch]).returncode != 0: die("failed to start worker in Herdr pane", 1)
+    if under_work_root(cwd):
+        for _ in range(15):
+            time.sleep(POLL)
+            seen = run(["herdr", "pane", "read", pane, "--source", "visible", "--lines", "40"]).stdout.lower()
+            if "trust" in seen and any(w in seen for w in TRUST_WORDS):
+                run(["herdr", "pane", "send-keys", pane, "Enter"]); break
+            if "esc to cancel" in seen: break
+    print(f"{args.key} {args.model} {pane}")
+
+def cmd_wait(args):
+    keys = [k.strip() for k in args.keys.split(",") if k.strip()]
+    if not keys or any(not KEY_RE.match(k) for k in keys): die("invalid --keys list")
+    if not math.isfinite(args.timeout) or args.timeout < 0: die("invalid --timeout")
+    recs = {k: load_record(k) for k in keys}
+    if any(r is None for r in recs.values()): die("unknown worker key")
+    deadline, panes = time.monotonic() + args.timeout, None
+    while True:
+        missing = [k for k in keys if not Path(recs[k]["result"]).exists()]
+        if not missing: break
+        panes = live_panes()
+        if panes is not None and any(recs[k]["pane"] not in panes for k in missing): break
+        left = deadline - time.monotonic()
+        if left <= 0: break
+        time.sleep(min(POLL, left))
+    failed = False
+    for k in keys:
+        res = Path(recs[k]["result"])
+        if res.exists(): print(f"{k}: {first_line(res)}")
+        elif panes is not None and recs[k]["pane"] not in panes: print(f"{k}: GONE (pane {recs[k]['pane']})"); failed = True
+        else: print(f"{k}: TIMEOUT (pane {recs[k]['pane']})"); failed = True
+    sys.exit(1 if failed else 0)
+
+def win_text(win):
+    name = f"{win['pool']}/{win['window']}" if win.get("pool") else win.get("window", "?")
+    rem = win.get("remaining_percent")
+    val = "disabled" if win.get("disabled") else (f"{rem:.0f}%" if isinstance(rem, (int, float)) and not isinstance(rem, bool) else "?")
+    return f"{name}={val}"
+
+def cmd_list(_args):
+    if STATE_DIR.is_dir():
+        for path in sorted(STATE_DIR.glob("*.json")):
+            try:
+                rec = json.loads(path.read_text(encoding="utf-8"))
+                print(f"worker {rec['key']} {rec['model']} age={format_age(rec.get('started_at'))} result={'yes' if Path(rec['result']).exists() else 'no'}")
+            except (OSError, ValueError, KeyError, TypeError): continue
+    proc = run(["ap", "status", "--quota"])
+    try:
+        accounts = json.loads(proc.stdout)["accounts"] if proc.returncode == 0 else None
+    except (ValueError, KeyError, TypeError): accounts = None
+    if not isinstance(accounts, list): print("quota unavailable"); return
+    for acc in accounts:
+        print(f"quota {acc.get('account', '?')} ({acc.get('status', '?')}): {' '.join(win_text(w) for w in acc.get('windows', []))}")
+
+def main():
+    p = argparse.ArgumentParser(prog="ap-worker")
+    s = p.add_subparsers(dest="cmd", required=True)
+    ps = s.add_parser("start"); [ps.add_argument(f"--{n}", required=True) for n in ("key", "model", "brief", "result")]; ps.add_argument("--cwd"); ps.set_defaults(func=cmd_start)
+    pw = s.add_parser("wait"); pw.add_argument("--keys", required=True); pw.add_argument("--timeout", required=True, type=float); pw.set_defaults(func=cmd_wait)
+    s.add_parser("list").set_defaults(func=cmd_list)
+    args = p.parse_args(); args.func(args)
+
+if __name__ == "__main__": main()
