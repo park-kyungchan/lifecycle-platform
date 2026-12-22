@@ -100,6 +100,23 @@ class ClaudePickTest(unittest.TestCase):
         code, out = self.run_pick(self.quota(0.9), "--task", "check", "--account", ".claude", min_weekly="0.009")
         self.assertEqual((code, out["status"]), (3, "exhausted"))
 
+    def test_a_reading_that_is_not_live_is_taken_only_when_no_live_account_has_room_and_then_it_is_said(self):
+        pol = json.loads((self.t / "policy.json").read_text())
+        pol["accounts"]["claude/opus"] = ["/root/.claude", "/root/.claude-b"]
+        (self.t / "policy.json").write_text(json.dumps(pol))
+        def rows(first, second):
+            return {"accounts": [
+                {"runtime": "claude", "account": f"/root/{name}", "status": status, "read_at": "2039-12-31T00:00:00Z",
+                 "windows": [{"window": "seven_day", "remaining_percent": left}]}
+                for name, (status, left) in ((".claude", first), (".claude-b", second))]}
+        code, out = self.run_pick(rows(("stale", 90.0), ("live", 20.0)), "--task", "review")
+        self.assertEqual((code, out["account"], out["stale"]), (0, ".claude-b", False))
+        for status in ("stale", "observed"):
+            code, out = self.run_pick(rows((status, 90.0), ("live", 0.0)), "--task", "review")
+            self.assertEqual((code, out["account"], out["stale"]), (0, ".claude", True))
+            self.assertIn("no live account has room", out["reason"])
+            self.assertIn("2039-12-31T00:00:00Z", out["reason"])
+
     def test_refusals(self):
         self.assertEqual(self.run_pick(self.quota(20.0))[1]["code"], "usage")
         self.assertEqual(self.run_pick(self.quota(20.0), "--task", "bogus")[1]["code"], "usage")

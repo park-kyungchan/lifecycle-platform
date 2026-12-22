@@ -6251,9 +6251,9 @@ fn wait_pr(pr: u64, repository: Option<&str>, installed: bool) -> Call {
     }
 }
 
-// spec: specs/ap/status.md#R60
+// spec: specs/ap/status.md#R61
 #[test]
-fn r60_a_wait_on_a_pull_request_that_ended_answers_at_once() {
+fn r61_a_wait_on_a_pull_request_that_ended_answers_at_once() {
     let mut f = fixture();
     let at = "2026-11-17T10:00:00Z";
     merged(&mut f, "m-1", "o/platform", 7, at, json!({}));
@@ -6322,9 +6322,9 @@ fn r60_a_wait_on_a_pull_request_that_ended_answers_at_once() {
     );
 }
 
-// spec: specs/ap/status.md#R60
+// spec: specs/ap/status.md#R61
 #[test]
-fn r60_the_wait_on_a_pull_request_sees_it_land_and_refuses_what_it_cannot_name() {
+fn r61_the_wait_on_a_pull_request_sees_it_land_and_refuses_what_it_cannot_name() {
     let mut f = fixture();
     let at = "2026-11-17T10:00:00Z";
     merged(
@@ -6360,9 +6360,9 @@ fn r60_the_wait_on_a_pull_request_sees_it_land_and_refuses_what_it_cannot_name()
     assert_eq!((e.code, e.field.as_str()), ("unknown_pull_request", "pr"));
 }
 
-// spec: specs/ap/status.md#R60
+// spec: specs/ap/status.md#R61
 #[test]
-fn r60_the_form_is_a_wait_with_a_pull_request_and_no_intent() {
+fn r61_the_form_is_a_wait_with_a_pull_request_and_no_intent() {
     for ok in [
         vec!["--wait", "--pr", "7"],
         vec![
@@ -6409,9 +6409,9 @@ fn r60_the_form_is_a_wait_with_a_pull_request_and_no_intent() {
     }
 }
 
-// spec: specs/ap/status.md#R61
+// spec: specs/ap/status.md#R62
 #[test]
-fn r61_a_unit_is_answered_short_with_its_stop_and_its_last_review() {
+fn r62_a_unit_is_answered_short_with_its_stop_and_its_last_review() {
     let mut f = fixture();
     let detail = "a \"quoted\" line\n".repeat(200);
     f.put("unit", "u-st", json!({"state": "stopped", "class": "plain", "lane": "objective", "intent": oid("intent", "alpha-report"),
@@ -6463,9 +6463,9 @@ fn asked(f: &mut F, key: &str, at: &str, state: &str, to: &str) {
     f.put("question", key, json!({"state": state, "to": to, "class": "decision", "asked_at": at, "text": "Which\nway? ".repeat(30)}));
 }
 
-// spec: specs/ap/status.md#R62
+// spec: specs/ap/status.md#R63
 #[test]
-fn r62_the_brief_names_first_what_waits_for_the_owner_oldest_first() {
+fn r63_the_brief_names_first_what_waits_for_the_owner_oldest_first() {
     let mut f = fixture();
     let plain = brief(&mut f, "alpha-report");
     asked(&mut f, "q-new", "2026-11-17T09:00:00Z", "open", "user");
@@ -6512,9 +6512,9 @@ fn r62_the_brief_names_first_what_waits_for_the_owner_oldest_first() {
     assert_eq!(lines[5], "owner (+3 more)");
 }
 
-// spec: specs/ap/status.md#R62
+// spec: specs/ap/status.md#R63
 #[test]
-fn r62_the_brief_of_a_directory_stays_under_two_kilobytes() {
+fn r63_the_brief_of_a_directory_stays_under_two_kilobytes() {
     let mut f = fixture();
     for n in 0..20 {
         intent(

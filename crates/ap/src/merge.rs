@@ -389,7 +389,7 @@ fn execute_request(
     let role = caller_role(s);
     let mut result = request(s, store, r, &role, None);
     record_request(s, r, &result);
-    // The answer names the one call that waits for the pull request (`specs/ap/status.md` R60).
+    // The answer names the one call that waits for the pull request (`specs/ap/status.md` R61).
     if let (Ok((v, _)), Some(n), Some(repository)) = (
         &mut result,
         r["pull_request"].as_u64(),
