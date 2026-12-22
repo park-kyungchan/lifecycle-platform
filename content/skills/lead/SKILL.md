@@ -63,7 +63,7 @@ Run at most four workers, one for each area of files. [forms.md](references/form
 
 ## What is looked at first
 
-- **A revert undoes it:** accept the risk. The merge train still asks for one accepted review, so give it one light look: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file>`, with `--family neon --effort medium` for what Claude wrote, or `--runtime claude --author google --effort low` for what Gemini wrote.
+- **A revert undoes it:** accept the risk. The merge train still asks for one accepted review, so give it one light look: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file>`, with `--family neon --effort high` for what Claude wrote, or `--runtime claude --author google --effort low` for what Gemini wrote.
 - **Personal data, rights, keys, a schema:** one full review by a strong model of another family.
 - **It cannot be undone, or it is a real message to a parent:** read it yourself, have an act on data attacked by a run that tries it on a copy, then wait for the user's word.
 
