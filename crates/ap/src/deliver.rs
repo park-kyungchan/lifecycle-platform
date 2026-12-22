@@ -2367,9 +2367,8 @@ fn policy_of(s: &impl System) -> Value {
         .unwrap_or_default()
 }
 
-/// Verdict of the shared fail-closed post-merge CI truth gate (`specs/ap/deliver.md` R82, R83).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum CiGateVerdict {
+/// Verdict of GitHub's check runs on the tip (`specs/ap/deliver.md` R82, R83).
+enum CiGateVerdict {
     Unconfigured,
     Passed {
         check_run_id: Option<u64>,
@@ -2398,8 +2397,8 @@ pub(crate) enum CiGateVerdict {
 /// Evaluates the fail-closed post-merge CI truth gate for `tip` against `request`'s effective CI
 /// policy (`effective_ci_policy`, `filter=all`, required check + `app_id`, newest `check_run_id`,
 /// missing/truncated fail-closed, `cancelled` pending) using `crate::gate::call_gh`
-/// (`stage_tokens[repo]`). Shared by `deliver::ci_gate_step` and `orchestrate`.
-pub(crate) fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) -> CiGateVerdict {
+/// (`stage_tokens[repo]`). Asked only for a tip the train has no landing record of (R83).
+fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) -> CiGateVerdict {
     let Some((required_check, app_id)) = effective_ci_policy(request) else {
         return CiGateVerdict::Unconfigured;
     };
@@ -2516,7 +2515,8 @@ pub(crate) fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) 
     }
 }
 
-/// Step 6.5: fail-closed post-merge CI truth gate on GitHub check-runs (`specs/ap/deliver.md` R82, R83, R85).
+/// Step 6.5: the fail-closed CI gate (`specs/ap/deliver.md` R82, R83, R85). The train lands a commit
+/// only after its check passed and records that in `merge`; GitHub is asked for any other tip.
 fn ci_gate_step(
     s: &mut impl System,
     c: &mut Call,
@@ -2525,6 +2525,18 @@ fn ci_gate_step(
     target: &Value,
 ) -> Step<()> {
     c.ci_override_word = None;
+    // The record speaks for the train's own check only, so another configured check asks GitHub.
+    let train_check = (DEFAULT_CI_CHECK.to_owned(), DEFAULT_CI_APP_ID);
+    if effective_ci_policy(c.r) == Some(train_check) && checked_merge(s, c, repository, tip)? {
+        c.rec["ci_gate"] = json!({
+            "state": "passed",
+            "source": "merge",
+            "conclusion": "success",
+            "required_check": DEFAULT_CI_CHECK,
+            "app_id": DEFAULT_CI_APP_ID
+        });
+        return Ok(());
+    }
     let (state, code, detail, check_run_id, required_check, app_id): (
         &str,
         &'static str,
@@ -2545,6 +2557,7 @@ fn ci_gate_step(
             // E-5: CI passed; do not consume `owner_word` even if `ci_override` was supplied.
             c.rec["ci_gate"] = json!({
                 "state": "passed",
+                "source": "github",
                 "check_run_id": check_run_id,
                 "conclusion": "success",
                 "required_check": required_check,
