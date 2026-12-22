@@ -1,5 +1,5 @@
 //! The detector `drift` of `ap watch` (`specs/ap/watch.md` R20, R27 to R29, R33, R34 to R36): at
-//! the commit K the installed `ap` names, read from delivery's clone of this repository, it compares
+//! the commit K delivery brought the host to, read from delivery's clone of this repository, it compares
 //! host files named in `host/deployments/host-artifacts.json` against their recorded SHA-256 digests
 //! (R27), the unit files of `deploy/` (R28) and the files of `host/etc/` (R29) against the host's
 //! copies, and when the policy names `hosts.pc.ssh` (`apcheck@...`) and the PC is reachable, the
@@ -15,7 +15,7 @@ use std::io::ErrorKind;
 /// is read under it (R34).
 pub const HOST_TREE: &str = "host/";
 pub const INVENTORY_PATH: &str = "host/deployments/host-artifacts.json";
-/// The installed `ap`, whose `--version` names the commit delivery installed (R28).
+/// The installed `ap`, whose `--version` names its commit or its source key (R28).
 pub const INSTALLED_AP: &str = "/usr/local/bin/ap";
 /// The installed `ont`, whose digest and `--version` the PC checks binary is compared against (R33).
 pub const INSTALLED_ONT: &str = "/usr/local/bin/ont";
@@ -284,19 +284,13 @@ fn compare(
         Err(_) => Err(format!("host file {host} cannot be read")),
     }
 }
-/// K, the commit the installed `ap` names in the first line of its `--version` (R28).
+/// K, the commit delivery brought the host to (R28, `specs/ap/deliver.md` R88).
 fn installed_commit(s: &mut impl System) -> Result<String, String> {
+    use crate::deliver::{HOST_STATE, delivered, named};
     let version = output(s, INSTALLED_AP, &["--version"])?;
-    let words: Vec<&str> = version
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .split_whitespace()
-        .collect();
-    match words.as_slice() {
-        ["ap", _, k] if hex40(k) => Ok((*k).to_owned()),
-        _ => Err(format!("{INSTALLED_AP} --version names no commit")),
-    }
+    named(&version)
+        .and_then(|name| delivered(&name, || s.read(HOST_STATE).ok()))
+        .ok_or_else(|| format!("{INSTALLED_AP} --version and {HOST_STATE} name no commit"))
 }
 /// R28: the unit files of K, read from delivery's clone, against their copies under
 /// `/etc/systemd/system`.

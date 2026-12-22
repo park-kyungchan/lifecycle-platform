@@ -114,7 +114,13 @@ fn emit_rerun(manifest_dir: &Path) {
     println!("cargo:rerun-if-changed={}", ref_path.display());
 }
 
+/// What `ap --version` names (`specs/ap/deliver.md` R87): the source key `scripts/install-ap.sh` gives a
+/// delivery's build in `AP_SOURCE_KEY`, else the commit of the tree.
 fn build_revision(manifest_dir: &Path) -> String {
+    let key = env::var("AP_SOURCE_KEY").unwrap_or_default();
+    if key.len() == 64 && key.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+        return key;
+    }
     let repo_root = run_git(manifest_dir, &["rev-parse", "--show-toplevel"])
         .map(|text| PathBuf::from(text.trim()))
         .filter(|path| !path.as_os_str().is_empty())
@@ -316,6 +322,7 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     if !manifest_dir.as_os_str().is_empty() {
         emit_rerun(&manifest_dir);
+        println!("cargo:rerun-if-env-changed=AP_SOURCE_KEY");
         println!(
             "cargo:rustc-env=AP_BUILD_REVISION={}",
             build_revision(&manifest_dir)

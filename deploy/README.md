@@ -318,8 +318,18 @@ PY
 git -C "$C" checkout --quiet --force --detach '<commit>'             # the scripts of the failed attempt's commit
 bash "$C/scripts/install-content.sh" rollback '<rollback_content>'   # when it is not null
 bash "$C/scripts/install-ap.sh" rollback '<rollback_binary>'         # when it is not null
-ap --version                                                         # names <from>
+ap --version                                                         # names <from>, or its source key
 git -C "$C" show '<from>:content/SHA256SUMS' > /tmp/deliver-sums && (cd /root/.agents && sha256sum -c --quiet /tmp/deliver-sums)
+python3 -I - <<'PY'   # after the reads: a deploy state left at rollback_failed refuses every call (specs/ap/deliver.md R88)
+import json, os
+p = '/var/lib/agent-platform/deliver/deploy-state.json'
+d = json.load(open(p))
+if d['state'] == 'rollback_failed':
+    d['state'] = 'rolled_back'   # the pair is back at from_commit
+    with open(os.open(p + '.new', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f:
+        json.dump(d, f)
+    os.rename(p + '.new', p)
+PY
 ```
 
 The three commands a Lead runs by hand from the clone (`install-content.sh rollback`, `install-ap.sh rollback`, and for a null handle the forward install below) all run from one tree, the `commit` of the failed attempt, after the `git checkout` above. For a forward attempt that is the tree whose installers made the kept copies and whose `rollback-check` passed the tarball (`specs/ap/deliver.md` R18), the tree the command's own rollback of step 10 runs from (R29), and the store holds its accepting review (R25; `start_install` refuses a forward attempt without one); for a rollback attempt it is a commit that was installed before; and the forward install needs `HEAD` at the commit it installs (`scripts/install-content.sh` line 65). No command of this file runs a script from a tree at a commit that no attempt of the store names.
@@ -1063,7 +1073,7 @@ the next goes on), until one ends `current`:
 ```sh
 ONT_ROLE=deliver ap deliver < /etc/agent-platform/deliver.json
 python3 -I -c 'import json; r = json.load(open("/var/lib/agent-platform/deliver/last.json")); print(r["target"], r["end"], r["code"], r.get("schema"), (r.get("etc") or {}).get("result"))'
-ap --version                                                                     # names the merged head
+ap --version                                                                     # names the source key; the merged head is target_commit of deploy-state.json
 ap policy check
 python3 -I -c 'import json; p = json.load(open("/etc/agent-platform/policy.json")); print(sorted(p["repositories"].items())); print(sorted(p["units"]["github"]["stage_tokens"].items())); print("engine/**" in p["units"]["approval"]["guarded"])'
 ```
@@ -1242,4 +1252,4 @@ Read the outcome in the executions of each tick (`fired` `requested` or `coalesc
 - Claude Code targets: `/root/.claude/settings.json` and the `settings.json` of any other Claude Code account configured in `/etc/agent-platform/policy.json` (`AP_CLAUDE_SETTINGS_FILES`, colon-separated). Only the `hooks` key is merged (preserving `env`, other top-level keys, other event keys, and sibling entries such as `herdr` inside `UserPromptSubmit`/`Stop`).
 - Kept copies and security: before editing any hook file, `scripts/install-content.sh` writes `<tarball>.hooks` and `<tarball>.hooks.sha256` with mode `0600` under the `0700` backup directory and reads them back. For a Claude Code `settings.json`, the kept copy holds only the prior value of the `hooks` key (never `env` or the rest of the file) and is never printed. `scripts/install-content.sh rollback-check <tarball>` validates both the tarball and `<tarball>.hooks` without touching any target; a second `install` when all hook keys already match writes no hook file and reports `hooks=same`.
 - Override scoping: each hook target takes its host default only when `AP_CONTENT_DST` is unset; when `AP_CONTENT_DST` is set (tests and scratch roots), hook targets default to empty unless explicitly named via `AP_GEMINI_HOOKS_FILE`, `AP_AGY_ACCOUNTS_DIR`, or `AP_CLAUDE_SETTINGS_FILES`. A missing `deploy/hooks/` directory or an empty target set skips the hook step without refusing.
-- Drift and read-back: `ap deliver` alone does not see a drifted hook file, because `ap deliver` checks `ap --version` and `content/SHA256SUMS` and ends `current` without calling `scripts/install-content.sh` when both already match `origin/main`. To check whether a CLI update or manual edit rewrote a hook file, run `bash scripts/install-content.sh check` (prints `same` with exit 0, or `differs <path> <reason>` with exit 1 without printing file contents); the next `scripts/install-content.sh install <commit>` (or the next merge delivery) restores any drifted hook key.
+- Drift and read-back: `ap deliver` alone does not see a drifted hook file, because `ap deliver` checks the installed `ap` and `content/SHA256SUMS` and ends `current` without calling `scripts/install-content.sh` when both already match `origin/main`. To check whether a CLI update or manual edit rewrote a hook file, run `bash scripts/install-content.sh check` (prints `same` with exit 0, or `differs <path> <reason>` with exit 1 without printing file contents); the next `scripts/install-content.sh install <commit>` (or the next merge delivery) restores any drifted hook key.

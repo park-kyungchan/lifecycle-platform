@@ -177,6 +177,22 @@ class FkSweepTest(unittest.TestCase):
         self.assertIsNone(out["parity"]["installed_matches_main"])
         self.assertNotIn("installed_behind_main", {a["code"] for a in out["alerts"]})
 
+    def test_parity_of_a_source_key_reads_the_deploy_state(self):
+        fake_run, _ = make_runner({"ap --version": (0, "ap 0.1.0 " + "5" * 64, "")})
+        self.mod.DEPLOY_STATE = Path(self.td.name) / "deploy-state.json"
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 1)
+        self.assertIn("parity:ap", {e["probe"] for e in out["probe_errors"]})
+        self.assertIsNone(out["parity"]["installed_matches_main"])
+        main, other = "88cf74a4" + "0" * 32, "1" * 40
+        for state, matches in [("committed", True), ("staging", False)]:
+            with self.subTest(state=state):
+                self.mod.DEPLOY_STATE.write_text(
+                    json.dumps({"state": state, "from_commit": other, "target_commit": main}), encoding="utf-8")
+                rc, out = self._run_main(fake_run, ["--strict"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(out["parity"]["installed_matches_main"], matches)
+
     def test_freeze_and_ledger_corruption_detected(self):
         self.mod.FREEZE_PATH = Path(self.td.name) / "freeze.json"
         self.mod.FREEZE_PATH.write_text("{bad", encoding="utf-8")

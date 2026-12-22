@@ -355,9 +355,10 @@ else
 #!/usr/bin/env bash
 set -euo pipefail
 mkdir -p "$CARGO_TARGET_DIR/release"
+[[ -z "${CARGO_LOG:-}" ]] || printf 'built\n' >>"$CARGO_LOG"
 cat >"$CARGO_TARGET_DIR/release/ap" <<INNER
 #!/usr/bin/env bash
-printf 'ap 0.1.0 %s\n' '$FAKE_AP_COMMIT'
+printf 'ap 0.1.0 %s\n' '${AP_SOURCE_KEY:-$FAKE_AP_COMMIT}'
 INNER
 chmod +x "$CARGO_TARGET_DIR/release/ap"
 EOF
@@ -520,6 +521,76 @@ EOF
     AP_SYSUSERS_BIN="$FAKE_BIN/noop-sysusers" AP_SYSUSERS_ROOT="$SYSROOT_REFUSE" \
     CARGO_TARGET_DIR="$SYS_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_SYM_COMMIT"
   check_prev_intact sysusers_symlink_config
+
+  # The source key (specs/ap/deliver.md R87, R89): the build is named by it; a commit that changes no input keeps
+  # the installed file without cargo and still applies the accounts of its deploy/; a key of another commit is
+  # refused; and without a key the build names the commit again.
+  if command -v systemd-sysusers >/dev/null 2>&1; then
+    KEY_REPO="$HOME_ROOT/key-repo"
+    KEY_INSTALL_DIR="$TMP_ROOT/key-install-dir"
+    KEY_ROOT="$TMP_ROOT/sysroot-key"
+    KEY_LOG="$TMP_ROOT/key-cargo.log"
+    git clone -q "$SYS_SCRATCH_REPO" "$KEY_REPO"
+    git -C "$KEY_REPO" checkout -q --detach "$SYS_COMMIT"
+    mkdir -p "$KEY_INSTALL_DIR" "$KEY_ROOT/etc" "$KEY_REPO/crates/ap/src"
+    make_fake_ap "$KEY_INSTALL_DIR/ap" "$PREV_COMMIT"
+    key_commit() {
+      git -C "$KEY_REPO" add -A
+      git -C "$KEY_REPO" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q --no-verify -m "$1"
+      git -C "$KEY_REPO" update-ref refs/remotes/origin/main HEAD
+      git -C "$KEY_REPO" rev-parse HEAD
+    }
+    key_of() {
+      git -C "$KEY_REPO" ls-tree "$1" -- crates/ap/src Cargo.lock | sha256sum | cut -d' ' -f1
+    }
+    key_install() {
+      : >"$KEY_LOG"
+      env PATH="$FAKE_BIN:$PATH" FAKE_AP_COMMIT="$1" CARGO_LOG="$KEY_LOG" \
+        AP_INSTALL_DIR="$KEY_INSTALL_DIR" AP_BACKUP_DIR="$SYS_BACKUP_DIR" \
+        AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+        AP_SYSUSERS_ROOT="$KEY_ROOT" CARGO_TARGET_DIR="$SYS_TARGET_DIR" \
+        bash "$KEY_REPO/scripts/install-ap.sh" install "$@" >"$TMP_ROOT/key.out" 2>"$TMP_ROOT/key.err"
+    }
+    key_state() {
+      printf '%s %s' "$("$KEY_INSTALL_DIR/ap" --version | cut -d' ' -f3)" "$(wc -l <"$KEY_LOG")"
+    }
+    printf 'fn main() {}\n' >"$KEY_REPO/crates/ap/src/main.rs"
+    printf 'lock\n' >"$KEY_REPO/Cargo.lock"
+    printf 'crates/ap/src\nCargo.lock\n' >"$KEY_REPO/crates/ap/source-inputs"
+    KEY_1="$(key_commit inputs)"
+    if key_install "$KEY_1" "$(key_of "$KEY_1")" && [[ "$(key_state)" == "$(key_of "$KEY_1") 1" ]] \
+      && [[ "$(env AP_INSTALL_DIR="$KEY_INSTALL_DIR" bash "$KEY_REPO/scripts/install-ap.sh" check | tail -n 1)" == equal ]]; then
+      report ok source_key_names_the_build
+    else
+      report FAIL source_key_names_the_build
+    fi
+    KEY_SHA="$(sha256sum "$KEY_INSTALL_DIR/ap")"
+    rm -rf "$KEY_ROOT/etc"
+    mkdir "$KEY_ROOT/etc"
+    printf 'a document\n' >"$KEY_REPO/README.md"
+    KEY_2="$(key_commit document)"
+    if key_install "$KEY_2" "$(key_of "$KEY_2")" && [[ "$(key_state)" == "$(key_of "$KEY_1") 0" ]] \
+      && [[ "$(sha256sum "$KEY_INSTALL_DIR/ap")" == "$KEY_SHA" ]] && grep -q '^ap-rule:' "$KEY_ROOT/etc/passwd" \
+      && [[ -z "$(find "$SYS_BUILD_DIR" -mindepth 1 -print -quit)" ]]; then
+      report ok source_key_unchanged_starts_no_cargo
+    else
+      report FAIL source_key_unchanged_starts_no_cargo
+    fi
+    printf 'fn main() { }\n' >"$KEY_REPO/crates/ap/src/main.rs"
+    KEY_3="$(key_commit source)"
+    if ! key_install "$KEY_3" "$(key_of "$KEY_1")" && grep -q '^source_key_differs@' "$TMP_ROOT/key.err" \
+      && [[ "$(key_state)" == "$(key_of "$KEY_1") 0" ]]; then
+      report ok source_key_of_another_commit_is_refused
+    else
+      report FAIL source_key_of_another_commit_is_refused
+    fi
+    if key_install "$KEY_3" "$(key_of "$KEY_3")" && [[ "$(key_state)" == "$(key_of "$KEY_3") 1" ]] \
+      && key_install "$KEY_3" && [[ "$(key_state)" == "$KEY_3 1" ]]; then
+      report ok source_key_changed_builds_and_no_key_names_the_commit
+    else
+      report FAIL source_key_changed_builds_and_no_key_names_the_commit
+    fi
+  fi
 
   # Backup pruning: after verified install, keep newest 10 ap.before-<7-hex>
   # regular files (including current run's backup); never touch symlinks or

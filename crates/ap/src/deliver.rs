@@ -34,6 +34,10 @@ const DEPLOY_STATE: &str = "deploy-state.json";
 /// The last `etc.tip` a same-repository call recorded, under `<state>` (R72).
 const ETC_TIP: &str = "etc.tip";
 const SCHEMA: &str = "ontology/work.schema.json";
+/// The paths a build of `ap` reads, one per line: the source key is made of their Git entries (R87).
+const INPUTS: &str = "crates/ap/source-inputs";
+/// The deploy state of this host's delivery (`deploy/deliver.json`, `state`), which names K (R88).
+pub(crate) const HOST_STATE: &str = "/var/lib/agent-platform/deliver/deploy-state.json";
 const MAIN: &str = "+refs/heads/main:refs/remotes/origin/main";
 const CLIENT: [&str; 4] = ["action", "apply", "--client", "ap-deliver"];
 const FREE_MIB: u64 = 10_240;
@@ -580,11 +584,45 @@ fn is_local_host(o: &Value) -> bool {
 fn is_host(o: &Value, host: &str) -> bool {
     host_key(o) == Some(host)
 }
-/// The commit `ap --version` of the installed file names.
+/// What the first line of `ap --version` names (R87): the commit of the tree it was built from, or the
+/// source key delivery gave the build.
+pub(crate) fn named(version: &str) -> Option<String> {
+    let words: Vec<&str> = version.lines().next()?.split_whitespace().collect();
+    let known = words.len() == 3 && words[0] == "ap" && (hex40(words[2]) || hex64(words[2]));
+    known.then(|| words[2].to_owned())
+}
+/// K, the commit delivery brought the host to (R88): the commit the file names, else the one the deploy
+/// state holds: its target once `committed`, and its `from` in every other state.
+pub(crate) fn delivered(name: &str, state: impl FnOnce() -> Option<Vec<u8>>) -> Option<String> {
+    if hex40(name) {
+        return Some(name.to_owned());
+    }
+    let state: Value = serde_json::from_slice(&state()?).ok()?;
+    let at = match state["state"] == "committed" {
+        true => "target_commit",
+        false => "from_commit",
+    };
+    let commit = state[at].as_str().filter(|k| hex40(k))?;
+    Some(commit.to_owned())
+}
+/// What `ap --version` of the installed file names.
 fn version(s: &mut impl System, c: &Call) -> Option<String> {
     let out = run(s, &format!("{}/ap", c.dir), args(&["--version"]), 10_000)?;
-    let words: Vec<&str> = out.lines().next()?.split_whitespace().collect();
-    (words.len() == 3 && words[0] == "ap" && hex40(words[2])).then(|| words[2].to_owned())
+    named(&out)
+}
+/// The source key of `commit` (R87): the SHA-256 of the lines `git ls-tree` prints for the paths its own
+/// list names. A commit without the list has none, and its build names the commit.
+fn source_key(s: &mut impl System, c: &Call, commit: &str) -> Option<String> {
+    let inputs = git(s, c, &["show", &format!("{commit}:{INPUTS}")])?;
+    let mut words = vec!["ls-tree", commit, "--"];
+    words.extend(inputs.lines());
+    git(s, c, &words).map(|entries| digest(entries.as_bytes()))
+}
+/// Whether the installed file is the `ap` of `commit`: it names the commit, or the commit's source key.
+fn file_at(s: &mut impl System, c: &Call, file: &Option<String>, commit: &str) -> bool {
+    file.as_deref().is_some_and(|name| {
+        name == commit || (hex64(name) && source_key(s, c, commit).as_deref() == Some(name))
+    })
 }
 /// `content/SHA256SUMS` of `commit`, read from the clone; a failed read is read again next time.
 fn manifest(s: &mut impl System, c: &Call, commit: &str) -> Option<String> {
@@ -684,10 +722,23 @@ fn takes_back(s: &mut impl System, c: &Call, tarball: &str) -> bool {
     s.call("bash", &argv, &Value::Null, 60_000)
         .is_ok_and(|r| r.success)
 }
-/// Whether the pair is at `commit`: the file names it and the tree passes its manifest. A tree can
-/// pass the manifests of several commits, so every read names the one commit it asks about.
+/// Whether the pair is at `commit`: the file is the one of `commit` and the tree passes its manifest. A
+/// pair can be at several commits at once, so every read names the one commit it asks about.
 fn pair_at(s: &mut impl System, c: &Call, file: &Option<String>, commit: &str) -> bool {
-    file.as_deref() == Some(commit) && tree_at(s, c, commit)
+    file_at(s, c, file, commit) && tree_at(s, c, commit)
+}
+/// The commit delivery brought the pair to (R88), when the pair is still at it.
+fn pair_commit(s: &mut impl System, c: &Call, file: &Option<String>) -> Option<String> {
+    let state = format!("{}/{DEPLOY_STATE}", c.state);
+    let commit = delivered(file.as_deref()?, || s.read(&state).ok())?;
+    pair_at(s, c, file, &commit).then_some(commit)
+}
+/// A rollback has no staging: once the pair is at `to`, the deploy state names it as delivered (R88).
+fn rolled_back(c: &Call, install: &str, from: &str, to: &str) -> Step<()> {
+    let ds = json!({"schema": 1, "install_id": install, "state": "committed", "from_commit": from,
+        "target_commit": to});
+    write_deploy_state(&c.state, &ds)
+        .map_err(|_| No("deploy_state_write_failed", json!({"stage": "rollback"})))
 }
 /// The store's code of an answer that did not apply.
 fn store_code(v: &Value) -> Value {
@@ -829,7 +880,7 @@ fn restore(
     ran: &mut Vec<Ran>,
 ) -> (&'static str, Option<String>) {
     if let Some(copy) = &handles.0
-        && file.as_deref() != Some(from)
+        && !file_at(s, c, &file, from)
     {
         ran.push(installer(s, c, "ap-rollback", &["rollback", copy]));
     }
@@ -904,9 +955,13 @@ fn dead(s: &mut impl System, c: &mut Call, a: &Value) -> Step<bool> {
         None => request_id(&kind, &commit, field(a, "attempt")),
     };
     let running = || No("attempt_running", json!({"install": a["id"]}));
-    let file = version(s, c).filter(|v| (*v == from || *v == commit) && tree_at(s, c, v));
-    let mut p = json!({"install": a["id"], "to": file});
-    match file {
+    let file = version(s, c);
+    let at = [&from, &commit]
+        .into_iter()
+        .find(|k| pair_at(s, c, &file, k))
+        .cloned();
+    let mut p = json!({"install": a["id"], "to": at});
+    match at {
         Some(v) if v == from => {
             (p["outcome"], p["code"]) = (json!("not_started"), json!("dead_call"))
         }
@@ -914,6 +969,9 @@ fn dead(s: &mut impl System, c: &mut Call, a: &Value) -> Step<bool> {
             // The handle's `rollback-check` runs from the clone's tree, at the commit read (R47).
             if !checkout(s, &c.clone, &commit) {
                 return Err(running());
+            }
+            if kind == "rollback" {
+                rolled_back(c, &request, &from, &commit)?;
             }
             p["outcome"] = json!("installed");
             (p["rollback_binary"], p["rollback_content"]) = (
@@ -958,7 +1016,8 @@ fn repair(s: &mut impl System, c: &mut Call, a: &Value, request: &str) -> bool {
     if origin.as_deref().map(str::trim) == Some(commit.as_str()) {
         let t_build = s.now();
         let mut built = false;
-        if version(s, c).as_deref() != Some(commit.as_str()) {
+        let file = version(s, c);
+        if !file_at(s, c, &file, &commit) {
             built = true;
             ran.push(installer(s, c, "ap", &["install", &commit]));
         }
@@ -2003,7 +2062,8 @@ fn reconcile_deploy_state<S: System>(
                 let content_rb_ok = valid_cnt.as_ref().is_some_and(|t| {
                     installer(s, c, "content-rollback", &["rollback", t]).exit == Some(0)
                 });
-                let bin_rb_ok = if version(s, c).as_deref() == Some(from.as_str()) {
+                let file = version(s, c);
+                let bin_rb_ok = if file_at(s, c, &file, &from) {
                     true
                 } else {
                     valid_bin.as_ref().is_some_and(|b| {
@@ -2085,8 +2145,9 @@ fn reconcile_deploy_state<S: System>(
                 c.r.get("rollback").is_none() && !running.iter().any(is_local_host);
             clean_orphan_backups_checked(s, c, Some(&marker), clean_tarballs)?;
             let file = version(s, c);
-            // W5b: old marker-unaware ap moved host to commit C (C != from && C != target).
-            if let Some(cur) = file.as_deref()
+            // W5b: old marker-unaware ap moved host to commit C (C != from && C != target). Its build names C;
+            // a file that names a source key was put there by a call that wrote the marker (R88).
+            if let Some(cur) = file.as_deref().filter(|name| hex40(name))
                 && cur != from
                 && cur != target
                 && pair_at(s, c, &file, cur)
@@ -2248,7 +2309,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     // Steps 4 to 7 read the clone's objects only; its tree moves to T only once T is judged (R47).
     // 4. The pair.
     let file = version(s, c);
-    let from = match file.filter(|v| tree_at(s, c, v)) {
+    let from = match pair_commit(s, c, &file) {
         Some(v) if v == tip => {
             // An owed migration is acted on first; the empty chain counts as accepted.
             if marked(c) {
@@ -2339,7 +2400,12 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
             c.rec["target"] = json!(TARGET);
         }
     }
-    room(s, c)?;
+    // R89: a pair whose `ap` keeps its source key starts no build, so it asks for no room and no build lock.
+    let key = source_key(s, c, &tip);
+    let builds = key.is_none() || key != file;
+    if builds || engine_moves || higher || marked(c) {
+        room(s, c)?;
+    }
     judged(s, c, &tip)?;
     marker(s, c, &tip)?;
     if engine_moves {
@@ -2356,7 +2422,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
         schema_step(s, c, &from, &tip, from_v, to_v)?;
     }
     // 8. The attempt, applied before any installer.
-    deliver_pair(s, c, &target, &tip, &from, accepted)
+    deliver_pair(s, c, &target, &tip, &from, accepted, (key, builds))
 }
 /// Reads the host policy file as JSON (`Value::Null` when absent, unreadable, or non-JSON).
 fn policy_of(s: &impl System) -> Value {
@@ -2750,6 +2816,7 @@ fn deliver_pair(
     tip: &str,
     from: &str,
     (head, review, reviews, named): Accepted,
+    (key, builds): (Option<String>, bool),
 ) -> Step<()> {
     let (tip, from) = (tip.to_owned(), from.to_owned());
     c.rec["index"] = json!({"before": index(s, c), "after": null});
@@ -2937,7 +3004,12 @@ fn deliver_pair(
     let t_build = s.now();
     ran.push(installer(s, c, "content", &["install", &tip]));
     if ran[content_idx].exit == Some(0) {
-        ran.push(installer(s, c, "ap", &["install", &tip]));
+        // The build is named by the tip's source key; a tip without one names its commit (R87).
+        let words: Vec<&str> = ["install", &tip]
+            .into_iter()
+            .chain(key.as_deref())
+            .collect();
+        ran.push(installer(s, c, "ap", &words));
     }
     c.build_seconds = elapsed_secs(s.now(), t_build);
 
@@ -2953,7 +3025,9 @@ fn deliver_pair(
         };
     let mut h = (bin_handle, cnt_handle);
     let mut code = first_code(&ran[content_idx..]);
-    let (outcome, to) = if pair_at(s, c, &file, &tip) {
+    // Without a build the file cannot tell the tip from `from`, so the installers' exits count too (R89).
+    let done = builds || ran[content_idx..].iter().all(|r| r.exit == Some(0));
+    let (outcome, to) = if done && pair_at(s, c, &file, &tip) {
         // Activate/verify PG DDL before marking committed and closing installed.
         if let Err(e) = pg_ddl_step(s, c, PgDdlStage::Activate) {
             ds["state"] = json!("rollback_failed");
@@ -3019,7 +3093,7 @@ fn deliver_pair(
         } else {
             false
         };
-        let bin_rb_ok = if file.as_deref() == Some(from.as_str()) {
+        let bin_rb_ok = if file_at(s, c, &file, &from) {
             true
         } else if let Some(b) = &rb_bin {
             let r = installer(s, c, "ap-rollback", &["rollback", b]);
@@ -3195,8 +3269,7 @@ fn limits(s: &mut impl System, c: &Call, target: &Value, tip: Option<&str>) -> S
 /// after the content step exited 0.
 fn rollback(s: &mut impl System, c: &mut Call, target: &Value) -> Step<()> {
     let file = version(s, c);
-    let here = file.filter(|v| tree_at(s, c, v));
-    let here = here.ok_or(No("pair_differs", Value::Null))?;
+    let here = pair_commit(s, c, &file).ok_or(No("pair_differs", Value::Null))?;
     c.rec["from"] = json!(here);
     // The scripts of C, the commit this call read the pair at, before `rollback-check` (R47).
     if !checkout(s, &c.clone, &here) {
@@ -3258,6 +3331,8 @@ fn rollback(s: &mut impl System, c: &mut Call, target: &Value) -> Step<()> {
         ran.push(installer(s, c, "ap-rollback", &["rollback", &bin]));
         let file = version(s, c);
         if pair_at(s, c, &file, &back) {
+            let key = c.rec["install"]["native_key"].as_str();
+            rolled_back(c, key.unwrap_or(&request), &here, &back)?;
             "installed"
         } else if pair_at(s, c, &file, &here) {
             "failed_restored"
