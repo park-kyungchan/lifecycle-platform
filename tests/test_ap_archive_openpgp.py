@@ -213,7 +213,11 @@ echo "gcloud $*" >> "{self.calls}"
 echo "CANARY_GCLOUD_STDERR_SECRET" >&2
 if [ -n "${{GCLOUD_WAIT_MARKER:-}}" ]; then
   printf '%s\n' "$$" > "$GCLOUD_WAIT_MARKER"
-  exec sleep 60
+  if [ -n "${{GCLOUD_GO_FILE:-}}" ]; then
+    while [ ! -e "$GCLOUD_GO_FILE" ]; do sleep 0.05; done
+  else
+    exec sleep 60
+  fi
 fi
 if [ -n "${{GCLOUD_FAIL:-}}" ]; then
   exit 1
@@ -383,6 +387,83 @@ cat -- "${{GCLOUD_KEY_PATH:-{self.secret_key}}}"
         self.assertEqual(done2.returncode, 3)
         self.assertEqual(done2.stderr.strip(), '{"error":{"code":"stream_failed"}}')
         self.assertEqual(json.loads(done2.stdout)["state"], "verified")
+        self.assertEqual(list(self.shm.iterdir()), [])
+
+    # spec: specs/ap/archive.md#R47
+    def test_remove_home_completes_when_signal_arrives_during_rmtree(self):
+        mod = load("ap-archive")
+        home = self.shm / "ap-archive-prove.sigtest"
+        home.mkdir(mode=0o700)
+        (home / "secring.gpg").write_bytes(b"secret")
+        real_rmtree = shutil.rmtree
+        sent = {"done": False}
+
+        def rmtree_with_signal(path, *args, **kwargs):
+            if not sent["done"]:
+                sent["done"] = True
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real_rmtree(path, *args, **kwargs)
+
+        prev = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, mod._on_signal)
+        try:
+            with mock.patch.object(mod.shutil, "rmtree", side_effect=rmtree_with_signal):
+                with self.assertRaises(SystemExit) as ctx:
+                    mod.remove_home(str(home))
+                self.assertEqual(ctx.exception.code, 128 + signal.SIGTERM)
+        finally:
+            signal.signal(signal.SIGTERM, prev)
+        self.assertFalse(home.exists(), "signal during cleanup left GnuPG home behind")
+
+    # spec: specs/ap/archive.md#R47
+    def test_prove_sweeps_stale_prove_shm_dirs_under_lock(self):
+        rid = self._upload_verified()
+        stale = self.shm / "ap-archive-prove.stale99"
+        stale.mkdir(mode=0o700)
+        (stale / "key.asc").write_text("stale key\n", encoding="utf-8")
+        unrelated = self.shm / "ap-archive.other"
+        unrelated.mkdir(mode=0o700)
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", str(AP_ARCHIVE), "prove", rid],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse(stale.exists(), "stale prove directory was not swept")
+        self.assertTrue(unrelated.exists(), "unrelated ap-archive directory was touched")
+
+    # spec: specs/ap/archive.md#R47
+    def test_nohup_ignored_sighup_is_preserved(self):
+        rid = self._upload_verified()
+        marker = self.tmp / "nohup-ready"
+        go_file = self.tmp / "nohup-go"
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", str(AP_ARCHIVE), "prove", rid],
+            env=self._env({"GCLOUD_WAIT_MARKER": str(marker), "GCLOUD_GO_FILE": str(go_file)}),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN),
+        )
+        try:
+            self._wait_for_file(marker, proc)
+            proc.send_signal(signal.SIGHUP)
+            time.sleep(0.2)
+            self.assertIsNone(proc.poll(), "ap-archive exited on SIGHUP despite inherited SIG_IGN")
+            go_file.write_text("go\n", encoding="utf-8")
+            out, err = proc.communicate(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(json.loads(out)["state"], "restorable")
         self.assertEqual(list(self.shm.iterdir()), [])
 
 

@@ -12,8 +12,8 @@ This page is the written storage policy of the platform's host: for each kind of
 6. `edu-*` and `phone-*` stay until the owner names them.
 7. Archive a class only when it holds 512 MiB or more.
 8. States: `verified` = uploaded. `restorable` = downloaded, decrypted, every file hash equal. Only `restorable` permits deletion.
-9. Prove with `check-restore` on this host. The key lives in `/dev/shm` for that run only. Never print it.
-10. Delete only with `ap-archive prune`, never `rm`. It needs the owner's word naming `ap-archive:<class>:<id>`. One word, one archive.
+9. Prove with `ap-archive prove <id>` (which runs `check-restore`) on this host. The key lives in `/dev/shm` for that run only. Never print it.
+10. Delete archived data only with `ap-archive prune`, never `rm`. It needs the owner's word naming `ap-archive:<class>:<id>`. One word, one archive.
 11. A directory goes whole or not at all.
 12. If the data exists nowhere else, a second encrypted copy outside this Drive account comes first, unless the owner waives it.
 13. After each pass, copy the index and manifests, encrypted, to Drive.

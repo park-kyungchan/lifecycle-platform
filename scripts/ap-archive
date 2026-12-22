@@ -28,6 +28,7 @@ of a `restorable` record, unchanged and held open by no process, under a granted
 exact target; its one store action is `use_owner_word`, which `close` applies again for a prune that was cut after it
 wrote `pruned` (the store answers it already applied when it went through).
 """
+import contextlib
 import datetime
 import errno
 import fcntl
@@ -64,6 +65,8 @@ DEFAULT_KEY_PROJECT = "project-7a7ef156-6ea9-43dd-a46"
 DEFAULT_KEY_VERSION = "1"
 KEY_VERSION_RE = re.compile(r"^[1-9][0-9]*$")
 KEY_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+PROVE_SHM_PREFIX = "ap-archive-prove."
+_CLEANUP_SIGNALS = tuple(s for s in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)) if s is not None)
 SHM = "/dev/shm"
 # The class table (R5, R40). Cold-offload classes are strictly upload-only until dedicated prune flows exist.
 CLASSES = {
@@ -872,11 +875,38 @@ def shm_base():
     return base
 
 
-def gpg_home():
+def gpg_home(prefix="ap-archive."):
     """A GnuPG home of the run: a directory of mode 0700 under /dev/shm."""
-    home = tempfile.mkdtemp(prefix="ap-archive.", dir=shm_base())
+    home = tempfile.mkdtemp(prefix=prefix, dir=shm_base())
     os.chmod(home, 0o700)
     return home
+
+
+@contextlib.contextmanager
+def _defer_cleanup_signals():
+    """Defer termination signals while removing ephemeral key material so cleanup finishes whole."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending = []
+    prev = {}
+
+    def _record(signum, _frame):
+        if not pending:
+            pending.append(signum)
+
+    for sig in _CLEANUP_SIGNALS:
+        cur = signal.getsignal(sig)
+        if cur != signal.SIG_IGN:
+            prev[sig] = cur
+            signal.signal(sig, _record)
+    try:
+        yield
+    finally:
+        for sig, handler in prev.items():
+            signal.signal(sig, handler)
+    if pending:
+        raise SystemExit(128 + pending[0])
 
 
 def gpg_env():
@@ -896,9 +926,7 @@ def warm_gpg_agent(home):
         pass
 
 
-def remove_home(home):
-    if not home:
-        return
+def _kill_and_remove(home):
     try:
         if shutil.which("gpgconf"):
             try:
@@ -908,6 +936,37 @@ def remove_home(home):
                 pass
     finally:
         shutil.rmtree(home, ignore_errors=True)
+
+
+def remove_home(home):
+    if not home:
+        return
+    with _defer_cleanup_signals():
+        _kill_and_remove(home)
+
+
+def sweep_prove_shm(base):
+    """Remove stale prove directories under `base` left by a prior SIGKILL or OOM kill (called under state lock)."""
+    with _defer_cleanup_signals():
+        try:
+            entries = os.listdir(base)
+        except OSError:
+            return
+        for name in entries:
+            if not name.startswith(PROVE_SHM_PREFIX):
+                continue
+            path = os.path.join(base, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                continue
+            _kill_and_remove(path)
 
 
 def gpg_base(home):
@@ -1752,7 +1811,7 @@ def manifest_rows(state, rec):
     return rows if ok else None
 
 
-def read_back(rec, remote, key_file, consume, unlink_key=False):
+def read_back(rec, remote, key_file, consume, unlink_key=False, shm_prefix="ap-archive."):
     """rclone cat | gpg --decrypt | zstd -d in a GnuPG home of the run (R21), the plain tar stream given to `consume`,
     whose answer is returned once every process ended 0; the rest of the stream is read and discarded, so that a
     failed process is told apart from what `consume` found."""
@@ -1761,7 +1820,7 @@ def read_back(rec, remote, key_file, consume, unlink_key=False):
     genv = gpg_env()
     try:
         try:
-            home = gpg_home()
+            home = gpg_home(prefix=shm_prefix)
             key_abs = os.path.abspath(key_file)
             imp_rc = 1
             try:
@@ -1789,10 +1848,11 @@ def read_back(rec, remote, key_file, consume, unlink_key=False):
                         time.sleep(0.2)
             finally:
                 if unlink_key:
-                    try:
-                        os.unlink(key_file)
-                    except OSError:
-                        pass
+                    with _defer_cleanup_signals():
+                        try:
+                            os.unlink(key_file)
+                        except OSError:
+                            pass
             if imp_rc != 0:
                 raise fail("stream_failed", rec)
             warm_gpg_agent(home)
@@ -1856,12 +1916,12 @@ def readable_record(rid, states):
     return state, remote, rec
 
 
-def _finish_check_restore(state, remote, rec, key_file, unlink_key=False):
+def _finish_check_restore(state, remote, rec, key_file, unlink_key=False, shm_prefix="ap-archive."):
     rows = manifest_rows(state, rec)
     if rows is None:
         raise fail("restore_mismatch", rec)
     equal = read_back(rec, remote, key_file, lambda f: compare_stream(f, rows, rec.get("sha256")),
-                      unlink_key=unlink_key)
+                      unlink_key=unlink_key, shm_prefix=shm_prefix)
     if equal is not True:
         raise fail("restore_mismatch", rec)
     new = dict(rec, state="restorable")
@@ -1927,15 +1987,17 @@ def do_prove(rid):
     secret, project, version = prove_key_settings()
     base = shm_base()
     state, remote, rec = readable_record(rid, ("verified",))
+    sweep_prove_shm(base)
     if manifest_rows(state, rec) is None:
         raise fail("restore_mismatch", rec)
-    key_dir = tempfile.mkdtemp(prefix="ap-archive.", dir=base)
+    key_dir = tempfile.mkdtemp(prefix=PROVE_SHM_PREFIX, dir=base)
     try:
         os.chmod(key_dir, 0o700)
         key_path = fetch_prove_key(key_dir, secret, project, version, rec)
-        return _finish_check_restore(state, remote, rec, key_path, unlink_key=True)
+        return _finish_check_restore(state, remote, rec, key_path, unlink_key=True, shm_prefix=PROVE_SHM_PREFIX)
     finally:
-        shutil.rmtree(key_dir, ignore_errors=True)
+        with _defer_cleanup_signals():
+            shutil.rmtree(key_dir, ignore_errors=True)
 
 
 # ---- restore (R22, R23) ----
@@ -4231,8 +4293,8 @@ def _on_signal(signum, _frame):
 
 def main(argv):
     os.umask(0o077)
-    for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
-        if sig is not None:
+    for sig in _CLEANUP_SIGNALS:
+        if signal.getsignal(sig) != signal.SIG_IGN:
             signal.signal(sig, _on_signal)
     parsed = parse_args(argv)
     now = now_utc()
