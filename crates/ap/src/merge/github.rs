@@ -5,17 +5,11 @@ use crate::host::{Answer, Failure, System, args, fail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-const LEAD_REVIEW: &str = "lead-review";
 const POLL: Duration = Duration::from_secs(30);
 const BASE_SYNC_PAUSE: Duration = Duration::from_secs(5);
 const BASE_SYNC_TRIES: usize = 3;
 const GITHUB_ACTIONS_APP_ID: u64 = 15368;
 const REQUIRED_CHECK_NAME: &str = "rust";
-
-const PR_CHECKS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid
-commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename
-... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
-... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}}}}";
 
 const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}}}}";
 
@@ -277,120 +271,39 @@ fn job_not_started(s: &mut impl System, repository: &str, check: &Value) -> bool
     job["steps"].as_array().is_some_and(Vec::is_empty)
 }
 
-fn graphql_pr(
+/// Refuses `check_not_passed` (field `head`) unless the required check `rust` stands passed on `head`
+/// as R7 judges it (R2, R22), and its workflow run was made after the last change of the pull request's
+/// base. A run tests the merge into the base of the time it was made, and so does every rerun of it. An
+/// entry without such a run (another app's check, a status) does not stand for the check.
+pub(crate) fn require_head_check(
     s: &mut impl System,
     repository: &str,
     number: u64,
-    after: Option<&str>,
-) -> Result<Option<Value>, Failure> {
-    let (owner, name) = repository
-        .split_once('/')
-        .ok_or_else(|| gh_error("invalid_repository"))?;
-    let owner_arg = format!("owner={owner}");
-    let name_arg = format!("name={name}");
-    let n_arg = format!("n={number}");
-    let mut a = args(&[
-        "api", "graphql", "-f", &owner_arg, "-f", &name_arg, "-F", &n_arg,
-    ]);
-    if let Some(c) = after {
-        a.extend(args(&["-f", &format!("after={c}")]));
+    head: &str,
+) -> Result<(), Failure> {
+    let refuse = |detail: Value| Err(fail("check_not_passed", "head", detail));
+    let view = crate::gate::read(s, repository, number)?.ok_or_else(|| gh_error("no_answer"))?;
+    if view.head != head {
+        return Err(fail("head_differs", "head", json!({"head": view.head})));
     }
-    a.extend(args(&["-f", &format!("query={PR_CHECKS_QUERY}")]));
-    let reply = call_gh(s, repository, &a, 60_000)?;
-    let v: Value = serde_json::from_slice(&reply.stdout).unwrap_or(Value::Null);
-    if !reply.success {
-        if v["errors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|e| e["type"] == "NOT_FOUND")
+    let mut checks = view.checks;
+    checks.retain(|c| c["name"] == REQUIRED_CHECK_NAME);
+    let passed = |c: &Value| c["state"] == "SUCCESS" && c["created"].is_string();
+    if checks.is_empty() || !checks.iter().all(passed) {
+        return refuse(json!({"checks": checks}));
+    }
+    let unread = || gh_error("missing_base_changes");
+    if let Some(change) = view.base_changes.as_array().ok_or_else(unread)?.last() {
+        // Both times are GitHub's RFC 3339 form in UTC, so their order as text is their order in time.
+        let changed = change["createdAt"].as_str().ok_or_else(unread)?;
+        if checks
+            .iter()
+            .any(|c| c["created"].as_str().is_none_or(|t| t <= changed))
         {
-            return Err(gh_error("not_found"));
-        }
-        if String::from_utf8_lossy(&reply.bytes).contains("gh auth login") {
-            return Err(gh_error("no_login"));
-        }
-        return Ok(None);
-    }
-    Ok(v.pointer("/data/repository/pullRequest")
-        .filter(|pr| pr.is_object())
-        .cloned())
-}
-
-struct PrChecksView {
-    state: String,
-    head: String,
-    checks: Vec<Value>,
-}
-
-fn read_pr_checks(
-    s: &mut impl System,
-    repository: &str,
-    number: u64,
-) -> Result<Option<PrChecksView>, Failure> {
-    let Some(pr) = graphql_pr(s, repository, number, None)? else {
-        return Ok(None);
-    };
-    let Some(state) = pr["state"].as_str() else {
-        return Ok(None);
-    };
-    let Some(head) = pr["headRefOid"].as_str() else {
-        return Ok(None);
-    };
-    let mut commit = pr["commits"]["nodes"][0]["commit"].clone();
-    let mut checks = vec![];
-    let mut pages = 0usize;
-    while commit["oid"] == head {
-        let contexts = &commit["statusCheckRollup"]["contexts"];
-        for c in contexts["nodes"].as_array().into_iter().flatten() {
-            let is_lead_status = c["__typename"] == "StatusContext" && c["context"] == LEAD_REVIEW;
-            if c["isRequired"] != true || is_lead_status {
-                continue;
-            }
-            let st = match (c["status"].as_str(), c["state"].as_str()) {
-                (Some("COMPLETED"), _) => c["conclusion"].clone(),
-                (Some(_), _) | (None, Some("PENDING" | "EXPECTED")) => json!("PENDING"),
-                (None, _) => c["state"].clone(),
-            };
-            let name = c.get("name").unwrap_or(&c["context"]);
-            let run = c["checkSuite"]["workflowRun"]["url"].clone();
-            let run = if run.is_null() {
-                c["targetUrl"].clone()
-            } else {
-                run
-            };
-            let mut entry = json!({"name": name, "state": st, "run": run});
-            if c["__typename"] == "CheckRun" {
-                entry["check_run"] = json!(true);
-                if let Some(started) = c["startedAt"].as_str() {
-                    entry["started"] = json!(started);
-                }
-            }
-            checks.push(entry);
-        }
-        if contexts["pageInfo"]["hasNextPage"] != true {
-            break;
-        }
-        let Some(cursor) = contexts["pageInfo"]["endCursor"].as_str() else {
-            return Ok(None);
-        };
-        pages += 1;
-        if pages == 50 {
-            return Ok(None);
-        }
-        let Some(next) = graphql_pr(s, repository, number, Some(cursor))? else {
-            return Ok(None);
-        };
-        commit = next["commits"]["nodes"][0]["commit"].clone();
-        if commit["oid"] != head {
-            return Ok(None);
+            return refuse(json!({"base_changed_at": changed}));
         }
     }
-    Ok(Some(PrChecksView {
-        state: state.to_owned(),
-        head: head.to_owned(),
-        checks: crate::gate::latest_per_name(checks),
-    }))
+    Ok(())
 }
 
 /// Waits for required checks on pull request `number` at commit `head` (`up_to_date` mode, R7).
@@ -402,7 +315,7 @@ pub(super) fn wait_pr_checks(
     deadline: Instant,
 ) -> Result<CheckOutcome, Failure> {
     loop {
-        let view = match read_pr_checks(s, repository, number)? {
+        let view = match crate::gate::read(s, repository, number)? {
             Some(v) => v,
             None => {
                 if s.now() >= deadline {
@@ -496,44 +409,6 @@ fn read_commit_check_run(
         })
         .map(|(_, r)| r.clone());
     Ok(Some(latest.unwrap_or(Value::Null)))
-}
-
-/// Whether the check `rust` of GitHub Actions stands passed on `head` (break-glass, R22): the check
-/// runs of the head are read by REST, the `SKIPPED` ones are set aside and the newest by
-/// `started_at` decides as R7 orders them (`gate::latest_per_name`); only completed `success`
-/// entries pass, and no run at all is not passed. A failed read is `process_failed`.
-pub(super) fn head_rust_passed(
-    s: &mut impl System,
-    repository: &str,
-    head: &str,
-) -> Result<bool, Failure> {
-    let path = format!("repos/{repository}/commits/{head}/check-runs?per_page=100");
-    let reply = call_gh(s, repository, &args(&["api", &path]), 30_000)?;
-    if !reply.success {
-        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
-    }
-    let v: Value =
-        serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_check_runs_json"))?;
-    let runs = v["check_runs"]
-        .as_array()
-        .ok_or_else(|| gh_error("missing_check_runs"))?;
-    let entries: Vec<Value> = runs
-        .iter()
-        .filter(|r| r["name"] == REQUIRED_CHECK_NAME && is_github_actions_app(r))
-        .map(|r| {
-            let state = match (r["status"].as_str(), r["conclusion"].as_str()) {
-                (Some("completed"), Some(c)) => c.to_ascii_uppercase(),
-                _ => "PENDING".to_owned(),
-            };
-            let mut e = json!({"name": REQUIRED_CHECK_NAME, "state": state, "check_run": true});
-            if let Some(t) = r["started_at"].as_str() {
-                e["started"] = json!(t);
-            }
-            e
-        })
-        .collect();
-    let latest = crate::gate::latest_per_name(entries);
-    Ok(!latest.is_empty() && latest.iter().all(|e| e["state"] == "SUCCESS"))
 }
 
 fn gh_json(s: &mut impl System, repository: &str, path: &str) -> Option<Value> {

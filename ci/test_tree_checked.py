@@ -628,9 +628,7 @@ class WorkflowTextTest(unittest.TestCase):
         rust_text = "\n".join(rust)
         self.assertIn("    name: rust", rust)
         self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg]", rust)
-        self.assertIn(
-            "    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)", rust
-        )
+        self.assertIn("    if: always()", rust)
         step = job_steps(rust)[0]
         script = "\n".join(line[10:] for line in step[step.index("        run: |") + 1:])
         jobs = ("SCOPE", "ENGINE_TREE", "PYTHON", "PYTHON_PG", "LINT", "TEST", "ENGINE", "ENGINE_PG")
