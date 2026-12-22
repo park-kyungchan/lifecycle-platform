@@ -687,6 +687,9 @@ impl F {
             }
             "search" => match input["object_type"].as_str() {
                 Some("finding") => {
+                    if let Some(code) = self.refuse.get("search_finding") {
+                        return json_reply(false, &json!({"status": "refused", "code": code}));
+                    }
                     let eq = &input["where"]["all"][0]["eq"];
                     assert_eq!(eq[0], "detector");
                     let objects: Vec<Value> = self
@@ -2888,6 +2891,40 @@ fn r57_alerts_json_holds_the_open_findings_of_the_classes_and_nothing_else_of_th
     assert_eq!(
         f.alerts(),
         json!([{"class": "delivery", "unit": "ap-deliver.service", "code": "unreadable"}])
+    );
+}
+
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_failed_pass_does_not_refresh_alerts_json() {
+    let mut f = F::quiet();
+    let before: Value =
+        serde_json::from_slice(&std::fs::read(f.dir.join("alerts.json")).unwrap()).unwrap();
+    assert_eq!(before["alerts"], json!([]));
+
+    // Store search fails while disk is below the floor: alerts.json keeps its old time so a
+    // prolonged store failure ages past 15 minutes instead of looking all clear.
+    f.df = " Avail\n7317M\n".into();
+    f.refuse.insert("search_finding".into(), "busy".into());
+    f.at(20);
+    let (v, exit) = f.run(&[]);
+    assert_eq!(exit, 1, "{v}");
+    assert!(!v["failed"].as_array().unwrap().is_empty(), "{v}");
+    let after: Value =
+        serde_json::from_slice(&std::fs::read(f.dir.join("alerts.json")).unwrap()).unwrap();
+    assert_eq!(after["at"], before["at"]);
+
+    // Once the store answers again, alerts.json updates with the disk floor alert.
+    f.refuse.clear();
+    f.at(25);
+    let (v2, exit2) = f.run(&[]);
+    assert_eq!(exit2, 0, "{v2}");
+    let recovered: Value =
+        serde_json::from_slice(&std::fs::read(f.dir.join("alerts.json")).unwrap()).unwrap();
+    assert_ne!(recovered["at"], before["at"]);
+    assert_eq!(
+        recovered["alerts"],
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
     );
 }
 

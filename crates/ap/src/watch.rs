@@ -1098,10 +1098,13 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
         .map(|[class, unit, code]| json!({"class": class, "unit": unit, "code": code}))
         .collect();
     let alerts = format!("{}\n", json!({"at": at, "alerts": open}));
-    for (name, bytes) in [("state.json", bytes), ("alerts.json", alerts)] {
-        if replace_file(dir, name, bytes.as_bytes()).is_err() {
-            p.failed.push(json!({"key": name, "code": "io_error"}));
-        }
+    if replace_file(dir, "state.json", bytes.as_bytes()).is_err() {
+        p.failed
+            .push(json!({"key": "state.json", "code": "io_error"}));
+    }
+    if p.failed.is_empty() && replace_file(dir, "alerts.json", alerts.as_bytes()).is_err() {
+        p.failed
+            .push(json!({"key": "alerts.json", "code": "io_error"}));
     }
     let exit = u8::from(!p.failed.is_empty());
     let v = json!({"at": at, "detectors": detectors, "opened": p.opened, "seen": p.seen,
