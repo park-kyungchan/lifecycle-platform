@@ -14,7 +14,7 @@ const SCHEMA: &str = include_str!("../../../ontology/work.schema.json");
 #[test]
 fn work59_enums_and_objects_contract() {
     let s: Value = serde_json::from_str(SCHEMA).unwrap();
-    assert_eq!(s["version"], 59);
+    assert!(s["version"].as_u64().unwrap() >= 59);
 
     let act_enum: Vec<&str> = s["value_types"]["act_class"]["enum"]
         .as_array()

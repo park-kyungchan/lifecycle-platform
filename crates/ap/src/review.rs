@@ -192,22 +192,6 @@ pub(crate) fn pr(s: &mut impl System, repository: &str, number: &Value) -> Resul
     }
     parse(reply, "review_head_differs")
 }
-/// Maximum number of first-parent commits walked between an accepted head and a re-leveled head.
-const CARRY_MAX_COMMITS: usize = 100;
-
-fn hex40(s: &str) -> bool {
-    s.len() == 40
-        && s.bytes()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-}
-fn carry_refused(field: &str, reason: &str, mut detail: Value) -> Failure {
-    if let Some(obj) = detail.as_object_mut() {
-        obj.insert("reason".into(), json!(reason));
-    } else {
-        detail = json!({"reason": reason});
-    }
-    fail("review_carry_refused", field, detail)
-}
 /// The model family of `model` for `review.family` and `review.author_family` (work@33):
 /// `opus`, `sonnet`, `haiku`, `fable` and `claude-*` -> `"anthropic"`;
 /// `gemini-*` -> `"google"`; `gpt-*` -> `"openai"`; any other value -> `None`.
@@ -221,123 +205,6 @@ pub fn family_of(model: &str) -> Option<&'static str> {
     } else {
         None
     }
-}
-struct PriorReview {
-    id: Value,
-    head: String,
-    base: Option<String>,
-    model: String,
-    effort: String,
-    prompt: String,
-    prompt_sha256: String,
-    report: String,
-    report_sha256: String,
-    account: Option<String>,
-    session: Option<String>,
-    runtime: Option<String>,
-    family: Option<String>,
-    author_family: Option<String>,
-    /// The review holds `same_family_admitted` true (work@37): its carry passes it on.
-    same_family_admitted: bool,
-    unit: Option<Value>,
-    intent: Option<Value>,
-}
-fn flat_fields(o: &Value) -> Value {
-    let Some(map) = o["head"]["fields"].as_object() else {
-        return json!({});
-    };
-    Value::Object(
-        map.iter()
-            .map(|(k, v)| (k.clone(), v["value"].clone()))
-            .collect(),
-    )
-}
-fn extract_prior(
-    id: Value,
-    f: &Value,
-    repository: &str,
-    number: u64,
-    head: &str,
-) -> Result<PriorReview, Failure> {
-    if f["status"] != "closed" || f["kind"] != "packet" || f["verdict"] != "accept" {
-        return Err(carry_refused(
-            "carry_from",
-            "review_not_accepting",
-            json!({"review": id}),
-        ));
-    }
-    let same_repo = f["repository"]
-        .as_str()
-        .is_some_and(|repo| crate::unit::object::same_repository(repo, repository));
-    let same_pr = f["pull_request"].as_u64() == Some(number);
-    if !same_repo || !same_pr {
-        return Err(carry_refused(
-            "pull_request",
-            "different_pull_request",
-            json!({
-                "review": id,
-                "review_repository": f["repository"],
-                "review_pull_request": f["pull_request"],
-            }),
-        ));
-    }
-    let Some(prior_head) = f["head"].as_str().filter(|h| hex40(h)) else {
-        return Err(carry_refused(
-            "carry_from",
-            "review_incomplete",
-            json!({"review": id, "missing": "head"}),
-        ));
-    };
-    if prior_head == head {
-        return Err(carry_refused(
-            "head",
-            "same_head",
-            json!({"review": id, "head": head}),
-        ));
-    }
-    let req_str = |k: &str| -> Result<String, Failure> {
-        f[k].as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                carry_refused(
-                    "carry_from",
-                    "review_incomplete",
-                    json!({"review": id, "missing": k}),
-                )
-            })
-    };
-    let model = req_str("model")?;
-    let effort = req_str("effort")?;
-    let prompt = req_str("prompt")?;
-    let prompt_sha256 = req_str("prompt_sha256")?;
-    let report = req_str("report")?;
-    let report_sha256 = req_str("report_sha256")?;
-    let opt_str =
-        |k: &str| -> Option<String> { f[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned) };
-    let base = f["base"].as_str().filter(|b| hex40(b)).map(str::to_owned);
-    let unit = Some(f["unit"].clone()).filter(|u| complete_id(u) && u["object_type"] == "unit");
-    let intent =
-        Some(f["intent"].clone()).filter(|i| complete_id(i) && i["object_type"] == "intent");
-    Ok(PriorReview {
-        id,
-        head: prior_head.to_owned(),
-        base,
-        model,
-        effort,
-        prompt,
-        prompt_sha256,
-        report,
-        report_sha256,
-        account: opt_str("account"),
-        session: opt_str("session"),
-        runtime: opt_str("runtime"),
-        family: opt_str("family"),
-        author_family: opt_str("author_family"),
-        same_family_admitted: f["same_family_admitted"] == true,
-        unit,
-        intent,
-    })
 }
 fn pr_packet_reviews(
     s: &mut impl System,
@@ -680,452 +547,6 @@ fn repair_cap(
         }
     }
 }
-fn newest_closed(reviews: &[Value]) -> Option<&Value> {
-    reviews
-        .iter()
-        .filter(|o| field(o, "status") == "closed")
-        .max_by(|a, b| {
-            let key = |o: &Value| {
-                (
-                    field(o, "closed_at").as_str().unwrap_or("").to_owned(),
-                    o["id"]["native_key"].as_str().unwrap_or("").to_owned(),
-                )
-            };
-            key(a).cmp(&key(b))
-        })
-}
-fn find_prior(
-    s: &mut impl System,
-    r: &Value,
-    repository: &str,
-    number: u64,
-    head: &str,
-) -> Result<(PriorReview, Vec<Value>), Failure> {
-    if let Some(from_id) = r.get("carry_from") {
-        let f = fields(s, r, from_id, "store_review_unreadable", "carry_from")?;
-        let prior = extract_prior(from_id.clone(), &f, repository, number, head)?;
-        let pr_reviews = pr_packet_reviews(s, r, repository, number)?;
-        let Some(newest) = newest_closed(&pr_reviews) else {
-            return Err(carry_refused(
-                "pull_request",
-                "no_prior_accept",
-                json!({"repository": repository, "pull_request": number}),
-            ));
-        };
-        if field(newest, "verdict") != "accept" {
-            return Err(carry_refused(
-                "pull_request",
-                "latest_review_not_accept",
-                json!({"review": newest["id"], "verdict": field(newest, "verdict")}),
-            ));
-        }
-        return Ok((prior, pr_reviews));
-    }
-    let pr_reviews = pr_packet_reviews(s, r, repository, number)?;
-    let Some(chosen) = newest_closed(&pr_reviews) else {
-        return Err(carry_refused(
-            "pull_request",
-            "no_prior_accept",
-            json!({"repository": repository, "pull_request": number}),
-        ));
-    };
-    if field(chosen, "verdict") != "accept" {
-        return Err(carry_refused(
-            "pull_request",
-            "latest_review_not_accept",
-            json!({"review": chosen["id"], "verdict": field(chosen, "verdict")}),
-        ));
-    }
-    let flat = flat_fields(chosen);
-    let prior = extract_prior(chosen["id"].clone(), &flat, repository, number, head)?;
-    Ok((prior, pr_reviews))
-}
-fn verify_chain_reviews(pr_reviews: &[Value], chain: &[String]) -> Result<(), Failure> {
-    for o in pr_reviews {
-        let Some(h) = field(o, "head").as_str() else {
-            continue;
-        };
-        if !chain.iter().any(|c| c == h) {
-            continue;
-        }
-        let status = field(o, "status").as_str().unwrap_or("");
-        let verdict = field(o, "verdict").as_str().unwrap_or("");
-        if status == "revoked" || verdict == "repair" {
-            return Err(carry_refused(
-                "head",
-                "chain_review_disqualified",
-                json!({
-                    "review": o["id"],
-                    "head": h,
-                    "status": status,
-                    "verdict": verdict,
-                }),
-            ));
-        }
-    }
-    Ok(())
-}
-fn resolve_base(
-    s: &mut impl System,
-    wt: &str,
-    requested: Option<&str>,
-    base_ref_name: Option<&str>,
-) -> Result<String, Failure> {
-    let Some(branch) = base_ref_name.filter(|b| !b.is_empty()) else {
-        return Err(carry_refused(
-            "base",
-            "git_failed",
-            json!({"step": "base_ref_missing"}),
-        ));
-    };
-    let spec = format!("refs/remotes/origin/{branch}^{{commit}}");
-    let resolved = git(s, wt, &["rev-parse", "--verify", "--quiet", &spec]).map_err(|_| {
-        carry_refused(
-            "base",
-            "git_failed",
-            json!({"step": "resolve_base", "branch": branch}),
-        )
-    })?;
-    let oid = resolved.trim();
-    if !hex40(oid) {
-        return Err(carry_refused(
-            "base",
-            "git_failed",
-            json!({"step": "resolve_base", "branch": branch}),
-        ));
-    }
-    if let Some(base) = requested
-        && base != oid
-    {
-        return Err(carry_refused(
-            "base",
-            "base_mismatch",
-            json!({"requested": base, "origin_base": oid, "branch": branch}),
-        ));
-    }
-    Ok(oid.to_owned())
-}
-fn is_ancestor(s: &mut impl System, wt: &str, ancestor: &str, descendant: &str) -> bool {
-    git(
-        s,
-        wt,
-        &["merge-base", "--is-ancestor", ancestor, descendant],
-    )
-    .is_ok()
-}
-fn verify_base_only_merges(
-    s: &mut impl System,
-    wt: &str,
-    from_head: &str,
-    head: &str,
-    base: &str,
-) -> Result<Vec<String>, Failure> {
-    if !is_ancestor(s, wt, from_head, head) {
-        return Err(carry_refused(
-            "head",
-            "not_ancestor",
-            json!({"from_head": from_head, "head": head}),
-        ));
-    }
-    let range = format!("{from_head}..{head}");
-    let limit = (CARRY_MAX_COMMITS + 1).to_string();
-    let list = git(
-        s,
-        wt,
-        &[
-            "rev-list",
-            "--first-parent",
-            "--parents",
-            "-n",
-            &limit,
-            &range,
-        ],
-    )
-    .map_err(|_| carry_refused("head", "git_failed", json!({"step": "rev_list"})))?;
-    let lines: Vec<&str> = list.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() {
-        return Err(carry_refused(
-            "head",
-            "same_head",
-            json!({"from_head": from_head, "head": head}),
-        ));
-    }
-    if lines.len() > CARRY_MAX_COMMITS {
-        return Err(carry_refused(
-            "head",
-            "too_many_commits",
-            json!({"limit": CARRY_MAX_COMMITS}),
-        ));
-    }
-    let mut chain = Vec::with_capacity(lines.len() + 1);
-    let mut expected = head;
-    for line in &lines {
-        let mut parts = line.split_whitespace();
-        let Some(commit) = parts.next() else {
-            return Err(carry_refused(
-                "head",
-                "git_failed",
-                json!({"step": "rev_list"}),
-            ));
-        };
-        if commit != expected {
-            return Err(carry_refused(
-                "head",
-                "non_first_parent_history",
-                json!({"from_head": from_head, "head": head}),
-            ));
-        }
-        chain.push(commit.to_owned());
-        let parents: Vec<&str> = parts.collect();
-        if parents.len() < 2 {
-            return Err(carry_refused(
-                "head",
-                "non_merge_commit",
-                json!({"commit": commit}),
-            ));
-        }
-        for other_parent in &parents[1..] {
-            if !is_ancestor(s, wt, other_parent, base) {
-                return Err(carry_refused(
-                    "head",
-                    "non_base_merge",
-                    json!({"commit": commit, "parent": other_parent, "base": base}),
-                ));
-            }
-        }
-        expected = parents[0];
-    }
-    if expected != from_head {
-        return Err(carry_refused(
-            "head",
-            "non_first_parent_history",
-            json!({"from_head": from_head, "head": head}),
-        ));
-    }
-    chain.push(from_head.to_owned());
-    Ok(chain)
-}
-/// Exact bytes of `git diff --binary --full-index --no-renames <from> <to>` (`specs/ap/unit-run.md` R37).
-fn diff_bytes(s: &mut impl System, wt: &str, from: &str, to: &str) -> Result<Vec<u8>, Failure> {
-    let words = [
-        "--no-replace-objects",
-        "-C",
-        wt,
-        GIT_SAFE[0],
-        GIT_SAFE[1],
-        GIT_SAFE[2],
-        GIT_SAFE[3],
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        "--no-renames",
-        "--ignore-submodules=none",
-        "--binary",
-        "--full-index",
-        from,
-        to,
-    ];
-    let reply = s.call("git", &args(&words), &Value::Null, 120_000)?;
-    if !reply.success {
-        return Err(carry_refused("head", "git_failed", json!({"step": "diff"})));
-    }
-    Ok(reply.stdout)
-}
-fn verify_same_diff(
-    s: &mut impl System,
-    wt: &str,
-    from_base: &str,
-    base: &str,
-    from_head: &str,
-    head: &str,
-) -> Result<String, Failure> {
-    let mb1 = git(s, wt, &["merge-base", from_base, from_head])
-        .map_err(|_| carry_refused("head", "git_failed", json!({"step": "merge_base_from"})))?;
-    let mb1 = mb1.trim();
-    if !hex40(mb1) {
-        return Err(carry_refused(
-            "head",
-            "git_failed",
-            json!({"step": "merge_base_from"}),
-        ));
-    }
-    let mb2 = git(s, wt, &["merge-base", base, head])
-        .map_err(|_| carry_refused("head", "git_failed", json!({"step": "merge_base_head"})))?;
-    let mb2 = mb2.trim();
-    if !hex40(mb2) {
-        return Err(carry_refused(
-            "head",
-            "git_failed",
-            json!({"step": "merge_base_head"}),
-        ));
-    }
-    let diff1 = diff_bytes(s, wt, mb1, from_head)?;
-    let diff2 = diff_bytes(s, wt, mb2, head)?;
-    if diff1.is_empty() || diff1 != diff2 {
-        return Err(carry_refused(
-            "head",
-            "patch_differs",
-            json!({
-                "from_diff_sha256": digest(&diff1),
-                "head_diff_sha256": digest(&diff2),
-            }),
-        ));
-    }
-    Ok(digest(&diff1))
-}
-fn carry_forward(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
-    if let Some(kind) = r.get("kind") {
-        require!(kind.as_str() == Some("packet") => "invalid_input", "kind");
-    }
-    let repository = text(r, "repository")?;
-    let number = r
-        .get("pull_request")
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-        .ok_or_else(|| error("invalid_input", "pull_request"))?;
-    let head = text(r, "head")?;
-    require!(hex40(head) => "invalid_input", "head");
-    let requested_base = match r.get("base") {
-        None => None,
-        Some(_) => {
-            let b = text(r, "base")?;
-            require!(hex40(b) => "invalid_input", "base");
-            Some(b)
-        }
-    };
-    let wt = match r.get("worktree") {
-        Some(_) => text(r, "worktree")?.to_owned(),
-        None => crate::unit::object::clone_of(s, repository)?,
-    };
-    let p = pr(s, repository, &json!(number))?;
-    if p["state"] != "OPEN" || p["headRefOid"] != head {
-        return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
-    }
-    let (prior, pr_reviews) = find_prior(s, r, repository, number, head)?;
-    let base_oid = resolve_base(s, &wt, requested_base, p["baseRefName"].as_str())?;
-    if let Some(prior_base) = &prior.base
-        && !is_ancestor(s, &wt, prior_base, &base_oid)
-    {
-        return Err(carry_refused(
-            "base",
-            "base_changed",
-            json!({"prior_base": prior_base, "base": base_oid}),
-        ));
-    }
-    let chain = verify_base_only_merges(s, &wt, &prior.head, head, &base_oid)?;
-    verify_chain_reviews(&pr_reviews, &chain)?;
-    let from_base = prior.base.as_deref().unwrap_or(&base_oid);
-    let diff_sha256 = verify_same_diff(s, &wt, from_base, &base_oid, &prior.head, head)?;
-    let from_key = text(&prior.id, "native_key")?;
-    let new_review = if let Some(unit_id) = &prior.unit {
-        let req_id = format!(
-            "rv-carry-{}",
-            &digest(format!("{from_key}\n{head}").as_bytes())[..40]
-        );
-        let mut params = json!({"review": prior.id, "unit": unit_id, "head": head});
-        // The admission of a same-family look is carried with it, only when the review holds it
-        // (`specs/ap/unit-run.md` R37, `specs/ap/merge.md` R2); nothing otherwise.
-        if prior.same_family_admitted {
-            params["same_family_admitted"] = json!(true);
-        }
-        let v = apply(s, r, "carry_review", req_id, params)?;
-        let edits = v["result"]["edits"]
-            .as_array()
-            .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
-        require!(edits.len() == 1 && edits[0]["change"] == "initial" && complete_id(&edits[0]["id"]) && edits[0]["id"]["object_type"] == "review" => "store_answer_unreadable", "apply");
-        edits[0]["id"].clone()
-    } else {
-        let start_req = format!(
-            "rv-carry-start-{}",
-            &digest(format!("{from_key}\n{head}").as_bytes())[..40]
-        );
-        let mut start_params = json!({
-            "kind": "packet",
-            "head": head,
-            "base": base_oid,
-            "repository": repository,
-            "pull_request": number,
-            "model": prior.model,
-            "effort": prior.effort,
-            "prompt": prior.prompt,
-            "prompt_sha256": prior.prompt_sha256,
-        });
-        if let Some(runtime) = &prior.runtime {
-            start_params["runtime"] = json!(runtime);
-        }
-        if let Some(family) = &prior.family {
-            start_params["family"] = json!(family);
-        }
-        if let Some(author_family) = &prior.author_family {
-            start_params["author_family"] = json!(author_family);
-        }
-        let carry_intent = prior.intent.clone().or_else(|| {
-            r.get("intent")
-                .filter(|i| complete_id(i) && i["object_type"] == "intent")
-                .cloned()
-        });
-        if let Some(intent_id) = carry_intent {
-            start_params["intent"] = intent_id;
-        }
-        let v = apply(s, r, "start_unit_review", start_req, start_params)?;
-        let edits = v["result"]["edits"]
-            .as_array()
-            .ok_or_else(|| error("store_answer_unreadable", "apply"))?;
-        require!(edits.len() == 1 && edits[0]["change"] == "initial" && complete_id(&edits[0]["id"]) && edits[0]["id"]["object_type"] == "review" => "store_answer_unreadable", "apply");
-        let review_id = edits[0]["id"].clone();
-        let mut already_closed = false;
-        if v["result"]["outcome"] != "applied" {
-            let f = fields(s, r, &review_id, "store_review_unreadable", "review")?;
-            if f["status"] == "closed"
-                && f["verdict"] == "accept"
-                && f["report_sha256"].as_str() == Some(prior.report_sha256.as_str())
-            {
-                already_closed = true;
-            } else if f["status"] != "running" {
-                return Err(fail("review_already_closed", "review", review_id));
-            }
-        }
-        if !already_closed {
-            let mut close_params = json!({
-                "review": review_id,
-                "verdict": "accept",
-                "report": prior.report,
-                "report_sha256": prior.report_sha256,
-            });
-            if let Some(account) = &prior.account {
-                close_params["account"] = json!(account);
-            }
-            if let Some(session) = &prior.session {
-                close_params["session"] = json!(session);
-            }
-            let new_key = text(&review_id, "native_key")?;
-            let close_req = format!(
-                "rv-carry-close-{}",
-                &digest(format!("{new_key}\n{}", prior.report_sha256).as_bytes())[..40]
-            );
-            apply(s, r, "close_unit_review", close_req, close_params)?;
-        }
-        review_id
-    };
-    let new_key = text(&new_review, "native_key")?;
-    let target = json!({"repository": repository, "head": head});
-    post(s, &target, "success", &format!("review {new_key} accept"))?;
-    Ok(json!({
-        "status": "closed",
-        "outcome": "carried",
-        "verdict": "accept",
-        "review": new_review,
-        "carried_from": prior.id,
-        "from_head": prior.head,
-        "head": head,
-        "report": prior.report,
-        "report_sha256": prior.report_sha256,
-        "prompt_sha256": prior.prompt_sha256,
-        "diff_sha256": diff_sha256,
-        "lead_review": "success",
-    }))
-}
 /// The host's policy file as one JSON object, or null when it is absent or unreadable (as `ap unit run` reads it).
 fn policy_of(s: &impl System) -> Value {
     let file = s
@@ -1140,7 +561,7 @@ fn names_unit(r: &Value) -> bool {
     r.get("unit").is_some_and(|u| !u.is_null())
 }
 /// The admission of a start of a pull request without a unit (`specs/ap/review.md` R6): whether the review records
-/// `same_family_admitted` `true`. With `routing.cross_family` true (for non-carry, non-dependabot PR reviews without
+/// `same_family_admitted` `true`. With `routing.cross_family` true (for PR reviews without
 /// a unit), both `author_family` and `family_of(model)` must be known and unequal (else `invalid_input`,
 /// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`), eligible runtimes
 /// for `model` are resolved strictly from reviewer-applicable tiers of `quota_routing.tiers` (`review_large`
@@ -1155,9 +576,6 @@ fn start_admission(
     requested_account: Option<&str>,
 ) -> Result<bool, Failure> {
     if r.get("pull_request").is_none() || names_unit(r) {
-        return Ok(false);
-    }
-    if r.get("author_family").is_some_and(|v| v == "dependabot") {
         return Ok(false);
     }
     let policy = policy_of(s);
@@ -1247,192 +665,6 @@ fn start_admission(
     }
     Ok(false)
 }
-/// The id and type of the account of Dependabot's own commits.
-const DEPENDABOT_ID: u64 = 49_699_333;
-/// The most commits of a pull request a Dependabot admission reads (`specs/ap/review.md` R9).
-const DEPENDABOT_COMMITS: usize = 250;
-const DEPENDABOT_PAGE: usize = 100;
-const DEPENDENCY_SECTION: &str = crate::merge::dependencies::SECTION;
-
-fn not_dependabot(reason: &str) -> Failure {
-    fail("author_not_dependabot", "author_family", json!(reason))
-}
-fn dependency_failed(step: &str) -> Failure {
-    fail("dependency_changes_failed", "task_dir", json!(step))
-}
-/// Whether one commit of the hosting service's list is Dependabot's own, signed by the service.
-fn dependabot_commit(c: &Value) -> bool {
-    c["author"]["id"].as_u64() == Some(DEPENDABOT_ID)
-        && c["author"]["type"] == "Bot"
-        && c["committer"]["login"] == "web-flow"
-        && c["commit"]["verification"]["verified"] == true
-}
-/// Every commit of the pull request, over its pages: at most `DEPENDABOT_COMMITS`, else `Ok(None)`.
-fn pull_commits(
-    s: &mut impl System,
-    policy: &Value,
-    repository: &str,
-    number: u64,
-) -> Result<Option<Vec<Value>>, Failure> {
-    let mut all: Vec<Value> = vec![];
-    for page in 1..=(DEPENDABOT_COMMITS / DEPENDABOT_PAGE + 1) {
-        let url = format!(
-            "repos/{repository}/pulls/{number}/commits?per_page={DEPENDABOT_PAGE}&page={page}"
-        );
-        let reply = match crate::gate::call_gh(
-            s,
-            policy,
-            Some(repository),
-            &args(&["api", &url]),
-            &Value::Null,
-            30_000,
-        ) {
-            Ok(r) if r.success => r,
-            Err(f) if f.code == "stage_token_unreadable" => return Err(f),
-            _ => return Ok(None),
-        };
-        let Ok(Value::Array(got)) = serde_json::from_slice(&reply.bytes) else {
-            return Ok(None);
-        };
-        let last = got.len() < DEPENDABOT_PAGE;
-        all.extend(got);
-        if all.len() > DEPENDABOT_COMMITS {
-            return Ok(None);
-        }
-        if last {
-            return Ok(Some(all));
-        }
-    }
-    Ok(None)
-}
-/// The admission of `author_family` `dependabot` and its `dependency-changes.md` (`specs/ap/review.md` R9):
-/// the path and SHA-256 of the file, written beside the prompt before the reviewer starts and named in the prompt.
-fn dependabot(s: &mut impl System, r: &Value) -> Result<(String, String), Failure> {
-    require!(r.get("pull_request").is_some() && !names_unit(r) => "author_not_dependabot", "author_family");
-    let repository = text(r, "repository")?;
-    let number = r["pull_request"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .ok_or_else(|| error("invalid_input", "pull_request"))?;
-    let head = text(r, "head")?;
-    require!(hex40(head) => "invalid_input", "head");
-    let task_dir = text(r, "task_dir")?;
-    let prompt = text(r, "prompt")?;
-    let prompt_bytes = file(s, prompt, "prompt", "review_prompt_unreadable")?;
-    let dir = Path::new(task_dir);
-    require!(dir.starts_with(s.work_root())
-        && !dir.components().any(|c| matches!(c, Component::ParentDir)) => "invalid_input", "task_dir");
-
-    let policy = policy_of(s);
-    // The pull request: open, not from a fork, at the head.
-    let reply = match crate::gate::call_gh(
-        s,
-        &policy,
-        Some(repository),
-        &args(&[
-            "pr",
-            "view",
-            &number.to_string(),
-            "--repo",
-            repository,
-            "--json",
-            "state,baseRefName,headRefOid,isCrossRepository",
-        ]),
-        &Value::Null,
-        30_000,
-    ) {
-        Ok(r) if r.success => r,
-        Err(f) if f.code == "stage_token_unreadable" => return Err(f),
-        _ => return Err(not_dependabot("pull_request_unreadable")),
-    };
-    let p: Value = serde_json::from_slice(&reply.bytes)
-        .map_err(|_| not_dependabot("pull_request_unreadable"))?;
-    require!(p["state"] == "OPEN" && p["isCrossRepository"] == false => "author_not_dependabot", "author_family");
-    if p["headRefOid"] != head {
-        return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
-    }
-    // Every commit: the account's id and type (not its login), signed by the service.
-    let commits = pull_commits(s, &policy, repository, number)?
-        .ok_or_else(|| not_dependabot("commits_unreadable_or_too_many"))?;
-    require!(!commits.is_empty() && commits.iter().all(dependabot_commit)
-        && commits.last().is_some_and(|c| c["sha"] == head) => "author_not_dependabot", "author_family");
-
-    // The changes, from git at the merge base and at the head.
-    let wt = match r.get("worktree") {
-        Some(_) => text(r, "worktree")?.to_owned(),
-        None => crate::unit::object::clone_of(s, repository)?,
-    };
-    let branch = p["baseRefName"]
-        .as_str()
-        .filter(|b| !b.is_empty())
-        .ok_or_else(|| dependency_failed("base_ref"))?
-        .to_owned();
-    // A stale base only widens the list; a failed fetch of it is not a refusal.
-    let _ = git(
-        s,
-        &wt,
-        &[
-            "fetch",
-            "--no-tags",
-            "origin",
-            &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
-        ],
-    );
-    let have = format!("{head}^{{commit}}");
-    if git(s, &wt, &["cat-file", "-e", &have]).is_err() {
-        git(
-            s,
-            &wt,
-            &[
-                "fetch",
-                "--no-tags",
-                "origin",
-                &format!("refs/pull/{number}/head"),
-            ],
-        )
-        .map_err(|_| dependency_failed("fetch_head"))?;
-        git(s, &wt, &["cat-file", "-e", &have]).map_err(|_| dependency_failed("fetch_head"))?;
-    }
-    let requested = match r.get("base") {
-        None => None,
-        Some(_) => {
-            let b = text(r, "base")?;
-            require!(hex40(b) => "invalid_input", "base");
-            Some(b)
-        }
-    };
-    let base = resolve_base(s, &wt, requested, Some(&branch))?;
-    let merge_base = git(s, &wt, &["merge-base", &base, head])
-        .map_err(|_| dependency_failed("merge_base"))?
-        .trim()
-        .to_owned();
-    require!(hex40(&merge_base) => "dependency_changes_failed", "task_dir");
-    let changes =
-        crate::merge::dependencies::compute(&mut |c: &[&str]| git(s, &wt, c), &merge_base, head)?;
-    let sha = digest(changes.as_bytes());
-    let path = dir.join(crate::merge::dependencies::FILE);
-    std::fs::write(&path, changes.as_bytes()).map_err(|_| dependency_failed("write"))?;
-    let path = path.to_string_lossy().into_owned();
-
-    // The packet names the file: one section at the end of the prompt, replaced when it differs.
-    let section = format!("{DEPENDENCY_SECTION}\nPath: {path}\nSHA-256: {sha}\n");
-    let old =
-        String::from_utf8(prompt_bytes).map_err(|_| error("review_prompt_unreadable", "prompt"))?;
-    let kept = old
-        .rfind(DEPENDENCY_SECTION)
-        .map_or(old.as_str(), |at| &old[..at]);
-    let updated = format!("{kept}{section}");
-    if updated != old {
-        std::fs::write(prompt, updated.as_bytes())
-            .map_err(|_| dependency_failed("write_prompt"))?;
-    }
-    Ok((path, sha))
-}
-fn add_dependency_changes(answer: &mut Value, changes: &Option<(String, String)>) {
-    if let Some((path, sha256)) = changes {
-        answer["dependency_changes"] = json!({"path": path, "sha256": sha256});
-    }
-}
 /// When `ap review start` has a pull request with no `unit`, look for a unique open unit
 /// (not `dropped`, `merged`, or `done`) matching the PR's `headRefName` (and whose `repository`,
 /// when present, matches `repository` via `same_repository`):
@@ -1494,17 +726,11 @@ fn resolve_unit_by_branch(
 }
 
 pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
-    let carry_flag = match r.get("carry_forward") {
-        None => None,
-        Some(Value::Bool(b)) => Some(*b),
-        Some(_) => return Err(error("invalid_input", "carry_forward")),
-    };
-    if let Some(from) = r.get("carry_from") {
-        require!(complete_id(from) && from["object_type"] == "review" => "invalid_input", "carry_from");
-        require!(carry_flag != Some(false) => "invalid_input", "carry_forward");
+    if r.get("carry_forward").is_some() {
+        return Err(error("invalid_input", "carry_forward"));
     }
-    if carry_flag == Some(true) || r.get("carry_from").is_some() {
-        return carry_forward(s, r);
+    if r.get("carry_from").is_some() {
+        return Err(error("invalid_input", "carry_from"));
     }
     let attempt = r
         .get("attempt")
@@ -1530,11 +756,6 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         ),
     };
     let admitted = start_admission(s, r, requested_account)?;
-    let dependency_changes = if r.get("author_family").is_some_and(|v| v == "dependabot") {
-        Some(dependabot(s, r)?)
-    } else {
-        None
-    };
     let prompt = text(r, "prompt")?;
     let prompt_sha256 = digest(&file(s, prompt, "prompt", "review_prompt_unreadable")?);
     let kind = text(r, "kind")?;
@@ -1547,7 +768,7 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     if let Some(v) = r.get("author_family") {
         let af = v
             .as_str()
-            .filter(|s| matches!(*s, "anthropic" | "google" | "openai" | "dependabot"))
+            .filter(|s| matches!(*s, "anthropic" | "google" | "openai"))
             .ok_or_else(|| error("invalid_input", "author_family"))?;
         parameters["author_family"] = json!(af);
     }
@@ -1579,7 +800,6 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             return Err(fail("review_head_differs", "head", p["headRefOid"].clone()));
         }
         if !names_unit(r)
-            && r.get("author_family").is_none_or(|v| v != "dependabot")
             && p["isCrossRepository"].as_bool() == Some(false)
             && let Some(head_branch) = p["headRefName"].as_str().filter(|b| !b.is_empty())
             && let Some((unit_id, intent_id)) =
@@ -1614,13 +834,13 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         if f["status"] != "running" {
             return Err(fail("review_already_closed", "review", review.clone()));
         }
-        let mut answer = json!({"status":"started","outcome":"already_applied","review":review,"prompt_sha256":prompt_sha256});
-        add_dependency_changes(&mut answer, &dependency_changes);
-        return Ok(answer);
+        return Ok(
+            json!({"status":"started","outcome":"already_applied","review":review,"prompt_sha256":prompt_sha256}),
+        );
     }
-    let mut answer = json!({"status":"started","outcome":"applied","review":edits[0]["id"],"prompt_sha256":prompt_sha256});
-    add_dependency_changes(&mut answer, &dependency_changes);
-    Ok(answer)
+    Ok(
+        json!({"status":"started","outcome":"applied","review":edits[0]["id"],"prompt_sha256":prompt_sha256}),
+    )
 }
 /// A repair report names a finding: some line after the second holds `<path>:<line>`, a path
 /// token with a slash or a dot extension, a colon and digits (`specs/ap/review.md` R8).
@@ -1987,19 +1207,8 @@ pub fn execute(s: &mut impl System, verb: &str, r: &Value) -> Result<(Value, u8)
     };
     Ok((value, 0))
 }
-/// The exit status of a refusal of `code` when it is not the host's 3: 10 for `author_not_dependabot`
-/// (`specs/ap/review.md` R9).
-fn refusal_exit(code: &str) -> Option<u8> {
-    (code == "author_not_dependabot").then_some(10)
-}
-/// The host's `json_cli` (the answer or the refusal is printed as for every command), with the exit status of
-/// `refusal_exit` for the refusals that have one.
 pub fn cli(args: &[OsString]) -> ExitCode {
-    let status = std::cell::Cell::new(None);
-    let exit = json_cli(args, |host, verb, r| {
-        execute(host, verb, r).inspect_err(|e| status.set(refusal_exit(e.code)))
-    });
-    status.get().map_or(exit, ExitCode::from)
+    json_cli(args, execute)
 }
 
 #[cfg(test)]

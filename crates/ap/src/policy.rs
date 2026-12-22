@@ -14,7 +14,7 @@ use std::{
 };
 
 /// The readers, in the order the check runs them (R12).
-const READERS: [&str; 15] = [
+const READERS: [&str; 14] = [
     "models",
     "quota",
     "units",
@@ -22,7 +22,6 @@ const READERS: [&str; 15] = [
     "repositories",
     "work",
     "check",
-    "client",
     "routing",
     "quota_routing",
     "measure",
@@ -599,6 +598,19 @@ pub fn scheduling(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
     pairs(policy, "scheduling.lead_preference", l, &LEAD_CLIS).map(Some)
 }
 
+/// Whether `ap deliver` may install the release that a train's run built (`specs/ap/deliver.md` R87): the
+/// optional top-level member `deliver` with the one member `train_release`, a boolean. Absent: no.
+pub fn train_release(policy: &Value) -> Result<bool, Failure> {
+    let Some(o) = member_object(policy, "deliver", &["train_release"])? else {
+        return Ok(false);
+    };
+    match o.get("train_release") {
+        None => Ok(false),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("deliver.train_release is not a boolean".to_owned())),
+    }
+}
 /// The path of the host's policy file in this repository (R27, R28; `specs/ap/unit-run.md` R60).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
@@ -1014,7 +1026,6 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
     }
     at("work", work::work(&value).map(drop))?;
     at("check", crate::check::hosts(&value).map(drop))?;
-    at("client", crate::client::config(&value).map(drop))?;
     at("routing", reviewable(&value))?;
     at(
         "quota_routing",
@@ -1025,6 +1036,7 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
         crate::measure::policy_domain_clis(&value).map(drop),
     )?;
     at("merge", merge(&value).map(drop))?;
+    at("merge", train_release(&value).map(drop))?;
     at("roles", roles(&value).map(drop))?;
     at(
         "ontology",

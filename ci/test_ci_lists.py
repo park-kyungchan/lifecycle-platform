@@ -1,5 +1,7 @@
-"""Tests of ci/test-shards.json, ci/job-inputs.json, .github/workflows/rust.yml matrix shards/R3/R4, and ./check test --shard."""
+"""Tests of ci/test-shards.json, ci/job-inputs.json, the workflows rust.yml and cache.yml, and ./check test --shard."""
 import ast
+import fnmatch
+import hashlib
 import json
 import os
 import posixpath
@@ -15,6 +17,7 @@ REPO = Path(__file__).resolve().parent.parent
 SHARDS_FILE = REPO / "ci" / "test-shards.json"
 JOB_INPUTS_FILE = REPO / "ci" / "job-inputs.json"
 WORKFLOW = REPO / ".github" / "workflows" / "rust.yml"
+CACHE_WORKFLOW = REPO / ".github" / "workflows" / "cache.yml"
 AP_TESTS_DIR = REPO / "crates" / "ap" / "tests"
 CHECK_SCRIPT = REPO / "check"
 
@@ -59,8 +62,8 @@ def gha_format(template, *args):
 def gha_eval(expr, ctx):
     """Evaluate the small subset of GitHub Actions expressions the workflow uses (no PyYAML, no network).
 
-    Supports `&&`, `||`, `==`, `!=`, parentheses, quoted strings, `true`/`false`/`null`, `always()`, `format()`
-    and dotted contexts looked up in `ctx` (a missing one is null).
+    Supports `&&`, `||`, `==`, `!=`, parentheses, quoted strings, `true`/`false`/`null`, `always()`, `format()`,
+    `startsWith()` and dotted contexts looked up in `ctx` (a missing one is null).
     """
     expr = expr.strip()
     if expr.startswith("${{") and expr.endswith("}}"):
@@ -69,7 +72,7 @@ def gha_eval(expr, ctx):
     for i in range(0, len(parts), 2):
         s = parts[i]
         s = s.replace("||", " or ").replace("&&", " and ")
-        s = s.replace("always()", "True").replace("format(", "_format(")
+        s = s.replace("always()", "True").replace("format(", "_format(").replace("startsWith(", "_starts(")
         s = re.sub(r"\btrue\b", "True", s)
         s = re.sub(r"\bfalse\b", "False", s)
         s = re.sub(r"\bnull\b", "_NULL", s)
@@ -79,7 +82,7 @@ def gha_eval(expr, ctx):
     return eval(
         "".join(parts),
         {"__builtins__": {}},
-        {"_format": gha_format, "_NULL": null, "_ctx": lambda key: ctx.get(key, null)},
+        {"_format": gha_format, "_starts": str.startswith, "_NULL": null, "_ctx": lambda key: ctx.get(key, null)},
     )
 
 
@@ -249,7 +252,7 @@ class CiShardListsTest(unittest.TestCase):
         self.assertIn("shared-key: test-${{ matrix.shard }}", test_job)
         self.assertIn("run: ./check test --shard ${{ matrix.shard }}", test_job)
         rust_job = "\n".join(jobs["rust"])
-        self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg]", rust_job)
+        self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg, release]", rust_job)
         self.assertIn("TEST_RESULT: ${{ needs.test.result }}", rust_job)
         self.assertIn('expect test "$TEST_RESULT" "$rust_result"', rust_job)
         self.assertIn("PYTHON_PG_RESULT: ${{ needs.python-pg.result }}", rust_job)
@@ -330,8 +333,6 @@ class CheckShardDispatchTest(unittest.TestCase):
             (repo / d).mkdir(parents=True)
         shutil.copy2(CHECK_SCRIPT, repo / "check")
         shutil.copy2(SHARDS_FILE, repo / "ci" / "test-shards.json")
-        shutil.copy2(REPO / "ci" / "quarantine.py", repo / "ci" / "quarantine.py")
-        (repo / "ci" / "quarantine.json").write_text("[]\n", encoding="utf-8")
 
         (repo / "ci" / "engine.sh").write_text(
             "#!/bin/sh\n"
@@ -842,7 +843,7 @@ class NoTestInputsTest(unittest.TestCase):
         self.assertEqual(cfg["no_test_exclude"], ["specs/ap/roles.md", "specs/evals/questions.md"])
 
         for yes in [
-            "docs/designs/cicd-merge-lifecycle.md",
+            "docs/designs/drive-ultra-consolidation.md",
             "docs/a.md",
             "content/AGENTS.md",
             "content/README.md",
@@ -964,7 +965,7 @@ class NoTestInputsTest(unittest.TestCase):
 
 
 class WorkflowDraftAndScopeTest(unittest.TestCase):
-    """Tests of .github/workflows/rust.yml against R3 (no_test scope) and R4 (drafts)."""
+    """Tests of .github/workflows/rust.yml against R3 (the scope rule), R4 (drafts), R5 (the aggregate) and R6 (the train)."""
 
     def setUp(self):
         self.text = WORKFLOW.read_text(encoding="utf-8")
@@ -977,7 +978,7 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
         self.assertIn("run: ./check python\n", python_job + "\n")
 
         lint_job = "\n".join(self.jobs["lint"])
-        self.assertIn("if: needs.scope.outputs.run_rust == 'false'\n        run: ./check content", lint_job)
+        self.assertIn("if: needs.scope.outputs.run_rust == 'false'\n        run: ./check content --jobs 4\n", lint_job)
         self.assertIn("if: needs.scope.outputs.run_rust == 'true'\n        run: ./check lint", lint_job)
         self.assertEqual(self.text.count("ci/job-inputs.json"), 1)
 
@@ -999,164 +1000,145 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
         self.assertIn("run: ./check python-pg --ci-ephemeral-pg", pg_job)
         self.assertIn("Provision disposable PG17 sentinel", pg_job)
         rust_job = "\n".join(self.jobs["rust"])
-        self.assertIn('expect python-pg "$PYTHON_PG_RESULT" skipped', rust_job)
         self.assertIn('expect python-pg "$PYTHON_PG_RESULT" "$rust_result"', rust_job)
 
     # spec: specs/ap/ci.md#R3
-    def test_test_scope_step_skips_only_no_test_paths_with_valid_base(self):
+    # spec: specs/ap/ci.md#R6
+    def test_every_event_compares_the_checked_out_commit_with_its_first_parent(self):
         script = extract_test_scope_script(self.text)
         with tempfile.TemporaryDirectory(prefix="r3-scope-test.") as td:
             root = Path(td)
-            repo = root / "repo"
+            repo, bin_dir = root / "repo", root / "bin"
             repo.mkdir()
+            bin_dir.mkdir()
+            # The rule needs no call of the hosting service: it would fail here.
+            (bin_dir / "gh").write_text("#!/bin/sh\necho 'gh was called' >&2\nexit 1\n", encoding="utf-8")
+            (bin_dir / "gh").chmod(0o755)
             git_env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
                 "HOME": str(root),
                 "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": "/dev/null",
             }
 
-            def git(*args):
+            def git(*args, cwd=repo):
                 return subprocess.run(
-                    ["git", *args], cwd=repo, env=git_env, check=True, capture_output=True, text=True
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@e", *args],
+                    cwd=cwd, env=git_env, check=True, capture_output=True, text=True,
                 ).stdout.strip()
 
-            def commit(rel, body="x\n", msg="commit"):
-                p = repo / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(body, encoding="utf-8")
-                git("add", rel)
-                git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", msg)
-                return git("rev-parse", "HEAD")
+            def change(parent, *paths):
+                """A merge commit on `parent` that brings a branch changing `paths`, as a pull request or a train has it."""
+                git("checkout", "-q", "--detach", parent)
+                for rel in paths:
+                    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                    (repo / rel).write_text(f"{rel} {parent}\n", encoding="utf-8")
+                    git("add", rel)
+                    git("commit", "-qm", rel)
+                head = git("rev-parse", "HEAD")
+                return git("commit-tree", f"{head}^{{tree}}", "-p", parent, "-p", head, "-m", "merge")
+
+            def scope(event, checked_out, ref="refs/heads/train/m", trunk=None):
+                """The step on a checkout of depth 2 of one commit, as actions/checkout makes it."""
+                shutil.rmtree(root / "co", ignore_errors=True)
+                (root / "co").mkdir()
+                git("init", "-q", cwd=root / "co")
+                git("remote", "add", "origin", f"file://{repo}", cwd=root / "co")
+                git("update-ref", "refs/heads/main", trunk or tip)
+                git("fetch", "-q", "--depth=2", f"file://{repo}", checked_out, cwd=root / "co")
+                git("checkout", "-q", "--detach", "FETCH_HEAD", cwd=root / "co")
+                out = root / "gh.out"
+                out.unlink(missing_ok=True)
+                env = dict(git_env, GITHUB_EVENT_NAME=event, GITHUB_REF=ref, GITHUB_OUTPUT=str(out))
+                r = subprocess.run(["bash", "-c", script], cwd=root / "co", env=env, capture_output=True, text=True)
+                self.assertEqual((r.returncode, "gh was called" in r.stderr), (0, False), (r.stdout, r.stderr))
+                self.assertEqual(r.stdout, out.read_text(encoding="utf-8"))
+                return dict(line.split("=", 1) for line in r.stdout.splitlines())
+
+            def answer(run_rust, engine_changed, base):
+                return {"run_rust": run_rust, "engine_changed": engine_changed, "base_sha": base}
 
             git("init", "-q", "-b", "main")
-            (repo / "ci").mkdir(parents=True)
+            git("config", "uploadpack.allowAnySHA1InWant", "true")
+            (repo / "ci").mkdir()
             shutil.copy2(JOB_INPUTS_FILE, repo / "ci" / "job-inputs.json")
-            git("add", "ci/job-inputs.json")
-            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "init")
-            base = git("rev-parse", "HEAD")
+            (repo / "crates").mkdir()
+            (repo / "crates" / "moved.rs").write_text("pub fn moved_helper() -> usize { 42 }\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "init")
+            # The trunk moved by an engine change before each change below: only the first parent is compared.
+            tip = change(git("rev-parse", "HEAD"), "engine/earlier.rs")
+            git("checkout", "-q", "--detach", tip)
 
-            def run_scope(base_sha, head_sha, event="push", ref="refs/heads/main"):
-                gh_out = root / "gh.out"
-                gh_out.unlink(missing_ok=True)
-                env = dict(
-                    git_env,
-                    BASE_SHA=base_sha,
-                    HEAD_SHA=head_sha,
-                    GITHUB_EVENT_NAME=event,
-                    GITHUB_REF=ref,
-                    GITHUB_OUTPUT=str(gh_out),
-                )
-                r = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-                return r.stdout, gh_out.read_text(encoding="utf-8")
+            light, plain, engine = ("false", "false"), ("true", "false"), ("true", "true")
+            cases = [
+                (("docs/note.md",), light),
+                (("content/AGENTS.md",), light),
+                (("specs/ap/ci.md", "docs/note.md", "README.md"), light),
+                (("specs/ap/roles.md",), plain),
+                (("specs/evals/questions.md",), plain),
+                (("crates/ap/README.md",), plain),
+                (("deploy/README.md",), plain),
+                (("docs/note.md", "crates/ap/src/lib.rs"), plain),
+                (("ontology/work.schema.json",), plain),
+                (("engineering/x.rs",), plain),
+                (("engine/src/lib.rs",), engine),
+                (("docs/note.md", "engine/src/lib.rs"), engine),
+            ]
+            for paths, flags in cases:
+                commit = change(tip, *paths)
+                # A pull request's run and a push (a train's candidate, or the trunk's cache run) follow the same rule.
+                for event in ("pull_request", "push"):
+                    with self.subTest(event=event, paths=paths):
+                        self.assertEqual(scope(event, commit), answer(*flags, tip))
 
-            c_doc = commit("docs/note.md", "doc\n")
-            c_content = commit("content/AGENTS.md", "agent\n")
-            c_spec = commit("specs/ap/ci.md", "spec\n")
-            c_root_readme = commit("README.md", "readme\n")
-            for label, b_sha, h_sha in [
-                ("docs", base, c_doc),
-                ("content", c_doc, c_content),
-                ("specs", c_content, c_spec),
-                ("root_readme", c_spec, c_root_readme),
-            ]:
-                with self.subTest(skip=label):
-                    out, gh = run_scope(b_sha, h_sha)
-                    self.assertEqual(out.strip(), "skipped test: every changed path is in the no-test set")
-                    self.assertIn("run_rust=false", gh)
-                    self.assertIn("engine_changed=false", gh)
+            # A rename counts with both paths, so a file moved into docs/ is a change outside it.
+            git("checkout", "-q", "--detach", tip)
+            (repo / "docs").mkdir(exist_ok=True)
+            git("mv", "crates/moved.rs", "docs/moved.rs")
+            git("commit", "-qm", "move")
+            moved = git("rev-parse", "HEAD")
+            moved = git("commit-tree", f"{moved}^{{tree}}", "-p", tip, "-p", moved, "-m", "merge")
+            self.assertEqual(scope("push", moved), answer("true", "false", tip))
 
-            # Paths outside no_test or explicitly excluded must run test.
-            for label, rel in [
-                ("roles_spec", "specs/ap/roles.md"),
-                ("questions_spec", "specs/evals/questions.md"),
-                ("ap_readme", "crates/ap/README.md"),
-                ("deploy_readme", "deploy/README.md"),
-                ("evals_readme", "evals/README.md"),
-                ("rust_src", "crates/ap/src/lib.rs"),
-            ]:
-                with self.subTest(run=label):
-                    c_next = commit(rel, f"{label}\n")
-                    out, gh = run_scope(c_root_readme, c_next)
-                    self.assertEqual(out, "")
-                    self.assertIn("run_rust=true", gh)
-                    self.assertIn("engine_changed=false", gh)
-                    c_root_readme = c_next
+            # A pushed commit of another form than a merge on the trunk's tip could hide what its first parent brought,
+            # so it runs every job and its gates compare with the trunk.
+            hidden = change(tip, "engine/src/lib.rs")
+            stacked = change(hidden, "docs/note.md")
+            git("checkout", "-q", "--detach", hidden)
+            (repo / "docs").mkdir(exist_ok=True)
+            (repo / "docs" / "late.md").write_text("late\n", encoding="utf-8")
+            git("add", "docs/late.md")
+            git("commit", "-qm", "linear")
+            linear = git("rev-parse", "HEAD")
+            back = git("commit-tree", f"{stacked}^{{tree}}", "-p", hidden, "-p", tip, "-m", "back-merge")
+            three = git("commit-tree", f"{moved}^{{tree}}", "-p", tip, "-p", moved, "-p", hidden, "-m", "octopus")
+            for name, commit in (("stacked", stacked), ("linear", linear), ("back-merge", back), ("three parents", three)):
+                with self.subTest(form=name):
+                    self.assertEqual(scope("push", commit), answer("true", "true", tip))
+            note = change(tip, "docs/note.md")
+            with self.subTest(form="the trunk moved"):
+                self.assertEqual(scope("push", note, trunk=hidden), answer("true", "true", hidden))
+            # The trunk's own run fills the caches, whatever its last commit shows.
+            with self.subTest(form="cache run"):
+                self.assertEqual(scope("push", note, ref="refs/heads/main", trunk=note), answer("true", "true", tip))
 
-            # Moving a file from outside no_test into no_test deletes an outside path and must run test.
-            c_before_mv = commit("crates/ap/src/moved.rs", "pub fn moved_helper() -> usize { 42 }\n")
-            git("mv", "crates/ap/src/moved.rs", "docs/moved.rs")
-            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "move crates to docs")
-            c_after_mv = git("rev-parse", "HEAD")
-            out, gh = run_scope(c_before_mv, c_after_mv)
-            self.assertEqual(out, "")
-            self.assertIn("run_rust=true", gh)
+            # Only the schedule and the manual run are full whatever changed.
+            docs = change(tip, "docs/note.md")
+            for event in ("schedule", "workflow_dispatch"):
+                with self.subTest(event=event):
+                    self.assertEqual(scope(event, docs), answer("true", "true", ""))
 
-            # Schedule, empty base, and bad head run full lanes without failing.
-            for label, args in [
-                ("schedule", (base, c_doc, "schedule", "refs/heads/main")),
-                ("empty_base", ("", c_doc, "push", "refs/heads/main")),
-                ("bad_head", (base, "2" * 40, "push", "refs/heads/main")),
-            ]:
-                with self.subTest(run=label):
-                    out, gh = run_scope(*args)
-                    self.assertEqual(out, "")
-                    self.assertIn("run_rust=true", gh)
-                    self.assertIn("engine_changed=true", gh)
-
-            # R3-MF-2: unreadable zero/missing push BASE_SHA fails closed (exit 1) using deterministic failing gh stub.
-            fail_bin = root / "fail_bin"
-            fail_bin.mkdir()
-            fail_gh = fail_bin / "gh"
-            fail_gh.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-            fail_gh.chmod(0o755)
-            for label, b_sha in (("zero_base", "0" * 40), ("missing_base", "1" * 40)):
-                with self.subTest(fail_closed=label):
-                    gh_out = root / "gh.out"
-                    env = dict(
-                        git_env,
-                        PATH=f"{fail_bin}:{git_env['PATH']}",
-                        BASE_SHA=b_sha,
-                        HEAD_SHA=c_doc,
-                        GITHUB_EVENT_NAME="push",
-                        GITHUB_REF="refs/heads/main",
-                        GITHUB_REPOSITORY="o/r",
-                        GITHUB_OUTPUT=str(gh_out),
-                    )
-                    r = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
-                    self.assertEqual(r.returncode, 1, (r.stdout, r.stderr))
-                    self.assertIn("base_sha_unreadable@", r.stderr)
-
-            c_engine = commit("engine/src/lib.rs", "engine change")
-            _, gh = run_scope(c_after_mv, c_engine)
-            self.assertIn("run_rust=true", gh)
-            self.assertIn("engine_changed=true", gh)
-
-            # Unified push BASE_SHA (R3-MF-2): brand-new train/** branch with before=0 resolves main tip via gh api and forces full lanes.
-            fake_bin = root / "bin"
-            fake_bin.mkdir()
-            fake_gh = fake_bin / "gh"
-            fake_gh.write_text(f'#!/bin/sh\necho "{base}"\n', encoding="utf-8")
-            fake_gh.chmod(0o755)
-            prev_path = git_env["PATH"]
-            git_env["PATH"] = f"{fake_bin}:{prev_path}"
-            git_env["GITHUB_REPOSITORY"] = "o/r"
-            try:
-                c_train_skip = commit("content/new.md", "train skip\n")
-                out, gh = run_scope("0" * 40, c_train_skip, event="push", ref="refs/heads/train/m1")
-                self.assertEqual(out, "")
-                self.assertIn("run_rust=true", gh)
-                self.assertIn("engine_changed=true", gh)
-                self.assertIn(f"base_sha={base}", gh)
-
-                c_train_run = commit("crates/ap/src/main.rs", "fn main() {}\n")
-                out, gh = run_scope("0" * 40, c_train_run, event="push", ref="refs/heads/train/m1")
-                self.assertEqual(out, "")
-                self.assertIn("run_rust=true", gh)
-                self.assertIn("engine_changed=true", gh)
-            finally:
-                git_env["PATH"] = prev_path
+            # A comparison that is empty, impossible or unread runs every job.
+            empty = git("commit-tree", f"{tip}^{{tree}}", "-p", tip, "-m", "empty")
+            root_commit = git("commit-tree", f"{docs}^{{tree}}", "-m", "root")
+            self.assertEqual(scope("pull_request", empty), answer("true", "true", tip))
+            self.assertEqual(scope("pull_request", root_commit), answer("true", "true", ""))
+            git("checkout", "-q", "--detach", tip)
+            (repo / "ci" / "job-inputs.json").write_text("{", encoding="utf-8")
+            git("commit", "-qam", "broken")
+            broken = git("rev-parse", "HEAD")
+            self.assertEqual(scope("push", change(broken, "docs/note.md"), trunk=broken), answer("true", "true", broken))
 
     # spec: specs/ap/ci.md#R4
     def test_r4_every_pushed_head_gets_one_run_whether_or_not_its_pull_request_is_a_draft(self):
@@ -1166,15 +1148,47 @@ class WorkflowDraftAndScopeTest(unittest.TestCase):
         self.assertFalse(any(line.startswith("    if: ") for line in self.jobs["scope"]))
         self.assertEqual(job_if(self.jobs["rust"]), "always()")
         for name, lines in self.jobs.items():
-            if name in ("scope", "rust"):
+            if name in ("scope", "rust", "release"):
                 continue
             with self.subTest(job=name):
                 self.assertTrue(any("needs:" in line and "scope" in line for line in lines))
-                self.assertTrue(any("if:" in line and "needs.scope.outputs.skip == 'false'" in line for line in lines))
+                self.assertRegex(job_if(lines), r"needs\.scope\.outputs\.(run_rust|engine_changed) == 'true'|always\(\)")
+
+    # spec: specs/ap/ci.md#R5
+    def test_r5_aggregate_requires_exact_scope_results(self):
+        rust = self.jobs["rust"]
+        self.assertIn("    name: rust", rust)
+        self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg, release]", rust)
+        self.assertEqual([s[0] for s in job_steps(rust)], ["      - name: Require the results decided by scope"])
+        self.assertIn("          COMMIT: ${{ needs.scope.outputs.commit }}", rust)
+        script = step_script(rust, "Require the results decided by scope")
+        jobs = ("SCOPE", "ENGINE_TREE", "PYTHON", "PYTHON_PG", "LINT", "TEST", "ENGINE", "ENGINE_PG", "RELEASE")
+        light = ("success", "skipped", "skipped", "skipped", "success", "skipped", "skipped", "skipped")
+        plain = ("success", "success", "success", "success", "success", "success", "skipped", "skipped")
+        full = ("success",) * 8
+        scenarios = [
+            (*flags, train, (*results, release))
+            for train, release in (("false", "skipped"), ("true", "success"))
+            for flags, results in ((("false", "false"), light), (("true", "false"), plain), (("true", "true"), full))
+        ]
+        for run_rust, engine_changed, train, results in scenarios:
+            env = dict(os.environ, RUN_RUST=run_rust, ENGINE_CHANGED=engine_changed, TRAIN=train, COMMIT="3" * 40)
+            env.update({job + "_RESULT": result for job, result in zip(jobs, results)})
+
+            def run(overrides):
+                return subprocess.run(["bash", "-c", script], env=dict(env, **overrides), capture_output=True, text=True)
+
+            self.assertEqual(run({}).returncode, 0)
+            for job, expected in zip(jobs, results):
+                for wrong in {"success", "skipped", "failure", "cancelled", ""} - {expected}:
+                    with self.subTest(run_rust=run_rust, engine_changed=engine_changed, train=train, job=job, result=wrong):
+                        self.assertNotEqual(run({job + "_RESULT": wrong}).returncode, 0)
+            for missing in ({"RUN_RUST": ""}, {"ENGINE_CHANGED": ""}, {"TRAIN": ""}, {"COMMIT": ""}, {"COMMIT": "3" * 39}, {"COMMIT": "G" * 40}):
+                self.assertNotEqual(run(missing).returncode, 0, missing)
 
 
 class WorkflowRunTest(unittest.TestCase):
-    """What starts a run, the commit it pins, its base and its group (specs/ap/ci.md R4, R10, R11)."""
+    """What starts a run, the commit it pins, its base and its group (specs/ap/ci.md R1, R4, R10, R11)."""
 
     def setUp(self):
         self.text = WORKFLOW.read_text(encoding="utf-8")
@@ -1198,8 +1212,38 @@ class WorkflowRunTest(unittest.TestCase):
         self.assertEqual(
             [line.strip() for line in self.top("on") if not line.strip().startswith("#")],
             ["pull_request:", "types: [opened, synchronize, reopened]", "workflow_dispatch:",
-             "push:", "branches: [main, 'train/**']", "schedule:", "- cron: '0 3 * * 1'"],
+             "push:", "branches: ['train/**']", "workflow_call:", "schedule:", "- cron: '0 3 * * 1'"],
         )
+
+    # spec: specs/ap/ci.md#R1
+    def test_the_trunk_runs_only_when_an_input_of_the_cache_keys_landed(self):
+        cache = CACHE_WORKFLOW.read_text(encoding="utf-8")
+        trigger = cache[cache.index("\non:\n") + 1:cache.index("permissions:\n")]
+        paths = [line.strip()[2:].strip("'") for line in trigger.splitlines() if line.startswith("      - ")]
+        self.assertEqual(
+            trigger,
+            "on:\n  push:\n    branches: [main]\n    paths:\n"
+            + "".join(f"      - '{p}'\n" if "*" in p else f"      - {p}\n" for p in paths),
+        )
+        self.assertEqual(
+            paths,
+            ["Cargo.lock", "rust-toolchain.toml", "**/Cargo.toml", ".cargo/**", "engine/**", ".github/workflows/rust.yml"],
+        )
+        # The files the Rust cache's key is made of: none is outside the list.
+        tracked = subprocess.run(["git", "ls-files"], cwd=REPO, check=True, capture_output=True, text=True).stdout.split("\n")
+        key_files = [
+            p for p in tracked
+            if posixpath.basename(p) in ("Cargo.lock", "Cargo.toml", "rust-toolchain", "rust-toolchain.toml")
+            or posixpath.basename(posixpath.dirname(p)) == ".cargo"
+        ]
+        self.assertIn("crates/ap/Cargo.toml", key_files)
+        for p in key_files:
+            self.assertTrue(any(fnmatch.fnmatchcase(p, pat.replace("**/", "*")) for pat in paths), p)
+        # It is the same workflow, called with the same rights; a called run may not have more than its caller.
+        self.assertEqual(cache[cache.index("\njobs:\n"):], "\njobs:\n  cache:\n    uses: ./.github/workflows/rust.yml\n")
+        self.assertIn("permissions:\n" + "\n".join(line for line in self.top("permissions")) + "\nconcurrency:\n", cache)
+        # Only the trunk's runs save the Rust caches that every other branch reads.
+        self.assertEqual(self.text.count("save-if: ${{ github.ref == 'refs/heads/main' }}"), self.text.count("Swatinem/rust-cache@"))
 
     # spec: specs/ap/ci.md#R10
     def test_scope_checks_out_the_commit_of_the_event_and_every_later_job_the_commit_scope_pinned(self):
@@ -1227,16 +1271,15 @@ class WorkflowRunTest(unittest.TestCase):
                         ctx = dict(ctx_for(event, draft=False), **{"needs.scope.outputs.commit": pin})
                         self.assertEqual(gha_eval(ref, ctx), pin, event)
                     self.assertEqual(steps[i + 1][0], "      - name: Verify the pinned commit")
-        self.assertEqual(checkouts, 8)
+        self.assertEqual(checkouts, 9)
 
     # spec: specs/ap/ci.md#R10
     def test_scope_outputs_the_commit_it_checked_out_for_every_event_and_later_jobs_fail_on_another(self):
         scope = self.jobs["scope"]
         self.assertIn("      commit: ${{ steps.pin.outputs.commit }}", scope)
         names = [s[0] for s in job_steps(scope)]
-        # pinned after the conflict check of a pull request, before any skip
+        # pinned after the conflict check of a pull request
         self.assertLess(names.index("      - name: Check whether the pull request has conflicts"), names.index("      - name: Pin the checked-out commit"))
-        self.assertLess(names.index("      - name: Pin the checked-out commit"), names.index("      - name: Skip when the tree already passed rust"))
         pin_step = next(s for s in job_steps(scope) if "        id: pin" in s)
         self.assertFalse(any(ln.strip().startswith("if:") for ln in pin_step))  # every event
         pin_script = step_script(scope, "Pin the checked-out commit")
@@ -1274,7 +1317,7 @@ class WorkflowRunTest(unittest.TestCase):
                     r = run_verify(bad)
                     self.assertNotEqual(r.returncode, 0)
                     self.assertIn("commit_differs", r.stderr)
-        for name in ("engine-tree", "python", "python-pg", "lint", "test", "engine", "engine-pg"):
+        for name in ("engine-tree", "python", "python-pg", "lint", "test", "engine", "engine-pg", "release"):
             self.assertEqual(step_script(self.jobs[name], "Verify the pinned commit"), verify, name)
 
     # spec: specs/ap/ci.md#R10
@@ -1289,136 +1332,101 @@ class WorkflowRunTest(unittest.TestCase):
         for event, expected in (("pull_request", True), ("workflow_dispatch", False), ("push", False), ("schedule", False)):
             self.assertEqual(gha_eval(cancel, ctx_for(event, draft=False)), expected, event)
 
-    # spec: specs/ap/ci.md#R11
-    def test_no_skip_applies_to_a_pull_request_a_dispatched_run_or_a_train_candidate(self):
-        # the skip of a head that passed (design row C2) is not part of this workflow
-        for needle in ("::notice", "::warning", "tested-tree", "tested_tree", "TESTED_TREE", "PR_HEAD_SHA"):
-            self.assertNotIn(needle, self.text)
-        # Wave 15 allows GITHUB_STEP_SUMMARY strictly inside the non-blocking `scope_shadow` step.
-        without_shadow = self.text.split("      - name: Shadow scope resolution (non-blocking)")[0] + (
-            self.text.split("      - name: The engine of this tree")[1]
-            if "      - name: The engine of this tree" in self.text
-            else ""
-        )
-        self.assertNotIn("GITHUB_STEP_SUMMARY", without_shadow)
-        scope = "\n".join(self.jobs["scope"])
-        self.assertEqual(scope.count("ci/tree-checked.sh"), 1)
-        self.assertIn("          if [[ \"$GITHUB_EVENT_NAME\" == push && \"$GITHUB_REF\" == refs/heads/main ]]; then\n            result=$(bash ci/tree-checked.sh)\n", scope)
-        self.assertEqual(self.text.count("tree-checked.sh"), 1)
+    # spec: specs/ap/ci.md#R1
+    # spec: specs/ap/ci.md#R3
+    def test_no_run_skips_by_an_earlier_check_and_no_base_is_read_from_the_event(self):
         self.assertEqual(
-            [ln.strip() for ln in self.jobs["scope"] if ln.strip() == "outputs:" or (ln.startswith("      ") and not ln.startswith("       ") and ": ${{ steps." in ln)],
-            ["outputs:", "commit: ${{ steps.pin.outputs.commit }}", "skip: ${{ steps.tree-checked.outputs.skip }}",
+            [ln.strip() for ln in self.jobs["scope"] if ln.startswith("      ") and not ln.startswith("       ") and ": ${{ steps." in ln],
+            ["commit: ${{ steps.pin.outputs.commit }}",
              "run_rust: ${{ steps.scope.outputs.run_rust }}", "engine_changed: ${{ steps.scope.outputs.engine_changed }}",
              "base_sha: ${{ steps.scope.outputs.base_sha }}",
              "tree: ${{ steps.rule.outputs.tree }}"],
         )
+        for needle in ("github.event.before", ".base.sha", "check-runs", "GITHUB_STEP_SUMMARY", "outputs.skip"):
+            self.assertNotIn(needle, self.text)
+        self.assertEqual(self.text.count("gh api"), 1)  # the conflict check of a pull request
+        self.assertEqual(self.text.count("git fetch"), 1)  # the base of the job python, when its checkout lacks it
 
-    # spec: specs/ap/ci.md#R10
-    def test_the_aggregate_is_one_step_and_fails_without_the_commit_scope_pinned_on_a_run_that_did_not_skip(self):
-        steps = job_steps(self.jobs["rust"])
-        self.assertEqual([s[0] for s in steps], ["      - name: Require the results decided by scope"])
-        require = "\n".join(steps[0])
-        self.assertIn("COMMIT: ${{ needs.scope.outputs.commit }}", require)
-        self.assertIn('[[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || exit 1', require)
+    # spec: specs/ap/ci.md#R17
+    def test_only_a_train_builds_a_release_and_from_no_cache(self):
+        release = self.jobs["release"]
+        train = "refs/heads/train/act-rq-1"
+        aggregate = next(ln for ln in self.jobs["rust"] if ln.startswith("          TRAIN: ")).split(": ", 1)[1]
+        for event, ref, expected in (
+            ("push", train, True),
+            ("push", "refs/heads/main", False),  # cache.yml calls this workflow there
+            ("push", "refs/heads/not/train/x", False),
+            ("pull_request", train, False),
+            ("workflow_dispatch", train, False),
+            ("schedule", "refs/heads/main", False),
+        ):
+            for expression in (job_if(release), aggregate):
+                self.assertIs(gha_eval(expression, ctx_for(event, ref=ref)), expected, (event, ref))
+        text = "\n".join(release)
+        self.assertNotIn("cache", text.replace("no cache", "").lower())
+        self.assertIn("    runs-on: ubuntu-24.04", release)
+        uses = [ln.split("uses: ")[1].split("@")[0] for ln in release if "uses: " in ln]
+        self.assertEqual(uses, ["actions/checkout", "actions/upload-artifact"])
+        self.assertIn("          compression-level: 0", release)
+        self.assertIn("          name: release", release)
 
-    # spec: specs/ap/ci.md#R10
-    def test_the_base_is_not_an_api_read_and_the_manual_run_has_none(self):
-        self.assertNotIn("--jq .base.sha", self.text)
-        self.assertNotIn("steps.base", self.text)
-        self.assertEqual(self.text.count("gh api"), 2)  # pull request conflict, push main tip
-        base_env = next(ln for ln in self.jobs["scope"] if ln.strip().startswith("BASE_SHA: ")).strip()[len("BASE_SHA: "):]
-        pr_ctx = dict(ctx_for("pull_request", draft=False), **{"github.event.pull_request.base.sha": "1" * 40})
-        self.assertEqual(gha_eval(base_env, pr_ctx), "1" * 40)
-        self.assertEqual(gha_eval(base_env, dict(ctx_for("push"), **{"github.event.before": "2" * 40})), "2" * 40)
-        self.assertEqual(gha_eval(base_env, ctx_for("workflow_dispatch")), "")
-
-    # spec: specs/ap/ci.md#R10
-    def test_scope_of_a_pull_request_compares_the_first_parent_with_the_merge_commit_and_runs_all_when_unsure(self):
-        script = extract_test_scope_script(self.text)
-        with tempfile.TemporaryDirectory(prefix="dispatch-scope.") as td:
+    # spec: specs/ap/ci.md#R17
+    def test_the_release_holds_the_binaries_of_the_commit_and_a_manifest_that_names_them(self):
+        script = step_script(self.jobs["release"], "Build the release")
+        with tempfile.TemporaryDirectory(prefix="release.") as td:
             root = Path(td)
-            repo = root / "repo"
-            repo.mkdir()
-            git_env = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "HOME": str(root),
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": "/dev/null",
+            repo, bin_dir, temp = root / "repo", root / "bin", root / "temp"
+            for d in (repo / "engine", bin_dir, temp):
+                d.mkdir(parents=True)
+            # A build writes a program that names what the step told it; the build of ap needs the engine before it.
+            (bin_dir / "cargo").write_text(
+                "#!/bin/sh\nset -eu\necho \"$(basename \"$PWD\"): $*\" >> \"$LOG\"\nmkdir -p \"$CARGO_TARGET_DIR/release\"\n"
+                "for name; do :; done\nid=${ONT_TREE_ID:-}\n"
+                'if [ "$name" = ap ]; then "$ONT_BIN" --version > /dev/null; id=${WRONG:-$(git rev-parse HEAD)}; fi\n'
+                'printf \'#!/bin/sh\\necho "%s 0.1.0 %s"\\n\' "$name" "$id" > "$CARGO_TARGET_DIR/release/$name"\n'
+                'chmod +x "$CARGO_TARGET_DIR/release/$name"\n',
+                encoding="utf-8",
+            )
+            (bin_dir / "rustc").write_text("#!/bin/sh\necho 'rustc 1.0.0'\n", encoding="utf-8")
+            for tool in ("cargo", "rustc"):
+                (bin_dir / tool).chmod(0o755)
+            env = {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null", "RUNNER_TEMP": str(temp), "GITHUB_RUN_ID": "7001", "LOG": str(root / "log"),
             }
 
             def git(*args):
-                return subprocess.run(
-                    ["git", *args], cwd=repo, env=git_env, check=True, capture_output=True, text=True
-                ).stdout.strip()
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e", *args], cwd=repo, env=env,
+                                      check=True, capture_output=True, text=True).stdout.strip()
 
-            def commit(rel, body):
-                p = repo / rel
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(body, encoding="utf-8")
-                git("add", rel)
-                git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "c")
-                return git("rev-parse", "HEAD")
-
-            def merge_of(first, second, tree):
-                return git("-c", "user.name=t", "-c", "user.email=t@e", "commit-tree", tree, "-p", first, "-p", second, "-m", "merge")
-
-            git("init", "-q", "-b", "main")
-            (repo / "ci").mkdir()
-            shutil.copy2(JOB_INPUTS_FILE, repo / "ci" / "job-inputs.json")
-            git("add", "ci/job-inputs.json")
-            git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "init")
-            base = git("rev-parse", "HEAD")
-            git("checkout", "-q", "-b", "feature")
-            code_head = commit("crates/ap/src/lib.rs", "fn a() {}\n")  # the branch head (GITHUB_SHA)
-            git("checkout", "-q", "main")
-            docs_head = commit("docs/note.md", "doc\n")
-            git("checkout", "-q", "--detach", base)
-            docs_tree = git("rev-parse", f"{docs_head}^{{tree}}")
-            docs_merge = merge_of(base, docs_head, docs_tree)  # first parent base, a docs-only change
-            code_tree = git("rev-parse", f"{code_head}^{{tree}}")
-            code_merge = merge_of(base, code_head, code_tree)
-            empty_merge = merge_of(base, docs_head, git("rev-parse", f"{base}^{{tree}}"))  # same tree as its first parent
-            engine_base = commit("engine/x.rs", "x\n")
-            engine_merge = merge_of(base, engine_base, git("rev-parse", f"{engine_base}^{{tree}}"))
-
-            def run_scope(event, checked_out, base_sha="", head_sha=code_head):
-                git("checkout", "-q", "--detach", checked_out)
-                out = root / "gh.out"
-                out.unlink(missing_ok=True)
-                env = dict(
-                    git_env, BASE_SHA=base_sha, HEAD_SHA=head_sha, GITHUB_EVENT_NAME=event,
-                    GITHUB_REF="refs/heads/feature", GITHUB_OUTPUT=str(out),
-                )
-                r = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
-                self.assertEqual(r.returncode, 0, (r.stdout, r.stderr))
-                return out.read_text()
-
-            # A pull_request run compares HEAD^1 with the checked-out merge commit, whatever GITHUB_SHA and BASE_SHA hold.
-            for base_sha in ("", "0" * 40, "1" * 40, code_head):
-                self.assertIn("run_rust=false", run_scope("pull_request", docs_merge, base_sha))
-            gh = run_scope("pull_request", code_merge, base)
-            self.assertIn("run_rust=true", gh)
-            self.assertIn("engine_changed=false", gh)
-            self.assertIn("engine_changed=true", run_scope("pull_request", engine_merge))
-            # An empty diff, or no first parent (a failed read of it), runs the full scope.
-            git("checkout", "-q", "--detach", base)
-            orphan = git("-c", "user.name=t", "-c", "user.email=t@e", "commit-tree", docs_tree, "-m", "root")
-            for checked_out in (empty_merge, orphan):
-                gh = run_scope("pull_request", checked_out)
-                self.assertIn("run_rust=true", gh)
-                self.assertIn("engine_changed=true", gh)
-            # The manual run has no base and runs the full scope, a docs-only tip too.
-            gh = run_scope("workflow_dispatch", docs_merge)
-            self.assertIn("run_rust=true", gh)
-            self.assertIn("engine_changed=true", gh)
-            self.assertIn("base_sha=\n", gh)
-            # A push keeps GITHUB_SHA and the event's before.
-            self.assertIn("run_rust=true", run_scope("push", docs_merge, base, code_head))
+            git("init", "-q")
+            (repo / "engine" / "a").write_text("1\n")
+            git("add", ".")
+            git("commit", "-qm", "one")
+            r = subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual((root / "log").read_text().splitlines(), [
+                "engine: build --locked --release -p ont",
+                "engine: build --locked --release -p ont-pg --bin ont-pg-corpus",
+                "repo: build --locked --release -p ap",
+            ])
+            names = ("ap", "ont", "ont-pg-corpus")
+            self.assertEqual(sorted(p.name for p in (temp / "release").iterdir()), sorted((*names, "manifest.json")))
+            digests = {n: hashlib.sha256((temp / "release" / n).read_bytes()).hexdigest() for n in names}
+            self.assertEqual(json.loads((temp / "release" / "manifest.json").read_text()), {
+                "schema": 1, "commit": git("rev-parse", "HEAD"), "engine_tree": git("rev-parse", "HEAD:engine"),
+                "toolchain": "rustc 1.0.0", "run_id": 7001, "files": digests,
+            })
+            # A binary that names another commit ends the job.
+            shutil.rmtree(temp / "release")
+            r = subprocess.run(["bash", "-c", script], cwd=repo, env=dict(env, WRONG="0" * 40), capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("release_version_differs", r.stderr)
 
     # spec: specs/ap/ci.md#R11
     def test_permissions_are_read_only_and_no_secret_or_variable_reaches_any_step(self):
         perms = [ln.strip() for ln in self.top("permissions") if ln.strip()]
-        self.assertEqual(sorted(perms), ["actions: read", "checks: read", "contents: read", "pull-requests: read"])
+        self.assertEqual(sorted(perms), ["contents: read", "pull-requests: read"])
         for needle in ("secrets.", "vars.", "secrets[", "vars["):
             self.assertNotIn(needle, self.text)
         for name, lines in self.jobs.items():

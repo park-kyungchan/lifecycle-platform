@@ -22,7 +22,7 @@ import json, os, sys, time
 argv = sys.argv[1:]
 prog = os.path.basename(sys.argv[0])
 def note(stdin="", **extra):
-    keys = ("AP_POLICY_FILE", "AP_STORE_URL", "ONT_ROLE")
+    keys = ("AP_POLICY_FILE", "ONT_ROLE")
     rec = {"prog": prog, "argv": argv, "stdin": stdin, "cwd": os.getcwd(),
            "env": {k: os.environ[k] for k in keys if k in os.environ}}
     rec.update(extra)
@@ -180,7 +180,6 @@ class Bed(unittest.TestCase):
             "AP_REHEARSE_SOCKET": str(t / "socket"),
             "AP_PG_CONTAINER": "ap-pg-test",
             "TMPDIR": str(self.scratch),
-            "AP_STORE_URL": "http://100.64.0.1:8080",
             "AP_POLICY_FILE": str(t / "host-policy.json"),
             "ONT_ROLE": "lead",
         }
@@ -295,7 +294,6 @@ class Rehearsal(Bed):
                                       "domains": [{"name": "work", "pg_schema": "work"}]})
         for c in ap:
             self.assertTrue(c["cwd"].startswith(str(self.scratch)))
-            self.assertNotIn("AP_STORE_URL", c["env"])
             self.assertNotIn("ONT_ROLE", c["env"])
             store = c["argv"][c["argv"].index("--store") + 1]
             self.assertTrue(store.startswith(str(self.scratch)))

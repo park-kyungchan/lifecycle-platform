@@ -1,2 +1,0 @@
-Verdict: accept
-SECRET-ANSWER

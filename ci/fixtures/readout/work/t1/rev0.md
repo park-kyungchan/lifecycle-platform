@@ -1,1 +1,0 @@
-free text SECRET-ANSWER

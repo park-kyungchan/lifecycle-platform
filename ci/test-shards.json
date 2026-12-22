@@ -12,7 +12,6 @@
     "intent_clarify_warnings",
     "intent_draft_warnings",
     "review",
-    "client",
     "pc_author_view",
     "unit_review"
   ],
@@ -23,8 +22,7 @@
     "routing",
     "gate",
     "deliver",
-    "deliver_atomic_marker",
-    "deliver_spoke_availability"
+    "deliver_atomic_marker"
   ],
   "check": [
     "check",
@@ -42,7 +40,8 @@
     "measure_telemetry",
     "request",
     "scope",
-    "status"
+    "status",
+    "explain"
   ],
   "tail": []
 }

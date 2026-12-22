@@ -133,7 +133,9 @@ pub(super) fn execute(
     );
     let evidence = format!(
         "repository {repository}, pull request {pull_request}, head {head}, owner word {word}; \
-         close it when a closed accepting review of this head exists"
+         close it when a closed accepting review of this head exists; the landed commit has no landing \
+         record with a passed check, so when no run checks it, start one: \
+         gh workflow run rust.yml --ref main"
     );
     open_finding_as(
         s,

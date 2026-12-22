@@ -427,6 +427,70 @@ EOF
     fi
   fi
 
+  # A verified file instead of a build (specs/ap/deliver.md R89): no cargo is called, and the backup, the
+  # version check and the accounts are those of a build.
+  # spec: specs/ap/deliver.md#R89
+  FILE_AP="$TMP_ROOT/release-ap"
+  FILE_DIR="$TMP_ROOT/file-install"
+  FILE_BACKUPS="$TMP_ROOT/file-backups"
+  mkdir -p "$FILE_DIR" "$FILE_BACKUPS" "$TMP_ROOT/no-cargo" "$TMP_ROOT/sysroot-file/etc"
+  printf '#!/bin/sh\ntouch "%s"\nexit 1\n' "$TMP_ROOT/cargo-was-called" >"$TMP_ROOT/no-cargo/cargo"
+  chmod +x "$TMP_ROOT/no-cargo/cargo"
+  install_file() {
+    env PATH="$TMP_ROOT/no-cargo:$PATH" \
+      AP_INSTALL_DIR="$FILE_DIR" AP_BACKUP_DIR="$FILE_BACKUPS" \
+      AP_INSTALL_BUILD_DIR="$SYS_BUILD_DIR" AP_INSTALL_LOCK="$LOCK_FILE" \
+      AP_SYSUSERS_BIN="$FAKE_BIN/record-sysusers" AP_SYSUSERS_ROOT="$TMP_ROOT/sysroot-file" \
+      CARGO_TARGET_DIR="$SYS_TARGET_DIR" bash "$SYS_INSTALL" install "$SYS_COMMIT" --file "$@"
+  }
+  cat >"$FAKE_BIN/record-sysusers" <<'EOF'
+#!/usr/bin/env bash
+cp "$FAKE_ACCOUNTS"/* "${1#--root=}/etc/"
+EOF
+  chmod +x "$FAKE_BIN/record-sysusers"
+  export FAKE_ACCOUNTS="$TMP_ROOT/accounts"
+  mkdir -p "$FAKE_ACCOUNTS"
+  printf 'ap-rule:x:970:970:agent-platform rule engine:/nonexistent:/usr/sbin/nologin\nap-stage:x:971:971:agent-platform stage runner:/nonexistent:/usr/sbin/nologin\nkcpalantir-feed:x:972:972:kcpalantir.tech read-only PG17 feed publisher:/nonexistent:/usr/sbin/nologin\n' >"$FAKE_ACCOUNTS/passwd"
+  printf 'ap-rule:x:970:\nap-stage:x:971:\nkcpalantir-feed:x:972:\n' >"$FAKE_ACCOUNTS/group"
+  make_fake_ap "$FILE_DIR/ap" "$PREV_COMMIT"
+  FILE_PREV_SHA="$(sha256sum "$FILE_DIR/ap" | awk '{print $1}')"
+  make_fake_ap "$FILE_AP" "$SYS_COMMIT"
+  FILE_SHA="$(sha256sum "$FILE_AP" | awk '{print $1}')"
+  make_fake_ap "$TMP_ROOT/release-other" "$PREV_COMMIT"
+  ln -s "$FILE_AP" "$TMP_ROOT/release-link"
+  expect_refusal file_digest_differs file_digest_differs install_file "$FILE_AP" "$FILE_PREV_SHA"
+  expect_refusal file_is_a_link invalid_file install_file "$TMP_ROOT/release-link" "$FILE_SHA"
+  expect_refusal file_is_missing invalid_file install_file "$TMP_ROOT/absent" "$FILE_SHA"
+  expect_refusal file_empty_args invalid_file install_file "" ""
+  expect_refusal file_without_digest install_requires_expected_commit install_file "$FILE_AP"
+  expect_refusal file_of_another_commit staged_version_mismatch install_file "$TMP_ROOT/release-other" \
+    "$(sha256sum "$TMP_ROOT/release-other" | awk '{print $1}')"
+  if [[ "$(sha256sum "$FILE_DIR/ap" | awk '{print $1}')" == "$FILE_PREV_SHA" ]] \
+    && [[ -z "$(find "$FILE_DIR" -name '.ap.install.*' -print -quit)" ]]; then
+    report ok file_refusals_preserve_installed
+  else
+    report FAIL file_refusals_preserve_installed
+  fi
+  cp "$FILE_AP" "$TMP_ROOT/-release-ap"
+  if (cd "$TMP_ROOT" && install_file "-release-ap" "$FILE_SHA") >"$TMP_ROOT/file_dash.out" 2>"$TMP_ROOT/file_dash.err" \
+    && [[ "$(sha256sum "$FILE_DIR/ap" | awk '{print $1}')" == "$FILE_SHA" ]]; then
+    report ok file_install_dash_prefixed_name
+  else
+    cat "$TMP_ROOT/file_dash.err"
+    report FAIL file_install_dash_prefixed_name
+  fi
+  make_fake_ap "$FILE_DIR/ap" "$PREV_COMMIT"
+  FILE_PREV_SHA="$(sha256sum "$FILE_DIR/ap" | awk '{print $1}')"
+  if install_file "$FILE_AP" "$FILE_SHA" >"$TMP_ROOT/file_ok.out" 2>"$TMP_ROOT/file_ok.err" \
+    && [[ "$(sha256sum "$FILE_DIR/ap" | awk '{print $1}')" == "$FILE_SHA" && -x "$FILE_DIR/ap" ]] \
+    && [[ "$(sha256sum "$FILE_BACKUPS/ap.before-${FILE_PREV_SHA:0:7}" | awk '{print $1}')" == "$FILE_PREV_SHA" ]] \
+    && [[ ! -e "$TMP_ROOT/cargo-was-called" ]]; then
+    report ok file_install_without_a_build
+  else
+    cat "$TMP_ROOT/file_ok.err"
+    report FAIL file_install_without_a_build
+  fi
+
   # Reset installed ap to verify refusal cases leave it untouched with no staged temp file.
   check_prev_intact() {
     local name="$1"

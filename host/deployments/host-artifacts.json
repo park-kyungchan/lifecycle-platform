@@ -50,7 +50,7 @@
   {
     "source": "/etc/systemd/system/system.slice.d/10-ceiling.conf",
     "destination": "deployments/cpu-ceiling/system.slice.d/10-ceiling.conf",
-    "sha256": "2890c8a0e67e8ada7ca48a68a389fc617e05293cb14dcd68ba4d216b56acf681",
+    "sha256": "0478c8ab8ad09463a06ad136ac9336731e8978c151bcf580e230c8948d1587a8",
     "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   },
   {
@@ -58,5 +58,11 @@
     "destination": "deployments/pc-stage-account/install-tools.sh",
     "sha256": "05e890f14733ea62382d95208305c0b88ec360ed1b1ecd38465bb78baa4d3f78",
     "sanitization": "none"
+  },
+  {
+    "source": "/etc/systemd/system/line-gateway.service.d/narrow.conf",
+    "destination": "deployments/line-gateway/narrow.conf",
+    "sha256": "f7e814c3a74b9d293a00c3c310846540e822f2c637e6e290b90b0bc289018308",
+    "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   }
 ]

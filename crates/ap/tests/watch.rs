@@ -2240,6 +2240,18 @@ fn r10_failed_is_urgent_and_failed_then_suppressed_keeps_one_urgent_finding_open
 
 // spec: specs/ap/watch.md#R10
 #[test]
+fn r10_a_release_that_differs_signals_at_once_and_is_urgent() {
+    let mut f = F::quiet();
+    let d = f.deliver.as_mut().unwrap();
+    (d["end"], d["code"]) = (json!("refused"), json!("release_differs"));
+    let v = f.pass();
+    let key = k("delivery", "end refused release_differs");
+    assert_eq!(v["opened"], json!([key]));
+    assert_eq!(f.finding(&key)["severity"], "urgent");
+}
+
+// spec: specs/ap/watch.md#R10
+#[test]
 fn r10_a_build_busy_refusal_cleared_within_30_minutes_gives_no_signal() {
     let mut f = F::quiet();
     let kb = k("delivery", "end refused build_busy");
@@ -8659,36 +8671,35 @@ fn the_storage_record_is_the_one_the_policys_measure_member_names() {
 
 // spec: specs/ap/watch.md#R11
 #[test]
-fn r11_ap_pg_dump_and_ap_store_archive_are_read_once_installed() {
-    for name in ["ap-pg-dump", "ap-store-archive"] {
-        let mut f = F::quiet();
-        f.files
-            .insert("/proc/uptime".into(), b"260000.00 190000.00\n".to_vec());
-        f.show(
-            &format!("{name}.timer"),
-            &[("LoadState", "loaded"), ("ActiveState", "active")],
-        );
-        let v = f.pass();
-        assert_eq!(
-            v["opened"],
-            json!([k("services", &format!("timer {name}"))])
-        );
-        // A daily timer: three intervals are 259,200 seconds.
-        f.trigger_age.insert(format!("{name}.timer"), 259_100);
-        f.at(5);
-        let v = f.pass_close2();
-        assert_eq!(
-            v["closed"],
-            json!([k("services", &format!("timer {name}"))])
-        );
-        f.trigger_age.insert(format!("{name}.timer"), 259_201);
-        f.at(10);
-        let v = f.pass();
-        assert_eq!(
-            v["reopened"],
-            json!([k("services", &format!("timer {name}"))])
-        );
-    }
+fn r11_ap_pg_dump_is_read_once_installed() {
+    let name = "ap-pg-dump";
+    let mut f = F::quiet();
+    f.files
+        .insert("/proc/uptime".into(), b"260000.00 190000.00\n".to_vec());
+    f.show(
+        &format!("{name}.timer"),
+        &[("LoadState", "loaded"), ("ActiveState", "active")],
+    );
+    let v = f.pass();
+    assert_eq!(
+        v["opened"],
+        json!([k("services", &format!("timer {name}"))])
+    );
+    // A daily timer: three intervals are 259,200 seconds.
+    f.trigger_age.insert(format!("{name}.timer"), 259_100);
+    f.at(5);
+    let v = f.pass_close2();
+    assert_eq!(
+        v["closed"],
+        json!([k("services", &format!("timer {name}"))])
+    );
+    f.trigger_age.insert(format!("{name}.timer"), 259_201);
+    f.at(10);
+    let v = f.pass();
+    assert_eq!(
+        v["reopened"],
+        json!([k("services", &format!("timer {name}"))])
+    );
 }
 
 // spec: specs/ap/watch.md#R53

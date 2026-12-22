@@ -36,8 +36,8 @@ const PC_WINDOW: u64 = 3_600;
 const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
 /// The timers `services` reads, each with its interval in seconds (R11); `ap-work`,
 /// `ap-watch-settings`, `ap-quota-feed`, `ap-storage-check`,
-/// `ap-disk-series`, `ap-restore-drill`, `ap-pg-dump` and `ap-store-archive` only once installed.
-pub const TIMERS: [(&str, u64); 11] = [
+/// `ap-disk-series`, `ap-restore-drill` and `ap-pg-dump` only once installed.
+pub const TIMERS: [(&str, u64); 10] = [
     ("ap-deliver", 600),
     ("ont-backup", 3_600),
     ("ap-watch", 300),
@@ -48,7 +48,6 @@ pub const TIMERS: [(&str, u64); 11] = [
     ("ap-disk-series", 86_400),
     ("ap-restore-drill", 2_678_400),
     ("ap-pg-dump", 86_400),
-    ("ap-store-archive", 86_400),
 ];
 /// The command names of the agent CLIs `old cli` lists.
 const CLIS: [&str; 4] = ["claude", "muse", "agy", "codex"];
@@ -207,9 +206,15 @@ pub(crate) fn delivery(
             }
         } else if known == Some(None) || !AFTER_FAILED.contains(&code.as_str()) {
             let what = format!("the last delivery ended {end} with {code}");
+            // A release that is another than GitHub or its manifest says (`specs/ap/deliver.md` R88).
+            let urgent = code == "release_differs";
             r.signals.push(Signal::new(
                 format!("end {end} {code}"),
-                Severity::Act,
+                if urgent {
+                    Severity::Urgent
+                } else {
+                    Severity::Act
+                },
                 &what,
                 evidence,
             ));
@@ -447,8 +452,7 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
         let (timer, service) = (of(t), of(u));
         if matches!(
             (*name, backend),
-            ("ap-store-archive", crate::deliver::StoreBackend::Pg)
-                | ("ap-pg-dump", crate::deliver::StoreBackend::Sqlite)
+            ("ap-pg-dump", crate::deliver::StoreBackend::Sqlite)
         ) {
             continue;
         }
@@ -461,7 +465,6 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
                 | "ap-disk-series"
                 | "ap-restore-drill"
                 | "ap-pg-dump"
-                | "ap-store-archive"
         ) && timer["LoadState"] == "not-found"
         {
             continue;
@@ -840,6 +843,7 @@ fn pc_line(file: &'static str, line: &str) -> Option<PcReading> {
         Some("pc") if !door => "pc",
         Some("local") if !door => "local",
         Some("cloud") if !door => "cloud",
+        Some("not_run") if !door => "not_run",
         _ => "-",
     };
     Some(PcReading {
@@ -1323,14 +1327,12 @@ struct JournalInvocation {
     last_cursor: Option<String>,
 }
 
-fn pass_member_always_covered(service: &str, member: &str, reason: &str) -> bool {
-    if service != "ap-deliver.service" {
-        return false;
-    }
-    if member == "spoke:pc" {
-        return reason != "stale_offline";
-    }
-    member == "deliver" || member == "checkouts" || member.starts_with("checkout:")
+fn pass_member_always_covered(service: &str, member: &str) -> bool {
+    service == "ap-deliver.service"
+        && (member == "deliver"
+            || member == "spoke:pc"
+            || member == "checkouts"
+            || member.starts_with("checkout:"))
 }
 
 fn pass_member_covered_by_end(
@@ -1597,7 +1599,7 @@ fn update_pass_active(
         let reason = clean_token(raw_reason, 128, "failed");
         let detail = m.get("detail").and_then(Value::as_str).unwrap_or("");
         let prefix = format!("pass {name} ");
-        if pass_member_always_covered(service, name, &reason) {
+        if pass_member_always_covered(service, name) {
             if res == "ok" && name == "spoke:pc" {
                 active.retain(|k, _| !k.starts_with(&prefix));
             }
@@ -1886,14 +1888,6 @@ fn ingest_pass(
     observed
 }
 
-/// Offline check for `credit_pool` objects expiring within 5 days with `remaining_pct >= 20`.
-pub fn credit_expiry(
-    pools: &[super::credit_expiry::CreditPoolReading],
-    now: u64,
-) -> Vec<super::credit_expiry::CreditExpiryAlert> {
-    super::credit_expiry::detect_expiring_pools(pools, now)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1932,24 +1926,16 @@ mod tests {
 
     // spec: specs/ap/watch.md#R52
     #[test]
-    fn pass_member_always_covered_exempts_stale_offline_and_closes_on_recovery() {
-        assert!(pass_member_always_covered(
-            "ap-deliver.service",
-            "spoke:pc",
-            "engine_differs"
-        ));
+    fn pass_member_always_covered_covers_spoke_pc_and_clears_on_recovery() {
+        assert!(pass_member_always_covered("ap-deliver.service", "spoke:pc"));
+        assert!(pass_member_always_covered("ap-deliver.service", "deliver"));
         assert!(!pass_member_always_covered(
             "ap-deliver.service",
-            "spoke:pc",
-            "stale_offline"
-        ));
-        assert!(pass_member_always_covered(
-            "ap-deliver.service",
-            "deliver",
-            "stale_offline"
+            "spoke:pc_stage"
         ));
 
         let mut active = serde_json::Map::new();
+        active.insert("pass spoke:pc pc_unreachable".into(), json!("prior"));
         update_pass_active(
             "ap-deliver.service",
             "inv-1",
@@ -1957,16 +1943,16 @@ mod tests {
             &[json!({
                 "member": "spoke:pc",
                 "member_result": "failed",
-                "reason_code": "stale_offline",
+                "reason_code": "pc_unreachable",
                 "detail": ""
             })],
             false,
             &[],
             &mut active,
         );
-        assert!(active.contains_key("pass spoke:pc stale_offline"));
+        assert!(active.contains_key("pass spoke:pc pc_unreachable"));
 
-        // Recovery clears the open stale_offline finding on spoke:pc.
+        // Recovery clears any prior open finding on spoke:pc.
         update_pass_active(
             "ap-deliver.service",
             "inv-2",
@@ -1981,6 +1967,6 @@ mod tests {
             &[],
             &mut active,
         );
-        assert!(!active.contains_key("pass spoke:pc stale_offline"));
+        assert!(!active.contains_key("pass spoke:pc pc_unreachable"));
     }
 }

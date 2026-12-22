@@ -3,9 +3,9 @@
 A small Rust workspace of the command `ap`. Native Claude Code, Antigravity CLI
 (`agy`) and Hermes own their sessions, tools and lifecycle.
 
-`crates/ap` implements the 17 verbs `version`, `run`, `gate`, `review`, `unit`,
-`deliver`, `request`, `intent`, `status`, `work`, `policy`, `watch`, `check`,
-`fn`, `hook`, `measure` and `merge` (`crates/ap/src/main.rs` `VERBS`);
+`crates/ap` implements the 19 verbs `version`, `run`, `gate`, `review`, `unit`,
+`deliver`, `request`, `intent`, `status`, `explain`, `work`, `policy`, `watch`,
+`check`, `fn`, `hook`, `door`, `measure` and `merge` (`crates/ap/src/main.rs` `VERBS`);
 [crates/ap/README.md](crates/ap/README.md) documents each. `ap gate merge` was
 retired at R16 and replaced by `ap merge request`. The earlier installer's verbs
 were removed; the command refuses them like any unknown verb.
@@ -34,4 +34,6 @@ is required for these Git-tracked files by the user's explicit direction.
 
 Public runtime references and the generic skill bundles are tracked in
 [content](content/README.md). `scripts/install-content.sh` installs them on the
-host, and `ap deliver` calls it; `content/SHA256SUMS` lists their files.
+host, and `ap deliver` calls it; readers use `content/SHA256SUMS` when a commit
+holds it, or compute the same sorted list from the commit's Git tree of
+`content/`.

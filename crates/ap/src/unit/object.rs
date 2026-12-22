@@ -206,7 +206,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             if let Some(fields) = e.fields {
                 v["error"]["fields"] = fields;
             }
-            (writeln!(std::io::stderr(), "{v}"), 2)
+            (crate::host::say_refusal(v), 2)
         }
     };
     ExitCode::from(if written.is_ok() { status } else { 4 })

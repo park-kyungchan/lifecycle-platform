@@ -43,7 +43,6 @@ TEST_FILES_SORTED = sorted([
     "tests/test_ap_archive_wave14.py",
     "tests/test_ap_disk_archive_hook.py",
     "tests/test_ap_pg_dump_lock.py",
-    "tests/test_ap_storage_audit.py",
     "tests/test_ap_storage_check.py",
     "tests/test_dashboard_sanitizer.py",
     "tests/test_fk_compact_hook.py",
@@ -68,12 +67,11 @@ class CheckJobs(unittest.TestCase):
         for d in ("ci", "scripts", "tests", "github", "host/scripts"):
             (repo / d).mkdir(parents=True)
         shutil.copy2(CHECK, repo / "check")
-        (repo / "ci" / "quarantine.py").write_text("")
         for name in SCRIPTS:
             (repo / "ci" / f"{name}.py").write_text(SCRIPT % name)
         for rel in ("github/test_gh.py", "tests/test_dashboard_sanitizer.py", "tests/test_fk_compact_hook.py", "tests/test_kcpalantir_feed.py",
                     "tests/test_ap_archive_wave12.py", "tests/test_ap_archive_wave14.py", "tests/test_ap_pg_dump_lock.py", "tests/test_ap_disk_archive_hook.py",
-                    "tests/test_ap_storage_check.py", "tests/test_ap_storage_audit.py",
+                    "tests/test_ap_storage_check.py",
                     "ci/test_a.py", "ci/test_b.py"):
             (repo / rel).write_text(UNIT % rel)
         (repo / "scripts" / "test-ap-adhoc-run.py").write_text(SCRIPT % "scripts/test-ap-adhoc-run.py")
@@ -81,7 +79,7 @@ class CheckJobs(unittest.TestCase):
         (repo / "ci" / "test_question_set.py").write_text("raise SystemExit('not a Python step')\n")
         for name in ("test-install-content.sh", "test-pc-pull.sh", "test-backup-store.sh", "test-ap-archive.sh"):
             (repo / "scripts" / name).write_text(f'echo "shell {name}" >> "$JOBS_LOG"\n')
-        for name in ("test-git-config.sh", "test-install-etc.sh", "test-retire-hindsight.sh"):
+        for name in ("test-git-config.sh", "test-install-etc.sh"):
             (repo / "host" / "scripts" / name).write_text(f'echo "shell {name}" >> "$JOBS_LOG"\n')
 
     def run_check(self, *args, extra=None):
@@ -231,7 +229,7 @@ class CheckJobs(unittest.TestCase):
         self.assertEqual(out[-1], "check: ok (content)")
         self.assertEqual(sorted(n for w, n in events if w == "shell"), sorted([
             "test-install-content.sh", "test-pc-pull.sh", "test-backup-store.sh", "test-ap-archive.sh",
-            "test-git-config.sh", "test-install-etc.sh", "test-retire-hindsight.sh"]))
+            "test-git-config.sh", "test-install-etc.sh"]))
         self.assertEqual(self.list_leftovers(), [])
 
     def list_leftovers(self):

@@ -437,11 +437,18 @@ do_check() {
   exit 0
 }
 
+# install <commit> builds the commit. install <commit> --file <path> <sha256> takes a file that delivery
+# verified instead (specs/ap/deliver.md R89): the staged copy must have that digest, and all else is the same.
 do_install() {
-  if [[ $# -ne 1 ]]; then
+  if [[ $# -ne 1 && ! ( $# -eq 4 && "$2" == --file ) ]]; then
     refuse "install_requires_expected_commit" "$LINENO"
   fi
   local expected="$1"
+  local file="${3:-}"
+  local file_sha="${4:-}"
+  if [[ $# -eq 4 ]] && [[ ! -f "$file" || -L "$file" || ! "$file_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    refuse "invalid_file" "$LINENO"
+  fi
   if [[ ! "$expected" =~ ^[0-9a-f]{40}$ ]]; then
     refuse "invalid_expected_commit" "$LINENO"
   fi
@@ -485,13 +492,16 @@ do_install() {
   if [[ "$target_norm" == "$work_norm" || "$target_norm" == "$work_norm"/* ]]; then
     refuse "cargo_target_dir_inside_repo" "$LINENO"
   fi
-  rm -f "$target_norm/release/ap"
-  if ! (cd "$WORKTREE_DIR" && flock "$LOCK_FILE" env CARGO_TARGET_DIR="$target_norm" CARGO_BUILD_JOBS=2 cargo build --release -p ap --locked); then
-    refuse "build_failed" "$LINENO"
-  fi
-  local built="$target_norm/release/ap"
-  if [[ ! -x "$built" ]]; then
-    refuse "built_binary_missing" "$LINENO"
+  local built="$file"
+  if [[ -z "$file" ]]; then
+    rm -f "$target_norm/release/ap"
+    if ! (cd "$WORKTREE_DIR" && flock "$LOCK_FILE" env CARGO_TARGET_DIR="$target_norm" CARGO_BUILD_JOBS=2 cargo build --release -p ap --locked); then
+      refuse "build_failed" "$LINENO"
+    fi
+    built="$target_norm/release/ap"
+    if [[ ! -x "$built" ]]; then
+      refuse "built_binary_missing" "$LINENO"
+    fi
   fi
   local backup=""
   local had_previous=0
@@ -532,10 +542,15 @@ do_install() {
   local tmp=""
   tmp="$(mktemp "$INSTALL_DIR/.ap.install.XXXXXX")"
   STAGED_TMP="$tmp"
-  if ! install -m 0755 "$built" "$tmp"; then
+  if ! install -m 0755 -- "$built" "$tmp"; then
     rm -f "$tmp"
     STAGED_TMP=""
     refuse "install_failed" "$LINENO"
+  fi
+  if [[ -n "$file" && "$(sha256sum "$tmp" | awk '{print $1}')" != "$file_sha" ]]; then
+    rm -f "$tmp"
+    STAGED_TMP=""
+    refuse "file_digest_differs" "$LINENO"
   fi
   local staged_version=""
   staged_version="$("$tmp" --version 2>/dev/null || true)"

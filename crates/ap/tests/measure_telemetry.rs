@@ -272,7 +272,6 @@ fn base_args(dir: &Scratch, since: &str, adhoc_dir: &std::path::Path) -> Vec<OsS
         &adhoc_dir.to_string_lossy(),
         "--store",
         STORE,
-        "--no-checks",
     ]
     .into_iter()
     .map(OsString::from)

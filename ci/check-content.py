@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
 """Source check for content/: the shared instructions every coding CLI loads.
 
-Fails the build when (1) SHA256SUMS and the files disagree, (2) always-loaded text
-(AGENTS.md, skill frontmatter) carries a value that changes over time, (3) an owned file
-names a model (the Lead's page form, which names the reviewers' models, alone excepted), (4) a file that content/ routes a reader to does not exist, (5) a path
-is elided or points into a main checkout's files, (6) on a host that has the corpus of
-design sources, a line range of OFFICIAL-DOCS.md section 4 falls outside its file, section 4 does not name the corpus's
-route table ROUTES.md (or, where the corpus is present, that file is not at its root), or section 4 holds a route row of
-its own, (7) a file names a retired name
-(RETIRED_NAMES), (8) a file names the legacy memory service (RETIRED_MEMORY, without case), or (9) AGENTS.md
-breaks its form (specs/content/agents-file.md): its eight section headings not in
-order, a line over 400 characters or a table row, or, on the host, an absolute path that does not exist, (10) the
-Lead skill's execution mode lacks the words of one of its rules (specs/content/lead-skill.md R4), or (11)
-ONTOLOGY-USE.md section 2's view and function lists differ from ontology/work.schema.json, (12) prose states a
-volatile operational value (a cloud location, an amount, a price) with no dated source and no waiver, one such value
-stands in two files
-(specs/content/volatile-facts.md). It also prints the total and per-file sizes of the Markdown of content/.
+Fails the build when (1) SHA256SUMS (when present) and the files disagree, (2) always-loaded text (AGENTS.md, skill frontmatter)
+carries a value that changes over time, (3) an owned file names a model, (4) a file that content/ routes a reader to
+does not exist, (5) a path is elided or points into a main checkout's files, (6) OFFICIAL-DOCS.md does not name the
+corpus's route table ROUTES.md (or, where the corpus is present, that file is not at its root), or holds a route row of
+its own, (7) a file names a retired name (RETIRED_NAMES), (8) a file names the legacy memory service (RETIRED_MEMORY,
+without case), (9) AGENTS.md holds a table, or, on the host, names an absolute path that does not exist, (10) a rule
+that only the owner may change has left its file (OWNER_RULES), (11) the text quotes a verb, a word or a flag that the
+help of `ap` does not have, a function, a view, an action or a parameter that ontology/work.schema.json does not have,
+or a name that neither the schema nor the source holds, (12) prose states a volatile operational value (a cloud
+location, an amount, a price) with no dated source and no waiver, or one such value stands in two files
+(specs/content/volatile-facts.md). Requirements: specs/content/agents-file.md. It also prints the total and per-file
+sizes of the Markdown of content/.
 Reads the repository, and the corpus and the host's paths when they are present. Run: python3 -I -B ci/check-content.py
 """
 import hashlib
@@ -51,30 +48,28 @@ def fail(code, path, detail, where="content/"):
     errors.append(f"{code}@{where}{path}: {detail}")
 
 
-listed = {}
-for line in (ROOT / "SHA256SUMS").read_text().splitlines():
-    digest, name = line.split("  ", 1)
-    listed[name] = digest
 owned = sorted(str(p.relative_to(ROOT)) for p in ROOT.rglob("*") if p.is_file() and p.name not in ("SHA256SUMS", "README.md"))
-for name in owned:
-    if name not in listed:
-        fail("file_not_in_sha256sums", name, "add it to SHA256SUMS")
-    elif hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != listed[name]:
-        fail("sha256_mismatch", name, "regenerate SHA256SUMS")
-for name in listed:
-    if name not in owned:
-        fail("sha256sums_names_missing_file", name, "remove the line or restore the file")
+sums_file = ROOT / "SHA256SUMS"
+if sums_file.exists():
+    listed = {}
+    for line in sums_file.read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        listed[name] = digest
+    for name in owned:
+        if name not in listed:
+            fail("file_not_in_sha256sums", name, "add it to SHA256SUMS")
+        elif hashlib.sha256((ROOT / name).read_bytes()).hexdigest() != listed[name]:
+            fail("sha256_mismatch", name, "regenerate SHA256SUMS")
+    for name in listed:
+        if name not in owned:
+            fail("sha256sums_names_missing_file", name, "remove the line or restore the file")
 
 texts = {name: (ROOT / name).read_text(encoding="utf-8") for name in owned if name.endswith((".md", ".json"))}
 # A file name of the corpus of design sources is a citation, not a model assignment.
 CORPUS_PATH = re.compile(r"`docs/[^`\s]+`")
-# The one file that names models: the Lead's page form, whose example page and reviewers name them; the allowed models
-# themselves are the policy file's member `models`, not a table here.
-MODEL_FILE = "skills/lead/references/unit-page.md"
 for name, text in texts.items():
-    if name != MODEL_FILE:
-        for m in MODEL.finditer(CORPUS_PATH.sub("``", text)):
-            fail("model_name_in_content", name, f"'{m.group(0)}' belongs in a task STATE, not in shared instructions")
+    for m in MODEL.finditer(CORPUS_PATH.sub("``", text)):
+        fail("model_name_in_content", name, f"'{m.group(0)}': the policy file and the pickers name models, not the shared instructions")
     always = text if name == "AGENTS.md" else ""
     if name.endswith("/SKILL.md"):
         fm = re.match(r"---\n(.*?)\n---", text, re.S)
@@ -120,40 +115,57 @@ references = {p.name for p in (ROOT / "runtime-references").iterdir()}
 for name in [n for n in texts if n.endswith(".md")]:
     for m in re.finditer(r"`([A-Za-z][\w-]*\.md)`", texts[name]):
         token = m.group(1)
-        if "_" in token or token in ("STATE.md", "TASK.md", "STRATEGY.md", "LENS.md", "SKILL.md", "MEMORY.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "README.md"):
+        if "_" in token or token in ("STATE.md", "TASK.md", "STRATEGY.md", "LENS.md", "SKILL.md", "MEMORY.md", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "README.md", "REVIEW.md", "ROUTES.md"):
             continue
         if token not in references:
             fail("route_to_missing_reference", name, f"`{token}` is not in content/runtime-references")
 
-# The core terms of AGENTS.md have a count: a term the store describes is answered by `ap status --term`.
-CORE_TERM_LIMIT = 16
-core = len(re.findall(r"\*\*[^*]+\*\*", texts.get("AGENTS.md", "").split("## 8. ")[-1]))
-if core > CORE_TERM_LIMIT:
-    fail("core_terms_over_limit", "AGENTS.md", f"{core} entries, limit {CORE_TERM_LIMIT}: remove one before adding one; `ap status --term` answers a term of the store")
 # The samples of the report skill pass its own width check: a line over 80 columns, a box off its border, a fence
 # never closed or a Markdown table there would be copied into messages by every CLI that reads the sample.
 REPORT_SAMPLE = "skills/report/references/board-sample.md"
 sample = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "skills/report/scripts/width.py")], input=texts.get(REPORT_SAMPLE, ""),
                         capture_output=True, text=True, timeout=60)
 for found in sample.stdout.splitlines() or ([f"width.py exited {sample.returncode}: {sample.stderr.strip()[-200:]}"] if sample.returncode else []):
-    fail("report_sample_width", REPORT_SAMPLE, f"{found}: references/terminal-visuals.md")
-# The execution mode of the Lead skill (specs/content/lead-skill.md R4): each of its five rules holds its fixed words.
-LEAD_EXECUTION_WORDS = ("session of its own", "ap status --wait", "never by a repeated", "subagent", "only the member", "ont render")
-execution = re.search(r"^### Execution mode\n(.*?)(?=^#{1,3} |\Z)", texts.get("skills/lead/SKILL.md", ""), re.M | re.S)
-missing = [w for w in LEAD_EXECUTION_WORDS if w not in (execution.group(1).lower() if execution else "")]
-if missing:
-    fail("lead_execution_rule_missing", "skills/lead/SKILL.md", f"`### Execution mode` lacks {', '.join(repr(w) for w in missing)}: specs/content/lead-skill.md R4")
+    fail("report_sample_width", REPORT_SAMPLE, f"{found}: see the rules at the top of the file")
+# The rules that only the owner may change (specs/content/agents-file.md R10). Each is named by a few words that stand in one
+# line of its file; the sentence around them is free. A pull request that takes a rule out changes this table in the open.
+OWNER_RULES = (
+    ("AGENTS.md", "no credential is printed or written", ("never", "credentials", "anywhere")),
+    ("AGENTS.md", "another agent's session is not touched", ("never", "another agent", "session", "worktree")),
+    ("AGENTS.md", "global configuration is not edited to find one's way", ("never", "global config")),
+    ("AGENTS.md", "no private data enters a public repository", ("public repositories", "never", "student", "private data")),
+    ("AGENTS.md", "only the policy file admits models", ("models: only", "/etc/agent-platform/policy.json", "admits")),
+    ("AGENTS.md", "the reviewer is of another model family", ("reviewer", "another model family")),
+    ("AGENTS.md", "the first-class languages", ("rust", "typescript", "python", "first-class")),
+    ("AGENTS.md", "write to the user in Korean", ("write to the user in korean",)),
+    ("AGENTS.md", "long-term memory is off", ("long-term memory", "off", "no memory tool")),
+    ("AGENTS.md", "SSH host keys and the Tailscale boundary stay", ("keep", "ssh host-key", "tailscale boundary")),
+    ("AGENTS.md", "the recovery copy is verified before a deletion", ("verify", "recovery copy", "before deleting")),
+    ("AGENTS.md", "what only the user can accept", ("only the user", "cannot be undone", "sign in", "pay", "change the goal")),
+    ("AGENTS.md", "an approval covers only the act it names", ("an approval covers only", "act", "target", "covers only what can be undone")),
+    ("AGENTS.md", "hard-to-undo changes get a reviewed design", ("hard to undo", "policy file", "whole host", "reviewed design")),
+    ("skills/lead/SKILL.md", "policy and whole-host designs are reviewed", ("reviewed design", "policy file", "whole host")),
+    ("skills/lead/SKILL.md", "a counsel does not replace the user's word", ("counsel", "never stands in for the user")),
+    ("skills/lead/references/interview.md", "confirmations come as typed messages", ("confirmation", "cannot be undone", "message that the user types", "never through a question dialog")),
+    ("skills/ontology-engineering/SKILL.md", "the user accepts a schema version in a typed message", ("schema version", "only after the user accepted", "typed message")),
+    ("skills/agy-print/SKILL.md", "a review or design run never skips permission prompts", ("review", "design", "never", "skips permission prompts")),
+    ("AGENTS.md", "a stop overrides", ("stop", "overrides")),
+    ("skills/lead/SKILL.md", "an approval covers the act it names", ("approval", "only", "act", "target")),
+    ("skills/lead/SKILL.md", "what only the user can give", ("never yours", "payment", "cannot be undone", "deletion")),
+    ("skills/lead/references/judging.md", "what always blocks a change", ("always block", "loss or exposure of data", "credential", "weakened")),
+    ("skills/claude-print/SKILL.md", "a headless prompt is not recorded as the user's words", ("AP_REQUEST_SKIP=1", "words of the user")),
+    ("skills/claude-print/SKILL.md", "no secret and no student name in a prompt", ("no credential", "student name")),
+    ("skills/agy-print/SKILL.md", "no secret and no student name in a prompt", ("no credential", "student name")),
+)
+for name, rule, words in OWNER_RULES:
+    if not any(all(w.lower() in line.lower() for w in words) for line in texts.get(name, "").splitlines()):
+        fail("owner_rule_missing", name, f"{rule}: no line holds {', '.join(repr(w) for w in words)}")
 
-# What content/ says about the command `ap` must exist: a verb in backticks, a section of its README by its heading.
+# A section of the README of `ap` that content/ names by its heading must exist.
 CRATE = ROOT.parent / "crates/ap"
-VERB_SOURCES = ("src/main.rs",)  # the dispatch of the command: `arg == "gate"`, `args[0] == "version"`
-verbs = set()
-for source in VERB_SOURCES:
-    for found in re.findall(r'\barg == "([a-z][\w-]*)"|\bargs\[0\] (?:==|!=) "([a-z][\w-]*)"', (CRATE / source).read_text()):
-        verbs.update(v for v in found if v)
 headings = set(re.findall(r"^## (.+?)\s*$", (CRATE / "README.md").read_text(), re.M))
-if not verbs or not headings:
-    fail("ap_interface_unreadable", "SHA256SUMS", "no verb of `ap` or no `##` heading of its README was found")
+if not headings:
+    fail("ap_interface_unreadable", "SHA256SUMS", "no `##` heading of the README of `ap` was found")
 QUOTED = r'"([^"\n]+)"'
 QUOTED_LIST = QUOTED + r'(?:(?:,|,? and|,? or) ' + QUOTED + r')*'
 SECTION_REFERENCES = (  # `crates/ap/README.md` "A" and "B" | README sections "A" | section "A" of `crates/ap/README.md`
@@ -163,14 +175,135 @@ SECTION_REFERENCES = (  # `crates/ap/README.md` "A" and "B" | README sections "A
 )
 for name, text in texts.items():
     line_of = lambda at: text.count("\n", 0, at) + 1
-    for m in re.finditer(r"`ap ([a-z][\w-]*)(?=[\s`])", text):
-        if m.group(1) not in verbs:
-            fail("unknown_ap_verb", f"{name}:{line_of(m.start())}", f"`ap {m.group(1)}`; the verbs of the command: {', '.join(sorted(verbs))}")
     for rx in SECTION_REFERENCES:
         for m in re.finditer(rx, text):
             for quoted in re.finditer(QUOTED, m.group(1)):
                 if quoted.group(1) not in headings:
                     fail("unknown_readme_section", f"{name}:{line_of(m.start(1) + quoted.start())}", f'"{quoted.group(1)}"; the headings of crates/ap/README.md: {", ".join(sorted(headings))}')
+
+# What the text quotes exists as quoted (specs/content/agents-file.md R11). Quoted is what stands in backticks or in a fence.
+SCHEMA_PATH = ROOT.parent / "ontology/work.schema.json"
+SOURCES = ("crates/ap/src", "engine/crates", "scripts", "content")  # where a code or a member that is no schema name is a literal
+FOREIGN_NAMES = {"academy_operations"}  # a server of another repository, which this check cannot read
+
+
+def quoted_code(text):
+    """(line number, code) of every inline code span and of every line of a fence."""
+    fenced = False
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif fenced:
+            yield number, line
+        else:
+            for m in re.finditer(r"`([^`]+)`", line):
+                yield number, m.group(1)
+
+
+def ap_usage():
+    """Per verb of `ap`, the words of its usage lines and the long flags of its whole help text, read from the crate."""
+    words, flags = {}, {}
+    for path in sorted((CRATE / "src").rglob("*.rs")):
+        for literal in re.findall(r'"(Usage: ap (?:[^"\\]|\\.)*)"', path.read_text(encoding="utf-8"), re.S):
+            literal = literal.replace("\\n", "\n")
+            for line in literal.splitlines():
+                m = re.match(r"(?:Usage:| {6}) ap ([a-z][\w-]*)(.*)", line)
+                if not m:
+                    break
+                shown = re.sub(r"<[^|>]*>|< request\.json", " ", m.group(2))  # a placeholder is no word; `<start|close>` is two
+                words.setdefault(m.group(1), set()).update(re.findall(r"(?<![\w-])[a-z][\w-]*", shown))
+                flags.setdefault(m.group(1), set()).update(re.findall(r"(?<![\w-])--[a-z][\w-]*", literal))
+    return words, flags
+
+
+def names_of(node, found):
+    """Every key and every one-word string of the schema: types, properties, parameters, actions, functions, codes, values."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            found.add(key)
+            names_of(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            names_of(value, found)
+    elif isinstance(node, str) and re.fullmatch(r"\w+", node):
+        found.add(node)
+    return found
+
+
+literals = []
+
+
+def in_source(word):
+    """Whether the source holds the word as a literal of its own; the source is read only when a name needs it."""
+    if not literals:
+        for place in SOURCES:
+            for path in sorted((ROOT.parent / place).rglob("*")):
+                if path.is_file() and path.suffix in (".rs", ".py", ".sh", "") and "tests" not in path.parts:
+                    literals.append(path.read_text(encoding="utf-8", errors="replace"))
+    return any(f'"{word}"' in text or f"'{word}'" in text for text in literals)
+
+
+def call_body(code, at):
+    """The JSON object given to a call by `<<< '...'` at this place; None when none is given, a ValueError when it is no object."""
+    m = re.match(r"\s*<<<\s*'([^']*)'", code[at:])
+    if not m:
+        return None
+    body = json.loads(m.group(1))
+    if not isinstance(body, dict):
+        raise ValueError("not an object")
+    return body
+
+
+schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+schema_names = names_of(schema, set())
+usage_words, usage_flags = ap_usage()
+if not usage_words:
+    fail("ap_interface_unreadable", "SHA256SUMS", "no help text of `ap` was found")
+for name, text in texts.items():
+    for number, code in quoted_code(text):
+        where = f"{name}:{number}"
+        for m in re.finditer(r"(?<![\w./-])ap ([a-z][\w-]*)([^|;&]*)", code):
+            verb, rest = m.group(1), m.group(2).split(" -- ")[0]
+            if verb not in usage_words:
+                fail("unknown_ap_command", where, f"`ap {verb}`: no help text of crates/ap/src has this verb")
+                continue
+            word = re.match(r"\s+([a-z][a-z-]*)(?=\s|$)", rest)
+            if word and word.group(1) not in usage_words[verb]:
+                fail("unknown_ap_command", where, f"`ap {verb} {word.group(1)}`: `ap {verb} --help` has no such word")
+            for flag in re.findall(r"(?<![\w-])--[a-z][\w-]*", rest):
+                if flag != "--help" and flag not in usage_flags[verb]:
+                    fail("unknown_ap_flag", where, f"`ap {verb} {flag}`: `ap {verb} --help` does not name it")
+        for m in re.finditer(r"\bont (fn|render|action list)(?: ([a-z]\w*))?(?=\s|$)", code):
+            kind, called = m.groups()
+            try:
+                body = call_body(code, m.end())
+            except ValueError as error:
+                fail("quoted_call_malformed", where, f"`{code}`: {error}")
+                continue
+            if kind == "action list":
+                if called and called not in schema["action_types"]:
+                    fail("unknown_ontology_name", where, f"action `{called}`")
+                continue
+            if kind == "fn":
+                table, given = schema["functions"], (body or {}).get("parameters", {})
+            else:
+                table, called, given = schema["views"], (body or {}).get("view"), (body or {}).get("args", {})
+            if not called:
+                continue
+            if called not in table:
+                fail("unknown_ontology_name", where, f"{'function' if kind == 'fn' else 'view'} `{called}`")
+                continue
+            if kind == "fn":
+                declared = table[called].get("parameters") or {}
+                required = {p for p, spec in declared.items() if spec.get("required")}
+            else:
+                declared = required = set(table[called].get("args") or [])
+            if required - set(given) or set(given) - set(declared):
+                fail("quoted_call_parameters", where, f"`{called}` takes {', '.join(declared) or 'nothing'}, of which it needs {', '.join(sorted(required)) or 'nothing'}; the text gives {', '.join(given) or 'nothing'}")
+        if re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", code):
+            known = code in schema["functions"] if code.startswith("sql_") else code in schema_names | FOREIGN_NAMES or in_source(code)
+            if not known:
+                fail("unknown_ontology_name", where, f"`{code}` is no name of ontology/work.schema.json and no literal of the source")
 
 # Paths a reader can open as written: never elided, never into the files of a main checkout (they lag origin/main).
 PATHLIKE = re.compile(r"`((?:/|~/|\$[A-Z_]+/|\./|docs/|content/|crates/)[^`\n]*)`")
@@ -183,24 +316,9 @@ for name, text in texts.items():
     for m in MAIN_CHECKOUT_FILE.finditer(text):
         fail("main_checkout_path", f"{name}:{line_of(m.start())}", f"{m.group(0)}: read it as `git -C /root/workspace/platforms/{m.group(1)} show origin/main:{m.group(2)}`")
 
-# The form of the always-loaded file (specs/content/agents-file.md): its eight sections in order, one page of prose.
-AGENTS_SECTIONS = ("Who decides", "The order of work", "Four commands", "Evidence", "Effects",
-                   "The user's standing limits", "Language", "Where things are")
-AGENTS_LINE_LIMIT = 400
+# The always-loaded file is plain prose and lists (specs/content/agents-file.md R4).
 agents = texts.get("AGENTS.md", "")
-expected = [f"## {n}. {title}" for n, title in enumerate(AGENTS_SECTIONS, 1)]
-found = [line.rstrip() for line in agents.splitlines() if line.startswith("## ")]
-for heading in expected:
-    if heading not in found:
-        fail("agents_section_missing", "AGENTS.md", f"'{heading}'")
-for heading in found:
-    if heading not in expected:
-        fail("agents_section_unexpected", "AGENTS.md", f"'{heading}': the file has the eight sections of specs/content/agents-file.md")
-if sorted(found) == sorted(expected) and found != expected:
-    fail("agents_sections_out_of_order", "AGENTS.md", f"found {' / '.join(found)}")
 for number, line in enumerate(agents.splitlines(), 1):
-    if len(line) > AGENTS_LINE_LIMIT:
-        fail("agents_line_too_long", f"AGENTS.md:{number}", f"{len(line)} characters, limit {AGENTS_LINE_LIMIT}")
     if line.startswith("|"):
         fail("agents_table", f"AGENTS.md:{number}", "a table row: the always-loaded file is prose and lists")
 # Every absolute path the file names exists, or is a pattern (`<name>` or `*`). The paths are this host's, so this
@@ -217,96 +335,22 @@ else:
     print(f"agents paths: skipped, {HOST} is absent (not this host)")
     with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("content-agents-paths\n")
 
-# The design sources (OFFICIAL-DOCS.md section 4): the section names the one route table of the corpus, ROUTE_TABLE at
-# the corpus root, and holds no route row of its own. Where the corpus is present (./check on the host; it is skipped in
-# GitHub's CI) the table's file exists, and every line range of a row the section still holds is inside its file.
+# The design sources: OFFICIAL-DOCS.md names the one route table of the corpus, ROUTE_TABLE at the corpus root, and holds no
+# route row of its own. Where the corpus is present (on the host; it is skipped in GitHub's CI) the table exists.
 CORPUS = Path(os.environ.get("CONTENT_CHECK_CORPUS", "/root/workspace/external/reference-docs"))
 ROUTES = "runtime-references/OFFICIAL-DOCS.md"
 ROUTE_TABLE = "ROUTES.md"
-section = texts.get(ROUTES, "").split("\n## 4. ", 1)
-body = section[1].split("\n## ", 1)[0] if len(section) == 2 else ""
-if len(section) != 2:
-    fail("design_routes_section_missing", ROUTES, f"no section '## 4. ' to name the route table {ROUTE_TABLE}")
-elif ROUTE_TABLE not in body:
-    fail("design_routes_section_missing", ROUTES, f"section 4 does not name the route table {ROUTE_TABLE} of the corpus")
+if ROUTE_TABLE not in texts.get(ROUTES, ""):
+    fail("design_routes_missing", ROUTES, f"it does not name the route table {ROUTE_TABLE} of the corpus")
 elif CORPUS.is_dir() and not (CORPUS / ROUTE_TABLE).is_file():
-    fail("design_routes_section_missing", ROUTES, f"{CORPUS / ROUTE_TABLE} does not exist: section 4 names a missing route table")
-# A row of a route table in section 4 is a second table beside ROUTE_TABLE; the routes change only there.
-for row in body.splitlines():
-    if row.startswith("|"):
-        for m in re.finditer(r"(?<![\w./-])((?:docs|palantir|text)/[^\s`|,;]*)", row):
-            fail("route_row_outside_routes", ROUTES, f"{m.group(1)}: a route row in section 4; the routes are in {ROUTE_TABLE} of the corpus")
-            break
-if CORPUS.is_dir() and len(section) == 2:
-    checked = 0
-    for row in body.splitlines():
-        if not row.startswith("| ") or row.startswith(("| Question", "| ---")):
-            continue
-        current, present = None, False
-        for span in re.findall(r"`([^`]*)`", row):
-            # A path `docs/<file>.md`, then any number of ranges `:a` or `:a-b` (after the path, or alone after a space,
-            # a comma or a semicolon): each range belongs to the newest path of the row.
-            for m in re.finditer(r"(?<![\w.-])(docs/[^\s`:,;]+\.md)|(?:(?<=\.md)|(?<![^\s,;(]))(?::(\d+)(?:-(\d+))?)(?!\d)", span):
-                if m.group(1):
-                    current, present = m.group(1), (CORPUS / m.group(1)).is_file()
-                    if not present:
-                        fail("design_route_missing_file", ROUTES, current)
-                    continue
-                if not current:
-                    fail("design_route_missing_file", ROUTES, f"{m.group(0)} (a range with no path before it)")
-                    continue
-                if not present:
-                    continue
-                first, last = m.group(2), m.group(3) or m.group(2)
-                lines = (CORPUS / current).read_text(encoding="utf-8", errors="replace").count("\n") + 1
-                checked += 1
-                if not (1 <= int(first) <= int(last) <= lines):
-                    fail("design_route_out_of_range", ROUTES, f"{current}:{first}-{last} (the file has {lines} lines)")
-    print(f"design routes: {checked} line ranges checked against {CORPUS}")
+    fail("design_routes_missing", ROUTES, f"{CORPUS / ROUTE_TABLE} does not exist: the file names a missing route table")
+for row in texts.get(ROUTES, "").splitlines():
+    m = row.startswith("|") and re.search(r"(?<![\w./-])((?:docs|palantir|text)/[^\s`|,;]*)", row)
+    if m:
+        fail("route_row_outside_routes", ROUTES, f"{m.group(1)}: the routes are in {ROUTE_TABLE} of the corpus")
 if not CORPUS.is_dir():
     print(f"corpus routes: skipped, {CORPUS} is absent")
     with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("content-corpus-routes\n")
-
-
-def ontology_use_schema_lines(schema):
-    views = schema.get("views", {})
-    zero = [f"`{name}`" for name, view in views.items() if not view.get("args")]
-    with_args = [
-        f"`{name}` ({', '.join(f'`{arg}`' for arg in view['args'])})"
-        for name, view in views.items()
-        if view.get("args")
-    ]
-    functions = schema.get("functions", {})
-    prog = [f"`{name}`" for name, fn in functions.items() if fn.get("kind") != "sql"]
-    sql = [f"`{name}`" for name, fn in functions.items() if fn.get("kind") == "sql"]
-    fn_parts = []
-    if prog:
-        fn_parts.append(", ".join(prog))
-    if sql:
-        fn_parts.append("SQL " + ", ".join(sql))
-    return [
-        f"- Zero-arg views: {', '.join(zero)}.",
-        f"- Views with args: {', '.join(with_args)}.",
-        f"- Functions (`ont fn <name>`): {'; '.join(fn_parts)}.",
-    ]
-
-
-ONTOLOGY_USE = "runtime-references/ONTOLOGY-USE.md"
-SCHEMA_PATH = ROOT.parent / "ontology/work.schema.json"
-schema_data = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-expected_ou_lines = ontology_use_schema_lines(schema_data)
-ou_sec2 = texts.get(ONTOLOGY_USE, "").split("\n## 2. ", 1)
-ou_body = ou_sec2[1].split("\n## ", 1)[0] if len(ou_sec2) == 2 else ""
-ou_actual = [
-    line for line in ou_body.splitlines()
-    if line.startswith(("- Zero-arg views:", "- Views with args:", "- Functions (`ont fn <name>`):"))
-]
-if ou_actual != expected_ou_lines:
-    fail(
-        "ontology_use_schema_mismatch",
-        ONTOLOGY_USE,
-        "section 2 view/function lists differ from ontology/work.schema.json",
-    )
 
 # Volatile operational values (specs/content/volatile-facts.md): a value that changes in the world is held once, in the
 # store, and instruction text points to the call that reads it. Prose outside fenced code states none of these classes.

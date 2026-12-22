@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Display width of report text: wide characters (Hangul) take two columns; see references/terminal-visuals.md.
+"""Display width of report text: wide characters (Hangul) take two columns; see references/board-sample.md.
 
 Check (default): fenced lines over --max and box rows off their border, exit 1 when any. --box TITLE: pad stdin rows into a box.
 """

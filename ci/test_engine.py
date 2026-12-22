@@ -178,7 +178,7 @@ class CiEngineJob(unittest.TestCase):
         self.jobs = workflow_jobs(WORKFLOW.read_text())
 
     def test_ci_engine_job_check_engine_runs_only_in_job_engine(self):
-        self.assertEqual(list(self.jobs), ["scope", "engine-tree", "python", "python-pg", "lint", "test", "engine", "engine-pg", "rust"])
+        self.assertEqual(list(self.jobs), ["scope", "engine-tree", "python", "python-pg", "lint", "test", "engine", "engine-pg", "release", "rust"])
         holders = [name for name, lines in self.jobs.items() if "        run: ./check engine" in lines]
         self.assertEqual(holders, ["engine"])
         engine = "\n".join(self.jobs["engine"])
@@ -187,9 +187,11 @@ class CiEngineJob(unittest.TestCase):
 
     # spec: specs/ap/ci.md#R8
     def test_ci_engine_tree_builds_and_saves_once(self):
-        for needle in ("cargo build --locked --release -p ont", "actions/cache/save@"):
+        # The release of a train is built from no cache (R17), so it builds an engine of its own.
+        for needle, wanted in (("cargo build --locked --release -p ont", ["engine-tree", "release"]),
+                               ("actions/cache/save@", ["engine-tree"])):
             holders = [name for name, lines in self.jobs.items() if needle in "\n".join(lines)]
-            self.assertEqual(holders, ["engine-tree"])
+            self.assertEqual(holders, wanted)
         producer = "\n".join(self.jobs["engine-tree"])
         self.assertIn("actions/cache/restore@", producer)
         self.assertIn("if: steps.tree-cache.outputs.cache-hit != 'true'", producer)
@@ -202,8 +204,8 @@ class CiEngineJob(unittest.TestCase):
             self.assertIn("GITHUB_PATH", job)
 
     def test_ci_engine_job_rust_needs_all_jobs(self):
-        self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg]", self.jobs["rust"])
-        for job in ("scope", "engine-tree", "python", "python-pg", "lint", "test", "engine", "engine-pg"):
+        self.assertIn("    needs: [scope, engine-tree, python, python-pg, lint, test, engine, engine-pg, release]", self.jobs["rust"])
+        for job in ("scope", "engine-tree", "python", "python-pg", "lint", "test", "engine", "engine-pg", "release"):
             variable = job.upper().replace("-", "_")
             self.assertIn(f"          {variable}_RESULT: ${{{{ needs.{job}.result }}}}", self.jobs["rust"])
 
@@ -218,7 +220,7 @@ class CiEnginePgJob(unittest.TestCase):
     def test_engine_pg_runs_when_engine_runs_against_a_service_and_never_passes_by_skipping(self):
         pg = "\n".join(self.jobs["engine-pg"])
         engine = "\n".join(self.jobs["engine"])
-        cond = "if: needs.scope.outputs.skip == 'false' && needs.scope.outputs.engine_changed == 'true'"
+        cond = "    if: needs.scope.outputs.engine_changed == 'true'\n"
         self.assertIn(cond, pg)
         self.assertIn(cond, engine)
         self.assertIn("image: pgvector/pgvector:pg17", pg)

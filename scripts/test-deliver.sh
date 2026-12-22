@@ -17,13 +17,12 @@
 # records its call, installed on the scratch store under ONT_INSTALL_STATE_DIR. From pass i on the request also
 # carries the member `engine`, which is accepted and ignored. The origin carries deploy/walk.service and
 # deploy/walk.timer, which pass a writes under AP_UNIT_DIR and pass k changes, edits by hand, rolls back and
-# leaves after a tip without an accepting review. Pass l gives the request the members `engine` and `etc`: a scratch operations
-# origin whose `scripts/install-etc.sh` is a fake with the real script's verbs and exits, which writes the
-# policy file, its record and its kept copies under the scratch root AP_ETC_ROOT of that directory. Pass m gives the
-# request an `etc` that names the origin itself: a merge adds host/ (the walk's installer at
-# host/scripts/install-etc.sh, the policy at host/etc/agent-platform/policy.json), and the step runs that installer
-# from the pair's clone, which has no remote, at T, with F read from <state>/etc.tip.
-# One line `walk pass=<a..m> k=<k> pair=<commit or neither> outcome=<outcome>` per case, then
+# leaves after a tip without an accepting review. Pass l checks that an `etc` naming another repository is
+# refused invalid_input and then gives the request an `etc` naming the origin itself: a merge adds host/
+# (the walk's installer at host/scripts/install-etc.sh, the policy at host/etc/agent-platform/policy.json),
+# and the step runs that installer from the pair's clone, which has no remote, at T, with F read from
+# <state>/etc.tip.
+# One line `walk pass=<a..l> k=<k> pair=<commit or neither> outcome=<outcome>` per case, then
 # `deliver-walk: ok`. Under CI=true it is skipped: the engine there has no object for the target's key.
 # Under AP_CHECK_HOST=pc it is skipped too (`deliver-walk: skipped (pc)`): the walk needs this host's engine
 # store and the installed `ap`, which the local PC lacks. AP_CHECK_HOST is `ap check`'s marker of a command
@@ -51,7 +50,7 @@ fail() { echo "deliver-walk: FAILED: $*" >&2; [ -f "$W/out.json" ] && cat "$W/ou
 
 # The host store's install objects, read only, to show that the walk wrote none of them.
 host_count() {
-  printf '{"object_type":"install"}\n' | "$ONT" search 2>/dev/null |
+  printf '{"object_type":"install"}\n' | env -u ONT_STORE_DIR "$ONT" search 2>/dev/null |
     python3 -I -c 'import json, sys; d = json.load(sys.stdin); print(len(d["result"]["objects"]) if d.get("status") == "ok" else "none")' 2>/dev/null || echo none
 }
 host_before=$(host_count)
@@ -64,6 +63,7 @@ export AP_CONTENT_DST=$W/agents AP_CONTENT_BACKUP_DIR=$W/content-backup AP_DELIV
 export ONT_INSTALL_BIN_DIR=$W/ont-bin ONT_INSTALL_STATE_DIR=$W/ont-state AP_UNIT_DIR=$W/units
 export AP_POLICY_FILE=$W/no-policy.json
 STORE=$ONT_INSTALL_STATE_DIR/ont/v2
+export ONT_STORE_DIR=$STORE
 mkdir -p "$ONT_INSTALL_BIN_DIR" "$STORE"
 unset INVOCATION_ID CARGO_TARGET_DIR
 export WALK=$W WALK_MV=$MV
@@ -236,9 +236,38 @@ CLONE=$W/state/origin
 call() { RC=$( (setsid -w "$AP" deliver < "$W/$1.json" > "$W/out.json" 2> "$W/err"; echo $?) 2> /dev/null); }
 member() { python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); v = eval(sys.argv[2], {"r": r}); print("null" if v is None else v)' "$W/out.json" "$1"; }
 # The commit the pair is at: the one `ap --version` names, when the tree passes its manifest.
+manifest_of() {
+  local c=$1 out=$2
+  if git -C "$O" show "$c:content/SHA256SUMS" > "$out" 2>/dev/null; then return 0; fi
+  python3 -I -B - "$O" "$c" "$out" <<'PY'
+import hashlib, subprocess, sys
+repo, commit, out = sys.argv[1:4]
+ls = subprocess.run(["git", "-C", repo, "ls-tree", "-r", "-z", commit, "content/"], capture_output=True)
+if ls.returncode != 0:
+    sys.exit(1)
+entries = []
+for raw in ls.stdout.split(b"\0"):
+    if not raw:
+        continue
+    meta, full = raw.decode("utf-8").split("\t", 1)
+    mode, kind, oid = meta.split(" ")
+    rel = full[len("content/"):]
+    if kind != "blob" or mode not in ("100644", "100755") or rel.rsplit("/", 1)[-1] in ("SHA256SUMS", "README.md"):
+        continue
+    entries.append((rel, oid))
+if not entries:
+    sys.exit(1)
+entries.sort()
+lines = []
+for rel, oid in entries:
+    b = subprocess.run(["git", "-C", repo, "cat-file", "blob", oid], capture_output=True, check=True).stdout
+    lines.append(f"{hashlib.sha256(b).hexdigest()}  {rel}\n")
+open(out, "w", encoding="utf-8").write("".join(lines))
+PY
+}
 pair() {
   local c; c=$("$AP_INSTALL_DIR/ap" --version 2>/dev/null | awk '{print $3}') || true
-  if [ -n "$c" ] && git -C "$O" show "$c:content/SHA256SUMS" > "$W/sums" 2>/dev/null &&
+  if [ -n "$c" ] && manifest_of "$c" "$W/sums" &&
      (cd "$AP_CONTENT_DST" && sha256sum -c --quiet "$W/sums" > /dev/null 2>&1); then echo "$c"; else echo neither; fi
 }
 line() { echo "walk pass=$1 k=$2 pair=$3 outcome=$4"; }
@@ -523,13 +552,13 @@ M=$(merge); rm "$W/next-timer" "$W/next-service"
   fail "pass k: the record's units"
 [ "$(sha256sum "$AP_UNIT_DIR/walk.service")" = "$HAND" ] && git -C "$O" show "$M:deploy/walk.timer" | cmp -s - "$AP_UNIT_DIR/walk.timer" ||
   fail "pass k: the unit files after the install"
-[ "$(cat "$W/systemctl.log")" = "$(printf 'daemon-reload\ntry-restart walk.timer')" ] || fail "pass k: systemctl of the install"
+[ "$(cat "$W/systemctl.log")" = "$(printf 'daemon-reload\nis-enabled walk.timer')" ] || fail "pass k: systemctl of the install"
 line k 0 "$(pair)" "$(member 'r["code"]')"
 : > "$W/systemctl.log"; call rollback
 [ "$RC" = 0 ] && [ "$(member 'r["end"]')" = installed ] && [ "$(pair)" = "$(git -C "$O" rev-parse "$M^1")" ] || fail "pass k: the rollback (exit $RC)"
 git -C "$O" show "$M^1:deploy/walk.timer" | cmp -s - "$AP_UNIT_DIR/walk.timer" && [ "$(sha256sum "$AP_UNIT_DIR/walk.service")" = "$HAND" ] ||
   fail "pass k: the unit files after the rollback"
-[ "$(cat "$W/systemctl.log")" = "$(printf 'daemon-reload\ntry-restart walk.timer')" ] || fail "pass k: systemctl of the rollback"
+[ "$(cat "$W/systemctl.log")" = "$(printf 'daemon-reload\nis-enabled walk.timer')" ] || fail "pass k: systemctl of the rollback"
 line k 1 "$(pair)" "$(member 'r["code"]')"
 HEAD=$(git -C "$CLONE" rev-parse HEAD)
 : > "$W/no-accept"; M=$(merge); rm "$W/no-accept"
@@ -539,29 +568,38 @@ HEAD=$(git -C "$CLONE" rev-parse HEAD)
   fail "pass k: a tip without an accepting review moved the clone (exit $RC)"
 line k 2 "$(pair)" not_accepted
 
+# spec: specs/ap/deliver.md#R53
 # spec: specs/ap/deliver.md#R54
-# spec: specs/ap/deliver.md#R55
 # spec: specs/ap/deliver.md#R56
 # spec: specs/ap/deliver.md#R57
-# (l) The configuration files. Pass k left the origin's tip without an accepting review, and only a call
-# that ends `current` or `installed` reaches the step: an accepting review of that merge's second parent
-# first, so that the next call installs the pair. A scratch operations origin X0 and one accepted merge
-# X1 of its policy file: that call installs X1 (the clone is new: X1 alone is judged), the next answers
-# `same`, a hand edit of the host's file `differs`, and a merge without an accepting review is
-# `not_accepted` with the file and the clone's HEAD unchanged.
-X=$W/ops-origin
-mkdir -p "$X/scripts" "$X/etc/agent-platform"
-cat > "$X/scripts/install-etc.sh" <<'EOF'
+# spec: specs/ap/deliver.md#R71
+# spec: specs/ap/deliver.md#R72
+# spec: specs/ap/deliver.md#R73
+# (l) The configuration files. An `etc` naming another repository is refused invalid_input (field `etc`).
+# Then pass k's tip receives an accepting review and a merge adds host/ with the walk's installer at
+# host/scripts/install-etc.sh reading host/etc/agent-platform/policy.json of the Git repository of its working
+# directory; the call installs the pair, then runs that installer from the pair's clone, which has no remote,
+# at T, with F read from <state>/etc.tip. A second call answers `same`, and a hand edit of the host's file
+# answers `differs` with code `not_forward` leaving the file untouched.
+etc_rows() { member '[(i["name"], i["exit"], i["code"]) for i in r["installers"] if i["name"].startswith("etc")]'; }
+call etc
+[ "$RC" = 2 ] && [ "$(member '(r["end"], r["code"], r["detail"]["field"])')" = "('refused', 'invalid_input', 'etc')" ] ||
+  fail "pass l: other-repository etc must be refused (exit $RC)"
+accept "$(git -C "$O" rev-parse "$M^2")" walk/origin
+export AP_ETC_ROOT=$W/own-root
+POLICY=$AP_ETC_ROOT/etc/agent-platform/policy.json
+mkdir -p "$W/next-host/scripts" "$W/next-host/etc/agent-platform"
+cat > "$W/next-host/scripts/install-etc.sh" <<'EOF'
 #!/bin/bash
 # The walk's installer of the configuration files: the real script's verbs and exits (0 done or same,
 # 1 differs, 2 refused before any write), its record, its kept copies and its refusals `not_forward` and
 # `target_changed`, all under AP_ETC_ROOT. It reads the commit's file from the clone it runs from.
 set -euo pipefail
-REPO=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+REPO=$(git rev-parse --show-toplevel)
 ROOT=${AP_ETC_ROOT:?}
 TARGET=$ROOT/etc/agent-platform/policy.json RECORD=$ROOT/var/lib/agent-platform/etc/installed
 KEEP=$ROOT/var/backups/agent-platform-etc
-want() { git -C "$REPO" show "$1:etc/agent-platform/policy.json"; }
+want() { git -C "$REPO" show "$1:host/etc/agent-platform/policy.json"; }
 [ "$#" = 2 ] || { echo "usage: install-etc.sh install <commit> | check <commit>" >&2; exit 2; }
 case $1 in
   check)
@@ -581,84 +619,30 @@ case $1 in
   *) echo "usage: install-etc.sh install <commit> | check <commit>" >&2; exit 2 ;;
 esac
 EOF
-printf '{"version": 0}\n' > "$X/etc/agent-platform/policy.json"
-git -C "$X" init -q -b main
-git -C "$X" add -A && git -C "$X" commit -q -m "ops 0"
-# A merge of the policy at version $1, with an accepting review of its head unless $2 is `no`.
-ops_merge() {
-  git -C "$X" checkout -q -b "p$1" main
-  printf '{"version": %s}\n' "$1" > "$X/etc/agent-platform/policy.json"
-  git -C "$X" add -A && git -C "$X" commit -q -m "policy $1"
-  local head; head=$(git -C "$X" rev-parse HEAD)
-  git -C "$X" checkout -q main
-  git -C "$X" merge -q --no-ff -m "merge policy $1" "p$1"
-  [ "${2:-}" = no ] || accept "$head" walk/ops
-  git -C "$X" rev-parse HEAD
-}
-export AP_ETC_ROOT=$W/etc-root
-POLICY=$AP_ETC_ROOT/etc/agent-platform/policy.json
-XC=$W/state/ops
-etc_rows() { member '[(i["name"], i["exit"], i["code"]) for i in r["installers"] if i["name"].startswith("etc")]'; }
-accept "$(git -C "$O" rev-parse "$M^2")" walk/origin
-X1=$(ops_merge 1)
-call etc
+printf '{"version": 10}\n' > "$W/next-host/etc/agent-platform/policy.json"
+M=$(merge)
+rm -rf "$W/next-host"
+[ ! -e "$W/state/etc.tip" ] || fail "pass l: etc.tip before the first same-repository call"
+call own
 [ "$RC" = 0 ] && [ "$(member 'r["end"]')" = installed ] && [ "$(pair)" = "$M" ] &&
-  [ "$(member '(r["etc"]["result"], r["etc"]["from"], r["etc"]["tip"], r["etc"]["code"])')" = "('installed', None, '$X1', None)" ] ||
+  [ "$(member '(r["etc"]["repository"], r["etc"]["result"], r["etc"]["from"], r["etc"]["tip"], r["etc"]["code"])')" = "('walk/origin', 'installed', None, '$M', None)" ] ||
   fail "pass l: the install (exit $RC)"
-git -C "$X" show "$X1:etc/agent-platform/policy.json" | cmp -s - "$POLICY" || fail "pass l: the policy file"
-[ "$(git -C "$XC" rev-parse HEAD)" = "$X1" ] && [ "$(git -C "$XC" remote get-url origin)" = "$X" ] || fail "pass l: the clone"
 [ "$(etc_rows)" = "[('etc-check', 1, None), ('etc', 0, None), ('etc-check', 0, None)]" ] || fail "pass l: the rows of the install"
+git -C "$O" show "$M:host/etc/agent-platform/policy.json" | cmp -s - "$POLICY" || fail "pass l: the policy file"
+[ -z "$(git -C "$CLONE" remote)" ] && [ "$(git -C "$CLONE" rev-parse HEAD)" = "$M" ] || fail "pass l: the clone"
+[ ! -e "$W/state/nowhere" ] && [ "$(cat "$W/state/etc.tip")" = "$M" ] || fail "pass l: no other clone, F recorded"
 line l 0 "$(pair)" "$(member 'r["etc"]["result"]')"
-call etc
-[ "$RC" = 0 ] && [ "$(member 'r["end"]')" = current ] && [ "$(member 'r["etc"]["result"]')" = same ] &&
+call own
+[ "$RC" = 0 ] && [ "$(member 'r["end"]')" = current ] &&
+  [ "$(member '(r["etc"]["result"], r["etc"]["from"], r["etc"]["tip"])')" = "('same', '$M', '$M')" ] &&
   [ "$(etc_rows)" = "[('etc-check', 0, None)]" ] || fail "pass l: the call after the install (exit $RC)"
 line l 1 "$(pair)" "$(member 'r["etc"]["result"]')"
 printf '# by hand\n' >> "$POLICY"
 HAND=$(sha256sum < "$POLICY")
-call etc
+call own
 [ "$RC" = 0 ] && [ "$(member '(r["etc"]["result"], r["etc"]["code"])')" = "('differs', 'not_forward')" ] &&
   [ "$(sha256sum < "$POLICY")" = "$HAND" ] || fail "pass l: a hand edit (exit $RC)"
 line l 2 "$(pair)" "$(member 'r["etc"]["result"]')"
-X2=$(ops_merge 2 no)
-call etc
-[ "$RC" = 0 ] && [ "$(member 'r["end"]')" = current ] &&
-  [ "$(member '(r["etc"]["result"], r["etc"]["tip"], r["etc"]["detail"]["why"])')" = "('not_accepted', '$X2', 'no_accepting_review')" ] &&
-  [ "$(etc_rows)" = "[]" ] && [ "$(sha256sum < "$POLICY")" = "$HAND" ] && [ "$(git -C "$XC" rev-parse HEAD)" = "$X1" ] ||
-  fail "pass l: a tip without an accepting review (exit $RC)"
-line l 3 "$(pair)" "$(member 'r["etc"]["result"]')"
-
-# spec: specs/ap/deliver.md#R71
-# spec: specs/ap/deliver.md#R72
-# spec: specs/ap/deliver.md#R73
-# (m) `etc` names the delivered repository: a merge adds host/ with the walk's installer, moved to
-# host/scripts/install-etc.sh and reading host/etc/agent-platform/policy.json of the Git repository of its working
-# directory; the call installs the pair, then runs that installer from the pair's clone at T. No other clone and no
-# fetch of `etc.url` (it names no repository); F is the tip the last call recorded, in <state>/etc.tip.
-export AP_ETC_ROOT=$W/own-root
-POLICY=$AP_ETC_ROOT/etc/agent-platform/policy.json
-mkdir -p "$W/next-host/scripts" "$W/next-host/etc/agent-platform"
-sed -e 's|^REPO=.*|REPO=$(git rev-parse --show-toplevel)|' \
-  -e 's|"$1:etc/agent-platform/policy.json"|"$1:host/etc/agent-platform/policy.json"|' \
-  "$X/scripts/install-etc.sh" > "$W/next-host/scripts/install-etc.sh"
-grep -q 'host/etc/agent-platform/policy.json' "$W/next-host/scripts/install-etc.sh" || fail "pass m: the installer's policy path"
-printf '{"version": 10}\n' > "$W/next-host/etc/agent-platform/policy.json"
-M=$(merge)
-rm -rf "$W/next-host"
-[ ! -e "$W/state/etc.tip" ] || fail "pass m: etc.tip before the first same-repository call"
-call own
-[ "$RC" = 0 ] && [ "$(member 'r["end"]')" = installed ] && [ "$(pair)" = "$M" ] &&
-  [ "$(member '(r["etc"]["repository"], r["etc"]["result"], r["etc"]["from"], r["etc"]["tip"], r["etc"]["code"])')" = "('walk/origin', 'installed', None, '$M', None)" ] ||
-  fail "pass m: the install (exit $RC)"
-[ "$(etc_rows)" = "[('etc-check', 1, None), ('etc', 0, None), ('etc-check', 0, None)]" ] || fail "pass m: the rows of the install"
-git -C "$O" show "$M:host/etc/agent-platform/policy.json" | cmp -s - "$POLICY" || fail "pass m: the policy file"
-[ -z "$(git -C "$CLONE" remote)" ] && [ "$(git -C "$CLONE" rev-parse HEAD)" = "$M" ] || fail "pass m: the clone"
-[ ! -e "$W/state/nowhere" ] && [ "$(cat "$W/state/etc.tip")" = "$M" ] || fail "pass m: no other clone, F recorded"
-line m 0 "$(pair)" "$(member 'r["etc"]["result"]')"
-call own
-[ "$RC" = 0 ] && [ "$(member 'r["end"]')" = current ] &&
-  [ "$(member '(r["etc"]["result"], r["etc"]["from"], r["etc"]["tip"])')" = "('same', '$M', '$M')" ] &&
-  [ "$(etc_rows)" = "[('etc-check', 0, None)]" ] || fail "pass m: the call after the install (exit $RC)"
-line m 1 "$(pair)" "$(member 'r["etc"]["result"]')"
 
 [ "$(host_count)" = "$host_before" ] || fail "the host store's install objects changed"
 echo "deliver-walk: ok"

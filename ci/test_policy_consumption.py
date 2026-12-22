@@ -256,6 +256,8 @@ CONSUMERS: dict[str, tuple[tuple[str, str, str], ...]] = {
     "quota_routing.tiers": (
         _rust_anchor("crates/ap/src/status/quota.rs", r'o\s*\.get\("tiers"\)'),
     ),
+    "deliver": (_rust_anchor("crates/ap/src/policy.rs", r'member_object\(\s*policy\s*,\s*"deliver"\s*,'),),
+    "deliver.train_release": (_rust_anchor("crates/ap/src/policy.rs", r'\.get\("train_release"\)'),),
 }
 
 

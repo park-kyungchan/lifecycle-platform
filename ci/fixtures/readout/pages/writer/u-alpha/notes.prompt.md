@@ -1,1 +1,0 @@
-PROMPTWORD not a launch

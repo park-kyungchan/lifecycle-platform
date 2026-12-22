@@ -1,21 +1,20 @@
 ---
 name: ontology-engineering
-description: Loads when a design adds or changes a recurring decision, or an object, link, action, criterion, function, view or grant of the host's Ontology engine, or must say what Palantir means by a part of the Ontology. Starts from the decision, asks whether it is Ontology at all, then picks the construct from ordered tables.
+description: "Use when a design adds or changes a recurring decision, or an object, link, action, criterion, function, view or grant of the host's Ontology, or must say what Palantir means by a part of the Ontology. It starts from the decision, asks whether it belongs in the Ontology at all, and then picks the construct."
 ---
 
 # Ontology engineering
 
-Palantir's Ontology only (never OWL/RDF) for `ontology/work.schema.json`. Corpus: `/root/workspace/external/reference-docs/palantir/`; engine specs: `engine/specs/ont/`.
+Ontology here means Palantir's Ontology, never OWL or RDF. The schema of the work store is `ontology/work.schema.json` in `lifecycle-platform`.
 
-## Method
+1. **Start from a decision.** Say who decides what, how often, and give a real case. Without a case there is no change.
+2. **Split it into data, logic, action and security** (`palantir/docs/foundry/architecture-center/ontology-system.md:25-35`): what is read, what is computed, what is written and under which criterion, and who may do it.
+3. **Ask whether it belongs in the Ontology at all.** It does when it recurs and something in the world has to change. A single act, a rule about how to behave, and a fact that another service already holds stay outside. An object that nobody reads goes stale faster than a file that is reviewed. "No construct" is a good answer.
+4. **Pick the construct** from [decision-tables.md](references/decision-tables.md); apply every row that fits its part, and settle any tension by step 5. It also lists eight ways designs go wrong and engine differences. What the engine cannot hold is a finding, not something to build around.
+5. **Settle a conflict between good rules** in this order: the shape of the domain, no repetition, extension, composition; clear names and security always hold (`palantir/docs/foundry/ontology/ontology-best-practices.md:39-47,288-293`).
+6. **Try it before it ships.** `ont schema check <file>` reads the form. `ontology/try <candidate schema file>` in the worktree then installs the candidate on a copy of the live data and prints what differs from today, function by function and action by action; it never opens the live store. Read every row, explain each difference, and put the table into the pull request. A trial on an empty store shows only that the schema loads.
+7. **Drill it.** Take three to five real questions of the user, and let a session that did not write the change answer them from the Ontology alone. A question it cannot answer is a finding (`palantir/docs/foundry/ontology/ontology-design-validation.md:15-118`).
 
-1. **Name the decision** (what, who, cadence, real case; no case, no decision).
-2. **Split in four**: Data, Logic, Action, Security (`palantir/docs/foundry/architecture-center/ontology-system.md:13`).
-3. **Ask if Ontology at all**: must change in the world and recur; a one-time act, rule of conduct, or fact the hosting service owns stays text or outside (`construct=none`).
-4. **Pick construct** from [references/decision-tables.md](references/decision-tables.md) in order; first fitting row wins.
-5. **Check eight anti-patterns**: [references/anti-patterns.md](references/anti-patterns.md).
-6. **Settle conflicts** (`palantir/docs/foundry/ontology/ontology-best-practices.md:39-47`): domain -> no repetition -> extension -> composition (naming & security always held).
-7. **Validate**: `ont schema check`, then `ontology/try <candidate schema file>` in the worktree. It tries the candidate on a copy of the live data and prints what differs; read every row, and put the table in the pull request. Then a drill (`palantir/docs/foundry/ontology/ontology-design-validation.md:15-118`).
-8. **Present** via [references/proposal-form.md](references/proposal-form.md), ending in its answer line; install after typed user acceptance.
+Name in the design, for each construct, its kind, its name, the design-source lines or host decision that decide it, and the clause of `engine/specs/ont/` it rests on. A session of another model family attacks the design, and the schema is installed only from a merged commit. A new schema version is installed only after the user accepted that change in a typed message, because the schema also holds the grants and the criteria that guard the user's own authority.
 
-Translate via [references/engine-map.md](references/engine-map.md) (`absent` = finding, not workaround). Corpus start: `/root/workspace/external/reference-docs/palantir/START.md`; search: `python3 -I -B /root/workspace/external/reference-docs/tools/find.py <words>`; specs: `git -C /root/workspace/platforms/lifecycle-platform show origin/main:engine/specs/ont/<file>`.
+The design sources start at `/root/workspace/external/reference-docs/palantir/START.md`; search them with `python3 -I -B /root/workspace/external/reference-docs/tools/find.py <words>`. Paths that begin with `palantir/` are below `/root/workspace/external/reference-docs/`.

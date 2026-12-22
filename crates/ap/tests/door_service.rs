@@ -44,8 +44,30 @@ fn skipped(var: &str, id: &str) {
     writeln!(file, "{id}").expect(var);
 }
 
+/// The root cases run clients as nobody, so uid 0 is not enough: a user
+/// namespace that maps uid 0 alone (the PC check sandbox) cannot switch.
 fn is_root() -> bool {
     rustix::process::geteuid().as_raw() == 0
+        && std::fs::read_to_string("/proc/self/uid_map").is_ok_and(|m| maps_id(&m, NOBODY_UID))
+}
+
+/// Whether a `/proc/<pid>/uid_map` text maps `id` inside the namespace.
+fn maps_id(map: &str, id: u32) -> bool {
+    map.lines().any(|line| {
+        let mut fields = line.split_whitespace().map(str::parse::<u64>);
+        matches!(
+            (fields.next(), fields.next(), fields.next()),
+            (Some(Ok(first)), Some(Ok(_)), Some(Ok(count)))
+                if (first..first + count).contains(&u64::from(id))
+        )
+    })
+}
+
+#[test]
+fn a_namespace_that_maps_uid_zero_alone_does_not_map_nobody() {
+    assert!(!maps_id("         0       1000          1\n", 65534));
+    assert!(maps_id("         0          0 4294967295\n", 65534));
+    assert!(maps_id("0 100000 1\n65534 165534 1\n", 65534));
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -534,7 +556,7 @@ fn r11_malformed_frames_and_socket_mode() {
 #[test]
 fn r11_uid_zero_rejected_on_store_verbs_and_admitted_for_run_caps() {
     if !is_root() {
-        eprintln!("door_service: skipped (non-root)");
+        eprintln!("door_service: skipped (no root that can switch to nobody)");
         skipped(CHECK_SKIPS, "door-service-root");
         return;
     }
@@ -722,7 +744,7 @@ fn r11_uid_zero_rejected_on_store_verbs_and_admitted_for_run_caps() {
 #[test]
 fn r13_assertion_fd_minimal_env_and_roles_live_reread() {
     if !is_root() {
-        eprintln!("door_service: skipped (non-root)");
+        eprintln!("door_service: skipped (no root that can switch to nobody)");
         skipped(CHECK_SKIPS, "door-service-root");
         return;
     }
@@ -867,7 +889,7 @@ fn r13_assertion_fd_minimal_env_and_roles_live_reread() {
 #[test]
 fn r11_busy_after_eight_concurrent_requests() {
     if !is_root() {
-        eprintln!("door_service: skipped (non-root)");
+        eprintln!("door_service: skipped (no root that can switch to nobody)");
         skipped(CHECK_SKIPS, "door-service-root");
         return;
     }
@@ -944,7 +966,7 @@ while True:
 #[test]
 fn r11_store_rs_routes_non_root_ap_over_door_service() {
     if !is_root() {
-        eprintln!("door_service: skipped (non-root)");
+        eprintln!("door_service: skipped (no root that can switch to nobody)");
         skipped(CHECK_SKIPS, "door-service-root");
         return;
     }
@@ -987,7 +1009,7 @@ fn r11_store_rs_routes_non_root_ap_over_door_service() {
 #[test]
 fn r11_non_reading_client_times_out_and_releases_slot() {
     if !is_root() {
-        eprintln!("door_service: skipped (non-root)");
+        eprintln!("door_service: skipped (no root that can switch to nobody)");
         skipped(CHECK_SKIPS, "door-service-root");
         return;
     }

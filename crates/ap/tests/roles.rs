@@ -128,6 +128,8 @@ fn grants_hold_the_roles_of_the_table() {
         "mark_plan_reviewed",
         "mark_design_reviewed",
         "use_owner_word",
+        "judge_decision",
+        "set_decision_expectation",
         "import_offload_archive",
         "prune_offload_archive",
         "grant_standing_prune_policy",
@@ -492,8 +494,6 @@ fn every_service_names_its_role() {
         ("ap-credit-feed", "watch"),
         ("ap-bypass-audit", "watch"),
         ("ap-record-triage", "watch"),
-        ("ap-local-hygiene", "watch"),
-        ("ap-disk-auto-prune", "prune_runner"),
         ("ap-measure-sessions", "measure"),
         ("ap-restore-drill", "measure"),
         ("ap-storage-check", "verifier"),
@@ -517,12 +517,9 @@ fn every_service_names_its_role() {
                 | "ont-serve"
                 | "ap-disk-series"
                 | "ap-load-series"
-                | "ap-size-report"
                 | "ap-pg"
-                | "ap-pg-archive-fn-calls"
                 | "ap-pg-dump"
                 | "ap-pg-dump-hot"
-                | "ap-store-archive"
                 | "ap-door"
                 | "ap-dashboard-feed"
         ) {
@@ -654,7 +651,7 @@ fn every_apply_of_ap_claims_its_role() {
     // (`work.rs`), `ap unit` (`unit_object.rs`, `unit_review.rs`, `unit_run.rs`), `ap run` (`run.rs`),
     // and `ap deliver` (`deliver.rs`). Every other verb of the table, by the role its source names where it builds the request: the verbs of the Lead,
     // of the drivers (`dispatch`), of delivery, the watch and the pass of the measures.
-    let table: [(&str, &[&str]); 12] = [
+    let table: [(&str, &[&str]); 11] = [
         ("request.rs", &["lead", "lead", "lead"]),
         ("intent.rs", &["lead"]),
         ("review.rs", &["lead", "lead"]),
@@ -662,7 +659,6 @@ fn every_apply_of_ap_claims_its_role() {
         ("watch/quota_feed.rs", &["watch"]),
         ("work.rs", &["dispatch", "dispatch"]),
         ("deliver.rs", &["deliver"]),
-        ("measure/checks.rs", &["measure"]),
         ("measure/sessions.rs", &["measure"]),
         ("unit/object.rs", &["lead"]),
         (

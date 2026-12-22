@@ -18,11 +18,12 @@ Purpose: an agent of any CLI learns from `ap` itself which verbs it has, the req
 | --- | --- |
 | `version` | this file |
 | `run` | `specs/ap/run.md`, with `specs/ap/run-limits.md`, `specs/ap/door.md`, `specs/ap/run-object.md` and `specs/ap/policy.md` |
-| `unit` (the store forms `add`, `amend`, `ready`, `drop`, `done`, `defer`, `undefer`, `used`, `page`, `review`, `run`, `approve`, `reject`; with a request on standard input, the case call of section "One case" of `crates/ap/README.md` and the refusal of a member `op`, `specs/ap/unit.md` R1) | `specs/ap/unit.md`, `specs/ap/unit-review.md`, `specs/ap/unit-run.md` |
+| `unit` (the store forms `add`, `amend`, `ready`, `drop`, `done`, `defer`, `undefer`, `used`, `page`, `review`, `run`, `approve`, `reject`; with a request on standard input, the refusal of a member `op`, `specs/ap/unit.md` R1) | `specs/ap/unit.md`, `specs/ap/unit-review.md`, `specs/ap/unit-run.md` |
 | `deliver` | `specs/ap/deliver.md` |
 | `request` | `specs/ap/request.md` |
 | `intent` | `specs/ap/intent.md` |
 | `status` | `specs/ap/status.md` |
+| `explain` | `specs/ap/explain.md` |
 | `work` (and `ap` with no argument as the function `horizon`) | `specs/ap/work.md` |
 | `policy` | `specs/ap/policy.md` R12 to R16 |
 | `watch` | `specs/ap/watch.md` |

@@ -17,7 +17,6 @@ CALENDAR_12 = (
     "ap-disk-series.timer",
     "ap-pg-dump.timer",
     "ap-storage-check.timer",
-    "ap-size-report.timer",
     "ap-pg-dump-hot.timer",
     "ap-watch-settings.timer",
     "ap-bypass-audit.timer",
@@ -98,7 +97,7 @@ class SystemdTimersTest(unittest.TestCase):
         cls.timer_files = sorted(DEPLOY.glob("ap-*.timer"))
 
     def test_all_timer_files_have_accuracy_1s_and_explicit_utc(self):
-        self.assertGreaterEqual(len(self.timer_files), 18)
+        self.assertGreaterEqual(len(self.timer_files), 17)
         for path in self.timer_files:
             cfg = _parse_timer(path)
             self.assertIn("Timer", cfg, f"{path.name} missing [Timer]")

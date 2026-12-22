@@ -219,10 +219,11 @@ def load_system_instructions(instructions_dir):
     else:
         for d, _, files in os.walk(instructions_dir):
             for f in files:
+                if f in ("SHA256SUMS", "README.md"):
+                    continue
                 p = os.path.join(d, f)
                 rel = os.path.relpath(p, instructions_dir)
-                if rel != "SHA256SUMS":
-                    rels.append(rel)
+                rels.append(rel)
     ordered = sorted(set(rels), key=lambda r: (0 if r == "AGENTS.md" else 1, r.encode("utf-8", "surrogateescape")))
     parts = []
     for rel in ordered:

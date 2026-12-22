@@ -7,7 +7,8 @@ Enforces:
   (explicitly rejecting `${{` / `}}` across the ENTIRE raw script BEFORE comment stripping,
   command/process substitution, redirections, chaining) + one `./check` invocation.
 - Closed exception set:
-  - Exempt infrastructure jobs: `{"scope", "engine-tree", "rust"}` (sentinel still forbidden globally).
+  - Exempt infrastructure jobs: `{"scope", "engine-tree", "release", "rust"}` (sentinel still forbidden globally);
+    `release` runs no test, and `ci/test_ci_lists.py` runs its build step.
   - Transitional `"Ontology Gates 1-3 (fail-closed)"`: `<= 1` in `python` job ONLY, no `if:`,
     no `continue-on-error`, requires `set -euo pipefail`, forbids `set +e`/`+u`/`+o pipefail`,
     forbids failure masking (`|| true`, `; true`, `|| :`, `exit 0`), and invokes the exact
@@ -38,7 +39,7 @@ REPO = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO / ".github" / "workflows" / "rust.yml"
 CHECK_SCRIPT = REPO / "check"
 
-EXEMPT_INFRA_JOBS = frozenset({"scope", "engine-tree", "rust"})
+EXEMPT_INFRA_JOBS = frozenset({"scope", "engine-tree", "release", "rust"})
 PG_SENTINEL_JOBS = frozenset({"python-pg", "engine-pg"})
 ALLOWED_SETUP_STEP_NAMES = frozenset({
     "Verify the pinned commit",
@@ -80,8 +81,8 @@ CANONICAL_ONTOLOGY_GATES_13_LINES = (
     "exit 1",
     "fi",
     'if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then',
-    'if ! git fetch --no-tags --depth=1 origin "$base_sha" >&2; then',
-    'echo "base_sha_unreadable@.github/workflows/rust.yml: failed to fetch $base_sha" >&2',
+    'if ! git fetch -q --no-tags --depth=1 origin "$base_sha"; then',
+    'echo "base_sha_unreadable@.github/workflows/rust.yml: no commit $base_sha in the checkout" >&2',
     "exit 1",
     "fi",
     "fi",
@@ -256,7 +257,8 @@ def _validate_thin_shim_step(
         raise AssertionError(f"{job_name}: unknown ./check mode {mode!r}")
 
     if job_name == "lint":
-        if mode not in ("lint", "content") or flags != ():
+        # The light lane runs its Python steps as four processes, as the job `python` does by default.
+        if (mode, flags) not in (("lint", ()), ("content", ("--jobs", "4"))):
             raise AssertionError(f"{job_name}: disallowed ./check invocation: {cmd!r}")
         expected_if = (
             "needs.scope.outputs.run_rust == 'false'"

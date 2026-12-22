@@ -6,7 +6,6 @@
     "ap-disk-series.timer":      {"group": "daily",  "n": 7,    "p95_sec": 497.7},
     "ap-pg-dump.timer":          {"group": "daily",  "n": 7,    "p95_sec": 435.3},
     "ap-storage-check.timer":    {"group": "daily",  "n": 7,    "p95_sec": 5.5},
-    "ap-size-report.timer":      {"group": "daily",  "n": 7,    "p95_sec": 12.4},
     "ap-pg-dump-hot.timer":      {"group": "15min",  "n": 672,  "p95_sec": 109.8},
     "ap-watch-settings.timer":   {"group": "hourly", "n": 168,  "p95_sec": 69.8},
     "ap-bypass-audit.timer":     {"group": "hourly", "n": 168,  "p95_sec": 10.3},

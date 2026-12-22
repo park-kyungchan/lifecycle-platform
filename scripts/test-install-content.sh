@@ -7,8 +7,9 @@ t=$(mktemp -d); trap 'rm -rf -- "$t"' EXIT
 r=$t/repo; mkdir -p "$r/scripts" "$r/content/runtime-references" "$r/content/skills/x"
 cp "$script" "$r/scripts/install-content.sh"
 cd "$r" && git init -q . && git config user.email t@example.invalid && git config user.name t
-sums() { (cd "$r/content" && find . -type f ! -name SHA256SUMS | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS); }
+sums() { (cd "$r/content" && find . -type f ! -name SHA256SUMS ! -name README.md | sed 's|^\./||' | LC_ALL=C sort | xargs -d '\n' sha256sum > SHA256SUMS); }
 commit() { sums; git add -A; git commit -q -m "$1"; git update-ref refs/remotes/origin/main HEAD; git rev-parse HEAD; }
+commit_no_sums() { rm -f "$r/content/SHA256SUMS"; git add -A; git commit -q -m "$1"; git update-ref refs/remotes/origin/main HEAD; git rev-parse HEAD; }
 tree() { (cd "$1" && find . -type f ! -path './.new-*' ! -path './.old-*' | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -c1-16); }
 echo one > content/AGENTS.md; echo ref1 > content/runtime-references/A.md; echo skill1 > content/skills/x/SKILL.md
 c1=$(commit one)
@@ -665,5 +666,68 @@ AP_CONTENT_DST=$absent inst rollback-check "$tar_bk"; rc_ob_ok=$?
 { [ "$rc_ob_miss" -ne 0 ] && [ "$rc_ob_sh_miss" -ne 0 ] && [ "$rc_ob_bad" -ne 0 ] && [ "$rc_ob_ok" -eq 0 ]; } \
   && ok "rollback-check enforces .owned-before existence and SHA-256" \
   || bad "owned-before rollback-check rc=$rc_ob_miss/$rc_ob_sh_miss/$rc_ob_bad/$rc_ob_ok err=$(cat "$t/err")"
+
+# Commits without content/SHA256SUMS: install, check, drift, missing file, dirty checkout,
+# path with a space, and rollback in both directions (with-sums <-> without-sums).
+rm -rf "$t/dstns" "$t/bkns"
+echo "repo readme" > "$r/content/README.md"
+echo "space v1" > "$r/content/runtime-references/note with space.md"
+c_with=$(commit with-sums-space)
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst install "$c_with"; rc_w=$?
+echo "agents no-sums" > "$r/content/AGENTS.md"
+echo "space v2" > "$r/content/runtime-references/note with space.md"
+c_nosums=$(commit_no_sums without-sums-space)
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst install "$c_nosums"; rc_ns=$?
+tar_ns=$(sed -n 's/.*backup=//p' "$t/out")
+{ [ "$rc_w" -eq 0 ] && [ "$rc_ns" -eq 0 ] \
+  && [ "$(cat "$t/dstns/AGENTS.md")" = "agents no-sums" ] \
+  && [ "$(cat "$t/dstns/runtime-references/note with space.md")" = "space v2" ] \
+  && [ ! -e "$t/dstns/README.md" ] && [ ! -e "$t/dstns/SHA256SUMS" ]; } \
+  && ok "install without SHA256SUMS handles space paths and excludes README.md" \
+  || bad "install without SHA256SUMS rc=$rc_w/$rc_ns err=$(cat "$t/err")"
+
+# Check passes against Git tree even when the working checkout is dirty.
+echo "dirty checkout" > "$r/content/AGENTS.md"
+echo "untracked" > "$r/content/runtime-references/untracked.md"
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst check; rc_dirty_ck=$?
+git checkout -q -- content && rm -f "$r/content/runtime-references/untracked.md"
+{ [ "$rc_dirty_ck" -eq 0 ] && [ "$(cat "$t/out")" = same ]; } \
+  && ok "check without SHA256SUMS reads Git tree and ignores dirty checkout" \
+  || bad "check dirty checkout rc=$rc_dirty_ck out=$(cat "$t/out") err=$(cat "$t/err")"
+
+# Changed installed file and missing installed file are both detected as content_drift.
+echo "drifted" > "$t/dstns/runtime-references/note with space.md"
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst check; rc_drift=$?
+rm -f "$t/dstns/runtime-references/note with space.md"
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst check; rc_miss=$?
+{ [ "$rc_drift" -eq 1 ] && [ "$rc_miss" -eq 1 ] && grep -q 'content_drift' "$t/out"; } \
+  && ok "check without SHA256SUMS detects drifted and missing installed files" \
+  || bad "check drift/missing rc=$rc_drift/$rc_miss out=$(cat "$t/out")"
+
+# Restore c_nosums, then roll back from commit without SHA256SUMS to commit with SHA256SUMS.
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst rollback "$tar_ns"; rc_rb1=$?
+git checkout -q "$c_with"
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst check; rc_ck1=$?
+{ [ "$rc_rb1" -eq 0 ] && [ "$rc_ck1" -eq 0 ] \
+  && [ "$(cat "$t/dstns/runtime-references/note with space.md")" = "space v1" ]; } \
+  && ok "rollback from commit without SHA256SUMS to commit with SHA256SUMS passes check" \
+  || bad "rollback no-sums->with-sums rc=$rc_rb1/$rc_ck1 out=$(cat "$t/out") err=$(cat "$t/err")"
+
+# Reverse direction: install commit with SHA256SUMS over commit without SHA256SUMS, then roll back.
+git checkout -q "$c_nosums"
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst install "$c_nosums"; rc_re=$?
+echo "agents with-sums again" > "$r/content/AGENTS.md"
+echo "space v3" > "$r/content/runtime-references/note with space.md"
+c_with2=$(commit with-sums-again)
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst install "$c_with2"; rc_w2=$?
+tar_w2=$(sed -n 's/.*backup=//p' "$t/out")
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst rollback "$tar_w2"; rc_rb2=$?
+git checkout -q "$c_nosums"
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst check; rc_ck2=$?
+{ [ "$rc_re" -eq 0 ] && [ "$rc_w2" -eq 0 ] && [ "$rc_rb2" -eq 0 ] && [ "$rc_ck2" -eq 0 ] \
+  && [ "$(cat "$t/dstns/AGENTS.md")" = "agents no-sums" ] \
+  && [ "$(cat "$t/dstns/runtime-references/note with space.md")" = "space v2" ]; } \
+  && ok "rollback from commit with SHA256SUMS to commit without SHA256SUMS passes check" \
+  || bad "rollback with-sums->no-sums rc=$rc_re/$rc_w2/$rc_rb2/$rc_ck2 out=$(cat "$t/out") err=$(cat "$t/err")"
 
 [ "$fails" -eq 0 ] && echo "test-install-content: PASS" || { echo "test-install-content: $fails FAILED"; exit 1; }

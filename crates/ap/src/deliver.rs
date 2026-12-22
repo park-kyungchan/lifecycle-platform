@@ -3,9 +3,10 @@
 //! through `System`; the lock is the only file it holds, `<state>` the only directory it writes,
 //! except that a request with `checkouts` may fast-forward those checkouts and an install writes the
 //! unit files of `deploy/` under `AP_UNIT_DIR` (`specs/ap/deliver.md` R48 to R51) and the two batch runners of `scripts/` under `AP_INSTALL_DIR` (R77 to R79). With the member `etc`
-//! it also runs the installer of the operations repository's clone at its accepted tip (R53 to R57),
-//! which alone writes the host's configuration files; an `etc` that names the delivered repository
-//! itself runs `host/scripts/install-etc.sh` of its clone at the tip T (R71 to R74).
+//! (which names the delivered repository itself, R53 and R71 to R74) it also runs
+//! `host/scripts/install-etc.sh` of its clone at the tip T.
+mod release;
+
 use crate::host::{Host, LIMIT, System, args, complete_id, digest, id, ont, refused};
 use crate::review::{accepting, field, objects};
 use crate::run::{stamp, write};
@@ -22,7 +23,7 @@ use std::{
     time::{Instant, SystemTime},
 };
 
-const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud ci_gate ci_override";
+const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud ci_gate";
 /// The directory of the store `work`, where `ONT_STORE_DIR` does not name another.
 pub(crate) const DEFAULT_STORE_DIR: &str = "/var/lib/ontology-platform/ont/v2";
 const DEFAULT_CI_REPO: &str = "park-kyungchan/lifecycle-platform";
@@ -36,9 +37,10 @@ const DEPLOY_STATE: &str = "deploy-state.json";
 /// The last `etc.tip` a same-repository call recorded, under `<state>` (R72).
 const ETC_TIP: &str = "etc.tip";
 const SCHEMA: &str = "ontology/work.schema.json";
-const MAIN: &str = "+refs/heads/main:refs/remotes/origin/main";
 const CLIENT: [&str; 4] = ["action", "apply", "--client", "ap-deliver"];
 const FREE_MIB: u64 = 10_240;
+/// The room an install needs that only copies files: the kept copies and the staged ones.
+const FREE_MIB_COPY: u64 = 1_024;
 const KEPT_BYTES: usize = 65_536;
 const KEPT_FILES: usize = 20;
 const PC_PROBE_MS: u64 = 15_000;
@@ -179,17 +181,12 @@ struct Call<'a> {
     lock: Option<HostLock>,
     /// `AP_UNIT_DIR`: the host's directory of unit files (`specs/ap/deliver.md` R48).
     units: String,
-    /// `content/SHA256SUMS` of each commit read so far: a commit's file never changes.
+    /// The content manifest of each commit read so far: a commit's manifest never changes.
     sums: RefCell<HashMap<String, String>>,
     /// The engine installer's two directories, `ONT_INSTALL_BIN_DIR` and `ONT_INSTALL_STATE_DIR`, read
     /// with its own defaults on every call (R37).
     ont_dir: String,
     ont_state: String,
-    /// With `etc`: the clone of the operations repository, `<state>/<etc name>` (R53); the
-    /// repository's own clone when `etc` names the delivered repository (R71).
-    etc: Option<String>,
-    /// `etc` names the delivered repository itself (R71).
-    etc_same: bool,
     /// With `pc`: the PC checks account target (R60).
     pc: Option<RemoteTarget>,
     /// With `pc_stage`: the PC stage account target (R60).
@@ -210,12 +207,8 @@ struct Call<'a> {
     scripts_at: Option<(String, String)>,
     /// `AP_INSTALL_LOCK`, the lock of `scripts/install-ap.sh` (R77).
     install_lock: String,
-    /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh` and `archive/` bundle.
+    /// `AP_LIB_DIR`, the install directory for `scripts/backup-store.sh`.
     lib_dir: String,
-    /// True once `archive_scripts` has run in this call (before `units()` on install/rollback).
-    archive_scripts_ran: bool,
-    /// Validated single-use `owner_word` id for `ci_override` (E-1: attached ONLY to `deliver_pair` `TARGET`).
-    ci_override_word: Option<Value>,
     /// The build lock's file under a record lock, once the call is to build: checks on this host give way (R26).
     build_wanted: Option<File>,
     /// Pre-build lock/coalescing wait seconds measured in `room()`; `None` if unreached.
@@ -224,6 +217,19 @@ struct Call<'a> {
     attempt_start_wall: Option<SystemTime>,
     /// Seconds spent compiling/installing target artifacts; `None` if unreached.
     build_seconds: Option<i64>,
+    /// The verified release of T, when a train's run built one (R87); without it the installers build.
+    release: Option<release::Release>,
+}
+impl Call<'_> {
+    /// The words of an installer that installs `commit`: with the release, also the file it takes and its
+    /// SHA-256 (R89).
+    fn install_words(&self, name: &str, commit: &str) -> Vec<String> {
+        let mut words = args(&["install", commit]);
+        if let Some((path, sha256)) = self.release.as_ref().and_then(|r| r.file(name)) {
+            words.extend(args(&["--file", &path, sha256]));
+        }
+        words
+    }
 }
 /// What one installer did: its exit (128 plus the signal for a signal), its code, and for the
 /// content/backup installers the backup path and SHA-256 they printed.
@@ -344,14 +350,6 @@ fn valid_ci_check_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
-/// Safe native key characters for `ci_override` (`owner_word` native key).
-fn valid_ci_override_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 512
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
-}
 /// Effective CI-gate policy `(required_check, app_id)` for a delivery request (E-2).
 fn effective_ci_policy(r: &Value) -> Option<(String, u64)> {
     if r["repository"]
@@ -386,7 +384,16 @@ fn check(r: &Value) -> Result<(), String> {
         name.and_then(|v| v.split_once('/')).filter(|(o, n)| {
             part(o)
                 && part(n)
-                && ![".", "..", "target", "last.json", ETC_TIP, DEPLOY_STATE].contains(n)
+                && ![
+                    ".",
+                    "..",
+                    "target",
+                    "last.json",
+                    ETC_TIP,
+                    DEPLOY_STATE,
+                    release::ARTIFACT,
+                ]
+                .contains(n)
         })
     }
     let url_of = |v: &Value| {
@@ -399,14 +406,11 @@ fn check(r: &Value) -> Result<(), String> {
     let own = named_by(&r["repository"], part).map_or("", |(_, n)| n);
     // The member `engine` is read no more (R14): any object is accepted and ignored.
     let engine = r.get("engine").is_none_or(Value::is_object);
-    // The operations repository's clone lies beside the repository's and the marker (R53); an `etc`
-    // whose `owner/name` is the request's own is the delivered repository itself (R71).
+    // The member `etc` must name the delivered repository itself (R53, R71).
     let etc = r.get("etc").is_none_or(|e| {
         let members = e.as_object().is_some_and(|o| o.len() == 2);
-        let name = named_by(&e["repository"], part).map(|(_, n)| n);
-        let same = e["repository"].as_str().is_some() && e["repository"] == r["repository"];
-        let free = |n: &str| same || (n != own && n != MARKER);
-        members && url_of(&e["url"]) && name.is_some_and(free)
+        let same = named && e["repository"] == r["repository"];
+        members && url_of(&e["url"]) && same
     });
     let is_default_ci_repo = r["repository"]
         .as_str()
@@ -430,15 +434,10 @@ fn check(r: &Value) -> Result<(), String> {
         // E-2: refuse explicit weakening of default repo policy.
         !is_default_ci_repo || (check_name == DEFAULT_CI_CHECK && app_id == DEFAULT_CI_APP_ID)
     });
-    // Three forms: a Lead's install, a Lead's rollback (no `past`), the timer's (none of the five).
-    let lead = ["by", "reason", "past", "rollback", "ci_override"]
+    // Three forms: a Lead's install, a Lead's rollback (no `past`), the timer's (none of the four).
+    let lead = ["by", "reason", "past", "rollback"]
         .iter()
         .any(|k| o.contains_key(*k));
-    let ci_override_ok = r.get("ci_override").is_none_or(|v| {
-        !o.contains_key("rollback")
-            && v.as_str().is_some_and(valid_ci_override_key)
-            && effective_ci_policy(r).is_some()
-    });
     let checks = [
         ("repository", named),
         ("url", url),
@@ -450,10 +449,7 @@ fn check(r: &Value) -> Result<(), String> {
                 .is_none_or(|v| v.as_u64().is_some_and(|n| n <= 900)),
         ),
         ("rollback", r.get("rollback").is_none_or(|v| *v == true)),
-        // Validate `ci_gate` and `ci_override` before Lead fields so E-5 always reports
-        // `field: "ci_override"` on unconfigured repos even without `by`/`reason`.
         ("ci_gate", ci_gate_ok),
-        ("ci_override", ci_override_ok),
         ("by", !lead || text("by", 200).is_some()),
         ("reason", !lead || text("reason", 400).is_some()),
         (
@@ -595,14 +591,63 @@ fn version(s: &mut impl System, c: &Call) -> Option<String> {
     let words: Vec<&str> = out.lines().next()?.split_whitespace().collect();
     (words.len() == 3 && words[0] == "ap" && hex40(words[2])).then(|| words[2].to_owned())
 }
-/// `content/SHA256SUMS` of `commit`, read from the clone; a failed read is read again next time.
+/// The content manifest of `commit`: `content/SHA256SUMS` when the commit holds it, else the same
+/// sorted `<sha256>  <path>\n` lines computed from the commit's Git tree of `content/` (never the
+/// working checkout), with the rule of `ci/check-content.py`. A failed read is read again next time.
 fn manifest(s: &mut impl System, c: &Call, commit: &str) -> Option<String> {
     if let Some(m) = c.sums.borrow().get(commit) {
         return Some(m.clone());
     }
-    let m = git(s, c, &["show", &format!("{commit}:content/SHA256SUMS")])?;
+    let m = git(s, c, &["show", &format!("{commit}:content/SHA256SUMS")])
+        .or_else(|| manifest_from_tree(s, c, commit))?;
     c.sums.borrow_mut().insert(commit.into(), m.clone());
     Some(m)
+}
+/// Compute the content manifest of `commit` from its Git tree when `content/SHA256SUMS` is absent.
+fn manifest_from_tree(s: &mut impl System, c: &Call, commit: &str) -> Option<String> {
+    let listed = git_bytes(s, c, &["ls-tree", "-r", "-z", commit, "content/"])?;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for raw in listed.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let line = std::str::from_utf8(raw).ok()?;
+        let (meta, full) = line.split_once('\t')?;
+        let parts: Vec<&str> = meta.split(' ').collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let (mode, kind) = (parts[0], parts[1]);
+        let rel = full.strip_prefix("content/")?;
+        // If `content/SHA256SUMS` exists in the commit's tree, `git show` failed on a present file.
+        if rel == "SHA256SUMS" {
+            return None;
+        }
+        if kind != "blob" || (mode != "100644" && mode != "100755") {
+            return None;
+        }
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.bytes().any(|b| b < 32)
+            || rel
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return None;
+        }
+        let base = rel.rsplit('/').next().unwrap_or(rel);
+        if base == "SHA256SUMS" || base == "README.md" {
+            continue;
+        }
+        entries.push((rel.to_owned(), full.to_owned()));
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::new();
+    for (rel, full) in entries {
+        let bytes = git_bytes(s, c, &["show", &format!("{commit}:{full}")])?;
+        out.push_str(&format!("{}  {rel}\n", digest(&bytes)));
+    }
+    Some(out)
 }
 /// Whether `digest_of(path)` is the digest of every line of the manifest of `commit` (at least one).
 fn passes<S: System>(
@@ -623,7 +668,7 @@ fn passes<S: System>(
             _ => false,
         })
 }
-/// Whether the content tree passes `content/SHA256SUMS` of `commit`, read from the clone.
+/// Whether the content tree passes the content manifest of `commit`, read from the clone.
 fn tree_at(s: &mut impl System, c: &Call, commit: &str) -> bool {
     let dst = c.dst.clone();
     passes(s, c, commit, |s, p| {
@@ -1107,7 +1152,9 @@ fn accepted(
                 return Err(no(commit, "report_differs"));
             }
         }
-        if kind == crate::accept::Tree::MachineMerge && !checked_merge(s, c, repository, commit)? {
+        if kind == crate::accept::Tree::MachineMerge
+            && checked_merge(s, c, repository, commit)?.is_none()
+        {
             return Err(no(commit, "no_checked_merge"));
         }
         reviews.push(review["id"].clone());
@@ -1119,9 +1166,14 @@ fn accepted(
     }
     Ok((last.0, last.1, reviews, last.2))
 }
-/// Whether the store holds a `merge` closed `landed` with `merged_commit == commit`,
+/// The `merge` of the store closed `landed` with `merged_commit == commit`,
 /// `check_conclusion == "success"`, and `repository` naming the same repository (`specs/ap/deliver.md` R75).
-fn checked_merge(s: &mut impl System, c: &Call, repository: &str, commit: &str) -> Step<bool> {
+fn checked_merge(
+    s: &mut impl System,
+    c: &Call,
+    repository: &str,
+    commit: &str,
+) -> Step<Option<Value>> {
     let (found, _) = search(
         s,
         c,
@@ -1132,7 +1184,7 @@ fn checked_merge(s: &mut impl System, c: &Call, repository: &str, commit: &str) 
             ("check_conclusion", json!("success")),
         ],
     )?;
-    Ok(found.iter().any(|o| {
+    Ok(found.into_iter().find(|o| {
         field(o, "status") == "closed"
             && field(o, "outcome") == "landed"
             && field(o, "merged_commit") == commit
@@ -1146,7 +1198,7 @@ fn checked_merge(s: &mut impl System, c: &Call, repository: &str, commit: &str) 
 /// One installer from the clone, with the command's environment (and so its lock) and the build
 /// directory; its stdout and stderr go to unlinked files of `<state>`.
 /// The engine's installer and `ontology/migrate` get the command's environment unchanged.
-fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[&str]) -> Ran {
+fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[impl AsRef<str>]) -> Ran {
     let kind = name.split('-').next().unwrap_or_default();
     let (mut argv, cwd, mut env) = match kind {
         // The engine's installer is this repository's, from its clone (R67, R68).
@@ -1159,13 +1211,8 @@ fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[&str]) -> R
             (argv, c.clone.clone(), c.env.clone())
         }
         "etc" => {
-            let clone = c.etc.clone().unwrap_or_default();
-            let script = if c.etc_same {
-                format!("{clone}/host/scripts/install-etc.sh")
-            } else {
-                format!("{clone}/scripts/install-etc.sh")
-            };
-            (args(&["bash", &script]), clone, c.env.clone())
+            let script = format!("{}/host/scripts/install-etc.sh", c.clone);
+            (args(&["bash", &script]), c.clone.clone(), c.env.clone())
         }
         _ => {
             let script = if kind == "ap" {
@@ -1178,7 +1225,7 @@ fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[&str]) -> R
             (argv, c.clone.clone(), env.cloned().collect())
         }
     };
-    argv.extend(args(words));
+    argv.extend(words.iter().map(|w| w.as_ref().to_owned()));
     if !matches!(kind, "ont" | "migrate" | "etc") {
         env.push(("CARGO_TARGET_DIR".into(), format!("{}/target", c.state)));
     }
@@ -2337,8 +2384,8 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     )?;
     c.step6_commits = step6_commits;
     c.step6_reviews = step6_reviews;
-    // Step 6.5: post-merge CI truth gate (`specs/ap/deliver.md` R82, R83, R85).
-    ci_gate_step(s, c, repository, &tip, &target)?;
+    // Step 6.5: post-merge CI truth gate (`specs/ap/deliver.md` R82, R83).
+    ci_gate_step(s, c, repository, &tip)?;
     let pin = pin.unwrap_or_default();
     if c.r.get("by").is_none() {
         limits(s, c, &target, Some(&tip))?;
@@ -2348,6 +2395,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
             c.rec["target"] = json!(TARGET);
         }
     }
+    release::take(s, c, &tip, &pin)?;
     room(s, c)?;
     judged(s, c, &tip)?;
     marker(s, c, &tip)?;
@@ -2524,19 +2572,14 @@ fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) -> CiGateVe
     }
 }
 
-/// Step 6.5: the fail-closed CI gate (`specs/ap/deliver.md` R82, R83, R85). The train lands a commit
+/// Step 6.5: the fail-closed CI gate (`specs/ap/deliver.md` R82, R83). The train lands a commit
 /// only after its check passed and records that in `merge`; GitHub is asked for any other tip.
-fn ci_gate_step(
-    s: &mut impl System,
-    c: &mut Call,
-    repository: &str,
-    tip: &str,
-    target: &Value,
-) -> Step<()> {
-    c.ci_override_word = None;
+fn ci_gate_step(s: &mut impl System, c: &mut Call, repository: &str, tip: &str) -> Step<()> {
     // The record speaks for the train's own check only, so another configured check asks GitHub.
     let train_check = (DEFAULT_CI_CHECK.to_owned(), DEFAULT_CI_APP_ID);
-    if effective_ci_policy(c.r) == Some(train_check) && checked_merge(s, c, repository, tip)? {
+    if effective_ci_policy(c.r) == Some(train_check)
+        && checked_merge(s, c, repository, tip)?.is_some()
+    {
         c.rec["ci_gate"] = json!({
             "state": "passed",
             "source": "merge",
@@ -2563,7 +2606,6 @@ fn ci_gate_step(
             required_check,
             app_id,
         } => {
-            // E-5: CI passed; do not consume `owner_word` even if `ci_override` was supplied.
             c.rec["ci_gate"] = json!({
                 "state": "passed",
                 "source": "github",
@@ -2572,7 +2614,6 @@ fn ci_gate_step(
                 "required_check": required_check,
                 "app_id": app_id
             });
-            c.ci_override_word = None;
             return Ok(());
         }
         CiGateVerdict::Pending {
@@ -2614,77 +2655,13 @@ fn ci_gate_step(
             app_id,
         ),
     };
-    let Some(override_key) = c.r.get("ci_override").and_then(Value::as_str) else {
-        c.rec["ci_gate"] = json!({
-            "state": state,
-            "check_run_id": check_run_id,
-            "required_check": required_check,
-            "app_id": app_id
-        });
-        return Err(No(code, detail));
-    };
-    let owner_word_id = id("owner_word", override_key);
-    let word = crate::review::fields(
-        s,
-        c.r,
-        &owner_word_id,
-        "deliver_ci_override_invalid",
-        "owner_word",
-    )
-    .map_err(|_| {
-        No(
-            "deliver_ci_override_invalid",
-            json!({"why": "missing_or_unreadable", "owner_word": override_key}),
-        )
-    })?;
-    if word["status"].as_str() != Some("granted") {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "status_not_granted", "owner_word": override_key}),
-        ));
-    }
-    if word["act_class"].as_str() != Some("host_install") {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "act_class_mismatch", "owner_word": override_key}),
-        ));
-    }
-    if word["artifact"] != *target {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "artifact_mismatch", "owner_word": override_key}),
-        ));
-    }
-    let expected_target = format!("ci_override:{repository}@{tip}");
-    if word["target"].as_str() != Some(expected_target.as_str()) {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "target_mismatch", "owner_word": override_key, "expected": expected_target}),
-        ));
-    }
-    let (prior, _) =
-        search(s, c, "install", &[("owner_word", owner_word_id.clone())]).map_err(|_| {
-            No(
-                "deliver_ci_override_invalid",
-                json!({"why": "store_unreadable", "owner_word": override_key}),
-            )
-        })?;
-    if !prior.is_empty() {
-        return Err(No(
-            "deliver_ci_override_invalid",
-            json!({"why": "already_used", "owner_word": override_key}),
-        ));
-    }
-    // E-5: record the overridden CI state and check_run_id in `last.json`.
     c.rec["ci_gate"] = json!({
-        "state": "overridden",
-        "overridden_state": state,
+        "state": state,
         "check_run_id": check_run_id,
-        "owner_word": override_key,
-        "target": expected_target
+        "required_check": required_check,
+        "app_id": app_id
     });
-    c.ci_override_word = Some(owner_word_id);
-    Ok(())
+    Err(No(code, detail))
 }
 /// The engine of a commit of the clone (R66): the Git tree id of its `engine/`, read from the clone's
 /// objects only (`git ls-tree <commit> -- engine`). Any other entry of the commit is not read: a file of an
@@ -2728,7 +2705,8 @@ fn want_build_lock(c: &mut Call) {
         });
     }
 }
-/// Step 7: room where `<state>` lies, and the build lock free or freed within the bound.
+/// Step 7: room where `<state>` lies, and the build lock free or freed within the bound. A call that holds
+/// the release builds nothing (R89): it needs room for the copies and no build lock.
 fn room(s: &mut impl System, c: &mut Call) -> Step<()> {
     let free = run(s, "df", args(&["-BM", "--output=avail", &c.state]), 10_000);
     let free = free.and_then(|o| {
@@ -2739,8 +2717,12 @@ fn room(s: &mut impl System, c: &mut Call) -> Step<()> {
             .parse::<u64>()
             .ok()
     });
-    if free.is_none_or(|f| f < FREE_MIB) {
+    let copies = c.release.is_some();
+    if free.is_none_or(|f| f < if copies { FREE_MIB_COPY } else { FREE_MIB }) {
         return Err(No("disk_low", Value::Null));
+    }
+    if copies {
+        return Ok(());
     }
     want_build_lock(c);
     let t_wait = s.now();
@@ -2794,10 +2776,6 @@ fn deliver_pair(
     let past = strs(&c.r["past"]);
     if !past.is_empty() {
         p["past"] = json!(past.join(" "));
-    }
-    // E-1: attach `ci_override` owner_word ONLY to `deliver_pair` (`TARGET`), never `engine_install`.
-    if let Some(word) = &c.ci_override_word {
-        p["owner_word"] = word.clone();
     }
     start(
         s,
@@ -2960,7 +2938,8 @@ fn deliver_pair(
     let t_build = s.now();
     ran.push(installer(s, c, "content", &["install", &tip]));
     if ran[content_idx].exit == Some(0) {
-        ran.push(installer(s, c, "ap", &["install", &tip]));
+        let words = c.install_words("ap", &tip);
+        ran.push(installer(s, c, "ap", &words));
     }
     c.build_seconds = elapsed_secs(s.now(), t_build);
 
@@ -3102,8 +3081,7 @@ fn deliver_pair(
     if outcome == "installed" {
         c.pair_installed = Some((tip.clone(), Some(from.clone())));
         c.scripts_at = Some((from.clone(), tip.clone()));
-        let archive_ready = archive_scripts(s, c, &from, &tip);
-        let units = units(s, c, &from, &tip, false, archive_ready);
+        let units = units(s, c, &from, &tip, false);
         if code.is_null() {
             code = units;
         }
@@ -3306,8 +3284,7 @@ fn rollback(s: &mut impl System, c: &mut Call, target: &Value) -> Step<()> {
     let mut code = first_code(&ran);
     if outcome == "installed" {
         c.scripts_at = Some((here.clone(), back.clone()));
-        let archive_ready = archive_scripts(s, c, &here, &back);
-        let units = units(s, c, &here, &back, true, archive_ready);
+        let units = units(s, c, &here, &back, true);
         if code.is_null() {
             code = units;
         }
@@ -3432,7 +3409,7 @@ fn engine_install(
 ) -> Step<()> {
     (c.rec["target"], c.rec["from"]) = (json!(ENGINE), json!(from));
     let tip = c.rec["tip"].as_str().unwrap_or_default().to_owned();
-    let words = ["install".to_owned(), tip];
+    let words = c.install_words("ont", &tip);
     engine_attempt(s, c, pin, from, own, &words)
 }
 /// The engine's attempt (R67): the index run, `start_install`, the installer with `words`, the read,
@@ -3443,7 +3420,7 @@ fn engine_attempt(
     pin: &str,
     from: &str,
     (head, review, reviews, repository): Accepted,
-    words: &[String; 2],
+    words: &[String],
 ) -> Step<()> {
     let target = id("installed_artifact", ENGINE);
     c.rec["index"] = json!({"before": index(s, c), "after": null});
@@ -3463,7 +3440,7 @@ fn engine_attempt(
     let request = format!("ont.{pin}.{attempt}");
     start(s, c, id("host", "local"), request.clone(), p, attempt)?;
     let t_build = s.now();
-    let mut ran = vec![installer(s, c, "ont", &[&words[0], &words[1]])];
+    let mut ran = vec![installer(s, c, "ont", words)];
     c.build_seconds = elapsed_secs(s.now(), t_build);
     let (outcome, to) = match engine_at(s, c) {
         Some(v) if v == pin => ("installed", pin),
@@ -3734,6 +3711,7 @@ pub(crate) enum StoreBackend {
     Unknown,
 }
 
+/// Retired in this tree; a rollback to a tree that still ships it must not start it on PostgreSQL.
 const PG_ARCHIVE_TIMER: &str = "ap-store-archive.timer";
 const SCHEMA_BACKUP_LOCK_WAIT_SEC: u64 = 180;
 
@@ -5015,99 +4993,11 @@ fn forward(s: &mut impl System, path: &str) -> Value {
     let result = steps(s, path, &mut from, &mut to);
     json!({"path": path, "from": from, "to": to, "result": result})
 }
-/// The configuration files (`specs/ap/deliver.md` R53 to R57): the clone of the operations repository
-/// at its fetched tip E, the merges after its `HEAD` F judged by the rule of step 6, the checkout of E,
-/// then its installer `scripts/install-etc.sh`: `check`, and unless that answered the host at an E
-/// already checked out, `install` and `check` again. The record's member `etc`; it changes nothing
-/// else of the record, the pair or the store.
+/// The configuration files (`specs/ap/deliver.md` R53 to R57, R71 to R74): E is the tip T of this
+/// call, F the last `etc.tip` recorded (`<state>/etc.tip`), using the repository's own clone with
+/// no second clone, fetch or judgement of its own (T's chain was judged); the clone is checked out
+/// at T when its `HEAD` is not T, then `host/scripts/install-etc.sh` runs as R56 says.
 fn configuration(s: &mut impl System, c: &mut Call) -> Value {
-    if c.etc_same {
-        return same_repository(s, c);
-    }
-    let e = &c.r["etc"];
-    let repository = e["repository"].as_str().unwrap_or_default().to_owned();
-    let url = e["url"].as_str().unwrap_or_default().to_owned();
-    let clone = c.etc.clone().unwrap_or_default();
-    let mut out = json!({"repository": repository, "from": null, "tip": null,
-        "result": "fetch_failed", "code": null, "detail": null});
-    let commit = |o: Option<String>| o.map(|t| t.trim().to_owned()).filter(|t| hex40(t));
-    if run(s, "git", args(&["init", "--quiet", &clone]), 30_000).is_none() {
-        return out;
-    }
-    let from = commit(git_at(
-        s,
-        &clone,
-        &["rev-parse", "--verify", "HEAD^{commit}"],
-    ));
-    out["from"] = json!(from);
-    let fetched = git_at(s, &clone, &["config", "remote.origin.url", &url]).is_some()
-        && git_at(s, &clone, &["config", "remote.origin.fetch", MAIN]).is_some()
-        && git_at(
-            s,
-            &clone,
-            &["fetch", "--quiet", "--no-tags", "origin", MAIN],
-        )
-        .is_some();
-    let read = || ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"];
-    let tip = if fetched {
-        commit(git_at(s, &clone, &read()))
-    } else {
-        None
-    };
-    let Some(tip) = tip else {
-        return out;
-    };
-    out["tip"] = json!(tip);
-    // The merges after F up to E, or E alone from its first parent for a new clone.
-    if from.as_deref() != Some(tip.as_str()) {
-        let base = match &from {
-            Some(f) => Ok(f.clone()),
-            None => {
-                let line = git_at(s, &clone, &["rev-list", "--parents", "-n", "1", &tip]);
-                let Some(line) = line else {
-                    return out;
-                };
-                let words: Vec<&str> = line.split_whitespace().collect();
-                match words.get(1) {
-                    Some(parent) => Ok((*parent).to_owned()),
-                    None => Err(No(
-                        "not_accepted",
-                        json!({"commit": tip, "why": "not_a_merge"}),
-                    )),
-                }
-            }
-        };
-        let chain = Chain {
-            clone: &clone,
-            repository: &repository,
-            past: vec![],
-            code: "not_accepted",
-        };
-        match base.and_then(|b| accepted(s, c, &chain, &b, &tip, None, None)) {
-            Ok(_) => {}
-            Err(No("store_unreadable", _)) => {
-                (out["result"], out["code"]) = (json!("failed"), json!("store_unreadable"));
-                return out;
-            }
-            Err(No(_, detail)) => {
-                (out["result"], out["detail"]) = (json!("not_accepted"), detail);
-                return out;
-            }
-        }
-    }
-    // No program of the clone runs before its tree is at E (R47).
-    if !checkout(s, &clone, &tip) {
-        return out;
-    }
-    let (result, code) = programs(s, c, from.as_deref(), &tip);
-    (out["result"], out["code"]) = (json!(result), code);
-    out
-}
-/// The configuration step of an `etc` that names the delivered repository (R71 to R74): E is the tip T
-/// of this call, F the last `etc.tip` a same-repository call recorded (`<state>/etc.tip`), no clone
-/// but the repository's own, no fetch and no judgement of its own (T's chain was judged); the clone is
-/// checked out at T when its `HEAD` is not T, then `host/scripts/install-etc.sh` runs as R56 says.
-fn same_repository(s: &mut impl System, c: &mut Call) -> Value {
     let file = format!("{}/{ETC_TIP}", c.state);
     let from = std::fs::read_to_string(&file)
         .ok()
@@ -6049,14 +5939,7 @@ struct Unit {
 /// step's code. Both forward installs and rollbacks retire unit files present in `base` that are
 /// absent from `to` (disabling and stopping removed timers and standalone services before removing
 /// their unit files). It changes neither the outcome nor the end.
-fn units(
-    s: &mut impl System,
-    c: &mut Call,
-    base: &str,
-    to: &str,
-    _rollback: bool,
-    archive_ready: bool,
-) -> Value {
+fn units(s: &mut impl System, c: &mut Call, base: &str, to: &str, _rollback: bool) -> Value {
     let dir = c.units.clone();
     let names = unit_files(s, c, to);
     let gone: Option<Vec<String>> = match &names {
@@ -6135,22 +6018,6 @@ fn units(
                     .is_some_and(|stem| !removed_timers.contains(stem)));
         if disable_target && systemctl(s, &["disable", "--now", &r.name]).is_none() {
             (r.result, failed) = ("failed", true);
-        }
-    }
-    // Fail closed: never deploy or enable archive-runner units when the archive bundle failed
-    // preparation/verification (or when the unit references the installed bundle before it exists).
-    for r in &mut rows {
-        if r.result == "written" && ARCHIVE_UNITS.contains(&r.name.as_str()) {
-            let needs_installed_bundle = r.bytes.as_deref().is_some_and(|b| {
-                String::from_utf8_lossy(b).contains("/archive/current/ap-disk-auto-prune")
-            });
-            if !archive_ready
-                || (needs_installed_bundle && !archive_bundle_present_on_disk(&c.lib_dir))
-            {
-                r.result = "failed";
-                r.bytes = None;
-                failed = true;
-            }
         }
     }
     let mut changed = false;
@@ -6261,398 +6128,11 @@ fn units(
 }
 /// The scripts of the delivered commit that are installed beside `ap` (R77), by name.
 const SCRIPTS: [&str; 3] = ["ap-adhoc-run", "ap-batch-claude", "ap-batch-vertex"];
-/// The archive runner bundle installed atomically under `{AP_LIB_DIR}/archive/rev-<to12>/` with
-/// `{AP_LIB_DIR}/archive/current` symlink swapped before `units()` runs.
-const ARCHIVE_SCRIPTS: [(&str, &str, u32); 3] = [
-    ("ap-disk-auto-prune", "100755", 0o755),
-    ("ap-archive", "100755", 0o755),
-    ("ap_storage_denylist.py", "100644", 0o644),
-];
-/// Units whose deployment is gated on a verified archive runner bundle.
-const ARCHIVE_UNITS: [&str; 2] = ["ap-disk-auto-prune.service", "ap-disk-auto-prune.timer"];
-/// Monotonic counter for unique staging directories and temp symlinks within a process.
-static ARCHIVE_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Whether the file at `path` is a regular file of exact mode `expected` (no special bits).
-fn mode_eq(path: &str, expected: u32) -> bool {
+/// Whether the file at `path` is a regular file of mode 0755, without special bits.
+fn mode_755(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o7777 == expected)
-}
-/// Whether the file at `path` is a regular file of mode 0755.
-fn mode_755(path: &str) -> bool {
-    mode_eq(path, 0o755)
-}
-/// Whether `{lib_dir}/archive/current` is a symlink whose 3 bundle files exist with exact modes.
-fn archive_bundle_present_on_disk(lib_dir: &str) -> bool {
-    let current = format!("{lib_dir}/archive/current");
-    let is_link = std::fs::symlink_metadata(&current).is_ok_and(|m| m.file_type().is_symlink());
-    is_link
-        && ARCHIVE_SCRIPTS
-            .iter()
-            .all(|(name, _, fs_mode)| mode_eq(&format!("{current}/{name}"), *fs_mode))
-}
-/// Writes all 3 archive bundle files into a fresh staging directory, verifies every file's bytes
-/// and mode, promotes the directory to `{archive_root}/{rev_name}`, atomically replaces
-/// `{archive_root}/current` via a temp symlink + `rename(2)`, verifies readback through `current`,
-/// and prunes old `rev-*` directories keeping the active target plus the 2 newest prior releases.
-/// On any error, staging artifacts are removed and any previous `current` symlink stays untouched.
-fn stage_and_swap_archive_bundle(
-    archive_root: &str,
-    rev_name: &str,
-    files: &[(&'static str, u32, Vec<u8>)],
-) -> bool {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
-    if std::fs::create_dir_all(archive_root).is_err() {
-        return false;
-    }
-    let seq = ARCHIVE_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pid = std::process::id();
-    let stage_dir = format!("{archive_root}/.stage-{rev_name}-{pid}-{seq}");
-    let tmp_link = format!("{archive_root}/.current.link.{pid}.{seq}");
-    let rev_dir = format!("{archive_root}/{rev_name}");
-    let current_link = format!("{archive_root}/current");
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    let _ = std::fs::remove_file(&tmp_link);
-
-    let ok = (|| -> std::io::Result<()> {
-        std::fs::create_dir(&stage_dir)?;
-        std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o755))?;
-        for (name, fs_mode, bytes) in files {
-            let dst = format!("{stage_dir}/{name}");
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(*fs_mode)
-                .open(&dst)?;
-            f.write_all(bytes)?;
-            f.set_permissions(std::fs::Permissions::from_mode(*fs_mode))?;
-            f.sync_all()?;
-        }
-        // Readback verify all 3 staged files before publishing rev_dir or flipping `current`.
-        for (name, fs_mode, bytes) in files {
-            let dst = format!("{stage_dir}/{name}");
-            if !mode_eq(&dst, *fs_mode) || std::fs::read(&dst)? != *bytes {
-                return Err(std::io::Error::other("staged_readback_mismatch"));
-            }
-        }
-        let rev_matches = files.iter().all(|(name, fs_mode, bytes)| {
-            let p = format!("{rev_dir}/{name}");
-            mode_eq(&p, *fs_mode) && std::fs::read(&p).is_ok_and(|b| b == *bytes)
-        });
-        if std::fs::symlink_metadata(&rev_dir).is_ok() {
-            if rev_matches {
-                let _ = std::fs::remove_dir_all(&stage_dir);
-            } else {
-                let stale = format!("{archive_root}/.stale-{rev_name}-{pid}-{seq}");
-                let _ = std::fs::remove_dir_all(&stale);
-                std::fs::rename(&rev_dir, &stale)?;
-                if let Err(e) = std::fs::rename(&stage_dir, &rev_dir) {
-                    let _ = std::fs::rename(&stale, &rev_dir);
-                    return Err(e);
-                }
-                let _ = std::fs::remove_dir_all(&stale);
-            }
-        } else {
-            std::fs::rename(&stage_dir, &rev_dir)?;
-        }
-        // Atomic bundle flip: single POSIX rename(2) replacing `current` symlink.
-        let prev_link = std::fs::read_link(&current_link).ok();
-        symlink(rev_name, &tmp_link)?;
-        std::fs::rename(&tmp_link, &current_link)?;
-        // Final readback through `{archive_root}/current/<name>`; restore prior symlink on failure.
-        for (name, fs_mode, bytes) in files {
-            let p = format!("{current_link}/{name}");
-            let matched = mode_eq(&p, *fs_mode) && std::fs::read(&p).is_ok_and(|b| b == *bytes);
-            if !matched {
-                let restore_link = format!("{archive_root}/.current.restore.{pid}.{seq}");
-                let _ = std::fs::remove_file(&restore_link);
-                if let Some(prev) = &prev_link {
-                    if symlink(prev, &restore_link).is_ok() {
-                        let _ = std::fs::rename(&restore_link, &current_link);
-                    }
-                    let _ = std::fs::remove_file(&restore_link);
-                } else {
-                    let _ = std::fs::remove_file(&current_link);
-                }
-                return Err(std::io::Error::other("current_readback_mismatch"));
-            }
-        }
-        Ok(())
-    })();
-    if ok.is_err() {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        let _ = std::fs::remove_file(&tmp_link);
-        return false;
-    }
-    // Keep the active rev plus the 2 newest prior `rev-*` dirs so in-flight runners finish safely.
-    if let Ok(entries) = std::fs::read_dir(archive_root) {
-        let mut priors: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_str()?.to_owned();
-                if !name.starts_with("rev-") || name == rev_name {
-                    return None;
-                }
-                let m = e.metadata().ok()?;
-                if !m.is_dir() {
-                    return None;
-                }
-                let mtime = m.modified().unwrap_or(std::time::UNIX_EPOCH);
-                Some((mtime, name, e.path()))
-            })
-            .collect();
-        priors.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-        for (_, _, path) in priors.into_iter().skip(2) {
-            let _ = std::fs::remove_dir_all(path);
-        }
-    }
-    true
-}
-/// Installs the 3-file archive runner bundle (`scripts/ap-disk-auto-prune` `0755`,
-/// `scripts/ap-archive` `0755`, `scripts/ap_storage_denylist.py` `0644`) of `to` into
-/// `{AP_LIB_DIR}/archive/rev-<to12>/` and atomically flips `{AP_LIB_DIR}/archive/current` BEFORE
-/// `units()` runs on forward install and rollback (and on `current` sync).
-/// Returns `true` when the bundle is ready (or absent from pre-archive commits), and `false` on
-/// any failure/lock contention/hand-edit so `units()` fails closed for archive-runner units.
-fn archive_scripts(s: &mut impl System, c: &mut Call, base: &str, to: &str) -> bool {
-    c.archive_scripts_ran = true;
-    let archive_root = format!("{}/archive", c.lib_dir);
-    let current_link = format!("{archive_root}/current");
-    let current_path = |n: &str| format!("{current_link}/{n}");
-    let before_map: [Value; 3] = [
-        file_digest(&current_path(ARCHIVE_SCRIPTS[0].0)),
-        file_digest(&current_path(ARCHIVE_SCRIPTS[1].0)),
-        file_digest(&current_path(ARCHIVE_SCRIPTS[2].0)),
-    ];
-    let record_uniform = |c: &mut Call, res: &str| {
-        let out: Vec<Value> = ARCHIVE_SCRIPTS
-            .iter()
-            .enumerate()
-            .map(|(i, (name, _, _))| {
-                let after = file_digest(&current_path(name));
-                json!({"name": name, "before": before_map[i], "after": after, "result": res})
-            })
-            .collect();
-        c.rec["archive_scripts"] = json!(out);
-    };
-    let Some(listed) = git(
-        s,
-        c,
-        &[
-            "ls-tree",
-            to,
-            "--",
-            "scripts/ap-disk-auto-prune",
-            "scripts/ap-archive",
-            "scripts/ap_storage_denylist.py",
-        ],
-    ) else {
-        // Never omit `ls-tree` failures: record explicit `failed` rows for AP_PASS and block units().
-        record_uniform(c, "failed");
-        return false;
-    };
-    let present: [bool; 3] = std::array::from_fn(|i| {
-        let (name, git_mode, _) = ARCHIVE_SCRIPTS[i];
-        let wanted = format!("scripts/{name}");
-        listed.lines().any(|x| {
-            x.split_once('\t').is_some_and(|(meta, p)| {
-                p == wanted && meta.split(' ').take(2).eq([git_mode, "blob"])
-            })
-        })
-    });
-    if present.iter().all(|&p| !p) {
-        return true;
-    }
-    if !present.iter().all(|&p| p) {
-        // Incomplete bundle (1 or 2 files missing): never install a partial bundle; report failure.
-        let out: Vec<Value> = ARCHIVE_SCRIPTS
-            .iter()
-            .enumerate()
-            .map(|(i, (name, _, _))| {
-                let after = file_digest(&current_path(name));
-                let res = if present[i] { "failed" } else { "absent" };
-                json!({"name": name, "before": before_map[i], "after": after, "result": res})
-            })
-            .collect();
-        c.rec["archive_scripts"] = json!(out);
-        return false;
-    }
-    let Some(_lock) = take(&c.install_lock) else {
-        record_uniform(c, "busy");
-        return false;
-    };
-    let mut files: Vec<(&'static str, u32, Vec<u8>)> = Vec::with_capacity(3);
-    for (name, _, fs_mode) in ARCHIVE_SCRIPTS {
-        let wanted = format!("scripts/{name}");
-        let Some(w) = git_bytes(s, c, &["show", &format!("{to}:{wanted}")]) else {
-            record_uniform(c, "failed");
-            return false;
-        };
-        files.push((name, fs_mode, w));
-    }
-    let mut manifest = String::new();
-    for (name, fs_mode, w) in &files {
-        manifest.push_str(&format!("{name} {fs_mode:04o} {}\n", digest(w)));
-    }
-    let bundle_sha = digest(manifest.as_bytes());
-    let rev_name = format!("rev-{}", &bundle_sha[..12]);
-    match std::fs::symlink_metadata(&current_link) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(m) if m.file_type().is_symlink() => {
-            let link_matches = std::fs::read_link(&current_link)
-                .is_ok_and(|t| t == std::path::Path::new(&rev_name));
-            let all_same = link_matches
-                && files.iter().all(|(name, fs_mode, w)| {
-                    let p = current_path(name);
-                    mode_eq(&p, *fs_mode) && std::fs::read(&p).is_ok_and(|b| b == *w)
-                });
-            if all_same {
-                record_uniform(c, "same");
-                return true;
-            }
-            // Check every live file for operator hand-edits before touching anything.
-            for (name, _, w) in &files {
-                let p = current_path(name);
-                let wanted = format!("scripts/{name}");
-                match entry(&p) {
-                    Entry::Absent => {}
-                    Entry::File(b) if b == *w => {}
-                    Entry::File(b) => match had_path(s, c, base, &wanted, &b) {
-                        Some(true) => {}
-                        Some(false) => {
-                            record_uniform(c, "host_differs");
-                            return false;
-                        }
-                        None => {
-                            record_uniform(c, "failed");
-                            return false;
-                        }
-                    },
-                    Entry::Other => {
-                        record_uniform(c, "host_differs");
-                        return false;
-                    }
-                }
-            }
-        }
-        Ok(_) => {
-            // `current` exists but is not a symlink; never clobber an operator file/directory.
-            record_uniform(c, "host_differs");
-            return false;
-        }
-        Err(_) => {
-            record_uniform(c, "failed");
-            return false;
-        }
-    }
-    if !stage_and_swap_archive_bundle(&archive_root, &rev_name, &files) {
-        record_uniform(c, "failed");
-        return false;
-    }
-    record_uniform(c, "written");
-    true
-}
-/// Self-healing retry for `ARCHIVE_UNITS` on `current` sync: once `archive_scripts()` succeeds on
-/// a `current` run, if any `ARCHIVE_UNITS` file carried by `to` is missing or differs from the
-/// host copy (e.g. held back on a prior run due to `busy` or transient failure), deploys those
-/// unit files, reloads systemd, and enables any newly installed timer.
-fn retry_archive_units(s: &mut impl System, c: &mut Call, base: &str, to: &str) {
-    if c.rec.get("archive_scripts").is_none() || !archive_bundle_present_on_disk(&c.lib_dir) {
-        return;
-    }
-    let dir = c.units.clone();
-    let mut rows = vec![];
-    for name in ARCHIVE_UNITS {
-        let wanted_path = format!("deploy/{name}");
-        let Some(listed) = git(s, c, &["ls-tree", to, &wanted_path]) else {
-            continue;
-        };
-        let is_unit_blob = listed.lines().any(|l| {
-            l.split_once('\t').is_some_and(|(meta, p)| {
-                p == wanted_path && meta.split(' ').take(2).eq(["100644", "blob"])
-            })
-        });
-        if !is_unit_blob {
-            continue;
-        }
-        let host = entry(&format!("{dir}/{name}"));
-        let before = match &host {
-            Entry::File(b) => json!(digest(b)),
-            _ => Value::Null,
-        };
-        let new = matches!(host, Entry::Absent);
-        let mut bytes = None;
-        let result = match (git(s, c, &["show", &format!("{to}:{wanted_path}")]), host) {
-            (None, _) => "failed",
-            (Some(w), Entry::File(b)) if w.as_bytes() == b => "same",
-            (Some(w), Entry::Absent) => {
-                bytes = Some(w.into_bytes());
-                "written"
-            }
-            (Some(w), Entry::File(b)) => match had(s, c, base, name, &b) {
-                Some(true) => {
-                    bytes = Some(w.into_bytes());
-                    "written"
-                }
-                Some(false) => "host_differs",
-                None => "failed",
-            },
-            (Some(_), Entry::Other) => "host_differs",
-        };
-        rows.push(Unit {
-            name: name.to_owned(),
-            before,
-            result,
-            enabled: Value::Null,
-            bytes,
-            new,
-        });
-    }
-    if rows.is_empty() || rows.iter().all(|r| r.result == "same") {
-        return;
-    }
-    let mut changed = false;
-    for r in &mut rows {
-        let done = match (r.result, &r.bytes) {
-            ("written", Some(b)) => put(&dir, &r.name, b, 0o644),
-            _ => continue,
-        };
-        changed |= done;
-        if !done {
-            r.result = "failed";
-        }
-    }
-    let reloaded = changed && systemctl(s, &["daemon-reload"]).is_some();
-    if changed && !reloaded {
-        for r in rows.iter_mut().filter(|r| r.result == "written") {
-            r.result = "failed";
-        }
-    } else if reloaded {
-        for r in rows.iter_mut().filter(|r| r.result == "written") {
-            if !r.name.ends_with(".timer") {
-                continue;
-            }
-            if r.new {
-                let started = systemctl(s, &["enable", "--now", &r.name]).is_some();
-                let enabled = systemctl(s, &["is-enabled", &r.name])
-                    .is_some_and(|o| o.trim_end() == "enabled");
-                r.enabled = json!(enabled);
-                if !started || !enabled {
-                    r.result = "failed";
-                }
-            } else {
-                let enabled = systemctl(s, &["is-enabled", &r.name])
-                    .is_some_and(|o| o.trim_end() == "enabled");
-                r.enabled = json!(enabled);
-            }
-        }
-    }
-    let mut out = vec![];
-    for r in rows {
-        let after = file_digest(&format!("{dir}/{}", r.name));
-        out.push(json!({"name": r.name, "before": r.before, "after": after, "result": r.result, "enabled": r.enabled}));
-    }
-    c.rec["units"] = json!(out);
+        .is_ok_and(|m| m.file_type().is_file() && m.permissions().mode() & 0o7777 == 0o755)
 }
 /// The runners `scripts/ap-adhoc-run`, `scripts/ap-batch-claude` and `scripts/ap-batch-vertex` of
 /// `to` on the host, from `base` (R77, R78): the record's `scripts`. It sets no code and changes
@@ -6876,16 +6356,25 @@ fn ont_pg_corpus(s: &mut impl System, c: &mut Call, tip: &str) {
         });
         return;
     };
-    want_build_lock(c);
+    if c.release.is_none() {
+        want_build_lock(c);
+    }
     let build_lock = c.r["build_lock"]
         .as_str()
         .unwrap_or("/var/lib/agent-platform/build.lock");
     let wait_secs = c.r["build_wait_seconds"].as_u64().unwrap_or(480);
     let build_timeout = wait_secs.saturating_add(360).min(860);
+    let (file, file_sha) = c
+        .release
+        .as_ref()
+        .and_then(|r| r.file(NAME))
+        .map(|(path, sha256)| (path, sha256.to_owned()))
+        .unwrap_or_default();
     let script = r#"
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 clone="$1"; tip="$2"; tree="$3"; state="$4"; bin_dir="$5"; build_lock="$6"; wait_secs="$7"; build_timeout="$8"
+file="$9"; file_sha="${10}"
 target="$bin_dir/ont-pg-corpus"
 marker="$state/ont-pg-corpus.tree"
 tmp=""; tmp_bin=""; tmp_m=""; tmp_rb=""
@@ -6901,20 +6390,25 @@ mkdir -p -- "$state" "$bin_dir"
 [ ! -L "$target" ] || { echo "target_symlink" >&2; exit 2; }
 # Sweep stale build directories left by killed runs while holding install_lock.
 find "$state" -mindepth 1 -maxdepth 1 -name '.ont-pg-corpus-build.*' -exec rm -rf -- {} +
-avail_kb=$(df -Pk -- "$state" | awk 'NR==2 {print $4}')
-[[ "$avail_kb" =~ ^[0-9]+$ ]] && [ "$avail_kb" -ge 10485760 ] || { echo "disk_low" >&2; exit 2; }
-tmp=$(mktemp -d "$state/.ont-pg-corpus-build.XXXXXX")
-chmod 0700 "$tmp"
-git -C "$clone" archive "$tip" engine | tar -x -C "$tmp"
-(
-  cd "$tmp/engine"
-  timeout --kill-after=20s "$build_timeout" flock -w "$wait_secs" "$build_lock" \
-    env CARGO_TARGET_DIR="$tmp/target" CARGO_BUILD_JOBS=2 ONT_TREE_ID="$tree" \
-    cargo build --locked --release -p ont-pg --bin ont-pg-corpus
-) > "$tmp/build.log" 2>&1
-built="$tmp/target/release/ont-pg-corpus"
-[ -f "$built" ] && [ -x "$built" ]
-want_sha=$(sha256sum -- "$built" | awk '{print $1}')
+if [ -n "$file" ]; then
+  # The file of the release of this commit (R89): nothing is built.
+  built="$file"; want_sha="$file_sha"
+else
+  avail_kb=$(df -Pk -- "$state" | awk 'NR==2 {print $4}')
+  [[ "$avail_kb" =~ ^[0-9]+$ ]] && [ "$avail_kb" -ge 10485760 ] || { echo "disk_low" >&2; exit 2; }
+  tmp=$(mktemp -d "$state/.ont-pg-corpus-build.XXXXXX")
+  chmod 0700 "$tmp"
+  git -C "$clone" archive "$tip" engine | tar -x -C "$tmp"
+  (
+    cd "$tmp/engine"
+    timeout --kill-after=20s "$build_timeout" flock -w "$wait_secs" "$build_lock" \
+      env CARGO_TARGET_DIR="$tmp/target" CARGO_BUILD_JOBS=2 ONT_TREE_ID="$tree" \
+      cargo build --locked --release -p ont-pg --bin ont-pg-corpus
+  ) > "$tmp/build.log" 2>&1
+  built="$tmp/target/release/ont-pg-corpus"
+  [ -f "$built" ] && [ -x "$built" ]
+  want_sha=$(sha256sum -- "$built" | awk '{print $1}')
+fi
 rollback=""
 if [ -f "$target" ]; then
   old_sha=$(sha256sum -- "$target" | awk '{print $1}')
@@ -6963,6 +6457,8 @@ printf 'OK %s %s\n' "$got_sha" "$rollback"
             build_lock,
             &wait_secs.to_string(),
             &build_timeout.to_string(),
+            &file,
+            &file_sha,
         ]),
         900_000,
     );
@@ -7363,282 +6859,28 @@ fn sanitize_pass_str(s: &str, max_bytes: usize) -> String {
     truncate_utf8(&cleaned, max_bytes)
 }
 
-fn allow_invalid_field(field: &str) -> &'static str {
-    match field {
-        "repository" => "repository",
-        "url" => "url",
-        "state" => "state",
-        "build_lock" => "build_lock",
-        "build_wait_seconds" => "build_wait_seconds",
-        "engine" => "engine",
-        "etc" => "etc",
-        "checkouts" => "checkouts",
-        "by" => "by",
-        "reason" => "reason",
-        "past" => "past",
-        "rollback" => "rollback",
-        "pc" => "pc",
-        "pc.host" => "pc.host",
-        "pc.ssh" => "pc.ssh",
-        "pc.bin" => "pc.bin",
-        "pc_stage" => "pc_stage",
-        "pc_stage.host" => "pc_stage.host",
-        "pc_stage.ssh" => "pc_stage.ssh",
-        "pc_stage.bin" => "pc_stage.bin",
-        "cloud" => "cloud",
-        "cloud.host" => "cloud.host",
-        "cloud.ssh" => "cloud.ssh",
-        "cloud.bin" => "cloud.bin",
-        "ci_gate" => "ci_gate",
-        "ci_override" => "ci_override",
-        "args" => "args",
-        "stdin" => "stdin",
-        _ => "field_invalid",
-    }
-}
-
-fn allow_why(why: &str) -> &'static str {
-    match why {
-        "not_on_chain" => "not_on_chain",
-        "not_a_merge" => "not_a_merge",
-        "tree_differs" => "tree_differs",
-        "no_accepting_review" => "no_accepting_review",
-        "no_checked_merge" => "no_checked_merge",
-        "report_missing" => "report_missing",
-        "report_differs" => "report_differs",
-        "no engine/" => "no_engine",
-        "plan_not_accepted" => "plan_not_accepted",
-        "gh_error" => "gh_error",
-        "gh_exit" => "gh_exit",
-        "invalid_json" => "invalid_json",
-        "missing_check_runs" => "missing_check_runs",
-        "truncated_check_runs" => "truncated_check_runs",
-        "invalid_check_run_id" => "invalid_check_run_id",
-        "no_matching_check_run" => "no_matching_check_run",
-        "missing_or_unreadable" => "missing_or_unreadable",
-        "status_not_granted" => "status_not_granted",
-        "act_class_mismatch" => "act_class_mismatch",
-        "artifact_mismatch" => "artifact_mismatch",
-        "target_mismatch" => "target_mismatch",
-        "already_used" => "already_used",
-        "store_unreadable" => "store_unreadable",
-        _ => "",
-    }
-}
-
-fn allow_pg_ddl_domain(domain: &str) -> Option<&'static str> {
-    match domain {
-        "work" => Some("work"),
-        "corpus" => Some("corpus"),
-        _ => None,
-    }
-}
-
-fn allow_pg_ddl_step(step: &str) -> Option<&'static str> {
-    match step {
-        "discover-domains" => Some("discover-domains"),
-        "dump-domain" => Some("dump-domain"),
-        "dump-domain-json" => Some("dump-domain-json"),
-        "verify-dump" => Some("verify-dump"),
-        "verify-dump-json" => Some("verify-dump-json"),
-        "reconcile-indexes" => Some("reconcile-indexes"),
-        "rollback-readback" => Some("rollback-readback"),
-        "rollback-readback-json" => Some("rollback-readback-json"),
-        "refresh-ddl" => Some("refresh-ddl"),
-        "refresh-ddl-json" => Some("refresh-ddl-json"),
-        "post-check-ddl" => Some("post-check-ddl"),
-        "post-check-ddl-json" => Some("post-check-ddl-json"),
-        "corpus-capability-missing" => Some("corpus-capability-missing"),
-        "corpus-probe" => Some("corpus-probe"),
-        "corpus-tree-mismatch" => Some("corpus-tree-mismatch"),
-        "check-ddl" => Some("check-ddl"),
-        "check-ddl-json" => Some("check-ddl-json"),
-        "corpus-recheck-ddl" => Some("corpus-recheck-ddl"),
-        "corpus-recheck-ddl-json" => Some("corpus-recheck-ddl-json"),
-        "corpus-pack-version-mismatch" => Some("corpus-pack-version-mismatch"),
-        "check-ddl-missing-version-metadata" => Some("check-ddl-missing-version-metadata"),
-        "rollback-resume-pack-upgrade" => Some("rollback-resume-pack-upgrade"),
-        "rollback-resume" => Some("rollback-resume"),
-        "pack-upgrade-rollback" => Some("pack-upgrade-rollback"),
-        _ => None,
-    }
-}
-
-fn allow_pg_ddl_why(why: &str) -> Option<&'static str> {
-    match why {
-        "unknown_backend" => Some("unknown_backend"),
-        "spawn_failed" => Some("spawn_failed"),
-        _ => None,
-    }
+fn known_invalid_field(field: &str) -> bool {
+    matches!(field, "args" | "stdin")
+        || MEMBERS.split(' ').any(|m| m == field)
+        || field.split_once('.').is_some_and(|(m, k)| {
+            matches!(m, "pc" | "pc_stage" | "cloud") && matches!(k, "host" | "ssh" | "bin")
+        })
 }
 
 fn pg_ddl_failure_detail(rec: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(detail) = rec["detail"].as_object() {
-        if let Some(step) = detail
-            .get("step")
-            .and_then(Value::as_str)
-            .and_then(allow_pg_ddl_step)
-        {
-            parts.push(format!("step={step}"));
-        }
-        if let Some(domain) = detail
-            .get("domain")
-            .and_then(Value::as_str)
-            .and_then(allow_pg_ddl_domain)
-        {
-            parts.push(format!("domain={domain}"));
-        }
-        if let Some(why) = detail
-            .get("why")
-            .and_then(Value::as_str)
-            .and_then(allow_pg_ddl_why)
-        {
-            parts.push(format!("why={why}"));
+        for key in ["step", "domain", "why"] {
+            if let Some(val) = detail
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("{key}={val}"));
+            }
         }
     }
     parts.join(",")
-}
-
-fn allow_installer_name(name: &str) -> &'static str {
-    match name {
-        "ap" => "ap",
-        "ap-backup" => "ap-backup",
-        "content" => "content",
-        "content-backup" => "content-backup",
-        "ap-rollback" => "ap-rollback",
-        "content-rollback" => "content-rollback",
-        "ont" => "ont",
-        "ont-rollback" => "ont-rollback",
-        "migrate" => "migrate",
-        "etc-check" => "etc-check",
-        "etc" => "etc",
-        _ => "unknown",
-    }
-}
-
-fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
-    const ALLOWED: &[&str] = &[
-        // deliver.rs & end states
-        "installed",
-        "current",
-        "ddl_activated",
-        "not_started",
-        "failed_restored",
-        "failed",
-        "unrecorded",
-        "refused",
-        "same",
-        "differs",
-        "dead_call",
-        "invalid_input",
-        "busy",
-        "attempt_running",
-        "fetch_failed",
-        "pair_differs",
-        "engine_differs",
-        "schema_differs",
-        "engine_missing",
-        "not_accepted",
-        "deliver_ci_pending",
-        "deliver_ci_failed",
-        "deliver_ci_unverified",
-        "deliver_ci_override_invalid",
-        "past_not_on_chain",
-        "suppressed",
-        "held_by_rollback",
-        "attempt_exists",
-        "attempts_exhausted",
-        "disk_low",
-        "build_busy",
-        "store_refused",
-        "store_unreadable",
-        "nothing_to_roll_back",
-        "schema_install_failed",
-        "migrate_failed",
-        "roles_install_failed",
-        "pg_ddl_failed",
-        "pg_pack_version_downgrade",
-        "units_failed",
-        "units_host_differs",
-        "content_refused",
-        "content_failed_restored",
-        "engine_refused",
-        // scripts/install-ap.sh
-        "install_lock_unavailable",
-        "install_busy",
-        "install_dir_unusable",
-        "backup_dir_unusable",
-        "build_dir_unsafe",
-        "build_dir_unusable",
-        "install_requires_expected_commit",
-        "invalid_expected_commit",
-        "missing_cargo_target_dir",
-        "cargo_target_dir_not_absolute",
-        "cargo_target_dir_inside_repo",
-        "origin_main_unavailable",
-        "expected_not_origin_main",
-        "worktree_add_failed",
-        "build_failed",
-        "built_binary_missing",
-        "installed_sha_unavailable",
-        "backup_failed",
-        "install_failed",
-        "staged_version_mismatch",
-        "install_move_failed",
-        "installed_version_mismatch_restored",
-        "restore_failed",
-        "rollback_requires_before_file",
-        "rollback_source_missing",
-        "rollback_invalid_before_file",
-        "rollback_backup_hash_mismatch",
-        "rollback_install_failed",
-        "rollback_move_failed",
-        "unknown_mode",
-        "check_takes_no_arguments",
-        // host/scripts/install-etc.sh
-        "etc_root_invalid",
-        "target_not_regular",
-        "record_invalid",
-        "repository_invalid",
-        "tree_differs",
-        "commit_unknown",
-        "not_forward",
-        "history_unreadable",
-        "kept_exists",
-        "kept_failed",
-        "kept_unreadable",
-        "kept_invalid",
-        "kept_changed",
-        "staged_changed",
-        "readback_failed",
-        "verify_failed",
-        "guard_failed",
-        "model_list_requires_owner_request",
-        "qualification_requires_eval_run",
-        "missing_owner_request",
-        "source_missing",
-        "target_changed",
-        "usage",
-    ];
-    let is_numeric_exit = |p: &str| {
-        code.strip_prefix(p)
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    if ALLOWED.contains(&code)
-        || is_numeric_exit("etc_exit_")
-        || is_numeric_exit("engine_exit_")
-        || is_numeric_exit("migrate_exit_")
-        || is_numeric_exit("content_exit_")
-        || is_numeric_exit("installer_exit_")
-        || is_numeric_exit("exit_")
-    {
-        return code.to_owned();
-    }
-    match exit {
-        Some(n) => format!("installer_exit_{n}"),
-        None => "installer_failed".to_owned(),
-    }
 }
 
 fn checkout_member_name(path: &str) -> String {
@@ -7709,11 +6951,7 @@ fn format_pass_line(invocation: &str, mut members: Vec<PassMember>) -> String {
     line
 }
 
-fn collect_pass_members_with_verdicts(
-    rec: &Value,
-    is_rollback: bool,
-    spoke_verdicts: &HashMap<&'static str, (&'static str, String)>,
-) -> Vec<PassMember> {
+fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
     let mut members = Vec::new();
     let end = rec["end"].as_str().unwrap_or("unknown");
     let code = rec["code"].as_str().unwrap_or("");
@@ -7729,7 +6967,7 @@ fn collect_pass_members_with_verdicts(
     let (deliver_result, deliver_reason, deliver_detail) = if outcome_failed || end == "failed" {
         (
             "failed",
-            allow_installer_code(if code.is_empty() { end } else { code }, None),
+            if code.is_empty() { end } else { code }.to_owned(),
             String::new(),
         )
     } else if matches!(end, "installed" | "current" | "ddl_activated") {
@@ -7738,14 +6976,15 @@ fn collect_pass_members_with_verdicts(
         ("skipped", code.to_owned(), String::new())
     } else if end == "refused" && code == "invalid_input" {
         let field = rec["detail"]["field"].as_str().unwrap_or("");
-        (
-            "failed",
-            "invalid_input".to_owned(),
-            allow_invalid_field(field).to_owned(),
-        )
+        let detail = if known_invalid_field(field) {
+            field
+        } else {
+            "field_invalid"
+        };
+        ("failed", "invalid_input".to_owned(), detail.to_owned())
     } else {
-        let reason = allow_installer_code(if code.is_empty() { end } else { code }, None);
-        let detail = allow_why(rec["detail"]["why"].as_str().unwrap_or("")).to_owned();
+        let reason = if code.is_empty() { end } else { code }.to_owned();
+        let detail = rec["detail"]["why"].as_str().unwrap_or("").to_owned();
         ("failed", reason, detail)
     };
     members.push(PassMember {
@@ -7756,16 +6995,21 @@ fn collect_pass_members_with_verdicts(
     });
 
     if let Some(installers) = rec["installers"].as_array() {
-        let mut by_name: Vec<(&'static str, bool, String, usize)> = Vec::new();
+        let mut by_name: Vec<(&str, bool, String, usize)> = Vec::new();
         for row in installers {
-            let name = allow_installer_name(row["name"].as_str().unwrap_or(""));
+            let raw_name = row["name"].as_str().unwrap_or("");
+            let name = if raw_name.is_empty() {
+                "unknown"
+            } else {
+                raw_name
+            };
             let exit = row["exit"].as_i64();
             let icode = row["code"].as_str().unwrap_or("");
             let row_failed = !matches!((name, exit), (_, Some(0)) | ("etc-check", Some(1)));
             let row_reason = if !row_failed {
                 "ok".to_owned()
             } else if !icode.is_empty() {
-                allow_installer_code(icode, exit)
+                icode.to_owned()
             } else if let Some(n) = exit {
                 format!("exit_{n}")
             } else {
@@ -7979,26 +7223,16 @@ fn collect_pass_members_with_verdicts(
                 .and_then(Value::as_str)
                 .unwrap_or("failed");
             let ecode = obj.get("code").and_then(Value::as_str).unwrap_or("");
-            let why = allow_why(
-                obj.get("detail")
-                    .and_then(|d| d.get("why"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
+            let why = obj
+                .get("detail")
+                .and_then(|d| d.get("why"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let (mr, rc) = if matches!(res, "same" | "installed") {
                 ("ok", res.to_owned())
             } else {
-                let etc_exit = rec["installers"].as_array().and_then(|rows| {
-                    rows.iter()
-                        .find(|r| {
-                            matches!(r["name"].as_str(), Some("etc" | "etc-check"))
-                                && r["code"].as_str() == Some(ecode)
-                                && !ecode.is_empty()
-                        })
-                        .and_then(|r| r["exit"].as_i64())
-                });
                 let raw = if ecode.is_empty() { res } else { ecode };
-                ("failed", allow_installer_code(raw, etc_exit))
+                ("failed", raw.to_owned())
             };
             members.push(PassMember {
                 member: "etc".to_owned(),
@@ -8032,29 +7266,6 @@ fn collect_pass_members_with_verdicts(
             };
             members.push(PassMember {
                 member: format!("scripts:{name}"),
-                member_result: mr,
-                reason_code: res.to_owned(),
-                detail: String::new(),
-            });
-        }
-    }
-
-    if let Some(archive_rows) = rec.get("archive_scripts").and_then(Value::as_array) {
-        for row in archive_rows {
-            let name = match row["name"].as_str().unwrap_or("") {
-                "ap-disk-auto-prune" => "ap-disk-auto-prune",
-                "ap-archive" => "ap-archive",
-                "ap_storage_denylist.py" => "ap_storage_denylist.py",
-                _ => "unknown",
-            };
-            let res = row["result"].as_str().unwrap_or("failed");
-            let mr = match res {
-                "same" | "written" => "ok",
-                "busy" => "skipped",
-                _ => "failed",
-            };
-            members.push(PassMember {
-                member: format!("archive_scripts:{name}"),
                 member_result: mr,
                 reason_code: res.to_owned(),
                 detail: String::new(),
@@ -8154,30 +7365,25 @@ fn collect_pass_members_with_verdicts(
     for spoke in ["pc", "pc_stage", "cloud"] {
         if let Some(val) = rec.get(spoke) {
             if let Some(obj) = val.as_object() {
-                if let Some((mr, rc)) = spoke_verdicts.get(spoke) {
-                    members.push(PassMember {
-                        member: format!("spoke:{spoke}"),
-                        member_result: mr,
-                        reason_code: rc.clone(),
-                        detail: String::new(),
-                    });
-                } else {
-                    let res = obj
-                        .get("result")
-                        .and_then(Value::as_str)
-                        .unwrap_or("failed");
-                    let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
-                    let (class, slo_hours) = default_spoke_policy(spoke);
-                    let mut entry = SpokeStateEntry::default();
-                    let (mr, rc) =
-                        evaluate_spoke_pass(res, scode, class, slo_hours, &mut entry, 0, "");
-                    members.push(PassMember {
-                        member: format!("spoke:{spoke}"),
-                        member_result: mr,
-                        reason_code: rc,
-                        detail: String::new(),
-                    });
-                }
+                let res = obj
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed");
+                let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
+                let reason = if scode.is_empty() { res } else { scode };
+                let mr = match res {
+                    "installed" | "same" => "ok",
+                    "held" => "skipped",
+                    "suppressed" if scode == "attempt_exists" => "skipped",
+                    "unreachable" => "expected_offline",
+                    _ => "failed",
+                };
+                members.push(PassMember {
+                    member: format!("spoke:{spoke}"),
+                    member_result: mr,
+                    reason_code: reason.to_owned(),
+                    detail: String::new(),
+                });
             } else {
                 members.push(PassMember {
                     member: format!("spoke:{spoke}"),
@@ -8192,302 +7398,9 @@ fn collect_pass_members_with_verdicts(
     members
 }
 
-/// Durable per-spoke availability tracking persisted atomically at `<state>/spoke-state.json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SpokeStateEntry {
-    pub offline_since_epoch: Option<u64>,
-    pub last_seen_ok_at: Option<String>,
-}
-
-const SPOKE_STATE_FILE: &str = "spoke-state.json";
-
-fn default_spoke_policy(spoke: &str) -> (crate::check::AvailabilityClass, u64) {
-    match spoke {
-        "pc" | "pc_stage" => (
-            crate::check::AvailabilityClass::Intermittent,
-            crate::check::DEFAULT_STALENESS_SLO_HOURS,
-        ),
-        "cloud" => (
-            crate::check::AvailabilityClass::OnDemand,
-            crate::check::DEFAULT_STALENESS_SLO_HOURS,
-        ),
-        _ => (crate::check::AvailabilityClass::AlwaysOn, 0),
-    }
-}
-
-/// Resolves `(availability_class, staleness_slo_hours)` for a spoke from optional host policy JSON.
-pub fn spoke_policy_for(
-    policy: Option<&Value>,
-    spoke: &str,
-) -> (crate::check::AvailabilityClass, u64) {
-    let host_key = match spoke {
-        "pc" | "pc_stage" => "pc",
-        "cloud" => "cloud",
-        _ => return (crate::check::AvailabilityClass::AlwaysOn, 0),
-    };
-    if let Some(pol) = policy
-        && let Ok(avail) = crate::check::host_availability(pol, host_key)
-    {
-        return avail;
-    }
-    default_spoke_policy(spoke)
-}
-
-/// Classifies one spoke pass result and updates its durable `SpokeStateEntry`.
-///
-/// - `unreachable` (`res == "unreachable"` or `pc_unreachable`/`cloud_unreachable`) tracks
-///   offline duration.
-/// - `installed` / `same`: clears `offline_since_epoch`, sets `last_seen_ok_at`, returns `("ok", code)`.
-/// - `held`: preserves `offline_since_epoch`, returns `("skipped", code)`.
-/// - `suppressed` (`attempt_exists`): post-probe; clears `offline_since_epoch`, returns `("skipped", code)`.
-/// - Other `suppressed` codes: post-probe; clear `offline_since_epoch`, return `("failed", code)`.
-/// - `engine_unreadable`: pre-probe local outcome; preserves `offline_since_epoch`, returns `("failed", code)`.
-/// - Post-probe non-unreachable failures (e.g. `not_accepted`, `pc_push_failed`):
-///   clear `offline_since_epoch`, return `("failed", code)`.
-/// - `always_on`: failures/unreachable NEVER map to `expected_offline`.
-/// - `intermittent`: unreachable `< slo_hours` -> `("expected_offline", "deferred_offline")`;
-///   unreachable `>= slo_hours` -> `("failed", "stale_offline")`.
-/// - `on_demand`: unreachable -> `("expected_offline", code)`.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "pure spoke evaluator takes explicit policy, entry, and clock inputs for deterministic tests"
-)]
-pub fn evaluate_spoke_pass(
-    res: &str,
-    scode: &str,
-    class: crate::check::AvailabilityClass,
-    slo_hours: u64,
-    entry: &mut SpokeStateEntry,
-    now_epoch: u64,
-    now_stamp: &str,
-) -> (&'static str, String) {
-    let reason = if scode.is_empty() {
-        res.to_owned()
-    } else {
-        scode.to_owned()
-    };
-    match res {
-        "installed" | "same" => {
-            entry.offline_since_epoch = None;
-            if !now_stamp.is_empty() {
-                entry.last_seen_ok_at = Some(now_stamp.to_owned());
-            }
-            ("ok", reason)
-        }
-        "held" => ("skipped", reason),
-        "suppressed" if scode == "attempt_exists" => {
-            entry.offline_since_epoch = None;
-            ("skipped", reason)
-        }
-        _ => {
-            let is_unreachable =
-                res == "unreachable" || matches!(scode, "pc_unreachable" | "cloud_unreachable");
-            if !is_unreachable {
-                // Pre-probe local outcomes never contacted the spoke; keep offline_since_epoch.
-                let is_pre_probe = res == "held" || scode == "engine_unreadable";
-                if !is_pre_probe {
-                    entry.offline_since_epoch = None;
-                }
-                return ("failed", reason);
-            }
-            match class {
-                crate::check::AvailabilityClass::AlwaysOn => ("failed", reason),
-                crate::check::AvailabilityClass::OnDemand => ("expected_offline", reason),
-                crate::check::AvailabilityClass::Intermittent => {
-                    let since = entry.offline_since_epoch.unwrap_or(now_epoch);
-                    entry.offline_since_epoch = Some(since);
-                    let slo_secs = slo_hours.saturating_mul(3_600);
-                    if now_epoch.saturating_sub(since) >= slo_secs {
-                        ("failed", "stale_offline".to_owned())
-                    } else {
-                        ("expected_offline", "deferred_offline".to_owned())
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn load_spoke_state_file(path: &Path) -> Result<HashMap<String, SpokeStateEntry>, ()> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(_) => return Err(()),
-    };
-    let Value::Object(map) = serde_json::from_slice::<Value>(&bytes).map_err(|_| ())? else {
-        return Err(());
-    };
-    let mut out = HashMap::new();
-    for (k, v) in map {
-        let Some(obj) = v.as_object() else {
-            return Err(());
-        };
-        let offline_since_epoch = match obj.get("offline_since_epoch") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or(())?),
-        };
-        let last_seen_ok_at = match obj.get("last_seen_ok_at") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_str().ok_or(())?.to_owned()),
-        };
-        out.insert(
-            k,
-            SpokeStateEntry {
-                offline_since_epoch,
-                last_seen_ok_at,
-            },
-        );
-    }
-    Ok(out)
-}
-
-fn save_spoke_state_file(
-    state_dir: &Path,
-    entries: &HashMap<String, SpokeStateEntry>,
-) -> std::io::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    std::fs::create_dir_all(state_dir)?;
-    let mut map = serde_json::Map::new();
-    let mut keys: Vec<&String> = entries.keys().collect();
-    keys.sort();
-    for k in keys {
-        let e = &entries[k];
-        map.insert(
-            k.clone(),
-            json!({
-                "offline_since_epoch": e.offline_since_epoch,
-                "last_seen_ok_at": e.last_seen_ok_at,
-            }),
-        );
-    }
-    let body = serde_json::to_vec_pretty(&Value::Object(map))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = state_dir.join(format!(
-        ".{SPOKE_STATE_FILE}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    let target = state_dir.join(SPOKE_STATE_FILE);
-    let res = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(&body)?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, &target)?;
-        let dir = File::open(state_dir)?;
-        dir.sync_all()?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "internal helper injects load/save for fail-closed durability tests"
-)]
-fn update_spoke_verdicts_with<L, S>(
-    rec: &Value,
-    policy: Option<&Value>,
-    state_dir: &Path,
-    now_epoch: u64,
-    now_stamp: &str,
-    persist: bool,
-    load: L,
-    save: S,
-) -> HashMap<&'static str, (&'static str, String)>
-where
-    L: FnOnce(&Path) -> Result<HashMap<String, SpokeStateEntry>, ()>,
-    S: FnOnce(&Path, &HashMap<String, SpokeStateEntry>) -> std::io::Result<()>,
-{
-    let present: Vec<(&'static str, &serde_json::Map<String, Value>)> = ["pc", "pc_stage", "cloud"]
-        .into_iter()
-        .filter_map(|spoke| {
-            rec.get(spoke)
-                .and_then(Value::as_object)
-                .map(|obj| (spoke, obj))
-        })
-        .collect();
-    if present.is_empty() {
-        return HashMap::new();
-    }
-    let state_path = state_dir.join(SPOKE_STATE_FILE);
-    let Ok(mut entries) = load(&state_path) else {
-        return present
-            .into_iter()
-            .map(|(spoke, _)| (spoke, ("failed", "spoke_state_unreadable".to_owned())))
-            .collect();
-    };
-    let mut verdicts = HashMap::new();
-    for (spoke, obj) in present {
-        let res = obj
-            .get("result")
-            .and_then(Value::as_str)
-            .unwrap_or("failed");
-        let scode = obj.get("code").and_then(Value::as_str).unwrap_or("");
-        let (class, slo_hours) = spoke_policy_for(policy, spoke);
-        let entry = entries.entry(spoke.to_owned()).or_default();
-        let verdict =
-            evaluate_spoke_pass(res, scode, class, slo_hours, entry, now_epoch, now_stamp);
-        verdicts.insert(spoke, verdict);
-    }
-    if persist && save(state_dir, &entries).is_err() {
-        for verdict in verdicts.values_mut() {
-            *verdict = ("failed", "spoke_state_unwritable".to_owned());
-        }
-    }
-    verdicts
-}
-
-/// Evaluates all spoke objects present in `rec`, persists `<state_dir>/spoke-state.json`
-/// atomically when `persist` is true and at least one spoke object was present, and returns
-/// the `(member_result, reason_code)` verdict per spoke.
-///
-/// Fails closed with `("failed", "spoke_state_unreadable")` on any non-`NotFound` read or parse
-/// error of an existing `spoke-state.json`, and with `("failed", "spoke_state_unwritable")` for
-/// every evaluated spoke when persisting fails (including write, rename, or parent-dir `fsync`).
-pub fn update_spoke_verdicts(
-    rec: &Value,
-    policy: Option<&Value>,
-    state_dir: &Path,
-    now_epoch: u64,
-    now_stamp: &str,
-    persist: bool,
-) -> HashMap<&'static str, (&'static str, String)> {
-    update_spoke_verdicts_with(
-        rec,
-        policy,
-        state_dir,
-        now_epoch,
-        now_stamp,
-        persist,
-        load_spoke_state_file,
-        save_spoke_state_file,
-    )
-}
-
 fn emit_pass_line(env: &[(String, String)], rec: &Value, is_rollback: bool) {
-    emit_pass_line_with_verdicts(env, rec, is_rollback, &HashMap::new());
-}
-
-fn emit_pass_line_with_verdicts(
-    env: &[(String, String)],
-    rec: &Value,
-    is_rollback: bool,
-    spoke_verdicts: &HashMap<&'static str, (&'static str, String)>,
-) {
     if let Some(inv) = invocation_id(env) {
-        let members = collect_pass_members_with_verdicts(rec, is_rollback, spoke_verdicts);
+        let members = collect_pass_members(rec, is_rollback);
         let line = format_pass_line(inv, members);
         let _ = writeln!(std::io::stderr(), "{line}");
     }
@@ -8549,8 +7462,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         sums: RefCell::default(),
         ont_dir: var(&env, "ONT_INSTALL_BIN_DIR", "/usr/local/bin"),
         ont_state: var(&env, "ONT_INSTALL_STATE_DIR", "/var/lib/ontology-platform"),
-        etc: None,
-        etc_same: false,
         pc: None,
         pc_stage: None,
         cloud: None,
@@ -8561,26 +7472,23 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         scripts_at: None,
         install_lock: var(&env, "AP_INSTALL_LOCK", "/run/lock/ap-install.lock"),
         lib_dir: var(&env, "AP_LIB_DIR", "/usr/local/lib/agent-platform"),
-        archive_scripts_ran: false,
-        ci_override_word: None,
         build_wanted: None,
         deliver_wait_seconds: None,
         attempt_start_wall: None,
         build_seconds: None,
+        release: None,
         env,
     };
-    if let Some(e) = r.get("etc") {
-        let name = e["repository"].as_str().and_then(|v| v.split_once('/'));
-        c.etc = Some(format!("{}/{}", c.state, name.map_or("", |(_, n)| n)));
-        c.etc_same = e["repository"] == r["repository"];
+    if r.get("etc").is_some() {
         c.rec["etc"] = Value::Null;
     }
     if r.get("checkouts").is_some() {
         c.rec["checkouts"] = Value::Null;
     }
-    // A timer request (no `by`) without a member for a checks account takes it from the host policy's
-    // `hosts`, so one value names each worker (`specs/ap/deliver.md` R60, R62).
-    let hosts = if r.get("by").is_none() && (r.get("pc").is_none() || r.get("cloud").is_none()) {
+    // A timer request (no `by`) without a `pc` member takes it from the host policy's `hosts.pc`,
+    // so one value names the PC worker (`specs/ap/deliver.md` R60, R62). On-demand `cloud` is synced
+    // by `ap check` on wake; an explicit `cloud` member remains supported for Lead recovery.
+    let hosts = if r.get("by").is_none() && r.get("pc").is_none() {
         crate::work::policy(s)
             .ok()
             .flatten()
@@ -8624,16 +7532,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
             host: cl["host"].as_str().unwrap_or_default().to_owned(),
             ssh: cl["ssh"].as_str().unwrap_or_default().to_owned(),
             bin: cl["bin"].as_str().unwrap_or_default().to_owned(),
-        });
-        c.rec["cloud"] = Value::Null;
-    } else if takes("cloud")
-        && let Some(cloud) = hosts.as_ref().and_then(|h| h.cloud.as_ref())
-    {
-        // Delivery still never starts a stopped VM.
-        c.cloud = Some(RemoteTarget {
-            host: "cloud".to_owned(),
-            ssh: cloud.ssh.clone(),
-            bin: crate::check::DEFAULT_CLOUD_ONT.to_owned(),
         });
         c.rec["cloud"] = Value::Null;
     }
@@ -8698,16 +7596,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     {
         c.rec["cloud"] = pc_push(s, &mut c, &cloud, "cloud");
     }
-    if ended && r.get("rollback").is_none() && c.etc.is_some() {
+    if ended && r.get("rollback").is_none() && r.get("etc").is_some() {
         c.rec["etc"] = configuration(s, &mut c);
     }
     if ended && let Some((base, to)) = c.scripts_at.clone() {
-        if !c.archive_scripts_ran {
-            let ready = archive_scripts(s, &mut c, &base, &to);
-            if ready && r.get("rollback").is_none() {
-                retry_archive_units(s, &mut c, &base, &to);
-            }
-        }
         scripts(s, &mut c, &base, &to);
         backup_script(s, &mut c, &base, &to);
     }
@@ -8740,30 +7632,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     if made && !earlier_run_says_more(&earlier, &c.rec, exit) {
         let _ = write(&last, format!("{}\n", c.rec).as_bytes());
     }
-    let has_spoke = ["pc", "pc_stage", "cloud"]
-        .iter()
-        .any(|k| c.rec.get(*k).is_some_and(Value::is_object));
-    let spoke_verdicts = if has_spoke {
-        let wall = s.wall();
-        let now_epoch = wall
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let now_stamp = stamp(wall);
-        let policy = crate::work::policy(s).ok().flatten();
-        update_spoke_verdicts(
-            &c.rec,
-            policy.as_ref(),
-            Path::new(&c.state),
-            now_epoch,
-            &now_stamp,
-            made,
-        )
-    } else {
-        HashMap::new()
-    };
+    // The next call makes the same directory: it goes while this one holds the lock.
+    drop(c.release.take());
     drop(c.lock);
-    emit_pass_line_with_verdicts(&c.env, &c.rec, r.get("rollback").is_some(), &spoke_verdicts);
+    emit_pass_line(&c.env, &c.rec, r.get("rollback").is_some());
     (c.rec, exit)
 }
 /// `ap deliver check`: the request check of `execute` and nothing after it: no state directory, no
@@ -8912,8 +7784,6 @@ mod pg_ddl_tests {
             sums: RefCell::new(HashMap::new()),
             ont_dir: "/tmp/ont".into(),
             ont_state: "/tmp/ont-st".into(),
-            etc: None,
-            etc_same: false,
             pc: None,
             pc_stage: None,
             cloud: None,
@@ -8924,12 +7794,11 @@ mod pg_ddl_tests {
             scripts_at: None,
             install_lock: "/tmp/ilock".into(),
             lib_dir: "/tmp/lib".into(),
-            archive_scripts_ran: false,
-            ci_override_word: None,
             build_wanted: None,
             deliver_wait_seconds: None,
             attempt_start_wall: None,
             build_seconds: None,
+            release: None,
         }
     }
 
@@ -9954,7 +8823,7 @@ mod pg_ddl_tests {
             ]),
         };
 
-        let code = units(&mut s, &mut c, "base", "to", false, true);
+        let code = units(&mut s, &mut c, "base", "to", false);
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(code.is_null(), "unexpected units code: {code}");
         let sc: Vec<Vec<String>> = s
@@ -9990,6 +8859,37 @@ mod pg_ddl_tests {
     }
 
     // spec: specs/ap/deliver.md#R50
+    #[test]
+    fn a_rollback_to_a_tree_with_the_archive_timer_does_not_start_it_on_postgresql() {
+        let tmp = format!("/tmp/w16-units-rollback-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let r = json!({});
+        let mut c = fake_call(&r);
+        c.units = tmp.clone();
+        let mut s = UnitsFake {
+            backend: Some(Ok(br#"{"backend":"postgresql"}"#.to_vec())),
+            store_exists: true,
+            is_enabled: false,
+            is_active: false,
+            calls: vec![],
+            files_base: BTreeMap::new(),
+            files_to: BTreeMap::from([(PG_ARCHIVE_TIMER.to_owned(), "[Timer]\n".to_owned())]),
+        };
+        let code = units(&mut s, &mut c, "base", "to", true);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(code.is_null(), "unexpected units code: {code}");
+        assert!(
+            !s.calls
+                .iter()
+                .any(|(p, a)| p == "systemctl" && a[0] == "enable"),
+            "{:?}",
+            s.calls
+        );
+        assert_eq!(c.rec["units"][0]["enabled"], "skipped_pg_archive_timer");
+    }
+
+    // spec: specs/ap/deliver.md#R50
     // spec: specs/ap/deliver.md#R51
     #[test]
     fn w16_units_changed_disabled_timer_not_reenabled_and_code_null() {
@@ -10011,7 +8911,7 @@ mod pg_ddl_tests {
             files_base: BTreeMap::from([("ap-watch.timer".to_owned(), old_watch.to_owned())]),
             files_to: BTreeMap::from([("ap-watch.timer".to_owned(), new_watch.to_owned())]),
         };
-        let code = units(&mut s, &mut c, "base", "to", false, true);
+        let code = units(&mut s, &mut c, "base", "to", false);
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(
             code.is_null(),
@@ -10024,176 +8924,6 @@ mod pg_ddl_tests {
             "changed disabled timer must never be re-enabled"
         );
         assert_eq!(c.rec["units"][0]["enabled"], false);
-    }
-
-    #[test]
-    fn archive_bundle_second_file_write_failure_preserves_previous_current_intact() {
-        let tmp = format!(
-            "/tmp/archive-bundle-atomic-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
-        let root = format!("{tmp}/archive");
-        let v1 = vec![
-            ("ap-disk-auto-prune", 0o755, b"v1-prune".to_vec()),
-            ("ap-archive", 0o755, b"v1-archive".to_vec()),
-            ("ap_storage_denylist.py", 0o644, b"v1-denylist".to_vec()),
-        ];
-        assert!(stage_and_swap_archive_bundle(
-            &root,
-            "rev-111111111111",
-            &v1
-        ));
-        assert_eq!(
-            std::fs::read_link(format!("{root}/current")).unwrap(),
-            std::path::PathBuf::from("rev-111111111111")
-        );
-
-        // Simulate a failure on the 2nd file write (missing subdirectory inside stage dir).
-        let v2_failing = vec![
-            ("ap-disk-auto-prune", 0o755, b"v2-prune".to_vec()),
-            ("missing-dir/ap-archive", 0o755, b"v2-archive".to_vec()),
-            ("ap_storage_denylist.py", 0o644, b"v2-denylist".to_vec()),
-        ];
-        assert!(!stage_and_swap_archive_bundle(
-            &root,
-            "rev-222222222222",
-            &v2_failing
-        ));
-        // Previous `current` symlink and all 3 v1 files must remain untouched, with zero staging leftovers.
-        assert_eq!(
-            std::fs::read_link(format!("{root}/current")).unwrap(),
-            std::path::PathBuf::from("rev-111111111111")
-        );
-        assert_eq!(
-            std::fs::read(format!("{root}/current/ap-disk-auto-prune")).unwrap(),
-            b"v1-prune"
-        );
-        assert_eq!(
-            std::fs::read(format!("{root}/current/ap-archive")).unwrap(),
-            b"v1-archive"
-        );
-        assert_eq!(
-            std::fs::read(format!("{root}/current/ap_storage_denylist.py")).unwrap(),
-            b"v1-denylist"
-        );
-        let leftovers: Vec<_> = std::fs::read_dir(&root)
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(".stage-") || n.starts_with(".current.link."))
-            })
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "leftover staging files: {leftovers:?}"
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    // spec: specs/ap/deliver.md#R48
-    #[test]
-    fn spoke_state_save_error_fails_closed_as_unwritable() {
-        let rec_unreach = json!({
-            "pc": {"result": "unreachable", "code": "pc_unreachable"}
-        });
-        let verdicts = update_spoke_verdicts_with(
-            &rec_unreach,
-            None,
-            Path::new("/nonexistent/spoke-state"),
-            1_766_000_000,
-            "2026-12-17T00:00:00Z",
-            true,
-            |_| Ok(HashMap::new()),
-            |_, _| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "ro",
-                ))
-            },
-        );
-        assert_eq!(
-            verdicts["pc"],
-            ("failed", "spoke_state_unwritable".to_owned())
-        );
-
-        let rec_load_err = json!({
-            "pc": {"result": "unreachable", "code": "pc_unreachable"}
-        });
-        let load_err_verdicts = update_spoke_verdicts_with(
-            &rec_load_err,
-            None,
-            Path::new("/nonexistent/spoke-state"),
-            1_766_000_000,
-            "2026-12-17T00:00:00Z",
-            true,
-            |_| Err(()),
-            |_, _| panic!("must not overwrite unreadable spoke state"),
-        );
-        assert_eq!(
-            load_err_verdicts["pc"],
-            ("failed", "spoke_state_unreadable".to_owned())
-        );
-
-        // Save failure fails closed unconditionally for every evaluated spoke (including stale,
-        // unchanged ok, and skipped entries).
-        let mut stale = HashMap::new();
-        stale.insert(
-            "pc".to_owned(),
-            SpokeStateEntry {
-                offline_since_epoch: Some(1_000),
-                last_seen_ok_at: None,
-            },
-        );
-        let stale_verdicts = update_spoke_verdicts_with(
-            &rec_unreach,
-            None,
-            Path::new("/nonexistent/spoke-state"),
-            1_000 + 72 * 3_600,
-            "2026-12-17T00:00:00Z",
-            true,
-            |_| Ok(stale),
-            |_, _| Err(std::io::Error::other("dir fsync failed")),
-        );
-        assert_eq!(
-            stale_verdicts["pc"],
-            ("failed", "spoke_state_unwritable".to_owned())
-        );
-
-        let rec_mixed = json!({
-            "pc": {"result": "same", "code": "same"},
-            "pc_stage": {"result": "held", "code": "pc_held"}
-        });
-        let mut unchanged = HashMap::new();
-        unchanged.insert(
-            "pc".to_owned(),
-            SpokeStateEntry {
-                offline_since_epoch: None,
-                last_seen_ok_at: Some("2026-12-17T00:00:00Z".to_owned()),
-            },
-        );
-        unchanged.insert("pc_stage".to_owned(), SpokeStateEntry::default());
-        let mixed_verdicts = update_spoke_verdicts_with(
-            &rec_mixed,
-            None,
-            Path::new("/nonexistent/spoke-state"),
-            1_766_000_000,
-            "2026-12-17T00:00:00Z",
-            true,
-            |_| Ok(unchanged),
-            |_, _| Err(std::io::Error::other("rename failed")),
-        );
-        assert_eq!(
-            mixed_verdicts["pc"],
-            ("failed", "spoke_state_unwritable".to_owned())
-        );
-        assert_eq!(
-            mixed_verdicts["pc_stage"],
-            ("failed", "spoke_state_unwritable".to_owned())
-        );
     }
 
     #[test]
@@ -10268,7 +8998,7 @@ mod pg_ddl_tests {
             "status": "current",
             "domains": [{"domain": "work", "result": "current", "engine_indexes": {"result": "deferred"}}],
         });
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let d = find(&ms, "deliver").unwrap();
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!((d.member_result, d.reason_code.as_str()), ("ok", "current"));
@@ -10284,7 +9014,7 @@ mod pg_ddl_tests {
             "status": "activated",
             "domains": [{"domain": "work", "result": "activated"}, {"domain": "corpus", "result": "current"}],
         });
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
@@ -10299,7 +9029,7 @@ mod pg_ddl_tests {
             "mode": "engine_lacks_pg",
             "readback": "legacy_smoke",
         });
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
@@ -10310,7 +9040,7 @@ mod pg_ddl_tests {
         let mut rec = record();
         rec["end"] = json!("current");
         rec["pg_ddl"] = json!({"status": "failed"});
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         assert_eq!(find(&ms, "deliver").unwrap().member_result, "ok");
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
@@ -10325,7 +9055,7 @@ mod pg_ddl_tests {
             "status": "current",
             "domains": [{"domain": "work", "result": "failed"}],
         });
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         assert_eq!(find(&ms, "deliver").unwrap().member_result, "ok");
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
@@ -10337,7 +9067,7 @@ mod pg_ddl_tests {
         let mut rec = record();
         rec["end"] = json!("current");
         rec["pg_ddl"] = json!({"status": "unexpected"});
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str()),
@@ -10349,7 +9079,7 @@ mod pg_ddl_tests {
         rec["end"] = json!("refused");
         rec["code"] = json!("pg_ddl_failed");
         rec["detail"] = json!({"step": "check-ddl", "domain": "work", "out": "SECRET_DATA"});
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let d = find(&ms, "deliver").unwrap();
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
@@ -10369,7 +9099,7 @@ mod pg_ddl_tests {
         rec["end"] = json!("refused");
         rec["code"] = json!("pg_pack_version_downgrade");
         rec["detail"] = json!({"domain": "corpus"});
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
@@ -10383,7 +9113,7 @@ mod pg_ddl_tests {
         rec["pg_ddl_pre_schema"] = json!([
             {"domain": "work", "result": "pack_upgrade_rolled_back_for_schema"},
         ]);
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
@@ -10395,7 +9125,7 @@ mod pg_ddl_tests {
         rec["end"] = json!("failed");
         rec["code"] = json!("schema_install_failed");
         rec["pg_ddl_pre_schema"] = json!([{"domain": "work", "result": "failed"}]);
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         let p = find(&ms, "pg_ddl").unwrap();
         assert_eq!(
             (p.member_result, p.reason_code.as_str(), p.detail.as_str()),
@@ -10405,11 +9135,11 @@ mod pg_ddl_tests {
         // 11. Absent (SQLite) and failure-diagnostic `pg_ddl_readback` emit no `pg_ddl` member.
         let mut rec = record();
         rec["end"] = json!("current");
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         assert!(find(&ms, "pg_ddl").is_none(), "unexpected pg_ddl member");
         rec["end"] = json!("failed_restored");
         rec["pg_ddl_readback"] = json!({"mode": "legacy_smoke"});
-        let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
+        let ms = collect_pass_members(&rec, false);
         assert!(find(&ms, "pg_ddl").is_none(), "unexpected pg_ddl member");
     }
 
@@ -10425,5 +9155,92 @@ mod pg_ddl_tests {
         assert!(take(path).is_some());
         drop(copy);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn r15_real_git_manifest_matches_with_or_without_sha256sums_and_handles_spaces() {
+        use std::process::Command;
+        let root = std::env::temp_dir().join(format!("ap-manifest-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let dst = root.join("agents");
+        std::fs::create_dir_all(repo.join("content/runtime-references")).unwrap();
+        std::fs::create_dir_all(repo.join("content/skills/a")).unwrap();
+        std::fs::create_dir_all(dst.join("runtime-references")).unwrap();
+        std::fs::create_dir_all(dst.join("skills/a")).unwrap();
+
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .args(["-C", repo.to_str().unwrap()])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        git(&["init", "-q"]);
+        let files = [
+            ("AGENTS.md", b"# Agents\n" as &[u8]),
+            ("runtime-references/note with space.md", b"space body\n"),
+            ("skills/a/SKILL.md", b"skill body\n"),
+        ];
+        std::fs::write(repo.join("content/README.md"), b"repo doc\n").unwrap();
+        let mut sums = String::new();
+        for (rel, bytes) in files {
+            std::fs::write(repo.join("content").join(rel), bytes).unwrap();
+            std::fs::write(dst.join(rel), bytes).unwrap();
+            sums.push_str(&format!("{}  {rel}\n", digest(bytes)));
+        }
+        std::fs::write(repo.join("content/SHA256SUMS"), &sums).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "with sums"]);
+        let c_with = git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        std::fs::remove_file(repo.join("content/SHA256SUMS")).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "without sums"]);
+        let c_without = git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        // Dirty checkout must never affect the tree-computed manifest.
+        std::fs::write(repo.join("content/AGENTS.md"), b"dirty working tree\n").unwrap();
+        std::fs::write(
+            repo.join("content/runtime-references/untracked.md"),
+            b"untracked\n",
+        )
+        .unwrap();
+
+        let r = json!({});
+        let mut call = fake_call(&r);
+        call.clone = repo.to_str().unwrap().to_owned();
+        call.dst = dst.to_str().unwrap().to_owned();
+
+        let mut host = crate::host::Host;
+        let m_with = manifest(&mut host, &call, &c_with).unwrap();
+        let m_without = manifest(&mut host, &call, &c_without).unwrap();
+        assert_eq!(m_with, sums);
+        assert_eq!(m_without, m_with);
+        assert!(tree_at(&mut host, &call, &c_with));
+        assert!(tree_at(&mut host, &call, &c_without));
+
+        // Drifted installed file is detected.
+        std::fs::write(
+            dst.join("runtime-references/note with space.md"),
+            b"drifted\n",
+        )
+        .unwrap();
+        assert!(!tree_at(&mut host, &call, &c_without));
+
+        // Missing installed file is detected.
+        std::fs::remove_file(dst.join("runtime-references/note with space.md")).unwrap();
+        assert!(!tree_at(&mut host, &call, &c_without));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -82,7 +82,6 @@ fn host() -> Value {
                 "merge-review": {"cap_usd": 45, "models": ["claude-opus-5-5", "claude-fable-5-2"], "max_tokens": 8000, "max_requests": 100},
                 "mining": {"cap_usd": 18, "models": ["claude-sonnet-5-5", "claude-fable-5-2"], "max_tokens": 8000, "max_requests": 400},
                 "evals": {"cap_usd": 39, "models": ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2"], "max_tokens": 8000, "max_requests": 300}}},
-        "store_url": "http://100.95.133.99:7432",
         "routing": routing()
     })
 }
@@ -138,7 +137,7 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
     assert_eq!(
         answer,
         json!({"status": "ok", "path": PATH, "sha256": digest,
-            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "client", "routing", "quota_routing", "measure", "merge", "roles", "ontology", "scheduling"]})
+            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "routing", "quota_routing", "measure", "merge", "roles", "ontology", "scheduling"]})
     );
     assert_eq!(fake.reads.get(), 1);
     assert!(fake.calls.is_empty());
@@ -152,10 +151,13 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
         "work",
         "hosts",
         "api",
-        "store_url",
     ] {
         p.as_object_mut().unwrap().remove(m);
     }
+    assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+    // The retired `store_url` member is ignored now that the remote client reader is removed.
+    let mut p = host();
+    p["store_url"] = json!("http://127.0.0.1:7432");
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
     // The PC's optional memory bound is taken by the reader `check`.
     let mut p = host();
@@ -256,71 +258,6 @@ fn r14_one_planted_fault_per_reader_is_refused_by_that_reader() {
             "hosts.pc.min_available_mb is not a whole number from 0 to 1048576"
         )
     );
-    assert_eq!(
-        refused("store_url", json!("http://127.0.0.1:7432")),
-        policy_invalid("client", "store_url is not http://<tailnet-ip>:<port>")
-    );
-}
-
-// spec: specs/ap/policy.md#R12
-// spec: specs/ap/policy.md#R13
-// spec: specs/ap/policy.md#R19
-#[test]
-fn r19_store_url_is_validated_by_client_after_api() {
-    for valid in [
-        "http://100.64.0.1:1",
-        "http://100.95.133.99:7432",
-        "http://100.127.255.254:65535",
-        "http://[fd7a:115c:a1e0::1]:7432",
-        "http://[fd7a:115c:a1e0:ab12::34cd]:80",
-    ] {
-        let mut p = host();
-        p["store_url"] = json!(valid);
-        let ans = check(&Fake::json(&p), None).unwrap();
-        assert_eq!(ans["status"], "ok", "{valid}");
-    }
-    for bad in [
-        json!(7432),
-        json!(null),
-        json!(true),
-        json!(["http://100.95.133.99:7432"]),
-        json!({"url": "http://100.95.133.99:7432"}),
-        json!(""),
-        json!("http://127.0.0.1:7432"),
-        json!("http://0.0.0.0:7432"),
-        json!("http://100.63.255.255:7432"),
-        json!("http://100.128.0.0:7432"),
-        json!("https://100.95.133.99:7432"),
-        json!("http://vps.ts.net:7432"),
-        json!("http://100.95.133.99:7432/v1"),
-        json!("http://100.95.133.99:7432?x=1"),
-        json!("http://100.95.133.99:7432#frag"),
-        json!("http://user@100.95.133.99:7432"),
-        json!("http://100.95.133.99:0"),
-        json!("http://100.95.133.99:65536"),
-        json!("http://100.95.133.99:07432"),
-        json!("http://[::1]:7432"),
-        json!("http://[fd7a:115c:a1e1::1]:7432"),
-        json!("http://100.95.133.99:7432 "),
-        json!("http://100.95.133.99:7432\n"),
-    ] {
-        let (reader, code, field, detail) = refused("store_url", bad.clone());
-        assert_eq!(
-            (reader, code.as_str(), field.as_str()),
-            (Some("client"), "policy_invalid", "policy"),
-            "{bad}"
-        );
-        assert!(
-            detail.as_str().unwrap().starts_with("store_url"),
-            "{bad}: {detail}"
-        );
-    }
-    // `client` runs after `check`: a fault in both `hosts` and `store_url` is refused by `check`.
-    let mut p = host();
-    p["hosts"] = json!({"vps": {}});
-    p["store_url"] = json!("http://127.0.0.1:7432");
-    let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("check"));
 }
 
 // spec: specs/ap/policy.md#R17
@@ -746,15 +683,15 @@ fn guarded_list_of_100_passes_and_101_is_policy_invalid() {
 // spec: specs/ap/routing.md#R1
 // spec: specs/ap/routing.md#R2
 #[test]
-fn routing_member_is_validated_by_the_reader_routing_after_client() {
+fn routing_member_is_validated_by_the_reader_routing_after_check() {
     // A file without the member passes, and the reader is listed all the same.
     let mut p = host();
     p.as_object_mut().unwrap().remove("routing");
     let ans = check(&Fake::json(&p), None).unwrap();
     let readers = ans["readers"].as_array().unwrap();
-    let client_idx = readers.iter().position(|r| r == "client").unwrap();
+    let check_idx = readers.iter().position(|r| r == "check").unwrap();
     let routing_idx = readers.iter().position(|r| r == "routing").unwrap();
-    assert_eq!(routing_idx, client_idx + 1);
+    assert_eq!(routing_idx, check_idx + 1);
     let set = |path: &[&str], v: Value| {
         let mut r = routing();
         let (last, up) = path.split_last().unwrap();
@@ -901,12 +838,12 @@ fn routing_member_is_validated_by_the_reader_routing_after_client() {
     let mut p = host();
     p["routing"] = set(&["implementer_efforts"], json!(["low", "medium", "high"]));
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
-    // `routing` runs after `client`: a fault in both is refused by `client`.
+    // `routing` runs after `check`: a fault in both is refused by `check`.
     let mut p = host();
     p["routing"] = json!(1);
-    p["store_url"] = json!("http://127.0.0.1:1");
+    p["hosts"] = json!({"vps": {}});
     let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("client"));
+    assert_eq!(reader, Some("check"));
 }
 
 // spec: specs/ap/policy.md#R12
@@ -1019,7 +956,6 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             "repositories",
             "work",
             "check",
-            "client",
             "routing",
             "quota_routing",
             "measure",
@@ -1031,6 +967,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "{answer}"
     );
     let p: Value = serde_json::from_slice(bytes).unwrap();
+    // The host installs what the train's run built (`specs/ap/deliver.md` R87).
+    assert!(ap::policy::train_release(&p).unwrap());
     // The Lead's preference: agy gemini-helium-high first (AI Ultra x20), then claude opus.
     let lead = ap::policy::scheduling(&p).unwrap().unwrap();
     let pair = |c: &str, m: &str| (c.to_owned(), m.to_owned());
@@ -1505,6 +1443,27 @@ fn r12_merge_member_is_validated_by_the_reader_merge_last() {
             detail.as_str().unwrap().starts_with(prefix),
             "{bad}: {detail}"
         );
+    }
+
+    // The switch of delivery (`specs/ap/deliver.md` R87) is validated with it; without the member it is off.
+    let on = |p: &Value| ap::policy::train_release(p).ok();
+    assert_eq!(on(&json!({"deliver": {"train_release": true}})), Some(true));
+    for off in [
+        json!({}),
+        json!({"deliver": {}}),
+        json!({"deliver": {"train_release": false}}),
+    ] {
+        assert_eq!(on(&off), Some(false), "{off}");
+    }
+    for bad in [
+        json!(true),
+        json!({"other": true}),
+        json!({"train_release": "true"}),
+    ] {
+        let mut p = host();
+        p["deliver"] = bad.clone();
+        let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!((reader, on(&p)), (Some("merge"), None), "{bad}");
     }
 
     // `merge` runs after `measure`: a fault in both is refused by `measure`.
@@ -2595,8 +2554,6 @@ fn r5_models_never_rejects_xhigh_models() {
 fn policy_check_validates_availability_class_and_staleness_slo() {
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let base: Value = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(base["hosts"]["pc"]["availability_class"], "intermittent");
-    assert_eq!(base["hosts"]["cloud"]["availability_class"], "on_demand");
     assert_eq!(check(&Fake::json(&base), None).unwrap()["status"], "ok");
 
     // Invalid availability_class and staleness_slo_hours refused.

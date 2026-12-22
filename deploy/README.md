@@ -8,12 +8,9 @@ The files of this directory make `ap deliver` run with no session in the path. T
 | `ap-deliver.timer` | Starts the service ten minutes after boot and ten minutes after each run ended | `/etc/systemd/system/ap-deliver.timer` |
 | `deliver.json` | The timer's request of this host: `repository`, `url`, `state` (`/var/lib/agent-platform/deliver`), `build_lock` (the build lock `scripts/install-ap.sh` names), `build_wait_seconds: 480` (wait up to eight minutes for that lock), `etc` (this repository itself, `park-kyungchan/lifecycle-platform`: delivery also runs `host/scripts/install-etc.sh` of the tip it delivered, which installs the host's configuration files from `host/etc/`, section "The configuration files"), and `pc` (the PC checks account `apcheck@ap-checks`, host `pc`, and target `/home/apcheck/.cargo/bin/ont`: delivery pushes the host's `ont` binary to the checks account when the PC is reachable, section "The PC checks engine"). It has no `by` and no `reason`: that is the timer's form. It has no member `engine`: every call installs the engine of `engine/` of the tip and a higher version of `ontology/work.schema.json` (section "The engine and the schema"); a request that still carries `engine` is accepted and the member ignored (`specs/ap/deliver.md` R14) | `/etc/agent-platform/deliver.json` |
 | `sysusers.d/agent-platform.conf` | System accounts for agent-platform services (`ap-rule` `970:970`, `ap-stage` `971:971`, `/nonexistent`, `/usr/sbin/nologin`, locked password): applied idempotently by `scripts/install-ap.sh` via `systemd-sysusers` during `ap deliver` (before `mv` of the new `ap` binary, without adding a `deploy/*.service` file that would conflict with `specs/ap/deliver.md` R52) and read back against `passwd` and `group` | Host `/etc/passwd`, `/etc/group`, `/etc/shadow`, `/etc/gshadow` (via `systemd-sysusers`) |
+| `tmpfiles.d/agent-platform-runs.conf` | The directory of the run sidecars, and one age line for each directory this repository makes under `/tmp` (`specs/ap/hygiene.md` R1): installed by `scripts/install-ap.sh`; the clean is the host's own daily `systemd-tmpfiles-clean.timer` | `/etc/tmpfiles.d/agent-platform-runs.conf` |
 | `ap-storage-check.service` | Daily read-only run of `scripts/ap-storage-check --record /var/lib/agent-platform/storage-check.jsonl --fail-on-measurement-failure` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `CPUQuota=15%`, `Environment=ONT_ROLE=verifier`, R52 confinement lines; exits 1 only when `measurement_failed` is non-empty so `ap watch`'s `services` detector reports `failed ap-storage-check.service`, while Stage 3 triggers keep `status: "warn"` in the record and exit 0, and `ap watch`'s `storage` detector opens a finding per met trigger) | `/etc/systemd/system/ap-storage-check.service` |
 | `ap-storage-check.timer` | Starts `ap-storage-check.service` daily at 03:20 UTC (`OnCalendar=*-*-* 03:20:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-storage-check.timer` |
-| `ap-store-archive.service` | Daily retention of the work store: `scripts/ap-store-archive --store /var/lib/ontology-platform/ont/v2/work.sqlite --out /var/lib/agent-platform/store-archive --prune --confirm --backup-config /etc/agent-platform/backup.json` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `IOSchedulingClass=idle`, `CPUQuota=25%`, `TimeoutStartSec=3600`, `UMask=0077`, no `ONT_ROLE`: it never invokes `ont`, R52 confinement lines; no `--vacuum`; section "The store's retention") | `/etc/systemd/system/ap-store-archive.service` |
-| `ap-store-archive.timer` | Starts `ap-store-archive.service` daily at 04:10 UTC (`OnCalendar=*-*-* 04:10:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-store-archive.timer` |
-| `ap-pg-archive-fn-calls.service` | Daily R43-pure 3-Rule cold-archive of PG17 `fn_calls`: `scripts/ap-pg-archive-fn-calls --domain work --days 30 --out /var/lib/agent-platform/pg-fn-calls-archive --prune --confirm` (`ConditionPathExists=/var/lib/ontology-platform/ont/v2/backend.json`, `Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `IOSchedulingClass=idle`, `CPUQuota=25%`, `TimeoutStartSec=3600`, `UMask=0077`, no `ONT_ROLE`: it never invokes `ont`, R52 confinement lines) | `/etc/systemd/system/ap-pg-archive-fn-calls.service` |
-| `ap-pg-archive-fn-calls.timer` | Starts `ap-pg-archive-fn-calls.service` daily at 04:20 UTC (`OnCalendar=*-*-* 04:20:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-pg-archive-fn-calls.timer` |
 | `ap-pg.service` | PostgreSQL 17 with pgvector: `docker run --rm` of the container `ap-pg` from `pgvector/pgvector` pinned by digest, data in `/var/lib/agent-platform/pg/data`, `--publish 127.0.0.1:5432:5432` only, `--memory 1536m --memory-swap 1536m`, `--oom-score-adj -500`, `--cpus 1`, `shared_buffers=384MB`, `maintenance_work_mem=256MB`, `POSTGRES_PASSWORD_FILE` of a throwaway bootstrap in `RuntimeDirectory=ap-pg`, `--volume /run/ap-pg/socket:/var/run/postgresql` (the server's Unix socket `/run/ap-pg/socket/.s.PGSQL.5432`); `ExecStartPre` `scripts/ap-pg prepare`, `ExecStartPost` `scripts/ap-pg roles`, `Restart=on-failure`, no `ONT_ROLE`, R52 confinement lines, `WantedBy=multi-user.target` (section "PostgreSQL (ap-pg)") | `/etc/systemd/system/ap-pg.service` |
 | `ap-pg-dump.service` | Daily `scripts/ap-pg dump`: `pg_dump -Fc` of every database into `/var/lib/agent-platform/pg/dumps/ap-pg-<UTC stamp>.dump`, the newest 3 kept (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `IOSchedulingClass=idle`, `TimeoutStartSec=3600`, no `ONT_ROLE`, R52 confinement lines) | `/etc/systemd/system/ap-pg-dump.service` |
 | `ap-pg-dump.timer` | Starts `ap-pg-dump.service` daily at 03:40 UTC (`OnCalendar=*-*-* 03:40:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-pg-dump.timer` |
@@ -23,10 +20,6 @@ The files of this directory make `ap deliver` run with no session in the path. T
 | `ap-disk-series.timer` | Starts `ap-disk-series.service` daily at 03:30 UTC (`OnCalendar=*-*-* 03:30:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-disk-series.timer` |
 | `ap-load-series.service` | One run a minute of `scripts/ap-load-series --output /var/lib/agent-platform/measure/load.jsonl` (`Type=oneshot`, `Slice=agents.slice` and `Nice=19` as `ap-disk-series.service`, `IOSchedulingClass=idle`, `CPUQuota=15%`, `TimeoutStartSec=50`, no `ONT_ROLE`, R52 confinement lines; appends `{at, load1, cpus, agents_slice}` and keeps 30 days, section "Minute load series") | `/etc/systemd/system/ap-load-series.service` |
 | `ap-load-series.timer` | Starts `ap-load-series.service` at second 0 of every minute (`OnCalendar=*-*-* *:*:00 UTC`, `AccuracySec=1s`, `Persistent=false`) | `/etc/systemd/system/ap-load-series.timer` |
-| `ap-local-hygiene.service` | Daily Tier 3 rebuildable local hygiene (`scripts/ap-local-hygiene --dry-run`, `PrivateTmp=no`, `ProtectSystem=full`, hyphen-prefixed `ReadWritePaths=-...`, `ONT_ROLE=watch`, metadata-only `hygiene-last.json` + `record_service_pass`; requires root-owned mode-`0644` `/etc/agent-platform/protected-worktrees.json` provisioned before first run) | `/etc/systemd/system/ap-local-hygiene.service` |
-| `ap-local-hygiene.timer` | Starts `ap-local-hygiene.service` daily at 04:15 UTC (`OnCalendar=*-*-* 04:15:00 UTC`, `AccuracySec=1s`, `Persistent=true`) | `/etc/systemd/system/ap-local-hygiene.timer` |
-| `ap-size-report.service` | Daily read-only run of `scripts/ap-size-report` (`Type=oneshot`, `Slice=agents.slice`, `Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=15%`, `TimeoutStartSec=300`, no `ONT_ROLE`, R52 confinement lines + `ProtectSystem=full`; appends `{at, work_backend, domains, agents_slice}` to `/var/lib/agent-platform/measure/size-report.jsonl` and keeps 30 days, section "Daily size report") | `/etc/systemd/system/ap-size-report.service` |
-| `ap-size-report.timer` | Starts `ap-size-report.service` daily at 03:50 UTC (`OnCalendar=*-*-* 03:50:00 UTC`, `AccuracySec=1s`, `Persistent=true`) | `/etc/systemd/system/ap-size-report.timer` |
 | `ap-bypass-audit.service` | Hourly run of `scripts/ap-bypass-audit` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `CPUQuota=15%`, `TimeoutStartSec=600`, `Environment=ONT_ROLE=watch`, `Environment=HOME=/root`, R52 confinement lines; `specs/ap/watch.md` R55): reads with the host's `gh` login, read-only, the rule suites of `main` of the last day of `park-kyungchan/lifecycle-platform`, `park-kyungchan/academy-platform` and `park-kyungchan/lifecycle-corpus`, keeps those whose result is `bypass`, and for each one the store does not hold yet opens the finding `bypass-<repo name>-<rule suite id>` (kind `security`, severity `act`, detector `watch:bypass-audit`, evidence the rule suite's URL) with `open_finding`, claiming `watch` in the request; a Lead closes it with the owner's word. It never edits a ruleset; exits 1 when a repository could not be read or an apply failed, so `ap watch` opens `failed ap-bypass-audit.service`. Read a run with `journalctl -u ap-bypass-audit.service -n 3 -o cat` (one JSON line of counts) | `/etc/systemd/system/ap-bypass-audit.service` |
 | `ap-bypass-audit.timer` | Starts `ap-bypass-audit.service` every hour at :15 (`OnCalendar=*:15:00`, `Persistent=false`; the window of one day is read again each hour) | `/etc/systemd/system/ap-bypass-audit.timer` |
 | `ap-credit-feed.service` | Hourly run of `scripts/ap-credit-feed` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `CPUQuota=15%`, `Environment=ONT_ROLE=watch`, R52 confinement lines): reads the Cloud Billing standard usage cost export (dataset `billing_export` of the host's gcloud project, all projects of the billing account) with root's Google ADC, each query a job whose result goes to the table `credit_feed_result` of that dataset (a query without a destination makes a hidden result dataset whose grant the organization's domain-restricted sharing refuses) and writes each GCP credit pool of the host file `/etc/agent-platform/credit-feed.json` (`{"pools":{"<pool>":{"credit_id","start","anchor"?:{"remaining","at"}}}}`, by hand, never in this repository; an anchor is a remainder read in the Console, used when the export begins after the credit's start) its remainder (original of its `remaining_units` minus the export's credits of exactly that credit id) by `upsert_credit_pool`, claiming `watch` in the request; a pool the export does not cover from its start is left unchanged and the run exits 1, so `ap watch` opens `failed ap-credit-feed.service` | `/etc/systemd/system/ap-credit-feed.service` |
@@ -118,7 +111,7 @@ Undo: an installed engine goes back with its own rollback, with the timer stoppe
 
 ## Roles
 
-Each service that applies to the store or reads it with a role has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-deliver` `deliver`; `ap-watch`, `ap-watch-settings`, `ap-quota-feed`, `ap-credit-feed` and `ap-bypass-audit` `watch`; `ap-measure-sessions` `measure`; `ap-restore-drill` `measure` (records `eval_run` via `record_eval_run`); `ap-storage-check` `verifier` (read-only `ont describe`); `ap-merge` `train` (`specs/ap/merge.md` R3); `ont-backup.service`, `ont-serve.service`, `ap-disk-series.service`, `ap-load-series.service`, `ap-size-report.service`, `ap-dashboard-feed.service` and `ap-store-archive.service` and `ap-pg-archive-fn-calls.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`; `ap-disk-series.service`, `ap-load-series.service` and `ap-size-report.service` do not invoke `ont`; `ap-dashboard-feed.service` invokes no `ont` and calls only `kcpalantir_feed.read_snapshot()` as PG17 role `kcpalantir_ro`; `ap-store-archive.service` writes the store's file directly, the named exception of ADR-001 section 5, and invokes no `ont`; `ap-pg-archive-fn-calls.service` archives PG17 `fn_calls` directly over the Unix socket with peer auth and invokes no `ont`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants, and `academy` (the role of the Academy's domain, for `uid:0` alone), are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
+Each service that applies to the store or reads it with a role has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-deliver` `deliver`; `ap-watch`, `ap-watch-settings`, `ap-quota-feed`, `ap-credit-feed` and `ap-bypass-audit` `watch`; `ap-measure-sessions` `measure`; `ap-restore-drill` `measure` (records `eval_run` via `record_eval_run`); `ap-storage-check` `verifier` (read-only `ont describe`); `ap-merge` `train` (`specs/ap/merge.md` R3); `ont-backup.service`, `ont-serve.service`, `ap-disk-series.service`, `ap-load-series.service` and `ap-dashboard-feed.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`; `ap-disk-series.service` and `ap-load-series.service` do not invoke `ont`; `ap-dashboard-feed.service` invokes no `ont` and calls only `kcpalantir_feed.read_snapshot()` as PG17 role `kcpalantir_ro`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants, and `academy` (the role of the Academy's domain, for `uid:0` alone), are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
 
 A call of `ap deliver` installs a moving engine before running the roles step (`specs/ap/deliver.md` R42, R67, R58), so forward-only `roles.json` forms (such as `ts:` principals) wait until the new engine is installed and never brick an older engine; in that engine-move call the record's `roles` is `null` (R59). When the engine already names the tree id of `engine/` of the tip, `ap deliver` compares the blob `deploy/roles.json` of the tip with the host's file after the marker and before the schema and the pair (R58): equal bytes are `same`, a differing regular file is kept beside it as `roles.json.before-<12 hex>` and the tip's bytes are written (`written`), no blob at the tip is `absent`, and an entry that is not a regular file, or any failure, ends the call `roles_install_failed` (exit 4, `detail` `{"path"}`) with neither schema nor pair installed. The record's member `roles` is `{"before", "after", "result"}`. A change of the host's roles file by hand is put back only by the next merge's delivery (deliver.md R39, R58): the call that ends `current` does not look at it. No rollback of it is built: from the kept copy by hand (`install -m 0644 roles.json.before-<12 hex> roles.json` in that directory, read back by `sha256sum`).
 
@@ -132,12 +125,16 @@ python3 -I -c 'import json; r = json.load(open("/var/lib/agent-platform/deliver/
 
 The `ap` installed before this merge sends no role and puts no roles file, and the schema of this merge refuses an apply with no role, so the first delivery is the Lead's, by hand, in this order:
 
-1. Stop every timer of `deploy/` but `ont-backup.timer` (`systemctl stop ap-work.timer ap-deliver.timer ap-watch.timer ap-route.timer ap-clause.timer ap-resource.timer ap-quota.timer ap-status-page.timer ap-measure.timer ap-measure-sessions.timer ap-api-nightly.timer ap-api-weekly.timer`), and read that no service of them runs.
+1. Stop every timer of `deploy/` but `ont-backup.timer` (`systemctl stop ap-work.timer ap-deliver.timer ap-watch.timer ap-route.timer ap-clause.timer ap-resource.timer ap-quota.timer ap-measure.timer ap-measure-sessions.timer ap-api-nightly.timer ap-api-weekly.timer`), and read that no service of them runs.
 2. Install `deploy/roles.json` of the merge at `/var/lib/ontology-platform/ont/roles.json` (owner root, mode 0644: `git -C <clone> show <merge>:deploy/roles.json` into a temporary name of that directory, then `mv`), and read it back by `sha256sum` against the blob.
 3. Run `ONT_ROLE=deliver ap deliver < /etc/agent-platform/deliver.json` twice back to back, as the delivery of the schema 21 did (deliver.md R42 to R44): the first call installs the engine of the tip (its record's `target` is `/usr/local/bin/ont`), the second, at once after it, the schema and the pair; its record names the pair at the merge, `schema` `{"from": 21, "to": 22, ...}` with `migrate` `ok` and `roles` `same`. The `ap` before the merge sends no role in its applies; the engine takes the role of the environment when the body has none (engine action.md R12), so `ONT_ROLE=deliver` makes the applies of the second call after the schema step (`start_install`, `close_install`) claim `deliver`, which the grant holds. If the second call ends `store_refused` with `not_granted` or `role_not_admitted`, read the record and put the file back (point 2) before the call is run again.
 4. Start the timers stopped in point 1, and read `systemctl list-timers` and the next pass of each.
 
 The undo: the schema is not lowered (deliver.md R40). A role refused for want of the file (`role_not_admitted`, `roles_file_absent`) comes back when the file is put back: point 2 again.
+
+## A train landing
+
+A commit that the merge train landed was built by its own hosted run, and delivery installs those binaries instead of compiling (`specs/ap/deliver.md` R87 to R89). `last.json` says so in the member `release`: `source` is `train`, or `build` with the reason in `why`. To turn it off, land a change that sets `deliver.train_release` to `false` in `host/etc/agent-platform/policy.json`: this host builds that commit and every later one itself. The refusal `release_differs` installs nothing and opens an urgent finding: read the run and the artifact that `detail` names before anything else.
 
 ## An engine change
 
@@ -164,13 +161,7 @@ With the member `etc` (`specs/ap/deliver.md` R53 to R57, R71 to R74) the host's 
 1. takes E, the tip T the call delivered, and F, the last tip a call of this kind recorded (`/var/lib/agent-platform/deliver/etc.tip`, written by every such call and kept by a call that refuses or rolls back); it makes no second clone, fetches nothing and judges nothing of its own (T's chain was judged for the pair);
 2. checks its clone `/var/lib/agent-platform/deliver/lifecycle-platform` out at T when its `HEAD` is not T, and runs from it `bash host/scripts/install-etc.sh check <T>`, and unless that answered `same` for a T equal to F, `install <T>` and `check <T>` again. The installer reads `host/etc/agent-platform/policy.json` of T from the clone's objects (the clone has no remote), judges every main merge since its own record (`/var/lib/agent-platform/etc/installed`) by the reviews of this repository, runs `ap policy check` on the new bytes, and writes nothing when the host already holds them; else it keeps the replaced file under `/var/backups/agent-platform-etc/` and writes only its own target.
 
-An `etc` that names another repository (the request before the host's configuration moved into `host/` named the former operations repository) is served as before: delivery
-
-1. makes or reuses its clone `/var/lib/agent-platform/deliver/<name>` with the remote `origin` at `etc.url`, and fetches `main` (every call that reaches the step fetches that repository);
-2. judges the merges from the clone's `HEAD` (F) up to the fetched tip (E) by the rule of the pair's chain: each a merge whose tree is its second parent's, with an accepting packet review of that head for that repository, and the report of the tip's review on disk with its digest; a new clone judges E alone; E equal to F judges nothing;
-3. checks the clone out at E, and only then runs that repository's installer from it: `bash scripts/install-etc.sh check <E>`, and unless that answered `same` for an E already checked out, `install <E>` and `check <E>` again.
-
-Delivery writes no configuration file itself, adds nothing to the installer's environment, passes no `--past` and never calls its `rollback`. The step changes no end, code or exit of the call.
+An `etc` that names any other repository is refused `invalid_input` (field `etc`). Delivery writes no configuration file itself, adds nothing to the installer's environment, passes no `--past` and never calls its `rollback`. The step changes no end, code or exit of the call.
 
 Set the member in the host's request once, after delivery installed an `ap` that knows it (`ap deliver check` refuses `etc` with `invalid_input` before; an `ap` before R71 refuses an `etc` that names this repository). The same block moves an `etc` of the operations repository to this repository; the installer's record then names a commit of the operations repository, which the merge that imported its history into `host/` holds through its second parent, so the first call installs T forward (`specs/ap/deliver.md` R74). Read the next call's record back: `etc.result` `installed`, `etc.code` null, the host's policy sha256 equal before and after; from the call after it `same`. This is not the command of "Enable": that one replaces `/etc/agent-platform/deliver.json` whole, and the host's request holds members `deploy/deliver.json` does not (`checkouts`, which delivery and the watch's family `checkout` need). From a clean checkout of the merged commit, as root, the block below changes only the member `etc`, keeps the present file as `deliver.json.before-etc`, checks the new one, installs it with mode 0644 and prints the member names of the installed file:
 
@@ -194,15 +185,14 @@ What follows each result, read with its `code`:
 
 - `installed`: the tip is on the host and read back by the installer's own `check`.
 - `same`: the host already was at the tip. With the code `not_forward` it is the normal answer of the first call of a clone new to delivery when the installer's own record already names the tip.
-- `differs`: the host's file is not at the tip; only `code` tells the states apart. `not_forward`: a hand edit of the host's file while the tip has not moved; `target_changed`: a hand edit when the tip has moved; in both the installer refuses to overwrite the file: compare the edit with the tip's file, then make the change a unit of `host/etc/` (of the operations repository, for an `etc` of that repository) or put the kept copy back. `verify_failed`: `ap policy check` refuses the tip's bytes, on every call until a merge repairs them. `not_accepted` as a code: the installer's own accepted check, which walks from its own record and also wants the review's pull request number to be the merge's.
+- `differs`: the host's file is not at the tip; only `code` tells the states apart. `not_forward`: a hand edit of the host's file while the tip has not moved; `target_changed`: a hand edit when the tip has moved; in both the installer refuses to overwrite the file: compare the edit with the tip's file, then make the change a unit of `host/etc/` or put the kept copy back. `verify_failed`: `ap policy check` refuses the tip's bytes, on every call until a merge repairs them. `not_accepted` as a code: the installer's own accepted check, which walks from its own record and also wants the review's pull request number to be the merge's.
 - `not_accepted` as a code of this repository's installer, or `tree_differs`: a merge from the installer's record up to T cannot pass (`specs/ap/deliver.md` R74). The hand path, with the timer stopped: in delivery's clone at T, `cd /var/lib/agent-platform/deliver/lifecycle-platform && bash host/scripts/install-etc.sh install <T> --past <merge>:<reason>`, then `bash host/scripts/install-etc.sh check <T>` (exit 0); then start the timer, and the next call answers `same`.
-- `not_accepted` as the result (an `etc` of another repository only): delivery's own judgement, with no program run and the clone's `HEAD` where it was; review the commit `detail` names. For a commit on the chain that cannot be reviewed, the hand path, with the timer stopped: run the installer by hand from a clean checkout of the operations repository at the tip, `bash scripts/install-etc.sh install <tip> --past <commit>:<reason>`, then remove delivery's clone of the operations repository (`rm -rf /var/lib/agent-platform/deliver/agent-vps-operations`), so that the next call judges the tip alone; then start the timer.
-- `fetch_failed`: the clone could not be made, fetched, read or checked out; the next call tries again.
-- `failed`: the first `check` refused or did not start (its code, `busy` for the installer's lock), the last `check` did not answer, or the store could not be read (`store_unreadable`); the next call tries again.
+- `fetch_failed`: the clone could not be checked out at T, or the call had no tip; the next call tries again.
+- `failed`: the first `check` refused or did not start (its code, `busy` for the installer's lock), or the last `check` did not answer; the next call tries again.
 
-What the step leaves and what holds it back. `install` of `host/scripts/install-etc.sh` keeps a copy under `/var/backups/agent-platform-etc/` only when it writes; the operations repository's installer keeps one for every tip new to its clone, also when no byte under `etc/` changed; nothing prunes them. The step runs only after an end `current` or `installed`: a refusal of agent-platform's own delivery (`not_accepted`, `suppressed`, `held_by_rollback`, `pair_differs`, `build_busy`) holds the configuration back too; nothing is fetched then, so no `drift` finding of the configuration files opens, and the finding `end ...` of the detector `delivery` is the signal. A hand edit of the host's file is a `drift` finding of the watch within one pass (section "The watch").
+What the step leaves and what holds it back. `install` of `host/scripts/install-etc.sh` keeps a copy under `/var/backups/agent-platform-etc/` only when it writes; nothing prunes them. The step runs only after an end `current` or `installed`: a refusal of agent-platform's own delivery (`not_accepted`, `suppressed`, `held_by_rollback`, `pair_differs`, `build_busy`) holds the configuration back too; no `drift` finding of the configuration files opens from a refused tip, and the finding `end ...` of the detector `delivery` is the signal. A hand edit of the host's file is a `drift` finding of the watch within one pass (section "The watch").
 
-Undo: remove only the member `etc` from the host's request, a copy kept and `ap deliver check` first; then the file `etc.tip` (and a clone of another repository) may be removed. The configuration files stay as the installer last wrote them.
+Undo: remove only the member `etc` from the host's request, a copy kept and `ap deliver check` first; then the file `etc.tip` may be removed. The configuration files stay as the installer last wrote them.
 
 ```sh
 python3 -I -c 'import json, sys; r = json.load(open(sys.argv[1])); r.pop("etc", None); open(sys.argv[2], "w").write(json.dumps(r, indent=2) + "\n")' \
@@ -318,7 +308,7 @@ git -C "$C" checkout --quiet --force --detach '<commit>'             # the scrip
 bash "$C/scripts/install-content.sh" rollback '<rollback_content>'   # when it is not null
 bash "$C/scripts/install-ap.sh" rollback '<rollback_binary>'         # when it is not null
 ap --version                                                         # names <from>
-git -C "$C" show '<from>:content/SHA256SUMS' > /tmp/deliver-sums && (cd /root/.agents && sha256sum -c --quiet /tmp/deliver-sums)
+git -C "$C" checkout --quiet --force --detach '<from>' && bash "$C/scripts/install-content.sh" check
 ```
 
 The three commands a Lead runs by hand from the clone (`install-content.sh rollback`, `install-ap.sh rollback`, and for a null handle the forward install below) all run from one tree, the `commit` of the failed attempt, after the `git checkout` above. For a forward attempt that is the tree whose installers made the kept copies and whose `rollback-check` passed the tarball (`specs/ap/deliver.md` R18), the tree the command's own rollback of step 10 runs from (R29), and the store holds its accepting review (R25; `start_install` refuses a forward attempt without one); for a rollback attempt it is a commit that was installed before; and the forward install needs `HEAD` at the commit it installs (`scripts/install-content.sh` line 65). No command of this file runs a script from a tree at a commit that no attempt of the store names.
@@ -369,7 +359,7 @@ systemctl is-failed ont-backup.service       # failed: the last run exited 3 or 
 python3 -m json.tool /var/lib/agent-platform/backup/last.json
 ```
 
-There is no automatic restore command; **authorized Lead restores only** (`content/runtime-references/ONTOLOGY-USE.md:75`). The decryption key lives in Google Secret Manager (`vps-store-backup-key-2026-12`, project `project-7a7ef156-6ea9-43dd-a46`, recipient `/etc/agent-platform/backup-recipient.asc`, fingerprint `D65227C97FD4CD808899A871F4D5746C67C55FDA`). The remote holds one encrypted series per domain (`<domain>-*.sqlite.gpg`, such as `work`, `academy_read`, and `academy_memory`); the manual procedure below restores the **`work` domain** (`/var/lib/ontology-platform/ont/v2/work.sqlite`) only and leaves other domains untouched. Key material stays inside an ephemeral `0700` directory under `/dev/shm` and is removed before restarting writers:
+There is no automatic restore command; **authorized Lead restores only** (`content/runtime-references/ONTOLOGY-USE.md`). The decryption key lives in Google Secret Manager (`vps-store-backup-key-2026-12`, project `project-7a7ef156-6ea9-43dd-a46`, recipient `/etc/agent-platform/backup-recipient.asc`, fingerprint `D65227C97FD4CD808899A871F4D5746C67C55FDA`). The remote holds one encrypted series per domain (`<domain>-*.sqlite.gpg`, such as `work`, `academy_read`, and `academy_memory`); the manual procedure below restores the **`work` domain** (`/var/lib/ontology-platform/ont/v2/work.sqlite`) only and leaves other domains untouched. Key material stays inside an ephemeral `0700` directory under `/dev/shm` and is removed before restarting writers:
 
 ```sh
 S=/var/lib/ontology-platform/ont/v2
@@ -378,14 +368,14 @@ F=$(rclone lsf gdrive-lifecycle:vps-store-backup-enc --include 'work-*.sqlite.gp
 gcloud secrets versions access latest --secret vps-store-backup-key-2026-12 --project project-7a7ef156-6ea9-43dd-a46 | GNUPGHOME="$W/g" gpg --batch --no-tty --quiet --import && GNUPGHOME="$W/g" gpg --batch --no-tty --quiet --output "$W/work.sqlite" --decrypt "$W/f.gpg"
 sha256sum "$W/work.sqlite" && python3 -I -c "import sqlite3,sys; c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True); print(c.execute('pragma integrity_check').fetchall(), [(t,c.execute(f'select count(*) from {t}').fetchone()[0]) for t in ('heads','history','action_log')])" "$W/work.sqlite"
 # Confirm the SHA-256 prefix matches $F and integrity_check is [('ok',)] before replacing the live work domain:
-systemctl stop ont-serve.service ap-bypass-audit.timer ap-credit-feed.timer ap-dashboard-feed.timer ap-deliver.timer ap-disk-auto-prune.timer ap-disk-series.timer ap-load-series.timer ap-local-hygiene.timer ap-measure-sessions.timer ap-merge.timer ap-pg-archive-fn-calls.timer ap-pg-dump-hot.timer ap-pg-dump.timer ap-quota-feed.timer ap-record-triage.timer ap-restore-drill.timer ap-size-report.timer ap-storage-check.timer ap-store-archive.timer ap-watch-settings.timer ap-watch.timer ap-work.timer ont-backup-academy.timer ont-backup.timer
-systemctl is-active ont-serve.service ap-bypass-audit.service ap-credit-feed.service ap-dashboard-feed.service ap-deliver.service ap-disk-auto-prune.service ap-disk-series.service ap-load-series.service ap-local-hygiene.service ap-measure-sessions.service ap-merge.service ap-pg-archive-fn-calls.service ap-pg-dump-hot.service ap-pg-dump.service ap-quota-feed.service ap-record-triage.service ap-restore-drill.service ap-size-report.service ap-storage-check.service ap-store-archive.service ap-watch-settings.service ap-watch.service ap-work.service ont-backup-academy.service ont-backup.service   # wait until none is active/activating
+systemctl stop ont-serve.service ap-bypass-audit.timer ap-credit-feed.timer ap-dashboard-feed.timer ap-deliver.timer ap-disk-series.timer ap-load-series.timer ap-measure-sessions.timer ap-merge.timer ap-pg-dump-hot.timer ap-pg-dump.timer ap-quota-feed.timer ap-record-triage.timer ap-restore-drill.timer ap-storage-check.timer ap-watch-settings.timer ap-watch.timer ap-work.timer ont-backup-academy.timer ont-backup.timer
+systemctl is-active ont-serve.service ap-bypass-audit.service ap-credit-feed.service ap-dashboard-feed.service ap-deliver.service ap-disk-series.service ap-load-series.service ap-measure-sessions.service ap-merge.service ap-pg-dump-hot.service ap-pg-dump.service ap-quota-feed.service ap-record-triage.service ap-restore-drill.service ap-storage-check.service ap-watch-settings.service ap-watch.service ap-work.service ont-backup-academy.service ont-backup.service   # wait until none is active/activating
 TS=$(date -u +%Y%m%dT%H%M%SZ) && mv -- "$S/work.sqlite" "$S/work.sqlite.pre-restore.$TS"
 for ext in -wal -shm; do if [ -e "$S/work.sqlite$ext" ]; then mv -- "$S/work.sqlite$ext" "$S/work.sqlite.pre-restore.$TS$ext"; fi; done
 install -m 0600 -o root -g root "$W/work.sqlite" "$S/work.sqlite"
 GNUPGHOME="$W/g" gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf -- "$W"
 printf '{}' | ont --store "$S" describe
-systemctl start ont-serve.service ap-bypass-audit.timer ap-credit-feed.timer ap-dashboard-feed.timer ap-deliver.timer ap-disk-auto-prune.timer ap-disk-series.timer ap-load-series.timer ap-local-hygiene.timer ap-measure-sessions.timer ap-merge.timer ap-pg-archive-fn-calls.timer ap-pg-dump-hot.timer ap-pg-dump.timer ap-quota-feed.timer ap-record-triage.timer ap-restore-drill.timer ap-size-report.timer ap-storage-check.timer ap-store-archive.timer ap-watch-settings.timer ap-watch.timer ap-work.timer ont-backup-academy.timer ont-backup.timer
+systemctl start ont-serve.service ap-bypass-audit.timer ap-credit-feed.timer ap-dashboard-feed.timer ap-deliver.timer ap-disk-series.timer ap-load-series.timer ap-measure-sessions.timer ap-merge.timer ap-pg-dump-hot.timer ap-pg-dump.timer ap-quota-feed.timer ap-record-triage.timer ap-restore-drill.timer ap-storage-check.timer ap-watch-settings.timer ap-watch.timer ap-work.timer ont-backup-academy.timer ont-backup.timer
 ```
 
 Before swapping the live file, confirm that the SHA-256 of `$W/work.sqlite` begins with the 12 hex digits of `$F`, `PRAGMA integrity_check` answers `[('ok',)]`, and no `deploy/` timer service, transient `ap-unit-*` run, or interactive `ap`/`ont` session is active. Moving `$S/work.sqlite` together with any `$S/work.sqlite-wal` and `$S/work.sqlite-shm` sidecars to `$S/work.sqlite.pre-restore.$TS{,-wal,-shm}` preserves committed WAL transactions in the kept-aside copy while clearing the live WAL path so leftover frames cannot replay onto the restored `0600` `root:root` database; read back with `ont --store "$S" describe` before restarting `ont-serve.service` and the `deploy/` timers. What is not offered: the encryption keeps what the remote holds from being read, but the credential that writes the remote can also delete its files, so a root process of the host can delete the copies; a remote with a credential that writes without delete, or a retention rule of its own, is a choice the user makes separately.
@@ -401,11 +391,11 @@ The script, `/etc/agent-platform/backup.json`, the public key file, the state di
 
 ### Academy store backup (`ont-backup-academy`) and stale `ont/v2` retirement
 
-`ont-backup-academy.timer` and `ont-backup-academy.service` back up the isolated Academy SQLite store (`/var/lib/ontology-platform/academy`) hourly using `/usr/local/lib/agent-platform/backup-store.sh` with `AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json` (sourced from `host/etc/agent-platform/backup-academy.json`, public key path only, no secrets; `scripts/ap-academy-backup` is the manual wrapper; `ont-backup-academy.service` is guarded by `ConditionPathExists=/etc/agent-platform/backup-academy.json` and `backup-store.sh` refuses any missing non-default `AP_BACKUP_CONFIG` with exit 2 so it never falls back to `ont/v2`). For `academy*` domains, both `ont backup` (local retention) and `backup-store.sh` (remote pruning) gate pruning on real OS `SystemTime::now() >= 1797836220` (`2026-12-21T06:57:00Z`), verify Tier-1 integrity (`ont_sql::verify_copy` + `PRAGMA integrity_check == "ok"` + `ONT_ROLE=academy ont --sql-store <dir> describe == ok`), and close the same-digest skip whenever `--verify-restore` is passed. Stale `academy_{memory,read}.sqlite*` retirement under `/var/lib/ontology-platform/ont/v2` runs post-gate through `scripts/ap-academy-retire-v2` (`ont backup retire-stale-v2 --tier2-dir <DIR>`).
+`ont-backup-academy.timer` and `ont-backup-academy.service` back up the isolated Academy SQLite store (`/var/lib/ontology-platform/academy`) hourly using `/usr/local/lib/agent-platform/backup-store.sh` with `AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json` (sourced from `host/etc/agent-platform/backup-academy.json`, public key path only, no secrets; `scripts/ap-academy-backup` is the manual wrapper; `ont-backup-academy.service` is guarded by `ConditionPathExists=/etc/agent-platform/backup-academy.json` and `backup-store.sh` refuses any missing non-default `AP_BACKUP_CONFIG` with exit 2 so it never falls back to `ont/v2`). For `academy*` domains, both `ont backup` (local retention) and `backup-store.sh` (remote pruning) gate pruning on real OS `SystemTime::now() >= 1797836220` (`2026-12-21T06:57:00Z`), verify Tier-1 integrity (`ont_sql::verify_copy` + `PRAGMA integrity_check == "ok"` + `ONT_ROLE=academy ont --sql-store <dir> describe == ok`), and close the same-digest skip whenever `--verify-restore` is passed. Stale `academy_{memory,read}.sqlite*` retirement under `/var/lib/ontology-platform/ont/v2` runs post-gate through `ont backup retire-stale-v2 --v2-dir /var/lib/ontology-platform/ont/v2 --academy-dir /var/lib/ontology-platform/academy --shim /usr/local/bin/edu-academy-memory --tier2-dir <DIR>`.
 
 ## Monthly restore drill
 
-`scripts/restore-drill.sh` exercises the remote restore path once a month without touching the live store: it reads `remote` and `store` from `/etc/agent-platform/backup.json` (`AP_BACKUP_CONFIG`), sweeps any stale `ap-restore-drill.*` directories under `AP_DRILL_SHM_BASE` (default `/dev/shm`) left by a prior killed run, downloads the newest `work-*.sqlite.gpg` into an ephemeral `0700` directory under that base, imports the decryption key from Google Secret Manager (`vps-store-backup-key-2026-12`, project `project-7a7ef156-6ea9-43dd-a46`) into a `0700` `GNUPGHOME` inside that directory, decrypts, verifies the 12-hex SHA-256 prefix against the remote filename, runs `PRAGMA integrity_check` and row counts of `heads`, `history` and `action_log` read-only, compares the digest and counts with the newest local plain backup under `<store>/backup/` when one exists, reads one archived row back with `ap-store-archive --read` when the store's archive directory (the member `archive`, section "The store's retention") holds a row and fails the drill (`archive_read_failed`) when it cannot, kills `gpg-agent` and removes the ephemeral directory (on normal exit, signals, and via `ExecStopPost` on `/dev/shm/ap-restore-drill.*` even after `SIGKILL` or OOM), and records one `eval_run` (`suite: backup-restore-drill`, `effort: deterministic`) through `ont action apply` under `ONT_ROLE=measure` (`record_eval_run`). On any drill or recording failure it exits non-zero so `ap watch`'s `services` detector opens `failed ap-restore-drill.service` (`/root/workspace/external/reference-docs/palantir/docs/foundry/health-checks/checks-reference.md:52-53`). `ap-restore-drill.timer` runs on the first of each month at `04:00:00 UTC` (`Persistent=true`, `RandomizedDelaySec=1h`); `ap deliver` installs and enables both (`specs/ap/deliver.md` R48 to R50).
+`scripts/restore-drill.sh` exercises the remote restore path once a month without touching the live store: it reads `remote` and `store` from `/etc/agent-platform/backup.json` (`AP_BACKUP_CONFIG`), sweeps any stale `ap-restore-drill.*` directories under `AP_DRILL_SHM_BASE` (default `/dev/shm`) left by a prior killed run, downloads the newest `work-*.sqlite.gpg` into an ephemeral `0700` directory under that base, imports the decryption key from Google Secret Manager (`vps-store-backup-key-2026-12`, project `project-7a7ef156-6ea9-43dd-a46`) into a `0700` `GNUPGHOME` inside that directory, decrypts, verifies the 12-hex SHA-256 prefix against the remote filename, runs `PRAGMA integrity_check` and row counts of `heads`, `history` and `action_log` read-only, compares the digest and counts with the newest local plain backup under `<store>/backup/` when one exists, reads one archived row back from the newest segment when the store's archive directory (the member `archive`, section "The store's archive") holds one, decompressing that segment whole, and fails the drill (`archive_read_failed`) when it cannot, kills `gpg-agent` and removes the ephemeral directory (on normal exit, signals, and via `ExecStopPost` on `/dev/shm/ap-restore-drill.*` even after `SIGKILL` or OOM), and records one `eval_run` (`suite: backup-restore-drill`, `effort: deterministic`) through `ont action apply` under `ONT_ROLE=measure` (`record_eval_run`). On any drill or recording failure it exits non-zero so `ap watch`'s `services` detector opens `failed ap-restore-drill.service` (`/root/workspace/external/reference-docs/palantir/docs/foundry/health-checks/checks-reference.md:52-53`). `ap-restore-drill.timer` runs on the first of each month at `04:00:00 UTC` (`Persistent=true`, `RandomizedDelaySec=1h`); `ap deliver` installs and enables both (`specs/ap/deliver.md` R48 to R50).
 
 ```sh
 systemctl is-enabled ap-restore-drill.timer
@@ -472,7 +462,7 @@ Undo: `systemctl disable --now ap-disk-series.timer`; the unit files and `/var/l
 
 ## Minute load series
 
-`scripts/ap-load-series` (`specs/ap/measure.md` R28, test `ci/test_load_series.py`) records this host's one-minute load and `agents.slice` memory once a minute, so that a criterion on the host's load or slice memory is read from a record and not from one look at `uptime`. Each run appends one compact JSON line of five members `{"at", "load1", "cpus", "agents_slice", "tailnet"}` to `/var/lib/agent-platform/measure/load.jsonl`: `at` the UTC time to the second, `load1` the one-minute load average (`/proc/loadavg`, two decimals), `cpus` the host's CPU count, and `agents_slice` (`{"current_bytes", "anon_bytes", "file_bytes", "high_events", and optional "kernel_bytes"}` read from `--slice-cgroup`, default `/sys/fs/cgroup/agents.slice`, via `memory.current`, `memory.stat` (`anon`, `file`, optional `kernel`) and `memory.events` (`high`), or `null` when that directory does not exist), and `tailnet` the established TCP sockets on this host's tailnet address by peer and port (`opened_by`, `bytes_in`, `bytes_out`, `sockets`, `new`), or `null` when a command fails. It uses the Python standard library only and calls two commands, `tailscale status --json` (peer host names) and `ss` (`ss -tlnH`, `ss -tinH`); it reads nothing else but the load, the CPU count and the optional slice cgroup files, and writes two files: `load.jsonl`, created owner-only (`0600`) when absent, each line appended under the file's lock, and the owner-only state file `.load.jsonl.tailnet-state.json` beside it, the sockets of the previous minute that `new` counts against. The series is read by a Lead, by `scripts/ap-size-report` and by `ap watch`'s `host` (`specs/ap/watch.md` R53). Retention: when the oldest line is more than 31 days old, the run writes the lines of the last 30 days to a new owner-only file beside it and renames that over the old one, so the file is rewritten at most once a day and holds 30 to 31 days (about 45,000 lines, under 6 MB). An output that cannot be written, an existing `--slice-cgroup` directory whose required files or keys cannot be read or parsed, or a rewrite that fails, is one line `error: ...` on standard error and exit 1, which `ap watch`'s `services` detector reports as `failed ap-load-series.service`. `ap-load-series.timer` starts `ap-load-series.service` at second 0 of every minute, in `agents.slice` with `Nice=19` as `ap-disk-series.service`; it has no `Persistent=`, since a missed minute has no load to record later. `ap deliver` installs and enables both (`specs/ap/deliver.md` R48 to R50); there is no hand step.
+`scripts/ap-load-series` (`specs/ap/measure.md` R28, test `ci/test_load_series.py`) records this host's one-minute load and `agents.slice` memory once a minute, so that a criterion on the host's load or slice memory is read from a record and not from one look at `uptime`. Each run appends one compact JSON line of five members `{"at", "load1", "cpus", "agents_slice", "tailnet"}` to `/var/lib/agent-platform/measure/load.jsonl`: `at` the UTC time to the second, `load1` the one-minute load average (`/proc/loadavg`, two decimals), `cpus` the host's CPU count, and `agents_slice` (`{"current_bytes", "anon_bytes", "file_bytes", "high_events", and optional "kernel_bytes"}` read from `--slice-cgroup`, default `/sys/fs/cgroup/agents.slice`, via `memory.current`, `memory.stat` (`anon`, `file`, optional `kernel`) and `memory.events` (`high`), or `null` when that directory does not exist), and `tailnet` the established TCP sockets on this host's tailnet address by peer and port (`opened_by`, `bytes_in`, `bytes_out`, `sockets`, `new`), or `null` when a command fails. It uses the Python standard library only and calls two commands, `tailscale status --json` (peer host names) and `ss` (`ss -tlnH`, `ss -tinH`); it reads nothing else but the load, the CPU count and the optional slice cgroup files, and writes two files: `load.jsonl`, created owner-only (`0600`) when absent, each line appended under the file's lock, and the owner-only state file `.load.jsonl.tailnet-state.json` beside it, the sockets of the previous minute that `new` counts against. The series is read by a Lead and by `ap watch`'s `host` (`specs/ap/watch.md` R53). Retention: when the oldest line is more than 31 days old, the run writes the lines of the last 30 days to a new owner-only file beside it and renames that over the old one, so the file is rewritten at most once a day and holds 30 to 31 days (about 45,000 lines, under 6 MB). An output that cannot be written, an existing `--slice-cgroup` directory whose required files or keys cannot be read or parsed, or a rewrite that fails, is one line `error: ...` on standard error and exit 1, which `ap watch`'s `services` detector reports as `failed ap-load-series.service`. `ap-load-series.timer` starts `ap-load-series.service` at second 0 of every minute, in `agents.slice` with `Nice=19` as `ap-disk-series.service`; it has no `Persistent=`, since a missed minute has no load to record later. `ap deliver` installs and enables both (`specs/ap/deliver.md` R48 to R50); there is no hand step.
 
 ```sh
 systemctl list-timers ap-load-series.timer
@@ -483,18 +473,6 @@ python3 -I -c 'import json,sys,datetime as d; c=(d.datetime.now(d.timezone.utc)-
 
 Undo: `systemctl disable --now ap-load-series.timer`; the unit files and `/var/lib/agent-platform/measure/load.jsonl` stay.
 
-## Daily size report
-
-`scripts/ap-size-report` (`specs/ap/measure.md` R30, test `ci/test_size_report.py`) runs daily to measure ontology store growth, function latency, and `agents.slice` memory ceilings without modifying any store or cgroup limit. It opens every `*.sqlite` domain file in `--store-dir` (default `/var/lib/ontology-platform/ont/v2`) strictly read-only (`mode=ro`), reads `--load-series` (default `/var/lib/agent-platform/measure/load.jsonl`) over the trailing `--window-days` window (default `3`), and appends one compact JSON line (mode `0600`, exclusive lock, fsync, 30/31-day retention) to `/var/lib/agent-platform/measure/size-report.jsonl` holding: `at`, `work_backend`, `domains` (`live_heads_by_type`, `table_bytes`, `fn_p95_ms`, `partition_triggers` for tables > 5 GiB, and `typed_column_triggers` when `work_backend != "sqlite"` and live heads > 100,000 or function p95 > 100 ms), and `agents_slice` (3-day p99 of anonymous+kernel memory, anon, file, `max_high_events`, `high_events_delta`, and `recommended_slice_ceiling_bytes` = `min(p99 + 512 MiB, 5 GiB)` so with `ap-pg`'s 1.5 GiB total never exceeds 6.5 GiB). `ap-size-report.timer` starts `ap-size-report.service` daily at `03:50:00 UTC` (`Persistent=true`); `ap deliver` installs and enables both (`specs/ap/deliver.md` R48 to R50).
-
-```sh
-systemctl is-enabled ap-size-report.timer
-systemctl start ap-size-report.service
-tail -n 1 /var/lib/agent-platform/measure/size-report.jsonl | python3 -m json.tool
-```
-
-Undo: `systemctl disable --now ap-size-report.timer`; the unit files and `/var/lib/agent-platform/measure/size-report.jsonl` stay.
-
 ## The archive of session records
 
 `scripts/ap-archive` (contract `specs/ap/archive.md`, test `scripts/test-ap-archive.sh`) moves whole old session records (`session-records`, 14 days) and closed task directories (`task-dirs`, 7 days, R40) off this host as one encrypted archive on the remote, and removes stale rebuildable build directories (`target`, `node_modules`, `.venv`, 3 days, R41) without archiving. `deploy/ap-disk-series.service` carries a non-destructive `ExecStartPost=-` hook (`scripts/ap-disk-archive-hook`, under `IOSchedulingClass=idle`, `Nice=19`, `CPUQuota=15%`) that runs `upload --verify` on any `uploaded` record, skips `plan` and `upload` for any class that already has an `uploaded`, `verified` or `restorable` record (avoiding duplicate daily uploads while local files await owner-word prune), runs ciphertext `upload` to `gdrive-lifecycle:` only when `/` free `< 30 GiB` or reclaimable bytes `>= 1 GiB`, sends `SIGTERM` before `SIGKILL` on timeout so `/dev/shm` GnuPG homes are cleaned, and continues to the next class; transient Drive/rclone failures are ignored by the `-` prefix so `ap-disk-series` never breaks, and the hook **never** calls `prune`, `prune-rebuildable` or `close`. Verbs: `plan <class>`, `plan-rebuildable`, `upload <class>`, `upload --verify <id>`, `check-restore <id> --key-file <path>`, `restore <id> --into <dir> --key-file <path>`, `prune <id> --owner-word <key> --client <name> --agent <name> --session <id>`, `prune-rebuildable <id> --owner-word <key> --client <name> --agent <name> --session <id>` and `close <id> --client <name> --agent <name> --session <id>`. Only `prune` and `prune-rebuildable` delete, and only local files; nothing of this tool deletes on the remote. The roots for `session-records` are `/root/.claude` and each `/root/.claude/homes/<home>`, or `AP_ARCHIVE_ROOTS` (joined by `:`). The root for `task-dirs` and `rebuildable` is `/root/workspace/work`, or `AP_ARCHIVE_WORK`. `prune-rebuildable` takes an exclusive non-blocking `flock` on an existing `AP_BUILD_LOCK` (default `/var/lib/agent-platform/build.lock`; never created by `ap-archive`, refusing `build_lock_unavailable` if missing) for its whole run.
@@ -502,7 +480,6 @@ Undo: `systemctl disable --now ap-size-report.timer`; the unit files and `/var/l
 - Settings: `recipient` and the name of `remote` (the text before its first colon) of `/etc/agent-platform/backup.json` (`AP_BACKUP_CONFIG`), the same public key as the store's backup; the archives go to `<remote name>:vps-session-records-enc/<id>.tar.zst.gpg` (`session-records`) and `<remote name>:vps-task-dirs-enc/<id>.tar.zst.gpg` (`task-dirs`). A remote directory that does not exist yet lists as empty (rclone's exit 3), and the first `rclone rcat` makes it.
 - State: `/var/lib/agent-platform/archive` (`AP_ARCHIVE_STATE`, mode 0700, owned by `root`) holds `lock` (exact preserved filename), `log.jsonl` (one line a change of state; the last line of an id is its record), `<id>.manifest.gz`, plus `scripts/ap-disk-archive-hook`'s `hook.lock` (mode 0600, cycle-wide non-blocking serialization) and `hook-last.json` (mode 0644, metadata-only schema v1). The GnuPG home of a run is a 0700 directory under `/dev/shm`, removed when the run ends. Wave 14 extends `ontology/work.schema.json` additively to `work@58` (`11` `archive_class_kind` values: 2 prunable + 8 upload-only including `ont-v2-frozen` and `pg-hot-dumps-old` + `rebuildable`). Both new classes are strictly `upload_only: True` (`0 B` autonomous local deletion). `ap deliver` installs `work@58` schema (`crates/ap/src/deliver.rs:5673`) strictly before deploying scripts (`5712`). **Rollback rule:** NEVER `git revert` `ontology/work.schema.json` back to `57` (`crates/ap/src/deliver.rs:1257-1262` refuses lower schema versions with `schema_differs`); rollback MUST be a forward scripts-only revert keeping schema `work@58` (all 9 original enum values remain valid).
 - Lock hierarchy & `ap-pg` coordination: `hook.lock` (hook only) is outside `ap-archive`/`ap-pg`. Inside `ap-archive`, `AP_ARCHIVE_STATE/lock` (Level 1) is always acquired before `.dump-daily.lock` or `.dump-hot.lock` (Level 2). `ap-pg dump` holds `.dump-daily.lock`; `ap-pg dump-hot` holds `.dump-hot.lock` (separate locks so daily dumps never block 15-minute hot dumps). `ap-archive upload pg-dumps-old` opens selected dump FDs under `.dump-daily.lock` (`PG_DUMP_LOCK_MAX_HOLD_SECONDS=240s`); `ap-archive upload pg-hot-dumps-old` probes `.dump-hot.lock` read-only in `plan` (never `O_CREAT`) and opens selected dump FDs under `.dump-hot.lock` (`PG_HOT_DUMP_LOCK_MAX_HOLD_SECONDS=5.0s`), releasing the lock before network streaming. Pre-existing `ap-pg` retention constants (`KEEP=3`, `KEEP_RECENT=8`, `KEEP_HOURLY=24`, `KEEP_DAILY=3`) remain unchanged.
-- Read-only owner-approval inventory: `scripts/ap-storage-audit --json` performs zero tool-initiated content/index/lock writes and zero deletions (`autonomous_reclamation_bytes: 0`). Output contains local task-dir paths and validated Docker volume names for owner review — never commit or publish audit output.
 - `plan` reads the roots alone (and the store for `task-dirs`) and prints `class`, `cutoff`, `sessions`, `files`, `bytes`, `links_skipped` (plus `unresolved_holds` for `task-dirs`). `plan-rebuildable` takes the state lock, checks open intents, active holds, `/proc/*/cwd`, `/proc/*/fd` and Git-ignore status (outside Git or ignored with zero tracked files, outside `edu-lessons`, `>3d` untouched), and when non-empty writes `<id>.manifest.gz` and a `planned` record. `upload` lists the remote, marks `abandoned` a record an earlier run left `uploading`, reads every selected file once into the manifest, streams `tar | zstd | gpg --encrypt | rclone rcat` (nothing staged on the host; `ExactHashingReader` enforces exact byte/SHA-256 parity and post-stream identity verification before writing `stable_stream: true` strictly to `log.jsonl`) and ends `verified` when the listing holds exactly one object of the name with the MD5 and byte count it sent. `upload --reconcile-only <class>` runs deterministic R11 reconciliation (`uploading -> abandoned`, never deleting remote objects) under `AP_ARCHIVE_STATE/lock`. `store_record_failed` surfaces store recording failures explicitly. `check-restore` reads the object back through `gpg --decrypt` with the key file given and ends `restorable` when every member's name, size and SHA-256 equals the manifest.
 - `restore` reads the object of a record (`verified` or later) back into an existing empty directory, every file at its path with its SHA-256 compared, and changes no state; a member with an absolute path, a `..` component, a link or a special file is `member_unsafe`.
 - `prune` takes a `restorable` record and the owner's word (`ont search` then `ont get` of `owner_word`: granted, act class `deletion`, target exactly `ap-archive:<class>:<id>`), validates the word's use once in the store, then deletes the manifest's files, a session or task directory whole or not at all: a group any file of which changed in size or mtime or is held open by a process (`/proc/*/fd`) keeps every file (`kept_changed`, `kept_open`, `kept_with_session`), and each file is tested again directly before its delete. `prune-rebuildable` applies the same owner-word, manifest, open-file, hold/intent and `O_NOFOLLOW` rules to a `planned` `rebuildable` record (`target` `ap-archive:rebuildable:<id>`) while holding `AP_BUILD_LOCK`. Both write `pruned` with the counts and `bytes_freed`, apply `use_owner_word` once (claim `role` `lead`, the `--agent` and `--session` given, request id `<id>-use-word`, without `ONT_ROLE`) and end `closed`. A prune cut after `pruned` is finished by `close` with the same `--client` and `--agent`.
@@ -529,25 +506,15 @@ df -B1 /
 
 The line names `deleted`, `kept_changed`, `kept_open`, `kept_with_session`, `already_absent` and `bytes_freed`, and the owner word reads `used`. A run that ended `pruned` (exit 3 `word_use_refused`, or a cut run) is finished by `close <id>` with the same `--client` and `--agent`. Undo: the files come back by `restore <id> --into <empty dir> --key-file <path>` and a copy from there to their paths; the deletion itself is not undone.
 
-## The store's retention
+## The store's archive
 
-`scripts/ap-store-archive` keeps `work.sqlite` bounded (ADR-001 section 5): `fn_calls` rows older than 7 days and `history`, `action_log` and `action_edits` rows older than 30 days are written, from one read snapshot, to `<domain>-archive-<YYYYMMDDTHHMMSSZ>.{history,action_log,action_edits,fn_calls}.jsonl.gz` with a `.sha256` and a `.manifest.json` (row count and key range of each file); every file is read back from disk (decompression, line count and keys equal to the rows selected, SHA-256 equal to the manifest) before a row is deleted, and a failed verification deletes nothing (exit 4). Never selected: `heads`, a `history` row a head references or a kept action edited, and, for each `answer_sha256` that a kept `fn_calls` row with `answer` NULL carries, the newest row of that digest whose `answer` is not NULL and the newest such row before the kept row, so every kept deduplicated row still resolves its text in the store. Deletes go in transactions of at most 500 rows (`BEGIN IMMEDIATE`, busy timeout 5 s, a pause between batches so the engine's writers, whose own busy timeout is 10 s, get in); a batch still busy after three attempts stops the run `store_busy` (exit 5), the rows of the earlier batches deleted and the rest left for the next run. No `VACUUM` unless `--vacuum` (freed pages are reused; `--prune` alone no longer vacuums). `PRAGMA foreign_key_check` is read after the prune. This is the named exception to `ont` as the store's only writer that ADR-001 section 5 allows.
-
-`ap-store-archive.timer` starts `ap-store-archive.service` daily at `04:10:00 UTC` (`Persistent=true`) on `/var/lib/ontology-platform/ont/v2/work.sqlite` into `/var/lib/agent-platform/store-archive`; `ap deliver` installs and enables both (`specs/ap/deliver.md` R48 to R50). With `--backup-config /etc/agent-platform/backup.json` each archive file the remote lacks is encrypted with `gpg` to `recipient` and copied to `<remote>/store-archive/<name>.gpg`, as `scripts/backup-store.sh` copies a backup (no remote: nothing leaves; `recipient_missing`, `encrypt_failed`, `remote_copy_failed` or `remote_list_failed`: exit 3, the local files stay and the next run copies them); the output of `gpg` and `rclone` is discarded. A run in the archive directory's lock answers `busy` and exits 0. Each run prints one JSON line to the journal: `exported_counts` and `pruned_counts` per table, `kept_counts`, `transactions`, `largest_batch`, `busy_waits`, `foreign_key_check`, `off_host`, `action_log_store_busy_in_run` (refusals `store_busy` the action log recorded after the run's snapshot) and `started_at_epoch`/`ended_at_epoch`.
-
-Read back after the first run (`systemctl start ap-store-archive.service`):
+`/var/lib/agent-platform/store-archive` holds the rows that left `work.sqlite` while the work store was SQLite, as segments `<domain>-archive-<YYYYMMDDTHHMMSSZ>.{history,action_log,action_edits,fn_calls}.jsonl.gz`, each with a `.sha256` and a `.manifest.json`, and encrypted copies lie under `<remote>/store-archive/`. No program writes a segment now; the files and the copies stay. A row is one JSON line, keyed by `seq` (`fn_calls`, `action_log`), `sequence` (`history`) or `action_seq` and `ordinal` (`action_edits`):
 
 ```sh
-journalctl -u ap-store-archive.service -o cat | grep '"pruned_counts"' | tail -n 1 | python3 -m json.tool
-ls -l /var/lib/agent-platform/store-archive
-python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-store-archive --read fn_calls:<seq> --out /var/lib/agent-platform/store-archive
-journalctl --since '<started_at>' --until '<ended_at + 60 s>' | grep -c store_busy   # refusals of the engine's writers during the run
-stat -c '%s %n' /var/lib/ontology-platform/ont/v2/work.sqlite   # once a day for three days: the growth per day
+zcat /var/lib/agent-platform/store-archive/*.fn_calls.jsonl.gz | python3 -c 'import json, sys; [print(l, end="") for l in sys.stdin if json.loads(l)["seq"] == int(sys.argv[1])]' <seq>
 ```
 
-`--read <table>:<key>` prints the archived row (key `seq` of `fn_calls` and `action_log`, `sequence` of `history`, `action_seq:ordinal` of `action_edits`) as one JSON line, exit 0; absent: exit 1 and nothing on stdout. `--older-than-days` stays accepted and sets the 30-day window. The monthly restore drill reads one archived row back (section "Monthly restore drill").
-
-Undo: `systemctl disable --now ap-store-archive.timer`; the unit files, the archive directory and the files on the remote stay. Rows already deleted come back only from the archive files (`--read`) or a backup.
+The monthly restore drill reads one archived row back (section "Monthly restore drill").
 
 ## Storage telemetry
 
@@ -564,7 +531,7 @@ Undo: `systemctl disable --now ap-storage-check.timer`; the unit files and `/var
 
 ## The CPU quota
 
-The persistent CPU ceilings of `agents.slice` (`CPUQuota=120%`) and `system.slice` (`CPUQuota=40%`), their budget, their install and read-back and their undo are in `host/deployments/cpu-ceiling/README.md`. The turn of `ap quota`, with its `ap-quota.service` and `ap-quota.timer`, is retired: no running code sets a slice's quota at runtime, and the persistent `CPUQuota` of `agents.slice` and `system.slice` is those two drop-ins.
+The persistent CPU ceilings of `agents.slice` (`CPUQuota=120%`) and `system.slice` (`CPUQuota=100%`), their budget, their install and read-back and their undo are in `host/deployments/cpu-ceiling/README.md`. The turn of `ap quota`, with its `ap-quota.service` and `ap-quota.timer`, is retired: no running code sets a slice's quota at runtime, and the persistent `CPUQuota` of `agents.slice` and `system.slice` is those two drop-ins.
 
 The policy file (`/etc/agent-platform/policy.json`, or the path in `AP_POLICY_FILE`) names the slice in its member `quota`. The member is read by `ap work`, which bounds its starts by it (`specs/ap/work.md` R13), and by `ap policy check` (`specs/ap/policy.md` R12):
 
@@ -577,7 +544,7 @@ Only `slice` is required. The values are per cent: `busy_limit` of all CPUs, `ma
 Read the slices' ceilings:
 
 ```sh
-systemctl show -p CPUQuotaPerSecUSec agents.slice system.slice     # 1.200000s is 120 %, 400ms is 40 %
+systemctl show -p CPUQuotaPerSecUSec agents.slice system.slice     # 1.200000s is 120 %, 1s is 100 %
 ```
 
 ## The dispatch pass
@@ -760,52 +727,14 @@ systemctl is-active ap-watch.service ap-watch-settings.service ap-quota-feed.ser
 
 ## The API queue
 
-The scheduled systemd units `ap-api-nightly.{service,timer}` and `ap-api-weekly.{service,timer}` were retired and removed from `deploy/` under `hold-api-key-breach-20261126` so `ap deliver` can never re-install or re-enable API-key timers. Historical pass directories under `/var/lib/agent-platform/api/drift/` remain as records; `evals/batch/queue` (`evals/batch/README.md`, section "The queue") is not scheduled by systemd.
+The scheduled systemd units `ap-api-nightly.{service,timer}` and `ap-api-weekly.{service,timer}` were retired and removed from `deploy/` under `hold-api-key-breach-20261126` so `ap deliver` can never re-install or re-enable API-key timers. Historical pass directories under `/var/lib/agent-platform/api/drift/` remain as records; `evals/batch/queue` was removed with the unused batch evaluation code.
 
 Read historical spend if needed:
 
 ```sh
 echo '{"parameters":{"month":"YYYY-MM"}}' | ont fn api_spend   # the month's spend by job
-ap status                                             # the findings of batch:drift and watch:credit
+ap status --all                                       # the findings of batch:drift and watch:credit
 ```
-
-## The status page
-
-`ap-status-page.service` (`Type=oneshot`, `Nice=10`, `Environment=HOME=/root`, `TimeoutStartSec=1290`, `StateDirectory=agent-platform/status-page` mode `0755`, no `Restart=`) runs `/usr/local/bin/ap status --page` into `/var/lib/agent-platform/status-page/status.txt.new`, removes that file and exits 1 when `ap` fails, and otherwise renames it over `/var/lib/agent-platform/status-page/status.txt`. Nothing else is written, so a failed run keeps the previous page and a reader never sees a half-written file. `ap-status-page.timer` starts it every hour at minute 33 (`OnCalendar=*:33`, `AccuracySec=10s`, `Persistent=false`: a run missed while the host was down is not made up at boot). Each run is a new process of the installed `ap`, so a delivery of `ap` reaches the next run with no restart. The page is the lines of `ap status --text` and, after them, each open intent's brief, flow and week's cost, the flow, cost and month's API spend of all, and the hosts, machines and accounts with their capacity (`specs/ap/status.md` R47 to R53); the `ap status --page` run asks no step after 600 seconds, so `TimeoutStartSec=1290` is those 600 seconds, the 630 seconds of one `ont fn` begun just before them, and 60 to print and rename. A run longer than an hour delays the next one: a timer that elapses while its service is still active leaves it running and starts no second run (systemd.timer(5)). A run that passes `TimeoutStartSec` (a brief or the rows of the flow begun before the bound and slow past it) is killed and leaves the previous page, whose first line's `at` shows its age.
-
-`ap deliver` installs `ap-status-page.service` and `ap-status-page.timer` with an `ap` that has `ap status --page` and enables the timer (section "The unit files"). For a first run now, and to read it, as root:
-
-```sh
-systemctl start ap-status-page.service
-systemctl is-failed ap-status-page.service
-stat -c '%y' /var/lib/agent-platform/status-page/status.txt
-head -n 1 /var/lib/agent-platform/status-page/status.txt
-```
-
-Read `stat -c '%y'` and the `status <time>` first line again after the next timer run (`systemctl list-timers ap-status-page.timer`) to verify that the file is rewritten every hour.
-
-Save the present `tailscale serve` configuration first in a subshell with `set -C` (so a second install never replaces the saved file), then publish `/var/lib/agent-platform/status-page/status.txt` and read it back:
-
-```sh
-(set -C; tailscale serve status --json > /var/lib/agent-platform/status-page/serve.before.json)
-tailscale serve --bg --yes /var/lib/agent-platform/status-page/status.txt
-tailscale serve status
-curl -sS -D - https://<host>.<tailnet>.ts.net/
-```
-
-The `curl` response answers with `Content-Type: text/plain; charset=utf-8` and the current `status <time>` line. Every device that the tailnet's access policy lets reach this host on port 443 can read the page; it is never offered with `tailscale funnel`.
-
-Undo: reset the serve configuration, replay one `tailscale serve --bg` per handler listed in `/var/lib/agent-platform/status-page/serve.before.json` (none when it is `{}`) with `--https=<port>` for an `HTTPS` port, `--http=<port>` for an `HTTP` port, `--tcp=<port>` for a TCP forward, and `--set-path=<mount>`, compare `tailscale serve status --json` against the saved file with `diff`, then disable the timer; the unit files stay in place:
-
-```sh
-tailscale serve reset
-# Replay any handlers from /var/lib/agent-platform/status-page/serve.before.json here when it is not `{}`.
-tailscale serve status --json | diff -u /var/lib/agent-platform/status-page/serve.before.json -
-systemctl disable --now ap-status-page.timer
-systemctl is-active ap-status-page.service            # until it answers inactive or failed, not activating
-```
-
-`/var/lib/agent-platform/status-page/` (`status.txt` and `serve.before.json`) stays; remove it by hand when no longer needed.
 
 ## The hourly measure
 
@@ -883,321 +812,6 @@ wsl -d ap-checks --exec tailscale nc -w 3 100.95.133.99 7432
 
 Undo: remove the TCP 7432 grant from the Tailscale ACL and verify `tailscale nc 100.95.133.99 7432` / `curl -fsS http://100.95.133.99:7432/healthz` from `kcpalantir-wsl` fails.
 
-## The regroup cutover
-
-The repositories of the host were regrouped by function into two, on the user's decision of 2026-11-24, which also
-delegates every step below to the Lead. This section is that procedure, step by step: what each step does, its command, its
-read-back and its undo. Each step starts only after the read-back of the step before it shows what it says.
-
-| Repository on GitHub | At the cutover |
-| --- | --- |
-| `park-kyungchan/agent-platform` | renamed `park-kyungchan/lifecycle-platform` (this repository: `ap`, `content/`, `engine/`, `host/`); not archived |
-| `park-kyungchan/education-platform` | renamed `park-kyungchan/academy-platform` (the Academy's domain); not archived |
-| `park-kyungchan/ontology-platform` | archived (the engine is `engine/` here) |
-| `park-kyungchan/agent-vps-operations` | archived (the host's configuration is `host/` here) |
-| `park-kyungchan/education-dc-gang-a` | archived |
-| `park-kyungchan/education-problem-edit` | already archived: read back only |
-
-`bible-commentary-station` is neither renamed nor archived. The installed paths keep their names:
-`/etc/agent-platform`, `/var/lib/agent-platform` and `/var/lib/ontology-platform` (the store) are host paths, not
-repository names, and so are the names of the services `ap-*` and `ont-*`. The only paths of the host's installed
-state that move: delivery's clone `/var/lib/agent-platform/deliver/agent-platform`, which becomes
-`/var/lib/agent-platform/deliver/lifecycle-platform` in the switch of step (f), and the two stage-token files of
-step (f). The store's backup needs no remote (the user's decision of 2026-11-24): no step waits for a copy of the store
-off the host. A GitHub rename keeps the old name redirecting (web, API and Git), so a domain crate that pins this
-repository by its old URL keeps resolving.
-
-What reads an old name after the cutover. A record of the store keeps the repository it was stored under: a unit, a
-review, an install attempt of `park-kyungchan/agent-platform`. `ap` reads an old name as its new one wherever it maps a
-repository to a clone, a stage token or a review (`specs/ap/unit.md` R55), so a review stored under the old name still
-accepts a merge of the new one, and an install attempt names the repository of the review that accepts it (which the
-store's `start_install` compares exactly); `ontology/migrate` rewrites no stored value. A unit that has not ended and
-whose `repository` is an old name is amended to the new name in step (f) and plan-reviewed again before its next start.
-
-### Before the approval
-
-The Lead's owed rows, in a worktree of this head: the rehearsal of the work schema, whose last line is
-`v28 renamed checkout: ok`, and the list of units not ended under an old name (amended in step (f)):
-
-```sh
-bash ontology/rehearsal.sh "$(command -v ont)" | tail -n 1                      # v28 renamed checkout: ok
-for r in park-kyungchan/agent-platform park-kyungchan/education-platform; do
-  printf '{"object_type":"unit","where":{"eq":["repository","%s"]},"limit":1000}' "$r" | ont search \
-    | python3 -I -c 'import json,sys; v=json.load(sys.stdin); [print(o["id"]["native_key"], o["head"]["fields"]["state"]["value"]) for o in v["result"]["objects"] if o["head"]["fields"]["state"]["value"] not in ("merged","done","dropped")]'
-done
-```
-
-Then the timers stop, before the Lead approves this head (the approval merges it), so that nothing delivers the merged
-head early and no pass starts a unit:
-
-```sh
-systemctl stop ap-deliver.timer ap-work.timer ap-api-nightly.timer ap-api-weekly.timer
-systemctl is-active ap-deliver.timer ap-work.timer ap-api-nightly.timer ap-api-weekly.timer   # inactive, four times
-systemctl is-active ap-deliver.service ap-work.service ap-api-nightly.service ap-api-weekly.service   # none active or activating
-```
-
-Undo: `systemctl start` of the four timers. The Lead approves this head (`ap unit approve`) only after that read-back,
-and before steps (c) and (d): the approval's token call still names the old repository. The timers start again only at
-the end of step (f).
-
-### (a) Every branch and tag of an archived repository is on GitHub
-
-Before an archive, every branch and tag of its checkout is on GitHub at the same commit: GitHub is its copy off the
-host. The command reads references only, no file of a tree:
-
-```sh
-scratch=$(mktemp -d)
-for r in ontology-platform agent-vps-operations education-dc-gang-a; do
-  c=/home/palantirkc/platforms/$r
-  test -d "$c" || { echo "$r: no checkout on this host"; continue; }
-  git -C "$c" for-each-ref --format='%(objectname)%09%(refname)' refs/heads refs/tags | sort > "$scratch/$r.local"
-  git ls-remote --heads --tags "https://github.com/park-kyungchan/$r.git" | grep -v '\^{}$' | sort > "$scratch/$r.remote"
-  echo "$r: $(comm -23 "$scratch/$r.local" "$scratch/$r.remote" | wc -l) missing"
-done
-```
-
-Read-back: each repository answers `0 missing` (or has no checkout here). A branch or tag that is missing is pushed,
-or the user decides about it, before its archive. Undo: none; the step only reads.
-
-### (b) No process works in a checkout that moves
-
-No process has its working directory under `/home/palantirkc/platforms/agent-platform` or
-`/home/palantirkc/platforms/education-platform`. Read with `ps`; no session is stopped or sent input: the step waits
-and reads again until nothing is printed.
-
-```sh
-ps -e -o pid= | while read -r p; do d=$(readlink "/proc/$p/cwd" 2>/dev/null) || continue
-  case "$d/" in /home/palantirkc/platforms/agent-platform/*|/home/palantirkc/platforms/education-platform/*) echo "$p $d";; esac
-done
-```
-
-Read-back: nothing printed. Undo: none.
-
-### (c) The archive of the absorbed repositories
-
-```sh
-for r in ontology-platform agent-vps-operations education-dc-gang-a; do gh repo archive "park-kyungchan/$r" --yes; done
-for r in ontology-platform agent-vps-operations education-dc-gang-a education-problem-edit; do
-  gh repo view "park-kyungchan/$r" --json isArchived --jq .isArchived          # true, four times
-done
-```
-
-Undo: `gh repo unarchive park-kyungchan/<name> --yes`, then the same read answers `false`.
-
-### (d) The rename of the two regrouped repositories
-
-From this step until the read-back of the switch in step (f), no unit starts or runs (the hold): `ap-work.timer` is
-stopped, and the Lead starts none by hand. Before the rename, and again before step (f), `ap status --brief` shows no
-unit running.
-
-```sh
-gh repo rename lifecycle-platform --repo park-kyungchan/agent-platform --yes
-gh repo rename academy-platform --repo park-kyungchan/education-platform --yes
-gh repo view park-kyungchan/lifecycle-platform --json name,isArchived --jq '"\(.name) \(.isArchived)"'   # lifecycle-platform false
-gh repo view park-kyungchan/academy-platform --json name,isArchived --jq '"\(.name) \(.isArchived)"'     # academy-platform false
-git ls-remote https://github.com/park-kyungchan/agent-platform.git HEAD        # the same commit as the next line: the old URL redirects
-git ls-remote https://github.com/park-kyungchan/lifecycle-platform.git HEAD
-```
-
-Undo: the rename back, `gh repo rename agent-platform --repo park-kyungchan/lifecycle-platform --yes` (and
-`education-platform` for the other); the same reads then answer the old names.
-
-### (e) The checkouts and the remotes of the clones
-
-The main checkout of this repository moves; the old path stays a symbolic link to it until this head's delivery is
-read back at the end of step (f), so that every reader that still resolves the old path finds it. The Academy's
-checkout moves under the user's delegation, by `mv` and `git -C <clone> remote set-url` only: no file of the Academy's
-tree is read, and the Academy's own task repairs its worktrees.
-
-```sh
-cd /home/palantirkc/platforms
-mv agent-platform lifecycle-platform && ln -s lifecycle-platform agent-platform
-git -C lifecycle-platform remote set-url origin https://github.com/park-kyungchan/lifecycle-platform.git
-git -C lifecycle-platform worktree repair
-mv education-platform academy-platform
-git -C academy-platform remote set-url origin https://github.com/park-kyungchan/academy-platform.git
-git -C lifecycle-platform remote get-url origin; git -C academy-platform remote get-url origin   # the new URLs
-readlink agent-platform                                                          # lifecycle-platform
-git -C lifecycle-platform worktree list                                          # no worktree marked prunable
-```
-
-The clones under `/var/lib/agent-platform`: every clone whose remote names an old URL gets the new one; delivery's
-clone `/var/lib/agent-platform/deliver/agent-platform` has no remote (delivery fetches by the request's `url`) and is
-left alone here: it moves in the switch of step (f).
-
-```sh
-find /var/lib/agent-platform -maxdepth 4 -name .git -prune | while read -r g; do c=${g%/.git}
-  git -C "$c" remote -v | grep -E 'park-kyungchan/(agent-platform|education-platform)(\.git)? ' && echo "  in $c"
-done
-git -C <clone> remote set-url origin https://github.com/park-kyungchan/<new name>.git   # for each clone printed above
-git -C /var/lib/agent-platform/deliver/agent-platform remote                    # prints nothing
-```
-
-On the PC (when it is on), the installed pair is refreshed by `scripts/pc-pull.sh`, whose default URL names the new
-repository; a clone of the user's on the PC is the user's own to move. The roster hook: from this move until
-`/etc/gitconfig` is installed again in step (f), the system file's line for `platforms/agent-platform/` no longer
-matches the moved checkout's Git directory, so no commit is made by hand in that checkout or its worktrees in that
-window. Undo: `rm agent-platform && mv lifecycle-platform agent-platform`, `mv academy-platform education-platform`,
-`git -C <clone> remote set-url origin <old URL>` for each clone changed, and `git -C agent-platform worktree repair`.
-
-### (f) The delivery of this head, the stage tokens and the switch
-
-The delivery runs with `/etc/agent-platform/deliver.json` as it is: its `repository` and `etc.repository` still
-`park-kyungchan/agent-platform` (its `url` may stay the old one, which redirects), and delivery's clone
-`/var/lib/agent-platform/deliver/agent-platform` in place, because the installed `ap`'s review match and the store's
-`start_install` compare the repository of the merged head's review, stored under the old name, exactly.
-
-First the two stage-token files that the new policy names, renamed by name; their content is not read:
-
-```sh
-cd /etc/agent-platform/credentials
-mv stage-token-agent-platform stage-token-lifecycle-platform
-mv stage-token-education-platform stage-token-academy-platform
-test -f stage-token-lifecycle-platform && test -f stage-token-academy-platform && echo both
-```
-
-Undo: the two `mv` back. Then the Lead's own calls, as many as the engine, the schema and the pair need (each ends;
-the next goes on), until one ends `current`:
-
-```sh
-ONT_ROLE=deliver ap deliver < /etc/agent-platform/deliver.json
-python3 -I -c 'import json; r = json.load(open("/var/lib/agent-platform/deliver/last.json")); print(r["target"], r["end"], r["code"], r.get("schema"), (r.get("etc") or {}).get("result"))'
-ap --version                                                                     # names the merged head
-ap policy check
-python3 -I -c 'import json; p = json.load(open("/etc/agent-platform/policy.json")); print(sorted(p["repositories"].items())); print(sorted(p["units"]["github"]["stage_tokens"].items())); print("engine/**" in p["units"]["approval"]["guarded"])'
-```
-
-Read-back: the end `current` with the policy installed (`etc` `installed` or `same`); `ap policy check` answers `ok`;
-`repositories` holds exactly `park-kyungchan/lifecycle-platform` with the clone
-`/home/palantirkc/platforms/lifecycle-platform` and `park-kyungchan/academy-platform` with
-`/home/palantirkc/platforms/academy-platform`; `stage_tokens` exactly those two, at
-`/etc/agent-platform/credentials/stage-token-lifecycle-platform` and `.../stage-token-academy-platform`; and `True`
-for `engine/**`. Undo: the policy and the pair go back as section "Undo" and section "The configuration files" say
-(the installer's kept copy). From this delivery until the switch below, the watch's `drift` cannot read its clone
-under the new name: that finding is expected.
-
-The stage tokens of the two archived repositories: the user revokes them in GitHub's token settings, and the user's
-confirmation is the read-back the Lead waits for. Only then the Lead removes the two files by name; the removal is
-irreversible:
-
-```sh
-rm /etc/agent-platform/credentials/stage-token-ontology-platform /etc/agent-platform/credentials/stage-token-agent-vps-operations
-test ! -e /etc/agent-platform/credentials/stage-token-ontology-platform && test ! -e /etc/agent-platform/credentials/stage-token-agent-vps-operations && echo removed
-```
-
-The units not ended whose `repository` is an old name (the list of "Before the approval", read again now): each is
-amended to the new name with `ap unit amend` (member `repository`), which changes its plan's digest, so each is
-plan-reviewed again (`ap unit review`) before its next start.
-
-The system Git configuration, from host/git/ of the merged head (in a worktree of it, in `host/`), keeping the present
-file as the undo; when `/etc/gitconfig` holds lines that are not those of the old `git/system.gitconfig` (a
-`git config --system` value), the `includeIf` lines alone are replaced and the other lines kept:
-
-```sh
-cp -p /etc/gitconfig /etc/gitconfig.before-cutover
-install -m 0644 git/work.gitconfig git/clones.gitconfig git/alias.gitconfig /usr/local/lib/agents-git/
-install -m 0755 git/hooks/pre-commit /usr/local/lib/agents-git/hooks/pre-commit
-install -m 0644 git/system.gitconfig /etc/gitconfig
-for f in work clones alias; do cmp git/$f.gitconfig /usr/local/lib/agents-git/$f.gitconfig; done
-cmp git/hooks/pre-commit /usr/local/lib/agents-git/hooks/pre-commit; cmp git/system.gitconfig /etc/gitconfig
-grep -nE 'platforms/(agent-platform|ontology-platform|agent-vps-operations|education-platform)/' /etc/gitconfig   # prints nothing
-```
-
-Undo: `cp -p /etc/gitconfig.before-cutover /etc/gitconfig` and the files of `/usr/local/lib/agents-git/` from the
-commit installed before.
-
-The switch, after the read-back of this head's delivery: the request names the new repository, and delivery's clone
-takes the new name. The request is changed in its members `repository`, `url`, `etc` and `checkouts` (each path
-`/home/palantirkc/platforms/agent-platform` or `.../education-platform` gets the new name); every other member stays:
-
-```sh
-cp -p /etc/agent-platform/deliver.json /etc/agent-platform/deliver.json.before-cutover
-python3 -I - <<'PY'
-import json, os
-path = "/etc/agent-platform/deliver.json"
-r = json.load(open(path))
-new, url = "park-kyungchan/lifecycle-platform", "https://github.com/park-kyungchan/lifecycle-platform.git"
-r["repository"], r["url"] = new, url
-r["etc"] = {"repository": new, "url": url}
-moved = {"/home/palantirkc/platforms/agent-platform": "/home/palantirkc/platforms/lifecycle-platform",
-         "/home/palantirkc/platforms/education-platform": "/home/palantirkc/platforms/academy-platform"}
-if "checkouts" in r:
-    r["checkouts"] = [moved.get(c, c) for c in r["checkouts"]]
-with open(path + ".new", "w") as f:
-    json.dump(r, f, indent=2); f.write("\n")
-os.chmod(path + ".new", 0o644)
-PY
-ap deliver check < /etc/agent-platform/deliver.json.new && mv /etc/agent-platform/deliver.json.new /etc/agent-platform/deliver.json
-mv /var/lib/agent-platform/deliver/agent-platform /var/lib/agent-platform/deliver/lifecycle-platform
-ONT_ROLE=deliver ap deliver < /etc/agent-platform/deliver.json
-python3 -I -c 'import json; r = json.load(open("/var/lib/agent-platform/deliver/last.json")); print(r["end"], r["code"], r.get("install"))'
-systemctl cat ap-api-nightly.service | grep ExecStart                           # .../deliver/lifecycle-platform/evals/batch/queue
-test -f /var/lib/agent-platform/deliver/lifecycle-platform/evals/batch/queue && echo queue
-git -C /var/lib/agent-platform/deliver/lifecycle-platform remote                # prints nothing
-```
-
-Read-back: `ap deliver check` answers `ok`; the last call ends `current` and makes no new install attempt; the
-service names the clone under the new name and the queue is there. Undo:
-`mv /var/lib/agent-platform/deliver/lifecycle-platform /var/lib/agent-platform/deliver/agent-platform` and
-`cp -p /etc/agent-platform/deliver.json.before-cutover /etc/agent-platform/deliver.json`.
-
-Then the old path of the checkout goes, and the timers start again; the hold ends:
-
-```sh
-test -L /home/palantirkc/platforms/agent-platform && rm /home/palantirkc/platforms/agent-platform
-test ! -e /home/palantirkc/platforms/agent-platform && echo gone
-systemctl start ap-deliver.timer ap-work.timer ap-api-nightly.timer ap-api-weekly.timer
-systemctl is-active ap-deliver.timer ap-work.timer ap-api-nightly.timer ap-api-weekly.timer     # active, four times
-```
-
-Undo: `ln -s lifecycle-platform /home/palantirkc/platforms/agent-platform`; `systemctl stop` of the four timers.
-
-### (g) The rulesets under the new names
-
-In a worktree of the merged head, `github/apply --check` (it only reads) compares both repositories under their new
-names (section "Who applies" of `github/README.md`):
-
-```sh
-python3 -I -B github/apply --check
-```
-
-Read-back: `park-kyungchan/lifecycle-platform` answers `same`; `park-kyungchan/academy-platform` answers as it did
-before the rename (its finding stays expected until the App is installed there, `github/README.md`). Undo: none; the
-step only reads.
-
-### (h) The criterion
-
-A grep of the old repository names over the policy, the delivery request, the installed services and the installed
-instructions prints nothing. It names exactly the owner-qualified names, the checkout paths, the token files and
-delivery's clone; the installed paths `/etc/agent-platform`, `/var/lib/agent-platform` and `/var/lib/ontology-platform`
-are not among them, and `/etc/agent-platform/deliver.json.before-cutover` (the undo of the switch) is not read:
-
-```sh
-grep -rnF \
-  -e park-kyungchan/agent-platform -e park-kyungchan/education-platform -e park-kyungchan/ontology-platform \
-  -e park-kyungchan/agent-vps-operations -e park-kyungchan/education-dc-gang-a -e park-kyungchan/education-problem-edit \
-  -e platforms/agent-platform -e platforms/education-platform -e platforms/ontology-platform \
-  -e platforms/agent-vps-operations -e platforms/education-dc-gang-a -e platforms/education-problem-edit \
-  -e stage-token-agent-platform -e stage-token-education-platform -e stage-token-ontology-platform \
-  -e stage-token-agent-vps-operations -e stage-token-education-dc-gang-a -e stage-token-education-problem-edit \
-  -e deliver/agent-platform \
-  /etc/agent-platform/policy.json /etc/agent-platform/deliver.json \
-  /etc/systemd/system/ap-*.service /etc/systemd/system/ap-*.timer /etc/systemd/system/ont-*.service /etc/systemd/system/ont-*.timer \
-  /root/.agents
-for r in ontology-platform agent-vps-operations education-dc-gang-a education-problem-edit; do
-  gh repo view "park-kyungchan/$r" --json isArchived --jq .isArchived          # true
-done
-for r in lifecycle-platform academy-platform bible-commentary-station; do
-  gh repo view "park-kyungchan/$r" --json name,isArchived --jq '"\(.name) \(.isArchived)"'   # its own name, false
-done
-gh repo view park-kyungchan/agent-platform --json name --jq .name                 # lifecycle-platform: renamed, not archived
-gh repo view park-kyungchan/education-platform --json name --jq .name             # academy-platform: renamed, not archived
-```
-
-Read-back: the grep prints nothing; the four archived repositories answer `true`; `lifecycle-platform`,
-`academy-platform` and `bible-commentary-station` answer their own names and `false`; each old name of a renamed
-repository answers the new name. Undo: none; the step only reads.
-
 ## The CLI hooks
 
 `deploy/hooks/` holds the `ap request` hook entries for both coding CLIs: `deploy/hooks/agy.json` (`ap-request`: `PreInvocation` and `Stop`) and `deploy/hooks/claude.json` (`UserPromptSubmit` and `Stop`). `scripts/install-content.sh` merges them into every account's hook file during `install`, reads back every target after writing, and restores every target byte-identical on `rollback`:
@@ -1206,4 +820,4 @@ repository answers the new name. Undo: none; the step only reads.
 - Claude Code targets: `/root/.claude/settings.json` and the `settings.json` of any other Claude Code account configured in `/etc/agent-platform/policy.json` (`AP_CLAUDE_SETTINGS_FILES`, colon-separated). Only the `hooks` key is merged (preserving `env`, other top-level keys, other event keys, and sibling entries such as `herdr` inside `UserPromptSubmit`/`Stop`).
 - Kept copies and security: before editing any hook file, `scripts/install-content.sh` writes `<tarball>.hooks` and `<tarball>.hooks.sha256` with mode `0600` under the `0700` backup directory and reads them back. For a Claude Code `settings.json`, the kept copy holds only the prior value of the `hooks` key (never `env` or the rest of the file) and is never printed. `scripts/install-content.sh rollback-check <tarball>` validates both the tarball and `<tarball>.hooks` without touching any target; a second `install` when all hook keys already match writes no hook file and reports `hooks=same`.
 - Override scoping: each hook target takes its host default only when `AP_CONTENT_DST` is unset; when `AP_CONTENT_DST` is set (tests and scratch roots), hook targets default to empty unless explicitly named via `AP_GEMINI_HOOKS_FILE`, `AP_AGY_ACCOUNTS_DIR`, or `AP_CLAUDE_SETTINGS_FILES`. A missing `deploy/hooks/` directory or an empty target set skips the hook step without refusing.
-- Drift and read-back: `ap deliver` alone does not see a drifted hook file, because `ap deliver` checks `ap --version` and `content/SHA256SUMS` and ends `current` without calling `scripts/install-content.sh` when both already match `origin/main`. To check whether a CLI update or manual edit rewrote a hook file, run `bash scripts/install-content.sh check` (prints `same` with exit 0, or `differs <path> <reason>` with exit 1 without printing file contents); the next `scripts/install-content.sh install <commit>` (or the next merge delivery) restores any drifted hook key.
+- Drift and read-back: `ap deliver` alone does not see a drifted hook file, because `ap deliver` checks `ap --version` and the commit's content manifest (`content/SHA256SUMS` when present, else computed from the Git tree of `content/`) and ends `current` without calling `scripts/install-content.sh` when both already match `origin/main`. To check whether a CLI update or manual edit rewrote a hook file, run `bash scripts/install-content.sh check` (prints `same` with exit 0, or `differs <path> <reason>` with exit 1 without printing file contents); the next `scripts/install-content.sh install <commit>` (or the next merge delivery) restores any drifted hook key.
