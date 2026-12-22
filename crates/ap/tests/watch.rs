@@ -8040,7 +8040,10 @@ fn transcripts_hit_names_path_and_line_never_the_text() {
     f.reset();
     f.at(5);
     let v = f.pass();
-    let kt = k("transcripts", "secret github_token");
+    let kt = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &rec),
+    );
     assert_eq!(v["opened"], json!([kt]), "{v}");
     assert_eq!(
         v["detectors"]["transcripts"],
@@ -8052,12 +8055,10 @@ fn transcripts_hit_names_path_and_line_never_the_text() {
         (o["kind"].as_str(), o["severity"].as_str()),
         (Some("security"), Some("act"))
     );
-    assert!(
-        o["summary"]
-            .as_str()
-            .unwrap()
-            .starts_with("secret github_token: ")
-    );
+    assert!(o["summary"].as_str().unwrap().starts_with(&format!(
+        "{}: ",
+        ap::watch::record_scan::signature("github_token", &rec)
+    )));
     assert_eq!(o["evidence"], format!("1 hit in 1 record: {rec}:3"));
     assert_eq!(
         family("transcripts", o["summary"].as_str().unwrap()).as_deref(),
@@ -8188,18 +8189,32 @@ fn transcripts_pasted_sign_in_forms() {
     );
     f.at(5);
     let v = f.pass();
-    let (ko, ke) = (
-        k("transcripts", "secret oauth code"),
-        k("transcripts", "secret encoded token"),
+    let (ko_newer, ko_older, ke) = (
+        k(
+            "transcripts",
+            &ap::watch::record_scan::signature("oauth code", &newer),
+        ),
+        k(
+            "transcripts",
+            &ap::watch::record_scan::signature("oauth code", &older),
+        ),
+        k(
+            "transcripts",
+            &ap::watch::record_scan::signature("encoded token", &encoded),
+        ),
     );
-    assert_eq!(v["opened"], json!([ko, ke]), "{v}");
+    assert_eq!(v["opened"], json!([ko_newer, ko_older, ke]), "{v}");
     assert_eq!(
         v["detectors"]["transcripts"],
-        json!({"state": "ok", "signals": 2})
+        json!({"state": "ok", "signals": 3})
     );
     assert_eq!(
-        f.finding(&ko)["evidence"],
-        format!("2 hits in 2 records: {newer}:2, {older}:4")
+        f.finding(&ko_newer)["evidence"],
+        format!("1 hit in 1 record: {newer}:2")
+    );
+    assert_eq!(
+        f.finding(&ko_older)["evidence"],
+        format!("1 hit in 1 record: {older}:4")
     );
     assert_eq!(
         f.finding(&ke)["evidence"],
@@ -8306,7 +8321,10 @@ fn transcripts_oauth_code_inside_base64_is_no_hit() {
     );
     f.at(5);
     let v = f.pass();
-    let ko = k("transcripts", "secret oauth code");
+    let ko = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("oauth code", &rec),
+    );
     assert_eq!(v["opened"], json!([ko]), "{v}");
     assert_eq!(
         f.finding(&ko)["evidence"],
@@ -8354,7 +8372,10 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     append_record(&rec, &format!("{clean}{{\"o\":\"{oauth}\"}}\n"), now + 120);
     f.at(3);
     let v = f.pass();
-    let ko = k("transcripts", "secret oauth code");
+    let ko = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("oauth code", &rec),
+    );
     assert_eq!(v["opened"], json!([ko]), "{v}");
     assert_eq!(
         f.finding(&ko)["evidence"],
@@ -8379,7 +8400,10 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     set_mtime(std::path::Path::new(&rec), now + 300);
     f.at(6);
     let v1 = f.pass();
-    let kg = k("transcripts", "secret github_token");
+    let kg = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &rec),
+    );
     assert_eq!(v1["opened"], json!([kg]), "{v1}");
     assert_eq!(v1["closed"], json!([]));
     f.at(7);
@@ -8436,6 +8460,110 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
         fifth.state,
         json!({a.clone(): entry(4), c.clone(): entry(4)})
     );
+}
+
+// spec: specs/ap/watch.md#R50
+// spec: specs/ap/watch.md#R54
+#[test]
+fn transcripts_dismiss_only_mutes_one_record_and_keeps_legacy_dismissed() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = github_secret();
+    let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}\n");
+    let rec1 = put_record(&f, ".claude/projects/-root-work/s1.jsonl", &line, now - 60);
+    f.at(5);
+    let v1 = f.pass();
+    let opened1 = v1["opened"].as_array().unwrap();
+    assert_eq!(opened1.len(), 1, "{v1}");
+    let k1 = opened1[0].as_str().unwrap().to_owned();
+    let summary1 = f.finding(&k1)["summary"].as_str().unwrap().to_owned();
+    assert!(summary1.starts_with("secret github_token "), "{summary1}");
+    assert!(
+        !summary1.contains("s1.jsonl") && !summary1.contains(".claude"),
+        "path must not be readable in signature: {summary1}"
+    );
+
+    // Dismissing the finding for s1 must not mute a hit of the same form in another record.
+    f.findings.get_mut(&k1).unwrap()["state"] = json!("dismissed");
+    let rec2 = put_record(&f, ".claude/projects/-root-work/s2.jsonl", &line, now - 30);
+    f.at(10);
+    let v2 = f.pass();
+    let opened2 = v2["opened"].as_array().unwrap();
+    assert_eq!(opened2.len(), 1, "{v2}");
+    let k2 = opened2[0].as_str().unwrap().to_owned();
+    assert_ne!(k1, k2);
+    assert_eq!(f.finding(&k1)["state"], "dismissed");
+    assert_eq!(
+        f.finding(&k2)["evidence"],
+        format!("1 hit in 1 record: {rec2}:1")
+    );
+    let all = everything(&f, &v2);
+    for leak in [secret.as_str(), "Zq9Marker", &sha(&secret)] {
+        assert!(!all.contains(leak), "leaked: {leak}");
+    }
+
+    // Legacy dismissed form: a record already seen before the change must not reopen, while a new
+    // record of that form still opens its own finding.
+    let mut g = F::quiet();
+    let gnow = g.now();
+    let old_rec = put_record(
+        &g,
+        ".claude/projects/-root-work/old.jsonl",
+        &line,
+        gnow - 60,
+    );
+    let old_size = std::fs::metadata(&old_rec).unwrap().len();
+    let legacy = k("transcripts", "secret github_token");
+    g.findings.insert(
+        legacy.clone(),
+        json!({
+            "detector": "watch:transcripts",
+            "kind": "security",
+            "severity": "act",
+            "state": "dismissed",
+            "summary": "secret github_token: a session record of this host holds a secret of this form",
+            "evidence": format!("1 hit in 1 record: {old_rec}:1"),
+        }),
+    );
+    let pre_state = json!({
+        "transcripts": {
+            old_rec.clone(): {"length": old_size, "lines": 1, "hits": [[1, "github_token"]]}
+        },
+        "unreadable": {},
+        "hysteresis": {}
+    });
+    std::fs::write(g.dir.join("state.json"), format!("{pre_state}\n")).unwrap();
+    g.at(5);
+    let g1 = g.pass();
+    assert_eq!(g1["opened"], json!([]), "{g1}");
+    assert_eq!(g.finding(&legacy)["state"], "dismissed");
+    // A second pass still does not open the already-judged record.
+    g.at(10);
+    let g2 = g.pass();
+    assert_eq!(g2["opened"], json!([]), "{g2}");
+    // A new record of the same form opens a new finding.
+    let new_rec = put_record(
+        &g,
+        ".claude/projects/-root-work/new.jsonl",
+        &line,
+        gnow + 300,
+    );
+    g.at(15);
+    let g3 = g.pass();
+    assert_eq!(g3["opened"].as_array().unwrap().len(), 1, "{g3}");
+    let knew = g3["opened"][0].as_str().unwrap().to_owned();
+    assert_ne!(knew, legacy);
+    assert_eq!(
+        g.finding(&knew)["evidence"],
+        format!("1 hit in 1 record: {new_rec}:1")
+    );
+    // The judged set kept in state.json never exposes the record path or secret.
+    let judged = g.state()["transcripts_judged"].to_string();
+    assert!(
+        !judged.contains("old.jsonl") && !judged.contains(".claude"),
+        "{judged}"
+    );
+    assert!(!rec1.is_empty());
 }
 
 // ---- The detector `storage` (R52).
@@ -9065,7 +9193,7 @@ fn record_triage_prints_counts_never_the_text() {
     let text = format!("{{\"type\":\"user\"}}\n{{\"type\":\"assistant\"}}\n{line}\n");
     let rec = put_record(&f, ".claude/projects/-root-work/s1.jsonl", &text, now - 60);
     let pasted = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{code}\"}}}}\n");
-    put_record(
+    let rec2 = put_record(
         &f,
         ".claude/projects/-root-work/s2.jsonl",
         &pasted,
@@ -9073,8 +9201,14 @@ fn record_triage_prints_counts_never_the_text() {
     );
     f.at(5);
     let v = f.pass();
-    let kg = k("transcripts", "secret github_token");
-    let ko = k("transcripts", "secret oauth code");
+    let kg = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &rec),
+    );
+    let ko = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("oauth code", &rec2),
+    );
     assert_eq!(v["opened"], json!([kg.clone(), ko.clone()]), "{v}");
     let before = f.findings.clone();
     let state = std::fs::read(f.dir.join("state.json")).unwrap();
@@ -9251,8 +9385,8 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
     let secret = github_secret();
     let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}");
     let text = format!("{{\"type\":\"user\"}}\n{line}\n{line}\n");
-    put_record(&f, ".claude/projects/-root-work/s1.jsonl", &text, now - 60);
-    put_record(
+    let s1 = put_record(&f, ".claude/projects/-root-work/s1.jsonl", &text, now - 60);
+    let s2 = put_record(
         &f,
         ".claude/projects/-root-work/s2.jsonl",
         &format!("{line}\n"),
@@ -9260,8 +9394,15 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
     );
     f.at(5);
     let v = f.pass();
-    let kg = k("transcripts", "secret github_token");
-    assert_eq!(v["opened"], json!([kg.clone()]), "{v}");
+    let kg1 = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &s1),
+    );
+    let kg2 = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &s2),
+    );
+    assert_eq!(v["opened"], json!([kg1.clone(), kg2.clone()]), "{v}");
     f.files
         .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
     let creds = credentials_dir(&f);
@@ -9300,8 +9441,12 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
     assert_eq!(
         v,
         json!({
-            "findings": [{"finding": kg, "form": "github_token", "hits": 3, "records": 2,
-                "hits_lost": 0, "matches": 3}],
+            "findings": [
+                {"finding": kg1, "form": "github_token", "hits": 2, "records": 1,
+                    "hits_lost": 0, "matches": 2},
+                {"finding": kg2, "form": "github_token", "hits": 1, "records": 1,
+                    "hits_lost": 0, "matches": 1},
+            ],
             "credentials_read": 4,
             "credentials_unreadable": 0,
             "matched_credentials": 3,
@@ -9315,6 +9460,9 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
         format!("{}#header", account.join("sub/gh-auth.json").display()),
         creds.join("github-token").display().to_string(),
     ];
+    let mut of = [format!("{kg1} (2)"), format!("{kg2} (1)")];
+    of.sort();
+    let expected_evidence = format!("3 hits in 2 records, of the findings {}", of.join(", "));
     for label in &labels {
         let o = f.finding(&k("triage", label));
         assert_eq!(o["detector"], "watch:triage");
@@ -9325,10 +9473,7 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
             o["summary"],
             format!("credential match {label}: rotation owed (3 hits in 2 records)")
         );
-        assert_eq!(
-            o["evidence"],
-            format!("3 hits in 2 records, of the findings {kg} (3)")
-        );
+        assert_eq!(o["evidence"], expected_evidence);
     }
     let triaged: Vec<&String> = f
         .findings
@@ -9342,7 +9487,7 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
             .iter()
             .all(|key| key.starts_with("watch-triage-") && key.len() == 29)
     );
-    // One batch, claiming `watch` as `ap-record-triage`; the finding of R50 is left as it was.
+    // One batch, claiming `watch` as `ap-record-triage`; the findings of R50 are left as they were.
     {
         let batches = f.batches.borrow();
         assert_eq!(batches.len(), 1);
@@ -9356,8 +9501,10 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
             .collect();
         assert_eq!(kinds, vec!["open_finding"; 3]);
     }
-    assert_eq!(f.finding(&kg)["state"], "open");
-    assert_eq!(f.finding(&kg)["severity"], "act");
+    assert_eq!(f.finding(&kg1)["state"], "open");
+    assert_eq!(f.finding(&kg1)["severity"], "act");
+    assert_eq!(f.finding(&kg2)["state"], "open");
+    assert_eq!(f.finding(&kg2)["severity"], "act");
 
     // Again: each is seen again; then a closed one is reopened.
     let (v, exit) = triage(&mut f, &creds);

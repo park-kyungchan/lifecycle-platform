@@ -423,18 +423,44 @@ pub fn scan(home: &Path, now: u64, prior: Option<&Value>, bound: u64) -> Result<
     })
 }
 
+/// The short digest of a record's path placed in a finding's signature so dismissing one record
+/// does not mute another, without making the path or any secret readable.
+pub fn path_digest(path: &str) -> String {
+    digest(path.as_bytes())[..16].to_owned()
+}
+/// The signature of a hit of `form` in `path`: `secret <form> <path_digest>`.
+pub fn signature(form: &str, path: &str) -> String {
+    format!("secret {form} {}", path_digest(path))
+}
+/// Pairs `(legacy_signature, record_signature)` for hits already kept in `prior` before the move to
+/// per-record signatures.
+pub(crate) fn prior_signatures(prior: Option<&Value>) -> Vec<(String, String)> {
+    let mut out = vec![];
+    let Some(records) = prior.and_then(Value::as_object) else {
+        return out;
+    };
+    for (path, v) in records {
+        let Some(e) = Entry::of(v) else {
+            continue;
+        };
+        for (_, f) in e.hits {
+            out.push((format!("secret {f}"), signature(f, path)));
+        }
+    }
+    out
+}
+
 fn counted(n: usize, one: &str) -> String {
     match n {
         1 => format!("1 {one}"),
         _ => format!("{n} {one}s"),
     }
 }
-/// One signal per form with a hit: `secret <form>`, severity `act`; the evidence counts the hits
-/// and the records, then names up to 10 hits as `<path>:<line>`, newest records first.
+/// One signal per form and record with a hit: `secret <form> <path_digest>`, severity `act`; the
+/// evidence counts the record's hits and names up to 10 as `<path>:<line>`.
 fn signals(scanned: &Scanned) -> Vec<Signal> {
     let mut out = vec![];
     for name in FORMS {
-        let (mut count, mut records, mut named) = (0, 0, vec![]);
         for path in &scanned.order {
             let Some(e) = scanned.state.get(path).and_then(Entry::of) else {
                 continue;
@@ -443,36 +469,23 @@ fn signals(scanned: &Scanned) -> Vec<Signal> {
             if lines.is_empty() {
                 continue;
             }
-            count += lines.len();
-            records += 1;
-            for line in lines {
-                if named.len() < NAMED {
-                    named.push(format!("{path}:{line}"));
+            let mut evidence = format!("{} in 1 record:", counted(lines.len(), "hit"));
+            for (i, line) in lines.iter().take(NAMED).enumerate() {
+                let hit = format!("{path}:{line}");
+                let sep = if i == 0 { " " } else { ", " };
+                if evidence.len() + sep.len() + hit.len() > EVIDENCE {
+                    break;
                 }
+                evidence.push_str(sep);
+                evidence.push_str(&hit);
             }
+            out.push(Signal::new(
+                signature(name, path),
+                Severity::Act,
+                "a session record of this host holds a secret of this form",
+                evidence,
+            ));
         }
-        if count == 0 {
-            continue;
-        }
-        let mut evidence = format!(
-            "{} in {}:",
-            counted(count, "hit"),
-            counted(records, "record")
-        );
-        for (i, hit) in named.iter().enumerate() {
-            let sep = if i == 0 { " " } else { ", " };
-            if evidence.len() + sep.len() + hit.len() > EVIDENCE {
-                break;
-            }
-            evidence.push_str(sep);
-            evidence.push_str(hit);
-        }
-        out.push(Signal::new(
-            format!("secret {name}"),
-            Severity::Act,
-            "a session record of this host holds a secret of this form",
-            evidence,
-        ));
     }
     out
 }
@@ -1026,20 +1039,19 @@ fn matched(line: &[u8], values: &[Credential]) -> BTreeSet<usize> {
     found
 }
 
-/// The counts of one form's hits.
+/// The counts of one finding's hits (one form in one record).
 #[derive(Default)]
 struct Tally {
     hits: u64,
-    records: BTreeSet<String>,
     lost: u64,
     matches: u64,
 }
-/// The hits one credential value matched: their count, their records and their count per form.
+/// The hits one credential value matched: their count, their records and their count per R50 finding key.
 #[derive(Default)]
 struct Matched {
     hits: u64,
     records: BTreeSet<String>,
-    forms: BTreeMap<&'static str, u64>,
+    findings: BTreeMap<String, u64>,
 }
 /// The triage (R54): refused in an agent session or when not root; else the hits of the member
 /// `transcripts` of `dir/state.json` judged again and matched against the credential values of the
@@ -1070,7 +1082,7 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
         Err(_) => return refusal("state_unreadable", "state", Value::Null, 3),
     };
     let creds = credentials(s, credentials_dir);
-    let mut tally: BTreeMap<&'static str, Tally> = BTreeMap::new();
+    let mut tally: BTreeMap<(&'static str, String), Tally> = BTreeMap::new();
     // Per credential value: the hits it matched and their records.
     let mut per: BTreeMap<usize, Matched> = BTreeMap::new();
     let records = state
@@ -1086,9 +1098,7 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
             continue;
         };
         for (_, f) in &e.hits {
-            let t = tally.entry(*f).or_default();
-            t.hits += 1;
-            t.records.insert(path.clone());
+            tally.entry((*f, path.clone())).or_default().hits += 1;
         }
         let wanted: BTreeMap<u64, &'static str> = e.hits.iter().copied().collect();
         let judged: RefCell<BTreeMap<u64, Option<BTreeSet<usize>>>> = RefCell::default();
@@ -1104,34 +1114,36 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
         }
         let judged = judged.into_inner();
         for (line, f) in &e.hits {
-            let t = tally.entry(*f).or_default();
+            let t = tally.entry((*f, path.clone())).or_default();
             match judged.get(line) {
                 Some(Some(found)) => {
                     if !found.is_empty() {
                         t.matches += 1;
                     }
+                    let fk = key("transcripts", &signature(f, path));
                     for i in found {
                         let p = per.entry(*i).or_default();
                         p.hits += 1;
                         p.records.insert(path.clone());
-                        *p.forms.entry(*f).or_default() += 1;
+                        *p.findings.entry(fk.clone()).or_default() += 1;
                     }
                 }
                 _ => t.lost += 1,
             }
         }
     }
-    let findings: Vec<Value> = FORMS
-        .iter()
-        .filter_map(|f| {
-            let t = tally.get(f)?;
-            Some(
-                json!({"finding": key("transcripts", &format!("secret {f}")), "form": f,
-                "hits": t.hits, "records": t.records.len(), "hits_lost": t.lost,
-                "matches": t.matches}),
-            )
-        })
-        .collect();
+    let mut findings = vec![];
+    for f in FORMS {
+        for (path, _) in &records {
+            let Some(t) = tally.get(&(f, path.clone())) else {
+                continue;
+            };
+            findings.push(json!({
+                "finding": key("transcripts", &signature(f, path)), "form": f,
+                "hits": t.hits, "records": 1, "hits_lost": t.lost, "matches": t.matches,
+            }));
+        }
+    }
     let mut answer = json!({"findings": findings, "credentials_read": creds.read,
         "credentials_unreadable": creds.unreadable, "matched_credentials": per.len()});
     if per.is_empty() {
@@ -1145,7 +1157,7 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
                 Matched {
                     hits: n,
                     records: recs,
-                    forms,
+                    findings,
                 },
             )| {
                 let label = &creds.values[*i].label;
@@ -1153,9 +1165,9 @@ pub fn triage(s: &mut impl System, dir: &Path, credentials_dir: &Path) -> (Value
                     "credential match {label}: rotation owed ({n} hits in {} records)",
                     recs.len()
                 );
-                let of: Vec<String> = forms
+                let of: Vec<String> = findings
                     .iter()
-                    .map(|(f, k)| format!("{} ({k})", key("transcripts", &format!("secret {f}"))))
+                    .map(|(fk, k)| format!("{fk} ({k})"))
                     .collect();
                 let evidence = format!(
                     "{n} hits in {} records, of the findings {}",
