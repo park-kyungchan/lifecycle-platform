@@ -1390,7 +1390,11 @@ fn action_list_answers_one_line_each_unless_asked_for_more() {
         "unknown_action",
     );
     refused(
-        &sub(&store, &["action", "list", "create_note"], br#"{"domain":"demo"}"#),
+        &sub(
+            &store,
+            &["action", "list", "create_note"],
+            br#"{"domain":"demo"}"#,
+        ),
         "invalid_request",
     );
 }
@@ -1498,6 +1502,9 @@ fn action_list_with_name_does_not_wait_on_open_pipe() {
     if is_root() {
         let (code, out) = run_with_open_pipe(&store, &["action", "list", "create_note"]);
         assert_eq!(code, 0, "{out}");
-        assert_eq!(out["result"]["actions"][0]["parameters"][0]["name"], "label");
+        assert_eq!(
+            out["result"]["actions"][0]["parameters"][0]["name"],
+            "label"
+        );
     }
 }
