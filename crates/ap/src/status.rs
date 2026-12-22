@@ -2,6 +2,7 @@
 //! intent or unit in full; and what a word of the life cycle means (README "The status",
 //! `specs/ap/status.md`). It writes nothing.
 pub(crate) mod quota;
+mod usage;
 
 use crate::host::{Failure, Host, System, error};
 use crate::store::{self, Found, Seen, at};
@@ -2554,8 +2555,8 @@ pub fn exit_code(waiting: bool, f: &Failure) -> u8 {
 }
 
 pub fn cli(argv: &[OsString]) -> ExitCode {
-    if argv == ["--quota"] {
-        return quota::cli();
+    if argv == ["--quota"] || argv == ["--quota", "--text"] {
+        return quota::cli(argv.len() == 2);
     }
     let parsed = parse(argv);
     let configured = parsed.and_then(|a| {

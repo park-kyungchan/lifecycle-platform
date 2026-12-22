@@ -1232,7 +1232,7 @@ fn start_admission(
     let store = r.get("store").and_then(Value::as_str);
     let snapshot = crate::status::quota::report_with_store(s, &policy, store);
     let healthy = pairs.iter().any(|(rt, acct)| {
-        crate::status::quota::route_measured_healthy(&cfg, &snapshot, rt, model, acct)
+        crate::status::quota::review_account_ready(&policy, &cfg, &snapshot, rt, model, acct)
     });
     if !healthy {
         return Err(fail(
