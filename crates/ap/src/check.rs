@@ -39,6 +39,8 @@ const PROBE: &str = r#"w=$(timeout 10 /mnt/c/Windows/System32/WindowsPowerShell/
 pub(crate) const TAILSCALE_ENV: [&str; 4] = ["PATH", "HOME", "USER", "LOGNAME"];
 const DEFAULT_TIMEOUT: u64 = 2_700;
 const MAX_TIMEOUT: u64 = 14_400;
+/// How long a call that waits for the PC pauses between two looks at it (R4).
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// How long after the deadline this host waits for the PC's own end before it cuts the connection.
 const GRACE: Duration = Duration::from_secs(30);
 const DEFAULT_LOCK: &str = "/var/lib/agent-platform/build.lock";
@@ -679,6 +681,8 @@ pub struct Call {
     pub reason: Option<String>,
     /// Fail immediately with exit 75 (`EX_TEMPFAIL`, `reason: "lock_busy"`) if `build.lock` is busy.
     pub no_wait: bool,
+    /// `--here`: run on this host at once, without asking a worker (R1).
+    pub here: bool,
 }
 /// Scope label stored in `checks.jsonl` and read by both `ci/flake-ledger.py` and `--verify-ready`.
 pub(crate) fn command_scope(command: &[String]) -> &'static str {
@@ -718,7 +722,7 @@ pub(crate) fn whole(command: &[String]) -> bool {
 fn invalid_input(field: &str) -> Failure {
     fail("invalid_input", field, Value::Null)
 }
-/// `<dir> [--timeout <seconds>] [--reason <text>] [-- <command> [<arg>...]]` (R1).
+/// `<dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [-- <command> [<arg>...]]` (R1).
 pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
     let usage = || fail("usage", "args", Value::Null);
     let (first, mut rest) = argv.split_first().ok_or_else(usage)?;
@@ -741,7 +745,7 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
         rest = more;
     }
     let mut reason = None;
-    let mut no_wait = false;
+    let (mut no_wait, mut here) = (false, false);
     while let Some(opt) = rest.first() {
         if opt == "--reason" {
             // At most once: a second `--reason` is refused by its field, with or without a value.
@@ -758,6 +762,13 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
             rest = more;
         } else if opt == "--no-wait" {
             no_wait = true;
+            rest = &rest[1..];
+        } else if opt == "--here" {
+            // A stage asks its door (R20): the option is no way round it.
+            if std::env::var_os("AP_DOOR").is_some_and(|v| !v.is_empty()) {
+                return Err(invalid_input("here"));
+            }
+            here = true;
             rest = &rest[1..];
         } else {
             break;
@@ -789,6 +800,7 @@ pub fn arguments(argv: &[OsString]) -> Result<Call, Failure> {
         command,
         reason,
         no_wait,
+        here,
     })
 }
 
@@ -982,10 +994,28 @@ pub(crate) fn code(status: ExitStatus) -> i32 {
 }
 /// Waits for `child` until `deadline`; at it, kills the child's process group and returns None.
 fn wait_until(ctx: &Ctx, child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+    wait_unless(ctx, child, deadline, &|| false)
+}
+/// `wait_until`, that also ends the child when `stop`, asked once a second, holds.
+fn wait_unless(
+    ctx: &Ctx,
+    child: &mut Child,
+    deadline: Instant,
+    stop: &dyn Fn() -> bool,
+) -> Option<ExitStatus> {
+    let mut asked = Instant::now();
+    let mut goes_on = || {
+        let now = Instant::now();
+        let due = now.duration_since(asked) >= Duration::from_secs(1);
+        if due {
+            asked = now;
+        }
+        now < deadline && !(due && stop())
+    };
     let ended = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if goes_on() => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 ctx.kill_group(child.id());
                 let _ = child.kill();
@@ -1486,57 +1516,190 @@ pub fn place_hosts(s: &mut impl System, hosts: &Hosts, p: &Placement<'_>) -> Pla
 
 /// Same as `place_hosts`, also emitting one-line diagnostic notes (e.g. cloud engine sync refusal
 /// reasons) through `note` so callers can surface them on standard error.
+///
+/// A PC that answers and cannot take the call yet (`pc_engine_differs` while a delivery runs,
+/// `pc_memory_low`) is looked at again until `hosts.pc.slot_wait_seconds`, or half of what is left
+/// of the timeout, has passed; then the cloud host is asked, and only then is it this host (R4).
 pub fn place_hosts_noted(
     s: &mut impl System,
     hosts: &Hosts,
     p: &Placement<'_>,
     note: &mut dyn FnMut(&str),
 ) -> Place {
+    let begun = s.now();
+    let bound = Duration::from_secs(hosts.pc.slot_wait_seconds)
+        .min(p.deadline.saturating_duration_since(begun) / 2);
+    let mut said = false;
+    loop {
+        let (place, may_change) = place_pc(s, hosts, p, note);
+        let Place::Here(reason, probe) = place else {
+            return place;
+        };
+        let left = (begun + bound).saturating_duration_since(s.now());
+        if may_change && !left.is_zero() {
+            if !said {
+                let secs = bound.as_secs();
+                note(&format!(
+                    "check: waiting up to {secs}s for the pc ({reason})"
+                ));
+                said = true;
+            }
+            s.pause(LOOK_AGAIN.min(left));
+            continue;
+        }
+        if reason == "pc_held" {
+            return Place::Here(reason, probe);
+        }
+        return place_after_pc(s, hosts, p, (reason, probe), note);
+    }
+}
+
+/// The cloud host for a call the PC did not take, for the reason and with the readings given (R4).
+/// When the cloud host does not take it either, a PC that answered stays the reason of the row, with its
+/// readings, and the cloud host's own reason is said.
+fn place_after_pc(
+    s: &mut impl System,
+    hosts: &Hosts,
+    p: &Placement<'_>,
+    (pc_reason, probe): (&'static str, Option<Probe>),
+    note: &mut dyn FnMut(&str),
+) -> Place {
+    let Some(cloud) = &hosts.cloud else {
+        return Place::Here(pc_reason, probe);
+    };
+    let env = s.environment();
+    match place_cloud(s, &env, cloud, p, pc_reason, note) {
+        Place::Here(why, _) if pc_reason != "pc_unreachable" => {
+            if why != pc_reason {
+                note(&format!("check: cloud not used ({why})"));
+            }
+            Place::Here(pc_reason, probe)
+        }
+        place => place,
+    }
+}
+
+/// Why `sync_engine` left a host at another engine (R19).
+enum Unsynced {
+    /// Another caller holds the deliver lock: a delivery runs, and it pushes too.
+    Busy,
+    /// The host stopped answering, at the push or at the probe after it.
+    Unreachable(&'static str),
+    Refused(String),
+}
+/// Brings the engine of a worker to this host's (R19): under the deliver lock (not waited for), the
+/// reviewed-attempt gated push of `specs/ap/deliver.md` R62, R63 and R69 once, under the timer's limits
+/// (R41, no Lead `by`), then one probe, whose answer names the worktree's engine.
+fn sync_engine(
+    s: &mut impl System,
+    env: &[(String, String)],
+    p: &Placement<'_>,
+    label: &str,
+    remote: &Pc,
+    bin: &str,
+) -> Result<Answer, Unsynced> {
+    let Some(deliver_lock) = crate::deliver::take_deliver_lock(env) else {
+        return Err(Unsynced::Busy);
+    };
+    let target = crate::deliver::RemoteTarget {
+        host: label.to_owned(),
+        ssh: remote.ssh.clone(),
+        bin: bin.to_owned(),
+    };
+    let pushed = crate::deliver::push_remote_engine(
+        s,
+        &crate::deliver::RemotePush {
+            target: &target,
+            label,
+            store_req: p.store_req,
+            env,
+            scratch: p.scratch,
+            by: &json!("timer:ap-check"),
+            reason: &Value::Null,
+            default_repo: p.repository,
+            enforce_timer_limits: true,
+            expected_pin: p.pin,
+            close_dead_first: true,
+        },
+    );
+    drop(deliver_lock);
+    match pushed["result"].as_str() {
+        Some("installed" | "same") => {}
+        Some("unreachable") => return Err(Unsynced::Unreachable("push")),
+        other => {
+            let res = other.unwrap_or("unknown");
+            return Err(Unsynced::Refused(match pushed["code"].as_str() {
+                Some(c) if !c.is_empty() && c != res => format!("{res}: {c}"),
+                _ => res.to_owned(),
+            }));
+        }
+    }
+    let Some(answer) = probe_sys(s, env, remote, p.key, 30_000, p.scratch) else {
+        return Err(Unsynced::Unreachable("reprobe"));
+    };
+    if engine_differs(p.pin, answer.engine.as_deref()) {
+        let expected = p.pin.unwrap_or("none");
+        let got = answer.engine.as_deref().unwrap_or("none");
+        return Err(Unsynced::Refused(format!(
+            "reprobe_mismatch: expected {expected}, got {got}"
+        )));
+    }
+    Ok(answer)
+}
+
+/// One look at the PC (R4, R19): where it places the call, and, when that is not the PC, whether another
+/// look may answer differently.
+fn place_pc(
+    s: &mut impl System,
+    hosts: &Hosts,
+    p: &Placement<'_>,
+    note: &mut dyn FnMut(&str),
+) -> (Place, bool) {
     // Active holds on host `pc` block placement before ping/probe and never wake `hosts.cloud`
     // (Apollo suppression window constraint; `sql_check_host` in `ontology/work.schema.json`).
     // Unreadable/missing store function continues cleanly (same convention as `budget_floor_hold`).
     if crate::store::host_active_holds(s, p.store_req["store"].as_str(), "pc").is_ok_and(|n| n > 0)
     {
-        return Place::Here("pc_held", None);
+        return (Place::Here("pc_held", None), false);
     }
     let env = s.environment();
-    let pc_place = if !ping_sys(s, &env, hosts.pc.host(), 12_000, p.scratch) {
-        Place::Here("pc_unreachable", None)
-    } else {
-        match probe_sys(s, &env, &hosts.pc, p.key, 30_000, p.scratch) {
-            None => Place::Here("pc_unreachable", None),
-            Some(Answer {
-                probe,
-                engine,
-                head,
-            }) => {
-                // The engine before the load and the memory (R19).
-                if engine_differs(p.pin, engine.as_deref()) {
-                    Place::Here("pc_engine_differs", Some(probe))
-                } else {
-                    match placement(&hosts.pc, &probe) {
-                        Some(reason) => Place::Here(reason, Some(probe)),
-                        None => {
-                            let dir = env_val(&env, "AP_ORCHESTRATE_DIR")
-                                .unwrap_or(crate::orchestrate::DEFAULT_STATE_DIR);
-                            record_host_switch_pc_recovery(Path::new(dir));
-                            Place::Pc { probe, head }
-                        }
-                    }
-                }
+    let unreachable = (Place::Here("pc_unreachable", None), false);
+    if !ping_sys(s, &env, hosts.pc.host(), 12_000, p.scratch) {
+        return unreachable;
+    }
+    let Some(mut answer) = probe_sys(s, &env, &hosts.pc, p.key, 30_000, p.scratch) else {
+        return unreachable;
+    };
+    // The engine before the load and the memory (R19).
+    if engine_differs(p.pin, answer.engine.as_deref()) {
+        // Delivery pushes to a checks account alone (`specs/ap/deliver.md` R60).
+        let synced = if crate::deliver::valid_pc_ssh(&hosts.pc.ssh) {
+            let bin = crate::watch::drift::DEFAULT_PC_ONT;
+            sync_engine(s, &env, p, "pc", &hosts.pc, bin)
+        } else {
+            Err(Unsynced::Refused("not_a_checks_account".to_owned()))
+        };
+        let differs = Place::Here("pc_engine_differs", Some(answer.probe.clone()));
+        match synced {
+            Ok(renewed) => answer = renewed,
+            Err(Unsynced::Busy) => return (differs, true),
+            Err(Unsynced::Unreachable(_)) => return unreachable,
+            Err(Unsynced::Refused(why)) => {
+                note(&format!("check: pc engine sync refused ({why})"));
+                return (differs, false);
             }
         }
-    };
-    let Place::Here(pc_reason, None) = pc_place else {
-        return pc_place;
-    };
-    if pc_reason != "pc_unreachable" {
-        return pc_place;
     }
-    let Some(cloud) = &hosts.cloud else {
-        return pc_place;
-    };
-    place_cloud(s, &env, cloud, p, pc_reason, note)
+    let Answer { probe, head, .. } = answer;
+    match placement(&hosts.pc, &probe) {
+        Some(reason) => (Place::Here(reason, Some(probe)), true),
+        None => {
+            let dir = env_val(&env, "AP_ORCHESTRATE_DIR")
+                .unwrap_or(crate::orchestrate::DEFAULT_STATE_DIR);
+            record_host_switch_pc_recovery(Path::new(dir));
+            (Place::Pc { probe, head }, false)
+        }
+    }
 }
 
 fn env_val<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -2658,66 +2821,38 @@ fn place_cloud<S: System>(
         }
         s.pause(step);
     };
-    // The engine before the load and the memory (R19): on mismatch, take the deliver lock
-    // (non-blocking; busy -> `cloud_engine_differs`) and run the reviewed-attempt gated push
-    // once for host `cloud` under timer limits (no Lead `by`, `specs/ap/deliver.md` R41, R62,
-    // R63, R69), then re-probe once.
-    if engine_differs(p.pin, ans.engine.as_deref()) {
-        let Some(_deliver_lock) = crate::deliver::take_deliver_lock(env) else {
-            note("check: cloud engine sync refused (deliver_lock_busy)");
-            return Place::Here("cloud_engine_differs", Some(ans.probe));
-        };
-        let target = crate::deliver::RemoteTarget {
-            host: "cloud".to_owned(),
-            ssh: cloud.ssh.clone(),
-            bin: DEFAULT_CLOUD_ONT.to_owned(),
-        };
-        let by = json!("timer:ap-check");
-        let reason = Value::Null;
-        let pushed = crate::deliver::push_remote_engine(
-            s,
-            &crate::deliver::RemotePush {
-                target: &target,
-                label: "cloud",
-                store_req: p.store_req,
-                env,
-                scratch: p.scratch,
-                by: &by,
-                reason: &reason,
-                default_repo: p.repository,
-                enforce_timer_limits: true,
-                expected_pin: p.pin,
-                close_dead_first: true,
-            },
-        );
-        drop(_deliver_lock);
-        match pushed["result"].as_str() {
-            Some("installed" | "same") => {}
-            Some("unreachable") => {
-                return note_cloud_unreachable(note, wake_start, s.now(), "push");
+    // The engine before the load and the memory (R19). While a delivery runs, which pushes to a cloud host
+    // that is up, the host is looked at again until the end of the wait.
+    let mut said = false;
+    while engine_differs(p.pin, ans.engine.as_deref()) {
+        let why = match sync_engine(s, env, p, "cloud", &cloud_pc, DEFAULT_CLOUD_ONT) {
+            Ok(renewed) => {
+                ans = renewed;
+                break;
             }
-            other => {
-                let res = other.unwrap_or("unknown");
-                let detail = match pushed["code"].as_str() {
-                    Some(c) if !c.is_empty() && c != res => format!("{res}: {c}"),
-                    _ => res.to_owned(),
-                };
-                note(&format!("check: cloud engine sync refused ({detail})"));
-                return Place::Here("cloud_engine_differs", Some(ans.probe));
+            Err(Unsynced::Unreachable(stage)) => {
+                return note_cloud_unreachable(note, wake_start, s.now(), stage);
             }
-        }
-        let Some(reprobe) = probe_sys(s, env, &cloud_pc, p.key, 30_000, p.scratch) else {
-            return note_cloud_unreachable(note, wake_start, s.now(), "reprobe");
+            Err(Unsynced::Busy) if s.now() < wait_end => {
+                let left = wait_end.saturating_duration_since(s.now());
+                if !said {
+                    let secs = left.as_secs();
+                    note(&format!(
+                        "check: waiting up to {secs}s for the cloud (cloud_engine_differs)"
+                    ));
+                    said = true;
+                }
+                s.pause(LOOK_AGAIN.min(left));
+                if let Some(again) = probe_sys(s, env, &cloud_pc, p.key, 30_000, p.scratch) {
+                    ans = again;
+                }
+                continue;
+            }
+            Err(Unsynced::Busy) => "deliver_lock_busy".to_owned(),
+            Err(Unsynced::Refused(why)) => why,
         };
-        if engine_differs(p.pin, reprobe.engine.as_deref()) {
-            let expected = p.pin.unwrap_or("none");
-            let got = reprobe.engine.as_deref().unwrap_or("none");
-            note(&format!(
-                "check: cloud engine sync refused (reprobe_mismatch: expected {expected}, got {got})"
-            ));
-            return Place::Here("cloud_engine_differs", Some(reprobe.probe));
-        }
-        ans = reprobe;
+        note(&format!("check: cloud engine sync refused ({why})"));
+        return Place::Here("cloud_engine_differs", Some(ans.probe));
     }
     if ans.probe.load_value() >= cloud.busy_load * ans.probe.cpus as f64 {
         Place::Here("cloud_busy", Some(ans.probe))
@@ -2826,7 +2961,7 @@ fn holds_engine_script(tree: &Path) -> bool {
 fn engine_of_tree(
     shape: &dyn Fn(&mut Command),
     temp: Option<&Stage>,
-    deadline: Instant,
+    (deadline, stop): (Instant, &dyn Fn() -> bool),
     command: &mut Command,
 ) -> Result<(), (i32, bool)> {
     let out_file = temp.map(|t| t.0.join("engine-out"));
@@ -2842,7 +2977,7 @@ fn engine_of_tree(
         say("check: the command could not be started");
         return Err((127, false));
     };
-    let status = wait_until(&Ctx::own(), &mut child, deadline).ok_or((124, true))?;
+    let status = wait_unless(&Ctx::own(), &mut child, deadline, stop).ok_or((124, true))?;
     if !status.success() {
         return Err((code(status), true));
     }
@@ -2870,11 +3005,11 @@ fn try_lock_no_wait(lock: &str) -> Result<(File, Duration), Ran> {
         }
     };
     match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {
+        Ok(()) if !delivery_wants(lock) => {
             let _ = rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty());
             Ok((file, Duration::ZERO))
         }
-        Err(rustix::io::Errno::WOULDBLOCK) => {
+        Ok(()) | Err(rustix::io::Errno::WOULDBLOCK) => {
             say("check: build.lock busy (--no-wait)");
             Err(Ran {
                 exit: 75,
@@ -2896,6 +3031,17 @@ fn try_lock_no_wait(lock: &str) -> Result<(File, Duration), Ran> {
         }
     }
 }
+
+/// Whether a delivery wants the build lock (R5): from before it asks for the lock until it ends, it holds
+/// a record lock (`fcntl`) on the lock's file (`specs/ap/deliver.md` R26), which no `flock` meets.
+fn delivery_wants(lock: &str) -> bool {
+    use rustix::process::{Flock, FlockType, fcntl_getlk};
+    File::open(lock).is_ok_and(|file| {
+        fcntl_getlk(&file, &Flock::from(FlockType::WriteLock)).is_ok_and(|held| held.is_some())
+    })
+}
+/// The `reason_override` of a run that ended for a delivery: `here` starts the command again.
+const GAVE_WAY: &str = "gave_way";
 
 /// The command in the worktree on this host (R5), bounded by the deadline (R10). With `collect` its
 /// output is relayed as it comes, and the names of its failed tests are read from it (R15); a
@@ -2947,20 +3093,65 @@ fn here(call: &Call, tree: &Tree, deadline: Instant, collect: bool) -> Ran {
             }
         }
     }
+    // The lowest CPU priority, for this process and the command it starts (R5).
+    let _ = rustix::process::nice(19);
     let lock = variable("HOST_CARGO_LOCK", DEFAULT_LOCK);
+    // A delivery goes first: the command waits while one wants the build lock, and one that comes while
+    // the command holds the lock ends it, and the command starts again (R5).
+    let mut said = false;
+    loop {
+        while !call.no_wait && delivery_wants(&lock) {
+            if Instant::now() >= deadline {
+                return not_started(124);
+            }
+            if !said {
+                say("check: waiting: a delivery wants this host's build lock");
+                said = true;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let ran = here_once(call, tree, &lock, deadline, collect);
+        if ran.reason_override != Some(GAVE_WAY) {
+            return ran;
+        }
+        if ran.started {
+            say(
+                "check: stopped: a delivery wants this host's build lock; the command starts again after it",
+            );
+            said = true;
+        }
+    }
+}
+
+/// One start of the command of `here`, under the build lock `lock`.
+fn here_once(call: &Call, tree: &Tree, lock: &str, deadline: Instant, collect: bool) -> Ran {
+    let not_started = |exit| Ran {
+        exit,
+        started: false,
+        lock_wait: None,
+        failed: None,
+        reason_override: None,
+    };
+    let gave_way = |started| Ran {
+        started,
+        reason_override: Some(GAVE_WAY),
+        ..not_started(124)
+    };
+    let argv = &call.command;
     // `./check` takes the lock internally unless `CHECK_LOCKED=1`; with `--no-wait`, acquire the
     // nonblocking lock here, hold it across `./check`, and pass `CHECK_LOCKED=1` (zero TOCTOU).
-    let wrapped = (argv[0] != "./check" || call.no_wait) && Path::new(&lock).exists();
+    let wrapped = (argv[0] != "./check" || call.no_wait) && Path::new(lock).exists();
     // A wrapped command's lock is taken in this process, bounded by the deadline, and its wait measured (R5).
     let mut held = None;
     if wrapped {
         if call.no_wait {
-            match try_lock_no_wait(&lock) {
+            match try_lock_no_wait(lock) {
                 Ok(taken) => held = Some(taken),
                 Err(ran) => return ran,
             }
         } else {
-            match take_lock(&lock, deadline) {
+            match take_lock(lock, deadline) {
+                Ok(Some(_)) if delivery_wants(lock) => return gave_way(false),
                 Ok(Some(taken)) => held = Some(taken),
                 Ok(None) => return not_started(124),
                 Err(_) => {
@@ -3021,14 +3212,32 @@ fn here(call: &Call, tree: &Tree, deadline: Instant, collect: bool) -> Ran {
             .process_group(0);
     };
     let own_wait = held.as_ref().map(|(_, waited)| seconds_of(*waited));
+    // A command that holds the lock, by this process or by its own (`./check`), ends for a delivery (R5).
+    let stopped = std::cell::Cell::new(false);
+    let stop = || {
+        let holds = own_wait.is_some() || wait_file.as_deref().and_then(written_wait).is_some();
+        stopped.set(holds && delivery_wants(lock));
+        stopped.get()
+    };
+    // What the command left behind may hold the descriptor: the lock itself is given up.
+    let give_up = |held: Option<(File, Duration)>| {
+        if let Some((file, _)) = held {
+            let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
+        }
+    };
     let mut command = Command::new(path);
     shape(&mut command);
     // A cargo command of a tree that holds engine/ and ci/engine.sh runs with the engine of its tree (R36).
     if program == "cargo"
         && holds_engine_script(Path::new(&tree.dir))
         && !std::env::var_os("ONT_BIN").is_some_and(|v| !v.is_empty())
-        && let Err((exit, started)) = engine_of_tree(&shape, temp.as_ref(), deadline, &mut command)
+        && let Err((exit, started)) =
+            engine_of_tree(&shape, temp.as_ref(), (deadline, &stop), &mut command)
     {
+        if stopped.get() {
+            give_up(held);
+            return gave_way(true);
+        }
         drop(held);
         return Ran {
             exit,
@@ -3089,12 +3298,18 @@ fn here(call: &Call, tree: &Tree, deadline: Instant, collect: bool) -> Ran {
         .flatten()
         .collect(),
     };
-    let exit = wait_until(&Ctx::own(), &mut child, deadline).map_or(124, code);
+    let exit = wait_unless(&Ctx::own(), &mut child, deadline, &stop).map_or(124, code);
+    if stopped.get() {
+        give_up(held.take());
+    }
     // The copies end with the pipes; a pipe a left-over process of the command holds open is not
     // waited for beyond this bound, and its names are then unread.
     let bound = Instant::now() + READ_BOUND;
     for end in ends {
         let _ = end.recv_timeout(bound.saturating_duration_since(Instant::now()));
+    }
+    if stopped.get() {
+        return gave_way(true);
     }
     let lock_wait = own_wait.or_else(|| wait_file.as_deref().and_then(written_wait));
     drop(held);
@@ -3748,6 +3963,34 @@ fn on_pc(
         }
     }
 }
+/// Places the call (R4) and, when the PC takes it, runs it there; the run's end is None anywhere else. A
+/// call that no slot of the PC came free for (R9) goes to the cloud host when that takes it; else it stays
+/// the PC's, with that end.
+fn place_and_run(
+    ctx: &Ctx,
+    hosts: &Hosts,
+    p: &Placement<'_>,
+    call: &Call,
+    tree: &Tree,
+) -> (Place, Option<Result<OnPc, PcErr>>) {
+    let mut sys = CtxSystem { ctx };
+    let mut note = |line: &str| ctx.say(line);
+    let placed = place_hosts_noted(&mut sys, hosts, p, &mut note);
+    let Place::Pc { probe, head } = &placed else {
+        return (placed, None);
+    };
+    ctx.say(&on_host_line("pc", probe));
+    let head = head.as_deref();
+    let ran = on_pc(ctx, &hosts.pc, call, tree, p.key, head, p.deadline);
+    if matches!(ran, Err(PcErr::QueueTimeout)) {
+        let full = ("pc_queue_timeout", Some(probe.clone()));
+        let next = place_after_pc(&mut sys, hosts, p, full, &mut note);
+        if matches!(next, Place::Cloud { .. }) {
+            return (next, None);
+        }
+    }
+    (placed, Some(ran))
+}
 /// What the PC's standard output named skipped (`specs/ap/check.md` R27): no `check: skipped ` line,
 /// the ids of the last such line, or a last such line that could not be read.
 #[derive(Debug, PartialEq)]
@@ -4287,33 +4530,19 @@ pub(crate) fn for_door(
         None => json!({}),
     };
     let scratch = ctx.temp_dir();
-    let mut sys = CtxSystem { ctx };
-    let placed = place_hosts_noted(
-        &mut sys,
-        &configured,
-        &Placement {
-            key: &key,
-            pin: pin.as_deref(),
-            repository: &tree.repository,
-            store_req: &store_req,
-            deadline,
-            scratch: &scratch,
-        },
-        &mut |line| ctx.say(line),
-    );
+    let placement = Placement {
+        key: &key,
+        pin: pin.as_deref(),
+        repository: &tree.repository,
+        store_req: &store_req,
+        deadline,
+        scratch: &scratch,
+    };
+    let (placed, ran) = place_and_run(ctx, &configured, &placement, call, &tree);
     match placed {
         Place::Here(reason, probe) => (Ended::Here(reason), probe),
-        Place::Pc { probe, head } => {
-            ctx.say(&on_host_line("pc", &probe));
-            let ended = match on_pc(
-                ctx,
-                &configured.pc,
-                call,
-                &tree,
-                &key,
-                head.as_deref(),
-                deadline,
-            ) {
+        Place::Pc { probe, .. } => {
+            let ended = match ran.unwrap_or(Err(PcErr::Lost)) {
                 Ok((exit, low, named, failed)) => {
                     if served() {
                         let seconds = (arrival.elapsed().as_millis() as f64) / 1000.0;
@@ -4818,56 +5047,42 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         )
     };
     let (probe, low, (host, reason, exit, lock_wait, failed)) = match &configured {
+        _ if call.here => (None, None, local("here_asked")),
         None => (None, None, local("no_pc_in_policy")),
         Some(configured) => {
             let pin = worktree_engine(&ctx, &tree.dir);
             let store_req = json!({});
             let scratch = ctx.temp_dir();
-            let mut sys = CtxSystem { ctx: &ctx };
-            match place_hosts_noted(
-                &mut sys,
-                configured,
-                &Placement {
-                    key: &key,
-                    pin: pin.as_deref(),
-                    repository: &tree.repository,
-                    store_req: &store_req,
-                    deadline,
-                    scratch: &scratch,
-                },
-                &mut |line| ctx.say(line),
-            ) {
+            let placement = Placement {
+                key: &key,
+                pin: pin.as_deref(),
+                repository: &tree.repository,
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            };
+            let (placed, ran) = place_and_run(&ctx, configured, &placement, &call, &tree);
+            match placed {
                 Place::Here(reason, probe) => (probe, None, local(reason)),
-                Place::Pc { probe, head } => {
-                    say(&on_host_line("pc", &probe));
-                    match on_pc(
-                        &ctx,
-                        &configured.pc,
-                        &call,
-                        &tree,
-                        &key,
-                        head.as_deref(),
-                        deadline,
-                    ) {
-                        Ok((exit, low, _, failed)) => {
-                            let reason = (exit == 124).then_some("pc_cmd_timeout");
-                            (Some(probe), low, ("pc", reason, exit, None, failed))
-                        }
-                        Err(PcErr::Lost) => (Some(probe), None, local("pc_lost")),
-                        Err(PcErr::QueueTimeout) => (Some(probe), None, local("pc_queue_timeout")),
-                        Err(PcErr::Dropped { exit, failed }) => {
-                            ctx.say(&format!(
-                                "check: pc: pc_ssh_dropped ({} failed tests seen)",
-                                failed.len()
-                            ));
-                            (
-                                Some(probe),
-                                None,
-                                ("pc", Some("pc_ssh_dropped"), exit, None, Some(failed)),
-                            )
-                        }
+                Place::Pc { probe, .. } => match ran.unwrap_or(Err(PcErr::Lost)) {
+                    Ok((exit, low, _, failed)) => {
+                        let reason = (exit == 124).then_some("pc_cmd_timeout");
+                        (Some(probe), low, ("pc", reason, exit, None, failed))
                     }
-                }
+                    Err(PcErr::Lost) => (Some(probe), None, local("pc_lost")),
+                    Err(PcErr::QueueTimeout) => (Some(probe), None, local("pc_queue_timeout")),
+                    Err(PcErr::Dropped { exit, failed }) => {
+                        ctx.say(&format!(
+                            "check: pc: pc_ssh_dropped ({} failed tests seen)",
+                            failed.len()
+                        ));
+                        (
+                            Some(probe),
+                            None,
+                            ("pc", Some("pc_ssh_dropped"), exit, None, Some(failed)),
+                        )
+                    }
+                },
                 Place::Cloud {
                     probe,
                     head,
@@ -4982,6 +5197,7 @@ fn under_door(
                     command: vec!["bash".into(), "-c".into(), row.how.clone()],
                     reason: None,
                     no_wait: call.no_wait,
+                    here: false,
                 };
                 let ran = here(&how, tree, deadline, false);
                 report(at, &row.call, &ran, seconds_of(begun.elapsed()), tree);
@@ -6225,6 +6441,165 @@ mod tests {
         let a = interned("budget_floor x 1".to_owned());
         let b = interned("budget_floor x 1".to_owned());
         assert!(std::ptr::eq(a, b));
+    }
+
+    /// The PC's answer to a probe: `mb` available, its account's engine at `engine`.
+    fn pc_probe(mb: u64, engine: &str) -> (i32, String) {
+        (0, format!("12 0.10 {} \nont 0.1.0 {engine}\n", mb * 1024))
+    }
+    const OLD: &str = "0000000000000000000000000000000000000001";
+    const NEW: &str = "1111111111111111111111111111111111111111";
+    /// The world of the waiting tests: the PC answers, the cloud host runs, the worktree names `NEW`.
+    fn answering_pc(replies: &[(i32, String)]) -> FakeCloudSys {
+        let mut sys = FakeCloudSys::new(NEW);
+        sys.pc_ping_ok = true;
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies.extend(replies.iter().cloned());
+        sys
+    }
+    /// The placement of a call with `timeout`, the lines it says and the seconds it waits.
+    fn placed_within(
+        sys: &mut FakeCloudSys,
+        slot_wait_seconds: u64,
+        timeout: u64,
+    ) -> (Place, Vec<String>, u64) {
+        let mut hosts = FakeCloudSys::hosts_with_cloud(240);
+        hosts.pc.slot_wait_seconds = slot_wait_seconds;
+        let (scratch, begun, mut said) = (std::env::temp_dir(), sys.now(), vec![]);
+        let place = place_hosts_noted(
+            sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(NEW),
+                repository: "park-kyungchan/lifecycle-platform",
+                store_req: &json!({}),
+                deadline: begun + Duration::from_secs(timeout),
+                scratch: &scratch,
+            },
+            &mut |line| said.push(line.to_owned()),
+        );
+        (place, said, (sys.now() - begun).as_secs())
+    }
+    fn deliver_lock_held(sys: &FakeCloudSys) -> File {
+        let lock = File::create(sys.root.join("ap-deliver.lock")).unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        lock
+    }
+    fn on_cloud_for(place: &Place) -> Option<&'static str> {
+        match place {
+            Place::Cloud { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
+    // spec: specs/ap/check.md#R19
+    // spec: specs/ap/check.md#R44
+    #[test]
+    fn a_pc_at_the_old_engine_is_waited_for_while_a_delivery_runs() {
+        let mut sys = answering_pc(&[pc_probe(8192, OLD), pc_probe(8192, NEW)]);
+        let _delivery = deliver_lock_held(&sys);
+        let (place, said, waited) = placed_within(&mut sys, 180, 2700);
+        assert!(matches!(place, Place::Pc { .. }), "{place:?}");
+        assert_eq!(
+            said,
+            ["check: waiting up to 180s for the pc (pc_engine_differs)"]
+        );
+        assert_eq!(waited, 5);
+        // The delivery pushes; this call does not, and wakes nothing.
+        assert!(sys.start_install_hosts.is_empty());
+        assert!(sys.calls.iter().all(|(p, _)| p != "gcloud"));
+    }
+
+    // spec: specs/ap/check.md#R19
+    // spec: specs/ap/deliver.md#R62
+    #[test]
+    fn a_pc_that_comes_back_at_the_old_engine_gets_the_new_one_before_the_call() {
+        let mut sys = answering_pc(&[
+            pc_probe(8192, OLD),
+            (
+                0,
+                format!("SHA256 {}\nVERSION ont 0.1.0 {OLD}\n", "a".repeat(64)),
+            ),
+            (0, "RESULT installed ok -\n".into()),
+            pc_probe(8192, NEW),
+        ]);
+        let (place, said, waited) = placed_within(&mut sys, 180, 2700);
+        assert!(matches!(place, Place::Pc { .. }), "{place:?}");
+        assert_eq!((said, waited), (vec![], 0));
+        assert_eq!(sys.start_install_hosts, ["pc"]);
+        assert_eq!(sys.close_install_outcomes, ["installed"]);
+    }
+
+    // spec: specs/ap/check.md#R44
+    #[test]
+    fn a_wait_for_the_pc_ends_at_its_bound_on_the_cloud_host() {
+        // Looks at 0, 5 and 10 seconds, then the cloud host, with the PC's reason.
+        let old = pc_probe(8192, OLD);
+        let mut sys = answering_pc(&[old.clone(), old.clone(), old.clone(), pc_probe(8192, NEW)]);
+        let _delivery = deliver_lock_held(&sys);
+        let (place, said, waited) = placed_within(&mut sys, 10, 2700);
+        assert_eq!(on_cloud_for(&place), Some("pc_engine_differs"), "{place:?}");
+        assert_eq!((said.len(), waited), (1, 10), "{said:?}");
+        // At most half of what is left of the timeout; too little is left to wake a cloud host.
+        let mut sys = answering_pc(&[old.clone(), old.clone(), old]);
+        let _delivery = deliver_lock_held(&sys);
+        let (place, said, waited) = placed_within(&mut sys, 180, 8);
+        assert!(
+            matches!(place, Place::Here("pc_engine_differs", Some(_))),
+            "{place:?}"
+        );
+        assert_eq!(
+            (said[0].as_str(), waited),
+            ("check: waiting up to 4s for the pc (pc_engine_differs)", 4)
+        );
+    }
+
+    // spec: specs/ap/check.md#R44
+    #[test]
+    fn a_pc_short_of_memory_is_waited_for_and_then_the_cloud_host_takes_the_call() {
+        let low = pc_probe(100, NEW);
+        let mut sys = answering_pc(&[low.clone(), pc_probe(8192, NEW)]);
+        let (place, said, waited) = placed_within(&mut sys, 180, 2700);
+        assert!(matches!(place, Place::Pc { .. }), "{place:?}");
+        assert_eq!(
+            (said[0].as_str(), waited),
+            ("check: waiting up to 180s for the pc (pc_memory_low)", 5)
+        );
+        let mut sys = answering_pc(&[low.clone(), low.clone(), pc_probe(8192, NEW)]);
+        let (place, _, _) = placed_within(&mut sys, 5, 2700);
+        assert_eq!(on_cloud_for(&place), Some("pc_memory_low"), "{place:?}");
+        // Neither takes it: this host, with the PC's reason and readings, and the cloud's reason said.
+        let mut sys = answering_pc(&[low]);
+        sys.gcloud_describe = Err(());
+        let (place, said, _) = placed_within(&mut sys, 0, 2700);
+        assert!(
+            matches!(&place, Place::Here("pc_memory_low", Some(p)) if p.available_mb() == 100),
+            "{place:?}"
+        );
+        assert_eq!(said, ["check: cloud not used (cloud_start_failed)"]);
+    }
+
+    // spec: specs/ap/check.md#R19
+    #[test]
+    fn a_refused_push_to_the_pc_is_said_and_not_waited_for() {
+        let mut sys = answering_pc(&[
+            pc_probe(8192, OLD),
+            (
+                0,
+                format!("SHA256 {}\nVERSION ont 0.1.0 {OLD}\n", "a".repeat(64)),
+            ),
+            pc_probe(8192, NEW),
+        ]);
+        sys.accepted_review = false;
+        let (place, said, waited) = placed_within(&mut sys, 180, 2700);
+        assert_eq!(on_cloud_for(&place), Some("pc_engine_differs"), "{place:?}");
+        assert_eq!(
+            said,
+            ["check: pc engine sync refused (not_accepted: no_local_installed_attempt)"]
+        );
+        assert_eq!(waited, 0);
+        assert!(sys.start_install_hosts.is_empty());
     }
 
     // spec: specs/ap/check.md#R4
@@ -7638,8 +8013,20 @@ mod tests {
         ));
         assert_eq!(
             notes,
-            vec!["check: cloud engine sync refused (deliver_lock_busy)"]
+            [
+                "check: waiting up to 60s for the cloud (cloud_engine_differs)",
+                "check: cloud engine sync refused (deliver_lock_busy)"
+            ]
         );
+        // The delivery that holds the lock renews the cloud host while the call waits.
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
+        sys.ssh_replies
+            .extend([pc_probe(8192, old_pin), pc_probe(8192, new_pin)]);
+        let _held = crate::deliver::take_deliver_lock(&sys.env).expect("lock held");
+        let (place, said, waited) = placed_within(&mut sys, 180, 2700);
+        assert_eq!(on_cloud_for(&place), Some("pc_unreachable"), "{place:?}");
+        assert_eq!((said.len(), waited), (1, 5), "{said:?}");
 
         // 3. Push installed, but re-probe still sees no `ont` -> `reprobe_mismatch`.
         let mut sys = FakeCloudSys::new(new_pin);
