@@ -7,6 +7,9 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/ap deliver
+# systemd drops a start asked for while the service runs. The second run installs what landed meanwhile,
+# and the pair after an engine install (specs/ap/deliver.md R84).
+ExecStart=/usr/local/bin/ap deliver
 StandardInput=file:/etc/agent-platform/deliver.json
 StandardOutput=journal
 Slice=agents.slice

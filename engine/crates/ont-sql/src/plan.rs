@@ -86,7 +86,8 @@ pub struct Planned {
 }
 
 impl Plan {
-    fn unchanged(domain: &str, from: Option<PlanPin>, to: &SchemaPin) -> Plan {
+    /// The plan without a change: a first install (`from` none) or equal bytes.
+    pub fn unchanged(domain: &str, from: Option<PlanPin>, to: &SchemaPin) -> Plan {
         Plan {
             domain: domain.to_string(),
             from,
@@ -541,7 +542,30 @@ fn covering(kind: &str, touch: &Touch, migrations: &[Migration]) -> Option<usize
 
 type Fields = BTreeMap<String, Knowledge>;
 
-/// The non-retracted heads of one file, read once a type.
+/// One non-retracted head a plan reads, with what it holds of the property
+/// the plan asks for: none when its fields lack it or none was asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanHead {
+    pub object_type: String,
+    pub key: String,
+    pub held: Option<Knowledge>,
+}
+
+/// The stored heads of one domain a plan counts (R5), read by its backend.
+pub trait PlanHeads {
+    /// Whether an install of the backend runs the schema's `migrations`. Where
+    /// it does not, no migration covers a change (R6).
+    const MIGRATES: bool;
+    /// The non-retracted heads of `object_type`, of every type when it is
+    /// none, each with what it holds of `property`.
+    fn heads(
+        &mut self,
+        object_type: Option<&str>,
+        property: Option<&str>,
+    ) -> Result<Vec<PlanHead>, Refusal>;
+}
+
+/// The heads of one SQLite file, read once a type.
 struct Heads<'a> {
     connection: &'a Connection,
     types: BTreeMap<String, Vec<(String, Fields)>>,
@@ -560,53 +584,79 @@ impl Heads<'_> {
                 let (key, fields) = db(row)?;
                 heads.push((key, decode::<Fields>(&fields)?));
             }
-            heads.sort_by(|a, b| a.0.cmp(&b.0));
             self.types.insert(ty.to_string(), heads);
         }
         Ok(self.types.get(ty).map(Vec::as_slice).unwrap_or_default())
     }
-
-    /// The heads a breaking change touches, `(type, key)` in key order (R5).
-    fn touched(&mut self, touch: &Touch, b: &Schema) -> Result<Vec<(String, String)>, Refusal> {
-        let pick = |ty: &str, heads: &[(String, Fields)], keep: &dyn Fn(&Fields) -> bool| {
-            heads
-                .iter()
-                .filter(|(_, f)| keep(f))
-                .map(|(k, _)| (ty.to_string(), k.clone()))
-                .collect::<Vec<_>>()
-        };
-        Ok(match touch {
-            Touch::None => Vec::new(),
-            Touch::Type(t) => pick(t, self.of_type(t)?, &|_| true),
-            Touch::Holding(t, p) => pick(t, self.of_type(t)?, &|f| f.contains_key(p)),
-            Touch::Without(t, p) => pick(t, self.of_type(t)?, &|f| !f.contains_key(p)),
-            Touch::Refused(t, p) => {
-                let def = b.object_types.get(t).and_then(|d| d.properties.get(p));
-                let refused = |f: &Fields| match (f.get(p), def) {
-                    (Some(Knowledge::Value(v)), Some(def)) => {
-                        b.validate_value(&def.ty, v).is_err()
-                            || matches!((def.max_bytes, v), (Some(limit), Value::String(s)) if s.len() as u64 > limit)
-                    }
-                    _ => false,
-                };
-                pick(t, self.of_type(t)?, &refused)
-            }
-            Touch::File => {
-                let mut stmt = db(self
-                    .connection
-                    .prepare("SELECT type,key FROM heads WHERE retracted=0"))?;
-                let rows =
-                    db(stmt
-                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))))?;
-                let mut all = Vec::new();
-                for row in rows {
-                    all.push(db(row)?);
-                }
-                all.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
-                all
-            }
-        })
+}
+impl PlanHeads for Heads<'_> {
+    const MIGRATES: bool = true;
+    fn heads(
+        &mut self,
+        object_type: Option<&str>,
+        property: Option<&str>,
+    ) -> Result<Vec<PlanHead>, Refusal> {
+        if let Some(ty) = object_type {
+            let heads = self.of_type(ty)?.iter().map(|(key, fields)| PlanHead {
+                object_type: ty.to_string(),
+                key: key.clone(),
+                held: property.and_then(|p| fields.get(p)).cloned(),
+            });
+            return Ok(heads.collect());
+        }
+        let mut stmt = db(self
+            .connection
+            .prepare("SELECT type,key FROM heads WHERE retracted=0"))?;
+        let rows = db(stmt.query_map([], |r| {
+            Ok(PlanHead {
+                object_type: r.get(0)?,
+                key: r.get(1)?,
+                held: None,
+            })
+        }))?;
+        rows.map(db).collect()
     }
+}
+
+/// The heads a breaking change touches, `(type, key)` in key order (R5).
+fn touched<H: PlanHeads>(
+    heads: &mut H,
+    touch: &Touch,
+    b: &Schema,
+) -> Result<Vec<(String, String)>, Refusal> {
+    let (object_type, property) = match touch {
+        Touch::None => return Ok(Vec::new()),
+        Touch::File => (None, None),
+        Touch::Type(t) => (Some(t.as_str()), None),
+        Touch::Holding(t, p) | Touch::Without(t, p) | Touch::Refused(t, p) => {
+            (Some(t.as_str()), Some(p.as_str()))
+        }
+    };
+    let refused = |held: &Option<Knowledge>| {
+        let def = object_type
+            .zip(property)
+            .and_then(|(t, p)| b.object_types.get(t)?.properties.get(p));
+        match (held, def) {
+            (Some(Knowledge::Value(v)), Some(def)) => {
+                b.validate_value(&def.ty, v).is_err()
+                    || matches!((def.max_bytes, v), (Some(limit), Value::String(s)) if s.len() as u64 > limit)
+            }
+            _ => false,
+        }
+    };
+    let mut touched: Vec<(String, String)> = heads
+        .heads(object_type, property)?
+        .into_iter()
+        .filter(|h| match touch {
+            Touch::Holding(..) => h.held.is_some(),
+            Touch::Without(..) => h.held.is_none(),
+            Touch::Refused(..) => refused(&h.held),
+            _ => true,
+        })
+        .map(|h| (h.object_type, h.key))
+        .collect();
+    touched.sort_by(|a, b| (&a.1, &a.0).cmp(&(&b.1, &b.0)));
+    Ok(touched)
 }
 
 /// The latest `schema_installs` row of a file.
@@ -640,107 +690,40 @@ fn schema_json(schema: &Schema) -> Result<Value, Refusal> {
     serde_json::to_value(schema).map_err(|_| Refusal::store_failure())
 }
 
-/// Compute a schema plan when no change is breaking (no head scan required).
-/// Breaking changes fail closed with `store_failure` on backends without head scanning (e.g. PG17).
-pub fn plan_non_breaking(
+/// The plan of `checked` against the install `from` of `domain` whose schema
+/// is `installed_bytes`, over `heads` (R3 to R6): equal bytes no change, a
+/// version not above `schema_version_conflict`.
+pub fn plan_over<H: PlanHeads>(
+    heads: &mut H,
     domain: &str,
-    from_version: u64,
-    from_sha256: &str,
+    from: PlanPin,
     installed_bytes: &[u8],
     checked: &CheckedSchema,
 ) -> Result<Plan, Refusal> {
     let pin = checked.pin();
-    let from = PlanPin {
-        version: from_version,
-        sha256: from_sha256.to_string(),
-    };
-    if from_sha256 == pin.sha256 {
+    if from.sha256 == pin.sha256 {
         return Ok(Plan::unchanged(domain, Some(from), pin));
     }
-    if pin.version <= from_version {
+    if to_i64(pin.version)? <= to_i64(from.version)? {
         return Err(Refusal::new("schema_version_conflict"));
     }
     let installed = Schema::parse(installed_bytes).map_err(|_| Refusal::store_failure())?;
     let b = checked.schema();
-    let raws = diff(&schema_json(&installed)?, &schema_json(b)?);
-    if raws.iter().any(|r| r.breaking) {
-        return Err(Refusal::store_failure());
-    }
-    let changes = raws
-        .into_iter()
-        .map(
-            |Raw {
-                 kind,
-                 pointer,
-                 touch,
-                 ..
-             }| PlanChange {
-                kind,
-                pointer,
-                breaking: false,
-                heads: 0,
-                keys: Vec::new(),
-                migration: covering(kind, &touch, &b.migrations),
-                touch,
-                touched: Vec::new(),
-            },
-        )
-        .collect();
-    Ok(Plan {
-        domain: domain.to_string(),
-        from: Some(from),
-        to: PlanPin {
-            version: pin.version,
-            sha256: pin.sha256.clone(),
-        },
-        breaking: false,
-        changes,
-        uncovered: Vec::new(),
-    })
-}
-
-/// The plan of `checked` over the rows `connection` reads, whose latest
-/// install is `latest` (R3 to R6): equal bytes no change, a version not
-/// above `schema_version_conflict`.
-fn plan_between(
-    connection: &Connection,
-    domain: &str,
-    latest: &Latest,
-    checked: &CheckedSchema,
-) -> Result<Plan, Refusal> {
-    let pin = checked.pin();
-    let from = PlanPin {
-        version: to_u64(latest.version)?,
-        sha256: latest.sha256.clone(),
-    };
-    if latest.sha256 == pin.sha256 {
-        return Ok(Plan::unchanged(domain, Some(from), pin));
-    }
-    if to_i64(pin.version)? <= latest.version {
-        return Err(Refusal::new("schema_version_conflict"));
-    }
-    let installed = Schema::parse(&latest.bytes).map_err(|_| Refusal::store_failure())?;
-    let b = checked.schema();
-    let raws = diff(&schema_json(&installed)?, &schema_json(b)?);
-    let mut heads = Heads {
-        connection,
-        types: BTreeMap::new(),
-    };
+    let migrations: &[Migration] = if H::MIGRATES { &b.migrations } else { &[] };
     let mut changes = Vec::new();
     for Raw {
         kind,
         pointer,
         breaking,
         touch,
-    } in raws
+    } in diff(&schema_json(&installed)?, &schema_json(b)?)
     {
         let touched = if breaking {
-            heads.touched(&touch, b)?
+            touched(heads, &touch, b)?
         } else {
             Vec::new()
         };
         let mut keys: Vec<String> = touched.iter().map(|(_, k)| k.clone()).collect();
-        keys.sort();
         keys.truncate(MAX_PLAN_KEYS);
         changes.push(PlanChange {
             kind,
@@ -748,7 +731,7 @@ fn plan_between(
             breaking,
             heads: u64::try_from(touched.len()).map_err(|_| Refusal::store_failure())?,
             keys,
-            migration: covering(kind, &touch, &b.migrations),
+            migration: covering(kind, &touch, migrations),
             touch,
             touched,
         });
@@ -770,6 +753,24 @@ fn plan_between(
         changes,
         uncovered,
     })
+}
+
+/// [`plan_over`] the rows `connection` reads, whose latest install is `latest`.
+fn plan_between(
+    connection: &Connection,
+    domain: &str,
+    latest: &Latest,
+    checked: &CheckedSchema,
+) -> Result<Plan, Refusal> {
+    let from = PlanPin {
+        version: to_u64(latest.version)?,
+        sha256: latest.sha256.clone(),
+    };
+    let mut heads = Heads {
+        connection,
+        types: BTreeMap::new(),
+    };
+    plan_over(&mut heads, domain, from, &latest.bytes, checked)
 }
 
 /// The gate of a planned install (R8): `None` for the latest install's bytes

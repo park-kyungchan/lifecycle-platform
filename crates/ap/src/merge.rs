@@ -12,6 +12,7 @@ mod break_glass;
 pub(crate) mod dependencies;
 mod github;
 mod shared;
+pub(crate) use github::require_head_check;
 
 use crate::accept::{self, MergeTree, Tree};
 use crate::host::{
@@ -545,6 +546,9 @@ pub(crate) fn request(
         }
         None => format!("{repository}:{}", pr.base_ref),
     };
+
+    // Only a head whose required check stands passed takes a turn of the train.
+    github::require_head_check(s, &repository, pull_request, head)?;
 
     // Find newest closed packet review of (repository, pull_request, head).
     let Some((review_key, review_fields)) =

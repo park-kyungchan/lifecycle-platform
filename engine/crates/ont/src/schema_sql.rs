@@ -100,6 +100,16 @@ pub(crate) fn plan(file: &Path, dir: &Path) -> Result<Answer, Failure> {
     Ok(Answer::Plain(plan_answer(&plan)))
 }
 
+/// The breaking changes a refused install names (R13): each with its kind, its
+/// pointer and the number of heads it touches.
+fn breaking_changes(plan: &Plan) -> Value {
+    plan.changes
+        .iter()
+        .filter(|c| c.breaking)
+        .map(|c| json!({"kind": c.kind, "pointer": c.pointer, "heads": c.heads}))
+        .collect()
+}
+
 /// The Markdown table of a plan's answer (R12), each line ending in a
 /// newline.
 pub(crate) fn plan_markdown(plan: &Value) -> String {
@@ -277,13 +287,17 @@ pub(crate) fn install(
             {
                 remove_with_sidecars(target);
             }
-            let plan = matches!(e.code, "migration_missing" | "plan_not_accepted")
-                .then(|| store.plan_schema(&bytes).ok())
-                .flatten();
+            let plan = matches!(
+                e.code,
+                "migration_missing" | "breaking_change_has_heads" | "plan_not_accepted"
+            )
+            .then(|| store.plan_schema(&bytes).ok())
+            .flatten();
             return Err(match (refused(&bytes, e), plan) {
                 (Failure::Refused(r), Some(plan)) => r
                     .with("plan_sha256", json!(plan.sha256()))
                     .with("uncovered", json!(plan.uncovered))
+                    .with("breaking_changes", breaking_changes(&plan))
                     .into(),
                 (failure, _) => failure,
             });

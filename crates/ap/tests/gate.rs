@@ -207,7 +207,7 @@ impl System for Gh {
 
 fn check(name: &str, status: &str, conclusion: Option<&str>, required: bool) -> Value {
     json!({"__typename":"CheckRun","name":name,"status":status,"conclusion":conclusion,"isRequired":required,
-           "checkSuite":{"workflowRun":{"url":format!("https://github.com/o/r/actions/runs/{name}")}}})
+           "checkSuite":{"workflowRun":{"event":"pull_request","url":format!("https://github.com/o/r/actions/runs/{name}")}}})
 }
 fn marker(author: &str, kind: &str, commit: &str, status: &str) -> Value {
     let state = json!({"code_review":{"commit_sha":commit,"has_any_findings":false,"has_unresolved_findings":false,"status":status}});
@@ -948,7 +948,7 @@ fn no_reviewer_named_waits_for_none() {
 fn failed_workflow_job_with_zero_steps_ends_check_not_started() {
     let run_check = |run_id: &str| {
         json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED","conclusion":"FAILURE",
-               "isRequired":true,"checkSuite":{"workflowRun":{"url":format!("https://github.com/o/r/actions/runs/{run_id}")}}})
+               "isRequired":true,"checkSuite":{"workflowRun":{"event":"pull_request","url":format!("https://github.com/o/r/actions/runs/{run_id}")}}})
     };
     // 0-step job -> check_not_started with run_id.
     let mut gh = Gh::new(vec![view(
@@ -1065,9 +1065,8 @@ fn gate_judges_the_newest_run_of_a_check() {
 }
 
 // spec: specs/ap/merge.md#R7
-/// A SKIPPED check run is no evidence either way: a newer one does not hide an older SUCCESS (the
-/// dispatched run beside a draft's skipped `pull_request` run) nor an older FAILURE, and a name
-/// with only SKIPPED runs waits to the bound, in a draft and in a ready pull request.
+/// A SKIPPED check run is no evidence either way: a newer one does not hide an older SUCCESS nor an
+/// older FAILURE, and a name with only SKIPPED runs waits to the bound, in a draft and in a ready pull request.
 #[test]
 fn skipped_run_is_no_evidence() {
     // The newest run is SKIPPED, an older one SUCCESS: passed.
@@ -1200,6 +1199,30 @@ fn gate_never_hides_a_failed_run_behind_another_entry() {
     ]);
     let (v, code) = gate(&mut gh, json!({}));
     assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+}
+
+// spec: specs/ap/merge.md#R7
+/// A run started by hand has no base and leaves gates out: passed or failed, and however new, it is
+/// not judged, and only the runs of the event `pull_request` decide.
+#[test]
+fn gate_judges_only_the_runs_of_the_event_pull_request() {
+    let manual = |conclusion: &str| {
+        let mut c = started("rust", conclusion, "2026-12-10T14:14:26Z");
+        c["checkSuite"]["workflowRun"]["event"] = json!("workflow_dispatch");
+        c
+    };
+    let own = |conclusion: &str| started("rust", conclusion, "2026-12-10T14:09:38Z");
+    for (checks, end) in [
+        (vec![manual("SUCCESS")], "check_timeout"),
+        (vec![own("SKIPPED"), manual("SUCCESS")], "check_timeout"),
+        (vec![own("FAILURE"), manual("SUCCESS")], "check_failed"),
+        (vec![own("SUCCESS"), manual("FAILURE")], "passed"),
+    ] {
+        let comments = vec![bot(H, "completed")];
+        let mut gh = Gh::new(vec![view("OPEN", false, H, checks.clone(), comments)]);
+        let (v, _) = gate(&mut gh, json!({"check_minutes": 1}));
+        assert_eq!(v["end"], end, "{checks:?}: {v}");
+    }
 }
 
 // spec: specs/ap/merge.md#R7

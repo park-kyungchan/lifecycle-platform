@@ -14,7 +14,7 @@ Design basis (corpus citations):
 
 ## The judgment of required checks
 
-The check runs of one required check name on the head are judged as `specs/ap/merge.md#R7` says: a run that concluded `SKIPPED` is no evidence either way and is set aside before the newest run is chosen, so a skipped run (the `pull_request` run of a draft beside the dispatched run) neither passes the head, nor fails it, nor hides an earlier `SUCCESS` of the same name; among the other runs only the newest decides. A name whose runs are all skipped waits as a pending one, whether or not the gate marked the pull request ready, and ends at the bound of the phase (`check_timeout`), never as passed and never as `check_failed`. A status context is judged as it is.
+The check runs of one required check name on the head are judged as `specs/ap/merge.md#R7` says: a run that concluded `SKIPPED` is no evidence either way and is set aside before the newest run is chosen, so a skipped run (that of a draft in a repository whose workflow skips drafts) neither passes the head, nor fails it, nor hides an earlier `SUCCESS` of the same name; among the other runs only the newest decides. A run of another event than `pull_request`, as one started by hand, is not judged. A name whose runs are all skipped waits as a pending one, whether or not the gate marked the pull request ready, and ends at the bound of the phase (`check_timeout`), never as passed and never as `check_failed`. A status context is judged as it is.
 
 ## Interface
 

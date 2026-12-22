@@ -13,11 +13,6 @@
     "/root/workspace/platforms/academy-platform",
     "/root/workspace/external/reference-docs"
   ],
-  "pc": {
-    "host": "pc",
-    "ssh": "apcheck@ap-checks",
-    "bin": "/home/apcheck/.cargo/bin/ont"
-  },
   "pc_stage": {
     "host": "pc-stage",
     "ssh": "apstage@ap-stages",

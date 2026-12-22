@@ -176,7 +176,7 @@ fn rule(sql: &str, database: &str, installed: bool) -> Reply {
         if !installed {
             return Reply::Error("42P01");
         }
-        let bytes = if sql.contains("SELECT version, sha256, bytes FROM") {
+        let bytes = if sql.contains("SELECT version, sha256, bytes") {
             Some(hex(FIXTURE))
         } else {
             None
@@ -184,6 +184,16 @@ fn rule(sql: &str, database: &str, installed: bool) -> Reply {
         return Reply::Rows(
             cols,
             vec![vec![Some(version.to_string()), Some(sha), bytes]],
+        );
+    }
+    if sql.starts_with("SELECT pg_catalog.pg_try_advisory_xact_lock") {
+        return Reply::Rows(vec![("x", 16)], vec![vec![Some("t".to_string())]]);
+    }
+    // The heads a plan counts: one of the type it asks for.
+    if sql.starts_with("SELECT type, key, (fields -> $1)::text") {
+        return Reply::Rows(
+            vec![("type", 25), ("key", 25), ("held", 25)],
+            vec![vec![Some("task".into()), Some("task1".into()), None]],
         );
     }
     if sql.trim_start().starts_with("SELECT") {
@@ -583,7 +593,7 @@ fn marker_keeps_the_codes_of_ont_pg() {
 // spec: specs/ont/store-pg.md#R40
 // spec: specs/ont/store-pg.md#R29
 #[test]
-fn schema_install_on_pg_is_store_failure() {
+fn backup_and_scenario_on_pg_are_store_failure() {
     let t = T::new();
     let mock = Mock::new(&t, true);
     std::fs::write(t.dir().join("work.sqlite"), b"not a database").unwrap();
@@ -628,6 +638,54 @@ fn schema_install_on_pg_is_store_failure() {
         );
     }
     assert_eq!(mock.connections(), calls.len());
+}
+
+// spec: specs/ont/schema-plan.md#R13
+// spec: specs/ont/store-pg.md#R40
+#[test]
+fn a_breaking_install_over_heads_names_the_pointers_and_counts_on_pg() {
+    let t = T::new();
+    let mock = Mock::new(&t, true);
+    t.mark(&serde_json::to_vec(&t.pg_marker()).unwrap());
+    // Version 2 deprecates the type of the one stored head; the migration that
+    // covers it on SQLite covers nothing here.
+    let mut v2: Value = serde_json::from_slice(FIXTURE).unwrap();
+    v2["version"] = json!(2);
+    v2["object_types"]["task"]["status"] = json!("deprecated");
+    v2["migrations"] = json!([{"retire": {"object_type": "task", "with": "deprecate"}}]);
+    let file = t.root.join("deprecated.json");
+    std::fs::write(&file, serde_json::to_vec(&v2).unwrap()).unwrap();
+    let file = file.display().to_string();
+    let plan = answer_of(&t.run(&["schema", "plan", &file], &json!({})));
+    assert_eq!(plan["breaking"], true, "{plan}");
+    assert_eq!(plan["uncovered"], json!(["/object_types/task"]));
+    assert_eq!(
+        plan["changes"],
+        json!([{"kind": "deprecated", "pointer": "/object_types/task", "breaking": true,
+            "heads": 1, "keys": ["task1"], "migration": null}])
+    );
+    let out = t.run(
+        &["schema", "install", &file, "--accepted-by", "req-1"],
+        &json!({}),
+    );
+    let refused = answer_of(&out);
+    assert_eq!((out.code, refused["status"].as_str()), (2, Some("refused")));
+    assert_eq!(refused["code"], "breaking_change_has_heads", "{refused}");
+    assert_eq!(
+        refused["breaking_changes"],
+        json!([{"kind": "deprecated", "pointer": "/object_types/task", "heads": 1}])
+    );
+    assert_eq!(refused["uncovered"], plan["uncovered"]);
+    assert_eq!(refused["plan_sha256"], plan["plan_sha256"]);
+    // Refused before any DDL and any row.
+    for sql in mock.sqls() {
+        assert!(
+            !["CREATE", "DROP", "ALTER", "INSERT", "DO ", "COMMIT"]
+                .iter()
+                .any(|word| sql.starts_with(word)),
+            "{sql}"
+        );
+    }
 }
 
 // spec: specs/ont/store-pg.md#R37
