@@ -536,21 +536,44 @@ fn status(end: &str) -> u8 {
         _ => 12,
     }
 }
-/// Whether a workflow run of `head` has not ended yet; a list that cannot be read counts as one that
-/// has not, so nothing is started beside a run the gate does not see.
-fn running(s: &mut impl System, policy: &Value, q: &Request, head: &str) -> Result<bool, Failure> {
-    let path = format!(
-        "repos/{}/actions/runs?head_sha={head}&per_page=100",
-        q.repository
-    );
-    let a = args(&["api", &path]);
-    let reply = match call_gh(s, policy, Some(&q.repository), &a, &Value::Null, 60_000) {
-        Err(f) if f.code == "stage_token_unreadable" => return Err(f),
-        reply => reply.ok().filter(|r| r.success),
+/// The results of the check `rust` on `head` itself, for a draft before its verifier: the pull
+/// request's list of checks leaves out those of a dispatched run. One pending entry while a workflow
+/// run of the head has not ended or a list cannot be read, so that nothing is judged or started
+/// beside a run; none when the head has no result.
+fn head_checks(
+    s: &mut impl System,
+    policy: &Value,
+    q: &Request,
+    head: &str,
+) -> Result<Vec<Value>, Failure> {
+    let mut read = |path: String, list: &str| {
+        let a = args(&["api", &format!("repos/{}/{path}", q.repository)]);
+        match call_gh(s, policy, Some(&q.repository), &a, &Value::Null, 60_000) {
+            Err(f) if f.code == "stage_token_unreadable" => Err(f),
+            Ok(r) if r.success => Ok(serde_json::from_slice::<Value>(&r.stdout)
+                .ok()
+                .and_then(|v| v[list].as_array().cloned())),
+            _ => Ok(None),
+        }
     };
-    let v = reply.and_then(|r| serde_json::from_slice::<Value>(&r.stdout).ok());
-    let runs = v.as_ref().and_then(|v| v["workflow_runs"].as_array());
-    Ok(runs.is_none_or(|l| l.iter().any(|r| r["status"] != "completed")))
+    let runs = read(
+        format!("actions/runs?head_sha={head}&per_page=100"),
+        "workflow_runs",
+    )?;
+    let checks = read(
+        format!("commits/{head}/check-runs?check_name=rust&per_page=100"),
+        "check_runs",
+    )?;
+    match (runs, checks) {
+        (Some(runs), Some(checks)) if runs.iter().all(|r| r["status"] == "completed") => {
+            let mut found = crate::merge::rust_checks(&checks);
+            found.retain(|c| c["state"] != "PENDING");
+            Ok(found)
+        }
+        _ => Ok(vec![
+            json!({"name": "rust", "state": "PENDING", "run": null}),
+        ]),
+    }
 }
 /// Dispatches the hosted run of a draft's `head` on its branch (`specs/ap/ci.md` R10) with the host's
 /// login; false when the hosting service refuses it, as for a workflow without that trigger.
@@ -565,8 +588,8 @@ fn dispatch(s: &mut impl System, q: &Request, branch: &str, head: &str) -> bool 
 pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     wait(s, r, None)
 }
-/// `execute` before a verifier round (`specs/ap/unit-run.md` R17): a draft on `branch` is not marked
-/// ready while its head has a result, a run in progress, or a run this call could dispatch.
+/// `execute` before a verifier round (`specs/ap/unit-run.md` R17): a draft stays a draft while its
+/// head has a result, a run in progress, or a run this call could dispatch on `branch`.
 pub(crate) fn execute_draft(
     s: &mut impl System,
     r: &Value,
@@ -621,33 +644,33 @@ fn wait(s: &mut impl System, r: &Value, branch: Option<&str>) -> Result<(Value, 
             }
             _ => (),
         }
-        // The checks are judged at every reading, also while the gate waits for the review: a
-        // rerun that is pending is waited for (until the bound of the phase).
-        a["checks"] = json!(v.checks);
-        // A check whose runs are all SKIPPED has no evidence either way: `latest_per_name` returns
-        // it as a pending one, which waits, ready mark or not (`specs/ap/merge.md` R7).
-        let waits = |c: &Value| c["state"] == "PENDING";
-        let judged: Vec<_> = v.checks.iter().filter(|c| c["judged"] != false).collect();
-        let open = judged.is_empty() || judged.iter().any(|c| waits(c));
-        if v.draft && a["marked_ready"] == false && !dispatched {
-            let checked = match branch {
-                None => false,
-                Some(_) if !open => true,
-                Some(_) if running(s, &policy, &q, h)? => true,
+        let mut checks = v.checks;
+        if v.draft && a["marked_ready"] == false {
+            let own = match branch {
+                None => None,
                 Some(b) => {
-                    dispatched = dispatch(s, &q, b, h);
-                    dispatched
+                    let found = head_checks(s, &policy, &q, h)?;
+                    dispatched = dispatched || (found.is_empty() && dispatch(s, &q, b, h));
+                    (dispatched || !found.is_empty()).then_some(found)
                 }
             };
-            if !checked {
+            let Some(own) = own else {
                 // Mark a draft pull request ready once so the hosting service runs the required check.
                 if !ready(s, &policy, &q, false)? {
                     break "ready_failed";
                 }
                 a["marked_ready"] = json!(true);
                 continue;
-            }
+            };
+            checks = own;
         }
+        // The checks are judged at every reading, also while the gate waits for the review: a
+        // rerun that is pending is waited for (until the bound of the phase).
+        a["checks"] = json!(checks);
+        // A check whose runs are all SKIPPED has no evidence either way: `latest_per_name` returns
+        // it as a pending one, which waits, ready mark or not (`specs/ap/merge.md` R7).
+        let waits = |c: &Value| c["state"] == "PENDING";
+        let judged: Vec<_> = checks.iter().filter(|c| c["judged"] != false).collect();
         let bad = judged.iter().find(|c| c["state"] != "SUCCESS" && !waits(c));
         if let Some(c) = bad {
             a["failed_check"] = (*c).clone();
@@ -657,7 +680,7 @@ fn wait(s: &mut impl System, r: &Value, branch: Option<&str>) -> Result<(Value, 
             }
             break "check_failed";
         }
-        if open {
+        if judged.is_empty() || judged.iter().any(|c| waits(c)) {
             if s.now() >= deadline {
                 break "check_timeout";
             }

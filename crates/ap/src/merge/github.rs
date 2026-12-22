@@ -498,6 +498,27 @@ fn read_commit_check_run(
     Ok(Some(latest.unwrap_or(Value::Null)))
 }
 
+/// The entries of the check `rust` of GitHub Actions among the REST check `runs` of a commit, as R7
+/// orders them (`gate::latest_per_name`).
+pub(crate) fn rust_checks(runs: &[Value]) -> Vec<Value> {
+    let entries = runs
+        .iter()
+        .filter(|r| r["name"] == REQUIRED_CHECK_NAME && is_github_actions_app(r))
+        .map(|r| {
+            let state = match (r["status"].as_str(), r["conclusion"].as_str()) {
+                (Some("completed"), Some(c)) => c.to_ascii_uppercase(),
+                _ => "PENDING".to_owned(),
+            };
+            let mut e = json!({"name": REQUIRED_CHECK_NAME, "state": state, "run": r["html_url"],
+                "check_run": true});
+            if let Some(t) = r["started_at"].as_str() {
+                e["started"] = json!(t);
+            }
+            e
+        })
+        .collect();
+    crate::gate::latest_per_name(entries)
+}
 /// Whether the check `rust` of GitHub Actions stands passed on `head` (break-glass, R22): the check
 /// runs of the head are read by REST, the `SKIPPED` ones are set aside and the newest by
 /// `started_at` decides as R7 orders them (`gate::latest_per_name`); only completed `success`
@@ -517,22 +538,7 @@ pub(super) fn head_rust_passed(
     let runs = v["check_runs"]
         .as_array()
         .ok_or_else(|| gh_error("missing_check_runs"))?;
-    let entries: Vec<Value> = runs
-        .iter()
-        .filter(|r| r["name"] == REQUIRED_CHECK_NAME && is_github_actions_app(r))
-        .map(|r| {
-            let state = match (r["status"].as_str(), r["conclusion"].as_str()) {
-                (Some("completed"), Some(c)) => c.to_ascii_uppercase(),
-                _ => "PENDING".to_owned(),
-            };
-            let mut e = json!({"name": REQUIRED_CHECK_NAME, "state": state, "check_run": true});
-            if let Some(t) = r["started_at"].as_str() {
-                e["started"] = json!(t);
-            }
-            e
-        })
-        .collect();
-    let latest = crate::gate::latest_per_name(entries);
+    let latest = rust_checks(runs);
     Ok(!latest.is_empty() && latest.iter().all(|e| e["state"] == "SUCCESS"))
 }
 

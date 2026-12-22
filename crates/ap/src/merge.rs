@@ -45,6 +45,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) use github::rust_checks;
 use github::{CheckOutcome, PullRequest};
 
 const DEFAULT_LOCK: &str = "/var/lib/agent-platform/merge.lock";

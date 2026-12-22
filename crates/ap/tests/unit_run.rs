@@ -1624,6 +1624,30 @@ impl F {
             &json!({"status": "ok", "result": {"outcome": "applied", "edits": edits}}),
         )
     }
+    /// The required check's name, its settled conclusion on `head` and its run.
+    fn concluded(&mut self, head: Option<&str>) -> (String, &'static str, String) {
+        let conclusion = match head {
+            None => self.check,
+            Some(h) => match self.check_for_head.get(h) {
+                Some(c) => c,
+                None => {
+                    let c = match self.check_queue.is_empty() {
+                        true => self.check,
+                        false => self.check_queue.remove(0),
+                    };
+                    self.check_for_head.insert(h.to_owned(), c);
+                    c
+                }
+            },
+        };
+        let name = self.check_name.clone().unwrap_or("rust".into());
+        let url = self.check_run_url.clone();
+        (
+            name,
+            conclusion,
+            url.unwrap_or("https://example.invalid/1".into()),
+        )
+    }
     /// The hosting service: the pull request of the branch is open once the implementer opened it.
     fn gh(&mut self, a: &[String]) -> Answer {
         let ok = |v: Value| reply(true, &v);
@@ -1805,6 +1829,23 @@ impl F {
                 }
                 ok(json!({"workflow_runs": runs}))
             }
+            // The check runs of the head itself: the draft's skipped one, then the dispatched run's.
+            ("api", path) if path.contains("/check-runs?check_name=rust") => {
+                let head = head.unwrap();
+                assert!(path.contains(&format!("/commits/{head}/")), "{a:?}");
+                let run = |conclusion: &str, at: &str, url: &str| {
+                    json!({"name": "rust", "status": "completed", "conclusion": conclusion,
+                        "started_at": at, "html_url": url, "app": {"id": 15368}})
+                };
+                let skipped = "https://example.invalid/0";
+                let mut runs = vec![run("skipped", "2026-01-01T00:00:00Z", skipped)];
+                if self.dispatched.contains(&head) {
+                    let (_, conclusion, url) = self.concluded(Some(&head));
+                    let conclusion = conclusion.to_ascii_lowercase();
+                    runs.push(run(&conclusion, "2026-01-01T00:01:00Z", &url));
+                }
+                ok(json!({"check_runs": runs}))
+            }
             ("api", "graphql") => {
                 let query = a.last().unwrap();
                 if query.contains("reviewThreads") {
@@ -1814,39 +1855,20 @@ impl F {
                     );
                 }
                 self.gate_polls += 1;
-                let ran = |h: &String| self.dispatched.contains(h);
-                let nodes = if self.pr_draft && !head.as_ref().is_some_and(ran) {
-                    // A draft's own event skips every job (`specs/ap/ci.md` R4).
-                    vec![
-                        json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED",
-                        "conclusion":"SKIPPED","isRequired":true,"checkSuite":{"workflowRun":{"url":"https://example.invalid/0"}}}),
-                    ]
-                } else {
-                    let conclusion = if let Some(h) = head.as_deref() {
-                        if let Some(&c) = self.check_for_head.get(h) {
-                            c
-                        } else {
-                            let c = if self.check_queue.is_empty() {
-                                self.check
-                            } else {
-                                self.check_queue.remove(0)
-                            };
-                            self.check_for_head.insert(h.to_owned(), c);
-                            c
-                        }
-                    } else {
-                        self.check
-                    };
-                    let url = self
-                        .check_run_url
-                        .as_deref()
-                        .unwrap_or("https://example.invalid/1");
-                    let check_name = self.check_name.as_deref().unwrap_or("rust");
-                    vec![
-                        json!({"__typename":"CheckRun","name":check_name,"status":"COMPLETED",
-                        "conclusion":conclusion,"isRequired":true,"checkSuite":{"workflowRun":{"url":url}}}),
-                    ]
+                // A draft's own event skips every job (`specs/ap/ci.md` R4), and the list of a pull
+                // request leaves out the checks of a dispatched run.
+                let (name, conclusion, url) = match self.pr_draft {
+                    true => (
+                        "rust".to_owned(),
+                        "SKIPPED",
+                        "https://example.invalid/0".to_owned(),
+                    ),
+                    false => self.concluded(head.as_deref()),
                 };
+                let nodes = [
+                    json!({"__typename":"CheckRun","name":name,"status":"COMPLETED",
+                    "conclusion":conclusion,"isRequired":true,"checkSuite":{"workflowRun":{"url":url}}}),
+                ];
                 ok(
                     json!({"data":{"repository":{"pullRequest":{"state":self.pr_state,"isDraft":self.pr_draft,
                     "headRefOid":head,"commits":{"nodes":[{"commit":{"oid":head,
@@ -4480,21 +4502,22 @@ fn r21_check_repair_materializes_redacted_failure_log_0600_and_mounts_ro() {
         "e".repeat(20)
     );
     let mut f = F::new();
-    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.recheck_on_ready = true;
+    f.check_queue = vec!["SUCCESS", "FAILURE", "SUCCESS"];
     f.check_name = Some(format!("rust {pat}"));
     f.check_run_url = Some(format!(
         "https://github.com/{repo}/actions/runs/777101?token={ghs}"
     ));
     let big_body = format!("{} {jwt}\nFINAL_ERR_LINE\n", "한글".repeat(12_000));
     f.failed_log = Some(Ok(big_body));
-    f.steps(&["implement", "fix", "accept"]);
+    f.steps(&["implement", "accept", "fix", "accept"]);
     let (a, status) = f.ok();
     assert_eq!(
         (a["state"].as_str(), status, a["repairs"].as_u64()),
         (Some("merged"), 0, Some(1)),
         "{a}"
     );
-    assert_eq!(f.launches, 3);
+    assert_eq!(f.launches, 4);
     assert_eq!(
         f.log_calls,
         vec![vec![
@@ -4557,7 +4580,7 @@ fn r21_check_repair_materializes_redacted_failure_log_0600_and_mounts_ro() {
             & 0o777,
         0o600
     );
-    let (_, fixer_prompt) = f.launch(2);
+    let (_, fixer_prompt) = f.launch(3);
     assert!(fixer_prompt.contains(FIXER));
     assert!(fixer_prompt.contains(&format!("Failure log: {}\n", mounted_log.display())));
     assert!(fixer_prompt.contains(&format!("Check report: {}\n", mounted_report.display())));
