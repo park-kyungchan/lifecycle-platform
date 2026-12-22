@@ -161,6 +161,11 @@ MANAGED_CLAUDE_EVENTS = ("UserPromptSubmit", "Stop", "SessionStart")
 # Preserve exact existing request-hook ownership regex from scripts/install-content.sh:126 (W11-R4-S6).
 AP_REQ_RE = re.compile(r"(?:^|[\s/])ap\s+request(?:$|\s|\|\||&&|;)")
 
+SESSION_START_FAILURE_NOTICE = (
+    "The first rules and holds could not be read: "
+    "do reversible work in Git only; do not merge, deliver or delete."
+)
+
 SESSION_START_MANAGED_RE = re.compile(
     r"^\s*(?:"
     r"(?:bash\s+)?(?:'"
@@ -168,6 +173,9 @@ SESSION_START_MANAGED_RE = re.compile(
     r'|"/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh"'
     r"|/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh)"
     r"|(?:/usr/local/bin/)?ap\s+status\s+--brief(?:\s+2>&1\s*\|\|\s*true)?"
+    r"|timeout\s+-k\s+2\s+10\s+/usr/local/bin/ap\s+status\s+--brief\s+2>&1\s*\|\|\s*echo\s+'"
+    + re.escape(SESSION_START_FAILURE_NOTICE)
+    + r"'"
     r")\s*$"
 )
 
