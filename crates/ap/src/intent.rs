@@ -578,8 +578,150 @@ pub fn null_hypothesis(bytes: &[u8]) -> Result<NullHypothesisCheck, Failure> {
         rows: valid_rows,
     })
 }
-/// `ap intent check-design [--strict] <absolute path>` (R26): the verdict of `ontology` and
-/// `null_hypothesis` on that one file, by its arguments alone: no standard input, no store, no write.
+const CITATION_PREFIXES: [&str; 3] = ["palantir/docs/", "palantir/writing/", "palantir/talks/"];
+const CORPUS_ABS_PREFIX: &str = "/root/workspace/external/reference-docs/";
+fn is_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-')
+}
+fn is_citation_tail_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-')
+}
+/// Counts lines in a regular file using the same rule as `ci/check-citations.py`.
+fn file_line_count(path: &std::path::Path) -> Option<usize> {
+    use std::io::Read;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 8192];
+    let (mut newlines, mut total, mut last) = (0usize, 0usize, 0u8);
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        newlines += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        total += n;
+        last = buf[n - 1];
+    }
+    Some(if total == 0 {
+        0
+    } else {
+        newlines + usize::from(last != b'\n')
+    })
+}
+/// Extracts `palantir/<path>:<a>[-<b>]` citations from a single non-fenced line.
+fn line_citations(line: &str) -> Vec<(&str, &str, Option<&str>)> {
+    let bytes = line.as_bytes();
+    let mut found = vec![];
+    let mut search = 0;
+    while let Some(offset) = line[search..].find("palantir/") {
+        let start = search + offset;
+        search = start + "palantir/".len();
+        let before = &line[..start];
+        let abs_ok = before
+            .strip_suffix(CORPUS_ABS_PREFIX)
+            .is_some_and(|prefix| prefix.as_bytes().last().is_none_or(|&b| !is_path_byte(b)));
+        let left_ok = abs_ok || before.as_bytes().last().is_none_or(|&b| !is_path_byte(b));
+        if !left_ok {
+            continue;
+        }
+        let mut path_end = search;
+        while path_end < bytes.len() && is_path_byte(bytes[path_end]) {
+            path_end += 1;
+        }
+        if bytes.get(path_end) != Some(&b':') || path_end == search {
+            continue;
+        }
+        let a_start = path_end + 1;
+        let mut a_end = a_start;
+        while a_end < bytes.len() && bytes[a_end].is_ascii_digit() {
+            a_end += 1;
+        }
+        if a_end == a_start {
+            continue;
+        }
+        let (mut end, mut b_str) = (a_end, None);
+        if bytes.get(a_end) == Some(&b'-') {
+            let b_start = a_end + 1;
+            let mut b_end = b_start;
+            while b_end < bytes.len() && bytes[b_end].is_ascii_digit() {
+                b_end += 1;
+            }
+            if b_end > b_start {
+                end = b_end;
+                b_str = Some(&line[b_start..b_end]);
+            }
+        }
+        if bytes.get(end).is_some_and(|&b| is_citation_tail_byte(b)) {
+            continue;
+        }
+        found.push((&line[start..path_end], &line[a_start..a_end], b_str));
+        search = end;
+    }
+    found
+}
+/// Resolves every `palantir/<path>:<a>[-<b>]` citation outside fenced code blocks under `corpus`,
+/// and requires at least one when the `## Ontology` section is a table (R26).
+fn citations(bytes: &[u8], ontology_form: &str, corpus: &std::path::Path) -> Result<(), Failure> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut fence: Option<(u8, usize)> = None;
+    let mut counts = std::collections::BTreeMap::new();
+    let mut seen = 0usize;
+    for (idx, raw) in text.split('\n').enumerate() {
+        let line = raw.trim_end_matches('\r');
+        if advance_fence(&mut fence, line) {
+            continue;
+        }
+        for (rel, a_str, b_str) in line_citations(line) {
+            seen += 1;
+            let cite = match b_str {
+                Some(b) => format!("{rel}:{a_str}-{b}"),
+                None => format!("{rel}:{a_str}"),
+            };
+            let broken = |reason: &str| {
+                fail(
+                    "design_citation_broken",
+                    "design",
+                    json!({"line": idx + 1, "citation": cite, "reason": reason}),
+                )
+            };
+            let safe_rel = CITATION_PREFIXES.iter().any(|p| rel.starts_with(p))
+                && !rel
+                    .split('/')
+                    .any(|c| c.is_empty() || c == "." || c == "..");
+            if !safe_rel {
+                return Err(broken("not_a_copy"));
+            }
+            let lc = *counts
+                .entry(rel.to_owned())
+                .or_insert_with(|| file_line_count(&corpus.join(rel)));
+            let Some(lc) = lc else {
+                return Err(broken("missing_file"));
+            };
+            let Ok(a) = a_str.parse::<usize>() else {
+                return Err(broken("range"));
+            };
+            let b = match b_str {
+                Some(s) => match s.parse::<usize>() {
+                    Ok(v) => v,
+                    Err(_) => return Err(broken("range")),
+                },
+                None => a,
+            };
+            if a == 0 || b < a || b > lc {
+                return Err(broken("range"));
+            }
+        }
+    }
+    if ontology_form == "table" && seen == 0 {
+        return Err(error("design_citation_missing", "design"));
+    }
+    Ok(())
+}
+/// `ap intent check-design [--strict] <absolute path>` (R26): the verdict of `ontology`,
+/// `citations` and `null_hypothesis` on that one file, by its arguments alone: no standard input,
+/// no store, no write.
 pub fn check_design(argv: &[OsString]) -> Result<Value, Failure> {
     let (strict, path) = match argv {
         [path] => (false, path),
@@ -592,6 +734,7 @@ pub fn check_design(argv: &[OsString]) -> Result<Value, Failure> {
         .ok_or_else(|| fail("usage", "args", json!(lossy)))?;
     let bytes = read_design(path)?;
     let (form, rows) = ontology(&bytes)?;
+    citations(&bytes, form, &Host.external_root().join("reference-docs"))?;
     match null_hypothesis(&bytes) {
         Ok(nh) => Ok(json!({
             "status": "ok",

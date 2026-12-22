@@ -2849,9 +2849,14 @@ fn check_design(args: &[&str]) -> (Option<i32>, Value) {
 #[test]
 fn r25_check_design_is_ok_on_a_table_and_on_a_none_line() {
     let dir = Dir::new("ok");
-    let path = dir.file("DESIGN.md", TABLE.as_bytes());
+    let ws = dir.0.join("ws");
+    let docs = ws.join("external/reference-docs/palantir/docs/foundry");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("sample.md"), "line one\nline two\n").unwrap();
+    let body = format!("{TABLE}\nSource: palantir/docs/foundry/sample.md:1-2\n");
+    let path = dir.file("DESIGN.md", body.as_bytes());
     assert_eq!(
-        check_design(&[&path]),
+        check_design_at(&ws, &[&path]),
         (
             Some(0),
             json!({
@@ -2866,7 +2871,7 @@ fn r25_check_design_is_ok_on_a_table_and_on_a_none_line() {
     );
     let path = dir.file("NONE.md", b"## Ontology\nnone: no recurring decision\n");
     assert_eq!(
-        check_design(&[&path]),
+        check_design_at(&ws, &[&path]),
         (
             Some(0),
             json!({
@@ -3101,15 +3106,150 @@ fn r25_check_design_refuses_each_case_with_its_code() {
     assert_eq!(v["detail"], 6);
 }
 
+fn check_design_at(ws: &std::path::Path, args: &[&str]) -> (Option<i32>, Value) {
+    use std::io::Write;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ap"))
+        .arg("intent")
+        .arg("check-design")
+        .args(args)
+        .env("PATH", "/nonexistent")
+        .env("AP_WORKSPACE_ROOT", ws)
+        .env_remove("ONT_ROLE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(b"{\"op\": \"show\"}");
+    let out = child.wait_with_output().unwrap();
+    let err = serde_json::from_slice(&out.stderr).unwrap_or(Value::Null);
+    assert_eq!(err, Value::Null, "nothing on standard error");
+    (
+        out.status.code(),
+        serde_json::from_slice(&out.stdout).unwrap(),
+    )
+}
+
+// spec: specs/ap/intent.md#R26
+#[test]
+fn r26_check_design_citations_resolve_under_corpus() {
+    let dir = Dir::new("citations");
+    let ws = dir.0.join("ws");
+    let docs = ws.join("external/reference-docs/palantir/docs/foundry");
+    let idx = ws.join("external/reference-docs/palantir/index");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::create_dir_all(&idx).unwrap();
+    std::fs::write(docs.join("sample.md"), "line one\nline two\nline three\n").unwrap();
+    std::fs::write(idx.join("idx.md"), "index line\n").unwrap();
+    std::fs::write(
+        ws.join("external/reference-docs/palantir/START.md"),
+        "start line\n",
+    )
+    .unwrap();
+
+    // Valid table citations pass: range, single line, and full workspace prefix.
+    for (name, cite) in [
+        ("range.md", "palantir/docs/foundry/sample.md:1-3"),
+        ("single.md", "palantir/docs/foundry/sample.md:2"),
+        (
+            "abs.md",
+            "/root/workspace/external/reference-docs/palantir/docs/foundry/sample.md:1-2",
+        ),
+    ] {
+        let body = format!("{TABLE}\nSource: {cite}\n");
+        let p = dir.file(name, body.as_bytes());
+        let (st, v) = check_design_at(&ws, &[&p]);
+        assert_eq!(st, Some(0), "{name}: {v}");
+        assert_eq!(v["status"], "ok", "{name}: {v}");
+    }
+
+    // Broken citations are refused in both default and --strict mode.
+    for (name, cite, reason) in [
+        (
+            "missing_file.md",
+            "palantir/docs/foundry/missing.md:1-2",
+            "missing_file",
+        ),
+        (
+            "past_end.md",
+            "palantir/docs/foundry/sample.md:1-4",
+            "range",
+        ),
+        ("zero.md", "palantir/docs/foundry/sample.md:0-1", "range"),
+        (
+            "reversed.md",
+            "palantir/docs/foundry/sample.md:3-1",
+            "range",
+        ),
+        ("index.md", "palantir/index/idx.md:1-1", "not_a_copy"),
+        ("start.md", "palantir/START.md:1-1", "not_a_copy"),
+        (
+            "traverse.md",
+            "palantir/docs/foundry/../../../../etc/passwd:1-1",
+            "not_a_copy",
+        ),
+    ] {
+        let body = format!("{TABLE}\nSource: {cite}\n");
+        let p = dir.file(name, body.as_bytes());
+        for args in [vec![p.as_str()], vec!["--strict", p.as_str()]] {
+            let (st, v) = check_design_at(&ws, &args);
+            assert_eq!(st, Some(2), "{name} {args:?}: {v}");
+            assert_eq!(v["status"], "design_citation_broken", "{name}: {v}");
+            assert_eq!(v["field"], "design", "{name}: {v}");
+            assert_eq!(v["detail"]["reason"], reason, "{name}: {v}");
+        }
+    }
+
+    // An Ontology table with no citation (or only inside a fenced code block) is refused.
+    for (name, body) in [
+        ("no_cite.md", TABLE.to_owned()),
+        (
+            "fenced_cite.md",
+            format!("{TABLE}\n```text\npalantir/docs/foundry/sample.md:1-2\n```\n"),
+        ),
+    ] {
+        let p = dir.file(name, body.as_bytes());
+        for args in [vec![p.as_str()], vec!["--strict", p.as_str()]] {
+            let (st, v) = check_design_at(&ws, &args);
+            assert_eq!(st, Some(2), "{name} {args:?}: {v}");
+            assert_eq!(v["status"], "design_citation_missing", "{name}: {v}");
+            assert_eq!(v["field"], "design", "{name}: {v}");
+        }
+    }
+
+    // A broken citation solely inside a fence is ignored when a valid citation exists outside.
+    let fenced_bad = format!(
+        "{TABLE}\nSource: palantir/docs/foundry/sample.md:1-2\n```md\npalantir/docs/foundry/nope.md:9-12\n```\n"
+    );
+    let p_fb = dir.file("fenced_bad.md", fenced_bad.as_bytes());
+    assert_eq!(check_design_at(&ws, &[&p_fb]).0, Some(0));
+
+    // `none: <reason>` without citations still passes, while a broken citation in it is refused.
+    let p_none = dir.file("none_ok.md", b"## Ontology\nnone: no recurring decision\n");
+    assert_eq!(check_design_at(&ws, &[&p_none]).0, Some(0));
+    let p_none_bad = dir.file(
+        "none_bad.md",
+        b"## Ontology\nnone: no recurring decision\nSee palantir/docs/foundry/missing.md:1-2\n",
+    );
+    let (st, v) = check_design_at(&ws, &[&p_none_bad]);
+    assert_eq!(st, Some(2), "{v}");
+    assert_eq!(v["status"], "design_citation_broken", "{v}");
+}
+
 // spec: specs/ap/intent.md#R26
 #[test]
 fn r25_check_design_writes_nothing_and_calls_no_store() {
     let dir = Dir::new("writes");
-    let path = dir.file("DESIGN.md", TABLE.as_bytes());
+    let ws = dir.0.join("ws");
+    let docs = ws.join("external/reference-docs/palantir/docs/foundry");
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::write(docs.join("sample.md"), "line one\nline two\n").unwrap();
+    let body = format!("{TABLE}\nSource: palantir/docs/foundry/sample.md:1-2\n");
+    let path = dir.file("DESIGN.md", body.as_bytes());
     let bad = dir.file("BAD.md", b"## Ontology\n| x |\n");
     let before = dir.listing();
     // `PATH` names no program: a call of the store would fail, and the answers are the file's verdicts.
-    assert_eq!(check_design(&[&path]).0, Some(0));
-    assert_eq!(check_design(&[&bad]).0, Some(2));
+    assert_eq!(check_design_at(&ws, &[&path]).0, Some(0));
+    assert_eq!(check_design_at(&ws, &[&bad]).0, Some(2));
     assert_eq!(dir.listing(), before);
 }
