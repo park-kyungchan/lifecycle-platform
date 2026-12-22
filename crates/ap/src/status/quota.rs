@@ -654,16 +654,11 @@ fn read_accounts(
     kept: &Value,
     store: Option<&str>,
 ) -> Vec<Value> {
-    let environment = s.environment();
-    let variable = |name: &str| {
-        let found = environment.iter().find(|(key, _)| key == name);
-        found.map(|(_, value)| value.as_str())
-    };
-    let mut path = variable("PATH").unwrap_or("/usr/bin:/bin").to_owned();
-    // The services that route work run with a system PATH, which does not hold the CLIs of the account's user.
-    if let Some(home) = variable("HOME") {
-        path.push_str(&format!(":{home}/.local/bin"));
-    }
+    let path = s
+        .environment()
+        .into_iter()
+        .find(|(key, _)| key == "PATH")
+        .map_or_else(|| "/usr/bin:/bin".to_owned(), |(_, value)| value);
     let probes: Vec<LiveProbe> = if s.parallel_quota_probes() && targets.len() > 1 {
         let results = probe_live_concurrently(targets, MAX_PARALLEL_PROBES, |runtime, account| {
             probe_live_account(&mut Host, runtime, account, &path)
@@ -1124,7 +1119,7 @@ fn reviewer_tiers(cfg: &QuotaRouting) -> Vec<&RouteCandidate> {
 
 /// Whether `(runtime, model, account)` is measured (at least one non-disabled numeric routed window
 /// in `0.0..=100.0`) AND its routed minimum remaining percentage is at least `cfg.min_remaining_percent`.
-pub(crate) fn route_measured_healthy(
+fn route_measured_healthy(
     cfg: &QuotaRouting,
     snapshot: &Value,
     runtime: &str,
@@ -1351,6 +1346,42 @@ fn account_capacity(cfg: &QuotaRouting, account: &str) -> f64 {
     cfg.capacity.get(account).copied().unwrap_or(1.0)
 }
 
+/// Whether the row of `(runtime, account)` is a reading made now. A stale one or an observation of a past run can only
+/// say that an account had room (`specs/ap/status.md` R60).
+fn read_live(snapshot: &Value, runtime: &str, account: &str) -> bool {
+    let status = account_row(snapshot, runtime, account).and_then(|row| row["status"].as_str());
+    !matches!(status, Some("stale" | "observed"))
+}
+
+/// Sorts accounts with room: those with a live reading first, then by the room they have.
+fn most_room_first(snapshot: &Value, runtime: &str, accounts: &mut [(String, f64)]) {
+    accounts.sort_by(|a, b| {
+        let live = |account: &str| read_live(snapshot, runtime, account);
+        live(&b.0)
+            .cmp(&live(&a.0))
+            .then_with(|| b.1.total_cmp(&a.1))
+    });
+}
+
+/// Whether a cross-family look of `model` may run on `(runtime, account)`: the account is measured with room, and by a
+/// live reading unless no account of the model has a live reading with room (`specs/ap/policy.md` R22).
+pub(crate) fn review_account_ready(
+    policy: &Value,
+    cfg: &QuotaRouting,
+    snapshot: &Value,
+    runtime: &str,
+    model: &str,
+    account: &str,
+) -> bool {
+    let room = |rt: &str, a: &str| route_measured_healthy(cfg, snapshot, rt, model, a);
+    let others = review_model_accounts(policy, cfg, model);
+    room(runtime, account)
+        && (read_live(snapshot, runtime, account)
+            || !others
+                .iter()
+                .any(|(rt, a)| read_live(snapshot, rt, a) && room(rt, a)))
+}
+
 fn order_route_accounts(
     cfg: &QuotaRouting,
     snapshot: &Value,
@@ -1370,7 +1401,7 @@ fn order_route_accounts(
             Some(_) => short.push(account.clone()),
         }
     }
-    ok.sort_by(|a, b| b.1.total_cmp(&a.1));
+    most_room_first(snapshot, runtime, &mut ok);
     ok.into_iter()
         .map(|(account, _)| account)
         .chain(unmeasured)
@@ -1378,11 +1409,8 @@ fn order_route_accounts(
         .collect()
 }
 
-/// Keep the requested route while it has quota; only when it is short, pick the eligible candidate and
-/// account with the most quota (`specs/ap/policy.md` R22). When `strict_cross_family` is true (a
-/// reviewer/verifier lookup under `routing.cross_family == true`), unmeasured accounts do NOT bypass
-/// `short`, returned `accounts` exclude all unmeasured and short accounts, and failure to find a
-/// healthy measured eligible candidate fails closed with `cross_family_unavailable`.
+/// The route of [`route_with_room`]: on live readings alone when they give one, else on every reading. Without any, a
+/// strict cross-family look fails closed (`cross_family_unavailable`) and any other keeps the requested route.
 #[allow(
     clippy::too_many_arguments,
     reason = "route selection inputs: policy, config, snapshot, role, request, allowed models, strictness, bar filter"
@@ -1397,6 +1425,67 @@ fn select_route_inner(
     strict_cross_family: bool,
     barred: impl Fn(&RouteCandidate) -> bool,
 ) -> Result<SelectedRoute, Failure> {
+    for live_only in [true, false] {
+        let route = route_with_room(
+            policy,
+            cfg,
+            snapshot,
+            role,
+            requested,
+            allowed_models,
+            strict_cross_family,
+            live_only,
+            &barred,
+        )?;
+        if let Some(route) = route {
+            return Ok(route);
+        }
+    }
+    if strict_cross_family {
+        return Err(fail(
+            "cross_family_unavailable",
+            "verifier",
+            json!({
+                "reason": "no_healthy_cross_family_candidate",
+                "requested_runtime": requested.runtime,
+                "requested_model": requested.model,
+            }),
+        ));
+    }
+    let mut route = requested.clone();
+    if matches!(requested.runtime.as_str(), "agy" | "codex") {
+        route.accounts = order_route_accounts(
+            cfg,
+            snapshot,
+            &requested.runtime,
+            &requested.model,
+            &requested.accounts,
+        );
+    }
+    Ok(route)
+}
+
+/// Keep the requested route while it has quota; only when it is short, pick the eligible candidate and
+/// account with the most quota (`specs/ap/policy.md` R22). When `strict_cross_family` is true (a
+/// reviewer/verifier lookup under `routing.cross_family == true`), unmeasured accounts do NOT bypass
+/// `short` and returned `accounts` exclude all unmeasured and short accounts. With `live_only`, a
+/// reading that is not live gives no room to a strict look or to a candidate. `None` when nothing has room.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "route selection inputs: policy, config, snapshot, role, request, allowed models, strictness, live readings only, bar filter"
+)]
+fn route_with_room(
+    policy: &Value,
+    cfg: &QuotaRouting,
+    snapshot: &Value,
+    role: &str,
+    requested: &SelectedRoute,
+    allowed_models: Option<&[Value]>,
+    strict_cross_family: bool,
+    live_only: bool,
+    barred: impl Fn(&RouteCandidate) -> bool,
+) -> Result<Option<SelectedRoute>, Failure> {
+    let counts = |runtime: &str, account: &str| !live_only || read_live(snapshot, runtime, account);
     if !matches!(requested.runtime.as_str(), "claude" | "agy" | "codex") {
         if strict_cross_family {
             return Err(fail(
@@ -1408,7 +1497,7 @@ fn select_route_inner(
                 }),
             ));
         }
-        return Ok(requested.clone());
+        return Ok(Some(requested.clone()));
     }
     let Some(candidates) = tier_for(cfg, role, &requested.runtime, &requested.model) else {
         if strict_cross_family {
@@ -1422,7 +1511,7 @@ fn select_route_inner(
                 }),
             ));
         }
-        return Ok(requested.clone());
+        return Ok(Some(requested.clone()));
     };
     let own = RouteCandidate {
         runtime: requested.runtime.clone(),
@@ -1438,9 +1527,16 @@ fn select_route_inner(
             .iter()
             .map(|a| {
                 let pct = if strict_cross_family {
-                    route_measured_healthy(cfg, snapshot, &requested.runtime, &requested.model, a)
-                        .then(|| route_remaining(snapshot, &requested.runtime, &requested.model, a))
-                        .flatten()
+                    (counts(&requested.runtime, a)
+                        && route_measured_healthy(
+                            cfg,
+                            snapshot,
+                            &requested.runtime,
+                            &requested.model,
+                            a,
+                        ))
+                    .then(|| route_remaining(snapshot, &requested.runtime, &requested.model, a))
+                    .flatten()
                 } else {
                     route_remaining(snapshot, &requested.runtime, &requested.model, a)
                 };
@@ -1467,7 +1563,7 @@ fn select_route_inner(
                         .map(|r| (a.clone(), r * account_capacity(cfg, a)))
                 })
                 .collect();
-            ok.sort_by(|a, b| b.1.total_cmp(&a.1));
+            most_room_first(snapshot, &requested.runtime, &mut ok);
             let mut accounts: Vec<String> = ok.into_iter().map(|(a, _)| a).collect();
             if !strict_cross_family {
                 // Then the unmeasured accounts, the short ones last.
@@ -1480,10 +1576,10 @@ fn select_route_inner(
                     }
                 }
             }
-            return Ok(SelectedRoute {
+            return Ok(Some(SelectedRoute {
                 accounts,
                 ..requested.clone()
-            });
+            }));
         }
     }
     let mut best: Option<(f64, &RouteCandidate, String, Vec<String>)> = None;
@@ -1493,6 +1589,9 @@ fn select_route_inner(
     }) {
         let paths = route_accounts(policy, &candidate.runtime, &candidate.model, role);
         for account in &paths {
+            if !counts(&candidate.runtime, account) {
+                continue;
+            }
             if strict_cross_family
                 && !route_measured_healthy(
                     cfg,
@@ -1522,31 +1621,7 @@ fn select_route_inner(
         }
     }
     let Some((_, candidate, best_account, all_paths)) = best else {
-        if strict_cross_family {
-            return Err(fail(
-                "cross_family_unavailable",
-                "verifier",
-                json!({
-                    "reason": "no_healthy_cross_family_candidate",
-                    "requested_runtime": requested.runtime,
-                    "requested_model": requested.model,
-                }),
-            ));
-        }
-        return Ok(if matches!(requested.runtime.as_str(), "agy" | "codex") {
-            SelectedRoute {
-                accounts: order_route_accounts(
-                    cfg,
-                    snapshot,
-                    &requested.runtime,
-                    &requested.model,
-                    &requested.accounts,
-                ),
-                ..requested.clone()
-            }
-        } else {
-            requested.clone()
-        });
+        return Ok(None);
     };
     let requested_effort = requested.effort.as_str();
     let effort = match candidate.runtime.as_str() {
@@ -1573,14 +1648,21 @@ fn select_route_inner(
             let mut ok: Vec<(String, f64)> = all_paths
                 .into_iter()
                 .filter(|p| {
-                    route_measured_healthy(cfg, snapshot, &candidate.runtime, &candidate.model, p)
+                    counts(&candidate.runtime, p)
+                        && route_measured_healthy(
+                            cfg,
+                            snapshot,
+                            &candidate.runtime,
+                            &candidate.model,
+                            p,
+                        )
                 })
                 .filter_map(|p| {
                     route_remaining(snapshot, &candidate.runtime, &candidate.model, &p)
                         .map(|r| (p.clone(), r * account_capacity(cfg, &p)))
                 })
                 .collect();
-            ok.sort_by(|a, b| b.1.total_cmp(&a.1));
+            most_room_first(snapshot, &candidate.runtime, &mut ok);
             let mut ordered: Vec<String> = ok.into_iter().map(|(a, _)| a).collect();
             if !ordered.contains(&best_account) {
                 ordered.insert(0, best_account);
@@ -1598,12 +1680,12 @@ fn select_route_inner(
     } else {
         vec![best_account]
     };
-    Ok(SelectedRoute {
+    Ok(Some(SelectedRoute {
         runtime: candidate.runtime.clone(),
         model: candidate.model.clone(),
         effort,
         accounts,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -1779,6 +1861,28 @@ pub(crate) struct LiveRoute {
     /// `None` when the route's family is not `Avoid::family` (or that is `None`); else `Some(admitted)`, admitted
     /// when every other family is short ([`others_short`]) on the snapshot the selection read.
     pub same_family: Option<bool>,
+    /// What to say when the first account was chosen on a reading that is not live: whose, from when and why.
+    pub not_live: Option<String>,
+}
+
+/// The sentence for a route whose first account has room only by a reading that is not live (R22).
+fn not_live(snapshot: &Value, route: &SelectedRoute) -> Option<String> {
+    let account = route.accounts.first()?;
+    let row = account_row(snapshot, &route.runtime, account)?;
+    let status = row["status"]
+        .as_str()
+        .filter(|_| !read_live(snapshot, &route.runtime, account))?;
+    // An observation is as old as the run that made it, not as the search that found it.
+    let windows = row["windows"].as_array().into_iter().flatten();
+    let observed = windows.filter_map(|w| w["observed_at"].as_str()).min();
+    let read = observed
+        .or(row["read_at"].as_str())
+        .unwrap_or("an unknown time");
+    let why = row["reason"].as_str().unwrap_or("no live reading");
+    Some(format!(
+        "{} {} on {account}: no live account has room; its reading of {read} is {status} ({why})",
+        route.runtime, route.model
+    ))
 }
 
 /// [`select_live_route`] for a look that knows the family of the work it judges (`specs/ap/policy.md` R22): the
@@ -1871,6 +1975,7 @@ pub(crate) fn select_judged_route_with_snapshot(
         return Ok(LiveRoute {
             route: requested.clone(),
             same_family: judged(requested).map(|_| false),
+            not_live: None,
         });
     };
     if !matches!(requested.runtime.as_str(), "claude" | "agy" | "codex")
@@ -1890,6 +1995,7 @@ pub(crate) fn select_judged_route_with_snapshot(
         return Ok(LiveRoute {
             route: requested.clone(),
             same_family: judged(requested).map(|_| false),
+            not_live: None,
         });
     }
     let bars = if let Some(kind) = implementer_kind
@@ -1939,7 +2045,15 @@ pub(crate) fn select_judged_route_with_snapshot(
         },
     )?;
     let same_family = judged(&route).map(|_| false);
-    Ok(LiveRoute { route, same_family })
+    let not_live = not_live(snapshot, &route);
+    if let Some(said) = &not_live {
+        let _ = writeln!(io::stderr(), "ap: route {said}");
+    }
+    Ok(LiveRoute {
+        route,
+        same_family,
+        not_live,
+    })
 }
 
 fn refusal(f: Failure) -> Value {
@@ -2489,19 +2603,49 @@ mod tests {
             pooled_snapshot(90.0, 90.0, 20.0, 95.0),
             &["/claude-a"],
         ));
-        assert_eq!(codex.unwrap().route.accounts, ["/codex-a"]);
+        let codex = codex.unwrap();
+        assert_eq!(codex.route.accounts, ["/codex-a"]);
+        assert_eq!(codex.not_live, None);
         // The live one has no room: the stale one is all there is.
         let claude = look(&stale_snapshot(
             pooled_snapshot(90.0, 90.0, 5.0, 95.0),
             &["/claude-a"],
         ));
-        assert_eq!(claude.unwrap().route.accounts, ["/claude-a"]);
+        let claude = claude.unwrap();
+        assert_eq!(claude.route.accounts, ["/claude-a"]);
+        assert_eq!(
+            claude.not_live.unwrap(),
+            "claude opus on /claude-a: no live account has room; its reading of 2026-12-11T14:10:00Z is stale (rate_limited)"
+        );
         // A stale reading without room is no room.
         let none = look(&stale_snapshot(
             pooled_snapshot(90.0, 90.0, 5.0, 5.0),
             &["/claude-a"],
         ));
         assert_eq!(none.unwrap_err().code, "cross_family_unavailable");
+    }
+
+    // spec: specs/ap/policy.md#R22
+    #[test]
+    fn a_review_on_a_named_account_needs_a_live_reading_while_another_account_of_the_model_has_one()
+    {
+        let mut policy = sample_quota_policy();
+        policy["accounts"]["claude"] = json!(["/claude-a", "/claude-b"]);
+        let cfg = config(&policy).unwrap().unwrap();
+        let ready = |stale: &[&str], other: f64, account: &str| {
+            let mut snapshot = pooled_snapshot(90.0, 90.0, 90.0, 95.0);
+            let mut b = snapshot["accounts"][3].clone();
+            b["account"] = json!("/claude-b");
+            b["windows"][0]["remaining_percent"] = json!(other);
+            snapshot["accounts"].as_array_mut().unwrap().push(b);
+            let snapshot = stale_snapshot(snapshot, stale);
+            review_account_ready(&policy, &cfg, &snapshot, "claude", "opus", account)
+        };
+        assert!(!ready(&["/claude-a"], 50.0, "/claude-a"));
+        assert!(ready(&["/claude-a"], 50.0, "/claude-b"));
+        // The other account has no room, or its reading is stale too.
+        assert!(ready(&["/claude-a"], 5.0, "/claude-a"));
+        assert!(ready(&["/claude-a", "/claude-b"], 50.0, "/claude-a"));
     }
 
     // spec: specs/ap/policy.md#R22

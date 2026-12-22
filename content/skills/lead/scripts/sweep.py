@@ -35,7 +35,7 @@ for n, p in jobs:
 def short_room():
     try:
         d = json.loads(subprocess.run(["ap", "status", "--quota"], capture_output=True, text=True, timeout=60).stdout)
-        v = [w["remaining_percent"] for acc in d["accounts"] if acc.get("runtime") == runtime and acc.get("account") == account
+        v = [w["remaining_percent"] for acc in d["accounts"] if acc.get("runtime") == runtime and acc.get("account") == account and acc.get("status") == "live"
              for w in acc.get("windows") or [] if w.get("remaining_percent") is not None
              and w.get("window") in ("5h", "five_hour", "primary") and (runtime != "agy" or "Gemini" in (w.get("pool") or ""))]
         return min(v) if v else None

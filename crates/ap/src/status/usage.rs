@@ -71,7 +71,8 @@ fn time(row: &Value, key: &str) -> Option<u64> {
 }
 
 /// Whether an account must be read at `now`: it was never read, its reading is old, one of its windows has reset
-/// since the reading, or the clock went back. After a failure the wait doubles.
+/// since the reading, or the clock went back. After a failure the wait doubles, but no wait keeps a stale reading
+/// beyond [`STALE_MAX`]: the read that is due then either renews it or ends it.
 pub(super) fn due(row: Option<&Value>, now: u64) -> bool {
     let Some((row, read, tried)) =
         row.and_then(|row| Some((row, time(row, "read_at")?, time(row, "tried_at")?)))
@@ -86,7 +87,10 @@ pub(super) fn due(row: Option<&Value>, now: u64) -> bool {
             time(window, "resets_at").is_some_and(|reset| reset > read && reset <= now)
         })
     };
-    now.checked_sub(tried).is_none_or(|age| age >= wait) || (failures == 0 && reset_since())
+    let ended = || row["status"] == "stale" && now.saturating_sub(read) >= STALE_MAX;
+    now.checked_sub(tried).is_none_or(|age| age >= wait)
+        || ended()
+        || (failures == 0 && reset_since())
 }
 
 /// What stands after a failed read: the last good reading of the last hour, named `stale`, with the reason of the
@@ -148,7 +152,9 @@ pub(super) fn pace(row: &mut Value, prior: Option<&Value>, at: u64) {
                 ["pool", "limit_id", "window"]
                     .iter()
                     .all(|key| w[*key] == window[*key])
-            });
+            })
+            // The readings of a window that has reset since say nothing about the present one.
+            .filter(|w| time(w, "resets_at").is_none_or(|reset| reset > at));
         let mut series: Vec<(u64, f64)> = before
             .and_then(|w| w["samples"].as_array())
             .into_iter()
@@ -180,8 +186,9 @@ pub(super) fn pace(row: &mut Value, prior: Option<&Value>, at: u64) {
             .or_else(|| (used <= 0.0).then_some(0.0));
         let full = rate
             .filter(|rate| *rate > 0.0 && used < 100.0)
-            .map(|rate| at + (left / rate) as u64)
-            .filter(|full| reset.is_none_or(|reset| *full < reset));
+            .map(|rate| at.saturating_add((left / rate) as u64))
+            // Without a reset time, a limit further away than the longest window is none.
+            .filter(|full| *full < reset.unwrap_or(at + 7 * 86_400));
         window["samples"] = json!(series);
         window["used_percent_per_hour"] = json!(rate.map(|r| (r * 360_000.0).round() / 100.0));
         window["full_at"] = json!(full.map(|full| stamp(UNIX_EPOCH + Duration::from_secs(full))));
@@ -201,9 +208,10 @@ fn span(seconds: u64) -> String {
 /// One window: `5h 81/19% 18m ok`, that is used and left, the time to the reset and the pace.
 fn window_text(window: &Value, now: u64) -> String {
     let name = match (window["window"].as_str(), length(window)) {
-        (_, Some(18_000)) => "5h",
-        (_, Some(604_800)) => "7d",
-        (name, _) => name.unwrap_or("-"),
+        (Some(name), _) if name.starts_with("seven_day_") => name.replace("seven_day_", "7d-"),
+        (_, Some(18_000)) => "5h".to_owned(),
+        (_, Some(604_800)) => "7d".to_owned(),
+        (name, _) => name.unwrap_or("-").to_owned(),
     };
     let Some(left) = window["remaining_percent"].as_f64() else {
         return format!("{name} none");
@@ -373,7 +381,7 @@ mod tests {
     // spec: specs/ap/status.md#R60
     #[test]
     fn the_series_of_a_window_stays_short() {
-        for (name, reset) in [("five_hour", 5 * 3_600), ("seven_day", 7 * 86_400)] {
+        for (name, reset) in [("five_hour", 7 * 86_400), ("seven_day", 7 * 86_400)] {
             let window = |used: f64| {
                 let mut window = five_hour(used, NOW + reset);
                 window["window"] = json!(name);

@@ -98,7 +98,9 @@ def read_quota():
     """The rows of `ap status --quota`: one shared reading, at most two minutes old, no sign-in is read here."""
     raw = os.environ.get("AGY_PICK_QUOTA")
     if raw is None:
-        r = subprocess.run(["ap", "status", "--quota"], capture_output=True, text=True, timeout=60)
+        # `ap` reads the same policy file as this script.
+        env = dict(os.environ, AP_POLICY_FILE=POLICY) if "AGY_PICK_POLICY" in os.environ else None
+        r = subprocess.run(["ap", "status", "--quota"], env=env, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             raise RuntimeError("agy_usage_failed")
         raw = r.stdout
@@ -203,7 +205,7 @@ def main(argv, policy=None):
         row = {"account": acc, "home": h, "capacity": cap, "capacity_source": csrc}
         try:
             pools, reading = usage(quota, h)
-            row["reading"], row["read_at"] = reading["status"], reading["read_at"]
+            row["reading"], row["read_at"], row["reading_reason"] = reading["status"], reading["read_at"], reading["reason"]
             w = pools.get(grp, {})
             row["weekly"], row["weekly_reset"] = w.get("weekly", (None, None))
             row["five_hour"], row["five_hour_reset"] = w.get("5h", (None, None))
@@ -218,14 +220,23 @@ def main(argv, policy=None):
             "min_weekly": min_weekly, "five_hour_floor": min_5h, "accounts": rows}
     def pick(r):
         return {k: r.get(k) for k in ("account", "home", "weekly", "five_hour", "capacity", "capacity_source", "weighted_weekly")}
+    def ok(r, reason):
+        stale = r["reading"] != "live"
+        if stale:
+            reason += f"; its reading of {r['read_at']} is {r['reading']} ({r['reading_reason']})"
+        out(dict(base, status="ok", **pick(r), stale=stale, reason=reason))
     if fn is not None:
         r = next(r for r in rows if fn in (os.path.normpath(r["home"]), r["account"]))
-        out(dict(base, **pick(r), **({"status": "ok", "reason": "named by the user"} if r["usable"] else {"status": "exhausted"})), 0 if r["usable"] else 3)
+        if r["usable"]:
+            ok(r, "named by the user")
+        out(dict(base, **pick(r), status="exhausted"), 3)
     usable = [r for r in rows if r["usable"]]
     if not usable:
         out(dict(base, status="exhausted"), 3)
-    best = max(usable, key=lambda r: (r["weighted_weekly"], -rows.index(r)))
-    out(dict(base, status="ok", **pick(best), reason="largest capacity-weighted weekly share above floors"))
+    # A reading that is not live says only that there was room: it counts when no live account has any.
+    live = [r for r in usable if r["reading"] == "live"]
+    best = max(live or usable, key=lambda r: (r["weighted_weekly"], -rows.index(r)))
+    ok(best, "largest capacity-weighted weekly share above floors" if live else "no live account has room")
 
 
 if __name__ == "__main__":
