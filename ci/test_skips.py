@@ -253,7 +253,7 @@ class CheckSkips(unittest.TestCase):
             (repo / "ci" / name).write_text("")
         for name in ("test-install-content.sh", "test-pc-pull.sh", "test-backup-store.sh", "test-ap-archive.sh"):
             (repo / "scripts" / name).write_text("exit 0\n")
-        for name in ("test-git-config.sh", "test-install-etc.sh", "test-retire-hindsight.sh"):
+        for name in ("test-git-config.sh", "test-install-etc.sh"):
             (repo / "host" / "scripts" / name).write_text("exit 0\n")
         for d in ("github", "ci", "tests"):
             (repo / d).mkdir(parents=True, exist_ok=True)

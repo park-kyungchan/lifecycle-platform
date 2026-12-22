@@ -23,8 +23,7 @@ against. The line is appended under an exclusive lock of the file and synced. Re
 is more than 31 days old, every line older than 30 days is dropped by writing a new owner-only file beside the old
 one and renaming it over it, so a file is rewritten at most once a day and keeps between 30 and 31 days. A line
 whose `at` does not parse is kept. Standard library only; nothing is read but the load, the CPU count, the optional
-slice cgroup files, the state file and the output of the two commands, and nothing is written but the two files (and the new file of a rewrite, renamed over it). The series is read by a Lead, by
-scripts/ap-size-report and by `ap watch`'s `host` detector (specs/ap/watch.md R53).
+slice cgroup files, the state file and the output of the two commands, and nothing is written but the two files (and the new file of a rewrite, renamed over it). The series is read by a Lead and by `ap watch`'s `host` detector (specs/ap/watch.md R53).
 
 Exits 0 after the line is written (nothing on standard output). An output that cannot be written, a load or CPU
 count that cannot be read, an existing slice cgroup directory whose required files or keys cannot be read or parsed,

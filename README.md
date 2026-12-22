@@ -35,4 +35,6 @@ is required for these Git-tracked files by the user's explicit direction.
 
 Public runtime references and the generic skill bundles are tracked in
 [content](content/README.md). `scripts/install-content.sh` installs them on the
-host, and `ap deliver` calls it; `content/SHA256SUMS` lists their files.
+host, and `ap deliver` calls it; readers use `content/SHA256SUMS` when a commit
+holds it, or compute the same sorted list from the commit's Git tree of
+`content/`.

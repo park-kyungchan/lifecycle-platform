@@ -177,8 +177,13 @@ fn binary(commit: &str) -> Vec<u8> {
 /// A tar archive (ustar) of the content tree of `label` (None: a half-swapped tree), as
 /// install-content.sh keeps one of the tree it replaces.
 fn tar(label: Option<&str>) -> Vec<u8> {
+    tar_files(label, &[])
+}
+fn tar_files(label: Option<&str>, extra: &[String]) -> Vec<u8> {
     let mut out = vec![];
-    for f in ["AGENTS.md", "skills/a/SKILL.md"] {
+    let mut files: Vec<&str> = vec!["AGENTS.md", "skills/a/SKILL.md"];
+    files.extend(extra.iter().map(String::as_str));
+    for f in files {
         let data = label.map_or(b"half swapped".to_vec(), |l| content(l, f));
         let mut h = [0u8; 512];
         h[..f.len()].copy_from_slice(f.as_bytes());
@@ -396,6 +401,12 @@ struct W {
     gh_env_keys: Vec<Vec<String>>,
     /// Optional mock for PG DDL capability/check-ddl probes (R80 `pg_ddl` pass member).
     pg_ddl_mock: Option<PgDdlMock>,
+    /// Commits whose Git tree omits `content/SHA256SUMS` (R15 tree-computed manifest tests).
+    no_sums: std::collections::BTreeSet<String>,
+    /// Extra owned files under `content/` (for example paths containing a space).
+    extra_content: Vec<String>,
+    /// Per-path host content overrides: `Some(bytes)` simulates drift, `None` simulates a missing file.
+    tree_overrides: BTreeMap<String, Option<Vec<u8>>>,
 }
 
 #[derive(Clone)]
@@ -571,6 +582,9 @@ impl W {
             gh_calls: vec![],
             gh_env_keys: vec![],
             pg_ddl_mock: None,
+            no_sums: std::collections::BTreeSet::new(),
+            extra_content: vec![],
+            tree_overrides: BTreeMap::new(),
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -857,11 +871,13 @@ impl W {
     }
     fn sums(&self, commit: &str) -> String {
         let commit = &self.label(commit);
-        format!(
-            "{}  AGENTS.md\n{}  skills/a/SKILL.md\n",
-            sha(&content(commit, "AGENTS.md")),
-            sha(&content(commit, "skills/a/SKILL.md"))
-        )
+        let mut files: Vec<&str> = vec!["AGENTS.md", "skills/a/SKILL.md"];
+        files.extend(self.extra_content.iter().map(String::as_str));
+        files.sort();
+        files
+            .into_iter()
+            .map(|f| format!("{}  {f}\n", sha(&content(commit, f))))
+            .collect()
     }
     fn reply(exit: i32, text: &str) -> Answer {
         Ok(Reply {
@@ -988,7 +1004,7 @@ impl W {
         let rest: Vec<&str> = a[2..].iter().map(String::as_str).collect();
         match rest.as_slice() {
             ["fetch", ..] => Self::text(!self.fetch_fails, ""),
-            ["show" | "rev-parse", ..] if self.lost => Self::text(false, ""),
+            ["show" | "rev-parse" | "ls-tree", ..] if self.lost => Self::text(false, ""),
             ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"] => {
                 let origin = self.origin_once.take().unwrap_or_else(|| self.tip());
                 Self::text(!self.fetch_fails, &format!("{origin}\n"))
@@ -1004,6 +1020,37 @@ impl W {
                 Some(h) => Self::text(true, &format!("{h}\n")),
                 None => Self::text(false, ""),
             },
+            ["ls-tree", "-r", "-z", commit, "content/"] => {
+                let mut entries: Vec<String> = vec![
+                    "AGENTS.md".into(),
+                    "README.md".into(),
+                    "skills/a/SKILL.md".into(),
+                ];
+                if !self.no_sums.contains(*commit) {
+                    entries.push("SHA256SUMS".into());
+                }
+                entries.extend(self.extra_content.iter().cloned());
+                entries.sort();
+                let mut out = Vec::new();
+                for rel in entries {
+                    let bytes = if rel == "README.md" {
+                        b"repo readme\n".to_vec()
+                    } else if rel == "SHA256SUMS" {
+                        self.sums(commit).into_bytes()
+                    } else {
+                        content(&self.label(commit), &rel)
+                    };
+                    out.extend_from_slice(
+                        format!("100644 blob {}\tcontent/{rel}\0", &sha(&bytes)[..40]).as_bytes(),
+                    );
+                }
+                Ok(Reply {
+                    success: true,
+                    exit: Some(0),
+                    bytes: out.clone(),
+                    stdout: out,
+                })
+            }
             ["ls-tree", k, "deploy/"] => {
                 let lines: String = self
                     .deploy
@@ -1103,7 +1150,24 @@ impl W {
             ["show", spec] => {
                 let (commit, path) = spec.split_once(':').unwrap();
                 match path {
-                    "content/SHA256SUMS" => Self::text(true, &self.sums(commit)),
+                    "content/SHA256SUMS" => {
+                        if self.no_sums.contains(commit) {
+                            Self::text(false, "")
+                        } else {
+                            Self::text(true, &self.sums(commit))
+                        }
+                    }
+                    "content/README.md" => Self::text(true, "repo readme\n"),
+                    p if p.starts_with("content/") => {
+                        let rel = &p[8..];
+                        let bytes = content(&self.label(commit), rel);
+                        Ok(Reply {
+                            success: true,
+                            exit: Some(0),
+                            bytes: bytes.clone(),
+                            stdout: bytes,
+                        })
+                    }
                     "deploy/roles.json" => {
                         Self::text(self.roles_blob.is_some(), self.roles_blob.unwrap_or(""))
                     }
@@ -1784,6 +1848,12 @@ impl System for W {
             };
         }
         if let Some(rel) = path.strip_prefix(&format!("{}/", self.p("agents"))) {
+            if let Some(ov) = self.tree_overrides.get(rel) {
+                return match ov {
+                    Some(bytes) => Ok(bytes.clone()),
+                    None => Err(std::io::ErrorKind::NotFound.into()),
+                };
+            }
             return match &self.tree {
                 Some(t) => Ok(content(&self.label(t), rel)),
                 None => Ok(b"half swapped".to_vec()),
@@ -1907,7 +1977,7 @@ impl System for W {
                 None => {
                     let before = self.tree.as_deref().map(|t| self.label(t));
                     let path = self.tarball();
-                    let bytes = tar(before.as_deref());
+                    let bytes = tar_files(before.as_deref(), &self.extra_content);
                     let s = sha(&bytes);
                     std::fs::write(&path, &bytes).unwrap();
                     let base = std::path::Path::new(&path)
@@ -1947,7 +2017,7 @@ impl System for W {
                 .find_map(|(text, marker)| Some(text.split_once(marker)?.1.trim().to_owned()));
             let before = self.tree.as_deref().map(|t| self.label(t));
             let path = printed.unwrap_or_else(|| self.tarball());
-            std::fs::write(path, tar(before.as_deref())).unwrap();
+            std::fs::write(path, tar_files(before.as_deref(), &self.extra_content)).unwrap();
         }
         if let Some(f) = inst.file {
             self.bytes = binary(f.as_deref().unwrap_or("none"));
@@ -12935,4 +13005,112 @@ fn r82_ci_gate_uses_stage_tokens_and_fails_closed_on_bad_token() {
         "{v2}"
     );
     assert!(w2.gh_calls.is_empty());
+}
+
+// spec: specs/ap/deliver.md#R15
+// spec: specs/ap/deliver.md#R18
+#[test]
+fn r15_commit_without_sha256sums_install_drift_missing_and_space_path() {
+    let space = "runtime-references/note with space.md".to_owned();
+
+    // Forward install from a commit with SHA256SUMS to a commit without SHA256SUMS, including a path with a space.
+    let mut w = W::new();
+    w.extra_content = vec![space.clone()];
+    w.no_sums.insert(c(2));
+    std::fs::write(w.tarball(), tar_files(Some(&c(0)), &w.extra_content)).unwrap();
+    let (v, exit) = w.run();
+    assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
+    assert_eq!(v["to"], json!(c(2)));
+    assert_eq!(v["rollback_content"], json!(w.tarball()));
+
+    // A commit without SHA256SUMS already installed ends `current`.
+    let mut cur = W::new();
+    cur.extra_content = vec![space.clone()];
+    cur.no_sums.insert(c(2));
+    (cur.file, cur.tree, cur.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    let (v, exit) = cur.run();
+    assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+
+    // A changed installed file (drift) under a commit without SHA256SUMS is refused `pair_differs`.
+    let mut drifted = W::new();
+    drifted.extra_content = vec![space.clone()];
+    drifted.no_sums.insert(c(2));
+    (drifted.file, drifted.tree, drifted.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    drifted
+        .tree_overrides
+        .insert(space.clone(), Some(b"drifted bytes\n".to_vec()));
+    let (v, exit) = drifted.run();
+    assert_eq!((exit, end(&v)), (2, ("refused", "pair_differs")), "{v}");
+
+    // A missing installed file under a commit without SHA256SUMS is refused `pair_differs`.
+    let mut missing = W::new();
+    missing.extra_content = vec![space.clone()];
+    missing.no_sums.insert(c(2));
+    (missing.file, missing.tree, missing.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+    missing.tree_overrides.insert(space, None);
+    let (v, exit) = missing.run();
+    assert_eq!((exit, end(&v)), (2, ("refused", "pair_differs")), "{v}");
+}
+
+// spec: specs/ap/deliver.md#R15
+// spec: specs/ap/deliver.md#R33
+#[test]
+fn r33_rollback_between_commits_with_and_without_sha256sums() {
+    let space = "runtime-references/note with space.md".to_owned();
+    let write_tarball = |w: &W, commit: &str| {
+        let tarball = w.tarball();
+        let tb_bytes = tar_files(Some(commit), &w.extra_content);
+        std::fs::write(&tarball, &tb_bytes).unwrap();
+        let tb_name = std::path::Path::new(&tarball)
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        std::fs::write(
+            format!("{tarball}.sha256"),
+            format!("{}  {tb_name}\n", sha(&tb_bytes)),
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{tarball}.paths"),
+            "AGENTS.md\nruntime-references\nskills/a\n",
+        )
+        .unwrap();
+        tarball
+    };
+
+    // Direction 1: rollback from a commit without SHA256SUMS (c(2)) to one with SHA256SUMS (c(0)),
+    // with changed content and a path with a space.
+    let mut w1 = W::new();
+    w1.extra_content = vec![space.clone()];
+    w1.no_sums.insert(c(2));
+    installed_by_a(&mut w1);
+    write_tarball(&w1, &c(0));
+    let (v1, exit1) = rolls(&mut w1);
+    assert_eq!((exit1, end(&v1)), (0, ("installed", "")), "{v1}");
+    assert_eq!(v1["from"], json!(c(2)));
+    assert_eq!(v1["to"], json!(c(0)));
+
+    // Direction 2: rollback from a commit with SHA256SUMS (c(2)) to one without SHA256SUMS (c(0)),
+    // with changed content and a path with a space.
+    let mut w2 = W::new();
+    w2.extra_content = vec![space.clone()];
+    w2.no_sums.insert(c(0));
+    installed_by_a(&mut w2);
+    write_tarball(&w2, &c(0));
+    let (v2, exit2) = rolls(&mut w2);
+    assert_eq!((exit2, end(&v2)), (0, ("installed", "")), "{v2}");
+    assert_eq!(v2["from"], json!(c(2)));
+    assert_eq!(v2["to"], json!(c(0)));
+
+    // Unchanged content across the boundary (no-sums -> with-sums) has byte-equal manifests,
+    // so rollback succeeds without needing a content tarball handle.
+    let mut w3 = W::new();
+    w3.extra_content = vec![space];
+    w3.same_content = true;
+    w3.no_sums.insert(c(2));
+    installed_by_a(&mut w3);
+    w3.installs.last_mut().unwrap()["rollback_content"] = Value::Null;
+    let (v3, exit3) = rolls(&mut w3);
+    assert_eq!((exit3, end(&v3)), (0, ("installed", "")), "{v3}");
+    assert_eq!(v3["to"], json!(c(0)));
 }
