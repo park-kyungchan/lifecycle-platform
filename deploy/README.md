@@ -72,7 +72,7 @@ journalctl -u ap-deliver.service -o cat | grep '"units":\[' | tail -n 1      # t
 python3 -I -c 'import json, sys; print(json.dumps({"id": json.loads(sys.argv[1])}))' '<the record'"'"'s install>' | ont get   # the attempt, its property code
 ```
 
-`last.json` holds `units` only until the next call replaces it, which the service's second run does at once, and no exit, detector or status line shows a `units_failed`: read the journal or the store.
+`last.json` holds `units` only until the next call replaces it, about ten minutes later, and no exit, detector or status line shows a `units_failed`: read the journal or the store.
 
 - `units_host_differs`: compare the host's copy with the installed commit's file, `git -C /var/lib/agent-platform/deliver/lifecycle-platform show <installed commit>:deploy/<name> | diff -u - /etc/systemd/system/<name>`. Then keep the hand edit as a drop-in `/etc/systemd/system/<name>.d/<file>.conf`, or copy the installed commit's file over it by hand (`git -C /var/lib/agent-platform/deliver/lifecycle-platform show <installed commit>:deploy/<name> > /etc/systemd/system/<name>`, then `systemctl daemon-reload`); after that the next install manages the file.
 - `units_failed`: read the row and `systemctl status <name>`. The next install writes again what is not at its tip's bytes.

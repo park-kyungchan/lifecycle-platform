@@ -6668,6 +6668,64 @@ fn deliver_r84_the_service_delivers_twice_and_a_refusal_does_not_stop_the_second
     assert_eq!(lines("SuccessExitStatus="), ["SuccessExitStatus=2"]);
 }
 
+// spec: specs/ap/deliver.md#R84
+#[test]
+fn deliver_r84_the_second_run_leaves_the_record_that_says_more() {
+    // The first run installs c(2), and its unit files fail or not; `change` comes before the second.
+    // How the second run ended, and whether `last.json` still holds the first run's record.
+    let installs = |w: &mut W, n: u32| {
+        w.inst.get_mut("ap").unwrap().file = Some(Some(c(n)));
+        w.inst.get_mut("content").unwrap().tree = Some(Some(c(n)));
+    };
+    let second = |invocation: Option<&str>, units_fail: bool, change: fn(&mut W, Commit)| {
+        let mut w = W::with(3);
+        let landing = w.chain.pop().unwrap();
+        installs(&mut w, 2);
+        w.own_etc = true;
+        w.xruns = vec![(0, String::new()); 6];
+        w.invocation = invocation.map(str::to_owned);
+        w.units_fail = units_fail;
+        let (first, _) = tick(&mut w);
+        let code = if units_fail { "units_failed" } else { "" };
+        assert_eq!(end(&first), ("installed", code), "{first}");
+        w.units_fail = false;
+        installs(&mut w, 3);
+        change(&mut w, landing);
+        w.settle();
+        let (v, _) = tick(&mut w);
+        let last = w.last().unwrap();
+        assert!(last == first || last == v, "{last}");
+        (v["end"].as_str().unwrap().to_owned(), last == first)
+    };
+    let ended = |end: &str, kept: bool| (end.to_owned(), kept);
+    let inv = Some("inv-1");
+    // Nothing to do: the record of the run that installed stays.
+    assert_eq!(second(inv, false, |_, _| ()), ended("current", true));
+    // So does a unit file that failed, whatever the second run does short of failing itself.
+    assert_eq!(second(inv, true, |_, _| ()), ended("current", true));
+    let refused = |w: &mut W, _: Commit| w.fetch_fails = true;
+    assert_eq!(second(inv, true, refused), ended("refused", true));
+    let lands = |w: &mut W, landing: Commit| w.chain.push(landing);
+    assert_eq!(second(inv, true, lands), ended("installed", true));
+    let fails = |w: &mut W, landing: Commit| {
+        w.chain.push(landing);
+        w.close_fails = true;
+    };
+    assert_eq!(second(inv, true, fails), ended("unrecorded", false));
+    // After a clean install the second run's own news replaces the record.
+    assert_eq!(second(inv, false, refused), ended("refused", false));
+    assert_eq!(second(inv, false, lands), ended("installed", false));
+    let etc_fails = |w: &mut W, _: Commit| {
+        w.rhead = Some(c(1));
+        w.rcheckout_fails = true;
+    };
+    assert_eq!(second(inv, false, etc_fails), ended("current", false));
+    // Another invocation, or a call outside systemd, always writes its record.
+    let next = |w: &mut W, _: Commit| w.invocation = Some("inv-2".into());
+    assert_eq!(second(inv, true, next), ended("current", false));
+    assert_eq!(second(None, true, |_, _| ()), ended("current", false));
+}
+
 // ---- U the clone's tree and the unit files (specs/ap/deliver.md R47 to R52) ---------------------
 
 /// The positions in `calls` of the clone's `git checkout`s.

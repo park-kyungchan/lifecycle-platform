@@ -8469,8 +8469,25 @@ fn emit_pass_line_with_verdicts(
     }
 }
 
+/// Whether `last.json` keeps the record of an earlier run of this systemd invocation (R84): that run
+/// installed and this one found nothing to do, or a unit file of that run failed, which a later run
+/// may leave as it is. A run that fails itself (exit 3, 4 or 5) is always written.
+fn earlier_run_says_more(earlier: &Value, rec: &Value, exit: u8) -> bool {
+    let etc_failed = rec["etc"]["result"]
+        .as_str()
+        .is_some_and(|r| !["same", "installed"].contains(&r));
+    let nothing_to_do = rec["end"] == "current"
+        && !etc_failed
+        && rec["merges"]["failed"].as_u64().unwrap_or(0) == 0;
+    let installed = ["installed", "ddl_activated"].contains(&earlier["end"].as_str().unwrap_or(""));
+    rec["by"].as_str().is_some_and(|b| b.starts_with("timer:"))
+        && earlier["by"] == rec["by"]
+        && exit <= 2
+        && (earlier["code"] == "units_failed" || (installed && nothing_to_do))
+}
+
 /// One call: the record and the exit code. The record is in `<state>/last.json` for every end but
-/// `invalid_input`.
+/// `invalid_input`, unless an earlier run of the same invocation says more (R84).
 pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     let env = s.environment();
     if let Err(field) = check(r) {
@@ -8668,11 +8685,13 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     if made && !ended {
         c.rec["output"] = keep_output(&c);
     }
-    if made {
-        let _ = write(
-            &format!("{}/last.json", c.state),
-            format!("{}\n", c.rec).as_bytes(),
-        );
+    let last = format!("{}/last.json", c.state);
+    let earlier: Value = std::fs::read(&last)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if made && !earlier_run_says_more(&earlier, &c.rec, exit) {
+        let _ = write(&last, format!("{}\n", c.rec).as_bytes());
     }
     let has_spoke = ["pc", "pc_stage", "cloud"]
         .iter()

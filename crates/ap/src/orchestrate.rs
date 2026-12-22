@@ -576,7 +576,7 @@ pub struct DurableState {
     /// Trailing rule outcomes (capped at 10 per rule) for auto-pause failure-rate evaluation.
     #[serde(default)]
     pub rule_recent_outcomes: BTreeMap<String, Vec<RuleOutcomeEntry>>,
-    /// Wave-coalescing debounce window for `deliver-run-on-merge` (default 120s; P0/rollback bypass).
+    /// Wave-coalescing debounce window for `deliver-run-on-merge` (default 180s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deliver_coalesce_seconds: Option<u64>,
     /// Anchored timestamp (UTC seconds) of the first uninstalled merge in the current coalesce
@@ -4890,21 +4890,8 @@ fn deliver_run_effect(
     }
     // Bounded non-sliding coalescing (`SF-05`): anchor the deadline to
     // first_uninstalled_merge_at + effective_coalesce_seconds (never sliding).
-    // Bypass coalescing (0s) on P0, rollback, or wave_closed events.
-    let priority = event
-        .payload
-        .get("priority")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let is_bypass = priority.eq_ignore_ascii_case("p0")
-        || event
-            .payload
-            .get("rollback")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        || event.event_kind == "wave_closed";
     let coalesce_s = effective_coalesce_seconds(state);
-    if !is_bypass && coalesce_s > 0 {
+    if coalesce_s > 0 {
         let first = *state.first_uninstalled_merge_at.get_or_insert(epoch);
         if epoch < first.saturating_add(coalesce_s) {
             return EffectOutcome::Pending;
