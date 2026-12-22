@@ -1,12 +1,13 @@
-//! Consumer tests for `work@56`: `work::check_suppression_window`, `work::pace_check`,
-//! and `lead::pool_daily_share`.
+//! Consumer tests for `work@56`: `work::check_suppression_window` and `work::pace_check`.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
-use ap::host::{Answer, Reply, System};
-use ap::{lead, work};
+use ap::{
+    host::{Answer, Reply, System},
+    work,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -148,17 +149,5 @@ fn pace_check_handles_allow_brake_and_pre56_store() {
     assert_eq!(
         work::pace_check(&mut f, None, "quota-agy", None, None, None, 1, 4).unwrap(),
         Some((true, 4, "ok".into(), "".into()))
-    );
-}
-
-#[test]
-fn lead_pool_daily_share_returns_rows_or_none() {
-    let mut f = Fake::new();
-    assert_eq!(lead::pool_daily_share(&mut f, None, None), None);
-    let rows = json!([{"pool": "quota-agy", "daily_share_pct": 13, "days_left": 6}]);
-    f.fns.insert("sql_pool_daily_share".into(), rows.clone());
-    assert_eq!(
-        lead::pool_daily_share(&mut f, None, Some("agy")),
-        Some(rows)
     );
 }

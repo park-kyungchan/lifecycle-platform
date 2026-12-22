@@ -5,7 +5,6 @@
 )]
 use ap::deliver::execute;
 use ap::host::{Answer, System};
-use ap::orchestrate::{DeliverClass, classify_deliver};
 use serde_json::{Value, json};
 use sha2::Digest;
 use std::fs::{self, File};
@@ -1644,8 +1643,8 @@ fn r2_2_pg_ddl_activate_failure_commits_and_resumes_and_w3a_requires_running() {
 fn r2_2_pg_ddl_activate_failure_preserves_units_failed_across_second_run() {
     // 1. Both pg_ddl_step(Activate) and a new timer's `enable --now` fail in run 1 of a timer
     //    invocation; run 2 of the same invocation repairs DDL cleanly. `units_failed` must take
-    //    precedence over `pg_ddl_failed` in `close_install`, `last.json` must keep run 1's record
-    //    (R84), and `classify_deliver` must NOT report Success.
+    //    precedence over `pg_ddl_failed` in `close_install`, and `last.json` must keep run 1's
+    //    record (R84).
     let mut m = Mock::new("r2-pg-ddl-and-timer-fail");
     m.timer_mode = true;
     m.invocation = Some("inv-pg-units-1".into());
@@ -1683,11 +1682,6 @@ fn r2_2_pg_ddl_activate_failure_preserves_units_failed_across_second_run() {
         v1,
         "last.json must keep run 1 when its units step failed even after run 2 clears pg_ddl"
     );
-    let class = classify_deliver(Some(0), &m.read_last_bytes().unwrap());
-    assert!(
-        matches!(class, DeliverClass::Terminal(_)),
-        "classify_deliver must stay terminal, got {class:?}"
-    );
 
     // 2. Unit failure without a per-row `failed` marker (`daemon-reload` fails while rows say
     //    `written` / `enabled: null`) must still take precedence in close_install and keep run 1.
@@ -1720,7 +1714,7 @@ fn r2_2_pg_ddl_activate_failure_preserves_units_failed_across_second_run() {
     );
 
     // 3. Control: when units succeed and only pg_ddl_step(Activate) fails, run 2's clean recovery
-    //    replaces last.json and classify_deliver reports Success.
+    //    replaces last.json.
     let mut m = Mock::new("r2-pg-ddl-only-units-ok");
     m.timer_mode = true;
     m.invocation = Some("inv-pg-units-3".into());
@@ -1743,16 +1737,10 @@ fn r2_2_pg_ddl_activate_failure_preserves_units_failed_across_second_run() {
         v2,
         "clean run 2 must replace last.json when run 1 had no unit failure"
     );
-    let class = classify_deliver(Some(0), &m.read_last_bytes().unwrap());
-    assert!(
-        matches!(class, DeliverClass::Success { .. }),
-        "classify_deliver must report Success after clean recovery, got {class:?}"
-    );
 
     // 4. Existing operator-disabled timer whose file changes at T: `units()` records
     //    `enabled: false` without failing the unit step (R50, R51). When run 1 hits a store
-    //    failure and run 2 of the same invocation repairs DDL cleanly, `last.json` must hold run 2
-    //    and `classify_deliver` must report Success.
+    //    failure and run 2 of the same invocation repairs DDL cleanly, `last.json` must hold run 2.
     let mut m = Mock::new("r2-pg-ddl-existing-disabled-timer");
     m.timer_mode = true;
     m.invocation = Some("inv-pg-units-4".into());
@@ -1789,11 +1777,6 @@ fn r2_2_pg_ddl_activate_failure_preserves_units_failed_across_second_run() {
         v2,
         "an existing operator-disabled timer must not pin run 1 over clean run 2"
     );
-    let class = classify_deliver(Some(0), &m.read_last_bytes().unwrap());
-    assert!(
-        matches!(class, DeliverClass::Success { .. }),
-        "classify_deliver must report Success after clean recovery, got {class:?}"
-    );
 
     // 5. Same existing operator-disabled timer changed in a clean run 1 (`installed`, `code: null`)
     //    followed by a failing run 2 on a newer tip T2 (`refused:not_accepted`, exit 2): run 2's
@@ -1822,11 +1805,6 @@ fn r2_2_pg_ddl_activate_failure_preserves_units_failed_across_second_run() {
         m.read_last().unwrap(),
         v2,
         "run 2 refusal must overwrite run 1 when run 1 only changed an operator-disabled timer"
-    );
-    let class = classify_deliver(None, &m.read_last_bytes().unwrap());
-    assert!(
-        matches!(class, DeliverClass::Terminal(_)),
-        "classify_deliver must see run 2 refusal, got {class:?}"
     );
 }
 

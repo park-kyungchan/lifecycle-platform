@@ -232,8 +232,7 @@
   "work": {
     "slots": 5,
     "slice": "agents.slice",
-    "prefix": "ap-unit",
-    "pages": 0
+    "prefix": "ap-unit"
   },
   "hosts": {
     "pc": {
@@ -409,23 +408,6 @@
       "min_merged": 5
     }
   },
-  "writer": {
-    "runtime": "agy",
-    "model": "gemini-helium-medium",
-    "effort": "medium",
-    "permission_mode": "bypassPermissions",
-    "timeout_seconds": 2400,
-    "small": {
-      "runtime": "agy",
-      "model": "gemini-helium-medium",
-      "effort": "medium"
-    },
-    "large": {
-      "runtime": "agy",
-      "model": "gemini-4-neon-high",
-      "effort": "high"
-    }
-  },
   "quota_routing": {
     "min_remaining_percent": 2,
     "capacity": {
@@ -578,8 +560,5 @@
   },
   "deliver": {
     "train_release": true
-  },
-  "owing_use": {
-    "legacy_manual_cutoff": "2026-12-21T00:00:00Z"
   }
 }

@@ -3,7 +3,7 @@
 //! held to an owner request and, for a qualification list, an eval run (R26).
 use crate::host::{Answer, Failure, Host, System, error, fail};
 use crate::store::{self, work::objects};
-use crate::unit::{drive, object, page_review, page_write, routing};
+use crate::unit::{drive, object, page_review, routing};
 use crate::{run, work};
 use serde_json::{Value, json};
 use std::{
@@ -14,7 +14,7 @@ use std::{
 };
 
 /// The readers, in the order the check runs them (R12).
-const READERS: [&str; 15] = [
+const READERS: [&str; 14] = [
     "models",
     "quota",
     "units",
@@ -22,7 +22,6 @@ const READERS: [&str; 15] = [
     "repositories",
     "work",
     "check",
-    "writer",
     "routing",
     "quota_routing",
     "measure",
@@ -599,27 +598,6 @@ pub fn scheduling(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
     pairs(policy, "scheduling.lead_preference", l, &LEAD_CLIS).map(Some)
 }
 
-/// The optional top-level member `owing_use` (`legacy_manual_cutoff` RFC 3339 timestamp).
-pub fn owing_use(policy: &Value) -> Result<Option<String>, Failure> {
-    let Some(o) = member_object(policy, "owing_use", &["legacy_manual_cutoff"])? else {
-        return Ok(None);
-    };
-    match o.get("legacy_manual_cutoff") {
-        None => Ok(None),
-        Some(v) => {
-            let s = v
-                .as_str()
-                .filter(|s| crate::check::parse_rfc3339_utc_secs(s).is_some())
-                .ok_or_else(|| {
-                    invalid(
-                        "owing_use.legacy_manual_cutoff is not an RFC 3339 timestamp".to_owned(),
-                    )
-                })?;
-            Ok(Some(s.to_owned()))
-        }
-    }
-}
-
 /// Whether `ap deliver` may install the release that a train's run built (`specs/ap/deliver.md` R87): the
 /// optional top-level member `deliver` with the one member `train_release`, a boolean. Absent: no.
 pub fn train_release(policy: &Value) -> Result<bool, Failure> {
@@ -633,7 +611,6 @@ pub fn train_release(policy: &Value) -> Result<bool, Failure> {
             .ok_or_else(|| invalid("deliver.train_release is not a boolean".to_owned())),
     }
 }
-
 /// The path of the host's policy file in this repository (R27, R28; `specs/ap/unit-run.md` R60).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
@@ -1049,7 +1026,6 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
     }
     at("work", work::work(&value).map(drop))?;
     at("check", crate::check::hosts(&value).map(drop))?;
-    at("writer", page_write::writer(&value).map(drop))?;
     at("routing", reviewable(&value))?;
     at(
         "quota_routing",
@@ -1070,7 +1046,6 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
         }),
     )?;
     at("scheduling", scheduling(&value).map(drop))?;
-    at("scheduling", owing_use(&value).map(drop))?;
     let path = w.file.to_str().unwrap_or_default();
     Ok(json!({"status": "ok", "path": path, "sha256": sha256, "readers": READERS}))
 }
