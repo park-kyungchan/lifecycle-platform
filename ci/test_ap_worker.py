@@ -19,6 +19,7 @@ SCRIPT = REPO / "scripts" / "ap-worker"
 START_SCRIPT = REPO / "scripts" / "ap-worker-start"
 CLEAN_SCRIPT = REPO / "scripts" / "ap-worker-clean"
 ADVANCE_SCRIPT = REPO / "scripts" / "ap-worker-advance"
+REVIEW_SCRIPT = REPO / "scripts" / "ap-worker-review"
 SERVICE = REPO / "deploy" / "ap-worker-advance.service"
 TIMER = REPO / "deploy" / "ap-worker-advance.timer"
 
@@ -57,6 +58,9 @@ FAKE_HERDR = textwrap.dedent(
         pinfo = (state.get("procs") or {}).get(pane, {"shell_pid": 100, "foreground_processes": []})
         print(json.dumps({"result": {"process_info": {"pane_id": pane, **pinfo}}}))
     elif args[:2] == ["pane", "close"]:
+        if os.environ.get("FAKE_HERDR_FAIL_CLOSE") == "1":
+            sys.stderr.write("pane close failed\\n")
+            sys.exit(1)
         pid = args[2]
         state["panes"] = [p for p in state["panes"] if p["pane_id"] != pid]
         if "agents" in state:
@@ -153,6 +157,12 @@ FAKE_AP = textwrap.dedent(
             sys.exit(rc)
         print(json.dumps({"merge": "m-new-1", "status": "queued", "position": 1, "worker": "started"}))
         sys.exit(0)
+    if len(sys.argv) >= 3 and sys.argv[1] == "review" and sys.argv[2] == "start":
+        print(json.dumps({"review": {"object_type": "review", "native_key": "rev-fake-1"}}))
+        sys.exit(0)
+    if len(sys.argv) >= 3 and sys.argv[1] == "review" and sys.argv[2] == "close":
+        print(json.dumps({"closed": True}))
+        sys.exit(0)
     sys.exit(2)
     """
 )
@@ -167,6 +177,9 @@ FAKE_GH = textwrap.dedent(
     if log_path:
         with Path(log_path).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"argv": sys.argv[1:], "home": os.environ.get("HOME")}) + "\\n")
+    if os.environ.get("FAKE_GH_SLEEP"):
+        import time
+        time.sleep(float(os.environ["FAKE_GH_SLEEP"]))
     if os.environ.get("FAKE_GH_FAIL") == "1":
         sys.stderr.write("gh unreachable\\n")
         sys.exit(1)
@@ -247,6 +260,12 @@ FAKE_GIT = textwrap.dedent(
         sys.exit(int(os.environ.get("FAKE_GIT_PUSH_RC", "0")))
     if "fetch" in args:
         sys.exit(int(os.environ.get("FAKE_GIT_FETCH_RC", "0")))
+    if "merge-base" in args:
+        print("0" * 40)
+        sys.exit(0)
+    if "diff" in args:
+        print("diff --git a/foo.py b/foo.py\\n--- a/foo.py\\n+++ b/foo.py\\n@@ -1 +1 @@\\n-old\\n+new\\n")
+        sys.exit(0)
     if "merge-tree" in args:
         sys.exit(int(os.environ.get("FAKE_GIT_MERGE_RC", "0")))
     if "worktree" in args and "remove" in args:
@@ -267,6 +286,81 @@ FAKE_REVIEW = textwrap.dedent(
     from pathlib import Path
     with Path(os.environ["FAKE_REVIEW_LOG"]).open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(sys.argv[1:]) + "\\n")
+    """
+)
+
+FAKE_SYSTEMD_RUN = textwrap.dedent(
+    """\
+    #!/usr/bin/env python3
+    import json, os, subprocess, sys
+    from pathlib import Path
+    log = Path(os.environ["FAKE_SYSTEMD_LOG"])
+    state_file = Path(os.environ["FAKE_SYSTEMD_STATE"])
+    args = sys.argv[1:]
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"cmd": "systemd-run", "args": args}) + "\\n")
+    if os.environ.get("FAKE_SYSTEMD_FAIL") == "1":
+        sys.stderr.write("systemd-run failed\\n")
+        sys.exit(1)
+    unit = args[args.index("--unit") + 1] if "--unit" in args else "anon"
+    if not unit.endswith(".service"):
+        unit += ".service"
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    state.setdefault("units", {})[unit] = "active"
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+    if "--" in args:
+        cmd = args[args.index("--") + 1:]
+        if os.environ.get("FAKE_SYSTEMD_EXEC") == "1":
+            proc = subprocess.run(cmd, env=dict(os.environ), capture_output=True, text=True)
+            if proc.returncode != 0:
+                sys.stderr.write(proc.stderr)
+                sys.exit(proc.returncode)
+    sys.exit(0)
+    """
+)
+
+FAKE_SYSTEMCTL = textwrap.dedent(
+    """\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    log = Path(os.environ["FAKE_SYSTEMD_LOG"])
+    state_file = Path(os.environ["FAKE_SYSTEMD_STATE"])
+    args = sys.argv[1:]
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"cmd": "systemctl", "args": args}) + "\\n")
+    if os.environ.get("FAKE_SYSTEMCTL_FAIL") == "1":
+        sys.stderr.write("systemctl failed\\n")
+        sys.exit(1)
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    units = state.setdefault("units", {})
+    if args[:1] == ["show"] and args:
+        unit = args[-1]
+        print(units.get(unit, "inactive"))
+        sys.exit(0)
+    if args[:1] == ["stop"] and len(args) >= 2:
+        units[args[1]] = "inactive"
+        state_file.write_text(json.dumps(state), encoding="utf-8")
+        sys.exit(0)
+    sys.exit(2)
+    """
+)
+
+FAKE_ADHOC = textwrap.dedent(
+    """\
+    #!/usr/bin/env python3
+    import json, os, sys
+    from pathlib import Path
+    args = sys.argv[1:]
+    log = os.environ.get("FAKE_ADHOC_LOG")
+    if log:
+        with Path(log).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(args) + "\\n")
+    out = Path(args[args.index("--out") + 1])
+    verdict = os.environ.get("FAKE_ADHOC_VERDICT", "accept")
+    head = os.environ.get("FAKE_ADHOC_HEAD", "1" * 40)
+    body = "foo.py:1 defect found" if verdict == "repair" else "Looks good."
+    out.write_text(f"Verdict: {verdict}\\n{head}\\n\\n{body}\\n", encoding="utf-8")
     """
 )
 
@@ -329,15 +423,20 @@ class ApWorkerTest(unittest.TestCase):
         self.ont_log = self.root / "ont.log"
         self.git_log = self.root / "git.log"
         self.review_log = self.root / "review.log"
+        self.systemd_state = self.root / "systemd-state.json"
+        self.systemd_log = self.root / "systemd.log"
+        self.adhoc_log = self.root / "adhoc.log"
         self.herdr_state.write_text(
             json.dumps({"panes": [{"pane_id": "w0:existing", "agent": "agy", "agent_status": "working"}], "next_id": 10}),
             encoding="utf-8",
         )
         self.gh_state.write_text(json.dumps({}), encoding="utf-8")
         self.ont_state.write_text(json.dumps({"review": [], "merge": []}), encoding="utf-8")
+        self.systemd_state.write_text(json.dumps({"units": {}}), encoding="utf-8")
         for name, body in (
             ("herdr", FAKE_HERDR), ("ag-a", FAKE_AG_A), ("ap", FAKE_AP),
             ("gh", FAKE_GH), ("ont", FAKE_ONT), ("git", FAKE_GIT), ("ap-review", FAKE_REVIEW),
+            ("systemd-run", FAKE_SYSTEMD_RUN), ("systemctl", FAKE_SYSTEMCTL), ("fake-adhoc", FAKE_ADHOC),
         ):
             path = self.bin_dir / name
             path.write_text(body, encoding="utf-8")
@@ -359,6 +458,7 @@ class ApWorkerTest(unittest.TestCase):
             "AP_WORKER_GRACE": "0",
             "AP_WORKER_ESCALATE": "600",
             "AP_WORKER_REVIEW_CMD": "ap-review",
+            "AP_WORKER_ADHOC_CMD": str(self.bin_dir / "fake-adhoc"),
             "AP_WORKER_HOST_HOME": "/root",
             "FAKE_HERDR_STATE": str(self.herdr_state),
             "FAKE_HERDR_LOG": str(self.herdr_log),
@@ -370,6 +470,9 @@ class ApWorkerTest(unittest.TestCase):
             "FAKE_ONT_LOG": str(self.ont_log),
             "FAKE_GIT_LOG": str(self.git_log),
             "FAKE_REVIEW_LOG": str(self.review_log),
+            "FAKE_SYSTEMD_STATE": str(self.systemd_state),
+            "FAKE_SYSTEMD_LOG": str(self.systemd_log),
+            "FAKE_ADHOC_LOG": str(self.adhoc_log),
         }
         if self.quota_file.exists():
             base["FAKE_QUOTA_FILE"] = str(self.quota_file)
@@ -422,8 +525,8 @@ class ApWorkerTest(unittest.TestCase):
                          "--cwd", str(self.work_root), env=env)
         self.assertEqual(p.returncode, 2, p.stderr)
         self.assertEqual(self.read_jsonl(self.herdr_log), [])
-        # Planted fault #4: Lead session killed (no HERDR_ENV) with open item in wanted -> advance starts it.
-        self.write_item("w-leadless", state="wanted", pane="")
+        # Planted fault #4: Lead session killed (no HERDR_ENV) with open item -> advance carries it forward.
+        self.write_item("w-leadless", state="repair", pane="", rounds=0)
         self.herdr_state.write_text(json.dumps({"panes": [], "next_id": 5}), encoding="utf-8")
         adv = self.run_cmd("advance", env=env)
         self.assertEqual(adv.returncode, 0, adv.stderr)
@@ -599,15 +702,15 @@ class ApWorkerTest(unittest.TestCase):
         self.assertTrue(any("Gemini Models/weekly=41%" in l for l in lines), lines)
 
     # spec: specs/ap/worker.md#R10
-    def test_all_four_scripts_executable_and_within_line_budgets(self):
-        for path, cap in ((SCRIPT, 150), (START_SCRIPT, 150), (CLEAN_SCRIPT, 150), (ADVANCE_SCRIPT, 300)):
+    def test_all_five_scripts_executable_and_within_line_budgets(self):
+        for path, cap in ((SCRIPT, 150), (START_SCRIPT, 150), (CLEAN_SCRIPT, 150), (REVIEW_SCRIPT, 150), (ADVANCE_SCRIPT, 300)):
             self.assertTrue(path.is_file(), str(path))
             self.assertTrue(os.access(path, os.X_OK), str(path))
             n = len(path.read_text(encoding="utf-8").splitlines())
             self.assertLessEqual(n, cap, f"{path.name}: {n} > {cap}")
 
     # spec: specs/ap/worker.md#R11
-    def test_advance_lock_cap_ready_restart_recovery_and_outages(self):
+    def test_advance_lock_ready_restart_recovery_and_outages(self):
         # 1. Held lock prevents overlapping pass.
         self.state_dir.mkdir(parents=True, exist_ok=True)
         with (self.state_dir / "advance.lock").open("w", encoding="utf-8") as fh:
@@ -624,21 +727,14 @@ class ApWorkerTest(unittest.TestCase):
         self.assertEqual(self.load_item("w-crash")["state"], "running")
         self.assertEqual([c for c in self.read_jsonl(self.herdr_log) if c[:2] == ["tab", "create"]], [])
 
-        # 3. 4 running authors -> 5th wanted item waits (6 cap with 2 reserved for reviews).
-        for i in range(3):
-            self.write_item(f"w-run-{i}", state="running", pane=f"w1:p-r{i}")
-        self.write_item("w-wait", state="wanted", pane="")
-        self.herdr_state.write_text(json.dumps({
-            "panes": [{"pane_id": p, "agent": "agy", "agent_status": "working"}
-                      for p in ("w1:p-crash", "w1:p-r0", "w1:p-r1", "w1:p-r2")]
-        }), encoding="utf-8")
+        # 3. Unknown/unused state (e.g. removed 'wanted') becomes an exception rather than hanging.
+        self.write_item("w-obsolete", state="wanted", pane="")
         self.assertEqual(self.run_cmd("advance").returncode, 0)
-        self.assertEqual(self.load_item("w-wait")["state"], "wanted")
-        self.assertIn("cap", self.load_item("w-wait")["wait_reason"])
+        self.assertEqual(self.load_item("w-obsolete")["state"], "exception")
 
         # 4. Outages do nothing without recording false exceptions.
         self.assertEqual(self.run_cmd("advance", env=self.env(FAKE_HERDR_FAIL_LIST="1")).returncode, 0)
-        self.assertNotIn("exception", self.load_item("w-wait"))
+        self.assertNotIn("exception", self.load_item("w-crash"))
 
     # spec: specs/ap/worker.md#R12
     def test_running_dead_cli_restarts_fresh_once_while_live_process_kept(self):
@@ -675,6 +771,20 @@ class ApWorkerTest(unittest.TestCase):
         self.assertEqual(self.run_cmd("advance").returncode, 0)
         self.assertEqual(self.load_item("w-dead")["state"], "exception")
 
+        # Repair worker (attempts already 2, step_restarts=0) still gets one restart if its CLI dies!
+        self.write_item("w-rep-dead", state="running", pane="w1:p-rd", attempts=2, rounds=1, step_restarts=0)
+        self.herdr_state.write_text(json.dumps({
+            "panes": [{"pane_id": "w1:p-rd"}, {"pane_id": "w1:p-cmd"}], "agents": [],
+            "procs": {
+                "w1:p-rd": {"shell_pid": 105, "foreground_processes": []},
+                "w1:p-cmd": {"shell_pid": 101, "foreground_processes": [{"pid": 202, "name": "cargo"}]},
+            },
+            "next_id": 35,
+        }), encoding="utf-8")
+        self.assertEqual(self.run_cmd("advance").returncode, 0)
+        self.assertEqual(self.load_item("w-rep-dead")["state"], "running")
+        self.assertEqual(self.load_item("w-rep-dead")["pane"], "w1:p35")
+
     # spec: specs/ap/worker.md#R13
     def test_handed_in_archives_closes_pane_pushes_and_opens_pr_from_host(self):
         _, res = self.write_item("w-hand", state="running", pane="w1:p-hand", branch="lc/hand")
@@ -710,14 +820,20 @@ class ApWorkerTest(unittest.TestCase):
                     "statusCheckRollup": [{"name": "rust", "conclusion": "FAILURE"}]},
         }), encoding="utf-8")
         self.herdr_state.write_text(json.dumps({"panes": []}), encoding="utf-8")
-        self.assertEqual(self.run_cmd("advance").returncode, 0)
-        time.sleep(0.15)
-        self.assertEqual(self.load_item("w-chk")["state"], "in_review")
+        self.assertEqual(self.run_cmd("advance", env=self.env(FAKE_SYSTEMD_EXEC="1")).returncode, 0)
+        rec = self.load_item("w-chk")
+        self.assertEqual(rec["state"], "in_review")
+        self.assertTrue(rec.get("review_unit", "").endswith(".service"), rec)
+        self.assertNotIn("review_pid", rec)
         self.assertEqual(self.load_item("w-red")["state"], "repair")
         reviews = self.read_jsonl(self.review_log)
         self.assertEqual(len(reviews), 1)
         self.assertEqual(reviews[0][reviews[0].index("--runtime") + 1], "codex")
         self.assertEqual(reviews[0][reviews[0].index("--since") + 1], prev)
+        sd_calls = [c for c in self.read_jsonl(self.systemd_log) if c["cmd"] == "systemd-run"]
+        self.assertEqual(len(sd_calls), 1)
+        self.assertIn("--unit", sd_calls[0]["args"])
+        self.assertIn("--collect", sd_calls[0]["args"])
 
     # spec: specs/ap/worker.md#R15
     # spec: specs/ap/worker.md#R16
@@ -846,6 +962,169 @@ class ApWorkerTest(unittest.TestCase):
             self.assertIn(line, svc)
         for line in ("OnBootSec=1min", "OnUnitInactiveSec=1min", "AccuracySec=1s", "WantedBy=timers.target"):
             self.assertIn(line, tmr)
+
+    # spec: specs/ap/worker.md#R12
+    def test_live_worker_never_closed_past_old_idle_or_running_limit(self):
+        # Blocking #3 / #1: a live agent working > 15m with stale cwd mtime is kept running (no file times).
+        rec, _ = self.write_item("w-long", state="running", pane="w1:p-long",
+                                 started_at=iso_ago(1200), step_started_at=iso_ago(1200))
+        old = time.time() - 3600
+        os.utime(rec["cwd"], (old, old))
+        # A live agent past the 90m running limit becomes an exception WITHOUT closing its pane or restarting!
+        self.write_item("w-over", state="running", pane="w1:p-over",
+                        started_at=iso_ago(6000), step_started_at=iso_ago(6000))
+        self.herdr_state.write_text(json.dumps({
+            "panes": [
+                {"pane_id": "w1:p-long", "agent": "agy", "agent_status": "working"},
+                {"pane_id": "w1:p-over", "agent": "agy", "agent_status": "working"},
+            ],
+            "next_id": 50,
+        }), encoding="utf-8")
+        self.assertEqual(self.run_cmd("advance").returncode, 0)
+        self.assertEqual(self.load_item("w-long")["state"], "running")
+        self.assertEqual(self.load_item("w-long")["pane"], "w1:p-long")
+        self.assertEqual(self.load_item("w-over")["state"], "exception")
+        self.assertEqual(self.load_item("w-over")["pane"], "w1:p-over")
+        for call in self.read_jsonl(self.herdr_log):
+            self.assertNotEqual(call[:2], ["pane", "close"], call)
+            self.assertNotEqual(call[:2], ["tab", "create"], call)
+
+    # spec: specs/ap/worker.md#R12
+    # spec: specs/ap/worker.md#R16
+    def test_never_starts_second_worker_before_pane_confirmed_closed_and_kept_pane_is_exception(self):
+        # Blocking #4: failed pane close must NOT clear pane or call start.
+        self.write_item("w-failclose", state="running", pane="w1:p-fc")
+        # Kept pane needing restart must NOT start a second worker and becomes an exception.
+        self.write_item("w-kept", state="running", pane="w1:p-kept", keep=True)
+        # Kept pane still open at repair must NOT start a second worker and becomes an exception.
+        self.write_item("w-kept-rep", state="repair", pane="w1:p-kr", keep=True, rounds=0)
+        self.herdr_state.write_text(json.dumps({
+            "panes": [{"pane_id": "w1:p-fc"}, {"pane_id": "w1:p-kept"}, {"pane_id": "w1:p-kr"}],
+            "agents": [],
+            "procs": {
+                "w1:p-fc": {"shell_pid": 100, "foreground_processes": []},
+                "w1:p-kept": {"shell_pid": 101, "foreground_processes": []},
+            },
+            "next_id": 60,
+        }), encoding="utf-8")
+        self.assertEqual(self.run_cmd("advance", env=self.env(FAKE_HERDR_FAIL_CLOSE="1")).returncode, 0)
+        self.assertEqual(self.load_item("w-failclose")["pane"], "w1:p-fc")
+        self.assertEqual(self.load_item("w-failclose")["state"], "running")
+        self.assertEqual(self.load_item("w-kept")["state"], "exception")
+        self.assertEqual(self.load_item("w-kept")["pane"], "w1:p-kept")
+        self.assertEqual(self.load_item("w-kept-rep")["state"], "exception")
+        self.assertEqual(self.load_item("w-kept-rep")["pane"], "w1:p-kr")
+        self.assertEqual([c for c in self.read_jsonl(self.herdr_log) if c[:2] == ["tab", "create"]], [])
+
+    # spec: specs/ap/worker.md#R11
+    # spec: specs/ap/worker.md#R12
+    # spec: specs/ap/worker.md#R16
+    def test_failed_start_reloads_record_and_keeps_new_pane(self):
+        # Blocking #4 / #5: start creates tab & writes ready with pane, then pane run fails -> advance reloads & keeps pane!
+        self.write_item("w-failrun", state="repair", pane="", rounds=0)
+        self.herdr_state.write_text(json.dumps({"panes": [], "next_id": 77}), encoding="utf-8")
+        self.assertEqual(self.run_cmd("advance", env=self.env(FAKE_HERDR_FAIL_RUN="1")).returncode, 0)
+        rec = self.load_item("w-failrun")
+        self.assertEqual(rec["state"], "exception")
+        self.assertEqual(rec["pane"], "w1:p77")
+
+    # spec: specs/ap/worker.md#R13
+    def test_handed_in_accepts_only_exact_status_green(self):
+        # Blocking #6: only exact first line 'STATUS: green' passes; substring 'not green' becomes exception!
+        for idx, line in enumerate(("STATUS: not green", "RESULT: not green, tests fail", "status: green", "STATUS: green (partial)")):
+            _, res = self.write_item(f"w-bad-{idx}", state="running", pane="")
+            res.write_text(f"{line}\n", encoding="utf-8")
+        _, ok_res = self.write_item("w-exact-ok", state="running", pane="")
+        ok_res.write_text("STATUS: green\n", encoding="utf-8")
+        self.herdr_state.write_text(json.dumps({"panes": []}), encoding="utf-8")
+        self.assertEqual(self.run_cmd("advance").returncode, 0)
+        for idx in range(4):
+            self.assertEqual(self.load_item(f"w-bad-{idx}")["state"], "exception", f"w-bad-{idx}")
+        self.assertEqual(self.load_item("w-exact-ok")["state"], "cleaning")
+
+    # spec: specs/ap/worker.md#R14
+    # spec: specs/ap/worker.md#R15
+    def test_review_launch_failure_is_exception_and_in_review_tracks_unit_and_limits(self):
+        head = "5" * 40
+        # Blocking #1: when review cannot start (systemd-run fails), item becomes exception immediately!
+        self.write_item("w-revfail", state="checked", pane="", pull_request=980, author_family="google")
+        self.gh_state.write_text(json.dumps({
+            "980": {"state": "OPEN", "headRefOid": head, "mergeable": "MERGEABLE", "isDraft": True,
+                    "statusCheckRollup": [{"name": "rust", "conclusion": "SUCCESS"}]},
+            "981": {"state": "OPEN", "headRefOid": head, "mergeable": "MERGEABLE", "isDraft": True,
+                    "statusCheckRollup": [{"name": "rust", "conclusion": "SUCCESS"}]},
+        }), encoding="utf-8")
+        self.herdr_state.write_text(json.dumps({"panes": []}), encoding="utf-8")
+        self.assertEqual(self.run_cmd("advance", env=self.env(FAKE_SYSTEMD_FAIL="1")).returncode, 0)
+        self.assertEqual(self.load_item("w-revfail")["state"], "exception")
+
+        # Blocking #2: in_review checks review_unit via systemctl; timed-out active unit is stopped before retry.
+        self.write_item("w-revto", state="in_review", pane="", pull_request=981, author_family="google",
+                        review_unit="ap-worker-review-w-revto-r1.service", review_round=1, review_runtime="codex",
+                        state_at=iso_ago(1500))
+        self.systemd_state.write_text(json.dumps({"units": {"ap-worker-review-w-revto-r1.service": "active"}}), encoding="utf-8")
+        self.assertEqual(self.run_cmd("advance").returncode, 0)
+        sd_calls = self.read_jsonl(self.systemd_log)
+        self.assertTrue(any(c["cmd"] == "systemctl" and c["args"] == ["stop", "ap-worker-review-w-revto-r1.service"] for c in sd_calls), sd_calls)
+        self.assertEqual(self.load_item("w-revto")["review_unit"], "ap-worker-review-w-revto-r2.service")
+
+    # spec: specs/ap/worker.md#R11
+    # spec: specs/ap/worker.md#R14
+    def test_timeout_malformed_record_isolation_and_state_limits(self):
+        # Decision (7): bad record does not stop later items; hanging external command times out; checked wait past limit -> exception!
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "a-bad.json").write_text(json.dumps({"key": "a-bad", "state": "running"}) + "\n", encoding="utf-8")
+        self.write_item("b-checked-old", state="checked", pane="", pull_request=982,
+                        author_family="google", state_at=iso_ago(1500))
+        _, res_ok = self.write_item("c-good", state="running", pane="")
+        res_ok.write_text("STATUS: green\n", encoding="utf-8")
+        self.herdr_state.write_text(json.dumps({"panes": []}), encoding="utf-8")
+        # gh sleeps past AP_WORKER_CMD_TIMEOUT=0.2 -> times out for b-checked-old, which is past checked limit -> exception; c-good still advances!
+        self.assertEqual(self.run_cmd("advance", env=self.env(FAKE_GH_SLEEP="2", AP_WORKER_CMD_TIMEOUT="0.2")).returncode, 0)
+        self.assertEqual(self.load_item("a-bad")["state"], "exception")
+        self.assertEqual(self.load_item("b-checked-old")["state"], "exception")
+        self.assertEqual(self.load_item("c-good")["state"], "cleaning")
+        self.assertTrue((self.state_dir / "advance.heartbeat").is_file())
+
+    # spec: specs/ap/worker.md#R21
+    def test_ap_worker_review_enforces_policy_family_and_runs_without_fixed_paths(self):
+        head = "6" * 40
+        goal = self.root / "goal-990.md"
+        goal.write_text("Goal text.", encoding="utf-8")
+        self.gh_state.write_text(json.dumps({
+            "990": {"state": "OPEN", "headRefOid": head, "title": "PR 990", "body": "Body",
+                    "additions": 5, "deletions": 2, "changedFiles": 1, "headRefName": "lc/test"}
+        }), encoding="utf-8")
+        rec, _ = self.write_item("w-rev-cli", state="checked", pane="", pull_request=990,
+                                 author_family="google", goal_file=str(goal), session="sess-990")
+        rec_path = self.state_dir / "w-rev-cli.json"
+        out_dir = self.root / "rev-out"
+        # Same family (google reviewing google) must be refused with exit 2 and no ap/adhoc calls!
+        same = self.run_cmd("review", "--record", str(rec_path), "--runtime", "agy", "--model", "gemini-4-neon-high",
+                            "--out-dir", str(out_dir))
+        self.assertEqual(same.returncode, 2, same.stderr)
+        self.assertEqual(self.read_jsonl(self.adhoc_log), [])
+        # Disallowed model refused with exit 2!
+        disallowed = self.run_cmd("review", "--record", str(rec_path), "--runtime", "agy", "--model", "gemini-4-neon-xhigh",
+                                  "--out-dir", str(out_dir))
+        self.assertEqual(disallowed.returncode, 2, disallowed.stderr)
+        # Valid cross-family review (openai reviewing google) succeeds with exit 0 on accept and writes prompt/report in out_dir!
+        ok = self.run_cmd("review", "--record", str(rec_path), "--runtime", "codex", "--model", "gpt-6.2-sol",
+                          "--effort", "high", "--out-dir", str(out_dir),
+                          env=self.env(FAKE_ADHOC_VERDICT="accept", FAKE_ADHOC_HEAD=head))
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertTrue((out_dir / f"pr990-r1-{head[:8]}.report.md").is_file())
+        ap_calls = self.read_jsonl(self.ap_log)
+        starts = [c for c in ap_calls if c["argv"] == ["review", "start"]]
+        closes = [c for c in ap_calls if c["argv"] == ["review", "close"]]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(json.loads(starts[0]["stdin"])["session"], "sess-990")
+        self.assertEqual(len(closes), 1)
+        # Repair verdict exits 1!
+        rep = self.run_cmd("review", "--record", str(rec_path), "--runtime", "codex", "--model", "gpt-6.2-sol",
+                           "--effort", "high", "--round", "2", "--out-dir", str(out_dir),
+                           env=self.env(FAKE_ADHOC_VERDICT="repair", FAKE_ADHOC_HEAD=head))
+        self.assertEqual(rep.returncode, 1, rep.stdout + rep.stderr)
 
 
 if __name__ == "__main__":

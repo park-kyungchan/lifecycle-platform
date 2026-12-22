@@ -3,19 +3,18 @@
 import argparse, datetime as dt, json, math, os, re, subprocess, sys, time
 from pathlib import Path
 
-KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-SELF_DIR = Path(__file__).resolve().parent
-SUB_BINS = {k: SELF_DIR / f"ap-worker-{k}" for k in ("start", "clean", "advance")}
+KEY_RE, SELF_DIR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"), Path(__file__).resolve().parent
+SUB_BINS = {k: SELF_DIR / f"ap-worker-{k}" for k in ("start", "clean", "advance", "review")}
 STATE_DIR = Path(os.environ.get("AP_WORKER_DIR", "/var/lib/agent-platform/workers"))
 HEARTBEAT = Path(os.environ.get("AP_WORKER_HEARTBEAT", str(STATE_DIR / "advance.heartbeat")))
-POLL = max(0.01, float(os.environ.get("AP_WORKER_POLL", "2")))
-SHELLS = frozenset({"bash", "sh", "zsh", "fish", "dash", "-bash", "-sh", "-zsh"})
-LIMITS = {"wanted": 1800, "ready": 120, "running": 5400, "handed_in": 120,
-          "checked": 1200, "in_review": 1200, "landing": 900, "cleaning": 600}
+POLL, CMD_TIMEOUT = max(0.01, float(os.environ.get("AP_WORKER_POLL", "2"))), max(0.1, float(os.environ.get("AP_WORKER_CMD_TIMEOUT", "15")))
+SHELLS, LIVE_UNITS = frozenset({"bash", "sh", "zsh", "fish", "dash", "-bash", "-sh", "-zsh"}), frozenset({"active", "activating", "deactivating", "reloading"})
+LIMITS = {"ready": 120, "running": 5400, "handed_in": 120, "repair": 300, "checked": 1200, "in_review": 1200, "landing": 900, "cleaning": 600}
 
 def die(msg, code=2): print(f"ap-worker: {msg}", file=sys.stderr); sys.exit(code)
 def run(args):
-    try: return subprocess.run(args, text=True, capture_output=True)
+    try: return subprocess.run(args, text=True, capture_output=True, timeout=CMD_TIMEOUT)
+    except subprocess.TimeoutExpired: return subprocess.CompletedProcess(args, 124, "", "command timed out")
     except OSError: return subprocess.CompletedProcess(args, 127, "", "exec failed")
 def parse_iso(text):
     try: return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
@@ -43,15 +42,13 @@ def load_rec(key):
     try: return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
     except (OSError, ValueError): return None
 def all_recs():
-    out = []
-    for p in (sorted(STATE_DIR.glob("*.json")) if STATE_DIR.is_dir() else ()):
-        if not p.name.startswith(".") and isinstance((r := load_rec(p.stem)), dict) and isinstance(r.get("key"), str): out.append(r)
-    return out
+    return [r for p in (sorted(STATE_DIR.glob("*.json")) if STATE_DIR.is_dir() else ())
+            if not p.name.startswith(".") and isinstance((r := load_rec(p.stem)), dict) and isinstance(r.get("key"), str)]
 def active_exc(rec): return e if isinstance((e := rec.get("exception")), dict) and not e.get("taken") else None
 def state_of(rec): return rec.get("state") or ("exception" if active_exc(rec) else ("gone" if rec.get("done") else "running"))
-def pid_alive(pid):
-    try: return isinstance(pid, int) and pid > 0 and os.kill(pid, 0) is None
-    except OSError: return False
+def unit_alive(unit):
+    if not isinstance(unit, str) or not unit: return False
+    return (p := run(["systemctl", "show", "-p", "ActiveState", "--value", unit])).returncode == 0 and p.stdout.strip() in LIVE_UNITS
 
 def cmd_wait(args):
     keys = [k.strip() for k in args.keys.split(",") if k.strip()]
@@ -94,7 +91,8 @@ def cmd_list(_args):
             f_s = f" finding={exc['finding_key']}" if exc.get("finding_opened") and exc.get("finding_key") else ""
             print(f"exception {r['key']} at={exc.get('at', '?')} age={fmt_age(exc.get('at'))} reason={exc.get('reason', '?')}{f_s}")
     for r in recs:
-        print(f"worker {r['key']} state={state_of(r)} {r.get('model', '?')} age={fmt_age(r.get('started_at'))} result={'yes' if Path(r.get('result', '')).exists() else 'no'}")
+        res_s = r.get("result") if isinstance(r.get("result"), str) else ""
+        print(f"worker {r['key']} state={state_of(r)} {r.get('model', '?')} age={fmt_age(r.get('started_at'))} result={'yes' if res_s and Path(res_s).exists() else 'no'}")
     if HEARTBEAT.is_file():
         try: hb = json.loads(HEARTBEAT.read_text(encoding="utf-8")); print(f"heartbeat at={hb.get('at', '?')} age={fmt_age(hb.get('at'))}")
         except (OSError, ValueError): pass
@@ -122,9 +120,10 @@ def cmd_stats(args):
             age = now_ts - (parse_iso(r.get("state_at") or r.get("started_at")) or now_ts)
             lim = float(r.get("deadline_seconds", limit_of(st))) if st == "running" else limit_of(st)
             if age > lim: max_past = max(max_past, round(age - lim, 1))
-        if st not in ("gone", "exception") and (rp := Path(r.get("result", ""))).is_file():
+        res_s = r.get("result") if isinstance(r.get("result"), str) else ""
+        if st not in ("gone", "exception") and res_s and (rp := Path(res_s)).is_file():
             mt = rp.stat().st_mtime
-            if (now_ts - mt) > 300.0 and last_ho < mt and not pid_alive(r.get("review_pid")): orphans += 1
+            if (now_ts - mt) > 300.0 and last_ho < mt and not unit_alive(r.get("review_unit")): orphans += 1
         if r.get("owner_found_first"): owner_faults += 1
     if HEARTBEAT.is_file():
         try: hb_stale = int((now_ts - float(json.loads(HEARTBEAT.read_text(encoding="utf-8"))["epoch"])) > 180)
@@ -133,10 +132,8 @@ def cmd_stats(args):
     print(f"stats hours={args.hours:g} count={len(delays)} p50={fmt(pct(delays, 50))} p95={fmt(pct(delays, 95))} orphans={orphans} max_past_limit={max_past:.1f}s owner_first_faults={owner_faults} timer_stale={hb_stale}")
 
 def main():
-    if len(sys.argv) >= 2 and sys.argv[1] in SUB_BINS:
-        sys.exit(subprocess.call([sys.executable, str(SUB_BINS[sys.argv[1]]), *sys.argv[2:]]))
-    p = argparse.ArgumentParser(prog="ap-worker")
-    s = p.add_subparsers(dest="cmd", required=True)
+    if len(sys.argv) >= 2 and sys.argv[1] in SUB_BINS: sys.exit(subprocess.call([sys.executable, str(SUB_BINS[sys.argv[1]]), *sys.argv[2:]]))
+    p = argparse.ArgumentParser(prog="ap-worker"); s = p.add_subparsers(dest="cmd", required=True)
     pw = s.add_parser("wait"); pw.add_argument("--keys", required=True); pw.add_argument("--timeout", required=True, type=float); pw.set_defaults(func=cmd_wait)
     s.add_parser("list").set_defaults(func=cmd_list)
     pst = s.add_parser("stats"); pst.add_argument("--hours", required=True, type=float); pst.set_defaults(func=cmd_stats)

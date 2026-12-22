@@ -8,10 +8,12 @@ POLICY = Path(os.environ.get("AP_WORKER_POLICY", "/etc/agent-platform/policy.jso
 STATE_DIR = Path(os.environ.get("AP_WORKER_DIR", "/var/lib/agent-platform/workers"))
 WORK_ROOT = Path(os.environ.get("AP_WORKER_WORK_ROOT", "/root/workspace/work"))
 PROTECTED_BRANCHES = frozenset({"main", "master"})
+CMD_TIMEOUT = max(0.1, float(os.environ.get("AP_WORKER_CMD_TIMEOUT", "15")))
 
 def die(message, code=2): print(f"ap-worker-clean: {message}", file=sys.stderr); sys.exit(code)
 def run(args):
-    try: return subprocess.run(args, text=True, capture_output=True)
+    try: return subprocess.run(args, text=True, capture_output=True, timeout=CMD_TIMEOUT)
+    except subprocess.TimeoutExpired: return subprocess.CompletedProcess(args, 124, "", "command timed out")
     except OSError: return subprocess.CompletedProcess(args, 127, "", "exec failed")
 def now_iso(): return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
