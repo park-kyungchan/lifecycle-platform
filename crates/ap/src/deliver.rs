@@ -174,7 +174,7 @@ struct Call<'a> {
     /// `by` of the record and the attempt: the request's, or the timer's invocation.
     by: Value,
     /// The host lock; installers inherit it.
-    lock: Option<File>,
+    lock: Option<HostLock>,
     /// `AP_UNIT_DIR`: the host's directory of unit files (`specs/ap/deliver.md` R48).
     units: String,
     /// `content/SHA256SUMS` of each commit read so far: a commit's file never changes.
@@ -502,16 +502,21 @@ fn var(env: &[(String, String)], key: &str, default: &str) -> String {
 }
 /// The host deliver lock (`/run/lock/ap-deliver.lock`, or `AP_DELIVER_LOCK`), taken without
 /// waiting; `None` when another caller holds it or it cannot be opened (`specs/ap/deliver.md` R62).
-pub(crate) fn take_deliver_lock(env: &[(String, String)]) -> Option<File> {
+pub(crate) fn take_deliver_lock(env: &[(String, String)]) -> Option<HostLock> {
     take(&var(env, "AP_DELIVER_LOCK", "/run/lock/ap-deliver.lock"))
 }
+/// A lock of the host, held until it is dropped. The drop releases it with `LOCK_UN` before the descriptor closes:
+/// `flock` belongs to the open file description, which a child forked by another thread shares until its `exec` has
+/// closed its copy (that can be after `spawn()` returned), so a close alone could leave the lock held and make the
+/// next call read it as busy.
+pub(crate) struct HostLock(File);
+impl Drop for HostLock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
 /// The host lock, taken without waiting; None when another holds it or it cannot be opened.
-fn take(path: &str) -> Option<File> {
-    // A child another thread forked while the previous holder's descriptor was open holds that lock's open file
-    // description until its exec; a spawn finishes under the launch lock, so none is in flight here.
-    let _quiet = crate::host::LAUNCH
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+fn take(path: &str) -> Option<HostLock> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -520,7 +525,7 @@ fn take(path: &str) -> Option<File> {
         .open(path)
         .ok()?;
     rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive).ok()?;
-    Some(f)
+    Some(HostLock(f))
 }
 /// The stdout of a program that exited 0.
 fn run(s: &mut impl System, program: &str, argv: Vec<String>, ms: u64) -> Option<String> {
@@ -1207,8 +1212,8 @@ fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[&str]) -> R
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _inherit = c.lock.as_ref().map(|l| {
-                let _ = rustix::io::fcntl_setfd(l, rustix::io::FdFlags::empty());
-                std::mem::DropGuard::new(l, |l| {
+                let _ = rustix::io::fcntl_setfd(&l.0, rustix::io::FdFlags::empty());
+                std::mem::DropGuard::new(&l.0, |l| {
                     let _ = rustix::io::fcntl_setfd(l, rustix::io::FdFlags::CLOEXEC);
                 })
             });
@@ -10367,4 +10372,19 @@ mod pg_ddl_tests {
         let ms = collect_pass_members_with_verdicts(&rec, false, &HashMap::new());
         assert!(find(&ms, "pg_ddl").is_none(), "unexpected pg_ddl member");
     }
+
+    #[test]
+    fn r20_a_released_host_lock_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let path = std::env::temp_dir().join(format!("ap-host-lock-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let held = take(path).unwrap();
+        // The copy a child forked by another thread holds until its `exec` shares the open file description.
+        let copy = held.0.try_clone().unwrap();
+        assert!(take(path).is_none());
+        drop(held);
+        assert!(take(path).is_some());
+        drop(copy);
+        let _ = std::fs::remove_file(path);
+    }
+
 }
