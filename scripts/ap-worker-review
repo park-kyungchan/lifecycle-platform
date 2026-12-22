@@ -3,9 +3,7 @@
 import argparse, concurrent.futures as cf, fnmatch, json, os, re, subprocess, sys
 from pathlib import Path
 
-NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
-SELF_DIR = Path(__file__).resolve().parent
-PART = 95_000
+NAMESPACE, SELF_DIR, PART = {"instance": "vps://palantirkc", "account": "root"}, Path(__file__).resolve().parent, 95_000
 CMD_TIMEOUT = max(1.0, float(os.environ.get("AP_WORKER_CMD_TIMEOUT", "60")))
 
 def die(msg, code=2): print(f"ap-worker-review: {msg}", file=sys.stderr); sys.exit(code)
@@ -19,18 +17,31 @@ def family_of(model):
     if m in ("opus", "sonnet", "haiku", "fable") or m.startswith("claude-"): return "anthropic"
     return "google" if m.startswith("gemini-") else ("openai" if m.startswith("gpt-") else "")
 def model_allowed(model, policy):
-    try:
-        al, nv = policy["models"]["allowed"], policy["models"].get("never", [])
-        return isinstance(al, list) and isinstance(nv, list) and model in al and not any(fnmatch.fnmatchcase(model, pat) for pat in nv)
+    try: al, nv = policy["models"]["allowed"], policy["models"].get("never", []); return isinstance(al, list) and isinstance(nv, list) and model in al and not any(fnmatch.fnmatchcase(model, pat) for pat in nv)
     except (KeyError, TypeError): return False
 def agy_family(model, fallback):
     if "claude-opus" in model: return "opus"
-    for name in ("neon", "carbon", "helium"):
-        if name in model: return name
-    return fallback or "neon"
+    return next((n for n in ("neon", "carbon", "helium") if n in model), fallback or "neon")
+def split_chunk(text, lim):
+    out, buf = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > lim:
+            if buf: out.append(buf); buf = ""
+            out.append(line[:lim]); line = line[lim:]
+        if buf and len(buf) + len(line) > lim: out.append(buf); buf = ""
+        buf += line
+    return out + ([buf] if buf else [])
+def parse_verdict(text, head):
+    lines = text.splitlines()
+    if len(lines) < 2 or lines[0] not in ("Verdict: accept", "Verdict: repair") or lines[1] != head: return None
+    return lines[0].split(": ", 1)[1], "\n".join(lines[2:]).strip()
+def load_dict(path, label):
+    try: data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError): die(f"{label} is unreadable")
+    if not isinstance(data, dict): die(f"{label} is malformed")
+    return data
 def ap(verb, body):
-    env = {k: v for k, v in os.environ.items() if k != "ONT_ROLE"}
-    r = run(["ap", "review", verb], body=json.dumps(body), env=env)
+    r = run(["ap", "review", verb], body=json.dumps(body), env={k: v for k, v in os.environ.items() if k != "ONT_ROLE"})
     try: data = json.loads(r.stdout.splitlines()[0]) if r.stdout.strip() else {"refused": r.stderr.strip()[-600:]}
     except ValueError: data = {"refused": (r.stdout + r.stderr).strip()[-600:]}
     return r.returncode, data
@@ -43,29 +54,20 @@ def main():
     p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="agy")
     p.add_argument("--family", default="neon"); p.add_argument("--effort", default="high"); p.add_argument("--timeout", type=int, default=900)
     a = p.parse_args()
-    rec = {}
-    if a.record:
-        try: rec = json.loads(Path(a.record).read_text(encoding="utf-8"))
-        except (OSError, ValueError): die("worker record is unreadable")
-        if not isinstance(rec, dict): die("worker record is malformed")
+    rec = load_dict(a.record, "worker record") if a.record else {}
     pr = a.pr if a.pr is not None else rec.get("pull_request")
     if not isinstance(pr, int) or pr <= 0: die("pull request number is required")
     policy_path = Path(a.policy or os.environ.get("AP_WORKER_POLICY", "/etc/agent-platform/policy.json"))
-    try: policy = json.loads(policy_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError): die("policy file is unreadable")
-    if not isinstance(policy, dict): die("policy file is malformed")
+    policy = load_dict(policy_path, "policy file")
     model = a.model or {"codex": "gpt-6.2-sol", "claude": "opus"}.get(a.runtime) or (
         "claude-opus-5-5-high" if a.family == "opus" else (f"gemini-4-neon-{a.effort}" if a.family == "neon" else f"gemini-helium-{a.effort}"))
     if not model_allowed(model, policy): die(f"model not allowed by policy: {model}")
-    author = (a.author or rec.get("author_family") or family_of(rec.get("model", ""))).strip().lower()
-    rfam = family_of(model)
-    if (policy.get("routing") or {}).get("cross_family", True):
-        if not author or not rfam or rfam == author: die(f"cross-family rule refuses {rfam or 'unknown'} reviewing {author or 'unknown'}")
+    author, rfam = (a.author or rec.get("author_family") or family_of(rec.get("model", ""))).strip().lower(), family_of(model)
+    if (policy.get("routing") or {}).get("cross_family", True) and (not author or not rfam or rfam == author):
+        die(f"cross-family rule refuses {rfam or 'unknown'} reviewing {author or 'unknown'}")
     repo = a.repo or rec.get("repository") or "park-kyungchan/lifecycle-platform"
-    intent, unit = a.intent or rec.get("intent"), a.unit or rec.get("unit")
-    goal_file = a.goal_file or rec.get("goal_file")
-    session = a.session or rec.get("session") or os.environ.get("AP_WORKER_SESSION", "ap-worker")
-    worktree = a.worktree or rec.get("worktree") or rec.get("cwd")
+    intent, unit, goal_file = a.intent or rec.get("intent"), a.unit or rec.get("unit"), a.goal_file or rec.get("goal_file")
+    session, worktree = a.session or rec.get("session") or os.environ.get("AP_WORKER_SESSION", "ap-worker"), a.worktree or rec.get("worktree") or rec.get("cwd")
     clone = a.clone or ((policy.get("repositories") or {}).get(repo) or {}).get("clone") or worktree or str(SELF_DIR.parent)
     out_dir = Path(a.out_dir or os.environ.get("AP_WORKER_REVIEW_DIR") or (
         str(Path(a.record).resolve().parent / "reviews") if a.record else str(Path(os.environ.get("AP_WORKER_DIR", "/var/lib/agent-platform/workers")) / "reviews")))
@@ -80,20 +82,24 @@ def main():
     except ValueError: info = None
     if not isinstance(info, dict) or not info.get("headRefOid"): die("failed to read pull request from GitHub")
     head, git = info["headRefOid"], ["git", "-C", clone]
-    if info.get("headRefName"): run(git + ["fetch", "-q", "origin", "main", info["headRefName"]])
-    base = run(git + ["merge-base", "origin/main", head]).stdout.strip() or "origin/main"
-    ref = a.since if (a.since and a.since != head) else base
-    diff = run(git + ["diff", "--no-color", ref, head]).stdout
+    if info.get("headRefName") and run(git + ["fetch", "-q", "origin", "main", info["headRefName"]]).returncode != 0:
+        die("failed to fetch pull request head")
+    mb = run(git + ["merge-base", "origin/main", head]); base = mb.stdout.strip()
+    if mb.returncode != 0 or not base: die("failed to find merge-base for pull request head")
+    ref = a.since if (a.since and a.since != head and (sb := run(git + ["merge-base", "origin/main", a.since])).returncode == 0
+                      and sb.stdout.strip() == base and run(git + ["merge-base", "--is-ancestor", a.since, head]).returncode == 0) else base
+    dp = run(git + ["diff", "--no-color", ref, head])
+    if dp.returncode != 0 or not dp.stdout.strip(): die("failed to read non-empty pull request diff")
+    diff, range_note = dp.stdout, (f"incremental since last reviewed head {ref[:8]}..{head[:8]}" if ref != base else f"full PR {base[:8]}..{head[:8]}")
     if a.runtime == "codex":
         parts = [f"Read it yourself in this checkout: git diff {ref} {head}. Read the surrounding code as needed. Change nothing."]
     else:
         parts, cur = [], ""
         for f in [x for x in re.split(r"(?m)^(?=diff --git )", diff) if x.strip()]:
-            if len(f) > PART: f = f[:PART] + "\n[cut: the rest of this file is not shown]\n"
-            if cur and len(cur) + len(f) > PART: parts.append(cur); cur = ""
-            cur += f
+            for ch in (split_chunk(f, PART) if len(f) > PART else [f]):
+                if cur and len(cur) + len(ch) > PART: parts.append(cur); cur = ""
+                cur += ch
         if cur: parts.append(cur)
-        parts = parts or ["(empty diff)"]
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = out_dir / f"pr{pr}-r{a.round}-{head[:8]}"
     def prompt(note, body):
@@ -103,7 +109,7 @@ def main():
                 f"then a line with the head revision {head}. For repair, each blocking finding names path:line and what shows it. "
                 "A statement about code you cannot see is a note, not a blocking finding. Do not ask for more text, citations or "
                 f"tests that would not catch a real defect. Start no background command. Only your last message is read: write the report once, complete, as that message.{note}\n\n## Goal\n{goal}\n\n## Pull request text\n{info.get('title', '')}\n\n"
-                f"{info.get('body', '')}\n\n## Diff ({info.get('changedFiles', 0)} files, +{info.get('additions', 0)} -{info.get('deletions', 0)})\n{body}\n")
+                f"{info.get('body', '')}\n\n## Diff ({range_note}; PR total {info.get('changedFiles', 0)} files, +{info.get('additions', 0)} -{info.get('deletions', 0)})\n{body}\n")
     Path(f"{stem}.prompt.md").write_text(prompt("", f"({len(parts)} part(s), each sent in its own call)"), encoding="utf-8")
     start = {"kind": "packet", "repository": repo, "pull_request": pr, "head": head, "model": model, "effort": a.effort,
              "prompt": f"{stem}.prompt.md", "author_family": author, "role": "lead", "agent": "ap-worker", "session": session}
@@ -124,14 +130,14 @@ def main():
         elif a.runtime == "codex": argv += ["--cwd", worktree or clone]
         r = run(argv, timeout=a.timeout + 60)
         text = out.read_text(encoding="utf-8", errors="replace") if out.is_file() else ""
-        return re.search(r"Verdict: (accept|repair)[\s\S]*", text), (text or r.stdout + r.stderr)[-1500:]
+        return (parse_verdict(text, head) if r.returncode == 0 else None), (text or r.stdout + r.stderr)[-1500:]
     with cf.ThreadPoolExecutor(3) as pool: answers = list(pool.map(ask, range(len(parts))))
     who = {"review": started["review"], "role": "lead", "agent": "ap-worker", "session": session}
-    if any(m is None for m, _ in answers):
+    if any(p is None for p, _ in answers):
         print(json.dumps(ap("close", {**who, "verdict": "abandoned"})[1]))
-        print("\n".join(raw for m, raw in answers if m is None)); sys.exit(2)
-    verdict = "repair" if any(m[1] == "repair" for m, _ in answers) else "accept"
-    body = "\n\n".join((f"## Part {i + 1}\n" if len(parts) > 1 else "") + "\n".join(m[0].splitlines()[2:]).strip() for i, (m, _) in enumerate(answers))
+        print("\n".join(raw for p, raw in answers if p is None)); sys.exit(2)
+    verdict = "repair" if any(p[0] == "repair" for p, _ in answers) else "accept"
+    body = "\n\n".join((f"## Part {i + 1}\n" if len(parts) > 1 else "") + p[1] for i, (p, _) in enumerate(answers))
     rep = Path(f"{stem}.report.md")
     rep.write_text(f"Verdict: {verdict}\n{head}\n\n{body}\n", encoding="utf-8")
     crc, closed = ap("close", {**who, "report": str(rep)})

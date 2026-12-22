@@ -162,6 +162,7 @@ def advance_item(rec, panes, agents, policy, qbox, slots, now_ts, now_iso):
     if not isinstance(res_raw, str) or not res_raw: return ex("malformed worker record: missing result path", "fix or remove record")
     res_path, pane = Path(res_raw), rec.get("pane") or ""
     if st == "ready":
+        if panes is None: return pl("herdr unavailable past ready limit", "check herdr and worker pane")
         if pane and pane in panes and pane in agents and agents[pane] not in DEAD_AGENTS: rec["state"], rec["state_at"] = "running", now_iso; return True
         if (now_ts - st_ts) <= limit_of("ready") and pane and pane in panes: return False
         if (cs := close_pane_for_start(rec, st_ts, now_ts, now_iso, limit_of("ready"))) != "ok": return cs == "exc"
@@ -172,7 +173,9 @@ def advance_item(rec, panes, agents, policy, qbox, slots, now_ts, now_iso):
         if res_path.exists(): rec["state"], rec["state_at"] = "handed_in", now_iso; st, st_ts = "handed_in", res_path.stat().st_mtime
         else:
             start_ts, total_lim = parse_iso(rec.get("step_started_at") or rec.get("started_at")) or now_ts, float(rec.get("deadline_seconds", limit_of("running")))
-            since, has_cli = now_ts - start_ts, bool(pane) and pane in panes and pane in agents and agents[pane] not in DEAD_AGENTS
+            since = now_ts - start_ts
+            if panes is None: return ex("worker exceeded running limit without a result", "inspect worker or stop manually", start_ts) if since > total_lim else False
+            has_cli = bool(pane) and pane in panes and pane in agents and agents[pane] not in DEAD_AGENTS
             has_proc = pane_has_proc(pane) if pane and pane in panes and not has_cli else False
             if has_proc is None or has_cli or has_proc or since < GRACE: return ex("worker exceeded running limit without a result", "inspect worker or stop manually", start_ts) if since > total_lim else False
             archive_files(rec)
@@ -202,6 +205,7 @@ def advance_item(rec, panes, agents, policy, qbox, slots, now_ts, now_iso):
         rec["state"], rec["state_at"] = "checked", now_iso; return note_ho(rec, res_mtime, "handed_in", now_ts, now_iso)
     if st == "repair":
         if (rounds := int(rec.get("rounds", 0))) >= 2: return ex("repair limit reached (at most two repair rounds)", "take over manually")
+        if panes is None: return pl("herdr unavailable past repair limit", "check herdr and start repair worker")
         if (cs := close_pane_for_start(rec, st_ts, now_ts, now_iso, limit_of("repair"))) != "ok": return cs == "exc"
         if res_path.exists(): res_path.rename(res_path.with_name(f"{res_path.stem}-r{rounds}{res_path.suffix}"))
         rb = STATE_DIR / f"{rec['key']}.repair-{rounds + 1}.brief.md"
@@ -276,10 +280,10 @@ def main():
     with LOCK_PATH.open("w", encoding="utf-8") as fh:
         try: fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: return
-        raw_p, raw_a = herdr_list("pane", "panes"), herdr_list("agent", "agents")
-        if raw_p is None or raw_a is None: return
-        panes, agents = {r["pane_id"] for r in raw_p}, {r["pane_id"]: r.get("agent_status") for r in raw_a}
         policy, qbox, now_ts, recs = load_json(POLICY), {}, time.time(), all_recs()
+        raw_p, raw_a = herdr_list("pane", "panes"), herdr_list("agent", "agents")
+        panes = {r["pane_id"] for r in raw_p} if raw_p is not None and raw_a is not None else None
+        agents = {r["pane_id"]: r.get("agent_status") for r in raw_a} if panes is not None else None
         now_iso, slots = iso_of(now_ts), {"reviews": sum(1 for r in recs if state_of(r) == "in_review")}
         for rec in recs:
             try: changed = advance_item(rec, panes, agents, policy, qbox, slots, now_ts, now_iso)

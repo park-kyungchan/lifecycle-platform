@@ -247,6 +247,9 @@ FAKE_GIT = textwrap.dedent(
         with Path(log_path).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps({"argv": sys.argv[1:], "home": os.environ.get("HOME")}) + "\\n")
     args = sys.argv[1:]
+    if os.environ.get("FAKE_GIT_REAL") == "1":
+        real_git = shutil.which("git", path="/usr/bin:/bin") or "/usr/bin/git"
+        os.execv(real_git, [real_git, *args])
     cwd = args[args.index("-C") + 1] if "-C" in args else "."
     if "status" in args and "--porcelain" in args:
         dirty = Path(cwd) / ".fake-dirty"
@@ -261,10 +264,22 @@ FAKE_GIT = textwrap.dedent(
     if "fetch" in args:
         sys.exit(int(os.environ.get("FAKE_GIT_FETCH_RC", "0")))
     if "merge-base" in args:
-        print("0" * 40)
-        sys.exit(0)
+        rc = int(os.environ.get("FAKE_GIT_MERGE_BASE_RC", "0"))
+        if rc == 0 and "--is-ancestor" not in args:
+            print(os.environ.get("FAKE_GIT_MERGE_BASE_OUT", "0" * 40))
+        sys.exit(rc)
     if "diff" in args:
-        print("diff --git a/foo.py b/foo.py\\n--- a/foo.py\\n+++ b/foo.py\\n@@ -1 +1 @@\\n-old\\n+new\\n")
+        rc = int(os.environ.get("FAKE_GIT_DIFF_RC", "0"))
+        if rc != 0:
+            sys.stderr.write("fatal: bad object\\n")
+            sys.exit(rc)
+        if os.environ.get("FAKE_GIT_DIFF_EMPTY") == "1":
+            sys.exit(0)
+        dfile = os.environ.get("FAKE_GIT_DIFF_FILE")
+        if dfile:
+            sys.stdout.write(Path(dfile).read_text(encoding="utf-8"))
+        else:
+            print("diff --git a/foo.py b/foo.py\\n--- a/foo.py\\n+++ b/foo.py\\n@@ -1 +1 @@\\n-old\\n+new\\n")
         sys.exit(0)
     if "merge-tree" in args:
         sys.exit(int(os.environ.get("FAKE_GIT_MERGE_RC", "0")))
@@ -357,10 +372,14 @@ FAKE_ADHOC = textwrap.dedent(
         with Path(log).open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(args) + "\\n")
     out = Path(args[args.index("--out") + 1])
-    verdict = os.environ.get("FAKE_ADHOC_VERDICT", "accept")
-    head = os.environ.get("FAKE_ADHOC_HEAD", "1" * 40)
-    body = "foo.py:1 defect found" if verdict == "repair" else "Looks good."
-    out.write_text(f"Verdict: {verdict}\\n{head}\\n\\n{body}\\n", encoding="utf-8")
+    if "FAKE_ADHOC_RAW_TEXT" in os.environ:
+        out.write_text(os.environ["FAKE_ADHOC_RAW_TEXT"], encoding="utf-8")
+    else:
+        verdict = os.environ.get("FAKE_ADHOC_VERDICT", "accept")
+        head = os.environ.get("FAKE_ADHOC_HEAD", "1" * 40)
+        body = "foo.py:1 defect found" if verdict == "repair" else "Looks good."
+        out.write_text(f"Verdict: {verdict}\\n{head}\\n\\n{body}\\n", encoding="utf-8")
+    sys.exit(int(os.environ.get("FAKE_ADHOC_RC", "0")))
     """
 )
 
@@ -1125,6 +1144,232 @@ class ApWorkerTest(unittest.TestCase):
                            "--effort", "high", "--round", "2", "--out-dir", str(out_dir),
                            env=self.env(FAKE_ADHOC_VERDICT="repair", FAKE_ADHOC_HEAD=head))
         self.assertEqual(rep.returncode, 1, rep.stdout + rep.stderr)
+
+    # spec: specs/ap/worker.md#R21
+    def test_review_refuses_failed_git_empty_diff_and_splits_large_file(self):
+        head = "7" * 40
+        self.gh_state.write_text(json.dumps({
+            "992": {"state": "OPEN", "headRefOid": head, "title": "PR 992", "body": "Body",
+                    "additions": 50, "deletions": 0, "changedFiles": 1, "headRefName": "lc/r2"}
+        }), encoding="utf-8")
+        self.write_item("w-gitfail", state="checked", pane="", pull_request=992, author_family="google")
+        rec_path = self.state_dir / "w-gitfail.json"
+        out_dir = self.root / "rev-gitfail"
+        # Failed fetch, merge-base, diff, or empty diff must exit 2 BEFORE ap review start (both claude and codex).
+        for rt, model, overrides in (
+            ("claude", "opus", {"FAKE_GIT_FETCH_RC": "1"}),
+            ("claude", "opus", {"FAKE_GIT_MERGE_BASE_RC": "128"}),
+            ("claude", "opus", {"FAKE_GIT_DIFF_RC": "128"}),
+            ("claude", "opus", {"FAKE_GIT_DIFF_EMPTY": "1"}),
+            ("codex", "gpt-6.2-sol", {"FAKE_GIT_FETCH_RC": "1"}),
+            ("codex", "gpt-6.2-sol", {"FAKE_GIT_MERGE_BASE_RC": "128"}),
+            ("codex", "gpt-6.2-sol", {"FAKE_GIT_DIFF_RC": "128"}),
+            ("codex", "gpt-6.2-sol", {"FAKE_GIT_DIFF_EMPTY": "1"}),
+        ):
+            p = self.run_cmd("review", "--record", str(rec_path), "--runtime", rt, "--model", model,
+                             "--out-dir", str(out_dir), env=self.env(FAKE_ADHOC_HEAD=head, **overrides))
+            self.assertEqual(p.returncode, 2, f"{rt} {overrides}: {p.stdout} {p.stderr}")
+        self.assertEqual(self.read_jsonl(self.ap_log), [])
+        self.assertEqual(self.read_jsonl(self.adhoc_log), [])
+
+        # Large file diff (> 95,000 chars) must be split across multiple parts, never truncated with [cut:.
+        big_diff = self.root / "big.diff"
+        lines = ["diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n@@ -1 +1,2000 @@\n"]
+        lines.extend(f"+line_{i:05d}_" + ("x" * 60) + "\n" for i in range(1800))
+        lines.append("+END_MARKER_MUST_NOT_BE_CUT\n")
+        big_diff.write_text("".join(lines), encoding="utf-8")
+        ok = self.run_cmd("review", "--record", str(rec_path), "--runtime", "claude", "--model", "opus",
+                          "--out-dir", str(out_dir),
+                          env=self.env(FAKE_ADHOC_VERDICT="accept", FAKE_ADHOC_HEAD=head,
+                                       FAKE_GIT_DIFF_FILE=str(big_diff)))
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        part_files = sorted(out_dir.glob(f"pr992-r1-{head[:8]}.p*.md"))
+        self.assertGreaterEqual(len(part_files), 2, part_files)
+        joined = "".join(pf.read_text(encoding="utf-8") for pf in part_files)
+        self.assertNotIn("[cut:", joined)
+        self.assertIn("END_MARKER_MUST_NOT_BE_CUT", joined)
+
+    # spec: specs/ap/worker.md#R21
+    def test_review_requires_exact_first_line_verdict_head_and_zero_exit(self):
+        head = "8" * 40
+        other_head = "9" * 40
+        self.gh_state.write_text(json.dumps({
+            "993": {"state": "OPEN", "headRefOid": head, "title": "PR 993", "body": "Body",
+                    "additions": 3, "deletions": 1, "changedFiles": 1, "headRefName": "lc/verdict"}
+        }), encoding="utf-8")
+        self.write_item("w-verdict", state="checked", pane="", pull_request=993, author_family="google")
+        rec_path = self.state_dir / "w-verdict.json"
+        out_dir = self.root / "rev-verdict"
+        bad_cases = [
+            (0, f"The report must begin with Verdict: accept or Verdict: repair.\n\nVerdict: repair\n{head}\n\nfoo.py:1 bug\n"),
+            (0, f"I cannot give Verdict: accept, the diff is empty.\n{head}\n"),
+            (0, f"Verdict: acceptable only if fixed\n{head}\n\nLooks ok.\n"),
+            (0, f"Verdict: accept\n{other_head}\n\nLooks good.\n"),
+            (0, "Verdict: accept\n"),
+            (124, f"Verdict: accept\n{head}\n\nPartial output before timeout.\n"),
+        ]
+        for idx, (rc, raw_text) in enumerate(bad_cases, start=1):
+            p = self.run_cmd("review", "--record", str(rec_path), "--runtime", "claude", "--model", "opus",
+                             "--round", str(idx), "--out-dir", str(out_dir),
+                             env=self.env(FAKE_ADHOC_RAW_TEXT=raw_text, FAKE_ADHOC_RC=str(rc)))
+            self.assertEqual(p.returncode, 2, f"case {idx} rc={rc}: {p.stdout} {p.stderr}")
+        closes = [json.loads(c["stdin"]) for c in self.read_jsonl(self.ap_log) if c["argv"] == ["review", "close"]]
+        self.assertEqual(len(closes), len(bad_cases))
+        self.assertTrue(all(c.get("verdict") == "abandoned" for c in closes), closes)
+
+    # spec: specs/ap/worker.md#R21
+    def test_review_since_falls_back_to_merge_base_after_trunk_merge(self):
+        real_git = "/usr/bin/git"
+        git_env = {**os.environ, "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "t@example.com",
+                   "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "t@example.com"}
+        bare = self.root / "origin.git"
+        work = self.root / "real-clone"
+        def g(cwd, *a):
+            return subprocess.run([real_git, "-C", str(cwd), *a], env=git_env, check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run([real_git, "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+        subprocess.run([real_git, "clone", str(bare), str(work)], check=True, capture_output=True)
+        g(work, "checkout", "-b", "main")
+        (work / "base.txt").write_text("base\n", encoding="utf-8")
+        (work / "old_trunk.py").write_text("old trunk\n", encoding="utf-8")
+        g(work, "add", "."); g(work, "commit", "-m", "base"); g(work, "push", "-u", "origin", "main")
+        g(work, "checkout", "-b", "lc/feat")
+        (work / "feat.py").write_text("v1\n", encoding="utf-8")
+        g(work, "add", "."); g(work, "commit", "-m", "feat v1")
+        c1 = g(work, "rev-parse", "HEAD")
+        # Trunk moves ahead on main (adds trunk_unrelated.py, deletes old_trunk.py).
+        g(work, "checkout", "main")
+        (work / "trunk_unrelated.py").write_text("TRUNK_ONLY_CHANGE\n", encoding="utf-8")
+        (work / "old_trunk.py").unlink()
+        g(work, "add", "-A"); g(work, "commit", "-m", "trunk move"); g(work, "push", "origin", "main")
+        # PR branch merges origin/main and adds commit c2.
+        g(work, "checkout", "lc/feat")
+        g(work, "merge", "--no-edit", "origin/main")
+        (work / "feat.py").write_text("v1\nv2\n", encoding="utf-8")
+        g(work, "add", "."); g(work, "commit", "-m", "feat v2"); g(work, "push", "-u", "origin", "lc/feat")
+        c2 = g(work, "rev-parse", "HEAD")
+        self.gh_state.write_text(json.dumps({
+            "994": {"state": "OPEN", "headRefOid": c2, "title": "PR 994", "body": "Body",
+                    "additions": 2, "deletions": 0, "changedFiles": 1, "headRefName": "lc/feat"}
+        }), encoding="utf-8")
+        out_dir = self.root / "rev-since"
+        p1 = self.run_cmd("review", "994", "--repo", "park-kyungchan/lifecycle-platform", "--clone", str(work),
+                          "--author", "google", "--runtime", "claude", "--model", "opus",
+                          "--since", c1, "--out-dir", str(out_dir),
+                          env=self.env(FAKE_GIT_REAL="1", FAKE_ADHOC_VERDICT="accept", FAKE_ADHOC_HEAD=c2))
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        prompt1 = (out_dir / f"pr994-r1-{c2[:8]}.p1.md").read_text(encoding="utf-8")
+        self.assertIn("feat.py", prompt1)
+        self.assertNotIn("TRUNK_ONLY_CHANGE", prompt1)
+        self.assertNotIn("old_trunk.py", prompt1)
+        self.assertIn("full PR", prompt1)
+
+        # Without another trunk merge, commit c3 with --since c2 IS reviewed incrementally!
+        (work / "feat_fix.py").write_text("FIX_ONLY_CHANGE\n", encoding="utf-8")
+        g(work, "add", "."); g(work, "commit", "-m", "feat fix"); g(work, "push", "origin", "lc/feat")
+        c3 = g(work, "rev-parse", "HEAD")
+        self.gh_state.write_text(json.dumps({
+            "994": {"state": "OPEN", "headRefOid": c3, "title": "PR 994", "body": "Body",
+                    "additions": 3, "deletions": 0, "changedFiles": 2, "headRefName": "lc/feat"}
+        }), encoding="utf-8")
+        p2 = self.run_cmd("review", "994", "--repo", "park-kyungchan/lifecycle-platform", "--clone", str(work),
+                          "--author", "google", "--runtime", "claude", "--model", "opus", "--round", "2",
+                          "--since", c2, "--out-dir", str(out_dir),
+                          env=self.env(FAKE_GIT_REAL="1", FAKE_ADHOC_VERDICT="accept", FAKE_ADHOC_HEAD=c3))
+        self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+        prompt2 = (out_dir / f"pr994-r2-{c3[:8]}.p1.md").read_text(encoding="utf-8")
+        self.assertIn("FIX_ONLY_CHANGE", prompt2)
+        self.assertNotIn("diff --git a/feat.py", prompt2)
+        self.assertIn("incremental", prompt2.lower())
+
+    # spec: specs/ap/worker.md#R11
+    # spec: specs/ap/worker.md#R18
+    def test_herdr_outage_still_enforces_limits_escalates_and_advances_non_pane_states(self):
+        head = "a" * 40
+        # 1. Fresh running item within limit -> untouched (no false exception, no pane close).
+        self.write_item("w-ok-run", state="running", pane="w1:p-ok", started_at=iso_ago(60), step_started_at=iso_ago(60), state_at=iso_ago(60))
+        # 2. Running item past deadline -> exception.
+        self.write_item("w-past-run", state="running", pane="w1:p-old", started_at=iso_ago(6000), step_started_at=iso_ago(6000), state_at=iso_ago(6000))
+        # 3. Ready item past limit -> exception.
+        self.write_item("w-past-ready", state="ready", pane="w1:p-rdy", started_at=iso_ago(300), state_at=iso_ago(300))
+        # 4. Landing item past limit (with gh failing or queued merge) -> exception.
+        self.write_item("w-past-land", state="landing", pane="", pull_request=995, accepted_head=head, state_at=iso_ago(1200))
+        # 5. Checked item with green rust -> advances to in_review despite Herdr outage!
+        self.write_item("w-chk-go", state="checked", pane="", pull_request=996, author_family="google", state_at=iso_ago(30))
+        # 6. Existing exception older than 600s -> escalated via open_finding despite Herdr outage!
+        self.write_item("w-exc-old", state="exception", pane="",
+                        exception={"reason": "stuck earlier", "default": "wait", "at": iso_ago(700), "finding_opened": False})
+        self.gh_state.write_text(json.dumps({
+            "995": {"state": "OPEN", "headRefOid": head, "mergeable": "MERGEABLE", "isDraft": False, "statusCheckRollup": []},
+            "996": {"state": "OPEN", "headRefOid": head, "mergeable": "MERGEABLE", "isDraft": True,
+                    "statusCheckRollup": [{"name": "rust", "conclusion": "SUCCESS"}]},
+        }), encoding="utf-8")
+        self.ont_state.write_text(json.dumps({
+            "review": [],
+            "merge": [ont_obj("merge", "m-995", {"repository": "park-kyungchan/lifecycle-platform", "pull_request": 995,
+                                                 "head": head, "status": "queued"})],
+        }), encoding="utf-8")
+        p = self.run_cmd("advance", env=self.env(FAKE_HERDR_FAIL_LIST="1"))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.load_item("w-ok-run")["state"], "running")
+        self.assertNotIn("exception", self.load_item("w-ok-run"))
+        self.assertEqual(self.load_item("w-past-run")["state"], "exception")
+        self.assertEqual(self.load_item("w-past-ready")["state"], "exception")
+        self.assertEqual(self.load_item("w-past-land")["state"], "exception")
+        self.assertEqual(self.load_item("w-chk-go")["state"], "in_review")
+        self.assertTrue(self.load_item("w-exc-old")["exception"]["finding_opened"])
+        applies = [c for c in self.read_jsonl(self.ont_log) if c["argv"] == ["action", "apply"]]
+        self.assertEqual(len(applies), 1)
+        self.assertTrue((self.state_dir / "advance.heartbeat").is_file())
+        for call in self.read_jsonl(self.herdr_log):
+            self.assertNotIn(call[:2], (["pane", "close"], ["tab", "create"]))
+
+    # spec: specs/ap/worker.md#R4
+    def test_start_reusing_key_begins_fresh_record_without_stale_pr_or_rounds(self):
+        # Prior finished item K landed as PR 100 and went to gone.
+        self.write_item("k-reuse", state="gone", done="MERGED", pane="", pull_request=100, rounds=2,
+                        accepted_head="9" * 40, hold="old hold", merge_failures=1, review_round=3,
+                        original_brief="/old/brief.md", last_reviewed_head="8" * 40)
+        self.herdr_state.write_text(json.dumps({"panes": [], "next_id": 80}), encoding="utf-8")
+        new_brief = self.root / "new-reuse.brief.md"
+        new_brief.write_text("new task", encoding="utf-8")
+        new_res = self.root / "new-reuse.result.md"
+        wt2 = self.work_root / "wt-reuse-2"
+        wt2.mkdir()
+        p = self.run_cmd("start", "--key", "k-reuse", "--model", "gemini-helium-high",
+                         "--brief", str(new_brief), "--result", str(new_res),
+                         "--cwd", str(wt2), "--worktree", str(wt2), "--branch", "lc/new-reuse")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rec = self.load_item("k-reuse")
+        for stale in ("pull_request", "rounds", "accepted_head", "hold", "merge_failures", "review_round", "last_reviewed_head"):
+            self.assertNotIn(stale, rec, f"stale field {stale} leaked into reused key")
+        self.assertEqual(rec["original_brief"], str(new_brief.resolve()))
+        self.assertEqual(rec["attempts"], 1)
+
+        # Handing in green must push lc/new-reuse and open a NEW PR (991), NOT read old PR 100 as MERGED!
+        new_res.write_text("STATUS: green\n", encoding="utf-8")
+        self.gh_state.write_text(json.dumps({
+            "100": {"state": "MERGED", "headRefOid": "9" * 40, "mergeable": "UNKNOWN", "isDraft": False, "statusCheckRollup": []},
+            "991": {"state": "OPEN", "headRefOid": "a" * 40, "mergeable": "MERGEABLE", "isDraft": True,
+                    "statusCheckRollup": [{"name": "rust", "status": "IN_PROGRESS", "conclusion": None}]},
+        }), encoding="utf-8")
+        self.assertEqual(self.run_cmd("advance").returncode, 0)
+        rec2 = self.load_item("k-reuse")
+        self.assertEqual(rec2["state"], "checked")
+        self.assertEqual(rec2["pull_request"], 991)
+        self.assertEqual(self.run_cmd("advance").returncode, 0)
+        self.assertEqual(self.load_item("k-reuse")["state"], "checked")
+
+        # Direct start over a non-gone record with a dead pane also begins a fresh record.
+        self.write_item("k-reuse-exc", state="exception", pane="w1:dead", pull_request=100, rounds=2,
+                        hold="old hold", original_brief="/old/brief.md")
+        res2 = self.root / "new-reuse-exc.result.md"
+        p2 = self.run_cmd("start", "--key", "k-reuse-exc", "--model", "gemini-helium-high",
+                          "--brief", str(new_brief), "--result", str(res2), "--cwd", str(wt2))
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        rec_exc = self.load_item("k-reuse-exc")
+        for stale in ("pull_request", "rounds", "hold"):
+            self.assertNotIn(stale, rec_exc)
+        self.assertEqual(rec_exc["original_brief"], str(new_brief.resolve()))
 
 
 if __name__ == "__main__":

@@ -109,7 +109,8 @@ def main():
     except (ValueError, KeyError, TypeError): pane = None
     if not isinstance(pane, str) or not pane: die("failed to create Herdr tab", 1)
     ts = now_iso()
-    rec = dict(existing or {})
+    carry = bool(args.headless and existing and existing.get("state") != "gone" and not existing.get("done"))
+    rec = dict(existing) if carry else {}
     rec.setdefault("original_brief", str(brief))
     rec.update({"key": args.key, "model": args.model, "pane": pane, "brief": str(brief), "result": str(result),
                 "cwd": str(cwd), "state": "ready", "started_at": rec.get("started_at") or ts, "state_at": ts,
