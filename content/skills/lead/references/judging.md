@@ -16,7 +16,7 @@ For the attack, give another model family the design, the user's words and the s
 
 One reviewer of another family reads the finished diff against its goal and the repository's `REVIEW.md`. These always block: loss or exposure of data, an effect that cannot be undone and has no guard, a new way to gain an effect, a credential or a way around a limit, and a check that was weakened. Anything else blocks only when a command or a test shows it and a real caller reaches it. A claim without proof is a note.
 
-A repair makes a new head, and the new head is reviewed again. Give the repairs to the cause and not to the words of the finding. When a second repair still leaves something that blocks, change the design of that part.
+A repair makes a new head, and the new head is reviewed again. Repair the cause, not the words of the finding. When something still blocks after the second repair, change the design of that part.
 
 Before you approve a head that waits for the Lead, read its production diff yourself. Green checks and an accepted review do not show that the parts work together: do one real use before you call the work done.
 

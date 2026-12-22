@@ -78,12 +78,12 @@ An explanation goes from the whole to the parts: the big picture with a diagram,
 ```text
  A안 (권장)  압축 후 전송
    바뀌는 곳  ③ 단계 추가
-   좋은 점    전송량 감소 (추정)
+   좋은 점    전송량 감소 (PROJECTED)
    모르는 것  복원 시간 (미측정)
  B안         원본 그대로 전송
    약한 점    전송량 그대로
 
- 사용량  ███░░░░░░░ 30%  quota-x 사용 가능 (ap status, 10:30Z)
+ 사용량  ███░░░░░░░ 30%  quota-x (MEASURED, ap status, 10:30Z)
 ```
 
 **Q2. 몇 시에 돌릴까?**
