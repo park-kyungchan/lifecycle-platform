@@ -1,6 +1,6 @@
 # CPU ceilings of the slices
 
-The persistent CPU caps that keep this host under 90 % of both vCPUs. Unlike the other copies under
+The persistent CPU caps of this host's slices. Unlike the other copies under
 `deployments/`, these two files were not captured from the host: the repository's copy is the source, and the
 Lead installs it on the host from the merged commit (below). The watch's `drift` (`specs/ap/watch.md` R27) then
 compares each host file with its row of `host-artifacts.json`. A change of a value is a change of the copy and
@@ -77,15 +77,20 @@ This record removes none of them.
 
 ## Undo
 
-1. Remove both host files and reload; the slices answer `infinity` (or restore the previous `system.slice` limit at
-   runtime with `systemctl set-property system.slice CPUQuota=40%` before removing or reverting):
+To undo this change, revert the pull request so both the recorded files and their rows in `host-artifacts.json`
+return to the previous commit, then install the earlier recorded files from the reverting merge `<revert>` (or
+the earlier commit), reload systemd, and read both quotas back. Do not remove files that `host-artifacts.json`
+still names, because the watch opens `drift deployments/cpu-ceiling/... absent` for them.
 
-   ```sh
-   rm /etc/systemd/system/agents.slice.d/10-ceiling.conf /etc/systemd/system/system.slice.d/10-ceiling.conf
-   systemctl daemon-reload
-   systemctl show -p CPUQuotaPerSecUSec agents.slice system.slice     # CPUQuotaPerSecUSec=infinity
-   ```
+```sh
+for s in agents system; do
+  git show <revert>:host/deployments/cpu-ceiling/${s}.slice.d/10-ceiling.conf > <temporary file>
+  install -D -m 0644 <temporary file> /etc/systemd/system/${s}.slice.d/10-ceiling.conf
+  sha256sum /etc/systemd/system/${s}.slice.d/10-ceiling.conf     # equals the row's sha256
+done
+systemctl daemon-reload
+systemctl show -p CPUQuotaPerSecUSec agents.slice     # CPUQuotaPerSecUSec=1.200000s
+systemctl show -p CPUQuotaPerSecUSec system.slice     # CPUQuotaPerSecUSec=400ms
+```
 
-2. Revert the pull request, so the two rows of `host-artifacts.json` go with the files (else the watch opens
-   `drift deployments/cpu-ceiling/... absent`).
-3. The policy back: `host/scripts/install-etc.sh rollback <kept file>`, or the install of the reverting merge.
+The next watch pass opens no `drift` finding for `deployments/cpu-ceiling/...`.
