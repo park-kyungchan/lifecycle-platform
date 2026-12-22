@@ -13,9 +13,7 @@ mod write;
 
 pub use carry::{CarriedAction, CarriedEdit, CarriedInstall, Carry};
 pub use install::Install;
-pub use plan::{
-    MAX_PLAN_KEYS, Plan, PlanChange, PlanHead, PlanHeads, PlanPin, Planned, plan_over,
-};
+pub use plan::{MAX_PLAN_KEYS, Plan, PlanChange, PlanHead, PlanHeads, PlanPin, Planned, plan_over};
 pub use read::{
     ActionLogQuery, AppliedAction, CandidatePushdown, DomainRead, HEADS_BY_KEYS_MAX, Head,
     HeadAccess, HeadWithRow, HistoryRow, InstallProvenance, LoggedAction, ObjectViewRow,
