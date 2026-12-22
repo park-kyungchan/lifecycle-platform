@@ -86,15 +86,15 @@ jobs:
           set -euo pipefail
           # The head the driver checked, GITHUB_SHA, the pull request's head read now and the second parent of the
           # checked-out merge ref must be one commit (the merge ref lags a push and stays stale on a conflict).
-          # Read head.sha, mergeable, and draft in one call so a conflicting, draft, or unresolved PR fails before later jobs start.
+          # Read head.sha and mergeable in one call so a conflicting or unresolved PR fails before later jobs start. A draft
+          # is tested like any other: the run has every gate of a pull request's run, and the ready mark starts another.
           pr_info=""
-          if ! pr_info=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq '[.head.sha // "", (.mergeable | tostring), (.draft | tostring)] | @tsv' 2>/dev/null); then
+          if ! pr_info=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq '[.head.sha // "", (.mergeable | tostring)] | @tsv' 2>/dev/null); then
             pr_info=""
           fi
           pr_head=""
           pr_mergeable=""
-          pr_draft=""
-          IFS=$'\t' read -r pr_head pr_mergeable pr_draft <<< "$pr_info" || true
+          IFS=$'\t' read -r pr_head pr_mergeable <<< "$pr_info" || true
           if ! [[ "$pr_head" =~ ^[0-9a-f]{40}$ ]]; then
             echo "head_unread@.github/workflows/rust.yml: no head read for pull request ${INPUT_PULL_REQUEST}" >&2
             exit 1
@@ -111,13 +111,6 @@ jobs:
           fi
           if [ "$parent2" != "$INPUT_HEAD" ]; then
             echo "head_differs: the second parent of the merge ref, ${parent2:-none}, is not the input head $INPUT_HEAD" >&2
-            status=1
-          fi
-          if [ "$pr_draft" = "true" ]; then
-            echo "draft_pr_disallowed@.github/workflows/rust.yml: pull request ${INPUT_PULL_REQUEST} is a draft" >&2
-            status=1
-          elif [ "$pr_draft" != "false" ]; then
-            echo "head_unread@.github/workflows/rust.yml: draft state unresolved (${pr_draft:-empty}) for pull request ${INPUT_PULL_REQUEST}" >&2
             status=1
           fi
           if [ "$pr_mergeable" = "false" ]; then

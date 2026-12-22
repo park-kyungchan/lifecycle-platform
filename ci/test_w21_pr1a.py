@@ -9,7 +9,7 @@ Covers:
   non-0600 mode, ONT_PG_TEST_DSN, URI/keyword DB, bad host, has_nonce=f, has_prod_dbs=t)
 - Independent `PG*` scrub proofs in both Bash `./check --ci-ephemeral-pg` and Python `setUpClass`
 - MF-5 3-condition `Test NO` negative control (fetch-depth 0 vs depth-2 SHA checkout)
-- E2E-7 dispatch draft/null-metadata/SHA-mismatch + PR-body fetch failure guards
+- E2E-7 dispatch null-metadata/SHA-mismatch + PR-body fetch failure guards
 - R3-MF-2 unified `push` `BASE_SHA` for multi-commit `main`, multi-commit `train/**`, and brand-new `train/**`
 - E2E-9 effective lane selection (`run_rust_tests` emitted for `scripts/**` and `tests/**`)
 - SF-2 dual concurrent `./check python` worker isolation
@@ -405,14 +405,14 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
             self.assertEqual(git(full, "rev-parse", "--verify", "HEAD^1", check=False).returncode, 0)
             self.assertEqual(git(sha_co, "rev-parse", "--verify", "HEAD^1", check=False).returncode, 0)
 
-    def test_e2e_7_dispatch_concurrency_and_draft_and_pr_body_guards(self) -> None:
+    def test_e2e_7_dispatch_concurrency_and_identity_and_pr_body_guards(self) -> None:
         conc = self.wf["concurrency"]["group"]
         self.assertIn("rust-dispatch-{0}-{1}", conc)
 
         scope_steps = {s.get("name"): s for s in self.wf["jobs"]["scope"]["steps"]}
         id_script = scope_steps["Check the head identity of the dispatched run"]["run"]
-        self.assertIn("(.draft | tostring)", id_script)
-        self.assertIn("draft_pr_disallowed@", id_script)
+        # A draft is tested like any other pull request: its state is not read (specs/ap/ci.md R10).
+        self.assertNotIn(".draft", id_script)
 
         py_steps = {s.get("name"): s for s in self.wf["jobs"]["python"]["steps"]}
         g_script = py_steps["Ontology Gates 1-3 (fail-closed)"]["run"]
@@ -447,11 +447,9 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
             gh.chmod(0o755)
 
             for fake, expected_rc, needle in (
-                (f"{head}\ttrue\ttrue", 1, "draft_pr_disallowed"),
-                (f"{head}\ttrue\tnull", 1, "head_unread"),
-                (f"{head}\tnull\tfalse", 1, "head_unread"),
-                (f"{head}\tfalse\tfalse", 1, "merge_conflict"),
-                (f"{head}\ttrue\tfalse", 0, ""),
+                (f"{head}\tnull", 1, "head_unread"),
+                (f"{head}\tfalse", 1, "merge_conflict"),
+                (f"{head}\ttrue", 0, ""),
             ):
                 with self.subTest(fake=fake):
                     env = dict(

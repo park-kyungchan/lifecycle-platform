@@ -211,8 +211,7 @@
         "apps/academy/dc-gang-a/src/lms/examPaperWrite.ts"
       ],
       "sample": 5
-    },
-    "check_rerun": 1
+    }
   },
   "quota": {
     "slice": "agents.slice",

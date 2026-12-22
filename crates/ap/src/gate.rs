@@ -536,9 +536,45 @@ fn status(end: &str) -> u8 {
         _ => 12,
     }
 }
+/// Whether a workflow run of `head` has not ended yet; a list that cannot be read counts as one that
+/// has not, so nothing is started beside a run the gate does not see.
+fn running(s: &mut impl System, policy: &Value, q: &Request, head: &str) -> Result<bool, Failure> {
+    let path = format!(
+        "repos/{}/actions/runs?head_sha={head}&per_page=100",
+        q.repository
+    );
+    let a = args(&["api", &path]);
+    let reply = match call_gh(s, policy, Some(&q.repository), &a, &Value::Null, 60_000) {
+        Err(f) if f.code == "stage_token_unreadable" => return Err(f),
+        reply => reply.ok().filter(|r| r.success),
+    };
+    let v = reply.and_then(|r| serde_json::from_slice::<Value>(&r.stdout).ok());
+    let runs = v.as_ref().and_then(|v| v["workflow_runs"].as_array());
+    Ok(runs.is_none_or(|l| l.iter().any(|r| r["status"] != "completed")))
+}
+/// Dispatches the hosted run of a draft's `head` on its branch (`specs/ap/ci.md` R10) with the host's
+/// login; false when the hosting service refuses it, as for a workflow without that trigger.
+fn dispatch(s: &mut impl System, q: &Request, branch: &str, head: &str) -> bool {
+    let (n, h) = (format!("pull_request={}", q.number), format!("head={head}"));
+    let mut a = args(&["workflow", "run", "rust.yml", "--repo", &q.repository]);
+    a.extend(args(&["--ref", branch, "-f", &n, "-f", &h]));
+    call_gh_host_login(s, &a, &Value::Null, 60_000).is_ok_and(|r| r.success)
+}
 /// Blocks until one end of the closed list: `passed`, `merged`, `closed`, `head_differs`,
 /// `head_moved`, `check_failed`, `check_not_started`, `check_timeout`, `ready_failed`, `github_unreadable`.
 pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
+    wait(s, r, None)
+}
+/// `execute` before a verifier round (`specs/ap/unit-run.md` R17): a draft on `branch` is not marked
+/// ready while its head has a result, a run in progress, or a run this call could dispatch.
+pub(crate) fn execute_draft(
+    s: &mut impl System,
+    r: &Value,
+    branch: &str,
+) -> Result<(Value, u8), Failure> {
+    wait(s, r, Some(branch))
+}
+fn wait(s: &mut impl System, r: &Value, branch: Option<&str>) -> Result<(Value, u8), Failure> {
     let q = request(r)?;
     let policy = policy_of(s);
     let mut a = json!({"end": null, "repository": q.repository, "pull_request": q.number,
@@ -547,7 +583,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             "commit": null, "has_unresolved_findings": null, "toggled": false, "threads_on_head": null}});
     let mut deadline = s.now() + q.check;
     // The head GitHub reported at the first reading; a caller's `head` is only compared with it.
-    let (mut head, mut reviewing) = (None::<String>, false);
+    let (mut head, mut reviewing, mut dispatched) = (None::<String>, false, false);
     let end = loop {
         let v = match view(s, &policy, &q) {
             Ok(v) => v,
@@ -585,14 +621,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             }
             _ => (),
         }
-        if v.draft && a["marked_ready"] == false {
-            // Mark a draft pull request ready once so the hosting service runs the required check.
-            if !ready(s, &policy, &q, false)? {
-                break "ready_failed";
-            }
-            a["marked_ready"] = json!(true);
-            continue;
-        }
         // The checks are judged at every reading, also while the gate waits for the review: a
         // rerun that is pending is waited for (until the bound of the phase).
         a["checks"] = json!(v.checks);
@@ -600,6 +628,26 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // it as a pending one, which waits, ready mark or not (`specs/ap/merge.md` R7).
         let waits = |c: &Value| c["state"] == "PENDING";
         let judged: Vec<_> = v.checks.iter().filter(|c| c["judged"] != false).collect();
+        let open = judged.is_empty() || judged.iter().any(|c| waits(c));
+        if v.draft && a["marked_ready"] == false && !dispatched {
+            let checked = match branch {
+                None => false,
+                Some(_) if !open => true,
+                Some(_) if running(s, &policy, &q, h)? => true,
+                Some(b) => {
+                    dispatched = dispatch(s, &q, b, h);
+                    dispatched
+                }
+            };
+            if !checked {
+                // Mark a draft pull request ready once so the hosting service runs the required check.
+                if !ready(s, &policy, &q, false)? {
+                    break "ready_failed";
+                }
+                a["marked_ready"] = json!(true);
+                continue;
+            }
+        }
         let bad = judged.iter().find(|c| c["state"] != "SUCCESS" && !waits(c));
         if let Some(c) = bad {
             a["failed_check"] = (*c).clone();
@@ -609,7 +657,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             }
             break "check_failed";
         }
-        if judged.is_empty() || judged.iter().any(|c| waits(c)) {
+        if open {
             if s.now() >= deadline {
                 break "check_timeout";
             }

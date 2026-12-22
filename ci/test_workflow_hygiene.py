@@ -203,16 +203,15 @@ def _has_exact_sequence(lines: list[str], seq: tuple[str, ...]) -> bool:
     return False
 
 
-CANONICAL_DISPATCH_DRAFT_LINES = (
+CANONICAL_DISPATCH_IDENTITY_LINES = (
     "set -euo pipefail",
     'pr_info=""',
-    'if ! pr_info=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq \'[.head.sha // "", (.mergeable | tostring), (.draft | tostring)] | @tsv\' 2>/dev/null); then',
+    'if ! pr_info=$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/pulls/${INPUT_PULL_REQUEST}" --jq \'[.head.sha // "", (.mergeable | tostring)] | @tsv\' 2>/dev/null); then',
     'pr_info=""',
     "fi",
     'pr_head=""',
     'pr_mergeable=""',
-    'pr_draft=""',
-    "IFS=$'\\t' read -r pr_head pr_mergeable pr_draft <<< \"$pr_info\" || true",
+    "IFS=$'\\t' read -r pr_head pr_mergeable <<< \"$pr_info\" || true",
     'if ! [[ "$pr_head" =~ ^[0-9a-f]{40}$ ]]; then',
     'echo "head_unread@.github/workflows/rust.yml: no head read for pull request ${INPUT_PULL_REQUEST}" >&2',
     "exit 1",
@@ -229,13 +228,6 @@ CANONICAL_DISPATCH_DRAFT_LINES = (
     "fi",
     'if [ "$parent2" != "$INPUT_HEAD" ]; then',
     'echo "head_differs: the second parent of the merge ref, ${parent2:-none}, is not the input head $INPUT_HEAD" >&2',
-    "status=1",
-    "fi",
-    'if [ "$pr_draft" = "true" ]; then',
-    'echo "draft_pr_disallowed@.github/workflows/rust.yml: pull request ${INPUT_PULL_REQUEST} is a draft" >&2',
-    "status=1",
-    'elif [ "$pr_draft" != "false" ]; then',
-    'echo "head_unread@.github/workflows/rust.yml: draft state unresolved (${pr_draft:-empty}) for pull request ${INPUT_PULL_REQUEST}" >&2',
     "status=1",
     "fi",
     'if [ "$pr_mergeable" = "false" ]; then',
@@ -268,7 +260,7 @@ def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dic
             "format('rust-dispatch-{0}-{1}', inputs.pull_request, inputs.head)"
         )
 
-    found_draft_guard = False
+    found_identity_guard = False
     found_pr_gate_guard = False
     for job_cfg in jobs.values():
         if not isinstance(job_cfg, dict):
@@ -283,9 +275,9 @@ def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dic
             step_if = str(step.get("if") or "")
             if (
                 step_if == "github.event_name == 'workflow_dispatch'"
-                and tuple(lines) == CANONICAL_DISPATCH_DRAFT_LINES
+                and tuple(lines) == CANONICAL_DISPATCH_IDENTITY_LINES
             ):
-                found_draft_guard = True
+                found_identity_guard = True
             if _has_exact_sequence(
                 lines,
                 (
@@ -300,9 +292,9 @@ def _validate_workflow_dispatch(name: str, triggers: dict, group: str, jobs: dic
                 ),
             ):
                 found_pr_gate_guard = True
-    if not found_draft_guard:
+    if not found_identity_guard:
         raise AssertionError(
-            f"{name}: workflow_dispatch must fail closed on draft pull requests in executable step code"
+            f"{name}: workflow_dispatch must fail closed on another head or a conflict in executable step code"
         )
     if not found_pr_gate_guard:
         raise AssertionError(
@@ -556,18 +548,19 @@ jobs:
     steps:
       - if: github.event_name == 'workflow_dispatch'
         run: |
-          echo ".draft draft_pr_disallowed pr_body_unread gh api INPUT_PULL_REQUEST exit 1"
+          echo ".mergeable merge_conflict pr_body_unread gh api INPUT_PULL_REQUEST exit 1"
 """
         with self.assertRaisesRegex(AssertionError, "concurrency.group must isolate"):
             validate_workflow_text("spoofed-wd.yml", spoofed_wd)
 
-        # Inserting `pr_draft=false` after live gh api read must fail closed.
+        # Inserting `pr_mergeable=true` after the live gh api read must fail closed.
         rust_wf = (REPO / ".github/workflows/rust.yml").read_text(encoding="utf-8")
         tampered_rust = rust_wf.replace(
-            'if [ "$pr_draft" = "true" ]; then',
-            'pr_draft=false\n          if [ "$pr_draft" = "true" ]; then',
+            '          status=0\n          if [ "$GITHUB_SHA"',
+            '          status=0\n          pr_mergeable=true\n          if [ "$GITHUB_SHA"',
         )
-        with self.assertRaisesRegex(AssertionError, "fail closed on draft pull requests"):
+        self.assertNotEqual(tampered_rust, rust_wf)
+        with self.assertRaisesRegex(AssertionError, "fail closed on another head or a conflict"):
             validate_workflow_text("tampered-rust.yml", tampered_rust)
 
         with tempfile.TemporaryDirectory() as tmp:

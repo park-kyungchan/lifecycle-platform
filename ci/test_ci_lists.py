@@ -1405,11 +1405,11 @@ class WorkflowMarkedRunTest(unittest.TestCase):
             fresh = git("rev-parse", "HEAD")
             self.assertEqual(git("rev-parse", "HEAD^2"), new_head)
 
-            def run(*, sha=new_head, pr_head=new_head, pr_mergeable="true", pr_draft="false", input_head=new_head, at=fresh):
+            def run(*, sha=new_head, pr_head=new_head, pr_mergeable="true", input_head=new_head, at=fresh):
                 git("checkout", "-q", "--detach", at)
                 calls = root / "calls"
                 calls.unlink(missing_ok=True)
-                fake_resp = "fail" if pr_head == "fail" else f"{pr_head}\t{pr_mergeable}\t{pr_draft}"
+                fake_resp = "fail" if pr_head == "fail" else f"{pr_head}\t{pr_mergeable}"
                 env = dict(
                     os.environ, PATH=f"{root}/bin:" + os.environ["PATH"], FAKE_GH=fake_resp, FAKE_GH_CALLS=str(calls),
                     GITHUB_REPOSITORY="owner/repo", GITHUB_SHA=sha, INPUT_PULL_REQUEST="7", INPUT_HEAD=input_head,
@@ -1418,7 +1418,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
                 if calls.exists():
                     self.assertEqual(
                         calls.read_text().splitlines(),
-                        ["api repos/owner/repo/pulls/7 --jq [.head.sha // \"\", (.mergeable | tostring), (.draft | tostring)] | @tsv"],
+                        ["api repos/owner/repo/pulls/7 --jq [.head.sha // \"\", (.mergeable | tostring)] | @tsv"],
                     )
                 return r
 
@@ -1481,7 +1481,7 @@ class WorkflowMarkedRunTest(unittest.TestCase):
     def test_the_base_of_a_dispatched_run_is_the_first_parent_of_the_merge_commit_not_an_api_read(self):
         self.assertNotIn("--jq .base.sha", self.text)
         self.assertNotIn("steps.base", self.text)
-        self.assertEqual(self.text.count("gh api"), 4)  # pr conflict, dispatch head+mergeable+draft, push main tip, dispatch Gate 3 PR body
+        self.assertEqual(self.text.count("gh api"), 4)  # pr conflict, dispatch head+mergeable, push main tip, dispatch Gate 3 PR body
         base_env = next(ln for ln in self.jobs["scope"] if ln.strip().startswith("BASE_SHA: ")).strip()[len("BASE_SHA: "):]
         pr_ctx = dict(ctx_for("pull_request", draft=False), **{"github.event.pull_request.base.sha": "1" * 40})
         self.assertEqual(gha_eval(base_env, pr_ctx), "1" * 40)

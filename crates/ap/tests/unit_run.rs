@@ -49,10 +49,6 @@ const SAFE: [&str; 4] = [
 const KEY: &str = "widgets-list";
 /// The fixed script of the App's signature (R42).
 const SIGN: &str = r#"printf %s "$1" | openssl dgst -sha256 -sign "$2" -binary"#;
-/// Wrapper `drive.rs` uses to run `ap check <wt>` with output redirected to a file (R17).
-const LOCAL_CHECK: &str = r#"o=$1; shift; exec "$@" >"$o" 2>&1"#;
-/// The rerun's and the base check's `ap check <dir>`, its two streams in two files (R56, R57).
-const SPLIT_CHECK: &str = r#"o=$1 e=$2; shift 2; exec "$@" >"$o" 2>"$e""#;
 /// What the fake `openssl` signs with, the installation the fake service names and the installation
 /// token it makes: all invented.
 const SIGNATURE: &[u8] = b"invented-signature-bytes";
@@ -187,27 +183,18 @@ struct F {
     check_queue: Vec<&'static str>,
     /// Settled check conclusion per head (cleared on `gh run rerun`).
     check_for_head: BTreeMap<String, &'static str>,
-    /// Exit status returned by the fake `ap check <wt>` call (default 0).
-    local_check_exit: i32,
-    /// Output written when the fake `ap check <wt>` fails.
-    local_check_output: &'static str,
-    /// Heads for which `ap unit run` ran its own `ap check <wt>`.
-    local_checks: Vec<String>,
-    /// The command of each of those calls: the words after `--`, else `./check`.
-    local_commands: Vec<Vec<String>>,
-    /// The ends of the next of those calls, in order: the exit and the output; without one the
-    /// call ends with `local_check_exit` and `local_check_output`.
-    local_check_ends: Vec<(i32, &'static str)>,
-    /// The ends of the next `ap check <dir> -- <command>` calls of the runs alone on the head and on
-    /// the base (R56, R57), in order:
-    /// the exit, the standard output, the standard error; without one the call passes.
-    split_checks: Vec<(i32, String, String)>,
-    /// The directory of each `ap check` of the rerun and the base check, in order.
-    split_dirs: Vec<String>,
-    /// The words after `--` of each `ap check` of the rerun and the base check, in order.
-    split_commands: Vec<Vec<String>>,
-    /// The answer of the read of the base's check runs (R57); `None`: the read fails.
-    base_ci: Option<Value>,
+    /// The ready mark starts another run: its result for the head is read anew.
+    recheck_on_ready: bool,
+    /// The hosting service refuses to dispatch the workflow of the branch.
+    dispatch_refused: bool,
+    /// Every `gh workflow run`: its words.
+    dispatches: Vec<Vec<String>>,
+    /// The heads whose hosted run a dispatch, or a run already in progress, gave a result.
+    dispatched: BTreeSet<String>,
+    /// How many reads of the head's workflow runs show one in progress before it has a result.
+    runs_open: usize,
+    /// The read of the head's workflow runs fails.
+    runs_unread: bool,
     /// Optional check name for the required check (defaults to `"rust"`).
     check_name: Option<String>,
     /// Optional workflow run URL for the required check (defaults to `https://example.invalid/1`).
@@ -333,7 +320,6 @@ impl F {
             &["push", "--quiet", origin.to_str().unwrap(), "main"],
         );
         git(&t, &["clone", "--quiet", origin.to_str().unwrap(), "clone"]);
-        let checks_log = t.join("checks.jsonl").to_string_lossy().into_owned();
         let mut f = Self {
             t,
             objects: BTreeMap::new(),
@@ -346,7 +332,6 @@ impl F {
                 ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
                 ("HOME".into(), "/root".into()),
                 ("LANG".into(), "C.UTF-8".into()),
-                ("AP_CHECKS_LOG".into(), checks_log),
             ],
             capacity: None,
             capacity_calls: 0,
@@ -367,15 +352,12 @@ impl F {
             check: "SUCCESS",
             check_queue: vec![],
             check_for_head: BTreeMap::new(),
-            local_check_exit: 0,
-            local_check_output: "invented local check failure\n",
-            local_checks: vec![],
-            local_commands: vec![],
-            local_check_ends: vec![],
-            split_checks: vec![],
-            split_dirs: vec![],
-            split_commands: vec![],
-            base_ci: None,
+            recheck_on_ready: false,
+            dispatch_refused: false,
+            dispatches: vec![],
+            dispatched: BTreeSet::new(),
+            runs_open: 0,
+            runs_unread: false,
             check_name: None,
             check_run_url: None,
             check_jobs: None,
@@ -1787,7 +1769,41 @@ impl F {
                     return said("ready failed");
                 }
                 self.pr_draft = a.iter().any(|w| w == "--undo");
+                if self.recheck_on_ready {
+                    self.check_for_head.clear();
+                }
                 ok(json!({}))
+            }
+            // The hosted run of a draft's head (R17, `specs/ap/ci.md` R10).
+            ("workflow", "run") => {
+                let head = head.unwrap();
+                let words = format!(
+                    "workflow run rust.yml --repo invented/widgets --ref unit/{KEY} -f pull_request=7 -f head={head}"
+                );
+                assert_eq!(a.join(" "), words);
+                self.dispatches.push(a.to_vec());
+                if self.dispatch_refused {
+                    return said("HTTP 422: Workflow does not have 'workflow_dispatch' trigger");
+                }
+                self.dispatched.insert(head);
+                ok(json!({}))
+            }
+            ("api", path) if path.contains("/actions/runs?head_sha=") => {
+                let head = head.unwrap();
+                assert!(path.ends_with(&format!("={head}&per_page=100")), "{a:?}");
+                if self.runs_unread {
+                    return said("HTTP 404: an invented failure");
+                }
+                // The draft's own run, whose jobs were skipped, then the one in progress.
+                let mut runs = vec![json!({"status": "completed", "conclusion": "skipped"})];
+                if self.runs_open > 0 {
+                    self.runs_open -= 1;
+                    runs.push(json!({"status": "in_progress", "conclusion": null}));
+                    if self.runs_open == 0 {
+                        self.dispatched.insert(head);
+                    }
+                }
+                ok(json!({"workflow_runs": runs}))
             }
             ("api", "graphql") => {
                 let query = a.last().unwrap();
@@ -1798,8 +1814,13 @@ impl F {
                     );
                 }
                 self.gate_polls += 1;
-                let nodes = if self.pr_draft {
-                    vec![]
+                let ran = |h: &String| self.dispatched.contains(h);
+                let nodes = if self.pr_draft && !head.as_ref().is_some_and(ran) {
+                    // A draft's own event skips every job (`specs/ap/ci.md` R4).
+                    vec![
+                        json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED",
+                        "conclusion":"SKIPPED","isRequired":true,"checkSuite":{"workflowRun":{"url":"https://example.invalid/0"}}}),
+                    ]
                 } else {
                     let conclusion = if let Some(h) = head.as_deref() {
                         if let Some(&c) = self.check_for_head.get(h) {
@@ -1831,14 +1852,6 @@ impl F {
                     "headRefOid":head,"commits":{"nodes":[{"commit":{"oid":head,
                     "statusCheckRollup":{"contexts":{"nodes":nodes}}}}]},"comments":{"nodes":[]}}}}}),
                 )
-            }
-            // The read of the base's check runs after a failed base check (R57).
-            ("api", path) if path.ends_with("/check-runs?per_page=100") => {
-                assert_eq!(a.len(), 2, "a read posts nothing: {a:?}");
-                match &self.base_ci {
-                    Some(v) => ok(v.clone()),
-                    None => said("HTTP 404: an invented failure"),
-                }
             }
             ("api", path) if path.contains("/actions/runs/") && path.contains("/jobs") => {
                 match &self.check_jobs {
@@ -2050,87 +2063,6 @@ impl System for F {
                     success: false,
                     exit: None,
                     bytes: vec![],
-                    stdout: vec![],
-                })
-            }
-            // The rerun and the base check through `ap check <dir>` (R56, R57).
-            "sh" if args.get(1).map(String::as_str) == Some(SPLIT_CHECK) => {
-                assert_eq!(&args[5..7], ["ap", "check"], "{args:?}");
-                let dir = args[7].clone();
-                let head = git(Path::new(&dir), &["rev-parse", "HEAD"]);
-                self.split_dirs.push(dir);
-                assert_eq!(args.get(8).map(String::as_str), Some("--"), "{args:?}");
-                let command = args[9..].to_vec();
-                assert!(!command.is_empty() && command[0] != "./check", "{args:?}");
-                self.split_commands.push(command.clone());
-                let (exit, stdout, stderr) = match self.split_checks.is_empty() {
-                    true => (0, "check: ok\n".to_owned(), String::new()),
-                    false => self.split_checks.remove(0),
-                };
-                std::fs::write(&args[3], &stdout).unwrap();
-                std::fs::write(&args[4], &stderr).unwrap();
-                let line = json!({"repository": "invented/widgets", "head": head,
-                    "command": command, "exit": exit});
-                let mut file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(self.t.join("checks.jsonl"))
-                    .unwrap();
-                std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes()).unwrap();
-                Ok(Reply {
-                    success: exit == 0,
-                    exit: Some(exit),
-                    bytes: stderr.into_bytes(),
-                    stdout: stdout.into_bytes(),
-                })
-            }
-            // `ap unit run`'s own local check through `ap check <wt>` (R17, `specs/ap/ci.md` R7).
-            "sh" if args.get(1).map(String::as_str) == Some(LOCAL_CHECK) => {
-                assert_eq!(
-                    &args[4..6],
-                    ["ap", "check"],
-                    "local check must run through ap check: {args:?}"
-                );
-                let wt = &args[6];
-                let head = git(Path::new(wt), &["rev-parse", "HEAD"]);
-                self.local_checks.push(head.clone());
-                let command = match args.get(7).map(String::as_str) {
-                    Some("--") => args[8..].to_vec(),
-                    other => {
-                        assert_eq!(other, None, "{args:?}");
-                        vec!["./check".to_owned()]
-                    }
-                };
-                self.local_commands.push(command.clone());
-                let output_path = &args[3];
-                let (exit, output) = match self.local_check_ends.is_empty() {
-                    true => (self.local_check_exit, self.local_check_output),
-                    false => self.local_check_ends.remove(0),
-                };
-                if exit != 0 {
-                    let _ = std::fs::write(output_path, output);
-                }
-                let line = json!({
-                    "repository": "invented/widgets",
-                    "head": head,
-                    "command": command,
-                    "exit": exit,
-                });
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(self.t.join("checks.jsonl"))
-                {
-                    let _ = std::io::Write::write_all(&mut file, format!("{line}\n").as_bytes());
-                }
-                Ok(Reply {
-                    success: exit == 0,
-                    exit: Some(exit),
-                    bytes: if exit == 0 {
-                        vec![]
-                    } else {
-                        output.as_bytes().to_vec()
-                    },
                     stdout: vec![],
                 })
             }
@@ -2648,7 +2580,7 @@ fn r19_a_verifier_runs_the_whole_check_only_for_a_doubt_of_the_gate() {
     let verifier = include_str!("../src/unit/frames/verifier.md");
     let item = verifier
         .lines()
-        .find(|l| l.starts_with("- The repository's local check (`ap check`) passed on this head"))
+        .find(|l| l.starts_with("- The hosting service's required check passed on this head"))
         .unwrap();
     for words in [
         "`ap check <worktree> -- <command>`",
@@ -2671,7 +2603,7 @@ fn r19_a_verifier_runs_the_whole_check_only_for_a_doubt_of_the_gate() {
     let (_, second) = f.launch(4);
     assert!(
         second.contains(item)
-            && SECOND_LOOK.contains("on the local check holds for this look too")
+            && SECOND_LOOK.contains("on the required check holds for this look too")
             && second.contains(SECOND_LOOK),
         "{second}"
     );
@@ -4274,26 +4206,40 @@ fn r16_a_stored_text_outside_the_grammar_is_read_as_on_the_base() {
 // spec: specs/ap/ci.md#R7
 #[test]
 fn r17_the_required_check_and_the_review_threads() {
-    // A local check failure stops `check_failed` before any verifier round or gate call.
+    // The required check of the draft's head fails, also after the rerun of its failed jobs: no verifier
+    // round starts, the unit goes to its implementer as a repair with the failed log, and the draft
+    // is marked ready only after the accept of the repaired head, whose check passed.
     let mut f = F::new();
-    f.local_check_exit = 1;
-    f.steps(&["implement"]);
-    let a = f.stopped("check_failed");
-    assert!(
-        a["stop_detail"]
-            .as_str()
-            .unwrap()
-            .contains("invented local check failure"),
+    f.check_queue = vec!["FAILURE", "FAILURE", "SUCCESS"];
+    f.check_run_url = Some("https://github.com/invented/widgets/actions/runs/777009".into());
+    f.check_after_rerun = Some("FAILURE");
+    f.steps(&["implement", "fix", "accept"]);
+    let (a, status) = f.ok();
+    assert_eq!(
+        (
+            a["state"].as_str(),
+            status,
+            a["rounds"].as_u64(),
+            a["repairs"].as_u64()
+        ),
+        (Some("merged"), 0, Some(1), Some(1)),
         "{a}"
     );
-    assert!(
-        f.packets().is_empty(),
-        "no verifier round after local check failure"
-    );
-    assert_eq!(f.launches, 1, "only implementer launched");
-    assert_eq!(f.local_checks.len(), 1);
-    assert!(f.readies.is_empty(), "draft not marked ready");
-    assert_eq!(f.gate_polls, 0, "gate never waited before verifier");
+    assert_eq!(f.launches, 3, "implementer, fixer, one verifier");
+    let (_, fixer) = f.launch(2);
+    let log = fixer
+        .lines()
+        .find_map(|l| l.strip_prefix("Failure log: "))
+        .unwrap();
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("synthetic required check failure"), "{log}");
+    let reports = check_repair_reports(&f);
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].contains("\nAttribution: diff\n"), "{reports:?}");
+    let packets = f.packets();
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].1["head"], a["head"], "only the repaired head");
+    assert_eq!((f.dispatches.len(), f.readies.len()), (2, 1));
 
     // Unresolved review threads stop `unresolved_threads` at the gate after the verifier accepts,
     // before `accept_unit` is applied.
@@ -4319,7 +4265,7 @@ fn r17_the_required_check_and_the_review_threads() {
 fn gate_check_not_started_stops_then_reruns_once_on_resume() {
     let repo = "invented/widgets";
     // 1. First stop classifies `check_not_started` with `run_id`, then resume reruns once and merges
-    //    without starting a second verifier round.
+    //    with its one verifier round.
     let mut f = F::new();
     f.check = "FAILURE";
     f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/555123"));
@@ -4331,14 +4277,14 @@ fn gate_check_not_started_stops_then_reruns_once_on_resume() {
         "{stopped}"
     );
     assert!(f.reruns.is_empty(), "first stop does not rerun");
-    assert_eq!(f.launches, 2, "implementer + verifier ran");
+    assert_eq!(f.launches, 1, "no verifier before the check passed");
 
-    // Resume: rerun switches check to SUCCESS, so the resumed run passes the gate and merges
-    // without launching another verifier round or calling `gh pr ready` again.
+    // Resume: rerun switches check to SUCCESS, so the resumed run passes the gate, starts
+    // its verifier round and merges, and `gh pr ready` is called once.
     f.check_after_rerun = Some("SUCCESS");
     let (a, status) = f.ok();
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(f.launches, 2, "no second verifier round on resume");
+    assert_eq!(f.launches, 2, "one verifier round on resume");
     assert_eq!(f.readies.len(), 1, "ready mark made once");
     assert_eq!(
         f.reruns,
@@ -4451,7 +4397,7 @@ fn gate_failed_again_after_the_rerun_goes_to_the_fixer_attributed_diff() {
     let mut f = F::new();
     f.check_queue = vec!["FAILURE", "SUCCESS"];
     f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777003"));
-    f.steps(&["implement", "accept", "fix", "accept"]);
+    f.steps(&["implement", "fix", "accept"]);
     let (a, status) = f.ok();
     assert_eq!(
         (a["state"].as_str(), status, a["repairs"].as_u64()),
@@ -4471,13 +4417,13 @@ fn gate_failed_again_after_the_rerun_goes_to_the_fixer_attributed_diff() {
         reports[0]
     );
     assert!(f.bodies("open_finding").is_empty());
-    assert_eq!(f.launches, 4, "implementer, verifier, fixer, verifier");
+    assert_eq!(f.launches, 3, "implementer, fixer, verifier");
 
     // The same head never reruns twice: a head whose check keeps failing goes to the fixer once.
     let mut f = F::new();
     f.check = "FAILURE";
     f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777004"));
-    f.steps(&["implement", "accept", "fix", "accept", "fix", "accept"]);
+    f.steps(&["implement", "fix", "fix"]);
     f.stopped("repair_limit");
     assert_eq!(f.reruns.len(), 3, "one rerun for each of three heads");
 }
@@ -4489,7 +4435,7 @@ fn gate_failed_check_without_a_run_goes_to_the_fixer_attributed_unknown() {
     // No run of the failed check: no rerun, the report says `unknown`.
     let mut f = F::new();
     f.check_queue = vec!["FAILURE", "SUCCESS"];
-    f.steps(&["implement", "accept", "fix", "accept"]);
+    f.steps(&["implement", "fix", "accept"]);
     let (a, status) = f.ok();
     assert_eq!(
         (a["state"].as_str(), status, a["repairs"].as_u64()),
@@ -4541,14 +4487,14 @@ fn r21_check_repair_materializes_redacted_failure_log_0600_and_mounts_ro() {
     ));
     let big_body = format!("{} {jwt}\nFINAL_ERR_LINE\n", "한글".repeat(12_000));
     f.failed_log = Some(Ok(big_body));
-    f.steps(&["implement", "accept", "fix", "accept"]);
+    f.steps(&["implement", "fix", "accept"]);
     let (a, status) = f.ok();
     assert_eq!(
         (a["state"].as_str(), status, a["repairs"].as_u64()),
         (Some("merged"), 0, Some(1)),
         "{a}"
     );
-    assert_eq!(f.launches, 4);
+    assert_eq!(f.launches, 3);
     assert_eq!(
         f.log_calls,
         vec![vec![
@@ -4611,7 +4557,7 @@ fn r21_check_repair_materializes_redacted_failure_log_0600_and_mounts_ro() {
             & 0o777,
         0o600
     );
-    let (_, fixer_prompt) = f.launch(3);
+    let (_, fixer_prompt) = f.launch(2);
     assert!(fixer_prompt.contains(FIXER));
     assert!(fixer_prompt.contains(&format!("Failure log: {}\n", mounted_log.display())));
     assert!(fixer_prompt.contains(&format!("Check report: {}\n", mounted_report.display())));
@@ -4648,7 +4594,7 @@ fn r21_check_repair_falls_back_to_jobs_api_when_run_view_fails_or_empty() {
         }));
         f.job_logs
             .insert(9001, "job fallback log line\n".to_owned());
-        f.steps(&["implement", "accept", "fix", "accept"]);
+        f.steps(&["implement", "fix", "accept"]);
         let (a, status) = f.ok();
         assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
         assert_eq!(
@@ -4688,9 +4634,9 @@ fn r21_check_repair_stops_unavailable_before_launching_fixer() {
     f.check_run_url = Some(format!(
         "https://github.com/{repo}/actions/runs/not-a-number"
     ));
-    f.steps(&["implement", "accept"]);
+    f.steps(&["implement"]);
     f.stopped("fixer_failure_log_unavailable");
-    assert_eq!(f.launches, 2, "no fixer launched");
+    assert_eq!(f.launches, 1, "no fixer launched");
     assert!(failure_log_paths(&f).is_empty());
     assert!(check_repair_reports(&f).is_empty());
 
@@ -4700,9 +4646,9 @@ fn r21_check_repair_stops_unavailable_before_launching_fixer() {
     f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777103"));
     f.failed_log = Some(Err("HTTP 404: not found"));
     f.check_jobs = None;
-    f.steps(&["implement", "accept"]);
+    f.steps(&["implement"]);
     f.stopped("fixer_failure_log_unavailable");
-    assert_eq!(f.launches, 2, "no fixer launched");
+    assert_eq!(f.launches, 1, "no fixer launched");
     assert!(failure_log_paths(&f).is_empty());
 
     // 3. Empty/whitespace logs from both primary and fallback.
@@ -4714,9 +4660,9 @@ fn r21_check_repair_stops_unavailable_before_launching_fixer() {
         "jobs": [{"id": 9002, "name": "rust", "conclusion": "failure"}]
     }));
     f.job_logs.insert(9002, "  \n\t ".to_owned());
-    f.steps(&["implement", "accept"]);
+    f.steps(&["implement"]);
     f.stopped("fixer_failure_log_unavailable");
-    assert_eq!(f.launches, 2, "no fixer launched");
+    assert_eq!(f.launches, 1, "no fixer launched");
     assert!(failure_log_paths(&f).is_empty());
 }
 
@@ -4728,8 +4674,8 @@ fn r21_check_repair_resume_rematerializes_missing_failure_log() {
     let mut f = F::new();
     f.check_queue = vec!["FAILURE", "SUCCESS"];
     f.check_run_url = Some(format!("https://github.com/{repo}/actions/runs/777105"));
-    f.steps(&["implement", "accept", "local", "settle", "accept"]);
-    f.die_at_launch = Some(3);
+    f.steps(&["implement", "local", "settle", "accept"]);
+    f.die_at_launch = Some(2);
     assert_eq!(f.refusal().status, 3);
     let fixer_rec_path = std::fs::read_dir(f.home())
         .unwrap()
@@ -6319,6 +6265,7 @@ fn r31_base_moved_retries_once_on_next_call_then_refuses_without_requesting() {
 // spec: specs/ap/merge.md#R15
 #[test]
 fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait() {
+    // Each first call also waits 30 s once for the dispatched check before the verifier (R17).
     let thirty = Duration::from_secs(30);
 
     // `worker: not_started` is waited on like any other, polling every 30 s until `landed`.
@@ -6330,7 +6277,7 @@ fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
     assert_eq!(f.merge_requests(), 1);
     let poll_count = f.pauses.iter().filter(|d| **d == thirty).count();
-    assert_eq!(poll_count, 2, "{:?}", f.pauses);
+    assert_eq!(poll_count, 1 + 2, "{:?}", f.pauses);
 
     // A later call that finds an already-`queued` or `started` merge waits on it and requests nothing.
     for open_status in ["queued", "started"] {
@@ -6383,7 +6330,7 @@ fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait
         "{a}"
     );
     let waited: Duration = f.pauses.iter().filter(|d| **d == thirty).copied().sum();
-    assert_eq!(waited, Duration::from_secs(31 * 60));
+    assert_eq!(waited, thirty + Duration::from_secs(31 * 60));
     // Lock released: a later call takes the lock and sees the open merge without re-requesting.
     let m_key = f
         .objects
@@ -6403,7 +6350,7 @@ fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait
     f.steps(&["implement", "accept"]);
     let (a, status) = f.ok();
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(f.pauses.iter().filter(|d| **d == thirty).count(), 2);
+    assert_eq!(f.pauses.iter().filter(|d| **d == thirty).count(), 1 + 2);
     assert!(!f.actions().contains(&"merge_unit".to_owned()));
 
     // `landed` wait: train's `merge_unit` never arrives within 5 min -> `refused merge_unconfirmed`,
@@ -6418,7 +6365,7 @@ fn r31_wait_polls_open_merge_respects_timeout_worker_not_started_and_landed_wait
         "{a}"
     );
     let waited: Duration = f.pauses.iter().filter(|d| **d == thirty).copied().sum();
-    assert_eq!(waited, Duration::from_secs(5 * 60));
+    assert_eq!(waited, thirty + Duration::from_secs(5 * 60));
     assert!(!f.actions().contains(&"merge_unit".to_owned()));
 }
 
@@ -9806,7 +9753,8 @@ fn gh_retry_a_transient_reply_then_success_goes_on() {
         .iter()
         .filter(|d| **d == ten || **d == thirty)
         .collect();
-    assert_eq!(waits, [&ten, &thirty]);
+    // The first wait is that of the hosted check before the verifier (R17).
+    assert_eq!(waits, [&thirty, &ten, &thirty]);
 }
 
 // spec: specs/ap/unit-run.md#R9
@@ -11089,37 +11037,68 @@ fn r37_carry_copies_merge_fields() {
 // spec: specs/ap/unit-run.md#R17
 // spec: specs/ap/unit-run.md#R19
 #[test]
-fn r17_passed_local_check_record_starts_verifier_without_rerunning_ap_check() {
-    // 1. A head with a passed `./check` record in `AP_CHECKS_LOG` starts the verifier directly
-    //    without `ap unit run` running `ap check` again.
+fn r17_a_verifier_round_waits_for_the_hosted_check_of_a_draft_head() {
+    /// The place of the first call that names `words` in its program and arguments.
+    fn at(f: &F, words: &[&str]) -> Option<usize> {
+        f.first(|c| c.1.windows(words.len()).any(|w| w == words))
+    }
+    fn round(f: &F) -> usize {
+        f.first(|c| {
+            c.0 == "ont"
+                && c.1[..2] == ["action", "apply"]
+                && c.2["action_type"] == "start_unit_review"
+        })
+        .unwrap()
+    }
+    // 1. A draft head without a check: one dispatch, before the round; the draft stays one until the
+    //    accept, and the run calls no `ap check`.
     let mut f = F::new();
-    f.steps(&["implementchecked", "accept"]);
+    f.steps(&["implement", "accept"]);
     let (a, status) = f.ok();
     assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
+    assert_eq!((f.dispatches.len(), f.readies.len()), (1, 1));
+    let login = f.env_calls.iter().find(|c| c.1[..2] == ["workflow", "run"]);
+    let login = &login.unwrap().3;
     assert!(
-        f.local_checks.is_empty(),
-        "ap check must not run again when checks.jsonl has a passed ./check: {:?}",
-        f.local_checks
+        login.len() == 1 && login[0].0 == "GH_CONFIG_DIR",
+        "the host's login, no stage token: {login:?}"
     );
-    assert_eq!(
-        f.readies.len(),
-        1,
-        "draft PR marked ready once after accept"
-    );
-    assert!(!f.pr_draft);
+    let (dispatch, ready) = (at(&f, &["workflow", "run"]), at(&f, &["pr", "ready"]));
+    assert!(dispatch.unwrap() < round(&f) && round(&f) < ready.unwrap());
+    assert!(at(&f, &["ap", "check"]).is_none());
 
-    // 2. Partial checks (`./check lint`, `./check test`), non-zero exits, and other repos do NOT
-    //    satisfy the local check requirement: `ap unit run` runs `ap check` itself.
+    // 2. A run of the head in progress is waited for, and nothing is dispatched beside it.
     let mut f = F::new();
-    f.steps(&["implementpartial", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(
-        f.local_checks.len(),
-        1,
-        "partial/failing/other-repo records must trigger ap check: {:?}",
-        f.local_checks
-    );
+    f.runs_open = 3;
+    f.steps(&["implement", "accept"]);
+    assert_eq!(f.ok().0["state"], "merged");
+    assert_eq!((f.dispatches.len(), f.runs_open), (0, 0));
+
+    // 3. A result the head has is used by a later call: the verifier's stage was cut.
+    let mut f = F::new();
+    f.die_at_launch = Some(2);
+    f.steps(&["implement", "accept", "accept"]);
+    assert_eq!(f.refusal().status, 3);
+    (f.die_at_launch, f.dead) = (None, false);
+    assert_eq!(f.ok().0["state"], "merged");
+    assert_eq!(f.dispatches.len(), 1);
+
+    // 4. A repository whose workflow cannot be dispatched: the pull request is marked ready before
+    //    the round, once, and its ordinary run is waited for.
+    let mut f = F::new();
+    f.dispatch_refused = true;
+    f.steps(&["implement", "accept"]);
+    assert_eq!(f.ok().0["state"], "merged");
+    assert_eq!((f.dispatches.len(), f.readies.len()), (1, 1));
+    assert!(at(&f, &["pr", "ready"]).unwrap() < round(&f));
+
+    // 5. Runs that cannot be read are no pass: nothing is dispatched, and no round starts.
+    let mut f = F::new();
+    f.runs_unread = true;
+    f.steps(&["implement"]);
+    f.stopped("check_timeout");
+    assert!(f.dispatches.is_empty() && f.packets().is_empty());
+    assert_eq!(f.launches, 1);
 }
 
 // spec: specs/ap/ci.md#R7
@@ -11128,12 +11107,13 @@ fn r17_passed_local_check_record_starts_verifier_without_rerunning_ap_check() {
 // spec: specs/ap/unit-run.md#R21
 #[test]
 fn r17_accept_then_required_check_fails_goes_to_repair() {
-    // 1. Verifier accepts draft head H1 -> gate marks PR ready once -> required check fails ->
+    // 1. Verifier accepts draft head H1 -> gate marks PR ready once -> the run it starts fails ->
     //    unit goes back to implementer (fixer) counted as repair #1 -> fixer pushes H2 ->
     //    verifier second look accepts H2 -> required check passes -> merges H2 without a second
     //    `gh pr ready`.
     let mut f = F::new();
-    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.recheck_on_ready = true;
+    f.check_queue = vec!["SUCCESS", "FAILURE", "SUCCESS"];
     f.steps(&["implement", "accept", "fix", "accept"]);
     let (a, status) = f.ok();
     assert_eq!(
@@ -11193,7 +11173,8 @@ fn r17_accept_then_required_check_fails_goes_to_repair() {
     // 2. Third-repair limit (R21): 2 verifier repairs + 1 failed required check after accept = 3
     //    repairs -> stops `repair_limit` with `repairs: 3` and launches no 3rd fixer.
     let mut f = F::new();
-    f.check = "FAILURE";
+    f.recheck_on_ready = true;
+    f.check_queue = vec!["SUCCESS", "SUCCESS", "SUCCESS", "FAILURE"];
     f.steps(&[
         "implement",
         "repair",
@@ -11213,7 +11194,8 @@ fn r17_accept_then_required_check_fails_goes_to_repair() {
 
     // 3. Mixed order: 1 check repair + 2 verifier repairs = 3 repairs -> stops `repair_limit`.
     let mut f = F::new();
-    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.recheck_on_ready = true;
+    f.check_queue = vec!["SUCCESS", "FAILURE", "SUCCESS"];
     f.steps(&[
         "implement",
         "accept",
@@ -11235,7 +11217,8 @@ fn r17_accept_then_required_check_fails_goes_to_repair() {
     let mut f = F::new();
     f.set_unit(json!({"class": "contract"}));
     f.approval(json!({"contract": "verifier", "guarded": ["src/**"], "sample": 2}));
-    f.check_queue = vec!["FAILURE", "SUCCESS"];
+    f.recheck_on_ready = true;
+    f.check_queue = vec!["SUCCESS", "FAILURE", "SUCCESS"];
     f.steps(&["implement", "accept", "fix", "accept"]);
     let (a, status) = f.ok();
     assert_eq!(
@@ -11271,7 +11254,6 @@ fn r17_fixer_push_keeps_pr_draft_and_ready_mark_runs_once_after_accept() {
         "no gh pr ready before accept: {:?}",
         f.readies
     );
-    assert_eq!(f.gate_polls, 0, "no gate poll before accept");
 
     // 2. Full repair round: implement -> verifier repair -> fixer push (still draft!) ->
     //    verifier accept -> gate marks ready ONCE -> merged.
@@ -11492,986 +11474,9 @@ fn r37_a_carry_passes_the_admission_exactly_when_the_carried_review_holds_it() {
     );
 }
 
-/// A first output of `ap check` with failed-test lines: Cargo's twice for one test of the binary its
-/// `Running` line names, unittest's with a scratch path and a duration (R56).
-const FLAKY_FIRST: &str = "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\nrunning 2 tests\ntest widgets::lists_once ... FAILED\ntest widgets::sorted ... ok\nFAIL: test_render (tests.test_page.Page) in /tmp/ap-x1/page.py 0.25s\ntest widgets::lists_once ... FAILED\n";
-/// The failed-test lines of `FLAKY_FIRST` as the key's hash reads them: replaced, then sorted.
-const FLAKY_LINES: &str = "FAIL: test_render (tests.test_page.Page) in X X\ntest widgets::lists_once ... FAILED\ntest widgets::lists_once ... FAILED";
-const FLAKY_SUMMARY: &str = "flaky check: test_render (tests.test_page.Page) in /tmp/ap-x1/page.py 0.25s, widgets::lists_once failed once and passed on the rerun, unit widgets-list";
-/// `ap check`'s refusal before any effect (`specs/ap/check.md` R3): exit 2, nothing on standard
-/// output, one JSON line on standard error.
-const CHECK_REFUSAL: &str =
-    "{\"error\":{\"code\":\"origin_not_github\",\"field\":\"origin\",\"detail\":null}}\n";
 fn hex12(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))[..12].to_owned()
 }
-impl F {
-    /// The policy's `units` with `check_rerun` (`specs/ap/policy.md` R23).
-    fn rerun_policy(&self, n: Value) {
-        let units =
-            json!({"directory": self.p("units"), "github": self.github(None), "check_rerun": n});
-        self.policy(json!({"units": units}));
-    }
-    /// The kept base copy of `invented/widgets` (R57).
-    fn base_copy(&self) -> PathBuf {
-        self.t.join("units/_base/invented-widgets")
-    }
-    fn main_commit(&self) -> String {
-        git(
-            &self.t.join("origin.git"),
-            &["rev-parse", "refs/heads/main"],
-        )
-    }
-    fn wt_text(&self) -> String {
-        self.wt().to_string_lossy().into_owned()
-    }
-    /// A unit whose first local check fails with `first`, and the ends of the runs of R56 and R57.
-    fn failing(first: &'static str, then: &[(i32, &str, &str)]) -> Self {
-        let f = F::new();
-        f.rerun_policy(json!(1));
-        let mut f = f;
-        f.local_check_exit = 1;
-        f.local_check_output = first;
-        f.split_checks = (then.iter())
-            .map(|(e, o, r)| (*e, (*o).to_owned(), (*r).to_owned()))
-            .collect();
-        f
-    }
-    /// The reads of the check runs of the base `commit` on the hosting service (R57).
-    fn base_ci_reads(&self, commit: &str) -> usize {
-        let path = format!("repos/invented/widgets/commits/{commit}/check-runs?per_page=100");
-        let reads = self.calls.iter();
-        reads
-            .filter(|c| c.0 == "gh" && c.1 == ["api", path.as_str()])
-            .count()
-    }
-}
-fn words(w: &[&str]) -> Vec<String> {
-    w.iter().map(|w| (*w).to_owned()).collect()
-}
-/// The ends of the runs alone of the two tests of `FLAKY_FIRST`, in the byte order of their names
-/// (unittest's, then Cargo's), each passing.
-const PASSED: [(i32, &str, &str); 2] = [
-    (0, "", "Ran 1 test\n\nOK\n"),
-    (0, "running 1 test\ntest widgets::lists_once ... ok\n", ""),
-];
-/// The ends of the runs alone of the two tests of `FLAKY_FIRST`, in the same order, each failing
-/// again, unittest's at another scratch path and time.
-const AGAIN: [(i32, &str, &str); 2] = [
-    (
-        1,
-        "FAIL: test_render (tests.test_page.Page) in /tmp/ap-c9/page.py 3.1s\n",
-        "",
-    ),
-    (101, "test widgets::lists_once ... FAILED\n", ""),
-];
-/// What `ap check <dir> --` runs for those two tests, each alone.
-fn known_commands() -> Vec<Vec<String>> {
-    vec![
-        words(&[
-            "python3",
-            "-B",
-            "-m",
-            "unittest",
-            "tests.test_page.Page.test_render",
-        ]),
-        words(&[
-            "cargo",
-            "test",
-            "--locked",
-            "--test",
-            "widgets",
-            "--",
-            "--exact",
-            "widgets::lists_once",
-        ]),
-    ]
-}
-/// `AGAIN` on the head, then on the base.
-fn again_twice() -> Vec<(i32, &'static str, &'static str)> {
-    AGAIN.iter().chain(AGAIN.iter()).copied().collect()
-}
-
-// spec: specs/ap/unit-run.md#R56
-// spec: specs/ap/policy.md#R23
-#[test]
-fn r17_rerun_that_passes_goes_on_and_opens_the_flaky_finding() {
-    let mut f = F::failing(FLAKY_FIRST, &PASSED);
-    // An open flaky finding of the unit from an earlier pass; one of another unit, a closed one and
-    // one of another kind name no line.
-    let earlier = "flaky-check-000000000000-widgets-list";
-    let earlier_summary =
-        "flaky check: widgets::earlier failed once and passed on the rerun, unit widgets-list";
-    let finding = |state: &str, kind: &str, unit: &str, summary: &str| {
-        json!({"state": state, "kind": kind, "subject": oid("unit", unit), "summary": summary,
-            "detector": "ap-unit", "severity": "act"})
-    };
-    f.put(
-        "finding",
-        earlier,
-        finding("open", "incident", KEY, earlier_summary),
-    );
-    let other = finding("open", "incident", "other-unit", "flaky check: other");
-    f.put("finding", "flaky-check-ffffffffffff-other-unit", other);
-    let closed = finding("closed", "incident", KEY, "flaky check: closed");
-    f.put("finding", "flaky-check-111111111111-widgets-list", closed);
-    let note = finding("open", "note", KEY, "sample: read");
-    f.put("finding", "flaky-check-222222222222-widgets-list", note);
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    // One first check, each failed test once alone on the worktree, no base check.
-    assert_eq!(f.local_checks.len(), 1);
-    assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()]);
-    assert_eq!(f.split_commands, known_commands());
-    assert!(!f.t.join("units/_base").exists());
-    let key = format!(
-        "flaky-check-{}-{KEY}",
-        hex12(&format!("invented/widgets\n{FLAKY_LINES}"))
-    );
-    let opened = f.bodies("open_finding");
-    assert_eq!(opened.len(), 1, "{opened:?}");
-    let p = &opened[0]["parameters"];
-    assert_eq!(p["finding"]["native_key"], key);
-    assert_eq!(
-        (&p["kind"], &p["detector"], &p["severity"]),
-        (&json!("incident"), &json!("ap-unit"), &json!("act"))
-    );
-    assert_eq!(
-        (&p["subject"]["object_type"], &p["subject"]["native_key"]),
-        (&json!("unit"), &json!(KEY))
-    );
-    assert_eq!(p["summary"], FLAKY_SUMMARY);
-    assert_eq!(opened[0]["role"], "dispatch");
-    let actions = f.actions();
-    let at = |name: &str| actions.iter().position(|a| a == name);
-    assert!(at("open_finding") < at("start_unit_review"), "{actions:?}");
-    // The run applies no finding action but `open_finding`.
-    assert!(
-        !actions
-            .iter()
-            .any(|a| a.ends_with("_finding") && a != "open_finding"),
-        "{actions:?}"
-    );
-    // The verifier's prompt ends with one line per open flaky finding of the unit, in key order.
-    let started = f.bodies("start_unit_review");
-    let prompt = started[0]["parameters"]["prompt"].as_str().unwrap();
-    let prompt = std::fs::read_to_string(prompt).unwrap();
-    let tail = format!(
-        "(its body as the run read it before this round; a CLAIM to check, not a fact)\n{earlier_summary}\n{FLAKY_SUMMARY}\n"
-    );
-    assert!(prompt.ends_with(&tail), "{prompt}");
-}
-
-// spec: specs/ap/unit-run.md#R66
-// spec: specs/ap/unit-run.md#R56
-#[test]
-fn r17_second_flake_of_the_same_tests_goes_on() {
-    // The key is held already: the unit goes on as after a new key, to its verifier round.
-    let mut f = F::failing(FLAKY_FIRST, &PASSED);
-    f.refuse = Some(("open_finding", "revision_conflict"));
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()], "no base check");
-    let actions = f.actions();
-    let at = |name: &str| actions.iter().position(|a| a == name);
-    assert!(at("open_finding") < at("start_unit_review"), "{actions:?}");
-    assert_eq!(f.bodies("start_unit_review").len(), 1);
-    // No other finding action is applied.
-    assert!(
-        !actions
-            .iter()
-            .any(|a| a.ends_with("_finding") && a != "open_finding"),
-        "{actions:?}"
-    );
-
-    // Any other refusal of that apply ends the call as R22 says.
-    let mut f = F::failing(FLAKY_FIRST, &PASSED);
-    f.refuse = Some(("open_finding", "not_granted"));
-    f.steps(&["implement"]);
-    let e = f.refusal();
-    assert_eq!((e.code.as_str(), e.status), ("store_refused", 3), "{e:?}");
-    assert_eq!(f.launches, 1);
-    assert!(f.bodies("start_unit_review").is_empty());
-}
-
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r17_rerun_and_base_fail_stops_base_check_failed() {
-    for held in [false, true] {
-        let mut f = F::failing(FLAKY_FIRST, &again_twice());
-        if held {
-            // The second failure of the same base: the key the store holds changes nothing.
-            f.refuse = Some(("open_finding", "revision_conflict"));
-        }
-        let main = f.main_commit();
-        f.steps(&["implement"]);
-        let a = f.stopped("base_check_failed");
-        // The detail of the last run on the base.
-        assert_eq!(
-            detail(&a),
-            json!({"base": main, "exit": 101, "output": AGAIN[1].1, "scope": "base"})
-        );
-        let copy = f.base_copy();
-        let wt = f.wt_text();
-        assert_eq!(f.split_dirs, [wt.clone(), wt, text(&copy), text(&copy)]);
-        let mut commands = known_commands();
-        commands.extend(known_commands());
-        assert_eq!(f.split_commands, commands);
-        let opened = f.bodies("open_finding");
-        assert_eq!(opened.len(), 1, "{opened:?}");
-        let p = &opened[0]["parameters"];
-        let key = format!(
-            "base-check-failed-{}",
-            hex12(&format!("invented/widgets\n{main}"))
-        );
-        assert_eq!(p["finding"]["native_key"], key);
-        assert_eq!(
-            p["summary"],
-            format!("base check failed: invented/widgets at {main}")
-        );
-        assert_eq!(
-            (&p["kind"], &p["detector"], &p["severity"]),
-            (&json!("incident"), &json!("ap-unit"), &json!("act"))
-        );
-        assert_eq!(p["subject"]["native_key"], KEY);
-        // The kept base copy: outside the unit's directory, its `origin` the GitHub address, a
-        // detached checkout of the base, beside its lock; the base directory has mode 0700.
-        assert!(!copy.starts_with(f.home()));
-        assert_eq!(
-            git(&copy, &["remote", "get-url", "origin"]),
-            "https://github.com/invented/widgets"
-        );
-        assert_eq!(git(&copy, &["rev-parse", "HEAD"]), main);
-        assert!(f.t.join("units/_base/invented-widgets.lock").is_file());
-        assert_eq!(mode(&f.t.join("units/_base")) & 0o777, 0o700);
-        // The unit's worktree and clone gain no remote, branch or worktree.
-        let clone = f.t.join("clone");
-        assert_eq!(git(&clone, &["remote"]), "origin");
-        assert_eq!(git(&f.wt(), &["remote"]), "origin");
-        let worktrees = git(&clone, &["worktree", "list", "--porcelain"]);
-        assert_eq!(worktrees.matches("worktree ").count(), 2, "{worktrees}");
-        let refs = git(&clone, &["for-each-ref", "--format=%(refname)"]);
-        assert!(!refs.contains("_base"), "{refs}");
-        assert_eq!(git(&f.wt(), &["status", "--porcelain"]), "");
-        assert_eq!(f.launches, 1, "no verifier");
-    }
-}
-
-// spec: specs/ap/unit-run.md#R56
-// spec: specs/ap/unit-run.md#R57
-// spec: specs/ap/policy.md#R23
-#[test]
-fn r17_rerun_fails_and_base_passes_stops_check_failed_scope_diff() {
-    // With the member 0, a failed local check stops as R17 says: no rerun, no base check.
-    let mut f = F::failing(FLAKY_FIRST, &[]);
-    f.rerun_policy(json!(0));
-    f.steps(&["implement"]);
-    let d = detail(&f.stopped("check_failed"));
-    assert_eq!(
-        d,
-        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": FLAKY_FIRST})
-    );
-    assert!(f.split_dirs.is_empty());
-    assert_eq!(f.local_commands, [words(&["./check"])]);
-
-    // Both tests fail again on the head, Cargo's passes on the base: the cause lies in the diff, with
-    // the output of the head's run that failed it again. `output` is cut first, so that the detail
-    // holds within 1,000 bytes with `rerun` and `base` whole.
-    let long = format!(
-        "test widgets::lists_once ... FAILED\n{}rerun tail\n",
-        "\"".repeat(3000)
-    );
-    let long: &'static str = Box::leak(long.into_boxed_str());
-    let base_ok = (0, "test widgets::lists_once ... ok\n", "");
-    let mut f = F::failing(
-        FLAKY_FIRST,
-        &[AGAIN[0], (101, long, "\"quoted\"\n"), AGAIN[0], base_ok],
-    );
-    let main = f.main_commit();
-    f.steps(&["implement"]);
-    let a = f.stopped("check_failed");
-    let raw = a["stop_detail"].as_str().unwrap();
-    assert!(raw.len() <= 1000, "{}", raw.len());
-    let d = detail(&a);
-    assert_eq!(
-        (&d["scope"], &d["exit"], &d["rerun"], &d["base"]),
-        (
-            &json!("diff"),
-            &json!(1),
-            &json!({"exit": 101}),
-            &json!({"commit": main, "exit": 0})
-        ),
-        "{d}"
-    );
-    assert_eq!((&d["head"], &d["local"]), (&f.unit()["head"], &json!(true)));
-    assert!(
-        d["output"]
-            .as_str()
-            .unwrap()
-            .ends_with("rerun tail\n\"quoted\"\n"),
-        "{d}"
-    );
-    assert!(f.bodies("open_finding").is_empty());
-    let (wt, copy) = (f.wt_text(), text(&f.base_copy()));
-    assert_eq!(f.split_dirs, [wt.clone(), wt, copy.clone(), copy]);
-    assert_eq!(f.base_ci_reads(&main), 0);
-
-    // A first output without a failed-test line is never quarantined, and nothing runs again.
-    let first = "invented local check failure\n";
-    let mut f = F::failing(first, &[]);
-    f.steps(&["implement"]);
-    let d = detail(&f.stopped("check_failed"));
-    assert_eq!(
-        d,
-        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": first,
-            "scope": "diff"})
-    );
-    assert!(f.split_dirs.is_empty());
-    assert!(f.bodies("open_finding").is_empty());
-    assert_eq!(f.launches, 1, "no verifier");
-}
-
-// spec: specs/ap/unit-run.md#R56
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r17_exit_that_is_no_test_result_stops_scope_platform() {
-    let platform = |f: &mut F, exit: i32, output: &str| {
-        let d = detail(&f.stopped("check_failed"));
-        assert_eq!(
-            d,
-            json!({"head": f.unit()["head"], "local": true, "exit": exit, "output": output,
-                "scope": "platform"})
-        );
-        assert!(f.bodies("open_finding").is_empty());
-        assert_eq!(f.launches, 1, "no verifier");
-    };
-    // The first check is refused by `ap check` before any effect: nothing runs again.
-    let mut f = F::failing(CHECK_REFUSAL, &[]);
-    f.local_check_exit = 2;
-    f.steps(&["implement"]);
-    platform(&mut f, 2, CHECK_REFUSAL);
-    assert!(f.split_dirs.is_empty());
-
-    // The run of the first test alone is refused: no other run, no base check.
-    let mut f = F::failing(FLAKY_FIRST, &[(2, "", CHECK_REFUSAL)]);
-    f.steps(&["implement"]);
-    platform(&mut f, 2, CHECK_REFUSAL);
-    assert_eq!(f.split_dirs, [f.wt_text()]);
-
-    // That run's engine could not be built.
-    let missing = "engine_missing@ci/engine.sh: cargo build failed\n";
-    let mut f = F::failing(FLAKY_FIRST, &[(3, "step: engine\n", missing)]);
-    f.steps(&["implement"]);
-    platform(&mut f, 3, &format!("step: engine\n{missing}"));
-    assert_eq!(f.split_dirs, [f.wt_text()]);
-
-    // Both tests failed again, the first run on the base is refused: no `base_check_failed`, no
-    // finding.
-    let mut then = AGAIN.to_vec();
-    then.push((2, "", CHECK_REFUSAL));
-    let mut f = F::failing(FLAKY_FIRST, &then);
-    f.steps(&["implement"]);
-    platform(&mut f, 2, CHECK_REFUSAL);
-    assert_eq!(f.split_dirs.len(), 3);
-
-    // A tree without `engine/` (exit 2 without a JSON line) is a failed run that names none of its
-    // tests: the head's own failure once the head's runs end, and the base is not checked.
-    let no_engine = "engine_missing@check: no engine/\n";
-    let mut f = F::failing(FLAKY_FIRST, &[(2, "", no_engine)]);
-    f.steps(&["implement"]);
-    let d = detail(&f.stopped("check_failed"));
-    assert_eq!(
-        d,
-        json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": no_engine,
-            "scope": "diff", "rerun": {"exit": 2}})
-    );
-    assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()]);
-    assert!(!f.base_copy().exists());
-
-    // Another run holds the base copy's lock past the wait: the exit and output of the head's last
-    // run, reason `base_busy`, no run on the base.
-    let mut f = F::failing(FLAKY_FIRST, &AGAIN);
-    let base = f.t.join("units/_base");
-    std::fs::create_dir_all(&base).unwrap();
-    let held = std::fs::File::create(base.join("invented-widgets.lock")).unwrap();
-    held.lock().unwrap();
-    f.steps(&["implement"]);
-    let d = detail(&f.stopped("check_failed"));
-    assert_eq!(
-        d,
-        json!({"head": f.unit()["head"], "local": true, "exit": 101, "output": AGAIN[1].1,
-            "scope": "platform", "reason": "base_busy"})
-    );
-    assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()]);
-    let waited: Duration = f.pauses.iter().sum();
-    assert!(waited >= Duration::from_secs(2_760), "{waited:?}");
-    assert!(!f.base_copy().exists());
-    drop(held);
-}
-
-/// The check runs of a base as the hosting service lists them (R57): one run of `rust` of GitHub
-/// Actions, with its status and conclusion, beside an older failed one and another app's.
-fn base_runs(status: &str, conclusion: Option<&str>) -> Value {
-    json!({"total_count": 3, "check_runs": [
-        {"id": 1, "name": "rust", "status": "completed", "conclusion": "failure",
-            "started_at": "2026-01-01T00:00:00Z", "completed_at": "2026-01-01T00:10:00Z",
-            "app": {"id": 15368, "slug": "github-actions"}},
-        {"id": 2, "name": "rust", "status": status, "conclusion": conclusion,
-            "started_at": "2026-01-02T00:00:00Z", "completed_at": "2026-01-02T00:10:00Z",
-            "app": {"id": 15368, "slug": "github-actions"}},
-        {"id": 3, "name": "rust", "status": "completed", "conclusion": "failure",
-            "started_at": "2026-01-03T00:00:00Z", "completed_at": "2026-01-03T00:10:00Z",
-            "app": {"id": 9, "slug": "invented-app"}}]})
-}
-/// The names of `FLAKY_FIRST` as the key's hash reads them, in byte order.
-const KNOWN: [&str; 2] = [
-    "test_render (tests.test_page.Page) in X X",
-    "widgets::lists_once",
-];
-
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r57_green_base_ci_records_known_base_failures_and_continues() {
-    // The finding is new, or seen again.
-    for held in [false, true] {
-        let mut f = F::failing(FLAKY_FIRST, &again_twice());
-        f.base_ci = Some(base_runs("completed", Some("success")));
-        if held {
-            f.refuse = Some(("open_finding", "revision_conflict"));
-        }
-        let main = f.main_commit();
-        f.steps(&["implement", "accept"]);
-        let (a, status) = f.ok();
-        assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-        assert_eq!(a["known_base_failures"], json!(KNOWN), "{a}");
-        // Each test alone on the worktree, then each alone in the kept copy; never the whole check.
-        let copy = text(&f.base_copy());
-        let wt = f.wt_text();
-        assert_eq!(f.split_dirs, [wt.clone(), wt, copy.clone(), copy]);
-        let mut commands = known_commands();
-        commands.extend(known_commands());
-        assert_eq!(f.split_commands, commands);
-        assert_eq!(f.local_commands, [words(&["./check"])]);
-        assert_eq!(f.base_ci_reads(&main), 1);
-        let key = format!(
-            "flaky-check-{}-{KEY}",
-            hex12(&format!("invented/widgets\n{main}\n{}", KNOWN.join("\n")))
-        );
-        let summary = format!(
-            "flaky check: {} failed on this host at the head and at the base {main}, whose required CI passed on the hosting service; the pull request's CI decides them, unit {KEY}",
-            KNOWN.join(", ")
-        );
-        let opened = f.bodies("open_finding");
-        assert_eq!(opened.len(), 1, "{opened:?}");
-        let p = &opened[0]["parameters"];
-        assert_eq!(
-            (&p["finding"]["native_key"], &p["summary"]),
-            (&json!(key), &json!(summary))
-        );
-        assert_eq!(
-            (&p["kind"], &p["detector"], &p["severity"]),
-            (&json!("incident"), &json!("ap-unit"), &json!("act"))
-        );
-        assert_eq!(p["subject"]["native_key"], KEY);
-        // The verifier ran and the gate read the pull request's CI.
-        assert_eq!(f.bodies("start_unit_review").len(), 1);
-        assert!(f.gate_polls > 0);
-        if !held {
-            // The finding is open in the store: the verifier's prompt ends with its summary.
-            let started = f.bodies("start_unit_review");
-            let prompt = started[0]["parameters"]["prompt"].as_str().unwrap();
-            let prompt = std::fs::read_to_string(prompt).unwrap();
-            assert!(prompt.ends_with(&format!("{summary}\n")), "{prompt}");
-        }
-    }
-}
-
-// spec: specs/ap/unit-run.md#R56
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r57_green_base_reruns_only_the_named_tests() {
-    // The head names a test of a library, a test of an integration binary and a unittest; the
-    // integration test passes alone, so only the other two run on the base.
-    let head = "     Running unittests src/lib.rs (target/debug/deps/widgets_core-77aa)\ntest core::one ... FAILED\n     Running tests/lists.rs (target/debug/deps/lists-12ef)\ntest lists::two ... FAILED\nFAIL: test_page (tests.test_page.Page.test_page)\n";
-    let core = (101, "test core::one ... FAILED\n", "");
-    let page = (1, "FAIL: test_page (tests.test_page.Page.test_page)\n", "");
-    let then = [core, (0, "test lists::two ... ok\n", ""), page, core, page];
-    let mut f = F::failing(head, &then);
-    f.base_ci = Some(base_runs("completed", Some("success")));
-    let main = f.main_commit();
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    let known = ["core::one", "test_page (tests.test_page.Page.test_page)"];
-    assert_eq!(a["known_base_failures"], json!(known), "{a}");
-    let core = words(&[
-        "cargo",
-        "test",
-        "--locked",
-        "--lib",
-        "--",
-        "--exact",
-        "core::one",
-    ]);
-    let lists = words(&[
-        "cargo",
-        "test",
-        "--locked",
-        "--test",
-        "lists",
-        "--",
-        "--exact",
-        "lists::two",
-    ]);
-    let page = words(&[
-        "python3",
-        "-B",
-        "-m",
-        "unittest",
-        "tests.test_page.Page.test_page",
-    ]);
-    let expected = vec![core.clone(), lists, page.clone(), core, page];
-    assert_eq!(f.split_commands, expected);
-    for c in &f.split_commands {
-        assert!(!c.iter().any(|w| w.ends_with("check")), "{c:?}");
-    }
-    // The finding names the tests that failed twice; the one that passed alone gets none.
-    let key = format!(
-        "flaky-check-{}-{KEY}",
-        hex12(&format!("invented/widgets\n{main}\n{}", known.join("\n")))
-    );
-    let opened = f.bodies("open_finding");
-    assert_eq!(opened.len(), 1, "{opened:?}");
-    assert_eq!(opened[0]["parameters"]["finding"]["native_key"], key);
-}
-
-// spec: specs/ap/unit-run.md#R56
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r57_green_base_reruns_a_unittest_of_a_directory_with_its_package() {
-    // `unittest discover -s ci` names a test without its directory: the module is `ci/test_page.py`
-    // of the tree, so each run names `ci.test_page...` and its output names it so.
-    let id = "test_page.Page.test_page";
-    let head = format!("FAIL: test_page ({id})\n");
-    let again = format!("FAIL: test_page (ci.{id})\n");
-    let first: &'static str = Box::leak(head.clone().into_boxed_str());
-    let mut f = F::failing(first, &[(1, &again, ""), (1, &again, "")]);
-    f.seed_main("ci/test_page.py");
-    f.base_ci = Some(base_runs("completed", Some("success")));
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(
-        a["known_base_failures"],
-        json!([format!("test_page ({id})")]),
-        "{a}"
-    );
-    let command = words(&[
-        "python3",
-        "-B",
-        "-m",
-        "unittest",
-        "ci.test_page.Page.test_page",
-    ]);
-    assert_eq!(f.split_commands, [command.clone(), command]);
-    assert_eq!(f.split_dirs, [f.wt_text(), text(&f.base_copy())]);
-}
-
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r57_green_base_ci_and_a_named_test_that_passes_on_the_base_stops_check_failed_scope_diff() {
-    // The run of Cargo's test on the base passes, or fails with no failed test, or names another.
-    let ends: [(i32, &str, &str); 3] = [
-        (0, "test result: ok\n", ""),
-        (101, "error[E0425]: cannot find value `x`\n", ""),
-        (
-            1,
-            "FAIL: test_other (tests.test_page.Page) in /tmp/ap-c9/page.py 3.1s\n",
-            "",
-        ),
-    ];
-    for end in ends {
-        let mut f = F::failing(FLAKY_FIRST, &[AGAIN[0], AGAIN[1], AGAIN[0], end]);
-        f.base_ci = Some(base_runs("completed", Some("success")));
-        let main = f.main_commit();
-        f.steps(&["implement"]);
-        let d = detail(&f.stopped("check_failed"));
-        assert_eq!(
-            d,
-            json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": AGAIN[1].1,
-                "scope": "diff", "rerun": {"exit": 101},
-                "base": {"commit": main, "exit": end.0}})
-        );
-        // Each test ran once on the base; no CI is read and no finding is applied.
-        assert_eq!(f.split_dirs.len(), 4);
-        assert_eq!(f.base_ci_reads(&main), 0);
-        assert!(f.bodies("open_finding").is_empty());
-        assert_eq!(f.launches, 1, "no verifier");
-    }
-}
-
-// spec: specs/ap/unit-run.md#R56
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r57_green_base_ci_and_a_test_of_the_head_alone_stops_check_failed_scope_diff() {
-    // The run of Cargo's test alone on the head fails naming only another test, or fails with no
-    // test named, or passes without the line of its test: the cause lies in the diff, with no base
-    // run or finding.
-    let ends: [(i32, &str); 3] = [
-        (101, "test widgets::extra ... FAILED\n"),
-        (101, "error[E0425]: cannot find value `x`\n"),
-        (0, "running 0 tests\n"),
-    ];
-    for (exit, out) in ends {
-        let mut f = F::failing(
-            FLAKY_FIRST,
-            &[AGAIN[0], (exit, out, ""), AGAIN[0], AGAIN[1]],
-        );
-        f.base_ci = Some(base_runs("completed", Some("success")));
-        f.steps(&["implement"]);
-        let d = detail(&f.stopped("check_failed"));
-        assert_eq!(
-            d,
-            json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": out,
-                "scope": "diff", "rerun": {"exit": exit}})
-        );
-        assert_eq!(f.split_dirs, [f.wt_text(), f.wt_text()]);
-        assert!(!f.base_copy().exists());
-        assert!(f.bodies("open_finding").is_empty());
-        assert_eq!(f.launches, 1, "no verifier");
-    }
-
-    // A run on the base is no test result: `check_failed` with scope `platform`, no finding.
-    let mut f = F::failing(FLAKY_FIRST, &[AGAIN[0], AGAIN[1], (2, "", CHECK_REFUSAL)]);
-    f.base_ci = Some(base_runs("completed", Some("success")));
-    f.steps(&["implement"]);
-    let d = detail(&f.stopped("check_failed"));
-    assert_eq!(
-        d,
-        json!({"head": f.unit()["head"], "local": true, "exit": 2, "output": CHECK_REFUSAL,
-            "scope": "platform"})
-    );
-    assert!(f.bodies("open_finding").is_empty());
-    assert_eq!(f.split_dirs.len(), 3);
-}
-
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r57_red_pending_missing_or_unreadable_base_ci_stops_base_check_failed() {
-    let other_app = json!({"check_runs": [{"id": 4, "name": "rust", "status": "completed",
-        "conclusion": "success", "app": {"id": 9, "slug": "invented-app"}}]});
-    let cases = [
-        Some(base_runs("completed", Some("failure"))),
-        Some(base_runs("in_progress", None)),
-        Some(json!({"check_runs": []})),
-        Some(other_app),
-        Some(json!({"message": "Not Found"})),
-        None,
-    ];
-    for ci in cases {
-        let mut f = F::failing(FLAKY_FIRST, &again_twice());
-        f.base_ci = ci;
-        let main = f.main_commit();
-        f.steps(&["implement"]);
-        let a = f.stopped("base_check_failed");
-        assert_eq!(
-            detail(&a),
-            json!({"base": main, "exit": 101, "output": AGAIN[1].1, "scope": "base"})
-        );
-        assert!(a.get("known_base_failures").is_none(), "{a}");
-        assert_eq!(f.split_dirs.len(), 4);
-        let opened = f.bodies("open_finding");
-        assert_eq!(opened.len(), 1, "{opened:?}");
-        let key = format!(
-            "base-check-failed-{}",
-            hex12(&format!("invented/widgets\n{main}"))
-        );
-        assert_eq!(opened[0]["parameters"]["finding"]["native_key"], key);
-        assert_eq!(f.launches, 1, "no verifier");
-    }
-}
-
-// spec: specs/ap/unit-run.md#R56
-#[test]
-fn r56_a_build_failure_stops_without_a_rerun() {
-    // A compile, format or lint error, alone or beside a failed test; a test binary that failed
-    // without a failed test of its own; failed-test lines no command runs alone.
-    let firsts: [&'static str; 7] = [
-        "   Compiling widgets v0.1.0\nerror[E0425]: cannot find value `x` in this scope\nerror: could not compile `widgets`\n",
-        "Diff in src/lib.rs at line 3:\nerror: invented format step failed\n",
-        "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\ntest widgets::lists_once ... FAILED\nerror: invented clippy failure\n",
-        "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\ntest widgets::lists_once ... FAILED\n     Running unittests src/lib.rs (target/debug/deps/widgets-77aa)\nerror: test failed, to rerun pass `--lib`\n",
-        "test widgets::lists_once ... FAILED\n",
-        "ERROR: invented step\n",
-        "FAIL restore keeps the newest copy\n",
-    ];
-    for first in firsts {
-        let mut f = F::failing(first, &[]);
-        f.base_ci = Some(base_runs("completed", Some("success")));
-        f.steps(&["implement"]);
-        let d = detail(&f.stopped("check_failed"));
-        assert_eq!(
-            d,
-            json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": first,
-                "scope": "diff"}),
-            "{first}"
-        );
-        assert!(f.split_dirs.is_empty(), "{first}");
-        assert!(!f.base_copy().exists());
-        assert!(f.bodies("open_finding").is_empty());
-        assert_eq!(f.local_commands, [words(&["./check"])]);
-        assert_eq!(f.launches, 1, "no verifier");
-    }
-}
-
-// spec: specs/ap/unit-run.md#R56
-#[test]
-fn r56_a_failed_test_is_run_again_alone_on_the_head() {
-    // Cargo's failed test with its captured output, whose `error:` line is the test's, not a step's;
-    // the binary's own `error: test failed` names the binary of that test.
-    let first = "     Running tests/widgets.rs (target/debug/deps/widgets-0123abcd)\nrunning 2 tests\ntest widgets::lists_once ... FAILED\ntest widgets::sorted ... ok\n\nfailures:\n\n---- widgets::lists_once stdout ----\nerror: invented assertion\n\nfailures:\n    widgets::lists_once\n\ntest result: FAILED. 1 passed; 1 failed\nerror: test failed, to rerun pass `--test widgets`\n";
-    let mut f = F::failing(first, &[PASSED[1]]);
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    // One `./check`, then that test alone, never `./check` again.
-    assert_eq!(f.local_commands, [words(&["./check"])]);
-    assert_eq!(f.split_dirs, [f.wt_text()]);
-    assert_eq!(f.split_commands, [known_commands()[1].clone()]);
-    let key = format!(
-        "flaky-check-{}-{KEY}",
-        hex12("invented/widgets\ntest widgets::lists_once ... FAILED")
-    );
-    let opened = f.bodies("open_finding");
-    assert_eq!(opened.len(), 1, "{opened:?}");
-    let p = &opened[0]["parameters"];
-    assert_eq!(p["finding"]["native_key"], key);
-    assert_eq!(
-        p["summary"],
-        format!("flaky check: widgets::lists_once failed once and passed on the rerun, unit {KEY}")
-    );
-}
-
-// spec: specs/ap/unit-run.md#R56
-#[test]
-fn r56_a_script_fail_line_is_a_failed_test_line() {
-    // A script test's `FAIL <name>`, its script named by the summary line after it.
-    let first = "check: scripts\nFAIL restore keeps the newest copy\ntest-backup-store: 1 FAILED\n";
-    let script = words(&["bash", "scripts/test-backup-store.sh"]);
-    let name = "restore keeps the newest copy";
-
-    // It passes alone: a chance failure, its line in the key.
-    let mut f = F::failing(first, &[(0, "test-backup-store: ok\n", "")]);
-    f.seed_main("scripts/test-backup-store.sh");
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(f.split_commands, std::slice::from_ref(&script));
-    let key = format!(
-        "flaky-check-{}-{KEY}",
-        hex12(&format!("invented/widgets\nFAIL {name}"))
-    );
-    let opened = f.bodies("open_finding");
-    assert_eq!(opened.len(), 1, "{opened:?}");
-    assert_eq!(opened[0]["parameters"]["finding"]["native_key"], key);
-    assert_eq!(
-        opened[0]["parameters"]["summary"],
-        format!("flaky check: {name} failed once and passed on the rerun, unit {KEY}")
-    );
-
-    // It fails alone on the head and on the base, whose CI is green: a known base failure.
-    let again = (
-        1,
-        "FAIL restore keeps the newest copy\ntest-backup-store: 1 FAILED\n",
-        "",
-    );
-    let mut f = F::failing(first, &[again, again]);
-    f.seed_main("scripts/test-backup-store.sh");
-    f.base_ci = Some(base_runs("completed", Some("success")));
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(a["known_base_failures"], json!([name]), "{a}");
-    assert_eq!(f.split_commands, [script.clone(), script]);
-    assert_eq!(f.split_dirs, [f.wt_text(), text(&f.base_copy())]);
-
-    // A script the tree does not hold names no test: a failed step, nothing runs again.
-    let mut f = F::failing(first, &[]);
-    f.steps(&["implement"]);
-    let d = detail(&f.stopped("check_failed"));
-    assert_eq!((&d["scope"], &d["output"]), (&json!("diff"), &json!(first)));
-    assert!(f.split_dirs.is_empty());
-}
-
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r57_a_test_failed_twice_runs_alone_on_the_base() {
-    // The unittest passes alone on the head, Cargo's test fails again: only Cargo's runs on the
-    // base, once, alone; it fails there and the base's CI is green.
-    let mut f = F::failing(FLAKY_FIRST, &[PASSED[0], AGAIN[1], AGAIN[1]]);
-    f.base_ci = Some(base_runs("completed", Some("success")));
-    let main = f.main_commit();
-    f.steps(&["implement", "accept"]);
-    let (a, status) = f.ok();
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(
-        a["known_base_failures"],
-        json!(["widgets::lists_once"]),
-        "{a}"
-    );
-    let wt = f.wt_text();
-    assert_eq!(f.split_dirs, [wt.clone(), wt, text(&f.base_copy())]);
-    let cargo = known_commands()[1].clone();
-    let mut commands = known_commands();
-    commands.push(cargo);
-    assert_eq!(f.split_commands, commands);
-    assert_eq!(f.base_ci_reads(&main), 1);
-    // One finding, of the test that failed twice.
-    let key = format!(
-        "flaky-check-{}-{KEY}",
-        hex12(&format!("invented/widgets\n{main}\nwidgets::lists_once"))
-    );
-    let opened = f.bodies("open_finding");
-    assert_eq!(opened.len(), 1, "{opened:?}");
-    assert_eq!(opened[0]["parameters"]["finding"]["native_key"], key);
-}
-
-// spec: specs/ap/unit-run.md#R56
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r57_a_waived_test_does_not_cover_a_failed_step() {
-    // The head's tests fail as known base failures would, but its output also has a failed step
-    // that names no test: a lint error, or a test binary that failed without a failed test.
-    let steps = [
-        "error: invented lint failure\n",
-        "     Running unittests src/lib.rs (target/debug/deps/widgets-77aa)\nerror: test failed, to rerun pass `--lib`\n",
-    ];
-    for step in steps {
-        let first: &'static str = Box::leak(format!("{FLAKY_FIRST}{step}").into_boxed_str());
-        let mut f = F::failing(first, &again_twice());
-        f.base_ci = Some(base_runs("completed", Some("success")));
-        f.steps(&["implement", "accept"]);
-        let a = f.stopped("check_failed");
-        assert_eq!(
-            detail(&a),
-            json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": first,
-                "scope": "diff"})
-        );
-        assert!(a.get("known_base_failures").is_none(), "{a}");
-        assert!(f.split_dirs.is_empty());
-        assert!(f.bodies("open_finding").is_empty());
-        assert_eq!(f.launches, 1, "no verifier");
-    }
-}
-
-// spec: specs/ap/unit-run.md#R17
-// spec: specs/ap/unit-run.md#R57
-#[test]
-fn r57_a_waived_python_mode_does_not_spare_lint() {
-    let python = words(&["./check", "python"]);
-    let lint = words(&["./check", "lint"]);
-    let docs = "mkdir -p docs; echo x > docs/x.md";
-    // A change of no test whose `./check python` fails only in known base failures: `./check lint`
-    // still runs, and a failed step of it stops the unit though every named failure is the base's.
-    let lint_step = "error: invented lint failure\n";
-    for (lint_end, stops) in [(Some((1, lint_step)), true), (None, false)] {
-        let mut f = F::new();
-        f.rerun_policy(json!(1));
-        f.seed_text("ci/job-inputs.json", JOB_INPUTS);
-        f.local_check_ends = vec![(1, FLAKY_FIRST)];
-        f.local_check_ends.extend(lint_end);
-        f.split_checks = (again_twice().iter())
-            .map(|(e, o, r)| (*e, (*o).to_owned(), (*r).to_owned()))
-            .collect();
-        f.base_ci = Some(base_runs("completed", Some("success")));
-        let (a, status) = f.edit("plain", json!(["docs/**"]), &[], docs);
-        assert_eq!(f.local_commands, [python.clone(), lint.clone()], "{a}");
-        let copy = text(&f.base_copy());
-        let wt = f.wt_text();
-        assert_eq!(f.split_dirs, [wt.clone(), wt, copy.clone(), copy]);
-        if stops {
-            assert_eq!((a["state"].as_str(), status), (Some("stopped"), 3), "{a}");
-            assert_eq!(a["stop_cause"], "check_failed", "{a}");
-            assert_eq!(
-                detail(&a),
-                json!({"head": f.unit()["head"], "local": true, "exit": 1, "output": lint_step,
-                    "scope": "diff"})
-            );
-        } else {
-            assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-            assert_eq!(a["known_base_failures"], json!(KNOWN), "{a}");
-        }
-    }
-}
-
-/// `ci/job-inputs.json` as the repository holds it: the paths of a change of no test (R17).
-const JOB_INPUTS: &str = r#"{"no_test": ["docs/**", "content/**", "specs/**", "README.md"], "no_test_exclude": ["specs/ap/roles.md", "specs/evals/questions.md"]}"#;
-
-// spec: specs/ap/unit-run.md#R17
-// spec: specs/ap/policy.md#R23
-#[test]
-fn r17_a_no_test_change_runs_the_ci_steps_of_such_a_change() {
-    let python = words(&["./check", "python"]);
-    let lint = words(&["./check", "lint"]);
-    let docs = "mkdir -p docs; echo x > docs/x.md";
-    // A diff only in `no_test` paths: `./check python` and `./check lint`, both recorded, never
-    // the whole check.
-    let mut f = F::new();
-    f.rerun_policy(json!(1));
-    f.seed_text("ci/job-inputs.json", JOB_INPUTS);
-    let (a, status) = f.edit("plain", json!(["docs/**"]), &[], docs);
-    assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-    assert_eq!(f.local_commands, [python.clone(), lint.clone()]);
-    assert!(f.split_dirs.is_empty());
-    let record = std::fs::read_to_string(f.t.join("checks.jsonl")).unwrap();
-    let recorded: Vec<Value> = (record.lines())
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|v| v["exit"] == 0)
-        .map(|v| v["command"].clone())
-        .collect();
-    assert_eq!(recorded, [json!(python), json!(lint)], "{record}");
-
-    // A path outside `no_test`, a path of `no_test_exclude`, no `ci/job-inputs.json`, or the
-    // member 0: the whole `./check`.
-    let excluded = r#"{"no_test": ["docs/**"], "no_test_exclude": ["docs/x.md"]}"#;
-    let both = "mkdir -p docs src; echo x > docs/x.md; echo y > src/y.rs";
-    let cases: [(u8, Option<&str>, Value, &str); 4] = [
-        (1, Some(JOB_INPUTS), json!(["docs/**", "src/**"]), both),
-        (1, Some(excluded), json!(["docs/**"]), docs),
-        (1, None, json!(["docs/**"]), docs),
-        (0, Some(JOB_INPUTS), json!(["docs/**"]), docs),
-    ];
-    for (rerun, inputs, write_set, edit) in cases {
-        let mut f = F::new();
-        f.rerun_policy(json!(rerun));
-        if let Some(inputs) = inputs {
-            f.seed_text("ci/job-inputs.json", inputs);
-        }
-        let (a, status) = f.edit("plain", write_set, &[], edit);
-        assert_eq!((a["state"].as_str(), status), (Some("merged"), 0), "{a}");
-        assert_eq!(f.local_commands, [words(&["./check"])], "{inputs:?} {edit}");
-    }
-
-    // A failed `./check python` is judged by R56 (here a step that names no test), and
-    // `./check lint` does not run.
-    let mut f = F::new();
-    f.rerun_policy(json!(1));
-    f.seed_text("ci/job-inputs.json", JOB_INPUTS);
-    f.local_check_ends = vec![(1, "error: invented python step\n")];
-    let (a, status) = f.edit("plain", json!(["docs/**"]), &[], docs);
-    assert_eq!((a["state"].as_str(), status), (Some("stopped"), 3), "{a}");
-    assert_eq!(a["stop_cause"], "check_failed", "{a}");
-    assert_eq!(
-        detail(&a),
-        json!({"head": f.unit()["head"], "local": true, "exit": 1,
-            "output": "error: invented python step\n", "scope": "diff"})
-    );
-    assert_eq!(f.local_commands, [python]);
-    assert!(f.split_dirs.is_empty());
-}
-
 /// The command that writes the invented repository's sums again, as the policy declares it for a
 /// repository whose `SHA256SUMS` lists every other tracked file.
 const REGENERATE: &str =
@@ -13331,12 +12336,18 @@ fn actions_write_reruns_use_host_login_config_dir_without_home_or_stage_token() 
             rerun_calls[0].3
         );
 
+        let written = |a: &Vec<String>| {
+            [["run", "rerun"], ["workflow", "run"]].contains(&[a[0].as_str(), a[1].as_str()])
+        };
+        let dispatch = f.env_calls.iter().find(|c| c.1[0] == "workflow").unwrap();
+        assert_eq!(dispatch.3, rerun_calls[0].3, "the dispatch of R17 too");
+
         let stage_calls: Vec<_> = f
             .env_calls
             .iter()
             .filter(|(p, a, _, _)| {
                 p == "gh"
-                    && a.get(0..2) != Some(&["run".into(), "rerun".into()])
+                    && !written(a)
                     && !a
                         .iter()
                         .any(|w| w == "--version" || w.contains("/statuses/"))
@@ -13347,7 +12358,7 @@ fn actions_write_reruns_use_host_login_config_dir_without_home_or_stage_token() 
             assert_eq!(
                 env,
                 &vec![("GH_TOKEN".into(), tok.clone())],
-                "non-rerun gh call must keep stage_tokens GH_TOKEN: {argv:?}"
+                "any other gh call must keep stage_tokens GH_TOKEN: {argv:?}"
             );
         }
     };

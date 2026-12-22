@@ -147,23 +147,18 @@ class ScopeConflictPrecheckTest(unittest.TestCase):
                 recorded = calls.read_text().splitlines() if calls.exists() else []
                 return r, recorded
 
-            r, calls = run_case(f"{head}\tfalse\tfalse")
+            r, calls = run_case(f"{head}\tfalse")
             self.assertEqual(r.returncode, 1)
             self.assertIn("merge_conflict@.github/workflows/rust.yml: pull request 9 has conflicts", r.stderr)
             self.assertEqual(len(calls), 1)
 
-            r, calls = run_case(f"{head}\ttrue\tfalse")
+            r, calls = run_case(f"{head}\ttrue")
             self.assertEqual((r.returncode, r.stderr), (0, ""))
             self.assertEqual(len(calls), 1)
 
-            r, calls = run_case(f"{head}\tnull\tfalse")
+            r, calls = run_case(f"{head}\tnull")
             self.assertEqual(r.returncode, 1)
             self.assertIn("head_unread@.github/workflows/rust.yml", r.stderr)
-            self.assertEqual(len(calls), 1)
-
-            r, calls = run_case(f"{head}\ttrue\ttrue")
-            self.assertEqual(r.returncode, 1)
-            self.assertIn("draft_pr_disallowed@.github/workflows/rust.yml", r.stderr)
             self.assertEqual(len(calls), 1)
 
             r, calls = run_case("fail_false")
