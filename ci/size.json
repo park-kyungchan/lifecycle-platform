@@ -1,15 +1,15 @@
 {
   "reason": "ap explain and the short first answer of ap status (969) replace ap status --term and the directory brief; delivery takes the release that a train's run built and checks it (970); before that, 954 and 966 landed after the first record.",
   "source": {
-    "crates/ap": 90895,
-    "engine": 55087,
+    "crates/ap": 90393,
+    "engine": 54885,
     "ci": 3959,
     "scripts": 21551
   },
   "tests": {
-    "crates/ap": 157636,
-    "engine": 67163,
-    "ci": 30601,
-    "scripts": 7768
+    "crates/ap": 157263,
+    "engine": 66565,
+    "ci": 31008,
+    "scripts": 7723
   }
 }

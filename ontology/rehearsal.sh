@@ -2658,6 +2658,73 @@ apply("amend_intent", "w60-amend", {"intent": i_parked, "constraints": "A smalle
 round_of("plan", "5")
 assert fn_at("sql_design_rounds_spent", {"intent": i_parked}, None, NOW) == 0
 
+# 35. work@61: an intent with a planned finding cannot end until the finding is moved, closed or dismissed.
+i_open, _ = owing_intent("w61-open")
+i_move, c_move = owing_intent("w61-move")
+i_close, c_close = owing_intent("w61-close")
+i_dismiss, _ = owing_intent("w61-dismiss")
+
+
+def open_f(key, **more):
+    f = oid("finding", key)
+    p = {"finding": f, "kind": "drift", "detector": "rehearsal", "severity": "act", "summary": "Finding " + key + "."}
+    p.update(more)
+    apply("open_finding", key + "-open", p)
+    return f
+
+
+f_move = open_f("w61-f-move")
+f_move_seen = fields(f_move)["first_seen_at"]
+apply("plan_finding_as_intent", "w61-plan-move", {"finding": f_move, "intent": i_move})
+# An open finding whose subject is the intent does not block its ending.
+f_subj = open_f("w61-f-subj", subject=i_move)
+apply("check_criterion", "w61-c-move", {"criterion": c_move, "state": "pass", "evidence": "Rehearsal."})
+lead_refused("close_intent", "w61-close-blocked", {"intent": i_move, "reason": "Met."}, "findings_planned")
+lead_refused("retire_intent", "w61-retire-blocked", {"intent": i_move, "reason": "Retired."}, "findings_planned")
+tick(10)
+apply("plan_finding_as_intent", "w61-move-to-open", {"finding": f_move, "intent": i_open})
+assert fields(f_move)["intent"] == i_open and fields(f_move)["first_seen_at"] == f_move_seen, fields(f_move)
+apply("close_intent", "w61-close-after-move", {"intent": i_move, "reason": "Met after moving the finding."})
+assert fields(i_move)["status"] == "met", fields(i_move)
+
+# Closing the planned finding lets the intent close.
+f_close = open_f("w61-f-close")
+apply("plan_finding_as_intent", "w61-plan-close", {"finding": f_close, "intent": i_close})
+apply("check_criterion", "w61-c-close", {"criterion": c_close, "state": "pass", "evidence": "Rehearsal."})
+lead_refused("close_intent", "w61-close-blocked-2", {"intent": i_close, "reason": "Met."}, "findings_planned")
+apply("close_finding", "w61-close-f", {"finding": f_close, "reason": "Fixed in the rehearsal."})
+apply("close_intent", "w61-close-after-close", {"intent": i_close, "reason": "Met after closing the finding."})
+assert fields(i_close)["status"] == "met", fields(i_close)
+
+# Dismissing the planned finding lets the intent retire, even with an open subject finding.
+f_dismiss = open_f("w61-f-dismiss")
+apply("plan_finding_as_intent", "w61-plan-dismiss", {"finding": f_dismiss, "intent": i_dismiss})
+open_f("w61-f-subj-ret", subject=i_dismiss)
+lead_refused("retire_intent", "w61-retire-blocked-2", {"intent": i_dismiss, "reason": "Retired."}, "findings_planned")
+apply("dismiss_finding", "w61-dismiss-f", {"finding": f_dismiss, "reason": "Not needed in the rehearsal."})
+apply("retire_intent", "w61-retire-after-dismiss", {"intent": i_dismiss, "reason": "Retired after dismissing the finding."})
+assert fields(i_dismiss)["status"] == "retired", fields(i_dismiss)
+
+# Moving a finding planned on a unit into an open intent keeps first_seen_at and clears unit.
+u_move = oid("unit", "w61-u-move")
+apply("add_unit", "w61-u-add", {"unit": u_move, "lane": "objective", "class": "plain", "intent": i_open,
+                                "use": "rehearsal", "objective": "Hold a finding before it moves."})
+f_unit = open_f("w61-f-unit")
+f_unit_seen = fields(f_unit)["first_seen_at"]
+apply("plan_finding_as_unit", "w61-plan-unit", {"finding": f_unit, "unit": u_move})
+assert fields(f_unit)["unit"] == u_move and fields(f_unit)["state"] == "planned", fields(f_unit)
+tick(10)
+apply("plan_finding_as_intent", "w61-move-from-unit", {"finding": f_unit, "intent": i_open}, role="design_lead")
+assert fields(f_unit)["state"] == "planned" and fields(f_unit)["intent"] == i_open, fields(f_unit)
+assert fields(f_unit)["first_seen_at"] == f_unit_seen and fields(f_unit).get("unit") is None, fields(f_unit)
+
+# Planning into an ended or unknown intent, or planning a closed or dismissed finding, is refused.
+lead_refused("plan_finding_as_intent", "w61-plan-retired", {"finding": f_subj, "intent": i_dismiss}, "intent_closed")
+lead_refused("plan_finding_as_intent", "w61-plan-met", {"finding": f_subj, "intent": i_move}, "intent_closed")
+lead_refused("plan_finding_as_intent", "w61-plan-unknown", {"finding": f_subj, "intent": oid("intent", "w61-none")}, "unknown_intent")
+lead_refused("plan_finding_as_intent", "w61-plan-closed", {"finding": f_close, "intent": i_open}, "finding_not_live")
+lead_refused("plan_finding_as_intent", "w61-plan-dismissed", {"finding": f_dismiss, "intent": i_open}, "finding_not_live")
+
 print("work schema rehearsal: ok")
 
 PY
