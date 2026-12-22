@@ -21,7 +21,9 @@ Start with the question you have.
 | What should I do next in this task directory? | `ap status --brief` |
 | What is open across the whole host? | `ap status --text` |
 | What does a word of the life cycle mean? | `ap status --term unit` |
-| What is the full state of one intent or unit? | `ap status <key> --text` |
+| Where is a unit, why did it stop, what did its last review say? | `ap status <unit>` |
+| What is the full state of one intent or unit? | `ap status <key> --text` (a unit: add `--full`) |
+| Did a pull request land or get refused? | `ap status --wait --pr <n> --repo <owner/name>` |
 | Which intents are open? | `ont render <<< '{"view":"intents_open"}'` |
 | Which holds stop work? | `ap status` (member `holds`) |
 | Which findings are open? | `ont render <<< '{"view":"findings_open"}'` |
