@@ -565,7 +565,8 @@ EOF
       report FAIL source_key_names_the_build
     fi
     KEY_SHA="$(sha256sum "$KEY_INSTALL_DIR/ap")"
-    rm -f "$KEY_ROOT/etc/passwd" "$KEY_ROOT/etc/group"
+    rm -rf "$KEY_ROOT/etc"
+    mkdir "$KEY_ROOT/etc"
     printf 'a document\n' >"$KEY_REPO/README.md"
     KEY_2="$(key_commit document)"
     if key_install "$KEY_2" "$(key_of "$KEY_2")" && [[ "$(key_state)" == "$(key_of "$KEY_1") 0" ]] \
