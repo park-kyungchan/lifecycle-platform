@@ -207,9 +207,15 @@ pub(crate) fn delivery(
             }
         } else if known == Some(None) || !AFTER_FAILED.contains(&code.as_str()) {
             let what = format!("the last delivery ended {end} with {code}");
+            // A release that is another than GitHub or its manifest says (`specs/ap/deliver.md` R88).
+            let urgent = code == "release_differs";
             r.signals.push(Signal::new(
                 format!("end {end} {code}"),
-                Severity::Act,
+                if urgent {
+                    Severity::Urgent
+                } else {
+                    Severity::Act
+                },
                 &what,
                 evidence,
             ));

@@ -2240,6 +2240,18 @@ fn r10_failed_is_urgent_and_failed_then_suppressed_keeps_one_urgent_finding_open
 
 // spec: specs/ap/watch.md#R10
 #[test]
+fn r10_a_release_that_differs_signals_at_once_and_is_urgent() {
+    let mut f = F::quiet();
+    let d = f.deliver.as_mut().unwrap();
+    (d["end"], d["code"]) = (json!("refused"), json!("release_differs"));
+    let v = f.pass();
+    let key = k("delivery", "end refused release_differs");
+    assert_eq!(v["opened"], json!([key]));
+    assert_eq!(f.finding(&key)["severity"], "urgent");
+}
+
+// spec: specs/ap/watch.md#R10
+#[test]
 fn r10_a_build_busy_refusal_cleared_within_30_minutes_gives_no_signal() {
     let mut f = F::quiet();
     let kb = k("delivery", "end refused build_busy");

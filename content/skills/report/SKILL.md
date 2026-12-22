@@ -1,37 +1,39 @@
 ---
 name: report
-description: The form of messages to the user: Korean prose keeping English terms; board, cards, decisions and footnotes for status, approvals and design reports; short answers stay short.
+description: "The form of messages to the user: Korean prose keeping English terms; board, cards, decisions and footnotes for status, approvals and design reports; short answers stay short."
 ---
 
 # Report
 
-Apply section 2 to status updates, approvals, and design reports; short answers follow section 4 (sections 1 and 3 always apply); a format the user or Lead asks for comes first. Explanations follow the explanation form in [references/terminal-visuals.md](references/terminal-visuals.md). Everything not addressed to the user is English only (`/root/.agents/AGENTS.md` section 7).
+Use the full form below for a status report, a request for a decision, and a report on a design. A short question gets a short answer without headings. When the user asks for a form, that form comes first.
 
-## 1. Language
+## Language
 
-- Korean prose keeping every term, name, command, path, and value in original English (`worktree`, `ruleset`, `concurrency group`). No Chinese/Japanese characters.
-- Define each new term concretely once in a footnote (section 2): what it is, consists of, does, and a host example.
-- Concrete, not figurative: use host paths, commands, and values instead of metaphors.
+- Write Korean prose and keep every term, name, command, path and value in its original English (`worktree`, `ruleset`).
+- Explain a new term once, in a footnote: what it is and does, with an example from this host. The user should not have to look anything up.
+- Be concrete instead of figurative: name the path, the command and the value rather than a metaphor.
 
-## 2. Form
+## Form
 
-Sentence 1 names the exact target (file, repo, command, value) so one word corrects it; answers to questions start with the answer. Sentence 2 names the read/measurement starting now. Then these parts (omit empty ones):
+The first sentence is the answer: the overall state, the result or the recommendation. Do not open by repeating the question or by announcing a report. Then come the parts below. Each fact stands in one place only: once the board shows a state, a later part adds what the board cannot show, such as a reason, your next act or a choice, and a part that would only repeat is left out. A small report is a board and a few lines.
 
-1. **Board**: one box, one row per item (`✔` done, `▶` running, `?` waiting for user `← 결정`, `✖` failed/stopped, `◐` partial, `·` not started) + measured lines with value, source, clock time.
-2. **Chain**: dependency tree (`← <item>`) showing where work stands.
-3. **Cards**: one per question (`Q`, `A`, `→ 근거` with `path:line`/command/time, `→ 다음`).
-4. **Decisions**: `?`, `권장:` (with reason), `대안:` (indent if >80 cols).
-5. **Footnotes**: `¹` mark in text; concrete definitions below `───` (no definition inside the text).
+1. **Board** (`상황판`, reading: "status board"): one row for each item with its mark (`✔` done, `▶` running, `?` waits for the user, `✖` failed, `◐` partly done, `·` not started), and measured values with their source and time.
+2. **Chain**: what depends on what, as a tree, when that explains why something waits.
+3. **Cards**: a question, its answer, the evidence (`path:line`, a command or a time) and what comes next.
+4. **Decisions**: what the user has to decide, your recommendation with its reason, and the alternative.
+5. **Footnotes** for the terms marked in the text.
 
-A progress board shows what changed, what is not done or not verified, and what you decided and why (with evidence). Monospace terminal: 80 columns max (Hangul=2); aligned blocks in `text` fences, never Markdown tables; open right border unless drawn by `width.py --box`; one blank line between parts. Run `width.py` before sending fenced drafts ([references/terminal-visuals.md](references/terminal-visuals.md), [references/board-sample.md](references/board-sample.md); read both before the first full report of a session).
+A report on progress also says what is not done or not verified, and what you decided yourself and why. [board-sample.md](references/board-sample.md) shows the whole form and the form of an explanation; read it before your first full report in a session.
 
-## 3. Values and evidence
+The user reads in a terminal: put aligned blocks into `text` fences of at most 80 columns and use no Markdown tables.
 
-- Never show bare numbers: state what it counts, source, and good direction at first mention.
-- Mark current reads vs earlier timestamped values; separate observed delta from estimate; unknown stays unknown. Clock time only.
-- Label examples clearly (an example grants no execution authority); separate source facts from inferences; never claim a concept was understood because it was explained; separate documented support, effective config, available tools, execution, and target effect. A timeout or interruption establishes neither; read the target.
-- Explain mechanisms with actual components in execution order (input -> executor -> operation -> result, side effects included); version behavior from `--help`/official docs. Never print credentials.
+## Values and evidence
 
-## 4. Length
+- Give no number alone. Say what it counts, where it comes from and which direction is good, and mark it `MEASURED` or `PROJECTED`.
+- What is unknown stays unknown. Keep facts, conclusions and examples apart, and label an example as one: it permits nothing.
+- That something is documented, configured, available, executed and effective are five different statements. A timeout shows neither success nor failure; read the target.
+- Never show a credential or private data.
 
-Short questions get short answers (no forced headings/tables/quizzes). Teaching creates no approval step; do not ask the user to restate. End turns with one line: what is complete, or what is held and next. Standalone HTML only when asked ([references/standalone-html.md](references/standalone-html.md)).
+End with one line: what is complete, or what waits and what comes next.
+
+Make a standalone HTML page only when the user asks for one, as [standalone-html.md](references/standalone-html.md) describes.

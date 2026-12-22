@@ -346,11 +346,13 @@ class CheckSchemaDesignTest(unittest.TestCase):
         self.assertEqual(code, 2, err)
 
     def test_max_debt_ratchet_passes_at_cap_and_fails_below(self):
-        code, lines, err = self.run_in(REPO, "--max-debt", "92")
+        listed = json.loads((Path(REPO) / "ci" / "schema-design-debt.json").read_text(encoding="utf-8"))["debt"]
+        debt = sum(len(names) for names in listed.values())
+        code, lines, err = self.run_in(REPO, "--max-debt", str(debt))
         self.assertEqual((code, err), (0, ""), lines)
-        code, lines, err = self.run_in(REPO, "--max-debt=91")
+        code, lines, err = self.run_in(REPO, "--max-debt=%d" % (debt - 1))
         self.assertEqual((code, err), (1, ""), lines)
-        self.assertIn("error debt 92 exceeds max 91", lines)
+        self.assertIn("error debt %d exceeds max %d" % (debt, debt - 1), lines)
 
     def test_max_debt_invalid_exits_two(self):
         for args in (("--max-debt",), ("--max-debt=-1",), ("--max-debt", "abc"), ("--max-debt", "1", "--max-debt", "2")):

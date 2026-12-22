@@ -1119,7 +1119,7 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("ap-disk-series.timer", text)
         self.assertIn("/var/lib/agent-platform/measure/disk.jsonl", text)
         self.assertIn("authorized Lead restores only", text)
-        self.assertIn("content/runtime-references/ONTOLOGY-USE.md:75", text)
+        self.assertIn("content/runtime-references/ONTOLOGY-USE.md", text)
         self.assertIn("restores the **`work` domain**", text)
 
         # Verify the manual restore block stops/waits/restarts ont-serve.service and EVERY deploy/*.timer

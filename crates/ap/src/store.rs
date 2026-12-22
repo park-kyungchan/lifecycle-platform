@@ -3,7 +3,7 @@
 //! per read. An answer `store_busy` is asked again up to five times after a short wait; nothing else is. Also the request form both verbs share: the arguments, the members and their shapes.
 //! The forms of `ap unit` apply and validate the typed actions of the module `work` (`apply_action`, `validate_action`,
 //! `close_run_action`) and read an object by its type (`get_of`, `head_of`, `head_now_of`, `search_of`).
-use crate::host::{Failure, LIMIT, System, error, fail, id, ont_within};
+use crate::host::{Failure, LIMIT, System, error, fail, id, ont_within, unread};
 use serde_json::{Map, Value, json};
 use std::{ffi::OsString, io::Read, time::Duration};
 
@@ -185,7 +185,7 @@ fn answer_in(
     loop {
         let reply = call_store(s, store, command, body, ms, None)?;
         let v: Value = serde_json::from_slice(&reply.bytes)
-            .map_err(|_| error("store_answer_unreadable", command[0]))?;
+            .map_err(|_| unread("store_answer_unreadable", command[0], &reply.bytes))?;
         if v["code"] == "store_busy" && tries < retries {
             tries += 1;
             s.pause(WAIT);
@@ -1044,7 +1044,7 @@ pub fn index(
     }
     let reply = ont_within(s, &json!({ "store": store }), &command, &Value::Null, ms)?;
     let v: Value = serde_json::from_slice(&reply.bytes)
-        .map_err(|_| error("store_answer_unreadable", "index"))?;
+        .map_err(|_| unread("store_answer_unreadable", "index", &reply.bytes))?;
     let answered = (v["status"] == "ok" || v["status"] == "source_failed")
         && v["result"]["sources"].is_array();
     if answered {
@@ -1226,7 +1226,8 @@ pub fn function(
     let unreadable = || error("store_answer_unreadable", "fn");
     let body = json!({ "parameters": parameters });
     let reply = call_store(s, store, &["fn", name], &body, FUNCTION_MS, None)?;
-    let v: Value = serde_json::from_slice(&reply.bytes).map_err(|_| unreadable())?;
+    let v: Value = serde_json::from_slice(&reply.bytes)
+        .map_err(|_| unread("store_answer_unreadable", "fn", &reply.bytes))?;
     if v["status"] == "refused" && v["code"].is_string() {
         return Err(fail(REFUSED, "fn", v));
     }
@@ -1259,7 +1260,8 @@ pub fn function_with_default_role(
         FUNCTION_MS,
         Some(default_role),
     )?;
-    let v: Value = serde_json::from_slice(&reply.bytes).map_err(|_| unreadable())?;
+    let v: Value = serde_json::from_slice(&reply.bytes)
+        .map_err(|_| unread("store_answer_unreadable", "fn", &reply.bytes))?;
     if v["status"] == "refused" && v["code"].is_string() {
         return Err(fail(REFUSED, "fn", v));
     }
@@ -1305,71 +1307,6 @@ fn first_cell(row: &str) -> Option<String> {
         }
     }
     None
-}
-/// The lists of a describe answer, in its page order (`engine/specs/ont/read-sql.md` R41).
-const DESCRIBE_LISTS: [&str; 7] = [
-    "object_types",
-    "interfaces",
-    "link_types",
-    "action_types",
-    "functions",
-    "sources",
-    "views",
-];
-/// The most pages one domain's describe is read in before the answer is called unreadable.
-const DESCRIBE_PAGES: usize = 1_000;
-/// The installed schema as the whole `ont describe` answer lists it: its `result`. `{}` answers an
-/// index (`engine/specs/ont/read-sql.md` R40), so each domain it lists is read by `{"domain": d}`
-/// through its pages (R41) and the lists are joined by kind and then by domain, the order of the
-/// whole answer; an answer that is no index is the whole answer already.
-pub fn describe(s: &mut impl System, store: Option<&str>) -> Result<Value, Failure> {
-    let mut v = call(s, store, &["describe"], &json!({}))?;
-    let index = v["result"].take();
-    if index["form"] != "index" {
-        return Ok(index);
-    }
-    let mut by_domain: Vec<Vec<Vec<Value>>> = vec![];
-    for domain in index["domains"].as_array().into_iter().flatten() {
-        let mut body = json!({"domain": domain["domain"]});
-        let mut lists: Vec<Vec<Value>> = vec![vec![]; DESCRIBE_LISTS.len()];
-        for page in 0.. {
-            if page == DESCRIBE_PAGES {
-                return Err(error("store_answer_unreadable", "describe"));
-            }
-            let mut v = call(s, store, &["describe"], &body)?;
-            let result = v["result"].take();
-            for (list, kind) in lists.iter_mut().zip(DESCRIBE_LISTS) {
-                list.extend(result[kind].as_array().cloned().unwrap_or_default());
-            }
-            match result["continuation"].as_str() {
-                Some(next) => body["continuation"] = json!(next),
-                None => break,
-            }
-        }
-        by_domain.push(lists);
-    }
-    let mut whole = json!({"domains": index["domains"]});
-    for (k, kind) in DESCRIBE_LISTS.into_iter().enumerate() {
-        whole[kind] = by_domain.iter().flat_map(|d| d[k].clone()).collect();
-    }
-    Ok(whole)
-}
-/// The members of the enumerated property `property` of `kind`, by one `ont aggregate` that scans no
-/// object (the empty `in`); none when the answer lists no group. A refusal (a type whose grant gives
-/// no derive) is the caller's to skip.
-pub fn members(
-    s: &mut impl System,
-    store: Option<&str>,
-    kind: &str,
-    property: &str,
-) -> Result<Vec<String>, Failure> {
-    let body = json!({"object_type": kind, "group_by": [property], "metrics": ["count"],
-        "where": {"in": [property, []]}});
-    let v = call(s, store, &["aggregate"], &body)?;
-    let groups = v["result"]["groups"].as_array().into_iter().flatten();
-    Ok(groups
-        .filter_map(|g| g["key"][property].as_str().map(str::to_owned))
-        .collect())
 }
 /// How `ap intent show` gives who confirmed an intent: `no` unless it is `confirmed` or `met`.
 pub fn confirmed(v: &Value) -> &'static str {

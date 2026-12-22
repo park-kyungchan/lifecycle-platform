@@ -1,27 +1,18 @@
 ---
 name: herdr
-description: Herdr pane and agent control from a genuine Herdr caller (HERDR_ENV=1): the caller check, the safety rules and the five common calls; delegation needs task authority.
+description: "Control of Herdr panes, tabs and agents from a session that runs inside Herdr (HERDR_ENV=1): this host's rules on top of herdr --skill. Delegation needs the authority of the task."
 ---
 
 # Herdr
 
-Verify `HERDR_ENV=1` (`test "${HERDR_ENV:-}" = 1`) in the actual caller first (a tool shell can differ from the user's pane; reuse a trusted explicit pane identity, never infer it from a process name). Outside Herdr, say so, control nothing, and continue unrelated work. Syntax authority: `herdr --help` and `herdr <group>` (never bare `herdr`; mutating subcommands execute with defaults). Parse IDs from JSON responses only and re-read IDs after layout changes.
+First check that you run inside Herdr: `test "${HERDR_ENV:-}" = 1`. If not, say so, control nothing and go on with other work. If yes, read `herdr --skill`: it is printed by the installed version and holds the commands, the ids, the waits and the general safety rules.
 
-## Safety rules
+Use it for a worker that writes files, takes many steps or may need a correction on the way; a single question goes to a one-off run (`DELEGATION.md` has the choice). Give the worker its brief as a file, let it leave its result in a second file, and correct it with `herdr agent prompt <pane> "<text>"` instead of starting again. This host adds these rules:
 
-- Close only workspaces, tabs, panes, or sessions you created unless asked. Never run `herdr server stop` from an active session unless the user explicitly intends to stop the server and its pane processes, and never kill the main Herdr process; a missing method is not permission to stop/upgrade.
-- Always pass `--no-focus` for background work; target `--current`, explicit pane ID, or unique live name (never another client's focus).
-- Use `--trust-repository` only after user verifies the repo (never a routine retry). Control/delegate only with task authority; Lead gives each worker its own tab.
-- Pane, agent, and stored session are distinct identities. Inspect foreground before input (read access is not permission to prompt another agent; a title or kind label proves no native recognition); `idle`/`done` settles no background effect; timeout != undelivered prompt (read state before re-sending).
-
-## Five common calls
-
-| Call | Form |
-| --- | --- |
-| List | `herdr pane list [--workspace <id>]`; `herdr agent list` |
-| Read | `herdr pane read <pane> --source recent-unwrapped --lines 120`; `herdr agent read <target> --source recent-unwrapped --lines 120` |
-| Send | `herdr agent prompt <target> <text> --wait --timeout 120000`; `herdr pane run <pane> <cmd>` |
-| Open | `herdr tab create --cwd <wt> --label <name> --no-focus` (or `pane split --current --direction right --cwd <path> --no-focus`), then `herdr agent start <name> --kind <kind> --pane <pane>` |
-| Close | `herdr tab close <tab_id>` (after reading and reconciling output) |
-
-Verify outputs/effects per [lead](../lead/SKILL.md) (section "Your own limits"). Details (remote IDs, waits, keys, layout, machines, recovery): [native-control.md](references/native-control.md).
+- Touch only panes, tabs and sessions that you made, unless the user asks for another one. Reading a pane gives no right to type into it, and a session that is teaching is never typed into or closed. Find your target by the id from a JSON answer, not by its title or position.
+- Give every worker its own tab in its own worktree, not a pane beside yours: `herdr tab create --cwd <worktree> --label <name> --no-focus`.
+- Start an interactive Antigravity session with `ag-a` in that tab (`herdr pane run <pane> "ag-a -i '<instruction>'"`), never with plain `agy` or `herdr agent start --kind agy`: without the wrapper it stops at every permission prompt where nobody sees it.
+- A CLI that starts in a directory it does not know first asks whether to trust it, and waits. For a directory that you made for the worker, read the pane and answer with `herdr pane send-keys <pane> Enter`; the user should not have to.
+- `idle` and `done` do not mean finished. Antigravity shows `idle` while work goes on in the background. Judge by the files, the commits and the target, and read the state before you send a prompt a second time.
+- A login, a payment or an approval that a pane asks for goes to the user.
+- Never stop the Herdr server or its main process: every session on this host lives in it.

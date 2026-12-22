@@ -1,4 +1,4 @@
-"""Tests of the skill ontology-engineering: its decision tables, anti-patterns, answer line and its distance from the
+"""Tests of the skill ontology-engineering: its decision tables, anti-patterns and its distance from the
 rubrics of evals/ontology-design (no text of a rubric may enter the skill).
 Run: python3 -I -B -m unittest discover -s ci -p 'test_skill_ontology.py'
 """
@@ -11,9 +11,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 SKILL = REPO / "content" / "skills" / "ontology-engineering"
 TABLES = SKILL / "references" / "decision-tables.md"
-ANTI = SKILL / "references" / "anti-patterns.md"
-FORM = SKILL / "references" / "proposal-form.md"
-MAP = SKILL / "references" / "engine-map.md"
 RUBRICS = REPO / "evals" / "ontology-design" / "rubrics"
 SPECS = REPO / "engine" / "specs" / "ont"
 
@@ -25,9 +22,6 @@ HEADINGS = [
 ]
 RANGE = re.compile(r"palantir/docs/foundry/[A-Za-z0-9_./-]+\.md:(\d+)-(\d+)")
 CLAUSE = re.compile(r"engine/specs/ont/([a-z0-9-]+\.md)#R(\d+)")
-ANSWER = re.compile(
-    r"^ANSWER construct=<[^>]+>; name=<[^>]+>; cite=palantir/<path>\.md:<a>-<b>; engine=<clause>$"
-)
 PATTERNS = {
     "System Silos": (30, 76),
     "Kitchen Sink": (79, 133),
@@ -64,21 +58,23 @@ def norm(s):
 
 class Files(unittest.TestCase):
     def test_files_exist(self):
-        for p in (TABLES, ANTI, FORM, MAP, SKILL / "SKILL.md"):
+        for p in (TABLES, SKILL / "SKILL.md"):
             self.assertTrue(p.is_file(), p)
 
     def test_map_lists_the_new_files(self):
         data = json.loads((REPO / "map.json").read_text())
         listed = {p for c in data["components"] for p in c["paths"]}
-        for p in (TABLES, ANTI, Path(__file__)):
+        for p in (TABLES, Path(__file__)):
             self.assertIn(str(p.relative_to(REPO)), listed)
 
     def test_skill_triggers_on_a_recurring_decision(self):
         text = (SKILL / "SKILL.md").read_text()
         front = text.split("---")[1]
         self.assertIn("recurring decision", front)
-        for ref in ("decision-tables.md", "anti-patterns.md", "proposal-form.md"):
-            self.assertIn(ref, text)
+        self.assertIn("decision-tables.md", text)
+
+    def test_skill_names_the_trial_on_a_copy_of_the_live_data(self):
+        self.assertIn("ontology/try", (SKILL / "SKILL.md").read_text())
 
 
 class DecisionTables(unittest.TestCase):
@@ -87,7 +83,7 @@ class DecisionTables(unittest.TestCase):
         self.assertEqual(heads[:4], HEADINGS)
         self.assertTrue(TABLES.read_text().startswith("## Entity or event"))
 
-    def test_every_row_has_a_corpus_range_and_an_engine_clause(self):
+    def test_every_row_has_a_corpus_range_and_an_engine_clause_or_says_none(self):
         t = tables()
         for h in HEADINGS:
             self.assertGreaterEqual(len(t[h]), 4, h)
@@ -95,6 +91,8 @@ class DecisionTables(unittest.TestCase):
                 m = RANGE.search(row)
                 self.assertTrue(m, row)
                 self.assertLessEqual(int(m.group(1)), int(m.group(2)), row)
+                if row.rstrip().endswith("| none |"):  # the engine has no such construct
+                    continue
                 c = CLAUSE.search(row)
                 self.assertTrue(c, row)
                 spec = (SPECS / c.group(1)).read_text()
@@ -114,7 +112,7 @@ class DecisionTables(unittest.TestCase):
 
 class AntiPatterns(unittest.TestCase):
     def test_eight_patterns_each_inside_its_section(self):
-        text = ANTI.read_text()
+        text = TABLES.read_text()
         for name, (a, b) in PATTERNS.items():
             rows = [l for l in text.splitlines() if l.startswith("| " + name)]
             self.assertEqual(len(rows), 1, name)
@@ -122,12 +120,6 @@ class AntiPatterns(unittest.TestCase):
             self.assertTrue(m, name)
             self.assertTrue(a <= int(m.group(1)) <= int(m.group(2)) <= b, name)
         self.assertIn("ontology-anti-patterns.md:19-28", text)
-
-
-class AnswerLine(unittest.TestCase):
-    def test_the_form_ends_with_the_answer_line(self):
-        last = [l for l in FORM.read_text().splitlines() if l.strip()][-1]
-        self.assertRegex(last, ANSWER)
 
 
 class Rubrics(unittest.TestCase):

@@ -6,6 +6,8 @@
 //! it also runs the installer of the operations repository's clone at its accepted tip (R53 to R57),
 //! which alone writes the host's configuration files; an `etc` that names the delivered repository
 //! itself runs `host/scripts/install-etc.sh` of its clone at the tip T (R71 to R74).
+mod release;
+
 use crate::host::{Host, LIMIT, System, args, complete_id, digest, id, ont, refused};
 use crate::review::{accepting, field, objects};
 use crate::run::{stamp, write};
@@ -37,6 +39,8 @@ const SCHEMA: &str = "ontology/work.schema.json";
 const MAIN: &str = "+refs/heads/main:refs/remotes/origin/main";
 const CLIENT: [&str; 4] = ["action", "apply", "--client", "ap-deliver"];
 const FREE_MIB: u64 = 10_240;
+/// The room an install needs that only copies files: the kept copies and the staged ones.
+const FREE_MIB_COPY: u64 = 1_024;
 const KEPT_BYTES: usize = 65_536;
 const KEPT_FILES: usize = 20;
 const PC_PROBE_MS: u64 = 15_000;
@@ -220,6 +224,19 @@ struct Call<'a> {
     attempt_start_wall: Option<SystemTime>,
     /// Seconds spent compiling/installing target artifacts; `None` if unreached.
     build_seconds: Option<i64>,
+    /// The verified release of T, when a train's run built one (R87); without it the installers build.
+    release: Option<release::Release>,
+}
+impl Call<'_> {
+    /// The words of an installer that installs `commit`: with the release, also the file it takes and its
+    /// SHA-256 (R89).
+    fn install_words(&self, name: &str, commit: &str) -> Vec<String> {
+        let mut words = args(&["install", commit]);
+        if let Some((path, sha256)) = self.release.as_ref().and_then(|r| r.file(name)) {
+            words.extend(args(&["--file", &path, sha256]));
+        }
+        words
+    }
 }
 /// What one installer did: its exit (128 plus the signal for a signal), its code, and for the
 /// content/backup installers the backup path and SHA-256 they printed.
@@ -382,7 +399,16 @@ fn check(r: &Value) -> Result<(), String> {
         name.and_then(|v| v.split_once('/')).filter(|(o, n)| {
             part(o)
                 && part(n)
-                && ![".", "..", "target", "last.json", ETC_TIP, DEPLOY_STATE].contains(n)
+                && ![
+                    ".",
+                    "..",
+                    "target",
+                    "last.json",
+                    ETC_TIP,
+                    DEPLOY_STATE,
+                    release::ARTIFACT,
+                ]
+                .contains(n)
         })
     }
     let url_of = |v: &Value| {
@@ -1152,7 +1178,9 @@ fn accepted(
                 return Err(no(commit, "report_differs"));
             }
         }
-        if kind == crate::accept::Tree::MachineMerge && !checked_merge(s, c, repository, commit)? {
+        if kind == crate::accept::Tree::MachineMerge
+            && checked_merge(s, c, repository, commit)?.is_none()
+        {
             return Err(no(commit, "no_checked_merge"));
         }
         reviews.push(review["id"].clone());
@@ -1164,9 +1192,14 @@ fn accepted(
     }
     Ok((last.0, last.1, reviews, last.2))
 }
-/// Whether the store holds a `merge` closed `landed` with `merged_commit == commit`,
+/// The `merge` of the store closed `landed` with `merged_commit == commit`,
 /// `check_conclusion == "success"`, and `repository` naming the same repository (`specs/ap/deliver.md` R75).
-fn checked_merge(s: &mut impl System, c: &Call, repository: &str, commit: &str) -> Step<bool> {
+fn checked_merge(
+    s: &mut impl System,
+    c: &Call,
+    repository: &str,
+    commit: &str,
+) -> Step<Option<Value>> {
     let (found, _) = search(
         s,
         c,
@@ -1177,7 +1210,7 @@ fn checked_merge(s: &mut impl System, c: &Call, repository: &str, commit: &str) 
             ("check_conclusion", json!("success")),
         ],
     )?;
-    Ok(found.iter().any(|o| {
+    Ok(found.into_iter().find(|o| {
         field(o, "status") == "closed"
             && field(o, "outcome") == "landed"
             && field(o, "merged_commit") == commit
@@ -1191,7 +1224,7 @@ fn checked_merge(s: &mut impl System, c: &Call, repository: &str, commit: &str) 
 /// One installer from the clone, with the command's environment (and so its lock) and the build
 /// directory; its stdout and stderr go to unlinked files of `<state>`.
 /// The engine's installer and `ontology/migrate` get the command's environment unchanged.
-fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[&str]) -> Ran {
+fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[impl AsRef<str>]) -> Ran {
     let kind = name.split('-').next().unwrap_or_default();
     let (mut argv, cwd, mut env) = match kind {
         // The engine's installer is this repository's, from its clone (R67, R68).
@@ -1223,7 +1256,7 @@ fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[&str]) -> R
             (argv, c.clone.clone(), env.cloned().collect())
         }
     };
-    argv.extend(args(words));
+    argv.extend(words.iter().map(|w| w.as_ref().to_owned()));
     if !matches!(kind, "ont" | "migrate" | "etc") {
         env.push(("CARGO_TARGET_DIR".into(), format!("{}/target", c.state)));
     }
@@ -2393,6 +2426,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
             c.rec["target"] = json!(TARGET);
         }
     }
+    release::take(s, c, &tip, &pin)?;
     room(s, c)?;
     judged(s, c, &tip)?;
     marker(s, c, &tip)?;
@@ -2581,7 +2615,9 @@ fn ci_gate_step(
     c.ci_override_word = None;
     // The record speaks for the train's own check only, so another configured check asks GitHub.
     let train_check = (DEFAULT_CI_CHECK.to_owned(), DEFAULT_CI_APP_ID);
-    if effective_ci_policy(c.r) == Some(train_check) && checked_merge(s, c, repository, tip)? {
+    if effective_ci_policy(c.r) == Some(train_check)
+        && checked_merge(s, c, repository, tip)?.is_some()
+    {
         c.rec["ci_gate"] = json!({
             "state": "passed",
             "source": "merge",
@@ -2773,7 +2809,8 @@ fn want_build_lock(c: &mut Call) {
         });
     }
 }
-/// Step 7: room where `<state>` lies, and the build lock free or freed within the bound.
+/// Step 7: room where `<state>` lies, and the build lock free or freed within the bound. A call that holds
+/// the release builds nothing (R89): it needs room for the copies and no build lock.
 fn room(s: &mut impl System, c: &mut Call) -> Step<()> {
     let free = run(s, "df", args(&["-BM", "--output=avail", &c.state]), 10_000);
     let free = free.and_then(|o| {
@@ -2784,8 +2821,12 @@ fn room(s: &mut impl System, c: &mut Call) -> Step<()> {
             .parse::<u64>()
             .ok()
     });
-    if free.is_none_or(|f| f < FREE_MIB) {
+    let copies = c.release.is_some();
+    if free.is_none_or(|f| f < if copies { FREE_MIB_COPY } else { FREE_MIB }) {
         return Err(No("disk_low", Value::Null));
+    }
+    if copies {
+        return Ok(());
     }
     want_build_lock(c);
     let t_wait = s.now();
@@ -3005,7 +3046,8 @@ fn deliver_pair(
     let t_build = s.now();
     ran.push(installer(s, c, "content", &["install", &tip]));
     if ran[content_idx].exit == Some(0) {
-        ran.push(installer(s, c, "ap", &["install", &tip]));
+        let words = c.install_words("ap", &tip);
+        ran.push(installer(s, c, "ap", &words));
     }
     c.build_seconds = elapsed_secs(s.now(), t_build);
 
@@ -3475,7 +3517,7 @@ fn engine_install(
 ) -> Step<()> {
     (c.rec["target"], c.rec["from"]) = (json!(ENGINE), json!(from));
     let tip = c.rec["tip"].as_str().unwrap_or_default().to_owned();
-    let words = ["install".to_owned(), tip];
+    let words = c.install_words("ont", &tip);
     engine_attempt(s, c, pin, from, own, &words)
 }
 /// The engine's attempt (R67): the index run, `start_install`, the installer with `words`, the read,
@@ -3486,7 +3528,7 @@ fn engine_attempt(
     pin: &str,
     from: &str,
     (head, review, reviews, repository): Accepted,
-    words: &[String; 2],
+    words: &[String],
 ) -> Step<()> {
     let target = id("installed_artifact", ENGINE);
     c.rec["index"] = json!({"before": index(s, c), "after": null});
@@ -3506,7 +3548,7 @@ fn engine_attempt(
     let request = format!("ont.{pin}.{attempt}");
     start(s, c, id("host", "local"), request.clone(), p, attempt)?;
     let t_build = s.now();
-    let mut ran = vec![installer(s, c, "ont", &[&words[0], &words[1]])];
+    let mut ran = vec![installer(s, c, "ont", words)];
     c.build_seconds = elapsed_secs(s.now(), t_build);
     let (outcome, to) = match engine_at(s, c) {
         Some(v) if v == pin => ("installed", pin),
@@ -6510,16 +6552,25 @@ fn ont_pg_corpus(s: &mut impl System, c: &mut Call, tip: &str) {
         });
         return;
     };
-    want_build_lock(c);
+    if c.release.is_none() {
+        want_build_lock(c);
+    }
     let build_lock = c.r["build_lock"]
         .as_str()
         .unwrap_or("/var/lib/agent-platform/build.lock");
     let wait_secs = c.r["build_wait_seconds"].as_u64().unwrap_or(480);
     let build_timeout = wait_secs.saturating_add(360).min(860);
+    let (file, file_sha) = c
+        .release
+        .as_ref()
+        .and_then(|r| r.file(NAME))
+        .map(|(path, sha256)| (path, sha256.to_owned()))
+        .unwrap_or_default();
     let script = r#"
 set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 clone="$1"; tip="$2"; tree="$3"; state="$4"; bin_dir="$5"; build_lock="$6"; wait_secs="$7"; build_timeout="$8"
+file="$9"; file_sha="${10}"
 target="$bin_dir/ont-pg-corpus"
 marker="$state/ont-pg-corpus.tree"
 tmp=""; tmp_bin=""; tmp_m=""; tmp_rb=""
@@ -6535,20 +6586,25 @@ mkdir -p -- "$state" "$bin_dir"
 [ ! -L "$target" ] || { echo "target_symlink" >&2; exit 2; }
 # Sweep stale build directories left by killed runs while holding install_lock.
 find "$state" -mindepth 1 -maxdepth 1 -name '.ont-pg-corpus-build.*' -exec rm -rf -- {} +
-avail_kb=$(df -Pk -- "$state" | awk 'NR==2 {print $4}')
-[[ "$avail_kb" =~ ^[0-9]+$ ]] && [ "$avail_kb" -ge 10485760 ] || { echo "disk_low" >&2; exit 2; }
-tmp=$(mktemp -d "$state/.ont-pg-corpus-build.XXXXXX")
-chmod 0700 "$tmp"
-git -C "$clone" archive "$tip" engine | tar -x -C "$tmp"
-(
-  cd "$tmp/engine"
-  timeout --kill-after=20s "$build_timeout" flock -w "$wait_secs" "$build_lock" \
-    env CARGO_TARGET_DIR="$tmp/target" CARGO_BUILD_JOBS=2 ONT_TREE_ID="$tree" \
-    cargo build --locked --release -p ont-pg --bin ont-pg-corpus
-) > "$tmp/build.log" 2>&1
-built="$tmp/target/release/ont-pg-corpus"
-[ -f "$built" ] && [ -x "$built" ]
-want_sha=$(sha256sum -- "$built" | awk '{print $1}')
+if [ -n "$file" ]; then
+  # The file of the release of this commit (R89): nothing is built.
+  built="$file"; want_sha="$file_sha"
+else
+  avail_kb=$(df -Pk -- "$state" | awk 'NR==2 {print $4}')
+  [[ "$avail_kb" =~ ^[0-9]+$ ]] && [ "$avail_kb" -ge 10485760 ] || { echo "disk_low" >&2; exit 2; }
+  tmp=$(mktemp -d "$state/.ont-pg-corpus-build.XXXXXX")
+  chmod 0700 "$tmp"
+  git -C "$clone" archive "$tip" engine | tar -x -C "$tmp"
+  (
+    cd "$tmp/engine"
+    timeout --kill-after=20s "$build_timeout" flock -w "$wait_secs" "$build_lock" \
+      env CARGO_TARGET_DIR="$tmp/target" CARGO_BUILD_JOBS=2 ONT_TREE_ID="$tree" \
+      cargo build --locked --release -p ont-pg --bin ont-pg-corpus
+  ) > "$tmp/build.log" 2>&1
+  built="$tmp/target/release/ont-pg-corpus"
+  [ -f "$built" ] && [ -x "$built" ]
+  want_sha=$(sha256sum -- "$built" | awk '{print $1}')
+fi
 rollback=""
 if [ -f "$target" ]; then
   old_sha=$(sha256sum -- "$target" | awk '{print $1}')
@@ -6597,6 +6653,8 @@ printf 'OK %s %s\n' "$got_sha" "$rollback"
             build_lock,
             &wait_secs.to_string(),
             &build_timeout.to_string(),
+            &file,
+            &file_sha,
         ]),
         900_000,
     );
@@ -7055,6 +7113,12 @@ fn allow_why(why: &str) -> &'static str {
         "artifact_mismatch" => "artifact_mismatch",
         "target_mismatch" => "target_mismatch",
         "already_used" => "already_used",
+        "run" => "run",
+        "artifact" => "artifact",
+        "digest" => "digest",
+        "archive" => "archive",
+        "manifest" => "manifest",
+        "version" => "version",
         "store_unreadable" => "store_unreadable",
         _ => "",
     }
@@ -7178,6 +7242,7 @@ fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
         "deliver_ci_failed",
         "deliver_ci_unverified",
         "deliver_ci_override_invalid",
+        "release_differs",
         "past_not_on_chain",
         "suppressed",
         "held_by_rollback",
@@ -7219,6 +7284,8 @@ fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
         "backup_failed",
         "install_failed",
         "staged_version_mismatch",
+        "invalid_file",
+        "file_digest_differs",
         "install_move_failed",
         "installed_version_mismatch_restored",
         "restore_failed",
@@ -8177,6 +8244,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         deliver_wait_seconds: None,
         attempt_start_wall: None,
         build_seconds: None,
+        release: None,
         env,
     };
     if let Some(e) = r.get("etc") {
@@ -8366,6 +8434,8 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     } else {
         HashMap::new()
     };
+    // The next call makes the same directory: it goes while this one holds the lock.
+    drop(c.release.take());
     drop(c.lock);
     emit_pass_line_with_verdicts(&c.env, &c.rec, r.get("rollback").is_some(), &spoke_verdicts);
     (c.rec, exit)
@@ -8536,6 +8606,7 @@ mod pg_ddl_tests {
             deliver_wait_seconds: None,
             attempt_start_wall: None,
             build_seconds: None,
+            release: None,
         }
     }
 

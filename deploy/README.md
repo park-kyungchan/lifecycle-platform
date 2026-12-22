@@ -126,12 +126,16 @@ python3 -I -c 'import json; r = json.load(open("/var/lib/agent-platform/deliver/
 
 The `ap` installed before this merge sends no role and puts no roles file, and the schema of this merge refuses an apply with no role, so the first delivery is the Lead's, by hand, in this order:
 
-1. Stop every timer of `deploy/` but `ont-backup.timer` (`systemctl stop ap-work.timer ap-deliver.timer ap-watch.timer ap-route.timer ap-clause.timer ap-resource.timer ap-quota.timer ap-status-page.timer ap-measure.timer ap-measure-sessions.timer ap-api-nightly.timer ap-api-weekly.timer`), and read that no service of them runs.
+1. Stop every timer of `deploy/` but `ont-backup.timer` (`systemctl stop ap-work.timer ap-deliver.timer ap-watch.timer ap-route.timer ap-clause.timer ap-resource.timer ap-quota.timer ap-measure.timer ap-measure-sessions.timer ap-api-nightly.timer ap-api-weekly.timer`), and read that no service of them runs.
 2. Install `deploy/roles.json` of the merge at `/var/lib/ontology-platform/ont/roles.json` (owner root, mode 0644: `git -C <clone> show <merge>:deploy/roles.json` into a temporary name of that directory, then `mv`), and read it back by `sha256sum` against the blob.
 3. Run `ONT_ROLE=deliver ap deliver < /etc/agent-platform/deliver.json` twice back to back, as the delivery of the schema 21 did (deliver.md R42 to R44): the first call installs the engine of the tip (its record's `target` is `/usr/local/bin/ont`), the second, at once after it, the schema and the pair; its record names the pair at the merge, `schema` `{"from": 21, "to": 22, ...}` with `migrate` `ok` and `roles` `same`. The `ap` before the merge sends no role in its applies; the engine takes the role of the environment when the body has none (engine action.md R12), so `ONT_ROLE=deliver` makes the applies of the second call after the schema step (`start_install`, `close_install`) claim `deliver`, which the grant holds. If the second call ends `store_refused` with `not_granted` or `role_not_admitted`, read the record and put the file back (point 2) before the call is run again.
 4. Start the timers stopped in point 1, and read `systemctl list-timers` and the next pass of each.
 
 The undo: the schema is not lowered (deliver.md R40). A role refused for want of the file (`role_not_admitted`, `roles_file_absent`) comes back when the file is put back: point 2 again.
+
+## A train landing
+
+A commit that the merge train landed was built by its own hosted run, and delivery installs those binaries instead of compiling (`specs/ap/deliver.md` R87 to R89). `last.json` says so in the member `release`: `source` is `train`, or `build` with the reason in `why`. To turn it off, land a change that sets `deliver.train_release` to `false` in `host/etc/agent-platform/policy.json`: this host builds that commit and every later one itself. The refusal `release_differs` installs nothing and opens an urgent finding: read the run and the artifact that `detail` names before anything else.
 
 ## An engine change
 
@@ -363,7 +367,7 @@ systemctl is-failed ont-backup.service       # failed: the last run exited 3 or 
 python3 -m json.tool /var/lib/agent-platform/backup/last.json
 ```
 
-There is no automatic restore command; **authorized Lead restores only** (`content/runtime-references/ONTOLOGY-USE.md:75`). The decryption key lives in Google Secret Manager (`vps-store-backup-key-2026-12`, project `project-7a7ef156-6ea9-43dd-a46`, recipient `/etc/agent-platform/backup-recipient.asc`, fingerprint `D65227C97FD4CD808899A871F4D5746C67C55FDA`). The remote holds one encrypted series per domain (`<domain>-*.sqlite.gpg`, such as `work`, `academy_read`, and `academy_memory`); the manual procedure below restores the **`work` domain** (`/var/lib/ontology-platform/ont/v2/work.sqlite`) only and leaves other domains untouched. Key material stays inside an ephemeral `0700` directory under `/dev/shm` and is removed before restarting writers:
+There is no automatic restore command; **authorized Lead restores only** (`content/runtime-references/ONTOLOGY-USE.md`). The decryption key lives in Google Secret Manager (`vps-store-backup-key-2026-12`, project `project-7a7ef156-6ea9-43dd-a46`, recipient `/etc/agent-platform/backup-recipient.asc`, fingerprint `D65227C97FD4CD808899A871F4D5746C67C55FDA`). The remote holds one encrypted series per domain (`<domain>-*.sqlite.gpg`, such as `work`, `academy_read`, and `academy_memory`); the manual procedure below restores the **`work` domain** (`/var/lib/ontology-platform/ont/v2/work.sqlite`) only and leaves other domains untouched. Key material stays inside an ephemeral `0700` directory under `/dev/shm` and is removed before restarting writers:
 
 ```sh
 S=/var/lib/ontology-platform/ont/v2
@@ -737,46 +741,8 @@ Read historical spend if needed:
 
 ```sh
 echo '{"parameters":{"month":"YYYY-MM"}}' | ont fn api_spend   # the month's spend by job
-ap status                                             # the findings of batch:drift and watch:credit
+ap status --all                                       # the findings of batch:drift and watch:credit
 ```
-
-## The status page
-
-`ap-status-page.service` (`Type=oneshot`, `Nice=10`, `Environment=HOME=/root`, `TimeoutStartSec=1290`, `StateDirectory=agent-platform/status-page` mode `0755`, no `Restart=`) runs `/usr/local/bin/ap status --page` into `/var/lib/agent-platform/status-page/status.txt.new`, removes that file and exits 1 when `ap` fails, and otherwise renames it over `/var/lib/agent-platform/status-page/status.txt`. Nothing else is written, so a failed run keeps the previous page and a reader never sees a half-written file. `ap-status-page.timer` starts it every hour at minute 33 (`OnCalendar=*:33`, `AccuracySec=10s`, `Persistent=false`: a run missed while the host was down is not made up at boot). Each run is a new process of the installed `ap`, so a delivery of `ap` reaches the next run with no restart. The page is the lines of `ap status --text` and, after them, each open intent's brief, flow and week's cost, the flow, cost and month's API spend of all, and the hosts, machines and accounts with their capacity (`specs/ap/status.md` R47 to R53); the `ap status --page` run asks no step after 600 seconds, so `TimeoutStartSec=1290` is those 600 seconds, the 630 seconds of one `ont fn` begun just before them, and 60 to print and rename. A run longer than an hour delays the next one: a timer that elapses while its service is still active leaves it running and starts no second run (systemd.timer(5)). A run that passes `TimeoutStartSec` (a brief or the rows of the flow begun before the bound and slow past it) is killed and leaves the previous page, whose first line's `at` shows its age.
-
-`ap deliver` installs `ap-status-page.service` and `ap-status-page.timer` with an `ap` that has `ap status --page` and enables the timer (section "The unit files"). For a first run now, and to read it, as root:
-
-```sh
-systemctl start ap-status-page.service
-systemctl is-failed ap-status-page.service
-stat -c '%y' /var/lib/agent-platform/status-page/status.txt
-head -n 1 /var/lib/agent-platform/status-page/status.txt
-```
-
-Read `stat -c '%y'` and the `status <time>` first line again after the next timer run (`systemctl list-timers ap-status-page.timer`) to verify that the file is rewritten every hour.
-
-Save the present `tailscale serve` configuration first in a subshell with `set -C` (so a second install never replaces the saved file), then publish `/var/lib/agent-platform/status-page/status.txt` and read it back:
-
-```sh
-(set -C; tailscale serve status --json > /var/lib/agent-platform/status-page/serve.before.json)
-tailscale serve --bg --yes /var/lib/agent-platform/status-page/status.txt
-tailscale serve status
-curl -sS -D - https://<host>.<tailnet>.ts.net/
-```
-
-The `curl` response answers with `Content-Type: text/plain; charset=utf-8` and the current `status <time>` line. Every device that the tailnet's access policy lets reach this host on port 443 can read the page; it is never offered with `tailscale funnel`.
-
-Undo: reset the serve configuration, replay one `tailscale serve --bg` per handler listed in `/var/lib/agent-platform/status-page/serve.before.json` (none when it is `{}`) with `--https=<port>` for an `HTTPS` port, `--http=<port>` for an `HTTP` port, `--tcp=<port>` for a TCP forward, and `--set-path=<mount>`, compare `tailscale serve status --json` against the saved file with `diff`, then disable the timer; the unit files stay in place:
-
-```sh
-tailscale serve reset
-# Replay any handlers from /var/lib/agent-platform/status-page/serve.before.json here when it is not `{}`.
-tailscale serve status --json | diff -u /var/lib/agent-platform/status-page/serve.before.json -
-systemctl disable --now ap-status-page.timer
-systemctl is-active ap-status-page.service            # until it answers inactive or failed, not activating
-```
-
-`/var/lib/agent-platform/status-page/` (`status.txt` and `serve.before.json`) stays; remove it by hand when no longer needed.
 
 ## The hourly measure
 

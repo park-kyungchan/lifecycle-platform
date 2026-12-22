@@ -106,7 +106,7 @@ Undo: `wsl -d ap-stages --exec rm /home/apstage/.gemini/antigravity-cli/antigrav
 The user's step U3, after U2 and under the same condition. It is the `codex` CLI's own sign-in as `apstage`; nothing is copied from the user's own `~/.codex` (no configuration, rules or session). The file it creates is `auth.json` in `CODEX_HOME`, here `/home/apstage/.codex`, which `specs/ap/run.md` R67 reads for its account.
 
 1. **The directory first** (the user): `wsl -d ap-stages --exec install -d -m 0700 /home/apstage/.codex`. Readback: `wsl -d ap-stages --exec stat -c '%U %a' /home/apstage/.codex` prints `apstage 700`. Undo: `rmdir` of it (only while empty).
-2. **The login** (the user). `wsl -d ap-stages --exec sh -c '. ~/.profile; codex login'` (`content/runtime-references/CLI-RUNTIMES.md`, section 13). The user follows what it prints in their own browser. No code, token or link goes into a chat, a message or a file of a repository.
+2. **The login** (the user). `wsl -d ap-stages --exec sh -c '. ~/.profile; codex login'` (`codex login --help`). The user follows what it prints in their own browser. No code, token or link goes into a chat, a message or a file of a repository.
 3. **The readbacks** (the user):
    - `wsl -d ap-stages --exec sh -c '. ~/.profile; codex login status'` exits 0 and prints a line that says the account is signed in. The user reads it on the PC and sends no e-mail it may name into a message.
    - `wsl -d ap-stages --exec stat -c '%U %a' /home/apstage/.codex/auth.json` prints `apstage 600`. This `stat` and `codex login status` are the only reads: no command of this README prints, copies or opens the content of `auth.json`.
