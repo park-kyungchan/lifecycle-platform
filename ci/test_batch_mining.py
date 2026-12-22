@@ -881,6 +881,32 @@ class BatchMiningTest(Case):
         calls = self.calls()
         self.assertTrue(calls and all(c["argv"][:2] == ["--store", str(store)] for c in calls))
 
+    def test_run_sequence_collects_every_results_file(self):
+        import shlex
+
+        runner = load("ap_batch_claude_mining_doc", REPO / "scripts" / "ap-batch-claude")
+        parser = runner.build_parser()
+        readme = (MINING / "README.md").read_text(encoding="utf-8")
+        intro = readme.split("\n## ", 1)[0]
+        self.assertNotIn("submit --job mining` sends both batches and writes the result lines", intro)
+        self.assertIn("collect", intro)
+        block = re.search(r"## The run.*?```\n(.*?)```", readme, re.S)
+        self.assertIsNotNone(block)
+        collected = set()
+        for line in block.group(1).splitlines():
+            parts = shlex.split(line.strip())
+            if not parts:
+                continue
+            if parts[0] == "scripts/ap-batch-claude":
+                args = parser.parse_args(parts[1:])
+                if args.cmd == "collect":
+                    self.assertTrue(args.wait)
+                    collected.add(args.out)
+            elif parts[0] in ("synth", "read"):
+                for i, tok in enumerate(parts):
+                    if tok == "--results":
+                        self.assertIn(parts[i + 1], collected, f"{parts[i + 1]} read before collect")
+
 
 if __name__ == "__main__":
     unittest.main()

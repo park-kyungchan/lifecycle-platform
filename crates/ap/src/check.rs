@@ -719,6 +719,20 @@ pub(crate) fn whole(command: &[String]) -> bool {
     command.first().is_some_and(|w| w == "./check")
         && command.get(1).is_none_or(|w| w == "all" || w == "test")
 }
+/// Whether a command is a whole check that R44 keeps off this host: `./check` (with or without
+/// `--jobs`), `./check all`, or `./check test` without `--shard`.
+pub(crate) fn whole_check(command: &[String]) -> bool {
+    match command.first().map(String::as_str) {
+        Some("./check") => match command.get(1).map(String::as_str) {
+            None | Some("all" | "--jobs") => true,
+            Some("test") => !command[2..]
+                .iter()
+                .any(|a| a == "--shard" || a.starts_with("--shard=")),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 fn invalid_input(field: &str) -> Failure {
     fail("invalid_input", field, Value::Null)
 }
@@ -1547,9 +1561,6 @@ pub fn place_hosts_noted(
             s.pause(LOOK_AGAIN.min(left));
             continue;
         }
-        if reason == "pc_held" {
-            return Place::Here(reason, probe);
-        }
         return place_after_pc(s, hosts, p, (reason, probe), note);
     }
 }
@@ -1655,9 +1666,9 @@ fn place_pc(
     p: &Placement<'_>,
     note: &mut dyn FnMut(&str),
 ) -> (Place, bool) {
-    // Active holds on host `pc` block placement before ping/probe and never wake `hosts.cloud`
-    // (Apollo suppression window constraint; `sql_check_host` in `ontology/work.schema.json`).
-    // Unreadable/missing store function continues cleanly (same convention as `budget_floor_hold`).
+    // Active holds on host `pc` block PC placement before ping and probe, so placement continues
+    // to `hosts.cloud` (`sql_check_host` in `ontology/work.schema.json`). An unreadable or missing
+    // store function continues cleanly.
     if crate::store::host_active_holds(s, p.store_req["store"].as_str(), "pc").is_ok_and(|n| n > 0)
     {
         return (Place::Here("pc_held", None), false);
@@ -2598,6 +2609,12 @@ fn place_cloud<S: System>(
     pc_reason: &'static str,
     note: &mut dyn FnMut(&str),
 ) -> Place {
+    // Active holds on host `cloud` block cloud placement before any budget read or wake.
+    if crate::store::host_active_holds(s, p.store_req["store"].as_str(), "cloud")
+        .is_ok_and(|n| n > 0)
+    {
+        return Place::Here("cloud_held", None);
+    }
     // Blocking budget constraint before calling gcloud (`plans-and-constraints.md:115-119`, R4):
     // if already-closed VM uptime spans in the current UTC month reach the cap, stop here.
     let month = utc_month(s.wall());
@@ -2886,7 +2903,7 @@ pub(crate) struct Ran {
     pub lock_wait: Option<f64>,
     /// The names of the failed tests of the output (R15), None where the output was not read whole.
     pub failed: Option<Vec<String>>,
-    /// Optional structured reason overriding placement reason (`lock_busy`, `static_fast_fail`).
+    /// Optional structured reason overriding placement reason (`lock_busy`).
     pub reason_override: Option<&'static str>,
 }
 /// Seconds to the millisecond.
@@ -3056,42 +3073,6 @@ fn here(call: &Call, tree: &Tree, deadline: Instant, collect: bool) -> Ran {
     };
     if Instant::now() >= deadline {
         return not_started(124);
-    }
-    let argv = &call.command;
-    // Lock-free static fast-fail stage before acquiring build.lock.
-    if whole(argv) && !stage_view() {
-        let content_check = Path::new(&tree.dir).join("ci/check-content.py");
-        if content_check.is_file() {
-            let mut fast = Command::new("python3");
-            fast.args(["-I", "-B", "ci/check-content.py"])
-                .current_dir(&tree.dir)
-                .stdin(Stdio::null());
-            match fast.spawn() {
-                Ok(mut child) => {
-                    if let Some(st) = wait_until(&Ctx::own(), &mut child, deadline)
-                        && !st.success()
-                    {
-                        return Ran {
-                            exit: code(st),
-                            started: true,
-                            lock_wait: None,
-                            failed: None,
-                            reason_override: Some("static_fast_fail"),
-                        };
-                    }
-                }
-                Err(_) => {
-                    say("check: static fast-fail stage (ci/check-content.py) failed to spawn");
-                    return Ran {
-                        exit: 127,
-                        started: false,
-                        lock_wait: None,
-                        failed: None,
-                        reason_override: Some("static_fast_fail"),
-                    };
-                }
-            }
-        }
     }
     // The lowest CPU priority, for this process and the command it starts (R5).
     let _ = rustix::process::nice(19);
@@ -3982,9 +3963,12 @@ fn place_and_run(
     ctx.say(&on_host_line("pc", probe));
     let head = head.as_deref();
     let ran = on_pc(ctx, &hosts.pc, call, tree, p.key, head, p.deadline);
-    if matches!(ran, Err(PcErr::QueueTimeout)) {
-        let full = ("pc_queue_timeout", Some(probe.clone()));
-        let next = place_after_pc(&mut sys, hosts, p, full, &mut note);
+    if let Err(err @ (PcErr::QueueTimeout | PcErr::Lost)) = &ran {
+        let why = match err {
+            PcErr::Lost => "pc_lost",
+            _ => "pc_queue_timeout",
+        };
+        let next = place_after_pc(&mut sys, hosts, p, (why, Some(probe.clone())), &mut note);
         if matches!(next, Place::Cloud { .. }) {
             return (next, None);
         }
@@ -5046,6 +5030,16 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             ran.failed,
         )
     };
+    let fallback = |reason: &'static str| {
+        if whole_check(&call.command) {
+            say(&format!(
+                "check: not run ({reason}); push for hosted CI or pass --here"
+            ));
+            ("not_run", Some(reason), 75, None, None)
+        } else {
+            local(reason)
+        }
+    };
     let (probe, low, (host, reason, exit, lock_wait, failed)) = match &configured {
         _ if call.here => (None, None, local("here_asked")),
         None => (None, None, local("no_pc_in_policy")),
@@ -5063,14 +5057,14 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             };
             let (placed, ran) = place_and_run(&ctx, configured, &placement, &call, &tree);
             match placed {
-                Place::Here(reason, probe) => (probe, None, local(reason)),
+                Place::Here(reason, probe) => (probe, None, fallback(reason)),
                 Place::Pc { probe, .. } => match ran.unwrap_or(Err(PcErr::Lost)) {
                     Ok((exit, low, _, failed)) => {
                         let reason = (exit == 124).then_some("pc_cmd_timeout");
                         (Some(probe), low, ("pc", reason, exit, None, failed))
                     }
-                    Err(PcErr::Lost) => (Some(probe), None, local("pc_lost")),
-                    Err(PcErr::QueueTimeout) => (Some(probe), None, local("pc_queue_timeout")),
+                    Err(PcErr::Lost) => (Some(probe), None, fallback("pc_lost")),
+                    Err(PcErr::QueueTimeout) => (Some(probe), None, fallback("pc_queue_timeout")),
                     Err(PcErr::Dropped { exit, failed }) => {
                         ctx.say(&format!(
                             "check: pc: pc_ssh_dropped ({} failed tests seen)",
@@ -5105,9 +5099,9 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                                 low,
                                 ("cloud", Some(pc_reason), exit, None, failed),
                             ),
-                            Err(PcErr::Lost) => (Some(probe), None, local("cloud_lost")),
+                            Err(PcErr::Lost) => (Some(probe), None, fallback("cloud_lost")),
                             Err(PcErr::QueueTimeout) => {
-                                (Some(probe), None, local("cloud_queue_timeout"))
+                                (Some(probe), None, fallback("cloud_queue_timeout"))
                             }
                             Err(PcErr::Dropped { exit, failed }) => {
                                 ctx.say(&format!(
@@ -5122,7 +5116,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
                             }
                         }
                     } else {
-                        (Some(probe), None, local("cloud_unreachable"))
+                        (Some(probe), None, fallback("cloud_unreachable"))
                     }
                 }
             }
@@ -5921,6 +5915,8 @@ mod tests {
         open_finding_params: Vec<Value>,
         /// The `credit_pool` rows `ont get` answers, by native key (R35); any other is `unavailable`.
         credit_pools: BTreeMap<String, Value>,
+        /// Hosts with an active hold reported by `sql_check_host` (R4).
+        held_hosts: std::collections::BTreeSet<String>,
     }
     impl Drop for FakeCloudSys {
         fn drop(&mut self) {
@@ -5975,6 +5971,7 @@ mod tests {
                 close_install_outcomes: vec![],
                 open_finding_params: vec![],
                 credit_pools: BTreeMap::new(),
+                held_hosts: std::collections::BTreeSet::new(),
             }
         }
         fn set_env(&mut self, key: &str, val: &str) {
@@ -6060,6 +6057,32 @@ mod tests {
                 });
             }
             if program == "ont" {
+                if argv == ["fn", "sql_check_host"] {
+                    let host = input
+                        .pointer("/parameters/host")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let holds = u64::from(self.held_hosts.contains(host));
+                    let body = json!({
+                        "function": "sql_check_host",
+                        "answer": {
+                            "host": host,
+                            "declared": true,
+                            "answers": true,
+                            "free": true,
+                            "active_holds": holds,
+                            "admitted": holds == 0
+                        }
+                    })
+                    .to_string()
+                    .into_bytes();
+                    return Ok(crate::host::Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: body.clone(),
+                        stdout: body,
+                    });
+                }
                 if argv.first().map(String::as_str) == Some("get") {
                     let key = input["id"]["native_key"].as_str().unwrap_or_default();
                     let body = match self.credit_pools.get(key) {
@@ -8896,6 +8919,94 @@ mod tests {
         let idx_after = fs::read(dir.join(".git/index")).unwrap();
         assert_eq!(idx_before, idx_after, "real .git/index must stay untouched");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R4
+    // spec: specs/ap/check.md#R44
+    #[test]
+    fn r4_r44_holds_on_pc_route_to_cloud_and_hold_on_cloud_blocks_wake() {
+        // PC held and cloud free: skips PC ping and places on cloud with reason `pc_held`.
+        let mut sys = FakeCloudSys::new(NEW);
+        sys.held_hosts.insert("pc".into());
+        sys.pc_ping_ok = true;
+        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
+        sys.ssh_replies.push_back((
+            0,
+            format!("8 0.50 16777216 \nont 0.1.0 {NEW}\nref: refs/heads/main\n"),
+        ));
+        let (place, notes, _) = placed_within(&mut sys, 0, 1200);
+        assert_eq!(on_cloud_for(&place), Some("pc_held"), "{place:?} {notes:?}");
+        assert!(
+            !sys.calls
+                .iter()
+                .any(|(p, a)| p == "tailscale" && a.iter().any(|w| w == "ap-checks")),
+            "held PC was pinged: {:?}",
+            sys.calls
+        );
+
+        // Both PC and cloud held: neither is pinged or woken, and cloud refusal is noted.
+        let mut sys = FakeCloudSys::new(NEW);
+        sys.held_hosts.insert("pc".into());
+        sys.held_hosts.insert("cloud".into());
+        sys.pc_ping_ok = true;
+        let (place, notes, _) = placed_within(&mut sys, 0, 1200);
+        assert!(matches!(place, Place::Here("pc_held", None)), "{place:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "check: cloud not used (cloud_held)"),
+            "{notes:?}"
+        );
+        assert!(
+            !sys.calls
+                .iter()
+                .any(|(p, _)| p == "tailscale" || p == "gcloud"),
+            "held workers were contacted: {:?}",
+            sys.calls
+        );
+
+        // PC unreachable and cloud held: stops at `cloud_held` without calling gcloud.
+        let mut sys = FakeCloudSys::new(NEW);
+        sys.held_hosts.insert("cloud".into());
+        let (place, _, _) = placed_within(&mut sys, 0, 1200);
+        assert!(
+            matches!(place, Place::Here("cloud_held", None)),
+            "{place:?}"
+        );
+        assert!(
+            !sys.calls.iter().any(|(p, _)| p == "gcloud"),
+            "held cloud was described or started: {:?}",
+            sys.calls
+        );
+    }
+
+    // spec: specs/ap/check.md#R44
+    #[test]
+    fn r44_whole_check_predicate() {
+        let cmd = |words: &[&str]| words.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for yes in [
+            &["./check"][..],
+            &["./check", "--jobs", "4"][..],
+            &["./check", "all"][..],
+            &["./check", "all", "--jobs", "4"][..],
+            &["./check", "test"][..],
+        ] {
+            assert!(whole_check(&cmd(yes)), "expected whole_check true: {yes:?}");
+        }
+        for no in [
+            &["./check", "test", "--shard", "tail"][..],
+            &["./check", "test", "--shard=tail"][..],
+            &["./check", "content"][..],
+            &["./check", "python", "--jobs", "4"][..],
+            &["./check", "lint"][..],
+            &["./check", "engine"][..],
+            &["cargo", "test"][..],
+            &["cargo", "test", "-p", "ap"][..],
+        ] {
+            assert!(!whole_check(&cmd(no)), "expected whole_check false: {no:?}");
+        }
+        // R27 still counts `./check test --shard <name>` via `whole`.
+        assert!(whole(&cmd(&["./check", "test", "--shard", "tail"])));
     }
 
     #[test]
