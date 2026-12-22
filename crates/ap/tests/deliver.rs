@@ -11184,13 +11184,19 @@ fn r80_pass_line_failed_spoke_followed_by_ok_spoke() {
         std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
         plant_local_ont_installed(&mut w, &ec(2), 2);
         w.pc = Some(pc_target(&w));
-        w.pc_ssh = PcSsh::LocalExcept("apcheck@ap-checks".into());
+        w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
+            (0, "ABSENT\n".into()),
+            (1, String::new()),
+            (0, "ABSENT\n".into()),
+            (0, "RESULT installed ok\n".into()),
+        ]));
         w.invocation = Some("inv-spokes-456".into());
         let mut req = w.request();
         req["pc_stage"] = stage_target(&w);
         let (v, exit) = w.run_with(&req);
         assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
-        assert_eq!(v["pc"]["result"], "unreachable", "{v}");
+        assert_eq!(v["pc"]["result"], "failed", "{v}");
+        assert_eq!(v["pc"]["code"], "pc_push_failed", "{v}");
         assert_eq!(v["pc_stage"]["result"], "installed", "{v}");
         assert!(!w.t.join("state/spoke-state.json").exists());
         return;
@@ -11201,7 +11207,7 @@ fn r80_pass_line_failed_spoke_followed_by_ok_spoke() {
     assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
     let pc = pass_member(&p, "spoke:pc");
     assert_eq!(pc["member_result"], "failed", "{p}");
-    assert_eq!(pc["reason_code"], "pc_unreachable", "{p}");
+    assert_eq!(pc["reason_code"], "pc_push_failed", "{p}");
     assert_eq!(pc["detail"], "", "{p}");
     let stage = pass_member(&p, "spoke:pc_stage");
     assert_eq!(stage["member_result"], "ok", "{p}");
@@ -11454,6 +11460,49 @@ fn spoke_cloud_unreachable_emits_expected_offline_in_ap_pass() {
     let m_fail = pass_member(&p_fail, "spoke:cloud");
     assert_eq!(m_fail["member_result"], "failed", "{p_fail}");
     assert_eq!(m_fail["reason_code"], "cloud_push_failed", "{p_fail}");
+}
+
+// spec: specs/ap/deliver.md#R80
+#[test]
+fn r80_pass_line_unreachable_pc_and_pc_stage_emit_expected_offline() {
+    const CASE: &str = "AP_TEST_R80_PC_UNREACHABLE";
+    if std::env::var(CASE).is_ok() {
+        let mut w = W::at_pin();
+        (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
+        let v2 = fake_ont_script(&ec(2));
+        std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
+        plant_local_ont_installed(&mut w, &ec(2), 2);
+        w.pc = Some(pc_target(&w));
+        w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
+            (255, String::new()),
+            (255, String::new()),
+        ]));
+        w.invocation = Some("inv-pc-offline".into());
+        let mut req = w.request();
+        req["pc_stage"] = stage_target(&w);
+        let (v, exit) = w.run_with(&req);
+        assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
+        assert_eq!(v["pc"]["result"], "unreachable", "{v}");
+        assert_eq!(v["pc"]["code"], "pc_unreachable", "{v}");
+        assert_eq!(v["pc_stage"]["result"], "unreachable", "{v}");
+        assert_eq!(v["pc_stage"]["code"], "pc_unreachable", "{v}");
+        assert!(!w.t.join("state/spoke-state.json").exists());
+        return;
+    }
+    let err = run_pass_case(
+        "r80_pass_line_unreachable_pc_and_pc_stage_emit_expected_offline",
+        CASE,
+        "1",
+    );
+    let p = parse_one_pass_line(&err);
+    assert_eq!(p["invocation"], "inv-pc-offline", "{p}");
+    assert_eq!(pass_member(&p, "deliver")["member_result"], "ok", "{p}");
+    for member in ["spoke:pc", "spoke:pc_stage"] {
+        let m = pass_member(&p, member);
+        assert_eq!(m["member_result"], "expected_offline", "{member}: {p}");
+        assert_eq!(m["reason_code"], "pc_unreachable", "{member}: {p}");
+        assert_eq!(m["detail"], "", "{member}: {p}");
+    }
 }
 
 #[test]

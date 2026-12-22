@@ -7373,7 +7373,7 @@ fn collect_pass_members(rec: &Value, is_rollback: bool) -> Vec<PassMember> {
                     "installed" | "same" => "ok",
                     "held" => "skipped",
                     "suppressed" if scode == "attempt_exists" => "skipped",
-                    "unreachable" if spoke == "cloud" => "expected_offline",
+                    "unreachable" => "expected_offline",
                     _ => "failed",
                 };
                 members.push(PassMember {
