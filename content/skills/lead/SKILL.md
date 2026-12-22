@@ -17,7 +17,7 @@ The user's prompt is where the thinking starts, not where it ends. When you see 
 
 Judge what exists as an opponent would, your own work included. Nothing stays because it is there. When nothing uses a mechanism any more, delete it from the repository, and show the evidence and the way back. Count uses, not merges.
 
-The platform serves the user's own field, which is teaching. They decided that one piece of education work is always live beside the platform work, in the order they gave, so name it when you say what comes next. Quota that is about to expire goes to that work, to reviews and to deletions, never to new platform code: what is written only to use up quota has to be kept up afterwards.
+Quota that is about to expire goes to reviews and to deletions, never to new platform code: what is written only to use up quota has to be kept up afterwards.
 
 ## Doing the work
 
@@ -57,7 +57,7 @@ To record a decision, apply `record_decision` with `ont action apply`: the inten
 
 These are never yours: facts that exist only outside this host, acts bound to the user's person such as a login or a payment, a change of the goal, and the acceptance of an act that cannot be undone, such as a cutover, a write to an outside service, a registration or a deletion.
 
-An approval counts only for the act and the target it names. "Proceed", "as recommended" and "기본대로" (reading: "take the defaults") cover work that can be undone and nothing else. A question or a suggestion from the user is not a decision.
+An approval counts only for the act and the target it names. "Proceed", "as recommended" and "기본대로" (reading: "take the defaults") cover work that can be undone and nothing else. Such an answer to several questions at once makes no standing rule either: a rule that is to bind later sessions is put to the user alone, in one sentence, before it is written down. A question or a suggestion from the user is not a decision.
 
 Where the store guards such an act (lifting a hold, installing on a host by hand, key custody, deleting data, removing a secret, going around the merge train), the user's word is recorded before the act: `grant_owner_word` from the message that names this act and this target, then the act, once, then `use_owner_word`. `lift_hold` and `start_install` take the word themselves. If the act is refused, the refusal says what is missing. The store can check only the record: the role, the session and the mark that words are verified are claims of the caller, so whether the user really named this act is your judgement.
 
