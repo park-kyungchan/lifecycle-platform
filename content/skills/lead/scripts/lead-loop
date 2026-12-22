@@ -98,7 +98,7 @@ def cmd_pass(a):
         pid = (((js(["herdr", "tab", "create", "--workspace", ws, "--cwd", str(td), "--label", it["label"], "--no-focus"], 20) or {}).get("result") or {}).get("root_pane") or {}).get("pane_id")
         if not pid: return False
         run(["herdr", "pane", "run", pid, f'AP_REQUEST_SKIP=1 ag-a --model {it["model"]} -i "$(cat {prompt})"'], 20)
-        it["pane"], it["told"] = pid, now; active_w += 1; patch_item(ld, it["key"], {"pane": pid, "told": now}, del_f=("restarted",), force=True); return True
+        it["pane"], it["told"] = pid, now; active_w += 1; patch_item(ld, it["key"], {"pane": pid, "told": now}, force=True); return True
     def can_worker(it):
         nonlocal q_wait
         if not herdr_ok or avail_mb < 1500 or active_w >= 8: return False
@@ -127,7 +127,7 @@ def cmd_pass(a):
             if orig_order:
                 Path(prompt).write_text(f"Work alone in {td}/wt/{it.get('wt', '')} (PR {it.get('pr', '')} of {it.get('repo', '')}). Read {it.get('brief', '')} first; its LIMITS hold.\nTASK: {orig_order}\nUse ap check, HOME=/root for gh/git push, end commits with 'Author-Model: {it.get('model', '')}', never force-push, and write {rp} starting with 'STATUS: green|red|blocked'.\n")
                 if rp.exists(): os.replace(rp, rp.with_name(f"{key}.result-{int(now)}.md"))
-            if not patch_item(ld, key, {"n": n, "label": lbl, "launch_prompt": prompt}, del_f=("order",), orig_order=orig_order): return
+            if not patch_item(ld, key, {"n": n, "label": lbl, "launch_prompt": prompt}, del_f=("order",) if orig_order else ("order", "restarted"), orig_order=orig_order): return
             orig_order = None; it["n"], it["label"], it["launch_prompt"] = n, lbl, prompt
             if not launch_pane(it, prompt): stall(f"create:{lbl}", "tab create failed", 1200)
             return
@@ -171,11 +171,11 @@ def cmd_pass(a):
         if closed and closed[-1]["verdict"] == "repair":
             if it.get("repaired_head") == head: ask(f"{pr}: repair ended green without a new head"); return
             rounds = it.get("rounds", 0) + 1
-            patch_item(ld, key, {"rounds": rounds, **({"asked": f"{pr}: a third repair is asked for"} if rounds > 2 else {"repaired_head": head, "since": head, "order": f"The review of pull request {pr} asks for a repair. Read {closed[-1].get('report', '')}. Repair every blocking finding with a failing test first and push."})}, orig_order=orig_order); return
+            patch_item(ld, key, {"rounds": rounds, "since": head, **({"asked": f"{pr}: a third repair is asked for"} if rounds > 2 else {"repaired_head": head, "order": f"The review of pull request {pr} asks for a repair. Read {closed[-1].get('report', '')}. Repair every blocking finding with a failing test first and push."})}, del_f=("restarted",), orig_order=orig_order); return
         rust_c = [c for c in (v.get("statusCheckRollup") or []) if c.get("name") == "rust"]; rust = [c.get("conclusion") for c in rust_c]
-        if v.get("mergeable") == "CONFLICTING": (ask(f"{pr}: still conflicting on {head[:8]}") if it.get("conflict_told") == head else patch_item(ld, key, {"conflict_told": head, "order": f"Pull request {pr} conflicts with main. Merge origin/main and push."}, orig_order=orig_order)); return
+        if v.get("mergeable") == "CONFLICTING": (ask(f"{pr}: still conflicting on {head[:8]}") if it.get("conflict_told") == head else patch_item(ld, key, {"conflict_told": head, "order": f"Pull request {pr} conflicts with main. Merge origin/main and push."}, del_f=("restarted",), orig_order=orig_order)); return
         if "SUCCESS" not in rust:
-            if "FAILURE" in rust: (ask(f"{pr}: check rust still red on {head[:8]}") if it.get("red_told") == head else patch_item(ld, key, {"red_told": head, "order": f"The hosted check of pull request {pr} is red. Find the cause and repair it."}, orig_order=orig_order)); return
+            if "FAILURE" in rust: (ask(f"{pr}: check rust still red on {head[:8]}") if it.get("red_told") == head else patch_item(ld, key, {"red_told": head, "order": f"The hosted check of pull request {pr} is red. Find the cause and repair it."}, del_f=("restarted",), orig_order=orig_order)); return
             bad = [c for c in rust if c and c != "SUCCESS"]
             if bad and not any(not c.get("conclusion") for c in rust_c): ask(f"{pr}: check rust ended {bad[0]}"); return
             stall(f"ci:{head}", f"check rust not green on {head[:8]}", 5400); return
@@ -191,7 +191,7 @@ def cmd_pass(a):
         tries, rnd = ((it.get("review_tries", 0) + 1) if it.get("review_head") == head else 1), it.get("round", 0) + 1
         if not patch_item(ld, key, {"review_tries": tries, "review_head": head, "round": rnd}, orig_order=orig_order): return
         sf.unlink(missing_ok=True); rm = reviewer_model(pr, repo) if rrt == "claude" else ""
-        rargs = (["--runtime", "agy", "--family", "neon", "--effort", "high"] if rrt == "agy" else ["--runtime", "claude", "--effort", "medium" if rm == "opus" or sonnet_ok else "low", "--model", rm if sonnet_ok else "opus"]) + (["--since", it["since"]] if it.get("since") else [])
+        rargs = (["--runtime", "agy", "--family", "neon", "--effort", "high"] if rrt == "agy" else ["--runtime", "claude", "--effort", "medium" if rm == "opus" or sonnet_ok else "low", "--model", rm if sonnet_ok else "opus"]) + (["--since", it["since"]] if it.get("since") else []) + (["--clone", it.get("clone") or os.environ["LEAD_CLONE"]] if it.get("clone") or os.environ.get("LEAD_CLONE") else [])
         run(["systemd-run", f"--unit={runit}", "--collect", *sd_env(ses), sys.executable, str(REVIEW_BIN), pr, "--intent", it["intent"], "--goal-file", it["goal"], "--round", str(rnd), "--author", it["author"], "--repo", repo, "--session", ses, "--dir", str(td), "--status-file", str(sf), *rargs], 30)
     for key in [r["key"] for r in load_j(ld / "items.json", [])]:
         it = next((r for r in load_j(ld / "items.json", []) if r["key"] == key), None)
@@ -216,7 +216,7 @@ def main():
         elif name == "answer": s.add_argument("key"); s.add_argument("order", nargs="?"); s.add_argument("--drop", action="store_true")
     a = p.parse_args(); td, ld = Path(a.dir).resolve(), Path(a.dir).resolve() / "loop"
     if a.cmd == "start":
-        u = unit_name(td); ex = ["-E", f"HERDR_WORKSPACE_ID={a.workspace or os.environ.get('HERDR_WORKSPACE_ID', '')}"] + (["-E", f"LEAD_FLOOR={a.floor}"] if a.floor is not None else []) + [x for k in ("HERDR_PANE_ID", "LEAD_REPO") if os.environ.get(k) for x in ("-E", f"{k}={os.environ[k]}")]
+        u = unit_name(td); ex = ["-E", f"HERDR_WORKSPACE_ID={a.workspace or os.environ.get('HERDR_WORKSPACE_ID', '')}"] + (["-E", f"LEAD_FLOOR={a.floor}"] if a.floor is not None else []) + [x for k in ("HERDR_PANE_ID", "LEAD_REPO", "LEAD_CLONE") if os.environ.get(k) for x in ("-E", f"{k}={os.environ[k]}")]
         r = run(["systemd-run", f"--unit={u}", "--collect", "-p", "Restart=always", "-p", "RestartSec=30", "-p", f"WorkingDirectory={td}", *sd_env(a.session or os.environ.get("LEAD_SESSION") or "lead-loop", ex), sys.executable, str(Path(__file__).resolve()), "pass", "--dir", str(td)], 30)
         if r.returncode and not ("already" in (r.stderr + r.stdout).lower() or unit_active(u)): sys.exit(r.stderr.strip() or f"systemd-run failed ({r.returncode})")
         print(f"{u}: {'running' if r.returncode else 'started'}")
@@ -226,7 +226,7 @@ def main():
     elif a.cmd == "answer":
         if a.key == "_loop": edit_j(ld, "meta.json", {}, lambda m: {k: v for k, v in m.items() if k not in ("herdr_asked", "quota_asked", "herdr_down_since", "quota_down_since")})
         else:
-            drop = ("asked", "review_tries", "merge_refused_head", "stall_sig", "stall_at") + (("done",) if a.order and not a.drop else ())
+            drop = ("asked", "review_tries", "merge_refused_head", "stall_sig", "stall_at", "restarted") + (("done",) if a.order and not a.drop else ())
             edit_j(ld, "items.json", [], lambda rows: [{**{k: v for k, v in r.items() if k not in drop}, **({"done": "dropped"} if a.drop else {"order": a.order} if a.order else {})} if r["key"] == a.key else r for r in rows])
     elif a.cmd == "status":
         print(f"unit: {unit_name(td)} ({run(['systemctl', 'is-active', unit_name(td)], 15).stdout.strip() or 'inactive'})")
