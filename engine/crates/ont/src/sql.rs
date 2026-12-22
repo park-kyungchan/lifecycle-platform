@@ -30,7 +30,7 @@ use ont_core::schema::{
     FunctionDef, JsonType, ObjectType, PropertyDef, PropertyType, Schema, SchemaSet, Violation,
     codes,
 };
-use ont_core::{Coverage, Id, Knowledge, Observation, Scope};
+use ont_core::{Change, Coverage, Id, Knowledge, Observation, Scope};
 use ont_sql::{DomainRead, DomainWrite, Head, ObjectViewRow, PushdownForm, StoreBackend};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1568,7 +1568,12 @@ impl GetSource for SqlRead<'_> {
         }))
     }
     /// The folded rows of the object: the newest 100, then the newest
-    /// `window` of those, the head last (R7, R8).
+    /// `window` of those, the head last (R7, R8). When earlier rows were
+    /// pruned so the first remaining row is not `initial`, only the head is
+    /// returned, with fields taken from the stored head and the other rows
+    /// counted in `older_omitted`. When the first row is `initial` and the
+    /// fold's last observation differs from the stored head, the answer is
+    /// `store_failure`.
     fn history(&self, id: &Id) -> Result<Option<SchemaHistory>, StoreRefusal> {
         let Some((snapshot, _)) = self.source else {
             return Ok(None);
@@ -1579,27 +1584,41 @@ impl GetSource for SqlRead<'_> {
         let rows = snapshot
             .history(&id.object_type, &id.native_key)
             .map_err(store_refusal)?;
-        let Some(last) = rows.last() else {
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
             return Err(store_failure());
         };
         if last.revision != head.revision || last.sequence != head.sequence {
             return Err(store_failure());
         }
         let schema_pin = last.schema.clone();
-        let folded = ont_sql::fold(&rows);
-        let keep = rows
-            .len()
-            .min(MAX_HISTORY_OBSERVATIONS)
-            .min(self.window.max(1));
+        let mut folded = ont_sql::fold(&rows);
+        let Some(folded_head) = folded.last_mut() else {
+            return Err(store_failure());
+        };
+        let from_initial = first.change == Change::Initial;
+        if from_initial && folded_head.fields != head.fields {
+            return Err(store_failure());
+        }
+        folded_head.fields = head.fields;
+        if folded_head.validate().is_err() {
+            return Err(store_failure());
+        }
+        let keep = if from_initial {
+            rows.len()
+                .min(MAX_HISTORY_OBSERVATIONS)
+                .min(self.window.max(1))
+        } else {
+            1
+        };
         let older = rows.len() - keep;
         let observations: Vec<SchemaObservation> = rows
-            .iter()
+            .into_iter()
             .zip(folded)
             .skip(older)
             .map(|(row, observation)| SchemaObservation {
                 observation,
                 ingested_at: row.ingested_at,
-                schema_pin: row.schema.clone(),
+                schema_pin: row.schema,
             })
             .collect();
         if observations.last().map(|o| &o.observation.revision) != Some(&head.revision) {

@@ -78,5 +78,4 @@ Codes of `ap` itself: `usage`, `unknown_key`, `store_answer_unreadable`, `store_
 ## Not included
 
 - No report card, no chart, no cost in money, no comparison across intents, no web page; no indicators of a unit of the old form (it has no unit object); no reason for a unit that waits on a constraint but the queue of `--sql-brief` (R58; `ap work` notes its `waits_on`), no wait on several intents, no push to the user.
-- No count of the findings of `ap measure catalog` in `--sql-brief`: the packet stays five function calls (R58), and `ap measure catalog` answers that count as `catalog_findings` (`specs/ap/measure.md` R32).
 - No view is read for a list: a view's cells are escaped and bounded; only the keys of the reviews and runs of a unit come from views (R16), and every text printed whole comes from `search` or `get`.
