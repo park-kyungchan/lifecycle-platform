@@ -116,6 +116,19 @@ class CheckPricesTest(unittest.TestCase):
             errs = MOD.check_prices(p, t, known_unpriced={})
             self.assertTrue(any("zero output price" in e for e in errs), errs)
 
+    def test_missing_model_in_other_policy_sections_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            policy = {
+                "models": {"allowed": ["model-a"], "never": []},
+                "reviews": {"model": "missing-review", "models": ["model-a", "missing-reviewer"]},
+                "writer": {"small": {"model": "missing-writer"}},
+                "quota_routing": {"tiers": {"large": [{"model": "missing-tier"}]}},
+            }
+            p, t = self._write(Path(td), policy, "model-a\tinput\t1\nmodel-a\toutput\t2\n")
+            errs = MOD.check_prices(p, t, known_unpriced={})
+            for name in ("missing-review", "missing-reviewer", "missing-writer", "missing-tier"):
+                self.assertTrue(any(name in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

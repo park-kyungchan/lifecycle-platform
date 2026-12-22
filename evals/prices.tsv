@@ -1,5 +1,5 @@
 # List prices, USD per million tokens. One row: model, token kind, rate. A kind is input, output, cache_read, cache_write_5m, cache_write_1h.
-# Anthropic: https://platform.claude.com/docs/en/about-claude/pricing (read 2026-11-14; standard speed, global routing, no batch discount).
+# Anthropic: https://platform.claude.com/docs/en/about-claude/pricing (read 2026-11-14; claude-opus-5-6 and claude-sonnet-5-6 read 2026-12-22; standard speed, global routing, no batch discount).
 #   The 5m and 1h columns are the cache-write columns of that page. A model id with the suffix +long is the rate of a request whose prompt
 #   (input + cache read + cache write) is over the threshold row; the page prices only claude-haiku-5-5 that way.
 # OpenAI: https://platform.openai.com/docs/pricing (read 2026-11-14; Standard column). A Codex cache write is read as the 30m write column,
@@ -19,6 +19,11 @@ claude-fable-5-2	output	40
 claude-fable-5-2	cache_read	0.2
 claude-fable-5-2	cache_write_5m	10
 claude-fable-5-2	cache_write_1h	16
+claude-opus-5-6	input	4
+claude-opus-5-6	output	20
+claude-opus-5-6	cache_read	0.2
+claude-opus-5-6	cache_write_5m	5
+claude-opus-5-6	cache_write_1h	8
 claude-opus-5-5	input	4
 claude-opus-5-5	output	20
 claude-opus-5-5	cache_read	0.2
@@ -40,6 +45,11 @@ claude-opus-5-5-medium	output	20
 claude-opus-5-5-medium	cache_read	0.2
 claude-opus-5-5-medium	cache_write_5m	5
 claude-opus-5-5-medium	cache_write_1h	8
+claude-sonnet-5-6	input	2
+claude-sonnet-5-6	output	10
+claude-sonnet-5-6	cache_read	0.1
+claude-sonnet-5-6	cache_write_5m	2.5
+claude-sonnet-5-6	cache_write_1h	4
 claude-sonnet-5-5	input	2
 claude-sonnet-5-5	output	10
 claude-sonnet-5-5	cache_read	0.1
