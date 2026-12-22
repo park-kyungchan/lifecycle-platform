@@ -779,7 +779,7 @@ class ApAdhocRunTest(unittest.TestCase):
         for extra, expected_code in [
             (["--trace-id", "../escape", "--runs-dir", str(self.runs), "--prompt-file", str(self.prompt)], "invalid_trace_id"),
             (["--trace-id", "cap-0", "--runs-dir", str(self.runs), "--prompt-file", str(self.prompt), "--timeout", "0"], "timeout_out_of_bounds"),
-            (["--trace-id", "cap-901", "--runs-dir", str(self.runs), "--prompt-file", str(self.prompt), "--timeout", "901"], "timeout_out_of_bounds"),
+            (["--trace-id", "cap-1801", "--runs-dir", str(self.runs), "--prompt-file", str(self.prompt), "--timeout", "1801"], "timeout_out_of_bounds"),
             (["--trace-id", "miss", "--runs-dir", str(self.runs), "--prompt-file", str(self.t / "nope.md")], "prompt_file_missing"),
             (["--trace-id", "bad-dir", "--runs-dir", "/root/workspace/work/ws-work-consolidation/scratch/bad", "--prompt-file", str(self.prompt)], "forbidden_runs_dir"),
         ]:
@@ -823,6 +823,7 @@ class ApAdhocRunTest(unittest.TestCase):
             "adversarial_preamble_opt_out", "output_bytes", "output_sha256",
             "output_path", "log_path", "author_family", "author_provenance", "author_sidecar",
             "target_artifact_sha256", "candidates_skipped", "fallback_reason",
+            "design_key", "lead_decision",
         }
 
         def run_case(trace_id, prompt_text, *, runtime="agy", output_format="text", claude_pick=None, extra=()):
@@ -1055,7 +1056,7 @@ class ApAdhocRunWave11Test(unittest.TestCase):
 
     def test_canonical_model_family_rejects_prefix_spoofs_and_relabelling(self):
         mod = self._load_mod()
-        self.assertEqual(len(mod.CANONICAL_MODEL_FAMILIES), 17)
+        self.assertEqual(len(mod.CANONICAL_MODEL_FAMILIES), 18)
         self.assertEqual(mod.model_family("opus"), "anthropic")
         self.assertEqual(mod.model_family("haiku"), "anthropic")
         self.assertEqual(mod.model_family("claude-opus-5-5-high"), "anthropic")
@@ -1099,18 +1100,18 @@ class ApAdhocRunWave11Test(unittest.TestCase):
         self.assertEqual(mod.check_runtime_model_compat("agy", "claude-opus-5-5-high", "review")[0], True)
         self.assertEqual(mod.check_runtime_model_compat("claude", "opus", "review")[0], True)
         self.assertEqual(mod.check_runtime_model_compat("codex", "gpt-6.2-sol", "review")[0], True)
-        # Non-review on claude refused.
+        # Claude is not review-only: a non-review task runs.
         r = subprocess.run(
             [
                 "python3", "-I", str(WRAPPER),
-                "--trace-id", "cl-nonrev", "--runtime", "claude", "--task", "design",
+                "--trace-id", "cl-nonrev", "--runtime", "claude", "--task", "design", "--dry-run",
                 "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
             ],
             env=self._env(AP_ADHOC_CLAUDE_PICK=str(self.claude_pick_ok)),
             capture_output=True, text=True,
         )
-        self.assertEqual(r.returncode, 2)
-        self.assertEqual(json.loads(r.stderr)["code"], "claude_review_only")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["runtime"], "claude")
 
     def test_stage1_sidecar_emits_output_sha256_only_on_success(self):
         import hashlib
@@ -1812,7 +1813,7 @@ with open(out_path, "w", encoding="utf-8") as fh:
         self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
         self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
 
-        # Claude official JSON type=="result" envelope extracted; plain text with embedded JSON ignored.
+        # Claude official JSON type=="result" envelope unwrapped; other output with embedded JSON ignored.
         claude_env = self.t / "claude-env"
         claude_env.write_text(
             """#!/usr/bin/env python3
@@ -1821,6 +1822,7 @@ body = sys.stdin.read()
 if "OFFICIAL_ENVELOPE" in body:
     print(json.dumps({
         "type": "result",
+        "result": "official review ok",
         "session_id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
         "usage": {"input_tokens": 310, "output_tokens": 90, "cache_read_input_tokens": 45},
     }))
@@ -1859,12 +1861,16 @@ else:
             )
             self.assertEqual(r.returncode, 0, r.stderr)
             s = json.loads((self.runs / f"{tid}.run.json").read_text())
-            # Claude runs in plain-text mode (-p without --output-format json), so crafted
-            # JSON in model output must NEVER be parsed as CLI telemetry or native session_id.
-            self.assertEqual(s["session"], "custom-claude-label")
-            self.assertIsNone(s["attempts"][0]["native_session_id"])
-            self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
-            self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
+            # Only the CLI's own envelope is telemetry: JSON inside other output is never parsed.
+            if tid == "w3-claude-official":
+                self.assertEqual(self.out.read_text(), "official review ok")
+                self.assertEqual((s["tokens"]["input"], s["tokens"]["output"]), (310, 90))
+                self.assertEqual(s["token_telemetry_status"], "measured")
+            else:
+                self.assertEqual(s["session"], "custom-claude-label")
+                self.assertIsNone(s["attempts"][0]["native_session_id"])
+                self.assertEqual(s["tokens"], {"input": None, "output": None, "cache_read": None, "cache_creation": None})
+                self.assertEqual(s["token_telemetry_status"], "unsupported_by_cli")
 
         # AGY non-final result line & invalid session_id (dotted / too short) rejected.
         agy_nonfinal = self.t / "agy-nonfinal"
