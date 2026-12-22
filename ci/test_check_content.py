@@ -478,7 +478,9 @@ class OwnerRules(Scratch, unittest.TestCase):
                             ("- Languages (", "the first-class languages"),
                             ("- Long-term memory is off", "long-term memory is off"),
                             ("- Keep SSH host-key checking", "SSH host keys and the Tailscale boundary stay"),
-                            ("- Verify the recovery copy", "the recovery copy is verified before a deletion")):
+                            ("- Verify the recovery copy", "the recovery copy is verified before a deletion"),
+                            ("- A change that is hard to undo", "hard-to-undo changes get a reviewed design"),
+                            ("Write to the user in Korean", "write to the user in Korean")):
             with self.subTest(rule=rule):
                 root = self.fixture()
                 self.rewrite(root, "AGENTS.md", lambda text: "".join(l for l in text.splitlines(True) if not l.startswith(start)))
@@ -488,11 +490,29 @@ class OwnerRules(Scratch, unittest.TestCase):
 
     def test_a_rule_of_a_skill_that_leaves_fails(self):
         for name, words, rule in (("skills/lead/SKILL.md", "An approval counts only", "an approval covers the act it names"),
+                                  ("skills/lead/SKILL.md", "gets a reviewed design", "policy and whole-host designs are reviewed"),
+                                  ("skills/lead/SKILL.md", "never stands in for the user", "a counsel does not replace the user's word"),
+                                  ("skills/lead/references/interview.md", "never through a question dialog", "confirmations come as typed messages"),
                                   ("skills/lead/references/judging.md", "These always block", "what always blocks a change"),
                                   ("skills/claude-print/SKILL.md", "is not optional", "a headless prompt is not recorded as the user's words")):
             with self.subTest(rule=rule):
                 root = self.fixture()
                 self.rewrite(root, name, lambda text: "".join(l for l in text.splitlines(True) if words not in l))
+                code, out = run_check(root)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"owner_rule_missing@content/{name}: {rule}: ", out)
+
+    def test_narrowing_a_guarded_rule_still_fails(self):
+        cases = (
+            ("skills/agy-print/SKILL.md", "A review or a design run", "A review run", "a review or design run never skips permission prompts"),
+            ("skills/ontology-engineering/SKILL.md", " in a typed message", "", "the user accepts a schema version in a typed message"),
+            ("skills/lead/SKILL.md", "the policy file, ", "", "policy and whole-host designs are reviewed"),
+            ("skills/lead/SKILL.md", "a change of the whole host, ", "", "policy and whole-host designs are reviewed"),
+        )
+        for name, old, new, rule in cases:
+            with self.subTest(name=name, old=old):
+                root = self.fixture()
+                self.rewrite(root, name, lambda text: text.replace(old, new, 1))
                 code, out = run_check(root)
                 self.assertEqual(code, 1, out)
                 self.assertIn(f"owner_rule_missing@content/{name}: {rule}: ", out)

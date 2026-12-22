@@ -5,7 +5,7 @@ description: "One headless Claude Code run (\"claude -p\", \"claude로 리뷰\")
 
 # claude-print
 
-One prompt, one Claude Code run that is not interactive, one file as the answer. [DELEGATION.md](../../runtime-references/DELEGATION.md) says when a one-off run is the right way, and what a counsel, a proposal, an attack, a review and a lookup need in their prompt. This page holds only how to run it.
+One prompt, one Claude Code run that is not interactive, usually one file as the answer. [DELEGATION.md](../../runtime-references/DELEGATION.md) says when a one-off run is the right way, and what a counsel, a proposal, an attack, a review and a lookup need in their prompt. This page holds only how to run it.
 
 ## Choose the model and the account
 
@@ -26,4 +26,4 @@ AP_REQUEST_SKIP=1 CLAUDE_CONFIG_DIR=<home> timeout <seconds> claude -p \
 
 A bounded piece of writing works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store.
 
-`ap-adhoc-run --runtime claude` does the read-only run in one call and keeps a record of it.
+`ap-adhoc-run --runtime claude --task review` does a review run in one call and keeps a record of it.

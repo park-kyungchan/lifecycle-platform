@@ -7,10 +7,10 @@ Read this when you hand a piece of work to somebody else, or want a view that is
 | Way | Choose it when | What comes back |
 | --- | --- | --- |
 | A subagent or a workflow of your own CLI | several readings or parts can run side by side, and your own subscription has room | an answer in the form you asked for |
-| A one-off run, with the skill `agy-print` or `claude-print` | the answer is one text and nobody has to steer: a counsel, a proposal, an attack, a review, a lookup | one file; the run changes nothing |
+| A one-off run, with the skill `agy-print` or `claude-print` | the answer is one text and nobody has to steer: a counsel, a proposal, an attack, a review, a lookup | one file; the run changes nothing (except a bounded worktree edit in `claude-print`) |
 | A worker in a Herdr tab of its own, with the skill `herdr` | the work writes files, takes many steps, may need a correction on the way, or the user wants to watch it | commits, a pull request and a result file |
 
-Two questions settle most cases. Does the work write? Then it needs a worktree and a worker. Is the answer worth less when it knows what you think? Then it needs a fresh context, which is a one-off run, and not a subagent that you have briefed with your conclusion. When the answer to both is no and the work is small, do it yourself.
+Two questions settle most cases. Does the work write? Then it needs a worktree and a worker, unless it is a single bounded edit for `claude-print`. Is the answer worth less when it knows what you think? Then it needs a fresh context, which is a one-off run, and not a subagent that you have briefed with your conclusion. When the answer to both is no and the work is small, do it yourself.
 
 ## The brief
 

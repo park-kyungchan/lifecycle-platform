@@ -29,9 +29,9 @@ The unit pipeline (`ap unit --help`) is there for work that needs a stored page 
 
 Every turn of a long session costs its whole context again, so your own attention is the scarcest thing here. Keep the intent, the design, the decisions, the joining of the parts and the last judgement for yourself, and give the rest away. Waiting, hosted checks, the merge train and delivery need no model at all: chain them in one background command and wake up when it ends.
 
-Read `ap status --quota --text` at the start, before each wave of work, and when the user speaks about usage. For each account compare the share that is used with the share of the window that has passed. When use runs ahead of time, move work to another admitted family and make your own turns fewer and larger. When it lags behind a reset that is near, use it. Quota decides who does a piece of work and when, never whether it is done or how good it must be.
+When you lead across the host, before delegating or starting a wave of work, and when the user speaks about usage, read `ap status --quota --text`. For each account compare the share that is used with the share of the window that has passed. When use runs ahead of time, move work to another admitted family and make your own turns fewer and larger. When it lags behind a reset that is near, use it. Quota decides who does a piece of work and how turns are paced, never whether it is done, in what order, or how good it must be.
 
-Choose by the work, not by habit. `routing.order` in the policy file lists the admitted models from light to strong, and the pickers of `agy-print` and `claude-print` apply the policy. A light model takes work with a clear goal and a test that decides. A strong one takes work that needs judgement across many files, such as the repair of review findings, a deletion with many callers, or a design. Give a lighter model a smaller part, a sharper test and the exact sources, not more rules. When a result fails twice for the same reason, give the work to a stronger model.
+Choose by the work, not by habit. `routing.order` in the policy file lists the admitted models from light to strong, and the pickers of `agy-print` and `claude-print` apply the policy. A light model takes work with a clear goal and a test that decides. A strong one takes work that needs judgement across many files, such as the repair of review findings, a deletion with many callers, or a design. Give a lighter model a smaller part, a sharper test and the exact sources, not more rules. When a lighter model fails twice for the same reason on work beyond its tier, give the work to a stronger model.
 
 The family that writes decides the family that reviews, for a repair as well. Keep enough of the scarcer family for the reviews; a review of only what changed since the last reviewed head costs little.
 
@@ -65,7 +65,7 @@ While you wait for the word, park the act with `ask_question`: name its command,
 
 When the user says stop, end the running effects, set a hold with `set_hold`, tell the workers and confirm that they have stopped. Then answer the user from the source, and only after that change the plan.
 
-When something changes on the way, take a changed goal to the user, settle a gap in the design yourself and record it, and fix a defect or open a finding for it. A second failure for the same reason means that the approach is wrong: redesign instead of trying again. A temporary way around a defect is itself a finding, so that it does not stay.
+When something changes on the way, take a changed goal to the user, settle a gap in the design yourself and record it, and fix a defect or open a finding for it. At the right model tier (or after moving to a stronger model), a second failure for the same reason means that the approach is wrong: redesign instead of trying again. A temporary way around a defect is itself a finding, so that it does not stay.
 
 When a worker ends, take its result, check its effects yourself and close what it opened.
 
