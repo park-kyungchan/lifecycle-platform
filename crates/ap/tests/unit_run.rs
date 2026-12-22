@@ -1810,7 +1810,8 @@ impl F {
                 };
                 let mut nodes = vec![
                     json!({"__typename":"CheckRun","name":name,"status":"COMPLETED",
-                    "conclusion":conclusion,"isRequired":true,"checkSuite":{"workflowRun":{"url":url}}}),
+                    "conclusion":conclusion,"isRequired":true,"checkSuite":{"workflowRun":{"url":url,
+                    "event":"pull_request","createdAt":"2026-01-01T00:00:00Z"}}}),
                 ];
                 if self.unlisted > 0 {
                     self.unlisted -= 1;
@@ -5407,10 +5408,14 @@ fn r31_a_merge_refused_at_the_validate_or_not_made() {
     );
     assert!(f.statuses.is_empty() && f.merges() == (0, 0));
 
-    // The base changed after the run that checked the head: nothing is requested.
+    // The base changed after the accept, so after the run that checked the head: nothing is requested.
     let mut f = F::new();
-    f.base_changed = Some("2026-01-02T00:00:00Z");
+    f.set_unit(json!({"class": "contract"}));
     f.steps(&["implement", "accept"]);
+    let (a, _) = f.ok();
+    let r = json!({"request_id": "ap-2", "head": a["head"], "reason": "Read."});
+    f.decide("approve", "lead-1", r).unwrap();
+    f.base_changed = Some("2026-01-02T00:00:00Z");
     let (a, status) = f.ok();
     assert_eq!(
         (a["state"].as_str(), a["refused"].as_str(), status),
@@ -11022,7 +11027,10 @@ fn r37_carry_copies_merge_fields() {
 fn r17_a_verifier_round_waits_for_the_hosted_check_of_a_draft_head() {
     /// The place of the first call that names `words` in its program and arguments.
     fn at(f: &F, words: &[&str]) -> Option<usize> {
-        f.first(|c| c.1.windows(words.len()).any(|w| w == words))
+        f.first(|c| {
+            let all: Vec<&str> = std::iter::once(&c.0).chain(&c.1).map(|w| &**w).collect();
+            all.windows(words.len()).any(|w| w == words)
+        })
     }
     fn round(f: &F) -> usize {
         f.first(|c| {
@@ -11058,6 +11066,14 @@ fn r17_a_verifier_round_waits_for_the_hosted_check_of_a_draft_head() {
     f.unlisted = usize::MAX;
     f.steps(&["implement"]);
     f.stopped("check_timeout");
+    assert!(f.readies.is_empty() && f.packets().is_empty());
+    assert_eq!(f.launches, 1);
+
+    // 4. A check that passed before the pull request's base changed is no pass either.
+    let mut f = F::new();
+    f.base_changed = Some("2026-01-02T00:00:00Z");
+    f.steps(&["implement"]);
+    f.stopped("check_not_passed");
     assert!(f.readies.is_empty() && f.packets().is_empty());
     assert_eq!(f.launches, 1);
 }

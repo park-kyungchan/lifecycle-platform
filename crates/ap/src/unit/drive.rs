@@ -3401,7 +3401,17 @@ impl Run {
                 let ids: Vec<&Value> = threads.into_iter().flatten().map(|t| &t["id"]).collect();
                 return stop("unresolved_threads", json!({"threads": ids}));
             }
-            return Ok(GateEnd::Passed);
+            // The check stands as the merge request will judge it, also after a change of the pull
+            // request's base (`specs/ap/merge.md` R2).
+            return match crate::merge::require_head_check(s, &self.repo, number, head) {
+                Ok(()) => Ok(GateEnd::Passed),
+                Err(f) => match f.code {
+                    "check_not_passed" | "head_differs" | "stage_token_unreadable" => {
+                        stop(f.code, f.detail)
+                    }
+                    _ => stop("github_unreadable", f.detail),
+                },
+            };
         }
     }
 

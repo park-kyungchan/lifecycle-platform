@@ -5,18 +5,11 @@ use crate::host::{Answer, Failure, System, args, fail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-const LEAD_REVIEW: &str = "lead-review";
 const POLL: Duration = Duration::from_secs(30);
 const BASE_SYNC_PAUSE: Duration = Duration::from_secs(5);
 const BASE_SYNC_TRIES: usize = 3;
 const GITHUB_ACTIONS_APP_ID: u64 = 15368;
 const REQUIRED_CHECK_NAME: &str = "rust";
-
-const PR_CHECKS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid
-timelineItems(last:1,itemTypes:[BASE_REF_CHANGED_EVENT,AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]){nodes{... on BaseRefChangedEvent{createdAt} ... on AutomaticBaseChangeSucceededEvent{createdAt}}}
-commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename
-... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url createdAt}}}
-... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}}}}";
 
 const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}}}}";
 
@@ -278,143 +271,25 @@ fn job_not_started(s: &mut impl System, repository: &str, check: &Value) -> bool
     job["steps"].as_array().is_some_and(Vec::is_empty)
 }
 
-fn graphql_pr(
-    s: &mut impl System,
-    repository: &str,
-    number: u64,
-    after: Option<&str>,
-) -> Result<Option<Value>, Failure> {
-    let (owner, name) = repository
-        .split_once('/')
-        .ok_or_else(|| gh_error("invalid_repository"))?;
-    let owner_arg = format!("owner={owner}");
-    let name_arg = format!("name={name}");
-    let n_arg = format!("n={number}");
-    let mut a = args(&[
-        "api", "graphql", "-f", &owner_arg, "-f", &name_arg, "-F", &n_arg,
-    ]);
-    if let Some(c) = after {
-        a.extend(args(&["-f", &format!("after={c}")]));
-    }
-    a.extend(args(&["-f", &format!("query={PR_CHECKS_QUERY}")]));
-    let reply = call_gh(s, repository, &a, 60_000)?;
-    let v: Value = serde_json::from_slice(&reply.stdout).unwrap_or(Value::Null);
-    if !reply.success {
-        if v["errors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|e| e["type"] == "NOT_FOUND")
-        {
-            return Err(gh_error("not_found"));
-        }
-        if String::from_utf8_lossy(&reply.bytes).contains("gh auth login") {
-            return Err(gh_error("no_login"));
-        }
-        return Ok(None);
-    }
-    Ok(v.pointer("/data/repository/pullRequest")
-        .filter(|pr| pr.is_object())
-        .cloned())
-}
-
-struct PrChecksView {
-    state: String,
-    head: String,
-    /// The last change of the pull request's base branch, if any (`[{createdAt}]`).
-    base_changes: Value,
-    checks: Vec<Value>,
-}
-
-fn read_pr_checks(
-    s: &mut impl System,
-    repository: &str,
-    number: u64,
-) -> Result<Option<PrChecksView>, Failure> {
-    let Some(pr) = graphql_pr(s, repository, number, None)? else {
-        return Ok(None);
-    };
-    let Some(state) = pr["state"].as_str() else {
-        return Ok(None);
-    };
-    let Some(head) = pr["headRefOid"].as_str() else {
-        return Ok(None);
-    };
-    let mut commit = pr["commits"]["nodes"][0]["commit"].clone();
-    let mut checks = vec![];
-    let mut pages = 0usize;
-    while commit["oid"] == head {
-        let contexts = &commit["statusCheckRollup"]["contexts"];
-        for c in contexts["nodes"].as_array().into_iter().flatten() {
-            let is_lead_status = c["__typename"] == "StatusContext" && c["context"] == LEAD_REVIEW;
-            if c["isRequired"] != true || is_lead_status {
-                continue;
-            }
-            let st = match (c["status"].as_str(), c["state"].as_str()) {
-                (Some("COMPLETED"), _) => c["conclusion"].clone(),
-                (Some(_), _) | (None, Some("PENDING" | "EXPECTED")) => json!("PENDING"),
-                (None, _) => c["state"].clone(),
-            };
-            let name = c.get("name").unwrap_or(&c["context"]);
-            let run = c["checkSuite"]["workflowRun"]["url"].clone();
-            let run = if run.is_null() {
-                c["targetUrl"].clone()
-            } else {
-                run
-            };
-            let mut entry = json!({"name": name, "state": st, "run": run,
-                "created": c["checkSuite"]["workflowRun"]["createdAt"]});
-            if c["__typename"] == "CheckRun" {
-                entry["check_run"] = json!(true);
-                if let Some(started) = c["startedAt"].as_str() {
-                    entry["started"] = json!(started);
-                }
-            }
-            checks.push(entry);
-        }
-        if contexts["pageInfo"]["hasNextPage"] != true {
-            break;
-        }
-        let Some(cursor) = contexts["pageInfo"]["endCursor"].as_str() else {
-            return Ok(None);
-        };
-        pages += 1;
-        if pages == 50 {
-            return Ok(None);
-        }
-        let Some(next) = graphql_pr(s, repository, number, Some(cursor))? else {
-            return Ok(None);
-        };
-        commit = next["commits"]["nodes"][0]["commit"].clone();
-        if commit["oid"] != head {
-            return Ok(None);
-        }
-    }
-    Ok(Some(PrChecksView {
-        state: state.to_owned(),
-        head: head.to_owned(),
-        base_changes: pr["timelineItems"]["nodes"].clone(),
-        checks: crate::gate::latest_per_name(checks),
-    }))
-}
-
 /// Refuses `check_not_passed` (field `head`) unless the required check `rust` stands passed on `head`
 /// as R7 judges it (R2, R22), and its workflow run was made after the last change of the pull request's
-/// base. A run tests the merge into the base of the time it was made, and so does every rerun of it.
-pub(super) fn require_head_check(
+/// base. A run tests the merge into the base of the time it was made, and so does every rerun of it. An
+/// entry without such a run (another app's check, a status) does not stand for the check.
+pub(crate) fn require_head_check(
     s: &mut impl System,
     repository: &str,
     number: u64,
     head: &str,
 ) -> Result<(), Failure> {
     let refuse = |detail: Value| Err(fail("check_not_passed", "head", detail));
-    let view = read_pr_checks(s, repository, number)?.ok_or_else(|| gh_error("no_answer"))?;
+    let view = crate::gate::read(s, repository, number)?.ok_or_else(|| gh_error("no_answer"))?;
     if view.head != head {
         return Err(fail("head_differs", "head", json!({"head": view.head})));
     }
     let mut checks = view.checks;
     checks.retain(|c| c["name"] == REQUIRED_CHECK_NAME);
-    if checks.is_empty() || checks.iter().any(|c| c["state"] != "SUCCESS") {
+    let passed = |c: &Value| c["state"] == "SUCCESS" && c["created"].is_string();
+    if checks.is_empty() || !checks.iter().all(passed) {
         return refuse(json!({"checks": checks}));
     }
     let unread = || gh_error("missing_base_changes");
@@ -440,7 +315,7 @@ pub(super) fn wait_pr_checks(
     deadline: Instant,
 ) -> Result<CheckOutcome, Failure> {
     loop {
-        let view = match read_pr_checks(s, repository, number)? {
+        let view = match crate::gate::read(s, repository, number)? {
             Some(v) => v,
             None => {
                 if s.now() >= deadline {

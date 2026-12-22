@@ -19,8 +19,9 @@ const MEMBERS: [&str; 6] = [
     "autoreview_minutes",
 ];
 const VIEW: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid
+timelineItems(last:1,itemTypes:[BASE_REF_CHANGED_EVENT,AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]){nodes{... on BaseRefChangedEvent{createdAt} ... on AutomaticBaseChangeSucceededEvent{createdAt}}}
 commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename
-... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url}}}
+... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url event createdAt}}}
 ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}
 comments(last:100){nodes{author{__typename login} body}}}}}";
 const THREADS: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){
@@ -36,13 +37,15 @@ struct Request {
     review: Duration,
 }
 /// One reading of the pull request.
-struct View {
-    state: String,
+pub(crate) struct View {
+    pub state: String,
     draft: bool,
-    head: String,
-    /// Every entry of a required check on the head (`{name, state, run}`), and the status
-    /// `lead-review` with `judged: false`.
-    checks: Vec<Value>,
+    pub head: String,
+    /// The last change of the pull request's base branch, if any (`[{createdAt}]`).
+    pub base_changes: Value,
+    /// Every entry of a required check on the head (`{name, state, run, created}`, the last one the
+    /// time its workflow run was made), and the status `lead-review` with `judged: false`.
+    pub checks: Vec<Value>,
     /// The head has runs of a required check and all of them were skipped: the workflow leaves
     /// drafts out.
     skipped: bool,
@@ -271,7 +274,7 @@ fn login(author: &Value) -> Value {
 /// of a name has no `startedAt` the runs of that name cannot be ordered and every entry is judged,
 /// as before; runs tied at the newest start are all judged. Order of first appearance is kept and
 /// the members `started` and `check_run` are removed.
-pub(crate) fn latest_per_name(entries: Vec<Value>) -> Vec<Value> {
+fn latest_per_name(entries: Vec<Value>) -> Vec<Value> {
     let run = |e: &Value| e["check_run"] == true;
     let name = |e: &Value| e["name"].as_str().unwrap_or_default().to_owned();
     let started = |e: &Value| e["started"].as_str().map(str::to_owned);
@@ -345,7 +348,11 @@ fn view(s: &mut impl System, policy: &Value, q: &Request) -> Result<View, Unread
         // is listed with `judged: false` and not judged. A check run of that name is judged.
         for c in nodes.into_iter().flatten() {
             let status = c["__typename"] == "StatusContext" && c["context"] == LEAD_REVIEW;
-            if c["isRequired"] != true && !status {
+            // A run of another event, as the one a person starts by hand, has no base and leaves
+            // gates out: it is no evidence for the pull request (`specs/ap/merge.md` R7).
+            let workflow = &c["checkSuite"]["workflowRun"];
+            let foreign = workflow.is_object() && workflow["event"] != "pull_request";
+            if foreign || (c["isRequired"] != true && !status) {
                 continue;
             }
             let state = match (c["status"].as_str(), c["state"].as_str()) {
@@ -354,13 +361,13 @@ fn view(s: &mut impl System, policy: &Value, q: &Request) -> Result<View, Unread
                 (None, _) => c["state"].clone(),
             };
             let name = c.get("name").unwrap_or(&c["context"]);
-            let run = c["checkSuite"]["workflowRun"]["url"].clone();
-            let run = if run.is_null() {
-                c["targetUrl"].clone()
+            let run = if workflow.is_object() {
+                &workflow["url"]
             } else {
-                run
+                &c["targetUrl"]
             };
-            let mut entry = json!({"name": name, "state": state, "run": run});
+            let mut entry = json!({"name": name, "state": state, "run": run,
+                "created": workflow["createdAt"]});
             if c["__typename"] == "CheckRun" {
                 entry["check_run"] = json!(true);
                 if let Some(started) = c["startedAt"].as_str() {
@@ -413,10 +420,30 @@ fn view(s: &mut impl System, policy: &Value, q: &Request) -> Result<View, Unread
         state: pr["state"].as_str().ok_or(Unread::Transient)?.to_owned(),
         draft: pr["isDraft"].as_bool().ok_or(Unread::Transient)?,
         head,
+        base_changes: pr["timelineItems"]["nodes"].clone(),
         checks,
         skipped,
         marker,
     })
+}
+/// The same reading for `ap merge`, of the judged checks alone: `None` when GitHub gave no answer
+/// this time.
+pub(crate) fn read(
+    s: &mut impl System,
+    repository: &str,
+    number: u64,
+) -> Result<Option<View>, Failure> {
+    let q = request(&json!({"repository": repository, "pull_request": number}))?;
+    let policy = policy_of(s);
+    match view(s, &policy, &q) {
+        Ok(mut v) => {
+            v.checks.retain(|c| c["judged"] != false);
+            Ok(Some(v))
+        }
+        Err(Unread::Transient) => Ok(None),
+        Err(Unread::Fatal(cause)) => Err(fail("process_failed", "gh", json!(cause))),
+        Err(Unread::Token(f)) => Err(f),
+    }
 }
 /// Every unresolved review thread, and the number of threads, resolved or not, whose first comment
 /// is the reviewer's and was made on `head` (`originalCommit`: the commit the comment was made on,
@@ -564,7 +591,12 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
     let (mut head, mut reviewing) = (None::<String>, false);
     let end = loop {
         let v = match view(s, &policy, &q) {
-            Ok(v) => v,
+            Ok(mut v) => {
+                for c in v.checks.iter_mut().filter_map(Value::as_object_mut) {
+                    c.remove("created");
+                }
+                v
+            }
             Err(Unread::Token(f)) => return Err(f),
             // A cause that cannot pass, at the first reading, ends at once.
             Err(Unread::Fatal(cause)) if head.is_none() => {

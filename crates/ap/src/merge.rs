@@ -12,6 +12,7 @@ mod break_glass;
 pub(crate) mod dependencies;
 mod github;
 mod shared;
+pub(crate) use github::require_head_check;
 
 use crate::accept::{self, MergeTree, Tree};
 use crate::host::{

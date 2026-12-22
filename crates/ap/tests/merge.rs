@@ -991,7 +991,8 @@ impl<'a> Bed<'a> {
                     "status": "COMPLETED",
                     "conclusion": "SUCCESS",
                     "isRequired": true,
-                    "checkSuite": {"workflowRun": {"url": "https://github.com/o/r/actions/runs/1"}},
+                    "checkSuite": {"workflowRun": {"url": "https://github.com/o/r/actions/runs/1",
+                        "event": "pull_request", "createdAt": "2026-12-10T00:00:00Z"}},
                 }])]),
             },
         );
@@ -1266,7 +1267,8 @@ impl System for Bed<'_> {
                             "status": "IN_PROGRESS",
                             "conclusion": null,
                             "isRequired": true,
-                            "checkSuite": {"workflowRun": {"url": "https://github.com/o/r/actions/runs/1"}},
+                            "checkSuite": {"workflowRun": {"url": "https://github.com/o/r/actions/runs/1",
+                                "event": "pull_request"}},
                         }])
                     } else if pr.pr_checks.len() > 1 {
                         pr.pr_checks.pop_front().unwrap()
@@ -1677,7 +1679,13 @@ fn r2_unresolved_review_thread_is_refused_before_the_store() {
 fn rust_node(conclusion: &str, created: &str, started: &str) -> Value {
     json!({"__typename": "CheckRun", "name": "rust", "status": "COMPLETED", "conclusion": conclusion,
         "startedAt": started, "isRequired": true, "checkSuite": {"workflowRun": {
-            "url": "https://example.invalid/runs/1", "createdAt": created}}})
+            "url": "https://example.invalid/runs/1", "event": "pull_request", "createdAt": created}}})
+}
+/// The same of a run that a person started by hand on the head's branch.
+fn manual_node(conclusion: &str, at: &str) -> Value {
+    let mut node = rust_node(conclusion, at, at);
+    node["checkSuite"]["workflowRun"]["event"] = json!("workflow_dispatch");
+    node
 }
 
 // spec: specs/ap/merge.md#R2
@@ -1703,6 +1711,9 @@ fn r2_only_a_head_whose_check_passed_on_its_present_base_is_queued() {
     other["name"] = json!("lint");
     let mut not_required = passed.clone();
     not_required["isRequired"] = json!(false);
+    let mut no_run = passed.clone();
+    no_run["checkSuite"]["workflowRun"] = Value::Null;
+    let manual = manual_node("SUCCESS", t3);
 
     let refused = [
         ("none", json!([]), None),
@@ -1710,7 +1721,20 @@ fn r2_only_a_head_whose_check_passed_on_its_present_base_is_queued() {
         ("pending", json!([passed, pending]), None),
         ("failed", json!([rust_node("FAILURE", t1, t1)]), None),
         ("skipped only", json!([rust_node("SKIPPED", t1, t1)]), None),
+        ("no workflow run", json!([no_run]), None),
+        ("manual run only", json!([manual]), None),
+        (
+            "manual run after a failed one",
+            json!([rust_node("FAILURE", t1, t1), manual]),
+            None,
+        ),
+        (
+            "manual run after the base changed",
+            json!([passed, manual]),
+            Some(t2),
+        ),
         ("base changed after the run", json!([passed]), Some(t2)),
+        ("base changed with the run", json!([passed]), Some(t1)),
         // A rerun starts later and still tests the merge into the base of its run's time.
         ("rerun", json!([rust_node("SUCCESS", t1, t3)]), Some(t2)),
     ];
@@ -4090,7 +4114,7 @@ fn r7_up_to_date_judges_the_newest_run_of_the_required_check() {
     let run = |conclusion: &str, at: &str, n: u32| {
         json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED","conclusion":conclusion,
             "startedAt":at,"isRequired":true,
-            "checkSuite":{"workflowRun":{"url":format!("https://example.invalid/runs/{n}")}}})
+            "checkSuite":{"workflowRun":{"event":"pull_request","url":format!("https://example.invalid/runs/{n}")}}})
     };
     for (newest, landed) in [("SUCCESS", true), ("FAILURE", false)] {
         let repo = BareRepo::new(&format!("r7-newest-{newest}"));
@@ -4125,7 +4149,7 @@ fn r7_up_to_date_takes_no_evidence_from_a_skipped_run() {
     let run = |conclusion: &str, at: &str, n: u32| {
         json!({"__typename":"CheckRun","name":"rust","status":"COMPLETED","conclusion":conclusion,
             "startedAt":at,"isRequired":true,
-            "checkSuite":{"workflowRun":{"url":format!("https://example.invalid/runs/{n}")}}})
+            "checkSuite":{"workflowRun":{"event":"pull_request","url":format!("https://example.invalid/runs/{n}")}}})
     };
     let cases = [
         (
@@ -4866,6 +4890,17 @@ fn break_glass_judges_the_newest_unskipped_run_of_rust_by_started_at() {
         ),
         (json!([pending]), None, false),
         (json!([run("SKIPPED", newer)]), None, false),
+        // A manual run is not judged, passed or failed.
+        (
+            json!([run("FAILURE", older), manual_node("SUCCESS", newer)]),
+            None,
+            false,
+        ),
+        (
+            json!([run("SUCCESS", older), manual_node("FAILURE", newer)]),
+            None,
+            true,
+        ),
         // The base changed after the run: refused as a request is (R2).
         (json!([run("SUCCESS", older)]), Some(newer), false),
     ];
