@@ -9,7 +9,7 @@
   "tests": {
     "crates/ap": 157409,
     "engine": 67358,
-    "ci": 30297,
+    "ci": 30339,
     "scripts": 7768
   }
 }

@@ -10,10 +10,9 @@ from pathlib import Path
 WEIGHTS = {"input": 1.0, "cache_read": 0.05, "cache_write": 2.0, "output": 5.0}
 PSQL = ["docker", "exec", "-i", "--user", "postgres",
         "-e", "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=30000",
-        "ap-pg", "psql", "-X", "-U", "postgres", "-d", "corpus", "-At", "-F", "|"]
+        "ap-pg", "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "corpus", "-At", "-F", "|"]
 EXTS = (".rs", ".py", ".sh", ".sql")
 TEST_PATH = re.compile(r"(^|/)(tests/|fixtures/|test[-_][^/]*$|tests\.rs$)")
-
 
 def parse_iso(text: str) -> datetime:
     """Parse an ISO-8601 timestamp with an explicit timezone into UTC."""
@@ -64,13 +63,14 @@ def query_store(since: str, until: str) -> list[str]:
         " AND coalesce(m.installed_at, '') <> '' AND coalesce(r.closed_at, '') <> '' GROUP BY m._key, m.installed_at;\n"
         "SELECT 'decision', d._key, coalesce(d.at, ''), coalesce(d.due_at, ''),"
         " CASE WHEN coalesce(d.expected, '') <> '' THEN 1 ELSE 0 END, coalesce(d.outcome, ''), coalesce(d.outcome_at, ''),"
-        " translate(coalesce(d.basis, ''), E'\\r\\n|', '   ') FROM work.object_decision d;\n"
+        " translate(coalesce(d.basis, ''), E'\\r\\n|', '   ') FROM work.object_decision d;\nSELECT 'done';\n"
     )
     try:
         proc = subprocess.run(PSQL, input=sql, text=True, capture_output=True, timeout=45)
     except (OSError, subprocess.TimeoutExpired):
         fail_store()
-    return [line for line in proc.stdout.splitlines() if line] if proc.returncode == 0 else fail_store()
+    lines = [line for line in proc.stdout.splitlines() if line]
+    return lines[:-1] if proc.returncode == 0 and lines and lines[-1] == "done" else fail_store()
 
 def net_source_lines(repo: Path, since: str, until: str) -> int | None:
     """Return added minus deleted lines on origin/main for non-test .rs, .py, .sh, and .sql files."""

@@ -23,6 +23,15 @@ rc = int(os.environ.get("FAKE_DOCKER_RC", "0"))
 if rc != 0:
     sys.stderr.write("docker error\\n")
     sys.exit(rc)
+if os.environ.get("FAKE_DOCKER_SQL_ERROR") == "1":
+    sys.stderr.write("ERROR:  canceling statement due to statement timeout\\n")
+    args = sys.argv[1:]
+    stop = (
+        any(a in ("-vON_ERROR_STOP=1", "--set=ON_ERROR_STOP=1") for a in args)
+        or any(args[i] in ("-v", "--set") and args[i + 1] == "ON_ERROR_STOP=1" for i in range(len(args) - 1))
+    )
+    if stop:
+        sys.exit(3)
 out_file = os.environ.get("FAKE_DOCKER_OUT")
 if out_file:
     sys.stdout.write(open(out_file, encoding="utf-8").read())
@@ -56,7 +65,7 @@ class GoalReadTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_reader(self, *args, rows="", git_numstat="", docker_rc=0, git_rc=0):
+    def run_reader(self, *args, rows="", git_numstat="", docker_rc=0, git_rc=0, sql_error=False):
         out_file = self.root / "docker.out"
         out_file.write_text(rows, encoding="utf-8")
         git_file = self.root / "git.out"
@@ -67,6 +76,7 @@ class GoalReadTest(unittest.TestCase):
             "PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
             "FAKE_DOCKER_OUT": str(out_file),
             "FAKE_DOCKER_RC": str(docker_rc),
+            "FAKE_DOCKER_SQL_ERROR": "1" if sql_error else "0",
             "FAKE_DOCKER_LOG": str(log_file),
             "FAKE_GIT_OUT": str(git_file),
             "FAKE_GIT_RC": str(git_rc),
@@ -88,6 +98,7 @@ class GoalReadTest(unittest.TestCase):
             "run|claude|lead|1000000|20000000|500000|200000|12500000",
             "run|agy|lead|2000000|0|0|0|5000000",
             "landings|2",
+            "done",
         ]) + "\n"
         proc, logged = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -112,18 +123,19 @@ class GoalReadTest(unittest.TestCase):
         self.assertEqual(tok["by_runtime"]["agy"]["weighted_millions"], 2.0)
         self.assertEqual(data["pane_workers"], "not counted")
         self.assertEqual(data["window"], {"days": 7, "since": "2026-12-15T00:00:00Z", "until": "2026-12-22T00:00:00Z"})
-        # Verify exact read-only docker exec psql invocation.
+        # Verify exact read-only docker exec psql invocation with ON_ERROR_STOP=1.
         self.assertEqual(
             logged["argv"],
             [
                 "exec", "-i", "--user", "postgres",
                 "-e", "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=30000",
-                "ap-pg", "psql", "-X", "-U", "postgres", "-d", "corpus", "-At", "-F", "|",
+                "ap-pg", "psql", "-X", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", "corpus", "-At", "-F", "|",
             ],
         )
         self.assertIn("coalesce(role, '') <> 'lesson'", logged["sql"])
         self.assertIn("started_at >= '2026-12-15T00:00:00Z' AND started_at < '2026-12-22T00:00:00Z'", logged["sql"])
         self.assertIn("outcome = 'landed' AND repository LIKE '%/lifecycle-%'", logged["sql"])
+        self.assertIn("SELECT 'done';", logged["sql"])
 
     def test_nulls_unpriced_and_runtimes_without_tokens(self):
         rows = "\n".join([
@@ -135,6 +147,7 @@ class GoalReadTest(unittest.TestCase):
             "run|batch-claude|batch|||||2000000",
             "run|batch-vertex|batch|100000||||0",
             "landings|1",
+            "done",
         ]) + "\n"
         proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -154,6 +167,7 @@ class GoalReadTest(unittest.TestCase):
             "run|claude|lesson|99000000|0|0|0|99000000",
             "run|batch-vertex|batch|4000000|0|0|1000000|15000000",
             "landings|2",
+            "done",
         ]) + "\n"
         proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -175,6 +189,7 @@ class GoalReadTest(unittest.TestCase):
             "wait|2026-12-20T00:20:00Z|2026-12-20T00:00:00Z",
             "wait|2026-12-20T00:30:00Z|2026-12-20T00:00:00Z",
             "wait|2026-12-20T00:40:00Z|2026-12-20T00:00:00Z",
+            "done",
         ]) + "\n"
         proc, logged = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -207,6 +222,7 @@ class GoalReadTest(unittest.TestCase):
             "decision|d8|2026-12-15T00:00:00Z|2026-12-20T00:00:00Z|1|failed|2026-12-22T05:00:00Z|judged after until",
             # d9: created AFTER until, judged AFTER until, and cites d3 -> excluded completely as of until.
             "decision|d9|2026-12-22T05:08:00Z|2026-12-22T12:00:00Z|1|failed|2026-12-22T11:06:00Z|supersedes d3 after until",
+            "done",
         ]) + "\n"
         proc, logged = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -228,7 +244,7 @@ class GoalReadTest(unittest.TestCase):
         self.assertIn("translate(coalesce(d.basis, ''), E'\\r\\n|', '   ')", logged["sql"])
 
     def test_zero_landings_and_empty_store_no_division_error(self):
-        proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows="landings|0\n")
+        proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows="landings|0\ndone\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
         self.assertEqual(data["tokens"]["landings"], 0)
@@ -251,7 +267,7 @@ class GoalReadTest(unittest.TestCase):
         ]) + "\n"
         proc, logged = self.run_reader(
             "--days", "7", "--until", "2026-12-22T00:00:00Z",
-            rows="landings|0\n",
+            rows="landings|0\ndone\n",
             git_numstat=numstat,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -270,6 +286,32 @@ class GoalReadTest(unittest.TestCase):
         proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", docker_rc=1)
         self.assertEqual(proc.returncode, 3)
         self.assertEqual(json.loads(proc.stdout), {"status": "failed", "code": "store_unavailable"})
+
+    def test_sql_error_stops_psql_and_exits_3(self):
+        proc, _ = self.run_reader(
+            "--days", "7", "--until", "2026-12-22T00:00:00Z",
+            rows="landings|274\ndone\n",
+            sql_error=True,
+        )
+        self.assertEqual(proc.returncode, 3, proc.stdout)
+        self.assertEqual(json.loads(proc.stdout), {"status": "failed", "code": "store_unavailable"})
+
+    def test_truncated_store_output_without_done_exits_3(self):
+        proc, _ = self.run_reader(
+            "--days", "7", "--until", "2026-12-22T00:00:00Z",
+            rows="landings|274\n",
+        )
+        self.assertEqual(proc.returncode, 3, proc.stdout)
+        self.assertEqual(json.loads(proc.stdout), {"status": "failed", "code": "store_unavailable"})
+
+    def test_git_failure_returns_null_net_source_lines(self):
+        proc, _ = self.run_reader(
+            "--days", "7", "--until", "2026-12-22T00:00:00Z",
+            rows="landings|0\ndone\n",
+            git_rc=1,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIsNone(json.loads(proc.stdout)["net_source_lines"])
 
     def test_bad_arguments_exit_2(self):
         for bad in (
