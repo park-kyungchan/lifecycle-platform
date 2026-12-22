@@ -220,6 +220,7 @@ class OntologyTry(unittest.TestCase):
         self.assertIn("| function | sql_a | same | 4 rows, 10 ms | 4 rows, 10 ms |", out)  # the two newest keys
         self.assertIn("| sql view | 1 others | same | 3 rows in all | 3 rows in all |", out)
         self.assertIn("| action | 1 submissions of 1 types | same | 1 valid |  |", out)
+        self.assertNotIn("on both sides", out)
         self.assertIn("| action | drop_unit | not tried: no submission in the log |", out)
         self.assertIn("| action | gone_action | not tried: not in the installed schema |", out)
         self.assertIn("| function | cost | not tried: a program, not SQL |", out)
@@ -323,11 +324,15 @@ class OntologyTry(unittest.TestCase):
 
     def test_nothing_to_compare_is_not_the_same(self):
         nothing = {"answer": None, "elapsed_ms": 5}
-        _, out, _ = self.both(fn__sql_a=rows(), fn__sql_b=nothing, render__units={"markdown": "", "rows": 0}, views={"object_unit": view(count=0)})
-        for name in ("function | sql_a", "function | sql_b", "view | units", "sql view | object_unit"):
+        _, out, _ = self.both(fn__sql_a=rows(), fn__sql_b=nothing, render__units={"markdown": "", "rows": 0},
+                              views={"object_unit": view(count=0), "link_unit_wave": view(count=0)})
+        for name in ("function | sql_a", "function | sql_b", "view | units", "sql view | link_unit_wave object_unit"):
             self.assertIn("| %s | no rows on both sides |" % name, out)
         self.assertNotIn("| sql view | 0 others", out)
-        _, out, _ = self.both(fn__sql_a=refused("not_granted"), fn__sql_b=[rows("open"), refused("invalid_parameter")])
+        _, out, _ = self.both(fn__sql_a=refused("not_granted"), fn__sql_b=[rows("open"), refused("invalid_parameter")],
+                              action__validate=refused("revision_conflict"))  # the object it would create is there already
+        self.assertIn("| action | 1 submissions of 1 types | refused on both sides | 1 revision_conflict |", out)
+        self.assertNotIn("types | same", out)
         self.assertIn("| function | sql_a | refused on both sides | not_granted; 0 rows", out)
         self.assertIn("| function | sql_b | 1 of 2 calls refused on both sides | invalid_parameter; 1 rows", out)
         self.assertRegex(out.splitlines()[-1], r"differences 0; errors 0$")

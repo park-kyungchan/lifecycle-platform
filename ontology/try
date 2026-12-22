@@ -55,7 +55,7 @@ LIMIT_SECONDS = 285  # no submission is validated after it, and the base side st
 # The codes with which the store refuses a call for what it asks: that is an answer. Every other code is a failure (a
 # broken function, a bound, a busy store), so a code that is missing here shows as an error and never as the same.
 REFUSALS = frozenset("""action_edits_source_owned action_forbidden criterion_not_evaluable derive_forbidden invalid_argument
-    invalid_parameter invalid_request not_granted reference_argument_unrepresentable role_not_admitted
+    invalid_parameter invalid_request not_granted reference_argument_unrepresentable revision_conflict role_not_admitted
     rule_reference_unavailable rule_value_stale rule_value_unavailable schema_violation scope_conflict submission_criteria
     unavailable undeclared_property unknown_action unknown_type value_out_of_range wrong_value_type""".split())
 ANSWERS = {"fn": "answer", "render": "markdown", "action": "result", "schema": "status"}  # the member each answer has
@@ -444,7 +444,7 @@ def compare(base_schema, candidate_schema, base, candidate, samples, gone=frozen
             result, differs, error = compare_calls(old, new)
             add(what, name, result, shown(old), shown(new), differs, error)
 
-    alike = []
+    alike, empty = [], []
     for name in sorted(set(base[2]) | set(candidate[2])):
         old, new = base[2].get(name), candidate[2].get(name)
         if old is None or new is None:
@@ -457,15 +457,18 @@ def compare(base_schema, candidate_schema, base, candidate, samples, gone=frozen
         found = [text for text, differs in (
             ("columns " + signed(before.keys(), after.keys()), before.keys() != after.keys()), ("other type in " + " ".join(types), types),
             ("other rows", count != new_count), ("other values in " + " ".join(values), values and count == new_count)) if differs]
-        if not found and count:
+        if found:
+            add("sql view", name, "; ".join(found), "%d rows" % count, "%d rows" % new_count)
+        elif count:
             alike.append(count)
         else:
-            add("sql view", name, "; ".join(found) or "no rows on both sides", "%d rows" % count, "%d rows" % new_count, bool(found))
+            empty.append(name)
+    add_names("sql view", empty, "no rows on both sides")
     if alike:
         add("sql view", "%d others" % len(alike), "same", *["%d rows in all" % sum(alike)] * 2, differs=False)
 
     installed, declared = base_schema["action_types"], candidate_schema["action_types"]
-    alike, unchanged, redefined = collections.Counter(), set(), set()
+    alike, redefined = collections.defaultdict(list), set()
     for (action, *_), old, new in sorted(zip(samples, base[1], candidate[1]), key=lambda one: one[0][0]):
         (before, criteria, edits), (after, new_criteria, new_edits) = verdict(old), verdict(new)
         if new["error"]:
@@ -475,15 +478,16 @@ def compare(base_schema, candidate_schema, base, candidate, samples, gone=frozen
             add("action", action, "another verdict", before, after)
         elif criteria != new_criteria or edits != new_edits:
             add("action", action, "other criteria" if criteria != new_criteria else "other edits", before, after)
+        elif criteria is None:  # the validation ended with a code before it came to the criteria
+            alike["refused on both sides"].append((action, old["code"]))
         elif installed[action] != declared.get(action):
             redefined.add(action)
         else:
-            unchanged.add(action)
-            # Of a submission that criteria refuse the number is enough; a code that ended the validation is named.
-            alike["refused by criteria" if criteria is not None and before != "valid" else before] += 1
-    if alike:
-        add("action", "%d submissions of %d types" % (sum(alike.values()), len(unchanged)), "same",
-            ", ".join("%d %s" % (n, text) for text, n in sorted(alike.items(), key=lambda one: (-one[1], one[0]))), differs=False)
+            alike["same"].append((action, "valid" if before == "valid" else "refused by criteria"))
+    for result, found in sorted(alike.items(), reverse=True):
+        counts = collections.Counter(text for _, text in found).most_common()
+        add("action", "%d submissions of %d types" % (len(found), len({action for action, _ in found})), result,
+            ", ".join("%d %s" % (n, text) for text, n in counts), differs=False)
     add_names("action", sorted(redefined), "its definition differs; same verdict, criteria and edited objects, written values are not compared")
     left_out = collections.Counter("%s %s" % (action, printable(outcome)) for action, outcome, *_ in samples[len(candidate[1]):])
     if left_out:
