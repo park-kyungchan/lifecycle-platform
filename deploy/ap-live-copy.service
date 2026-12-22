@@ -1,0 +1,26 @@
+[Unit]
+Description=Nightly encrypted copy of live work and unpushed commits
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-live-copy
+Slice=agents.slice
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=15%
+TimeoutStartSec=1800
+UMask=0077
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full

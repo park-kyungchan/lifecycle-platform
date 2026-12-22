@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly encrypted copy of live work at 03:50 UTC
+
+[Timer]
+OnCalendar=*-*-* 03:50:00 UTC
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

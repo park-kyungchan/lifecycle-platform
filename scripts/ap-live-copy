@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Make one nightly encrypted copy of live work and unpushed Git commits.
+
+Reads recipient and remote from AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json), packs filtered
+task directories and bundles of unpushed commits, encrypts with gpg, uploads to its own remote folder,
+verifies size and MD5, and keeps the newest seven copies. Exits 0 ok/busy, 2 config error, 3 copy error.
+"""
+import argparse, datetime, fcntl, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile
+from pathlib import Path
+
+REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*$")
+FOLDER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+COPY_RE = re.compile(r"^live-copy-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.tar\.gz\.gpg$")
+EXCLUDED_DIRS = frozenset({"wt", "target", "node_modules", "private", ".ssh", ".gnupg"})
+CRED_EXTS = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks", ".cred", ".credentials", ".secret", ".secrets", ".token", ".env")
+CRED_NAMES = frozenset({".env", ".netrc", ".npmrc", ".pypirc", "rclone.conf", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "auth.json", "token.json", "tokens.json"})
+CRED_RE = re.compile(r"(^|[._-])(credentials?|secrets?|service[-_]account)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)$")
+
+def fail(code: str, rc: int) -> None: print(f"live-copy: {code}", file=sys.stderr); sys.exit(rc)
+
+def run_quiet(cmd: list[str], capture: bool = False) -> tuple[int, str]:
+    """Run a child process without leaking standard input or standard error."""
+    try: r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=capture); return r.returncode, (r.stdout if capture else "")
+    except OSError: return 127, ""
+
+def excluded(name: str, is_dir: bool) -> bool:
+    """Return True when a directory or file name must be excluded from the live copy."""
+    low = name.lower()
+    return low.startswith(("edu-", "phone-")) or low == "private" or (low in EXCLUDED_DIRS if is_dir else (low.startswith(".env.") or low in CRED_NAMES or low.endswith(CRED_EXTS) or bool(CRED_RE.search(low))))
+
+def digest(path: Path, algo: str) -> str:
+    with path.open("rb") as fh: return hashlib.file_digest(fh, algo).hexdigest()
+
+def load_config(path: str, folder: str, keep: int) -> tuple[str, str]:
+    """Validate backup settings, folder name and keep count; return (recipient, remote_folder)."""
+    if not path or not FOLDER_RE.fullmatch(folder) or ".." in folder or not (1 <= keep <= 60): fail("config_invalid", 2)
+    try: data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError: fail("config_missing", 2)
+    except (OSError, ValueError): fail("config_invalid", 2)
+    remote, recipient = (data.get("remote"), data.get("recipient")) if isinstance(data, dict) else (None, None)
+    if not (isinstance(remote, str) and REMOTE_RE.fullmatch(remote) and ".." not in remote and isinstance(recipient, str) and recipient.startswith("/") and not re.search(r"[\x00-\x1f]", recipient)):
+        fail("config_invalid", 2)
+    if not (os.path.isfile(recipient) and os.path.getsize(recipient) > 0): fail("recipient_missing", 2)
+    return recipient, f"{remote.split(':', 1)[0]}:{folder}"
+
+def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path) -> str:
+    """Archive filtered task directories and bundles of unpushed commits; return plain SHA-256."""
+    with tarfile.open(tar_path, "w:gz") as tar:
+        if work_dir.is_dir():
+            for root, dirs, files in os.walk(work_dir, topdown=True, followlinks=False):
+                dirs[:] = sorted(d for d in dirs if not excluded(d, True) and not os.path.islink(os.path.join(root, d)))
+                for name in sorted(files):
+                    full = os.path.join(root, name)
+                    if not excluded(name, False) and not os.path.islink(full) and os.path.isfile(full):
+                        tar.add(full, arcname=f"work/{os.path.relpath(full, work_dir)}", recursive=False)
+        for entry in sorted(os.scandir(repos_dir), key=lambda e: e.name) if repos_dir.is_dir() else ():
+            if entry.is_symlink() or not entry.is_dir() or excluded(entry.name, True) or not (Path(entry.path) / ".git").exists(): continue
+            refs = ["--branches"]
+            if run_quiet(["git", "-C", entry.path, "symbolic-ref", "-q", "HEAD"])[0] != 0 and run_quiet(["git", "-C", entry.path, "rev-parse", "--verify", "-q", "HEAD"])[0] == 0:
+                refs.append("HEAD")
+            rc, rev = run_quiet(["git", "-C", entry.path, "rev-list", *refs, "--not", "--remotes"], capture=True)
+            if rc != 0: fail("bundle_failed", 3)
+            if rev.strip():
+                bundle = tmp / f"{entry.name}.bundle"
+                if run_quiet(["git", "-C", entry.path, "bundle", "create", str(bundle), *refs, "--not", "--remotes"])[0] != 0: fail("bundle_failed", 3)
+                tar.add(bundle, arcname=f"bundles/{entry.name}.bundle", recursive=False)
+    return digest(tar_path, "sha256")
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Nightly encrypted copy of live work and unpushed commits.")
+    for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--folder", "vps-live-copy-enc")):
+        ap.add_argument(flag, default=default)
+    ap.add_argument("--keep", type=int, default=7)
+    args = ap.parse_args()
+    recipient, target = load_config(args.config, args.folder, args.keep)
+    state = Path(args.state); state.mkdir(parents=True, mode=0o700, exist_ok=True)
+    with (state / "lock").open("w") as lock_fh:
+        try: fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError: print("live-copy: busy"); return
+        for stale in state.glob(".work.*"): shutil.rmtree(stale, ignore_errors=True)
+        tmp = Path(tempfile.mkdtemp(prefix=".work.", dir=state)); gnupg = tmp / "gnupg"
+        try:
+            gnupg.mkdir(mode=0o700); tar_path, enc_path = tmp / "live-copy.tar.gz", tmp / "live-copy.tar.gz.gpg"
+            plain_sha = build_archive(Path(args.work), Path(args.repos), tar_path, tmp)
+            rc, _ = run_quiet(["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--quiet", "--encrypt", "--recipient-file", recipient, "--output", str(enc_path), "--", str(tar_path)])
+            head = enc_path.open("rb").read(2) if enc_path.is_file() else b""
+            if rc != 0 or not enc_path.is_file() or enc_path.stat().st_size == 0 or head == b"\x1f\x8b": fail("encrypt_failed", 3)
+            name = f"live-copy-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{plain_sha[:12]}.tar.gz.gpg"
+            enc_size, enc_md5 = str(enc_path.stat().st_size), digest(enc_path, "md5")
+            if run_quiet(["rclone", "copyto", str(enc_path), f"{target}/{name}"])[0] != 0: fail("remote_copy_failed", 3)
+            rc, ls_out = run_quiet(["rclone", "lsf", "--format", "hsp", "--hash", "MD5", target], capture=True)
+            if rc != 0: fail("remote_list_failed", 3)
+            rows = [line.split(";", 2) for line in ls_out.splitlines() if line.count(";") >= 2]
+            matches = [(s.strip(), h.strip().lower()) for h, s, p in rows if p == name]
+            if not matches or any(s != enc_size or len(h) != 32 or h != enc_md5 for s, h in matches): fail("remote_verify_failed", 3)
+            listed = sorted(p for _, _, p in rows if COPY_RE.fullmatch(p))
+            stay = set(([n for n in listed if n != name] + [name])[-args.keep:]) | {name}
+            for old in listed:
+                if old not in stay and run_quiet(["rclone", "deletefile", f"{target}/{old}"])[0] != 0: fail("remote_prune_failed", 3)
+            print(f"live-copy: ok {name}")
+        finally:
+            run_quiet(["gpgconf", "--homedir", str(gnupg), "--kill", "gpg-agent"]); shutil.rmtree(tmp, ignore_errors=True)
+
+if __name__ == "__main__":
+    main()
