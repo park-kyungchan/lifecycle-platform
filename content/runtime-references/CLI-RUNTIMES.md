@@ -26,7 +26,7 @@ All of them load `/root/.agents/AGENTS.md` and the skills in `/root/.agents/skil
 
 A worktree separates files. It does not separate databases, ports, accounts, global configuration or shared build directories, so name one owner for each of those. When two pieces of work need the same file, agree on one integrator.
 
-A hand-off holds five things: the goal; the repository, branch, base and the files that may change; what may be done and what may not; the checks that decide, which the worker may not weaken; and what is true now, what comes next and who puts the parts together. Write it down instead of passing on a conversation. A reviewer gets the raw evidence and no expected verdict.
+A hand-off holds five things: the goal; the repository, branch, base and the files that may change; what may be done and what may not; the checks that decide, which the worker may not weaken; and what is true now, what comes next and who puts the parts together. Write it into a file instead of passing on a conversation, name a second file for the result, and wait for that file, not for the state of a pane. A reviewer gets the raw evidence and no expected verdict.
 
 When you take work, check the directory, the branch, the head and `git status` first. Keep and report changes that somebody else made. If you need a file outside your part, stop and say so.
 

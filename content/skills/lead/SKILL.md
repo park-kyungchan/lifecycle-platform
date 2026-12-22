@@ -25,6 +25,18 @@ Wait in one blocking call, such as `ap status --wait <intent>` or `gh pr checks 
 
 The unit pipeline (`ap unit --help`) is there for work that needs a stored page and a record of every stage; [unit-page.md](references/unit-page.md) lists the fields of a page.
 
+## Who does the work, and how fast
+
+Every turn of a long session costs its whole context again, so your own attention is the scarcest thing here. Keep the intent, the design, the decisions, the joining of the parts and the last judgement for yourself, and give the rest away. Waiting, hosted checks, the merge train and delivery need no model at all: chain them in one background command and wake up when it ends.
+
+Read `ap status --quota --text` at the start, before each wave of work, and when the user speaks about usage. For each account compare the share that is used with the share of the window that has passed. When use runs ahead of time, move work to another admitted family and make your own turns fewer and larger. When it lags behind a reset that is near, use it. Quota decides who does a piece of work and when, never whether it is done or how good it must be.
+
+Choose by the work, not by habit. `routing.order` in the policy file lists the admitted models from light to strong, and the pickers of `agy-print` and `claude-print` apply the policy. A light model takes work with a clear goal and a test that decides. A strong one takes work that needs judgement across many files, such as the repair of review findings, a deletion with many callers, or a design. Give a lighter model a smaller part, a sharper test and the exact sources, not more rules. When a result fails twice for the same reason, give the work to a stronger model.
+
+The family that writes decides the family that reviews, for a repair as well. Keep enough of the scarcer family for the reviews; a review of only what changed since the last reviewed head costs little.
+
+A large fan-out of subagents or workflows on one subscription is for a session in which the user allowed it, or when the quota clearly has room. An allowance such as "use as much as you like this time" ends with that session: record it with its end, and do not write it into a skill, the policy file or a default.
+
 ## Designs that need a review
 
 Work that is hard to undo or that sets rules for others gets a reviewed design: a store schema, the engine, security, the policy file, delivery, a deletion, a change of the whole host, or an effect outside it. Everything else needs none. Write one design, have it attacked once by another model family, and revise it once. Objections that remain become acceptance tests of the build, not another round of review.
