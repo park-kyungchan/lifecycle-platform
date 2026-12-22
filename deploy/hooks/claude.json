@@ -27,7 +27,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "/usr/local/bin/ap status --brief",
+          "command": "/usr/local/bin/ap status --brief 2>&1 || true",
           "timeout": 15
         }
       ]

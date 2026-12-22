@@ -167,7 +167,7 @@ SESSION_START_MANAGED_RE = re.compile(
     r"/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh'"
     r'|"/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh"'
     r"|/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh)"
-    r"|(?:/usr/local/bin/)?ap\s+status\s+--brief"
+    r"|(?:/usr/local/bin/)?ap\s+status\s+--brief(?:\s+2>&1\s*\|\|\s*true)?"
     r")\s*$"
 )
 

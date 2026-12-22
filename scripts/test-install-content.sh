@@ -449,9 +449,35 @@ PATH="$t/fakebin:$PATH" AP_CONTENT_DST=$t/dstfail AP_CONTENT_BACKUP_DIR=$t/bkfai
   && ok "W11 failure after swap/during symlink sync restores previous state cleanly" \
   || bad "W11 mid-sync failure rc=$rc err=$(cat "$t/err") x=$(readlink "$t/csk-fail/x" 2>/dev/null)"
 
-# W11-6: Event-scoped SessionStart merge replaces the retired fk-compact-hook.sh with ap status --brief,
-#        preserves herdr and foreign hooks, keeps exact AP_REQ_RE delimiters, does NOT capture 'agent-platform request',
-#        deduplicates managed entries, and actively removes obsolete events.
+# W11-6: Event-scoped SessionStart merge replaces the retired fk-compact-hook.sh and bare ap status --brief
+#        with the failure-forwarding ap status --brief hook, preserves herdr and foreign hooks, keeps exact
+#        AP_REQ_RE delimiters, does NOT capture 'agent-platform request', deduplicates managed entries,
+#        and actively removes obsolete events.
+mkdir -p "$t/fake-ap-dir"
+cat > "$t/fake-ap-dir/ap" <<'SH'
+#!/bin/sh
+if [ "${FAKE_AP_MODE:-fail}" = ok ]; then
+  printf 'first rules:\n00.01 r1: keep\n'
+  exit 0
+fi
+printf '{"error":{"code":"store_answer_unreadable","field":"fn","detail":"The store does not answer, so holds are unknown. Do reversible work in Git only, keep the owner'\''s words in the task directory, and do not merge, deliver or delete."}}\n' >&2
+exit 2
+SH
+chmod +x "$t/fake-ap-dir/ap"
+ss_cmd=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["SessionStart"][0]["hooks"][0]["command"])' "$repo_src/deploy/hooks/claude.json")
+ss_cmd_test="${ss_cmd//\/usr\/local\/bin\/ap/$t/fake-ap-dir/ap}"
+FAKE_AP_MODE=fail sh -c "$ss_cmd_test" > "$t/ss-fail-out" 2> "$t/ss-fail-err"; rc_ss_fail=$?
+FAKE_AP_MODE=ok sh -c "$ss_cmd_test" > "$t/ss-ok-out" 2> "$t/ss-ok-err"; rc_ss_ok=$?
+{ [ "$rc_ss_fail" -eq 0 ] \
+  && grep -Fq 'store_answer_unreadable' "$t/ss-fail-out" \
+  && grep -Fq 'holds are unknown' "$t/ss-fail-out" \
+  && [ ! -s "$t/ss-fail-err" ] \
+  && [ "$rc_ss_ok" -eq 0 ] \
+  && grep -Fq '00.01 r1: keep' "$t/ss-ok-out" \
+  && [ ! -s "$t/ss-ok-err" ]; } \
+  && ok "SessionStart hook command forwards store failure to stdout with exit 0 and passes normal brief" \
+  || bad "SessionStart hook command rc_fail=$rc_ss_fail rc_ok=$rc_ss_ok fail_out=$(cat "$t/ss-fail-out") fail_err=$(cat "$t/ss-fail-err")"
+
 rm -rf "$t/dstss" "$t/bkss" "$t/hss"
 mkdir -p "$t/hss"
 cat > "$t/hss/settings.json" <<'JSON'
@@ -466,7 +492,10 @@ cat > "$t/hss/settings.json" <<'JSON'
           {"type": "command", "command": "/another/location/fk-compact-hook.sh"},
           {"type": "command", "command": "echo fk-compact-hook.sh"},
           {"type": "command", "command": "/another/location/ap status --brief"},
+          {"type": "command", "command": "/another/location/ap status --brief 2>&1 || true"},
           {"type": "command", "command": "/usr/local/bin/ap status --brief custom-intent"},
+          {"type": "command", "command": "/usr/local/bin/ap status --brief custom-intent 2>&1 || true"},
+          {"type": "command", "command": "/usr/local/bin/ap status --brief"},
           {"type": "command", "command": "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"},
           {"type": "command", "command": "bash '/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh'"}
         ]
@@ -489,13 +518,17 @@ h = json.load(open(sys.argv[1]))["hooks"]
 ss = h["SessionStart"]
 cmds = [x["command"] for g in ss for x in g["hooks"]]
 old_canon = "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"
-new_canon = "/usr/local/bin/ap status --brief"
+old_bare = "/usr/local/bin/ap status --brief"
+new_canon = "/usr/local/bin/ap status --brief 2>&1 || true"
 assert "bash \x27/root/.claude/hooks/herdr-agent-state.sh\x27 session" in cmds, cmds
 assert "/another/location/fk-compact-hook.sh" in cmds, cmds
 assert "echo fk-compact-hook.sh" in cmds, cmds
 assert "/another/location/ap status --brief" in cmds, cmds
+assert "/another/location/ap status --brief 2>&1 || true" in cmds, cmds
 assert "/usr/local/bin/ap status --brief custom-intent" in cmds, cmds
+assert "/usr/local/bin/ap status --brief custom-intent 2>&1 || true" in cmds, cmds
 assert old_canon not in cmds, cmds
+assert old_bare not in cmds, cmds
 assert not any("bash \x27" + old_canon in c for c in cmds), cmds
 assert cmds.count(new_canon) == 1, cmds
 managed = [g for g in ss if any(x["command"] == new_canon for x in g["hooks"])]
@@ -507,7 +540,7 @@ assert "/usr/local/bin/ap request || exit 1" in ups_cmds, ups_cmds
 print("OK")
 ' "$t/hss/settings.json" 2>&1)
 { [ "$rc" -eq 0 ] && [ "$ss_verify" = "OK" ]; } \
-  && ok "W11 event-scoped merge replaces old hook with ap status --brief and preserves foreign hooks" \
+  && ok "W11 event-scoped merge replaces old hooks with ap status --brief 2>&1 || true and preserves foreign hooks" \
   || bad "W11 event-scoped merge rc=$rc verify=$ss_verify err=$(cat "$t/err")"
 
 # Idempotent second install reports hooks=same.
@@ -526,12 +559,14 @@ obs_ok=$(python3 -c '
 import json, sys
 h = json.load(open(sys.argv[1]))["hooks"]
 cmds = [x["command"] for g in h["SessionStart"] for x in g["hooks"]]
-new_canon = "/usr/local/bin/ap status --brief"
+new_canon = "/usr/local/bin/ap status --brief 2>&1 || true"
 assert new_canon not in cmds, cmds
 assert "bash \x27/root/.claude/hooks/herdr-agent-state.sh\x27 session" in cmds, cmds
 assert "/another/location/fk-compact-hook.sh" in cmds, cmds
 assert "/another/location/ap status --brief" in cmds, cmds
+assert "/another/location/ap status --brief 2>&1 || true" in cmds, cmds
 assert "/usr/local/bin/ap status --brief custom-intent" in cmds, cmds
+assert "/usr/local/bin/ap status --brief custom-intent 2>&1 || true" in cmds, cmds
 print("OK")
 ' "$t/hss/settings.json" 2>&1)
 AP_CONTENT_DST=$t/dstss AP_CONTENT_BACKUP_DIR=$t/bkss AP_CLAUDE_SETTINGS_FILES="$t/hss/settings.json" inst check; rc_ck=$?
@@ -586,7 +621,7 @@ if git -C "$repo_src" cat-file -e f01af09e:scripts/install-content.sh 2>/dev/nul
   [ "$rc_leg" -eq 0 ] || bad "W11 Path B legacy install rc=$rc_leg $(cat "$t/err")"
   # Confirm legacy installer actually deleted external dangling symlink on Claude/Gemini AND left SessionStart hook!
   [ ! -L "$t/clk-pb/user-dangling" ] && [ ! -L "$t/gsk-pb/user-dangling" ] || bad "W11 Path B legacy installer did not delete dangling link"
-  grep -q '/usr/local/bin/ap status --brief' "$t/hpb/settings.json" || bad "W11 Path B legacy installer unexpectedly removed SessionStart hook"
+  grep -Fq '/usr/local/bin/ap status --brief 2>&1 || true' "$t/hpb/settings.json" || bad "W11 Path B legacy installer unexpectedly removed SessionStart hook"
 else
   ln -sfn "$t/dstpb/skills/x" "$t/csk-pb/x"
   rm -f "$t/csk-pb/user-dangling" "$t/gsk-pb/user-dangling" "$t/clk-pb/user-dangling"
