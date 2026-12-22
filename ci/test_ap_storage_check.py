@@ -172,6 +172,9 @@ class FakePgUnixServer:
 
 
 def run_check(extra_args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess:
+    # A fake free size, so that the result does not depend on the disk of the host that runs the test.
+    if "--root-free-bytes" not in extra_args:
+        extra_args = [*extra_args, "--root-free-bytes", str(40 * 1024**3)]
     return subprocess.run(
         [sys.executable, "-I", "-B", str(CHECK_BIN), *extra_args],
         capture_output=True,

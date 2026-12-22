@@ -345,6 +345,30 @@ class FkSweepTest(unittest.TestCase):
         self.assertGreater(sum(out["omitted"].values()), 0)
         self.assertIn("concurrent_write_set_overlaps", {a["code"] for a in out["alerts"]})
 
+    def test_a_long_report_keeps_every_probe_error_disabled_rule_and_alert_detail(self):
+        pg = healthy_pg_payload()
+        pg["active_units"] = [
+            {"key": f"u-{i:02d}", "intent": f"i-{i}", "repository": "park-kyungchan/lifecycle-platform",
+             "state": "running", "write_set": [f"shared/file-{j}.py" for j in range(8)], "depends_on": []}
+            for i in range(30)
+        ]
+        names = [f"rule-{i:02d}" for i in range(60)]
+        orch = {"rules_count": 60, "sessions_count": 1, "inbox_depth": 0,
+                "rules": [{"name": name, "enabled": False} for name in names]}
+        fake_run, _ = make_runner({
+            "docker exec --user": (0, json.dumps(pg), ""),
+            "ap orchestrate status": (0, json.dumps(orch), ""),
+            "ont fn sql_units_owing_use": (1, "", "down"),
+            "ont fn sql_write_set_overlap": (1, "", "down"),
+        })
+        rc, out = self._run_main(fake_run, ["--strict"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(out["probe_errors"]), 2)
+        self.assertEqual(out["orch"]["disabled_rules"], names)
+        alerts = {a["code"]: a["detail"] for a in out["alerts"]}
+        for code in ("probe_failed", "orchestrate_rules_disabled", "concurrent_write_set_overlaps"):
+            self.assertTrue(alerts[code], code)
+
     def test_rule_name_with_colon_slash_hash_and_length_over_64_accepted(self):
         long_name = "rule:valid-" + ("x" * 80)
         orch_payload = {

@@ -484,22 +484,32 @@ def run_probes(errors):
     return answers
 
 
+def shortened(value, keep=3):
+    """A copy of an alert detail whose lists keep their first entries and say how many more there are."""
+    if isinstance(value, dict):
+        return {key: shortened(child, keep) for key, child in value.items()}
+    if isinstance(value, list):
+        kept = [shortened(child, keep) for child in value[:keep]]
+        return kept + [f"and {len(value) - keep} more"] if len(value) > keep else kept
+    return value
+
+
 def build_alerts(facts):
     alerts = []
     for severity, code, condition, detail in facts:
         if condition:
-            alerts.append({"severity": severity, "code": code, "detail": detail})
+            alerts.append({"severity": severity, "code": code, "detail": shortened(detail)})
     return alerts
 
 
 def trimmable_lists(value, path=""):
-    """Every list in the report that may be shortened. The alerts, probe errors and disabled rules stay whole."""
+    """Every list in the report that may be shortened. The alerts, probe errors and disabled rules are never shortened."""
     if isinstance(value, dict):
         for key, child in value.items():
-            if key != "disabled_rules":
+            if key not in ("alerts", "probe_errors", "disabled_rules"):
                 yield from trimmable_lists(child, f"{path}.{key}" if path else key)
     elif isinstance(value, list):
-        if value and path not in ("alerts", "probe_errors"):
+        if value:
             yield path, value
         for child in value:
             yield from trimmable_lists(child, path)
@@ -622,8 +632,9 @@ def main(argv=None):
         "quota_window_alert": quota_alerts,
         "quota_pools": pg.get("quota_pools", []),
     }
+    exit_code = int(args.strict and bool(errors))
     print(render(report))
-    return int(args.strict and bool(errors))
+    return exit_code
 
 
 if __name__ == "__main__":

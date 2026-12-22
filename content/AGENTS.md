@@ -25,7 +25,7 @@ If a request skips a stage with no record, name it in one line, ask its question
 
 - `ap status --brief` in task dir first: next step, stops, waits, owed uses, holds (`--term <word>`).
 - `ap orchestrate status`: orchestrator state, Automate rules, signals.
-- `ap status --sql-brief`: the same facts across the whole host.
+- `ap status --sql-brief`: routing, write-set overlaps, next units and service health for the host (at most 6 intents; all open work: `ap status --text`).
 - `ont` & `ap request`: store reads/actions (`ont render`) and user intake (`specs/ap/request.md`).
 
 ## 4. Evidence
@@ -48,7 +48,7 @@ If a request skips a stage with no record, name it in one line, ask its question
 ## 6. The user's standing limits
 
 - Public repos/outputs: never print/write credentials or commit PII, student text, or private data; local workspace reads follow user authorization.
-- Models: `/etc/agent-platform/policy.json` only; Claude/Codex review-only.
+- Models: `/etc/agent-platform/policy.json` only; authors and reviewers are those it admits, and the reviewer is always of another model family than the author.
 - Languages (`p04-03`): Rust, TypeScript, Python first-class; migrate to Rust only on measured ROI.
 - Long-term memory off until deployed anew: call no memory tool; keyed/stateful facts in store.
 

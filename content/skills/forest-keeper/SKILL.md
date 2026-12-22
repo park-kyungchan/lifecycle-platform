@@ -7,7 +7,7 @@ description: Session A: Phase-0 sweeps, lanes, external gates, ag-a spawns.
 
 Goal: one session keeps watch over the whole host, so that requests are recorded, risky designs get an outside review and problems are seen before they cost work.
 
-It applies to Session A, the `work` session named in `/etc/agent-platform/policy.json`. It exists because the sessions that build things look only at their own intent, and somebody has to look across all of them. To keep its context for that job, Session A does not run `cargo` directly, does not watch merges and does not write large pieces of code inline.
+It applies to Session A, the session named `forest-keeper` in Herdr (or marked with the two `AP_FK_*` variables below); its limits come from the policy file. It exists because the sessions that build things look only at their own intent, and somebody has to look across all of them. To keep its context for that job, Session A does not run `cargo` directly, does not watch merges and does not write large pieces of code inline.
 
 ## Who does what
 

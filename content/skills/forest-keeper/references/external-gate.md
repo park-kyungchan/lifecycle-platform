@@ -23,7 +23,7 @@ An AGY run gets a preamble that forbids tools, and it is never started with an o
 
 ## Rounds
 
-There are at most two external review rounds. The first uses the neon family and the second, which checks the patch, uses helium. A finding without a citation counts as `[Must-Fix]`. Stop on drift, on a quota refusal or when both rounds are used. If a `[Must-Fix]` is still open after the second round, do not start a third: redesign, or put the choice to the user.
+There are at most two external review rounds. The first reviews the design and the second checks the patch. `--runtime auto` chooses the reviewer, always of another family than the author. A finding without a citation counts as `[Must-Fix]`. Stop on drift, on a quota refusal or when both rounds are used. If a `[Must-Fix]` is still open after the second round, do not start a third: redesign, or put the choice to the user.
 
 The first stage must test the answer NO, meaning "do not build this" (`construct=none` for an Ontology construct). The second stage marks a biased framing, or a missing NO answer, as `[Must-Fix]`.
 

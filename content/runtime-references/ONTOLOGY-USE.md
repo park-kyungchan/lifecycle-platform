@@ -2,7 +2,7 @@
 
 Goal: read and change the shared state of the host through the store's own commands. It applies whenever you need to know what is planned, running, held or broken. It matters because a parser of your own drifts from the schema and can report a wrong state as healthy.
 
-The `work` and `corpus` data are in PostgreSQL 17. The directory `/var/lib/ontology-platform/ont/v2/` holds the backend and role records and the backups; reach it only through `ont`. Academy memory (`academy_memory.sqlite` there) is currently stranded behind the PostgreSQL `backend.json` until routing for more than one domain exists (finding `academy-memory-stranded-by-pg-backend-json`). Roles are defined in `deploy/roles.json` (`specs/ap/roles.md`).
+The `work` and `corpus` data are in PostgreSQL 17. The directory `/var/lib/ontology-platform/ont/v2/` holds the backend and role records and archive files; reach it only through `ont`. Roles are defined in `deploy/roles.json` (`specs/ap/roles.md`).
 
 ## 1. Roles
 
@@ -19,11 +19,11 @@ Start with the question you have.
 | Question | Command |
 | --- | --- |
 | What should I do next in this task directory? | `ap status --brief` |
-| What is open across the whole host? | `ap status --sql-brief --text` |
+| What is open across the whole host? | `ap status --text` |
 | What does a word of the life cycle mean? | `ap status --term unit` |
 | What is the full state of one intent or unit? | `ap status <key> --text` |
 | Which intents are open? | `ont render <<< '{"view":"intents_open"}'` |
-| Which holds stop work? | `ont render <<< '{"view":"holds_on_work"}'` |
+| Which holds stop work? | `ap status` (member `holds`) |
 | Which findings are open? | `ont render <<< '{"view":"findings_open"}'` |
 | Which units does an intent have? | `ont render <<< '{"view":"units_of_intent","args":{"intent":"<key>"}}'` |
 | Which merged units still owe a first use? | `ont fn sql_units_owing_use <<< '{}'` |
@@ -41,7 +41,7 @@ The views and functions the schema installs are these:
 - Views with args: `requests_by_topic` (`topic`), `criteria_of_intent` (`intent`), `units_of_intent` (`intent`), `waves_of_intent` (`intent`), `reviews_of_unit` (`unit`), `runs_of_unit` (`unit`), `wave_handover` (`selector`).
 - Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_wave_brief`, `sql_wave_result`, `sql_open_questions`, `sql_wave_exceptions`, `sql_next_units`, `sql_handover_bytes`, `sql_list_size`, `sql_list_widest`, `sql_wave_cap_room`, `sql_wave_key`, `sql_wave_paths_overlap`, `sql_write_set_overlap`, `sql_design_depth`, `sql_design_depth_level`, `sql_design_forest`, `sql_design_amendments`, `sql_design_ledger`, `sql_first_units_valid`, `sql_pass_outcome_of`, `sql_service_health`, `sql_forest_brief`, `sql_orchestrator_queue`, `sql_active_suppressions`, `sql_archives_pending_prune`, `sql_pace`, `sql_pool_daily_share`, `sql_ontology_governance_metrics`, `sql_decisions_due`, `sql_policy_scope_valid`, `sql_policy_expiry_valid`, `sql_policy_word_target`, `sql_policy_burnin_ready`, `sql_auto_prune_gate_ok`, `sql_attestation_fresh_for_class`, `sql_legacy_flag_ok`.
 
-In answers, `search` and `around` give `result.objects[].head.fields.<property>.value`, `get` gives `observations[]`, and `render` gives `markdown`, `rows` and `truncated`. Check `basis.qualified` before you trust a filtered answer, and follow `continuation` until it is null.
+In answers, `search` and `around` give `result.objects[].head.fields.<property>.value`, `get` gives `observations[]`, and `render` gives `markdown`, `rows` and `truncated`. Check `basis.qualified` before you trust a filtered answer, and follow `continuation` until it is null. A function with parameters takes them on standard input, for example to ask whether more work may start on a quota pool: `ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'`.
 
 ## 3. Ids
 
@@ -72,4 +72,4 @@ Read `code`, `field`, `rule` and `hint`, fix the cause, and never retry the same
 - `invalid_parameter` or `submission_criteria`: fix the field or meet the criterion. `revision_conflict`: read again. `wrong_value_type`: pass a full Id.
 - `result_too_large`: narrow the filter. `projection_stale`: repair the schema. `store_busy`: wait, then retry.
 
-Reconnect the `ont` MCP server after the engine is installed (`BUILD-AND-DELIVERY.md` section 5). Only the Lead restores from `backup/`. Archival uses `ap-archive`, `ap-store-archive` and `ap-storage-check`.
+Reconnect the `ont` MCP server after the engine is installed (`BUILD-AND-DELIVERY.md` section 5). Only the Lead restores a backup (`deploy/README.md`, "The store's backup"). Archival uses `ap-archive`, `ap-store-archive` and `ap-storage-check`.
