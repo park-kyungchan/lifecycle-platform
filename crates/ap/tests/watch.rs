@@ -10579,3 +10579,201 @@ fn records_deduplicates_identical_pg_dump_failure_signals_across_services() {
     assert_eq!(v["detectors"]["records"]["signals"], 1, "{v}");
     assert_eq!(v["failed"], json!([]), "{v}");
 }
+
+// spec: specs/ap/watch.md#R10
+// spec: specs/ap/watch.md#R13
+#[test]
+fn ok_pass_clears_vanished_member_keeps_unreachable_spoke_and_never_reopens() {
+    let mut f = F::quiet();
+    let t = f.now() - 120;
+
+    // Pass 1: a removable member and two intermittent spokes fail on delivery.
+    let inv1 = "ffff0000000044448888aaaaaaaa0001";
+    let journal1 = [
+        j_start("ap-deliver.service", inv1, t, "v1"),
+        j_pass(
+            "ap-deliver.service",
+            inv1,
+            t + 2,
+            "v2",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "archive_scripts:prune", "member_result": "failed", "reason_code": "write_failed", "detail": ""},
+                {"member": "spoke:cloud", "member_result": "failed", "reason_code": "engine_differs", "detail": ""},
+                {"member": "spoke:pc_stage", "member_result": "failed", "reason_code": "engine_differs", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv1, t + 3, "v3"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal1));
+    let v1 = f.pass();
+    let ak = k("delivery", "pass archive_scripts:prune write_failed");
+    let ck = k("delivery", "pass spoke:cloud engine_differs");
+    let pk = k("delivery", "pass spoke:pc_stage engine_differs");
+    let opened: BTreeSet<String> = v1["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        opened,
+        BTreeSet::from([ak.clone(), ck.clone(), pk.clone()]),
+        "{v1}"
+    );
+    assert_eq!(
+        f.alerts(),
+        json!([{"class": "delivery", "unit": "ap-deliver.service", "code": "write_failed"}])
+    );
+
+    // Pass 2: an ok pass drops archive_scripts:prune while both spokes cannot be reached.
+    // The vanished member's signal clears and closes, the delivery alert ends, and the spokes stay.
+    let inv2 = "ffff0000000044448888aaaaaaaa0002";
+    let journal2 = [
+        j_start("ap-deliver.service", inv2, t + 60, "v4"),
+        j_pass(
+            "ap-deliver.service",
+            inv2,
+            t + 62,
+            "v5",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "spoke:cloud", "member_result": "failed", "reason_code": "cloud_unreachable", "detail": ""},
+                {"member": "spoke:pc_stage", "member_result": "expected_offline", "reason_code": "deferred_offline", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv2, t + 63, "v6"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal2));
+    let v2 = f.pass_close2();
+    assert_eq!(v2["closed"], json!([ak]), "{v2}");
+    assert_eq!(f.finding(&ak)["state"], "closed");
+    assert_eq!(f.finding(&ck)["state"], "open");
+    assert_eq!(f.finding(&pk)["state"], "open");
+    assert_eq!(f.alerts(), json!([]));
+
+    // Next pass with a quiet journal must not reopen the closed finding.
+    f.journalctl_out.insert("ap-deliver.service".into(), ok(""));
+    let v3 = f.pass();
+    assert_eq!(v3["reopened"], json!([]), "{v3}");
+    assert_eq!(f.finding(&ak)["state"], "closed");
+    assert_eq!(f.alerts(), json!([]));
+
+    // Triage-closed case: a member fails, is closed externally, and then vanishes from an ok pass.
+    // Neither that pass nor the next may reopen the finding.
+    let inv3 = "ffff0000000044448888aaaaaaaa0003";
+    let journal3 = [
+        j_start("ap-deliver.service", inv3, t + 120, "v7"),
+        j_pass(
+            "ap-deliver.service",
+            inv3,
+            t + 122,
+            "v8",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "archive_scripts:legacy", "member_result": "failed", "reason_code": "write_failed", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv3, t + 123, "v9"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal3));
+    let lk = k("delivery", "pass archive_scripts:legacy write_failed");
+    assert_eq!(f.pass()["opened"], json!([lk]));
+    f.findings.get_mut(&lk).unwrap()["state"] = json!("closed");
+
+    let inv4 = "ffff0000000044448888aaaaaaaa0004";
+    let journal4 = [
+        j_start("ap-deliver.service", inv4, t + 180, "v10"),
+        j_pass(
+            "ap-deliver.service",
+            inv4,
+            t + 182,
+            "v11",
+            json!([
+                {"member": "deliver", "member_result": "ok", "reason_code": "current", "detail": ""},
+                {"member": "spoke:cloud", "member_result": "ok", "reason_code": "same", "detail": ""},
+                {"member": "spoke:pc_stage", "member_result": "ok", "reason_code": "same", "detail": ""}
+            ]),
+        ),
+        j_finished("ap-deliver.service", inv4, t + 183, "v12"),
+    ]
+    .join("\n");
+    f.journalctl_out
+        .insert("ap-deliver.service".into(), ok(&journal4));
+    let v4 = f.pass();
+    assert_eq!(v4["reopened"], json!([]), "{v4}");
+    assert_eq!(f.finding(&lk)["state"], "closed");
+    assert_eq!(f.alerts(), json!([]));
+    assert!(f.state()["delivery"].get("pass_active").is_none());
+
+    f.journalctl_out.insert("ap-deliver.service".into(), ok(""));
+    let v5 = f.pass();
+    assert_eq!(v5["reopened"], json!([]), "{v5}");
+    assert_eq!(f.finding(&lk)["state"], "closed");
+
+    // Non-delivery service: a busy-skipped run preserves a remembered failure, while an ok pass
+    // without the vanished member clears it and never reopens it.
+    let inv_b1 = "ffff0000000044448888bbbbbbbb0001";
+    f.journalctl_out.insert(
+        "ont-backup.service".into(),
+        ok(&j_pass(
+            "ont-backup.service",
+            inv_b1,
+            t + 200,
+            "vb1",
+            json!([
+                {"member": "backup", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "old_step", "member_result": "failed", "reason_code": "old_err", "detail": ""}
+            ]),
+        )),
+    );
+    let rk = k("records", "pass old_step old_err");
+    assert_eq!(f.pass()["opened"], json!([rk]));
+
+    let inv_b2 = "ffff0000000044448888bbbbbbbb0002";
+    f.journalctl_out.insert(
+        "ont-backup.service".into(),
+        ok(&j_pass(
+            "ont-backup.service",
+            inv_b2,
+            t + 240,
+            "vb2",
+            json!([
+                {"member": "lock", "member_result": "skipped", "reason_code": "busy", "detail": ""},
+                {"member": "backup", "member_result": "skipped", "reason_code": "busy", "detail": ""}
+            ]),
+        )),
+    );
+    let _ = f.pass();
+    let vb2 = f.pass();
+    assert_eq!(vb2["closed"], json!([]), "{vb2}");
+    assert_eq!(f.finding(&rk)["state"], "open");
+
+    let inv_b3 = "ffff0000000044448888bbbbbbbb0003";
+    f.journalctl_out.insert(
+        "ont-backup.service".into(),
+        ok(&j_pass(
+            "ont-backup.service",
+            inv_b3,
+            t + 300,
+            "vb3",
+            json!([
+                {"member": "config", "member_result": "ok", "reason_code": "ok", "detail": ""},
+                {"member": "backup", "member_result": "ok", "reason_code": "ok", "detail": ""}
+            ]),
+        )),
+    );
+    let vb3 = f.pass_close2();
+    assert_eq!(vb3["closed"], json!([rk]), "{vb3}");
+    assert_eq!(f.finding(&rk)["state"], "closed");
+    f.journalctl_out.insert("ont-backup.service".into(), ok(""));
+    let vb4 = f.pass();
+    assert_eq!(vb4["reopened"], json!([]), "{vb4}");
+    assert_eq!(f.finding(&rk)["state"], "closed");
+}

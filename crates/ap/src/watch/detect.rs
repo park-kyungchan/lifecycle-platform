@@ -1647,6 +1647,28 @@ fn update_pass_active(
     if !is_unit_only {
         active.retain(|k, _| !k.starts_with("pass unit "));
     }
+    let (mut has_ok, mut has_failed) = (false, false);
+    for m in members {
+        let Some(name) = m.get("member").and_then(Value::as_str) else {
+            continue;
+        };
+        let res = normalize_member_result(m.get("member_result").and_then(Value::as_str));
+        let reason = clean_token(
+            m.get("reason_code").and_then(Value::as_str).unwrap_or(""),
+            128,
+            "failed",
+        );
+        let spoke_unreachable = service == "ap-deliver.service"
+            && name.starts_with("spoke:")
+            && is_unreachable_reason(&reason);
+        has_ok |= res == "ok";
+        has_failed |= res == "failed" && !spoke_unreachable;
+    }
+    if has_ok && !has_failed {
+        // A clean pass is the source of truth: clear remembered failures of this service except
+        // those of a spoke that could not be reached in this pass.
+        active.retain(|k, _| service == "ap-deliver.service" && k.starts_with("pass spoke:"));
+    }
 }
 
 fn push_seen(seen: &mut Vec<String>, inv_id: &str) {
