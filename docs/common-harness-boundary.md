@@ -100,11 +100,11 @@ inject or retain identically. Tagged models can miss shared
 untagged observations, so platform scope requires actual readback, not just a
 tag name. No retention or refresh operation is performed here. [G3][H1][H2]
 
-Current [Context Governance](../content/runtime-references/CONTEXT-GOVERNANCE.md)
+Current [CLIs, sessions and handing over](../content/runtime-references/CLI-RUNTIMES.md)
 owns isolation/continuity and source authority. Task handoffs include the Strategy
 link and KPI/guardrail fields from [lead](../content/skills/lead/SKILL.md).
 Task topology/worktrees win over generic pane examples; assigned Leads use one tab
-per worker. Use the worker closure of [lead](../content/skills/lead/SKILL.md) (section "Your own limits")
+per worker. Use the worker closure of [lead](../content/skills/lead/SKILL.md)
 for task-local output/effect reconciliation.
 These are references to existing conventions, not new executable mechanisms.
 
@@ -138,7 +138,7 @@ revision, including system-eval tests 01, 06 and 10. No eval was executed.
 
 [A1]: ../crates/ap/src/main.rs "Current command dispatch"
 [G1]: ../content/AGENTS.md "Canonical runtime core and approved task/layout conventions"
-[G2]: ../content/runtime-references/CONCURRENT-WORK.md "Ownership, handoffs, acceptance and Herdr lifecycle meanings"
+[G2]: ../content/runtime-references/CLI-RUNTIMES.md "Ownership, handoffs, acceptance and Herdr lifecycle meanings"
 [G3]: ../content/runtime-references/CLI-RUNTIMES.md "Per-CLI files, launch, loading, MCP, hooks and skills"
 [G4]: ../content/runtime-references/OFFICIAL-DOCS.md "Verified official per-runtime documentation routes"
 [H1]: https://github.com/vectorize-io/hindsight/blob/a5a619b5ca59c5c39e0f96be6f7a31fabd136bd5/hindsight-integrations/coding-agents/README.md "Official routing/config lifetime, provenance, retention and observation scopes; installed package 0.8.2"

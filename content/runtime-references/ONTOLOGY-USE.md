@@ -1,75 +1,33 @@
-# Ontology work store
+# Reading and writing the work store
 
-Goal: read and change the shared state of the host through the store's own commands. It applies whenever you need to know what is planned, running, held or broken. It matters because a parser of your own drifts from the schema and can report a wrong state as healthy.
+Read this when you need more from the store than `ap status --brief` gives, or when you write to it. The store holds what is asked, planned, running, held and broken. Use its own commands: a parser of your own drifts from the schema and reports a wrong state as healthy.
 
-The `work` and `corpus` data are in PostgreSQL 17. The directory `/var/lib/ontology-platform/ont/v2/` holds the backend and role records and archive files; reach it only through `ont`. Roles are defined in `deploy/roles.json` (`specs/ap/roles.md`).
-
-## 1. Roles
-
-Every session may use `ap status`, `ap request` with `op: list`, and the reads of `ont`: `help`, `describe`, `search`, `around`, `get`, `aggregate`, `render`, `fn`, `action list` and `action validate`.
-
-The Lead also writes with `ap request`, `ap intent`, `ap unit`, `ont action apply` with `role: lead` (section 4) and `ont schema plan` or `install`.
-
-Stages only read. A function that answers `not_granted` means its schema is not installed. Give `< /dev/null` to `ont describe` or `ont action list` when you pass no arguments.
-
-## 2. Reads
-
-Start with the question you have.
+## Reading
 
 | Question | Command |
 | --- | --- |
-| What should I do next in this task directory? | `ap status --brief` |
-| What is open across the whole host? | `ap status --text` |
-| What does a word of the life cycle mean? | `ap status --term unit` |
-| What is the full state of one intent or unit? | `ap status <key> --text` |
-| Which intents are open? | `ont render <<< '{"view":"intents_open"}'` |
-| Which holds stop work? | `ap status` (member `holds`) |
-| Which findings are open? | `ont render <<< '{"view":"findings_open"}'` |
-| Which units does an intent have? | `ont render <<< '{"view":"units_of_intent","args":{"intent":"<key>"}}'` |
-| Which merged units still owe a first use? | `ont fn sql_units_owing_use <<< '{}'` |
-| Is a merge waiting? | `ap merge status --text` |
-| Are the automation rules running? | `ap orchestrate status` |
-| What properties and actions does a type have? | `ont describe <<< '{"object_type":"unit"}'` |
-| What would a release do? | `ap deliver plan <<< '{"product":"ap","spoke":"vps","to_commit":"<commit>"}'` |
-| What would a schema file change? | `ont --sql-store /var/lib/ontology-platform/ont/v2 schema plan <schema file>` |
+| What is next in this task directory? | `ap status --brief` |
+| What is open on the whole host? | `ap status --text`; it cuts long lists |
+| What is the state of one intent or unit? | `ap status <key> --text` |
+| Which holds are active? | `ont search <<< '{"object_type":"hold","where":{"eq":["status","active"]},"limit":50}'` |
+| Which intents, or findings, are open? | `ont render <<< '{"view":"intents_open"}'`, `ont render <<< '{"view":"findings_open"}'` |
+| What waits in the merge train? | `ap merge status --text` |
 
-`ont scenario` does not run on the PostgreSQL store (it answers `store_failure`), so do not rely on it to rehearse a change to live data.
+`ont describe < /dev/null` prints the types, views and functions, and `ont describe <<< '{"object_type":"unit"}'` prints one type. A function takes its parameters on standard input: `ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'`. Some answers are very large (all actions, all findings, all requests), so write such an answer to a file and read the part you need. Trust a filtered answer only when `basis.qualified` is true, and follow `continuation` until it is null.
 
-The views and functions the schema installs are these:
+The views `requests_by_topic`, `criteria_of_intent`, `units_of_intent`, `units_live`, `runs_running`, `merge_queue`, `wave_handover`, `principles` (the user's standing wishes) and `bottlenecks` answer narrower questions. The view `holds_on_work` leaves out every hold that names no subject, so it does not show that nothing is held.
 
-- Zero-arg views: `installs`, `requests_unrouted`, `intents_open`, `units_live`, `runs_running`, `findings_open`, `holds_on_work`, `principles`, `bottlenecks`, `credit_pools`, `eval_runs`, `merge_queue`.
-- Views with args: `requests_by_topic` (`topic`), `criteria_of_intent` (`intent`), `units_of_intent` (`intent`), `waves_of_intent` (`intent`), `reviews_of_unit` (`unit`), `runs_of_unit` (`unit`), `wave_handover` (`selector`).
-- Functions (`ont fn <name>`): `horizon`, `cost`, `flow`, `share`; SQL `sql_cost_by_role`, `sql_unit_trace`, `sql_check_host`, `sql_open_sessions`, `sql_merge_clearance`, `sql_stop_disposition`, `sql_route_model`, `sql_units_owing_use`, `sql_work_brief`, `sql_waste`, `sql_owner_words`, `sql_relevels`, `sql_merge_queue`, `sql_merge_flow`, `sql_ci_flow`, `sql_wave_brief`, `sql_wave_result`, `sql_open_questions`, `sql_wave_exceptions`, `sql_next_units`, `sql_handover_bytes`, `sql_list_size`, `sql_list_widest`, `sql_wave_cap_room`, `sql_wave_key`, `sql_wave_paths_overlap`, `sql_write_set_overlap`, `sql_design_depth`, `sql_design_depth_level`, `sql_design_forest`, `sql_design_amendments`, `sql_design_ledger`, `sql_first_units_valid`, `sql_pass_outcome_of`, `sql_service_health`, `sql_forest_brief`, `sql_orchestrator_queue`, `sql_active_suppressions`, `sql_archives_pending_prune`, `sql_pace`, `sql_pool_daily_share`, `sql_ontology_governance_metrics`, `sql_decisions_due`, `sql_policy_scope_valid`, `sql_policy_expiry_valid`, `sql_policy_word_target`, `sql_policy_burnin_ready`, `sql_auto_prune_gate_ok`, `sql_attestation_fresh_for_class`, `sql_legacy_flag_ok`.
+## Writing
 
-In answers, `search` and `around` give `result.objects[].head.fields.<property>.value`, `get` gives `observations[]`, and `render` gives `markdown`, `rows` and `truncated`. Check `basis.qualified` before you trust a filtered answer, and follow `continuation` until it is null. A function with parameters takes them on standard input, for example to ask whether more work may start on a quota pool: `ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'`.
+The Lead writes with `ap request`, `ap intent`, `ap unit` and `ont action apply --client <cli>`; the last takes `action_type`, `request_id`, `agent`, `session`, `"role":"lead"` and `parameters`. `ont action list <name> <<< '{"domain":"work"}'` prints the form of one action.
 
-## 3. Ids
+- A reference to an object is its full id, `{"object_type","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key"}`. The arguments of a view and of `ap` take the key alone.
+- When you do not know whether a write arrived, send the same body with the same `request_id` again. After `request_id_reused` take a new one.
+- Read `code`, `field`, `rule` and `hint` of a refusal and change what it names. `not_granted` means that your role may not do this, not that something is missing.
+- `ont action validate` checks a call without changing an object, but a refused check still leaves a line in the action log.
 
-A full Id is `{"object_type","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key"}`. A reference parameter takes a full Id; view arguments and `ap` take the key alone.
+Some actions are applied only by hand: `record_principle`, `amend_principle`, `retire_principle` and `set_intent_principles` for the user's standing wishes, where a new one names the request it comes from and retires the one it replaces; `revoke_owner_word` for a word that was recorded wrongly; `plan_finding_as_unit`; `answer_question` and `withdraw_question`; `set_suppression` and `end_suppression` for a pause of a quota pool; `declare_host` and `upsert_repository` for the inventory; `open_wave` and `close_wave`.
 
-## 4. Lead writes
+Only the Lead restores a backup of the store, as `deploy/README.md` of `lifecycle-platform` describes. After the engine was installed, reconnect the `ont` MCP server of a running session.
 
-- `ap request` records the user's words (`specs/ap/request.md`).
-- `ap intent` takes JSON with `op` set to `draft`, `clarify`, `amend`, `answer`, `note`, `lead`, `design`, `assume`, `confirm`, `criterion`, `close`, `retire` or `end_delegation` (`specs/ap/intent.md`). `ap intent check-design <absolute path>` checks a design's structure beforehand.
-- `ap unit` writes units (`specs/ap/unit.md`, `specs/ap/unit-run.md`).
-- `ont action apply --client <cli>` applies an action, with `request_id`, `"role":"lead"`, `agent` and `session`. `ont action validate` is its dry run. `ont action list NAME <<< '{"domain":"work"}'` shows an action's live parameters; without NAME it names the actions.
-
-The actions, by subject:
-
-- Findings: `open_finding`, `see_finding_again`, `close_finding`, `reopen_finding`, `dismiss_finding`, `plan_finding_as_intent`, `plan_finding_as_unit`.
-- Holds, words and principles: `set_hold`, `lift_hold` (needs a `hold_lift` word), `grant_owner_word`, `use_owner_word`, `revoke_owner_word`, `record_principle`, `amend_principle`, `retire_principle`, `set_intent_principles`.
-- Hosts and merges: `declare_host`, `declare_trunk`, `request_merge`, `withdraw_merge`, `start_merge`, `permit_landing`, `close_merge`, `refuse_merge`, `sync_trunk`, `mark_merge_installed`.
-- Operations and telemetry: `start_agent_session`, `transition_agent_session`, `upsert_automation_rule`, `record_check_run`, `record_eval_run`, `record_service_pass`, `upsert_credit_pool`, `record_approval_packet`.
-- Pacing and archives: `set_suppression`, `end_suppression`, `import_offload_archive`, `record_offload_archive`, `prune_offload_archive`, `close_offload_archive`, `grant_standing_prune_policy`, `promote_standing_prune_policy`, `revoke_standing_prune_policy`, `record_restore_attestation`, `record_key_canary`, `stamp_offload_verified_at`, `auto_prune_offload_archive`.
-- Waves and questions: `open_wave`, `take_wave`, `block_wave`, `close_wave`, `record_decision`, `ask_question`, `answer_question`, `withdraw_question`, `upsert_repository`.
-
-## 5. Refusals
-
-Read `code`, `field`, `rule` and `hint`, fix the cause, and never retry the same call unchanged.
-
-- If you do not know whether a write landed, send the exact same body with the same `request_id`. After `request_id_reused`, use a new `request_id`.
-- `not_granted` or `role_not_admitted`: set `role`. `role_in_environment`: unset `ONT_ROLE` before `ap`. `not_the_lead`: your session is not the intent's `lead_session`.
-- `invalid_parameter` or `submission_criteria`: fix the field or meet the criterion. `revision_conflict`: read again. `wrong_value_type`: pass a full Id.
-- `result_too_large`: narrow the filter. `projection_stale`: repair the schema. `store_busy`: wait, then retry.
-
-Reconnect the `ont` MCP server after the engine is installed (`BUILD-AND-DELIVERY.md` section 5). Only the Lead restores a backup (`deploy/README.md`, "The store's backup"). Archival uses `ap-archive`, `ap-store-archive` and `ap-storage-check`.
+A change of the schema is designed with the skill `ontology-engineering` and tried on a copy of the live data with `ontology/try`.

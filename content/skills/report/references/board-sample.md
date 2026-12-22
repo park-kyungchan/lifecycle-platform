@@ -1,6 +1,15 @@
-# Report sample (invented values)
+# Samples of a report and of an explanation
 
-Every part of the form of the report skill, as a terminal shows it: Hangul takes two columns, box-drawing, arrows and marks one, and no line inside a text block passes 80 columns. The board is open on the right; a closed box comes only from `width.py --box`, which pads each row to its border:
+The values are invented. The samples show most of the form; these are the rules behind them:
+
+- A Hangul letter takes two columns, and a box line, an arrow or a mark takes one. A line inside a fence has at most 80. `python3 -I /root/.agents/skills/report/scripts/width.py < draft.md` finds lines that are too long.
+- A board is open on the right. Draw a closed box only with `width.py --box <title>`, which pads each row to its border.
+- Use the six marks and no emoji. Put a long path, a URL or a command on its own line outside the fence.
+- A diagram runs from top to bottom with `①②③`, and a numbered list with the same numbers explains it.
+- Of several options the recommended one comes first, marked `(권장)` (reading: "recommended"). Keep the line `모르는 것` (reading: "what is unknown") whenever a value is estimated or missing.
+- The last fence lists the decisions, and one sentence after it says what a bare `기본대로` (reading: "as the defaults") accepts and what happens without an answer.
+
+## A report
 
 ```text
 ┌─ 상황판 ─ 10:30Z ─┐
@@ -36,9 +45,9 @@ A  있음: blocking¹ 5건. 모두 intent의 criteria에 넣음.
 ¹ blocking: 고치지 않으면 다음 단계로 갈 수 없는 지적
 ```
 
-## Explanation sample (invented values)
+## An explanation
 
-The explanation form of terminal-visuals.md.
+An explanation goes from the whole to the parts: the big picture with a diagram, the order in which things happen, the problem in plain words, then one card for each decision.
 
 ## 1. 큰 그림
 

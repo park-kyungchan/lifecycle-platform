@@ -1,15 +1,49 @@
 ---
 name: claude-print
-description: One headless Claude Code run from Antigravity or Codex ("claude -p", "claude로 리뷰") for a cross-family review, a lookup, a design or a bounded authoring task, routed by scripts/claude-pick with a configurable weekly floor and the api_key_accounts hold.
+description: "One headless Claude Code run (\"claude -p\", \"claude로 리뷰\"): a review of work by another model family, a lookup, a design, a bounded authoring task, or a fresh counsel that judges a decision of the Lead before it reads the Lead's design."
 ---
 
 # claude-print
 
-One non-interactive `claude -p` run (unit stages use `ap run`; routine work uses `agy`).
+One prompt, one Claude Code run that is not interactive. Use it from another CLI for a review, a lookup, a design or a bounded piece of writing, and from Claude Code for a counsel with a fresh context.
 
-1. **Route**: `scripts/claude-pick --task <review|lookup|check|design|author> [--model <name>] [--effort low|medium|high] [--floor <frac>] [--account <label|home>]`. The script's header lists the model names and routes; the default is the large model at medium effort, and `lookup` uses the small one at low effort. Authors and reviewers are those the policy file admits, so a model or account it does not list is refused; review only work of another model family than Claude. Excludes `api_key_accounts`, the interactive API-key accounts that are on hold (`act-rq-5803d722`); stops (`exhausted`, exit 3) at or below the floor (default `0.0`) or when the quota is unreadable.
-2. **Run** (background, stdin prompt, scratch dir):
-   `CLAUDE_CONFIG_DIR=<home> timeout <s> claude -p --model <model> --effort <effort> --permission-mode plan --allowedTools "Read,Bash" < prompt.md > out.md 2> run.err`
-   An authoring run is bounded: it runs in the task's own Git worktree with the same `timeout`, a `--max-turns` limit, `--permission-mode acceptEdits` in place of `plan` and `--allowedTools "Read,Edit,Write,Bash"`, and its prompt names the files it may change.
-   Stdout buffers until exit (0 bytes while running is normal). Never silently swap models after failure. Apart from an authoring run, write nothing to a repository or the store unless asked.
-3. **Prompt & report**: English prompt with exact `path:line` ranges (never scan all repos; zero filler; deliverable cites `path:line`; neutral framing, refute/test NO; zero creds/tokens/cookies/student names); verify deciding claim against source/store/CI, report task/model/effort/account/duration/answer.
+## Choose the model and the account
+
+`scripts/claude-pick --task <review|lookup|check|design|author>` prints one JSON line with the model, the effort and the account home, chosen by the policy file and the quota that is left. `--model`, `--effort`, `--floor` and `--account` override it. It refuses what the policy does not admit, and stops with `exhausted` (exit 3) when no account has room; choose another admitted reviewer then, and say so. Claude reviews only work that another model family wrote. The API-key account stays on hold for interactive runs (`act-rq-5803d722`).
+
+## Run it
+
+Run it in the background from a scratch directory, with the prompt in a file:
+
+```bash
+AP_REQUEST_SKIP=1 CLAUDE_CONFIG_DIR=<home> timeout <seconds> claude -p \
+  --model <model> --effort <effort> --permission-mode plan \
+  --allowedTools "Read,Bash" --no-session-persistence \
+  < prompt.md > report.md 2> run.err
+```
+
+`AP_REQUEST_SKIP=1` is not optional: without it the hook records your prompt in the store as words of the user, and a later session could take it for an order. `--permission-mode plan` keeps the run from writing. The output file stays empty until the run ends, so an empty file is no sign of failure.
+
+A run that writes works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store.
+
+`ap-adhoc-run --runtime claude` does the read-only run in one call and keeps a record of it.
+
+## The prompt
+
+Write it in English. Give the goal, the exact sources (`path:line` where you know them), what the run may not do, and the form and length of the answer. Ask neutral questions, let the answer be "no", and do not say which result you expect. Put no credential, token, cookie or student name into it.
+
+## A counsel
+
+The skill `lead` says when a decision needs one. The counsel is worth its cost only while it is independent, so its prompt holds:
+
+- the user's own words, by the keys of the requests and with the read-only command that prints them, not your summary of them;
+- the raw sources: audits, code, live commands and the design sources;
+- neutral questions, and for each the recommendation, the strongest argument against it, what would change the answer, and whether it can be undone;
+- your own design last, to be read only after the counsel has written its answers, or not named at all;
+- the request to say what was not verified.
+
+Take the large model at high effort and allow 45 minutes (`timeout 2700`).
+
+## Afterwards
+
+Read the whole report and check the claim that decides the matter yourself, against the source, the store or the hosted check. Say which model, effort and account ran, for how long, and what it answered. After a failure, do not change the model silently.

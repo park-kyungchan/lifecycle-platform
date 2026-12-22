@@ -1,6 +1,7 @@
-"""Tests of ci/check-content.py: the verbs of `ap` and the sections of crates/ap/README.md that content/ names,
-the model names, the volatile operational values (specs/content/volatile-facts.md), the words of the Lead skill's execution mode, the paths and design routes, the form
-of AGENTS.md, and the width check of the report skill's terminal visuals with its planted faults.
+"""Tests of ci/check-content.py: the sections of crates/ap/README.md that content/ names, the model names, the volatile
+operational values (specs/content/volatile-facts.md), the rules that only the owner may change, the commands, calls and
+names the text quotes, the paths and design routes, the form of AGENTS.md (specs/content/agents-file.md), and the width
+check of the report skill's sample with its planted faults.
 
 Each test copies what the check reads into a scratch directory, changes one file of content/ there
 (and its line of SHA256SUMS, so that only the case under test fails) and runs the copied check.
@@ -20,11 +21,12 @@ REPO = Path(__file__).resolve().parent.parent
 READ_BY_THE_CHECK = (
     "content",
     "crates/ap/README.md",
-    "crates/ap/src/main.rs",
     "ci/check-content.py",
     "ci/volatile-facts-waivers.json",
     "ontology/work.schema.json",
 )
+# Read and never changed by a test: linked, not copied.
+LINKED = ("crates/ap/src", "engine/crates", "scripts")
 TARGET = "runtime-references/NAMING.md"
 
 
@@ -53,7 +55,18 @@ class Scratch:
                 shutil.copytree(source, target)
             else:
                 shutil.copy2(source, target)
+        for name in LINKED:
+            (scratch / name).parent.mkdir(parents=True, exist_ok=True)
+            (scratch / name).symlink_to(REPO / name)
         return scratch
+
+    def rewrite(self, root, name, change):
+        """Apply change(text) -> new text to a file of content/ and refresh its checksum."""
+        path = root / "content" / name
+        path.write_text(change(path.read_text(encoding="utf-8")), encoding="utf-8")
+        sums = root / "content/SHA256SUMS"
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        sums.write_text("".join(f"{digest}  {name}\n" if l.endswith("  " + name) else l + "\n" for l in sums.read_text().splitlines()))
 
     def commit(self, root, when="2026-12-11T12:00:00+00:00"):
         """Make the scratch copy a Git repository whose HEAD has the commit date `when`: the one clock of the volatile-value rules."""
@@ -90,7 +103,7 @@ class CheckContent(Scratch, unittest.TestCase):
         line = self.append(root, "Start it with `ap frobnicate < request.json`.")
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
-        self.assertIn(f"unknown_ap_verb@content/{TARGET}:{line}: `ap frobnicate`", out)
+        self.assertIn(f"unknown_ap_command@content/{TARGET}:{line}: `ap frobnicate`", out)
 
     def test_a_readme_section_that_does_not_exist_fails_with_file_and_line(self):
         root = self.fixture()
@@ -150,7 +163,7 @@ class RetiredNames(Scratch, unittest.TestCase):
 class VolatileFacts(Scratch, unittest.TestCase):
     """specs/content/volatile-facts.md: prose states no cloud location, amount or price; a value is held once; sizes are reported."""
 
-    OTHER = "runtime-references/CONCURRENT-WORK.md"
+    OTHER = "runtime-references/CLI-RUNTIMES.md"
     WAIVERS = "ci/volatile-facts-waivers.json"
 
     def append_to(self, root, name, line):
@@ -419,7 +432,7 @@ class VolatileFacts(Scratch, unittest.TestCase):
     def test_content_has_no_byte_limit_and_its_sizes_are_reported(self):
         """specs/content/volatile-facts.md R7: a grown file, a grown directory and a grown total fail nothing."""
         root = self.fixture()
-        names = ("AGENTS.md", "skills/lead/SKILL.md", "skills/report/SKILL.md", "runtime-references/CONCURRENT-WORK.md")
+        names = ("AGENTS.md", "skills/lead/SKILL.md", "skills/report/SKILL.md", "runtime-references/CLI-RUNTIMES.md")
         for name in names[1:]:
             self.append_to(root, name, "x" * 60000)
         code, out = run_check(root)
@@ -433,9 +446,7 @@ class VolatileFacts(Scratch, unittest.TestCase):
 
 
 class ModelNames(Scratch, unittest.TestCase):
-    """Only the Lead's page form may name a model."""
-
-    MODEL_FILE = "skills/lead/references/unit-page.md"
+    """No file of content/ names a model: the policy file and the pickers do."""
 
     def append_to(self, root, name, line):
         path = root / "content" / name
@@ -445,22 +456,8 @@ class ModelNames(Scratch, unittest.TestCase):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         sums.write_text("".join(f"{digest}  {name}\n" if l.endswith("  " + name) else l + "\n" for l in sums.read_text().splitlines()))
 
-    def test_a_model_name_in_the_page_form_passes(self):
-        root = self.fixture()
-        self.append_to(root, self.MODEL_FILE, "| Claude Code | Opus | another line of the table, with claude-sonnet-5-5 |")
-        code, out = run_check(root)
-        self.assertEqual(code, 0, out)
-
-    def test_the_page_form_still_has_its_routes_and_links_checked(self):
-        root = self.fixture()
-        self.append_to(root, self.MODEL_FILE, "See [x](gone.md) and `/root/.agents/skills/lead/references/gone.md`.")
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn(f"route_to_missing_file@content/{self.MODEL_FILE}", out)
-        self.assertIn(f"broken_relative_link@content/{self.MODEL_FILE}", out)
-
-    def test_a_model_name_in_any_other_owned_file_fails(self):
-        for name in ("skills/lead/SKILL.md", "skills/lead/references/judging.md", "skills/lead/references/owner-word.md", "skills/report/SKILL.md", TARGET, "AGENTS.md"):
+    def test_a_model_name_in_an_owned_file_fails(self):
+        for name in ("skills/lead/SKILL.md", "skills/lead/references/judging.md", "skills/lead/references/unit-page.md", "skills/report/SKILL.md", TARGET, "AGENTS.md"):
             with self.subTest(name=name):
                 root = self.fixture()
                 self.append_to(root, name, "Run the verifier on Opus.")
@@ -469,118 +466,159 @@ class ModelNames(Scratch, unittest.TestCase):
                 self.assertIn(f"model_name_in_content@content/{name}: 'Opus'", out)
                 self.assertEqual(out.count("model_name_in_content@"), 1, out)
 
-class LeadExecutionMode(Scratch, unittest.TestCase):
-    """specs/content/lead-skill.md R4: the execution mode of the Lead skill holds the fixed words of its five rules."""
 
-    SKILL = "skills/lead/SKILL.md"
-    WORDS = ("session of its own", "ap status --wait", "never by a repeated", "subagent", "only the member", "ont render")
+class OwnerRules(Scratch, unittest.TestCase):
+    """specs/content/agents-file.md R10: a rule that only the owner may change does not leave its file unseen."""
 
-    def rewrite(self, root, change):
-        """Apply change(execution mode text) -> new text to the section, and refresh its checksum."""
-        path = root / "content" / self.SKILL
-        text = path.read_text(encoding="utf-8")
-        start = text.index("### Execution mode\n")
-        end = text.index("\n## 3. ", start)
-        path.write_text(text[:start] + change(text[start:end]) + text[end:], encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {self.SKILL}\n" if l.endswith("  " + self.SKILL) else l + "\n" for l in sums.read_text().splitlines()))
-
-    def test_the_skill_holds_every_word(self):
-        section = (REPO / "content" / self.SKILL).read_text(encoding="utf-8").split("### Execution mode\n", 1)[1].split("\n## ", 1)[0]
-        for word in self.WORDS:
-            with self.subTest(word=word):
-                self.assertIn(word, section.lower())
-
-    def test_a_missing_word_fails_with_the_word(self):
-        for word in self.WORDS:
-            with self.subTest(word=word):
+    def test_each_limit_of_the_owner_that_leaves_the_file_fails(self):
+        for start, rule in (("- Never print or write credentials anywhere.", "no credential is printed or written"),
+                            ("- Never touch another agent's session", "another agent's session is not touched"),
+                            ("- Public repositories and outputs:", "no private data enters a public repository"),
+                            ("- Models: only those", "the reviewer is of another model family"),
+                            ("- Languages (", "the first-class languages"),
+                            ("- Long-term memory is off", "long-term memory is off"),
+                            ("- Keep SSH host-key checking", "SSH host keys and the Tailscale boundary stay"),
+                            ("- Verify the recovery copy", "the recovery copy is verified before a deletion")):
+            with self.subTest(rule=rule):
                 root = self.fixture()
-                self.rewrite(root, lambda section: section.replace(word, "x").replace(word.capitalize(), "x"))
+                self.rewrite(root, "AGENTS.md", lambda text: "".join(l for l in text.splitlines(True) if not l.startswith(start)))
                 code, out = run_check(root)
                 self.assertEqual(code, 1, out)
-                self.assertIn(f"lead_execution_rule_missing@content/{self.SKILL}: `### Execution mode` lacks '{word}'", out)
-                self.assertEqual(out.count("lead_execution_rule_missing@"), 1, out)
+                self.assertIn(f"owner_rule_missing@content/AGENTS.md: {rule}: ", out)
 
-    def test_a_word_outside_the_execution_mode_does_not_count(self):
+    def test_a_rule_of_a_skill_that_leaves_fails(self):
+        for name, words, rule in (("skills/lead/SKILL.md", "An approval counts only", "an approval covers the act it names"),
+                                  ("skills/lead/references/judging.md", "These always block", "what always blocks a change"),
+                                  ("skills/claude-print/SKILL.md", "is not optional", "a headless prompt is not recorded as the user's words")):
+            with self.subTest(rule=rule):
+                root = self.fixture()
+                self.rewrite(root, name, lambda text: "".join(l for l in text.splitlines(True) if words not in l))
+                code, out = run_check(root)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"owner_rule_missing@content/{name}: {rule}: ", out)
+
+    def test_another_sentence_with_the_same_rule_passes(self):
         root = self.fixture()
-        self.rewrite(root, lambda section: section.replace("ont render", "a view"))
-        path = root / "content" / self.SKILL
-        text = path.read_text(encoding="utf-8").replace("### Design mode\n", "### Design mode\n\nRead the store by `ont render`.\n", 1)
-        path.write_text(text, encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {self.SKILL}\n" if l.endswith("  " + self.SKILL) else l + "\n" for l in sums.read_text().splitlines()))
+        self.rewrite(root, "AGENTS.md", lambda text: text.replace("- Never print or write credentials anywhere.", "- Credentials appear in no output, file or message of yours, anywhere, and never in a commit."))
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+
+
+class QuotedNames(Scratch, unittest.TestCase):
+    """specs/content/agents-file.md R11: what the text quotes of `ap`, of the store and of the source exists."""
+
+    def judged(self, line):
+        root = self.fixture()
+        number = self.append(root, line)
+        code, out = run_check(root)
+        return code, out, number
+
+    def test_a_planted_false_name_fails_with_its_line(self):
+        cases = [("Judge it with `judge_the_moon`.", "unknown_ontology_name", "`judge_the_moon`"),
+                 ("Read `sql_no_such_answer`.", "unknown_ontology_name", "`sql_no_such_answer`"),
+                 ("Ask `ont fn sql_no_such_answer <<< '{}'`.", "unknown_ontology_name", "function `sql_no_such_answer`"),
+                 ("Print `ont render <<< '{\"view\":\"moons\"}'`.", "unknown_ontology_name", "view `moons`"),
+                 ("Print `ont action list judge_the_moon <<< '{\"domain\":\"work\"}'`.", "unknown_ontology_name", "action `judge_the_moon`"),
+                 ("Run `ap status --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+                 ("Run `ap check <dir> --moon -- cargo test --locked`.", "unknown_ap_flag", "`ap check --moon`"),
+                 ("Run `ap merge moon`.", "unknown_ap_command", "`ap merge moon`"),
+                 ("Run `HOME=/root ap moon`.", "unknown_ap_command", "`ap moon`")]
+        for line, code_name, detail in cases:
+            with self.subTest(line=line):
+                code, out, number = self.judged(line)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"{code_name}@content/{TARGET}:{number}: {detail}", out)
+                self.assertTrue(out.splitlines()[-1].endswith(" 1 errors"), out)
+
+    def test_a_false_name_inside_a_fence_fails_with_its_line(self):
+        code, out, number = self.judged("```bash\nont fn sql_no_such_answer <<< '{}'\n```")
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"unknown_ontology_name@content/{TARGET}:{number + 1}: function `sql_no_such_answer`", out)
+
+    def test_a_call_without_a_required_parameter_or_with_an_unknown_one_fails(self):
+        for line in ("Ask `ont fn sql_pace <<< '{}'`.", "Ask `ont fn sql_pace`.", "Ask `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a\",\"moon\":1}}'`.",
+                     "Print `ont render <<< '{\"view\":\"units_of_intent\"}'`."):
+            with self.subTest(line=line):
+                code, out, number = self.judged(line)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"quoted_call_parameters@content/{TARGET}:{number}: ", out)
+
+    def test_a_call_whose_body_is_no_json_fails(self):
+        code, out, number = self.judged("Ask `ont fn sql_pace <<< '{pool: a}'`.")
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"quoted_call_malformed@content/{TARGET}:{number}: ", out)
+
+    def test_true_quotes_pass(self):
+        root = self.fixture()
+        for line in ("Ask `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"<pool>\"}}'` or `ont fn <name>`.", "Print `ont render <<< '{\"view\":\"units_of_intent\",\"args\":{\"intent\":\"<key>\"}}'`.",
+                     "Apply `set_hold`; the code `check_not_passed` comes from the source and `open_finding` from the schema.",
+                     "Run `ap check <dir> --timeout 60 -- cargo test --locked`, `ap review start`, `ap unit used <key> --evidence <text>` and `ap intent check-design --strict <path>`.",
+                     "The map judge_the_moon stands in no backticks."):
+            self.append(root, line)
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+
+    def test_an_action_that_leaves_the_schema_fails_where_the_text_names_it(self):
+        root = self.fixture()
+        self.append(root, "Apply `ont action list set_hold <<< '{\"domain\":\"work\"}'` first.")
+        path = root / "ontology/work.schema.json"
+        schema = json.loads(path.read_text(encoding="utf-8"))
+        del schema["action_types"]["set_hold"]
+        path.write_text(json.dumps(schema), encoding="utf-8")
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
-        self.assertIn("lacks 'ont render'", out)
-
-    def test_a_skill_without_the_execution_mode_fails_with_every_word(self):
-        root = self.fixture()
-        self.rewrite(root, lambda section: section.replace("### Execution mode", "### Running"))
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn("lacks " + ", ".join(repr(w) for w in self.WORDS), out)
+        self.assertIn("action `set_hold`", out)
 
 
 class PathsAndDesignRoutes(Scratch, unittest.TestCase):
-    """An elided path, a path into a main checkout's files, and OFFICIAL-DOCS.md section 4: it names the corpus's route
-    table ROUTES.md, holds no route row of its own, and the line ranges of a row it still holds are read."""
+    """An elided path, a path into a main checkout's files, and OFFICIAL-DOCS.md: it names the corpus's route table
+    ROUTES.md and holds no route row of its own."""
 
     ROUTES = "runtime-references/OFFICIAL-DOCS.md"
 
     NAMES_THE_TABLE = "The one route table of the corpus is the file ROUTES.md at the corpus root.\n"
 
-    def write_section(self, root, body):
-        path = root / "content" / self.ROUTES
-        head = path.read_text(encoding="utf-8").split("\n## 4. ", 1)[0]
-        path.write_text(head + "\n## 4. Local copies of the design sources\n\n" + body, encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {self.ROUTES}\n" if l.endswith("  " + self.ROUTES) else l + "\n" for l in sums.read_text().splitlines()))
-
-    def add_route(self, root, row):
-        self.write_section(root, self.NAMES_THE_TABLE + "\n| Question | Start | Also |\n| --- | --- | --- |\n" + row + "\n")
+    def write_routes(self, root, body):
+        self.rewrite(root, self.ROUTES, lambda text: body)
 
     def corpus(self, root, table=True):
         corpus = root / "corpus"
-        (corpus / "docs/area").mkdir(parents=True)
-        (corpus / "docs/area/one.md").write_text("".join(f"line {n}\n" for n in range(1, 10)), encoding="utf-8")
+        corpus.mkdir()
         if table:
             (corpus / "ROUTES.md").write_text("# Routes\n", encoding="utf-8")
         return corpus
 
-    def test_the_section_names_the_route_table_and_holds_no_row(self):
+    def test_the_file_names_the_route_table_and_holds_no_row(self):
         code, out = run_check(REPO, self.corpus(self.fixture()))
         self.assertEqual(code, 0, out)
-        self.assertIn("design routes: 0 line ranges checked", out)
+        self.assertNotIn("corpus routes: skipped", out)
 
-    def test_a_section_that_names_no_route_table_fails_without_the_corpus(self):
+    def test_a_file_that_names_no_route_table_fails_without_the_corpus(self):
         root = self.fixture()
-        self.write_section(root, "Read the corpus by its rows.\n")
+        self.write_routes(root, "Read the corpus by its rows.\n")
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
-        self.assertIn("design_routes_section_missing@content/runtime-references/OFFICIAL-DOCS.md: section 4 does not name the route table ROUTES.md", out)
+        self.assertIn("design_routes_missing@content/runtime-references/OFFICIAL-DOCS.md: it does not name the route table ROUTES.md", out)
 
     def test_a_route_table_missing_from_the_corpus_fails(self):
         root = self.fixture()
         code, out = run_check(root, self.corpus(root, table=False))
         self.assertEqual(code, 1, out)
-        self.assertIn("design_routes_section_missing@content/runtime-references/OFFICIAL-DOCS.md: ", out)
+        self.assertIn("design_routes_missing@content/runtime-references/OFFICIAL-DOCS.md: ", out)
         self.assertIn("ROUTES.md does not exist", out)
         # Without the corpus the file is not looked for.
         code, out = run_check(root)
         self.assertEqual(code, 0, out)
 
-    def test_a_route_row_in_the_section_fails_without_the_corpus(self):
+    def test_a_route_row_in_the_file_fails_without_the_corpus(self):
         root = self.fixture()
-        self.write_section(root, self.NAMES_THE_TABLE + "\n| Question | Start |\n| --- | --- |\n"
-                           "| One | `docs/area/one.md:2-5` |\n| Two | `palantir/area/two.md:1-2` |\n| Three | `text/three.txt:4` |\n"
-                           "| Four | the catalog llms.txt |\n\nRead `docs/area/one.md` first.\n")
+        self.write_routes(root, self.NAMES_THE_TABLE + "\n| Question | Start |\n| --- | --- |\n"
+                          "| One | `docs/area/one.md:2-5` |\n| Two | `palantir/area/two.md:1-2` |\n| Three | `text/three.txt:4` |\n"
+                          "| Four | the catalog llms.txt |\n\nRead `docs/area/one.md` first.\n")
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
         for path in ("docs/area/one.md:2-5", "palantir/area/two.md:1-2", "text/three.txt:4"):
-            self.assertIn(f"route_row_outside_routes@content/runtime-references/OFFICIAL-DOCS.md: {path}: a route row in section 4", out)
+            self.assertIn(f"route_row_outside_routes@content/runtime-references/OFFICIAL-DOCS.md: {path}: the routes are in ROUTES.md", out)
         # A row that holds no such path, and a sentence that names one, are no route rows.
         self.assertEqual(out.count("route_row_outside_routes@"), 3, out)
         self.assertTrue(out.splitlines()[-1].endswith(" 3 errors"), out)
@@ -607,33 +645,12 @@ class PathsAndDesignRoutes(Scratch, unittest.TestCase):
         code, out = run_check(root)
         self.assertEqual(code, 0, out)
 
-    def test_design_routes_inside_their_file_pass(self):
+    def test_without_the_corpus_the_check_says_so_and_names_the_skip(self):
         root = self.fixture()
-        self.add_route(root, "| A question | `docs/area/one.md:2-5` | `:7`; `:1-9` |")
-        code, out = run_check(root, self.corpus(root))
-        # The row is refused as a route row outside ROUTES.md; its ranges are inside its file.
-        self.assertEqual(code, 1, out)
-        self.assertEqual([l.split("@", 1)[0] for l in out.splitlines() if "@content/" in l], ["route_row_outside_routes"], out)
-        self.assertIn("design routes: 3 line ranges checked", out)
-
-    def test_a_design_route_past_its_file_or_to_no_file_fails(self):
-        root = self.fixture()
-        self.add_route(root, "| A question | `docs/area/one.md:2-50` | `docs/area/none.md:1-2` |")
-        code, out = run_check(root, self.corpus(root))
-        self.assertEqual(code, 1, out)
-        self.assertIn("design_route_out_of_range@content/runtime-references/OFFICIAL-DOCS.md: docs/area/one.md:2-50", out)
-        self.assertIn("design_route_missing_file@content/runtime-references/OFFICIAL-DOCS.md: docs/area/none.md", out)
-
-    def test_without_the_corpus_the_routes_are_not_read(self):
-        root = self.fixture()
-        self.add_route(root, "| A question | `docs/area/one.md:2-50` | — |")
         skips = root / "skips"
         skips.write_text("")
         code, out = run_check(root, skips=skips)
-        # The row is refused as a route row outside ROUTES.md, but its ranges are not read.
-        self.assertEqual(code, 1, out)
-        self.assertEqual([l.split("@", 1)[0] for l in out.splitlines() if "@content/" in l], ["route_row_outside_routes"], out)
-        self.assertNotIn("design routes:", out)
+        self.assertEqual(code, 0, out)
         # The skip says so, and appends the ids of its rows of ci/skips.json (specs/ap/check.md R22).
         self.assertIn(f"corpus routes: skipped, {root / 'no-corpus'} is absent", out)
         self.assertEqual(skips.read_text(), "content-agents-paths\ncontent-corpus-routes\n")
@@ -643,37 +660,9 @@ class PathsAndDesignRoutes(Scratch, unittest.TestCase):
         self.assertNotIn("corpus routes: skipped", out)
         self.assertEqual(skips.read_text(), "content-agents-paths\n")
 
-    def test_bare_ranges_and_several_ranges_in_a_cell_are_checked(self):
-        root = self.fixture()
-        self.add_route(root, "| A question | `docs/area/one.md:2-5, :7, :8-99` | `:12`; `:1-9` |")
-        code, out = run_check(root, self.corpus(root))
-        self.assertEqual(code, 1, out)
-        self.assertIn("design_route_out_of_range@content/runtime-references/OFFICIAL-DOCS.md: docs/area/one.md:8-99", out)
-        self.assertIn("design_route_out_of_range@content/runtime-references/OFFICIAL-DOCS.md: docs/area/one.md:12-12", out)
-        self.assertEqual(out.count("design_route_out_of_range@"), 2, out)
-        self.assertIn("design routes: 5 line ranges checked", out)
-
-    def test_a_range_with_no_path_before_it_fails(self):
-        root = self.fixture()
-        self.add_route(root, "| A question | `:3-4` | `docs/area/one.md:1-2` |")
-        code, out = run_check(root, self.corpus(root))
-        self.assertEqual(code, 1, out)
-        self.assertIn("design_route_missing_file@content/runtime-references/OFFICIAL-DOCS.md: :3-4 (a range with no path before it)", out)
-
-
-    def test_a_missing_route_section_fails_where_the_corpus_is(self):
-        root = self.fixture()
-        path = root / "content" / self.ROUTES
-        path.write_text(path.read_text(encoding="utf-8").replace("\n## 4. ", "\n## 9. "), encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {self.ROUTES}\n" if l.endswith("  " + self.ROUTES) else l + "\n" for l in sums.read_text().splitlines()))
-        code, out = run_check(root, self.corpus(root))
-        self.assertEqual(code, 1, out)
-        self.assertIn("design_routes_section_missing@content/runtime-references/OFFICIAL-DOCS.md", out)
 
 class AgentsFile(Scratch, unittest.TestCase):
-    """The always-loaded AGENTS.md (specs/content/agents-file.md): its size, its eight sections, prose, existing paths."""
+    """The always-loaded AGENTS.md (specs/content/agents-file.md): prose and lists, and existing paths."""
 
     def write(self, root, text):
         path = root / "content/AGENTS.md"
@@ -689,35 +678,13 @@ class AgentsFile(Scratch, unittest.TestCase):
         self.write(root, text + "".join(line + "\n" for line in lines))
         return [first + n for n in range(len(lines))]
 
-    def test_a_missing_section_fails(self):
+    def test_a_table_row_fails_with_its_line(self):
         root = self.fixture()
-        text = (root / "content/AGENTS.md").read_text(encoding="utf-8")
-        self.write(root, text.replace("## 4. Evidence\n", "## 4. Proof\n"))
+        row, fine = self.append_lines(root, "| Situation | Read |", "A line may be as long as its sentence. " * 20)
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
-        self.assertIn("agents_section_missing@content/AGENTS.md: '## 4. Evidence'", out)
-        self.assertIn("agents_section_unexpected@content/AGENTS.md: '## 4. Proof'", out)
-
-    def test_sections_out_of_order_fail(self):
-        root = self.fixture()
-        text = (root / "content/AGENTS.md").read_text(encoding="utf-8")
-        head, rest = text.split("## 4. Evidence\n", 1)
-        evidence, tail = rest.split("## 5. Effects\n", 1)
-        self.write(root, head + "## 5. Effects\n" + tail + "\n## 4. Evidence\n" + evidence)
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn("agents_sections_out_of_order@content/AGENTS.md", out)
-        self.assertNotIn("agents_section_missing@", out)
-
-    def test_a_long_line_and_a_table_row_fail_with_their_line(self):
-        root = self.fixture()
-        long_line, row, fine = self.append_lines(root, "w " * 201, "| Situation | Read |", "w " * 199)
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn(f"agents_line_too_long@content/AGENTS.md:{long_line}: 402 characters, limit 400", out)
         self.assertIn(f"agents_table@content/AGENTS.md:{row}", out)
         self.assertNotIn(f"AGENTS.md:{fine}", out)
-        self.assertEqual(out.count("agents_line_too_long@"), 1, out)
 
     def test_a_missing_absolute_path_fails_on_the_host(self):
         root = self.fixture(neutral=True)
@@ -746,48 +713,6 @@ class AgentsFile(Scratch, unittest.TestCase):
         self.assertEqual(out.count("agents paths: skipped"), 1, out)
 
 
-class OntologyUseSchemaLists(Scratch, unittest.TestCase):
-    """ONTOLOGY-USE.md section 2's view and function lists match ontology/work.schema.json."""
-
-    DOC = "runtime-references/ONTOLOGY-USE.md"
-
-    def write_doc(self, root, text):
-        path = root / "content" / self.DOC
-        path.write_text(text, encoding="utf-8")
-        sums = root / "content/SHA256SUMS"
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        sums.write_text("".join(f"{digest}  {self.DOC}\n" if l.endswith("  " + self.DOC) else l + "\n" for l in sums.read_text().splitlines()))
-
-    def test_a_function_or_view_added_to_the_schema_fails(self):
-        root = self.fixture()
-        schema_path = root / "ontology/work.schema.json"
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        schema["functions"]["sql_extra_fn"] = {"kind": "sql"}
-        schema_path.write_text(json.dumps(schema), encoding="utf-8")
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn(f"ontology_use_schema_mismatch@content/{self.DOC}:", out)
-
-    def test_a_view_removed_from_the_schema_fails(self):
-        root = self.fixture()
-        schema_path = root / "ontology/work.schema.json"
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
-        schema["views"].pop("merge_queue")
-        schema_path.write_text(json.dumps(schema), encoding="utf-8")
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn(f"ontology_use_schema_mismatch@content/{self.DOC}:", out)
-
-    def test_an_out_of_sync_list_in_ontology_use_fails(self):
-        root = self.fixture()
-        path = root / "content" / self.DOC
-        text = path.read_text(encoding="utf-8").replace(", `sql_legacy_flag_ok`.", ".", 1)
-        self.write_doc(root, text)
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn(f"ontology_use_schema_mismatch@content/{self.DOC}:", out)
-
-
 WIDTH = REPO / "content/skills/report/scripts/width.py"
 SAMPLE = "skills/report/references/board-sample.md"
 
@@ -799,7 +724,7 @@ def measure(draft, *args):
 
 
 class ReportWidth(Scratch, unittest.TestCase):
-    """Planted faults of the report skill's terminal visuals (references/terminal-visuals.md): width.py finds each,
+    """Planted faults of the report skill's sample (references/board-sample.md): width.py finds each,
     and the check refuses the sample that carries one."""
 
     def fenced(self, *rows):

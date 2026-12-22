@@ -36,7 +36,7 @@ Purpose: the Lead of an objective drafts the user's `intent` from the request th
 
 ## Relocated Korean Host Glossary & Provenance Tags
 
-Relocated verbatim from `content/skills/lead/references/interview.md` section 6 so `content/` stays under budget with zero lost definitions (`ap status --term` answers English Ontology schema terms only, not Korean host terms):
+The Korean host terms and how to read them (`ap status --term` answers English terms of the schema only). `content/skills/lead/references/interview.md` holds the six that are misread most often:
 
 | Term | Means | Check |
 | --- | --- | --- |
@@ -47,14 +47,14 @@ Relocated verbatim from `content/skills/lead/references/interview.md` section 6 
 | Rust 전환 | `p04-03` measured ROI migration | Repo, consumer, ROI |
 | 컷오버 | Switch live consumers | Consumers; rollback |
 | 수업 세션 | Live teaching CLI session | Never send input or close |
-| 라우팅 | File routing (`AGENTS.md` section 8) or model tiers | Which one |
-| 컨텍스트 거버넌스 | `CONTEXT-GOVERNANCE.md` | — |
-| reference-docs | `/root/workspace/external/reference-docs/` (ROUTES.md, `OFFICIAL-DOCS.md` section 4) | Line ranges only |
+| 라우팅 | File routing (`AGENTS.md`, "Where things are") or model tiers | Which one |
+| 컨텍스트 거버넌스 | What a session loads, and which source decides: `AGENTS.md`, `CLI-RUNTIMES.md` | — |
+| reference-docs | `/root/workspace/external/reference-docs/` (ROUTES.md, `OFFICIAL-DOCS.md`) | Line ranges only |
 | 워커/새 Lead | Workers/Leads; next Lead session taking over | — |
 | 지표/KPI, CI, 보드 | Intent criterion / required PR checks / task board | KPI: write as criterion; CI: which repo |
 | VPS, 정리/개선 | `CODEBASE-ORIENTATION.md` / state scope before acting | Confirm scope |
 
-Provenance tags used in `interview.md` (zero DDL):
+Provenance tags of an answer (zero DDL):
 - `owner` (`[owner:<request_id>]`): answered directly by a routed user request.
 - `default_taken` (`[default_taken]`): user replied `"기본대로"` or declined to override a stated default; excluded from interview-theater `answer == default` ratio.
 - `recon` (`[recon:<path:line>]`): axis satisfied by existing live source/store readback without asking the user.
