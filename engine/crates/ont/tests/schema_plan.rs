@@ -478,6 +478,10 @@ fn a_breaking_install_without_accepted_by_is_refused_and_with_it_the_row_holds_t
     assert_eq!(code, 2, "{refused}");
     assert_eq!(refused["code"], "plan_not_accepted");
     assert_eq!(refused["uncovered"], json!([]));
+    assert_eq!(
+        refused["breaking_changes"],
+        json!([{"kind": "removed", "pointer": "/object_types/crate", "heads": 1}])
+    );
     let digest = refused["plan_sha256"].as_str().unwrap().to_string();
     assert_eq!(state(&t.dir(), "shelf"), before);
     assert!(!t.kept().exists() && t.no_private_copy());

@@ -95,6 +95,9 @@ fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {
         "bind_not_tailnet" => {
             "Bind ont serve to a Tailscale IP in 100.64.0.0/10 or fd7a:115c:a1e0::/48."
         }
+        "breaking_change_has_heads" => {
+            "PostgreSQL runs no migration: retract the objects behind each pointer in uncovered, or give them values the new schema admits, or keep the definition; then plan again."
+        }
         "clock_out_of_range" => "Use a valid --now timestamp within the supported range.",
         "criterion_not_evaluable" => {
             "Ensure referenced objects and properties exist and have comparable types; inspect with ont action validate."

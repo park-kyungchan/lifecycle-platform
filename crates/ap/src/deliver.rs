@@ -2367,9 +2367,8 @@ fn policy_of(s: &impl System) -> Value {
         .unwrap_or_default()
 }
 
-/// Verdict of the shared fail-closed post-merge CI truth gate (`specs/ap/deliver.md` R82, R83).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum CiGateVerdict {
+/// Verdict of GitHub's check runs on the tip (`specs/ap/deliver.md` R82, R83).
+enum CiGateVerdict {
     Unconfigured,
     Passed {
         check_run_id: Option<u64>,
@@ -2398,8 +2397,8 @@ pub(crate) enum CiGateVerdict {
 /// Evaluates the fail-closed post-merge CI truth gate for `tip` against `request`'s effective CI
 /// policy (`effective_ci_policy`, `filter=all`, required check + `app_id`, newest `check_run_id`,
 /// missing/truncated fail-closed, `cancelled` pending) using `crate::gate::call_gh`
-/// (`stage_tokens[repo]`). Shared by `deliver::ci_gate_step` and `orchestrate`.
-pub(crate) fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) -> CiGateVerdict {
+/// (`stage_tokens[repo]`). Asked only for a tip the train has no landing record of (R83).
+fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) -> CiGateVerdict {
     let Some((required_check, app_id)) = effective_ci_policy(request) else {
         return CiGateVerdict::Unconfigured;
     };
@@ -2516,7 +2515,8 @@ pub(crate) fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) 
     }
 }
 
-/// Step 6.5: fail-closed post-merge CI truth gate on GitHub check-runs (`specs/ap/deliver.md` R82, R83, R85).
+/// Step 6.5: the fail-closed CI gate (`specs/ap/deliver.md` R82, R83, R85). The train lands a commit
+/// only after its check passed and records that in `merge`; GitHub is asked for any other tip.
 fn ci_gate_step(
     s: &mut impl System,
     c: &mut Call,
@@ -2525,6 +2525,18 @@ fn ci_gate_step(
     target: &Value,
 ) -> Step<()> {
     c.ci_override_word = None;
+    // The record speaks for the train's own check only, so another configured check asks GitHub.
+    let train_check = (DEFAULT_CI_CHECK.to_owned(), DEFAULT_CI_APP_ID);
+    if effective_ci_policy(c.r) == Some(train_check) && checked_merge(s, c, repository, tip)? {
+        c.rec["ci_gate"] = json!({
+            "state": "passed",
+            "source": "merge",
+            "conclusion": "success",
+            "required_check": DEFAULT_CI_CHECK,
+            "app_id": DEFAULT_CI_APP_ID
+        });
+        return Ok(());
+    }
     let (state, code, detail, check_run_id, required_check, app_id): (
         &str,
         &'static str,
@@ -2545,6 +2557,7 @@ fn ci_gate_step(
             // E-5: CI passed; do not consume `owner_word` even if `ci_override` was supplied.
             c.rec["ci_gate"] = json!({
                 "state": "passed",
+                "source": "github",
                 "check_run_id": check_run_id,
                 "conclusion": "success",
                 "required_check": required_check,
@@ -8456,8 +8469,25 @@ fn emit_pass_line_with_verdicts(
     }
 }
 
+/// Whether `last.json` keeps the record of an earlier run of this systemd invocation (R84): that run
+/// installed and this one found nothing to do, or a unit file of that run failed, which a later run
+/// may leave as it is. A run that fails itself (exit 3, 4 or 5) is always written.
+fn earlier_run_says_more(earlier: &Value, rec: &Value, exit: u8) -> bool {
+    let etc_failed = rec["etc"]["result"]
+        .as_str()
+        .is_some_and(|r| !["same", "installed"].contains(&r));
+    let nothing_to_do = rec["end"] == "current"
+        && !etc_failed
+        && rec["merges"]["failed"].as_u64().unwrap_or(0) == 0;
+    let installed = ["installed", "ddl_activated"].contains(&earlier["end"].as_str().unwrap_or(""));
+    rec["by"].as_str().is_some_and(|b| b.starts_with("timer:"))
+        && earlier["by"] == rec["by"]
+        && exit <= 2
+        && (earlier["code"] == "units_failed" || (installed && nothing_to_do))
+}
+
 /// One call: the record and the exit code. The record is in `<state>/last.json` for every end but
-/// `invalid_input`.
+/// `invalid_input`, unless an earlier run of the same invocation says more (R84).
 pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     let env = s.environment();
     if let Err(field) = check(r) {
@@ -8523,11 +8553,36 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     if r.get("checkouts").is_some() {
         c.rec["checkouts"] = Value::Null;
     }
+    // A timer request (no `by`) without a member for a checks account takes it from the host policy's
+    // `hosts`, so one value names each worker (`specs/ap/deliver.md` R60, R62).
+    let hosts = if r.get("by").is_none() && (r.get("pc").is_none() || r.get("cloud").is_none()) {
+        crate::work::policy(s)
+            .ok()
+            .flatten()
+            .and_then(|policy| crate::check::all_hosts(&policy).ok().flatten())
+    } else {
+        None
+    };
+    let takes = |name: &str| {
+        ["pc", "pc_stage", "cloud"]
+            .iter()
+            .all(|m| r.get(*m).is_none_or(|t| t["host"] != name))
+    };
     if let Some(p) = r.get("pc") {
         c.pc = Some(RemoteTarget {
             host: p["host"].as_str().unwrap_or_default().to_owned(),
             ssh: p["ssh"].as_str().unwrap_or_default().to_owned(),
             bin: p["bin"].as_str().unwrap_or_default().to_owned(),
+        });
+        c.rec["pc"] = Value::Null;
+    } else if takes("pc")
+        && let Some(hosts) = &hosts
+        && valid_pc_ssh(&hosts.pc.ssh)
+    {
+        c.pc = Some(RemoteTarget {
+            host: "pc".to_owned(),
+            ssh: hosts.pc.ssh.clone(),
+            bin: crate::watch::drift::DEFAULT_PC_ONT.to_owned(),
         });
         c.rec["pc"] = Value::Null;
     }
@@ -8546,18 +8601,13 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
             bin: cl["bin"].as_str().unwrap_or_default().to_owned(),
         });
         c.rec["cloud"] = Value::Null;
-    } else if r.get("by").is_none()
-        && c.pc.as_ref().is_none_or(|p| p.host != "cloud")
-        && c.pc_stage.as_ref().is_none_or(|p| p.host != "cloud")
-        && let Ok(Some(policy)) = crate::work::policy(s)
-        && let Ok(Some(hosts)) = crate::check::all_hosts(&policy)
-        && let Some(cloud) = hosts.cloud
+    } else if takes("cloud")
+        && let Some(cloud) = hosts.as_ref().and_then(|h| h.cloud.as_ref())
     {
-        // Timer requests without an explicit `cloud` member inherit `hosts.cloud` from host policy
-        // when configured (`specs/ap/deliver.md` R60, R62); delivery still never starts a stopped VM.
+        // Delivery still never starts a stopped VM.
         c.cloud = Some(RemoteTarget {
             host: "cloud".to_owned(),
-            ssh: cloud.ssh,
+            ssh: cloud.ssh.clone(),
             bin: crate::check::DEFAULT_CLOUD_ONT.to_owned(),
         });
         c.rec["cloud"] = Value::Null;
@@ -8655,11 +8705,13 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     if made && !ended {
         c.rec["output"] = keep_output(&c);
     }
-    if made {
-        let _ = write(
-            &format!("{}/last.json", c.state),
-            format!("{}\n", c.rec).as_bytes(),
-        );
+    let last = format!("{}/last.json", c.state);
+    let earlier: Value = std::fs::read(&last)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if made && !earlier_run_says_more(&earlier, &c.rec, exit) {
+        let _ = write(&last, format!("{}\n", c.rec).as_bytes());
     }
     let has_spoke = ["pc", "pc_stage", "cloud"]
         .iter()

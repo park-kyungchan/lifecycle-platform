@@ -73,8 +73,6 @@ const CHECK_SECONDS: &str = "300";
 const CALL_MS: u64 = 330_000;
 const FETCH_MS: u64 = 120_000;
 const OUTPUT_TAIL: usize = 2000;
-/// The most bytes of a failed invariant's output that `ready` reads whole for its failed tests (R26).
-const NAMED_BYTES: u64 = 16 << 20;
 /// The states `systemctl is-active` answers while something of a unit may live.
 const ALIVE: [&str; 5] = [
     "active",
@@ -2147,93 +2145,6 @@ pub(super) fn copy(s: &mut impl System, clone: &str, dir: &str, base: &str) -> R
     let checkout = ["-C", dir, "checkout", "--quiet", "--detach", base];
     git_step(s, &checkout, "checkout").map(|_| ())
 }
-/// One Git step of the kept base copy (`specs/ap/unit-run.md` R57), no hook and no fsmonitor run; a
-/// step that fails is `git_failed` (field `clone`, `detail` the step).
-fn base_step(s: &mut impl System, words: &[&str], step: &str) -> Result<(), Failure> {
-    let mut a = vec!["--no-replace-objects"];
-    a.extend(crate::review::GIT_SAFE);
-    a.extend(words);
-    let a: Vec<String> = a.iter().map(|w| (*w).to_owned()).collect();
-    let reply = s.call("git", &a, &Value::Null, FETCH_MS);
-    match reply.is_ok_and(|r| r.success) {
-        true => Ok(()),
-        false => Err(fail("git_failed", "clone", json!(step))),
-    }
-}
-/// The kept copy at `dir` pointed at `commit`: its `origin` the repository's GitHub address, a
-/// detached checkout of `commit`, no change to a tracked file and no untracked file that Git does
-/// not ignore (what is ignored, the build's caches, stays).
-fn base_point(
-    s: &mut impl System,
-    dir: &str,
-    repository: &str,
-    commit: &str,
-) -> Result<(), Failure> {
-    let top = [
-        "-C",
-        dir,
-        "rev-parse",
-        "--path-format=absolute",
-        "--show-toplevel",
-    ];
-    let a: Vec<String> = top.iter().map(|w| (*w).to_owned()).collect();
-    let shown = s
-        .call("git", &a, &Value::Null, 60_000)
-        .ok()
-        .filter(|r| r.success);
-    let shown = shown.map(|r| String::from_utf8_lossy(&r.stdout).trim().to_owned());
-    let real = std::fs::canonicalize(dir).ok();
-    if shown.is_none() || shown.map(PathBuf::from) != real {
-        return Err(fail("git_failed", "clone", json!("rev-parse")));
-    }
-    let url = format!("https://github.com/{repository}");
-    base_step(
-        s,
-        &["-C", dir, "remote", "set-url", "origin", &url],
-        "remote",
-    )?;
-    let named = format!("{commit}^{{commit}}");
-    base_step(s, &["-C", dir, "cat-file", "-e", &named], "cat-file")?;
-    let checkout = [
-        "-C", dir, "checkout", "--quiet", "--force", "--detach", commit,
-    ];
-    base_step(s, &checkout, "checkout")?;
-    base_step(s, &["-C", dir, "clean", "--quiet", "-f", "-d"], "clean")
-}
-/// The base copy of `specs/ap/unit-run.md` R57 at `dir`, kept between runs: made as R23 makes a
-/// copy (`git clone --shared --no-checkout <clone> <dir>`) but with its remote `origin` set to
-/// `https://github.com/<repository>`, which `ap check` reads, and a detached checkout of `commit`.
-/// A kept copy is reused; when `commit` is not reachable in it or it is broken, it is removed and
-/// made again once, and a second failure is `git_failed` (field `clone`, `detail` the step). Nothing
-/// is added to the clone, and nothing is pushed from the copy.
-pub fn base_copy(
-    s: &mut impl System,
-    clone: &str,
-    dir: &str,
-    repository: &str,
-    commit: &str,
-) -> Result<(), Failure> {
-    let make = |s: &mut _| -> Result<(), Failure> {
-        let copy = ["clone", "--quiet", "--shared", "--no-checkout", clone, dir];
-        base_step(s, &copy, "clone")?;
-        base_point(s, dir, repository, commit)
-    };
-    let kept = Path::new(dir).symlink_metadata();
-    let first = match &kept {
-        Ok(m) if m.is_dir() => base_point(s, dir, repository, commit),
-        Ok(_) => Err(fail("git_failed", "clone", json!("clone"))),
-        Err(_) => make(s),
-    };
-    if first.is_ok() {
-        return first;
-    }
-    match Path::new(dir).symlink_metadata() {
-        Ok(m) if m.is_dir() => drop(std::fs::remove_dir_all(dir)),
-        Ok(_) => drop(std::fs::remove_file(dir)),
-        Err(_) => {}
-    }
-    make(s)
-}
 /// The manifests and test targets coupled to closed-set write-set paths.
 const TEST_SHARDS: &str = "ci/test-shards.json";
 const HOST_ARTIFACTS: &str = "host/deployments/host-artifacts.json";
@@ -2567,7 +2478,7 @@ fn on_base(
     u: &Value,
 ) -> Result<(Value, Vec<Value>), Failure> {
     let Some(repository) = u["repository"].as_str().filter(|r| !r.is_empty()) else {
-        return checks_judged(s, u, None, None);
+        return checks_run(s, u, None, None);
     };
     // The fetch, then the citations on the base (R46), the cited clauses (R63), the closed-set
     // manifest couplings, then the copy and the checks.
@@ -2576,7 +2487,7 @@ fn on_base(
     citations_judged(s, store, u, &clone, &base)?;
     clauses_judged(s, u, &clone, &base)?;
     closed_set_couplings_judged(s, &clone, &base, &patterns(u.get("write_set")))?;
-    checks_judged(s, u, Some((repository, &clone)), Some(&base))
+    checks_run(s, u, Some(&clone), Some(&base))
 }
 /// The criteria of the store's `ready_unit` on the page itself, in the store's order, judged from the
 /// unit as read (`ap unit review`, `specs/ap/unit-review.md` R23): the first that fails, with every
@@ -2612,29 +2523,15 @@ pub(super) fn checks_on_base(
     if let (Some(c), Some(b)) = (clone, fetched) {
         closed_set_couplings_judged(s, c, b, &patterns(u.get("write_set")))?;
     }
-    checks_run(s, u, clone.map(|c| ("", c)), fetched, false)
+    checks_run(s, u, clone, fetched)
 }
-/// The checks of `ready` (R23 to R27): `checks_on_base`, with `at` the repository and its clone, and
-/// the base check of an invariant's named failures (R26).
-fn checks_judged(
-    s: &mut impl System,
-    u: &Value,
-    at: Option<(&str, &str)>,
-    fetched: Option<&str>,
-) -> Result<(Value, Vec<Value>), Failure> {
-    checks_run(s, u, at, fetched, true)
-}
-/// The checks of `u` on the base, `at` the repository and its clone; with `known`, an invariant that
-/// fails on the base only in tests that fail again there alone, on a base whose required CI is green,
-/// passes with `known_base_failures` (R26).
+/// The checks of `u` on the base (R23 to R27), once the couplings were judged.
 fn checks_run(
     s: &mut impl System,
     u: &Value,
-    at: Option<(&str, &str)>,
+    clone: Option<&str>,
     fetched: Option<&str>,
-    known: bool,
 ) -> Result<(Value, Vec<Value>), Failure> {
-    let clone = at.map(|a| a.1);
     let scratch = Scratch::new(s)?;
     let dir = scratch.at("base");
     let base = match clone {
@@ -2670,44 +2567,15 @@ fn checks_run(
             (Some(0), _) | (Some(_), "fails_on_base") => None,
             (Some(_), _) => Some("invariant_fails_on_base"),
         };
-        let mut entry = json!({"index": index, "kind": kind, "status": status, "seconds": seconds});
-        let named = match (code, at, base.is_empty()) {
-            (Some("invariant_fails_on_base"), Some((repo, clone)), false) if known => {
-                named_on_base(s, (repo, clone, base), (&dir, &output), &scratch)
-            }
-            _ => None,
-        };
-        if let Some(names) = named {
-            entry["known_base_failures"] = json!(names);
-            checks.push(entry);
-            continue;
-        }
         if let Some(code) = code {
             let detail = json!({"index": index, "kind": kind, "check": check, "status": status,
                 "output": tail(&output)});
             return Err(fail(code, "acceptance", detail));
         }
-        checks.push(entry);
+        checks.push(json!({"index": index, "kind": kind, "status": status, "seconds": seconds}));
     }
     drop(scratch);
     Ok((json!(base), checks))
-}
-/// The known base failures of an invariant check that failed on the base `commit` of `repo` (R26): its
-/// output read whole when it holds at most `NAMED_BYTES` (a longer one is judged by its tail alone and
-/// waives nothing), then judged as `specs/ap/unit-run.md` R56 and R57 judge a head's failure.
-fn named_on_base(
-    s: &mut impl System,
-    (repo, clone, commit): (&str, &str, &str),
-    (dir, output): (&str, &str),
-    scratch: &Scratch,
-) -> Option<Vec<String>> {
-    let size = std::fs::metadata(output).ok()?.len();
-    if size > NAMED_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(output).ok()?;
-    let at = (repo, clone, commit);
-    super::drive::ready_known_failures(s, at, dir, &bytes, Path::new(&scratch.at("")))
 }
 /// The last bytes of a check's output, cut forward to a character boundary: the file is opened and read
 /// from its last `OUTPUT_TAIL` bytes by a seek, never whole (a check may write without bound).

@@ -8,6 +8,12 @@ use serde_json::{Value, json};
 pub const DELIVERY: &str = "/var/lib/agent-platform/deliver/last.json";
 /// The backup's record (`scripts/backup-store.sh`'s `state`).
 pub const BACKUP: &str = "/var/lib/agent-platform/backup/last.json";
+/// The record of the second store's backup, by the same script; a host without it has no second store.
+pub const SECOND_BACKUP: &str = "/var/lib/agent-platform/backup-academy/last.json";
+/// The signature of a second store whose copy off the host is old.
+pub(crate) const SECOND_COPY_STALE: &str = "backup copy stale academy";
+/// The age of the newest copy off the host after which two hourly copies in a row are missing (R13).
+const COPY_LIMIT: u64 = 125 * 60;
 /// The directory whose file system `disk floor` reads.
 pub const DISK: &str = "/var/lib/agent-platform";
 pub const MEMORY_EVENTS: &str = "/sys/fs/cgroup/agents.slice/memory.events";
@@ -1123,15 +1129,34 @@ pub(crate) fn records(
         (false, Some(t)) => t,
         (false, None) => now,
     };
-    let copied = matches!(
-        last["remote"].as_str(),
-        Some("copied" | "unchanged" | "none")
-    );
-    let copied_at = match (copied, kept("copied_at")) {
-        (true, _) => at,
-        (false, Some(t)) => t,
-        (false, None) => now,
+    let copied_at = |last: &Value, kept: Option<u64>| {
+        let copied = matches!(
+            last["remote"].as_str(),
+            Some("copied" | "unchanged" | "none")
+        );
+        let at = last["at"].as_str().and_then(epoch).filter(|_| copied);
+        at.or(kept).unwrap_or(now)
     };
+    let mut copies = vec![(
+        "backup copy stale",
+        BACKUP,
+        "copied_at",
+        copied_at(&last, kept("copied_at")),
+        last.clone(),
+    )];
+    // Once the second record was read, a record that is gone ages like a copy that failed.
+    let second = record(s, SECOND_BACKUP).ok();
+    let second_kept = kept("second_copied_at");
+    if second.is_some() || second_kept.is_some() {
+        let second = second.unwrap_or(Value::Null);
+        copies.push((
+            SECOND_COPY_STALE,
+            SECOND_BACKUP,
+            "second_copied_at",
+            copied_at(&second, second_kept),
+            second,
+        ));
+    }
     if now.saturating_sub(backup_at) > 2 * 3_600 {
         let since = utc(backup_at + 1);
         let body = json!({"outcome": "applied", "since": since, "limit": 1});
@@ -1162,26 +1187,30 @@ pub(crate) fn records(
             ));
         }
     }
-    if now.saturating_sub(copied_at) > 86_400 {
+    let mut state = json!({"backup_at": utc(backup_at)});
+    for (signature, path, member, copied_at, last) in copies {
+        state[member] = json!(utc(copied_at));
+        if now.saturating_sub(copied_at) <= COPY_LIMIT {
+            continue;
+        }
         let what = format!(
-            "the last copy off the host is from {}, over a day ago",
+            "the last copy off the host is from {}: two hourly copies in a row are missing",
             utc(copied_at)
         );
         let evidence = format!(
-            "copied_at {}; {BACKUP}: at {}, remote {}, code {}",
+            "copied_at {}; {path}: at {}, remote {}, code {}",
             utc(copied_at),
             word(&last["at"]),
             word(&last["remote"]),
             word(&last["code"])
         );
         r.signals.push(Signal::new(
-            "backup copy stale".into(),
+            signature.into(),
             Severity::Act,
             &what,
             evidence,
         ));
     }
-    let mut state = json!({"backup_at": utc(backup_at), "copied_at": utc(copied_at)});
     let mut observed = false;
     for (service, short, prefix, interval) in [
         ("ont-backup.service", "backup", "", 3_600),
@@ -1436,10 +1465,21 @@ fn parse_journal_invocations(service: &str, text: &str) -> Vec<JournalInvocation
             entry.start_ts = ts;
         }
         if let Some((_, members)) = parsed_pass {
-            entry.pass_members = Some(members);
-            if entry.pass_ts.is_none() {
-                entry.pass_ts = ts;
+            // Two commands of one unit write two lines: a step the later one skipped or does not
+            // name keeps its earlier result.
+            let mut kept = entry.pass_members.take().unwrap_or_default();
+            kept.retain(|k| {
+                !members
+                    .iter()
+                    .any(|m| m["member"] == k["member"] && m["member_result"] != "skipped")
+            });
+            for m in members {
+                if !kept.iter().any(|k| k["member"] == m["member"]) {
+                    kept.push(m);
+                }
             }
+            entry.pass_members = Some(kept);
+            entry.pass_ts = ts.or(entry.pass_ts);
         }
         let unit_res = obj
             .get("UNIT_RESULT")
@@ -1686,7 +1726,12 @@ fn ingest_pass(
         write_pass_state(state, state_prefix, cursor, seen, active);
         return observed;
     };
-    let invocations = parse_journal_invocations(service, &journal);
+    let mut invocations = parse_journal_invocations(service, &journal);
+    // The delivery unit runs its command twice (`specs/ap/deliver.md` R84): a run that has not
+    // ended may still write its second line, so it is read when it has.
+    if service == "ap-deliver.service" {
+        invocations.pop_if(|i| i.finish_ts.is_none() && i.fail_result.is_none());
+    }
     let host_ref = crate::store::subject_of("host", "local").map(|h| h.to_value());
     let actor = crate::store::Actor {
         agent: "ap-watch",
