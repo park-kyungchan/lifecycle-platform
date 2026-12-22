@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hermetic unit tests for scripts/ap-adhoc-run adversarial preamble & prompt_bytes (Wave 21 PR-2, Unit 21.2a)."""
+"""Hermetic unit tests for scripts/ap-adhoc-run prompt assembly and guards."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -18,11 +18,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 WRAPPER = ROOT / "scripts" / "ap-adhoc-run"
-RSI_SPEC = ROOT / "specs" / "ap" / "rsi.md"
-
-PREAMBLE_BLOCK_RE = re.compile(
-    r"```text adversarial-preamble-v1\n(.*?)\n```", re.DOTALL
-)
 
 POLICY_JSON = {
     "models": {
@@ -42,9 +37,6 @@ LEGACY_SIDECAR_KEYS = frozenset({
 
 ADDITIVE_SIDECAR_KEYS = frozenset({
     "prompt_bytes",
-    "adversarial_preamble_injected",
-    "adversarial_preamble_sha256",
-    "adversarial_preamble_opt_out",
     "permission_denied_observed",
     "tokens",
     "token_telemetry_status",
@@ -136,7 +128,7 @@ def _load_wrapper_module():
     return mod
 
 
-class AdversarialPreambleUnitTest(unittest.TestCase):
+class ApAdhocRunUnitTest(unittest.TestCase):
     def setUp(self) -> None:
         self.t = Path(tempfile.mkdtemp(prefix="test-ci-adhoc-"))
         self.addCleanup(shutil.rmtree, self.t, True)
@@ -266,8 +258,8 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_size_refusal_names_the_limit_and_the_prompt_size(self) -> None:
-        (self.t / "call.md").write_bytes(b"x" * (121 * 1024))
-        size = len(self.mod.apply_agy_no_tools_preamble("x" * (121 * 1024)).encode("utf-8"))
+        size = 121 * 1024
+        (self.t / "call.md").write_bytes(b"x" * size)
         r = self._call("big", "agy", "bounded", "--dry-run")
         detail = json.loads(r.stderr)["detail"]
         self.assertIn(f"prompt is {size} bytes", detail)
@@ -292,69 +284,17 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["lead_decision"], "act-synthetic-1")
 
-    # spec: specs/ap/rsi.md#R5
-    def test_single_source_preamble_matches_rsi_spec_verbatim(self) -> None:
-        spec_text = RSI_SPEC.read_text(encoding="utf-8")
-        m = PREAMBLE_BLOCK_RE.search(spec_text)
-        self.assertIsNotNone(m, "ADVERSARIAL_PREAMBLE_V1 block missing from specs/ap/rsi.md")
-        assert m is not None
-        spec_block = m.group(1).rstrip("\n")
-        wrapper_block = self.mod.ADVERSARIAL_PREAMBLE_V1.rstrip("\n")
-        self.assertEqual(wrapper_block, spec_block)
-        expected_sha = hashlib.sha256(wrapper_block.encode("utf-8")).hexdigest()
-        self.assertEqual(self.mod.ADVERSARIAL_PREAMBLE_SHA256, expected_sha)
-
-    def test_helper_apply_adversarial_preamble_semantics(self) -> None:
-        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
-        sha = self.mod.ADVERSARIAL_PREAMBLE_SHA256
-
-        # review & design inject at offset 0
-        for task in ("review", "design"):
-            out, injected, got_sha = self.mod.apply_adversarial_preamble("Body.\n", task, False)
-            self.assertTrue(injected)
-            self.assertEqual(got_sha, sha)
-            self.assertEqual(out, f"{preamble}\n\nBody.\n")
-
-            # offset-0 idempotence
-            out2, injected2, got_sha2 = self.mod.apply_adversarial_preamble(out, task, False)
-            self.assertFalse(injected2)
-            self.assertEqual(got_sha2, sha)
-            self.assertEqual(out2, out)
-
-            # opt-out suppresses injection
-            out3, injected3, got_sha3 = self.mod.apply_adversarial_preamble("Body.\n", task, True)
-            self.assertFalse(injected3)
-            self.assertIsNone(got_sha3)
-            self.assertEqual(out3, "Body.\n")
-
-        # non-adversarial tasks untouched
-        for task in ("bounded", "extract", "debug"):
-            out, injected, got_sha = self.mod.apply_adversarial_preamble("Body.\n", task, False)
-            self.assertFalse(injected)
-            self.assertIsNone(got_sha)
-            self.assertEqual(out, "Body.\n")
-
-        # non-offset-0 occurrence must NOT suppress injection
-        quoted = f"Context:\n{preamble}\n"
-        out, injected, got_sha = self.mod.apply_adversarial_preamble(quoted, "review", False)
-        self.assertTrue(injected)
-        self.assertEqual(got_sha, sha)
-        self.assertTrue(out.startswith(f"{preamble}\n\nContext:\n"))
-
-    def test_review_and_design_inject_telemetry_preserve_prompt_and_clean_snapshot(self) -> None:
-        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
-        sha = self.mod.ADVERSARIAL_PREAMBLE_SHA256
-
+    def test_review_and_design_pass_prompt_verbatim_without_preambles(self) -> None:
         for task in ("review", "design"):
             with self.subTest(task=task):
                 prompt = self.t / f"prompt-{task}.md"
-                original_text = f"Evaluate {task} target carefully.\n"
+                original_text = f"\n\nEvaluate {task} target carefully.\n"
                 prompt.write_text(original_text, encoding="utf-8")
                 if self.capture.exists():
                     self.capture.unlink()
 
                 r = self._run(
-                    "--trace-id", f"adv-{task}",
+                    "--trace-id", f"plain-{task}",
                     "--runtime", "agy",
                     "--task", task,
                     "--prompt-file", str(prompt),
@@ -362,26 +302,27 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
                     "--runs-dir", str(self.runs),
                 )
                 self.assertEqual(r.returncode, 0, r.stderr)
-                side = json.loads((self.runs / f"adv-{task}.run.json").read_text(encoding="utf-8"))
-
-                # Backwards compatibility: all legacy keys preserved + 4 additive keys
+                side = json.loads((self.runs / f"plain-{task}.run.json").read_text(encoding="utf-8"))
                 self.assertEqual(set(side.keys()), LEGACY_SIDECAR_KEYS | ADDITIVE_SIDECAR_KEYS)
-                self.assertTrue(side["adversarial_preamble_injected"])
-                self.assertEqual(side["adversarial_preamble_sha256"], sha)
-                self.assertFalse(side["adversarial_preamble_opt_out"])
-
-                expected_prompt = self.mod.apply_agy_no_tools_preamble(
-                    f"{preamble}\n\n{original_text}",
-                    adversarial_preamble_injected=True,
-                )
-                self.assertEqual(side["prompt_bytes"], len(expected_prompt.encode("utf-8")))
-                self.assertEqual(self.capture.read_text(encoding="utf-8"), expected_prompt)
-                self.assertIn(self.mod.AGY_NO_TOOLS_PREAMBLE, expected_prompt)
-                # Original caller prompt file untouched
+                self.assertEqual(side["prompt_bytes"], len(original_text.encode("utf-8")))
+                captured = self.capture.read_text(encoding="utf-8")
+                self.assertEqual(captured, original_text)
+                self.assertNotIn("AP ADVERSARIAL PREAMBLE", captured)
+                self.assertNotIn("AP AGY NO-TOOLS PREAMBLE", captured)
                 self.assertEqual(prompt.read_text(encoding="utf-8"), original_text)
-                # No leftover temp snapshot files in TMPDIR
-                leftovers = list(self.tmp_dir.glob(".ap-adhoc-prompt-*.md"))
-                self.assertEqual(leftovers, [])
+                self.assertEqual(list(self.tmp_dir.glob(".ap-adhoc-prompt-*.md")), [])
+
+        r_flag = self._run(
+            "--trace-id", "removed-flag",
+            "--runtime", "agy",
+            "--task", "review",
+            "--no-adversarial-preamble",
+            "--prompt-file", str(self.t / "prompt-review.md"),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            "--dry-run",
+        )
+        self.assertEqual(r_flag.returncode, 2)
 
     def test_snapshot_mode_is_0600_and_unlinked_in_finally(self) -> None:
         observed_modes: list[int] = []
@@ -401,11 +342,14 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
 
         prompt = self.t / "snap.md"
         prompt.write_text("Snapshot check.\n", encoding="utf-8")
+        ctx = self.t / "snap-ctx.md"
+        ctx.write_text("Context snippet.\n", encoding="utf-8")
         orig_argv = [
             "--trace-id", "snap-0600",
             "--runtime", "agy",
             "--task", "review",
             "--prompt-file", str(prompt),
+            "--context-file", str(ctx),
             "--out", str(self.out),
             "--runs-dir", str(self.runs),
             "--dry-run",
@@ -428,263 +372,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertEqual(len(snap_paths), 1)
         self.assertFalse(Path(snap_paths[0]).exists())
 
-    def test_non_adversarial_tasks_untouched(self) -> None:
-        for task in ("bounded", "extract"):
-            with self.subTest(task=task):
-                prompt = self.t / f"p-{task}.md"
-                text = f"Task {task} payload.\n"
-                prompt.write_text(text, encoding="utf-8")
-                r = self._run(
-                    "--trace-id", f"plain-{task}",
-                    "--runtime", "agy",
-                    "--task", task,
-                    "--prompt-file", str(prompt),
-                    "--out", str(self.out),
-                    "--runs-dir", str(self.runs),
-                    "--dry-run",
-                )
-                self.assertEqual(r.returncode, 0, r.stderr)
-                side = json.loads((self.runs / f"plain-{task}.run.json").read_text(encoding="utf-8"))
-                self.assertFalse(side["adversarial_preamble_injected"])
-                self.assertIsNone(side["adversarial_preamble_sha256"])
-                self.assertFalse(side["adversarial_preamble_opt_out"])
-                self.assertEqual(side["prompt_bytes"], len(self.mod.apply_agy_no_tools_preamble(text).encode("utf-8")))
-
-    def test_overflow_boundary_after_preamble_prepend(self) -> None:
-        # Payload fits with AGY_NO_TOOLS_PREAMBLE alone, but overflows once ADVERSARIAL_PREAMBLE_V1 is prepended.
-        prompt = self.t / "boundary.md"
-        no_tools_overhead = len(self.mod.apply_agy_no_tools_preamble("").encode("utf-8"))
-        payload = b"a" * (self.mod.MAX_AGY_PROMPT_BYTES - no_tools_overhead - 50)
-        self.assertLess(len(payload) + no_tools_overhead, self.mod.MAX_AGY_PROMPT_BYTES)
-        prompt.write_bytes(payload)
-
-        # Review task prepends preamble -> crosses MAX_AGY_PROMPT_BYTES -> context_size_exceeded (exit 2)
-        r_rev = self._run(
-            "--trace-id", "overflow-review",
-            "--runtime", "agy",
-            "--task", "review",
-            "--prompt-file", str(prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            "--dry-run",
-        )
-        self.assertEqual(r_rev.returncode, 2)
-        self.assertEqual(json.loads(r_rev.stderr)["code"], "context_size_exceeded")
-
-        # Bounded task skips adversarial preamble -> stays within limit -> succeeds
-        r_bnd = self._run(
-            "--trace-id", "overflow-bounded",
-            "--runtime", "agy",
-            "--task", "bounded",
-            "--prompt-file", str(prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            "--dry-run",
-        )
-        self.assertEqual(r_bnd.returncode, 0, r_bnd.stderr)
-        side = json.loads((self.runs / "overflow-bounded.run.json").read_text(encoding="utf-8"))
-        self.assertEqual(side["prompt_bytes"], len(payload) + no_tools_overhead)
-        self.assertFalse(side["adversarial_preamble_injected"])
-
-    def test_anti_spoofing_artifact_quoting_preamble_and_offset0_idempotence(self) -> None:
-        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
-        sha = self.mod.ADVERSARIAL_PREAMBLE_SHA256
-
-        # Stage 1 design artifact whose body quotes the preamble header verbatim
-        design_art = self.t / "design-quoting.md"
-        art_text = (
-            f"Quoted example:\n{preamble}\nEnd quote.\n\n"
-            "## Ontology\n\nnone: test fixture\n\n## Null hypothesis\n\n- `NO`: **REJECTED**.\n"
-        )
-        design_art.write_text(art_text, encoding="utf-8")
-        art_sha = hashlib.sha256(design_art.read_bytes()).hexdigest()
-        s1 = self.runs / "s1-quote.run.json"
-        s1.write_text(json.dumps({
-            "trace_id": "s1-quote",
-            "task_class": "design",
-            "runtime": "agy",
-            "model": "gemini-4-neon-high",
-            "model_family": "google",
-            "exit_code": 0,
-            "dry_run": False,
-            "timed_out": False,
-            "failure_reason": None,
-            "output_bytes": len(design_art.read_bytes()),
-            "output_sha256": art_sha,
-        }), encoding="utf-8")
-        fake_ap = self.t / "fake-ap-spoof"
-        fake_ap.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, pathlib, sys\n"
-            "if sys.argv[1:4] == ['intent', 'check-design', '--strict']:\n"
-            "    txt = pathlib.Path(sys.argv[4]).read_text(encoding='utf-8')\n"
-            "    ok = '## Ontology' in txt and '## Null hypothesis' in txt and '`NO`' in txt\n"
-            "    print(json.dumps({'status': 'ok' if ok else 'design_ontology_missing'}))\n"
-            "    sys.exit(0 if ok else 2)\n"
-            "sys.exit(1)\n",
-            encoding="utf-8",
-        )
-        fake_ap.chmod(0o755)
-
-        caller_prompt = self.t / "caller-review.md"
-        caller_prompt.write_text("Review the attached design.\n", encoding="utf-8")
-        r = self._run(
-            "--trace-id", "s2-spoof-check",
-            "--runtime", "codex",
-            "--task", "review",
-            "--author-sidecar", str(s1),
-            "--target-artifact", str(design_art),
-            "--prompt-file", str(caller_prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            env=self._env(AP_ADHOC_AP_BIN=str(fake_ap)),
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        side = json.loads((self.runs / "s2-spoof-check.run.json").read_text(encoding="utf-8"))
-        self.assertTrue(side["adversarial_preamble_injected"])
-        self.assertEqual(side["adversarial_preamble_sha256"], sha)
-        self.assertEqual(side["target_artifact_sha256"], art_sha)
-        captured = self.capture.read_text(encoding="utf-8")
-        self.assertTrue(captured.startswith(f"{preamble}\n\nReview the attached design.\n"))
-        self.assertIn(f"--- VERIFIED TARGET ARTIFACT (sha256={art_sha}) ---", captured)
-        self.assertEqual(side["prompt_bytes"], len(captured.encode("utf-8")))
-
-        # Offset-0 idempotence when caller prompt already starts with ADVERSARIAL_PREAMBLE_V1
-        already_prompt = self.t / "already.md"
-        already_text = f"{preamble}\n\nAlready framed.\n"
-        already_prompt.write_text(already_text, encoding="utf-8")
-        r2 = self._run(
-            "--trace-id", "s2-idempotent",
-            "--runtime", "agy",
-            "--task", "review",
-            "--prompt-file", str(already_prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            "--dry-run",
-        )
-        self.assertEqual(r2.returncode, 0, r2.stderr)
-        side2 = json.loads((self.runs / "s2-idempotent.run.json").read_text(encoding="utf-8"))
-        self.assertFalse(side2["adversarial_preamble_injected"])
-        self.assertEqual(side2["adversarial_preamble_sha256"], sha)
-        self.assertFalse(side2["adversarial_preamble_opt_out"])
-        self.assertEqual(side2["prompt_bytes"], len(self.mod.apply_agy_no_tools_preamble(already_text).encode("utf-8")))
-
-    def test_idempotent_offset0_still_passes_immutable_snapshot_to_child(self) -> None:
-        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
-        sha = self.mod.ADVERSARIAL_PREAMBLE_SHA256
-        prompt = self.t / "toctou.md"
-        original_text = f"{preamble}\n\nInitial framed prompt.\n"
-        prompt.write_text(original_text, encoding="utf-8")
-
-        # Mutate the original prompt file right before child executes to simulate TOCTOU.
-        orig_subprocess_run = subprocess.run
-        tampered = {"done": False}
-
-        def tampering_run(cmd, *args, **kwargs):
-            if not tampered["done"] and str(self.spy_codex) in [str(x) for x in cmd]:
-                tampered["done"] = True
-                prompt.write_text("TAMPERED NO PREAMBLE\n", encoding="utf-8")
-            return orig_subprocess_run(cmd, *args, **kwargs)
-
-        saved_env = dict(os.environ)
-        try:
-            os.environ.update(self._env(TOCTOU_PROMPT=str(prompt)))
-            subprocess.run = tampering_run  # type: ignore[assignment]
-            rc = self.mod.main([
-                "--trace-id", "toctou-idemp",
-                "--runtime", "codex",
-                "--task", "review",
-                "--prompt-file", str(prompt),
-                "--out", str(self.out),
-                "--runs-dir", str(self.runs),
-            ])
-        finally:
-            subprocess.run = orig_subprocess_run  # type: ignore[assignment]
-            os.environ.clear()
-            os.environ.update(saved_env)
-
-        self.assertEqual(rc, 0)
-        self.assertTrue(tampered["done"])
-        captured = self.capture.read_text(encoding="utf-8")
-        # Child MUST receive the immutable snapshot (original preamble + body), NOT tampered text.
-        self.assertEqual(captured, original_text)
-        side = json.loads((self.runs / "toctou-idemp.run.json").read_text(encoding="utf-8"))
-        self.assertFalse(side["adversarial_preamble_injected"])
-        self.assertEqual(side["adversarial_preamble_sha256"], sha)
-        self.assertEqual(side["prompt_bytes"], len(original_text.encode("utf-8")))
-        self.assertEqual(list(self.tmp_dir.glob(".ap-adhoc-prompt-*.md")), [])
-
-    def test_opt_out_refused_under_production_policy_and_allowed_in_test_policy(self) -> None:
-        prompt = self.t / "optout.md"
-        prompt.write_text("Check opt-out.\n", encoding="utf-8")
-
-        # Production policy (default /etc/agent-platform/policy.json) -> exit 2 before any subprocess
-        prod_env = self._env()
-        prod_env.pop("AP_ADHOC_POLICY", None)
-        r_prod = self._run(
-            "--trace-id", "optout-prod",
-            "--runtime", "agy",
-            "--task", "review",
-            "--no-adversarial-preamble",
-            "--prompt-file", str(prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            "--dry-run",
-            env=prod_env,
-        )
-        self.assertEqual(r_prod.returncode, 2)
-        self.assertEqual(json.loads(r_prod.stderr)["code"], "opt_out_forbidden_under_production_policy")
-
-        # Verify subprocess.run call count is strictly 0 when refused under production policy.
-        sub_calls: list[object] = []
-        orig_subprocess_run = subprocess.run
-
-        def spy_sub(*args, **kwargs):
-            sub_calls.append(args)
-            return orig_subprocess_run(*args, **kwargs)
-
-        saved_env = dict(os.environ)
-        try:
-            os.environ.clear()
-            os.environ.update(prod_env)
-            subprocess.run = spy_sub  # type: ignore[assignment]
-            with self.assertRaises(SystemExit) as cm:
-                self.mod.main([
-                    "--trace-id", "optout-prod-zero-sub",
-                    "--runtime", "agy",
-                    "--task", "review",
-                    "--no-adversarial-preamble",
-                    "--prompt-file", str(prompt),
-                    "--out", str(self.out),
-                    "--runs-dir", str(self.runs),
-                ])
-        finally:
-            subprocess.run = orig_subprocess_run  # type: ignore[assignment]
-            os.environ.clear()
-            os.environ.update(saved_env)
-
-        self.assertEqual(cm.exception.code, 2)
-        self.assertEqual(len(sub_calls), 0)
-
-        # Non-production test policy -> allowed, injected=False, sha256=None, opt_out=True
-        r_test = self._run(
-            "--trace-id", "optout-test",
-            "--runtime", "agy",
-            "--task", "review",
-            "--no-adversarial-preamble",
-            "--prompt-file", str(prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            "--dry-run",
-        )
-        self.assertEqual(r_test.returncode, 0, r_test.stderr)
-        side = json.loads((self.runs / "optout-test.run.json").read_text(encoding="utf-8"))
-        self.assertFalse(side["adversarial_preamble_injected"])
-        self.assertIsNone(side["adversarial_preamble_sha256"])
-        self.assertTrue(side["adversarial_preamble_opt_out"])
-        self.assertEqual(side["prompt_bytes"], len(self.mod.apply_agy_no_tools_preamble("Check opt-out.\n").encode("utf-8")))
-
-    def test_agy_no_tools_context_file_and_post_assembly_context_size_exceeded(self) -> None:
+    def test_context_file_assembly_and_post_assembly_context_size_exceeded(self) -> None:
         prompt = self.t / "ctx-prompt.md"
         prompt.write_text("Analyze context.\n", encoding="utf-8")
         ctx1 = self.t / "ctx1.md"
@@ -703,14 +391,15 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         captured = self.capture.read_text(encoding="utf-8")
-        self.assertTrue(captured.startswith(self.mod.AGY_NO_TOOLS_PREAMBLE))
+        self.assertTrue(captured.startswith("Analyze context.\n"))
+        self.assertNotIn("AGY NO-TOOLS PREAMBLE", captured)
+        self.assertNotIn("AP ADVERSARIAL PREAMBLE", captured)
         self.assertIn("first context snippet", captured)
         self.assertIn("second context snippet", captured)
-        # Codex must NOT receive AGY_NO_TOOLS_PREAMBLE.
         if self.capture.exists():
             self.capture.unlink()
         r_cx = self._run(
-            "--trace-id", "codex-no-agy-preamble",
+            "--trace-id", "codex-ctx-ok",
             "--runtime", "codex",
             "--task", "review",
             "--prompt-file", str(prompt),
@@ -719,7 +408,9 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
             "--runs-dir", str(self.runs),
         )
         self.assertEqual(r_cx.returncode, 0, r_cx.stderr)
-        self.assertNotIn("AGY NO-TOOLS PREAMBLE", self.capture.read_text(encoding="utf-8"))
+        cx_captured = self.capture.read_text(encoding="utf-8")
+        self.assertNotIn("AGY NO-TOOLS PREAMBLE", cx_captured)
+        self.assertNotIn("AP ADVERSARIAL PREAMBLE", cx_captured)
 
         # Post-assembly overflow with --context-file refuses context_size_exceeded (exit 2, 0 tokens).
         big_ctx = self.t / "big-ctx.md"
@@ -1170,112 +861,6 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertEqual(json.loads(r.stderr)["code"], "test_override_forbidden_under_production_policy")
 
-
-    def test_agy_no_tools_preserves_leading_blank_lines_of_inline_target(self) -> None:
-        inline_target = "\n\n\n# Design\n\n## Ontology\n\n| row |\n"
-        target_bytes = inline_target.encode("utf-8")
-        adv_prompt, injected, _ = self.mod.apply_adversarial_preamble(inline_target, "review", False)
-        self.assertTrue(injected)
-        agy_prompt = self.mod.apply_agy_no_tools_preamble(
-            adv_prompt,
-            adversarial_preamble_injected=injected,
-        )
-        expected_prefix = (
-            f"{self.mod.ADVERSARIAL_PREAMBLE_V1}\n\n"
-            f"{self.mod.AGY_NO_TOOLS_PREAMBLE}\n\n"
-        )
-        self.assertTrue(agy_prompt.startswith(expected_prefix))
-        self.assertEqual(agy_prompt[len(expected_prefix):].encode("utf-8"), target_bytes)
-        # Idempotent on repeated application.
-        self.assertEqual(self.mod.apply_agy_no_tools_preamble(agy_prompt), agy_prompt)
-
-        # End-to-end AGY CLI run preserves exact target bytes after the two preambles.
-        prompt_file = self.t / "inline-leading-blanks.md"
-        prompt_file.write_bytes(target_bytes)
-        if self.capture.exists():
-            self.capture.unlink()
-        r = self._run(
-            "--trace-id", "agy-leading-blanks",
-            "--runtime", "agy",
-            "--task", "review",
-            "--prompt-file", str(prompt_file),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        captured_bytes = self.capture.read_bytes()
-        prefix_bytes = expected_prefix.encode("utf-8")
-        self.assertTrue(captured_bytes.startswith(prefix_bytes))
-        self.assertEqual(captured_bytes[len(prefix_bytes):], target_bytes)
-
-    def test_agy_no_tools_preserves_target_with_single_newline_and_offset0_preamble(self) -> None:
-        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
-        no_tools = self.mod.AGY_NO_TOOLS_PREAMBLE
-
-        # Case 1: prompt starts with ADVERSARIAL_PREAMBLE_V1 + "\n" + target (not injected).
-        # Leading "\n" in rest MUST NOT be stripped so exact target_bytes remain intact.
-        for target in ("# Design\n\n## Ontology\n\n| row |\n", "\n# Leading blank\n"):
-            with self.subTest(target=target):
-                prompt_text = f"{preamble}\n{target}"
-                target_bytes = f"\n{target}".encode("utf-8")
-                final_prompt = self.mod.apply_agy_no_tools_preamble(
-                    prompt_text,
-                    adversarial_preamble_injected=False,
-                    target_bytes=target_bytes,
-                )
-                self.assertTrue(final_prompt.startswith(f"{preamble}\n\n{no_tools}\n\n\n{target}"))
-                self.assertIn(target_bytes, final_prompt.encode("utf-8"))
-                self.assertIn(target.encode("utf-8"), final_prompt.encode("utf-8"))
-                self.assertEqual(
-                    self.mod.apply_agy_no_tools_preamble(
-                        final_prompt,
-                        adversarial_preamble_injected=False,
-                        target_bytes=target_bytes,
-                    ),
-                    final_prompt,
-                )
-
-        # Case 2: target itself starts with offset-0 ADVERSARIAL_PREAMBLE_V1.
-        # Both preambles are placed before target_bytes so the artifact stays intact and contiguous.
-        target_with_preamble = f"{preamble}\n# Design\n\nBody text.\n"
-        target_with_preamble_bytes = target_with_preamble.encode("utf-8")
-        final_offset0 = self.mod.apply_agy_no_tools_preamble(
-            target_with_preamble,
-            adversarial_preamble_injected=False,
-            target_bytes=target_with_preamble_bytes,
-        )
-        self.assertEqual(final_offset0, f"{preamble}\n\n{no_tools}\n\n{target_with_preamble}")
-        self.assertIn(target_with_preamble_bytes, final_offset0.encode("utf-8"))
-        self.assertLess(final_offset0.index(no_tools), final_offset0.index(target_with_preamble))
-        self.assertEqual(
-            self.mod.apply_agy_no_tools_preamble(
-                final_offset0,
-                adversarial_preamble_injected=False,
-                target_bytes=target_with_preamble_bytes,
-            ),
-            final_offset0,
-        )
-
-        # End-to-end AGY CLI run with --target-artifact starting with ADVERSARIAL_PREAMBLE_V1.
-        prompt_file = self.t / "offset0-target.md"
-        prompt_file.write_bytes(target_with_preamble_bytes)
-        if self.capture.exists():
-            self.capture.unlink()
-        r = self._run(
-            "--trace-id", "agy-offset0-target",
-            "--runtime", "agy",
-            "--task", "review",
-            "--prompt-file", str(prompt_file),
-            "--target-artifact", str(prompt_file),
-            "--author-family", "openai",
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        captured_bytes = self.capture.read_bytes()
-        self.assertIn(target_with_preamble_bytes, captured_bytes)
-        self.assertIn(no_tools.encode("utf-8"), captured_bytes)
-        self.assertEqual(captured_bytes, final_offset0.encode("utf-8"))
 
     def test_run_design_strict_gate_uses_0600_snapshot_bytes_and_unlinks(self) -> None:
         observed_file = self.t / "check-design-observed.json"

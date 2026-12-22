@@ -17,16 +17,3 @@ This specification is the single source of truth for the repository's lightweigh
 ## Non-Normative Escalation Banding (`PROJECTED`)
 
 Future operational escalation (no normative requirement ID; calibrated in Wave 22+) follows three informal bands: `L1-log` (single transient signal — log only), `L2-diagnose` (repeated signal — bounded read-only diagnosis), and `L3-escalate` (dual-cited seam — human-reviewed PR or `Intent`, never auto-merge).
-
-## Canonical Adversarial Preamble (`ADVERSARIAL_PREAMBLE_V1`)
-
-Single canonical source consumed by `scripts/ap-adhoc-run` (PR-2). Trailing newline normalized via `.rstrip("\n")`.
-
-```text adversarial-preamble-v1
---- AP ADVERSARIAL PREAMBLE (v1) ---
-Neutral-framing gate (Phase 0):
-1. Do NOT mirror user or brief framing. Steelman the underlying goal, then actively test the null hypothesis: NO (do not build), construct=none, or reuse existing primitives.
-2. Refute flawed premises directly using verified repository or Corpus path:line citations; mark unverified claims explicitly.
-3. Strictly separate MEASURED facts from PROJECTED estimates.
---- END AP ADVERSARIAL PREAMBLE ---
-```
