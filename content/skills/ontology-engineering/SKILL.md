@@ -15,7 +15,7 @@ Palantir's Ontology only (never OWL/RDF) for `ontology/work.schema.json`. Corpus
 4. **Pick construct** from [references/decision-tables.md](references/decision-tables.md) in order; first fitting row wins.
 5. **Check eight anti-patterns**: [references/anti-patterns.md](references/anti-patterns.md).
 6. **Settle conflicts** (`palantir/docs/foundry/ontology/ontology-best-practices.md:39-47`): domain -> no repetition -> extension -> composition (naming & security always held).
-7. **Validate**: `ont schema plan`, then a drill on a directory store (`palantir/docs/foundry/ontology/ontology-design-validation.md:15-118`). `ont scenario` does not run on the PostgreSQL store.
+7. **Validate**: `ont schema check`, then `ontology/try <candidate schema file>` in the worktree. It tries the candidate on a copy of the live data and prints what differs; read every row, and put the table in the pull request. Then a drill (`palantir/docs/foundry/ontology/ontology-design-validation.md:15-118`).
 8. **Present** via [references/proposal-form.md](references/proposal-form.md), ending in its answer line; install after typed user acceptance.
 
 Translate via [references/engine-map.md](references/engine-map.md) (`absent` = finding, not workaround). Corpus start: `/root/workspace/external/reference-docs/palantir/START.md`; search: `python3 -I -B /root/workspace/external/reference-docs/tools/find.py <words>`; specs: `git -C /root/workspace/platforms/lifecycle-platform show origin/main:engine/specs/ont/<file>`.
