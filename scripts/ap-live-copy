@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Make one nightly encrypted copy of live work and unpushed Git commits.
+"""Make one nightly encrypted copy of live engineering work and unpushed Git commits.
 
-Reads recipient and remote from AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json), packs filtered
-task directories and bundles of unpushed commits, encrypts with gpg, uploads to its own remote folder,
-verifies size and MD5, and keeps the newest seven copies. Exits 0 ok/busy, 2 config error, 3 copy error.
+Reads recipient and remote from AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json), packs
+allowlisted engineering task directories (ws-*, ap-*, ont-*, mem-*) and bundles of unpushed commits
+for allowlisted repositories (lifecycle-platform, lifecycle-corpus, kcpalantir-dashboard), encrypts
+with gpg, uploads to its own remote folder, verifies size and MD5, and keeps the newest seven copies.
+Exits 0 ok/busy, 2 config error, 3 copy error.
 """
-import argparse, datetime, fcntl, hashlib, json, os, re, shutil, subprocess, sys, tarfile, tempfile
+import argparse, datetime, fcntl, hashlib, json, os, re, shutil, stat, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 
 REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*$")
 FOLDER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 COPY_RE = re.compile(r"^live-copy-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.tar\.gz\.gpg$")
-EXCLUDED_DIRS = frozenset({"wt", "target", "node_modules", "private", ".ssh", ".gnupg"})
+ALLOWED_WORK_PREFIXES = ("ws-", "ap-", "ont-", "mem-")
+ALLOWED_REPOS = frozenset({"lifecycle-platform", "lifecycle-corpus", "kcpalantir-dashboard"})
+EXCLUDED_DIRS = frozenset({"wt", "target", "node_modules", ".git", ".ssh", ".gnupg", "private", "phone"})
+DOMAIN_RE = re.compile(r"(^|[._-])((edu|acad)($|[._0-9-])|academy|education|phone|private|student|lesson|roster|dailytest|alimtalk)")
 CRED_EXTS = (".pem", ".key", ".p12", ".pfx", ".kdbx", ".jks", ".cred", ".credentials", ".secret", ".secrets", ".token", ".env")
 CRED_NAMES = frozenset({".env", ".netrc", ".npmrc", ".pypirc", "rclone.conf", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "auth.json", "token.json", "tokens.json"})
 CRED_RE = re.compile(r"(^|[._-])(credentials?|secrets?|service[-_]account)([._-].*)?\.(json|ya?ml|toml|ini|conf|txt)$")
@@ -26,7 +31,17 @@ def run_quiet(cmd: list[str], capture: bool = False) -> tuple[int, str]:
 def excluded(name: str, is_dir: bool) -> bool:
     """Return True when a directory or file name must be excluded from the live copy."""
     low = name.lower()
-    return low.startswith(("edu-", "phone-")) or low == "private" or (low in EXCLUDED_DIRS if is_dir else (low.startswith(".env.") or low in CRED_NAMES or low.endswith(CRED_EXTS) or bool(CRED_RE.search(low))))
+    if DOMAIN_RE.search(low): return True
+    if is_dir: return low in EXCLUDED_DIRS
+    return low.startswith(".env.") or low in CRED_NAMES or low.endswith(CRED_EXTS) or bool(CRED_RE.search(low))
+
+def allowed_work_root(name: str) -> bool:
+    """Return True only for allowlisted engineering task directories."""
+    return name.lower().startswith(ALLOWED_WORK_PREFIXES) and not excluded(name, True)
+
+def allowed_repo(name: str) -> bool:
+    """Return True only for allowlisted engineering repositories."""
+    return name in ALLOWED_REPOS and not excluded(name, True)
 
 def digest(path: Path, algo: str) -> str:
     with path.open("rb") as fh: return hashlib.file_digest(fh, algo).hexdigest()
@@ -43,21 +58,60 @@ def load_config(path: str, folder: str, keep: int) -> tuple[str, str]:
     if not (os.path.isfile(recipient) and os.path.getsize(recipient) > 0): fail("recipient_missing", 2)
     return recipient, f"{remote.split(':', 1)[0]}:{folder}"
 
+def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path) -> None:
+    """Snapshot one regular non-symlink file into spool and add it to tar, skipping vanished files."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+    try: fd = os.open(full, flags)
+    except OSError: return
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode): return
+        with os.fdopen(fd, "rb") as src:
+            fd = -1
+            with spool.open("w+b") as dst:
+                while True:
+                    try: chunk = src.read(65536)
+                    except OSError: return
+                    if not chunk: break
+                    dst.write(chunk)
+                size = dst.tell(); dst.seek(0)
+                info = tarfile.TarInfo(arcname)
+                info.size, info.mtime, info.mode = size, int(st.st_mtime), stat.S_IMODE(st.st_mode)
+                tar.addfile(info, dst)
+    finally:
+        if fd >= 0: os.close(fd)
+
+def repo_refs(repo_path: Path) -> list[str]:
+    """Return branch and detached worktree refs to scan for unpushed commits."""
+    refs = ["--branches"]
+    def add_if_detached(ref: str) -> None:
+        if run_quiet(["git", "-C", str(repo_path), "symbolic-ref", "-q", ref])[0] != 0 and run_quiet(["git", "-C", str(repo_path), "rev-parse", "--verify", "-q", ref])[0] == 0:
+            refs.append(ref)
+    add_if_detached("HEAD")
+    wt_root = repo_path / ".git" / "worktrees"
+    if wt_root.is_dir() and not wt_root.is_symlink():
+        for wt in sorted(os.scandir(wt_root), key=lambda e: e.name):
+            if not wt.is_symlink() and wt.is_dir() and not wt.name.startswith("."): add_if_detached(f"worktrees/{wt.name}/HEAD")
+    return refs
+
 def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path) -> str:
-    """Archive filtered task directories and bundles of unpushed commits; return plain SHA-256."""
+    """Archive allowlisted task directories and bundles of unpushed commits; return plain SHA-256."""
+    spool = tmp / ".spool"
     with tarfile.open(tar_path, "w:gz") as tar:
         if work_dir.is_dir():
-            for root, dirs, files in os.walk(work_dir, topdown=True, followlinks=False):
-                dirs[:] = sorted(d for d in dirs if not excluded(d, True) and not os.path.islink(os.path.join(root, d)))
-                for name in sorted(files):
-                    full = os.path.join(root, name)
-                    if not excluded(name, False) and not os.path.islink(full) and os.path.isfile(full):
-                        tar.add(full, arcname=f"work/{os.path.relpath(full, work_dir)}", recursive=False)
+            for top in sorted(os.scandir(work_dir), key=lambda e: e.name):
+                try:
+                    if top.is_symlink() or not top.is_dir() or not allowed_work_root(top.name): continue
+                except OSError: continue
+                for root, dirs, files in os.walk(top.path, topdown=True, followlinks=False):
+                    dirs[:] = sorted(d for d in dirs if not excluded(d, True) and not os.path.islink(os.path.join(root, d)))
+                    for name in sorted(files):
+                        if not excluded(name, False):
+                            full = os.path.join(root, name)
+                            add_live_file(tar, full, f"work/{os.path.relpath(full, work_dir)}", spool)
         for entry in sorted(os.scandir(repos_dir), key=lambda e: e.name) if repos_dir.is_dir() else ():
-            if entry.is_symlink() or not entry.is_dir() or excluded(entry.name, True) or not (Path(entry.path) / ".git").exists(): continue
-            refs = ["--branches"]
-            if run_quiet(["git", "-C", entry.path, "symbolic-ref", "-q", "HEAD"])[0] != 0 and run_quiet(["git", "-C", entry.path, "rev-parse", "--verify", "-q", "HEAD"])[0] == 0:
-                refs.append("HEAD")
+            if entry.is_symlink() or not entry.is_dir() or not allowed_repo(entry.name) or not (Path(entry.path) / ".git").exists(): continue
+            refs = repo_refs(Path(entry.path))
             rc, rev = run_quiet(["git", "-C", entry.path, "rev-list", *refs, "--not", "--remotes"], capture=True)
             if rc != 0: fail("bundle_failed", 3)
             if rev.strip():
@@ -67,7 +121,7 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path) ->
     return digest(tar_path, "sha256")
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Nightly encrypted copy of live work and unpushed commits.")
+    ap = argparse.ArgumentParser(description="Nightly encrypted copy of live engineering work and unpushed commits.")
     for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--folder", "vps-live-copy-enc")):
         ap.add_argument(flag, default=default)
     ap.add_argument("--keep", type=int, default=7)
@@ -81,7 +135,8 @@ def main() -> None:
         tmp = Path(tempfile.mkdtemp(prefix=".work.", dir=state)); gnupg = tmp / "gnupg"
         try:
             gnupg.mkdir(mode=0o700); tar_path, enc_path = tmp / "live-copy.tar.gz", tmp / "live-copy.tar.gz.gpg"
-            plain_sha = build_archive(Path(args.work), Path(args.repos), tar_path, tmp)
+            try: plain_sha = build_archive(Path(args.work), Path(args.repos), tar_path, tmp)
+            except (OSError, tarfile.TarError): fail("archive_failed", 3)
             rc, _ = run_quiet(["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--quiet", "--encrypt", "--recipient-file", recipient, "--output", str(enc_path), "--", str(tar_path)])
             head = enc_path.open("rb").read(2) if enc_path.is_file() else b""
             if rc != 0 or not enc_path.is_file() or enc_path.stat().st_size == 0 or head == b"\x1f\x8b": fail("encrypt_failed", 3)

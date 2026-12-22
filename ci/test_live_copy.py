@@ -1,6 +1,7 @@
 """Tests of scripts/ap-live-copy and deploy/ap-live-copy.{service,timer}."""
-import hashlib, json, os, re, shutil, subprocess, tarfile, tempfile, unittest
+import hashlib, importlib.machinery, importlib.util, json, os, re, shutil, subprocess, tarfile, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT, DEPLOY = REPO / "scripts" / "ap-live-copy", REPO / "deploy"
@@ -21,6 +22,13 @@ else: sys.exit(2)
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e.invalid"}
 sha256 = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 git = lambda cwd, *a: subprocess.run(["git", "-C", str(cwd), *a], check=True, capture_output=True, text=True, env={**os.environ, **GIT_ENV}).stdout.strip()
+
+def load_script():
+    loader = importlib.machinery.SourceFileLoader("ap_live_copy", str(SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
 
 class LiveCopyTest(unittest.TestCase):
     @classmethod
@@ -54,43 +62,86 @@ class LiveCopyTest(unittest.TestCase):
         with tarfile.open(plain, "r:gz") as tf: tf.extractall(out, filter="data")
         return out
 
-    def make_repo(self, name: str, unpushed: bool) -> tuple[Path, str]:
+    def make_repo(self, name: str, unpushed: bool, detached_wt: bool = False) -> tuple[Path, str, str]:
         bare, repo = self.tmp / f"origin-{name}.git", self.repos / name; bare.mkdir()
         git(bare, "init", "--bare", "-b", "main"); git(self.repos, "clone", str(bare), name)
         (repo / "a.txt").write_text("base\n", encoding="utf-8"); git(repo, "add", "a.txt"); git(repo, "commit", "-m", "base"); git(repo, "push", "-u", "origin", "main")
-        if unpushed: git(repo, "checkout", "-b", "feat"); (repo / "b.txt").write_text("local\n", encoding="utf-8"); git(repo, "add", "b.txt"); git(repo, "commit", "-m", "unpushed")
-        return bare, git(repo, "rev-parse", "HEAD")
+        det_sha = ""
+        if unpushed:
+            git(repo, "checkout", "-b", "feat"); (repo / "b.txt").write_text("local\n", encoding="utf-8"); git(repo, "add", "b.txt"); git(repo, "commit", "-m", "unpushed")
+        if detached_wt:
+            wt = self.tmp / f"wt-{name}"; git(repo, "worktree", "add", "--detach", str(wt))
+            (wt / "d.txt").write_text("detached\n", encoding="utf-8"); git(wt, "add", "d.txt"); git(wt, "commit", "-m", "detached"); det_sha = git(wt, "rev-parse", "HEAD")
+        return bare, git(repo, "rev-parse", "HEAD"), det_sha
 
     def write_work(self, rel: str, body: str = "x\n") -> Path:
         p = self.work / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(body, encoding="utf-8"); return p
 
     def test_synthetic_tree_and_unpushed_bundle_restore_with_equal_hashes(self) -> None:
-        want = {r: sha256(self.write_work(r, b)) for r, b in {"task-a/notes.md": "hello\n", "task-a/sub/data.json": '{"ok":1}\n', "task-b/secret-scan-notes.md": "doc\n"}.items()}
-        bare, unpushed_sha = self.make_repo("alpha", True); self.make_repo("clean", False)
+        want = {r: sha256(self.write_work(r, b)) for r, b in {"ws-task-a/notes.md": "hello\n", "ws-task-a/sub/data.json": '{"ok":1}\n', "ap-task-b/secret-scan-notes.md": "doc\n", "ont-task-c/dedup.py": "pass\n"}.items()}
+        bare, unpushed_sha, det_sha = self.make_repo("lifecycle-platform", True, detached_wt=True)
+        self.make_repo("kcpalantir-dashboard", False)
         self.assertEqual(self.run_copy().returncode, 0)
         folder = self.remote / "gdrive-lifecycle" / "vps-live-copy-enc"; self.assertFalse((self.remote / "gdrive-lifecycle" / "vps-store-backup-enc").exists())
         out = self.restore(next(folder.iterdir()))
         self.assertEqual({str(p.relative_to(out / "work")): sha256(p) for p in (out / "work").rglob("*") if p.is_file()}, want)
-        bundle = out / "bundles" / "alpha.bundle"; self.assertTrue(bundle.is_file()); self.assertFalse((out / "bundles" / "clean.bundle").exists())
+        bundle = out / "bundles" / "lifecycle-platform.bundle"; self.assertTrue(bundle.is_file()); self.assertFalse((out / "bundles" / "kcpalantir-dashboard.bundle").exists())
         clone = self.tmp / "restore-clone"; git(self.tmp, "clone", str(bare), str(clone))
         git(clone, "bundle", "verify", str(bundle)); git(clone, "fetch", str(bundle), "refs/heads/feat:refs/heads/feat"); self.assertEqual(git(clone, "rev-parse", "refs/heads/feat"), unpushed_sha)
+        git(clone, "fetch", str(bundle), "worktrees/wt-lifecycle-platform/HEAD:refs/heads/detached"); self.assertEqual(git(clone, "rev-parse", "refs/heads/detached"), det_sha)
 
     def test_each_exclusion(self) -> None:
-        outside = self.tmp / "outside.txt"; outside.write_text("no\n", encoding="utf-8"); self.write_work("task-a/keep.txt", "keep\n")
-        cases = {"wt": ("task-a/wt/a.rs",), "target": ("task-a/target/b",), "node_modules": ("task-a/node_modules/c.js",), "edu": ("edu-lessons/s.md", "edu-bak.tgz"), "phone": ("phone-ops/p.txt",), "private": ("private/d.txt", "task-a/private/n.txt"), "env": ("task-a/.env", "task-a/.env.local", "task-a/app.env"), "credential": ("task-a/credentials.json", "task-a/service-account.json", "task-a/client_secret_1.json", "task-a/api.key", "task-a/cert.pem", "task-a/bot.token", "task-a/rclone.conf", "task-a/id_ed25519", "task-a/.netrc")}
+        outside = self.tmp / "outside.txt"; outside.write_text("no\n", encoding="utf-8"); self.write_work("ws-task-a/keep.txt", "keep\n")
+        cases = {
+            "wt": ("ws-task-a/wt/a.rs",),
+            "target": ("ws-task-a/target/b",),
+            "node_modules": ("ws-task-a/node_modules/c.js",),
+            "edu": ("edu-lessons/s.md", "edu-bak.tgz", "ws-edu-decision-evidence/exam.pdf", "ws-edu-host-ontology/plan.md"),
+            "academy": ("academy-mcp-v2-backlog/scratch/roster-textbooks-20261207.jsonl", "academy-mcp-v2-backlog/scratch/prior-teacher-dailytest-20261207.jsonl", "academy-mcp-v2-backlog/scratch/sample-student-textbooks-20261207.md", "acad-reliability-review/note.md", "ws-task-a/store/academy_memory.sqlite", "ws-task-a/sub/student-notes.md", "ws-task-a/sub/roster-export.jsonl"),
+            "unlisted_work": ("unlisted-project/notes.md", "problem-edit/src/a.ts", "top-level.txt"),
+            "phone": ("phone-ops/p.txt", "ws-task-a/phone/decisions.md"),
+            "private": ("private/d.txt", "ws-task-a/private/n.txt", "ws-task-a/private-students/x.json"),
+            "env": ("ws-task-a/.env", "ws-task-a/.env.local", "ws-task-a/app.env"),
+            "credential": ("ws-task-a/credentials.json", "ws-task-a/service-account.json", "ws-task-a/client_secret_1.json", "ws-task-a/api.key", "ws-task-a/cert.pem", "ws-task-a/bot.token", "ws-task-a/rclone.conf", "ws-task-a/id_ed25519", "ws-task-a/.netrc"),
+        }
         for rel in (r for ps in cases.values() for r in ps): self.write_work(rel)
-        (self.work / "task-a" / "link.txt").symlink_to(outside); self.make_repo("phone-harness", True); self.make_repo("edu-private", True)
+        (self.work / "ws-task-a" / "link.txt").symlink_to(outside)
+        for blocked_repo in ("academy-platform", "education-dc-gang-a", "phone-harness-workspace", "edu-private", "unlisted-repo"):
+            self.make_repo(blocked_repo, True)
+        (self.repos / "education-platform").symlink_to(self.repos / "academy-platform")
         self.assertEqual(self.run_copy().returncode, 0)
-        restored = {str(p.relative_to(out / "work")) for out in (self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())),) for p in (out / "work").rglob("*") if p.is_file()}
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
         for kind, paths in cases.items():
             with self.subTest(exclusion=kind): self.assertTrue(all(r not in restored for r in paths))
-        self.assertEqual(restored, {"task-a/keep.txt"}); self.assertFalse((self.tmp / "extracted" / "bundles").exists())
+        with self.subTest(exclusion="repos"): self.assertFalse((out / "bundles").exists())
+        self.assertEqual(restored, {"ws-task-a/keep.txt"})
+
+    def test_vanished_and_shrunk_live_files_do_not_abort(self) -> None:
+        keep = self.write_work("ws-task-a/keep.txt", "steady\n")
+        shrunk = self.write_work("ws-task-a/shrunk.txt", "short\n")
+        mod = load_script()
+        tar_path = self.tmp / "live.tar.gz"
+        real_walk, real_fstat = os.walk, os.fstat
+        def walk_with_vanished(top, *a, **kw):
+            for root, dirs, files in real_walk(top, *a, **kw):
+                yield root, dirs, [*files, "vanished.txt"]
+        def inflated_fstat(fd):
+            st = real_fstat(fd)
+            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size + 512, st.st_atime, st.st_mtime, st.st_ctime))
+        with mock.patch("os.walk", side_effect=walk_with_vanished), mock.patch("os.fstat", side_effect=inflated_fstat):
+            mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+        out = self.tmp / "live-out"
+        with tarfile.open(tar_path, "r:gz") as tf: tf.extractall(out, filter="data")
+        self.assertEqual(sha256(out / "work" / "ws-task-a" / "keep.txt"), sha256(keep))
+        self.assertEqual(sha256(out / "work" / "ws-task-a" / "shrunk.txt"), sha256(shrunk))
+        self.assertFalse((out / "work" / "ws-task-a" / "vanished.txt").exists())
 
     def test_keeps_seven_failed_upload_and_units(self) -> None:
         folder = self.remote / "gdrive-lifecycle" / "vps-live-copy-enc"; folder.mkdir(parents=True)
         seeded = [f"live-copy-2026010{d}T035000Z-{'a' * 12}.tar.gz.gpg" for d in range(1, 9)]
         for n in (*seeded, "keep-me.txt"): (folder / n).write_bytes(b"old")
-        self.write_work("task-a/a.txt")
+        self.write_work("ws-task-a/a.txt")
         for env, code in (({"FAKE_RCLONE_FAIL": "copyto"}, "remote_copy_failed"), ({"FAKE_RCLONE_FAIL": "lsf"}, "remote_list_failed"), ({"FAKE_RCLONE_BAD_MD5": "1"}, "remote_verify_failed"), ({"FAKE_RCLONE_FAIL": "deletefile"}, "remote_prune_failed")):
             res = self.run_copy(env); self.assertEqual(res.returncode, 3, res.stderr); self.assertIn(code, res.stderr)
             if code != "remote_prune_failed": self.assertTrue(all((folder / n).exists() for n in seeded))
