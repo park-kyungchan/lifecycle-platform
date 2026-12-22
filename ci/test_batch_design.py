@@ -325,6 +325,52 @@ class Build(Base):
                                       "claude-opus-5-5", "--samples", "3")
         self.assertEqual((rc, answer), (2, {"status": "repo_unreadable"}))
 
+    def test_academy_symlinks_are_refused_without_touching_targets(self):
+        # spec: specs/evals/ontology.md#R13
+        # Symlinks targeting Academy paths are refused before any target file system call because evals/batch/lib.py stays.
+        link_root = self.fresh("academy-links")
+        link_root.mkdir()
+        link_edu = link_root / "link-edu"
+        link_rel = link_root / "link-rel"
+        link_lesson = link_root / "link-lesson"
+        os.symlink(link_root / "edu-gone", link_edu)
+        os.symlink("education-gone", link_rel)
+        os.symlink(os.path.join("evals", "lesson"), link_lesson)
+        plain = link_root / "plain-file"
+        refused = (2, {"status": "academy_path"})
+        for extra in (
+            ["--clone", link_edu, "--out", plain],
+            ["--clone", self.clone, "--out", link_edu / "out"],
+            ["--clone", self.clone, "--out", plain, "--cut-from", link_rel],
+            ["--clone", self.clone, "--out", plain, "--cut-from", link_lesson / "r.jsonl"],
+        ):
+            self.assertEqual(
+                self.run_program("build", "--model", "claude-opus-5-5", "--samples", "3", *extra),
+                refused,
+                extra,
+            )
+        for extra in (
+            ["--clone", link_rel, "--answers", plain, "--out", plain],
+            ["--clone", self.clone, "--answers", link_edu / "answers.jsonl", "--out", plain],
+            ["--clone", self.clone, "--answers", plain, "--out", link_lesson / "out"],
+        ):
+            self.assertEqual(
+                self.run_program("judge", "--answer-model", "claude-opus-5-5", "--model", "gemini-4-carbon", *extra),
+                refused,
+                extra,
+            )
+        for extra in (
+            ["--clone", link_edu, "--answers", plain, "--judged", plain],
+            ["--clone", self.clone, "--answers", link_rel, "--judged", plain],
+            ["--clone", self.clone, "--answers", plain, "--judged", link_lesson / "judged.jsonl"],
+            ["--clone", self.clone, "--answers", plain, "--judged", plain, "--corpus", link_edu],
+            ["--clone", self.clone, "--answers", plain, "--judged", plain, "--record", "--store", link_rel],
+        ):
+            self.assertEqual(self.run_program("score", "--model", "claude-opus-5-5", *extra), refused, extra)
+        self.assertFalse(plain.exists())
+        self.assertFalse(link_edu.resolve().exists())
+        self.assertFalse(any(p.name.startswith(("edu-", "education-")) for p in link_root.rglob("*")))
+
     def test_the_answer_line_is_parsed_or_null(self):
         # spec: specs/evals/ontology.md#R13
         sys.path_importer_cache.clear()
