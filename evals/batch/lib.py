@@ -11,7 +11,6 @@ import stat
 import subprocess
 import sys
 import time
-import unicodedata
 
 # The namespace of every object id of the host's store: the one of id() in crates/ap/src/host.rs.
 NAMESPACE = {"instance": "vps://palantirkc", "account": "root"}
@@ -216,11 +215,6 @@ def answer(result, schema):
     return "read", verdict
 
 
-def plain(text):
-    """Each control character a space."""
-    return "".join(" " if unicodedata.category(c) == "Cc" else c for c in text)
-
-
 def cut(text, limit):
     """At most `limit` bytes of UTF-8, cut on a character boundary."""
     return text.encode("utf-8")[:limit].decode("utf-8", "ignore")
@@ -342,34 +336,6 @@ class Engine:
                 time.sleep(0.2)
                 continue
             return (v if isinstance(v, dict) else None), done.returncode == 0
-
-    def search(self, object_type, where, read=None):
-        """Every object of every page as (native_key, fields), each field its value or None; None when an answer
-        is not `ok` and qualified. `read` holds further members of each request, as EXPORT."""
-        body = {"object_type": object_type, "where": {"all": where}, "limit": 15, **(read or {})}
-        found = []
-        while True:
-            v, ok = self.call(["search"], body)
-            if not ok or v is None or v.get("status") != "ok" or not isinstance(v.get("result"), dict):
-                return None
-            r = v["result"]
-            if not isinstance(r.get("basis"), dict) or r["basis"].get("qualified") is not True:
-                return None
-            if not isinstance(r.get("objects"), list):
-                return None
-            for o in r["objects"]:
-                nk = o.get("id", {}).get("native_key") if isinstance(o, dict) else None
-                fields = o.get("head", {}).get("fields") if isinstance(o, dict) else None
-                if not isinstance(nk, str) or not isinstance(fields, dict):
-                    return None
-                found.append((nk, {k: (f.get("value") if isinstance(f, dict) and f.get("kind") == "value" else None)
-                                   for k, f in fields.items()}))
-            c = r.get("continuation")
-            if c is None:
-                return found
-            if c == body.get("continuation"):
-                return None
-            body["continuation"] = c
 
     def apply(self, body):
         """("applied"|"already_applied", None) or ("failed", code)."""
