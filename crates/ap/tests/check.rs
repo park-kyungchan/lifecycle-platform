@@ -4333,10 +4333,13 @@ fn r44_whole_check_never_runs_on_vps_without_here_and_no_pc_policy_stays() {
         0o755,
     );
 
-    // Whole checks (`./check`, `./check all`, `./check test`) end 75 `not_run` without running `./check`.
+    // Whole checks (`./check`, `./check --jobs <N>`, `./check all`, `./check test` without
+    // `--shard`) end 75 `not_run` without running `./check`.
     for extra in [
         &[][..],
+        &["--", "./check", "--jobs", "4"][..],
         &["--", "./check", "all"][..],
+        &["--", "./check", "all", "--jobs", "4"][..],
         &["--", "./check", "test"][..],
     ] {
         let mut args = vec![d.as_str()];
@@ -4367,14 +4370,34 @@ fn r44_whole_check_never_runs_on_vps_without_here_and_no_pc_policy_stays() {
         );
     }
 
-    // A partial check (`./check content`) still runs locally when no worker answers.
-    let out = w.ap(&[&d, "--", "./check", "content"]);
-    assert_eq!(out.status.code(), Some(3), "{out:?}");
-    assert_eq!(lines(&out.stdout), [format!("check ran in {d}")]);
-    let r = w.records().pop().unwrap();
-    assert_eq!(
-        (&r["host"], &r["reason"]),
-        (&Value::from("local"), &Value::from("pc_unreachable"))
+    // Partial checks (`./check content`, `./check python --jobs 4`, `./check test --shard <name>`,
+    // and `./check test --shard=<name>`) still run locally when no worker answers.
+    for extra in [
+        &["--", "./check", "content"][..],
+        &["--", "./check", "python", "--jobs", "4"][..],
+        &["--", "./check", "test", "--shard", "tail"][..],
+        &["--", "./check", "test", "--shard=tail"][..],
+    ] {
+        let mut args = vec![d.as_str()];
+        args.extend_from_slice(extra);
+        let out = w.ap(&args);
+        assert_eq!(out.status.code(), Some(3), "{extra:?}: {out:?}");
+        assert_eq!(lines(&out.stdout), [format!("check ran in {d}")]);
+        let r = w.records().pop().unwrap();
+        assert_eq!(
+            (&r["host"], &r["reason"]),
+            (&Value::from("local"), &Value::from("pc_unreachable")),
+            "{extra:?}: {r:?}"
+        );
+    }
+
+    // `ap check --help` states the `not_run` / exit 75 behaviour for whole checks.
+    let help = w.ap(&["--help"]);
+    assert_eq!(help.status.code(), Some(0), "{help:?}");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_text.contains("not_run") && help_text.contains("75"),
+        "help missing not_run / exit 75: {help_text}"
     );
 
     // `--here` runs `./check` locally directly without running the deleted local fast-fail stage.

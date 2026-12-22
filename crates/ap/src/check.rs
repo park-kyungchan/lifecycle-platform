@@ -719,6 +719,20 @@ pub(crate) fn whole(command: &[String]) -> bool {
     command.first().is_some_and(|w| w == "./check")
         && command.get(1).is_none_or(|w| w == "all" || w == "test")
 }
+/// Whether a command is a whole check that R44 keeps off this host: `./check` (with or without
+/// `--jobs`), `./check all`, or `./check test` without `--shard`.
+pub(crate) fn whole_check(command: &[String]) -> bool {
+    match command.first().map(String::as_str) {
+        Some("./check") => match command.get(1).map(String::as_str) {
+            None | Some("all" | "--jobs") => true,
+            Some("test") => !command[2..]
+                .iter()
+                .any(|a| a == "--shard" || a.starts_with("--shard=")),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 fn invalid_input(field: &str) -> Failure {
     fail("invalid_input", field, Value::Null)
 }
@@ -5017,7 +5031,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         )
     };
     let fallback = |reason: &'static str| {
-        if whole(&call.command) {
+        if whole_check(&call.command) {
             say(&format!(
                 "check: not run ({reason}); push for hosted CI or pass --here"
             ));
@@ -8964,6 +8978,35 @@ mod tests {
             "held cloud was described or started: {:?}",
             sys.calls
         );
+    }
+
+    // spec: specs/ap/check.md#R44
+    #[test]
+    fn r44_whole_check_predicate() {
+        let cmd = |words: &[&str]| words.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for yes in [
+            &["./check"][..],
+            &["./check", "--jobs", "4"][..],
+            &["./check", "all"][..],
+            &["./check", "all", "--jobs", "4"][..],
+            &["./check", "test"][..],
+        ] {
+            assert!(whole_check(&cmd(yes)), "expected whole_check true: {yes:?}");
+        }
+        for no in [
+            &["./check", "test", "--shard", "tail"][..],
+            &["./check", "test", "--shard=tail"][..],
+            &["./check", "content"][..],
+            &["./check", "python", "--jobs", "4"][..],
+            &["./check", "lint"][..],
+            &["./check", "engine"][..],
+            &["cargo", "test"][..],
+            &["cargo", "test", "-p", "ap"][..],
+        ] {
+            assert!(!whole_check(&cmd(no)), "expected whole_check false: {no:?}");
+        }
+        // R27 still counts `./check test --shard <name>` via `whole`.
+        assert!(whole(&cmd(&["./check", "test", "--shard", "tail"])));
     }
 
     #[test]
