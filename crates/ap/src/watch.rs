@@ -167,6 +167,9 @@ pub(crate) struct StreakState {
     pub(crate) detector: String,
     #[serde(default)]
     pub(crate) family: String,
+    /// The signature last yielded, from which `alerts.json` takes its class and code (R57).
+    #[serde(default)]
+    pub(crate) signature: String,
     #[serde(default)]
     pub(crate) breach_streak: u64,
     #[serde(default)]
@@ -695,12 +698,14 @@ impl Pass {
                 .or_insert_with(|| StreakState {
                     detector: d.to_owned(),
                     family: sig_family.clone(),
+                    signature: String::new(),
                     breach_streak: 0,
                     clear_streak: 0,
                     severity: sig.severity,
                 });
             streak.detector = d.to_owned();
             streak.family = sig_family;
+            streak.signature = sig.signature.clone();
             streak.breach_streak = streak.breach_streak.saturating_add(1);
             streak.clear_streak = 0;
             let breach_streak = streak.breach_streak;
@@ -812,6 +817,7 @@ impl Pass {
                     .or_insert_with(|| StreakState {
                         detector: d.to_owned(),
                         family: fam.clone(),
+                        signature: String::new(),
                         breach_streak: 0,
                         clear_streak: 0,
                         severity: existing,
@@ -859,6 +865,25 @@ impl Pass {
             false
         });
     }
+}
+
+/// The alert of an open finding (R57): its class, unit and code, or None for a finding that stays in
+/// the store. The code is the last word of the signature; no other text of a finding is used.
+fn alert(detector: &str, signature: &str) -> Option<[String; 3]> {
+    let word = signature.rsplit(' ').next().unwrap_or_default();
+    let (class, unit, code) = match (detector, signature) {
+        ("delivery", "stale" | "unreadable") => ("delivery", "ap-deliver.service", word),
+        ("delivery", s) if s.starts_with("end ") => ("delivery", "ap-deliver.service", word),
+        ("delivery", s) if s.starts_with("pass ") && !s.starts_with("pass spoke:") => {
+            ("delivery", "ap-deliver.service", word)
+        }
+        ("records", "backup copy stale" | "unreadable") => ("backup", "ont-backup.service", word),
+        // The name of the second store does not leave the host.
+        ("records", detect::SECOND_COPY_STALE) => ("backup", "ont-backup-2", "stale"),
+        ("host", "disk floor" | "unreadable") => ("disk", "filesystem", word),
+        _ => return None,
+    };
+    Some([class, unit, code].map(str::to_owned))
 }
 
 /// The host's policy file as one JSON object, or None when absent.
@@ -1011,9 +1036,21 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
     next.insert("unreadable".to_owned(), Value::Object(unreadable));
     next.insert("hysteresis".to_owned(), json!(p.hysteresis));
     let bytes = format!("{}\n", Value::Object(next));
-    if replace_file(dir, "state.json", bytes.as_bytes()).is_err() {
-        p.failed
-            .push(json!({"key": "state.json", "code": "io_error"}));
+    // The open findings the owner is told of off the host (R57), each class, unit and code once.
+    let open: BTreeSet<[String; 3]> = p
+        .hysteresis
+        .values()
+        .filter_map(|streak| alert(&streak.detector, &streak.signature))
+        .collect();
+    let open: Vec<Value> = open
+        .iter()
+        .map(|[class, unit, code]| json!({"class": class, "unit": unit, "code": code}))
+        .collect();
+    let alerts = format!("{}\n", json!({"at": at, "alerts": open}));
+    for (name, bytes) in [("state.json", bytes), ("alerts.json", alerts)] {
+        if replace_file(dir, name, bytes.as_bytes()).is_err() {
+            p.failed.push(json!({"key": name, "code": "io_error"}));
+        }
     }
     let exit = u8::from(!p.failed.is_empty());
     let v = json!({"at": at, "detectors": detectors, "opened": p.opened, "seen": p.seen,
@@ -1037,6 +1074,49 @@ mod w16_tests {
         assert_eq!(Severity::parse_tolerant("act"), Severity::Act);
         assert_eq!(Severity::parse_tolerant("urgent"), Severity::Urgent);
         assert!(Severity::Urgent > Severity::Act && Severity::Act > Severity::Info);
+    }
+
+    // spec: specs/ap/watch.md#R57
+    #[test]
+    fn only_the_four_classes_become_alerts_and_a_spoke_or_a_path_never_does() {
+        let of = |d: &str, s: &str| alert(d, s).map(|a| a.join(" "));
+        for (detector, signature, wanted) in [
+            ("delivery", "stale", "delivery ap-deliver.service stale"),
+            (
+                "delivery",
+                "end failed x_y",
+                "delivery ap-deliver.service x_y",
+            ),
+            (
+                "delivery",
+                "pass etc target_changed",
+                "delivery ap-deliver.service target_changed",
+            ),
+            (
+                "records",
+                "backup copy stale",
+                "backup ont-backup.service stale",
+            ),
+            (
+                "records",
+                detect::SECOND_COPY_STALE,
+                "backup ont-backup-2 stale",
+            ),
+            ("host", "disk floor", "disk filesystem floor"),
+        ] {
+            assert_eq!(of(detector, signature).as_deref(), Some(wanted));
+        }
+        for (detector, signature) in [
+            ("delivery", "pass spoke:cloud failed"),
+            ("delivery", "pc pc blocked busy"),
+            ("delivery", "checkout /invented/path not_on_main"),
+            ("records", "pass remote_copy remote_copy_failed"),
+            ("host", "pc down"),
+            ("services", "failed ap-merge.service"),
+            ("login", "unreadable"),
+        ] {
+            assert_eq!(of(detector, signature), None, "{detector} {signature}");
+        }
     }
 
     #[test]
