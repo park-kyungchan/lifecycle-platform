@@ -29,7 +29,10 @@ if out_file:
 """
 
 FAKE_GIT = """#!/usr/bin/env python3
-import os, sys
+import json, os, sys
+log = os.environ.get("FAKE_GIT_LOG")
+if log:
+    open(log, "w", encoding="utf-8").write(json.dumps({"argv": sys.argv[1:]}))
 rc = int(os.environ.get("FAKE_GIT_RC", "0"))
 if rc != 0:
     sys.exit(rc)
@@ -59,6 +62,7 @@ class GoalReadTest(unittest.TestCase):
         git_file = self.root / "git.out"
         git_file.write_text(git_numstat, encoding="utf-8")
         log_file = self.root / "docker.log"
+        git_log_file = self.root / "git.log"
         env = {
             "PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
             "FAKE_DOCKER_OUT": str(out_file),
@@ -66,6 +70,7 @@ class GoalReadTest(unittest.TestCase):
             "FAKE_DOCKER_LOG": str(log_file),
             "FAKE_GIT_OUT": str(git_file),
             "FAKE_GIT_RC": str(git_rc),
+            "FAKE_GIT_LOG": str(git_log_file),
         }
         proc = subprocess.run(
             ["python3", "-I", "-B", str(READER), *args],
@@ -74,6 +79,8 @@ class GoalReadTest(unittest.TestCase):
             env=env,
         )
         logged = json.loads(log_file.read_text(encoding="utf-8")) if log_file.exists() else None
+        if logged is not None and git_log_file.exists():
+            logged["git_argv"] = json.loads(git_log_file.read_text(encoding="utf-8"))["argv"]
         return proc, logged
 
     def test_weights_shares_by_runtime_and_command_flags(self):
@@ -93,6 +100,8 @@ class GoalReadTest(unittest.TestCase):
         self.assertEqual(tok["raw_millions"], 23.7)
         self.assertEqual(tok["list_usd"], 17.5)
         self.assertEqual(tok["landings"], 2)
+        self.assertEqual(tok["runs"], 2)
+        self.assertEqual(tok["unpriced_runs"], 0)
         self.assertEqual(tok["weighted_millions_per_landing"], 3.0)
         self.assertEqual(
             tok["shares"],
@@ -113,21 +122,27 @@ class GoalReadTest(unittest.TestCase):
             ],
         )
         self.assertIn("coalesce(role, '') <> 'lesson'", logged["sql"])
+        self.assertIn("started_at >= '2026-12-15T00:00:00Z' AND started_at < '2026-12-22T00:00:00Z'", logged["sql"])
+        self.assertIn("outcome = 'landed' AND repository LIKE '%/lifecycle-%'", logged["sql"])
 
-    def test_nulls_and_runtimes_without_tokens(self):
+    def test_nulls_unpriced_and_runtimes_without_tokens(self):
         rows = "\n".join([
             "run|claude|lead|||||0",
             "run|claude|lead|0|0|0|0|0",
             "run|agy|worker|1000000||||1000000",
+            "run|agy|worker|500000||||0",
             "run|codex|implementer|||||0",
             "run|batch-claude|batch|||||2000000",
+            "run|batch-vertex|batch|100000||||0",
             "landings|1",
         ]) + "\n"
         proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         tok = json.loads(proc.stdout)["tokens"]
-        self.assertEqual(tok["weighted_millions"], 1.0)
-        self.assertEqual(tok["raw_millions"], 1.0)
+        self.assertEqual(tok["weighted_millions"], 1.5)
+        self.assertEqual(tok["raw_millions"], 1.5)
+        self.assertEqual(tok["runs"], 5)
+        self.assertEqual(tok["unpriced_runs"], 1)
         self.assertEqual(tok["runs_without_tokens"], {"batch-claude": 1, "claude": 2, "codex": 1})
         self.assertEqual(tok["by_runtime"]["claude"]["runs_without_tokens"], 2)
         self.assertEqual(tok["by_runtime"]["codex"]["runs_without_tokens"], 1)
@@ -161,10 +176,15 @@ class GoalReadTest(unittest.TestCase):
             "wait|2026-12-20T00:30:00Z|2026-12-20T00:00:00Z",
             "wait|2026-12-20T00:40:00Z|2026-12-20T00:00:00Z",
         ]) + "\n"
-        proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
+        proc, logged = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         wait = json.loads(proc.stdout)["wait"]
         self.assertEqual(wait, {"median": 25.0, "n": 4, "p90": 37.0})
+        sql = logged["sql"]
+        self.assertIn("min(r.closed_at)", sql)
+        self.assertIn("r.verdict = 'accept' AND r.status = 'closed'", sql)
+        self.assertIn("m.outcome = 'landed' AND m.repository LIKE '%/lifecycle-platform'", sql)
+        self.assertIn("m.closed_at >= '2026-12-15T00:00:00Z' AND m.closed_at < '2026-12-22T00:00:00Z'", sql)
 
     def test_decisions_due_late_and_successor(self):
         rows = "\n".join([
@@ -178,22 +198,34 @@ class GoalReadTest(unittest.TestCase):
             "decision|d3|2026-12-12T00:00:00Z|2026-12-16T00:00:00Z|1|failed|2026-12-16T01:00:00Z|initial",
             # d4: due after until, not yet judged, supersedes d2 in basis.
             "decision|d4|2026-12-18T00:00:00Z|2026-12-25T00:00:00Z|1|||supersedes d2 after failure",
+            # d5: judged without due_at -> counted in judged and judged_untimed, not judged_late.
+            "decision|d5|2026-12-19T00:00:00Z||0|held|2026-12-20T00:00:00Z|no due date",
+            # d6: failed before until, later d7 mentions d60 (prefix collision) -> NOT a successor.
+            "decision|d6|2026-12-12T00:00:00Z|2026-12-16T00:00:00Z|1|failed|2026-12-16T02:00:00Z|initial",
+            "decision|d7|2026-12-20T00:00:00Z||0|||supersedes d60 and my_d6 and d6-next",
+            # d8: created before until, judged AFTER until -> counted in total/expected/due, not judged/failed.
+            "decision|d8|2026-12-15T00:00:00Z|2026-12-20T00:00:00Z|1|failed|2026-12-22T05:00:00Z|judged after until",
+            # d9: created AFTER until, judged AFTER until, and cites d3 -> excluded completely as of until.
+            "decision|d9|2026-12-22T05:08:00Z|2026-12-22T12:00:00Z|1|failed|2026-12-22T11:06:00Z|supersedes d3 after until",
         ]) + "\n"
-        proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
+        proc, logged = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows=rows)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         dec = json.loads(proc.stdout)["decisions"]
         self.assertEqual(
             dec,
             {
-                "due": 3,
-                "failed": 2,
+                "due": 5,
+                "failed": 3,
                 "failed_with_successor": 1,
-                "judged": 3,
+                "judged": 5,
                 "judged_late": 1,
-                "total": 5,
-                "with_expected": 4,
+                "judged_untimed": 1,
+                "total": 9,
+                "with_expected": 6,
             },
         )
+        self.assertIn("FROM work.object_decision d", logged["sql"])
+        self.assertIn("translate(coalesce(d.basis, ''), E'\\r\\n|', '   ')", logged["sql"])
 
     def test_zero_landings_and_empty_store_no_division_error(self):
         proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", rows="landings|0\n")
@@ -217,7 +249,7 @@ class GoalReadTest(unittest.TestCase):
             "12\t4\tcrates/ap/src/{old.rs => new.rs}",
             "9\t1\tcrates/ap/src/tests/helper.rs",
         ]) + "\n"
-        proc, _ = self.run_reader(
+        proc, logged = self.run_reader(
             "--days", "7", "--until", "2026-12-22T00:00:00Z",
             rows="landings|0\n",
             git_numstat=numstat,
@@ -225,6 +257,14 @@ class GoalReadTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         # Counted: (100-20) + (30-5) + (15-5) + (10-2) + (12-4) = 80 + 25 + 10 + 8 + 8 = 131.
         self.assertEqual(json.loads(proc.stdout)["net_source_lines"], 131)
+        self.assertEqual(
+            logged["git_argv"],
+            [
+                "-C", str(REPO), "log", "origin/main", "--first-parent", "-m",
+                "--since=2026-12-15T00:00:00Z", "--until=2026-12-22T00:00:00Z",
+                "--numstat", "--format=",
+            ],
+        )
 
     def test_store_down_gives_exit_3_and_no_partial_figure(self):
         proc, _ = self.run_reader("--days", "7", "--until", "2026-12-22T00:00:00Z", docker_rc=1)

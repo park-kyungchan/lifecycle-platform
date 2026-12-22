@@ -70,8 +70,8 @@ Evaluation suites for this host and its specifications. Prices are in `prices.ts
 
 `evals/goal/read [--days N] [--until ISO-UTC]` prints one sorted-key JSON object with the figures of intent `lc-ontology-v2`, writes nothing, opens no socket, and opens no transcript directory. It reads PostgreSQL read-only through `docker exec` (`ap-pg`, `corpus`) and Git history of `origin/main` in its checkout:
 
-- `tokens`: weighted (`1`, `0.05`, `2`, `5` from `claude-opus-5-5` 1h-write list ratios in `evals/prices.tsv`) and raw millions, `list_usd`, `landings` (`lifecycle-%`), `weighted_millions_per_landing`, weighted `shares` (`input`, `read`, `write`, `output`), `by_runtime`, `runs_without_tokens`, and `batch` kept apart; `role='lesson'` excluded.
+- `tokens`: whole-run `started_at` attribution (multi-day runs are not split across window edges; `role='lesson'` excluded, `batch*` kept apart): weighted (`1`, `0.05`, `2`, `5` from `claude-opus-5-5` 1h-write ratios in `evals/prices.tsv`) and raw millions, `list_usd`, `landings` (all `lifecycle-%` repos), `weighted_millions_per_landing`, weighted `shares`, `by_runtime`, `runs`, `runs_without_tokens`, and `unpriced_runs` (tokenized runs with `usd_micros=0`).
 - `pane_workers`: `"not counted"` (`specs/ap/measure.md` R3 forbids listing or opening AGY conversation directories).
-- `wait`: `n`, `median`, and `p90` minutes from earliest closed `accept` review to `installed_at` on landed `lifecycle-platform` merges.
-- `decisions`: all-time `total`, `with_expected`, `due`, `judged`, `judged_late` (>48h), `failed`, and `failed_with_successor`; plus `net_source_lines`.
+- `wait`: `n`, `median`, and `p90` minutes from earliest closed `accept` review to `installed_at` on landed `lifecycle-platform` merges only (excluding other `lifecycle-%` repos).
+- `decisions`: cumulative through `until` (`at <= until`, judgements with `outcome_at <= until`): `total`, `with_expected`, `due`, `judged`, `judged_late` (>48h), `judged_untimed`, `failed`, and `failed_with_successor`; plus `net_source_lines`.
 - Exits 2 on bad arguments and 3 with `{"code":"store_unavailable","status":"failed"}` when the store does not answer. Test: `ci/test_goal_read.py`.
