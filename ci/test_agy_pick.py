@@ -4,22 +4,25 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PICK = ROOT / "content" / "skills" / "agy-print" / "scripts" / "agy-pick"
-TOKEN = Path(".gemini") / "antigravity-cli" / "antigravity-oauth-token"
 
-FAKE = """#!/usr/bin/env python3
-import json, os, sys
-home = os.environ["HOME"]
-tok = open(os.path.join(home, ".gemini/antigravity-cli/antigravity-oauth-token")).read().strip()
-q = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "quota.json")))[tok]
-def g(name, wk, fh):
-    b = [{"window": "weekly", "remaining_fraction": wk, "reset_time": "2040-01-02T00:00:00Z"}]
-    if fh == "disabled":
-        b.append({"window": "5h", "disabled": True})
-    else:
-        b.append({"window": "5h"} if fh is None else {"window": "5h", "remaining_fraction": fh, "reset_time": "2040-01-01T05:00:00Z"})
-    return {"name": name, "buckets": b}
-print(json.dumps({"command": {"data": {"groups": [g("Gemini Models", *q["gemini"]), g("Claude and GPT models", *q["other"])]}}}))
-"""
+
+def answer(homes, quota):
+    """What `ap status --quota` prints for the shares of `quota`: {"tok-a": {"gemini": [weekly, 5h], "other": [...]}, ...}."""
+    def windows(pool, weekly, five):
+        percent = lambda share: share * 100 if isinstance(share, (int, float)) and 0 <= share <= 1 else None
+        out = [{"pool": pool, "window": "weekly", "remaining_percent": percent(weekly),
+                "resets_at": "2040-01-02T00:00:00Z", "disabled": False}]
+        if five is not None:
+            out.append({"pool": pool, "window": "5h", "remaining_percent": percent(five),
+                        "resets_at": "2040-01-01T05:00:00Z", "disabled": five == "disabled"})
+        return out
+    rows = [{"runtime": "claude", "account": "/claude", "status": "live", "read_at": "2039-12-31T00:00:00Z", "windows": []}]
+    for name, home in zip("ab", homes):
+        q = quota.get("tok-" + name)
+        rows.append({"runtime": "agy", "account": home, "status": "live" if q else "unavailable",
+                     "read_at": "2039-12-31T00:00:00Z",
+                     "windows": windows("Gemini Models", *q["gemini"]) + windows("Claude and GPT models", *q["other"]) if q else []})
+    return json.dumps({"accounts": rows})
 
 
 class AgyPick(unittest.TestCase):
@@ -28,10 +31,7 @@ class AgyPick(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.t, True)
         self.homes = []
         for name in ("a", "b"):
-            h = self.t / "accounts" / name
-            (h / TOKEN).parent.mkdir(parents=True)
-            (h / TOKEN).write_text("tok-" + name)
-            self.homes.append(str(h))
+            self.homes.append(str(self.t / "accounts" / name))
         (self.t / "policy.json").write_text(json.dumps({
             "models": {"allowed": [
                 "gemini-4-hydrogen-high",
@@ -41,14 +41,9 @@ class AgyPick(unittest.TestCase):
                 "claude-opus-5-5-high",
             ]},
             "accounts": {"agy": self.homes}}))
-        agy = self.t / "agy"
-        agy.write_text(FAKE)
-        agy.chmod(0o755)
 
     def run_pick(self, quota, *args, min_weekly=None, min_5h=None):
-        (self.t / "quota.json").write_text(json.dumps(quota))
-        env = dict(os.environ, AGY_PICK_POLICY=str(self.t / "policy.json"), AGY_PICK_AGY=str(self.t / "agy"),
-                   FAKE_QUOTA=str(self.t / "quota.json"))
+        env = dict(os.environ, AGY_PICK_POLICY=str(self.t / "policy.json"), AGY_PICK_QUOTA=answer(self.homes, quota))
         if min_weekly is not None:
             env["AGY_PICK_MIN_WEEKLY"] = str(min_weekly)
         if min_5h is not None:
@@ -62,15 +57,13 @@ class AgyPick(unittest.TestCase):
         spec = importlib.util.spec_from_loader("agy_pick_mod", loader)
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
-        mod.AGY = str(self.t / "agy")
         return mod
 
     def _call_injected(self, mod, quota, policy, argv):
-        import contextlib, io
-        (self.t / "quota.json").write_text(json.dumps(quota))
+        import contextlib, io, unittest.mock
         buf = io.StringIO()
         code = 0
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), unittest.mock.patch.dict(os.environ, AGY_PICK_QUOTA=answer(self.homes, quota)):
             try:
                 mod.main(argv, policy=policy)
             except SystemExit as exc:
@@ -159,11 +152,11 @@ class AgyPick(unittest.TestCase):
             code, out = self.run_pick(q, "--task", "bounded", "--floor", bad)
             self.assertEqual((code, out["code"]), (2, "invalid_min_weekly"), bad)
 
-    def test_a_missing_token_marks_only_that_account(self):
-        os.unlink(Path(self.homes[0]) / TOKEN)
+    def test_an_account_without_a_reading_is_the_only_one_marked(self):
         code, out = self.run_pick({"tok-b": {"gemini": [0.5, 0.5], "other": [1, 1]}}, "gemini-4-neon-medium")
         self.assertEqual(out["account"], "b")
-        self.assertEqual(out["accounts"][0]["error"], "agy_token_missing")
+        self.assertEqual(out["accounts"][0]["error"], "agy_usage_unavailable")
+        self.assertEqual((out["accounts"][1]["reading"], out["accounts"][1]["read_at"]), ("live", "2039-12-31T00:00:00Z"))
 
     def test_a_disabled_five_hour_window_counts_as_spent_and_a_bad_policy_is_refused(self):
         code, out = self.run_pick({"tok-a": {"gemini": [0.9, "disabled"], "other": [1, 1]},
@@ -172,10 +165,20 @@ class AgyPick(unittest.TestCase):
         (self.t / "policy.json").write_text("[]")
         self.assertEqual(self.run_pick({}, "gemini-4-neon-medium")[1]["code"], "policy_unreadable")
 
-    def test_the_token_never_reaches_the_answer(self):
-        code, out = self.run_pick({"tok-a": {"gemini": [1, 1], "other": [1, 1]},
-                                   "tok-b": {"gemini": [1, 1], "other": [1, 1]}}, "gemini-4-neon-medium")
-        self.assertNotIn("tok-", json.dumps(out))
+    def test_one_call_of_the_shared_reading_serves_both_accounts(self):
+        ap = self.t / "ap"
+        ap.write_text(f'#!/bin/sh\necho "$@" >> {self.t}/calls\ncat {self.t}/answer\n')
+        ap.chmod(0o755)
+        full = {"gemini": [1, 1], "other": [1, 1]}
+        (self.t / "answer").write_text(answer(self.homes, {"tok-a": full, "tok-b": full}))
+        env = dict(os.environ, AGY_PICK_POLICY=str(self.t / "policy.json"), PATH=f"{self.t}:{os.environ['PATH']}")
+        run = lambda: subprocess.run(["python3", "-I", str(PICK), "gemini-4-neon-medium"], env=env, capture_output=True, text=True)
+        self.assertEqual(json.loads(run().stdout)["account"], "a")
+        self.assertEqual((self.t / "calls").read_text(), "status --quota\n")
+        # No answer: no account is picked, and nothing falls back to a read of its own.
+        (self.t / "answer").write_text("{")
+        r = run()
+        self.assertEqual((r.returncode, json.loads(r.stdout)["status"]), (3, "exhausted"))
 
     def test_models_never_globs_enforced(self):
         pol = {

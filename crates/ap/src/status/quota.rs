@@ -149,6 +149,21 @@ impl Drop for ProbeHome {
     }
 }
 
+/// Removes from `directory` the probe homes that no probe uses any more. A CLI that still writes while its home is
+/// removed, or a caller that is killed, leaves one behind, and it can hold a copy of a sign-in file.
+fn remove_left_homes(directory: &Path, now: SystemTime) {
+    for entry in fs::read_dir(directory).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or_default();
+        let probe = name.starts_with("ap-agy-quota-") || name.starts_with("ap-codex-quota-");
+        let changed = entry.metadata().and_then(|meta| meta.modified());
+        let age = changed.map(|time| now.duration_since(time).unwrap_or_default());
+        if probe && age.is_ok_and(|age| age > PROBE * 40) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn copy_secret(source: &Path, destination: &Path) -> io::Result<()> {
     let bytes = fs::read(source)?;
     if let Some(parent) = destination.parent() {
@@ -585,6 +600,9 @@ pub(crate) fn report_with_store(s: &mut impl System, policy: &Value, store: Opti
         // The caller that held the lock before may have read what was due.
         kept = load();
         let targets = due(&kept, s.wall());
+        if lock.is_some() && !targets.is_empty() {
+            remove_left_homes(&std::env::temp_dir(), s.wall());
+        }
         let read = read_accounts(s, &configured, &targets, &kept, store);
         let rows: Vec<Value> = configured
             .keys()
@@ -680,6 +698,7 @@ fn read_accounts(
             "codex" => "codex_app_server",
             _ => "anthropic_usage",
         };
+        let failure = windows.as_ref().err().copied();
         let mut row = match windows {
             Ok(windows) => {
                 let mut row = row(source, "live", windows, None);
@@ -701,7 +720,7 @@ fn read_accounts(
                 None => row(source, "unavailable", vec![], Some(reason)),
             },
         };
-        usage::tried(&mut row, prior, now);
+        usage::tried(&mut row, prior, now, failure);
         rows.push(row);
     }
     rows
@@ -713,19 +732,19 @@ fn claude_row(
     claude_dirs: &[&str],
     account: &str,
 ) -> Result<Vec<Value>, &'static str> {
-    let base = |path: &&str| Path::new(path).file_name().and_then(|name| name.to_str());
     let basenames: Vec<&str> = claude_dirs
         .iter()
         .filter_map(|path| Path::new(path).file_name()?.to_str())
         .collect();
-    let name = base(&account);
-    let unique =
-        name.is_some() && claude_dirs.iter().filter(|path| base(path) == name).count() == 1;
+    let name = Path::new(account).file_name();
+    let same = |path: &&&str| Path::new(path).file_name() == name;
+    let unique = name.is_some() && claude_dirs.iter().filter(same).count() == 1;
     // A PC stage's runs count for the policy's Claude account only when it has one.
     let sole = claude_dirs.len() == 1;
     let observed = observations.as_ref().ok();
     let pc_runs = observed.is_some_and(|o| o.keys().any(|label| pc_label(label, &basenames)));
-    name.filter(|_| unique)
+    name.and_then(|name| name.to_str())
+        .filter(|_| unique)
         .zip(observed)
         .map(|(name, observed)| claude_account(observed, name, sole, &basenames))
         .filter(|windows| !windows.is_empty())
@@ -2096,6 +2115,29 @@ mod tests {
         );
         assert!(!template.0.join(".gemini/config").exists());
         assert!(!probe.home.unwrap().exists());
+    }
+
+    // spec: specs/ap/status.md#R56
+    #[test]
+    fn a_home_that_an_ended_probe_left_behind_is_removed() {
+        let dir = std::env::temp_dir().join(format!(
+            "ap-left-homes-test-{}",
+            new_session_id(&Host).unwrap()
+        ));
+        let dir = ProbeHome(dir);
+        for name in ["ap-agy-quota-1", "ap-codex-quota-2", "another-3"] {
+            fs::create_dir_all(dir.0.join(name)).unwrap();
+            fs::write(dir.0.join(name).join("sign-in"), "synthetic").unwrap();
+        }
+        let left = || {
+            let entries = fs::read_dir(&dir.0).unwrap();
+            entries.map(|e| e.unwrap().file_name()).collect::<Vec<_>>()
+        };
+        // A home of a probe that may still run stays.
+        remove_left_homes(&dir.0, SystemTime::now());
+        assert_eq!(left().len(), 3);
+        remove_left_homes(&dir.0, SystemTime::now() + Duration::from_secs(3_600));
+        assert_eq!(left(), ["another-3"]);
     }
 
     // spec: specs/ap/status.md#R56

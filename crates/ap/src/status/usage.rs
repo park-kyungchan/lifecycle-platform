@@ -106,14 +106,14 @@ pub(super) fn stale(prior: Option<&Value>, reason: &str, now: u64) -> Option<Val
     Some(row)
 }
 
-/// Notes on a row when it was read and how many reads in a row have failed.
-pub(super) fn tried(row: &mut Value, prior: Option<&Value>, now: u64) {
+/// Notes on a row when it was read and how many reads in a row have failed, the last one for the reason `failure`.
+pub(super) fn tried(row: &mut Value, prior: Option<&Value>, now: u64, failure: Option<&str>) {
     let before = prior.and_then(|p| p["failures"].as_u64()).unwrap_or(0);
     row["tried_at"] = json!(stamp(UNIX_EPOCH + Duration::from_secs(now)));
-    row["failures"] = json!(match row["status"].as_str() {
-        Some("live") => 0,
-        _ if row["reason"] == SIGN_IN_EXPIRED => 1,
-        _ => before + 1,
+    row["failures"] = json!(match failure {
+        None => 0,
+        Some(SIGN_IN_EXPIRED) => 1,
+        Some(_) => before + 1,
     });
 }
 
@@ -346,17 +346,24 @@ mod tests {
     // spec: specs/ap/status.md#R60
     #[test]
     fn the_series_of_a_window_stays_short() {
-        let mut kept = row(five_hour(0.0, NOW + 5 * 3_600));
-        pace(&mut kept, None, NOW);
-        for n in 1..600 {
-            let mut next = row(five_hour(n as f64 / 10.0, NOW + 5 * 3_600));
-            pace(&mut next, Some(&kept), NOW + n * 30);
-            kept = next;
+        for (name, reset) in [("five_hour", 5 * 3_600), ("seven_day", 7 * 86_400)] {
+            let window = |used: f64| {
+                let mut window = five_hour(used, NOW + reset);
+                window["window"] = json!(name);
+                row(window)
+            };
+            let mut kept = window(0.0);
+            pace(&mut kept, None, NOW);
+            for n in 1..900 {
+                let mut next = window(n as f64 / 10.0);
+                pace(&mut next, Some(&kept), NOW + n * FRESH);
+                kept = next;
+            }
+            let series = kept["windows"][0]["samples"].as_array().unwrap();
+            assert!((40..=50).contains(&series.len()), "{name} {}", series.len());
+            // 0.1% in two minutes.
+            assert_eq!(kept["windows"][0]["used_percent_per_hour"], 3.0);
         }
-        let series = kept["windows"][0]["samples"].as_array().unwrap();
-        assert!((40..=47).contains(&series.len()), "{}", series.len());
-        // 0.1% in 30 seconds.
-        assert_eq!(kept["windows"][0]["used_percent_per_hour"], 12.0);
     }
 
     // spec: specs/ap/status.md#R60
