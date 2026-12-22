@@ -2610,7 +2610,7 @@ fn r19_a_verifier_runs_the_whole_check_only_for_a_doubt_of_the_gate() {
         "in the foreground",
         "Never call the build tool directly",
         "Check your own questions with the scoped call `ap check <worktree> -- python3 -I -B crates/ap/src/check/scoped.py` or a partial mode",
-        "CI and the driver run the whole suite, not you",
+        "CI runs the whole suite, not you",
         "as `whole_suite_refused`, with or without a reason, so name a doubt of the gate's result in the report instead.",
     ] {
         assert!(item.contains(words), "{words}: {item}");
@@ -2634,7 +2634,7 @@ fn r19_a_verifier_runs_the_whole_check_only_for_a_doubt_of_the_gate() {
     assert!(
         implementer.contains(
             "check your own change with the scoped call `ap check <worktree> -- python3 -I -B crates/ap/src/check/scoped.py`, once a head"
-        ) && implementer.contains("CI and the driver run the whole suite, not you")
+        ) && implementer.contains("CI runs the whole suite, not you")
     );
     assert!(!implementer.contains("`ap check <worktree>` runs `./check`"));
     assert!(FIXER.contains(
