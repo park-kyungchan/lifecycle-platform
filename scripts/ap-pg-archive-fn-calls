@@ -10,7 +10,7 @@ PostgreSQL Unix socket with peer auth (no password). Runs a single
             across the entire `fn_calls` table
   - Rule B: newest `answer IS NOT NULL` row per `answer_sha256` across the entire table
   - Rule C: newest `answer IS NOT NULL` row strictly preceding (`anchor.seq < retained_null.seq`)
-            every retained `answer IS NULL` row (same anchor logic as `scripts/ap-store-archive`),
+            every retained `answer IS NULL` row (the repeat-text anchor of `engine/specs/ont/store-sql.md` R16),
             distinguishing R43 >8,192 B digest-only rows (no non-NULL anchor ever stored)
   - `candidate_rows = [(seq, answer_sha256, row_digest)]` for rows with
     `called_at < cutoff AND seq <= max_candidate_seq` and not in Rules A/B/C
@@ -416,7 +416,7 @@ def compute_rule_c_protection(
     retained_null_rows: list[tuple[int, str]],
     non_null_rows: list[tuple[int, str, bool]],
 ) -> tuple[set[int], int]:
-    """Compute Rule C protection set using `scripts/ap-store-archive:382-414` logic.
+    """Compute Rule C protection set by the repeat-text anchor of `engine/specs/ont/store-sql.md` R16.
 
     Args:
         retained_null_rows: list of `(seq, answer_sha256)` for retained rows where

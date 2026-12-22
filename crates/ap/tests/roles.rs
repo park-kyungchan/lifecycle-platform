@@ -494,8 +494,6 @@ fn every_service_names_its_role() {
         ("ap-credit-feed", "watch"),
         ("ap-bypass-audit", "watch"),
         ("ap-record-triage", "watch"),
-        ("ap-local-hygiene", "watch"),
-        ("ap-disk-auto-prune", "prune_runner"),
         ("ap-measure-sessions", "measure"),
         ("ap-restore-drill", "measure"),
         ("ap-storage-check", "verifier"),
@@ -524,7 +522,6 @@ fn every_service_names_its_role() {
                 | "ap-pg-archive-fn-calls"
                 | "ap-pg-dump"
                 | "ap-pg-dump-hot"
-                | "ap-store-archive"
                 | "ap-door"
                 | "ap-dashboard-feed"
         ) {

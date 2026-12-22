@@ -546,7 +546,6 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
             for d in ("ci", "scripts", "tests", "github", "host/scripts"):
                 (repo / d).mkdir(parents=True)
             shutil.copy2(CHECK, repo / "check")
-            (repo / "ci" / "quarantine.py").write_text("", encoding="utf-8")
             log_file = root / "invocations.log"
             stub = f"""import fcntl, json, os, sys, time
 rec = {{"run": os.environ["RUN_ID"], "tmpdir": os.environ.get("TMPDIR", ""), "pid": os.getpid(), "ts": time.monotonic()}}

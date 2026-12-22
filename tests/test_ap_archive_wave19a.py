@@ -63,7 +63,7 @@ class Wave19AArchiveTests(unittest.TestCase):
     # R47 / R38: zero remote deletion commands across all Wave 19A scripts
     def test_r38_zero_remote_delete_grep(self):
         forbidden = re.compile(r"rclone\s+(?:delete|purge|moveto|deletefile|rmdir)\b|\b[\"'](?:delete|purge|moveto|deletefile|rmdir)[\"']")
-        for fname in ("ap-archive", "ap-disk-archive-hook", "ap-local-hygiene", "ap_storage_denylist.py"):
+        for fname in ("ap-archive", "ap-disk-archive-hook", "ap_storage_denylist.py"):
             txt = (SCRIPTS / fname).read_text(encoding="utf-8")
             # Check specifically for rclone delete/purge/moveto/deletefile/rmdir invocations
             rclone_hits = re.findall(r"rclone[^\n]{0,80}", txt)

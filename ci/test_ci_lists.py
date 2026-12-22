@@ -330,8 +330,6 @@ class CheckShardDispatchTest(unittest.TestCase):
             (repo / d).mkdir(parents=True)
         shutil.copy2(CHECK_SCRIPT, repo / "check")
         shutil.copy2(SHARDS_FILE, repo / "ci" / "test-shards.json")
-        shutil.copy2(REPO / "ci" / "quarantine.py", repo / "ci" / "quarantine.py")
-        (repo / "ci" / "quarantine.json").write_text("[]\n", encoding="utf-8")
 
         (repo / "ci" / "engine.sh").write_text(
             "#!/bin/sh\n"
