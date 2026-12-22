@@ -441,10 +441,23 @@ class SeamEliminationWorkflowTest(unittest.TestCase):
                 cp = run_gates(event, "")
                 self.assertEqual(cp.returncode, 1)
                 self.assertIn("base_sha_missing@", cp.stderr)
-            # A base that is not in the checkout fails too: nothing is fetched, and no gate is left out in silence.
+            # A base that no fetch brings fails too: no gate is left out in silence.
             cp = run_gates("push", "1" * 40)
             self.assertEqual(cp.returncode, 1)
             self.assertIn("base_sha_unreadable@", cp.stderr)
+            # The trunk's tip that a pushed commit of another form is compared with is fetched when the checkout lacks it.
+            git("config", "uploadpack.allowAnySHA1InWant", "true")
+            for n in ("one", "two"):
+                (repo / n).write_text(n, encoding="utf-8")
+                git("add", n)
+                git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", n)
+            shallow = root / "shallow"
+            subprocess.run(["git", "clone", "-q", "--depth=2", f"file://{repo}", str(shallow)], env=git_env, check=True)
+            missing = subprocess.run(["git", "cat-file", "-e", base], cwd=shallow, env=git_env, capture_output=True)
+            self.assertNotEqual(missing.returncode, 0)
+            cp = subprocess.run(["bash", "-c", script], cwd=shallow, capture_output=True, text=True,
+                                env=dict(git_env, GITHUB_EVENT_NAME="push", BASE_SHA=base, PR_BODY=""))
+            self.assertEqual(cp.returncode, 0, cp.stderr)
             # The manual run and the scheduled one have no base and no description.
             for event in ("workflow_dispatch", "schedule"):
                 cp = run_gates(event, "")
