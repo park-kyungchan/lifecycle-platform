@@ -542,7 +542,7 @@ do_install() {
   local tmp=""
   tmp="$(mktemp "$INSTALL_DIR/.ap.install.XXXXXX")"
   STAGED_TMP="$tmp"
-  if ! install -m 0755 "$built" "$tmp"; then
+  if ! install -m 0755 -- "$built" "$tmp"; then
     rm -f "$tmp"
     STAGED_TMP=""
     refuse "install_failed" "$LINENO"

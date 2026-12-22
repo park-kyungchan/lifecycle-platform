@@ -461,6 +461,7 @@ EOF
   expect_refusal file_digest_differs file_digest_differs install_file "$FILE_AP" "$FILE_PREV_SHA"
   expect_refusal file_is_a_link invalid_file install_file "$TMP_ROOT/release-link" "$FILE_SHA"
   expect_refusal file_is_missing invalid_file install_file "$TMP_ROOT/absent" "$FILE_SHA"
+  expect_refusal file_empty_args invalid_file install_file "" ""
   expect_refusal file_without_digest install_requires_expected_commit install_file "$FILE_AP"
   expect_refusal file_of_another_commit staged_version_mismatch install_file "$TMP_ROOT/release-other" \
     "$(sha256sum "$TMP_ROOT/release-other" | awk '{print $1}')"
@@ -470,6 +471,16 @@ EOF
   else
     report FAIL file_refusals_preserve_installed
   fi
+  cp "$FILE_AP" "$TMP_ROOT/-release-ap"
+  if (cd "$TMP_ROOT" && install_file "-release-ap" "$FILE_SHA") >"$TMP_ROOT/file_dash.out" 2>"$TMP_ROOT/file_dash.err" \
+    && [[ "$(sha256sum "$FILE_DIR/ap" | awk '{print $1}')" == "$FILE_SHA" ]]; then
+    report ok file_install_dash_prefixed_name
+  else
+    cat "$TMP_ROOT/file_dash.err"
+    report FAIL file_install_dash_prefixed_name
+  fi
+  make_fake_ap "$FILE_DIR/ap" "$PREV_COMMIT"
+  FILE_PREV_SHA="$(sha256sum "$FILE_DIR/ap" | awk '{print $1}')"
   if install_file "$FILE_AP" "$FILE_SHA" >"$TMP_ROOT/file_ok.out" 2>"$TMP_ROOT/file_ok.err" \
     && [[ "$(sha256sum "$FILE_DIR/ap" | awk '{print $1}')" == "$FILE_SHA" && -x "$FILE_DIR/ap" ]] \
     && [[ "$(sha256sum "$FILE_BACKUPS/ap.before-${FILE_PREV_SHA:0:7}" | awk '{print $1}')" == "$FILE_PREV_SHA" ]] \

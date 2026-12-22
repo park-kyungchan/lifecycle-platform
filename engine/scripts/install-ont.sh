@@ -215,11 +215,16 @@ make_build_dir() {
 }
 
 do_install() {
-  # $1 = commit; $2 and $3 = a file that delivery verified and its sha256, or empty: then engine/ is built.
-  local commit=${1:-} file=${2:-} file_sha=${3:-}
+  # $1 = commit; when $# is 3, $2 and $3 are a file that delivery verified and its sha256: then engine/ is not built.
+  local commit=${1:-} use_file=0 file="" file_sha=""
+  if [ $# -eq 3 ]; then
+    use_file=1
+    file=$2
+    file_sha=$3
+  fi
   [[ $commit =~ ^[0-9a-f]{40}$ ]] || refuse "commit must be 40 lowercase hex"
-  if [ -n "$file$file_sha" ]; then
-    [ -f "$file" ] && [ ! -L "$file" ] && [[ $file_sha =~ ^[0-9a-f]{64}$ ]] || refuse "invalid_file: $file"
+  if [ "$use_file" = 1 ]; then
+    [ -n "$file" ] && [ -f "$file" ] && [ ! -L "$file" ] && [[ $file_sha =~ ^[0-9a-f]{64}$ ]] || refuse "invalid_file: $file"
   fi
   [ -n "$REPO_ROOT" ] || refuse "git_unavailable: the repository around the script has no top level"
   local commit_type
@@ -235,7 +240,7 @@ do_install() {
   [[ $tree =~ ^[0-9a-f]{40}$ ]] || refuse "git_unavailable: engine lookup failed"
   if [ "$DRY_RUN" = "1" ]; then
     printf 'dry-run: engine/ of %s is the tree %s; no fetch and no ancestor check\n' "$commit" "$tree"
-    if [ -n "$file" ]; then
+    if [ "$use_file" = 1 ]; then
       printf 'dry-run: use the file %s when its sha256 is %s (build skipped)\n' "$file" "$file_sha"
     elif [ -n "${ONT_INSTALL_PREBUILT:-}" ]; then
       printf 'dry-run: create %s with mode 0700 when absent, take %s with flock -n, remove its other entries and make a new 0700 directory in it\n' "$BUILD_BASE" "$BUILD_BASE/.lock"
@@ -254,19 +259,21 @@ do_install() {
   fi
 
   local tmp built tmp_bin=""
-  if [ -n "${ONT_INSTALL_PREBUILT:-}" ]; then
+  if [ "$use_file" = 1 ]; then
+    make_build_dir 1
+  elif [ -n "${ONT_INSTALL_PREBUILT:-}" ]; then
     make_build_dir 0
   else
     make_build_dir 1
   fi
   tmp=$BUILD_TMP
-  if [ -n "${ONT_INSTALL_PREBUILT:-}" ]; then
-    [ -f "$ONT_INSTALL_PREBUILT" ] || refuse "prebuilt binary not found: $ONT_INSTALL_PREBUILT"
-    built=$ONT_INSTALL_PREBUILT
-  elif [ -n "$file" ]; then
+  if [ "$use_file" = 1 ]; then
     built=$tmp/ont
     install -m 0755 -- "$file" "$built"
     [ "$(sha256_of "$built")" = "$file_sha" ] || refuse "file_digest_differs: $file"
+  elif [ -n "${ONT_INSTALL_PREBUILT:-}" ]; then
+    [ -f "$ONT_INSTALL_PREBUILT" ] || refuse "prebuilt binary not found: $ONT_INSTALL_PREBUILT"
+    built=$ONT_INSTALL_PREBUILT
   else
     local avail_gib
     avail_gib=$(df -BG --output=avail "$tmp" | tail -n 1 | tr -dc '0-9')
@@ -377,8 +384,13 @@ prune_previous() {
 
 case ${1:-} in
   install)
-    [ $# -eq 2 ] || { [ $# -eq 5 ] && [ "$3" = --file ]; } || refuse "usage: install <commit> [--file <path> <sha256>]"
-    do_install "$2" "${4:-}" "${5:-}"
+    if [ $# -eq 2 ]; then
+      do_install "$2"
+    elif [ $# -eq 5 ] && [ "$3" = --file ]; then
+      do_install "$2" "$4" "$5"
+    else
+      refuse "usage: install <commit> [--file <path> <sha256>]"
+    fi
     ;;
   check)
     [ $# -eq 1 ] || refuse "usage: check"
