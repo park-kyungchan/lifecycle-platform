@@ -58,5 +58,11 @@
     "destination": "deployments/pc-stage-account/install-tools.sh",
     "sha256": "05e890f14733ea62382d95208305c0b88ec360ed1b1ecd38465bb78baa4d3f78",
     "sanitization": "none"
+  },
+  {
+    "source": "/etc/systemd/system/line-gateway.service.d/narrow.conf",
+    "destination": "deployments/line-gateway/narrow.conf",
+    "sha256": "6f9136d3bb1d485a0f1e284e6ddd2b572ac2a118de525de9adf3faf3dfe407cf",
+    "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   }
 ]
