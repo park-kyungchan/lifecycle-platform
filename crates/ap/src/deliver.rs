@@ -3,9 +3,8 @@
 //! through `System`; the lock is the only file it holds, `<state>` the only directory it writes,
 //! except that a request with `checkouts` may fast-forward those checkouts and an install writes the
 //! unit files of `deploy/` under `AP_UNIT_DIR` (`specs/ap/deliver.md` R48 to R51) and the two batch runners of `scripts/` under `AP_INSTALL_DIR` (R77 to R79). With the member `etc`
-//! it also runs the installer of the operations repository's clone at its accepted tip (R53 to R57),
-//! which alone writes the host's configuration files; an `etc` that names the delivered repository
-//! itself runs `host/scripts/install-etc.sh` of its clone at the tip T (R71 to R74).
+//! (which names the delivered repository itself, R53 and R71 to R74) it also runs
+//! `host/scripts/install-etc.sh` of its clone at the tip T.
 mod release;
 
 use crate::host::{Host, LIMIT, System, args, complete_id, digest, id, ont, refused};
@@ -36,7 +35,6 @@ const DEPLOY_STATE: &str = "deploy-state.json";
 /// The last `etc.tip` a same-repository call recorded, under `<state>` (R72).
 const ETC_TIP: &str = "etc.tip";
 const SCHEMA: &str = "ontology/work.schema.json";
-const MAIN: &str = "+refs/heads/main:refs/remotes/origin/main";
 const CLIENT: [&str; 4] = ["action", "apply", "--client", "ap-deliver"];
 const FREE_MIB: u64 = 10_240;
 /// The room an install needs that only copies files: the kept copies and the staged ones.
@@ -187,11 +185,6 @@ struct Call<'a> {
     /// with its own defaults on every call (R37).
     ont_dir: String,
     ont_state: String,
-    /// With `etc`: the clone of the operations repository, `<state>/<etc name>` (R53); the
-    /// repository's own clone when `etc` names the delivered repository (R71).
-    etc: Option<String>,
-    /// `etc` names the delivered repository itself (R71).
-    etc_same: bool,
     /// With `pc`: the PC checks account target (R60).
     pc: Option<RemoteTarget>,
     /// With `pc_stage`: the PC stage account target (R60).
@@ -421,14 +414,11 @@ fn check(r: &Value) -> Result<(), String> {
     let own = named_by(&r["repository"], part).map_or("", |(_, n)| n);
     // The member `engine` is read no more (R14): any object is accepted and ignored.
     let engine = r.get("engine").is_none_or(Value::is_object);
-    // The operations repository's clone lies beside the repository's and the marker (R53); an `etc`
-    // whose `owner/name` is the request's own is the delivered repository itself (R71).
+    // The member `etc` must name the delivered repository itself (R53, R71).
     let etc = r.get("etc").is_none_or(|e| {
         let members = e.as_object().is_some_and(|o| o.len() == 2);
-        let name = named_by(&e["repository"], part).map(|(_, n)| n);
-        let same = e["repository"].as_str().is_some() && e["repository"] == r["repository"];
-        let free = |n: &str| same || (n != own && n != MARKER);
-        members && url_of(&e["url"]) && name.is_some_and(free)
+        let same = named && e["repository"] == r["repository"];
+        members && url_of(&e["url"]) && same
     });
     let is_default_ci_repo = r["repository"]
         .as_str()
@@ -1237,13 +1227,8 @@ fn installer(s: &mut impl System, c: &mut Call, name: &str, words: &[impl AsRef<
             (argv, c.clone.clone(), c.env.clone())
         }
         "etc" => {
-            let clone = c.etc.clone().unwrap_or_default();
-            let script = if c.etc_same {
-                format!("{clone}/host/scripts/install-etc.sh")
-            } else {
-                format!("{clone}/scripts/install-etc.sh")
-            };
-            (args(&["bash", &script]), clone, c.env.clone())
+            let script = format!("{}/host/scripts/install-etc.sh", c.clone);
+            (args(&["bash", &script]), c.clone.clone(), c.env.clone())
         }
         _ => {
             let script = if kind == "ap" {
@@ -5101,99 +5086,11 @@ fn forward(s: &mut impl System, path: &str) -> Value {
     let result = steps(s, path, &mut from, &mut to);
     json!({"path": path, "from": from, "to": to, "result": result})
 }
-/// The configuration files (`specs/ap/deliver.md` R53 to R57): the clone of the operations repository
-/// at its fetched tip E, the merges after its `HEAD` F judged by the rule of step 6, the checkout of E,
-/// then its installer `scripts/install-etc.sh`: `check`, and unless that answered the host at an E
-/// already checked out, `install` and `check` again. The record's member `etc`; it changes nothing
-/// else of the record, the pair or the store.
+/// The configuration files (`specs/ap/deliver.md` R53 to R57, R71 to R74): E is the tip T of this
+/// call, F the last `etc.tip` recorded (`<state>/etc.tip`), using the repository's own clone with
+/// no second clone, fetch or judgement of its own (T's chain was judged); the clone is checked out
+/// at T when its `HEAD` is not T, then `host/scripts/install-etc.sh` runs as R56 says.
 fn configuration(s: &mut impl System, c: &mut Call) -> Value {
-    if c.etc_same {
-        return same_repository(s, c);
-    }
-    let e = &c.r["etc"];
-    let repository = e["repository"].as_str().unwrap_or_default().to_owned();
-    let url = e["url"].as_str().unwrap_or_default().to_owned();
-    let clone = c.etc.clone().unwrap_or_default();
-    let mut out = json!({"repository": repository, "from": null, "tip": null,
-        "result": "fetch_failed", "code": null, "detail": null});
-    let commit = |o: Option<String>| o.map(|t| t.trim().to_owned()).filter(|t| hex40(t));
-    if run(s, "git", args(&["init", "--quiet", &clone]), 30_000).is_none() {
-        return out;
-    }
-    let from = commit(git_at(
-        s,
-        &clone,
-        &["rev-parse", "--verify", "HEAD^{commit}"],
-    ));
-    out["from"] = json!(from);
-    let fetched = git_at(s, &clone, &["config", "remote.origin.url", &url]).is_some()
-        && git_at(s, &clone, &["config", "remote.origin.fetch", MAIN]).is_some()
-        && git_at(
-            s,
-            &clone,
-            &["fetch", "--quiet", "--no-tags", "origin", MAIN],
-        )
-        .is_some();
-    let read = || ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"];
-    let tip = if fetched {
-        commit(git_at(s, &clone, &read()))
-    } else {
-        None
-    };
-    let Some(tip) = tip else {
-        return out;
-    };
-    out["tip"] = json!(tip);
-    // The merges after F up to E, or E alone from its first parent for a new clone.
-    if from.as_deref() != Some(tip.as_str()) {
-        let base = match &from {
-            Some(f) => Ok(f.clone()),
-            None => {
-                let line = git_at(s, &clone, &["rev-list", "--parents", "-n", "1", &tip]);
-                let Some(line) = line else {
-                    return out;
-                };
-                let words: Vec<&str> = line.split_whitespace().collect();
-                match words.get(1) {
-                    Some(parent) => Ok((*parent).to_owned()),
-                    None => Err(No(
-                        "not_accepted",
-                        json!({"commit": tip, "why": "not_a_merge"}),
-                    )),
-                }
-            }
-        };
-        let chain = Chain {
-            clone: &clone,
-            repository: &repository,
-            past: vec![],
-            code: "not_accepted",
-        };
-        match base.and_then(|b| accepted(s, c, &chain, &b, &tip, None, None)) {
-            Ok(_) => {}
-            Err(No("store_unreadable", _)) => {
-                (out["result"], out["code"]) = (json!("failed"), json!("store_unreadable"));
-                return out;
-            }
-            Err(No(_, detail)) => {
-                (out["result"], out["detail"]) = (json!("not_accepted"), detail);
-                return out;
-            }
-        }
-    }
-    // No program of the clone runs before its tree is at E (R47).
-    if !checkout(s, &clone, &tip) {
-        return out;
-    }
-    let (result, code) = programs(s, c, from.as_deref(), &tip);
-    (out["result"], out["code"]) = (json!(result), code);
-    out
-}
-/// The configuration step of an `etc` that names the delivered repository (R71 to R74): E is the tip T
-/// of this call, F the last `etc.tip` a same-repository call recorded (`<state>/etc.tip`), no clone
-/// but the repository's own, no fetch and no judgement of its own (T's chain was judged); the clone is
-/// checked out at T when its `HEAD` is not T, then `host/scripts/install-etc.sh` runs as R56 says.
-fn same_repository(s: &mut impl System, c: &mut Call) -> Value {
     let file = format!("{}/{ETC_TIP}", c.state);
     let from = std::fs::read_to_string(&file)
         .ok()
@@ -7960,8 +7857,6 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         sums: RefCell::default(),
         ont_dir: var(&env, "ONT_INSTALL_BIN_DIR", "/usr/local/bin"),
         ont_state: var(&env, "ONT_INSTALL_STATE_DIR", "/var/lib/ontology-platform"),
-        etc: None,
-        etc_same: false,
         pc: None,
         pc_stage: None,
         cloud: None,
@@ -7980,10 +7875,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
         release: None,
         env,
     };
-    if let Some(e) = r.get("etc") {
-        let name = e["repository"].as_str().and_then(|v| v.split_once('/'));
-        c.etc = Some(format!("{}/{}", c.state, name.map_or("", |(_, n)| n)));
-        c.etc_same = e["repository"] == r["repository"];
+    if r.get("etc").is_some() {
         c.rec["etc"] = Value::Null;
     }
     if r.get("checkouts").is_some() {
@@ -8109,7 +8001,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     {
         c.rec["cloud"] = pc_push(s, &mut c, &cloud, "cloud");
     }
-    if ended && r.get("rollback").is_none() && c.etc.is_some() {
+    if ended && r.get("rollback").is_none() && r.get("etc").is_some() {
         c.rec["etc"] = configuration(s, &mut c);
     }
     if ended && let Some((base, to)) = c.scripts_at.clone() {
@@ -8322,8 +8214,6 @@ mod pg_ddl_tests {
             sums: RefCell::new(HashMap::new()),
             ont_dir: "/tmp/ont".into(),
             ont_state: "/tmp/ont-st".into(),
-            etc: None,
-            etc_same: false,
             pc: None,
             pc_stage: None,
             cloud: None,

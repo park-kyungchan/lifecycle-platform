@@ -339,17 +339,8 @@ struct W {
     not_enabled: Vec<String>,
     /// The length of `calls` at each `rollback-check`.
     checks_at: Vec<usize>,
-    /// The configuration files (`specs/ap/deliver.md` R53 to R57): whether the request carries `etc`,
-    /// the operations repository's chain and heads, the clone's `HEAD`, its fetch, its checkout, a
-    /// search of its reviews that fails, and what each run of `install-etc.sh` exits and prints on
-    /// stderr, in order.
-    etc: bool,
-    xchain: Vec<Commit>,
-    xheads: BTreeMap<String, String>,
-    xhead: Option<String>,
-    xfetch_fails: bool,
-    xcheckout_fails: bool,
-    xsearch_fails: bool,
+    /// The configuration files (`specs/ap/deliver.md` R53 to R57, R71 to R74): what each run of
+    /// `host/scripts/install-etc.sh` exits and prints on stderr, in order.
     xruns: Vec<(i32, String)>,
     /// `etc` names the delivered repository itself (R71); the `HEAD` of the repository's clone, which a
     /// checkout of it moves (None: `rev-parse` fails).
@@ -380,9 +371,6 @@ struct W {
     real_accept: BTreeMap<String, String>,
     /// Optional simulated unreadable commit for `accept::tree` (R75 decision 4 test).
     unreadable_accept: Option<String>,
-    /// Maps each temporary bare repo created by `accept.rs` to the clone (`state/r` or `state/ops`)
-    /// whose alternates it pointed to, so `xcalls()` can attribute calls after the temp dir drops.
-    temp_owner: BTreeMap<String, String>,
     /// Optional scripted `(exit, stdout)` answers for `merge-base <first> <second>` in fake git
     /// (R75 decision 4 tests).
     merge_base_reply: BTreeMap<(String, String), (i32, String)>,
@@ -554,13 +542,6 @@ impl W {
             systemctl_fails: vec![],
             not_enabled: vec![],
             checks_at: vec![],
-            etc: false,
-            xchain: vec![],
-            xheads: BTreeMap::new(),
-            xhead: None,
-            xfetch_fails: false,
-            xcheckout_fails: false,
-            xsearch_fails: false,
             xruns: vec![],
             own_etc: false,
             rhead: None,
@@ -579,7 +560,6 @@ impl W {
             policy: None,
             real_accept: BTreeMap::new(),
             unreadable_accept: None,
-            temp_owner: BTreeMap::new(),
             merge_base_reply: BTreeMap::new(),
             merge_tree_reply: BTreeMap::new(),
             wall_override: None,
@@ -728,9 +708,6 @@ impl W {
             "build_lock":self.p("build.lock"),"by":"session-1","reason":"after a merge"});
         if self.engine {
             r["engine"] = json!({"repository": "o/engine", "url": EURL});
-        }
-        if self.etc {
-            r["etc"] = json!({"repository": "o/ops", "url": XURL});
         }
         if self.own_etc {
             r["etc"] = json!({"repository": "o/r", "url": "https://example.invalid/other/r.git"});
@@ -959,26 +936,21 @@ impl W {
                 "alternates must be absolute: {alt:?}"
             );
             let alt_canon = std::fs::canonicalize(&alt).unwrap_or_else(|_| PathBuf::from(&alt));
-            for (fake_clone, real_dir) in &self.real_accept {
+            for real_dir in self.real_accept.values() {
                 let real_obj = PathBuf::from(real_dir).join(".git/objects");
                 let real_canon = std::fs::canonicalize(&real_obj).unwrap_or(real_obj);
                 if alt_canon == real_canon {
-                    self.temp_owner.insert(temp_dir, fake_clone.clone());
                     return call_locked("/usr/bin/env", a, body);
                 }
             }
             let clone = self.p(&format!("state/{}", self.name));
-            let xclone = self.p("state/ops");
-            let owner = if alt == format!("{xclone}/.git/objects") {
-                xclone
-            } else if alt == format!("{clone}/.git/objects") {
-                clone
-            } else {
-                panic!("unexpected alternates {alt:?} in {a:?}");
-            };
-            self.temp_owner.insert(temp_dir, owner.clone());
+            assert_eq!(
+                alt,
+                format!("{clone}/.git/objects"),
+                "unexpected alternates {alt:?} in {a:?}"
+            );
             let mut rewritten = git_args.to_vec();
-            rewritten[1] = owner;
+            rewritten[1] = clone;
             return self.git(&rewritten, ms);
         }
         if let Some(real_dir) = self.real_accept.get(dir).cloned() {
@@ -996,15 +968,6 @@ impl W {
             return self.checkout(a, ms);
         }
         let clone = self.p(&format!("state/{}", self.name));
-        let xclone = self.p("state/ops");
-        if a[0] == "init" && a[2] == xclone {
-            assert_eq!(a.len(), 3);
-            assert_eq!(a[1], "--quiet");
-            return Self::text(real_git(a), "");
-        }
-        if a[..2] == ["-C", xclone.as_str()] {
-            return self.xgit(a);
-        }
         if a[0] == "init" {
             assert_eq!(a, args(&["init", "--quiet", &clone]));
             return Self::text(true, "");
@@ -1425,15 +1388,6 @@ impl W {
             }
             "search" => {
                 let kind = body["object_type"].as_str().unwrap();
-                let head = &body["where"]["all"][1]["eq"][1];
-                let xhead = head.as_str().is_some_and(|h| self.xheads.contains_key(h));
-                if self.xsearch_fails && kind == "review" && xhead {
-                    return Err(Failure {
-                        code: "process_failed",
-                        field: "ont".into(),
-                        detail: Value::Null,
-                    });
-                }
                 let (rows, allowed): (&Vec<Value>, &[&str]) = match kind {
                     "review" => (&self.reviews, &["kind", "head", "status"]),
                     "install" => (
@@ -4922,27 +4876,6 @@ fn etarget() -> Value {
 }
 /// Real `git` for the operations clone's `init` and `config`, so that its configuration is a file a
 /// test reads back.
-fn real_git(a: &[String]) -> bool {
-    output_locked(
-        marked("git")
-            .args(a)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1"),
-    )
-    .is_ok_and(|o| o.status.success())
-}
-fn git_config(clone: &str, key: &str) -> Option<String> {
-    let out = output_locked(
-        marked("git")
-            .args(["-C", clone, "config", "--get", key])
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1"),
-    )
-    .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
 const MAIN: &str = "+refs/heads/main:refs/remotes/origin/main";
 
 impl W {
@@ -7544,187 +7477,25 @@ fn u6_every_service_of_deploy_is_confined() {
     assert!(seen >= 5);
 }
 
-// ---- X the configuration files (specs/ap/deliver.md R53 to R57) ----------------------------------
+// ---- X the configuration files (specs/ap/deliver.md R53 to R57, R71 to R74) ---------------------
 
-const XURL: &str = "https://example.invalid/o/ops.git";
-/// A commit of the operations repository's chain: `xc(0)` is the clone's `HEAD`, `xc(2)` its tip.
-fn xc(n: u32) -> String {
-    format!("{:040}", 700 + n)
-}
-fn xh(n: u32) -> String {
-    format!("{:040}", 800 + n)
-}
+const XURL: &str = "https://example.invalid/other/r.git";
 
 impl W {
-    /// A request with `etc`: the clone at xc(0), two accepted merges up to the tip xc(2); the first
-    /// `check` answers that the host differs, `install` and the second `check` succeed.
-    fn ops() -> Self {
-        let mut w = W::new();
-        w.etc = true;
-        w.xchain = vec![Commit {
-            id: xc(0),
-            parents: vec![],
-            tree: tree(70),
-        }];
-        for n in 1..=2 {
-            w.xchain.push(Commit {
-                id: xc(n),
-                parents: vec![xc(n - 1), xh(n)],
-                tree: tree(70 + n),
-            });
-            w.xheads.insert(xh(n), tree(70 + n));
-            w.xreview(n);
-        }
-        w.xhead = Some(xc(0));
-        w.xruns = vec![(1, String::new()), (0, String::new()), (0, String::new())];
-        w
-    }
-    fn xtip(&self) -> String {
-        self.xchain.last().unwrap().id.clone()
-    }
-    fn xclone(&self) -> String {
-        self.p("state/ops")
-    }
-    fn xreview(&mut self, n: u32) -> Value {
-        let key = format!("rv-{}", self.reviews.len() + 1);
-        let report = self.p(&format!("reports/{key}.md"));
-        let bytes = format!("Verdict: accept\n{}\n", xh(n));
-        std::fs::write(&report, &bytes).unwrap();
-        let row = json!({"id": oid("review", &key), "kind": "packet", "head": xh(n), "status": "closed",
-            "verdict": "accept", "repository": "o/ops", "report": report,
-            "report_sha256": sha(bytes.as_bytes()), "closed_at": "2026-11-13T00:02:00Z"});
-        self.reviews.push(row.clone());
-        row["id"].clone()
-    }
-    /// The calls that reach the operations clone, each as its words after `-C <clone>` (an `init` as
-    /// its own words), and the programs of the clone as `etc-check <E>` or `etc <E>`.
-    fn xcalls(&self) -> Vec<String> {
-        let xclone = self.xclone();
-        self.calls
-            .iter()
-            .filter_map(|(p, a, _)| {
-                if p == "/usr/bin/env"
-                    && let Some(git_pos) = a.iter().position(|x| x == "git")
-                    && a.get(git_pos + 1).map(String::as_str) == Some("-C")
-                    && let Some(dir) = a.get(git_pos + 2)
-                    && (dir == &xclone
-                        || self.temp_owner.get(dir).map(String::as_str) == Some(xclone.as_str()))
-                {
-                    return Some(a[git_pos + 3..].join(" "));
-                }
-                if p == "git" && a.first().is_some_and(|x| x == "init") && a[2] == xclone {
-                    return Some("init".to_owned());
-                }
-                if p == "git" && a.len() > 2 && a[1] == xclone {
-                    return Some(a[2..].join(" "));
-                }
-                if p == "bash" && a[0] == format!("{xclone}/scripts/install-etc.sh") {
-                    let name = if a[1] == "check" { "etc-check" } else { "etc" };
-                    return Some(format!("{name} {}", a[2..].join(" ")));
-                }
-                None
-            })
-            .collect()
-    }
-    fn xgit(&mut self, a: &[String]) -> Answer {
-        let rest: Vec<&str> = a[2..].iter().map(String::as_str).collect();
-        match rest.as_slice() {
-            ["rev-parse", "--verify", "HEAD^{commit}"] => match &self.xhead {
-                Some(h) => Self::text(true, &format!("{h}\n")),
-                None => Self::text(false, ""),
-            },
-            ["config", _, _] => Self::text(real_git(a), ""),
-            ["fetch", "--quiet", "--no-tags", "origin", refspec] => {
-                assert_eq!(*refspec, MAIN);
-                let url = git_config(&a[1], "remote.origin.url");
-                Self::text(!self.xfetch_fails && url.as_deref() == Some(XURL), "")
-            }
-            ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"] => {
-                Self::text(true, &format!("{}\n", self.xtip()))
-            }
-            ["rev-list", "--parents", "-n", "1", tip] => {
-                assert_eq!(*tip, self.xtip());
-                let c = self.xchain.iter().find(|c| c.id == *tip).unwrap();
-                let mut words = vec![c.id.clone()];
-                words.extend(c.parents.iter().cloned());
-                Self::text(true, &format!("{}\n", words.join(" ")))
-            }
-            ["rev-list", "--first-parent", "--parents", range] => {
-                let (from, to) = range.split_once("..").unwrap();
-                assert_eq!(to, self.xtip());
-                let mut lines = vec![];
-                for commit in self.xchain.iter().rev() {
-                    if commit.id == from {
-                        break;
-                    }
-                    let mut words = vec![commit.id.clone()];
-                    words.extend(commit.parents.iter().cloned());
-                    lines.push(words.join(" "));
-                }
-                Self::text(true, &format!("{}\n", lines.join("\n")))
-            }
-            [
-                "--no-replace-objects",
-                "rev-list",
-                "--parents",
-                "-n",
-                "1",
-                spec,
-            ] => {
-                let commit = spec.strip_suffix("^{commit}").unwrap();
-                match self.xchain.iter().find(|c| c.id == commit) {
-                    Some(c) => {
-                        let mut words = vec![c.id.clone()];
-                        words.extend(c.parents.iter().cloned());
-                        Self::text(true, &format!("{}\n", words.join(" ")))
-                    }
-                    None => Self::text(false, ""),
-                }
-            }
-            ["--no-replace-objects", "rev-parse", "--git-path", "objects"] => {
-                Self::text(true, &format!("{}/.git/objects\n", self.xclone()))
-            }
-            ["--no-replace-objects", "rev-parse", own, _] => {
-                let commit = own.strip_suffix("^{tree}").unwrap();
-                let c = self.xchain.iter().find(|c| c.id == commit).unwrap();
-                match c.parents.get(1).and_then(|p| self.xheads.get(p)) {
-                    Some(t) => Self::text(true, &format!("{}\n{t}\n", c.tree)),
-                    None => Self::text(false, ""),
-                }
-            }
-            ["--no-replace-objects", "merge-base", first, _second] => {
-                Self::text(true, &format!("{first}\n"))
-            }
-            ["rev-parse", own, _] => {
-                let commit = own.strip_suffix("^{tree}").unwrap();
-                let c = self.xchain.iter().find(|c| c.id == commit).unwrap();
-                match c.parents.get(1).and_then(|p| self.xheads.get(p)) {
-                    Some(t) => Self::text(true, &format!("{}\n{t}\n", c.tree)),
-                    None => Self::text(false, ""),
-                }
-            }
-            ["checkout", "--quiet", "--force", "--detach", k] => {
-                if self.xcheckout_fails {
-                    return Self::text(false, "");
-                }
-                self.xhead = Some((*k).to_owned());
-                Self::text(true, "")
-            }
-            _ => panic!("unexpected operations git call {a:?}"),
-        }
-    }
-    /// `install-etc.sh`: the next of `xruns`, run from the clone's tree, which must be at the commit
-    /// it is given.
+    /// `host/scripts/install-etc.sh`: the next of `xruns`, run from the clone's tree, which must be
+    /// at the commit it is given.
     fn launch_etc(&mut self, argv: &[String], files: [std::fs::File; 3]) -> std::io::Result<Child> {
         assert_eq!(argv[0], "bash");
         assert_eq!(argv.len(), 4, "{argv:?}");
         assert!(["check", "install"].contains(&argv[2].as_str()), "{argv:?}");
-        let own = argv[1] == self.p("state/r/host/scripts/install-etc.sh");
-        let head = if own { &self.rhead } else { &self.xhead };
         assert_eq!(
-            head.as_deref(),
+            argv[1],
+            self.p(&format!("state/{}/host/scripts/install-etc.sh", self.name))
+        );
+        assert_eq!(
+            self.rhead.as_deref(),
             Some(argv[3].as_str()),
-            "a program ran off E"
+            "a program ran off T"
         );
         let (exit, err) = self.xruns.remove(0);
         let [stdin, stdout, stderr] = files;
@@ -7743,15 +7514,6 @@ fn etc_rows(v: &Value) -> Vec<(String, Value, Value)> {
         .into_iter()
         .filter(|(n, _, _)| n.starts_with("etc"))
         .collect()
-}
-fn xrecord(
-    from: Option<&str>,
-    tip: Option<&str>,
-    result: &str,
-    code: Value,
-    detail: Value,
-) -> Value {
-    json!({"repository": "o/ops", "from": from, "tip": tip, "result": result, "code": code, "detail": detail})
 }
 
 // spec: specs/ap/deliver.md#R53
@@ -7774,17 +7536,13 @@ fn x_without_etc_the_record_and_the_calls_are_as_before() {
             sorted_with_ci_gate()
         };
         assert_eq!(members(&v), want_keys);
-        assert!(w.xcalls().is_empty());
         assert!(w.calls.iter().all(|(p, a, _)| {
-            !p.contains("install-etc.sh")
-                && !a
-                    .iter()
-                    .any(|x| x.contains("install-etc.sh") || x.contains("/state/ops"))
+            !p.contains("install-etc.sh") && !a.iter().any(|x| x.contains("install-etc.sh"))
         }));
         assert!(etc_rows(&v).is_empty());
     }
     // With `etc` the record has the one member more, on stdout and in `last.json`.
-    let mut w = W::ops();
+    let mut w = W::own();
     let (v, _) = w.run();
     let mut want = sorted_with_ci_gate();
     want.push("etc".into());
@@ -7794,20 +7552,23 @@ fn x_without_etc_the_record_and_the_calls_are_as_before() {
 }
 
 // spec: specs/ap/deliver.md#R53
+// spec: specs/ap/deliver.md#R71
 #[test]
 fn x_etc_is_checked() {
     let bad = [
-        json!("o/ops"),
-        json!({"repository": "o/ops"}),
+        json!("o/r"),
+        json!({"repository": "o/r"}),
         json!({"url": XURL}),
-        json!({"repository": "o/ops", "url": XURL, "x": 1}),
-        json!({"repository": "ops", "url": XURL}),
+        json!({"repository": "o/r", "url": XURL, "x": 1}),
+        json!({"repository": "r", "url": XURL}),
         json!({"repository": "o/o ps", "url": XURL}),
-        json!({"repository": "o/ops", "url": "-uhttps://x"}),
-        json!({"repository": "o/ops", "url": ""}),
-        json!({"repository": "o/ops", "url": 1}),
-        // The repository's own name under another owner (R53, R71).
+        json!({"repository": "o/r", "url": "-uhttps://x"}),
+        json!({"repository": "o/r", "url": ""}),
+        json!({"repository": "o/r", "url": 1}),
+        // Any repository other than the delivered repository itself is refused (R53, R71).
+        json!({"repository": "o/ops", "url": XURL}),
         json!({"repository": "x/r", "url": XURL}),
+        json!({"repository": "x/engine", "url": XURL}),
         json!({"repository": "o/migrate.pending", "url": XURL}),
         json!({"repository": "o/etc.tip", "url": XURL}),
         json!({"repository": "o/.", "url": XURL}),
@@ -7839,11 +7600,8 @@ fn x_etc_is_checked() {
             "{etc}"
         );
     }
-    // The engine's name is free for `etc` without `engine`; each form takes the member.
-    let w = W::ops();
-    let mut r = w.request();
-    r["etc"] = json!({"repository": "x/engine", "url": XURL});
-    assert_eq!(check_request(&r), (json!({"status": "ok"}), 0));
+    // Each form takes `etc` naming the delivered repository itself.
+    let w = W::own();
     for r in [w.request(), w.timer(), w.rollback()] {
         assert_eq!(check_request(&r), (json!({"status": "ok"}), 0), "{r}");
     }
@@ -7878,300 +7636,21 @@ fn x_the_step_runs_only_after_current_or_installed_and_never_in_a_rollback() {
         ("unrecorded", |w| w.close_fails = true),
     ];
     for (want, setup) in ends {
-        let mut w = W::ops();
+        let mut w = W::own();
         setup(&mut w);
         let (v, _) = w.run();
         assert_eq!(v["end"], want, "{v}");
         assert_eq!(v["etc"], Value::Null, "{want}");
-        assert!(w.xcalls().is_empty(), "{want}: {:?}", w.xcalls());
-        assert_eq!(w.xhead, Some(xc(0)));
+        assert!(etc_rows(&v).is_empty(), "{want}: {v}");
+        assert!(w.own_tip().is_none(), "{want}");
     }
     // A Lead's rollback that ends `installed` runs no step either.
-    let mut w = W::ops();
+    let mut w = W::own();
     installed_by_a(&mut w);
     let r = w.rollback();
     let (v, exit) = w.run_with(&r);
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
     assert_eq!(v["etc"], Value::Null);
-    assert!(w.xcalls().is_empty());
-}
-
-// spec: specs/ap/deliver.md#R54
-// spec: specs/ap/deliver.md#R55
-// spec: specs/ap/deliver.md#R56
-// spec: specs/ap/deliver.md#R57
-#[test]
-fn x_a_moved_tip_that_is_accepted_is_installed() {
-    let mut w = W::ops();
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(
-        v["etc"],
-        xrecord(
-            Some(&xc(0)),
-            Some(&xc(2)),
-            "installed",
-            Value::Null,
-            Value::Null
-        )
-    );
-    let tip = xc(2);
-    assert_eq!(
-        w.xcalls(),
-        [
-            "init".to_owned(),
-            "rev-parse --verify HEAD^{commit}".into(),
-            format!("config remote.origin.url {XURL}"),
-            format!("config remote.origin.fetch {MAIN}"),
-            format!("fetch --quiet --no-tags origin {MAIN}"),
-            "rev-parse --verify refs/remotes/origin/main^{commit}".into(),
-            format!("rev-list --first-parent --parents {}..{tip}", xc(0)),
-            format!(
-                "--no-replace-objects rev-list --parents -n 1 {}^{{commit}}",
-                xc(1)
-            ),
-            format!(
-                "--no-replace-objects rev-parse {}^{{tree}} {}^{{tree}}",
-                xc(1),
-                xh(1)
-            ),
-            "--no-replace-objects rev-parse --git-path objects".into(),
-            format!("--no-replace-objects merge-base {} {}", xc(0), xh(1)),
-            format!("--no-replace-objects rev-list --parents -n 1 {tip}^{{commit}}"),
-            format!(
-                "--no-replace-objects rev-parse {tip}^{{tree}} {}^{{tree}}",
-                xh(2)
-            ),
-            "--no-replace-objects rev-parse --git-path objects".into(),
-            format!("--no-replace-objects merge-base {} {}", xc(1), xh(2)),
-            format!("checkout --quiet --force --detach {tip}"),
-            format!("etc-check {tip}"),
-            format!("etc {tip}"),
-            format!("etc-check {tip}"),
-        ]
-    );
-    // The remote is the request's, the clone's `HEAD` the tip; the step comes after every step of the
-    // pair, and its rows follow the pair's; the record of the pair is unchanged.
-    assert_eq!(
-        git_config(&w.xclone(), "remote.origin.url").as_deref(),
-        Some(XURL)
-    );
-    assert_eq!(
-        git_config(&w.xclone(), "remote.origin.fetch").as_deref(),
-        Some(MAIN)
-    );
-    assert_eq!(w.xhead, Some(tip.clone()));
-    let names: Vec<String> = rows(&v).into_iter().map(|r| r.0).collect();
-    assert_eq!(
-        names,
-        [
-            "ap-backup",
-            "content-backup",
-            "content",
-            "ap",
-            "etc-check",
-            "etc",
-            "etc-check"
-        ]
-    );
-    let close = w.at("close_install").unwrap();
-    let first = w
-        .calls
-        .iter()
-        .position(|(_, a, _)| a.contains(&w.xclone()))
-        .unwrap();
-    assert!(close < first);
-    assert_eq!(
-        (v["outcome"].clone(), v["code"].clone()),
-        (json!("installed"), Value::Null)
-    );
-    assert_eq!(w.applies("start_install").len(), 1);
-    assert_eq!(w.applies("close_install").len(), 1);
-    assert_eq!(w.last(), Some(v));
-}
-
-// spec: specs/ap/deliver.md#R55
-// spec: specs/ap/deliver.md#R57
-#[test]
-fn x_a_new_clone_judges_the_tip_alone() {
-    let mut w = W::ops();
-    w.xhead = None;
-    // The merge before the tip has no accepting review: only the tip is judged.
-    w.reviews.retain(|r| r["head"] != xh(1));
-    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
-    assert_eq!(
-        v["etc"],
-        xrecord(None, Some(&xc(2)), "installed", Value::Null, Value::Null)
-    );
-    let tip = xc(2);
-    let judged: Vec<String> = w
-        .xcalls()
-        .into_iter()
-        .filter(|c| c.starts_with("rev-") || c.starts_with("--no-replace-objects "))
-        .collect();
-    assert_eq!(
-        judged,
-        [
-            "rev-parse --verify HEAD^{commit}".to_owned(),
-            "rev-parse --verify refs/remotes/origin/main^{commit}".into(),
-            format!("rev-list --parents -n 1 {tip}"),
-            format!("rev-list --first-parent --parents {}..{tip}", xc(1)),
-            format!("--no-replace-objects rev-list --parents -n 1 {tip}^{{commit}}"),
-            format!(
-                "--no-replace-objects rev-parse {tip}^{{tree}} {}^{{tree}}",
-                xh(2)
-            ),
-            "--no-replace-objects rev-parse --git-path objects".into(),
-            format!("--no-replace-objects merge-base {} {}", xc(1), xh(2)),
-        ]
-    );
-    // A tip that is no merge is refused without a program.
-    let mut w = W::ops();
-    w.xhead = None;
-    w.xchain.truncate(1);
-    let (v, _) = w.run();
-    let no = json!({"commit": xc(0), "why": "not_a_merge"});
-    assert_eq!(
-        v["etc"],
-        xrecord(None, Some(&xc(0)), "not_accepted", Value::Null, no)
-    );
-    assert!(etc_rows(&v).is_empty());
-}
-
-// spec: specs/ap/deliver.md#R55
-// spec: specs/ap/deliver.md#R56
-// spec: specs/ap/deliver.md#R57
-#[test]
-fn x_a_tip_equal_to_head_runs_one_check() {
-    let mut w = W::ops();
-    w.xhead = Some(xc(2));
-    w.xruns = vec![(0, String::new())];
-    let (v, _) = w.run();
-    assert_eq!(
-        v["etc"],
-        xrecord(Some(&xc(2)), Some(&xc(2)), "same", Value::Null, Value::Null)
-    );
-    assert_eq!(etc_rows(&v), [row("etc-check", 0, None)]);
-    let calls = w.xcalls();
-    assert!(
-        calls.iter().all(|c| !c.starts_with("rev-list")),
-        "{calls:?}"
-    );
-    assert!(calls.contains(&format!("checkout --quiet --force --detach {}", xc(2))));
-    // A new tip whose bytes the host already has is installed anyway: the installer's record follows.
-    let mut w = W::ops();
-    w.xruns = vec![(0, String::new()), (0, String::new()), (0, String::new())];
-    let (v, _) = w.run();
-    assert_eq!(v["etc"]["result"], "installed");
-    assert_eq!(
-        etc_rows(&v),
-        [
-            row("etc-check", 0, None),
-            row("etc", 0, None),
-            row("etc-check", 0, None)
-        ]
-    );
-    // The first call of a clone new to delivery when the installer's record names the tip already.
-    let mut w = W::ops();
-    w.xhead = None;
-    w.xruns = vec![
-        (0, String::new()),
-        (2, "not_forward a3f 88d\n".into()),
-        (0, String::new()),
-    ];
-    let (v, _) = w.run();
-    assert_eq!(
-        v["etc"],
-        xrecord(
-            None,
-            Some(&xc(2)),
-            "same",
-            json!("not_forward"),
-            Value::Null
-        )
-    );
-}
-
-// spec: specs/ap/deliver.md#R55
-// spec: specs/ap/deliver.md#R57
-#[test]
-fn x_a_tip_that_is_not_accepted_runs_no_program_and_keeps_head() {
-    let mut w = W::ops();
-    w.reviews.retain(|r| r["head"] != xh(2));
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    let no = json!({"commit": xc(2), "why": "no_accepting_review"});
-    assert_eq!(
-        v["etc"],
-        xrecord(Some(&xc(0)), Some(&xc(2)), "not_accepted", Value::Null, no)
-    );
-    assert!(etc_rows(&v).is_empty());
-    assert!(
-        w.xcalls()
-            .iter()
-            .all(|c| !c.starts_with("checkout") && !c.starts_with("etc"))
-    );
-    assert_eq!(w.xhead, Some(xc(0)));
-    // A `HEAD` that is not on the tip's first-parent chain.
-    let mut w = W::ops();
-    w.xhead = Some(other());
-    let (v, _) = w.run();
-    let no = json!({"commit": other(), "why": "not_on_chain"});
-    assert_eq!(
-        v["etc"],
-        xrecord(
-            Some(&other()),
-            Some(&xc(2)),
-            "not_accepted",
-            Value::Null,
-            no
-        )
-    );
-    assert_eq!(w.xhead, Some(other()));
-    // A store that cannot be read.
-    let mut w = W::ops();
-    w.xsearch_fails = true;
-    let (v, _) = w.run();
-    let want = xrecord(
-        Some(&xc(0)),
-        Some(&xc(2)),
-        "failed",
-        json!("store_unreadable"),
-        Value::Null,
-    );
-    assert_eq!(v["etc"], want);
-    assert!(etc_rows(&v).is_empty());
-    assert_eq!(w.xhead, Some(xc(0)));
-}
-
-// spec: specs/ap/deliver.md#R55
-#[test]
-fn x_a_fetch_or_checkout_that_fails_is_fetch_failed() {
-    let mut w = W::ops();
-    w.xfetch_fails = true;
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
-    assert_eq!(
-        v["etc"],
-        xrecord(Some(&xc(0)), None, "fetch_failed", Value::Null, Value::Null)
-    );
-    assert!(etc_rows(&v).is_empty());
-    assert_eq!(w.xhead, Some(xc(0)));
-    let mut w = W::ops();
-    w.xcheckout_fails = true;
-    let (v, _) = w.run();
-    assert_eq!(
-        v["etc"],
-        xrecord(
-            Some(&xc(0)),
-            Some(&xc(2)),
-            "fetch_failed",
-            Value::Null,
-            Value::Null
-        )
-    );
     assert!(etc_rows(&v).is_empty());
 }
 
@@ -8179,9 +7658,11 @@ fn x_a_fetch_or_checkout_that_fails_is_fetch_failed() {
 // spec: specs/ap/deliver.md#R57
 #[test]
 fn x_a_hand_edit_differs() {
+    let tip = c(2);
     // The tip has not moved: the installer refuses to overwrite the edit.
-    let mut w = W::ops();
-    w.xhead = Some(xc(2));
+    let mut w = W::own();
+    std::fs::create_dir_all(w.p("state")).unwrap();
+    std::fs::write(w.p("state/etc.tip"), format!("{tip}\n")).unwrap();
     w.xruns = vec![
         (1, String::new()),
         (
@@ -8194,13 +7675,8 @@ fn x_a_hand_edit_differs() {
     assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
     assert_eq!(
         v["etc"],
-        xrecord(
-            Some(&xc(2)),
-            Some(&xc(2)),
-            "differs",
-            json!("not_forward"),
-            Value::Null
-        )
+        json!({"repository": "o/r", "from": tip, "tip": tip, "result": "differs",
+            "code": "not_forward", "detail": null})
     );
     assert_eq!(
         etc_rows(&v),
@@ -8211,7 +7687,7 @@ fn x_a_hand_edit_differs() {
         ]
     );
     // The tip moved: `target_changed`; the record holds the code and nothing else of the output.
-    let mut w = W::ops();
+    let mut w = W::own();
     w.xruns = vec![
         (1, String::new()),
         (
@@ -8230,7 +7706,7 @@ fn x_a_hand_edit_differs() {
 // spec: specs/ap/deliver.md#R57
 #[test]
 fn x_the_last_check_decides_never_the_install() {
-    let mut w = W::ops();
+    let mut w = W::own();
     w.xruns = vec![
         (1, String::new()),
         (1, "verify_failed x\n".into()),
@@ -8240,12 +7716,12 @@ fn x_the_last_check_decides_never_the_install() {
     assert_eq!(v["etc"]["result"], "same");
     assert_eq!(v["etc"]["code"], "verify_failed");
     // A first check that refuses ends the programs; an unreadable last word is `etc_exit_<n>`.
-    let mut w = W::ops();
+    let mut w = W::own();
     w.xruns = vec![(2, "busy /var/lib/agent-platform/etc/lock\n".into())];
     let (v, _) = w.run();
     assert_eq!(v["etc"]["result"], "failed");
     assert_eq!(etc_rows(&v), [row("etc-check", 2, Some("busy"))]);
-    let mut w = W::ops();
+    let mut w = W::own();
     w.xruns = vec![
         (1, String::new()),
         (0, String::new()),
@@ -8255,19 +7731,32 @@ fn x_the_last_check_decides_never_the_install() {
     assert_eq!(v["etc"]["result"], "failed");
     assert_eq!(v["etc"]["code"], "etc_exit_3");
     // An install that exited 0 while the last check differs is `differs`.
-    let mut w = W::ops();
+    let mut w = W::own();
     w.xruns = vec![(1, String::new()), (0, String::new()), (1, String::new())];
     let (v, _) = w.run();
     assert_eq!(
         (v["etc"]["result"].clone(), v["etc"]["code"].clone()),
         (json!("differs"), Value::Null)
     );
+    // First call when the installer's record already names T: `same` with `not_forward`.
+    let mut w = W::own();
+    w.xruns = vec![
+        (0, String::new()),
+        (2, "not_forward a3f 88d\n".into()),
+        (0, String::new()),
+    ];
+    let (v, _) = w.run();
+    assert_eq!(
+        v["etc"],
+        json!({"repository": "o/r", "from": null, "tip": c(2), "result": "same",
+            "code": "not_forward", "detail": null})
+    );
 }
 
 // spec: specs/ap/deliver.md#R56
 #[test]
 fn x_each_program_inherits_the_lock_with_the_environment_unchanged() {
-    let mut w = W::ops();
+    let mut w = W::own();
     let (v, _) = w.run();
     assert_eq!(
         w.launched(),
@@ -8288,7 +7777,7 @@ fn x_each_program_inherits_the_lock_with_the_environment_unchanged() {
         .into_iter()
         .map(|(k, v)| (k, json!(v)))
         .collect();
-    let script = format!("{}/scripts/install-etc.sh", w.xclone());
+    let script = format!("{}/host/scripts/install-etc.sh", w.p("state/r"));
     let launches: Vec<&Value> = w
         .calls
         .iter()
@@ -8297,7 +7786,7 @@ fn x_each_program_inherits_the_lock_with_the_environment_unchanged() {
         .collect();
     assert_eq!(launches.len(), 3);
     for b in launches {
-        assert_eq!(b["cwd"], json!(w.xclone()));
+        assert_eq!(b["cwd"], json!(w.p("state/r")));
         assert_eq!(b["env"], json!(env));
     }
 }
@@ -8305,18 +7794,18 @@ fn x_each_program_inherits_the_lock_with_the_environment_unchanged() {
 // spec: specs/ap/deliver.md#R54
 #[test]
 fn x_the_step_runs_after_current_and_before_the_checkouts() {
-    let mut w = W::ops();
+    let mut w = W::own();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     let co = Co::new(w.co_path("a"));
     let mut r = w.with_checkouts(vec![co]);
-    r["etc"] = json!({"repository": "o/ops", "url": XURL});
+    r["etc"] = json!({"repository": "o/r", "url": XURL});
     let (v, exit) = w.run_with(&r);
     assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
     assert_eq!(v["etc"]["result"], "installed");
     let last_etc = w
         .calls
         .iter()
-        .rposition(|(p, a, _)| p == "bash" && a[0].ends_with("install-etc.sh"))
+        .rposition(|(p, a, _)| p == "bash" && a[0].ends_with("host/scripts/install-etc.sh"))
         .unwrap();
     let first_co = w
         .calls
@@ -11108,73 +10597,6 @@ fn r75_deliver_accepts_machine_merge_only_with_checked_merge_and_review() {
     let mut w = W::new();
     w.unreadable_accept = Some(c(1));
     not_accepted(&mut w, &c(1), "tree_differs");
-
-    // 9. Second call site (`etc` operations repository): machine merge checked via the same
-    // function, refused `no_checked_merge` without its merge object, installed with it.
-    let mut w = W::ops();
-    w.xchain = vec![
-        Commit {
-            id: c0.clone(),
-            parents: vec![],
-            tree: r75_git_ok(&repo, &["rev-parse", &format!("{c0}^{{tree}}")]),
-        },
-        Commit {
-            id: m1.clone(),
-            parents: vec![c0.clone(), h1.clone()],
-            tree: r75_git_ok(&repo, &["rev-parse", &format!("{m1}^{{tree}}")]),
-        },
-        Commit {
-            id: m2.clone(),
-            parents: vec![m1.clone(), h2.clone()],
-            tree: r75_git_ok(&repo, &["rev-parse", &format!("{m2}^{{tree}}")]),
-        },
-    ];
-    w.xheads.clear();
-    w.xheads.insert(
-        h1.clone(),
-        r75_git_ok(&repo, &["rev-parse", &format!("{h1}^{{tree}}")]),
-    );
-    w.xheads.insert(
-        h2.clone(),
-        r75_git_ok(&repo, &["rev-parse", &format!("{h2}^{{tree}}")]),
-    );
-    w.xhead = Some(c0.clone());
-    for (idx, hid) in [h1.as_str(), h2.as_str()].into_iter().enumerate() {
-        let key = format!("xrv-r75-{idx}");
-        let report = w.p(&format!("reports/{key}.md"));
-        let bytes = format!("Verdict: accept\n{hid}\n");
-        std::fs::write(&report, &bytes).unwrap();
-        w.reviews.push(json!({
-            "id": oid("review", &key),
-            "kind": "packet",
-            "head": hid,
-            "status": "closed",
-            "verdict": "accept",
-            "repository": "o/ops",
-            "report": report,
-            "report_sha256": sha(bytes.as_bytes()),
-            "closed_at": format!("2026-11-13T00:02:{idx:02}Z"),
-        }));
-    }
-    let xclone = w.xclone();
-    w.real_accept.insert(xclone, repo.clone());
-    (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
-
-    // Without checked merge object for ops repo -> etc not_accepted / no_checked_merge.
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
-    assert_eq!(v["etc"]["result"], "not_accepted", "{v}");
-    assert_eq!(
-        v["etc"]["detail"],
-        json!({"commit": m2, "why": "no_checked_merge"}),
-        "{v}"
-    );
-
-    // With checked merge object for ops repo -> etc installed.
-    w.merge_row("closed", "landed", &m2, "success", "o/ops");
-    let (v, exit) = w.run();
-    assert_eq!((end(&v), exit), (("current", ""), 0), "{v}");
-    assert_eq!(v["etc"]["result"], "installed", "{v}");
 }
 
 // spec: specs/ap/deliver.md#R35
@@ -12437,7 +11859,7 @@ fn r83_ci_gate_pending_and_cancelled_refuse_without_side_effects() {
         // E-3: cancelled -> deliver_ci_pending.
         json!({"total_count": 1, "check_runs": [{"id": 2, "name": "rust", "status": "completed", "conclusion": "cancelled", "app": {"id": 15368}}]}),
     ] {
-        let mut w = W::ops();
+        let mut w = W::own();
         w.pg_corpus_present = true;
         w.gh_ci = Some(GhCiMock::OkJson(payload.clone()));
         let mut r = w.request();
@@ -12454,7 +11876,7 @@ fn r83_ci_gate_pending_and_cancelled_refuse_without_side_effects() {
             "{payload}: {v}"
         );
         assert!(w.applies("start_install").is_empty(), "{payload}");
-        assert!(w.xcalls().is_empty(), "{payload}");
+        assert!(etc_rows(&v).is_empty(), "{payload}");
         assert!(w.at_checkouts().is_empty(), "{payload}");
         assert!(w.applies("mark_merge_installed").is_empty(), "{payload}");
         assert!(
@@ -12816,7 +12238,7 @@ fn r85_ci_override_engine_moves_attaches_only_to_target() {
 #[test]
 fn r85_rollback_skips_gh_and_all_post_deliver_spokes() {
     // E-6: rollback makes 0 gh calls and leaves etc/ont_pg_corpus/checkouts/merges/pc/pc_stage/cloud untouched.
-    let mut w = W::ops();
+    let mut w = W::own();
     let repo = "park-kyungchan/lifecycle-platform";
     w.name = "lifecycle-platform";
     w.pg_corpus_present = true;
@@ -12825,6 +12247,7 @@ fn r85_rollback_skips_gh_and_all_post_deliver_spokes() {
     w.gh_ci = Some(GhCiMock::Panic);
     let mut r = w.rollback();
     r["repository"] = json!(repo);
+    r["etc"] = json!({"repository": repo, "url": XURL});
     r["checkouts"] = json!([w.co_path("a")]);
     r["pc"] = json!({"host": "pc", "ssh": "apcheck@pc", "bin": "/usr/local/bin/ont"});
     r["pc_stage"] = json!({"host": "pc-stage", "ssh": "apstage@pc-s", "bin": "/usr/local/bin/ont"});
@@ -12832,7 +12255,7 @@ fn r85_rollback_skips_gh_and_all_post_deliver_spokes() {
     let (v, exit) = w.run_with(&r);
     assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
     assert!(w.gh_calls.is_empty());
-    assert!(w.xcalls().is_empty());
+    assert!(etc_rows(&v).is_empty());
     assert!(w.at_checkouts().is_empty());
     assert!(w.applies("mark_merge_installed").is_empty());
     assert!(w.calls.iter().all(|(p, a, _)| {
