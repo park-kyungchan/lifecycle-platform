@@ -6095,24 +6095,19 @@ fn r65_a_store_without_the_function_is_read_by_a_search_for_each_section() {
 // spec: specs/ap/status.md#R66
 #[test]
 fn r66_a_store_that_does_not_answer_says_what_may_still_be_done() {
-    // The real engine, for a store whose PostgreSQL socket does not exist.
-    let engine = std::env::var_os("ONT_BIN")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from);
-    let engine = engine.or_else(|| {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path)
-            .map(|d| d.join("ont"))
-            .find(|p| p.is_file())
-    });
-    let engine = engine.expect("the engine that built ap: ONT_BIN, or ont on PATH");
+    // What the engine prints and how it ends when its store cannot be reached; the real one, with a socket that
+    // does not exist, is asked by `the_real_engine_without_its_store_is_said_to_be_down` of tests/measure.rs.
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("ap-status-down-{}-{n}", std::process::id()));
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    std::os::unix::fs::symlink(engine, dir.join("bin/ont")).unwrap();
-    let marker = json!({"backend": "postgresql", "socket_dir": dir.join("no-socket"), "port": 5432,
-        "database": "d", "user": "u", "domains": [{"name": "work", "pg_schema": "work"}]});
-    std::fs::write(dir.join("backend.json"), marker.to_string()).unwrap();
+    let ont = dir.join("bin/ont");
+    std::fs::write(
+        &ont,
+        "#!/bin/sh\necho store_failure@/a/function.rs:250 >&2\nexit 1\n",
+    )
+    .unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&ont, mode).unwrap();
     let ap = |args: &[&str], input: &str| {
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ap"))
             .args(args)
