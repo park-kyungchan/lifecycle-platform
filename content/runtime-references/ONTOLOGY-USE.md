@@ -23,7 +23,7 @@ The views `requests_by_topic`, `criteria_of_intent`, `units_of_intent`, `units_l
 
 ## Writing
 
-The Lead writes with `ap request`, `ap intent`, `ap unit` and `ont action apply --client <cli>`; the last takes `action_type`, `request_id`, `agent`, `session`, `"role":"lead"` and `parameters`. `ont action list <name> <<< '{"domain":"work"}'` prints the form of one action.
+The Lead writes with `ap request`, `ap intent`, `ap unit` and `ont action apply --client <cli>`; the last takes `action_type`, `request_id`, `agent`, `session`, `"role":"lead"` and `parameters`. `ont action list <name>` prints the form of one action (no standard input body; omit `<name>` and pass `<<< '{"domain":"work"}'` to list one domain).
 
 - A reference to an object is its full id, `{"object_type","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key"}`. The arguments of a view and of `ap` take the key alone.
 - When you do not know whether a write arrived, send the same body with the same `request_id` again. After `request_id_reused` take a new one.

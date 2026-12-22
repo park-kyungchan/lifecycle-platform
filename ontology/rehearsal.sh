@@ -1690,13 +1690,16 @@ apply("upsert_automation_rule", "w55-ar-b-ok", {
 }, role="dispatch")
 assert fields_of(ar55_b)["depends_on_rule"] == ar55_a and fields_of(ar55_b)["mode"] == "paused", fields_of(ar55_b)
 
-# close_install duration_negative check (isolated store with installed_binaries pointing at ONT so CI needs no /usr/local/bin/ap).
+# close_install duration_negative check (isolated store with installed_binaries pointing at a small file of its own, so CI
+# needs no /usr/local/bin/ap and a debug engine, over the source's file bound, does not fail the index).
+INST_BIN = STORE.parent / "inst55-bin"
+INST_BIN.write_bytes(b"synthetic installed binary\n")
 INST_STORE = STORE.parent / "inst55_store"
 INST_STORE.mkdir()
 (INST_STORE / "roles.json").write_text((STORE / "roles.json").read_text(encoding="utf-8"), encoding="utf-8")
 (INST_STORE / "roles.json").chmod(0o644)
 inst_schema = json.loads(json.dumps(schema))
-inst_schema["sources"]["installed_binaries"]["paths"] = [str(Path(ONT).resolve())]
+inst_schema["sources"]["installed_binaries"]["paths"] = [str(INST_BIN.resolve())]
 INST_SCHEMA_FILE = STORE.parent / "inst55.schema.json"
 INST_SCHEMA_FILE.write_text(json.dumps(inst_schema, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -1709,7 +1712,7 @@ def inst_call(args, body=None, now=None):
 
 assert inst_call(["schema", "install", str(INST_SCHEMA_FILE)])[0] == 0
 assert inst_call(["index", "--source", "installed_binaries"])[0] == 0
-art_key = str(Path(ONT).resolve())
+art_key = str(INST_BIN.resolve())
 rc, s_res = inst_call(["action", "apply", "--client", "rehearsal"], now=tick(), body={
     "action_type": "start_install", "request_id": "w55-inst-s", "agent": "rehearsal",
     "session": "rehearsal-deliver", "role": "deliver",
