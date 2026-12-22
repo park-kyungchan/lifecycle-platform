@@ -1,11 +1,11 @@
 [Unit]
-Description=ap-dashboard-feed every 120s (delta-hash dedup + 300s heartbeat + 900/day budget)
+Description=ap-dashboard-feed every five minutes, two minutes after ap watch (offset :03/5:30 UTC)
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/kcpalantir-feed.sql
 
 [Timer]
-OnBootSec=20s
-OnUnitActiveSec=120s
+OnCalendar=*-*-* *:03/5:30 UTC
 RandomizedDelaySec=5s
+FixedRandomDelay=yes
 AccuracySec=1s
 Persistent=false
 

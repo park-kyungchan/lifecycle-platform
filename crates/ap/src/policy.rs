@@ -964,6 +964,25 @@ pub struct Refusal {
     pub failure: Failure,
 }
 
+/// The reader `routing` of the check: the member's form (R21), then every author it admits has a verifier of
+/// another family (`specs/ap/routing.md` R17).
+fn reviewable(value: &Value) -> Result<(), Failure> {
+    let Some(r) = routing::routing(value)? else {
+        return Ok(());
+    };
+    let allowed = value["models"]["allowed"].as_array();
+    let never = value["models"]["never"].as_array();
+    let admit = |model: &str| {
+        let mut patterns = never.into_iter().flatten().filter_map(Value::as_str);
+        allowed.is_some_and(|a| a.iter().any(|m| m == model))
+            && !patterns.any(|pattern| run::glob(pattern, model))
+    };
+    match routing::unreviewable(&r, admit) {
+        None => Ok(()),
+        Some(text) => Err(invalid(text)),
+    }
+}
+
 /// The check (R12): the file at `file`, else the host's path, through every reader, stopping at
 /// the first refusal. `s` is used for the path and the one read.
 pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
@@ -1019,7 +1038,7 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
     at("check", crate::check::hosts(&value).map(drop))?;
     at("writer", page_write::writer(&value).map(drop))?;
     at("client", crate::client::config(&value).map(drop))?;
-    at("routing", routing::routing(&value).map(drop))?;
+    at("routing", reviewable(&value))?;
     at(
         "quota_routing",
         crate::status::quota::config(&value).map(drop),
