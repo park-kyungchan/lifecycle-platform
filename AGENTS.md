@@ -4,7 +4,7 @@ Start at `map.json` (components, entries, specs, tests) and `README.md`. This re
 
 ## The check
 
-Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it routes `./check` (or any Cargo command after `--`) to the PC check host through a bounded FIFO slot queue (default `max_slots=3`, `cargo_jobs=6`) when configured and admitted, else queues on `/var/lib/agent-platform/build.lock` on this host (never run bare `./check` when `ap check` is available, and never wrap `ap check` or `./check` in `flock`):
+Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it routes `./check` (or any Cargo command after `--`) to the PC check host through a bounded FIFO slot queue (default `max_slots=3`, `cargo_jobs=6`) when configured and admitted, waits for a busy PC within a bound, then uses the cloud host, and runs on this host last, on `/var/lib/agent-platform/build.lock` and giving way to a delivery (`--here`: at once; never run bare `./check` when `ap check` is available, and never wrap `ap check` or `./check` in `flock`):
 
 - `ap check <worktree> --timeout 2700`: full suite (`check: ok`); CI `rust` requires `python`, `lint`, `test`, `engine`.
 - `ap check <worktree> -- ./check content`: Python and shell steps, no Rust build (`check: ok (content)`); enough for `content/` or doc edits.
@@ -22,7 +22,7 @@ Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver
 
 | Contract | Source & check | Relied on by |
 | --- | --- | --- |
-| `ontology/work.schema.json` | `ontology/README.md` (`nonempty_text` vs `<parameter>_empty`), `ont schema check`, `ont schema plan`, `ontology/rehearsal.sh`, `specs/ap/roles.md` R2 grants | `ap`, store readers |
+| `ontology/work.schema.json` | `ontology/README.md` (`nonempty_text` vs `<parameter>_empty`), `ont schema check`, `ontology/rehearsal.sh`, `ontology/try` (its table in the pull request, `specs/ap/ci.md` R16), `specs/ap/roles.md` R2 grants | `ap`, store readers |
 | `engine/` Git tree id | `specs/ap/deliver.md` R66; `engine/` changes need passing `ontology/rehearsal.sh` and PR answer shapes | `ap`, `ontology/rehearsal.sh` |
 | `content/` + `content/SHA256SUMS` | Sorted SHA-256 of every owned file under `content/`; `ci/check-content.py` | Every CLI loading `/root/.agents/` |
 | `github/` rulesets & settings | `github/repositories.json`, `ruleset-main-checks.json`, `ruleset-main-pull-request.json`, `ruleset-tags.json`; `github/apply` | Named repos, `./check` |
@@ -41,7 +41,7 @@ Update `map.json` in the same PR when adding, removing, renaming, or shortening 
 
 ## The engine (`engine/`)
 
-Generic Ontology engine (`engine/README.md`, `engine-*` in `map.json`), built from `engine/` of the same commit (`engine/rust-toolchain.toml`, `engine/scripts/install-ont.sh`). The live `work` and `corpus` data are in PostgreSQL 17; `ont-sql` is the SQLite store core used by directory stores, tests and the rehearsal (`ont scenario` runs only there, not on the PostgreSQL store). Used by CLIs (`ont`, `ont mcp`), `ap`, and domain crates (`ont`, `ont-core`, `ont-sql`, `ont-gen`). Contracts (`engine/specs/ont/`): schema language, JSON/MCP shapes, store format (`store-sql.md`), crate APIs. No daemon, scheduler, second action log, or domain parser (`ont serve` is the tailnet listener exception).
+Generic Ontology engine (`engine/README.md`, `engine-*` in `map.json`), built from `engine/` of the same commit (`engine/rust-toolchain.toml`, `engine/scripts/install-ont.sh`). The live `work` and `corpus` data are in PostgreSQL 17; `ont-sql` is the SQLite store core used by directory stores, tests and the rehearsal (`ont scenario` runs only there; `ontology/try <candidate schema file>` tries a schema change on a PostgreSQL copy of the live data). Used by CLIs (`ont`, `ont mcp`), `ap`, and domain crates (`ont`, `ont-core`, `ont-sql`, `ont-gen`). Contracts (`engine/specs/ont/`): schema language, JSON/MCP shapes, store format (`store-sql.md`), crate APIs. No daemon, scheduler, second action log, or domain parser (`ont serve` is the tailnet listener exception).
 
 ## Why Rust
 

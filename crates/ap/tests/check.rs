@@ -589,6 +589,14 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     let tree = w.tree();
     let tree = tree.to_str().unwrap();
     let where_ = ["--", "sh", "-c", "echo \"in $PWD\""];
+    // No wait for a PC short of memory (R4): the unit tests of `check.rs` hold the wait.
+    let policy = |more: &str| {
+        w.policy(&format!(
+            r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 0.75, "slot_wait_seconds": 0{more}}}}}}}"#,
+            w.s("pc/work")
+        ));
+    };
+    policy("");
     let run = |reason: &str, place: &str| {
         let out = w.ap(&[&[d.as_str()][..], &where_].concat());
         assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -686,10 +694,7 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     );
     fs::rename(w.p("pc/powershell.off"), w.p("pc/powershell.exe")).unwrap();
     // The policy's bound is the one taken.
-    w.policy(&format!(
-        r#"{{"hosts": {{"pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 0.75, "min_available_mb": 4096}}}}}}"#,
-        w.s("pc/work")
-    ));
+    policy(r#", "min_available_mb": 4096"#);
     assert_eq!(
         run("check: on this host (pc_memory_low)", &d),
         ("local".into(), "pc_memory_low".into())
@@ -773,6 +778,103 @@ fn r5_here_a_command_other_than_check_takes_the_build_lock() {
         lines(&out.stdout),
         [format!("check ran in {d}"), "lock free".into()]
     );
+}
+
+// spec: specs/ap/check.md#R1
+// spec: specs/ap/check.md#R5
+#[test]
+fn r1_the_option_here_runs_the_command_here_at_once_at_the_lowest_priority() {
+    let w = World::new();
+    let d = w.dir();
+    let out = w.ap(&[&d, "--here", "--", "nice"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stderr), ["check: on this host (here_asked)"]);
+    assert_eq!(lines(&out.stdout), ["19"]);
+    assert!(!w.p("pc/calls").exists(), "the PC was asked");
+    let r = w.records().pop().unwrap();
+    assert_eq!(
+        (r["host"].as_str(), r["reason"].as_str()),
+        (Some("local"), Some("here_asked"))
+    );
+    // A stage asks its door: the option is no way round it.
+    let mut c = w.command(&[&d, "--here", "--", "true"]);
+    let e = error(&c.env("AP_DOOR", w.p("no-door")).output().unwrap());
+    assert_eq!(
+        (e["code"].as_str(), e["field"].as_str()),
+        (Some("invalid_input"), Some("here"))
+    );
+}
+
+// spec: specs/ap/check.md#R5
+/// A command here is stopped when a delivery says that it wants the build lock, the lock is free while
+/// the delivery wants it, and the command starts again after it: a command `ap check` wraps in the
+/// lock, and a `./check` that takes the lock itself and writes its wait.
+#[test]
+fn r5_a_command_here_gives_the_build_lock_to_a_delivery_and_starts_again_after_it() {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    let free = |lock: &Path| {
+        let mut c = Command::new("flock");
+        c.arg("-n").arg(lock).arg("true");
+        c.status().unwrap().success()
+    };
+    let until = |what: &str, holds: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !holds() {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // The first run stays until it is stopped, the second ends.
+    let body = r#"echo run >> "$RUNS"; [ "$(wc -l < "$RUNS")" -gt 1 ] || sleep 120; echo done"#;
+    let check = r#"#!/bin/sh
+if [ -z "${CHECK_LOCKED:-}" ]; then export CHECK_LOCKED=1; exec flock "$HOST_CARGO_LOCK" "$0"; fi
+echo 0.001 > "$AP_CHECK_LOCK_WAIT_FILE"
+"#;
+    for own_lock in [false, true] {
+        let w = World::new();
+        let d = w.dir();
+        let (lock, runs) = (w.p("build.lock"), w.p("runs"));
+        write(&lock, "", 0o644);
+        write(&w.repo.join("check"), &format!("{check}{body}\n"), 0o755);
+        let mut args = vec![d.as_str(), "--here"];
+        if !own_lock {
+            args.extend(["--", "sh", "-c", body]);
+        }
+        let child = w
+            .command(&args)
+            .env("RUNS", &runs)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let count = || lines(&fs::read(&runs).unwrap_or_default()).len();
+        until("the first run", &|| count() == 1);
+        assert!(!free(&lock), "the command holds no lock");
+        // A delivery says that it wants the lock (`specs/ap/deliver.md` R26).
+        let delivery = fs::OpenOptions::new().write(true).open(&lock).unwrap();
+        fcntl_lock(&delivery, FlockOperation::NonBlockingLockExclusive).unwrap();
+        until("the lock given up", &|| free(&lock));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            free(&lock) && count() == 1,
+            "it runs while a delivery waits"
+        );
+        // Asked not to wait, a call ends at once while the delivery wants the lock.
+        let out = w.ap(&[&d, "--here", "--no-wait", "--", "true"]);
+        assert_eq!(out.status.code(), Some(75), "{out:?}");
+        drop(delivery);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(count(), 2);
+        assert_eq!(lines(&out.stdout), ["done"]);
+        assert_eq!(
+            lines(&out.stderr),
+            [
+                "check: on this host (here_asked)",
+                "check: stopped: a delivery wants this host's build lock; the command starts again after it"
+            ]
+        );
+    }
 }
 
 // spec: specs/ap/check.md#R5
@@ -2906,9 +3008,13 @@ impl World {
     /// probe's readings kept in the record with the load `load`.
     fn ran_here_for_the_engine(&self, what: &str, out: &Output, load: f64) {
         assert_eq!(out.status.code(), Some(0), "{what}: {out:?}");
+        // Delivery pushes to a checks account alone, so this PC's engine cannot be renewed: no wait.
         assert_eq!(
             lines(&out.stderr),
-            ["check: on this host (pc_engine_differs)"],
+            [
+                "check: pc engine sync refused (not_a_checks_account)",
+                "check: on this host (pc_engine_differs)"
+            ],
             "{what}"
         );
         assert_eq!(lines(&out.stdout), [format!("in {}", self.dir())], "{what}");
@@ -3006,6 +3112,74 @@ fn r19_a_clean_engine_this_host_has_and_the_pc_lacks_keeps_the_call_here() {
     );
 }
 
+// spec: specs/ap/check.md#R19
+// spec: specs/ap/check.md#R44
+#[test]
+fn r19_a_call_waits_for_a_pc_whose_engine_a_running_delivery_renews() {
+    let w = World::new();
+    let d = w.dir();
+    write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
+    w.commit("engine");
+    let id = sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
+    let other = "fedcba9876543210fedcba9876543210fedcba98";
+    w.host_ont(&format!("bin/ont-{id}"), &w.root, &id, 0o755);
+    write(
+        &w.p("pc/bin/ont"),
+        &FAKE_ONT.replace("@PC@", &w.s("pc")),
+        0o755,
+    );
+    let version = w.p("pc/ont-version");
+    write(&version, &format!("ont 0.1.0 {other}\n"), 0o644);
+    let policy = |wait: u64| {
+        w.policy(&format!(
+            r#"{{"hosts": {{"pc": {{"ssh": "apcheck@fake-pc", "work": "{}", "busy_load": 0.75, "slot_wait_seconds": {wait}}}}}}}"#,
+            w.s("pc/work")
+        ));
+    };
+    // A delivery runs: it holds the deliver lock and has not reached the PC yet.
+    let delivery = fs::File::create(w.p("ap-deliver.lock")).unwrap();
+    rustix::fs::flock(&delivery, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let args = [&[d.as_str()][..], &WHERE].concat();
+    // The wait is bounded: a PC that stays at the old engine leaves the call to this host.
+    policy(1);
+    let out = w.ap(&args);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        lines(&out.stderr),
+        [
+            "check: waiting up to 1s for the pc (pc_engine_differs)",
+            "check: on this host (pc_engine_differs)"
+        ]
+    );
+    assert_eq!(w.records().pop().unwrap()["reason"], "pc_engine_differs");
+    // The engine arrives while the call waits: the PC runs it, and this host runs nothing.
+    policy(60);
+    fs::remove_file(w.p("pc/ont-calls")).unwrap();
+    let (asked, renewed) = (w.p("pc/ont-calls"), format!("ont 0.1.0 {id}\n"));
+    let push = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !asked.exists() && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        write(&version, &renewed, 0o644);
+    });
+    let out = w.ap(&args);
+    push.join().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        lines(&out.stderr),
+        [
+            "check: waiting up to 60s for the pc (pc_engine_differs)",
+            "check: on pc (4 CPUs, load 0.10, 8192 MB available)"
+        ]
+    );
+    assert_eq!(lines(&out.stdout), [format!("in {}", w.tree().display())]);
+    let r = w.records().pop().unwrap();
+    assert_eq!((&r["host"], &r["reason"]), (&"pc".into(), &Value::Null));
+    drop(delivery);
+}
+
 // spec: specs/ap/check.md#R4
 // spec: specs/ap/check.md#R19
 #[test]
@@ -3091,7 +3265,6 @@ fn r36_a_cargo_command_runs_with_the_engine_of_its_tree() {
     for on_pc in [true, false] {
         let w = World::new();
         let d = w.dir();
-        let id_of = |w: &World| sh(&w.repo, "git rev-parse HEAD:engine").trim().to_owned();
         write(&w.repo.join("engine/Cargo.toml"), "[workspace]\n", 0o644);
         write(
             &w.repo.join("ci/engine.sh"),
@@ -3099,7 +3272,6 @@ fn r36_a_cargo_command_runs_with_the_engine_of_its_tree() {
             0o755,
         );
         w.commit("engine");
-        let id = id_of(&w);
         let other = "fedcba9876543210fedcba9876543210fedcba98";
         write(
             &w.p("pc/bin/ont"),
@@ -3111,24 +3283,21 @@ fn r36_a_cargo_command_runs_with_the_engine_of_its_tree() {
             &format!("ont 0.1.0 {other}\n"),
             0o644,
         );
-        if !on_pc {
-            // An engine this host has that the PC lacks: the call runs here as pc_engine_differs.
-            w.host_ont(&format!("bin/ont-{id}"), &w.root, &id, 0o755);
-        }
         let cargo = PIN_CARGO.replace("@W@", &w.s(""));
         write(&w.p("bin/cargo"), &cargo, 0o755);
         write(&w.p("pc/bin/cargo"), &cargo, 0o755);
         let place = if on_pc {
             "check: on pc (4 CPUs, load 0.10, 8192 MB available)"
         } else {
-            "check: on this host (pc_engine_differs)"
+            "check: on this host (here_asked)"
         };
         let top = if on_pc { w.tree() } else { w.repo.clone() };
         let top = top.to_str().unwrap().to_owned();
         let run = |what: &str, words: &[&str], caller_bin: Option<&str>| {
             let _ = fs::remove_file(w.p("engine-runs"));
             let _ = fs::remove_file(w.p("cargo-ran"));
-            let args = [&[d.as_str(), "--"][..], words].concat();
+            let placed: &[&str] = if on_pc { &["--"] } else { &["--here", "--"] };
+            let args = [&[d.as_str()][..], placed, words].concat();
             let mut c = w.command(&args);
             c.env_remove("ONT_BIN");
             if let Some(v) = caller_bin {
@@ -3620,6 +3789,8 @@ fn r27_an_owed_closing_of_another_form_is_no_door() {
 }
 
 // spec: specs/ap/check.md#R4
+// spec: specs/ap/check.md#R44
+// spec: specs/ap/check.md#R9
 // spec: specs/ap/check.md#R11
 // spec: specs/ap/check.md#R15
 // spec: specs/ap/check.md#R16
@@ -3856,6 +4027,47 @@ exit 2
             .lines()
             .all(|l| l == "get" || l == "fn")
     );
+
+    // 6. The PC answers and every slot of it is taken: the call waits its bounded time there, then the
+    // cloud host takes it, with the PC's reason in its row (R9).
+    fs::remove_file(w.p("cloud/pool.json")).unwrap();
+    fs::remove_file(w.p("pc/down")).unwrap();
+    let policy = fs::read_to_string(w.p("policy.json")).unwrap();
+    w.policy(&policy.replacen(
+        "\"busy_load\": 1.0}",
+        "\"busy_load\": 1.0, \"max_slots\": 1, \"slot_wait_seconds\": 1}",
+        1,
+    ));
+    fs::create_dir_all(w.p("pc/work/locks")).unwrap();
+    let slot = fs::File::create(w.p("pc/work/locks/slot.0")).unwrap();
+    rustix::fs::flock(&slot, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo overflow"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(lines(&out.stdout), ["overflow"]);
+    let err = lines(&out.stderr);
+    let said = |text: &str| err.iter().any(|l| l.starts_with(text));
+    assert!(
+        said("check: pc: waiting up to 1s for a free slot")
+            && said("check: on cloud (")
+            && !said("check: on this host"),
+        "{err:?}"
+    );
+    let rec = w.records().last().unwrap().clone();
+    assert_eq!(rec["host"], "cloud", "{rec}");
+    assert_eq!(rec["reason"], "pc_queue_timeout", "{rec}");
+    // The cloud host does not take it either: this host runs it, and the row keeps the PC's reason.
+    fs::remove_file(w.p("cloud/running")).unwrap();
+    write(&w.p("cloud/start-fails"), "", 0o644);
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo last-resort"]);
+    let err = lines(&out.stderr);
+    assert!(
+        err.iter()
+            .any(|l| l == "check: cloud not used (cloud_start_failed)"),
+        "{err:?}"
+    );
+    let rec = w.records().last().unwrap().clone();
+    assert_eq!(rec["host"], "local", "{rec}");
+    assert_eq!(rec["reason"], "pc_queue_timeout", "{rec}");
 }
 
 // spec: specs/ap/check.md#R4

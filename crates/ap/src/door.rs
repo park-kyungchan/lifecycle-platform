@@ -984,7 +984,7 @@ fn env_name(k: &str) -> bool {
         && !k.starts_with(|c: char| c.is_ascii_digit())
         && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
-/// `ap check <dir> [--timeout <n>] [--reason <text>]` with no `--` command.
+/// `ap check <dir>` with any of its options and no `--` command.
 fn ap_check_whole(args: &[String]) -> bool {
     let [verb, dir, rest @ ..] = args else {
         return false;
@@ -993,13 +993,13 @@ fn ap_check_whole(args: &[String]) -> bool {
         return false;
     }
     let mut rest = rest;
-    while let [flag, _, more @ ..] = rest {
-        if flag != "--timeout" && flag != "--reason" {
-            break;
-        }
-        rest = more;
+    loop {
+        rest = match rest {
+            [flag, more @ ..] if flag == "--here" || flag == "--no-wait" => more,
+            [flag, _, more @ ..] if flag == "--timeout" || flag == "--reason" => more,
+            _ => return rest.is_empty(),
+        };
     }
-    rest.is_empty()
 }
 /// `cargo [+toolchain] [global flags] test ...` that runs a whole workspace or crate (R15).
 fn cargo_test_whole(args: &[String]) -> bool {
@@ -1167,6 +1167,7 @@ fn check_of(
         command,
         reason,
         no_wait: false,
+        here: false,
     };
     Ok(What::Check(call, head))
 }

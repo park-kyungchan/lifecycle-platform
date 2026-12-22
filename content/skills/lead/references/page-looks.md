@@ -12,7 +12,7 @@ Escalate to the design owner only on concrete blockers: a `decision needed` bloc
 
 ## 3. Before ready
 
-Check that every `High`-risk acceptance probe and schema dry-run (`ont schema plan`; `ont scenario` only on a directory store, not on PostgreSQL) runs cleanly on a disposable target or is noted for the implementer before `ap unit ready <key>`.
+Check that every `High`-risk acceptance probe and schema dry-run (`ontology/try <candidate schema file>`, which tries it on a copy of the live data) runs cleanly on a disposable target or is noted for the implementer before `ap unit ready <key>`.
 
 ## 4. A bottleneck mid-course
 

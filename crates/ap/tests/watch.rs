@@ -5607,6 +5607,53 @@ fn pc_key() -> String {
     k("host", "pc down")
 }
 
+// spec: specs/ap/watch.md#R58
+// spec: specs/ap/watch.md#R7
+#[test]
+fn r58_more_than_two_fallbacks_to_this_host_in_24_hours_open_one_finding() {
+    let key = k("host", "check fallback");
+    let day = 86_400;
+    let mut f = F::quiet();
+    pc_policy(&mut f);
+    f.at(20);
+    let now = f.now();
+    let local = |ago: u64, reason: &str| checks_line(now - ago, "local", json!(reason));
+    // Two in 24 hours, an older one, and calls that are no fallback: a hold, a declared skip, a call
+    // that asked for this host, a host without a PC, and calls a worker ran.
+    let mut lines = vec![
+        local(day + 60, "pc_engine_differs"),
+        local(7_200, "pc_engine_differs"),
+        local(6_000, "pc_held"),
+        local(5_900, "skip_rows_owed"),
+        local(5_800, "here_asked"),
+        local(5_700, "no_pc_in_policy"),
+        local(3_600, "cloud_busy"),
+        checks_line(now - 60, "cloud", json!("pc_queue_timeout")),
+        checks_line(now - 30, "pc", Value::Null),
+    ];
+    put(&mut f, CHECKS_LOG, &lines);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+    lines.insert(7, local(1_800, "pc_engine_differs"));
+    put(&mut f, CHECKS_LOG, &lines);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([key]), "{v}");
+    let o = f.finding(&key);
+    assert_eq!(o["severity"], "act", "{o}");
+    assert_eq!(
+        o["evidence"],
+        format!(
+            "3 in 24 hours: cloud_busy 1, pc_engine_differs 2; the newest at {}",
+            utc(now - 1_800)
+        )
+    );
+    // It closes when the day holds two again.
+    lines.remove(1);
+    put(&mut f, CHECKS_LOG, &lines);
+    let v = f.pass_close2();
+    assert_eq!(v["closed"], json!([key]), "{v}");
+}
+
 // spec: specs/ap/watch.md#R30
 #[test]
 fn r30_an_unreachable_check_opens_pc_down_and_a_newer_one_on_the_pc_closes_it() {
@@ -7092,7 +7139,8 @@ fn r30_r33_stopped_cloud_is_never_pc_down_or_drift_and_drift_runs_only_when_it_a
     let v = f.pass();
     assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
     assert_eq!(drift_state(&v), "ok", "{v}");
-    assert_eq!(opened(&v), Vec::<String>::new(), "{v}");
+    // The calls that fell back to this host are the finding of R58, and no other.
+    assert_eq!(opened(&v), [k("host", "check fallback")], "{v}");
     assert!(
         !f.programs().iter().any(|(p, _)| p == "gcloud"),
         "watch must never invoke gcloud"

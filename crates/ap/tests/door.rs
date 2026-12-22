@@ -296,7 +296,7 @@ impl Fake {
         let mut p = json!({"models": {"allowed": ["sonnet"], "never": []},
             "accounts": {"claude": [self.s("a1")]}});
         if pc {
-            p["hosts"] = json!({"pc": {"ssh": "tester@fake-pc", "work": self.s("pc/work"), "busy_load": 0.75}});
+            p["hosts"] = json!({"pc": {"ssh": "tester@fake-pc", "work": self.s("pc/work"), "busy_load": 0.75, "slot_wait_seconds": 0}});
         }
         write(&self.t.join("policy.json"), &p.to_string(), 0o644);
     }
@@ -1104,7 +1104,7 @@ fn door_refuses_a_whole_suite_of_every_stage_role() {
     if on_pc() {
         return;
     }
-    let whole: [&[&str]; 33] = [
+    let whole: [&[&str]; 34] = [
         &["./check"],
         &["./check", "all"],
         &["./check", "all", "more"],
@@ -1128,6 +1128,7 @@ fn door_refuses_a_whole_suite_of_every_stage_role() {
         &["sh", "-c", "FOO=1 ./check test"],
         &["bash", "-c", "sh -c 'cargo test'"],
         &["ap", "check", "/x"],
+        &["ap", "check", "/x", "--here"],
         &["cargo", "test", "-p", "ap", "--", "--nocapture"],
         &["bash", "-c", "./check 2>&1 | tail -50"],
         &["bash", "-c", "./check > /tmp/log"],

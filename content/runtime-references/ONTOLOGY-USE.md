@@ -30,8 +30,9 @@ Start with the question you have.
 | Is a merge waiting? | `ap merge status --text` |
 | What properties and actions does a type have? | `ont describe <<< '{"object_type":"unit"}'` |
 | What would a schema file change? | `ont --sql-store /var/lib/ontology-platform/ont/v2 schema plan <schema file>` |
+| What would it do to the live data? | `ontology/try <schema file>` in a worktree of `lifecycle-platform` |
 
-`ont scenario` does not run on the PostgreSQL store (it answers `store_failure`), so do not rely on it to rehearse a change to live data.
+`ontology/try` restores the newest dump into a scratch database, installs the schema file there and prints one table of the installed schema against the candidate: the plan, every SQL function and view, and recent submissions validated again. It takes two to five minutes, prints no stored value and never opens the live store. When its last line says `incomplete`, run it again with a higher `--limit`. A pull request that changes `ontology/work.schema.json` must carry that table, complete and without an error. `ont scenario` runs only on a directory store and answers `store_failure` here.
 
 The views and functions the schema installs are these:
 
