@@ -2114,3 +2114,223 @@ fn search_and_around_support_dollar_key_filters() {
     );
     assert_eq!(keys(&around_ans), ["p-target"]);
 }
+
+#[test]
+fn get_head_after_history_prune() {
+    // spec: specs/ont/read-sql.md#R7
+    // spec: specs/ont/read-sql.md#R8
+    // spec: specs/ont/store-sql.md#R10
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "ont-get-head-{}-{nonce}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(root.clone());
+    std::fs::create_dir(&root).unwrap();
+    let work_bytes = std::fs::read(fixture("action-work.json")).unwrap();
+    let ns = ont_core::Namespace {
+        instance: "vps://palantirkc".into(),
+        account: "root".into(),
+    };
+    let task_id = json!({
+        "object_type": "task",
+        "namespace": {"instance": "vps://palantirkc", "account": "root"},
+        "native_key": "task1"
+    });
+    {
+        let mut store = ont_sql::Store::open(&root).unwrap();
+        store
+            .install_schema(
+                &work_bytes,
+                &ont_sql::Install {
+                    installed_at: 1,
+                    ..ont_sql::Install::default()
+                },
+            )
+            .unwrap();
+        store
+            .write("work", |w| {
+                w.append(&ont_sql::Edit {
+                    object_type: "task".into(),
+                    key: "task1".into(),
+                    scope: Scope::domain(ns.clone(), "work", BTreeMap::new()).unwrap(),
+                    observation: Observation {
+                        revision: "r1".into(),
+                        source_revision: "s1".into(),
+                        observed_at: 10,
+                        fresh_until: 2000,
+                        change: Change::Initial,
+                        supersedes: None,
+                        coverage: Coverage::Complete,
+                        fields: fields(&[
+                            ("directory", val(json!("/tmp/task1"))),
+                            ("state_sha256", val(json!("abc"))),
+                            ("checkpoint_line", val(json!("line"))),
+                        ]),
+                        lineage: Lineage {
+                            artifact_sha256: "a".repeat(64),
+                            pointer: "/0".into(),
+                        },
+                    },
+                    ingested_at: 10,
+                })
+                .map(|_| ())
+            })
+            .unwrap();
+    }
+    let run_ont = |args: &[&str], body: &Value| -> ont::Outcome {
+        let mut argv: Vec<String> = vec![
+            "--sql-store".into(),
+            root.display().to_string(),
+            "--now".into(),
+            NOW.to_string(),
+        ];
+        argv.extend(args.iter().map(|s| s.to_string()));
+        ont::run(&argv, body.to_string().as_bytes(), 0, 0)
+    };
+    let apply = |action_type: &str, params: Value| -> Value {
+        let out = run_ont(
+            &["action", "apply"],
+            &json!({
+                "action_type": action_type,
+                "parameters": params,
+            }),
+        );
+        assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+        serde_json::from_str(&out.stdout).unwrap()
+    };
+    let get = |req: Value| -> ont::Outcome { run_ont(&["get"], &req) };
+    let head_fields = |object_type: &str, key: &str| -> Value {
+        let db = ont_sql::rusqlite::Connection::open(root.join("work.sqlite")).unwrap();
+        let raw: String = db
+            .query_row(
+                "SELECT fields FROM heads WHERE type=?1 AND key=?2",
+                ont_sql::rusqlite::params![object_type, key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+    let delete_history_seq = |seq: i64| {
+        let db = ont_sql::rusqlite::Connection::open(root.join("work.sqlite")).unwrap();
+        let edits = db
+            .execute(
+                "DELETE FROM action_edits WHERE history_sequence=?1",
+                ont_sql::rusqlite::params![seq],
+            )
+            .unwrap();
+        assert_eq!(edits, 1, "expected one action_edits row for sequence {seq}");
+        let rows = db
+            .execute(
+                "DELETE FROM history WHERE sequence=?1",
+                ont_sql::rusqlite::params![seq],
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "expected one history row for sequence {seq}");
+    };
+    let sequences = |object_type: &str, key: &str| -> Vec<i64> {
+        let db = ont_sql::rusqlite::Connection::open(root.join("work.sqlite")).unwrap();
+        let mut stmt = db
+            .prepare("SELECT sequence FROM history WHERE type=?1 AND key=?2 ORDER BY sequence")
+            .unwrap();
+        stmt.query_map(ont_sql::rusqlite::params![object_type, key], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+
+    // Case 1: create a hold, update it, delete the create's action_edits and
+    // history rows; get returns only the head with every field from heads.
+    let created = apply(
+        "set_hold",
+        json!({"task": task_id, "effect": "merge", "until": "later"}),
+    );
+    let hold_id = created["result"]["edits"][0]["id"].clone();
+    let hold_key = hold_id["native_key"].as_str().unwrap().to_string();
+    apply("lift_hold", json!({"hold": hold_id}));
+    let hold_seqs = sequences("hold", &hold_key);
+    assert_eq!(hold_seqs.len(), 2);
+    let expected_hold = head_fields("hold", &hold_key);
+    delete_history_seq(hold_seqs[0]);
+
+    let out = get(json!({"id": hold_id}));
+    assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+    let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+    let obs_list = answer["result"]["objects"][0]["observations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(obs_list.len(), 1, "{answer}");
+    assert_eq!(obs_list[0]["fields"], expected_hold, "{answer}");
+    assert_eq!(answer["result"]["basis"]["older_omitted"], 0, "{answer}");
+
+    // Case 2: create a note, update it twice, delete the create row; two
+    // non-initial rows remain, so get returns only the head and counts the
+    // other remaining row in older_omitted.
+    let created_note = apply(
+        "record_note_optlabel",
+        json!({"title": "N1", "task": task_id, "label_opt": "L1"}),
+    );
+    let note_id = created_note["result"]["edits"][0]["id"].clone();
+    let note_key = note_id["native_key"].as_str().unwrap().to_string();
+    apply(
+        "upsert_note",
+        json!({"note": note_id, "title": "N2", "task": task_id}),
+    );
+    apply("clear_note_task", json!({"note": note_id}));
+    let note_seqs = sequences("note", &note_key);
+    assert_eq!(note_seqs.len(), 3);
+    let expected_note = head_fields("note", &note_key);
+    delete_history_seq(note_seqs[0]);
+
+    for req in [
+        json!({"id": note_id}),
+        json!({"id": note_id, "history": 100}),
+        json!({"id": note_id, "history": 2}),
+        json!({"id": note_id, "history": 1}),
+        json!({"id": note_id, "history": 0}),
+    ] {
+        let out = get(req);
+        assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
+        let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+        let obs_list = answer["result"]["objects"][0]["observations"]
+            .as_array()
+            .unwrap();
+        assert_eq!(obs_list.len(), 1, "{answer}");
+        assert_eq!(obs_list[0]["fields"], expected_note, "{answer}");
+        assert_eq!(answer["result"]["basis"]["older_omitted"], 1, "{answer}");
+    }
+
+    // Case 3: when the first remaining row is initial and the fold differs
+    // from heads (a middle update row was removed), get refuses store_failure.
+    let created_bad = apply(
+        "record_note_optlabel",
+        json!({"title": "M1", "task": task_id, "label_opt": "L1"}),
+    );
+    let bad_id = created_bad["result"]["edits"][0]["id"].clone();
+    let bad_key = bad_id["native_key"].as_str().unwrap().to_string();
+    apply(
+        "upsert_note",
+        json!({"note": bad_id, "title": "M2", "task": task_id}),
+    );
+    apply("clear_note_task", json!({"note": bad_id}));
+    let bad_seqs = sequences("note", &bad_key);
+    assert_eq!(bad_seqs.len(), 3);
+    delete_history_seq(bad_seqs[1]);
+
+    for req in [json!({"id": bad_id}), json!({"id": bad_id, "history": 1})] {
+        let out = get(req);
+        assert_eq!(out.code, 1, "{} {}", out.stdout, out.stderr);
+        assert!(out.stderr.starts_with("store_failure@"), "{}", out.stderr);
+    }
+}
