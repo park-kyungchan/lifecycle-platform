@@ -1,4 +1,4 @@
-"""Tests of lead-loop and lead-review using fake CLIs on PATH."""
+"""Tests of lead-loop (PC workers via ap run) and lead-review using fake CLIs on PATH."""
 import json, os, stat, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
@@ -9,20 +9,15 @@ import json, os, subprocess, sys
 cmd, a = os.path.basename(sys.argv[0]), sys.argv[1:]; S = json.loads(open(os.environ['FAKE_STATE']).read())
 body = sys.stdin.read() if cmd in ('ap', 'ont') else None
 open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': cmd, 'argv': a, 'extra': body}) + '\\n')
-if cmd == 'herdr':
-    if S['herdr_rc']: sys.exit(S['herdr_rc'])
-    if a[:2] == ['tab', 'close']:
-        if S.get('close_rc'): sys.exit(S['close_rc'])
-        if not S.get('close_sticky'): S['tabs'] = [t for t in S['tabs'] if t['tab_id'] != a[2]]; open(os.environ['FAKE_STATE'], 'w').write(json.dumps(S))
-    elif a[:2] == ['tab', 'create'] and S.get('create_rc'): sys.exit(S['create_rc'])
-    else:
-        m = {('tab','list'): {'tabs': S['tabs']}, ('pane','list'): {'panes': S['panes']}, ('agent','list'): {'agents': S['agents']}, ('tab','create'): {'root_pane': {'pane_id': 'p-new'}}}
-        if tuple(a[:2]) in m: print(json.dumps({'result': m[tuple(a[:2])]}))
+if cmd == 'tailscale':
+    sys.exit(S.get('ts_rc', 0))
 elif cmd == 'gh':
     if S.get('add_hook'): h = S.pop('add_hook'); open(os.environ['FAKE_STATE'], 'w').write(json.dumps(S)); subprocess.run(h, check=True)
     if S.get('gh_rc'): sys.exit(S['gh_rc'])
     if a[:2] == ['pr', 'view']:
         pr = a[2]; print(json.dumps({'files': [{'path': p} for p in S['files'].get(pr, [])]} if 'files' in a else S['pr'].get(pr, {'state': 'OPEN', 'headRefOid': S['head'], 'mergeable': 'MERGEABLE', 'isDraft': False, 'statusCheckRollup': [{'name': 'rust', 'conclusion': 'SUCCESS'}], 'title': 'T', 'body': 'B', 'additions': 1, 'deletions': 0, 'changedFiles': 1, 'headRefName': 'b'})))
+    elif a[:2] == ['pr', 'list']: print(json.dumps(S.get('pr_list', [])))
+    elif a[:2] == ['pr', 'create']: print(S.get('pr_url', 'https://github.com/o/r/pull/42'))
 elif cmd == 'ap':
     if a[:2] == ['status', '--quota']: sys.exit(1) if S['quota'] is None else print(json.dumps({'accounts': [{'runtime': k, 'status': 'live', 'windows': [{'remaining_percent': v}]} for k, v in S['quota'].items()]}))
     elif a[:2] == ['review', 'start']: print(json.dumps({'review': {'object_type': 'review', 'native_key': 'rev-1'}}))
@@ -35,6 +30,9 @@ elif cmd == 'ont':
     print(json.dumps({'result': {'objects': [{'id': {'object_type': q.get('object_type'), 'native_key': r['key']}, 'head': {'fields': {k: {'value': v} for k, v in r.items()}}} for r in rows if ok(r, q.get('where'))]}}))
 elif cmd == 'git':
     if 'fetch' in a: sys.exit(S['fetch_rc'])
+    elif 'symbolic-ref' in a: print(S.get('git_branch', 'lc/w1'))
+    elif 'status' in a: print(S.get('git_status', ''), end='')
+    elif 'push' in a: sys.exit(S.get('push_rc', 0))
     elif 'merge-base' in a and '--is-ancestor' not in a: print(S['mb_since'] if a[-1] == S['old'] else S['base'])
     elif 'diff' in a: print(S['diff'], end=''); sys.exit(S['diff_rc'])
     elif 'show' in a: print('Review policy')
@@ -46,34 +44,41 @@ elif cmd == 'ap-adhoc-run':
 class LeadLoopTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.root = Path(self.tmp.name); self.bin, self.task = self.root / "bin", self.root / "task"
-        self.bin.mkdir(); (self.task / "agy").mkdir(parents=True); (self.task / "reviews").mkdir()
-        self.log, self.state, self.policy, self.mem = self.root / "calls.jsonl", self.root / "fake.json", self.root / "policy.json", self.root / "meminfo"
-        self.policy.write_text(json.dumps({"quota_routing": {"min_remaining_percent": 2}})); self.mem.write_text("MemAvailable: 4000000 kB\n")
-        self.cfg = {"head": HEAD, "old": OLD, "base": BASE, "tabs": [], "panes": [], "agents": [], "herdr_rc": 0, "quota": {"agy": 50, "claude": 50},
-                    "pr": {}, "files": {}, "reviews": [], "merges": [], "active": [], "diff": "diff --git a/x.py b/x.py\n+ok\n",
-                    "diff_rc": 0, "fetch_rc": 0, "mb_since": BASE, "adhoc_out": f"Verdict: accept\n{HEAD}\n\nFine.\n", "adhoc_rc": 0, "merge_req_rc": 0, "merge_req_out": '{"merge":"m1","status":"queued"}', "add_hook": None}
+        self.bin.mkdir(); (self.task / "agy").mkdir(parents=True); (self.task / "reviews").mkdir(); (self.task / "wt/w1").mkdir(parents=True)
+        self.log, self.state, self.policy = self.root / "calls.jsonl", self.root / "fake.json", self.root / "policy.json"
+        self.policy.write_text(json.dumps({"quota_routing": {"min_remaining_percent": 2},
+            "accounts": {"agy/implementer": ["/root/.agy-accounts/a"], "agy": ["/root/.agy-accounts/a"], "claude/opus": ["/root/.claude"], "codex": ["/root/.codex-template"]},
+            "hosts": {"pc": {"stages": {"ssh": "apstage@ap-stages", "work": "/home/apstage/work/ap-stages"}}},
+            "repositories": {"o/r": {"clone": str(self.task / "wt/w1")}}}))
+        self.cfg = {"head": HEAD, "old": OLD, "base": BASE, "ts_rc": 0, "quota": {"agy": 50, "claude": 50}, "pr": {}, "files": {},
+                    "reviews": [], "merges": [], "active": [], "diff": "diff --git a/x.py b/x.py\n+ok\n", "diff_rc": 0, "fetch_rc": 0,
+                    "mb_since": BASE, "adhoc_out": f"Verdict: accept\n{HEAD}\n\nFine.\n", "adhoc_rc": 0, "merge_req_rc": 0,
+                    "merge_req_out": '{"merge":"m1","status":"queued"}', "add_hook": None, "git_branch": "lc/w1", "git_status": "", "push_rc": 0}
         self._save(); disp = self.bin / "_fake.py"; disp.write_text(FAKE_BODY); disp.chmod(disp.stat().st_mode | stat.S_IEXEC)
-        for name in ("herdr", "gh", "ap", "ont", "git", "systemd-run", "systemctl", "ap-adhoc-run"): (self.bin / name).symlink_to(disp)
+        for name in ("tailscale", "gh", "ap", "ont", "git", "systemd-run", "systemctl", "ap-adhoc-run"): (self.bin / name).symlink_to(disp)
     def tearDown(self): self.tmp.cleanup()
     def _save(self): self.state.write_text(json.dumps(self.cfg))
     def _calls(self, cmd=None): return [r for r in ([json.loads(x) for x in self.log.read_text().splitlines() if x.strip()] if self.log.exists() else []) if cmd is None or r["cmd"] == cmd]
     def _run(self, script, args, extra=None):
-        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "AP_POLICY": str(self.policy), "LEAD_MEMINFO": str(self.mem), "HERDR_WORKSPACE_ID": "w1", "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", **(extra or {})}
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "AP_POLICY": str(self.policy), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", **(extra or {})}
         return subprocess.run([sys.executable, str(script), *args], cwd=self.task, env=env, text=True, capture_output=True, timeout=30)
-    def _put(self, key, text, age=70): p = self.task / "agy" / f"{key}.result.md"; p.write_text(text); t = time.time() - age; os.utime(p, (t, t))
+    def _put(self, key, text): (self.task / "agy" / f"{key}.result.md").write_text(text)
     def _items(self): return json.loads((self.task / "loop/items.json").read_text())
     def _set_items(self, rows): (self.task / "loop").mkdir(exist_ok=True); (self.task / "loop/items.json").write_text(json.dumps(rows))
     def _rargs(self, g, *extra): return ["10", "--intent", "i1", "--goal-file", str(g), "--author", "google", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
-    def test_01_kill_idempotence(self):
-        b = self.task / "b.md"; b.write_text("Do work.")
-        row = {"key": "w1", "kind": "work", "brief": str(b), "model": "gemini-4-neon-high", "author": "google", "n": 1, "label": "w1-1", "pane": None, "launch_prompt": str(b)}
-        self._set_items([row]); self.assertEqual(self._run(LOOP, ["pass"]).returncode, 0); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 1)
-        self.log.unlink(); self.cfg.update({"tabs": [{"tab_id": "t1", "label": "w1-1"}], "panes": [{"pane_id": "p1", "tab_id": "t1"}], "agents": [{"pane_id": "p1", "agent_status": "working"}]}); self._save()
-        self._set_items([row]); self._run(LOOP, ["pass"]); self.assertEqual(self._items()[0]["pane"], "p1"); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 0)
-        self.log.unlink(); self.cfg["agents"] = []; self._save(); self._set_items([row]); self._run(LOOP, ["pass"])
-        self.assertTrue(any(c["argv"][:2] == ["tab", "close"] for c in self._calls("herdr"))); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 1)
-        self.log.unlink(); self._put("r1", "STATUS: green\n#10\n"); self.cfg["active"] = [f"lead-review-10-{HEAD[:8]}"]; self._save()
-        self._set_items([{"key": "r1", "kind": "work", "pr": "10", "intent": "i1", "goal": str(b), "model": "m", "author": "google"}]); self._run(LOOP, ["pass"]); self.assertEqual(len(self._calls("systemd-run")), 0)
+    def _finish_run(self, out_path, rec, text="STATUS: green\nDone.\n"):
+        Path(out_path).write_text(text); Path(f"{out_path}.run.json").write_text(json.dumps(rec))
+    def test_01_pc_worker_launch_and_idempotence(self):
+        b = self.task / "b.md"; b.write_text("Add one sentence to README.")
+        self._set_items([{"key": "w1", "kind": "work", "brief": str(b), "model": "gemini-4-neon-high", "author": "google", "wt": "w1", "branch": "lc/w1", "repo": "o/r", "n": 0}])
+        self.assertEqual(self._run(LOOP, ["pass"]).returncode, 0)
+        sd = self._calls("systemd-run"); self.assertEqual(len(sd), 1); it = self._items()[0]
+        req = json.loads((self.task / "loop" / "w1-1.req.json").read_text())
+        self.assertEqual((req["host"], req["role"], req["runtime"], req["model"], req["effort"]), ("pc", "implementer", "agy", "gemini-4-neon-high", "high"))
+        self.assertEqual(req["cwd"], str((self.task / "wt/w1").resolve())); self.assertIn("scratch", req["limits"])
+        self.assertNotIn(Path(req["out"]).name, Path(req["prompt"]).read_text()); self.assertIn("Add one sentence", Path(req["prompt"]).read_text())
+        self.log.unlink(); self.cfg["active"] = [it["worker_unit"]]; self._save(); self._run(LOOP, ["pass"])
+        self.assertEqual(len(self._calls("systemd-run")), 0)
     def test_02_review_rejects_bad_inputs_and_outputs(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         for patch, started in [({"diff": ""}, False), ({"diff_rc": 1}, False), ({"fetch_rc": 1}, False), ({"adhoc_out": f"> Verdict: accept\n{HEAD}\n"}, True), ({"adhoc_out": f"Verdict: accept\n{'d'*40}\n"}, True), ({"adhoc_rc": 1}, True)]:
@@ -94,16 +99,25 @@ class LeadLoopTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr); prompts = [c["text"] for c in self._calls("prompt")]
         self.assertGreaterEqual(len(prompts), 3); self.assertTrue(all("diff --git a/big.py b/big.py" in p for p in prompts)); self.assertTrue(all(ln in "\n".join(prompts) for ln in lines))
     def test_05_one_asks_another_lands(self):
-        self._put("a", "STATUS: red\nfail\n"); self._put("b", "STATUS: green\n#11\n"); self._put("c", "STATUS: green\n#12\n", age=10)
+        self._put("a", "STATUS: red\nfail\n"); self._put("b", "STATUS: green\n#11\n")
         self.cfg["reviews"] = [{"key": "revb", "head": HEAD, "pull_request": 11, "status": "closed", "verdict": "accept"}]; self._save()
-        self._set_items([{"key": k, "kind": "work", "pr": pr, "model": "m", "author": "google", "repo": "o/r"} for k, pr in [("a", "10"), ("b", "11"), ("c", "12")]])
+        self._set_items([{"key": "a", "kind": "work", "pr": "10", "model": "m", "author": "google", "repo": "o/r"}, {"key": "b", "kind": "work", "pr": "11", "model": "m", "author": "google", "repo": "o/r"}])
         self._run(LOOP, ["pass"]); by_k = {i["key"]: i for i in self._items()}; reqs = [c for c in self._calls("ap") if c["argv"][:2] == ["merge", "request"]]
         self.assertTrue(by_k["a"].get("asked")); self.assertEqual(len(reqs), 1); self.assertIn('"pull_request": 11', reqs[0]["extra"])
-    def test_06_herdr_silent_skips_panes_and_lands(self):
+    def test_06_pc_off_waits_without_vps_fallback_and_pr_lands(self):
         b = self.task / "b.md"; b.write_text("Work."); self._put("b", "STATUS: green\n#11\n")
-        self.cfg.update({"herdr_rc": 1, "reviews": [{"key": "revb", "head": HEAD, "pull_request": 11, "status": "closed", "verdict": "accept"}]}); self._save()
-        self._set_items([{"key": "a", "kind": "work", "brief": str(b), "model": "m", "author": "google"}, {"key": "b", "kind": "work", "pr": "11", "model": "m", "author": "google", "repo": "o/r"}])
-        self._run(LOOP, ["pass"]); self.assertFalse(any(c["argv"][:2] in (["tab", "create"], ["pane", "run"]) for c in self._calls("herdr"))); self.assertTrue(any(c["argv"][:2] == ["merge", "request"] for c in self._calls("ap")))
+        self.cfg.update({"ts_rc": 1, "reviews": [{"key": "revb", "head": HEAD, "pull_request": 11, "status": "closed", "verdict": "accept"}]}); self._save()
+        self._set_items([{"key": "a", "kind": "work", "brief": str(b), "model": "gemini-4-neon-high", "author": "google", "wt": "w1", "branch": "lc/w1", "repo": "o/r"},
+                         {"key": "b", "kind": "work", "pr": "11", "model": "m", "author": "google", "repo": "o/r"}])
+        self._run(LOOP, ["pass"]); by_k = {i["key"]: i for i in self._items()}
+        self.assertEqual(len(self._calls("systemd-run")), 0); self.assertFalse(by_k["a"].get("asked")); self.assertTrue(any(c["argv"][:2] == ["merge", "request"] for c in self._calls("ap")))
+        # Even after launch, pc_unreachable/pc_busy restores order and waits; pc_signed_out asks.
+        out = self.task / "loop/a-1.out.md"; self._finish_run(out, {"state": "failed", "host": "pc", "host_reason": "pc_unreachable", "runtime": "agy", "model": "gemini-4-neon-high"}, "")
+        self.cfg["ts_rc"] = 0; self._save(); self._set_items([{"key": "a", "kind": "work", "brief": str(b), "model": "gemini-4-neon-high", "author": "google", "wt": "w1", "branch": "lc/w1", "repo": "o/r", "n": 1, "worker_unit": "lead-worker-a-1", "worker_out": str(out), "worker_order": "Fix it."}])
+        self._run(LOOP, ["pass"]); it = self._items()[0]; self.assertFalse(it.get("asked")); self.assertEqual(it.get("order"), "Fix it."); self.assertNotIn("worker_unit", it)
+        self._finish_run(out, {"state": "failed", "host": "pc", "host_reason": "pc_signed_out", "runtime": "claude", "model": "opus"}, "")
+        self._set_items([{"key": "a", "kind": "work", "brief": str(b), "model": "opus", "author": "anthropic", "wt": "w1", "branch": "lc/w1", "repo": "o/r", "n": 1, "worker_unit": "lead-worker-a-1", "worker_out": str(out)}])
+        self._run(LOOP, ["pass"]); self.assertIn("pc_signed_out", self._items()[0].get("asked", ""))
     def test_07_dead_review_retry_round_cap_and_quota_wait(self):
         g = self.task / "g.md"; g.write_text("Goal."); self._put("r", "STATUS: green\n#10\n")
         self.cfg["reviews"] = [{"key": "rev1", "head": HEAD, "pull_request": 10, "status": "running", "session": "sess-1"}]; self._save()
@@ -127,40 +141,53 @@ class LeadLoopTest(unittest.TestCase):
     def test_09_add_during_pass_survives(self):
         b = self.task / "b.md"; b.write_text("Added mid-pass."); self._put("a", "STATUS: green\n#10\n")
         self.cfg["reviews"] = [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "accept"}]
-        self.cfg["add_hook"] = [sys.executable, str(LOOP), "add", "mid", "--dir", str(self.task), "--kind", "text", "--brief", str(b), "--model", "m", "--author", "google"]
+        self.cfg["add_hook"] = [sys.executable, str(LOOP), "add", "mid", "--dir", str(self.task), "--kind", "text", "--brief", str(b), "--model", "gemini-4-neon-high", "--author", "google"]
         self._save(); self._set_items([{"key": "a", "kind": "work", "pr": "10", "model": "m", "author": "google", "repo": "o/r"}])
         self._run(LOOP, ["pass"]); self.assertEqual({i["key"] for i in self._items()}, {"a", "mid"})
-    def test_10_floor_binds_workers_not_reviews_and_host_guards(self):
+    def test_10_patch_applied_pushed_to_order_branch_and_refuses_main(self):
+        b = self.task / "b.md"; b.write_text("Work."); (self.task / "loop").mkdir(exist_ok=True); out = self.task / "loop/w1-1.out.md"
+        self._finish_run(out, {"state": "ok", "host": "pc", "patch": {"bytes": 42, "files": 1}}, "STATUS: green\nFindings: none.\nQuestions: none.\n")
+        self.cfg["git_status"] = " M README.md\n"; self._save()
+        self._set_items([{"key": "w1", "kind": "work", "brief": str(b), "model": "gemini-4-neon-high", "author": "google", "wt": "w1", "branch": "lc/w1", "repo": "o/r", "n": 1, "worker_unit": "lead-worker-w1-1", "worker_out": str(out)}])
+        self._run(LOOP, ["pass"]); it = self._items()[0]
+        self.assertEqual(it.get("pr"), "42"); self.assertIn("Findings: none.", (self.task / "agy/w1.result.md").read_text())
+        pushes = [c["argv"] for c in self._calls("git") if "push" in c["argv"]]
+        self.assertEqual(len(pushes), 1); self.assertIn("HEAD:refs/heads/lc/w1", pushes[0]); self.assertNotIn("--force", pushes[0])
+        self.assertTrue(any(c["argv"][:2] == ["pr", "create"] and "--draft" in c["argv"] for c in self._calls("gh")))
+        # --no-push leaves patch in worktree without pushing or opening a PR.
+        self.log.unlink(); self._set_items([{"key": "w1", "kind": "work", "brief": str(b), "model": "gemini-4-neon-high", "author": "google", "wt": "w1", "branch": "lc/w1", "repo": "o/r", "no_push": True, "n": 1, "worker_unit": "lead-worker-w1-1", "worker_out": str(out)}])
+        self._run(LOOP, ["pass"]); self.assertEqual(self._items()[0].get("done"), "patched"); self.assertFalse(any("push" in c["argv"] for c in self._calls("git")))
+        # Unsafe branches are refused before git runs.
+        for bad in ("main", "../main", "HEAD", "lc/a..b"):
+            self.log.unlink(missing_ok=True)
+            self._set_items([{"key": "w1", "kind": "work", "brief": str(b), "model": "gemini-4-neon-high", "author": "google", "wt": "w1", "branch": bad, "repo": "o/r", "n": 1, "worker_unit": "lead-worker-w1-1", "worker_out": str(out)}])
+            self._run(LOOP, ["pass"]); self.assertIn("branch", self._items()[0].get("asked", "")); self.assertEqual(len(self._calls("git")), 0)
+    def test_11_floor_binds_pc_workers_not_reviews_and_slot_cap(self):
         b = self.task / "b.md"; b.write_text("Study."); self._put("rev", "STATUS: green\n#10\n"); self._put("doc", "STATUS: green\n#11\n")
         self.cfg.update({"quota": {"agy": 5, "claude": 5}, "files": {"10": ["crates/ap/src/x.rs"], "11": ["docs/a.md"]}}); self._save()
         self._set_items([{"key": "rev", "kind": "work", "pr": "10", "intent": "i1", "goal": str(b), "model": "m", "author": "google", "repo": "o/r"},
                          {"key": "doc", "kind": "work", "pr": "11", "intent": "i1", "goal": str(b), "model": "m", "author": "google", "repo": "o/r"},
-                         {"key": "study", "kind": "text", "brief": str(b), "model": "m", "author": "google"}])
+                         {"key": "study", "kind": "text", "brief": str(b), "model": "gemini-4-neon-high", "author": "google", "clone": str(self.task / "wt/w1")}])
         self._run(LOOP, ["pass", "--floor", "15"]); sd = self._calls("systemd-run")
-        self.assertEqual(len(sd), 2); self.assertIn("opus", sd[0]["argv"]); self.assertIn("sonnet", sd[1]["argv"]); self.assertFalse(any(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")))
-        self.cfg["quota"] = {"agy": 50, "claude": 50}; self._save(); self.mem.write_text("MemAvailable: 1000000 kB\n"); self.log.unlink()
-        self._set_items([{"key": "study", "kind": "text", "brief": str(b), "model": "m", "author": "google"}]); self._run(LOOP, ["pass", "--floor", "15"]); self.assertFalse(any(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")))
-        self.mem.write_text("MemAvailable: 4000000 kB\n"); self.cfg["agents"] = [{"pane_id": f"p{i}", "agent_status": "working"} for i in range(8)]; self._save()
-        self._run(LOOP, ["pass", "--floor", "15"]); self.assertFalse(any(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")))
-    def test_11_close_failure_blocks_second_worker(self):
-        b = self.task / "b.md"; b.write_text("Work."); self._put("k", "STATUS: green\n#10\n")
-        self.cfg.update({"tabs": [{"tab_id": "t1", "label": "k-1"}], "panes": [{"pane_id": "p1", "tab_id": "t1"}], "agents": [{"pane_id": "p1", "agent_status": "working"}], "reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(b)}], "close_rc": 1}); self._save()
-        self._set_items([{"key": "k", "kind": "work", "brief": str(b), "model": "m", "author": "google", "n": 1, "label": "k-1", "pane": "p1", "pr": "10", "repo": "o/r"}])
-        self._run(LOOP, ["pass"]); it = self._items()[0]; self.assertEqual((it["pane"], it["label"]), ("p1", "k-1")); self.assertTrue(it.get("order"))
-        self.log.unlink(); self._run(LOOP, ["pass"]); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 0); self.assertEqual(self._items()[0]["label"], "k-1")
-        self.log.unlink(); self.cfg.update({"close_rc": 0, "close_sticky": True}); self._save(); self._run(LOOP, ["pass"]); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 0)
-        self.log.unlink(); self.cfg["close_sticky"] = False; self._save(); self._run(LOOP, ["pass"]); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 1)
-        self.log.unlink(); self.cfg.update({"tabs": [{"tab_id": "t2", "label": "k-1"}], "panes": [{"pane_id": "p2", "tab_id": "t2"}], "agents": [], "close_rc": 1}); self._save(); (self.task / "agy/k.result.md").unlink(missing_ok=True)
-        self._set_items([{"key": "k", "kind": "work", "brief": str(b), "model": "m", "author": "google", "n": 1, "label": "k-1", "pane": None, "launch_prompt": str(b)}]); self._run(LOOP, ["pass"]); self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 0)
-    def test_12_silent_stops_end_in_ask(self):
-        b = self.task / "b.md"; b.write_text("Work."); t0 = int(time.time()); base = {"key": "k", "kind": "work", "brief": str(b), "model": "m", "author": "google", "pr": "10", "repo": "o/r"}
-        self.cfg["create_rc"] = 1; self._save(); self._set_items([{**base, "pr": None}])
-        self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0)}); self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1300)}); self.assertTrue(self._items()[0].get("asked"))
-        self.cfg["create_rc"] = 0; self._put("k", "STATUS: green\n#10\n")
-        for patch, item in [({"reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(b)}]}, {**base, "repaired_head": HEAD}),
+        self.assertEqual(len(sd), 2); self.assertIn("opus", sd[0]["argv"]); self.assertIn("sonnet", sd[1]["argv"])
+        # Four active PC workers cap launching a fifth.
+        self.log.unlink(); self.cfg.update({"quota": {"agy": 50, "claude": 50}, "active": [f"lead-worker-x{i}-1" for i in range(4)]}); self._save()
+        self._set_items([{"key": f"x{i}", "kind": "work", "worker_unit": f"lead-worker-x{i}-1", "worker_out": str(self.task / f"loop/x{i}.out.md"), "told": time.time()} for i in range(4)] +
+                        [{"key": "study", "kind": "text", "brief": str(b), "model": "gemini-4-neon-high", "author": "google", "clone": str(self.task / "wt/w1")}])
+        self._run(LOOP, ["pass", "--floor", "15"]); self.assertEqual(len(self._calls("systemd-run")), 0)
+    def test_12_repair_runs_fixer_on_pc_and_silent_stops_ask(self):
+        b = self.task / "b.md"; b.write_text("Work."); rep = self.task / "rep.md"; rep.write_text("Fix foo.py:1.")
+        t0 = int(time.time()); base = {"key": "k", "kind": "work", "brief": str(b), "model": "gemini-4-neon-high", "author": "google", "wt": "w1", "branch": "lc/w1", "pr": "10", "repo": "o/r"}
+        self._put("k", "STATUS: green\n#10\n"); self.cfg["reviews"] = [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(rep)}]; self._save()
+        self._set_items([base]); self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0)})
+        self.assertIn("repair", self._items()[0].get("order", ""))
+        self.log.unlink(); self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 10)})
+        req = json.loads((self.task / "loop/k-1.req.json").read_text()); self.assertEqual((req["host"], req["role"]), ("pc", "fixer"))
+        self.assertIn("Fix foo.py:1.", Path(req["prompt"]).read_text())
+        for patch, item in [({"reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(rep)}]}, {**base, "repaired_head": HEAD}),
+                            ({"reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(rep)}]}, {**base, "rounds": 2, "since": OLD}),
                             ({"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "FAILURE"}]}}}, {**base, "red_told": HEAD}),
-                            ({"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "CANCELLED"}]}}}, base),
-                            ({"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "TIMED_OUT"}]}}}, base)]:
+                            ({"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "CANCELLED"}]}}}, base)]:
             self.cfg.update({"pr": {}, "reviews": [], "gh_rc": 0, "ont_rc": 0, **patch}); self._save(); self._set_items([item]); self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0)}); self.assertTrue(self._items()[0].get("asked"), patch)
         for fail_k in ("gh_rc", "ont_rc"):
             self.cfg.update({"pr": {}, "reviews": [], "gh_rc": 0, "ont_rc": 0, fail_k: 1}); self._save(); self._set_items([base])
@@ -183,25 +210,4 @@ class LeadLoopTest(unittest.TestCase):
         self._set_items([{"key": "a", "kind": "work", "pr": "10", "model": "m", "author": "google", "repo": "o/r"}]); self._run(LOOP, ["pass"])
         self.assertEqual(self._items()[0].get("done"), "dropped"); self.assertFalse(any(c["argv"][:2] == ["merge", "request"] for c in self._calls("ap")))
         self._set_items([{"key": "t", "kind": "text", "done": "text", "asked": "ready"}]); self._run(LOOP, ["answer", "t", "More"]); it = self._items()[0]; self.assertEqual(it.get("order"), "More"); self.assertNotIn("done", it)
-    def test_15_worker_dying_twice_ends_in_ask(self):
-        b = self.task / "b.md"; b.write_text("Work."); t0 = int(time.time())
-        self._set_items([{"key": "w", "kind": "work", "brief": str(b), "model": "m", "author": "google", "n": 0}])
-        for dt in (0, 240, 270, 510, 540): self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + dt)})
-        it = self._items()[0]; self.assertEqual(it["n"], 2); self.assertIn("twice without a result", it.get("asked", ""))
-        self.assertEqual(sum(c["argv"][:2] == ["tab", "create"] for c in self._calls("herdr")), 2)
-        self._run(LOOP, ["answer", "w", "Retry"]); it = self._items()[0]; self.assertNotIn("restarted", it); self.assertNotIn("asked", it)
-        for dt in (600, 840, 870, 1110): self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + dt)})
-        self.assertEqual(self._items()[0]["n"], 4); self.assertIn("twice without a result", self._items()[0].get("asked", ""))
-        self._put("w", "STATUS: green\n#10\n")
-        for patch in ({"reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(b)}], "pr": {}},
-                      {"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "CONFLICTING", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "SUCCESS"}]}}},
-                      {"reviews": [], "pr": {"10": {"state": "OPEN", "headRefOid": HEAD, "mergeable": "MERGEABLE", "isDraft": False, "statusCheckRollup": [{"name": "rust", "conclusion": "FAILURE"}]}}}):
-            self.cfg.update(patch); self._save(); self._set_items([{"key": "w", "kind": "work", "pr": "10", "brief": str(b), "model": "m", "author": "google", "repo": "o/r", "restarted": t0}])
-            self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1200)}); self.assertNotIn("restarted", self._items()[0], patch); self.assertTrue(self._items()[0].get("order"), patch)
-        self.cfg.update({"pr": {}, "reviews": [{"key": "r1", "head": HEAD, "pull_request": 10, "status": "closed", "verdict": "repair", "report": str(b)}]}); self._save()
-        self._set_items([{"key": "w", "kind": "work", "pr": "10", "brief": str(b), "model": "m", "author": "google", "repo": "o/r", "rounds": 2, "since": OLD}])
-        self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1200)}); it = self._items()[0]; self.assertIn("third repair", it.get("asked", "")); self.assertEqual(it.get("since"), HEAD)
-        self.log.unlink(); self.cfg["reviews"] = []; self._save()
-        self._set_items([{"key": "w", "kind": "work", "pr": "10", "intent": "i1", "goal": str(b), "model": "m", "author": "google", "repo": "o/r", "clone": "/tmp/other"}])
-        self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1200)}); sd = self._calls("systemd-run")[0]["argv"]; self.assertIn("--clone", sd); self.assertEqual(sd[sd.index("--clone") + 1], "/tmp/other")
 if __name__ == "__main__": unittest.main()

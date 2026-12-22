@@ -26,7 +26,7 @@ The direct way in [BUILD-AND-DELIVERY.md](../../runtime-references/BUILD-AND-DEL
 Wait in one blocking call, such as `ap status --wait <intent>` or `gh pr checks <n> --watch`, and not by reading the status again and again.
 
 To carry delegated pull requests and studies across session hand-overs, run [lead-loop](scripts/lead-loop) (`start`, `add`, `wait`, `answer`, `status`, `stop`) in the task directory.
-It runs workers and cross-family reviews ([lead-review](scripts/lead-review)) in transient systemd units, parks asks without stopping other items, and never calls `ap merge approve`.
+It runs sealed workers on the PC through `ap run` (waiting without VPS fallback when the PC is off), applies returned patches and pushes to the order's branch from this host, runs cross-family reviews ([lead-review](scripts/lead-review)) in transient systemd units, parks asks without stopping other items, and never calls `ap merge approve`.
 
 The unit pipeline (`ap unit --help`) is there for work that needs a stored page and a record of every stage; [unit-page.md](references/unit-page.md) lists the fields of a page.
 
