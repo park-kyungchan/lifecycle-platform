@@ -4,8 +4,8 @@
 | --- | --- | --- | --- |
 | Keeps one identity through states (unit, branch, PR) | One object type; `status` property; never copy per state | palantir/docs/foundry/ontology/ontology-anti-patterns.md:472-497 | engine/specs/ont/action.md#R7 |
 | Repeating event on an identity (land try, install, check) | Own object type keyed by `$action_id`, linked to identity | palantir/docs/foundry/ontology/ontology-best-practices.md:99-102 | engine/specs/ont/action.md#R32 |
-| Event needs duration and end state | `status`, phase times set with `$now`; fixed seconds as properties | palantir/docs/foundry/action-types/rules.md:39-44 | engine/specs/ont/action.md#R52 |
-| No identity/links, read only with owner | Struct array property on owner, no type | palantir/docs/foundry/ontology/ontology-structural-guidance.md:78-91 | engine/specs/ont/schema-language.md#R31 |
+| Event needs duration and end state | `status`, phase times set with `$now`; fixed seconds as properties | host decision | engine/specs/ont/action.md#R52 |
+| No identity/links, read only with owner | Struct array property on owner, no type | palantir/docs/foundry/ontology/ontology-structural-guidance.md:78-91 | none |
 | One property means two things by state | One property per meaning, named by it | palantir/docs/foundry/ontology/ontology-anti-patterns.md:208-213 | none |
 
 ## Links
@@ -32,8 +32,8 @@
 | The thing | Construct | Corpus | Engine |
 | --- | --- | --- | --- |
 | At most one active attempt per branch | Shared object: branch names active attempt; start refuses when set and sets it, close clears it | palantir/docs/foundry/action-types/consistency-guarantees.md:130-148 | engine/specs/ont/action.md#R4, engine/specs/ont/action.md#R5 |
-| Use once | One action: if ref is required, check status + `none` of `linked` uses and modify it used; if an exempt role may omit it, keep one action, never modify the optional ref (absent target refuses `invalid_parameter`), branch via `any` (`actor` or `all` with `present`, `exists`, status, `none` of `linked` uses), and set it on create | palantir/docs/foundry/ontology/ontology-anti-patterns.md:425-431 | engine/specs/ont/action.md#R6, engine/specs/ont/action.md#R65, engine/specs/ont/action.md#R71, engine/specs/ont/action.md#R108 |
-| Cap or invariant across objects | Submission criterion on the gated action calling a read-only SQL function (construct: `criterion`, not function alone) | palantir/docs/foundry/ontology/ontology-anti-patterns.md:306-315 | engine/specs/ont/fn.md#R35, engine/specs/ont/action-sql.md#R22 |
+| Use once | One action: required ref checks status + `none` of `linked` uses and modifies used; optional ref never modifies (absent refuses `invalid_parameter`): guard with `present` in `all` (`any` evaluates every arm), set on `create_object` (skips absent; `IMMEDIATE` serializes) | engine clause | engine/specs/ont/action.md#R4, engine/specs/ont/action.md#R5, engine/specs/ont/action.md#R6, engine/specs/ont/action.md#R65, engine/specs/ont/action.md#R71, engine/specs/ont/action.md#R72, engine/specs/ont/action.md#R108 |
+| Cap or invariant across objects | Submission criterion on the gated action calling a read-only SQL function (not a function alone); role-checked domains grant it and unscoped `read` on its views | palantir/docs/foundry/ontology/ontology-anti-patterns.md:306-315 | engine/specs/ont/fn.md#R35, engine/specs/ont/fn.md#R38, engine/specs/ont/fn.md#R40, engine/specs/ont/action-sql.md#R22 |
 | Supersede what others depend on | Refuse while a live dependent links to it | engine clause | engine/specs/ont/action.md#R6, engine/specs/ont/action.md#R29 |
 | Order in time (event after event) | Compare full UTC texts with `le` and `$now` | engine clause | engine/specs/ont/action.md#R57, engine/specs/ont/action.md#R62 |
 | Store cannot verify (e.g. verified flag) | Call it a claim; no criterion makes it true | engine clause | engine/specs/ont/action.md#R13 |
@@ -43,7 +43,7 @@
 | The thing | Construct | Corpus | Engine |
 | --- | --- | --- | --- |
 | Stable inputs, read often | Property set by the action that sets the inputs | palantir/docs/foundry/ontology/ontology-structural-guidance.md:26-33 | engine/specs/ont/action.md#R45 |
-| Live state across objects (read only) | SQL function (to gate an action, use a criterion above) | palantir/docs/foundry/ontology/ontology-anti-patterns.md:306-315 | engine/specs/ont/fn.md#R23 |
+| Live state across objects (read only) | SQL function (to gate an action, use a criterion) | palantir/docs/foundry/ontology/ontology-anti-patterns.md:306-315 | engine/specs/ont/fn.md#R23 |
 | A count kept by hand | None; derive it | palantir/docs/foundry/ontology/ontology-structural-guidance.md:35-40 | engine/specs/ont/fn.md#R23 |
 
 ## Eight ways a design goes wrong
@@ -52,8 +52,8 @@ From palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28. Read the se
 
 | Pattern | Section | Host case |
 | --- | --- | --- |
-| System Silos | palantir/docs/foundry/ontology/ontology-anti-patterns.md:30-76 | Script over local files that no other decision can read. Store it as an object. |
-| Kitchen Sink | palantir/docs/foundry/ontology/ontology-anti-patterns.md:79-133 | Keeping unused types. Add a type only when a decision reads it. |
+| System Silos | palantir/docs/foundry/ontology/ontology-anti-patterns.md:30-76 | Script over local files no other decision reads. Store it as an object. |
+| Kitchen Sink | palantir/docs/foundry/ontology/ontology-anti-patterns.md:79-133 | Unused types. Add a type only when a decision reads it. |
 | Department Silos | palantir/docs/foundry/ontology/ontology-anti-patterns.md:136-193 | Second merge type only the train writes. One type with role-gated actions. |
 | God Object | palantir/docs/foundry/ontology/ontology-anti-patterns.md:196-263 | Queue, status and timings on the unit. Give the merge its own type. |
 | Golden Hammer | palantir/docs/foundry/ontology/ontology-anti-patterns.md:266-357 | Hand action to lift a hold when an allowance appears; that is an automation. |
@@ -66,7 +66,7 @@ From palantir/docs/foundry/ontology/ontology-anti-patterns.md:19-28. Read the se
 | Construct | On this host | Clause |
 | --- | --- | --- |
 | Property | Actions edit only Ontology-owned types; external sources are read | engine/specs/ont/action.md#R8 |
-| Link | Ref property + `link_types` entry; no join table, so relation data is a type | engine/specs/ont/store-sql.md#R19 |
+| Link | Ref property + `link_types`; no join table, so relation data is a type | engine/specs/ont/store-sql.md#R19 |
 | Role | Caller claim checked by engine, not a boundary; host holds the boundary | engine/specs/ont/action.md#R119 |
 | Function | One read-only `SELECT` or program; no general function language | engine/specs/ont/fn.md#R23, engine/specs/ont/store-sql.md#R33 |
 | Security | Grants name types, actions and functions, not properties | engine/specs/ont/schema-language.md#R28 |

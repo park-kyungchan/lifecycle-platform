@@ -131,17 +131,44 @@ class DecisionTables(unittest.TestCase):
             "ontology-design-validation.md:102-118",
             "submission-criteria.md:15-17",
             "schema-plan.md#R1",
+            "schema-language.md#R31",
+            "action-types/rules.md:39-44",
+            "ontology-anti-patterns.md:425-431",
+            "construct:",
         ):
             self.assertNotIn(bad, tables_text)
-        crit = norm(" ".join(tables()["Criteria that hold an invariant"]))
-        self.assertIn("action.md#r4", crit)
-        self.assertIn("action.md#r5", crit)
-        self.assertIn("action.md#r65", crit)
-        self.assertIn("action.md#r71", crit)
-        self.assertIn("action.md#r108", crit)
-        self.assertIn("invalid_parameter", crit)
-        self.assertIn("fn.md#r35", crit)
-        self.assertIn("action-sql.md#r22", crit)
+        ent = {
+            row.split("|")[1].strip(): [c.strip() for c in row.strip().strip("|").split("|")]
+            for row in tables()["Entity or event"]
+        }
+        self.assertEqual(ent["Event needs duration and end state"][2], "host decision")
+        self.assertEqual(ent["Event needs duration and end state"][3], "engine/specs/ont/action.md#R52")
+        self.assertEqual(ent["No identity/links, read only with owner"][3], "none")
+        crit_rows = {
+            row.split("|")[1].strip(): [c.strip() for c in row.strip().strip("|").split("|")]
+            for row in tables()["Criteria that hold an invariant"]
+        }
+        use_once = crit_rows["Use once"]
+        self.assertEqual(use_once[2], "engine clause")
+        self.assertNotIn("exempt", norm(use_once[1]))
+        self.assertNotIn("actor", norm(use_once[1]))
+        for clause in (
+            "action.md#r4",
+            "action.md#r5",
+            "action.md#r6",
+            "action.md#r65",
+            "action.md#r71",
+            "action.md#r72",
+            "action.md#r108",
+        ):
+            self.assertIn(clause, norm(use_once[3]))
+        self.assertIn("invalid_parameter", norm(use_once[1]))
+        self.assertIn("present", norm(use_once[1]))
+        self.assertIn("create_object", norm(use_once[1]))
+        self.assertIn("immediate", norm(use_once[1]))
+        cap_row = crit_rows["Cap or invariant across objects"]
+        for clause in ("fn.md#r35", "fn.md#r38", "fn.md#r40", "action-sql.md#r22"):
+            self.assertIn(clause, norm(cap_row[3]))
 
     def test_the_misses_of_the_cut_briefs_are_encoded(self):
         t = tables()
