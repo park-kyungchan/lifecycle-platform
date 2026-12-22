@@ -11978,15 +11978,15 @@ fn r80_pass_line_check_and_plan_never_emit_on_stdin_failure() {
 
 // spec: specs/ap/deliver.md#R80
 #[test]
-fn r80_pass_line_redacts_unknown_installer_stderr_code() {
-    const CASE: &str = "AP_TEST_R80_SECRET_CODE";
+fn r80_pass_line_passes_sanitized_installer_codes_without_allowlist() {
+    const CASE: &str = "AP_TEST_R80_CODE_PASS";
     if let Ok(case) = std::env::var(CASE) {
-        let mut w = W::ops();
-        w.invocation = Some("inv-secret-code".into());
+        let mut w = W::own();
+        w.invocation = Some("inv-code-pass".into());
         let stderr = if case == "lower" {
-            "secretword extra context\n"
+            "custom_check_code extra context\n"
         } else {
-            "SECRETWORD extra context\n"
+            "UPPERWORD extra context\n"
         };
         w.xruns = vec![(2, stderr.into())];
         let (v, exit) = w.run();
@@ -11994,25 +11994,21 @@ fn r80_pass_line_redacts_unknown_installer_stderr_code() {
         assert_eq!(v["etc"]["result"], "failed", "{v}");
         return;
     }
-    for (case, want_etc_check, want_etc) in [
-        ("lower", "installer_exit_2", "installer_exit_2"),
-        ("upper", "etc_exit_2", "etc_exit_2"),
-    ] {
+    for (case, want) in [("lower", "custom_check_code"), ("upper", "etc_exit_2")] {
         let err = run_pass_case(
-            "r80_pass_line_redacts_unknown_installer_stderr_code",
+            "r80_pass_line_passes_sanitized_installer_codes_without_allowlist",
             CASE,
             case,
         );
         let p = parse_one_pass_line(&err);
-        assert_eq!(p["invocation"], "inv-secret-code", "{p}");
-        assert!(!err.contains("secretword"), "lowercase word leaked: {err}");
-        assert!(!err.contains("SECRETWORD"), "uppercase word leaked: {err}");
+        assert_eq!(p["invocation"], "inv-code-pass", "{p}");
+        assert!(!err.contains("UPPERWORD"), "free-form stderr leaked: {err}");
         let ic = pass_member(&p, "installer:etc-check");
         assert_eq!(ic["member_result"], "failed", "{p}");
-        assert_eq!(ic["reason_code"], want_etc_check, "{p}");
+        assert_eq!(ic["reason_code"], want, "{p}");
         let etc = pass_member(&p, "etc");
         assert_eq!(etc["member_result"], "failed", "{p}");
-        assert_eq!(etc["reason_code"], want_etc, "{p}");
+        assert_eq!(etc["reason_code"], want, "{p}");
     }
 }
 

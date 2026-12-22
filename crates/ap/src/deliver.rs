@@ -7055,291 +7055,28 @@ fn sanitize_pass_str(s: &str, max_bytes: usize) -> String {
     truncate_utf8(&cleaned, max_bytes)
 }
 
-fn allow_invalid_field(field: &str) -> &'static str {
-    match field {
-        "repository" => "repository",
-        "url" => "url",
-        "state" => "state",
-        "build_lock" => "build_lock",
-        "build_wait_seconds" => "build_wait_seconds",
-        "engine" => "engine",
-        "etc" => "etc",
-        "checkouts" => "checkouts",
-        "by" => "by",
-        "reason" => "reason",
-        "past" => "past",
-        "rollback" => "rollback",
-        "pc" => "pc",
-        "pc.host" => "pc.host",
-        "pc.ssh" => "pc.ssh",
-        "pc.bin" => "pc.bin",
-        "pc_stage" => "pc_stage",
-        "pc_stage.host" => "pc_stage.host",
-        "pc_stage.ssh" => "pc_stage.ssh",
-        "pc_stage.bin" => "pc_stage.bin",
-        "cloud" => "cloud",
-        "cloud.host" => "cloud.host",
-        "cloud.ssh" => "cloud.ssh",
-        "cloud.bin" => "cloud.bin",
-        "ci_gate" => "ci_gate",
-        "ci_override" => "ci_override",
-        "args" => "args",
-        "stdin" => "stdin",
-        _ => "field_invalid",
-    }
-}
-
-fn allow_why(why: &str) -> &'static str {
-    match why {
-        "not_on_chain" => "not_on_chain",
-        "not_a_merge" => "not_a_merge",
-        "tree_differs" => "tree_differs",
-        "no_accepting_review" => "no_accepting_review",
-        "no_checked_merge" => "no_checked_merge",
-        "report_missing" => "report_missing",
-        "report_differs" => "report_differs",
-        "no engine/" => "no_engine",
-        "plan_not_accepted" => "plan_not_accepted",
-        "gh_error" => "gh_error",
-        "gh_exit" => "gh_exit",
-        "invalid_json" => "invalid_json",
-        "missing_check_runs" => "missing_check_runs",
-        "truncated_check_runs" => "truncated_check_runs",
-        "invalid_check_run_id" => "invalid_check_run_id",
-        "no_matching_check_run" => "no_matching_check_run",
-        "missing_or_unreadable" => "missing_or_unreadable",
-        "status_not_granted" => "status_not_granted",
-        "act_class_mismatch" => "act_class_mismatch",
-        "artifact_mismatch" => "artifact_mismatch",
-        "target_mismatch" => "target_mismatch",
-        "already_used" => "already_used",
-        "run" => "run",
-        "artifact" => "artifact",
-        "digest" => "digest",
-        "archive" => "archive",
-        "manifest" => "manifest",
-        "version" => "version",
-        "store_unreadable" => "store_unreadable",
-        _ => "",
-    }
-}
-
-fn allow_pg_ddl_domain(domain: &str) -> Option<&'static str> {
-    match domain {
-        "work" => Some("work"),
-        "corpus" => Some("corpus"),
-        _ => None,
-    }
-}
-
-fn allow_pg_ddl_step(step: &str) -> Option<&'static str> {
-    match step {
-        "discover-domains" => Some("discover-domains"),
-        "dump-domain" => Some("dump-domain"),
-        "dump-domain-json" => Some("dump-domain-json"),
-        "verify-dump" => Some("verify-dump"),
-        "verify-dump-json" => Some("verify-dump-json"),
-        "reconcile-indexes" => Some("reconcile-indexes"),
-        "rollback-readback" => Some("rollback-readback"),
-        "rollback-readback-json" => Some("rollback-readback-json"),
-        "refresh-ddl" => Some("refresh-ddl"),
-        "refresh-ddl-json" => Some("refresh-ddl-json"),
-        "post-check-ddl" => Some("post-check-ddl"),
-        "post-check-ddl-json" => Some("post-check-ddl-json"),
-        "corpus-capability-missing" => Some("corpus-capability-missing"),
-        "corpus-probe" => Some("corpus-probe"),
-        "corpus-tree-mismatch" => Some("corpus-tree-mismatch"),
-        "check-ddl" => Some("check-ddl"),
-        "check-ddl-json" => Some("check-ddl-json"),
-        "corpus-recheck-ddl" => Some("corpus-recheck-ddl"),
-        "corpus-recheck-ddl-json" => Some("corpus-recheck-ddl-json"),
-        "corpus-pack-version-mismatch" => Some("corpus-pack-version-mismatch"),
-        "check-ddl-missing-version-metadata" => Some("check-ddl-missing-version-metadata"),
-        "rollback-resume-pack-upgrade" => Some("rollback-resume-pack-upgrade"),
-        "rollback-resume" => Some("rollback-resume"),
-        "pack-upgrade-rollback" => Some("pack-upgrade-rollback"),
-        _ => None,
-    }
-}
-
-fn allow_pg_ddl_why(why: &str) -> Option<&'static str> {
-    match why {
-        "unknown_backend" => Some("unknown_backend"),
-        "spawn_failed" => Some("spawn_failed"),
-        _ => None,
-    }
+fn known_invalid_field(field: &str) -> bool {
+    matches!(field, "args" | "stdin")
+        || MEMBERS.split(' ').any(|m| m == field)
+        || field.split_once('.').is_some_and(|(m, k)| {
+            matches!(m, "pc" | "pc_stage" | "cloud") && matches!(k, "host" | "ssh" | "bin")
+        })
 }
 
 fn pg_ddl_failure_detail(rec: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(detail) = rec["detail"].as_object() {
-        if let Some(step) = detail
-            .get("step")
-            .and_then(Value::as_str)
-            .and_then(allow_pg_ddl_step)
-        {
-            parts.push(format!("step={step}"));
-        }
-        if let Some(domain) = detail
-            .get("domain")
-            .and_then(Value::as_str)
-            .and_then(allow_pg_ddl_domain)
-        {
-            parts.push(format!("domain={domain}"));
-        }
-        if let Some(why) = detail
-            .get("why")
-            .and_then(Value::as_str)
-            .and_then(allow_pg_ddl_why)
-        {
-            parts.push(format!("why={why}"));
+        for key in ["step", "domain", "why"] {
+            if let Some(val) = detail
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("{key}={val}"));
+            }
         }
     }
     parts.join(",")
-}
-
-fn allow_installer_name(name: &str) -> &'static str {
-    match name {
-        "ap" => "ap",
-        "ap-backup" => "ap-backup",
-        "content" => "content",
-        "content-backup" => "content-backup",
-        "ap-rollback" => "ap-rollback",
-        "content-rollback" => "content-rollback",
-        "ont" => "ont",
-        "ont-rollback" => "ont-rollback",
-        "migrate" => "migrate",
-        "etc-check" => "etc-check",
-        "etc" => "etc",
-        _ => "unknown",
-    }
-}
-
-fn allow_installer_code(code: &str, exit: Option<i64>) -> String {
-    const ALLOWED: &[&str] = &[
-        // deliver.rs & end states
-        "installed",
-        "current",
-        "ddl_activated",
-        "not_started",
-        "failed_restored",
-        "failed",
-        "unrecorded",
-        "refused",
-        "same",
-        "differs",
-        "dead_call",
-        "invalid_input",
-        "busy",
-        "attempt_running",
-        "fetch_failed",
-        "pair_differs",
-        "engine_differs",
-        "schema_differs",
-        "engine_missing",
-        "not_accepted",
-        "deliver_ci_pending",
-        "deliver_ci_failed",
-        "deliver_ci_unverified",
-        "deliver_ci_override_invalid",
-        "release_differs",
-        "past_not_on_chain",
-        "suppressed",
-        "held_by_rollback",
-        "attempt_exists",
-        "attempts_exhausted",
-        "disk_low",
-        "build_busy",
-        "store_refused",
-        "store_unreadable",
-        "nothing_to_roll_back",
-        "schema_install_failed",
-        "migrate_failed",
-        "roles_install_failed",
-        "pg_ddl_failed",
-        "pg_pack_version_downgrade",
-        "units_failed",
-        "units_host_differs",
-        "content_refused",
-        "content_failed_restored",
-        "engine_refused",
-        // scripts/install-ap.sh
-        "install_lock_unavailable",
-        "install_busy",
-        "install_dir_unusable",
-        "backup_dir_unusable",
-        "build_dir_unsafe",
-        "build_dir_unusable",
-        "install_requires_expected_commit",
-        "invalid_expected_commit",
-        "missing_cargo_target_dir",
-        "cargo_target_dir_not_absolute",
-        "cargo_target_dir_inside_repo",
-        "origin_main_unavailable",
-        "expected_not_origin_main",
-        "worktree_add_failed",
-        "build_failed",
-        "built_binary_missing",
-        "installed_sha_unavailable",
-        "backup_failed",
-        "install_failed",
-        "staged_version_mismatch",
-        "invalid_file",
-        "file_digest_differs",
-        "install_move_failed",
-        "installed_version_mismatch_restored",
-        "restore_failed",
-        "rollback_requires_before_file",
-        "rollback_source_missing",
-        "rollback_invalid_before_file",
-        "rollback_backup_hash_mismatch",
-        "rollback_install_failed",
-        "rollback_move_failed",
-        "unknown_mode",
-        "check_takes_no_arguments",
-        // host/scripts/install-etc.sh
-        "etc_root_invalid",
-        "target_not_regular",
-        "record_invalid",
-        "repository_invalid",
-        "tree_differs",
-        "commit_unknown",
-        "not_forward",
-        "history_unreadable",
-        "kept_exists",
-        "kept_failed",
-        "kept_unreadable",
-        "kept_invalid",
-        "kept_changed",
-        "staged_changed",
-        "readback_failed",
-        "verify_failed",
-        "guard_failed",
-        "model_list_requires_owner_request",
-        "qualification_requires_eval_run",
-        "missing_owner_request",
-        "source_missing",
-        "target_changed",
-        "usage",
-    ];
-    let is_numeric_exit = |p: &str| {
-        code.strip_prefix(p)
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
-    if ALLOWED.contains(&code)
-        || is_numeric_exit("etc_exit_")
-        || is_numeric_exit("engine_exit_")
-        || is_numeric_exit("migrate_exit_")
-        || is_numeric_exit("content_exit_")
-        || is_numeric_exit("installer_exit_")
-        || is_numeric_exit("exit_")
-    {
-        return code.to_owned();
-    }
-    match exit {
-        Some(n) => format!("installer_exit_{n}"),
-        None => "installer_failed".to_owned(),
-    }
 }
 
 fn checkout_member_name(path: &str) -> String {
@@ -7430,7 +7167,7 @@ fn collect_pass_members_with_verdicts(
     let (deliver_result, deliver_reason, deliver_detail) = if outcome_failed || end == "failed" {
         (
             "failed",
-            allow_installer_code(if code.is_empty() { end } else { code }, None),
+            if code.is_empty() { end } else { code }.to_owned(),
             String::new(),
         )
     } else if matches!(end, "installed" | "current" | "ddl_activated") {
@@ -7439,14 +7176,15 @@ fn collect_pass_members_with_verdicts(
         ("skipped", code.to_owned(), String::new())
     } else if end == "refused" && code == "invalid_input" {
         let field = rec["detail"]["field"].as_str().unwrap_or("");
-        (
-            "failed",
-            "invalid_input".to_owned(),
-            allow_invalid_field(field).to_owned(),
-        )
+        let detail = if known_invalid_field(field) {
+            field
+        } else {
+            "field_invalid"
+        };
+        ("failed", "invalid_input".to_owned(), detail.to_owned())
     } else {
-        let reason = allow_installer_code(if code.is_empty() { end } else { code }, None);
-        let detail = allow_why(rec["detail"]["why"].as_str().unwrap_or("")).to_owned();
+        let reason = if code.is_empty() { end } else { code }.to_owned();
+        let detail = rec["detail"]["why"].as_str().unwrap_or("").to_owned();
         ("failed", reason, detail)
     };
     members.push(PassMember {
@@ -7457,16 +7195,21 @@ fn collect_pass_members_with_verdicts(
     });
 
     if let Some(installers) = rec["installers"].as_array() {
-        let mut by_name: Vec<(&'static str, bool, String, usize)> = Vec::new();
+        let mut by_name: Vec<(&str, bool, String, usize)> = Vec::new();
         for row in installers {
-            let name = allow_installer_name(row["name"].as_str().unwrap_or(""));
+            let raw_name = row["name"].as_str().unwrap_or("");
+            let name = if raw_name.is_empty() {
+                "unknown"
+            } else {
+                raw_name
+            };
             let exit = row["exit"].as_i64();
             let icode = row["code"].as_str().unwrap_or("");
             let row_failed = !matches!((name, exit), (_, Some(0)) | ("etc-check", Some(1)));
             let row_reason = if !row_failed {
                 "ok".to_owned()
             } else if !icode.is_empty() {
-                allow_installer_code(icode, exit)
+                icode.to_owned()
             } else if let Some(n) = exit {
                 format!("exit_{n}")
             } else {
@@ -7680,26 +7423,16 @@ fn collect_pass_members_with_verdicts(
                 .and_then(Value::as_str)
                 .unwrap_or("failed");
             let ecode = obj.get("code").and_then(Value::as_str).unwrap_or("");
-            let why = allow_why(
-                obj.get("detail")
-                    .and_then(|d| d.get("why"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-            );
+            let why = obj
+                .get("detail")
+                .and_then(|d| d.get("why"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let (mr, rc) = if matches!(res, "same" | "installed") {
                 ("ok", res.to_owned())
             } else {
-                let etc_exit = rec["installers"].as_array().and_then(|rows| {
-                    rows.iter()
-                        .find(|r| {
-                            matches!(r["name"].as_str(), Some("etc" | "etc-check"))
-                                && r["code"].as_str() == Some(ecode)
-                                && !ecode.is_empty()
-                        })
-                        .and_then(|r| r["exit"].as_i64())
-                });
                 let raw = if ecode.is_empty() { res } else { ecode };
-                ("failed", allow_installer_code(raw, etc_exit))
+                ("failed", raw.to_owned())
             };
             members.push(PassMember {
                 member: "etc".to_owned(),
