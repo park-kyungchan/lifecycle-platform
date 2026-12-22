@@ -1,4 +1,4 @@
-//! `ap unit`: the unit object and its runs (`object`, `drive`, `page_review`, `page_write`), and with a
+//! `ap unit`: the unit object and its runs (`object`, `drive`, `page_review`), and with a
 //! request on standard input the refusal of a request of the unit object (`specs/ap/unit.md` R1). Any
 //! other form is refused as an argument list that reaches no verb (`specs/ap/verbs.md` R4).
 use crate::host::{Failure, LIMIT, System, error, fail, new_session_id, require};
@@ -14,7 +14,6 @@ pub mod drive;
 pub mod object;
 pub mod packet;
 pub mod page_review;
-pub mod page_write;
 pub mod pc;
 pub mod render;
 pub mod risk;
@@ -314,7 +313,7 @@ fn on_stdin() -> ExitCode {
 /// No argument: a request on stdin (`on_stdin`). `add`, `amend`, `ready`, `drop`, `defer`, `undefer`,
 /// `used` or `page` first: the unit object (`specs/ap/unit.md`); `review` first: a review of a page or a
 /// plan (`specs/ap/unit-review.md`); `run`, `approve` or `reject` first: a unit driven, or the Lead's
-/// word (`specs/ap/unit-run.md`); `write` first: the writer of a unit's page (`specs/ap/unit-write.md`).
+/// word (`specs/ap/unit-run.md`).
 /// Any other form is refused as `specs/ap/verbs.md` R4 says.
 pub fn cli(argv: &[OsString]) -> ExitCode {
     if argv.is_empty() {
@@ -325,9 +324,6 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     }
     if argv.first().is_some_and(|w| w == "run") {
         return drive::cli(&argv[1..]);
-    }
-    if argv.first().is_some_and(|w| w == "write") {
-        return page_write::cli(&argv[1..]);
     }
     if let Some(op) = argv.first().and_then(|w| w.to_str())
         && (op == "approve" || op == "reject")

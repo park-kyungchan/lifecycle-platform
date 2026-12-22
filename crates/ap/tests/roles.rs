@@ -318,8 +318,7 @@ fn grants_hold_the_roles_of_the_table() {
     ] {
         assert!(dispatch_actions.contains(&a.to_owned()), "{a}");
     }
-    // Schema version 48: `dispatch` readies the drafts of a compiled wave (`specs/ap/work.md` R30) and so holds
-    // `ready_unit`, but never adds or approves a unit; `ready_unit` is held by `lead` and `dispatch` alone.
+    // Schema version 48: `dispatch` holds `ready_unit`, but never adds or approves a unit; `ready_unit` is held by `lead` and `dispatch` alone.
     assert!(dispatch_actions.contains(&"ready_unit".to_owned()));
     for a in ["add_unit", "approve_unit"] {
         assert!(!dispatch_actions.contains(&a.to_owned()), "{a}");
@@ -488,7 +487,6 @@ fn roles_file_lists_every_role() {
 fn every_service_names_its_role() {
     let table: BTreeMap<&str, &str> = BTreeMap::from([
         ("ap-work", "dispatch"),
-        ("ap-orchestrate", "dispatch"),
         ("ap-deliver", "deliver"),
         ("ap-watch", "watch"),
         ("ap-watch-settings", "watch"),
@@ -651,7 +649,7 @@ fn every_apply_of_ap_claims_its_role() {
     );
     // The bodies of the other verbs are asserted where their fakes record them: `ap watch` (`watch.rs`),
     // `ap review` (`review.rs`), `ap measure` (`measure.rs`), `ap work`
-    // (`work.rs`), `ap unit` (`unit_object.rs`, `unit_review.rs`, `unit_run.rs`, `unit_write.rs`), `ap run` (`run.rs`),
+    // (`work.rs`), `ap unit` (`unit_object.rs`, `unit_review.rs`, `unit_run.rs`), `ap run` (`run.rs`),
     // and `ap deliver` (`deliver.rs`). Every other verb of the table, by the role its source names where it builds the request: the verbs of the Lead,
     // of the drivers (`dispatch`), of delivery, the watch and the pass of the measures.
     let table: [(&str, &[&str]); 11] = [
@@ -660,7 +658,7 @@ fn every_apply_of_ap_claims_its_role() {
         ("review.rs", &["lead", "lead"]),
         ("watch.rs", &["watch"]),
         ("watch/quota_feed.rs", &["watch"]),
-        ("work.rs", &["dispatch", "dispatch", "dispatch"]),
+        ("work.rs", &["dispatch", "dispatch"]),
         ("deliver.rs", &["deliver"]),
         ("measure/sessions.rs", &["measure"]),
         ("unit/object.rs", &["lead"]),
@@ -681,12 +679,6 @@ fn every_apply_of_ap_claims_its_role() {
             "`ap unit add|amend|ready|drop|done|defer|undefer|used|review|approve|reject`"
         )
     );
-    // `ap unit write` amends and looks as `dispatch`; the stage's runs are claimed once, in the store module.
-    assert!(claims("unit/page_write.rs").contains(&"dispatch".to_owned()));
-    let write = fs::read_to_string(repo("crates/ap/src/unit/page_write.rs")).unwrap();
-    assert!(write.contains("page_review::for_writer(s, work.store, &r, prior_repair)"));
-    let page_review = fs::read_to_string(repo("crates/ap/src/unit/page_review.rs")).unwrap();
-    assert!(page_review.contains("look(s, store, r, \"dispatch\", history)"));
     let drive = fs::read_to_string(repo("crates/ap/src/unit/drive.rs")).unwrap();
     assert!(
         drive.contains("crate::merge::request(s, self.store(), &req, \"dispatch\", Some(rid))")

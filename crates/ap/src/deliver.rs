@@ -24,6 +24,8 @@ use std::{
 };
 
 const MEMBERS: &str = "repository url state build_lock build_wait_seconds by reason past rollback engine etc checkouts pc pc_stage cloud ci_gate";
+/// The directory of the store `work`, where `ONT_STORE_DIR` does not name another.
+pub(crate) const DEFAULT_STORE_DIR: &str = "/var/lib/ontology-platform/ont/v2";
 const DEFAULT_CI_REPO: &str = "park-kyungchan/lifecycle-platform";
 const DEFAULT_CI_CHECK: &str = "rust";
 const DEFAULT_CI_APP_ID: u64 = 15368;
@@ -3700,7 +3702,7 @@ pub(crate) fn help_lists_pg_reconcile_indexes(help_stdout: &str) -> bool {
 }
 
 fn pg_store_dir(c: &Call) -> String {
-    var(&c.env, "ONT_STORE_DIR", "/var/lib/ontology-platform/ont/v2")
+    var(&c.env, "ONT_STORE_DIR", DEFAULT_STORE_DIR)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7693,27 +7695,24 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         return ExitCode::from(exit);
     }
     let only_check = argv.len() == 1 && argv[0] == "check";
-    let only_plan = argv.len() == 1 && argv[0] == "plan";
     let mut bytes = vec![];
     let read = std::io::stdin()
         .take(LIMIT + 1)
         .read_to_end(&mut bytes)
         .is_ok()
         && bytes.len() as u64 <= LIMIT;
-    let (rec, exit) = if !argv.is_empty() && !only_check && !only_plan {
+    let (rec, exit) = if !argv.is_empty() && !only_check {
         let out = invalid("args");
         emit_pass_line(&Host.environment(), &out.0, false);
         out
     } else if !read {
         let out = invalid("stdin");
-        if !only_check && !only_plan {
+        if !only_check {
             emit_pass_line(&Host.environment(), &out.0, false);
         }
         out
     } else if only_check {
         check_request(&serde_json::from_slice(&bytes).unwrap_or(Value::Null))
-    } else if only_plan {
-        crate::deliver_apollo::plan_request(&bytes)
     } else {
         execute(
             &mut Host,

@@ -43,8 +43,6 @@ fn skipped(var: &str, id: &str) {
 }
 const STORE: &str = "/invented/scratch/store.sqlite";
 const PREFIX: &str = "aptest";
-/// The prefix of the writers' units (R24).
-const PAGES: &str = "aptestpg";
 const SLICE: &str = "aptest.slice";
 const CPU_STAT: &str = "/sys/fs/cgroup/aptest.slice/cpu.stat";
 const UUID: &str = "0123abcd-4567-89ef-0123-456789abcdef";
@@ -126,8 +124,6 @@ struct W {
     held: Option<Held>,
     /// The objects of the store that are not units (intents, reviews), by kind and key.
     others: BTreeMap<(String, String), Value>,
-    /// The lines `systemctl list-units` prints for the writers' units.
-    listed_pages: String,
     /// Every call of `ont` fails.
     broken: bool,
     /// The bytes of the request of delivery (`/etc/agent-platform/deliver.json`); None: absent.
@@ -184,7 +180,6 @@ impl W {
             stop_fails: BTreeSet::new(),
             held: None,
             others: BTreeMap::new(),
-            listed_pages: String::new(),
             broken: false,
             deliver: None,
             ancestors: BTreeSet::new(),
@@ -420,23 +415,6 @@ impl W {
                     "objects": objects, "continuation": null}}),
                 )
             }
-            "search" if input["object_type"] == "wave" => {
-                // The waves of the wave advance (R30) by `state`.
-                let states = &input["where"]["all"][0]["in"];
-                assert_eq!(states[0], "state");
-                let states = states[1].as_array().unwrap();
-                let objects: Vec<Value> = self
-                    .others
-                    .iter()
-                    .filter(|((t, _), f)| t == "wave" && states.contains(&f["state"]))
-                    .map(|((_, k), f)| json!({"id": json!({"object_type": "wave", "native_key": k}), "head": {"fields": wrap(f)}}))
-                    .collect();
-                reply(
-                    true,
-                    &json!({"status": "ok", "result": {"basis": {"qualified": true},
-                    "objects": objects, "continuation": null}}),
-                )
-            }
             "search" => {
                 assert_eq!(input["object_type"], "unit");
                 let states = &input["where"]["all"][0]["in"];
@@ -467,26 +445,6 @@ impl W {
                     true,
                     &json!({"status": "ok", "result": {"objects": [{"id": id, "head": "r#1",
                     "observations": [{"revision": "r#1", "fields": wrap(f)}]}]}}),
-                )
-            }
-            "render" if input["view"] == "waves_of_intent" => {
-                // The waves of an intent (R29), keyed and numbered as the view's table holds them.
-                let intent = &input["args"]["intent"];
-                let mut table = "| Key | Number | State |\n| --- | --- | --- |\n".to_owned();
-                let mut rows = 0;
-                for ((t, k), f) in &self.others {
-                    if t == "wave" && f["intent"]["native_key"] == *intent {
-                        table.push_str(&format!(
-                            "| {k} | {} | {} |\n",
-                            f["number"],
-                            f["state"].as_str().unwrap()
-                        ));
-                        rows += 1;
-                    }
-                }
-                reply(
-                    true,
-                    &json!({"status": "ok", "markdown": table, "rows": rows, "truncated": false}),
                 )
             }
             "render" => {
@@ -548,31 +506,6 @@ impl W {
                     "edits": [{"change": "update", "id": input["parameters"]["run"], "revision": "r#2"}]}}),
                 )
             }
-            "action" if input["action_type"] == "ready_unit" => {
-                // The wave advance's ready (R30): claimed by `dispatch`, a draft made ready.
-                assert_eq!(args[1], "apply");
-                assert_eq!(input["role"], "dispatch", "{input}");
-                self.applies += 1;
-                let key = input["parameters"]["unit"]["native_key"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
-                if self.f(&key)["state"] != "draft" {
-                    let refusal = json!({"status": "refused", "code": "submission_criteria",
-                        "failed": ["unit_not_draft"]});
-                    return reply(false, &refusal);
-                }
-                self.set(
-                    &key,
-                    json!({"state": "ready", "ready_at": "2026-11-18T10:00:30Z"}),
-                );
-                let r = self.revision(&key);
-                reply(
-                    true,
-                    &json!({"status": "ok", "result": {"outcome": "applied",
-                    "edits": [{"change": "update", "id": uid(&key), "revision": r}]}}),
-                )
-            }
             "action" => {
                 assert_eq!(args[1], "apply");
                 assert_eq!(input["action_type"], "note_unit_wait", "{input}");
@@ -631,11 +564,6 @@ impl System for W {
                 let pair = ((*clone).to_owned(), (*commit).to_owned(), (*tip).to_owned());
                 text(self.ancestors.contains(&pair), "")
             }
-            ("systemctl", ["list-units", "--all", "--plain", "--no-legend", pattern])
-                if *pattern == format!("{PAGES}-*") =>
-            {
-                text(true, &self.listed_pages)
-            }
             ("systemctl", ["list-units", "--all", "--plain", "--no-legend", pattern]) => {
                 assert_eq!(*pattern, format!("{PREFIX}-*"));
                 match &self.listed {
@@ -657,26 +585,8 @@ impl System for W {
             ("systemctl", ["show", "-p", "ControlGroup", "--value", SLICE]) => {
                 text(true, &format!("/{SLICE}\n"))
             }
-            (
-                "systemd-run",
-                [
-                    "--wait",
-                    "--pipe",
-                    "--collect",
-                    "--quiet",
-                    _,
-                    "--unit",
-                    unit,
-                    ..,
-                ],
-            ) if unit.starts_with("ap-check-") => {
-                // An acceptance check on the base of a draft the wave advance readies (R30): it passes.
-                text(true, "0\n")
-            }
             ("systemd-run", ["--unit", unit, ..]) => {
-                let key = (unit.strip_prefix(&format!("{PAGES}-")))
-                    .or_else(|| unit.strip_prefix(&format!("{PREFIX}-")))
-                    .unwrap();
+                let key = unit.strip_prefix(&format!("{PREFIX}-")).unwrap();
                 assert!(!words.contains(&"--wait"), "the pass waited: {words:?}");
                 text(!self.run_fails.contains(key), "")
             }
@@ -1060,9 +970,7 @@ fn r5_the_reading_of_the_store_and_of_the_service_manager() {
         "aptest-q.service loaded activating start q",
     ]);
     let v = w.ok();
-    // The first search is the wave advance's (R30), the second the units'.
-    let search = w.calls.borrow()[1].clone();
-    assert_eq!(w.calls.borrow()[0].2["object_type"], "wave");
+    let search = w.calls.borrow()[0].clone();
     assert_eq!(search.0, "ont");
     assert_eq!(
         search.2["where"]["all"],
@@ -1533,7 +1441,6 @@ fn r13_a_start_waits_while_the_slice_is_full() {
         "busy",
         "outside",
         "runs",
-        "waves",
     ]
     .map(str::to_owned)
     .into();
@@ -1769,13 +1676,8 @@ fn r18_the_answer() {
             "outside",
             "runs",
             "started",
-            "waiting",
-            "waves"
+            "waiting"
         ]
-    );
-    assert_eq!(
-        v["waves"],
-        json!({"readied": [], "held": [], "stalled": [], "refused": []})
     );
     // A pass that reached R28 says what it closed (none here).
     assert_eq!(v["runs"], json!({"closed": [], "kept": [], "left": 0}));
@@ -1871,16 +1773,14 @@ fn r19_the_only_effects_and_no_call_of_a_test_reaches_the_real_service_manager()
         assert_eq!(v["started"], json!([]));
         let calls = std::fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = calls.lines().collect();
-        assert_eq!(lines.len(), 4, "{calls}");
-        // The search of the waves (R30), then of the units.
+        assert_eq!(lines.len(), 3, "{calls}");
         assert!(lines[0].starts_with("ont search --store "));
-        assert!(lines[1].starts_with("ont search --store "));
         assert_eq!(
-            lines[2],
+            lines[1],
             "systemctl list-units --all --plain --no-legend aptest-*"
         );
         // The search of the `running` runs (R28), which finds none: no close.
-        assert!(lines[3].starts_with("ont search --store "));
+        assert!(lines[2].starts_with("ont search --store "));
         assert_eq!(v["runs"], json!({"closed": [], "kept": [], "left": 0}));
         // The refusals and skips of the command make no call at all.
         std::fs::remove_file(&log).unwrap();
@@ -2104,8 +2004,7 @@ fn iid(key: &str) -> Value {
 }
 impl W {
     /// A draft unit of the lane `objective` of the intent `intent`, added at second `at`, with
-    /// dependencies `deps` and the write set `ws`. Defaults to `kind: "schema"` (High risk) so
-    /// writer-dispatch tests exercise `ap unit write` launching; lean-pipeline tests override `kind`/`class`.
+    /// dependencies `deps` and the write set `ws`.
     fn draft(&mut self, key: &str, intent: &str, at: u32, deps: &[&str], ws: &[&str]) {
         let deps: Vec<Value> = deps.iter().map(|d| uid(d)).collect();
         self.put(
@@ -2137,13 +2036,6 @@ impl W {
     fn horizon(&mut self, p: Value) -> Result<Value, (String, u8)> {
         ap::work::horizon(self, STORE, &p)
             .map_err(|(f, status)| (format!("{}@{}", f.code, f.field), status))
-    }
-    /// The policy with a writer and `pages`.
-    fn writers(&mut self, pages: u64) {
-        let dir = self.p("pages");
-        self.policy_with(json!({
-            "writer": {"model": "opus", "effort": "high", "permission_mode": "auto", "directory": dir},
-            "work": {"prefix": PREFIX, "slice": SLICE, "page_prefix": PAGES, "pages": pages}}));
     }
 }
 fn horizon_units(v: &Value) -> Vec<(String, String)> {
@@ -2239,508 +2131,21 @@ fn r23_the_horizon_of_an_intent() {
     assert_eq!(w.horizon(json!({"intent": "i1"})).unwrap_err().1, 3);
 }
 
-// spec: specs/ap/work.md#R24
+// spec: specs/ap/work.md#R3
+// spec: specs/ap/work.md#R18
 #[test]
-fn r24_the_writers_of_the_pages() {
-    let pass_of = |w: &mut W| {
-        let v = w.ok();
-        v["pages"].clone()
-    };
-    // `pages` 2 and four candidates: two start, two wait.
-    let mut w = W::new();
-    w.writers(2);
-    for (i, key) in ["c1", "c2", "c3", "c4"].iter().enumerate() {
-        w.draft(key, "i1", i as u32, &[], &["a/**"]);
-    }
-    let p = pass_of(&mut w);
-    assert_eq!(keys(&p["started"]), ["c1", "c2"]);
-    assert_eq!(
-        waiting(&p),
-        pairs(&[("c3", "pages 2/2"), ("c4", "pages 2/2")])
-    );
-    let runs = w.calls_of("systemd-run");
-    assert_eq!(runs.len(), 2);
-    let first = &runs[0];
-    assert_eq!(first[..2], ["--unit".to_owned(), format!("{PAGES}-c1")]);
-    let at = first.iter().position(|a| a == "--").unwrap();
-    assert_eq!(
-        first[at + 2..],
-        ["unit", "write", "c1", "--store", STORE].map(str::to_owned)
-    );
-    for key in ["c1", "c2"] {
-        let started = w.dir.join("pages").join(key).join("started");
-        let mode = std::fs::metadata(&started).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
-    assert!(!w.dir.join("pages/c3").exists());
-    // The next pass starts none again: `started` holds them.
-    w.reset();
-    let p = pass_of(&mut w);
-    assert_eq!(keys(&p["not_restarted"]), ["c1", "c2"]);
-    assert_eq!(keys(&p["started"]), ["c3", "c4"]);
-    // A live writer's unit, a held lock, a file `started` and an empty write set each keep a unit from a start.
-    let mut w = W::new();
-    w.writers(8);
-    for (i, key) in ["e1", "e2", "e3", "e4"].iter().enumerate() {
-        w.draft(key, "i1", i as u32, &[], &["a/**"]);
-    }
-    w.set("e4", json!({"write_set": []}));
-    w.listed_pages = format!("{PAGES}-e1.service loaded active running e1\n");
-    let _lock = hold(&w.dir.join("pages/e2/lock"));
-    std::fs::create_dir_all(w.dir.join("pages/e3")).unwrap();
-    std::fs::write(w.dir.join("pages/e3/started"), "").unwrap();
-    let p = pass_of(&mut w);
-    assert_eq!(p["started"], json!([]));
-    assert_eq!(keys(&p["in_flight"]), ["e1", "e2"]);
-    assert_eq!(keys(&p["not_restarted"]), ["e3"]);
-    assert_eq!(p["waiting"], json!([]));
-    assert!(w.calls_of("systemd-run").is_empty());
-    // A failed `systemd-run` leaves no file `started`.
-    let mut w = W::new();
-    w.writers(2);
-    w.draft("f1", "i1", 1, &[], &["a/**"]);
-    w.run_fails.insert("f1".into());
-    let p = pass_of(&mut w);
-    assert_eq!(waiting(&p), pairs(&[("f1", "start failed")]));
-    assert!(!w.dir.join("pages/f1/started").exists());
-    // A draft with a page, or whose dependency is a draft without one, is no candidate.
-    let mut w = W::new();
-    w.writers(2);
-    w.draft("g0", "i1", 1, &[], &["a/**"]);
-    w.set(
-        "g0",
-        json!({"acceptance": [{"check": "true", "kind": "invariant"}]}),
-    );
-    w.draft("g1", "i1", 2, &["g0"], &["a/**"]);
-    let p = pass_of(&mut w);
-    assert_eq!(p["started"], json!([]));
-    // A writer starts while every slot is taken, and while the load is over the limit.
-    let mut w = W::new();
-    w.writers(2);
-    w.ready("r", &["r/**"], 1);
-    w.draft("s1", "i1", 1, &[], &["a/**"]);
-    w.live(&[
-        "aptest-d1.service loaded active running d",
-        "aptest-d2.service loaded active running d",
-        "aptest-d3.service loaded active running d",
-    ]);
-    let v = w.ok();
-    assert_eq!(waiting(&v), pairs(&[("r", "slots 3/3")]));
-    assert_eq!(keys(&v["pages"]["started"]), ["s1"]);
-    assert_eq!(v["started"], json!([]));
-    let mut w = W::new();
-    w.writers(2);
-    let mut policy: Value =
-        serde_json::from_slice(&std::fs::read(w.dir.join("policy.json")).unwrap()).unwrap();
-    policy["quota"] = json!({"slice": SLICE, "busy_limit": 50});
-    std::fs::write(w.dir.join("policy.json"), policy.to_string()).unwrap();
-    w.ready("r", &["r/**"], 1);
-    w.draft("s1", "i1", 1, &[], &["a/**"]);
-    w.load(4, 60, 200);
-    let v = w.ok();
-    assert_eq!(waiting(&v), pairs(&[("r", "cpu over 50%")]));
-    assert_eq!(keys(&v["pages"]["started"]), ["s1"]);
-    // A writer of a wrong form refuses the pass before the lock, whatever `pages`.
-    let mut w = W::new();
-    w.policy_with(json!({"writer": {"model": "opus"},
-        "work": {"prefix": PREFIX, "slice": SLICE, "page_prefix": PAGES, "pages": 0}}));
-    assert_eq!(w.refused(), ("policy_invalid@policy".into(), 2));
-    assert!(!w.root().exists());
-    // `page_prefix` equal to `prefix`, or one beginning with the other and `-`: refused only with a writer.
-    for page_prefix in [PREFIX, "aptest-p"] {
+fn r3_work_rejects_retired_page_members_and_ignores_writer() {
+    for (field, value) in [("pages", json!(0)), ("page_prefix", json!("ap-page"))] {
         let mut w = W::new();
-        w.policy_with(
-            json!({"work": {"prefix": PREFIX, "slice": SLICE, "page_prefix": page_prefix}}),
-        );
-        w.ok();
-        w.writers(2);
-        let mut policy: Value =
-            serde_json::from_slice(&std::fs::read(w.dir.join("policy.json")).unwrap()).unwrap();
-        policy["work"]["page_prefix"] = json!(page_prefix);
-        std::fs::write(w.dir.join("policy.json"), policy.to_string()).unwrap();
-        let e = w.pass().unwrap_err();
-        assert_eq!((e.failure.code, e.status), ("policy_invalid", 2));
-        assert!(
-            e.failure
-                .detail
-                .as_str()
-                .unwrap()
-                .starts_with("work.page_prefix")
-        );
+        w.policy_with(json!({"work": {"prefix": PREFIX, "slice": SLICE, field: value}}));
+        assert_eq!(w.refused(), ("policy_invalid@policy".into(), 2), "{field}");
     }
-    // With `--store`, a writer needs `work.page_prefix` and `writer.directory`.
     let mut w = W::new();
-    w.policy_with(
-        json!({"writer": {"model": "opus", "effort": "high", "permission_mode": "auto"}}),
-    );
-    assert_eq!(w.refused(), ("invalid_input@policy".into(), 2));
-}
-
-/// The words after `<this ap>` of each `systemd-run` of a writer, joined.
-fn writes(w: &W) -> Vec<String> {
-    let runs = w.calls_of("systemd-run");
-    runs.iter()
-        .map(|a| {
-            let at = a.iter().position(|x| x == "--").unwrap();
-            a[at + 2..at + 5].join(" ")
-        })
-        .collect()
-}
-/// The text of the file `started` of the writer of `key`.
-fn started_of(w: &W, key: &str) -> String {
-    std::fs::read_to_string(w.dir.join("pages").join(key).join("started")).unwrap()
-}
-fn acceptance() -> Value {
-    json!({"acceptance": [{"check": "true", "kind": "invariant"}]})
-}
-
-// spec: specs/ap/work.md#R24
-#[test]
-fn r24_a_writer_is_started_again_once_for_a_new_revision() {
-    let mut w = W::new();
-    w.writers(2);
+    w.policy_with(json!({"writer": "ignored"}));
     w.draft("c1", "i1", 1, &[], &["a/**"]);
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["started"]), ["c1"]);
-    // The pass wrote the revision it read, by a write and a rename.
-    assert_eq!(started_of(&w, "c1"), w.revision("c1"));
-    assert_eq!(w.gets(), ["c1"]);
-    assert!(!w.dir.join("pages/c1/started.new").exists());
-    w.reset();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["not_restarted"]), ["c1"]);
-    assert!(w.calls_of("systemd-run").is_empty());
-    // A written page and a new revision: one start, the file holding the new revision first.
-    w.set("c1", acceptance());
-    let before = started_of(&w, "c1");
-    assert_ne!(before, w.revision("c1"));
-    w.reset();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["started"]), ["c1"]);
-    assert_eq!(writes(&w), ["unit write c1"]);
-    assert_eq!(started_of(&w, "c1"), w.revision("c1"));
-    assert!(!w.dir.join("pages/c1/started.new").exists());
-    w.reset();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["not_restarted"]), ["c1"]);
-    assert!(w.calls_of("systemd-run").is_empty());
-    // An amendment of `wave` alone, and one of `implementer` alone, each restart it once.
-    for set in [
-        json!({"wave": 2}),
-        json!({"implementer": {"runtime": "claude", "model": "opus", "effort": "max"}}),
-    ] {
-        w.set("c1", set);
-        w.reset();
-        let p = w.ok()["pages"].clone();
-        assert_eq!(keys(&p["started"]), ["c1"]);
-        assert_eq!(writes(&w), ["unit write c1"]);
-        assert_eq!(started_of(&w, "c1"), w.revision("c1"));
-        w.reset();
-        let p = w.ok()["pages"].clone();
-        assert_eq!(keys(&p["not_restarted"]), ["c1"]);
-        assert!(w.calls_of("systemd-run").is_empty());
-    }
-    // A page `none` whose file holds an older revision is started.
-    let mut w = W::new();
-    w.writers(2);
-    w.draft("n1", "i1", 1, &[], &["a/**"]);
-    w.set("n1", json!({"wave": 1}));
-    std::fs::create_dir_all(w.dir.join("pages/n1")).unwrap();
-    std::fs::write(w.dir.join("pages/n1/started"), "r#1").unwrap();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["started"]), ["n1"]);
-    assert_eq!(writes(&w), ["unit write n1"]);
-    assert_eq!(started_of(&w, "n1"), "r#2");
-    // A page whose look accepted it, with an older revision in its file, is no candidate.
-    let mut w = W::new();
-    w.writers(2);
-    w.draft("a1", "i1", 1, &[], &["a/**"]);
-    w.set("a1", acceptance());
-    w.accept_page("rv-a1", "a1");
-    std::fs::create_dir_all(w.dir.join("pages/a1")).unwrap();
-    std::fs::write(w.dir.join("pages/a1/started"), "r#1").unwrap();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(
-        p,
-        json!({"started": [], "not_restarted": [], "waiting": [], "in_flight": []})
-    );
-    assert!(w.calls_of("systemd-run").is_empty());
-    assert_eq!(started_of(&w, "a1"), "r#1");
-}
-
-// spec: specs/ap/work.md#R24
-#[test]
-fn r24_a_written_page_with_an_empty_or_no_file_started_gets_no_writer() {
-    let mut w = W::new();
-    w.writers(8);
-    // A page written by hand: no file `started`.
-    w.draft("h1", "i1", 1, &[], &["a/**"]);
-    w.set("h1", acceptance());
-    // An empty file, with a page and without one.
-    w.draft("e1", "i1", 2, &[], &["a/**"]);
-    w.set("e1", acceptance());
-    w.draft("e2", "i1", 3, &[], &["a/**"]);
-    for key in ["e1", "e2"] {
-        std::fs::create_dir_all(w.dir.join("pages").join(key)).unwrap();
-        std::fs::write(w.dir.join("pages").join(key).join("started"), "").unwrap();
-    }
-    // A file `started` that is a link to a file holding another revision.
-    w.draft("l1", "i1", 4, &[], &["a/**"]);
-    w.set("l1", acceptance());
-    let target = w.dir.join("elsewhere-started");
-    std::fs::write(&target, "r#1").unwrap();
-    std::fs::create_dir_all(w.dir.join("pages/l1")).unwrap();
-    std::os::unix::fs::symlink(&target, w.dir.join("pages/l1/started")).unwrap();
-    // A `<pages>/<key>` that is a link to a directory whose `started` holds another revision.
-    w.draft("l2", "i1", 5, &[], &["a/**"]);
-    w.set("l2", acceptance());
-    let real = w.dir.join("elsewhere-home");
-    std::fs::create_dir_all(&real).unwrap();
-    std::fs::write(real.join("started"), "r#1").unwrap();
-    std::os::unix::fs::symlink(&real, w.dir.join("pages/l2")).unwrap();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(p["started"], json!([]));
-    assert_eq!(keys(&p["not_restarted"]), ["e1", "e2", "l1", "l2"]);
-    assert_eq!(p["waiting"], json!([]));
-    assert!(w.calls_of("systemd-run").is_empty());
-    let gets = w.gets();
-    assert!(
-        !gets
-            .iter()
-            .any(|k| ["e1", "e2", "l1", "l2", "h1"].contains(&k.as_str())),
-        "{gets:?}"
-    );
-    let rendered: Vec<String> = w
-        .calls
-        .borrow()
-        .iter()
-        .filter(|c| c.0 == "ont" && c.1[0] == "render")
-        .map(|c| c.2["args"]["unit"].as_str().unwrap().to_owned())
-        .collect();
-    assert!(!rendered.iter().any(|k| k == "h1"), "{rendered:?}");
-    assert!(!w.dir.join("pages/h1").exists());
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "r#1");
-    assert_eq!(
-        std::fs::read_to_string(real.join("started")).unwrap(),
-        "r#1"
-    );
-    assert!(!real.join("started.new").exists());
-    for key in ["e1", "e2"] {
-        assert_eq!(started_of(&w, key), "");
-    }
-}
-
-// spec: specs/ap/work.md#R24
-#[test]
-fn r24_a_restart_that_fails_leaves_the_file_started_as_it_was() {
-    let mut w = W::new();
-    w.writers(2);
-    w.draft("f1", "i1", 1, &[], &["a/**"]);
-    w.set("f1", acceptance());
-    let home = w.dir.join("pages/f1");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("started"), "r#1").unwrap();
-    std::fs::set_permissions(home.join("started"), std::fs::Permissions::from_mode(0o600)).unwrap();
-    // A leftover of a killed write is removed.
-    std::fs::write(home.join("started.new"), "left").unwrap();
-    w.run_fails.insert("f1".into());
-    let p = w.ok()["pages"].clone();
-    assert_eq!(waiting(&p), pairs(&[("f1", "start failed")]));
-    assert_eq!(writes(&w), ["unit write f1"]);
-    assert_eq!(started_of(&w, "f1"), "r#1");
-    let mode = std::fs::symlink_metadata(home.join("started"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
-    assert!(
-        std::fs::symlink_metadata(home.join("started"))
-            .unwrap()
-            .is_file()
-    );
-    assert!(!home.join("started.new").exists());
-    // The next pass tries again; a start leaves the revision and no `started.new`.
-    w.run_fails.clear();
-    w.reset();
-    let p = w.ok()["pages"].clone();
-    assert_eq!(keys(&p["started"]), ["f1"]);
-    assert_eq!(started_of(&w, "f1"), w.revision("f1"));
-    let mode = std::fs::metadata(home.join("started"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
-    assert!(!home.join("started.new").exists());
-}
-
-// spec: specs/ap/work.md#R24
-#[test]
-fn r24_each_dependency_and_each_units_reviews_are_read_once_a_pass() {
-    let mut w = W::new();
-    w.writers(8);
-    // A dependency of three drafts of two intents: a draft with a page that is accepted.
-    w.draft("d0", "i1", 0, &[], &["a/**"]);
-    w.set(
-        "d0",
-        json!({"acceptance": [{"check": "true", "kind": "invariant"}]}),
-    );
-    w.accept_page("rv-d0", "d0");
-    w.draft("x1", "i1", 1, &["d0"], &["a/**"]);
-    w.draft("x2", "i1", 2, &["d0"], &["a/**"]);
-    w.draft("y1", "i2", 3, &["d0"], &["a/**"]);
-    // Drafts that can be no candidate: one with a page, one with an empty write set.
-    for (dep, at) in [("m1", 0), ("m3", 0)] {
-        w.draft(dep, "i9", at, &[], &["x/**"]);
-        w.set(dep, json!({"state": "merged"}));
-    }
-    w.draft("z1", "i1", 4, &["m1"], &["a/**"]);
-    w.set(
-        "z1",
-        json!({"acceptance": [{"check": "true", "kind": "invariant"}]}),
-    );
-    w.draft("z3", "i1", 5, &["m3"], &[]);
     let v = w.ok();
-    assert_eq!(
-        v["pages"],
-        json!({"started": ["x1", "x2", "y1"], "not_restarted": [], "waiting": [], "in_flight": []})
-    );
-    let gets = w.gets();
-    assert_eq!(gets.iter().filter(|k| *k == "d0").count(), 1, "{gets:?}");
-    assert!(!gets.iter().any(|k| k == "m1" || k == "m3"), "{gets:?}");
-    let rendered: Vec<String> = w
-        .calls
-        .borrow()
-        .iter()
-        .filter(|c| c.0 == "ont" && c.1[0] == "render")
-        .map(|c| {
-            assert_eq!(c.2["view"], "reviews_of_unit");
-            c.2["args"]["unit"].as_str().unwrap().to_owned()
-        })
-        .collect();
-    let named: BTreeSet<&String> = rendered.iter().collect();
-    assert_eq!(named.len(), rendered.len(), "{rendered:?}");
-    assert!(rendered.iter().any(|k| k == "d0"), "{rendered:?}");
-    assert!(
-        !rendered.iter().any(|k| k == "z1" || k == "z3"),
-        "{rendered:?}"
-    );
-}
-
-// spec: specs/ap/work.md#R25
-#[test]
-fn r25_the_member_pages_only_in_a_pass_of_the_writers() {
-    // Without a writer, and with a writer and `pages` 0, the same calls and the same answer.
-    let run = |writer: bool| {
-        let mut w = W::new();
-        match writer {
-            true => w.writers(0),
-            false => w.policy_with(json!({})),
-        }
-        w.ready("r", &["r/**"], 1);
-        w.draft("c1", "i1", 1, &[], &["a/**"]);
-        let v = w.ok();
-        let calls: Vec<(String, Vec<String>)> = w
-            .calls
-            .borrow()
-            .iter()
-            .map(|c| (c.0.clone(), c.1.clone()))
-            .collect();
-        (v, calls)
-    };
-    let (without, calls) = run(false);
-    let (with, calls_with) = run(true);
-    assert_eq!(without, with);
-    assert!(without.get("pages").is_none());
-    assert_eq!(calls.len(), calls_with.len());
-    // A pass of R24: the member `pages` with its four lists; its files are the directories and `started`.
-    let mut w = W::new();
-    w.writers(1);
-    w.draft("c1", "i1", 1, &[], &["a/**"]);
-    w.draft("c2", "i1", 2, &[], &["a/**"]);
-    w.listed_pages = format!("{PAGES}-gone.service loaded active running x\n");
-    let v = w.ok();
-    let p = &v["pages"];
-    let members: BTreeSet<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(
-        members,
-        BTreeSet::from(["started", "not_restarted", "waiting", "in_flight"])
-    );
-    assert_eq!(keys(&p["in_flight"]), [format!("{PAGES}-gone.service")]);
-    assert_eq!(
-        waiting(p),
-        pairs(&[("c1", "pages 1/1"), ("c2", "pages 1/1")])
-    );
-    assert!(w.bodies("apply").is_empty(), "no action for a writer");
-    assert_eq!(tree(&w.dir.join("pages")), BTreeSet::new());
-    let mut w = W::new();
-    w.writers(1);
-    w.draft("c1", "i1", 1, &[], &["a/**"]);
-    w.ok();
-    assert_eq!(
-        tree(&w.dir.join("pages")),
-        BTreeSet::from(["c1/".to_owned(), "c1/started".to_owned()])
-    );
-}
-
-// spec: specs/ap/work.md#R24
-#[test]
-fn r24_lean_pipeline_auto_launches_page_writer_only_for_high_risk_drafts() {
-    let mut w = W::new();
-    let dir = w.p("pages");
-    let units_dir = w.p("units");
-    w.policy_with(json!({
-        "units": {
-            "directory": units_dir,
-            "approval": {
-                "contract": "verifier",
-                "guarded": ["ontology/**", "deploy/**"],
-                "sample": 10
-            }
-        },
-        "writer": {"model": "opus", "effort": "high", "permission_mode": "auto", "directory": dir},
-        "work": {"prefix": PREFIX, "slice": SLICE, "page_prefix": PAGES, "pages": 8}
-    }));
-    // Low-risk plain draft -> skipped.
-    w.draft("low-plain", "i1", 1, &[], &["crates/ap/src/a.rs"]);
-    w.set(
-        "low-plain",
-        json!({"class": "plain", "kind": "rust", "estimate_lines": 100}),
-    );
-    // Low-risk docs contract draft -> skipped.
-    w.draft("low-docs", "i1", 2, &[], &["docs/guide.md"]);
-    w.set("low-docs", json!({"kind": "docs", "estimate_lines": 120}));
-    // Medium-risk standard code contract draft -> skipped.
-    w.draft("med-rust", "i1", 3, &[], &["crates/ap/src/work.rs"]);
-    w.set("med-rust", json!({"kind": "rust", "estimate_lines": 250}));
-    // High-risk by kind ("schema") -> launched.
-    w.draft("high-kind", "i1", 4, &[], &["crates/ap/src/auth.rs"]);
-    w.set("high-kind", json!({"kind": "schema"}));
-    // High-risk by class ("effect") -> launched.
-    w.draft("high-effect", "i1", 5, &[], &["scripts/run.sh"]);
-    w.set("high-effect", json!({"class": "effect", "kind": "script"}));
-    // High-risk by guarded pattern ("ontology/**") -> launched.
-    w.draft("high-guarded", "i1", 6, &[], &["ontology/work.schema.json"]);
-    w.set(
-        "high-guarded",
-        json!({"kind": "rust", "estimate_lines": 40}),
-    );
-
-    let v = w.ok();
-    let p = &v["pages"];
-    assert_eq!(
-        keys(&p["started"]),
-        ["high-kind", "high-effect", "high-guarded"]
-    );
-    assert_eq!(p["waiting"], json!([]));
-    assert_eq!(p["not_restarted"], json!([]));
-    assert_eq!(
-        writes(&w),
-        [
-            "unit write high-kind",
-            "unit write high-effect",
-            "unit write high-guarded"
-        ]
-    );
+    assert!(v.get("pages").is_none(), "{v}");
+    assert!(w.calls_of("systemd-run").is_empty());
 }
 
 /// The commits of the delivery trials: a dependency's merge, and the tips of the record.
@@ -3319,8 +2724,7 @@ fn r28_the_three_oldest_orphans_are_closed_by_r14_and_the_next_pass_closes_the_r
     assert_eq!(
         v,
         json!({"started": [], "cut": [], "not_restarted": [], "waiting": [], "in_flight": [],
-            "busy": null, "outside": null, "runs": v["runs"],
-            "waves": {"readied": [], "held": [], "stalled": [], "refused": []}})
+            "busy": null, "outside": null, "runs": v["runs"]})
     );
     let bodies = w.closes();
     assert_eq!(bodies.len(), 3);
@@ -3644,18 +3048,9 @@ fn stopped_unit_holds_write_set_and_stops_live_service() {
 
 // spec: specs/ap/work.md#R7
 // spec: specs/ap/work.md#R9
-// spec: specs/ap/orchestrate.md#R7
 #[test]
-fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_emit_unit_stalled() {
+fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_stay_listed() {
     let mut w = W::new();
-    let orch_dir = w.dir.join("orchestrator");
-    w.env.push((
-        "AP_ORCHESTRATE_DIR".into(),
-        orch_dir.to_string_lossy().into_owned(),
-    ));
-    let orch = ap::orchestrate::Orchestrator::new(&orch_dir);
-    orch.upsert_rule(ap::orchestrate::default_unit_stalled_rule())
-        .unwrap();
 
     let head = "a".repeat(40);
     let merge_unit = || {
@@ -3696,8 +3091,8 @@ fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_emit_unit_stalled
     )
     .unwrap();
 
-    // Pass 1 (t=0): cut-u and m-retry record first-seen in retry.json (not started, no stalled event).
-    // m-fail is non-retryable: never retried, immediately emits unit_stalled.
+    // Pass 1 (t=0): cut-u and m-retry record first-seen in retry.json (not started).
+    // m-fail is non-retryable: never retried.
     let v1 = w.ok();
     assert_eq!(keys(&v1["started"]), Vec::<String>::new());
     assert_eq!(keys(&v1["cut"]), ["cut-u"]);
@@ -3706,21 +3101,12 @@ fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_emit_unit_stalled
     assert!(w.root().join("m-retry").join("retry.json").exists());
     assert!(!w.root().join("m-fail").join("retry.json").exists());
 
-    let st1: ap::orchestrate::DurableState =
-        serde_json::from_slice(&std::fs::read(orch_dir.join("state.json")).unwrap()).unwrap();
-    assert_eq!(st1.inbox.len(), 1);
-    assert_eq!(st1.inbox[0].id, format!("unit_stalled:m-fail:{rev_m_fail}"));
-    assert_eq!(st1.inbox[0].payload["cause"], "merge_check_failed");
-
-    // Pass 2 (t=30s): still under 60s delay -> no retry yet, still only m-fail in inbox.
+    // Pass 2 (t=30s): still under 60s delay -> no retry yet.
     w.clock.set(Duration::from_secs(30));
     w.reset();
     let v2 = w.ok();
     assert_eq!(keys(&v2["started"]), Vec::<String>::new());
     assert_eq!(keys(&v2["cut"]), ["cut-u"]);
-    let st2: ap::orchestrate::DurableState =
-        serde_json::from_slice(&std::fs::read(orch_dir.join("state.json")).unwrap()).unwrap();
-    assert_eq!(st2.inbox.len(), 1);
 
     // Pass 3 (t=60s): delay elapsed -> cut-u and m-retry each retry once via systemd-run.
     w.clock.set(Duration::from_secs(60));
@@ -3730,264 +3116,11 @@ fn cut_and_retryable_merge_refusal_retry_once_after_delay_then_emit_unit_stalled
     assert_eq!(keys(&v3["cut"]), Vec::<String>::new());
     assert_eq!(keys(&v3["not_restarted"]), ["m-fail"]);
 
-    // Pass 4 (t=120s): still at same revision after single retry -> no second retry, emits unit_stalled.
+    // Pass 4 (t=120s): still at same revision after single retry -> no second retry.
     w.clock.set(Duration::from_secs(120));
     w.reset();
     let v4 = w.ok();
     assert_eq!(keys(&v4["started"]), Vec::<String>::new());
     assert_eq!(keys(&v4["cut"]), ["cut-u"]);
     assert_eq!(keys(&v4["not_restarted"]), ["m-fail", "m-retry"]);
-
-    let rev_cut = w.revision("cut-u");
-    let st4: ap::orchestrate::DurableState =
-        serde_json::from_slice(&std::fs::read(orch_dir.join("state.json")).unwrap()).unwrap();
-    let ids: BTreeSet<String> = st4.inbox.iter().map(|e| e.id.clone()).collect();
-    assert_eq!(
-        ids,
-        [
-            format!("unit_stalled:cut-u:{rev_cut}"),
-            format!("unit_stalled:m-fail:{rev_m_fail}"),
-            format!("unit_stalled:m-retry:{rev_m_retry}"),
-        ]
-        .into_iter()
-        .collect()
-    );
-
-    // Emit failure (unwritable orchestrator path) never fails an ap work pass.
-    let bad_orch = w.dir.join("not-a-dir");
-    std::fs::write(&bad_orch, "file").unwrap();
-    w.env.retain(|(k, _)| k != "AP_ORCHESTRATE_DIR");
-    w.env.push((
-        "AP_ORCHESTRATE_DIR".into(),
-        bad_orch.to_string_lossy().into_owned(),
-    ));
-    w.reset();
-    let v5 = w.ok();
-    assert_eq!(keys(&v5["cut"]), ["cut-u"]);
-}
-
-fn wid(key: &str) -> Value {
-    json!({"object_type": "wave", "native_key": key})
-}
-fn sha256(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
-}
-impl W {
-    /// The wave `key` of the intent `i1`, numbered `number`, in `state`; with `plan`, its plan file under the
-    /// units directory and the plan's digest stored as `plan_digest`.
-    fn wave(&mut self, key: &str, number: u64, state: &str, plan: Option<&[&str]>) {
-        let mut f = json!({"intent": iid("i1"), "number": number, "state": state});
-        if let Some(plan) = plan {
-            let units: Vec<Value> = plan.iter().map(|u| json!({"unit": u})).collect();
-            let bytes = serde_json::to_vec(&json!({"wave": key, "units": units})).unwrap();
-            let dir = self.root().join("waves");
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join(format!("{key}.json")), &bytes).unwrap();
-            f["plan_digest"] = json!(sha256(&bytes));
-        }
-        self.others.insert(("wave".into(), key.into()), f);
-    }
-    /// A draft of the lane `small` without a repository in the wave `wave`, depending on `deps`.
-    fn wave_draft(&mut self, key: &str, wave: &str, deps: &[&str]) {
-        let deps: Vec<Value> = deps.iter().map(|d| uid(d)).collect();
-        self.put(
-            key,
-            json!({"lane": "small", "class": "plain", "objective": format!("invented {key}"),
-            "write_set": [format!("docs/{key}.md")], "state": "draft", "wave_ref": wid(wave),
-            "depends_on": deps, "acceptance": [{"check": "true", "kind": "invariant"}],
-            "implementer": {"runtime": "claude", "model": "opus", "effort": "high"},
-            "verifier": {"runtime": "claude", "model": "opus", "effort": "high"}}),
-        );
-    }
-    fn orchestrated(&mut self) -> PathBuf {
-        let dir = self.dir.join("orchestrator");
-        self.env.push((
-            "AP_ORCHESTRATE_DIR".into(),
-            dir.to_string_lossy().into_owned(),
-        ));
-        dir
-    }
-}
-fn inbox(dir: &Path) -> Vec<String> {
-    let Ok(bytes) = std::fs::read(dir.join("state.json")) else {
-        return vec![];
-    };
-    let st: ap::orchestrate::DurableState = serde_json::from_slice(&bytes).unwrap();
-    st.inbox.iter().map(|e| e.id.clone()).collect()
-}
-
-// spec: specs/ap/work.md#R30
-#[test]
-fn r30_a_compiled_wave_readies_its_next_draft_under_dispatch() {
-    let mut w = W::new();
-    w.wave("w1", 1, "running", Some(&["d0", "d1", "d2"]));
-    w.put(
-        "d0",
-        json!({"state": "merged", "lane": "small", "wave_ref": wid("w1")}),
-    );
-    w.wave_draft("d1", "w1", &["d0"]);
-    // A draft whose dependency is not merged waits for a later pass.
-    w.wave_draft("d2", "w1", &["d1"]);
-    let v = w.ok();
-    assert_eq!(
-        v["waves"],
-        json!({"readied": ["d1"], "held": [], "stalled": [], "refused": []})
-    );
-    assert_eq!(w.f("d1")["state"], "ready");
-    assert_eq!(w.f("d2")["state"], "draft");
-    // The one ready applied claims `dispatch`, without a Lead's session (the fake asserts the role).
-    let readies: Vec<Value> = w
-        .bodies("apply")
-        .into_iter()
-        .filter(|b| b["action_type"] == "ready_unit")
-        .collect();
-    assert_eq!(readies.len(), 1);
-    assert_eq!(readies[0]["role"], "dispatch");
-    assert_eq!(readies[0]["parameters"]["unit"]["native_key"], "d1");
-    // Its check ran on the base under the service manager, as `ap unit ready`'s does.
-    let checks = w.calls_of("systemd-run");
-    assert!(
-        checks
-            .iter()
-            .any(|c| c.iter().any(|a| a.starts_with("ap-check-"))),
-        "{checks:?}"
-    );
-}
-
-// spec: specs/ap/work.md#R30
-#[test]
-fn r30_a_plan_file_missing_or_of_another_digest_stalls_once_and_readies_nothing() {
-    for cause in ["plan_missing", "plan_digest_mismatch"] {
-        let mut w = W::new();
-        let orch = w.orchestrated();
-        w.wave("w1", 1, "planned", Some(&["d1"]));
-        w.wave_draft("d1", "w1", &[]);
-        let file = w.root().join("waves").join("w1.json");
-        if cause == "plan_missing" {
-            std::fs::remove_file(&file).unwrap();
-        } else {
-            std::fs::write(
-                &file,
-                br#"{"wave": "w1", "units": [{"unit": "d1"}, {"unit": "d9"}]}"#,
-            )
-            .unwrap();
-        }
-        let v = w.ok();
-        assert_eq!(
-            v["waves"],
-            json!({"readied": [], "held": [], "stalled": [{"wave": "w1", "cause": cause}],
-                "refused": []})
-        );
-        assert_eq!(w.f("d1")["state"], "draft");
-        assert!(w.gets().is_empty(), "{:?}", w.gets());
-        assert!(w.bodies("apply").is_empty());
-        let digest = w.others[&("wave".to_owned(), "w1".to_owned())]["plan_digest"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let id = format!("wave_stalled:w1:{cause}:{}", &digest[..16]);
-        assert_eq!(inbox(&orch), std::slice::from_ref(&id));
-        // The next pass stalls again, and the event stays one.
-        w.reset();
-        let v = w.ok();
-        assert_eq!(v["waves"]["stalled"][0]["cause"], cause);
-        assert_eq!(inbox(&orch), [id]);
-    }
-}
-
-// spec: specs/ap/work.md#R30
-#[test]
-fn r30_a_leased_a_blocked_or_an_uncompiled_wave_readies_nothing() {
-    // A lease ahead: the wave is its Lead's.
-    let mut w = W::new();
-    w.wave("w1", 1, "running", Some(&["d1"]));
-    let wave = w.others.get_mut(&("wave".into(), "w1".into())).unwrap();
-    wave["lead_session"] = json!("lead-session");
-    wave["lead_lease_until"] = json!("2099-01-01T00:00:00Z");
-    w.wave_draft("d1", "w1", &[]);
-    let v = w.ok();
-    assert_eq!(v["waves"]["held"], json!(["w1"]));
-    assert_eq!(v["waves"]["readied"], json!([]));
-    assert_eq!(w.f("d1")["state"], "draft");
-    // A lease run out is no lease.
-    let wave = w.others.get_mut(&("wave".into(), "w1".into())).unwrap();
-    wave["lead_lease_until"] = json!("2001-01-01T00:00:00Z");
-    w.reset();
-    let v = w.ok();
-    assert_eq!(v["waves"]["held"], json!([]));
-    assert_eq!(v["waves"]["readied"], json!(["d1"]));
-    // A wave without a plan_digest, a blocked wave and a done wave: no read of their drafts.
-    for (state, plan) in [("running", false), ("blocked", true), ("done", true)] {
-        let mut w = W::new();
-        w.wave("w1", 1, state, plan.then_some(&["d1"][..]));
-        w.wave_draft("d1", "w1", &[]);
-        let v = w.ok();
-        assert_eq!(
-            v["waves"],
-            json!({"readied": [], "held": [], "stalled": [], "refused": []}),
-            "{state}"
-        );
-        assert!(w.gets().is_empty(), "{state}: {:?}", w.gets());
-        assert_eq!(w.f("d1")["state"], "draft");
-    }
-    // A draft of another wave the plan names is not this wave's.
-    let mut w = W::new();
-    w.wave("w1", 1, "running", Some(&["d1"]));
-    w.wave("w2", 2, "running", None);
-    w.wave_draft("d1", "w2", &[]);
-    let v = w.ok();
-    assert_eq!(v["waves"]["readied"], json!([]));
-    assert_eq!(w.f("d1")["state"], "draft");
-}
-
-// spec: specs/ap/work.md#R29
-// spec: specs/ap/work.md#R10
-#[test]
-fn r29_nothing_of_a_blocked_wave_starts_or_merges() {
-    let head = "a".repeat(40);
-    // The wave by `wave_ref`.
-    let mut w = W::new();
-    w.wave("wb", 1, "blocked", None);
-    w.ready("r", &["r/**"], 1);
-    w.set("r", json!({"wave_ref": wid("wb")}));
-    let mut m = accepted("plain", &head, None);
-    m["wave_ref"] = wid("wb");
-    w.put("m", m);
-    let v = w.ok();
-    assert_eq!(v["started"], json!([]));
-    assert!(w.calls_of("systemd-run").is_empty());
-    assert_eq!(
-        waiting(&v),
-        pairs(&[("m", "wave_blocked"), ("r", "wave_blocked")])
-    );
-    assert_eq!(w.notes(), pairs(&[("r", "wave_blocked")]));
-    // The wave of the intent with the unit's integer `wave`.
-    let mut w = W::new();
-    w.wave("wb", 2, "blocked", None);
-    w.wave("wr", 1, "running", None);
-    w.ready("r", &["r/**"], 1);
-    w.set("r", json!({"intent": iid("i1"), "wave": 2}));
-    w.ready("s", &["s/**"], 2);
-    w.set("s", json!({"intent": iid("i1"), "wave": 1}));
-    let v = w.ok();
-    assert_eq!(keys(&v["started"]), ["s"]);
-    assert_eq!(waiting(&v), pairs(&[("r", "wave_blocked")]));
-    // A wave in another state, or none: as without a wave.
-    for state in ["running", "planned", "done"] {
-        let mut w = W::new();
-        w.wave("wb", 1, state, None);
-        let mut m = accepted("plain", &head, None);
-        m["wave_ref"] = wid("wb");
-        w.put("m", m);
-        w.ready("r", &["r/**"], 1);
-        w.set("r", json!({"wave_ref": wid("wb")}));
-        let v = w.ok();
-        assert_eq!(keys(&v["started"]), ["m", "r"], "{state}");
-    }
-    let mut w = W::new();
-    w.ready("r", &["r/**"], 1);
-    w.set("r", json!({"wave_ref": wid("gone")}));
-    let v = w.ok();
-    assert_eq!(keys(&v["started"]), ["r"]);
 }
