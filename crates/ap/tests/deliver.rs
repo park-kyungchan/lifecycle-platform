@@ -9215,17 +9215,10 @@ fn old_name_review_accepts() {
 // spec: specs/ap/deliver.md#R69
 #[test]
 fn r60_r63_cloud_engine_push_validates_pushes_when_up_and_never_starts_when_stopped() {
-    // 1. deploy/deliver.json carries `cloud` and passes `check_request`.
+    // 1. deploy/deliver.json omits `cloud` (timer leaves on-demand cloud to ap check's sync) and passes `check_request`.
     let live: Value = serde_json::from_str(include_str!("../../../deploy/deliver.json")).unwrap();
     assert_eq!(check_request(&live), (json!({"status": "ok"}), 0));
-    assert_eq!(
-        live["cloud"],
-        json!({
-            "host": "cloud",
-            "ssh": "apcheck@gce-checks",
-            "bin": "/home/apcheck/.cargo/bin/ont"
-        })
-    );
+    assert!(live.get("cloud").is_none(), "{live}");
 
     // 2. Request validation for `cloud` (bad member, duplicate host with `pc`).
     let w = W::new();
@@ -9505,7 +9498,7 @@ fn r60_an_ssh_user_other_than_apcheck_or_apstage_is_refused() {
 // spec: specs/ap/deliver.md#R60
 // spec: specs/ap/deliver.md#R62
 #[test]
-fn r60_r62_timer_request_without_pc_or_cloud_inherits_them_from_policy() {
+fn r60_r62_timer_request_inherits_pc_from_policy_without_cloud_or_spoke_state() {
     let policy_json = json!({
         "hosts": {
             "pc": {
@@ -9526,8 +9519,8 @@ fn r60_r62_timer_request_without_pc_or_cloud_inherits_them_from_policy() {
         }
     });
 
-    // 1. Timer request without `pc` and `cloud` + policy with both hosts: PC off and stopped VM ->
-    // `rec.pc` and `rec.cloud` record `unreachable`/`cloud_unreachable`, zero `gcloud` calls, VPS exit 0.
+    // 1. Timer request without `pc` and `cloud` + policy with both hosts: derives `pc` only, does
+    // not probe `cloud` (left to `ap check` on wake), and writes no `spoke-state.json`.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     let policy_path = w.t.join("policy.json");
@@ -9536,10 +9529,7 @@ fn r60_r62_timer_request_without_pc_or_cloud_inherits_them_from_policy() {
     let v2 = fake_ont_script(&ec(2));
     std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
     plant_local_ont_installed(&mut w, &ec(2), 2);
-    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
-        (255, String::new()),
-        (255, String::new()),
-    ]));
+    w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([(255, String::new())]));
     let req = w.timer();
     assert!(req.get("pc").is_none() && req.get("cloud").is_none());
     let (v, exit) = w.run_with(&req);
@@ -9547,26 +9537,20 @@ fn r60_r62_timer_request_without_pc_or_cloud_inherits_them_from_policy() {
     assert_eq!(v["pc"]["host"], "pc", "{v}");
     assert_eq!(v["pc"]["target"], "/home/apcheck/.cargo/bin/ont", "{v}");
     assert_eq!(v["pc"]["code"], "pc_unreachable", "{v}");
-    assert_eq!(v["cloud"]["host"], "cloud", "{v}");
-    assert_eq!(v["cloud"]["target"], "/home/apcheck/.cargo/bin/ont", "{v}");
-    assert_eq!(v["cloud"]["result"], "unreachable", "{v}");
-    assert_eq!(v["cloud"]["code"], "cloud_unreachable", "{v}");
+    assert!(v.get("cloud").is_none(), "{v}");
+    assert!(!w.t.join("state/spoke-state.json").exists());
     assert!(!w.calls.iter().any(|(p, _, _)| p == "gcloud"));
 
-    // 2. Same timer request when both answer -> pushes to the policy's two logins and records an
-    // `installed` attempt for each (scripted remote install).
+    // 2. Same timer request when `pc` answers -> pushes to `hosts.pc.ssh` only.
     let mut w = W::at_pin();
     (w.file, w.tree, w.bytes) = (Some(c(2)), Some(c(2)), binary(&c(2)));
     let policy_path = w.t.join("policy.json");
     std::fs::write(&policy_path, policy_json.to_string()).unwrap();
     w.policy = Some(policy_path);
     let v2 = fake_ont_script(&ec(2));
-    let expected_sha = sha(&v2);
     std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
     plant_local_ont_installed(&mut w, &ec(2), 2);
     w.pc_ssh = PcSsh::Script(std::collections::VecDeque::from([
-        (0, "ABSENT\n".into()),
-        (0, "RESULT installed ok\n".into()),
         (0, "ABSENT\n".into()),
         (0, "RESULT installed ok\n".into()),
     ]));
@@ -9574,25 +9558,14 @@ fn r60_r62_timer_request_without_pc_or_cloud_inherits_them_from_policy() {
     let (v, exit) = w.run_with(&req);
     assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
     assert_eq!(v["pc"]["result"], "installed", "{v}");
-    assert_eq!(v["cloud"]["host"], "cloud", "{v}");
-    assert_eq!(v["cloud"]["result"], "installed", "{v}");
-    assert_eq!(v["cloud"]["to"], ec(2), "{v}");
-    assert_eq!(v["cloud"]["sha256"], expected_sha, "{v}");
+    assert!(v.get("cloud").is_none(), "{v}");
     let ssh_targets: Vec<&str> = w
         .calls
         .iter()
         .filter(|(p, _, _)| p == "tailscale")
         .filter_map(|(_, a, _)| a.get(1).map(String::as_str))
         .collect();
-    assert_eq!(
-        ssh_targets,
-        vec![
-            "apcheck@ap-checks",
-            "apcheck@ap-checks",
-            "apcheck@gce-checks",
-            "apcheck@gce-checks"
-        ]
-    );
+    assert_eq!(ssh_targets, vec!["apcheck@ap-checks", "apcheck@ap-checks"]);
 
     // 3. Lead request without the members does NOT implicitly add them from policy.
     let mut w = W::at_pin();
@@ -11210,23 +11183,6 @@ fn r80_pass_line_failed_spoke_followed_by_ok_spoke() {
         let v2 = fake_ont_script(&ec(2));
         std::fs::write(w.p("ont-bin/ont"), &v2).unwrap();
         plant_local_ont_installed(&mut w, &ec(2), 2);
-        let policy_path = w.t.join("policy.json");
-        std::fs::write(
-            &policy_path,
-            json!({
-                "hosts": {
-                    "pc": {
-                        "ssh": "apcheck@ap-checks",
-                        "work": "/home/apcheck/work/ap-checks",
-                        "busy_load": 1.0,
-                        "availability_class": "always_on"
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        w.policy = Some(policy_path);
         w.pc = Some(pc_target(&w));
         w.pc_ssh = PcSsh::LocalExcept("apcheck@ap-checks".into());
         w.invocation = Some("inv-spokes-456".into());
@@ -11236,6 +11192,7 @@ fn r80_pass_line_failed_spoke_followed_by_ok_spoke() {
         assert_eq!((exit, end(&v)), (0, ("current", "")), "{v}");
         assert_eq!(v["pc"]["result"], "unreachable", "{v}");
         assert_eq!(v["pc_stage"]["result"], "installed", "{v}");
+        assert!(!w.t.join("state/spoke-state.json").exists());
         return;
     }
     let err = run_pass_case("r80_pass_line_failed_spoke_followed_by_ok_spoke", CASE, "1");

@@ -2649,8 +2649,6 @@ fn r5_models_never_rejects_xhigh_models() {
 fn policy_check_validates_availability_class_staleness_slo_and_owing_use() {
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let base: Value = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(base["hosts"]["pc"]["availability_class"], "intermittent");
-    assert_eq!(base["hosts"]["cloud"]["availability_class"], "on_demand");
     assert_eq!(
         base["owing_use"]["legacy_manual_cutoff"],
         "2026-12-21T00:00:00Z"
