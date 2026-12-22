@@ -8808,18 +8808,22 @@ fn a_stale_or_bad_storage_line_makes_the_detector_unreadable() {
 #[test]
 fn telemetry_missing_keeps_open_findings_and_emits_root_free_critical() {
     let mut f = F::quiet();
-    let heads = k("storage", "stage3 heads all_domains");
+    let db = k("storage", "stage3 db_mib work");
+    let latency = k("storage", "stage3 latency_p95 query");
     let root_crit = k("storage", "stage3 root_free_gib_critical /");
     f.at(5);
     let initial = storage_line(
         f.now() - 60,
-        &json!([{"metric": "heads", "target": "all_domains", "value": 55_000, "threshold": 50_000}]),
+        &json!([
+            db_trigger(),
+            {"metric": "latency_p95", "target": "query", "value": 900.0, "threshold": 500.0}
+        ]),
     );
     put_storage(&mut f, STORAGE_CHECK, &[initial]);
     let v = f.pass();
-    assert_eq!(v["opened"], json!([heads.clone()]), "{v}");
+    assert_eq!(v["opened"], json!([db.clone(), latency.clone()]), "{v}");
     // Verify obsolete Cloud SQL wording is gone.
-    let summary = f.finding(&heads)["summary"].as_str().unwrap();
+    let summary = f.finding(&db)["summary"].as_str().unwrap();
     assert!(!summary.contains("plan the move to Cloud SQL"), "{summary}");
 
     // MF-11 composite fixture: telemetry_missing (< 20 p95 samples) + root_free_gib_critical (< 15.0 GiB).
@@ -8852,18 +8856,29 @@ fn telemetry_missing_keeps_open_findings_and_emits_root_free_critical() {
     // Active [act] signal MUST still be emitted and opened on the first pass.
     assert_eq!(v1["opened"], json!([root_crit.clone()]), "{v1}");
     assert_eq!(f.finding(&root_crit)["severity"], "act");
-    // Open finding MUST NOT be auto-closed on the first or second pass while unknown_metrics is non-empty.
+    // On pass 1 neither finding closes yet (M_close = 2 for act).
     assert_eq!(v1["closed"], json!([]), "{v1}");
-    assert_eq!(f.finding(&heads)["state"], "open");
 
+    // On pass 2, db_mib (measured and clear) closes while latency_p95 (unknown) stays open.
+    f.at(15);
     let v2 = f.pass();
     assert_eq!(
         v2["detectors"]["storage"],
         json!({"state": "ok", "signals": 1})
     );
     assert_eq!(v2["opened"], json!([]), "{v2}");
-    assert_eq!(v2["closed"], json!([]), "{v2}");
-    assert_eq!(f.finding(&heads)["state"], "open");
+    assert_eq!(v2["closed"], json!([db.clone()]), "{v2}");
+    assert_eq!(f.finding(&db)["state"], "closed");
+    assert_eq!(f.finding(&latency)["state"], "open");
+    assert_eq!(f.finding(&root_crit)["state"], "open");
+
+    // When the record itself is absent, every stage3 metric stays frozen.
+    f.files.remove(STORAGE_CHECK);
+    f.at(20);
+    let v3 = f.pass_close2();
+    assert_eq!(v3["closed"], json!([]), "{v3}");
+    assert_eq!(f.finding(&latency)["state"], "open");
+    assert_eq!(f.finding(&root_crit)["state"], "open");
 }
 
 // spec: specs/ap/watch.md#R52

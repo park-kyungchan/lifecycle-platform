@@ -73,11 +73,16 @@ pub(crate) fn detect(
         .as_array()
         .ok_or_else(|| format!("{path}: the newest line has no stage3_triggers"))?;
     let mut r = Read::default();
-    if last["unknown_metrics"]
-        .as_array()
-        .is_some_and(|items| !items.is_empty())
-    {
-        r.unknown.push(FAMILY.to_owned());
+    if let Some(items) = last["unknown_metrics"].as_array() {
+        for item in items {
+            let fam = match item["metric"].as_str().filter(|m| !m.is_empty()) {
+                Some(metric) => format!("{FAMILY} {metric}"),
+                None => FAMILY.to_owned(),
+            };
+            if !r.unknown.contains(&fam) {
+                r.unknown.push(fam);
+            }
+        }
     }
     for t in triggers {
         let metric = t["metric"]

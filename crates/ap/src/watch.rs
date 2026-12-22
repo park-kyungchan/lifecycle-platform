@@ -257,11 +257,27 @@ pub fn families(detector: &str) -> Vec<String> {
     all.push("unreadable".to_owned());
     all
 }
-/// The family of a finding of `detector`: the longest family that is a prefix of its summary.
+/// The family of a finding of `detector`: the longest family that is a prefix of its summary
+/// (for `storage`, each `stage3 <metric>` is its own family).
 pub fn family(detector: &str, summary: &str) -> Option<String> {
+    if detector == "storage"
+        && let Some(metric) = summary
+            .strip_prefix("stage3 ")
+            .and_then(|rest| rest.split([' ', ':']).next())
+            .filter(|m| !m.is_empty())
+    {
+        return Some(format!("stage3 {metric}"));
+    }
     let all = families(detector).into_iter();
     all.filter(|f| summary.starts_with(f.as_str()))
         .max_by_key(String::len)
+}
+/// Whether `fam` is frozen by `unknown` (`stage3` freezes every `stage3 <metric>` for `storage`
+/// when the record is absent or empty).
+fn family_unknown(detector: &str, unknown: &[String], fam: &str) -> bool {
+    unknown
+        .iter()
+        .any(|u| u == fam || (detector == "storage" && u == "stage3" && fam.starts_with("stage3 ")))
 }
 /// The native key of a signal's finding: `watch-<detector>-<16 hex of the SHA-256 of the signature>`.
 pub fn key(detector: &str, signature: &str) -> String {
@@ -837,7 +853,7 @@ impl Pass {
             let live = matches!(f["state"].as_str(), Some("open" | "planned"));
             let summary = f["summary"].as_str().unwrap_or_default();
             let fam = family(d, summary).unwrap_or_default();
-            let known = fam.is_empty() || !unknown.contains(&fam);
+            let known = fam.is_empty() || !family_unknown(d, unknown, &fam);
             if !known {
                 // Unknown family: freeze both streaks (R56).
                 continue;
@@ -888,12 +904,12 @@ impl Pass {
             }
             // Keep frozen entries for unknown families (using stored `family` even when unopened,
             // falling back to stored finding summary if present).
-            if !st.family.is_empty() && unknown.contains(&st.family) {
+            if !st.family.is_empty() && family_unknown(d, unknown, &st.family) {
                 return true;
             }
             if let Some(f) = found.get(k) {
                 let summary = f["summary"].as_str().unwrap_or_default();
-                let known = family(d, summary).is_none_or(|fam| !unknown.contains(&fam));
+                let known = family(d, summary).is_none_or(|fam| !family_unknown(d, unknown, &fam));
                 if !known {
                     return true;
                 }
