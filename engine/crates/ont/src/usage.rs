@@ -154,7 +154,7 @@ const SPECS: &[Spec] = &[
         form: "search",
         options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "op?: search|null; object_type: string; where?: filter|null; limit?: null or integer 1-1000; continuation?: null or string from previous result. Filter: eq|ne|lt|le|gt|ge|prefix [property,value], in [property,[values]], unresolved property, all|any|none [filters]",
+        fields: "op?: search|null; object_type: string; where?: filter|null; select?: [string]|null; limit?: null or integer 1-1000; continuation?: null or string from previous result. Filter: eq|ne|lt|le|gt|ge|prefix [property,value], in [property,[values]], unresolved property, all|any|none [filters]",
         example: "echo '{\"object_type\":\"task\",\"limit\":10}' | ont search",
     },
     Spec {
@@ -213,7 +213,7 @@ const SPECS: &[Spec] = &[
         form: "action list [NAME] [--full]",
         options: &["--client", "--door-assertion-fd", "--full"],
         stdin: true,
-        fields: "op?: list_actions|null; domain?: string|null",
+        fields: "op?: list_actions|null; domain?: string|null; no stdin with NAME",
         example: "echo '{}' | ont action list",
     },
     Spec {
@@ -263,7 +263,7 @@ const SPECS: &[Spec] = &[
         form: "fn NAME [key=value]...",
         options: &["--sql-store", "--door-assertion-fd"],
         stdin: true,
-        fields: "parameters?: object (functions in describe); domain?: string",
+        fields: "parameters?: object (functions in describe); domain?: string; no stdin with key=value",
         example: "echo '{\"parameters\":{\"word\":\"demo\"}}' | ont fn lookup",
     },
     Spec {

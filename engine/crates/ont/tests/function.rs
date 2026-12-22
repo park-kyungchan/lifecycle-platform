@@ -1332,10 +1332,12 @@ fn key_value_arguments_are_typed_by_the_declaration() {
         json!({"word":"12","count":3,"flag":true,"since":"2026-01-02T00:00:00Z",
             "at":1_767_312_000,"day":"2026-01-02","names":["a"]})
     );
-    // Standard input may give other parameters, not the same one twice.
+    // Standard input with a body beside arguments is refused.
     let input = br#"{"parameters":{"count":1}}"#;
-    let (code, out) = sub(&store, &["fn", "typed", "word=a"], input);
-    assert_eq!(code, 0, "{out}");
+    refused(
+        &sub(&store, &["fn", "typed", "word=a"], input),
+        "invalid_request",
+    );
     refused(
         &sub(&store, &["fn", "typed", "count=2"], input),
         "invalid_request",
@@ -1387,4 +1389,115 @@ fn action_list_answers_one_line_each_unless_asked_for_more() {
         &sub(&store, &["action", "list", "nope"], b""),
         "unknown_action",
     );
+    refused(
+        &sub(&store, &["action", "list", "create_note"], br#"{"domain":"demo"}"#),
+        "invalid_request",
+    );
+}
+
+/// Run the real `ont` binary with an open, silent stdin pipe and require it to
+/// exit within 5 seconds.
+fn run_with_open_pipe(store: &str, args: &[&str]) -> (i32, Value) {
+    let mut cmd = Command::new(ONT);
+    cmd.args(["--store", store, "--now", &NOW.to_string()])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    // Hold the write end open without writing or closing it.
+    let keep_open = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("ont hung on open stdin pipe for {args:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    drop(keep_open);
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let value = serde_json::from_str(&stdout).unwrap_or_else(|_| {
+        panic!(
+            "stdout {stdout:?} stderr {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    (status.code().unwrap_or(-1), value)
+}
+
+struct PanicRead;
+impl std::io::Read for PanicRead {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        panic!("standard input was read when no input was ready");
+    }
+}
+
+#[test]
+fn fn_with_key_value_arguments_does_not_wait_on_open_pipe() {
+    // spec: specs/ont/fn.md#R44
+    let _g = serial();
+    let t = Temp::new();
+    let store = typed(&t, "{}");
+    let argv: Vec<String> = [
+        "--store",
+        store.as_str(),
+        "--now",
+        &NOW.to_string(),
+        "fn",
+        "typed",
+        "word=a",
+        "count=3",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let out = ont::cli::run_from_ready(&argv, PanicRead, false, || false, 0, 0);
+    let body: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(out.code, 0, "{body}");
+    assert_eq!(body["answer"]["word"], "a");
+    assert_eq!(body["answer"]["count"], 3);
+    if is_root() {
+        let (code, out) = run_with_open_pipe(&store, &["fn", "typed", "word=a", "count=3"]);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(out["answer"]["word"], "a");
+        assert_eq!(out["answer"]["count"], 3);
+    }
+}
+
+#[test]
+fn action_list_with_name_does_not_wait_on_open_pipe() {
+    // spec: specs/ont/action.md#R121
+    let _g = serial();
+    let t = Temp::new();
+    let store = typed(&t, "{}");
+    let argv: Vec<String> = [
+        "--store",
+        store.as_str(),
+        "--now",
+        &NOW.to_string(),
+        "action",
+        "list",
+        "create_note",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let out = ont::cli::run_from_ready(&argv, PanicRead, false, || false, 0, 0);
+    let body: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(out.code, 0, "{body}");
+    assert_eq!(
+        body["result"]["actions"][0]["parameters"][0]["name"],
+        "label"
+    );
+    if is_root() {
+        let (code, out) = run_with_open_pipe(&store, &["action", "list", "create_note"]);
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(out["result"]["actions"][0]["parameters"][0]["name"], "label");
+    }
 }
