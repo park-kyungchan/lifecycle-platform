@@ -8847,14 +8847,16 @@ fn a_stale_or_bad_storage_line_makes_the_detector_unreadable() {
 fn telemetry_missing_keeps_open_findings_and_emits_root_free_critical() {
     let mut f = F::quiet();
     let db = k("storage", "stage3 db_mib work");
-    let latency = k("storage", "stage3 latency_p95 query");
+    // Real scripts/ap-storage-check emits trigger metric `latency_p95_ms` and unknown_metrics
+    // metric `latency_p95`.
+    let latency = k("storage", "stage3 latency_p95_ms query");
     let root_crit = k("storage", "stage3 root_free_gib_critical /");
     f.at(5);
     let initial = storage_line(
         f.now() - 60,
         &json!([
             db_trigger(),
-            {"metric": "latency_p95", "target": "query", "value": 900.0, "threshold": 500.0}
+            {"metric": "latency_p95_ms", "target": "query", "value": 900.0, "threshold": 500.0}
         ]),
     );
     put_storage(&mut f, STORAGE_CHECK, &[initial]);
@@ -8897,7 +8899,8 @@ fn telemetry_missing_keeps_open_findings_and_emits_root_free_critical() {
     // On pass 1 neither finding closes yet (M_close = 2 for act).
     assert_eq!(v1["closed"], json!([]), "{v1}");
 
-    // On pass 2, db_mib (measured and clear) closes while latency_p95 (unknown) stays open.
+    // On pass 2, db_mib (measured and clear) closes while latency_p95_ms (frozen by unknown
+    // latency_p95) stays open.
     f.at(15);
     let v2 = f.pass();
     assert_eq!(
@@ -8917,6 +8920,17 @@ fn telemetry_missing_keeps_open_findings_and_emits_root_free_critical() {
     assert_eq!(v3["closed"], json!([]), "{v3}");
     assert_eq!(f.finding(&latency)["state"], "open");
     assert_eq!(f.finding(&root_crit)["state"], "open");
+
+    // Once a measured line clears all triggers with empty unknown_metrics, latency_p95_ms closes.
+    f.at(30);
+    let clear = storage_line(f.now() - 60, &json!([]));
+    put_storage(&mut f, STORAGE_CHECK, &[clear]);
+    let v4 = f.pass_close2();
+    let closed = v4["closed"].as_array().unwrap();
+    assert!(closed.contains(&json!(latency)), "{v4}");
+    assert!(closed.contains(&json!(root_crit)), "{v4}");
+    assert_eq!(f.finding(&latency)["state"], "closed");
+    assert_eq!(f.finding(&root_crit)["state"], "closed");
 }
 
 // spec: specs/ap/watch.md#R52
