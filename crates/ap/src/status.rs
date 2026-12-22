@@ -4,7 +4,7 @@
 pub(crate) mod quota;
 mod usage;
 
-use crate::host::{Failure, Host, System, error};
+use crate::host::{Failure, Host, System, error, fail};
 use crate::store::{self, Found, Seen, at};
 use crate::unit::drive::{self, key_form};
 use crate::work;
@@ -47,6 +47,15 @@ pub enum Call {
     Key(String),
     /// A key with `--requests`: an intent's every request, not the newest five.
     KeyAll(String),
+    /// A key with `--full`: a unit with every property, review and run, not the short answer.
+    KeyFull(String),
+    /// `--wait --pr <n>`: until the pull request landed or was refused (with `--installed`, installed).
+    WaitPr {
+        pull_request: u64,
+        repository: Option<String>,
+        installed: bool,
+        timeout: u64,
+    },
     Term(String),
     /// `--wait <intent>` with its timeout in seconds.
     Wait(String, u64),
@@ -69,7 +78,8 @@ pub struct Args {
     pub call: Call,
 }
 /// `--store <absolute path>`, `--text`, `--term <word>`, one key and `--requests` (with a key only), each at
-/// most once; or `--wait <intent>` with `--timeout <seconds>`, `--since-seq <seq>` and `--store`; or
+/// most once; `--full` (with a key, without `--requests`); or `--wait <intent>` with `--timeout <seconds>`,
+/// `--since-seq <seq>` and `--store`; or `--wait --pr <n>` with `--repo`, `--installed`, `--timeout` and `--store`; or
 /// `--indicators` with an optional intent, `--text` and `--store`; or `--brief` with an intent or with
 /// `--directory <absolute path>`, and `--store`.
 pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
@@ -77,6 +87,7 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
     let (mut store, mut text, mut term, mut key) = (None, false, None, None);
     let (mut wait, mut timeout, mut since_seq, mut indicators) = (None, None, None, false);
     let (mut brief, mut requests, mut directory, mut sql_brief) = (None, false, None, false);
+    let (mut full, mut pr, mut repo, mut installed) = (false, None, None, false);
     let plain = |k: &str| {
         !k.starts_with('-') && (1..=512).contains(&k.len()) && !k.chars().any(char::is_control)
     };
@@ -104,6 +115,19 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
             "--indicators" if !indicators => indicators = true,
             "--sql-brief" if !sql_brief => sql_brief = true,
             "--requests" if !requests => requests = true,
+            "--full" if !full => full = true,
+            "--installed" if !installed => installed = true,
+            "--pr" if pr.is_none() => {
+                let n = it
+                    .next()
+                    .flatten()
+                    .filter(|t| t.bytes().all(|b| b.is_ascii_digit()));
+                let n = n.and_then(|t| t.parse::<u64>().ok()).filter(|n| *n > 0);
+                pr = Some(n.ok_or_else(usage)?);
+            }
+            "--repo" if repo.is_none() => {
+                repo = Some(it.next().flatten().filter(|r| plain(r)).ok_or_else(usage)?);
+            }
             "--brief" if brief.is_none() => {
                 let named = it.next_if(|a| !a.is_some_and(|a| a.starts_with('-')));
                 brief = Some(match named {
@@ -116,7 +140,11 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
                 directory = Some(it.next().flatten().filter(absolute).ok_or_else(usage)?);
             }
             "--wait" if wait.is_none() => {
-                wait = Some(it.next().flatten().filter(|k| plain(k)).ok_or_else(usage)?);
+                let named = it.next_if(|a| !a.is_some_and(|a| a.starts_with('-')));
+                wait = Some(match named {
+                    Some(a) => Some(a.filter(|k| plain(k)).ok_or_else(usage)?),
+                    None => None,
+                });
             }
             "--timeout" if timeout.is_none() => {
                 let digits = |t: &&str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
@@ -140,10 +168,44 @@ pub fn parse(argv: &[OsString]) -> Result<Args, Failure> {
     if since_seq.is_some() && wait.is_none() {
         return Err(usage());
     }
+    // A wait is for an intent or for a pull request, and each flag belongs to one of the forms.
+    let of_pr = matches!(wait, Some(None));
+    if of_pr != pr.is_some()
+        || (!of_pr && (repo.is_some() || installed))
+        || (of_pr && since_seq.is_some())
+        || (full && (key.is_none() || requests || indicators))
+    {
+        return Err(usage());
+    }
+    if let (Some(pull_request), None, None, false, None, false, false) =
+        (pr, &term, &key, indicators, &brief, requests, sql_brief)
+    {
+        if text {
+            return Err(usage());
+        }
+        let call = Call::WaitPr {
+            pull_request,
+            repository: repo.map(str::to_owned),
+            installed,
+            timeout: timeout.unwrap_or(14_400),
+        };
+        return Ok(Args { store, text, call });
+    }
+    if pr.is_some() {
+        return Err(usage());
+    }
     let call = match (
-        term, key, wait, timeout, indicators, brief, requests, sql_brief,
+        term,
+        key,
+        wait.flatten(),
+        timeout,
+        indicators,
+        brief,
+        requests,
+        sql_brief,
     ) {
         (None, None, None, None, false, None, false, false) => Call::Overview,
+        (None, Some(k), None, None, false, None, false, false) if full => Call::KeyFull(k),
         (None, Some(k), None, None, false, None, false, false) => Call::Key(k),
         (None, Some(k), None, None, false, None, true, false) => Call::KeyAll(k),
         (Some(w), None, None, None, false, None, false, false) => Call::Term(w),
@@ -517,13 +579,14 @@ fn overview(s: &mut impl System, store: Option<&str>, remote: bool) -> Result<Va
     Ok(answer)
 }
 
-/// An intent or a unit in full; a key that names neither is `unknown_key`.
-/// With `every` an intent keeps all its requests, else the newest `NEWEST` and their count.
+/// An intent in full, or a unit: the short answer, or with `full` everything. A key that names neither is
+/// `unknown_key`. With `every` an intent keeps all its requests, else the newest `NEWEST` and their count.
 fn keyed(
     s: &mut impl System,
     store: Option<&str>,
     key: &str,
     every: bool,
+    full: bool,
 ) -> Result<Value, Failure> {
     let intent = at(store::get(s, store, "intent", key), "intent")?;
     let unit = at(store::get(s, store, "unit", key), "unit")?;
@@ -536,7 +599,8 @@ fn keyed(
             }
             Ok(v)
         }
-        (None, Some(u)) => unit_in_full(s, store, key, u),
+        (None, Some(u)) if full => unit_in_full(s, store, key, u),
+        (None, Some(u)) => unit_short(s, store, key, &u),
         (None, None) => Err(error("unknown_key", "key")),
     }
 }
@@ -619,17 +683,7 @@ fn unit_in_full(
     let mut holds = active_holds(s, store)?;
     holds.retain(|h| names_of(&h.1, "unit", key));
     sort_holds(&mut holds);
-    let mut blocked = vec![];
-    for dep in v["depends_on"].as_array().cloned().unwrap_or_default() {
-        let name = text(&dep["native_key"]).to_owned();
-        let state = at(store::get(s, store, "unit", &name), "unit")?.map(|u| u["state"].clone());
-        if !state
-            .as_ref()
-            .is_some_and(|st| st == "merged" || st == "done")
-        {
-            blocked.push(json!({"unit": name, "state": state}));
-        }
-    }
+    let blocked = blockers(s, store, &v)?;
     v["unit"] = json!(key);
     v["reviews"] = reviews.iter().map(|(k, r)| json!({"review": k, "kind": r["kind"], "head": r["head"],
         "round": r["round"], "status": r["status"], "verdict": r["verdict"], "closed_at": r["closed_at"],
@@ -640,6 +694,96 @@ fn unit_in_full(
             "cache_write": r["cache_write_tokens"], "output": r["output_tokens"]}})).collect();
     v["holds"] = holds.iter().map(hold_row).collect();
     v["blocked_by"] = json!(blocked);
+    Ok(v)
+}
+
+/// The units of `depends_on` that are not `merged` or `done`, each with its state.
+fn blockers(s: &mut impl System, store: Option<&str>, unit: &Value) -> Result<Vec<Value>, Failure> {
+    let mut blocked = vec![];
+    for dep in unit["depends_on"].as_array().cloned().unwrap_or_default() {
+        let name = text(&dep["native_key"]).to_owned();
+        let state = at(store::get(s, store, "unit", &name), "unit")?.map(|u| u["state"].clone());
+        if !state
+            .as_ref()
+            .is_some_and(|st| st == "merged" || st == "done")
+        {
+            blocked.push(json!({"unit": name, "state": state}));
+        }
+    }
+    Ok(blocked)
+}
+/// The bytes of a stop detail, and the entries of a list, that the short answer of a unit keeps.
+const DETAIL_BYTES: usize = 700;
+const SHORT_ROWS: usize = 3;
+/// What is asked about a unit most: where it is, why it stopped and what its last review said, under
+/// 2 KB. The last review is the newest closed one, else the newest started.
+fn unit_short(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    u: &Value,
+) -> Result<Value, Failure> {
+    // The view lists oldest started first; a time sorts after the cell of a review that is not closed.
+    let view = "reviews_of_unit";
+    let rows = at(store::view_rows(s, store, view, json!({"unit": key})), view)?;
+    let closed = |r: &serde_json::Map<String, Value>| {
+        r.get("Closed at").and_then(Value::as_str).and_then(epoch)
+    };
+    let newest = match rows.iter().max_by_key(|r| closed(r)) {
+        Some(r) => {
+            let k = (r.get("Key").and_then(Value::as_str))
+                .ok_or_else(|| error("store_answer_unreadable", view))?;
+            let review = at(store::get(s, store, "review", k), "review")?;
+            Some((
+                k,
+                review.ok_or_else(|| error("store_answer_unreadable", "review"))?,
+            ))
+        }
+        None => None,
+    };
+    let mut holds = active_holds(s, store)?;
+    holds.retain(|h| names_of(&h.1, "unit", key));
+    sort_holds(&mut holds);
+    let mut blocked = blockers(s, store, u)?;
+    let mut v = json!({"unit": key, "intent": key_of(&u["intent"])});
+    for m in [
+        "state",
+        "class",
+        "lane",
+        "repository",
+        "pull_request",
+        "head",
+        "merged_commit",
+        "stop_cause",
+    ] {
+        if !u[m].is_null() {
+            v[m] = u[m].clone();
+        }
+    }
+    if let Some(detail) = u["stop_detail"].as_str() {
+        let line = one(detail);
+        let (head, more) = cut(&line, DETAIL_BYTES);
+        v["stop_detail"] = json!(head);
+        if more {
+            v["stop_detail_cut"] = json!(true);
+        }
+    }
+    v["last_review"] = newest.map_or(Value::Null, |(k, r)| {
+        json!({"review": k, "kind": r["kind"], "round": r["round"], "status": r["status"],
+            "verdict": r["verdict"], "closed_at": r["closed_at"], "report": r["report"]})
+    });
+    if !holds.is_empty() {
+        v["holds_count"] = json!(holds.len());
+        v["holds"] = (holds.iter().take(SHORT_ROWS))
+            .map(|(k, h)| json!({"hold": k, "effect": cut(text(&h["effect"]), 80).0}))
+            .collect();
+    }
+    if !blocked.is_empty() {
+        v["blocked_by_count"] = json!(blocked.len());
+        blocked.truncate(SHORT_ROWS);
+        v["blocked_by"] = json!(blocked);
+    }
+    v["full"] = json!(format!("ap status {key} --full"));
     Ok(v)
 }
 
@@ -917,7 +1061,51 @@ fn brief_block(
         .map(|l| cut(&l, BRIEF_BYTES - 1).0.to_owned())
         .collect())
 }
-/// `ap status --brief <intent>`: one block of at most `BRIEF_LINES` lines of `BRIEF_BYTES` bytes, in the
+/// The questions to the owner the brief names, and the bytes of the whole answer of the form without an
+/// intent.
+const OWNER_LINES: usize = 5;
+const BRIEF_ANSWER: usize = 2048;
+/// What waits for the owner: the open questions to the user, the oldest first, each with its age.
+fn owner_lines(s: &mut impl System, store: Option<&str>) -> Result<Vec<String>, Failure> {
+    let open = vec![eq("state", "open"), eq("to", "user")];
+    let mut seen = Seen::default();
+    let mut waits = at(
+        store::search_limit(s, store, "question", open, store::STATUS_PAGE, &mut seen),
+        "questions",
+    )?;
+    waits.sort_by_key(|(k, q)| (text(&q["asked_at"]).to_owned(), k.clone()));
+    let age = |q: &Value| {
+        let asked = q["asked_at"].as_str().and_then(epoch);
+        match seen.now.zip(asked).map(|(now, t)| now.saturating_sub(t)) {
+            Some(s) if s >= DAY => format!("{}d", s / DAY),
+            Some(s) if s >= 3600 => format!("{}h", s / 3600),
+            Some(s) => format!("{}m", s / 60),
+            None => "-".to_owned(),
+        }
+    };
+    let lines = (waits.iter())
+        .map(|(k, q)| {
+            let line = format!(
+                "owner {} {} {}: {}",
+                age(q),
+                one(k),
+                one(text(&q["class"])),
+                one(text(&q["text"]))
+            );
+            cut(&line, BRIEF_BYTES - 1).0.to_owned()
+        })
+        .collect();
+    Ok(capped("owner", lines, OWNER_LINES + 1))
+}
+/// The owner's lines, then an empty line when a block follows them.
+fn owner_first(mut owner: Vec<String>, block: Vec<String>) -> Vec<String> {
+    if !owner.is_empty() && !block.is_empty() {
+        owner.push(String::new());
+    }
+    owner.extend(block);
+    owner
+}
+/// `ap status --brief <intent>`: what waits for the owner, then one block of at most `BRIEF_LINES` lines of `BRIEF_BYTES` bytes, in the
 /// sections of R45. It reads what `ap status <intent>` and `ap status` read, and writes nothing.
 fn brief(
     s: &mut impl System,
@@ -929,7 +1117,8 @@ fn brief(
         return Err(error("unknown_intent", "intent"));
     };
     let facts = facts(s, store, remote)?;
-    Ok(json!({"brief": brief_block(s, store, key, &i, &facts)?}))
+    let block = brief_block(s, store, key, &i, &facts)?;
+    Ok(json!({"brief": owner_first(owner_lines(s, store)?, block)}))
 }
 /// `ap status --brief` without an intent: the block of each open intent whose directory is the one asked, or
 /// the working directory, a final `/` dropped from each, by key and separated by an empty line.
@@ -956,17 +1145,29 @@ fn open_briefs(
             .is_some_and(|d| trimmed(d) == trimmed(&dir))
     });
     intents.sort_by_key(|(k, _)| k.clone());
+    let owner = owner_lines(s, store)?;
     if intents.is_empty() {
         let line = format!("status no open intent of {}", one(&dir));
-        return Ok(json!({"brief": [cut(&line, BRIEF_BYTES - 1).0]}));
+        let none = vec![cut(&line, BRIEF_BYTES - 1).0.to_owned()];
+        return Ok(json!({"brief": owner_first(owner, none)}));
     }
     let facts = facts(s, store, remote)?;
-    let mut lines: Vec<String> = vec![];
+    let mut lines = owner;
     for (n, (key, i)) in intents.iter().enumerate() {
-        if n > 0 {
+        let block = brief_block(s, store, key, i, &facts)?;
+        let bytes: usize = lines.iter().chain(&block).map(|l| l.len() + 1).sum();
+        // The first block is always given; a later one only while the answer stays under 2 KB.
+        if n > 0 && bytes + 1 + BRIEF_BYTES > BRIEF_ANSWER {
+            let rest = intents.len() - n;
+            lines.push(format!(
+                "status (+{rest} intents: ap status --brief <intent>)"
+            ));
+            break;
+        }
+        if !lines.is_empty() {
             lines.push(String::new());
         }
-        lines.extend(brief_block(s, store, key, i, &facts)?);
+        lines.extend(block);
     }
     Ok(json!({"brief": lines}))
 }
@@ -1130,8 +1331,22 @@ fn dispatch(
 ) -> Result<Value, Failure> {
     match call {
         Call::Overview => overview(s, store, remote),
-        Call::Key(key) => keyed(s, store, key, false),
-        Call::KeyAll(key) => keyed(s, store, key, true),
+        Call::Key(key) => keyed(s, store, key, false, false),
+        Call::KeyAll(key) => keyed(s, store, key, true, false),
+        Call::KeyFull(key) => keyed(s, store, key, false, true),
+        Call::WaitPr {
+            pull_request,
+            repository,
+            installed,
+            timeout,
+        } => wait_pr(
+            s,
+            store,
+            *pull_request,
+            repository.as_deref(),
+            *installed,
+            *timeout,
+        ),
         Call::Brief(intent) => brief(s, store, intent, remote),
         Call::Open(directory) => open_briefs(s, store, directory.as_deref(), remote),
         Call::Term(word) => term(s, store, word),
@@ -1998,6 +2213,98 @@ fn wait(
     }
 }
 
+/// The newest merge of the pull request (by `queued_at`, then key) and the store's clock. With no
+/// repository named, merges of two repositories under one number are `ambiguous_repository`.
+fn newest_merge(
+    s: &mut impl System,
+    store: Option<&str>,
+    pull_request: u64,
+    repository: Option<&str>,
+) -> Result<(u64, Found), Failure> {
+    let mut seen = Seen::default();
+    let same = vec![json!({"eq": ["pull_request", pull_request]})];
+    let mut merges = at(
+        store::search_limit(s, store, "merge", same, store::STATUS_PAGE, &mut seen),
+        "merges",
+    )?;
+    if let Some(named) = repository {
+        merges.retain(|(_, m)| {
+            let full = text(&m["repository"]);
+            full == named || full.rsplit('/').next() == Some(named)
+        });
+    }
+    let repositories: BTreeSet<&str> = merges.iter().map(|m| text(&m.1["repository"])).collect();
+    if repositories.len() > 1 {
+        return Err(fail(
+            "ambiguous_repository",
+            "repo",
+            json!({"repositories": repositories}),
+        ));
+    }
+    merges.sort_by_key(|(k, m)| (text(&m["queued_at"]).to_owned(), k.clone()));
+    let now = seen
+        .now
+        .ok_or_else(|| error("store_answer_unreadable", "now"))?;
+    let newest = merges.pop();
+    Ok((
+        now,
+        newest.ok_or_else(|| error("unknown_pull_request", "pr"))?,
+    ))
+}
+/// Why a wait on a pull request ends at this merge, if it does: a merge closed without landing is
+/// `refused`; a landed one is `installed` once it says when, else `landed` unless the wait is for the install.
+fn ends(m: &Value, installed: bool) -> Option<&'static str> {
+    match (m["status"].as_str(), m["outcome"].as_str()) {
+        (Some("closed"), Some("landed")) if !m["installed_at"].is_null() => Some("installed"),
+        (Some("closed"), Some("landed")) => (!installed).then_some("landed"),
+        (Some("closed"), _) => Some("refused"),
+        _ => None,
+    }
+}
+fn pr_answer(reason: &str, (key, m): &Found, now: u64) -> Value {
+    json!({"reason": reason, "repository": m["repository"], "pull_request": m["pull_request"],
+        "merge": key, "status": m["status"], "outcome": m["outcome"],
+        "detail": m["detail"].as_str().map(|d| cut(d, 200).0), "check": m["check_conclusion"],
+        "merged_commit": m["merged_commit"], "closed_at": m["closed_at"],
+        "installed_at": m["installed_at"], "at": utc(now)})
+}
+/// `ap status --wait --pr <n>`: answers at once when the newest merge already ended, else reads it every
+/// 15 seconds until it does or the timeout passes. The third failed reading in a row ends the wait.
+fn wait_pr(
+    s: &mut impl System,
+    store: Option<&str>,
+    pull_request: u64,
+    repository: Option<&str>,
+    installed: bool,
+    timeout: u64,
+) -> Result<Value, Failure> {
+    let began = s.now();
+    let (mut failed, mut seen, mut last) = (0, None, None);
+    loop {
+        match newest_merge(s, store, pull_request, repository) {
+            Err(f)
+                if matches!(f.code, "unknown_pull_request" | "ambiguous_repository")
+                    || failed == 2 =>
+            {
+                return Err(f);
+            }
+            Err(f) => (failed, last) = (failed + 1, Some(f)),
+            Ok((now, merge)) => {
+                failed = 0;
+                if let Some(reason) = ends(&merge.1, installed) {
+                    return Ok(pr_answer(reason, &merge, now));
+                }
+                seen = Some(pr_answer("timeout", &merge, now));
+            }
+        }
+        if s.now().duration_since(began) >= Duration::from_secs(timeout) {
+            let last = || last.unwrap_or_else(|| error("store_answer_unreadable", "now"));
+            return seen.ok_or_else(last);
+        }
+        s.pause(Duration::from_secs(15));
+    }
+}
+
 /// A stored value on one line: line breaks and other control characters are spaces.
 fn one(t: &str) -> String {
     t.chars()
@@ -2511,13 +2818,13 @@ pub fn text_of(call: &Call, v: &Value) -> String {
     match call {
         Call::Indicators(_) => indicators_text(v),
         Call::Overview => overview_text(v),
-        Call::Wait(..) | Call::WaitSinceSeq(..) => format!("{v}\n"),
+        Call::Wait(..) | Call::WaitSinceSeq(..) | Call::WaitPr { .. } => format!("{v}\n"),
         Call::Brief(_) | Call::Open(_) => {
             let lines = v["brief"].as_array().into_iter().flatten();
             lines.map(|l| format!("{}\n", text(l))).collect()
         }
         Call::SqlBrief => sql_brief_text(v),
-        Call::Key(_) | Call::KeyAll(_) => {
+        Call::Key(_) | Call::KeyAll(_) | Call::KeyFull(_) => {
             let mut out = String::new();
             labelled(v, 0, &mut out);
             out
@@ -2551,7 +2858,11 @@ pub fn text_of(call: &Call, v: &Value) -> String {
 /// The exit status of a refusal: 3 for a wait's error but `unknown_intent` and
 /// `store_url_invalid`, else 2.
 pub fn exit_code(waiting: bool, f: &Failure) -> u8 {
-    2 + u8::from(waiting && !matches!(f.code, "unknown_intent" | "store_url_invalid"))
+    let asked = matches!(
+        f.code,
+        "unknown_intent" | "unknown_pull_request" | "ambiguous_repository" | "store_url_invalid"
+    );
+    2 + u8::from(waiting && !asked)
 }
 
 pub fn cli(argv: &[OsString]) -> ExitCode {
@@ -2563,9 +2874,12 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         let remote = crate::client::resolve(&Host, a.store.as_deref())?;
         Ok((a, remote))
     });
-    let waiting = configured
-        .as_ref()
-        .is_ok_and(|(a, _)| matches!(a.call, Call::Wait(..) | Call::WaitSinceSeq(..)));
+    let waiting = configured.as_ref().is_ok_and(|(a, _)| {
+        matches!(
+            a.call,
+            Call::Wait(..) | Call::WaitSinceSeq(..) | Call::WaitPr { .. }
+        )
+    });
     let result = configured.and_then(|(a, remote)| {
         let v = execute_with(&mut Host, a.store.as_deref(), &a.call, remote)?;
         Ok(

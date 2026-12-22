@@ -72,7 +72,7 @@ esac
 if [ "$mode" = python ] && [ "$jobs_set" -eq 0 ]; then
   jobs=4
 fi
-# A stage view refuses a whole-suite check (specs/ap/check.md R41) before the quarantine check, lock or build.
+# A stage view refuses a whole-suite check (specs/ap/check.md R41) before any other step, lock or build.
 case "${ONT_ROLE:-}" in
   implementer|fixer|verifier)
     if [ "$mode" = all ] || { [ "$mode" = test ] && [ -z "$shard" ]; }; then
@@ -97,9 +97,6 @@ fi
 unset CHECK_SKIPS_KEEP
 export CHECK_SKIPS
 trap 'rm -rf -- "$skips_dir"' EXIT
-# The quarantine file (ci/quarantine.json, specs/ap/check.md R37) is validated first, in every mode and before any
-# build, engine or other step: a malformed one ends the check with exit 2 and its one line, whatever else would fail.
-python3 -I -B ci/quarantine.py check
 # The wait for the build lock (specs/ap/check.md R15): only while `ap check` names its file in AP_CHECK_LOCK_WAIT_FILE.
 # The lock block below then exports the marker CHECK_LOCK_ASKED_MS, the time it asked for the lock; its re-exec,
 # which runs once the lock is taken, writes the milliseconds since as seconds into that file, once. Any other
@@ -168,6 +165,8 @@ python3 -I -B ci/check-host.py
 python3 -I -B ci/check-map.py crates/ ci/ content/ deploy/ engine/ evals/ github/ host/ ontology/ scripts/ specs/ .github/ check rust-toolchain.toml Cargo.toml Cargo.lock
 python3 -I -B ci/check-spec-trace.py
 python3 -I -B ci/check-citations.py
+# The size ratchet (specs/ap/check.md R45). The script is an entry of map.json, so a tree cannot lose it unseen.
+[ ! -f ci/check-size.py ] || python3 -I -B ci/check-size.py
 # The work schema declares no action type and no view that the code, the content and the host's scripts do not name.
 # It also refuses a frame, content file, eval or specification naming a member the schema lacks, apart from ci/schema-use-allow.txt.
 python3 -I -B ci/check-schema-use.py
@@ -556,65 +555,6 @@ fi
 if [ "$mode" != lint ] && { [ "$mode" != test ] || [ -z "$shard" ] || [ "$shard" = tail ]; }; then
   tail_step test_install_ap 300 -- bash scripts/test-install-ap.sh
 fi
-# The quarantine (ci/quarantine.json, specs/ap/check.md R37). quarantine_load reads the file once (a malformed or
-# unreadable file fails the check, exit 2) and sets quarantine_entries (one `target<TAB>test<TAB>until<TAB>finding` per
-# entry whose `until` is today (UTC) or later and whose target the step runs: `all` or a comma list) and quarantine_skip
-# (libtest's `-- --skip <test> ... --exact`, empty without an entry). quarantine_retry runs each such test alone, up to
-# twice, and says so in one line; a pass needs the output "test result: ok. 1 passed", and a retry that ran no test
-# (renamed or removed) fails the step, after the main run's status is known (quarantine_finish).
-quarantine_entries=()
-quarantine_skip=()
-quarantine_load() {
-  local out line entry
-  quarantine_entries=()
-  quarantine_skip=()
-  out=$(python3 -I -B ci/quarantine.py select --targets "$1") || exit 2
-  while IFS= read -r line; do
-    if [ -n "$line" ]; then quarantine_entries+=("$line"); fi
-  done <<< "$out"
-  if [ "${#quarantine_entries[@]}" -gt 0 ]; then
-    quarantine_skip=(--)
-    for entry in "${quarantine_entries[@]}"; do
-      IFS=$'\t' read -r _ q_test _ _ <<< "$entry"
-      quarantine_skip+=(--skip "$q_test")
-    done
-    quarantine_skip+=(--exact)
-  fi
-}
-quarantine_not_found=0
-quarantine_retry() {
-  local entry q_target q_test q_until q_finding q_try q_state q_rc q_file
-  for entry in "${quarantine_entries[@]+"${quarantine_entries[@]}"}"; do
-    IFS=$'\t' read -r q_target q_test q_until q_finding <<< "$entry"
-    q_state=failed
-    for q_try in 1 2; do
-      q_file=$(mktemp "$skips_dir/quarantine.XXXXXXXX")
-      q_rc=0
-      cargo test --locked -p ap --test "$q_target" -- --exact "$q_test" > "$q_file" 2>&1 || q_rc=$?
-      cat "$q_file"
-      if [ "$q_rc" -eq 0 ] && grep -q '^test result: ok\. 1 passed;' "$q_file"; then
-        q_state=passed
-      elif [ "$q_rc" -eq 0 ]; then
-        q_state=missing
-      fi
-      rm -f -- "$q_file"
-      if [ "$q_state" != failed ]; then break; fi
-    done
-    case "$q_state" in
-      passed) echo "quarantine: $q_test passed (until $q_until, $q_finding)" ;;
-      missing)
-        quarantine_not_found=1
-        echo "quarantine: $q_test not found in $q_target ($q_finding): remove the entry"
-        ;;
-      *) echo "quarantine: $q_test failed twice, not blocking until $q_until ($q_finding)" ;;
-    esac
-  done
-}
-# The exit of a step that ran the quarantine: the main run's status when it failed, else 1 when a retry found no test.
-quarantine_finish() {
-  if [ "$1" -ne 0 ]; then exit "$1"; fi
-  if [ "$quarantine_not_found" -ne 0 ]; then exit 1; fi
-}
 if [ "$mode" != test ]; then
   [ "$mode" = lint ] || cargo fmt --all -- --check
   CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked
@@ -643,25 +583,16 @@ for name in items:
   for t in "${shard_tests[@]}"; do
     test_args+=(--test "$t")
   done
-  quarantine_load "$(IFS=,; echo "${shard_tests[*]}")"
-  main_rc=0
-  cargo test --locked -p ap "${test_args[@]}" "${quarantine_skip[@]+"${quarantine_skip[@]}"}" || main_rc=$?
-  quarantine_retry
-  quarantine_finish "$main_rc"
+  cargo test --locked -p ap "${test_args[@]}"
   say_skips
   echo "check: ok (test $shard)"
   exit 0
 fi
 if [ "$mode" = test ] && [ "$shard" = tail ]; then
-  quarantine_load ""
   tail_step ap_lib_bins 600 -- cargo test --locked -p ap --lib --bins
   tail_step ap_doc 300 -- cargo test --locked -p ap --doc
 else
-  quarantine_load all
-  main_rc=0
-  cargo test --workspace --locked "${quarantine_skip[@]+"${quarantine_skip[@]}"}" || main_rc=$?
-  quarantine_retry
-  quarantine_finish "$main_rc"
+  cargo test --workspace --locked
 fi
 # `ap run` against the real systemd: skipped, saying so, where systemctl is absent or this caller
 # cannot start a transient unit in the system manager (the hosted runner is not root).

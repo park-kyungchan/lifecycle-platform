@@ -48,7 +48,6 @@ SOAK_HOURS = 48
 SQLITE_BARRIER_TIMEOUT_S = 30.0
 CONSUMER_SCRIPTS = (
     "ap-storage-check",
-    "ap-store-archive",
     "backup-store.sh",
     "restore-drill.sh",
 )

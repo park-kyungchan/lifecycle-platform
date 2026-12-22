@@ -4845,30 +4845,42 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
         assert!(String::from_utf8_lossy(&bad_mode.stderr).starts_with("usage:"));
     }
 
-    // Order check (R41): a copy with broken ci/quarantine.json hits whole_suite_refused in a stage
-    // view (before quarantine check) and quarantine_invalid@check: without a stage role.
+    // Order check (R41): the refusal comes before the first step. A copy of the script with a temporary
+    // directory that does not exist ends at that step, and a refused mode never reaches it.
     let w = World::new();
     let copy_root = w.p("root-check");
     fs::create_dir_all(copy_root.join("ci")).unwrap();
     fs::copy(&check_script, copy_root.join("check")).unwrap();
     fs::copy(
-        root.join("ci/quarantine.py"),
-        copy_root.join("ci/quarantine.py"),
-    )
-    .unwrap();
-    fs::copy(
         root.join("ci/test-shards.json"),
         copy_root.join("ci/test-shards.json"),
     )
     .unwrap();
-    write(&copy_root.join("ci/quarantine.json"), "{broken", 0o644);
-    let stage = Command::new(copy_root.join("check"))
-        .env("ONT_ROLE", "verifier")
-        .output()
-        .unwrap();
+    let run = |role: Option<&str>, args: &[&str]| {
+        let mut c = Command::new(copy_root.join("check"));
+        c.args(args)
+            .env("TMPDIR", copy_root.join("absent"))
+            .env_remove("ONT_ROLE")
+            .env_remove("CHECK_SKIPS_KEEP");
+        if let Some(r) = role {
+            c.env("ONT_ROLE", r);
+        }
+        c.output().unwrap()
+    };
+    let stage = run(Some("verifier"), &[]);
     assert_eq!(stage.status.code(), Some(2), "{stage:?}");
     assert!(String::from_utf8_lossy(&stage.stderr).starts_with("whole_suite_refused:"));
-    // All 5 permitted partial modes pass R41 in every stage role and reach R37's quarantine check.
+    let passes_r41 = |role: Option<&str>, args: &[&str]| {
+        let out = run(role, args);
+        assert!(!out.status.success(), "{role:?} {args:?}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("check-skips."), "{role:?} {args:?}: {err}");
+        assert!(
+            !err.contains("whole_suite_refused"),
+            "{role:?} {args:?}: {err}"
+        );
+    };
+    // All 5 permitted partial modes pass R41 in every stage role and reach the first step.
     for role in ["implementer", "fixer", "verifier"] {
         for args in [
             &["content"][..],
@@ -4877,34 +4889,11 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
             &["engine"][..],
             &["test", "--shard", "check"][..],
         ] {
-            let out = Command::new(copy_root.join("check"))
-                .args(args)
-                .env("ONT_ROLE", role)
-                .output()
-                .unwrap();
-            assert_eq!(out.status.code(), Some(2), "{role} {args:?}: {out:?}");
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                err.contains("quarantine_invalid@check:"),
-                "{role} {args:?}: {err}"
-            );
-            assert!(
-                !err.contains("whole_suite_refused"),
-                "{role} {args:?}: {err}"
-            );
+            passes_r41(Some(role), args);
         }
     }
     for role in [None, Some("lead")] {
-        let mut c = Command::new(copy_root.join("check"));
-        c.env_remove("ONT_ROLE");
-        if let Some(r) = role {
-            c.env("ONT_ROLE", r);
-        }
-        let out = c.output().unwrap();
-        assert_eq!(out.status.code(), Some(2), "{role:?}: {out:?}");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains("quarantine_invalid@check:"), "{role:?}: {err}");
-        assert!(!err.contains("whole_suite_refused"), "{role:?}: {err}");
+        passes_r41(role, &[]);
     }
 }
 
