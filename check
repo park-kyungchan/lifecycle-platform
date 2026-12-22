@@ -159,8 +159,10 @@ python3 -I -B ci/check-host.py
 # The guarded model lists of the host's policy (specs/ap/policy.md R26, R27): a change of a guarded list between the
 # base commit and HEAD cites an owner request (act-rq-...), and an eval_run key for a qualification list; without a
 # base commit nothing is compared. Its tests, ci/test_policy_model_lists.py, run with the other ci/test_*.py below.
+# The script is an entry of map.json, so check-map.py refuses a tree without it; a copy of this file in a scratch
+# tree without it (ci/test_skips.py) runs the other steps.
 [ ! -f ci/check-policy-model-lists.py ] || python3 -I -B ci/check-policy-model-lists.py --git >/dev/null
-python3 -I -B ci/check-map.py
+python3 -I -B ci/check-map.py crates/ ci/ content/ deploy/ engine/ evals/ github/ host/ ontology/ scripts/ specs/ .github/ check rust-toolchain.toml Cargo.toml Cargo.lock
 python3 -I -B ci/check-spec-trace.py
 python3 -I -B ci/check-citations.py
 # The work schema declares no action type and no view that the code, the content and the host's scripts do not name.

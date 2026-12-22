@@ -10,7 +10,7 @@ Read this when you do not know where a fact or a piece of code lives. For the st
 | The Academy: lessons, memory, sources and its skills | `academy-platform` | its own scripts and `/root/.agents/skills/` |
 | The design sources | `lifecycle-corpus` | `/root/workspace/external/reference-docs/` |
 
-- `map.json` at the root of `lifecycle-platform` names each component with its directory, entry, specification and tests. Names follow `NAMING.md`.
+- `map.json` at the root of `lifecycle-platform` names every component with its files, specification and tests. Names follow `NAMING.md`.
 - A checkout under `/root/workspace/platforms/` can lag. Fetch, then read `git -C /root/workspace/platforms/<repo> show origin/main:<path>`, and search with `git grep` in the repository you mean, never over the whole host.
 - Repositories in `/root/workspace/projects/`, `/root/workspace/private/` and the directories of student records are private custody: open one only when the task names it.
 - `/root/workspace/archive/INDEX.md` serves recovery only and holds no rule that is in force.

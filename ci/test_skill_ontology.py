@@ -61,12 +61,11 @@ class Files(unittest.TestCase):
         for p in (TABLES, SKILL / "SKILL.md"):
             self.assertTrue(p.is_file(), p)
 
-    def test_map_covers_the_skill_and_its_test_by_directory(self):
+    def test_map_lists_the_new_files(self):
         data = json.loads((REPO / "map.json").read_text())
-        listed = [p for c in data["components"] for p in c["paths"]]
+        listed = {p for c in data["components"] for p in c["paths"]}
         for p in (TABLES, Path(__file__)):
-            rel = str(p.relative_to(REPO))
-            self.assertTrue(any(entry.endswith("/") and rel.startswith(entry) for entry in listed), rel)
+            self.assertIn(str(p.relative_to(REPO)), listed)
 
     def test_skill_triggers_on_a_recurring_decision(self):
         text = (SKILL / "SKILL.md").read_text()
