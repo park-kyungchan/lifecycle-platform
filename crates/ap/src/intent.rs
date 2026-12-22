@@ -580,7 +580,10 @@ pub fn null_hypothesis(bytes: &[u8]) -> Result<NullHypothesisCheck, Failure> {
 }
 const CITATION_PREFIXES: [&str; 3] = ["palantir/docs/", "palantir/writing/", "palantir/talks/"];
 const OTHER_CORPUS_PREFIXES: [&str; 3] = ["anthropic/", "youtube/", "official/"];
-const CORPUS_ABS_PREFIX: &str = "/root/workspace/external/reference-docs/";
+const CORPUS_PREFIXES: [&str; 2] = [
+    "/root/workspace/external/reference-docs/",
+    "external/reference-docs/",
+];
 fn is_path_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-')
 }
@@ -633,10 +636,12 @@ fn match_prefixed_citation<'a>(
         return None;
     }
     let before = &line[..pos];
-    let abs_ok = before
-        .strip_suffix(CORPUS_ABS_PREFIX)
-        .is_some_and(|p| p.as_bytes().last().is_none_or(|&b| !is_path_byte(b)));
-    let left_ok = abs_ok || before.as_bytes().last().is_none_or(|&b| !is_path_byte(b));
+    let prefix_ok = CORPUS_PREFIXES.iter().any(|cp| {
+        before
+            .strip_suffix(cp)
+            .is_some_and(|p| p.as_bytes().last().is_none_or(|&b| !is_path_byte(b)))
+    });
+    let left_ok = prefix_ok || before.as_bytes().last().is_none_or(|&b| !is_path_byte(b));
     if !left_ok {
         return None;
     }

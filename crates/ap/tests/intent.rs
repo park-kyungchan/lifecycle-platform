@@ -3147,10 +3147,14 @@ fn r26_check_design_citations_resolve_under_corpus() {
     )
     .unwrap();
 
-    // Valid table citations pass: range, single line, and full workspace prefix.
+    // Valid table citations pass: range, single line, workspace-relative, and full workspace prefix.
     for (name, cite) in [
         ("range.md", "palantir/docs/foundry/sample.md:1-3"),
         ("single.md", "palantir/docs/foundry/sample.md:2"),
+        (
+            "ws_rel.md",
+            "external/reference-docs/palantir/docs/foundry/sample.md:1-2",
+        ),
         (
             "abs.md",
             "/root/workspace/external/reference-docs/palantir/docs/foundry/sample.md:1-2",
@@ -3183,6 +3187,21 @@ fn r26_check_design_citations_resolve_under_corpus() {
         ),
         ("index.md", "palantir/index/idx.md:1-1", "not_a_copy"),
         ("start.md", "palantir/START.md:1-1", "not_a_copy"),
+        (
+            "ws_rel_past_end.md",
+            "external/reference-docs/palantir/docs/foundry/sample.md:1-4",
+            "range",
+        ),
+        (
+            "ws_rel_missing.md",
+            "external/reference-docs/palantir/docs/foundry/missing.md:1-2",
+            "missing_file",
+        ),
+        (
+            "ws_rel_not_copy.md",
+            "external/reference-docs/palantir/START.md:1-1",
+            "not_a_copy",
+        ),
         (
             "traverse.md",
             "palantir/docs/foundry/../../../../etc/passwd:1-1",
@@ -3223,6 +3242,23 @@ fn r26_check_design_citations_resolve_under_corpus() {
     );
     let p_fb = dir.file("fenced_bad.md", fenced_bad.as_bytes());
     assert_eq!(check_design_at(&ws, &[&p_fb]).0, Some(0));
+
+    // A non-boundary prefix before `external/reference-docs/` is not treated as a corpus citation.
+    for (name, other) in [
+        (
+            "prefixed_dir.md",
+            "foo/external/reference-docs/palantir/docs/foundry/sample.md:9000-9001",
+        ),
+        (
+            "prefixed_word.md",
+            "myexternal/reference-docs/palantir/docs/foundry/sample.md:9000-9001",
+        ),
+    ] {
+        let body =
+            format!("{TABLE}\nSource: palantir/docs/foundry/sample.md:1-2\nOther: {other}\n");
+        let p = dir.file(name, body.as_bytes());
+        assert_eq!(check_design_at(&ws, &[&p]).0, Some(0), "{name}");
+    }
 
     // `none: <reason>` without citations still passes, while a broken citation in it is refused.
     let p_none = dir.file("none_ok.md", b"## Ontology\nnone: no recurring decision\n");
@@ -3286,6 +3322,14 @@ fn r26_check_design_citation_continuations() {
         (
             "after_other_root.md",
             "palantir/docs/foundry/sample.md:1; anthropic/docs/a.md:1, :999",
+        ),
+        (
+            "ws_rel_colon_ok.md",
+            "external/reference-docs/palantir/docs/foundry/sample.md:1-2, :3",
+        ),
+        (
+            "ws_rel_other_root.md",
+            "external/reference-docs/palantir/docs/foundry/sample.md:1; external/reference-docs/anthropic/docs/a.md:1, :999",
         ),
         (
             "utf8_prefix_ok.md",
@@ -3360,6 +3404,12 @@ fn r26_check_design_citation_continuations() {
             "table_row_bad.md",
             "| a | b | c | d | e | palantir/docs/foundry/sample.md:1, :9-10 |",
             "palantir/docs/foundry/sample.md:9-10",
+            base_line,
+        ),
+        (
+            "ws_rel_colon_bad.md",
+            "external/reference-docs/palantir/docs/foundry/sample.md:1-2, :9000-9001",
+            "palantir/docs/foundry/sample.md:9000-9001",
             base_line,
         ),
         (
