@@ -1,13 +1,14 @@
 //! The detector `compliance` of `ap watch` (zero-schema compliance checks on `work@54`):
-//!   1. `review_unit_missing`: any `review` object started at or after the configured cutoff
-//!      (default `2026-12-19T05:31:00Z`, post-`work@54` install; overridable via
+//!   1. `review_unit_missing <review>`: any `review` object started in the last 24 hours (and at
+//!      or after the configured cutoff, default `2026-12-19T05:31:00Z`, overridable via
 //!      `AP_COMPLIANCE_REVIEW_CUTOFF`) whose `unit` reference is missing, null, or empty.
-//!   2. `banned_model_run`: any `run` object started at or after the configured cutoff
-//!      (default `2026-12-19T07:00:00Z`; overridable via `AP_COMPLIANCE_RUN_CUTOFF`, reusing
-//!      `runs_cache` from `host`/`accounts` when already read) whose `model` matches the policy's
-//!      `models.never` glob patterns (default `["*-contributor", "*-xhigh"]`).
+//!   2. `banned_model_run <run>`: any `run` object started in the last 24 hours (and at or after
+//!      the configured cutoff, default `2026-12-19T07:00:00Z`, overridable via
+//!      `AP_COMPLIANCE_RUN_CUTOFF`, reusing `runs_cache` from `host`/`accounts` when already read)
+//!      whose `model` matches the policy's `models.never` glob patterns (default
+//!      `["*-contributor", "*-xhigh"]`).
 use super::accounts::RunsCache;
-use super::{Read, Reading, Severity, Signal, epoch};
+use super::{Read, Reading, Severity, Signal, epoch, utc};
 use crate::host::System;
 use crate::store;
 use serde_json::{Value, json};
@@ -24,8 +25,8 @@ pub const RUN_CUTOFF_ENV: &str = "AP_COMPLIANCE_RUN_CUTOFF";
 pub const DEFAULT_BANNED_PATTERNS: [&str; 2] = ["*-contributor", "*-xhigh"];
 /// Family prefixes of the detector's signals.
 pub const FAMILIES: [&str; 2] = ["review_unit_missing", "banned_model_run"];
-/// Maximum sample keys listed in evidence.
-const SAMPLE_MAX: usize = 10;
+/// Lookback window in seconds (24 hours): older offences close so one old row does not stick open.
+const WINDOW: u64 = 24 * 3_600;
 
 /// ASCII case-insensitive wildcard match supporting `*` anywhere in `pattern`.
 pub fn matches_pattern(pattern: &str, value: &str) -> bool {
@@ -115,56 +116,42 @@ fn missing_unit(fields: &Value) -> bool {
     }
 }
 
-fn sample_list(keys: &[String]) -> String {
-    let shown: Vec<&str> = keys.iter().take(SAMPLE_MAX).map(String::as_str).collect();
-    if keys.len() > SAMPLE_MAX {
-        format!("{} (+{} more)", shown.join(", "), keys.len() - SAMPLE_MAX)
-    } else {
-        shown.join(", ")
-    }
-}
-
 pub(crate) fn detect(
     s: &mut impl System,
     now: u64,
     policy: &Result<Option<Value>, String>,
     runs_cache: &mut RunsCache,
 ) -> Reading {
-    let (review_cutoff_str, review_cutoff_ts) =
-        env_cutoff(s, REVIEW_CUTOFF_ENV, DEFAULT_REVIEW_CUTOFF)?;
-    let (run_cutoff_str, run_cutoff_ts) = env_cutoff(s, RUN_CUTOFF_ENV, DEFAULT_RUN_CUTOFF)?;
+    let (_, review_cutoff_ts) = env_cutoff(s, REVIEW_CUTOFF_ENV, DEFAULT_REVIEW_CUTOFF)?;
+    let (_, run_cutoff_ts) = env_cutoff(s, RUN_CUTOFF_ENV, DEFAULT_RUN_CUTOFF)?;
+    let window_start = now.saturating_sub(WINDOW);
+    let review_since_ts = review_cutoff_ts.max(window_start);
+    let run_since_ts = run_cutoff_ts.max(window_start);
+    let review_since_str = utc(review_since_ts);
+    let run_since_str = utc(run_since_ts);
     let patterns = banned_patterns(policy);
     let mut r = Read::default();
 
-    // 1. Check post-cutoff `review` objects for missing `unit` using bulk paging.
-    let review_where = vec![json!({"ge": ["started_at", review_cutoff_str]})];
+    // 1. Check recent `review` objects for missing `unit` using bulk paging, one signal per row.
+    let review_where = vec![json!({"ge": ["started_at", review_since_str]})];
     match store::search_bulk(s, None, "review", review_where) {
         Ok(rows) => {
-            let mut offenders: Vec<String> = rows
+            let mut offenders: Vec<(String, String)> = rows
                 .into_iter()
-                .filter(|(_, fields)| {
-                    fields
-                        .get("started_at")
-                        .and_then(Value::as_str)
-                        .and_then(epoch)
-                        .is_some_and(|ts| ts >= review_cutoff_ts)
-                        && missing_unit(fields)
+                .filter_map(|(key, fields)| {
+                    let started_at = fields.get("started_at").and_then(Value::as_str)?;
+                    let ts = epoch(started_at)?;
+                    (ts >= review_since_ts && missing_unit(&fields))
+                        .then(|| (key, started_at.to_owned()))
                 })
-                .map(|(key, _)| key)
                 .collect();
             offenders.sort();
-            if !offenders.is_empty() {
-                let what = format!(
-                    "{} review object(s) since {review_cutoff_str} have unit=NULL",
-                    offenders.len()
-                );
-                let evidence = format!(
-                    "cutoff={review_cutoff_str}; count={}; reviews={}",
-                    offenders.len(),
-                    sample_list(&offenders)
-                );
+            for (key, started_at) in offenders {
+                let what = format!("review {key} has unit=NULL");
+                let evidence =
+                    format!("review={key}; started_at={started_at}; cutoff={review_since_str}");
                 r.signals.push(Signal::new(
-                    "review_unit_missing".into(),
+                    format!("review_unit_missing {key}"),
                     Severity::Act,
                     &what,
                     evidence,
@@ -179,14 +166,13 @@ pub(crate) fn detect(
         }
     }
 
-    // 2. Check post-cutoff `run` objects for banned models (reusing `runs_cache` via `accounts::recent_runs`).
+    // 2. Check recent `run` objects for banned models (reusing `runs_cache`), one signal per row.
     let runs_result = runs_cache.get_or_insert_with(|| super::accounts::recent_runs(s, now));
     match runs_result {
         Ok(runs) => {
-            let mut offenders: Vec<String> = Vec::new();
-            let mut models: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let mut offenders: Vec<(String, String, String)> = Vec::new();
             for (key, fields, ts) in runs {
-                if *ts < run_cutoff_ts {
+                if *ts < run_since_ts {
                     continue;
                 }
                 let Some(model) = fields
@@ -198,25 +184,23 @@ pub(crate) fn detect(
                     continue;
                 };
                 if patterns.iter().any(|pat| matches_pattern(pat, model)) {
-                    offenders.push(key.clone());
-                    models.insert(model.to_owned());
+                    let started_at = fields
+                        .get("started_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    offenders.push((key.clone(), model.to_owned(), started_at));
                 }
             }
             offenders.sort();
-            if !offenders.is_empty() {
-                let model_list = models.into_iter().collect::<Vec<_>>().join(", ");
-                let what = format!(
-                    "{} run object(s) since {run_cutoff_str} used banned model(s): {model_list}",
-                    offenders.len()
-                );
+            for (key, model, started_at) in offenders {
+                let what = format!("run {key} used banned model {model}");
                 let evidence = format!(
-                    "cutoff={run_cutoff_str}; patterns={}; models={model_list}; count={}; runs={}",
-                    patterns.join(","),
-                    offenders.len(),
-                    sample_list(&offenders)
+                    "run={key}; model={model}; started_at={started_at}; cutoff={run_since_str}; patterns={}",
+                    patterns.join(",")
                 );
                 r.signals.push(Signal::new(
-                    "banned_model_run".into(),
+                    format!("banned_model_run {key}"),
                     Severity::Act,
                     &what,
                     evidence,

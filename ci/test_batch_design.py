@@ -325,6 +325,52 @@ class Build(Base):
                                       "claude-opus-5-5", "--samples", "3")
         self.assertEqual((rc, answer), (2, {"status": "repo_unreadable"}))
 
+    def test_academy_symlinks_are_refused_without_touching_targets(self):
+        # spec: specs/evals/ontology.md#R13
+        # Symlinks targeting Academy paths are refused before any target file system call because evals/batch/lib.py stays.
+        link_root = self.fresh("academy-links")
+        link_root.mkdir()
+        link_edu = link_root / "link-edu"
+        link_rel = link_root / "link-rel"
+        link_lesson = link_root / "link-lesson"
+        os.symlink(link_root / "edu-gone", link_edu)
+        os.symlink("education-gone", link_rel)
+        os.symlink(os.path.join("evals", "lesson"), link_lesson)
+        plain = link_root / "plain-file"
+        refused = (2, {"status": "academy_path"})
+        for extra in (
+            ["--clone", link_edu, "--out", plain],
+            ["--clone", self.clone, "--out", link_edu / "out"],
+            ["--clone", self.clone, "--out", plain, "--cut-from", link_rel],
+            ["--clone", self.clone, "--out", plain, "--cut-from", link_lesson / "r.jsonl"],
+        ):
+            self.assertEqual(
+                self.run_program("build", "--model", "claude-opus-5-5", "--samples", "3", *extra),
+                refused,
+                extra,
+            )
+        for extra in (
+            ["--clone", link_rel, "--answers", plain, "--out", plain],
+            ["--clone", self.clone, "--answers", link_edu / "answers.jsonl", "--out", plain],
+            ["--clone", self.clone, "--answers", plain, "--out", link_lesson / "out"],
+        ):
+            self.assertEqual(
+                self.run_program("judge", "--answer-model", "claude-opus-5-5", "--model", "gemini-4-carbon", *extra),
+                refused,
+                extra,
+            )
+        for extra in (
+            ["--clone", link_edu, "--answers", plain, "--judged", plain],
+            ["--clone", self.clone, "--answers", link_rel, "--judged", plain],
+            ["--clone", self.clone, "--answers", plain, "--judged", link_lesson / "judged.jsonl"],
+            ["--clone", self.clone, "--answers", plain, "--judged", plain, "--corpus", link_edu],
+            ["--clone", self.clone, "--answers", plain, "--judged", plain, "--record", "--store", link_rel],
+        ):
+            self.assertEqual(self.run_program("score", "--model", "claude-opus-5-5", *extra), refused, extra)
+        self.assertFalse(plain.exists())
+        self.assertFalse(link_edu.resolve().exists())
+        self.assertFalse(any(p.name.startswith(("edu-", "education-")) for p in link_root.rglob("*")))
+
     def test_the_answer_line_is_parsed_or_null(self):
         # spec: specs/evals/ontology.md#R13
         sys.path_importer_cache.clear()
@@ -963,6 +1009,43 @@ class Programs(unittest.TestCase):
         for n, words in ((13, "first line of the answer that matches"), (14, "--judge-max-tokens"),
                          (15, "--judge-max-tokens")):
             self.assertIn(words, re.search(r"^- R%d \[draft\]: (.*)$" % n, text, re.M).group(1))
+
+    def test_exportable_parameters(self):
+        # The export rule of evals/batch/README.md lives in evals/batch/lib.py, which stays.
+        import importlib.machinery
+        import importlib.util
+
+        lib_path = REPO / "evals" / "batch" / "lib.py"
+        loader = importlib.machinery.SourceFileLoader("batch_lib_t", str(lib_path))
+        lib = importlib.util.module_from_spec(importlib.util.spec_from_loader("batch_lib_t", loader))
+        loader.exec_module(lib)
+        schema = lib.load_work_schema()
+        self.assertEqual(schema, json.loads((REPO / "ontology" / "work.schema.json").read_text()))
+        self.assertEqual(lib.EXPORT, {"export": True})
+        want = {"set_hold": {"subject", "until", "scope"}, "stop_unit": {"unit", "cause"},
+                "lift_hold": {"hold", "owner_word"}, "waive_criterion": {"criterion", "by", "reason"},
+                "approve_unit": {"unit", "head", "reason"}, "note_intent": {"intent"},
+                "withdraw_question": {"question", "session"}}
+        for action, params in want.items():
+            self.assertEqual(lib.exportable_parameters(schema, action), params, action)
+        rr = lib.exportable_parameters(schema, "record_request")
+        self.assertTrue(rr and not rr & {"words", "reading"})
+        self.assertEqual(rr, set(schema["action_types"]["record_request"]["parameters"]) - {"words", "reading"})
+        self.assertTrue(lib.names_parameter({"a": ["$p.sub"]}, "p"))
+        self.assertFalse(lib.names_parameter("$p2", "p"))
+        # Fail closed: an action the schema does not declare, or a rule on an undeclared type.
+        for action in ("no_such_action",):
+            with self.assertRaises(lib.Refuse) as e:
+                lib.exportable_parameters(schema, action)
+            self.assertEqual(e.exception.answer, {"status": "schema_unreadable"})
+        broken = json.loads(json.dumps(schema))
+        broken["action_types"]["set_hold"]["rules"][0]["create_object"] = "nothing"
+        with self.assertRaises(lib.Refuse) as e:
+            lib.exportable_parameters(broken, "set_hold")
+        self.assertEqual(e.exception.answer, {"status": "schema_unreadable"})
+        row = {"action_id": "a", "parameters": {"subject": 1, "effect": 2, "until": 3, "extra": 4}}
+        self.assertEqual(lib.scrub_parameters(row, lib.exportable_parameters(schema, "set_hold")),
+                         {"action_id": "a", "parameters": {"subject": 1, "until": 3}})
 
 
 if __name__ == "__main__":

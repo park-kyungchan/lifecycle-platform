@@ -687,6 +687,9 @@ impl F {
             }
             "search" => match input["object_type"].as_str() {
                 Some("finding") => {
+                    if let Some(code) = self.refuse.get("search_finding") {
+                        return json_reply(false, &json!({"status": "refused", "code": code}));
+                    }
                     let eq = &input["where"]["all"][0]["eq"];
                     assert_eq!(eq[0], "detector");
                     let objects: Vec<Value> = self
@@ -2375,6 +2378,44 @@ fn r11_a_timer_that_did_not_fire_unless_its_service_is_active() {
 
 // spec: specs/ap/watch.md#R11
 #[test]
+fn r11_a_service_run_directly_within_three_intervals_suppresses_timer_alarm() {
+    let mut f = F::quiet();
+    f.trigger_age.insert("ap-deliver.timer".into(), 31 * 60);
+    let five_min_ago = shown(f.now() - 5 * 60);
+    f.show(
+        "ap-deliver.service",
+        &[
+            ("ActiveState", "inactive"),
+            ("InactiveEnterTimestamp", &five_min_ago),
+        ],
+    );
+    let v = f.pass();
+    assert_eq!(
+        v["opened"],
+        json!([]),
+        "a service ended 5 minutes ago must not fire timer alarm: {v}"
+    );
+
+    // Once both LastTriggerUSec and InactiveEnterTimestamp are over three intervals old, it fires.
+    let stale_end = shown(f.now() - 31 * 60);
+    f.show(
+        "ap-deliver.service",
+        &[
+            ("ActiveState", "inactive"),
+            ("InactiveEnterTimestamp", &stale_end),
+        ],
+    );
+    f.at(1);
+    let v = f.pass();
+    assert_eq!(
+        v["opened"],
+        json!([k("services", "timer ap-deliver")]),
+        "{v}"
+    );
+}
+
+// spec: specs/ap/watch.md#R11
+#[test]
 fn r11_a_timer_never_fired_signals_only_after_three_intervals_of_uptime() {
     let mut f = F::quiet();
     f.trigger_age.remove("ont-backup.timer");
@@ -2888,6 +2929,40 @@ fn r57_alerts_json_holds_the_open_findings_of_the_classes_and_nothing_else_of_th
     assert_eq!(
         f.alerts(),
         json!([{"class": "delivery", "unit": "ap-deliver.service", "code": "unreadable"}])
+    );
+}
+
+// spec: specs/ap/watch.md#R57
+#[test]
+fn r57_failed_pass_does_not_refresh_alerts_json() {
+    let mut f = F::quiet();
+    let before: Value =
+        serde_json::from_slice(&std::fs::read(f.dir.join("alerts.json")).unwrap()).unwrap();
+    assert_eq!(before["alerts"], json!([]));
+
+    // Store search fails while disk is below the floor: alerts.json keeps its old time so a
+    // prolonged store failure ages past 15 minutes instead of looking all clear.
+    f.df = " Avail\n7317M\n".into();
+    f.refuse.insert("search_finding".into(), "busy".into());
+    f.at(20);
+    let (v, exit) = f.run(&[]);
+    assert_eq!(exit, 1, "{v}");
+    assert!(!v["failed"].as_array().unwrap().is_empty(), "{v}");
+    let after: Value =
+        serde_json::from_slice(&std::fs::read(f.dir.join("alerts.json")).unwrap()).unwrap();
+    assert_eq!(after["at"], before["at"]);
+
+    // Once the store answers again, alerts.json updates with the disk floor alert.
+    f.refuse.clear();
+    f.at(25);
+    let (v2, exit2) = f.run(&[]);
+    assert_eq!(exit2, 0, "{v2}");
+    let recovered: Value =
+        serde_json::from_slice(&std::fs::read(f.dir.join("alerts.json")).unwrap()).unwrap();
+    assert_ne!(recovered["at"], before["at"]);
+    assert_eq!(
+        recovered["alerts"],
+        json!([{"class": "disk", "unit": "filesystem", "code": "floor"}])
     );
 }
 
@@ -8040,7 +8115,10 @@ fn transcripts_hit_names_path_and_line_never_the_text() {
     f.reset();
     f.at(5);
     let v = f.pass();
-    let kt = k("transcripts", "secret github_token");
+    let kt = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &rec),
+    );
     assert_eq!(v["opened"], json!([kt]), "{v}");
     assert_eq!(
         v["detectors"]["transcripts"],
@@ -8052,12 +8130,10 @@ fn transcripts_hit_names_path_and_line_never_the_text() {
         (o["kind"].as_str(), o["severity"].as_str()),
         (Some("security"), Some("act"))
     );
-    assert!(
-        o["summary"]
-            .as_str()
-            .unwrap()
-            .starts_with("secret github_token: ")
-    );
+    assert!(o["summary"].as_str().unwrap().starts_with(&format!(
+        "{}: ",
+        ap::watch::record_scan::signature("github_token", &rec)
+    )));
     assert_eq!(o["evidence"], format!("1 hit in 1 record: {rec}:3"));
     assert_eq!(
         family("transcripts", o["summary"].as_str().unwrap()).as_deref(),
@@ -8188,18 +8264,32 @@ fn transcripts_pasted_sign_in_forms() {
     );
     f.at(5);
     let v = f.pass();
-    let (ko, ke) = (
-        k("transcripts", "secret oauth code"),
-        k("transcripts", "secret encoded token"),
+    let (ko_newer, ko_older, ke) = (
+        k(
+            "transcripts",
+            &ap::watch::record_scan::signature("oauth code", &newer),
+        ),
+        k(
+            "transcripts",
+            &ap::watch::record_scan::signature("oauth code", &older),
+        ),
+        k(
+            "transcripts",
+            &ap::watch::record_scan::signature("encoded token", &encoded),
+        ),
     );
-    assert_eq!(v["opened"], json!([ko, ke]), "{v}");
+    assert_eq!(v["opened"], json!([ko_newer, ko_older, ke]), "{v}");
     assert_eq!(
         v["detectors"]["transcripts"],
-        json!({"state": "ok", "signals": 2})
+        json!({"state": "ok", "signals": 3})
     );
     assert_eq!(
-        f.finding(&ko)["evidence"],
-        format!("2 hits in 2 records: {newer}:2, {older}:4")
+        f.finding(&ko_newer)["evidence"],
+        format!("1 hit in 1 record: {newer}:2")
+    );
+    assert_eq!(
+        f.finding(&ko_older)["evidence"],
+        format!("1 hit in 1 record: {older}:4")
     );
     assert_eq!(
         f.finding(&ke)["evidence"],
@@ -8306,7 +8396,10 @@ fn transcripts_oauth_code_inside_base64_is_no_hit() {
     );
     f.at(5);
     let v = f.pass();
-    let ko = k("transcripts", "secret oauth code");
+    let ko = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("oauth code", &rec),
+    );
     assert_eq!(v["opened"], json!([ko]), "{v}");
     assert_eq!(
         f.finding(&ko)["evidence"],
@@ -8354,7 +8447,10 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     append_record(&rec, &format!("{clean}{{\"o\":\"{oauth}\"}}\n"), now + 120);
     f.at(3);
     let v = f.pass();
-    let ko = k("transcripts", "secret oauth code");
+    let ko = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("oauth code", &rec),
+    );
     assert_eq!(v["opened"], json!([ko]), "{v}");
     assert_eq!(
         f.finding(&ko)["evidence"],
@@ -8379,7 +8475,10 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
     set_mtime(std::path::Path::new(&rec), now + 300);
     f.at(6);
     let v1 = f.pass();
-    let kg = k("transcripts", "secret github_token");
+    let kg = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &rec),
+    );
     assert_eq!(v1["opened"], json!([kg]), "{v1}");
     assert_eq!(v1["closed"], json!([]));
     f.at(7);
@@ -8436,6 +8535,110 @@ fn transcripts_reads_appended_bytes_only_and_bounds_a_pass() {
         fifth.state,
         json!({a.clone(): entry(4), c.clone(): entry(4)})
     );
+}
+
+// spec: specs/ap/watch.md#R50
+// spec: specs/ap/watch.md#R54
+#[test]
+fn transcripts_dismiss_only_mutes_one_record_and_keeps_legacy_dismissed() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = github_secret();
+    let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}\n");
+    let rec1 = put_record(&f, ".claude/projects/-root-work/s1.jsonl", &line, now - 60);
+    f.at(5);
+    let v1 = f.pass();
+    let opened1 = v1["opened"].as_array().unwrap();
+    assert_eq!(opened1.len(), 1, "{v1}");
+    let k1 = opened1[0].as_str().unwrap().to_owned();
+    let summary1 = f.finding(&k1)["summary"].as_str().unwrap().to_owned();
+    assert!(summary1.starts_with("secret github_token "), "{summary1}");
+    assert!(
+        !summary1.contains("s1.jsonl") && !summary1.contains(".claude"),
+        "path must not be readable in signature: {summary1}"
+    );
+
+    // Dismissing the finding for s1 must not mute a hit of the same form in another record.
+    f.findings.get_mut(&k1).unwrap()["state"] = json!("dismissed");
+    let rec2 = put_record(&f, ".claude/projects/-root-work/s2.jsonl", &line, now - 30);
+    f.at(10);
+    let v2 = f.pass();
+    let opened2 = v2["opened"].as_array().unwrap();
+    assert_eq!(opened2.len(), 1, "{v2}");
+    let k2 = opened2[0].as_str().unwrap().to_owned();
+    assert_ne!(k1, k2);
+    assert_eq!(f.finding(&k1)["state"], "dismissed");
+    assert_eq!(
+        f.finding(&k2)["evidence"],
+        format!("1 hit in 1 record: {rec2}:1")
+    );
+    let all = everything(&f, &v2);
+    for leak in [secret.as_str(), "Zq9Marker", &sha(&secret)] {
+        assert!(!all.contains(leak), "leaked: {leak}");
+    }
+
+    // Legacy dismissed form: a record already seen before the change must not reopen, while a new
+    // record of that form still opens its own finding.
+    let mut g = F::quiet();
+    let gnow = g.now();
+    let old_rec = put_record(
+        &g,
+        ".claude/projects/-root-work/old.jsonl",
+        &line,
+        gnow - 60,
+    );
+    let old_size = std::fs::metadata(&old_rec).unwrap().len();
+    let legacy = k("transcripts", "secret github_token");
+    g.findings.insert(
+        legacy.clone(),
+        json!({
+            "detector": "watch:transcripts",
+            "kind": "security",
+            "severity": "act",
+            "state": "dismissed",
+            "summary": "secret github_token: a session record of this host holds a secret of this form",
+            "evidence": format!("1 hit in 1 record: {old_rec}:1"),
+        }),
+    );
+    let pre_state = json!({
+        "transcripts": {
+            old_rec.clone(): {"length": old_size, "lines": 1, "hits": [[1, "github_token"]]}
+        },
+        "unreadable": {},
+        "hysteresis": {}
+    });
+    std::fs::write(g.dir.join("state.json"), format!("{pre_state}\n")).unwrap();
+    g.at(5);
+    let g1 = g.pass();
+    assert_eq!(g1["opened"], json!([]), "{g1}");
+    assert_eq!(g.finding(&legacy)["state"], "dismissed");
+    // A second pass still does not open the already-judged record.
+    g.at(10);
+    let g2 = g.pass();
+    assert_eq!(g2["opened"], json!([]), "{g2}");
+    // A new record of the same form opens a new finding.
+    let new_rec = put_record(
+        &g,
+        ".claude/projects/-root-work/new.jsonl",
+        &line,
+        gnow + 300,
+    );
+    g.at(15);
+    let g3 = g.pass();
+    assert_eq!(g3["opened"].as_array().unwrap().len(), 1, "{g3}");
+    let knew = g3["opened"][0].as_str().unwrap().to_owned();
+    assert_ne!(knew, legacy);
+    assert_eq!(
+        g.finding(&knew)["evidence"],
+        format!("1 hit in 1 record: {new_rec}:1")
+    );
+    // The judged set kept in state.json never exposes the record path or secret.
+    let judged = g.state()["transcripts_judged"].to_string();
+    assert!(
+        !judged.contains("old.jsonl") && !judged.contains(".claude"),
+        "{judged}"
+    );
+    assert!(!rec1.is_empty());
 }
 
 // ---- The detector `storage` (R52).
@@ -8643,18 +8846,24 @@ fn a_stale_or_bad_storage_line_makes_the_detector_unreadable() {
 #[test]
 fn telemetry_missing_keeps_open_findings_and_emits_root_free_critical() {
     let mut f = F::quiet();
-    let heads = k("storage", "stage3 heads all_domains");
+    let db = k("storage", "stage3 db_mib work");
+    // Real scripts/ap-storage-check emits trigger metric `latency_p95_ms` and unknown_metrics
+    // metric `latency_p95`.
+    let latency = k("storage", "stage3 latency_p95_ms query");
     let root_crit = k("storage", "stage3 root_free_gib_critical /");
     f.at(5);
     let initial = storage_line(
         f.now() - 60,
-        &json!([{"metric": "heads", "target": "all_domains", "value": 55_000, "threshold": 50_000}]),
+        &json!([
+            db_trigger(),
+            {"metric": "latency_p95_ms", "target": "query", "value": 900.0, "threshold": 500.0}
+        ]),
     );
     put_storage(&mut f, STORAGE_CHECK, &[initial]);
     let v = f.pass();
-    assert_eq!(v["opened"], json!([heads.clone()]), "{v}");
+    assert_eq!(v["opened"], json!([db.clone(), latency.clone()]), "{v}");
     // Verify obsolete Cloud SQL wording is gone.
-    let summary = f.finding(&heads)["summary"].as_str().unwrap();
+    let summary = f.finding(&db)["summary"].as_str().unwrap();
     assert!(!summary.contains("plan the move to Cloud SQL"), "{summary}");
 
     // MF-11 composite fixture: telemetry_missing (< 20 p95 samples) + root_free_gib_critical (< 15.0 GiB).
@@ -8687,18 +8896,41 @@ fn telemetry_missing_keeps_open_findings_and_emits_root_free_critical() {
     // Active [act] signal MUST still be emitted and opened on the first pass.
     assert_eq!(v1["opened"], json!([root_crit.clone()]), "{v1}");
     assert_eq!(f.finding(&root_crit)["severity"], "act");
-    // Open finding MUST NOT be auto-closed on the first or second pass while unknown_metrics is non-empty.
+    // On pass 1 neither finding closes yet (M_close = 2 for act).
     assert_eq!(v1["closed"], json!([]), "{v1}");
-    assert_eq!(f.finding(&heads)["state"], "open");
 
+    // On pass 2, db_mib (measured and clear) closes while latency_p95_ms (frozen by unknown
+    // latency_p95) stays open.
+    f.at(15);
     let v2 = f.pass();
     assert_eq!(
         v2["detectors"]["storage"],
         json!({"state": "ok", "signals": 1})
     );
     assert_eq!(v2["opened"], json!([]), "{v2}");
-    assert_eq!(v2["closed"], json!([]), "{v2}");
-    assert_eq!(f.finding(&heads)["state"], "open");
+    assert_eq!(v2["closed"], json!([db.clone()]), "{v2}");
+    assert_eq!(f.finding(&db)["state"], "closed");
+    assert_eq!(f.finding(&latency)["state"], "open");
+    assert_eq!(f.finding(&root_crit)["state"], "open");
+
+    // When the record itself is absent, every stage3 metric stays frozen.
+    f.files.remove(STORAGE_CHECK);
+    f.at(20);
+    let v3 = f.pass_close2();
+    assert_eq!(v3["closed"], json!([]), "{v3}");
+    assert_eq!(f.finding(&latency)["state"], "open");
+    assert_eq!(f.finding(&root_crit)["state"], "open");
+
+    // Once a measured line clears all triggers with empty unknown_metrics, latency_p95_ms closes.
+    f.at(30);
+    let clear = storage_line(f.now() - 60, &json!([]));
+    put_storage(&mut f, STORAGE_CHECK, &[clear]);
+    let v4 = f.pass_close2();
+    let closed = v4["closed"].as_array().unwrap();
+    assert!(closed.contains(&json!(latency)), "{v4}");
+    assert!(closed.contains(&json!(root_crit)), "{v4}");
+    assert_eq!(f.finding(&latency)["state"], "closed");
+    assert_eq!(f.finding(&root_crit)["state"], "closed");
 }
 
 // spec: specs/ap/watch.md#R52
@@ -9065,7 +9297,7 @@ fn record_triage_prints_counts_never_the_text() {
     let text = format!("{{\"type\":\"user\"}}\n{{\"type\":\"assistant\"}}\n{line}\n");
     let rec = put_record(&f, ".claude/projects/-root-work/s1.jsonl", &text, now - 60);
     let pasted = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"{code}\"}}}}\n");
-    put_record(
+    let rec2 = put_record(
         &f,
         ".claude/projects/-root-work/s2.jsonl",
         &pasted,
@@ -9073,8 +9305,14 @@ fn record_triage_prints_counts_never_the_text() {
     );
     f.at(5);
     let v = f.pass();
-    let kg = k("transcripts", "secret github_token");
-    let ko = k("transcripts", "secret oauth code");
+    let kg = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &rec),
+    );
+    let ko = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("oauth code", &rec2),
+    );
     assert_eq!(v["opened"], json!([kg.clone(), ko.clone()]), "{v}");
     let before = f.findings.clone();
     let state = std::fs::read(f.dir.join("state.json")).unwrap();
@@ -9251,8 +9489,8 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
     let secret = github_secret();
     let line = format!("{{\"type\":\"user\",\"message\":{{\"content\":\"use {secret} now\"}}}}");
     let text = format!("{{\"type\":\"user\"}}\n{line}\n{line}\n");
-    put_record(&f, ".claude/projects/-root-work/s1.jsonl", &text, now - 60);
-    put_record(
+    let s1 = put_record(&f, ".claude/projects/-root-work/s1.jsonl", &text, now - 60);
+    let s2 = put_record(
         &f,
         ".claude/projects/-root-work/s2.jsonl",
         &format!("{line}\n"),
@@ -9260,8 +9498,15 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
     );
     f.at(5);
     let v = f.pass();
-    let kg = k("transcripts", "secret github_token");
-    assert_eq!(v["opened"], json!([kg.clone()]), "{v}");
+    let kg1 = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &s1),
+    );
+    let kg2 = k(
+        "transcripts",
+        &ap::watch::record_scan::signature("github_token", &s2),
+    );
+    assert_eq!(v["opened"], json!([kg1.clone(), kg2.clone()]), "{v}");
     f.files
         .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
     let creds = credentials_dir(&f);
@@ -9300,8 +9545,12 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
     assert_eq!(
         v,
         json!({
-            "findings": [{"finding": kg, "form": "github_token", "hits": 3, "records": 2,
-                "hits_lost": 0, "matches": 3}],
+            "findings": [
+                {"finding": kg1, "form": "github_token", "hits": 2, "records": 1,
+                    "hits_lost": 0, "matches": 2},
+                {"finding": kg2, "form": "github_token", "hits": 1, "records": 1,
+                    "hits_lost": 0, "matches": 1},
+            ],
             "credentials_read": 4,
             "credentials_unreadable": 0,
             "matched_credentials": 3,
@@ -9315,6 +9564,9 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
         format!("{}#header", account.join("sub/gh-auth.json").display()),
         creds.join("github-token").display().to_string(),
     ];
+    let mut of = [format!("{kg1} (2)"), format!("{kg2} (1)")];
+    of.sort();
+    let expected_evidence = format!("3 hits in 2 records, of the findings {}", of.join(", "));
     for label in &labels {
         let o = f.finding(&k("triage", label));
         assert_eq!(o["detector"], "watch:triage");
@@ -9325,10 +9577,7 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
             o["summary"],
             format!("credential match {label}: rotation owed (3 hits in 2 records)")
         );
-        assert_eq!(
-            o["evidence"],
-            format!("3 hits in 2 records, of the findings {kg} (3)")
-        );
+        assert_eq!(o["evidence"], expected_evidence);
     }
     let triaged: Vec<&String> = f
         .findings
@@ -9342,7 +9591,7 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
             .iter()
             .all(|key| key.starts_with("watch-triage-") && key.len() == 29)
     );
-    // One batch, claiming `watch` as `ap-record-triage`; the finding of R50 is left as it was.
+    // One batch, claiming `watch` as `ap-record-triage`; the findings of R50 are left as they were.
     {
         let batches = f.batches.borrow();
         assert_eq!(batches.len(), 1);
@@ -9356,8 +9605,10 @@ fn record_triage_match_opens_one_urgent_finding_per_credential() {
             .collect();
         assert_eq!(kinds, vec!["open_finding"; 3]);
     }
-    assert_eq!(f.finding(&kg)["state"], "open");
-    assert_eq!(f.finding(&kg)["severity"], "act");
+    assert_eq!(f.finding(&kg1)["state"], "open");
+    assert_eq!(f.finding(&kg1)["severity"], "act");
+    assert_eq!(f.finding(&kg2)["state"], "open");
+    assert_eq!(f.finding(&kg2)["severity"], "act");
 
     // Again: each is seen again; then a closed one is reopened.
     let (v, exit) = triage(&mut f, &creds);
@@ -10173,11 +10424,13 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
         ),
     ]);
     let v = f.pass();
-    let rk = k("compliance", "review_unit_missing");
-    let mk = k("compliance", "banned_model_run");
+    let rk_bad = k("compliance", "review_unit_missing rev-bad");
+    let rk_orphan = k("compliance", "review_unit_missing rev-packet-orphan");
+    let mk_xhigh = k("compliance", "banned_model_run run-xhigh");
+    let mk_contrib = k("compliance", "banned_model_run run-contrib");
     assert_eq!(
         v["detectors"]["compliance"],
-        json!({"state": "ok", "signals": 2}),
+        json!({"state": "ok", "signals": 4}),
         "{v}"
     );
     let opened: BTreeSet<String> = v["opened"]
@@ -10186,23 +10439,27 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
         .iter()
         .map(|x| x.as_str().unwrap().to_owned())
         .collect();
-    assert!(opened.contains(&rk), "{v}");
-    assert!(opened.contains(&mk), "{v}");
-    let rev_ev = f.finding(&rk)["evidence"].as_str().unwrap().to_owned();
+    for expected in [&rk_bad, &rk_orphan, &mk_xhigh, &mk_contrib] {
+        assert!(opened.contains(expected), "{v}");
+    }
     assert!(
-        rev_ev.contains("rev-bad")
-            && rev_ev.contains("rev-packet-orphan")
-            && !rev_ev.contains("rev-packet-intent")
-            && !rev_ev.contains("rev-pre"),
-        "{rev_ev}"
+        !opened.contains(&k("compliance", "review_unit_missing rev-packet-intent"))
+            && !opened.contains(&k("compliance", "review_unit_missing rev-pre"))
+            && !opened.contains(&k("compliance", "banned_model_run run-good"))
+            && !opened.contains(&k("compliance", "banned_model_run run-pre-xhigh")),
+        "{v}"
     );
-    let mod_ev = f.finding(&mk)["evidence"].as_str().unwrap().to_owned();
     assert!(
-        mod_ev.contains("run-xhigh")
-            && mod_ev.contains("run-contrib")
-            && !mod_ev.contains("run-good")
-            && !mod_ev.contains("run-pre-xhigh"),
-        "{mod_ev}"
+        f.finding(&rk_bad)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("rev-bad")
+    );
+    assert!(
+        f.finding(&mk_xhigh)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("gemini-helium-xhigh")
     );
 
     // Search failure marks detector unreadable without closing open findings.
@@ -10212,10 +10469,10 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
         v_err["detectors"]["compliance"]["state"], "unreadable",
         "{v_err}"
     );
-    assert_eq!(f.finding(&rk)["state"], "open");
-    assert_eq!(f.finding(&mk)["state"], "open");
+    assert_eq!(f.finding(&rk_bad)["state"], "open");
+    assert_eq!(f.finding(&mk_xhigh)["state"], "open");
 
-    // Clearing offenders closes both compliance findings after M_close = 2 clean passes (R56).
+    // Clearing offenders closes compliance findings after M_close = 2 clean passes (R56).
     f.review_search_fails = false;
     f.reviews
         .retain(|(k, _)| k != "rev-bad" && k != "rev-packet-orphan");
@@ -10227,12 +10484,83 @@ fn compliance_detects_missing_review_unit_and_banned_models() {
         json!({"state": "ok", "signals": 0}),
         "{v_ok}"
     );
-    assert_eq!(f.finding(&rk)["state"], "open");
-    assert_eq!(f.finding(&mk)["state"], "open");
+    assert_eq!(f.finding(&rk_bad)["state"], "open");
+    assert_eq!(f.finding(&mk_xhigh)["state"], "open");
     f.at(10);
     let _ = f.pass();
-    assert_eq!(f.finding(&rk)["state"], "closed");
-    assert_eq!(f.finding(&mk)["state"], "closed");
+    assert_eq!(f.finding(&rk_bad)["state"], "closed");
+    assert_eq!(f.finding(&rk_orphan)["state"], "closed");
+    assert_eq!(f.finding(&mk_xhigh)["state"], "closed");
+    assert_eq!(f.finding(&mk_contrib)["state"], "closed");
+}
+
+#[test]
+fn compliance_closes_offence_after_24h_and_opens_second_per_row() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let old_cutoff = utc(now - 48 * 3_600);
+    f.extra_env
+        .push(("AP_COMPLIANCE_REVIEW_CUTOFF".into(), old_cutoff.clone()));
+    f.extra_env
+        .push(("AP_COMPLIANCE_RUN_CUTOFF".into(), old_cutoff));
+
+    let at_23h = utc(now - 23 * 3_600);
+    let at_1h = utc(now - 3_600);
+    f.reviews = vec![("rev-1".into(), json!({"started_at": at_23h, "unit": null}))];
+    f.runs = BTreeMap::from([(
+        "run-1".into(),
+        json!({"started_at": at_23h, "model": "gemini-helium-xhigh"}),
+    )]);
+
+    let v1 = f.pass();
+    let r1 = k("compliance", "review_unit_missing rev-1");
+    let m1 = k("compliance", "banned_model_run run-1");
+    let opened1: BTreeSet<&str> = v1["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(opened1.contains(r1.as_str()), "{v1}");
+    assert!(opened1.contains(m1.as_str()), "{v1}");
+
+    // A second offence opens its own distinct finding while the first is still open.
+    f.reviews
+        .push(("rev-2".into(), json!({"started_at": at_1h, "unit": null})));
+    f.runs.insert(
+        "run-2".into(),
+        json!({"started_at": at_1h, "model": "gpt-5-contributor"}),
+    );
+    f.at(5);
+    let v2 = f.pass();
+    let r2 = k("compliance", "review_unit_missing rev-2");
+    let m2 = k("compliance", "banned_model_run run-2");
+    let opened2: BTreeSet<&str> = v2["opened"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(opened2.contains(r2.as_str()), "{v2}");
+    assert!(opened2.contains(m2.as_str()), "{v2}");
+
+    // Two hours later the first offences are 25 hours old and close; the second offences stay open.
+    f.at(120);
+    let _ = f.pass();
+    f.at(125);
+    let v3 = f.pass();
+    let closed3: BTreeSet<&str> = v3["closed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(closed3.contains(r1.as_str()), "{v3}");
+    assert!(closed3.contains(m1.as_str()), "{v3}");
+    assert_eq!(f.finding(&r1)["state"], "closed");
+    assert_eq!(f.finding(&m1)["state"], "closed");
+    assert_eq!(f.finding(&r2)["state"], "open");
+    assert_eq!(f.finding(&m2)["state"], "open");
 }
 
 // spec: specs/ap/watch.md#R56
