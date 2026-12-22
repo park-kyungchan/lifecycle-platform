@@ -130,86 +130,52 @@ d = os.path.join(os.path.dirname(os.path.dirname(sys.argv[1])), "locks")
 try:
     m = os.lstat(d)
 except FileNotFoundError:
-    print("0 0")
-    sys.exit(0)
-if not stat.S_ISDIR(m.st_mode):
-    sys.exit(1)
+    print("0 0"); sys.exit(0)
+if not stat.S_ISDIR(m.st_mode): sys.exit(1)
 building = set()
 for name in os.listdir(d):
-    if not re.fullmatch(r"build-slot\.[0-9]+", name):
-        continue
+    if not re.fullmatch(r"build-slot\.[0-9]+", name): continue
     p = os.path.join(d, name)
     try:
-        if not stat.S_ISREG(os.lstat(p).st_mode):
-            continue
+        if not stat.S_ISREG(os.lstat(p).st_mode): continue
         fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        continue
+    except OSError: continue
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        try: fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
-            key = os.read(fd, 64).decode("ascii", "ignore").strip()
-            if re.fullmatch(r"[0-9a-f]{16}", key):
-                building.add(key)
-    finally:
-        os.close(fd)
+            k = os.read(fd, 64).decode("ascii", "ignore").strip()
+            if re.fullmatch(r"[0-9a-f]{16}", k): building.add(k)
+    finally: os.close(fd)
 def is_review(key):
-    if key in building:
-        return False
-    rp = os.path.join(d, key + ".role")
+    if key in building: return False
+    try: rfd = os.open(os.path.join(d, key + ".role"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError: return False
     try:
-        rfd = os.open(rp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return False
-    try:
-        if not stat.S_ISREG(os.fstat(rfd).st_mode):
-            return False
+        if not stat.S_ISREG(os.fstat(rfd).st_mode): return False
         parts = os.read(rfd, 64).decode("ascii", "ignore").strip().split()
-        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0:
-            return False
-        if parts[1] not in ("reviewer", "verifier", "writer"):
-            return False
-        try:
-            os.kill(int(parts[0]), 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
+        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0 or parts[1] not in ("reviewer", "verifier", "writer"): return False
+        try: os.kill(int(parts[0]), 0)
+        except ProcessLookupError: return False
+        except PermissionError: return True
         return True
-    except OSError:
-        return False
-    finally:
-        os.close(rfd)
-n = 0
-r = 0
+    except OSError: return False
+    finally: os.close(rfd)
+n, r = 0, 0
 for name in os.listdir(d):
-    if not re.fullmatch(r"[0-9a-f]{16}", name):
-        continue
+    if not re.fullmatch(r"[0-9a-f]{16}", name): continue
     p = os.path.join(d, name)
     try:
-        if not stat.S_ISREG(os.lstat(p).st_mode):
-            continue
-    except FileNotFoundError:
-        continue
-    try:
+        if not stat.S_ISREG(os.lstat(p).st_mode): continue
         fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        continue
+    except FileNotFoundError: continue
     except OSError as e:
-        if e.errno != errno.ELOOP:
-            n += 1
+        if e.errno != errno.ELOOP: n += 1
         continue
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        fcntl.flock(fd, fcntl.LOCK_UN)
+    try: fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         n += 1
-        if is_review(name):
-            r += 1
-    finally:
-        os.close(fd)
+        if is_review(name): r += 1
+    finally: os.close(fd)
 print(f"{n} {r}")
 "#;
 /// The fetch (R60): waits for the key's lock, which the PC's side holds to its end, and once it holds
@@ -380,7 +346,10 @@ fn parse(text: &str) -> Option<Found> {
     }
     let config = config.filter(|c| c.starts_with('/') && !c.contains('\0'))?;
     let stages = stages??;
-    let stages_review = stages_review??;
+    let stages_review = match stages_review {
+        Some(v) => v?,
+        None => 0,
+    };
     if stages_review > stages {
         return None;
     }

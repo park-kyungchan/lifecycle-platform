@@ -208,9 +208,16 @@ if [ -f "$in/extra/ro-paths" ]; then
   done < "$in/extra/ro-paths"
 fi
 
+found() {
+  local p
+  p=$(command -v "$1" 2>/dev/null) || return 1
+  case $p in /*) [ -f "$p" ] && printf '%s' "$p" ;; *) return 1 ;; esac
+}
+python=$(found python3) || bad "python3"
+
 # The look's `ap` (R61): the build of `ap check` in the look's own view, and nothing else of `ap`.
 {
-  printf '#!/bin/bash\ncwd=%q\ndeadline=%s\n' "$cwd" "$((start + limit))"
+  printf '#!/bin/bash\ncwd=%q\ndeadline=%s\npython=%q\nbuild_sock=/ap-egress/ap-build.sock\n' "$cwd" "$((start + limit))" "$python"
   cat <<'EOF'
 fail() {
   printf '%s\n' '{"error":{"code":"not_on_pc","field":"args","detail":"no door on the PC: ap fn and every other verb are not served here; read the worktree instead"}}' >&2
@@ -540,83 +547,51 @@ left=$((deadline - $(date +%s)))
 [ "$left" -ge "$timeout" ] || timeout=$left
 cd -- "$cwd" || exit 127
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 AP_CHECK_HOST=pc
-exec python3 -I -c '
+exec "$python" -I -c '
 import os, signal, socket, subprocess, sys, time
-sock_path, timeout_s, deadline_s = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-cmd = sys.argv[4:]
-t0 = time.time()
-t_deadline = min(t0 + timeout_s, float(deadline_s))
+sock_path, timeout_s, deadline_s, cmd = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:]
+t_deadline = min(time.time() + timeout_s, float(deadline_s))
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
     d, b = os.path.split(sock_path)
     cwd_fd = os.open(".", os.O_RDONLY)
     try:
-        if d:
-            os.chdir(d)
+        if d: os.chdir(d)
         s.connect(b)
-    finally:
-        os.fchdir(cwd_fd)
-        os.close(cwd_fd)
+    finally: os.fchdir(cwd_fd); os.close(cwd_fd)
     s.sendall(f"{timeout_s}\n".encode())
     buf = b""
     while b"\n" not in buf and len(buf) < 256:
         chunk = s.recv(256)
-        if not chunk:
-            break
+        if not chunk: break
         buf += chunk
 except OSError as e:
-    sys.stderr.write(f"ap check: pc: build gate unavailable ({e})\n")
-    sys.exit(3)
+    sys.stderr.write(f"ap check: pc: build gate unavailable ({e})\n"); sys.exit(3)
 line = buf.split(b"\n", 1)[0].decode("ascii", "replace").strip()
 parts = line.split()
-if not parts:
-    sys.stderr.write("ap check: pc: build gate closed\n")
-    sys.exit(3)
-if parts[0] == "timeout":
-    sys.exit(124)
-if parts[0] == "queue_timeout":
-    sys.stderr.write("ap check: pc: pc_queue_timeout\n")
-    sys.exit(75)
+if not parts: sys.stderr.write("ap check: pc: build gate closed\n"); sys.exit(3)
+if parts[0] == "timeout": sys.exit(124)
+if parts[0] == "queue_timeout": sys.stderr.write("ap check: pc: pc_queue_timeout\n"); sys.exit(75)
 if parts[0] == "memory_low":
-    avail = parts[1] if len(parts) > 1 else "0"
-    need = parts[2] if len(parts) > 2 else "0"
-    sys.stderr.write(f"ap check: pc: pc_memory_low ({avail} MB available, need {need} MB)\n")
-    sys.exit(75)
+    a, m = (parts[1] if len(parts) > 1 else "0"), (parts[2] if len(parts) > 2 else "0")
+    sys.stderr.write(f"ap check: pc: pc_memory_low ({a} MB available, need {m} MB)\n"); sys.exit(75)
 if parts[0] != "ok" or len(parts) != 2 or not parts[1].isdigit():
-    sys.stderr.write(f"ap check: pc: build gate error ({line})\n")
-    sys.exit(3)
+    sys.stderr.write(f"ap check: pc: build gate error ({line})\n"); sys.exit(3)
 left_f = t_deadline - time.time()
-if left_f <= 0:
-    sys.exit(124)
-rem = max(1, int(round(left_f)))
-env = dict(os.environ)
+if left_f <= 0: sys.exit(124)
+rem, env = max(1, int(round(left_f))), dict(os.environ)
 env["CARGO_BUILD_JOBS"] = parts[1]
-def real_dir(p):
-    return os.path.isdir(p) and not os.path.islink(p)
-def real_file(p):
-    return os.path.isfile(p) and not os.path.islink(p)
-if cmd[0] == "cargo" and real_dir("engine") and not os.path.islink("ci") and real_file("ci/engine.sh"):
-    run_cmd = [
-        "timeout", "-k", "10", str(rem),
-        "bash", "-c",
-        "e=$(bash ci/engine.sh) || exit $?; [ -z \"$e\" ] || export ONT_BIN=$e; exec \"$@\"",
-        "ap-check-engine",
-        *cmd,
-    ]
+if cmd[0] == "cargo" and os.path.isdir("engine") and not os.path.islink("engine") and not os.path.islink("ci") and os.path.isfile("ci/engine.sh") and not os.path.islink("ci/engine.sh"):
+    run_cmd = ["timeout", "-k", "10", str(rem), "bash", "-c", "e=$(bash ci/engine.sh) || exit $?; [ -z \"$e\" ] || export ONT_BIN=$e; exec \"$@\"", "ap-check-engine", *cmd]
 else:
     run_cmd = ["timeout", "-k", "10", str(rem), *cmd]
 child = subprocess.Popen(run_cmd, env=env)
-def forward(signum, _frame):
-    try:
-        child.send_signal(signum)
-    except OSError:
-        pass
-for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-    signal.signal(sig, forward)
-rc = child.wait()
-s.close()
-sys.exit(128 - rc if rc < 0 else rc)
-' /ap-egress/ap-build.sock "$timeout" "$deadline" "${cmd[@]}"
+def fwd(sig, _):
+    try: child.send_signal(sig)
+    except OSError: pass
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(sig, fwd)
+rc = child.wait(); s.close(); sys.exit(128 - rc if rc < 0 else rc)
+' "$build_sock" "$timeout" "$deadline" "${cmd[@]}"
 EOF
 } > "$run/bin/ap" && chmod 0755 -- "$run/bin/ap" || bad "ap"
 
@@ -640,173 +615,91 @@ fi
 # `ap check` call acquires a shared FIFO build slot under `<work>/locks`, checks `MemAvailable` against
 # `min_available_mb`, records `<key>` in the held slot for the probe, and receives `CARGO_BUILD_JOBS`.
 build_gate='import fcntl, os, select, signal, socket, sys, threading, time
-
 sock_path, locks_dir, stage_key = sys.argv[1], sys.argv[2], sys.argv[3]
 max_slots, min_avail_mb, cargo_jobs, wait_limit = (int(x) for x in sys.argv[4:8])
-
-
-def mem_available_mb():
+def mem_avail():
     try:
         with open("/proc/meminfo", "r", encoding="ascii", errors="ignore") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1].isdigit():
-                        return int(parts[1]) // 1024
-    except OSError:
-        pass
+            for l in f:
+                if l.startswith("MemAvailable:"):
+                    p = l.split()
+                    if len(p) >= 2 and p[1].isdigit(): return int(p[1]) // 1024
+    except OSError: pass
     return None
-
-
-def client_gone(conn):
+def gone(c):
     try:
-        r, _, _ = select.select([conn], [], [], 0)
-        if not r:
-            return False
-        return len(conn.recv(1, socket.MSG_PEEK)) == 0
-    except OSError:
-        return True
-
-
-def handle(conn):
-    qfd = None
-    sfd = None
+        r, _, _ = select.select([c], [], [], 0)
+        return bool(r) and len(c.recv(1, socket.MSG_PEEK)) == 0
+    except OSError: return True
+def handle(c):
+    qfd = sfd = None
     try:
-        conn.settimeout(5.0)
-        buf = b""
+        c.settimeout(5.0); buf = b""
         while b"\n" not in buf and len(buf) < 64:
-            chunk = conn.recv(64)
-            if not chunk:
-                return
-            buf += chunk
-        conn.settimeout(None)
+            ch = c.recv(64)
+            if not ch: return
+            buf += ch
+        c.settimeout(None)
         raw = buf.split(b"\n", 1)[0].decode("ascii", "ignore").strip()
-        if not raw.isdigit():
-            conn.sendall(b"error\n")
-            return
-        client_timeout = int(raw)
-        if client_timeout < 1:
-            conn.sendall(b"timeout\n")
-            return
-        budget = min(wait_limit, client_timeout)
-        t0 = time.monotonic()
-        qdeadline = t0 + budget
-        tdeadline = t0 + client_timeout
+        if not raw.isdigit(): c.sendall(b"error\n"); return
+        ct = int(raw)
+        if ct < 1: c.sendall(b"timeout\n"); return
+        t0 = time.monotonic(); qd = t0 + min(wait_limit, ct); td = t0 + ct
         qfd = os.open(os.path.join(locks_dir, "build-queue.lock"), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
         while True:
-            if client_gone(conn):
-                return
-            try:
-                fcntl.flock(qfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
+            if gone(c): return
+            try: fcntl.flock(qfd, fcntl.LOCK_EX | fcntl.LOCK_NB); break
             except OSError:
                 now = time.monotonic()
-                if now >= tdeadline:
-                    conn.sendall(b"timeout\n")
-                    return
-                if now >= qdeadline:
-                    conn.sendall(b"queue_timeout\n")
-                    return
-                time.sleep(min(0.05, max(0.01, qdeadline - now)))
+                if now >= td: c.sendall(b"timeout\n"); return
+                if now >= qd: c.sendall(b"queue_timeout\n"); return
+                time.sleep(min(0.05, max(0.01, qd - now)))
         while True:
-            if client_gone(conn):
-                return
-            held = 0
-            free_fd = None
+            if gone(c): return
+            held, free_fd = 0, None
             for i in range(max_slots):
                 fd = os.open(os.path.join(locks_dir, f"build-slot.{i}"), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    os.close(fd)
-                    held += 1
-                    continue
-                if free_fd is None:
-                    free_fd = fd
-                else:
-                    os.close(fd)
-            avail = mem_available_mb()
-            if min_avail_mb == 0:
-                mem_ok = True
-            elif avail is None:
-                mem_ok = False
-            else:
-                allowed = min(max_slots, avail // min_avail_mb)
-                mem_ok = held < allowed
+                try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError: os.close(fd); held += 1; continue
+                if free_fd is None: free_fd = fd
+                else: os.close(fd)
+            avail = mem_avail()
+            mem_ok = True if min_avail_mb == 0 else (avail is not None and held < min(max_slots, avail // min_avail_mb))
             if free_fd is not None and mem_ok:
-                sfd = free_fd
-                os.lseek(sfd, 0, os.SEEK_SET)
-                os.ftruncate(sfd, 0)
-                os.write(sfd, (stage_key + "\n").encode("ascii"))
-                os.close(qfd)
-                qfd = None
-                conn.sendall(f"ok {cargo_jobs}\n".encode("ascii"))
-                while conn.recv(64):
-                    pass
+                sfd = free_fd; os.lseek(sfd, 0, os.SEEK_SET); os.ftruncate(sfd, 0)
+                os.write(sfd, (stage_key + "\n").encode("ascii")); os.close(qfd); qfd = None
+                c.sendall(f"ok {cargo_jobs}\n".encode("ascii"))
+                while c.recv(64): pass
                 return
-            if free_fd is not None:
-                os.close(free_fd)
+            if free_fd is not None: os.close(free_fd)
             now = time.monotonic()
-            if now >= tdeadline:
-                conn.sendall(b"timeout\n")
-                return
-            if now >= qdeadline:
-                if not mem_ok:
-                    conn.sendall(f"memory_low {0 if avail is None else avail} {min_avail_mb}\n".encode("ascii"))
-                else:
-                    conn.sendall(b"queue_timeout\n")
-                return
-            time.sleep(min(0.25, max(0.01, qdeadline - now)))
-    except OSError:
-        pass
+            if now >= td: c.sendall(b"timeout\n"); return
+            if now >= qd:
+                c.sendall((f"memory_low {0 if avail is None else avail} {min_avail_mb}\n" if not mem_ok else "queue_timeout\n").encode("ascii")); return
+            time.sleep(min(0.25, max(0.01, qd - now)))
+    except OSError: pass
     finally:
-        if qfd is not None:
-            os.close(qfd)
-        if sfd is not None:
-            os.close(sfd)
-        try:
-            conn.close()
-        except OSError:
-            pass
-
-
-def main():
-    ppid = os.getppid()
-    d, b = os.path.split(sock_path)
-    os.chdir(d)
-    try:
-        os.unlink(b)
-    except FileNotFoundError:
-        pass
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(b)
-    os.chmod(b, 0o600)
-    srv.listen(32)
-    srv.settimeout(1.0)
-    def stop(_signum, _frame):
-        try:
-            os.unlink(b)
-        except OSError:
-            pass
-        os._exit(0)
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, stop)
-    while True:
-        if os.getppid() != ppid:
-            stop(0, None)
-        try:
-            conn, _ = srv.accept()
-        except socket.timeout:
-            continue
-        except OSError:
-            continue
-        threading.Thread(target=handle, args=(conn,), daemon=True).start()
-
-
-main()
+        if qfd is not None: os.close(qfd)
+        if sfd is not None: os.close(sfd)
+        try: c.close()
+        except OSError: pass
+ppid = os.getppid(); d, b = os.path.split(sock_path); os.chdir(d)
+try: os.unlink(b)
+except FileNotFoundError: pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); srv.bind(b); os.chmod(b, 0o600); srv.listen(32); srv.settimeout(1.0)
+def stop(_, __):
+    try: os.unlink(b)
+    except OSError: pass
+    os._exit(0)
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(sig, stop)
+while True:
+    if os.getppid() != ppid: stop(0, None)
+    try: conn, _ = srv.accept()
+    except OSError: continue
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
 '
 build_sock=$run/sock/ap-build.sock
-( exec python3 -I -c "$build_gate" "$build_sock" "$work/locks" "$key" "$build_max_slots" "$build_min_available_mb" "$build_cargo_jobs" "$build_slot_wait_seconds" </dev/null >/dev/null 2>&1 9>&- ) &
+( exec "$python" -I -c "$build_gate" "$build_sock" "$work/locks" "$key" "$build_max_slots" "$build_min_available_mb" "$build_cargo_jobs" "$build_slot_wait_seconds" </dev/null >/dev/null 2>&1 9>&- ) &
 build_gate_pid=$!
 for _ in $(seq 1 100); do [ -S "$build_sock" ] && break; kill -0 "$build_gate_pid" 2>/dev/null || break; sleep 0.1; done
 [ -S "$build_sock" ] || bad "build gate"
@@ -828,14 +721,8 @@ for _ in $(seq 1 100); do [ -S "$sockfile" ] && break; kill -0 "$outside_pid" 2>
 # the look's own network namespace, which has the loopback alone).
 rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
-found() {
-  local p
-  p=$(command -v "$1" 2>/dev/null) || return 1
-  case $p in /*) [ -f "$p" ] && printf '%s' "$p" ;; *) return 1 ;; esac
-}
 ont=$(found ont) || ont=
 claude=$(found "$kind") || bad "$kind"
-python=$(found python3) || bad "python3"
 system() { case $1 in /usr/* | /etc/* | /bin/* | /sbin/* | /lib/* | /lib32/* | /lib64/* | /libx32/* | "$rustup_home"/* | "$cargo_bin"/*) return 0 ;; esac; return 1; }
 view=(--tmpfs /tmp --ro-bind /usr /usr --ro-bind /etc /etc)
 for p in /bin /sbin /lib /lib32 /lib64 /libx32; do

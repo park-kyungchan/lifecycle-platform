@@ -775,6 +775,14 @@ esac
 
     // Stand-in bwrap that maps `/ap-bin` and `/ap-egress` via env for the stand-in CLI, logs its
     // own words, and runs the stand-in CLI while the outside build gate is alive.
+    let real_py = String::from_utf8(run(Command::new("sh").args(["-c", "command -v python3"])))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let py_wrap = format!(
+        "#!/bin/bash\nargs=()\nfor a in \"$@\"; do\n  if [ \"$a\" = /ap-egress/ap-build.sock ] && [ -n \"${{AP_TEST_EGRESS_DIR-}}\" ]; then\n    args+=(\"${{AP_TEST_EGRESS_DIR}}/ap-build.sock\")\n  else\n    args+=(\"$a\")\n  fi\ndone\nexec \"{real_py}\" \"${{args[@]}}\"\n"
+    );
+    exe("python3", &py_wrap);
     let bwrap_exec = r#"#!/bin/bash
 set -euo pipefail
 printf '%s\n' "$@" > "$AP_TEST_BWRAP_LOG"
@@ -796,31 +804,8 @@ cwd_real=${map["$AP_TEST_CWD"]}
 for i in "${!setenvs[@]}"; do
   case ${setenvs[$i]} in PATH=/ap-bin:*) setenvs[$i]="PATH=${ap_bin}:${setenvs[$i]#PATH=/ap-bin:}" ;; esac
 done
-# Wrap python3 only so `/ap-egress/ap-build.sock` maps to `$ap_egress/ap-build.sock` without
-# altering production stage.sh or requiring user-ns bwrap inside the test harness.
-wrap_dir="$AP_TEST_OUT/pywrap"
-mkdir -p "$wrap_dir"
-real_py=$(command -v python3)
-cat > "$wrap_dir/python3" <<PYEOF
-#!/bin/bash
-args=()
-for a in "\$@"; do
-  if [ "\$a" = /ap-egress/ap-build.sock ]; then
-    args+=("${ap_egress}/ap-build.sock")
-  else
-    args+=("\$a")
-  fi
-done
-exec "${real_py}" "\${args[@]}"
-PYEOF
-chmod 0755 "$wrap_dir/python3"
-# Rewrite `cwd` in the generated `ap` only? No: bind cwd_real at AP_TEST_CWD by symlinking?
-# Instead, invoke ap with cwd_real by passing AP_TEST_CWD == work/trees/$KEY!
-for i in "${!setenvs[@]}"; do
-  case ${setenvs[$i]} in PATH=*) setenvs[$i]="PATH=${wrap_dir}:${setenvs[$i]#PATH=}" ;; esac
-done
 cd -- "$cwd_real"
-exec env -i "${setenvs[@]}" AP_TEST_OUT="$AP_TEST_OUT" AP_TEST_MODE="$AP_TEST_MODE" \
+exec env -i "${setenvs[@]}" AP_TEST_EGRESS_DIR="$ap_egress" AP_TEST_OUT="$AP_TEST_OUT" AP_TEST_MODE="$AP_TEST_MODE" \
   AP_TEST_ENGINE_MODE="${AP_TEST_ENGINE_MODE:-ok}" "$AP_TEST_CLI"
 "#;
     exe("bwrap", bwrap_exec);

@@ -4787,7 +4787,7 @@ fn whole_suite_runs_without_a_stage_role() {
 }
 
 /// Extract the embedded `ap` shim heredoc from `crates/ap/src/check/stage.sh`.
-fn extract_stage_shim(cwd: &Path, deadline: u64, dest: &Path) {
+fn extract_stage_shim(cwd: &Path, deadline: u64, build_sock: &Path, dest: &Path) {
     let stage_sh = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/check/stage.sh");
     let text = fs::read_to_string(&stage_sh).unwrap();
     let anchor = "# The look's `ap` (R61)";
@@ -4798,9 +4798,16 @@ fn extract_stage_shim(cwd: &Path, deadline: u64, dest: &Path) {
     let body_tail = &tail[body_start..];
     let body_end = body_tail.find("\nEOF\n").expect("shim heredoc end");
     let body = &body_tail[..body_end + 1];
+    let py = Command::new("sh")
+        .args(["-c", "command -v python3"])
+        .output()
+        .unwrap();
+    let python = String::from_utf8(py.stdout).unwrap().trim().to_owned();
     let script = format!(
-        "#!/bin/bash\ncwd='{}'\ndeadline={deadline}\n{body}",
-        cwd.display().to_string().replace('\'', r"'\''")
+        "#!/bin/bash\ncwd='{}'\ndeadline={deadline}\npython='{}'\nbuild_sock='{}'\n{body}",
+        cwd.display().to_string().replace('\'', r"'\''"),
+        python.replace('\'', r"'\''"),
+        build_sock.display().to_string().replace('\'', r"'\''"),
     );
     write(dest, &script, 0o755);
 }
@@ -4822,13 +4829,26 @@ fn stage_shim_refuses_a_whole_suite() {
     for stub in ["cargo", "ap", "python3"] {
         write(&w.p(&format!("bin/{stub}")), "#!/bin/sh\nexit 0\n", 0o755);
     }
+    let build_sock = w.p("build.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&build_sock).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"ok 6\n");
+                while stream.read(&mut buf).unwrap_or(0) > 0 {}
+            });
+        }
+    });
     let shim = w.p("shim-ap");
     let deadline = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
         + 300;
-    extract_stage_shim(&w.repo, deadline, &shim);
+    extract_stage_shim(&w.repo, deadline, &build_sock, &shim);
     let shim_path = format!("{}:/usr/bin:/bin", w.s("bin"));
 
     // One shared table checked against BOTH the Rust predicate (via `ap check`) and the shim's bash predicate.
