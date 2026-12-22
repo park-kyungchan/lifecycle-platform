@@ -1,13 +1,13 @@
 {
-  "reason": "The engine holds the complete refusals of pull request 954, which landed after the first record was taken.",
+  "reason": "ap explain is a new verb of about 680 lines (specs/ap/explain.md); the brief of a directory and ap status --term, which it replaces, are gone.",
   "source": {
-    "crates/ap": 92075,
+    "crates/ap": 92616,
     "engine": 55063,
     "ci": 4015,
     "scripts": 25751
   },
   "tests": {
-    "crates/ap": 160619,
+    "crates/ap": 160668,
     "engine": 67089,
     "ci": 36837,
     "scripts": 7613

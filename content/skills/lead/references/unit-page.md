@@ -27,8 +27,8 @@ A page is a `unit` object (`crates/ap/README.md` "The unit object"), written by 
 
 ```text
 Unit status-holds: class plain, lane objective, lifecycle-platform
-Objective: `ap status --text` prints active hold count on line 1; first use: next Lead turn.
-Invariants: JSON form of `ap status` is unchanged.
+Objective: `ap status --all --text` prints active hold count on line 1; first use: next Lead turn.
+Invariants: JSON form of `ap status --all` is unchanged.
 Acceptance:
   fails_on_base: grep -q '^fn holds_count_on_first_line(' crates/ap/tests/status.rs
   invariant:     grep -q '^fn json_form(' crates/ap/tests/status.rs

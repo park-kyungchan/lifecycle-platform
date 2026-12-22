@@ -5209,7 +5209,7 @@ fn answered(
         }
         Err(e) => {
             let v = json!({"error":{"code":e.code,"field":e.field,"detail":e.detail}});
-            if writeln!(std::io::stderr(), "{v}").is_err() {
+            if crate::host::say_refusal(v).is_err() {
                 return ExitCode::from(4);
             }
             ExitCode::from(e.status)

@@ -15,7 +15,7 @@ Stop at the first step that answers:
 ## 2. Reading without waste
 
 - Read by line range (`sed -n '<a>,<b>p' <file>`); `grep -n` files >~300 lines first; list dirs, never read whole.
-- Query live store (`ap status --sql-brief`, `ap status --brief`, `ap status --term <word>`, `ONTOLOGY-USE.md` section 2, `ont describe`, `ont action list`, `--help`) instead of copying files.
+- Query live store (`ap status --sql-brief`, `ap status --brief`, `ap explain <word>`, `ONTOLOGY-USE.md` section 2, `ont describe`, `ont action list`, `--help`) instead of copying files.
 - Read user words in full; cite primary files, not maps. Oversized output means narrow the filter/range.
 
 ## 3. Stale copies to avoid

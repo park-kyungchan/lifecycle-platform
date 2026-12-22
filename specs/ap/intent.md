@@ -36,7 +36,7 @@ Purpose: the Lead of an objective drafts the user's `intent` from the request th
 
 ## Relocated Korean Host Glossary & Provenance Tags
 
-Relocated verbatim from `content/skills/lead/references/interview.md` section 6 so `content/` stays under budget with zero lost definitions (`ap status --term` answers English Ontology schema terms only, not Korean host terms):
+Relocated verbatim from `content/skills/lead/references/interview.md` section 6 so `content/` stays under budget with zero lost definitions (`ap explain` answers the words of the store's schema, not Korean host terms):
 
 | Term | Means | Check |
 | --- | --- | --- |

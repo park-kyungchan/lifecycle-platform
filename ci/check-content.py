@@ -125,11 +125,11 @@ for name in [n for n in texts if n.endswith(".md")]:
         if token not in references:
             fail("route_to_missing_reference", name, f"`{token}` is not in content/runtime-references")
 
-# The core terms of AGENTS.md have a count: a term the store describes is answered by `ap status --term`.
+# The core terms of AGENTS.md have a count: a term the store describes is answered by `ap explain`.
 CORE_TERM_LIMIT = 16
 core = len(re.findall(r"\*\*[^*]+\*\*", texts.get("AGENTS.md", "").split("## 8. ")[-1]))
 if core > CORE_TERM_LIMIT:
-    fail("core_terms_over_limit", "AGENTS.md", f"{core} entries, limit {CORE_TERM_LIMIT}: remove one before adding one; `ap status --term` answers a term of the store")
+    fail("core_terms_over_limit", "AGENTS.md", f"{core} entries, limit {CORE_TERM_LIMIT}: remove one before adding one; `ap explain` answers a term of the store")
 # The samples of the report skill pass its own width check: a line over 80 columns, a box off its border, a fence
 # never closed or a Markdown table there would be copied into messages by every CLI that reads the sample.
 REPORT_SAMPLE = "skills/report/references/board-sample.md"
