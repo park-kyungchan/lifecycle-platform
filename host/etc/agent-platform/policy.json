@@ -243,7 +243,6 @@
       "min_available_mb": 3072,
       "max_slots": 4,
       "cargo_jobs": 8,
-      "availability_class": "intermittent",
       "stages": {
         "ssh": "apstage@ap-stages",
         "work": "/home/apstage/work/ap-stages"
@@ -254,7 +253,6 @@
       "work": "/home/apcheck/work/ap-checks",
       "busy_load": 1.0,
       "min_available_mb": 2560,
-      "availability_class": "on_demand",
       "start": {
         "project": "project-7a7ef156-6ea9-43dd-a46",
         "zone": "asia-northeast3-a",
@@ -522,6 +520,11 @@
         {
           "runtime": "agy",
           "model": "gemini-helium-medium",
+          "effort": "medium"
+        },
+        {
+          "runtime": "claude",
+          "model": "sonnet",
           "effort": "medium"
         }
       ]

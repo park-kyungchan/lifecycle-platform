@@ -2683,3 +2683,478 @@ fn eq_pushdown_on_an_indexed_property_whose_type_changed_keeps_the_old_head() {
         .collect();
     assert_eq!(keys, ["k1_old_text", "k2_match"]);
 }
+
+/// Forward a local Unix socket directory to a TCP PostgreSQL server,
+/// performing SCRAM-SHA-256 authentication on the upstream side so `ont` can
+/// connect through `backend.json` over its Unix socket against the test PG17.
+struct PgUnixProxy {
+    dir: std::path::PathBuf,
+    sock_path: std::path::PathBuf,
+    stop: std::sync::Arc<AtomicBool>,
+    accept: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PgUnixProxy {
+    fn start(env: &Env, port: u16) -> Self {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!(
+            "opg-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let sock_path = dir.join(format!(".s.PGSQL.{port}"));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = Arc::clone(&stop);
+        let host = env.host.clone();
+        let tcp_port = env.port;
+        let password = env.password.clone();
+        let accept = std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                if stop_loop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(unix) = incoming else { break };
+                let host = host.clone();
+                let password = password.clone();
+                std::thread::spawn(move || {
+                    let _ = proxy_one(unix, &host, tcp_port, &password);
+                });
+            }
+        });
+        Self {
+            dir,
+            sock_path,
+            stop,
+            accept: Some(accept),
+        }
+    }
+
+    fn socket_dir(&self) -> String {
+        self.dir.display().to_string()
+    }
+}
+
+impl Drop for PgUnixProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = std::os::unix::net::UnixStream::connect(&self.sock_path);
+        if let Some(handle) = self.accept.take() {
+            let _ = handle.join();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn proxy_one(
+    mut unix: std::os::unix::net::UnixStream,
+    host: &str,
+    port: u16,
+    password: &str,
+) -> std::io::Result<()> {
+    use ont_pg::scram::{ScramClient, base64_encode};
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpStream};
+
+    // Read StartupMessage from `ont` and forward it verbatim to PG17.
+    let mut len_buf = [0u8; 4];
+    unix.read_exact(&mut len_buf)?;
+    let startup_len = usize::try_from(i32::from_be_bytes(len_buf)).unwrap_or(0);
+    if !(8..=65_536).contains(&startup_len) {
+        return Ok(());
+    }
+    let mut startup_body = vec![0u8; startup_len - 4];
+    unix.read_exact(&mut startup_body)?;
+
+    let mut tcp = TcpStream::connect((host, port))?;
+    tcp.set_nodelay(true)?;
+    tcp.write_all(&len_buf)?;
+    tcp.write_all(&startup_body)?;
+
+    // Complete SCRAM-SHA-256 against PG17, then send AuthenticationOk to `ont`.
+    let mut scram: Option<ScramClient> = None;
+    loop {
+        let mut head = [0u8; 5];
+        tcp.read_exact(&mut head)?;
+        let tag = head[0];
+        let msg_len =
+            usize::try_from(i32::from_be_bytes([head[1], head[2], head[3], head[4]])).unwrap_or(4);
+        let mut body = vec![0u8; msg_len.saturating_sub(4)];
+        tcp.read_exact(&mut body)?;
+        if tag == b'R' && body.len() >= 4 {
+            let code = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+            match code {
+                0 => {
+                    unix.write_all(&head)?;
+                    unix.write_all(&body)?;
+                    break;
+                }
+                10 => {
+                    let mut raw_nonce = [0u8; 18];
+                    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw_nonce)?;
+                    let client =
+                        ScramClient::new("", password.as_bytes(), &base64_encode(&raw_nonce));
+                    let first = client.client_first();
+                    let mut payload = Vec::new();
+                    payload.extend_from_slice(b"SCRAM-SHA-256\0");
+                    payload.extend_from_slice(&(first.len() as i32).to_be_bytes());
+                    payload.extend_from_slice(first.as_bytes());
+                    let mut frame = vec![b'p'];
+                    frame.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
+                    frame.extend_from_slice(&payload);
+                    tcp.write_all(&frame)?;
+                    scram = Some(client);
+                }
+                11 => {
+                    let server_first = std::str::from_utf8(&body[4..]).unwrap_or_default();
+                    let final_msg = scram.as_mut().unwrap().client_final(server_first).unwrap();
+                    let mut frame = vec![b'p'];
+                    frame.extend_from_slice(&((final_msg.len() + 4) as i32).to_be_bytes());
+                    frame.extend_from_slice(final_msg.as_bytes());
+                    tcp.write_all(&frame)?;
+                }
+                12 => {
+                    let server_final = std::str::from_utf8(&body[4..]).unwrap_or_default();
+                    scram
+                        .as_ref()
+                        .unwrap()
+                        .verify_server_final(server_final)
+                        .unwrap();
+                }
+                _ => return Ok(()),
+            }
+        } else {
+            unix.write_all(&head)?;
+            unix.write_all(&body)?;
+            if tag == b'E' {
+                return Ok(());
+            }
+        }
+    }
+
+    let mut u_read = unix.try_clone()?;
+    let mut t_write = tcp.try_clone()?;
+    let up = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut u_read, &mut t_write);
+        let _ = t_write.shutdown(Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut tcp, &mut unix);
+    let _ = unix.shutdown(Shutdown::Write);
+    let _ = up.join();
+    Ok(())
+}
+
+fn build_ont_binary() -> std::path::PathBuf {
+    use std::process::Command;
+    let engine_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .current_dir(&engine_dir)
+        .args([
+            "build",
+            "--locked",
+            "-p",
+            "ont",
+            "--bin",
+            "ont",
+            "--message-format=json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "building ont binary failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|msg| {
+            msg.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
+                && msg
+                    .get("target")
+                    .and_then(|t| t.get("name"))
+                    .and_then(Value::as_str)
+                    == Some("ont")
+                && msg.get("executable").and_then(Value::as_str).is_some()
+        })
+        .and_then(|msg| msg["executable"].as_str().map(std::path::PathBuf::from))
+        .expect("ont binary executable path in cargo build output")
+}
+
+fn run_ont_scenario(ont_bin: &Path, store_dir: &Path, body: &Value) -> std::process::Output {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
+    let mut cmd = if uid == 0 {
+        let mut c = Command::new(ont_bin);
+        c.env_remove("ONT_ROLE")
+            .env_remove("ONT_AGENT")
+            .env_remove("ONT_FN_READ_ONLY");
+        c
+    } else {
+        let mut c = Command::new("sudo");
+        c.arg("-n").arg(ont_bin);
+        c
+    };
+    let mut child = cmd
+        .args([
+            "--sql-store",
+            &store_dir.display().to_string(),
+            "--now",
+            "1000",
+            "scenario",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+// spec: specs/ont/store-pg.md#R27
+// spec: specs/ont/store-pg.md#R37
+// spec: specs/ont/store-pg.md#R40
+#[test]
+fn scenario_runs_on_scratch_pg_and_refuses_unmarked() {
+    let Some(db) = database() else { return };
+    let schema_bytes = serde_json::to_vec(&json!({
+        "format": "ontology-schema/v1",
+        "domain": "work",
+        "version": 1,
+        "namespace": {"instance": "test", "account": "root"},
+        "scope_keys": [],
+        "object_types": {
+            "tag": {
+                "description": "A tag.",
+                "owner": "ontology",
+                "primary_key": {"from": "$action_id"},
+                "title": "label",
+                "properties": {
+                    "label": {"type": "string", "required": true}
+                }
+            }
+        },
+        "action_types": {
+            "create_tag": {
+                "description": "Create a tag.",
+                "parameters": {
+                    "label": {"type": "string", "required": true}
+                },
+                "submission_criteria": [],
+                "rules": [
+                    {"create_object": "tag", "set": {"label": "$label"}}
+                ]
+            }
+        },
+        "functions": {
+            "tag_count": {
+                "kind": "sql",
+                "parameters": {},
+                "returns": "integer",
+                "sql": "SELECT count(*) FROM object_tag",
+                "answer_bytes": 64
+            }
+        },
+        "grants": [{
+            "principal": "agent",
+            "scope": {},
+            "read": ["tag"],
+            "derive": ["tag"],
+            "actions": ["create_tag"],
+            "functions": ["tag_count"]
+        }]
+    }))
+    .unwrap();
+
+    let cfg = PgStoreConfig::with_domains(
+        db.wire(),
+        vec![PgDomain {
+            name: "work".into(),
+            pg_schema: "work".into(),
+            reader_role: None,
+        }],
+    )
+    .unwrap();
+    let mut store = PgStore::open(cfg).unwrap();
+    store.install_schema(&schema_bytes, &install()).unwrap();
+    let seed = Edit {
+        object_type: "tag".into(),
+        key: "seed-tag".into(),
+        scope: Scope::Domain {
+            namespace: Namespace {
+                instance: "test".into(),
+                account: "root".into(),
+            },
+            domain: "work".into(),
+            keys: BTreeMap::new(),
+        },
+        observation: Observation {
+            revision: "r1".into(),
+            source_revision: "s1".into(),
+            observed_at: 10,
+            fresh_until: 5000,
+            change: Change::Initial,
+            supersedes: None,
+            coverage: Coverage::Complete,
+            fields: BTreeMap::from([("label".into(), Knowledge::Value(json!("seed")))]),
+            lineage: Lineage {
+                artifact_sha256: "a".repeat(64),
+                pointer: "/0".into(),
+            },
+        },
+        ingested_at: 30,
+    };
+    store.write("work", |w| w.append(&seed)).unwrap();
+
+    let tables = [
+        "schema_installs",
+        "heads",
+        "history",
+        "action_log",
+        "action_edits",
+        "fn_calls",
+    ];
+    let row_counts = |conn: &mut PgConn| -> Vec<(String, String)> {
+        tables
+            .iter()
+            .map(|t| {
+                let rows = conn
+                    .query(&format!("SELECT count(*)::text FROM work.{t}"), &[])
+                    .unwrap();
+                (t.to_string(), rows.rows[0].get(0).unwrap().to_string())
+            })
+            .collect()
+    };
+    let mut conn = db.conn();
+    let before_counts = row_counts(&mut conn);
+    assert_eq!(
+        before_counts,
+        vec![
+            ("schema_installs".into(), "1".into()),
+            ("heads".into(), "1".into()),
+            ("history".into(), "1".into()),
+            ("action_log".into(), "0".into()),
+            ("action_edits".into(), "0".into()),
+            ("fn_calls".into(), "0".into()),
+        ]
+    );
+
+    let ont_bin = build_ont_binary();
+    let proxy = PgUnixProxy::start(&db.env, 5432);
+    let store_dir = proxy.dir.join("store");
+    std::fs::create_dir(&store_dir).unwrap();
+    let write_marker = |scratch: Option<bool>| {
+        let mut marker = json!({
+            "backend": "postgresql",
+            "socket_dir": proxy.socket_dir(),
+            "port": 5432,
+            "database": db.name,
+            "user": db.env.user,
+            "domains": [{"name": "work", "pg_schema": "work"}],
+        });
+        if let Some(flag) = scratch {
+            marker["scratch"] = json!(flag);
+        }
+        std::fs::write(
+            store_dir.join("backend.json"),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+    };
+    let body = json!({
+        "domain": "work",
+        "steps": [
+            {"action_type": "create_tag", "parameters": {"label": "from-scenario"}},
+            {"fn": "tag_count"}
+        ]
+    });
+
+    // 1. Marked scratch store: both steps answer, the second sees the first, and all row counts stay unchanged.
+    write_marker(Some(true));
+    let out = run_ont_scenario(&ont_bin, &store_dir, &body);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    let ans: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(ans["status"], "ok", "{ans}");
+    assert_eq!(ans["domain"], "work", "{ans}");
+    assert_eq!(ans["candidate"], false, "{ans}");
+    assert_eq!(ans["rolled_back"], true, "{ans}");
+    let steps = ans["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2, "{ans}");
+    assert_eq!(steps[0]["action_type"], "create_tag", "{ans}");
+    assert_eq!(steps[0]["outcome"], "applied", "{ans}");
+    assert_eq!(steps[0]["edits"][0]["id"]["object_type"], "tag", "{ans}");
+    assert_eq!(steps[1]["fn"], "tag_count", "{ans}");
+    assert_eq!(steps[1]["outcome"], "answered", "{ans}");
+    assert_eq!(steps[1]["answer"], 2, "{ans}");
+    assert_eq!(row_counts(&mut conn), before_counts);
+
+    // 2. Hold the domain's write lock on another connection: unmarked stores and candidate schemas
+    // must be refused with `store_failure` immediately, before requesting the write lock.
+    let mut lock_conn = db.conn();
+    lock_conn
+        .batch_execute("BEGIN; LOCK TABLE work.schema_installs IN EXCLUSIVE MODE")
+        .unwrap();
+
+    for scratch in [None, Some(false)] {
+        write_marker(scratch);
+        let refused = run_ont_scenario(&ont_bin, &store_dir, &body);
+        let r_stdout = String::from_utf8_lossy(&refused.stdout);
+        let r_stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "scratch={scratch:?} stdout={r_stdout} stderr={r_stderr}"
+        );
+        assert!(
+            r_stderr.starts_with("store_failure@"),
+            "scratch={scratch:?} stderr={r_stderr}"
+        );
+    }
+
+    // Even on a marked scratch store, passing a candidate schema refuses before the write lock.
+    write_marker(Some(true));
+    let candidate_path = proxy.dir.join("candidate.json");
+    std::fs::write(&candidate_path, &schema_bytes).unwrap();
+    let with_schema = json!({
+        "domain": "work",
+        "schema": candidate_path.display().to_string(),
+        "steps": [{"fn": "tag_count"}]
+    });
+    let refused = run_ont_scenario(&ont_bin, &store_dir, &with_schema);
+    let r_stdout = String::from_utf8_lossy(&refused.stdout);
+    let r_stderr = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "stdout={r_stdout} stderr={r_stderr}"
+    );
+    assert!(r_stderr.starts_with("store_failure@"), "stderr={r_stderr}");
+
+    lock_conn.batch_execute("ROLLBACK").unwrap();
+    drop(lock_conn);
+    assert_eq!(row_counts(&mut conn), before_counts);
+    drop(proxy);
+    drop(conn);
+    drop(store);
+    drop(db);
+}
