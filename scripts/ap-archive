@@ -8,6 +8,7 @@ Usage:
   ap-archive upload --reconcile-only <class>
   ap-archive upload --verify <id>
   ap-archive check-restore <id> --key-file <path>
+  ap-archive prove <id>
   ap-archive restore <id> --into <dir> --key-file <path>
   ap-archive prune <id> --owner-word <key> --client <name> --agent <name> --session <id>
   ap-archive prune-rebuildable <id> --owner-word <key> --client <name> --agent <name> --session <id>
@@ -58,6 +59,11 @@ DEFAULT_PG_DUMPS = "/var/lib/agent-platform/pg/dumps"
 DEFAULT_AGY_ACCOUNTS = "/root/.agy-accounts"
 DEFAULT_ONT_V2 = "/var/lib/ontology-platform/ont/v2"
 DEFAULT_BUILD_LOCK = "/var/lib/agent-platform/build.lock"
+DEFAULT_KEY_SECRET = "vps-store-backup-key-2026-12"
+DEFAULT_KEY_PROJECT = "project-7a7ef156-6ea9-43dd-a46"
+DEFAULT_KEY_VERSION = "1"
+KEY_VERSION_RE = re.compile(r"^[1-9][0-9]*$")
+KEY_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SHM = "/dev/shm"
 # The class table (R5, R40). Cold-offload classes are strictly upload-only until dedicated prune flows exist.
 CLASSES = {
@@ -149,7 +155,7 @@ def dumps(obj):
 def parse_args(argv):
     """The verb, its one positional word (or None) and its options; None for any other argument list."""
     known = {"plan": (), "plan-rebuildable": (), "upload": ("--verify", "--reconcile-only"), "check-restore": ("--key-file",),
-             "restore": ("--into", "--key-file"),
+             "prove": (), "restore": ("--into", "--key-file"),
              "prune": ("--owner-word", "--client", "--agent", "--session"),
              "prune-rebuildable": ("--owner-word", "--client", "--agent", "--session"),
              "close": ("--client", "--agent", "--session")}
@@ -177,6 +183,8 @@ def parse_args(argv):
     ):
         return verb, (words[0] if words else None), opts
     if verb == "check-restore" and len(words) == 1 and "--key-file" in opts:
+        return verb, words[0], opts
+    if verb == "prove" and len(words) == 1 and not opts:
         return verb, words[0], opts
     if verb in ("restore", "prune", "prune-rebuildable", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
             and all(opts.values()):
@@ -847,23 +855,59 @@ def list_remote(remote, directory):
     return got
 
 
+def shm_base():
+    """The base directory for ephemeral GnuPG homes and fetched prove keys: /dev/shm or validated AP_DRILL_SHM_BASE."""
+    base = os.environ.get("AP_DRILL_SHM_BASE")
+    if base is None:
+        return SHM
+    base = base.rstrip("/") or "/"
+    if not os.path.isabs(base):
+        raise refuse("usage")
+    try:
+        st = os.lstat(base)
+    except OSError:
+        raise refuse("usage")
+    if not stat.S_ISDIR(st.st_mode):
+        raise refuse("usage")
+    return base
+
+
 def gpg_home():
     """A GnuPG home of the run: a directory of mode 0700 under /dev/shm."""
-    home = tempfile.mkdtemp(prefix="ap-archive.", dir=SHM)
+    home = tempfile.mkdtemp(prefix="ap-archive.", dir=shm_base())
     os.chmod(home, 0o700)
     return home
+
+
+def gpg_env():
+    """Environment for gpg and gpgconf without inherited agent, tty or session variables."""
+    drop = {"GPG_AGENT_INFO", "GPG_TTY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "GNUPGHOME"}
+    return {k: v for k, v in os.environ.items() if k not in drop}
+
+
+def warm_gpg_agent(home):
+    """Best-effort pre-launch of gpg-agent in the ephemeral home to avoid GnuPG autostart stalls under load."""
+    if not shutil.which("gpgconf"):
+        return
+    try:
+        subprocess.run(["gpgconf", "--homedir", home, "--launch", "gpg-agent"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gpg_env(), timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def remove_home(home):
     if not home:
         return
-    if shutil.which("gpgconf"):
-        try:
-            subprocess.run(["gpgconf", "--homedir", home, "--kill", "all"], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    shutil.rmtree(home, ignore_errors=True)
+    try:
+        if shutil.which("gpgconf"):
+            try:
+                subprocess.run(["gpgconf", "--homedir", home, "--kill", "all"], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gpg_env(), timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
 
 
 def gpg_base(home):
@@ -1708,24 +1752,55 @@ def manifest_rows(state, rec):
     return rows if ok else None
 
 
-def read_back(rec, remote, key_file, consume):
+def read_back(rec, remote, key_file, consume, unlink_key=False):
     """rclone cat | gpg --decrypt | zstd -d in a GnuPG home of the run (R21), the plain tar stream given to `consume`,
     whose answer is returned once every process ended 0; the rest of the stream is read and discarded, so that a
     failed process is told apart from what `consume` found."""
     obj = f"{remote}:{CLASSES[rec['class']]['dir']}/{object_name(rec['id'])}"
     home, procs = None, []
+    genv = gpg_env()
     try:
         try:
             home = gpg_home()
-            imp = subprocess.run(gpg_base(home) + ["--import", os.path.abspath(key_file)], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if imp.returncode != 0:
+            key_abs = os.path.abspath(key_file)
+            imp_rc = 1
+            try:
+                for attempt in range(3):
+                    warm_gpg_agent(home)
+                    imp = subprocess.Popen(gpg_base(home) + ["--import", key_abs], stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=genv)
+                    procs.append(imp)
+                    try:
+                        imp_rc = imp.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        kill([imp])
+                        imp.wait()
+                        imp_rc = 1
+                    procs.clear()
+                    if imp_rc == 0:
+                        break
+                    if attempt < 2 and shutil.which("gpgconf"):
+                        try:
+                            subprocess.run(["gpgconf", "--homedir", home, "--kill", "gpg-agent"],
+                                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL, env=genv, timeout=15)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                        time.sleep(0.2)
+            finally:
+                if unlink_key:
+                    try:
+                        os.unlink(key_file)
+                    except OSError:
+                        pass
+            if imp_rc != 0:
                 raise fail("stream_failed", rec)
+            warm_gpg_agent(home)
             rc = subprocess.Popen(["rclone", "cat", obj], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, env=rclone_env())
             procs.append(rc)
             gp = subprocess.Popen(gpg_base(home) + ["--decrypt"], stdin=rc.stdout, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL)
+                                  stderr=subprocess.DEVNULL, env=genv)
             procs.append(gp)
             rc.stdout.close()
             zs = subprocess.Popen(["zstd", "-d", "-q", "-c"], stdin=gp.stdout, stdout=subprocess.PIPE,
@@ -1781,18 +1856,86 @@ def readable_record(rid, states):
     return state, remote, rec
 
 
-def do_check_restore(rid, key_file):
-    state, remote, rec = readable_record(rid, ("verified",))
+def _finish_check_restore(state, remote, rec, key_file, unlink_key=False):
     rows = manifest_rows(state, rec)
     if rows is None:
         raise fail("restore_mismatch", rec)
-    equal = read_back(rec, remote, key_file, lambda f: compare_stream(f, rows, rec.get("sha256")))
+    equal = read_back(rec, remote, key_file, lambda f: compare_stream(f, rows, rec.get("sha256")),
+                      unlink_key=unlink_key)
     if equal is not True:
         raise fail("restore_mismatch", rec)
     new = dict(rec, state="restorable")
     state.append(new)
     _record_store_or_fail(new)
     return new
+
+
+def do_check_restore(rid, key_file):
+    state, remote, rec = readable_record(rid, ("verified",))
+    return _finish_check_restore(state, remote, rec, key_file)
+
+
+def prove_key_settings():
+    """Return the Secret Manager secret, project and pinned numeric version for `prove`, or refuse `usage`."""
+    secret = os.environ.get("AP_DRILL_SECRET") or DEFAULT_KEY_SECRET
+    project = os.environ.get("AP_DRILL_PROJECT") or DEFAULT_KEY_PROJECT
+    version = os.environ.get("AP_DRILL_VERSION") or DEFAULT_KEY_VERSION
+    if not (KEY_IDENT_RE.fullmatch(secret) and KEY_IDENT_RE.fullmatch(project) and KEY_VERSION_RE.fullmatch(version)):
+        raise refuse("usage")
+    return secret, project, version
+
+
+def fetch_prove_key(key_dir, secret, project, version, rec):
+    """Fetch a pinned Secret Manager key version into `key_dir/key.asc` without printing any key bytes."""
+    key_path = os.path.join(key_dir, "key.asc")
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    proc = None
+    try:
+        try:
+            proc = subprocess.Popen(
+                ["gcloud", "secrets", "versions", "access", version, "--secret", secret, "--project", project],
+                stdin=subprocess.DEVNULL, stdout=fd, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            raise fail("stream_failed", rec)
+        finally:
+            os.close(fd)
+        try:
+            rc = proc.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            kill([proc])
+            proc.wait()
+            raise fail("stream_failed", rec)
+    except BaseException:
+        if proc is not None and proc.poll() is None:
+            kill([proc])
+            proc.wait()
+        raise
+    if rc != 0:
+        raise fail("stream_failed", rec)
+    try:
+        st = os.lstat(key_path)
+    except OSError:
+        raise fail("stream_failed", rec)
+    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+        raise fail("stream_failed", rec)
+    return key_path
+
+
+def do_prove(rid):
+    """Fetch a pinned key version into an ephemeral /dev/shm directory, run check-restore, and always clean up."""
+    secret, project, version = prove_key_settings()
+    base = shm_base()
+    state, remote, rec = readable_record(rid, ("verified",))
+    if manifest_rows(state, rec) is None:
+        raise fail("restore_mismatch", rec)
+    key_dir = tempfile.mkdtemp(prefix="ap-archive.", dir=base)
+    try:
+        os.chmod(key_dir, 0o700)
+        key_path = fetch_prove_key(key_dir, secret, project, version, rec)
+        return _finish_check_restore(state, remote, rec, key_path, unlink_key=True)
+    finally:
+        shutil.rmtree(key_dir, ignore_errors=True)
 
 
 # ---- restore (R22, R23) ----
@@ -4082,13 +4225,15 @@ def do_plan(cls, now):
     return out
 
 
-def _on_sigterm(_signum, _frame):
-    raise SystemExit(143)
+def _on_signal(signum, _frame):
+    raise SystemExit(128 + signum)
 
 
 def main(argv):
     os.umask(0o077)
-    signal.signal(signal.SIGTERM, _on_sigterm)
+    for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
+        if sig is not None:
+            signal.signal(sig, _on_signal)
     parsed = parse_args(argv)
     now = now_utc()
     try:
@@ -4107,6 +4252,8 @@ def main(argv):
             line = do_upload(word, now)
         elif verb == "check-restore":
             line = do_check_restore(word, opts["--key-file"])
+        elif verb == "prove":
+            line = do_prove(word)
         elif verb == "restore":
             line = do_restore(word, opts["--into"], opts["--key-file"])
         elif verb == "prune":

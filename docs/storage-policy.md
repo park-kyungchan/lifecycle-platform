@@ -2,6 +2,30 @@
 
 This page is the written storage policy of the platform's host: for each kind of data it says whether the data goes to the Ultra Drive, to GCS, stays on the VPS or goes nowhere, how the Drive is divided into areas and through which remote each area is reached, and how long each class is kept. The Lead of a writer reads it before the writer is built, finds the row for its data, and cites the row's remote and retention on its page. Its design record is `docs/designs/drive-ultra-consolidation.md` (sections 2, 9 and 10); the contract of the archive tool is `specs/ap/archive.md` (R5 and R40 name the classes); the host steps are in `deploy/README.md`. A remote is named here by its name, an area by its folder name: no folder id, account address or client id is written in this repository.
 
+## Disk: what stays, moves, goes
+
+1. Can Git, a registry or a build make it again? Delete it; never archive it.
+2. Is it live (database, open file, worktree, session under 7 days, open unit, held path)? It stays.
+3. Everything else that is closed and over 7 days old may move to Drive.
+4. Move only through a class of `ap-archive`. No class: it stays; propose one.
+5. Never archive a home, a credential file or a raw database directory. Dump a database first.
+6. `edu-*` and `phone-*` stay until the owner names them.
+7. Archive a class only when it holds 512 MiB or more.
+8. States: `verified` = uploaded. `restorable` = downloaded, decrypted, every file hash equal. Only `restorable` permits deletion.
+9. Prove with `check-restore` on this host. The key lives in `/dev/shm` for that run only. Never print it.
+10. Delete only with `ap-archive prune`, never `rm`. It needs the owner's word naming `ap-archive:<class>:<id>`. One word, one archive.
+11. A directory goes whole or not at all.
+12. If the data exists nowhere else, a second encrypted copy outside this Drive account comes first, unless the owner waives it.
+13. After each pass, copy the index and manifests, encrypted, to Drive.
+14. On any error keep the local file, report the code, do not repeat.
+15. Never delete on Drive.
+16. Afterwards report the `id`, `bytes_freed` and `df` before and after.
+
+### Prove and restore
+
+- Prove an uploaded, verified archive restorable on this host: `ap-archive prove <id>`
+- Restore an archive into an empty directory: `ap-archive restore <id> --into <dir> --key-file <key-path>`
+
 ## Decision table
 
 One row a kind of data. A kind of data that has no row has no home yet: it gets its row here before its first write (see "A new writer").
