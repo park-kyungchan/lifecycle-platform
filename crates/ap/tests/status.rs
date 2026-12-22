@@ -77,6 +77,8 @@ struct F {
     policy: Option<String>,
     /// An object a pause puts into the store: what changes while a wait sleeps.
     later: Option<(&'static str, &'static str, Value)>,
+    /// When set, limits which systemd unit names `unit_installed` reports as installed.
+    installed_units: Option<BTreeSet<String>>,
     /// Pairs `(clone_path, head)` where `git merge-base --is-ancestor <head> <main>` succeeds.
     git_ancestors: BTreeSet<(String, String)>,
     /// Pairs `(clone_path, pr)` where `git log` finds a merge commit for `<pr>` on main.
@@ -106,6 +108,7 @@ impl F {
             fn_refusals: BTreeMap::new(),
             policy: None,
             later: None,
+            installed_units: None,
             git_ancestors: BTreeSet::new(),
             git_merged_prs: BTreeSet::new(),
         }
@@ -391,6 +394,11 @@ impl System for F {
             Some(d) => Ok(d.into()),
             None => Err(std::io::ErrorKind::NotFound.into()),
         }
+    }
+    fn unit_installed(&self, name: &str) -> bool {
+        self.installed_units
+            .as_ref()
+            .is_none_or(|units| units.contains(name))
     }
 }
 
@@ -5702,6 +5710,52 @@ fn sql_brief_marks_any_non_ok_or_silent_service_degraded() {
     assert_eq!(rows[0]["service_degraded"], true);
     assert_eq!(rows[1]["service"], "ap-watch.service");
     assert_eq!(rows[1]["service_degraded"], true);
+}
+
+// spec: specs/ap/status.md#R58
+#[test]
+fn sql_brief_ignores_uninstalled_services() {
+    let svc = |name: &str, outcome: &str, silent: bool| {
+        json!({
+            "service": name,
+            "last_outcome": outcome,
+            "last_ended_at": "2026-12-20T00:10:00Z",
+            "last_ok_at": "2026-12-19T23:00:00Z",
+            "next_due_by": "2026-12-20T00:20:00Z",
+            "silent": silent,
+            "failed_reasons": "",
+            "repeated_failed_reasons": "",
+        })
+    };
+    let mut f = F::empty();
+    f.installed_units = Some(BTreeSet::from([
+        "ap-deliver.service".into(),
+        "ap-watch.service".into(),
+    ]));
+    f.fns.insert("sql_work_brief".into(), json!([]));
+    f.fns.insert("sql_route_model".into(), json!([]));
+    f.fns.insert("sql_write_set_overlap".into(), json!([]));
+    f.fns.insert("sql_next_units".into(), json!([]));
+    f.fns.insert(
+        "sql_service_health".into(),
+        json!([
+            svc("ap-deliver.service", "ok", false),
+            svc("ap-watch.service", "ok", true),
+            svc("ap-disk-auto-prune.service", "ok", true),
+        ]),
+    );
+    let v = run(&mut f, &Call::SqlBrief);
+    assert_eq!(v["services_total"], 2, "{v}");
+    assert_eq!(v["services_unhealthy"], 1, "{v}");
+    let rows = v["services"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!(rows[0]["service"], "ap-watch.service");
+    let rendered = text_of(&Call::SqlBrief, &v);
+    assert!(rendered.contains("services=1/2\n"), "{rendered}");
+    assert!(
+        !rendered.contains("ap-disk-auto-prune.service"),
+        "{rendered}"
+    );
 }
 
 fn merged(f: &mut F, key: &str, repository: &str, pr: u64, queued: &str, more: Value) {
