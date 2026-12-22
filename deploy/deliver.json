@@ -17,10 +17,5 @@
     "host": "pc-stage",
     "ssh": "apstage@ap-stages",
     "bin": "/home/apstage/.cargo/bin/ont"
-  },
-  "cloud": {
-    "host": "cloud",
-    "ssh": "apcheck@gce-checks",
-    "bin": "/home/apcheck/.cargo/bin/ont"
   }
 }

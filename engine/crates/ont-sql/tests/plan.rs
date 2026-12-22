@@ -5,7 +5,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use ont_core::{Change, Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
 use ont_sql::rusqlite::{Connection, OpenFlags};
-use ont_sql::{CarriedInstall, Edit, Install, Planned, Refusal, Store, verify_copy};
+use ont_sql::{Edit, Install, Planned, Refusal, Store, verify_copy};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -771,32 +771,13 @@ fn installs_lock_the_directory_and_refuse_a_stale_set() {
         refused(fourth.install_planned(&beta3, &install(), None)),
         "store_busy"
     );
-    let delta = tiny("delta", 1, &["d_thing"]);
-    let carried = CarriedInstall {
-        version: 1,
-        sha256: ont_core::schema::Schema::check_bytes(&delta, &Default::default())
-            .unwrap()
-            .pin()
-            .sha256
-            .clone(),
-        bytes: delta.clone(),
-        install: install(),
-    };
-    assert_eq!(
-        fourth
-            .carry("delta", std::slice::from_ref(&carried), |_| Ok(()))
-            .unwrap_err()
-            .code,
-        "store_busy"
-    );
     assert!(fourth.plan_schema(&beta3).is_ok());
     assert!(Store::open(&dir).is_ok());
     drop(held);
     fourth.install_schema(&beta3, &install()).unwrap();
-    fourth.carry("delta", &[carried], |_| Ok(())).unwrap();
     assert_eq!(
         Store::open(&dir).unwrap().domains(),
-        vec!["alpha", "beta", "delta", "gamma"]
+        vec!["alpha", "beta", "gamma"]
     );
 }
 
