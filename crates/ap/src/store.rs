@@ -906,7 +906,19 @@ pub fn search_every(
     kind: &str,
     page: u64,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    every_page(s, store, kind, None, (page, true))
+    every_page(s, store, kind, None, None, (page, true))
+}
+/// Every head of `kind` the filter `filter` matches (none: every head), with optional `select`
+/// projection, halving the page limit on `output_too_large` or `timeout` as `search_every` does.
+pub fn search_every_filtered(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    filter: Option<Value>,
+    select: Option<&[&str]>,
+    page: u64,
+) -> Result<(Vec<Found>, bool), Failure> {
+    every_page(s, store, kind, filter, select, (page, true))
 }
 /// Every head of `kind` the filter `filter` matches (none: every head), page by page (`page` objects a page, never
 /// halved), read and counted as `search_every` reads them (`specs/ap/clause.md` R9).
@@ -917,7 +929,7 @@ pub fn search_every_where(
     filter: Option<Value>,
     page: u64,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    every_page(s, store, kind, filter, (page, false))
+    every_page(s, store, kind, filter, None, (page, false))
 }
 /// Every page of `kind` from `page` objects a page; with `halving`, a page that fails as `halves` names it is asked
 /// again with half the limit.
@@ -926,12 +938,16 @@ fn every_page(
     store: Option<&str>,
     kind: &str,
     filter: Option<Value>,
+    select: Option<&[&str]>,
     (page, halving): (u64, bool),
 ) -> Result<(Vec<Found>, bool), Failure> {
     let mut limit = page;
     let mut q = json!({"object_type": kind, "limit": limit});
     if let Some(filter) = filter {
         q["where"] = filter;
+    }
+    if let Some(fields) = select {
+        q["select"] = json!(fields);
     }
     let mut found = vec![];
     let mut qualified = true;
@@ -1133,8 +1149,31 @@ pub struct Logged {
 /// Every applied row of `action` with its parameters, over every page of 100; a continuation the engine
 /// repeats, or an answer without `rows` or without a `withheld` count, is `store_answer_unreadable`.
 pub fn logged(s: &mut impl System, store: Option<&str>, action: &str) -> Result<Logged, Failure> {
+    logged_in(s, store, action, None)
+}
+/// Applied rows of `action` within `[since, until]` (UTC RFC 3339), paged at `BULK_PAGE`.
+pub fn logged_window(
+    s: &mut impl System,
+    store: Option<&str>,
+    action: &str,
+    since: &str,
+    until: &str,
+) -> Result<Logged, Failure> {
+    logged_in(s, store, action, Some((since, until)))
+}
+fn logged_in(
+    s: &mut impl System,
+    store: Option<&str>,
+    action: &str,
+    window: Option<(&str, &str)>,
+) -> Result<Logged, Failure> {
+    let limit = if window.is_some() { BULK_PAGE } else { 100 };
     let mut q =
-        json!({"action_type": action, "outcome": "applied", "parameters": true, "limit": 100});
+        json!({"action_type": action, "outcome": "applied", "parameters": true, "limit": limit});
+    if let Some((since, until)) = window {
+        q["since"] = json!(since);
+        q["until"] = json!(until);
+    }
     let (mut rows, mut withheld) = (vec![], 0);
     loop {
         let v = call(s, store, &["log"], &q)?;

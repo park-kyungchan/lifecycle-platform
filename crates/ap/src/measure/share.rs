@@ -1,11 +1,15 @@
 //! The function `share` (`specs/ap/measure.md` R12, R13): the share of the write steps done as store actions and of
 //! the fact reads done as store queries, by role and for the groups of stages and of sessions, summed from the `days`
 //! the pass `sessions` stored. It reads the store only.
+use super::cost::{DAY, run_window_filter};
 use super::flow::parameters;
+use super::sessions::day_start;
 use crate::host::{Failure, System, error};
 use crate::store;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+const RUN_SELECT: [&str; 4] = ["role", "intent", "unit", "days"];
 
 const STAGES: [&str; 5] = ["implementer", "fixer", "verifier", "reviewer", "writer"];
 
@@ -48,12 +52,25 @@ pub(super) fn share(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<
     {
         return Err(error("unknown_intent", "intent"));
     }
-    let (runs, _) = store::search_every(s, st, "run", store::BULK_PAGE)?;
+    let until_excl = day_start(&until)
+        .and_then(|t| t.checked_add(DAY))
+        .map(|t| crate::watch::utc(t)[..10].to_owned())
+        .unwrap_or_else(|| until.clone());
+    let (runs, _) = store::search_every_filtered(
+        s,
+        st,
+        "run",
+        Some(run_window_filter(&since, &until_excl)),
+        Some(&RUN_SELECT),
+        store::BULK_PAGE,
+    )?;
     let units: BTreeMap<String, Value> = match intent {
-        Some(_) => store::search_every(s, st, "unit", store::BULK_PAGE)?
-            .0
-            .into_iter()
-            .collect(),
+        Some(_) => {
+            store::search_every_filtered(s, st, "unit", None, Some(&["intent"]), store::BULK_PAGE)?
+                .0
+                .into_iter()
+                .collect()
+        }
         None => BTreeMap::new(),
     };
     let key_of = |v: &Value| v["native_key"].as_str().map(str::to_owned);

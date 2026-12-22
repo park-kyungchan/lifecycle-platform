@@ -16308,7 +16308,8 @@ fn agy_not_found_404_resumes_once_and_finishes_ok() {
         g_result(
             "SUCCESS",
             json!("finished after resume\n"),
-            g_usage(17303, 162, 104, 21646),
+            // `agy` reports cumulative conversation usage across both launches.
+            g_usage(222219 + 17303, 32011 + 162, 104, 4337193 + 21646),
             json!(2),
         ),
     ];
@@ -16407,7 +16408,8 @@ fn agy_not_found_404_twice_ends_failed_with_one_resume_only() {
         "ERROR",
         json!("NOT_FOUND (code 404): Requested entity was not found."),
     );
-    fail2["result"]["usage"] = g_usage(500, 100, 0, 1500);
+    // `agy` reports cumulative conversation usage across both launches.
+    fail2["result"]["usage"] = g_usage(1000 + 500, 200 + 100, 0, 3000 + 1500);
     fail2["result"]["num_turns"] = json!(1);
     write_agy_attempt(
         &f,
@@ -16587,7 +16589,8 @@ fn r73_token_expired_resumes_once_and_finishes_ok() {
         g_result(
             "SUCCESS",
             json!("finished after token_expired resume\n"),
-            g_usage(15000, 300, 100, 40000),
+            // `agy` reports cumulative conversation usage across both launches.
+            g_usage(120000 + 15000, 15000 + 300, 100, 900000 + 40000),
             json!(2),
         ),
     ];
@@ -16740,7 +16743,8 @@ fn r73_token_expired_second_failure_does_not_resume_again() {
         "ERROR",
         json!("oauth2: token expired and refresh token is not set"),
     );
-    fail2["result"]["usage"] = g_usage(500, 100, 0, 1500);
+    // `agy` reports cumulative conversation usage across both launches.
+    fail2["result"]["usage"] = g_usage(1000 + 500, 200 + 100, 0, 3000 + 1500);
     fail2["result"]["num_turns"] = json!(1);
     write_agy_attempt(
         &f,
@@ -16835,7 +16839,8 @@ fn r73_not_found_resume_followed_by_token_expired_does_not_resume_again() {
         "ERROR",
         json!("oauth2: token expired and refresh token is not set"),
     );
-    fail2["result"]["usage"] = g_usage(800, 150, 0, 2000);
+    // `agy` reports cumulative conversation usage across both launches.
+    fail2["result"]["usage"] = g_usage(2000 + 800, 400 + 150, 0, 5000 + 2000);
     fail2["result"]["num_turns"] = json!(1);
     write_agy_attempt(
         &f,
@@ -16874,6 +16879,169 @@ fn r73_not_found_resume_followed_by_token_expired_does_not_resume_again() {
     assert_eq!(v["tokens"]["output"], json!(550));
     assert_eq!(v["tokens"]["cache_read"], json!(7000));
     assert_eq!(v["turns"], json!(2));
+}
+
+// spec: specs/ap/run.md#R52
+// spec: specs/ap/run.md#R71
+// spec: specs/ap/run.md#R73
+#[test]
+fn r73_agy_resume_records_delta_tokens_without_doubling() {
+    // 1. Fresh run auto-resumed after token_expired: cumulative conversation usage must not double-count launch 1.
+    let mut f = Fake::new();
+    let mut fail1 = g_failure(
+        "ERROR",
+        json!("oauth2: token expired and refresh token is not set"),
+    );
+    fail1["result"]["usage"] = g_usage(5_000_000, 900_000, 0, 70_000_000);
+    fail1["result"]["num_turns"] = json!(4);
+    let ok2 = g_result(
+        "SUCCESS",
+        json!("done\n"),
+        g_usage(5_200_000, 970_000, 0, 72_100_000),
+        json!(2),
+    );
+    write_agy_attempt(
+        &f,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE"), fail1],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE"), ok2],
+        None,
+        false,
+        0,
+    );
+    let (v1, status) = f.run(&f.agy("delta-fresh.md")).unwrap();
+    assert_eq!((status, v1["state"].as_str()), (0, Some("ok")), "{v1}");
+    assert_eq!(
+        v1["tokens"],
+        json!({"input": 5_200_000, "output": 970_000, "cache_read": 72_100_000, "cache_creation": 0}),
+        "must record conversation total once, not double launch 1: {v1}"
+    );
+    assert_eq!(v1["turns"], json!(6));
+
+    // 2. Explicit --resume followed by token_expired auto-resume records only this call's delta over prior record.
+    let mut f2 = Fake::new();
+    f2.agy_lines(&[
+        g_init(),
+        g_result(
+            "SUCCESS",
+            json!("base\n"),
+            g_usage(1_000, 200, 0, 10_000),
+            json!(1),
+        ),
+    ]);
+    let (base, st0) = f2.run(&f2.agy("chain-1.md")).unwrap();
+    assert_eq!(st0, 0, "{base}");
+    let mut f_res = g_failure(
+        "ERROR",
+        json!("oauth2: token expired and refresh token is not set"),
+    );
+    // Cumulative after launch 1 of call 2: base (1000, 200, 10000) + launch 1 (2000, 300, 20000).
+    f_res["result"]["usage"] = g_usage(3_000, 500, 0, 30_000);
+    f_res["result"]["num_turns"] = json!(1);
+    // Cumulative after launch 2 of call 2: + launch 2 (500, 100, 5000).
+    let ok_res = g_result(
+        "SUCCESS",
+        json!("resumed\n"),
+        g_usage(3_500, 600, 0, 35_000),
+        json!(1),
+    );
+    write_agy_attempt(
+        &f2,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE"), f_res],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f2,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE"), ok_res],
+        None,
+        false,
+        0,
+    );
+    std::fs::write(f2.t.join("bin/count-g1"), "0").unwrap();
+    let (v2, st2) = f2
+        .run(&f2.resume(f2.agy("x"), "chain-2.md", "chain-1.md"))
+        .unwrap();
+    assert_eq!((st2, v2["state"].as_str()), (0, Some("ok")), "{v2}");
+    assert_eq!(
+        v2["tokens"],
+        json!({"input": 2_500, "output": 400, "cache_read": 25_000, "cache_creation": 0}),
+        "must record only call 2's delta over chain-1: {v2}"
+    );
+
+    // 3. Launch 1 fails without a result event (null tokens), launch 2 succeeds with cumulative usage.
+    let mut f3 = Fake::new();
+    let ok_after_null = g_result(
+        "SUCCESS",
+        json!("recovered\n"),
+        g_usage(4_000, 500, 0, 20_000),
+        json!(2),
+    );
+    write_agy_attempt(
+        &f3,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE")],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f3,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE"), ok_after_null],
+        None,
+        false,
+        0,
+    );
+    let (v3, st3) = f3.run(&f3.agy("null-first.md")).unwrap();
+    assert_eq!((st3, v3["state"].as_str()), (0, Some("ok")), "{v3}");
+    assert_eq!(
+        v3["tokens"],
+        json!({"input": 4_000, "output": 500, "cache_read": 20_000, "cache_creation": 0}),
+        "{v3}"
+    );
+
+    // 4. Launch 1 emits usage, launch 2 fails without a result event: launch 1's tokens are preserved.
+    let mut f4 = Fake::new();
+    let mut fail_first = g_failure(
+        "ERROR",
+        json!("oauth2: token expired and refresh token is not set"),
+    );
+    fail_first["result"]["usage"] = g_usage(6_000, 700, 0, 30_000);
+    fail_first["result"]["num_turns"] = json!(1);
+    write_agy_attempt(
+        &f4,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE"), fail_first],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f4,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE")],
+        None,
+        false,
+        1,
+    );
+    let (v4, st4) = f4.run(&f4.agy("null-second.md")).unwrap();
+    assert_eq!((st4, v4["state"].as_str()), (3, Some("failed")), "{v4}");
+    assert_eq!(
+        v4["tokens"],
+        json!({"input": 6_000, "output": 700, "cache_read": 30_000, "cache_creation": 0}),
+        "{v4}"
+    );
 }
 
 // spec: specs/ap/run.md#R72
