@@ -367,7 +367,7 @@ systemctl is-failed ont-backup.service       # failed: the last run exited 3 or 
 python3 -m json.tool /var/lib/agent-platform/backup/last.json
 ```
 
-There is no automatic restore command; **authorized Lead restores only** (`content/runtime-references/ONTOLOGY-USE.md:75`). The decryption key lives in Google Secret Manager (`vps-store-backup-key-2026-12`, project `project-7a7ef156-6ea9-43dd-a46`, recipient `/etc/agent-platform/backup-recipient.asc`, fingerprint `D65227C97FD4CD808899A871F4D5746C67C55FDA`). The remote holds one encrypted series per domain (`<domain>-*.sqlite.gpg`, such as `work`, `academy_read`, and `academy_memory`); the manual procedure below restores the **`work` domain** (`/var/lib/ontology-platform/ont/v2/work.sqlite`) only and leaves other domains untouched. Key material stays inside an ephemeral `0700` directory under `/dev/shm` and is removed before restarting writers:
+There is no automatic restore command; **authorized Lead restores only** (`content/runtime-references/ONTOLOGY-USE.md`). The decryption key lives in Google Secret Manager (`vps-store-backup-key-2026-12`, project `project-7a7ef156-6ea9-43dd-a46`, recipient `/etc/agent-platform/backup-recipient.asc`, fingerprint `D65227C97FD4CD808899A871F4D5746C67C55FDA`). The remote holds one encrypted series per domain (`<domain>-*.sqlite.gpg`, such as `work`, `academy_read`, and `academy_memory`); the manual procedure below restores the **`work` domain** (`/var/lib/ontology-platform/ont/v2/work.sqlite`) only and leaves other domains untouched. Key material stays inside an ephemeral `0700` directory under `/dev/shm` and is removed before restarting writers:
 
 ```sh
 S=/var/lib/ontology-platform/ont/v2

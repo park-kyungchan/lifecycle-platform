@@ -1,10 +1,9 @@
-# A standalone HTML explanation
+# A standalone HTML page
 
-Read only when the user asks for a standalone HTML or scroll-driven explanation; an ordinary message never gets one. The page keeps every rule of the skill `report`: Korean prose, every term in its original English form, a concrete definition at a term's first use, no metaphor and no analogy.
+Only when the user asks for one. The language rules of the skill `report` hold here too.
 
-- One local `.html` file of semantic prose with embedded CSS and JavaScript. Its text, diagrams and navigation work offline and without JavaScript; it loads no remote asset unless the user asks for one.
-- The page scrolls normally. A diagram beside the text may highlight the current input, executor, operation or result as its explanation enters view.
-- Keyboard navigation with a visible focus, readable contrast, selectable text and a complete print view. No state is shown by colour alone. It respects `prefers-reduced-motion` and reads on a phone without horizontal overflow of the whole page.
-- Parallelism, retries and failures are shown only where the real system has them. Illustrated execution is labelled apart from verified behaviour; evidence and examples are labelled as such.
-- When a browser is available, check these behaviours and the page without JavaScript, and report only the checks actually performed.
-- The file authorizes no deployment, no illustrated command and no change of runtime configuration.
+- One local file with its CSS and JavaScript inside. It loads nothing from elsewhere, and its text and diagrams can be read offline and without JavaScript.
+- It scrolls normally, works by keyboard with a visible focus, prints completely, respects `prefers-reduced-motion`, and reads on a phone without scrolling sideways. No state is shown by colour alone.
+- It shows only what the real system does, and marks an illustration apart from behaviour that was checked.
+- Open it in a browser when there is one, and report only the checks you made.
+- The page gives no permission to run what it shows.
