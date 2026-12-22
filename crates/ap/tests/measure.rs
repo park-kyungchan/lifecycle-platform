@@ -4760,6 +4760,21 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
             "days": [{"day": "2026-12-08", "messages": 1, "usd_micros": 500_000, "refusals": 0, "file_reads": 0, "file_writes": 0, "store_reads": 0, "store_writes": 0}],
         }),
     );
+    // Run started after until whose days entry falls in-window (e.g., later start_run measuring an earlier transcript).
+    f.put(
+        "run",
+        "late-start",
+        json!({
+            "role": "implementer",
+            "runtime": "claude",
+            "model": OPUS,
+            "status": "closed",
+            "started_at": "2026-12-25T10:00:00Z",
+            "ended_at": "2026-12-25T10:05:00Z",
+            "measured_at": "2026-12-25T10:06:00Z",
+            "days": [{"day": "2026-12-10", "messages": 1, "usd_micros": 1_000_000, "refusals": 0, "file_reads": 0, "file_writes": 0, "store_reads": 1, "store_writes": 0}],
+        }),
+    );
     f.put(
         "merge",
         "m-old",
@@ -4793,7 +4808,7 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
         elapsed < Duration::from_secs(3),
         "14-day cost took {elapsed:?}"
     );
-    assert_eq!(v["total_usd"], 3.0);
+    assert_eq!(v["total_usd"], 4.0);
     assert_eq!(v["merged"], 1);
     assert_eq!(v["landed"], 1);
 
@@ -4820,6 +4835,7 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
         .collect();
     assert_eq!(log_calls.len(), 1);
     assert_eq!(log_calls[0]["action_type"], "merge_unit");
+    assert_eq!(log_calls[0]["domain"], "work");
     assert_eq!(log_calls[0]["since"], "2026-12-08T00:00:00Z");
     assert_eq!(log_calls[0]["until"], "2026-12-22T00:00:00Z");
 
@@ -4832,7 +4848,7 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
         &json!({"since": "2026-12-08", "until": "2026-12-21"}),
     )
     .unwrap();
-    assert_eq!(sv["groups"][0]["runs"], 2);
+    assert_eq!(sv["groups"][0]["runs"], 3);
     assert!(
         f.reads("run", false).is_empty(),
         "share must not scan all runs"

@@ -11,26 +11,9 @@ const STAGES: [&str; 4] = ["implementer", "fixer", "verifier", "reviewer"];
 const LEAD: [&str; 2] = ["lead", "writer"];
 /// The tokens of a run that are its context: what each call reads.
 const CONTEXT: [&str; 3] = ["input_tokens", "cache_read_tokens", "cache_write_tokens"];
-const RUN_SELECT: [&str; 18] = [
-    "role",
-    "intent",
-    "unit",
-    "session",
-    "runtime",
-    "account",
-    "days",
-    "started_at",
-    "ended_at",
-    "duration_seconds",
-    "measured_at",
-    "status",
-    "settled_usd_micros",
-    "reserved_usd_micros",
-    "input_tokens",
-    "output_tokens",
-    "cache_read_tokens",
-    "cache_write_tokens",
-];
+const RUN_SELECT: &str = "role intent unit session runtime account days started_at ended_at \
+    duration_seconds measured_at status settled_usd_micros reserved_usd_micros \
+    input_tokens output_tokens cache_read_tokens cache_write_tokens";
 pub(super) const DAY: u64 = 86_400;
 
 struct Window {
@@ -38,16 +21,6 @@ struct Window {
     until: String,
     by: String,
     intent: Option<String>,
-}
-
-/// Parses a `since` or `until` parameter as either `YYYY-MM-DD` or an RFC 3339 timestamp into
-/// whole UTC seconds since the Unix epoch.
-fn parse_bound(raw: &str) -> Option<u64> {
-    if raw.len() == 10 {
-        day_start(raw)
-    } else {
-        crate::run::parse_rfc3339(raw)
-    }
 }
 
 /// The window of the parameters `o`: `since` and `until`, UTC days or RFC 3339 timestamps, `since`
@@ -65,18 +38,21 @@ fn bounded(
 ) -> Result<(String, String), Failure> {
     let invalid = |f: &str| error("invalid_input", f);
     let parse = |name: &str| -> Result<u64, Failure> {
-        o.get(name)
-            .and_then(Value::as_str)
-            .and_then(parse_bound)
-            .ok_or_else(|| invalid(name))
+        let d = o.get(name).and_then(Value::as_str);
+        let t = d.and_then(|d| {
+            if d.len() == 10 {
+                day_start(d)
+            } else {
+                crate::run::parse_rfc3339(d)
+            }
+        });
+        t.ok_or_else(|| invalid(name))
     };
-    let from_sec = parse("since")?;
-    let to_sec = parse("until")?;
+    let (from_sec, to_sec) = (parse("since")?, parse("until")?);
     if to_sec < from_sec {
         return Err(invalid("until"));
     }
-    let from = from_sec - from_sec % DAY;
-    let to_base = to_sec - to_sec % DAY;
+    let (from, to_base) = (from_sec - from_sec % DAY, to_sec - to_sec % DAY);
     let to = if exclusive && to_sec > from_sec && !to_sec.is_multiple_of(DAY) {
         to_base.checked_add(DAY).ok_or_else(|| invalid("until"))?
     } else {
@@ -85,31 +61,18 @@ fn bounded(
     if (to - from) / DAY + u64::from(!exclusive) > 92 {
         return Err(invalid("until"));
     }
-    let since = crate::watch::utc(from)[..10].to_owned();
-    let until = crate::watch::utc(to)[..10].to_owned();
-    Ok((since, until))
+    let day = |t| crate::watch::utc(t)[..10].to_owned();
+    Ok((day(from), day(to)))
 }
 
-/// A store filter admitting every `run` whose `started_at` precedes `until_excl` and whose
-/// `ended_at` or `started_at` is on or after the day before `since` (or whose `ended_at` is
-/// absent), keeping runs that span midnight or flush a `days` entry one day after `ended_at`.
-pub(super) fn run_window_filter(since: &str, until_excl: &str) -> Value {
+/// A store filter admitting every `run` whose `ended_at` or `started_at` is on or after the day
+/// before `since` (or whose `ended_at` is absent), keeping runs that span midnight, flush a `days`
+/// entry one day after `ended_at`, or carry earlier transcript days on a later `start_run`.
+pub(super) fn run_window_filter(since: &str) -> Value {
     let floor = day_start(since)
         .map(|t| crate::watch::utc(t.saturating_sub(DAY))[..10].to_owned())
         .unwrap_or_else(|| since.to_owned());
-    json!({
-        "all": [
-            {"any": [
-                {"lt": ["started_at", until_excl]},
-                {"unresolved": "started_at"}
-            ]},
-            {"any": [
-                {"ge": ["ended_at", floor]},
-                {"ge": ["started_at", floor]},
-                {"unresolved": "ended_at"}
-            ]}
-        ]
-    })
+    json!({"any": [{"ge": ["ended_at", floor]}, {"ge": ["started_at", floor]}, {"unresolved": "ended_at"}]})
 }
 
 fn parameters(p: &Value) -> Result<Window, Failure> {
@@ -183,28 +146,14 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         }
         None => None,
     };
-    let (runs, _) = store::search_every_filtered(
-        s,
-        st,
-        "run",
-        Some(run_window_filter(&w.since, &w.until)),
-        Some(&RUN_SELECT),
-        store::BULK_PAGE,
-    )?;
-    let needs_units = w.intent.is_some() || w.by == "intent";
-    let units: BTreeMap<String, Value> = match needs_units {
-        true => store::search_every_filtered(
-            s,
-            st,
-            "unit",
-            None,
-            Some(&["state", "intent"]),
-            store::BULK_PAGE,
-        )?
-        .0
-        .into_iter()
-        .collect(),
-        false => BTreeMap::new(),
+    let sel: Vec<&str> = RUN_SELECT.split_whitespace().collect();
+    let f = Some(run_window_filter(&w.since));
+    let (runs, _) = store::search_every_filtered(s, st, "run", f, Some(&sel))?;
+    let units: BTreeMap<String, Value> = if w.intent.is_some() || w.by == "intent" {
+        let u = store::search_every_filtered(s, st, "unit", None, Some(&["state", "intent"]))?.0;
+        u.into_iter().collect()
+    } else {
+        BTreeMap::new()
     };
     let intent_of = |f: &Value| -> Option<String> {
         key_of(&f["intent"]).or_else(|| {
@@ -297,59 +246,44 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
     let merged = if w.since == w.until {
         0
     } else {
-        let since_ts = format!("{}T00:00:00Z", w.since);
-        let until_ts = format!("{}T00:00:00Z", w.until);
-        let log = store::logged_window(s, st, "merge_unit", &since_ts, &until_ts)?;
+        let ts = |d: &str| format!("{d}T00:00:00Z");
+        let log = store::logged_window(s, st, "merge_unit", "work", &ts(&w.since), &ts(&w.until))?;
+        let ok_unit = |u: &String| match w.intent.as_deref() {
+            Some(i) => units.get(u).is_some_and(|f| {
+                f["state"] == "merged" && key_of(&f["intent"]).as_deref() == Some(i)
+            }),
+            None => true,
+        };
         if log.withheld > 0 {
             0
         } else {
-            log.rows
-                .iter()
-                .filter(|r| {
-                    r["submitted_at"]
-                        .as_str()
-                        .and_then(|t| t.get(..10))
-                        .is_some_and(in_window)
-                })
-                .filter_map(|r| key_of(&r["parameters"]["unit"]))
-                .filter(|u| match &w.intent {
-                    Some(i) => units.get(u).is_some_and(|f| {
-                        f["state"] == "merged"
-                            && key_of(&f["intent"]).as_deref() == Some(i.as_str())
-                    }),
-                    None => true,
-                })
-                .collect::<BTreeSet<_>>()
-                .len()
+            let mut seen = BTreeSet::new();
+            for r in &log.rows {
+                let d = r["submitted_at"].as_str().and_then(|t| t.get(..10));
+                if let Some(u) = key_of(&r["parameters"]["unit"])
+                    .filter(|u| d.is_some_and(in_window) && ok_unit(u))
+                {
+                    seen.insert(u);
+                }
+            }
+            seen.len()
         }
     };
     // A landed pull request is a merge object with outcome `landed`, with or without a unit.
-    let merge_filter = json!({
-        "all": [
-            {"eq": ["outcome", "landed"]},
-            {"ge": ["closed_at", w.since]},
-            {"lt": ["closed_at", w.until]}
-        ]
-    });
-    let landed = (store::search_every_filtered(
-        s,
-        st,
-        "merge",
-        Some(merge_filter),
-        Some(&["outcome", "closed_at", "intent", "unit"]),
-        store::BULK_PAGE,
-    )?
-    .0
-    .iter())
-    .filter(|(_, m)| {
-        m["outcome"] == "landed"
-            && m["closed_at"]
-                .as_str()
-                .and_then(|t| t.get(..10))
-                .is_some_and(in_window)
-            && (w.intent.is_none() || intent_of(m) == w.intent)
-    })
-    .count();
+    let mf = json!({"all": [{"eq": ["outcome", "landed"]}, {"ge": ["closed_at", w.since]}, {"lt": ["closed_at", w.until]}]});
+    let msel = ["outcome", "closed_at", "intent", "unit"];
+    let merges = store::search_every_filtered(s, st, "merge", Some(mf), Some(&msel))?.0;
+    let landed = merges
+        .iter()
+        .filter(|(_, m)| {
+            m["outcome"] == "landed"
+                && m["closed_at"]
+                    .as_str()
+                    .and_then(|t| t.get(..10))
+                    .is_some_and(in_window)
+                && (w.intent.is_none() || intent_of(m) == w.intent)
+        })
+        .count();
     let from = day_start(&w.since).unwrap_or(0);
     let to = day_start(&w.until).unwrap_or(0);
     let batch: Vec<Value> = runs

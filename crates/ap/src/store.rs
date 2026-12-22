@@ -908,17 +908,16 @@ pub fn search_every(
 ) -> Result<(Vec<Found>, bool), Failure> {
     every_page(s, store, kind, None, None, (page, true))
 }
-/// Every head of `kind` the filter `filter` matches (none: every head), with optional `select`
-/// projection, halving the page limit on `output_too_large` or `timeout` as `search_every` does.
+/// Every head of `kind` matching `filter` (none: all), with optional `select` projection,
+/// paging from `BULK_PAGE` and halving on `output_too_large` or `timeout` as `search_every` does.
 pub fn search_every_filtered(
     s: &mut impl System,
     store: Option<&str>,
     kind: &str,
     filter: Option<Value>,
     select: Option<&[&str]>,
-    page: u64,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    every_page(s, store, kind, filter, select, (page, true))
+    every_page(s, store, kind, filter, select, (BULK_PAGE, true))
 }
 /// Every head of `kind` the filter `filter` matches (none: every head), page by page (`page` objects a page, never
 /// halved), read and counted as `search_every` reads them (`specs/ap/clause.md` R9).
@@ -1151,26 +1150,28 @@ pub struct Logged {
 pub fn logged(s: &mut impl System, store: Option<&str>, action: &str) -> Result<Logged, Failure> {
     logged_in(s, store, action, None)
 }
-/// Applied rows of `action` within `[since, until]` (UTC RFC 3339), paged at `BULK_PAGE`.
+/// Applied rows of `action` in `domain` within `[since, until]` (UTC RFC 3339), paged at `BULK_PAGE`.
 pub fn logged_window(
     s: &mut impl System,
     store: Option<&str>,
     action: &str,
+    domain: &str,
     since: &str,
     until: &str,
 ) -> Result<Logged, Failure> {
-    logged_in(s, store, action, Some((since, until)))
+    logged_in(s, store, action, Some((domain, since, until)))
 }
 fn logged_in(
     s: &mut impl System,
     store: Option<&str>,
     action: &str,
-    window: Option<(&str, &str)>,
+    window: Option<(&str, &str, &str)>,
 ) -> Result<Logged, Failure> {
     let limit = if window.is_some() { BULK_PAGE } else { 100 };
     let mut q =
         json!({"action_type": action, "outcome": "applied", "parameters": true, "limit": limit});
-    if let Some((since, until)) = window {
+    if let Some((domain, since, until)) = window {
+        q["domain"] = json!(domain);
         q["since"] = json!(since);
         q["until"] = json!(until);
     }
