@@ -595,7 +595,7 @@ jobs:
   release:
     name: release
     needs: scope
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/')
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -681,7 +681,7 @@ jobs:
           ENGINE_RESULT: ${{ needs.engine.result }}
           ENGINE_PG_RESULT: ${{ needs.engine-pg.result }}
           RELEASE_RESULT: ${{ needs.release.result }}
-          TRAIN: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/train/') }}
+          TRAIN: ${{ github.event_name == 'pull_request' }}
         run: |
           set -euo pipefail
           expect() {
