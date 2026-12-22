@@ -334,6 +334,48 @@ fn r6_the_source_is_the_installed_commit_else_head_of_the_working_directory() {
         (e.code, e.field.as_str()),
         ("source_unreadable", "repository")
     );
+    // A failed git grep with stdout is never parsed as a valid source.
+    g.answers.insert(
+        ".".into(),
+        (false, printed(&[("specs/ap/house.md", HOUSE)])),
+    );
+    let e = read(&mut g, true).err().unwrap();
+    assert_eq!(
+        (e.code, e.field.as_str()),
+        ("source_unreadable", "repository")
+    );
+    // Installed clone passes safe.directory=<dir>; HEAD here never passes safe.directory=. and both
+    // disable fsmonitor, pager, textconv and format-breaking grep config.
+    let mut g = delivered();
+    g.answers.insert(
+        "/state/house".into(),
+        (true, printed(&[("specs/ap/house.md", HOUSE)])),
+    );
+    g.answers
+        .insert(".".into(), (true, printed(&[("specs/ap/house.md", HOUSE)])));
+    read(&mut g, false).unwrap();
+    read(&mut g, true).unwrap();
+    assert_eq!(g.calls.len(), 2);
+    assert!(g.calls[0].contains(&"safe.directory=/state/house".to_owned()));
+    assert!(
+        !g.calls[1].iter().any(|a| a.starts_with("safe.directory=")),
+        "{:?}",
+        g.calls[1]
+    );
+    for call in &g.calls {
+        for flag in [
+            "--no-pager",
+            "core.fsmonitor=false",
+            "grep.column=false",
+            "grep.heading=false",
+            "grep.break=false",
+            "grep.patternType=basic",
+            "grep.fallbackToNoIndex=false",
+            "--no-textconv",
+        ] {
+            assert!(call.contains(&flag.to_owned()), "{flag}: {call:?}");
+        }
+    }
 }
 
 // spec: specs/ap/explain.md#R7
@@ -392,18 +434,54 @@ fn r8_the_command_reads_the_repository_it_stands_in_and_refuses_other_arguments(
         &[][..],
         &["--here"],
         &["-x"],
+        &[" -x"],
+        &["#-x"],
         &["a\nb"],
         &["one", "--here"],
         &[""],
+        &["#"],
+        &[","],
+        &["`"],
+        &[" # , "],
+        &["@foo"],
+        &["@"],
+        &["deliver", "r83"],
+        &["deliver", "83"],
+        &["deliver", "R83", "extra"],
+        &["R1", "R2"],
     ] {
         let out = ap(args);
         let e: Value = serde_json::from_slice(&out.stderr).unwrap();
         assert_eq!(
-            (out.status.code(), &e["error"]["code"]),
-            (Some(2), &json!("usage")),
+            (out.status.code(), &e["error"]["code"], &e["error"]["field"]),
+            (Some(2), &json!("usage"), &json!("args")),
             "{args:?}"
         );
         assert!(out.stdout.is_empty());
+    }
+    // Direct library calls refuse the same malformed inputs instead of matching empty quotes.
+    let with_empty = Source::of(
+        "x",
+        &printed(&[("specs/ap/house.md", "- R1: Both \"\" and `` stay empty.\n")]),
+    )
+    .unwrap();
+    for bad in [
+        "#",
+        ",",
+        "`",
+        "@foo",
+        "@",
+        " -x",
+        "#-x",
+        "house r1",
+        "house 1",
+        "house R1 extra",
+        "R1 R2",
+    ] {
+        let e = explain(&with_empty, bad)
+            .err()
+            .unwrap_or_else(|| panic!("{bad:?}"));
+        assert_eq!((e.code, e.field.as_str()), ("usage", "args"), "{bad:?}");
     }
     let out = ap(&["--here", "no_such_code_at_all"]);
     let e: Value = serde_json::from_slice(&out.stderr).unwrap();

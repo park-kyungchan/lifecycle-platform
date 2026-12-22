@@ -1118,6 +1118,48 @@ fn front_door(
         .map_or(0, |d| d.as_secs());
     Ok(json!({"brief": front_lines(rows, now, own, installed)}))
 }
+/// The `left out: ...` summary within `FRONT_WIDE` bytes, counting any entries that do not fit.
+fn left_line(items: &[String]) -> String {
+    if items.is_empty() {
+        return "left out: nothing".to_owned();
+    }
+    let whole = format!("left out: {}", items.join("; "));
+    if whole.len() <= FRONT_WIDE {
+        return whole;
+    }
+    let mut buf = "left out: ".to_owned();
+    let mut shown = 0;
+    for (i, item) in items.iter().enumerate() {
+        let sep = if shown == 0 { "" } else { "; " };
+        let rem = items.len() - i - 1;
+        let tail = if rem > 0 {
+            format!("; (+{rem} more)")
+        } else {
+            String::new()
+        };
+        if buf.len() + sep.len() + item.len() + tail.len() <= FRONT_WIDE {
+            buf.push_str(sep);
+            buf.push_str(item);
+            shown += 1;
+        } else {
+            let rest = items.len() - shown;
+            if shown == 0 {
+                let suffix = if rest > 1 {
+                    format!("...; (+{} more)", rest - 1)
+                } else {
+                    "...".to_owned()
+                };
+                let room = FRONT_WIDE.saturating_sub(buf.len() + suffix.len());
+                buf.push_str(cut(item, room).0);
+                buf.push_str(&suffix);
+            } else {
+                buf.push_str(&format!("; (+{rest} more)"));
+            }
+            break;
+        }
+    }
+    buf
+}
 /// The lines of the first answer. A line is cut to its share of the bytes; when even the least share is too
 /// much, rows are left out from the end of a section and counted in the last line.
 fn front_lines(rows: &[Value], now: u64, own: bool, installed: String) -> Vec<String> {
@@ -1141,18 +1183,19 @@ fn front_lines(rows: &[Value], now: u64, own: bool, installed: String) -> Vec<St
             (Some(n), _) if key.starts_with("act-") => lines[n].push(format!("-{age}: {said}")),
             (Some(n), _) => lines[n].push(format!("{key}{age}: {said}")),
             // A row `more` with the name of a section counts its rows the store did not give.
-            (None, Some(n)) => {
+            (None, Some(n)) if text(&r["section"]) == "more" => {
                 let count = said.split(' ').next().and_then(|c| c.parse::<u64>().ok());
                 out[n] += count.unwrap_or(1);
             }
-            (None, None) => other.push(format!("{key}: {said}")),
+            (None, _) => other.push(format!("{key}: {said}")),
         }
     }
     loop {
-        let heads: Vec<String> = (SECTIONS.iter().zip(&lines))
-            .map(|((_, words, _), l)| match l.is_empty() {
-                true => format!("{words}: none"),
-                false => format!("{words}:"),
+        let heads: Vec<String> = (SECTIONS.iter().zip(&lines).enumerate())
+            .map(|(n, ((_, words, _), l))| match (l.is_empty(), out[n]) {
+                (true, 0) => format!("{words}: none"),
+                (true, k) => format!("{words}: {k} not shown"),
+                (false, _) => format!("{words}:"),
             })
             .collect();
         let left: Vec<String> = (SECTIONS.iter().zip(&out))
@@ -1160,12 +1203,10 @@ fn front_lines(rows: &[Value], now: u64, own: bool, installed: String) -> Vec<St
             .map(|((name, ..), n)| format!("{name}: {n} not shown"))
             .chain(other.iter().cloned())
             .collect();
-        let left = match left.is_empty() {
-            true => "nothing".to_owned(),
-            false => left.join("; "),
-        };
-        let last = cut(&format!("left out: {left}"), FRONT_WIDE).0.to_owned();
-        let last = format!("{last}. Everything: ap status --all; one: ap status <key>");
+        let last = format!(
+            "{}. Everything: ap status --all; one: ap status <key>",
+            left_line(&left)
+        );
         // The least share of each line, then what is left over: to the owner's lines and the holds first.
         let least = |n: usize, i: usize, l: &String| match own && n == 0 && i < FRONT_OWN {
             true => (l.len() + 1).min(FRONT_WIDE),

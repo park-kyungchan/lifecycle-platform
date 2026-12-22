@@ -6028,6 +6028,40 @@ fn r64_the_first_answer_stays_under_two_kilobytes_and_counts_what_it_leaves_out(
     // Whatever the store holds.
     let (_, lines) = front(&[with(50), with(50)].concat(), &root);
     assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
+    // A section with omitted rows but zero shown rows never claims `none`; an unknown section whose
+    // key matches a section name is not miscounted into `out`; and `left out:` counts dropped entries.
+    let rows = [
+        front_row("more", "hold", "3 not shown", ""),
+        front_row("unexpected", "broken", "something odd", ""),
+        front_row(
+            "more",
+            "finding",
+            "21 not shown, 12 of them to act on: ont fn sql_decisions_due",
+            "",
+        ),
+        front_row(
+            "more",
+            "decision",
+            "4 due to be judged: ont fn sql_decisions_due",
+            "",
+        ),
+        front_row("more", "alpha", &"x".repeat(80), ""),
+        front_row("more", "beta", &"y".repeat(80), ""),
+    ];
+    let (_, lines) = front(&rows, &root);
+    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
+    assert!(
+        lines.contains(&"active holds: 3 not shown".to_owned()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"broken: none".to_owned()),
+        "unknown section must not count as broken: {lines:?}"
+    );
+    let last = lines.last().unwrap();
+    assert!(last.contains("hold: 3 not shown"), "{last}");
+    assert!(last.contains("broken: something odd"), "{last}");
+    assert!(last.contains("; (+2 more). Everything:"), "{last}");
 }
 
 // spec: specs/ap/status.md#R65

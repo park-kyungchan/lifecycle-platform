@@ -107,18 +107,38 @@ fn installed(s: &impl System) -> Vec<(String, String)> {
         .map(|commit| (clone.clone(), commit))
         .collect()
 }
-/// `git grep` of `words` in `PATHS` at a commit. The clone belongs to root, whoever asks.
-fn grep(s: &mut impl System, (dir, commit): &(String, String), words: &[&str]) -> Answer {
-    let safe = format!("safe.directory={dir}");
-    let mut a = args(&[
+/// `git grep` of `words` in `PATHS` at a commit. Only the delivery clone belongs to root (`trust`).
+fn grep(
+    s: &mut impl System,
+    (dir, commit): &(String, String),
+    trust: bool,
+    words: &[&str],
+) -> Answer {
+    let mut a = vec![];
+    if trust {
+        a.extend(["-c".to_owned(), format!("safe.directory={dir}")]);
+    }
+    a.extend(args(&[
+        "--no-pager",
         "-c",
-        &safe,
+        "core.fsmonitor=false",
+        "-c",
+        "grep.column=false",
+        "-c",
+        "grep.heading=false",
+        "-c",
+        "grep.break=false",
+        "-c",
+        "grep.patternType=basic",
+        "-c",
+        "grep.fallbackToNoIndex=false",
         "-C",
         dir,
         "grep",
         "--no-color",
         "--no-line-number",
-    ]);
+        "--no-textconv",
+    ]));
     a.extend(args(words));
     a.extend([commit.clone(), "--".to_owned()]);
     a.extend(args(&PATHS));
@@ -128,15 +148,21 @@ fn grep(s: &mut impl System, (dir, commit): &(String, String), words: &[&str]) -
 pub fn read(s: &mut impl System, here: bool) -> Result<Source, Failure> {
     let mut places = vec![];
     for (clone, commit) in if here { vec![] } else { installed(s) } {
-        places.push((format!("installed {}", &commit[..8]), (clone, commit)));
+        places.push((format!("installed {}", &commit[..8]), (clone, commit), true));
     }
-    places.push(("HEAD here".to_owned(), (".".to_owned(), "HEAD".to_owned())));
-    for (at, place) in places {
-        let reply = grep(s, &place, &["--full-name", "-z", "-e", ""]);
-        let Ok(reply) = reply.map(|r| r.stdout) else {
+    places.push((
+        "HEAD here".to_owned(),
+        (".".to_owned(), "HEAD".to_owned()),
+        false,
+    ));
+    for (at, place, trust) in places {
+        let Ok(reply) = grep(s, &place, trust, &["--full-name", "-z", "-e", ""]) else {
             continue;
         };
-        if let Some(source) = Source::of(&at, &String::from_utf8_lossy(&reply)) {
+        if !reply.success {
+            continue;
+        }
+        if let Some(source) = Source::of(&at, &String::from_utf8_lossy(&reply.stdout)) {
             return Ok(source);
         }
     }
@@ -152,7 +178,7 @@ pub fn pointed(s: &mut impl System, mut v: Value) -> Value {
     }
     let (ticks, quotes) = (format!("`{code}`"), format!("\"{code}\""));
     for place in installed(s) {
-        let found = grep(s, &place, &["-q", "-F", "-e", &ticks, "-e", &quotes]);
+        let found = grep(s, &place, true, &["-q", "-F", "-e", &ticks, "-e", &quotes]);
         if found.is_ok_and(|r| r.success) {
             v["error"]["explain"] = json!(format!("ap explain {code}"));
             break;
@@ -161,24 +187,62 @@ pub fn pointed(s: &mut impl System, mut v: Value) -> Value {
     v
 }
 
+enum Query {
+    Rule {
+        spec: Option<String>,
+        number: String,
+    },
+    Word(String),
+}
+fn parse_what(what: &str) -> Result<Query, Failure> {
+    let usage = || error("usage", "args");
+    if what.trim().is_empty() || what.len() > 200 || what.chars().any(char::is_control) {
+        return Err(usage());
+    }
+    let clean = what.replace(['#', '`', ','], " ");
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    if words.is_empty() || words.iter().any(|w| w.starts_with('-')) {
+        return Err(usage());
+    }
+    let rules: Vec<&str> = words.iter().copied().filter(|w| is_rule(w)).collect();
+    match rules.as_slice() {
+        [number] if words.len() <= 2 => {
+            let spec = words
+                .iter()
+                .copied()
+                .find(|w| *w != *number)
+                .map(str::to_owned);
+            Ok(Query::Rule {
+                spec,
+                number: (*number).to_owned(),
+            })
+        }
+        [] if words.len() == 1 => {
+            // `ap` and `ont` print the place of a failure after its code: `store_failure@<place>`.
+            let word = words[0].split('@').next().unwrap_or_default();
+            if word.is_empty() {
+                return Err(usage());
+            }
+            Ok(Query::Word(word.to_owned()))
+        }
+        _ => Err(usage()),
+    }
+}
+
 /// The answer for `what`: a rule, a name of the store, a refusal code, or a word of the store (a property, a value,
 /// a link), looked up in this order.
 pub fn explain(source: &Source, what: &str) -> Result<String, Failure> {
-    let words = what.replace(['#', '`', ','], " ");
-    let words: Vec<&str> = words.split_whitespace().collect();
-    if let Some(number) = words.iter().copied().find(|w| is_rule(w)) {
-        let spec = words.iter().copied().find(|w| *w != number);
-        return rule(source, spec, number);
-    }
-    let word = words.first().copied().unwrap_or_default();
-    // `ap` and `ont` print the place of a failure after its code: `store_failure@<place>`.
-    let word = word.split('@').next().unwrap_or_default();
-    for (kind, called) in NAMED {
-        if let Some(t) = source.schema[kind].get(word) {
-            return Ok(name(source, kind, called, word, t));
+    match parse_what(what)? {
+        Query::Rule { spec, number } => rule(source, spec.as_deref(), &number),
+        Query::Word(word) => {
+            for (kind, called) in NAMED {
+                if let Some(t) = source.schema[kind].get(&word) {
+                    return Ok(name(source, kind, called, &word, t));
+                }
+            }
+            code(source, &word).ok_or_else(|| unknown(nearest(source, &word)))
         }
     }
-    code(source, word).ok_or_else(|| unknown(nearest(source, word)))
 }
 fn unknown(nearest: Vec<String>) -> Failure {
     fail("unknown_name", "what", json!({ "nearest": nearest }))
@@ -631,8 +695,8 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     }
     let what = words.join(" ");
     let bad =
-        what.trim().is_empty() || what.len() > 200 || words.iter().any(|w| w.starts_with('-'));
-    let answer = match bad || what.chars().any(char::is_control) {
+        words.iter().any(|w| w.is_empty() || w.starts_with('-')) || parse_what(&what).is_err();
+    let answer = match bad {
         true => Err(error("usage", "args")),
         false => read(&mut Host, here).and_then(|source| explain(&source, &what)),
     };
