@@ -530,6 +530,11 @@ impl Fake {
     fn p(&self, rel: &str) -> String {
         self.t.join(rel).to_str().unwrap().to_owned()
     }
+    /// The Lead's account of the tests: the directory `<t>/root/.claude`.
+    fn lead_account(&self) -> String {
+        std::fs::create_dir_all(self.t.join("root/.claude")).unwrap();
+        self.p("root/.claude")
+    }
     /// The path the fake reads for `path`: under `<t>/credentials` for a name of the host's
     /// credentials directory, else the path itself.
     fn mapped(&self, path: &str) -> String {
@@ -566,7 +571,8 @@ impl Fake {
     }
     fn request(&self, out: &str) -> Value {
         json!({"role":"reviewer","account":self.p("a1"),"model":"sonnet","effort":"high",
-               "cwd":self.p("cwd"),"prompt":self.p("prompt.md"),"out":self.p(out)})
+               "cwd":self.p("cwd"),"prompt":self.p("prompt.md"),"out":self.p(out),
+               "limits":{"scratch":self.p("scratch")}})
     }
     /// A request on `out` that continues the run whose out was `earlier`.
     fn resume(&self, mut r: Value, out: &str, earlier: &str) -> Value {
@@ -583,7 +589,20 @@ impl Fake {
     fn record(&self, out: &str) -> Value {
         serde_json::from_slice(&std::fs::read(self.p(&format!("{out}.run.json"))).unwrap()).unwrap()
     }
+    /// The request as `execute` takes it, with the worktree of an author on this server named in
+    /// its `limits` when they name no `write` and no `over`: every request holds `limits`, and an
+    /// author's must write its `cwd` (`specs/ap/run-limits.md` R23). A test that wants the
+    /// refusal runs `run_exact`.
     fn run(&mut self, r: &Value) -> Result<(Value, u8), Failure> {
+        let mut r = r.clone();
+        let bare = |l: &Value| l.get("write").is_none() && l.get("over").is_none();
+        if r.get("host").is_none() && r.get("limits").is_some_and(bare) {
+            r = self.writes_cwd(r);
+        }
+        self.run_exact(&r)
+    }
+    /// The request exactly as given.
+    fn run_exact(&mut self, r: &Value) -> Result<(Value, u8), Failure> {
         execute(self, &self.no_bun_cache(r))
     }
     /// The request with `env.AP_BUN_CACHE` naming an absent path when it has `limits` and names
@@ -1024,6 +1043,8 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
         "run_object",
         "auth",
         "auth_fault",
+        "home",
+        "limits",
     ];
     want.sort_unstable();
     assert_eq!(keys, want);
@@ -1086,7 +1107,7 @@ fn a1_the_running_record_exists_while_the_cli_runs() {
 fn a3_no_herdr_or_inherited_claude_variable_and_hooks_and_mcp_off() {
     let mut f = Fake::new();
     let mut r = f.request("e.md");
-    r["env"] = json!({"CARGO_TARGET_DIR":"/x/target","CARGO_BUILD_JOBS":"2"});
+    r["env"] = json!({"CARGO_HOME":"/x/cargo","CARGO_BUILD_JOBS":"2"});
     let (v, _) = f.run(&r).unwrap();
     assert_eq!(v["state"], "ok");
     let env = std::fs::read_to_string(f.t.join("bin/env.1")).unwrap();
@@ -1099,12 +1120,14 @@ fn a3_no_herdr_or_inherited_claude_variable_and_hooks_and_mcp_off() {
             .collect::<Vec<_>>(),
         [&"CLAUDE_CONFIG_DIR"]
     );
+    // The CLI's configuration directory is its home of the launch (`specs/ap/run-limits.md` R14).
+    let home = format!("{}/homes/{}", f.p("a1"), v["session"].as_str().unwrap());
     assert!(
-        env.contains(&format!("\nCLAUDE_CONFIG_DIR={}\n", f.p("a1")))
-            || env.starts_with(&format!("CLAUDE_CONFIG_DIR={}\n", f.p("a1")))
+        env.contains(&format!("\nCLAUDE_CONFIG_DIR={home}\n"))
+            || env.starts_with(&format!("CLAUDE_CONFIG_DIR={home}\n"))
     );
     assert!(!names.contains(&"FOO"), "only the fixed list is inherited");
-    assert!(env.contains("CARGO_TARGET_DIR=/x/target") && env.contains("CARGO_BUILD_JOBS=2"));
+    assert!(env.contains("CARGO_HOME=/x/cargo") && env.contains("CARGO_BUILD_JOBS=2"));
     assert!(names.contains(&"PATH") && names.contains(&"HOME"));
     let call = &f.calls()[0];
     assert!(
@@ -1142,26 +1165,26 @@ fn a3_no_herdr_or_inherited_claude_variable_and_hooks_and_mcp_off() {
 #[test]
 fn a2_account_and_model_from_the_request() {
     let mut f = Fake::new();
-    f.dirs
-        .insert("/root/.claude".into(), "/root/.claude".into());
-    f.dirs
-        .insert("/root/.claude-other".into(), "/root/.claude-other".into());
-    f.dirs.insert(f.p("alias"), "/root/.claude".into());
+    // The Lead's account is a directory below the test's own tree: a stage makes its home in its
+    // account, and a test must not make one on the machine it runs on.
+    let lead = f.lead_account();
+    let other = f.p("root/.claude-other");
+    std::fs::create_dir_all(&other).unwrap();
     let mut r = f.request("i.md");
-    r["account"] = json!("/root/.claude");
+    r["account"] = json!(lead);
     r["model"] = json!("fable");
     r["integration"] = json!(true);
     let (v, status) = f.run(&r).unwrap();
     assert_eq!(status, 0);
     let calls = f.calls();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].starts_with("/root/.claude|") && calls[0].contains("--model fable"));
+    assert!(calls[0].starts_with(&format!("{lead}|")) && calls[0].contains("--model fable"));
     assert!(
         std::fs::read_to_string(f.p("i.md"))
             .unwrap()
             .starts_with("Verdict: accept\n")
     );
-    assert_eq!(v["account"], "/root/.claude");
+    assert_eq!(v["account"], lead.as_str());
     f.reset_calls();
     let mut r = f.request("j.md");
     r["role"] = json!("implementer");
@@ -1171,7 +1194,7 @@ fn a2_account_and_model_from_the_request() {
     // A name that only begins with the Lead's directory is another account.
     let mut r = f.request("k.md");
     r["role"] = json!("fixer");
-    r["account"] = json!("/root/.claude-other");
+    r["account"] = json!(other);
     assert_eq!(f.run(&r).unwrap().0["state"], "ok");
     // The account is required.
     let mut r = f.request("k.md");
@@ -1187,12 +1210,17 @@ fn a2_account_and_model_from_the_request() {
 #[test]
 fn a1_lead_account_is_admitted_for_every_role() {
     let mut f = Fake::new();
-    // Every spelling is answered by the fake: the test must not read the machine it runs on.
-    for spelling in ["/root/.claude", "/root/.claude/", "/root/./.claude"] {
-        f.dirs.insert(spelling.into(), "/root/.claude".into());
-    }
-    f.dirs.insert(f.p("alias"), "/root/.claude".into());
+    // The Lead's account is a directory below the test's own tree (a stage makes its home in its
+    // account; a test must not make one on the machine it runs on), spelled four ways.
+    let account = f.lead_account();
     let alias = f.p("alias");
+    std::os::unix::fs::symlink(&account, &alias).unwrap();
+    let spellings = [
+        account.clone(),
+        format!("{account}/"),
+        format!("{}/./.claude", account.strip_suffix("/.claude").unwrap()),
+        alias.clone(),
+    ];
     let mut n = 0;
     for (role, integration) in [
         ("implementer", false),
@@ -1200,12 +1228,7 @@ fn a1_lead_account_is_admitted_for_every_role() {
         ("reviewer", false),
         ("reviewer", true),
     ] {
-        for lead in [
-            "/root/.claude",
-            "/root/.claude/",
-            "/root/./.claude",
-            alias.as_str(),
-        ] {
+        for lead in spellings.iter().map(String::as_str) {
             // As `account`: the one launch is on it.
             n += 1;
             let out = format!("o{n}.md");
@@ -1224,10 +1247,10 @@ fn a1_lead_account_is_admitted_for_every_role() {
             );
             assert_eq!(v["account"], lead);
             assert_eq!(f.calls().len(), 1, "{role} {lead}");
-            assert!(
-                f.calls()[0].starts_with(&format!("{lead}|")),
-                "{role} {lead}"
-            );
+            // The fake logs the account the home of the launch is below: as spelled, without a
+            // final `/`.
+            let on = lead.trim_end_matches('/');
+            assert!(f.calls()[0].starts_with(&format!("{on}|")), "{role} {lead}");
             // In `next_accounts`: admitted, and the run reaches it when the first is cut early.
             n += 1;
             let out = format!("o{n}.md");
@@ -1532,7 +1555,7 @@ fn author_whose_cwd_is_read_only_is_refused() {
     type Admitted = (&'static str, String, LimitsOf);
     // The refusal: `cwd_read_only`, field `limits`, before any effect (nothing claimed, asked or launched).
     fn refused(f: &mut Fake, r: &Value, what: &str) {
-        let e = f.run(r).unwrap_err();
+        let e = f.run_exact(r).unwrap_err();
         assert_eq!(
             (e.code, e.field.as_str()),
             ("cwd_read_only", "limits"),
@@ -1667,6 +1690,59 @@ fn author_whose_cwd_is_read_only_is_refused() {
         f.pc_mode("author");
         let (v, status) = f.run(&f.pc_author(role, "p.md")).unwrap();
         assert_eq!((status, &v["state"]), (0, &json!("ok")), "{role}: {v}");
+    }
+}
+
+// spec: specs/ap/run-limits.md#R1
+// spec: specs/ap/run.md#R2
+// spec: specs/ap/run.md#R53
+// spec: specs/ap/run.md#R65
+#[test]
+fn no_stage_without_limits() {
+    // Every role on every runtime, on this server and on the PC: a request without `limits` is
+    // refused `limits_required` (field `limits`) whose hint shows both forms, before any effect.
+    type Make = fn(&Fake, &str) -> Value;
+    let kinds: [(&str, Make); 3] = [
+        ("claude", |f, out| f.request(out)),
+        ("agy", |f, out| f.agy(out)),
+        ("codex", |f, out| f.codex(out)),
+    ];
+    for (runtime, make) in kinds {
+        for role in ["reviewer", "implementer", "fixer", "writer"] {
+            for host in [None, Some("pc")] {
+                let what = format!("{runtime} {role} host {host:?}");
+                let mut f = Fake::new();
+                if host.is_some() {
+                    f.pc();
+                }
+                let mut r = make(&f, "n.md");
+                r["role"] = json!(role);
+                if let Some(h) = host {
+                    r["host"] = json!(h);
+                }
+                r.as_object_mut().unwrap().remove("limits");
+                let e = f.run(&r).unwrap_err();
+                assert_eq!(
+                    (e.code, e.field.as_str()),
+                    ("limits_required", "limits"),
+                    "{what}"
+                );
+                let hint = e.detail["hint"].as_str().unwrap_or_default();
+                assert!(
+                    e.detail.as_object().is_some_and(|o| o.len() == 1)
+                        && !hint.contains('\n')
+                        && hint.contains(r#"{"scratch""#)
+                        && hint.contains(r#""write""#),
+                    "{what}: {}",
+                    e.detail
+                );
+                f.untouched("n.md");
+                assert!(
+                    !Path::new(&f.p("scratch")).exists() && f.probes.is_empty(),
+                    "{what}"
+                );
+            }
+        }
     }
 }
 
@@ -2393,6 +2469,8 @@ fn item03_an_existing_record_refuses_and_a_live_unit_refuses_its_resume() {
     let rec = json!({"state":"running","unit":"ap-run-live.scope","session":"11111111-2222-3333-4444-555555555555",
                      "account":f.p("a1"),"cwd":f.p("cwd"),"role":"implementer"});
     std::fs::write(f.p("r.md.run.json"), rec.to_string()).unwrap();
+    // The session's home, which a session that ran continues in (`specs/ap/run-limits.md` R14).
+    std::fs::create_dir_all(f.p("a1/homes/11111111-2222-3333-4444-555555555555")).unwrap();
     f.alive.insert("ap-run-live.scope".into());
     let mut r = f.request("r.md");
     r["role"] = json!("implementer");
@@ -2675,6 +2753,8 @@ fn is_active_that_does_not_answer_refuses_and_fails_the_stop() {
     let rec = json!({"state":"running","unit":"ap-run-quiet.scope","session":"11111111-2222-3333-4444-555555555555",
                      "account":f.p("a1"),"cwd":f.p("cwd"),"role":"reviewer"});
     std::fs::write(f.p("q.md.run.json"), rec.to_string()).unwrap();
+    // The session's home, which a session that ran continues in (`specs/ap/run-limits.md` R14).
+    std::fs::create_dir_all(f.p("a1/homes/11111111-2222-3333-4444-555555555555")).unwrap();
     f.silent = true;
     let resume = f.resume(f.request("x"), "q2.md", "q.md");
     assert_eq!(code(f.run(&resume)), "run_still_active@resume");
@@ -3072,9 +3152,7 @@ fn gate_a_later_result_does_not_unmake_one_that_met_expect() {
 impl Fake {
     /// The program and arguments of the last launch after `systemd-run … --`.
     fn last_cli(&self) -> Vec<String> {
-        let launch = self.launches.last().unwrap();
-        let at = launch.iter().position(|a| a == "--").unwrap();
-        launch[at + 1..].to_vec()
+        cli_after_bwrap(self.launches.last().unwrap(), 1)
     }
     fn env_of_last(&self) -> Vec<String> {
         let env = std::fs::read_to_string(self.t.join(format!("bin/env.{}", self.count())));
@@ -3128,7 +3206,8 @@ fn x1_claude_stage_arguments_are_unchanged() {
         ];
         assert_eq!(f.last_cli(), want);
         let env = f.env_of_last();
-        assert!(env.contains(&format!("CLAUDE_CONFIG_DIR={}", f.p("a1"))));
+        let home = format!("CLAUDE_CONFIG_DIR={}/homes/{session}", f.p("a1"));
+        assert!(env.contains(&home));
         assert!(!env.iter().any(|l| l.starts_with("CODEX_")), "{env:?}");
     }
 }
@@ -3194,10 +3273,17 @@ impl Fake {
     }
     /// The CLI's arguments of the launch `n` (from 0), without the program.
     fn cli_of(&self, n: usize) -> Vec<String> {
-        let launch = &self.launches[n];
-        let at = launch.iter().position(|a| a == "--").unwrap();
-        launch[at + 2..].to_vec()
+        cli_after_bwrap(&self.launches[n], 2)
     }
+}
+/// The words of a launch after the `--` that ends the view's words (`bwrap … --`, every launch
+/// holds them: no stage runs without `limits`) and `skip - 1` words of the CLI's own: with 1 the
+/// CLI's name and its arguments, with 2 its arguments only.
+fn cli_after_bwrap(launch: &[String], skip: usize) -> Vec<String> {
+    let unit = launch.iter().position(|a| a == "--").unwrap();
+    assert_eq!(launch[unit + 1], BWRAP, "{launch:?}");
+    let at = unit + 1 + launch[unit + 1..].iter().position(|a| a == "--").unwrap();
+    launch[at + skip..].to_vec()
 }
 fn pretty(object: &str) -> String {
     let v: Value = serde_json::from_str(object).unwrap();
@@ -4810,7 +4896,8 @@ impl Fake {
     fn agy(&self, out: &str) -> Value {
         json!({"role":"reviewer","runtime":"agy","account":self.agy_home("g1"),"model":AGY_MODEL,
                "effort":"medium","cwd":self.p("cwd"),
-               "prompt":self.p("prompt.md"),"out":self.p(out)})
+               "prompt":self.p("prompt.md"),"out":self.p(out),
+               "limits":{"scratch":self.p("scratch")}})
     }
     /// The lines the fake prints for the home `g1` (one object per line).
     fn agy_lines(&self, lines: &[Value]) {
@@ -4875,8 +4962,11 @@ fn g1_refusals_name_their_field_and_come_before_any_effect() {
         // `agy` admits `writer` with `limits` (R47, R53); without `limits` it refuses `limits`.
         (
             "role",
-            Box::new(set("role", json!("writer"))),
-            "invalid_input@limits",
+            Box::new(|r| {
+                r["role"] = json!("writer");
+                r.as_object_mut().unwrap().remove("limits");
+            }),
+            "limits_required@limits",
         ),
         (
             "role",
@@ -5156,12 +5246,11 @@ fn g9_a_fresh_stage_gets_a_new_home_of_three_links_and_the_record_names_it() {
                 .trim(),
             "700"
         );
-        // As the CLI found it: three links, with the directories that hold them, nothing else.
-        let token = account.join(".gemini/antigravity-cli/antigravity-oauth-token");
+        // As the CLI found it: two links and the regular file the derived token is bound over
+        // (never a link to the account's token), with the directories that hold them.
         let want = format!(
-            ". d \n./.gemini d \n./.gemini/AGENTS.md l {a}/.gemini/AGENTS.md\n./.gemini/GEMINI.md l {a}/.gemini/GEMINI.md\n./.gemini/antigravity-cli d \n./.gemini/antigravity-cli/antigravity-oauth-token l {t}\n",
+            ". d \n./.gemini d \n./.gemini/AGENTS.md l {a}/.gemini/AGENTS.md\n./.gemini/GEMINI.md l {a}/.gemini/GEMINI.md\n./.gemini/antigravity-cli d \n./.gemini/antigravity-cli/antigravity-oauth-token f \n./.gemini/config d \n",
             a = account.display(),
-            t = token.display()
         );
         let seen = std::fs::read_to_string(f.t.join(format!("bin/home.{n}"))).unwrap();
         let mut got: Vec<&str> = seen.lines().collect();
@@ -5394,6 +5483,7 @@ fn g4_a_result_with_an_answer_is_ok_and_its_response_is_saved_byte_for_byte() {
         "home",
         "policy",
         "run_object",
+        "limits",
     ];
     want.sort_unstable();
     // The member `home` is this runtime's own; no member `served_by`: the stream names no serving model.
@@ -6778,7 +6868,13 @@ fn run_object_r7_the_start_comes_after_admission_and_before_the_first_launch() {
     assert_eq!(status, 0, "{v}");
     assert_eq!(
         f.events,
-        ["ont get", "ont start_run", "launch", "ont close_run"]
+        [
+            "probe",
+            "ont get",
+            "ont start_run",
+            "launch",
+            "ont close_run"
+        ]
     );
     let calls = &f.store().calls;
     assert_eq!(
@@ -7051,8 +7147,8 @@ fn run_object_r10_the_store_never_stops_changes_or_delays_a_stage_beyond_its_bou
         );
         let before: Vec<_> = f.events.iter().take_while(|e| *e != "launch").collect();
         assert!(
-            before.len() <= 2,
-            "at most the read and the start before the launch: {before:?}"
+            before.len() <= 3,
+            "at most the probe of `limits`, the read and the start before the launch: {before:?}"
         );
         assert_eq!(f.events.iter().filter(|e| *e == "launch").count(), 1);
     }
@@ -7082,6 +7178,7 @@ fn run_object_r11_a_start_without_an_answer_is_repeated_after_the_end_with_the_s
     assert_eq!(
         f.events,
         [
+            "probe",
             "ont get",
             "ont start_run",
             "launch",
@@ -7464,7 +7561,7 @@ fn run_object_r13_a_request_without_the_members_never_reaches_the_store() {
     let mut f = Fake::new();
     let (v, status) = f.run(&f.request("x.md")).unwrap();
     assert_eq!((status, v["run_object"].clone()), (0, Value::Null));
-    assert_eq!(f.events, ["launch"]);
+    assert_eq!(f.events, ["probe", "launch"]);
     // The fallback record keeps its three members and nothing is started.
     let mut f = Fake::new();
     let r = f.for_unit("h.md");
@@ -7872,12 +7969,6 @@ fn limits_r1_only_a_claude_reviewer_with_one_scratch_apart_from_its_paths() {
             }),
         ),
         ("holds all", Box::new(|r| scratch(r, json!("/")))),
-        (
-            "expect.file",
-            Box::new(|r| {
-                r["expect"] = json!({"file": r["cwd"].as_str().unwrap().to_owned() + "/a"})
-            }),
-        ),
     ];
     for (name, change) in cases {
         let mut r = f.limited("y.md");
@@ -8169,14 +8260,6 @@ fn limits_r7_the_record_names_the_limits_before_the_launch_and_at_the_end() {
         (&seen["state"], &seen["limits"]),
         (&json!("running"), &want)
     );
-    // The member and the home (R14) are the only keys a request without `limits` does not have.
-    f.clear("a1");
-    let (plain, _) = f.run(&f.request("p.md")).unwrap();
-    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-    let mut with = keys(&plain);
-    with.extend(["home".into(), "limits".into()]);
-    with.sort();
-    assert_eq!(keys(&v), with);
 }
 
 // spec: specs/ap/run-limits.md#R8
@@ -8211,22 +8294,6 @@ fn limits_r8_the_call_that_made_the_directory_removes_it_and_follows_no_link() {
     assert!(std::fs::symlink_metadata(f.p("scratch")).is_ok_and(|m| m.is_symlink()));
     assert_eq!(f.text("outside/keep"), "k");
     assert!(Path::new(&f.p("moved/mark.3")).exists());
-}
-
-// spec: specs/ap/run-limits.md#R9
-#[test]
-fn limits_r9_a_request_without_limits_runs_as_before() {
-    let mut f = Fake::new();
-    f.env.push(("TMPDIR".into(), "/caller/tmp".into()));
-    let (v, _) = f.run(&f.request("x.md")).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    assert!(f.probes.is_empty());
-    assert_eq!(f.after_unit(0)[0], "claude");
-    assert!(!f.launches[0].iter().any(|a| a.contains("bwrap")));
-    assert!(v.get("limits").is_none() && f.record("x.md").get("limits").is_none());
-    let env = f.text("bin/env.1");
-    assert!(env.lines().any(|l| l == "TMPDIR=/caller/tmp"), "{env}");
-    assert!(!env.contains("CARGO_TARGET_DIR="));
 }
 
 // ---- R14 the close of an orphan run object --------------------------------------------------
@@ -9092,12 +9159,6 @@ fn limits_r1_an_implementer_and_a_fixer_with_the_four_members() {
             "scratch in an over target",
             Box::new(|r| set(r, "scratch", json!(p("dst/s")))),
         ),
-        (
-            "expect.file",
-            Box::new(|r| {
-                r["expect"] = json!({"file": r["cwd"].as_str().unwrap().to_owned() + "/a"})
-            }),
-        ),
     ];
     let probes = f.probes.len();
     for (name, change) in cases {
@@ -9464,7 +9525,8 @@ fn limits_r14_a_new_session_runs_in_its_home_below_the_account_with_mode_0700() 
         (&json!("running"), &json!(home))
     );
     assert_eq!(f.variable(1, "CLAUDE_CONFIG_DIR"), Some(home.clone()));
-    assert_eq!(f.calls()[0].split('|').next(), Some(home.as_str()));
+    // The fake's log names the account its home is below.
+    assert_eq!(f.calls()[0].split('|').next(), Some(f.p("a1").as_str()));
     assert_eq!(v["limits"]["writable"][0], json!(home));
     assert_eq!(f.record("w.md"), v);
     // A launch on a next account has its home below that account.
@@ -9525,55 +9587,50 @@ fn limits_r14_a_resume_and_an_ask_run_in_the_home_of_the_session_they_continue()
 }
 
 // spec: specs/ap/run-limits.md#R14
-// spec: specs/ap/run-limits.md#R9
 #[test]
 fn limits_r14_a_resume_whose_session_has_no_home_is_refused_before_any_effect() {
     use std::os::unix::fs::symlink;
     let mut f = Fake::new();
-    // A session that ran without `limits` has no home: its resume with them is refused.
-    let (v, _) = f.run(&f.request("p.md")).unwrap();
+    // A session that ran before `limits` was required has no home: its resume is refused. Its
+    // record is a run's with the members `home` and `limits` taken out, and its home is gone.
+    let (v, _) = f.run(&f.limited("p.md")).unwrap();
     assert_eq!(v["state"], "ok", "{v}");
-    assert!(v.get("home").is_none() && !Path::new(&f.p("a1/homes")).exists());
+    std::fs::remove_dir_all(v["home"].as_str().unwrap()).unwrap();
+    f.tamper("p.md", |rec| {
+        rec.as_object_mut().unwrap().remove("home");
+        rec.as_object_mut().unwrap().remove("limits");
+    });
+    let made = f.homes("a1");
     // Refused before any effect: nothing launched, no file of `y.md`, no scratch directory.
-    let refused = |f: &mut Fake, earlier: &str, limits: bool| {
-        let r = match limits {
-            true => f.limited("y.md"),
-            false => f.request("y.md"),
-        };
-        let r = f.resume(r, "y.md", earlier);
+    let refused = |f: &mut Fake, earlier: &str| {
+        let r = f.resume(f.limited("y.md"), "y.md", earlier);
         let launches = f.launches.len();
-        assert_eq!(
-            code(f.run(&r)),
-            "invalid_input@resume",
-            "{earlier} {limits}"
-        );
+        assert_eq!(code(f.run(&r)), "invalid_input@resume", "{earlier}");
         assert_eq!(f.launches.len(), launches);
         assert!(!Path::new(&f.p("scratch")).exists());
         for suffix in ["", ".run.json", ".stream.jsonl", ".err"] {
             assert!(!Path::new(&f.p(&format!("y.md{suffix}"))).exists());
         }
     };
-    refused(&mut f, "p.md", true);
-    assert!(!Path::new(&f.p("a1/homes")).exists());
+    refused(&mut f, "p.md");
+    assert_eq!(f.homes("a1"), made);
     // A home that is a link, a file, `homes` itself or outside `homes`.
     let (v, _) = f.run(&f.limited("x.md")).unwrap();
     let (home, session) = (v["home"].as_str().unwrap().to_owned(), v["session"].clone());
     std::fs::rename(&home, f.p("moved")).unwrap();
     symlink(f.p("moved"), &home).unwrap();
-    refused(&mut f, "x.md", true);
+    refused(&mut f, "x.md");
     std::fs::remove_file(&home).unwrap();
     std::fs::write(&home, "").unwrap();
-    refused(&mut f, "x.md", true);
+    refused(&mut f, "x.md");
     std::fs::remove_file(&home).unwrap();
-    refused(&mut f, "x.md", true);
+    refused(&mut f, "x.md");
     std::fs::rename(f.p("moved"), &home).unwrap();
     for named in [".", "..", "../cwd"] {
         f.tamper("x.md", |rec| rec["session"] = json!(named));
-        refused(&mut f, "x.md", true);
+        refused(&mut f, "x.md");
     }
-    // A request without `limits` that resumes a record with a home.
     f.tamper("x.md", |rec| rec["session"] = session.clone());
-    refused(&mut f, "x.md", false);
     // With its home in place the resume runs.
     let (v, _) = f.run(&f.resume(f.limited("y.md"), "y.md", "x.md")).unwrap();
     assert_eq!(
@@ -9581,23 +9638,6 @@ fn limits_r14_a_resume_whose_session_has_no_home_is_refused_before_any_effect() 
         (&json!("ok"), &json!(home)),
         "{v}"
     );
-}
-
-// spec: specs/ap/run-limits.md#R14
-// spec: specs/ap/run-limits.md#R9
-#[test]
-fn limits_r14_a_request_without_limits_makes_no_home_and_reads_no_sign_in() {
-    let mut f = Fake::new();
-    // A sign-in at its end would be renewed under `limits`; without them nothing reads it.
-    let text = sign_in("p", json!(wall_ms() + 100_000));
-    f.signed_in("a1", &text);
-    let (v, _) = f.run(&f.request("p.md")).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    assert!(v.get("home").is_none() && v.get("limits").is_none());
-    assert!(!Path::new(&f.p("a1/homes")).exists());
-    assert!(f.auth.is_empty());
-    assert_eq!(f.variable(1, "CLAUDE_CONFIG_DIR"), Some(f.p("a1")));
-    assert_eq!(f.text("a1/.credentials.json"), text);
 }
 
 // spec: specs/ap/run-limits.md#R14
@@ -10879,28 +10919,6 @@ fn limits_r7_the_record_names_the_proxy_and_none_where_the_network_cannot_be_mad
     assert!(!f.t.join("egress.jsonl").exists());
 }
 
-// spec: specs/ap/run-limits.md#R9
-#[test]
-fn limits_r9_a_request_without_limits_has_no_proxy() {
-    let mut f = Fake::new();
-    let mut r = f.request("x.md");
-    r["env"] = json!({"NO_PROXY": "*"});
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    assert!(f.inode.is_none());
-    assert!(v.get("limits").is_none());
-    let given = &f.launch_envs[0];
-    for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
-        assert!(!given.iter().any(|(k, _)| k == name), "{name}");
-    }
-    assert_eq!(
-        given.iter().filter(|(k, _)| k == "NO_PROXY").count(),
-        1,
-        "the request's env as before"
-    );
-    assert!(!f.t.join("egress.jsonl").exists());
-}
-
 // ---- A key launch (specs/ap/run.md R54 to R56) ---------------------------------------------------
 
 /// An invented stage key and an invented batch key: printable ASCII of the form of `api.md` R4.
@@ -11057,8 +11075,8 @@ fn key_account_launch_has_the_key_in_its_environment_only() {
     assert_eq!(f.settings(0), f.settings(1));
     assert_eq!(f.variable(2, "ANTHROPIC_API_KEY"), None);
     assert!(!f.auth.is_empty());
-    // A request without `limits` on the key account has the key in its environment alone too, and
-    // reads no key file's bytes into an argument.
+    // A request that only holds the scratch directory on the key account has the key in its
+    // environment alone too, and reads no key file's bytes into an argument.
     let (p, _) = f.run(&f.request("p.md")).unwrap();
     assert_eq!(
         (&p["state"], &p["auth"]),
@@ -11071,7 +11089,6 @@ fn key_account_launch_has_the_key_in_its_environment_only() {
     );
     assert!(f.launches[2].iter().all(|w| !w.contains(STAGE_KEY)));
     assert_eq!(f.settings(2), f.settings(0));
-    assert!(p.get("home").is_none());
     // A request still cannot name an `ANTHROPIC_*` or `CLAUDE_*` variable.
     for name in ["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"] {
         let mut r = f.request("z.md");
@@ -12662,7 +12679,7 @@ fn pc_r57_each_refusal_of_the_member_host_comes_before_any_effect() {
         r[k] = v;
         r
     };
-    let mut cases = vec![
+    let cases = vec![
         with(&f, "host", json!("local")),
         with(&f, "host", json!(true)),
         with(&f, "host", json!(null)),
@@ -12691,9 +12708,6 @@ fn pc_r57_each_refusal_of_the_member_host_comes_before_any_effect() {
             json!({"scratch": f.p("scratch"), "read_only": [big]}),
         ),
     ];
-    let mut no_limits = f.look("x.md");
-    no_limits.as_object_mut().unwrap().remove("limits");
-    cases.push(no_limits);
     for r in cases {
         let shown = r.to_string();
         let got = code(f.run(&r));
@@ -12723,6 +12737,11 @@ fn pc_r57_each_refusal_of_the_member_host_comes_before_any_effect() {
     ] {
         assert_eq!(code(f.run(&r)), "invalid_input@host", "{r}");
     }
+    // Without `limits` no stage runs, on the PC as here (`specs/ap/run-limits.md` R1).
+    let mut no_limits = f.look("x.md");
+    no_limits.as_object_mut().unwrap().remove("limits");
+    assert_eq!(code(f.run(&no_limits)), "limits_required@limits");
+    assert!(f.launches.is_empty() && f.ts_calls().is_empty());
 }
 
 /// A Claude stage on the PC of `role`: a look without `ont_role`.
@@ -14641,7 +14660,8 @@ fn g_r47_an_agy_implementer_and_a_fixer_are_admitted_and_a_writer_is_not() {
     // `writer` on `agy` requires `limits` with `scratch` only (R53), and runs cleanly under `bwrap`.
     let mut r = f.agy("w.md");
     r["role"] = json!("writer");
-    assert_eq!(code(f.run(&r)), "invalid_input@limits");
+    r.as_object_mut().unwrap().remove("limits");
+    assert_eq!(code(f.run(&r)), "limits_required@limits");
     assert!(!Path::new(&f.p("w.md.run.json")).exists());
     let mut rw = f.agy_limited("w-ok.md");
     rw["role"] = json!("writer");
@@ -14671,7 +14691,7 @@ fn g_r49_an_agy_stage_gets_the_toolchain_of_the_passwd_home_unless_the_request_n
     let mut f = Fake::new();
     f.agy_lines(&g_run("stage ok"));
     let home = f.p("home");
-    // Without `limits`: the toolchain and Git's file, no state of `gh`.
+    // Without `show`: the toolchain and Git's file, no state of `gh`.
     let mut r = f.agy("a.md");
     r["role"] = json!("implementer");
     f.run(&r).unwrap();
@@ -15530,7 +15550,7 @@ fn limits_r21_a_renewal_that_fails_leaves_the_launch_as_today() {
 
 // spec: specs/ap/run-limits.md#R21
 #[test]
-fn limits_r21_no_call_for_a_token_without_an_end_or_a_request_without_limits() {
+fn limits_r21_no_call_for_a_token_without_an_end() {
     let mut f = Fake::new();
     f.agy_renew = Some(agy_token("b", &agy_stamp(3_600)));
     // The default `not-a-token` of `agy_home`: no JSON.
@@ -15550,18 +15570,6 @@ fn limits_r21_no_call_for_a_token_without_an_end_or_a_request_without_limits() {
         let read: Value = serde_json::from_str(&f.seen_agy()).unwrap();
         assert_eq!(read["token"]["access_token"], "synthetic-access-a");
     }
-    // An `agy` request without `limits`, its token due: the account's link as today.
-    f.clear("g1");
-    let account = agy_token("a", &agy_stamp(60));
-    let r = f.agy("n3.md");
-    std::fs::write(f.t.join("token"), &account).unwrap();
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    assert!(v.get("limits").is_none_or(Value::is_null), "{v}");
-    assert!(f.renewals.is_empty());
-    assert!(!f.events.iter().any(|e| e == "agy-renew"));
-    assert!(f.renew_homes().is_empty());
-    assert_eq!(f.text("token"), account);
 }
 
 // spec: specs/ap/run-limits.md#R21
@@ -15685,7 +15693,7 @@ impl Fake {
         let t = self.t.display();
         let wrapper = format!(
             "#!/usr/bin/env bash\n\
-             a=$(basename \"$CLAUDE_CONFIG_DIR\")\n\
+             a=$(basename \"${{CLAUDE_CONFIG_DIR%/homes/*}}\")\n\
              if [ -f '{t}/cpu-'\"$a\" ]; then s='{t}/cgroup/agents.slice/'\"$(cat '{t}/unit')\"; mkdir -p \"$s\" && cp '{t}/cpu-'\"$a\" \"$s/cpu.stat\"; fi\n\
              exec '{t}/bin/claude-fake' \"$@\"\n"
         );
@@ -15913,7 +15921,7 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
     {
         let mut r = f.codex("nolim.md");
         r.as_object_mut().unwrap().remove("limits");
-        assert_eq!(code(f.run(&r)), "invalid_input@limits");
+        assert_eq!(code(f.run(&r)), "limits_required@limits");
         f.untouched("nolim.md");
     }
     // Bare runtime rules: bypassPermissions only, single account, no mcp_config.
@@ -16616,7 +16624,10 @@ fn agy_not_found_404_resumes_once_and_finishes_ok() {
         "Continue the task from where you stopped; your edits are in the worktree\nOriginal prompt: {}",
         f.p("prompt.md")
     );
-    assert_eq!(f.after_unit(1), f.agy_cli(&want_prompt, "5400s", Some(sid)));
+    assert_eq!(
+        cli_after_bwrap(&f.launches[1], 1),
+        f.agy_cli(&want_prompt, "5400s", Some(sid))
+    );
     assert_eq!(f.text("bin/prompt.2"), want_prompt);
     assert_eq!(
         std::fs::read(f.p("ok404.md")).unwrap(),
@@ -16897,7 +16908,10 @@ fn r73_token_expired_resumes_once_and_finishes_ok() {
         "Continue the task from where you stopped; your edits are in the worktree\nOriginal prompt: {}",
         f.p("prompt.md")
     );
-    assert_eq!(f.after_unit(1), f.agy_cli(&want_prompt, "5400s", Some(sid)));
+    assert_eq!(
+        cli_after_bwrap(&f.launches[1], 1),
+        f.agy_cli(&want_prompt, "5400s", Some(sid))
+    );
     assert_eq!(f.text("bin/prompt.2"), want_prompt);
     assert_eq!(
         std::fs::read(f.p("ok-expired.md")).unwrap(),
@@ -17417,40 +17431,18 @@ fn r47_agy_account_with_gemini_config_is_admitted_and_never_linked() {
     std::fs::create_dir_all(&tpl_cfg).unwrap();
     let tpl_mcp = tpl_cfg.join("mcp_config.json");
     std::fs::write(&tpl_mcp, r#"{"mcpServers":{"template":{}}}"#).unwrap();
-    let token = account.join(".gemini/antigravity-cli/antigravity-oauth-token");
 
-    // 1. Without `limits`: admitted, and the stage home holds only the three links and no `.gemini/config`.
-    let (v_plain, status) = f.run(&f.agy("r47-plain.md")).unwrap();
-    assert_eq!(
-        (status, v_plain["state"].as_str()),
-        (0, Some("ok")),
-        "{v_plain}"
-    );
-    let seen_plain = std::fs::read_to_string(f.t.join("bin/home.1")).unwrap();
-    let mut got_plain: Vec<&str> = seen_plain.lines().collect();
-    got_plain.sort();
-    let want_plain_str = format!(
-        ". d \n./.gemini d \n./.gemini/AGENTS.md l {a}/.gemini/AGENTS.md\n./.gemini/GEMINI.md l {a}/.gemini/GEMINI.md\n./.gemini/antigravity-cli d \n./.gemini/antigravity-cli/antigravity-oauth-token l {t}\n",
-        a = account.display(),
-        t = token.display()
-    );
-    let mut want_plain: Vec<&str> = want_plain_str.lines().collect();
-    want_plain.sort();
-    assert_eq!(got_plain, want_plain, "{seen_plain}");
-    assert!(!seen_plain.contains(".gemini/config"), "{seen_plain}");
-    assert!(!seen_plain.contains("mcp_config.json"), "{seen_plain}");
-
-    // 2. With `limits`: admitted, stage home holds only `prepare_agy_limited_home`'s `.gemini/config`
+    // With `limits`: admitted, stage home holds only `prepare_agy_limited_home`'s `.gemini/config`
     //    dir (no `mcp_config.json`, no link into `<account>/.gemini/config`), and `bwrap` binds only
     //    host skills at `<home>/.gemini/config/skills`.
-    let (v_lim, status) = f.run(&f.agy_limited("r47-lim.md")).unwrap();
+    let (v_lim, status) = f.run(&f.agy("r47-lim.md")).unwrap();
     assert_eq!(
         (status, v_lim["state"].as_str()),
         (0, Some("ok")),
         "{v_lim}"
     );
     let lim_home = f.agy_home_of(&v_lim);
-    let seen_lim = std::fs::read_to_string(f.t.join("bin/home.2")).unwrap();
+    let seen_lim = std::fs::read_to_string(f.t.join("bin/home.1")).unwrap();
     let mut got_lim: Vec<&str> = seen_lim.lines().collect();
     got_lim.sort();
     let want_lim_str = format!(
@@ -17466,7 +17458,7 @@ fn r47_agy_account_with_gemini_config_is_admitted_and_never_linked() {
         "stage home must not link into template .gemini/config: {seen_lim}"
     );
 
-    let after = f.after_unit(1);
+    let after = f.after_unit(0);
     let skills_dst = format!("{}/.gemini/config/skills", lim_home.display());
     assert!(
         after.windows(3).any(|w| {
@@ -18361,7 +18353,6 @@ fn pc_r84_an_author_is_admitted_as_a_reviewer_is_and_its_cwd_must_have_nothing_t
     std::fs::write(f.p("cwd/u.txt"), "x").unwrap();
     let mut r = f.pc_author("implementer", "y.md");
     r.as_object_mut().unwrap().remove("host");
-    r.as_object_mut().unwrap().remove("limits");
     r["continue_dirty"] = json!(true);
     let (v, _) = f.run(&r).unwrap();
     assert!(v.get("patch").is_none() && v.get("host").is_none(), "{v}");
@@ -18524,6 +18515,7 @@ fn pc_r84_pc_unavailable_for_an_author_never_falls_back_to_here() {
 /// the file `hang` exists, a session that waits; else its result.
 const FAKE_TOKENS: &str = r#"#!/usr/bin/env bash
 here=$(cd "$(dirname "$0")" && pwd)
+case $CLAUDE_CONFIG_DIR in */homes/*) CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR%/homes/*} ;; esac
 printf '%s|%s\n' "$CLAUDE_CONFIG_DIR" "$*" >> "$here/calls.log"
 cat > /dev/null
 n=$(( $(cat "$here/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$here/count"

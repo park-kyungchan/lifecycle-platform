@@ -614,7 +614,7 @@ pub(super) fn stage(
 ) -> Result<Staged, &'static str> {
     let nonce = new_session_id(s).map_err(|_| "nonce")?;
     let ctx = Ctx::own();
-    let limits = q.limits.as_ref().ok_or("limits")?;
+    let limits = &q.limits;
     let dir = ctx.temp_dir().join(format!("ap-stage.{nonce}"));
     fs::DirBuilder::new()
         .mode(0o700)
@@ -762,12 +762,9 @@ pub(super) fn fetch(s: &mut impl System, q: &Request, p: &Placed, nonce: &str) -
 /// The record's `limits` of a launch on the PC (R63): the request's, without `writable`, `bwrap` and
 /// `hidden` (this host's view, which the look does not have).
 pub(super) fn limits_member(q: &Request) -> Value {
-    let mut limits = json!({});
-    if let Some(l) = &q.limits {
-        limits["scratch"] = json!(l.scratch);
-        for (k, v) in &l.given {
-            limits[k] = v.clone();
-        }
+    let mut limits = json!({"scratch": q.limits.scratch});
+    for (k, v) in &q.limits.given {
+        limits[k] = v.clone();
     }
     limits
 }

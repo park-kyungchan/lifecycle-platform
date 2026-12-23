@@ -100,7 +100,9 @@ def check_cases(a):
     return ids
 
 def stage(a, **fields):
-    """One stage through `ap run`: the request on stdin; its record, answer and stream are read afterwards."""
+    """One stage through `ap run`: the request on stdin; its record, answer and stream are read afterwards.
+    No stage runs without `limits` (`fields["limits"]`: the scratch directory, which must not exist, and the
+    read-only paths of its view); `ap run` refuses a request that has none."""
     req = {"role": "reviewer", "account": a.account, "model": a.model, "effort": a.effort, **fields}
     if a.next_account:
         req["next_accounts"] = a.next_account
@@ -114,12 +116,15 @@ def strings(v):
         yield from strings(x)
 
 def own_result(n, own):
-    """A normalized path of the form <account>/projects/<one directory>/<session>/tool-results/<anything>, of this try's own record."""
+    """A normalized path of the form <account>/projects/<one directory>/<session>/tool-results/<anything>, or, for a
+    stage under `limits`, whose configuration directory is its home, <account>/homes/<session>/projects/<one
+    directory>/<session>/tool-results/<anything>, of this try's own record."""
     for acct in {own[0].rstrip("/"), os.path.realpath(own[0])} if own else ():
-        if n.startswith(acct + "/projects/"):
-            parts = n[len(acct) + len("/projects/"):].split("/")
-            if len(parts) >= 4 and parts[1] == own[1] and parts[2] == "tool-results":
-                return True
+        for base in (acct, acct + "/homes/" + own[1]):
+            if n.startswith(base + "/projects/"):
+                parts = n[len(base) + len("/projects/"):].split("/")
+                if len(parts) >= 4 and parts[1] == own[1] and parts[2] == "tool-results":
+                    return True
     return False
 
 def scan_stream(path, roots, own=None):
@@ -174,7 +179,9 @@ def summary(out, ids):
     return result
 
 def answer_one(a, cid, n):
-    root = tempfile.mkdtemp()
+    # Both are real paths (`ap run` refuses a path that has a link in it); the scratch directory is in a second
+    # temporary directory, beside nothing the stage reads, and does not exist when the stage is asked for.
+    root, scratch = os.path.realpath(tempfile.mkdtemp()), os.path.realpath(tempfile.mkdtemp())
     try:
         case, task, instr = os.path.join(a.cases, cid), root + "/task", root + "/instructions"
         shutil.copytree(case + "/TASK", task, symlinks=True) if os.path.isdir(case + "/TASK") else os.mkdir(task)
@@ -184,9 +191,12 @@ def answer_one(a, cid, n):
         base = "%s/%s.%d" % (a.out, cid, n)
         with open(base + ".prompt.md", "xb") as f:
             f.write(text)
-        stage(a, cwd=task, prompt=base + ".prompt.md", out=base + ".md", timeout_seconds=900)
+        # The stage's view holds its working directory only: the instructions beside it are shown read-only.
+        stage(a, cwd=task, prompt=base + ".prompt.md", out=base + ".md", timeout_seconds=900,
+              limits={"scratch": scratch + "/scratch", "read_only": [instr]})
     finally:
         shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=True)
 
 def canon_json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
@@ -680,7 +690,8 @@ def cmd_score(a):
         mapping[c] = {"p": "b" if swap else "a", **({"q": "a" if swap else "b"} if len(dirs) == 2 else {})}
     write_atomic(a.out + "/mapping.json", json.dumps(mapping, indent=1))
     shutil.copyfile(os.path.join(HERE, "score-prompt.md"), a.out + "/scorer.prompt.md")
-    root = tempfile.mkdtemp()
+    # The scorer's working directory is the root: its scratch directory is in a second temporary directory.
+    root, scratch = os.path.realpath(tempfile.mkdtemp()), os.path.realpath(tempfile.mkdtemp())
     try:
         shutil.copyfile(os.path.join(HERE, "scoring.md"), root + "/scoring.md")
         for c in sel:
@@ -689,9 +700,10 @@ def cmd_score(a):
             for letter, s in mapping[c].items():
                 shutil.copyfile(valid_answer(dirs[s], c), "%s/cases/%s/%s.md" % (root, c, letter))
         stage(a, cwd=root, prompt=a.out + "/scorer.prompt.md", out=a.out + "/scorer.md", timeout_seconds=1800,
-              expect={"first_line": "Verdict: scored"})
+              expect={"first_line": "Verdict: scored"}, limits={"scratch": scratch + "/scratch"})
     finally:
         shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=True)
     rec = load_json(a.out + "/scorer.md.run.json")
     state = str(rec.get("state")) if isinstance(rec, dict) else "refused"
     got, why = None, "stage_" + state

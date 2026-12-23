@@ -112,7 +112,7 @@ fn a_session_id_that_is_not_a_uuid_fails_the_launch() {
         std::fs::write(t.join("prompt.md"), "Review.\n").unwrap();
         let p = |rel: &str| t.join(rel).to_str().unwrap().to_owned();
         let request = json!({"role":"reviewer","account":p("account"),"model":"sonnet","effort":"high",
-            "cwd":p("cwd"),"prompt":p("prompt.md"),"out":p("out")});
+            "cwd":p("cwd"),"prompt":p("prompt.md"),"out":p("out"),"limits":{"scratch":p("scratch")}});
         let (record, status) = ap::run::execute(
             &mut Kernel {
                 uuid: uuid.to_vec(),

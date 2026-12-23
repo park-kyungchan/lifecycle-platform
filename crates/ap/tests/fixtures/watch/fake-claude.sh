@@ -5,9 +5,12 @@
 # basename>` chooses the behaviour, `calls.log` gets one line per call, `env.<n>` the environment.
 here=$(cd "$(dirname "$0")" && pwd)
 n=$(( $(cat "$here/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$here/count"
-printf '%s|%s\n' "$CLAUDE_CONFIG_DIR" "$*" >> "$here/calls.log"
 env > "$here/env.$n"
 cat > "$here/prompt.$n"
+# The configuration directory is the home of the launch, `<account>/homes/<session>`: the state
+# files and the log are the account's.
+case $CLAUDE_CONFIG_DIR in */homes/*) CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR%/homes/*} ;; esac
+printf '%s|%s\n' "$CLAUDE_CONFIG_DIR" "$*" >> "$here/calls.log"
 sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
 mode=$(cat "$here/mode-$(basename "$CLAUDE_CONFIG_DIR")" 2>/dev/null)
 init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; }

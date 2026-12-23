@@ -718,35 +718,6 @@ fn r1_r13_a_stage_with_limits_has_its_door_and_ap_door_alone() {
     assert!(!f.t.join("door.jsonl").exists());
 }
 
-// spec: specs/ap/run-limits.md#R13
-#[test]
-fn r13_a_request_without_limits_has_no_door_and_no_variable() {
-    if on_pc() {
-        return;
-    }
-    let f = Fake::new();
-    let mut r = f.request("reviewer");
-    r.as_object_mut().unwrap().remove("limits");
-    r["env"] = json!({"AP_DOOR": "/given/door"});
-    let (f, result) = f.run(r);
-    let (v, status) = result.unwrap();
-    assert_eq!(status, 0, "{v}");
-    assert_eq!(f.text("bin/door.1").trim(), "none");
-    // Only the request's own variable, as any variable of `env`.
-    assert!(
-        f.text("bin/env.1")
-            .lines()
-            .any(|l| l == "AP_DOOR=/given/door")
-    );
-    let mut names: Vec<String> = fs::read_dir(&f.t)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    assert!(!names.iter().any(|n| n.ends_with(".door")), "{names:?}");
-    assert!(!f.launches[0].contains(&BWRAP.to_owned()));
-}
-
 // spec: specs/ap/door.md#R1
 // spec: specs/ap/door.md#R8
 #[test]
