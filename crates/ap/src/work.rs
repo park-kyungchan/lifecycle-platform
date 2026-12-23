@@ -1,14 +1,13 @@
 //! `ap work`: the dispatch pass (`specs/ap/work.md`). One pass, under the lock `work.lock` of the units
 //! directory, reads the units of the store and the run units of the service manager once, and starts
 //! each unit that may start as `ap unit run <key>` in a transient unit of its own; a `ready` unit that
-//! does not start gets what it waits on as its `waits_on`. When the policy has a writer, the pass also
-//! starts the writer of each draft unit of a horizon that has no page (R23 to R25).
+//! does not start gets what it waits on as its `waits_on`.
 use crate::host::{Failure, Host, LIMIT, System, args, error, fail, id, new_session_id, require};
 use crate::run::{self as stage, KEEP};
 use crate::status;
 use crate::store::{self, Actor};
 use crate::unit::drive::{self, key_form};
-use crate::unit::{object, page_write, render, risk, routing};
+use crate::unit::{object, render, routing};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -208,9 +207,6 @@ pub(crate) struct Work {
     slots: usize,
     slice: String,
     pub(crate) prefix: String,
-    /// The writers in flight a pass may reach (R24), and the prefix of their units.
-    pages: usize,
-    page_prefix: String,
     /// Optional `credit_pool` key gated via `sql_pace` (`work@56`).
     pacing_pool: Option<String>,
 }
@@ -232,17 +228,10 @@ pub(crate) fn work(policy: &Value) -> Result<Option<Work>, Failure> {
     let w = w
         .as_object()
         .ok_or_else(|| invalid("work", "is not an object"))?;
-    if let Some(k) = w.keys().find(|k| {
-        ![
-            "slots",
-            "slice",
-            "prefix",
-            "pages",
-            "page_prefix",
-            "pacing_pool",
-        ]
-        .contains(&k.as_str())
-    }) {
+    if let Some(k) = w
+        .keys()
+        .find(|k| !["slots", "slice", "prefix", "pacing_pool"].contains(&k.as_str()))
+    {
         return Err(invalid(
             "work",
             &format!("holds the member {k}, which is not read"),
@@ -273,25 +262,6 @@ pub(crate) fn work(policy: &Value) -> Result<Option<Work>, Failure> {
         "is not a slice name of a-z0-9 and .slice",
     )?;
     let prefix = text("prefix", prefix_ok, "ap-unit", form)?;
-    let pages = match w.get("pages") {
-        None => 2,
-        Some(v) => v
-            .as_u64()
-            .filter(|n| *n <= 8)
-            .ok_or_else(|| invalid("work.pages", "is not an integer from 0 to 8"))?
-            as usize,
-    };
-    let page_prefix = text("page_prefix", prefix_ok, "ap-page", form)?;
-    // The writers' units and the runs' units are told apart by their names (R3).
-    let meets = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('-'));
-    let clash =
-        page_prefix == prefix || meets(&page_prefix, &prefix) || meets(&prefix, &page_prefix);
-    if policy.get("writer").is_some() && clash {
-        return Err(invalid(
-            "work.page_prefix",
-            "is the prefix, or one of the two begins with the other and -",
-        ));
-    }
     let pacing_pool = match w.get("pacing_pool") {
         None => None,
         Some(v) => {
@@ -316,8 +286,6 @@ pub(crate) fn work(policy: &Value) -> Result<Option<Work>, Failure> {
         slots,
         slice,
         prefix,
-        pages,
-        page_prefix,
         pacing_pool,
     }))
 }
@@ -582,14 +550,11 @@ pub fn quota_load(s: &mut impl System, slice: &str) -> Result<Load, Failure> {
     })
 }
 
-/// With `--store` the policy names the scratch units directory, slice and prefix, and with a writer
-/// the prefix of the writers' units and the pages directory (R3).
+/// With `--store` the policy names the scratch units directory, slice and prefix (R3).
 pub(crate) fn scratch(policy: &Value, store: Option<&str>) -> Result<(), Failure> {
     let named = |k: &str| policy["work"].get(k).is_some();
     let scratch = policy["units"].get("directory").is_some() && named("slice") && named("prefix");
-    let pages = policy.get("writer").is_none()
-        || (named("page_prefix") && policy["writer"].get("directory").is_some());
-    if store.is_some() && !(scratch && pages) {
+    if store.is_some() && !scratch {
         return Err(error("invalid_input", "policy"));
     }
     Ok(())
@@ -611,17 +576,10 @@ pub fn execute(s: &mut impl System, store: Option<&str>) -> Result<Value, Box<Re
     let Some(w) = work(&policy).map_err(before)? else {
         return Ok(json!({"skipped": "no work"}));
     };
-    // A writer of a wrong form refuses the pass before the lock, whatever `pages` (R24).
-    let writer = page_write::writer(&policy).map_err(before)?;
     scratch(&policy, store).map_err(before)?;
     // A routing map of a wrong form refuses the pass before the lock (R27).
     let routing = routing::routing(&policy).map_err(before)?;
     let (directory, _) = drive::units(&policy).map_err(before)?;
-    let guarded = drive::approval(&policy)
-        .ok()
-        .flatten()
-        .map(|a| a.guarded)
-        .unwrap_or_default();
     let cpu = quota_config(s).map_err(before)?;
     if !s.units() {
         return Ok(json!({"skipped": "no service manager"}));
@@ -630,10 +588,6 @@ pub fn execute(s: &mut impl System, store: Option<&str>) -> Result<Value, Box<Re
         return Ok(json!({"skipped": "pass_running"}));
     };
     let drawn = new_session_id(s).map_err(before)?.replace('-', "");
-    // Only with a writer and `pages` above 0 does the pass reach the writers (R24).
-    let pages = writer
-        .filter(|_| w.pages > 0)
-        .map(|wr| PathBuf::from(wr.directory));
     let mut pass = Pass {
         store: store.map(str::to_owned),
         root,
@@ -644,8 +598,6 @@ pub fn execute(s: &mut impl System, store: Option<&str>) -> Result<Value, Box<Re
         count: 0,
         started: vec![],
         load: None,
-        pages,
-        guarded,
         delivery: None,
         routing,
         bars: None,
@@ -935,10 +887,6 @@ struct Pass {
     started: Vec<String>,
     /// The one reading of the load: the busy share, the CPUs, `outside` and the slice's own use (R13).
     load: Option<(i64, i64, i64, i64)>,
-    /// The pages directory, in a pass that reaches the writers (R24).
-    pages: Option<PathBuf>,
-    /// The policy's `units.approval.guarded` patterns for risk-tier classification (R24).
-    guarded: Vec<String>,
     /// The delivery's files, read once by the first candidate with `depends_delivered` (R26).
     delivery: Option<status::DeliveryFiles>,
     /// The policy's routing map, and the live bars read once by the first candidate it tests (R27).
@@ -1035,8 +983,6 @@ impl Pass {
     }
 
     fn run(&mut self, s: &mut impl System) -> Result<Value, Failure> {
-        // R30: the compiled waves advance first, so a draft readied here may start in this pass.
-        let waves = self.advance(s)?;
         let all = vec![json!({"in": ["state", READ]})];
         let found = store::at(store::search(s, self.store(), "unit", all), "units")?;
         let raw_live = live_units(s, &self.work.prefix)?;
@@ -1115,11 +1061,10 @@ impl Pass {
             match read_retry(&self.root, &key).filter(|r| r.revision == revision) {
                 Some(r) if r.retried => {
                     cut.push(key.clone());
-                    self.emit_unit_stalled(s, &key, "running", &revision, "cut");
                 }
                 Some(r) if now_secs.saturating_sub(r.first_seen) >= RETRY_DELAY_SECS => {
                     let _ = write_retry(&self.root, &key, &revision, r.first_seen, true);
-                    let argv = self.command(s, &key, false);
+                    let argv = self.command(s, &key);
                     let called = s.call("systemd-run", &argv, &Value::Null, 60_000);
                     if called.is_ok_and(|res| res.success) {
                         self.started.push(key);
@@ -1163,18 +1108,14 @@ impl Pass {
                 continue;
             }
             if started_at(&self.root, &u.key, &revision) {
-                let state_str = f["state"].as_str().unwrap_or_default();
                 let refusal =
                     read_last_refusal(&self.root, &u.key).filter(|r| r.revision == revision);
-                let retryable_code = refusal
-                    .as_ref()
-                    .filter(|r| merge && RETRYABLE_MERGE_REFUSALS.contains(&r.code.as_str()))
-                    .map(|r| r.code.as_str());
-                if let Some(code) = retryable_code {
+                let retryable = refusal
+                    .is_some_and(|r| merge && RETRYABLE_MERGE_REFUSALS.contains(&r.code.as_str()));
+                if retryable {
                     match read_retry(&self.root, &u.key).filter(|r| r.revision == revision) {
                         Some(r) if r.retried => {
                             not_restarted.push(u.key.clone());
-                            self.emit_unit_stalled(s, &u.key, state_str, &revision, code);
                         }
                         Some(r) if now_secs.saturating_sub(r.first_seen) >= RETRY_DELAY_SECS => {
                             match self.constraints(s, &u.key, &f, &units, flying)? {
@@ -1191,7 +1132,7 @@ impl Pass {
                                         r.first_seen,
                                         true,
                                     );
-                                    let argv = self.command(s, &u.key, false);
+                                    let argv = self.command(s, &u.key);
                                     let called = s.call("systemd-run", &argv, &Value::Null, 60_000);
                                     if called.is_ok_and(|res| res.success) {
                                         self.started.push(u.key.clone());
@@ -1219,12 +1160,7 @@ impl Pass {
                         }
                     }
                 } else {
-                    let cause = refusal
-                        .as_ref()
-                        .map(|r| r.code.as_str())
-                        .unwrap_or("not_restarted");
                     not_restarted.push(u.key.clone());
-                    self.emit_unit_stalled(s, &u.key, state_str, &revision, cause);
                 }
                 continue;
             }
@@ -1260,138 +1196,8 @@ impl Pass {
         if !stopped_units.is_empty() {
             answer["stopped_units"] = json!(stopped_units);
         }
-        if let Some(pages) = self.pages.clone() {
-            answer["pages"] = self.writers(s, &pages)?;
-        }
         answer["runs"] = self.orphans(s)?;
-        answer["waves"] = waves;
         Ok(answer)
-    }
-
-    /// The wave-advance step (R30): each wave not `done` with a `plan_digest` (the store's search of the waves
-    /// `planned` or `running`, by key), whose plan file `<units directory>/waves/<wave>.json` is read and its
-    /// SHA-256 compared with the stored `plan_digest`. A wave with a lease ahead readies nothing (`held`); a plan
-    /// file missing, of another digest or unreadable readies nothing and records one stall. Else each draft of the
-    /// wave the plan names, in the plan's order, whose `depends_on` are all `merged` or `done`, whose
-    /// `depends_delivered` are delivered on this host and whose `acceptance` is not empty, is readied by `ap unit
-    /// ready` (the store's `ready_unit`) claiming `dispatch`; a refusal is kept and the pass goes on. The answer's
-    /// member `waves`.
-    fn advance(&mut self, s: &mut impl System) -> Result<Value, Failure> {
-        let all = vec![json!({"in": ["state", ["planned", "running"]]})];
-        let mut seen = store::Seen::default();
-        let found = store::search_seen(s, self.store(), "wave", all, &mut seen);
-        let mut waves = store::at(found, "waves")?;
-        waves.sort_by(|a, b| a.0.cmp(&b.0));
-        let now = seen.now.unwrap_or_else(|| wall_epoch(s.wall()));
-        let (mut readied, mut held, mut stalled, mut refused) = (vec![], vec![], vec![], vec![]);
-        for (wave, w) in &waves {
-            let Some(digest) = w["plan_digest"].as_str().filter(|d| !d.is_empty()) else {
-                continue;
-            };
-            if w["state"] == "done" {
-                continue;
-            }
-            // A wave with a lease ahead is its Lead's (`specs/ap/unit.md` R67): the dispatcher readies none.
-            let until = w["lead_lease_until"].as_str().and_then(crate::watch::epoch);
-            let holder = w["lead_session"].as_str().is_some_and(|h| !h.is_empty());
-            if holder && until.is_some_and(|t| t > now) {
-                held.push(wave.clone());
-                continue;
-            }
-            let plan = match plan_of(&self.root, wave, digest) {
-                Ok(plan) => plan,
-                Err(cause) => {
-                    self.emit_wave_stalled(s, wave, digest, cause);
-                    stalled.push(json!({"wave": wave, "cause": cause}));
-                    continue;
-                }
-            };
-            for key in plan {
-                let u = store::at(store::get(s, self.store(), "unit", &key), "unit")?;
-                let Some(u) = u.filter(|u| u["state"] == "draft" && of_wave(u, wave, w)) else {
-                    continue;
-                };
-                if !u["acceptance"].as_array().is_some_and(|a| !a.is_empty()) {
-                    continue;
-                }
-                let store = self.store.clone();
-                if !crate::wave::deps_satisfied(s, store.as_deref(), &u, &mut self.delivery)? {
-                    continue;
-                }
-                // `ready_unit` claiming `dispatch`, the one action of the grant (`specs/ap/roles.md` R2).
-                let call = object::Call {
-                    op: "ready",
-                    store,
-                    key: None,
-                    role: None,
-                    digest: false,
-                    claim: "dispatch",
-                };
-                let req = json!({"request_id": self.rid(), "agent": "ap-work",
-                    "session": self.session, "unit": key});
-                match object::execute(s, &call, &req) {
-                    Ok(_) => readied.push(key),
-                    Err(e) => refused.push(json!({"wave": wave, "unit": key, "code": e.code})),
-                }
-            }
-        }
-        Ok(json!({"readied": readied, "held": held, "stalled": stalled, "refused": refused}))
-    }
-
-    /// Emit one `wave_stalled` event into `ap orchestrate` (R30), once per wave, cause and digest; as
-    /// `emit_unit_stalled`, a failed emit neither ends nor fails the pass.
-    fn emit_wave_stalled(&self, s: &impl System, wave: &str, digest: &str, cause: &str) {
-        let dir = match variable(s, "AP_ORCHESTRATE_DIR") {
-            Some(d) => d,
-            None if self.store.is_none() => crate::orchestrate::DEFAULT_STATE_DIR.to_owned(),
-            None => return,
-        };
-        let orch = crate::orchestrate::Orchestrator::new(dir);
-        let short = &digest[..digest.len().min(16)];
-        let req = crate::orchestrate::EmitRequest {
-            id: Some(format!("wave_stalled:{wave}:{cause}:{short}")),
-            event_kind: "wave_stalled".to_owned(),
-            session: None,
-            signal_kind: None,
-            payload: json!({
-                "wave": wave,
-                "cause": cause,
-                "plan_digest": digest,
-                "text": format!("wave {wave} readies nothing: {cause}"),
-            }),
-        };
-        let _ = orch.emit_event(&req, s.wall());
-    }
-
-    /// Emit one `unit_stalled` event into `ap orchestrate`; errors are ignored so emit failures
-    /// never abort or fail a pass.
-    fn emit_unit_stalled(
-        &self,
-        s: &impl System,
-        key: &str,
-        state: &str,
-        revision: &str,
-        cause: &str,
-    ) {
-        let dir = match variable(s, "AP_ORCHESTRATE_DIR") {
-            Some(d) => d,
-            None if self.store.is_none() => crate::orchestrate::DEFAULT_STATE_DIR.to_owned(),
-            None => return,
-        };
-        let orch = crate::orchestrate::Orchestrator::new(dir);
-        let req = crate::orchestrate::EmitRequest {
-            id: Some(format!("unit_stalled:{key}:{revision}")),
-            event_kind: "unit_stalled".to_owned(),
-            session: None,
-            signal_kind: None,
-            payload: json!({
-                "unit": key,
-                "state": state,
-                "revision": revision,
-                "cause": cause,
-            }),
-        };
-        let _ = orch.emit_event(&req, s.wall());
     }
 
     /// The orphan runs (R28): the `running` runs of the store, oldest first, each given to the close
@@ -1431,133 +1237,6 @@ impl Pass {
         Ok(json!({"closed": closed, "kept": kept, "left": runs.len() - tried}))
     }
 
-    /// The writers (R24): every draft unit of a horizon whose page is `none`, or `written` with a
-    /// file `started`, and with a write set, by `added_at`, then key, started up to `pages` in
-    /// flight, once per revision; the answer's member `pages` (R25).
-    fn writers(&mut self, s: &mut impl System, pages: &Path) -> Result<Value, Failure> {
-        let all = vec![json!({"in": ["state", ["draft"]]})];
-        let drafts = store::at(store::search(s, self.store(), "unit", all), "units")?;
-        // Only a draft that can be a candidate is read further (R24): a draft left out could never
-        // have page `none`, or `written` with a file `started`, with lane `objective`, a key of R6's
-        // form and a write set. The path is built only after the key's form is checked.
-        let drafts: Vec<store::Found> = drafts
-            .into_iter()
-            .filter(|(key, f)| {
-                f["lane"] == "objective"
-                    && key_form(key)
-                    && f["write_set"].as_array().is_some_and(|w| !w.is_empty())
-                    && (!f["acceptance"].as_array().is_some_and(|a| !a.is_empty())
-                        || marked(pages, key))
-                    && risk::classify(f, &self.guarded) == risk::RiskTier::High
-            })
-            .collect();
-        let mut reads = Reads::default();
-        let mut intents: Vec<String> = vec![];
-        for (key, f) in &drafts {
-            let intent = f["intent"]["native_key"].as_str();
-            if let Some(i) = intent.filter(|_| f["lane"] == "objective" && key_form(key))
-                && !intents.iter().any(|k| k == i)
-            {
-                intents.push(i.to_owned());
-            }
-        }
-        let mut candidates: Vec<(String, String)> = vec![];
-        for intent in &intents {
-            for h in horizon_of(s, self.store(), intent, &drafts, &mut reads)? {
-                let f = drafts.iter().find(|(k, _)| *k == h.key).map(|(_, f)| f);
-                let written =
-                    f.is_some_and(|f| f["write_set"].as_array().is_some_and(|w| !w.is_empty()));
-                let objective = f.is_some_and(|f| f["lane"] == "objective");
-                // An accepted page is never a candidate; a written one only with a file `started`.
-                if key_form(&h.key)
-                    && written
-                    && objective
-                    && (h.page == "none" || (h.page == "written" && marked(pages, &h.key)))
-                {
-                    candidates.push((h.added_at, h.key));
-                }
-            }
-        }
-        candidates.sort();
-        candidates.dedup();
-        let live = live_units(s, &self.work.page_prefix)?;
-        let named = |k: &str| candidates.iter().any(|(_, c)| c == k);
-        let others: Vec<String> = live
-            .iter()
-            .filter(|(_, k)| !k.as_deref().is_some_and(named))
-            .map(|(n, _)| n.clone())
-            .collect();
-        let mut in_flight: Vec<String> = vec![];
-        for (_, key) in &candidates {
-            let running = live.iter().any(|(_, k)| k.as_deref() == Some(key.as_str()));
-            if running || lock_held(pages, key) {
-                in_flight.push(key.clone());
-            }
-        }
-        let flying = in_flight.len() + others.len();
-        let (mut started, mut not_restarted, mut waiting) = (vec![], vec![], vec![]);
-        for (_, key) in &candidates {
-            if in_flight.contains(key) {
-                continue;
-            }
-            let home = pages.join(key);
-            // The file `started`: absent, or its text; an entry not read so is not restarted.
-            let Ok(held) = started_text(&home) else {
-                not_restarted.push(key.clone());
-                continue;
-            };
-            // An empty file costs no store read; else the unit's revision now, by one `ont get`.
-            if held.as_deref() == Some("") {
-                not_restarted.push(key.clone());
-                continue;
-            }
-            let read = store::at(store::head(s, self.store(), "unit", key), "unit")?;
-            let Some((revision, _)) = read.filter(|(_, u)| u["state"] == "draft") else {
-                continue;
-            };
-            if held.as_deref() == Some(revision.as_str()) {
-                not_restarted.push(key.clone());
-                continue;
-            }
-            let n = flying + started.len();
-            if n >= self.work.pages {
-                waiting.push(
-                    json!({"unit": key, "waits_on": format!("pages {n}/{}", self.work.pages)}),
-                );
-                continue;
-            }
-            // `<pages>/<key>` made when absent, then the unit's revision written first, by a write
-            // and a rename.
-            let mut dirs = std::fs::DirBuilder::new();
-            dirs.recursive(true).mode(0o700);
-            let made =
-                dirs.create(&home).is_ok() && home.symlink_metadata().is_ok_and(|m| m.is_dir());
-            if !made {
-                return Err(fail("io_error", "started", json!(key)));
-            }
-            replace_started(&home, &revision)
-                .map_err(|_| fail("io_error", "started", json!(key)))?;
-            let path = home.join("started");
-            let argv = self.command(s, key, true);
-            let called = s.call("systemd-run", &argv, &Value::Null, 60_000);
-            if called.is_ok_and(|r| r.success) {
-                started.push(key.clone());
-            } else {
-                // No start: the file as it was before the pass.
-                let _ = match &held {
-                    None => std::fs::remove_file(&path),
-                    Some(text) => replace_started(&home, text),
-                };
-                waiting.push(json!({"unit": key, "waits_on": "start failed"}));
-            }
-        }
-        in_flight.extend(others);
-        Ok(
-            json!({"started": started, "not_restarted": not_restarted, "waiting": waiting,
-            "in_flight": in_flight}),
-        )
-    }
-
     /// The first constraint that fails, as its `waits_on`; None when the unit may start. A `ready` unit
     /// meets R10 to R13; a merge candidate meets R10 only (R22): once the validate of `merge_unit`
     /// passes it starts, with no count against `slots` and no reading of the load.
@@ -1571,10 +1250,6 @@ impl Pass {
         flying: usize,
     ) -> Result<Option<String>, Failure> {
         let is_ready = f["state"] == "ready";
-        // R29: nothing of a blocked wave starts or merges.
-        if wave_state(s, self.store(), f)?.as_deref() == Some("blocked") {
-            return Ok(Some("wave_blocked".into()));
-        }
         let Some(repository) = f["repository"].as_str().filter(|r| !r.is_empty()) else {
             return Ok(Some("no repository".into()));
         };
@@ -1793,7 +1468,7 @@ impl Pass {
             .open(&path)
             .and_then(|mut file| file.write_all(revision.as_bytes()));
         written.map_err(|_| fail("io_error", "started", json!(key)))?;
-        let argv = self.command(s, key, false);
+        let argv = self.command(s, key);
         let called = s.call("systemd-run", &argv, &Value::Null, 60_000);
         if called.is_ok_and(|r| r.success) {
             self.started.push(key.to_owned());
@@ -1808,14 +1483,9 @@ impl Pass {
             End::Waits(why)
         })
     }
-    /// The arguments of `systemd-run` for the unit `key` (R14): its run, or with `writer` its page's
-    /// writer (R24).
-    fn command(&self, s: &impl System, key: &str, writer: bool) -> Vec<String> {
-        let prefix = match writer {
-            true => &self.work.page_prefix,
-            false => &self.work.prefix,
-        };
-        let unit = format!("{prefix}-{key}");
+    /// The arguments of `systemd-run` for the unit `key` (R14).
+    fn command(&self, s: &impl System, key: &str) -> Vec<String> {
+        let unit = format!("{}-{key}", self.work.prefix);
         let mut argv: Vec<String> = [
             "--unit",
             &unit,
@@ -1841,7 +1511,7 @@ impl Pass {
             "--".into(),
             this_ap(),
             "unit".into(),
-            if writer { "write" } else { "run" }.into(),
+            "run".into(),
             key.to_owned(),
         ]);
         if let Some(store) = self.store() {
@@ -1907,93 +1577,6 @@ fn delivered(s: &mut impl System, files: &status::DeliveryFiles, d: &Value) -> b
     let words = ["merge-base", "--is-ancestor", commit, tip];
     crate::review::git(s, &clone, &words).is_ok()
 }
-/// The longest plan file of a wave the pass reads (R30), the bound of `ap wave plan`.
-const PLAN_MAX: u64 = LIMIT;
-/// A wave key the plan file may be named by (R30): 1 to 64 bytes of `A-Za-z0-9._-`, not beginning with `.`.
-pub(crate) fn wave_file_key(k: &str) -> bool {
-    (1..=64).contains(&k.len())
-        && !k.starts_with('.')
-        && k.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-}
-/// The plan file of the wave `wave` under the units directory `root` (R30).
-pub(crate) fn plan_path(root: &Path, wave: &str) -> PathBuf {
-    root.join("waves").join(format!("{wave}.json"))
-}
-/// The unit keys of the plan file of `wave`, in the plan's order, once its SHA-256 is `digest` (R30); else the
-/// cause of the stall: `plan_missing` (no regular file, a link, a key of another form), `plan_digest_mismatch`
-/// or `plan_invalid` (not read, over 1 MiB, or no JSON object with a list `units` of objects with a text `unit`).
-fn plan_of(root: &Path, wave: &str, digest: &str) -> Result<Vec<String>, &'static str> {
-    if !wave_file_key(wave) {
-        return Err("plan_missing");
-    }
-    let path = plan_path(root, wave);
-    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Err("plan_missing");
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    options
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
-    let file = options.open(&path).map_err(|_| "plan_missing")?;
-    let mut bytes = vec![];
-    file.take(PLAN_MAX + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "plan_invalid")?;
-    if bytes.len() as u64 > PLAN_MAX {
-        return Err("plan_invalid");
-    }
-    if crate::host::digest(&bytes) != digest {
-        return Err("plan_digest_mismatch");
-    }
-    let doc: Value = serde_json::from_slice(&bytes).map_err(|_| "plan_invalid")?;
-    let units = doc["units"].as_array().ok_or("plan_invalid")?;
-    units
-        .iter()
-        .map(|b| b["unit"].as_str().map(str::to_owned).ok_or("plan_invalid"))
-        .collect()
-}
-/// Whether the unit `u` belongs to the wave `wave`, read as `w` (R30): its `wave_ref` names it, or it has none
-/// and its integer `wave` and its intent are the wave's.
-fn of_wave(u: &Value, wave: &str, w: &Value) -> bool {
-    match u["wave_ref"]["native_key"].as_str() {
-        Some(k) => k == wave,
-        None => {
-            u["wave"].as_u64().is_some()
-                && u["wave"] == w["number"]
-                && u["intent"]["native_key"].is_string()
-                && u["intent"]["native_key"] == w["intent"]["native_key"]
-        }
-    }
-}
-/// The state of the wave of the unit `u` (R29): the wave its `wave_ref` names, else the wave of its intent
-/// (view `waves_of_intent`) with its integer `wave`; a unit with neither reads nothing. None when it has no wave
-/// object.
-pub(crate) fn wave_state(
-    s: &mut impl System,
-    store: Option<&str>,
-    u: &Value,
-) -> Result<Option<String>, Failure> {
-    let state = |w: Option<Value>| w.and_then(|w| w["state"].as_str().map(str::to_owned));
-    if let Some(key) = u["wave_ref"]["native_key"].as_str() {
-        return Ok(state(store::at(store::get(s, store, "wave", key), "wave")?));
-    }
-    let (Some(number), Some(intent)) = (u["wave"].as_u64(), u["intent"]["native_key"].as_str())
-    else {
-        return Ok(None);
-    };
-    let args = json!({ "intent": intent });
-    let rows = store::at(store::view_rows(s, store, "waves_of_intent", args), "wave")?;
-    for row in rows {
-        let key = row.get("Key").and_then(Value::as_str).unwrap_or_default();
-        let n = row.get("Number").and_then(Value::as_str);
-        if key.is_empty() || n.and_then(|n| n.parse::<u64>().ok()) != Some(number) {
-            continue;
-        }
-        return Ok(state(store::at(store::get(s, store, "wave", key), "wave")?));
-    }
-    Ok(None)
-}
 fn merge_only(f: &Value) -> bool {
     f["class"] == "plain" || (!f["head"].is_null() && f["approved_head"] == f["head"])
 }
@@ -2005,60 +1588,6 @@ fn this_ap() -> String {
     path.strip_suffix(" (deleted)").unwrap_or(&path).to_owned()
 }
 
-/// Whether `<pages>/<key>/started` has an entry, tested without following a link (R24). `key` has
-/// R6's form.
-fn marked(pages: &Path, key: &str) -> bool {
-    pages.join(key).join("started").symlink_metadata().is_ok()
-}
-/// The most bytes of a writer's file `started` that the pass reads (R24).
-const STARTED_MAX: u64 = 1024;
-/// The text of `<home>/started` as the pass reads it (R24): `None` when `<home>` or its file is
-/// absent; an error when `<home>` is no directory or a link, or the file cannot be read (a link, not
-/// a regular file, over 1,024 bytes, not UTF-8).
-fn started_text(home: &Path) -> Result<Option<String>, ()> {
-    match home.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Ok(m) if m.is_dir() => {}
-        _ => return Err(()),
-    }
-    let path = home.join("started");
-    match path.symlink_metadata() {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Ok(m) if m.is_file() => {}
-        _ => return Err(()),
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-    options.custom_flags(flags.bits() as i32);
-    let file = options.open(&path).map_err(|_| ())?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(());
-    }
-    let mut bytes = vec![];
-    file.take(STARTED_MAX + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ())?;
-    if bytes.len() as u64 > STARTED_MAX {
-        return Err(());
-    }
-    String::from_utf8(bytes).map(Some).map_err(|_| ())
-}
-/// `<home>/started` replaced with `text` (R24): a leftover `started.new` removed (no link followed),
-/// `started.new` made new (mode 0600, never through a link) with the text's bytes, and renamed over
-/// `started`.
-fn replace_started(home: &Path, text: &str) -> std::io::Result<()> {
-    let new = home.join("started.new");
-    match std::fs::remove_file(&new) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
-    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-    options.open(&new)?.write_all(text.as_bytes())?;
-    std::fs::rename(&new, home.join("started"))
-}
 /// One unit of a horizon (R23).
 pub struct Horizon {
     pub key: String,
@@ -2066,9 +1595,9 @@ pub struct Horizon {
     pub page: &'static str,
     added_at: String,
 }
-/// The reads of one pass of the writers or of one call of `horizon` (R24): each dependency read at
-/// most once, and each unit's reviews at most once. Made at the start of that one call and dropped at
-/// its end; a failed read is not kept.
+/// The reads of one call of `horizon` (R23): each dependency read at most once, and each unit's
+/// reviews at most once. Made at the start of that one call and dropped at its end; a failed read
+/// is not kept.
 #[derive(Default)]
 pub struct Reads {
     /// The answer of `ont get` of a unit read as a dependency, by key, `None` included.

@@ -12,7 +12,7 @@ Loopback SSH SOCKS proxy over Tailscale so the PC browser exits via this host's 
 1. Requested by user in this task. Keep the Tailscale boundary and SSH host-key checking: never `StrictHostKeyChecking=no`, password prompts, non-loopback binds, or any key not already used for this peer.
 2. Check exit via `curl -s https://ipinfo.io/json` (`country`, `org` only); tell the user the country, warn about data-centre `org` fraud checks and mismatched card countries, and promise nothing.
 3. Find PC browser peer via `tailscale status` (Windows vs WSL are separate loopbacks).
-4. Find SSH user from user words, `STATE.md`, or repo `<user>@<peer>`, tested via `ssh -o BatchMode=yes -o ConnectTimeout=8 <user>@<peer> whoami`; never guess or try passwords; if no candidate works, ask once.
+4. Take the SSH user from `hosts` in `/etc/agent-platform/policy.json` or from the user's words, tested via `ssh -o BatchMode=yes -o ConnectTimeout=8 <user>@<peer> whoami`; never guess or try passwords; if no candidate works, ask once.
 
 ## Directions & run
 

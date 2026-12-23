@@ -22,7 +22,7 @@ import json, os, sys, time
 argv = sys.argv[1:]
 prog = os.path.basename(sys.argv[0])
 def note(stdin="", **extra):
-    keys = ("AP_POLICY_FILE", "AP_ORCHESTRATE_DIR", "ONT_ROLE")
+    keys = ("AP_POLICY_FILE", "ONT_ROLE")
     rec = {"prog": prog, "argv": argv, "stdin": stdin, "cwd": os.getcwd(),
            "env": {k: os.environ[k] for k in keys if k in os.environ}}
     rec.update(extra)
@@ -180,7 +180,6 @@ class Bed(unittest.TestCase):
             "AP_REHEARSE_SOCKET": str(t / "socket"),
             "AP_PG_CONTAINER": "ap-pg-test",
             "TMPDIR": str(self.scratch),
-            "AP_ORCHESTRATE_DIR": str(t / "orchestrator"),
             "AP_POLICY_FILE": str(t / "host-policy.json"),
             "ONT_ROLE": "lead",
         }
@@ -285,7 +284,7 @@ class Rehearsal(Bed):
         self.assertEqual(sync[sync.index("--runs") + 1], "3")
 
         # The timed commands: each on both scratch stores, runs times, from a scratch directory, never with the
-        # caller's store, orchestrator or role variables.
+        # caller's store or role variables.
         ap = self.calls("ap")
         self.assertEqual(len(ap), 2 * 2 * 3)
         markers = [c["marker"] for c in ap if c["marker"]]
@@ -295,14 +294,14 @@ class Rehearsal(Bed):
                                       "domains": [{"name": "work", "pg_schema": "work"}]})
         for c in ap:
             self.assertTrue(c["cwd"].startswith(str(self.scratch)))
-            self.assertNotIn("AP_ORCHESTRATE_DIR", c["env"])
             self.assertNotIn("ONT_ROLE", c["env"])
             store = c["argv"][c["argv"].index("--store") + 1]
             self.assertTrue(store.startswith(str(self.scratch)))
             policy = c["policy"]
             self.assertTrue(c["env"]["AP_POLICY_FILE"].startswith(str(self.scratch)))
             self.assertNotIn("repositories", policy)
-            self.assertEqual(policy["work"]["pages"], 0)
+            self.assertNotIn("pages", policy["work"])
+            self.assertNotIn("page_prefix", policy["work"])
             self.assertEqual(policy["quota"]["floor"], 6400)
             self.assertTrue(policy["units"]["directory"].startswith(str(self.scratch)))
             self.assertTrue(c["units_exists"])

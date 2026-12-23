@@ -3593,8 +3593,9 @@ struct Launch<'a> {
     pc: Option<&'a pc::Placed>,
     /// For a launch here of a request with `host`: the reason it is not on the PC (R63).
     reason: Option<&'static str>,
-    /// An `agy` automatic resume's existing stage home and prompt argument (`specs/ap/run.md` R70).
-    agy_resume: Option<(&'a str, &'a str)>,
+    /// An `agy` automatic resume's existing stage home, prompt argument, and prior launch's
+    /// per-bucket token counts (`specs/ap/run.md` R70, R71, R73).
+    agy_resume: Option<(&'a str, &'a str, [u64; 4])>,
     /// Whether the store took the reading of R58's probe (R76); none when no probe was parsed or
     /// the request has no `unit` or `intent`.
     reading: Option<bool>,
@@ -3750,7 +3751,7 @@ fn attempt(
     // An `agy` or `codex` stage's home: the record's on a resume, else a new one named by the fresh id.
     // A launch on the PC has no home here: its PC-side home is the PC's own (R59, R79).
     let agy_existing_home = agy_resume
-        .map(|(h, _)| h)
+        .map(|(h, _, _)| h)
         .or(q.home.as_deref())
         .filter(|_| pc.is_none());
     let home = match q.runtime {
@@ -4005,7 +4006,7 @@ fn attempt(
             }
         }
         Runtime::Agy => {
-            argv.extend(agy_args(q, resume, agy_resume.map(|(_, p)| p)));
+            argv.extend(agy_args(q, resume, agy_resume.map(|(_, p, _)| p)));
             // The stage's home is the CLI's `HOME`, in place of the caller's.
             env.retain(|(k, _)| k != "HOME");
             env.push((
@@ -4119,7 +4120,14 @@ fn attempt(
     // A reviewer's or a writer's stage ends at its first result; an implementer's or a fixer's only
     // at the CLI's exit or the bound, because a result is not final while a shell it started lives.
     // An `agy` launch that resumes its conversation in the same call (R70) reads the conversation's
-    // usage, which holds the launch before it.
+    // cumulative usage, which includes both earlier records (`q.spent`) and the first launch's
+    // tokens (`prev`), so `seen.spent` subtracts both before `add_usage` sums the launches.
+    let agy_spent = match (q.spent, agy_resume) {
+        (Some(base), Some((_, _, prev))) => {
+            Some(std::array::from_fn(|i| base[i].saturating_add(prev[i])))
+        }
+        (spent, _) => spent,
+    };
     let agy_before = q.spent.map_or(0, |t| t.iter().sum::<u64>())
         + if agy_resume.is_some() {
             tally.last.get()
@@ -4129,7 +4137,7 @@ fn attempt(
     let mut seen = Seen {
         first_only: first_result(&q.role),
         runtime: q.runtime,
-        spent: q.spent,
+        spent: agy_spent,
         ceiling: q.token_ceiling,
         before: tally.call.get(),
         agy_before,
@@ -4770,7 +4778,8 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 (pc::Place::Here(reason), read, counted) => (None, Some(reason), read, counted),
             },
         };
-        if q.target.is_some() {
+        let author_pc_only = q.host && pc::author(&q.role);
+        if q.target.is_some() && !(author_pc_only && placed.is_none()) {
             let first = placed.as_ref().map_or(&accounts[0], |p| &p.account);
             let host = if placed.is_some() { "pc" } else { "local" };
             object.begin(s, &q, first, host);
@@ -4778,7 +4787,8 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // What a launch here needs (R4, R13, R17): made once, after the claim and before the first
         // launch here, which for a request placed on the PC is the way back's (R62).
         let hooks = host_hooks(s, &q);
-        let mut here = placed.is_none().then(|| make_here(s, &q, hooks.as_deref()));
+        let mut here =
+            (!author_pc_only && placed.is_none()).then(|| make_here(s, &q, hooks.as_deref()));
         // The deadline of the call: its first launch plus `timeout_seconds`; every later launch
         // gets what remains of it, and none is made under the floor (R20, R62).
         let mut deadline = Deadline::new(&q);
@@ -4859,13 +4869,41 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 }
                 clean &= persist(&q.out, &last);
             }
-            // What the launch on the PC wrote stays readable beside the record, kept before the
-            // launch here empties the stream and the error file (R83).
-            if lost {
+            // Authors on the PC never fall back to this host (R84); other roles keep evidence
+            // before the local launch overwrites the stream and error file (R83).
+            if lost && author_pc_only {
+                last["host_reason"] = json!("pc_lost");
+                if last["state"] == "ok" {
+                    last["state"] = json!("failed");
+                    last["unmet"] = last["patch_reason"].clone();
+                }
+                clean &= persist(&q.out, &last);
+            } else if lost {
                 keep_pc_evidence(&q.out, &files, &mut last);
             }
         }
-        if placed.is_none() || lost {
+        if author_pc_only && placed.is_none() {
+            let now = stamp(SystemTime::now());
+            last = json!({
+                "role": q.role, "runtime": q.runtime.word(), "model": q.model, "effort": q.effort,
+                "account": accounts[0], "session": null, "cwd": q.cwd, "unit": null,
+                "prompt": {"path": q.prompt, "sha256": q.prompt_sha256}, "answer": null,
+                "start": now, "end": now, "state": "failed", "turns": null,
+                "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
+                "permission_denials": [], "results": 0, "expect_met": null,
+                "expect_file_before": q.expect_before, "unmet": reason, "resumes": null,
+                "limit": null, "compact_window": q.compact_window, "compact_percent": q.compact_percent,
+                "policy": policy_member(&q), "run_object": object.member(),
+                "host": "pc", "host_reason": reason,
+                "host_reading": match host_reading {
+                    None => Value::Null, Some(true) => json!("recorded"), Some(false) => json!("not_recorded"),
+                },
+                "host_bound": host_bound.map_or(Value::Null, |(st, b)| json!({"stages": st, "bound": b})),
+                "patch": null, "patch_reason": null, "limits": pc::limits_member(&q),
+                "attempts": [], "cpu_seconds": null,
+            });
+            clean &= persist(&q.out, &last);
+        } else if placed.is_none() || (lost && !author_pc_only) {
             // A launch here: the first of the call, or the one launch that follows a launch on
             // the PC that did not end `ok` (R62), with a new session and the request's prompt.
             let here = here.get_or_insert_with(|| make_here(s, &q, hooks.as_deref()));
@@ -4941,6 +4979,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 if let Some(prev) = earlier.last_mut() {
                     prev["resumed_after"] = json!(target.reason);
                 }
+                let prev_tokens = TOKENS.map(|k| last["tokens"][k].as_u64().unwrap_or(0));
                 let launch = Launch {
                     earlier: &earlier,
                     lead: None,
@@ -4953,7 +4992,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     bound: target.left,
                     pc: None,
                     reason,
-                    agy_resume: Some((&target.home, &target.prompt)),
+                    agy_resume: Some((&target.home, &target.prompt, prev_tokens)),
                     reading: host_reading,
                     host_bound,
                 };

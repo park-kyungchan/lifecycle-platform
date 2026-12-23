@@ -17,6 +17,7 @@ All of them load `/root/.agents/AGENTS.md` and the skills in `/root/.agents/skil
 - Start an interactive Antigravity session with `ag-a`. For one headless run use the skills `agy-print` and `claude-print`, or `ap-adhoc-run`.
 - Resume a session by its exact id, never "the last one", which may belong to somebody else. A record of another session is evidence to read, not a session to continue.
 - Read the quota of every account with `ap status --quota --text` and with nothing else: all callers share its one reading.
+- The SSH targets of the PC and the cloud, user included, stand in `hosts` of `/etc/agent-platform/policy.json`. A name without its user logs in as root and is refused.
 - Signing in and any option that switches off permission prompts or a sandbox need the authority of the task.
 - Keep the time limit of a waiting command below the limit of the CLI that runs it. A process that is alive is not progress: look at its last output and its processor time.
 - In a CLI where you run commands from JavaScript, pass JSON through a file, await every call inside the script, and wait with one blocking command.
@@ -26,7 +27,7 @@ All of them load `/root/.agents/AGENTS.md` and the skills in `/root/.agents/skil
 
 A worktree separates files. It does not separate databases, ports, accounts, global configuration or shared build directories, so name one owner for each of those. When two pieces of work need the same file, agree on one integrator.
 
-What a hand-off holds is in `DELEGATION.md`.
+What an order to a worker holds is in `/root/.agents/skills/lead/references/forms.md`.
 
 When you take work, check the directory, the branch, the head and `git status` first. Keep and report changes that somebody else made. If you need a file outside your part, stop and say so.
 

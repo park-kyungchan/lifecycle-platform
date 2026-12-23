@@ -16,7 +16,7 @@ Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it route
 
 ## The command `ap`
 
-Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver`, `request`, `intent`, `status`, `explain`, `work`, `policy`, `watch`, `check`, `fn`, `hook`, `measure`, `orchestrate`, `evolve`, `merge`, `wave`, `program`, `lead`. Documented in `crates/ap/README.md` and `specs/ap/`; `ap explain --here deliver R83` prints one rule, `ap explain <code>` a refusal. Keeps no registry of what Git, GitHub, Herdr, or the filesystem already list; grows only for a named domain use.
+Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver`, `request`, `intent`, `status`, `explain`, `work`, `policy`, `watch`, `check`, `fn`, `hook`, `measure`, `evolve`, `merge`. Documented in `crates/ap/README.md` and `specs/ap/`; `ap explain --here deliver R83` prints one rule, `ap explain <code>` a refusal. Keeps no registry of what Git, GitHub, Herdr, or the filesystem already list; grows only for a named domain use.
 
 ## Contracts you can break
 
@@ -34,7 +34,6 @@ Update `map.json` in the same PR when adding, removing, renaming, or shortening 
 ## Rules & pull requests
 
 - Work only in a task Git worktree on a branch from `origin/main`, never in a main checkout.
-- No model name, date, version, token count, effort, session/pane id, or git SHA in `content/AGENTS.md` or any `SKILL.md` frontmatter.
 - No credentials and no student/private data anywhere; fixtures are synthetic.
 - One PR per unit (plan + proof); never force-push (repairs are new commits).
 - Required check: `rust`; required status: `lead-review` (`REVIEW.md`). `ap deliver` installs `ap`, `content/`, `engine/`, `host/etc/`, and `deploy/` after merge (`merged` != `installed`).

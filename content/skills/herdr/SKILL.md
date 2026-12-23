@@ -7,7 +7,7 @@ description: "Control of Herdr panes, tabs and agents from a session that runs i
 
 First check that you run inside Herdr: `test "${HERDR_ENV:-}" = 1`. If not, say so, control nothing and go on with other work. If yes, read `herdr --skill`: it is printed by the installed version and holds the commands, the ids, the waits and the general safety rules.
 
-Use it for a worker that writes files, takes many steps or may need a correction on the way; a single question goes to a one-off run (`DELEGATION.md` has the choice). Give the worker its brief as a file, let it leave its result in a second file, and correct it with `herdr agent prompt <pane> "<text>"` instead of starting again. This host adds these rules:
+Use it for a worker that may need a correction on the way or that the user wants to watch; [forms.md](../lead/references/forms.md) names the other ways. Give the worker its brief as a file, let it leave its result in a second file, and correct it with `herdr agent prompt <pane> "<text>"` instead of starting again. This host adds these rules:
 
 - Touch only panes, tabs and sessions that you made, unless the user asks for another one. Reading a pane gives no right to type into it, and a session that is teaching is never typed into or closed. Find your target by the id from a JSON answer, not by its title or position.
 - Give every worker its own tab in its own worktree, not a pane beside yours: `herdr tab create --cwd <worktree> --label <name> --no-focus`.

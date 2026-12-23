@@ -16312,7 +16312,8 @@ fn agy_not_found_404_resumes_once_and_finishes_ok() {
         g_result(
             "SUCCESS",
             json!("finished after resume\n"),
-            g_usage(17303, 162, 104, 21646),
+            // `agy` reports cumulative conversation usage across both launches.
+            g_usage(222219 + 17303, 32011 + 162, 104, 4337193 + 21646),
             json!(2),
         ),
     ];
@@ -16411,7 +16412,8 @@ fn agy_not_found_404_twice_ends_failed_with_one_resume_only() {
         "ERROR",
         json!("NOT_FOUND (code 404): Requested entity was not found."),
     );
-    fail2["result"]["usage"] = g_usage(500, 100, 0, 1500);
+    // `agy` reports cumulative conversation usage across both launches.
+    fail2["result"]["usage"] = g_usage(1000 + 500, 200 + 100, 0, 3000 + 1500);
     fail2["result"]["num_turns"] = json!(1);
     write_agy_attempt(
         &f,
@@ -16591,7 +16593,8 @@ fn r73_token_expired_resumes_once_and_finishes_ok() {
         g_result(
             "SUCCESS",
             json!("finished after token_expired resume\n"),
-            g_usage(15000, 300, 100, 40000),
+            // `agy` reports cumulative conversation usage across both launches.
+            g_usage(120000 + 15000, 15000 + 300, 100, 900000 + 40000),
             json!(2),
         ),
     ];
@@ -16744,7 +16747,8 @@ fn r73_token_expired_second_failure_does_not_resume_again() {
         "ERROR",
         json!("oauth2: token expired and refresh token is not set"),
     );
-    fail2["result"]["usage"] = g_usage(500, 100, 0, 1500);
+    // `agy` reports cumulative conversation usage across both launches.
+    fail2["result"]["usage"] = g_usage(1000 + 500, 200 + 100, 0, 3000 + 1500);
     fail2["result"]["num_turns"] = json!(1);
     write_agy_attempt(
         &f,
@@ -16839,7 +16843,8 @@ fn r73_not_found_resume_followed_by_token_expired_does_not_resume_again() {
         "ERROR",
         json!("oauth2: token expired and refresh token is not set"),
     );
-    fail2["result"]["usage"] = g_usage(800, 150, 0, 2000);
+    // `agy` reports cumulative conversation usage across both launches.
+    fail2["result"]["usage"] = g_usage(2000 + 800, 400 + 150, 0, 5000 + 2000);
     fail2["result"]["num_turns"] = json!(1);
     write_agy_attempt(
         &f,
@@ -16878,6 +16883,169 @@ fn r73_not_found_resume_followed_by_token_expired_does_not_resume_again() {
     assert_eq!(v["tokens"]["output"], json!(550));
     assert_eq!(v["tokens"]["cache_read"], json!(7000));
     assert_eq!(v["turns"], json!(2));
+}
+
+// spec: specs/ap/run.md#R52
+// spec: specs/ap/run.md#R71
+// spec: specs/ap/run.md#R73
+#[test]
+fn r73_agy_resume_records_delta_tokens_without_doubling() {
+    // 1. Fresh run auto-resumed after token_expired: cumulative conversation usage must not double-count launch 1.
+    let mut f = Fake::new();
+    let mut fail1 = g_failure(
+        "ERROR",
+        json!("oauth2: token expired and refresh token is not set"),
+    );
+    fail1["result"]["usage"] = g_usage(5_000_000, 900_000, 0, 70_000_000);
+    fail1["result"]["num_turns"] = json!(4);
+    let ok2 = g_result(
+        "SUCCESS",
+        json!("done\n"),
+        g_usage(5_200_000, 970_000, 0, 72_100_000),
+        json!(2),
+    );
+    write_agy_attempt(
+        &f,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE"), fail1],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE"), ok2],
+        None,
+        false,
+        0,
+    );
+    let (v1, status) = f.run(&f.agy("delta-fresh.md")).unwrap();
+    assert_eq!((status, v1["state"].as_str()), (0, Some("ok")), "{v1}");
+    assert_eq!(
+        v1["tokens"],
+        json!({"input": 5_200_000, "output": 970_000, "cache_read": 72_100_000, "cache_creation": 0}),
+        "must record conversation total once, not double launch 1: {v1}"
+    );
+    assert_eq!(v1["turns"], json!(6));
+
+    // 2. Explicit --resume followed by token_expired auto-resume records only this call's delta over prior record.
+    let mut f2 = Fake::new();
+    f2.agy_lines(&[
+        g_init(),
+        g_result(
+            "SUCCESS",
+            json!("base\n"),
+            g_usage(1_000, 200, 0, 10_000),
+            json!(1),
+        ),
+    ]);
+    let (base, st0) = f2.run(&f2.agy("chain-1.md")).unwrap();
+    assert_eq!(st0, 0, "{base}");
+    let mut f_res = g_failure(
+        "ERROR",
+        json!("oauth2: token expired and refresh token is not set"),
+    );
+    // Cumulative after launch 1 of call 2: base (1000, 200, 10000) + launch 1 (2000, 300, 20000).
+    f_res["result"]["usage"] = g_usage(3_000, 500, 0, 30_000);
+    f_res["result"]["num_turns"] = json!(1);
+    // Cumulative after launch 2 of call 2: + launch 2 (500, 100, 5000).
+    let ok_res = g_result(
+        "SUCCESS",
+        json!("resumed\n"),
+        g_usage(3_500, 600, 0, 35_000),
+        json!(1),
+    );
+    write_agy_attempt(
+        &f2,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE"), f_res],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f2,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE"), ok_res],
+        None,
+        false,
+        0,
+    );
+    std::fs::write(f2.t.join("bin/count-g1"), "0").unwrap();
+    let (v2, st2) = f2
+        .run(&f2.resume(f2.agy("x"), "chain-2.md", "chain-1.md"))
+        .unwrap();
+    assert_eq!((st2, v2["state"].as_str()), (0, Some("ok")), "{v2}");
+    assert_eq!(
+        v2["tokens"],
+        json!({"input": 2_500, "output": 400, "cache_read": 25_000, "cache_creation": 0}),
+        "must record only call 2's delta over chain-1: {v2}"
+    );
+
+    // 3. Launch 1 fails without a result event (null tokens), launch 2 succeeds with cumulative usage.
+    let mut f3 = Fake::new();
+    let ok_after_null = g_result(
+        "SUCCESS",
+        json!("recovered\n"),
+        g_usage(4_000, 500, 0, 20_000),
+        json!(2),
+    );
+    write_agy_attempt(
+        &f3,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE")],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f3,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE"), ok_after_null],
+        None,
+        false,
+        0,
+    );
+    let (v3, st3) = f3.run(&f3.agy("null-first.md")).unwrap();
+    assert_eq!((st3, v3["state"].as_str()), (0, Some("ok")), "{v3}");
+    assert_eq!(
+        v3["tokens"],
+        json!({"input": 4_000, "output": 500, "cache_read": 20_000, "cache_creation": 0}),
+        "{v3}"
+    );
+
+    // 4. Launch 1 emits usage, launch 2 fails without a result event: launch 1's tokens are preserved.
+    let mut f4 = Fake::new();
+    let mut fail_first = g_failure(
+        "ERROR",
+        json!("oauth2: token expired and refresh token is not set"),
+    );
+    fail_first["result"]["usage"] = g_usage(6_000, 700, 0, 30_000);
+    fail_first["result"]["num_turns"] = json!(1);
+    write_agy_attempt(
+        &f4,
+        1,
+        &[g_init(), g_step(1, "tool", "DONE"), fail_first],
+        Some(AGY_TOKEN_EXPIRED_STDERR),
+        false,
+        1,
+    );
+    write_agy_attempt(
+        &f4,
+        2,
+        &[g_init(), g_step(2, "tool", "DONE")],
+        None,
+        false,
+        1,
+    );
+    let (v4, st4) = f4.run(&f4.agy("null-second.md")).unwrap();
+    assert_eq!((st4, v4["state"].as_str()), (3, Some("failed")), "{v4}");
+    assert_eq!(
+        v4["tokens"],
+        json!({"input": 6_000, "output": 700, "cache_read": 30_000, "cache_creation": 0}),
+        "{v4}"
+    );
 }
 
 // spec: specs/ap/run.md#R72
@@ -17209,7 +17377,9 @@ impl Bounded {
             req["expect"] = json!({"first_line": "Verdict: *"});
         }
         let (v, status) = f.run(&req).unwrap();
-        assert_eq!(status, 0, "{role} {v}");
+        // R84: an author the placement refuses fails; it never runs on this host.
+        let refused_author = matches!(role, "implementer" | "fixer") && !v["host_reason"].is_null();
+        assert_eq!(status, if refused_author { 3 } else { 0 }, "{role} {v}");
         (f, v)
     }
     fn look(&self, held: usize) -> (Fake, Value) {
@@ -17333,7 +17503,7 @@ fn pc_r77_bound_charges_memory_by_role() {
         assert_eq!(
             (&v["host"], &v["host_reason"], &v["host_bound"]),
             (
-                &json!("local"),
+                &json!("pc"),
                 &json!("pc_memory_low"),
                 &json!({"stages": 4, "bound": 4})
             ),
@@ -17341,7 +17511,7 @@ fn pc_r77_bound_charges_memory_by_role() {
         );
         assert!(f.ts_launches().is_empty(), "{role}");
     }
-    // 2,500 MB free lies between 1,000 MB and 3,072 MB: a reviewer runs (bound 2), an author stays here.
+    // 2,500 MB free lies between 1,000 MB and 3,072 MB: a reviewer runs (bound 2), an author is refused.
     let tight = Bounded {
         cpus: 4,
         load: "0.10",
@@ -17365,7 +17535,7 @@ fn pc_r77_bound_charges_memory_by_role() {
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
         (
-            &json!("local"),
+            &json!("pc"),
             &json!("pc_memory_low"),
             &json!({"stages": 0, "bound": 0})
         ),
@@ -17425,7 +17595,9 @@ fn pc_r77_bound_weighs_in_flight_roles_and_unknown_locks() {
             req["expect"] = json!({"first_line": "Verdict: *"});
         }
         let (v, status) = f.run(&req).unwrap();
-        assert_eq!(status, 0, "{role} {v}");
+        // R84: an author the placement refuses fails; it never runs on this host.
+        let refused_author = matches!(role, "implementer" | "fixer") && !v["host_reason"].is_null();
+        assert_eq!(status, if refused_author { 3 } else { 0 }, "{role} {v}");
         (f, v)
     };
 
@@ -17521,7 +17693,7 @@ fn pc_r77_bound_weighs_in_flight_roles_and_unknown_locks() {
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
         (
-            &json!("local"),
+            &json!("pc"),
             &json!("pc_memory_low"),
             &json!({"stages": 12, "bound": 12})
         ),
@@ -17962,20 +18134,22 @@ fn pc_r84_an_author_of_agy_or_codex_is_admitted_on_the_pc() {
 }
 
 /// An author whose patch did not come back: the worktree as `want` says (the state before the run
-/// unless given), the record's reasons, and one launch here after the one on the PC.
-fn author_way_back(f: &mut Fake, reason: &str, want: Option<(String, String, String)>) -> Value {
+/// unless given), the record's reasons, and zero local launches on this host (no VPS fallback).
+fn author_no_fallback(f: &mut Fake, reason: &str, want: Option<(String, String, String)>) -> Value {
     let before = f.cwd_state();
     let (v, code) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
-    assert_eq!(code, 0, "{reason} {v}");
+    assert_eq!(code, 3, "{reason} {v}");
     assert_eq!(
         (
+            &v["state"],
             &v["host"],
             &v["host_reason"],
             &v["patch_reason"],
             &v["patch"]
         ),
         (
-            &json!("local"),
+            &json!("failed"),
+            &json!("pc"),
             &json!("pc_lost"),
             &json!(reason),
             &Value::Null
@@ -17984,40 +18158,39 @@ fn author_way_back(f: &mut Fake, reason: &str, want: Option<(String, String, Str
     );
     assert_eq!(f.cwd_state(), want.unwrap_or(before), "{reason}");
     assert_eq!(f.ts_launches().len(), 1, "{reason}");
-    assert_eq!(f.here_launches(), 1, "{reason}");
+    assert_eq!(f.here_launches(), 0, "{reason}");
     let attempts = v["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(attempts.len(), 1, "{v}");
     assert_eq!(
         (&attempts[0]["host"], &attempts[0]["patch_reason"]),
         (&json!("pc"), &json!(reason))
     );
-    assert_eq!(attempts[1]["host"], "local");
     v
 }
 
 // spec: specs/ap/run.md#R84
 #[test]
-fn pc_r84_a_launch_on_the_pc_that_ends_other_than_ok_leaves_cwd_and_runs_here() {
+fn pc_r84_a_launch_on_the_pc_that_ends_other_than_ok_leaves_cwd_and_does_not_run_here() {
     let mut f = Fake::new();
     f.pc();
     f.pc_mode("nores");
-    author_way_back(&mut f, "launch", None);
+    author_no_fallback(&mut f, "launch", None);
     assert!(f.ts_call("ap-stage-patch").len() <= 1);
 }
 
 // spec: specs/ap/run.md#R84
 #[test]
-fn pc_r84_a_patch_over_8_mib_leaves_cwd_and_runs_here() {
+fn pc_r84_a_patch_over_8_mib_leaves_cwd_and_does_not_run_here() {
     let mut f = Fake::new();
     f.pc();
     f.pc_mode("author-big");
-    author_way_back(&mut f, "pc_patch_too_large", None);
+    author_no_fallback(&mut f, "pc_patch_too_large", None);
     assert!(!f.t.join("cwd/c.bin").exists());
 }
 
 // spec: specs/ap/run.md#R84
 #[test]
-fn pc_r84_a_patch_that_does_not_apply_or_cannot_be_fetched_leaves_cwd_and_runs_here() {
+fn pc_r84_a_patch_that_does_not_apply_or_cannot_be_fetched_leaves_cwd_and_does_not_run_here() {
     // A patch whose context is not in cwd: `git apply --check` refuses it whole.
     let mut f = Fake::new();
     f.pc();
@@ -18028,29 +18201,67 @@ fn pc_r84_a_patch_that_does_not_apply_or_cannot_be_fetched_leaves_cwd_and_runs_h
          diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+n\n",
     )
     .unwrap();
-    author_way_back(&mut f, "pc_patch_refused", None);
+    author_no_fallback(&mut f, "pc_patch_refused", None);
     assert!(!f.t.join("cwd/n.txt").exists());
     // A fetch that fails.
     let mut f = Fake::new();
     f.pc();
     f.pc_mode("author");
     f.ts_flag("patch-fail");
-    author_way_back(&mut f, "pc_patch_refused", None);
+    author_no_fallback(&mut f, "pc_patch_refused", None);
 }
 
 // spec: specs/ap/run.md#R84
 #[test]
-fn pc_r84_a_cwd_that_moved_during_the_launch_refuses_the_patch_and_runs_here() {
+fn pc_r84_a_cwd_that_moved_during_the_launch_refuses_the_patch_and_does_not_run_here() {
     let mut f = Fake::new();
     f.pc();
     f.pc_mode("author-moved");
     let (head, index, _) = f.cwd_state();
-    author_way_back(
+    author_no_fallback(
         &mut f,
         "pc_patch_refused",
         Some((head, index, "?? moved.txt".to_owned())),
     );
     assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"one\n");
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_pc_unavailable_for_an_author_never_falls_back_to_here() {
+    for (role, reason, hold) in [
+        ("implementer", "pc_unreachable", false),
+        ("fixer", "pc_held", true),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        if hold {
+            f.hold_on("h-pc", "active", object_id("host", "pc"));
+        } else {
+            f.ts_flag("noping");
+        }
+        let (v, code) = f.run(&f.pc_author(role, "x.md")).unwrap();
+        assert_eq!(code, 3, "{role} {reason} {v}");
+        assert_eq!(
+            (
+                &v["state"],
+                &v["unmet"],
+                &v["host"],
+                &v["host_reason"],
+                &v["attempts"]
+            ),
+            (
+                &json!("failed"),
+                &json!(reason),
+                &json!("pc"),
+                &json!(reason),
+                &json!([])
+            ),
+            "{role} {reason} {v}"
+        );
+        assert_eq!(f.here_launches(), 0, "{role} {reason}");
+        assert!(f.ts_launches().is_empty(), "{role} {reason}");
+    }
 }
 
 // ---- The token ceiling of a stage (specs/ap/run.md R86) ---------------------------------------

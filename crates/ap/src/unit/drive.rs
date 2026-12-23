@@ -2801,11 +2801,12 @@ impl Run {
             if role == "fixer" {
                 self.done.fixer_answer = Some(out.clone());
             }
-            // A stage that asked but did not run on the PC (R58 kept it here, R62 ran it here, its
-            // worktree read-only, `specs/ap/run.md` R57) is not published: the round runs once more
-            // without `host`, as an author here does today; both records stay (R59). One that moved
-            // the branch's head here did an author's work as today and is not run again.
-            if asks && rec["host"] != "pc" {
+            // A stage that asked for the PC and did not complete there (`ap run` never falls back
+            // to this host for an author, `specs/ap/run.md` R84: `host_reason` names the placement
+            // reason or `pc_lost`, or `host` is not `pc`) is not published: the round runs once
+            // more without `host`, as an author here does today; both records stay (R59). One that
+            // moved the branch's head here did an author's work as today and is not run again.
+            if asks && (rec["host"] != "pc" || !rec["host_reason"].is_null()) {
                 let now = self.git(s, &self.wt, &["rev-parse", "HEAD"])?;
                 if before.as_deref() == Some(now.as_str()) {
                     asks = false;

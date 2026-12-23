@@ -1,8 +1,7 @@
 //! The function `cost` (`specs/ap/measure.md` R9, R10): what a window of UTC days cost, from the runs' `days`, the
-//! merged units of `ap status --indicators` and the API credit's runs. It reads the store only.
+//! merged units' `merge_unit` log and the API credit's runs. It reads the store only.
 use super::sessions::day_start;
 use crate::host::{Failure, System, error};
-use crate::status::{self, Call};
 use crate::store;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,6 +11,9 @@ const STAGES: [&str; 4] = ["implementer", "fixer", "verifier", "reviewer"];
 const LEAD: [&str; 2] = ["lead", "writer"];
 /// The tokens of a run that are its context: what each call reads.
 const CONTEXT: [&str; 3] = ["input_tokens", "cache_read_tokens", "cache_write_tokens"];
+const RUN_SELECT: &str = "role intent unit session runtime account days started_at ended_at \
+    duration_seconds measured_at status settled_usd_micros reserved_usd_micros \
+    input_tokens output_tokens cache_read_tokens cache_write_tokens";
 pub(super) const DAY: u64 = 86_400;
 
 struct Window {
@@ -21,35 +23,56 @@ struct Window {
     intent: Option<String>,
 }
 
-/// The window of the parameters `o`: `since` and `until`, UTC days of the calendar, `since` not after `until`, at most
-/// 92 days (R9). `flow` and `share` read their window as `cost` does.
+/// The window of the parameters `o`: `since` and `until`, UTC days or RFC 3339 timestamps, `since`
+/// not after `until`, at most 92 days (R9). `flow` and `share` read their window as `cost` does.
 pub(super) fn window(o: &serde_json::Map<String, Value>) -> Result<(String, String), Failure> {
     bounded(o, false)
 }
 
 /// `window`, or with `exclusive` the window of `cost`, whose `until` is the day after its last.
+/// When `exclusive` is true and `until` is a non-midnight RFC 3339 timestamp strictly after
+/// `since`, `until` advances to the next UTC day so that partial UTC day counts in the window.
 fn bounded(
     o: &serde_json::Map<String, Value>,
     exclusive: bool,
 ) -> Result<(String, String), Failure> {
     let invalid = |f: &str| error("invalid_input", f);
-    let day = |name: &str| -> Result<(String, u64), Failure> {
-        let d = o
-            .get(name)
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid(name))?;
-        let t = (d.len() == 10)
-            .then(|| day_start(d))
-            .flatten()
-            .ok_or_else(|| invalid(name))?;
-        Ok((d.to_owned(), t))
+    let parse = |name: &str| -> Result<u64, Failure> {
+        let d = o.get(name).and_then(Value::as_str);
+        let t = d.and_then(|d| {
+            if d.len() == 10 {
+                day_start(d)
+            } else {
+                crate::run::parse_rfc3339(d)
+            }
+        });
+        t.ok_or_else(|| invalid(name))
     };
-    let (since, from) = day("since")?;
-    let (until, to) = day("until")?;
-    if to < from || (to - from) / DAY + u64::from(!exclusive) > 92 {
+    let (from_sec, to_sec) = (parse("since")?, parse("until")?);
+    if to_sec < from_sec {
         return Err(invalid("until"));
     }
-    Ok((since, until))
+    let (from, to_base) = (from_sec - from_sec % DAY, to_sec - to_sec % DAY);
+    let to = if exclusive && to_sec > from_sec && !to_sec.is_multiple_of(DAY) {
+        to_base.checked_add(DAY).ok_or_else(|| invalid("until"))?
+    } else {
+        to_base
+    };
+    if (to - from) / DAY + u64::from(!exclusive) > 92 {
+        return Err(invalid("until"));
+    }
+    let day = |t| crate::watch::utc(t)[..10].to_owned();
+    Ok((day(from), day(to)))
+}
+
+/// A store filter admitting every `run` whose `ended_at` or `started_at` is on or after the day
+/// before `since` (or whose `ended_at` is absent), keeping runs that span midnight, flush a `days`
+/// entry one day after `ended_at`, or carry earlier transcript days on a later `start_run`.
+pub(super) fn run_window_filter(since: &str) -> Value {
+    let floor = day_start(since)
+        .map(|t| crate::watch::utc(t.saturating_sub(DAY))[..10].to_owned())
+        .unwrap_or_else(|| since.to_owned());
+    json!({"any": [{"ge": ["ended_at", floor]}, {"ge": ["started_at", floor]}, {"unresolved": "ended_at"}]})
 }
 
 fn parameters(p: &Value) -> Result<Window, Failure> {
@@ -123,14 +146,14 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         }
         None => None,
     };
-    let (runs, _) = store::search_every(s, st, "run", store::BULK_PAGE)?;
-    let needs_units = w.intent.is_some() || w.by == "intent";
-    let units: BTreeMap<String, Value> = match needs_units {
-        true => store::search_every(s, st, "unit", store::BULK_PAGE)?
-            .0
-            .into_iter()
-            .collect(),
-        false => BTreeMap::new(),
+    let sel: Vec<&str> = RUN_SELECT.split_whitespace().collect();
+    let f = Some(run_window_filter(&w.since));
+    let (runs, _) = store::search_every_filtered(s, st, "run", f, Some(&sel))?;
+    let units: BTreeMap<String, Value> = if w.intent.is_some() || w.by == "intent" {
+        let u = store::search_every_filtered(s, st, "unit", None, Some(&["state", "intent"]))?.0;
+        u.into_iter().collect()
+    } else {
+        BTreeMap::new()
     };
     let intent_of = |f: &Value| -> Option<String> {
         key_of(&f["intent"]).or_else(|| {
@@ -220,31 +243,47 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         }
     }
     listed.extend(last);
-    let indicators = status::execute(s, st, &Call::Indicators(w.intent.clone()))?;
-    let merged = indicators["units"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|r| {
-            r["merged_at"]
-                .as_str()
-                .and_then(|m| m.get(..10))
-                .is_some_and(in_window)
+    let merged = if w.since == w.until {
+        0
+    } else {
+        let ts = |d: &str| format!("{d}T00:00:00Z");
+        let log = store::logged_window(s, st, "merge_unit", "work", &ts(&w.since), &ts(&w.until))?;
+        let ok_unit = |u: &String| match w.intent.as_deref() {
+            Some(i) => units.get(u).is_some_and(|f| {
+                f["state"] == "merged" && key_of(&f["intent"]).as_deref() == Some(i)
+            }),
+            None => true,
+        };
+        if log.withheld > 0 {
+            0
+        } else {
+            let mut seen = BTreeSet::new();
+            for r in &log.rows {
+                let d = r["submitted_at"].as_str().and_then(|t| t.get(..10));
+                if let Some(u) = key_of(&r["parameters"]["unit"])
+                    .filter(|u| d.is_some_and(in_window) && ok_unit(u))
+                {
+                    seen.insert(u);
+                }
+            }
+            seen.len()
+        }
+    };
+    // A landed pull request is a merge object with outcome `landed`, with or without a unit.
+    let mf = json!({"all": [{"eq": ["outcome", "landed"]}, {"ge": ["closed_at", w.since]}, {"lt": ["closed_at", w.until]}]});
+    let msel = ["outcome", "closed_at", "intent", "unit"];
+    let merges = store::search_every_filtered(s, st, "merge", Some(mf), Some(&msel))?.0;
+    let landed = merges
+        .iter()
+        .filter(|(_, m)| {
+            m["outcome"] == "landed"
+                && m["closed_at"]
+                    .as_str()
+                    .and_then(|t| t.get(..10))
+                    .is_some_and(in_window)
+                && (w.intent.is_none() || intent_of(m) == w.intent)
         })
         .count();
-    // A landed pull request is a merge object with outcome `landed`, with or without a unit.
-    let landed = (store::search_every(s, st, "merge", store::BULK_PAGE)?
-        .0
-        .iter())
-    .filter(|(_, m)| {
-        m["outcome"] == "landed"
-            && m["closed_at"]
-                .as_str()
-                .and_then(|t| t.get(..10))
-                .is_some_and(in_window)
-            && (w.intent.is_none() || intent_of(m) == w.intent)
-    })
-    .count();
     let from = day_start(&w.since).unwrap_or(0);
     let to = day_start(&w.until).unwrap_or(0);
     let batch: Vec<Value> = runs

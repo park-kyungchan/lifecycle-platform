@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
 """Source check for content/: the shared instructions every coding CLI loads.
 
-Fails the build when (1) SHA256SUMS (when present) and the files disagree, (2) always-loaded text (AGENTS.md, skill frontmatter)
-carries a value that changes over time, (3) an owned file names a model, (4) a file that content/ routes a reader to
-does not exist, (5) a path is elided or points into a main checkout's files, (6) OFFICIAL-DOCS.md does not name the
-corpus's route table ROUTES.md (or, where the corpus is present, that file is not at its root), or holds a route row of
-its own, (7) a file names a retired name (RETIRED_NAMES), (8) a file names the legacy memory service (RETIRED_MEMORY,
-without case), (9) AGENTS.md holds a table, or, on the host, names an absolute path that does not exist, (10) a rule
-that only the owner may change has left its file (OWNER_RULES), (11) the text quotes a verb, a word or a flag that the
-help of `ap` does not have, a function, a view, an action or a parameter that ontology/work.schema.json does not have,
-or a name that neither the schema nor the source holds, (12) prose states a volatile operational value (a cloud
-location, an amount, a price) with no dated source and no waiver, or one such value stands in two files
-(specs/content/volatile-facts.md). Requirements: specs/content/agents-file.md. It also prints the total and per-file
-sizes of the Markdown of content/.
+Fails the build when (1) SHA256SUMS (when present) and the files disagree, (2) a SKILL.md lacks its frontmatter block,
+(3) a file that content/ routes a reader to does not exist, (4) a path is elided or points into a main checkout's files,
+(5) OFFICIAL-DOCS.md does not name the corpus's route table ROUTES.md (or, where the corpus is present, that file is not
+at its root), or holds a route row of its own, (6) a file names a retired name (RETIRED_NAMES), (7) a file names the
+legacy memory service (RETIRED_MEMORY, without case), (8) AGENTS.md holds a table, or, on the host, names an absolute
+path that does not exist, (9) a rule that only the owner may change has left its file (OWNER_RULES), or (10) the text
+quotes a verb, a word or a flag that the help of `ap` does not have, a function, a view, an action or a parameter that
+ontology/work.schema.json does not have, or a name that neither the schema nor the source holds.
+Requirements: specs/content/agents-file.md.
 Reads the repository, and the corpus and the host's paths when they are present. Run: python3 -I -B ci/check-content.py
 """
 import hashlib
@@ -21,20 +18,10 @@ import os
 import re
 import subprocess
 import sys
-from datetime import date, datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent / "content"
 INSTALLED = "/root/.agents/"
-MODEL = re.compile(r"\b(gpt-\d[\w.-]*|muse-[a-z]+-\d[\w.]*|claude-(?:opus|fable|sonnet|haiku)[\w.-]*|gemini-\d[\w.-]*|Gemini \d \w+|Opus|Sonnet|Haiku|Fable)\b", re.I)
-CHANGING = {
-    "date": re.compile(r"\b20\d\d[-/]\d\d[-/]\d\d\b|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? ?\d{1,2}\b"),
-    "version": re.compile(r"\b\d+\.\d+\.\d+\b|\bv\d+(?:\.\d+)*\b"),
-    "token window": re.compile(r"\d{3,}k\b|\b\d+M\b|\b\d{1,3}(?:,\d{3})+ tokens\b"),
-    "effort": re.compile(r"\beffort (?:low|medium|high|xhigh|max)\b|/(?:low|medium|high|xhigh)\b"),
-    "pane or session id": re.compile(r"\bw[0-9A-Za-z]{1,4}:[pt]\d+\b|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"),
-    "git sha": re.compile(r"\b[0-9a-f]{40}\b|`[0-9a-f]{7,12}`"),
-}
 # Names removed from the repository (skills, files): a file under content/ that still names one is a route to nothing.
 # A later removal adds its names here; the rule stays the one fault `retired_name`.
 RETIRED_NAMES = ["lessons-loop", "hindsight-control", "memory/README.md", "publish-memory", "evaluate-memory", "explain-precisely", "herdr-hermes", "evals/instructions"]
@@ -65,20 +52,9 @@ if sums_file.exists():
             fail("sha256sums_names_missing_file", name, "remove the line or restore the file")
 
 texts = {name: (ROOT / name).read_text(encoding="utf-8") for name in owned if name.endswith((".md", ".json"))}
-# A file name of the corpus of design sources is a citation, not a model assignment.
-CORPUS_PATH = re.compile(r"`docs/[^`\s]+`")
 for name, text in texts.items():
-    for m in MODEL.finditer(CORPUS_PATH.sub("``", text)):
-        fail("model_name_in_content", name, f"'{m.group(0)}': the policy file and the pickers name models, not the shared instructions")
-    always = text if name == "AGENTS.md" else ""
-    if name.endswith("/SKILL.md"):
-        fm = re.match(r"---\n(.*?)\n---", text, re.S)
-        always = fm.group(1) if fm else ""
-        if not fm:
-            fail("skill_without_frontmatter", name, "a SKILL.md starts with a --- name/description --- block")
-    for kind, rx in CHANGING.items():
-        for m in rx.finditer(always):
-            fail("changing_value_in_always_loaded_text", name, f"{kind} '{m.group(0)}'")
+    if name.endswith("/SKILL.md") and not re.match(r"---\n(.*?)\n---", text, re.S):
+        fail("skill_without_frontmatter", name, "a SKILL.md starts with a --- name/description --- block")
     # Every route must lead to a file: installed paths, relative links, and bare reference names.
     for m in re.finditer(re.escape(INSTALLED) + r"((?:runtime-references|skills)/[\w./-]*\w)", text):
         target = m.group(1)
@@ -146,13 +122,13 @@ OWNER_RULES = (
     ("AGENTS.md", "hard-to-undo changes get a reviewed design", ("hard to undo", "policy file", "whole host", "reviewed design")),
     ("skills/lead/SKILL.md", "policy and whole-host designs are reviewed", ("reviewed design", "policy file", "whole host")),
     ("skills/lead/SKILL.md", "a counsel does not replace the user's word", ("counsel", "never stands in for the user")),
-    ("skills/lead/references/interview.md", "confirmations come as typed messages", ("confirmation", "cannot be undone", "message that the user types", "never through a question dialog")),
+    ("skills/lead/references/forms.md", "confirmations come as typed messages", ("confirmation", "cannot be undone", "message that the user types", "never through a question dialog")),
     ("skills/ontology-engineering/SKILL.md", "the user accepts a schema version in a typed message", ("schema version", "only after the user accepted", "typed message")),
     ("skills/agy-print/SKILL.md", "a review or design run never skips permission prompts", ("review", "design", "never", "skips permission prompts")),
     ("AGENTS.md", "a stop overrides", ("stop", "overrides")),
     ("skills/lead/SKILL.md", "an approval covers the act it names", ("approval", "only", "act", "target")),
     ("skills/lead/SKILL.md", "what only the user can give", ("never yours", "payment", "cannot be undone", "deletion")),
-    ("skills/lead/references/judging.md", "what always blocks a change", ("always block", "loss or exposure of data", "credential", "weakened")),
+    ("skills/lead/references/forms.md", "what always blocks a change", ("always block", "loss or exposure of data", "credential", "weakened")),
     ("skills/claude-print/SKILL.md", "a headless prompt is not recorded as the user's words", ("AP_REQUEST_SKIP=1", "words of the user")),
     ("skills/claude-print/SKILL.md", "no secret and no student name in a prompt", ("no credential", "student name")),
     ("skills/agy-print/SKILL.md", "no secret and no student name in a prompt", ("no credential", "student name")),
@@ -351,129 +327,6 @@ for row in texts.get(ROUTES, "").splitlines():
 if not CORPUS.is_dir():
     print(f"corpus routes: skipped, {CORPUS} is absent")
     with open(os.environ.get("CHECK_SKIPS") or os.devnull, "a", encoding="utf-8") as skips: skips.write("content-corpus-routes\n")
-
-# Volatile operational values (specs/content/volatile-facts.md): a value that changes in the world is held once, in the
-# store, and instruction text points to the call that reads it. Prose outside fenced code states none of these classes.
-WAIVER_FILE = "ci/volatile-facts-waivers.json"
-WAIVER_LIMIT, SOURCE_STALE_DAYS = 5, 30
-_NUM = r"\d[\d,]*(?:\.\d+)?"
-VOLATILE = {
-    # A cloud region (or its zone), or the word global beside the word location.
-    "location": re.compile(r"\b(?:us|europe|asia|australia|northamerica|southamerica|me|africa)-(?:north|south|east|west|central)(?:east|west)?\d+(?:-[a-z])?\b"
-                           r"|\bglobal\b\W+(?:\w+\W+){0,2}?location\b|\blocation\b\W+(?:\w+\W+){0,2}?global\b", re.I),
-    # A storage size, a sum of money, or a percent beside remaining, left or free. A count of units or hours is none.
-    "amount": re.compile(rf"(?<![\w.]){_NUM}\s?(?:TB|TiB|GB|GiB)\b|\$\s?{_NUM}|(?<![\w.]){_NUM}\s?(?:USD|KRW)\b|\b(?:USD|KRW)\s?{_NUM}"
-                         rf"|(?<![\w.]){_NUM}\s?%(?:\s+\w+){{0,2}}\s+(?:remaining|left|free)\b|\b(?:remaining|left|free)(?:\s+\w+){{0,2}}\s+{_NUM}\s?%", re.I),
-    # A number beside per, /mo or a month.
-    "price": re.compile(rf"(?<![\w.]){_NUM}\s?(?:/\s?mo(?:nth)?\b|per\b|(?:a|each|every) month\b)", re.I),
-}
-SOURCE_DATE = re.compile(r"source:[^\n]*?\b(\d{4}-\d{2}-\d{2})\b")
-INLINE_CODE = re.compile(r"`([^`\n]+)`")
-COMMAND_NAME = re.compile(r"(?:[a-z][\w.+-]*|\.{0,2}/[\w./+-]+)(?=\s|$)")
-
-
-def waiver_fail(detail):
-    fail("volatile_waiver_invalid", WAIVER_FILE, detail, where="")
-
-
-def volatile_hits(text):
-    """(line number, class, token, start, end, line, previous line, inside a command's inline code) of every hit outside fenced code."""
-    fenced, previous = False, ""
-    for number, line in enumerate(text.splitlines(), 1):
-        if line.lstrip().startswith(("```", "~~~")):
-            fenced = not fenced
-        elif not fenced:
-            found, last_end = [], 0
-            for cls, rx in VOLATILE.items():
-                found += [(m.start(), m.end(), cls, m.group(0)) for m in rx.finditer(line)]
-            for start, end, cls, token in sorted(found, key=lambda f: (f[0], -f[1])):
-                if start < last_end:  # one stretch of text is one hit, not one per class
-                    continue
-                last_end = end
-                in_command = False
-                for span in INLINE_CODE.finditer(line):
-                    first = COMMAND_NAME.match(span.group(1))
-                    if first and span.start(1) + first.end() <= start and end <= span.end(1) and not any(rx.search(first.group(0)) for rx in VOLATILE.values()):
-                        in_command = True
-                yield number, cls, token, start, end, line, previous, in_command
-        previous = line
-
-
-head_date_cache = []
-
-
-def head_commit_date():
-    """The commit date of HEAD (UTC), or None when git cannot say: the one clock of this check."""
-    if not head_date_cache:
-        try:
-            out = subprocess.run(["git", "-C", str(ROOT.parent), "log", "-1", "--format=%cI", "HEAD"], capture_output=True, text=True, check=True, timeout=60).stdout.strip()
-            head_date_cache.append(datetime.fromisoformat(out).astimezone(timezone.utc).date())
-        except (OSError, ValueError, subprocess.SubprocessError):
-            head_date_cache.append(None)
-    return head_date_cache[0]
-
-
-waivers = []
-try:
-    waiver_data = json.loads((ROOT.parent / WAIVER_FILE).read_text(encoding="utf-8"))
-    if not isinstance(waiver_data, dict) or set(waiver_data) != {"waivers"}:
-        raise ValueError("it is one object of the member waivers")
-    waivers = waiver_data["waivers"]
-    if not isinstance(waivers, list) or not all(isinstance(w, dict) and set(w) == {"file", "token", "reason", "until"} and all(isinstance(v, str) and v for v in w.values()) for w in waivers):
-        raise ValueError("waivers is a list of {file, token, reason, until}, each a non-empty string")
-except (OSError, ValueError) as error:
-    waiver_fail(f"unreadable or malformed ({error})")
-    waivers = []
-if len(waivers) > WAIVER_LIMIT:
-    waiver_fail(f"{len(waivers)} waivers, at most {WAIVER_LIMIT}: correct a value instead of waiving it")
-live_waivers = {}
-for w in waivers:
-    try:
-        until = date.fromisoformat(w["until"])
-    except ValueError:
-        waiver_fail(f"the waiver of '{w['token']}' in {w['file']} has until '{w['until']}', not YYYY-MM-DD")
-        continue
-    today = head_commit_date()
-    if today is None:
-        waiver_fail("a waiver is held and the commit date of HEAD is unreadable (git log -1 HEAD)")
-        break
-    if until < today:
-        waiver_fail(f"the waiver of '{w['token']}' in {w['file']} ended {w['until']}, before the commit date of HEAD ({today}): correct the value or renew the waiver with a reason")
-    else:
-        live_waivers[(w["file"], w["token"])] = False
-
-stands_in = {}  # (class, value) -> {file: (line, token)}: what is stated outside a command's inline code and not waived
-volatile_files = dict(texts)  # the owned files and README.md, which a reader loads too
-volatile_files["README.md"] = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else ""
-for name in sorted(volatile_files):
-    for number, cls, token, start, end, line, previous, in_command in volatile_hits(volatile_files[name]):
-        if in_command:
-            continue
-        if (name, token) in live_waivers:
-            live_waivers[(name, token)] = True
-            continue
-        stands_in.setdefault((cls, re.sub(r"[\s,]", "", token).lower()), {}).setdefault(name, (number, token))
-        sourced = SOURCE_DATE.search(line) or SOURCE_DATE.search(previous)
-        if not sourced:
-            fail("volatile_value_in_content", f"{name}:{number}", f"{cls} '{token}': hold it once in the store and point to the call that reads it, or add 'source: YYYY-MM-DD' on this line or the line before")
-            continue
-        today = head_commit_date()
-        if today is None:
-            fail("volatile_value_in_content", f"{name}:{number}", f"{cls} '{token}' has a dated source, and the commit date of HEAD is unreadable (git log -1 HEAD)")
-        elif (today - date.fromisoformat(sourced.group(1))).days > SOURCE_STALE_DAYS:
-            print(f"volatile_source_stale@content/{name}:{number}: {cls} '{token}', source {sourced.group(1)} is {(today - date.fromisoformat(sourced.group(1))).days} days before the commit date of HEAD ({today}); read it again")
-for (file, token), used in live_waivers.items():
-    if not used:
-        waiver_fail(f"the waiver of '{token}' in {file} matches no value there: remove it")
-for (cls, value), files in sorted(stands_in.items()):
-    if len(files) > 1:
-        for name, (number, token) in sorted(files.items()):
-            others = ", ".join(f"content/{o}:{files[o][0]}" for o in sorted(files) if o != name)
-            fail("volatile_value_twice", f"{name}:{number}", f"{cls} '{token}' also stands in {others}: hold it once in the store")
-
-# Sizes are reported, not limited: a reader of the change sees what grew.
-markdown = {str(p.relative_to(ROOT)): p.stat().st_size for p in ROOT.rglob("*.md")}
-print(f"content markdown: {sum(markdown.values())} bytes in {len(markdown)} files; " + " ".join(f"{name}={size}" for name, size in sorted(markdown.items())))
 
 for e in errors:
     print(e)

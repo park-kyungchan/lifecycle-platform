@@ -101,8 +101,7 @@ pub struct Call {
     pub key: Option<String>,
     pub role: Option<Role>,
     pub digest: bool,
-    /// The role its applies claim: `lead` for the verb, `dispatch` for the amendment of `ap unit write` and for
-    /// the `ready` with which `ap work` readies the drafts of a compiled wave (`specs/ap/work.md` R30).
+    /// The role its applies claim: `lead` for the verb.
     pub claim: &'static str,
 }
 /// The arguments after `unit` (R1): any other form is `usage`.

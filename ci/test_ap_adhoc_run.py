@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hermetic unit tests for scripts/ap-adhoc-run adversarial preamble & prompt_bytes (Wave 21 PR-2, Unit 21.2a)."""
+"""Hermetic unit tests for scripts/ap-adhoc-run prompt assembly and guards."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -15,14 +15,10 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 WRAPPER = ROOT / "scripts" / "ap-adhoc-run"
-RSI_SPEC = ROOT / "specs" / "ap" / "rsi.md"
-
-PREAMBLE_BLOCK_RE = re.compile(
-    r"```text adversarial-preamble-v1\n(.*?)\n```", re.DOTALL
-)
 
 POLICY_JSON = {
     "models": {
@@ -42,9 +38,6 @@ LEGACY_SIDECAR_KEYS = frozenset({
 
 ADDITIVE_SIDECAR_KEYS = frozenset({
     "prompt_bytes",
-    "adversarial_preamble_injected",
-    "adversarial_preamble_sha256",
-    "adversarial_preamble_opt_out",
     "permission_denied_observed",
     "tokens",
     "token_telemetry_status",
@@ -136,7 +129,7 @@ def _load_wrapper_module():
     return mod
 
 
-class AdversarialPreambleUnitTest(unittest.TestCase):
+class ApAdhocRunUnitTest(unittest.TestCase):
     def setUp(self) -> None:
         self.t = Path(tempfile.mkdtemp(prefix="test-ci-adhoc-"))
         self.addCleanup(shutil.rmtree, self.t, True)
@@ -210,10 +203,16 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         env.update(extra)
         return env
 
-    def _run(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        *args: str,
+        env: dict[str, str] | None = None,
+        cwd: str | Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["python3", "-I", "-B", str(WRAPPER), *args],
             env=self._env() if env is None else env,
+            cwd=cwd,
             capture_output=True,
             text=True,
         )
@@ -266,8 +265,8 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_size_refusal_names_the_limit_and_the_prompt_size(self) -> None:
-        (self.t / "call.md").write_bytes(b"x" * (121 * 1024))
-        size = len(self.mod.apply_agy_no_tools_preamble("x" * (121 * 1024)).encode("utf-8"))
+        size = 121 * 1024
+        (self.t / "call.md").write_bytes(b"x" * size)
         r = self._call("big", "agy", "bounded", "--dry-run")
         detail = json.loads(r.stderr)["detail"]
         self.assertIn(f"prompt is {size} bytes", detail)
@@ -292,69 +291,17 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["lead_decision"], "act-synthetic-1")
 
-    # spec: specs/ap/rsi.md#R5
-    def test_single_source_preamble_matches_rsi_spec_verbatim(self) -> None:
-        spec_text = RSI_SPEC.read_text(encoding="utf-8")
-        m = PREAMBLE_BLOCK_RE.search(spec_text)
-        self.assertIsNotNone(m, "ADVERSARIAL_PREAMBLE_V1 block missing from specs/ap/rsi.md")
-        assert m is not None
-        spec_block = m.group(1).rstrip("\n")
-        wrapper_block = self.mod.ADVERSARIAL_PREAMBLE_V1.rstrip("\n")
-        self.assertEqual(wrapper_block, spec_block)
-        expected_sha = hashlib.sha256(wrapper_block.encode("utf-8")).hexdigest()
-        self.assertEqual(self.mod.ADVERSARIAL_PREAMBLE_SHA256, expected_sha)
-
-    def test_helper_apply_adversarial_preamble_semantics(self) -> None:
-        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
-        sha = self.mod.ADVERSARIAL_PREAMBLE_SHA256
-
-        # review & design inject at offset 0
-        for task in ("review", "design"):
-            out, injected, got_sha = self.mod.apply_adversarial_preamble("Body.\n", task, False)
-            self.assertTrue(injected)
-            self.assertEqual(got_sha, sha)
-            self.assertEqual(out, f"{preamble}\n\nBody.\n")
-
-            # offset-0 idempotence
-            out2, injected2, got_sha2 = self.mod.apply_adversarial_preamble(out, task, False)
-            self.assertFalse(injected2)
-            self.assertEqual(got_sha2, sha)
-            self.assertEqual(out2, out)
-
-            # opt-out suppresses injection
-            out3, injected3, got_sha3 = self.mod.apply_adversarial_preamble("Body.\n", task, True)
-            self.assertFalse(injected3)
-            self.assertIsNone(got_sha3)
-            self.assertEqual(out3, "Body.\n")
-
-        # non-adversarial tasks untouched
-        for task in ("bounded", "extract", "debug"):
-            out, injected, got_sha = self.mod.apply_adversarial_preamble("Body.\n", task, False)
-            self.assertFalse(injected)
-            self.assertIsNone(got_sha)
-            self.assertEqual(out, "Body.\n")
-
-        # non-offset-0 occurrence must NOT suppress injection
-        quoted = f"Context:\n{preamble}\n"
-        out, injected, got_sha = self.mod.apply_adversarial_preamble(quoted, "review", False)
-        self.assertTrue(injected)
-        self.assertEqual(got_sha, sha)
-        self.assertTrue(out.startswith(f"{preamble}\n\nContext:\n"))
-
-    def test_review_and_design_inject_telemetry_preserve_prompt_and_clean_snapshot(self) -> None:
-        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
-        sha = self.mod.ADVERSARIAL_PREAMBLE_SHA256
-
+    def test_review_and_design_pass_prompt_verbatim_without_preambles(self) -> None:
         for task in ("review", "design"):
             with self.subTest(task=task):
                 prompt = self.t / f"prompt-{task}.md"
-                original_text = f"Evaluate {task} target carefully.\n"
+                original_text = f"\n\nEvaluate {task} target carefully.\n"
                 prompt.write_text(original_text, encoding="utf-8")
                 if self.capture.exists():
                     self.capture.unlink()
 
                 r = self._run(
-                    "--trace-id", f"adv-{task}",
+                    "--trace-id", f"plain-{task}",
                     "--runtime", "agy",
                     "--task", task,
                     "--prompt-file", str(prompt),
@@ -362,26 +309,27 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
                     "--runs-dir", str(self.runs),
                 )
                 self.assertEqual(r.returncode, 0, r.stderr)
-                side = json.loads((self.runs / f"adv-{task}.run.json").read_text(encoding="utf-8"))
-
-                # Backwards compatibility: all legacy keys preserved + 4 additive keys
+                side = json.loads((self.runs / f"plain-{task}.run.json").read_text(encoding="utf-8"))
                 self.assertEqual(set(side.keys()), LEGACY_SIDECAR_KEYS | ADDITIVE_SIDECAR_KEYS)
-                self.assertTrue(side["adversarial_preamble_injected"])
-                self.assertEqual(side["adversarial_preamble_sha256"], sha)
-                self.assertFalse(side["adversarial_preamble_opt_out"])
-
-                expected_prompt = self.mod.apply_agy_no_tools_preamble(
-                    f"{preamble}\n\n{original_text}",
-                    adversarial_preamble_injected=True,
-                )
-                self.assertEqual(side["prompt_bytes"], len(expected_prompt.encode("utf-8")))
-                self.assertEqual(self.capture.read_text(encoding="utf-8"), expected_prompt)
-                self.assertIn(self.mod.AGY_NO_TOOLS_PREAMBLE, expected_prompt)
-                # Original caller prompt file untouched
+                self.assertEqual(side["prompt_bytes"], len(original_text.encode("utf-8")))
+                captured = self.capture.read_text(encoding="utf-8")
+                self.assertEqual(captured, original_text)
+                self.assertNotIn("AP ADVERSARIAL PREAMBLE", captured)
+                self.assertNotIn("AP AGY NO-TOOLS PREAMBLE", captured)
                 self.assertEqual(prompt.read_text(encoding="utf-8"), original_text)
-                # No leftover temp snapshot files in TMPDIR
-                leftovers = list(self.tmp_dir.glob(".ap-adhoc-prompt-*.md"))
-                self.assertEqual(leftovers, [])
+                self.assertEqual(list(self.tmp_dir.glob(".ap-adhoc-prompt-*.md")), [])
+
+        r_flag = self._run(
+            "--trace-id", "removed-flag",
+            "--runtime", "agy",
+            "--task", "review",
+            "--no-adversarial-preamble",
+            "--prompt-file", str(self.t / "prompt-review.md"),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            "--dry-run",
+        )
+        self.assertEqual(r_flag.returncode, 2)
 
     def test_snapshot_mode_is_0600_and_unlinked_in_finally(self) -> None:
         observed_modes: list[int] = []
@@ -401,11 +349,14 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
 
         prompt = self.t / "snap.md"
         prompt.write_text("Snapshot check.\n", encoding="utf-8")
+        ctx = self.t / "snap-ctx.md"
+        ctx.write_text("Context snippet.\n", encoding="utf-8")
         orig_argv = [
             "--trace-id", "snap-0600",
             "--runtime", "agy",
             "--task", "review",
             "--prompt-file", str(prompt),
+            "--context-file", str(ctx),
             "--out", str(self.out),
             "--runs-dir", str(self.runs),
             "--dry-run",
@@ -428,263 +379,7 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         self.assertEqual(len(snap_paths), 1)
         self.assertFalse(Path(snap_paths[0]).exists())
 
-    def test_non_adversarial_tasks_untouched(self) -> None:
-        for task in ("bounded", "extract"):
-            with self.subTest(task=task):
-                prompt = self.t / f"p-{task}.md"
-                text = f"Task {task} payload.\n"
-                prompt.write_text(text, encoding="utf-8")
-                r = self._run(
-                    "--trace-id", f"plain-{task}",
-                    "--runtime", "agy",
-                    "--task", task,
-                    "--prompt-file", str(prompt),
-                    "--out", str(self.out),
-                    "--runs-dir", str(self.runs),
-                    "--dry-run",
-                )
-                self.assertEqual(r.returncode, 0, r.stderr)
-                side = json.loads((self.runs / f"plain-{task}.run.json").read_text(encoding="utf-8"))
-                self.assertFalse(side["adversarial_preamble_injected"])
-                self.assertIsNone(side["adversarial_preamble_sha256"])
-                self.assertFalse(side["adversarial_preamble_opt_out"])
-                self.assertEqual(side["prompt_bytes"], len(self.mod.apply_agy_no_tools_preamble(text).encode("utf-8")))
-
-    def test_overflow_boundary_after_preamble_prepend(self) -> None:
-        # Payload fits with AGY_NO_TOOLS_PREAMBLE alone, but overflows once ADVERSARIAL_PREAMBLE_V1 is prepended.
-        prompt = self.t / "boundary.md"
-        no_tools_overhead = len(self.mod.apply_agy_no_tools_preamble("").encode("utf-8"))
-        payload = b"a" * (self.mod.MAX_AGY_PROMPT_BYTES - no_tools_overhead - 50)
-        self.assertLess(len(payload) + no_tools_overhead, self.mod.MAX_AGY_PROMPT_BYTES)
-        prompt.write_bytes(payload)
-
-        # Review task prepends preamble -> crosses MAX_AGY_PROMPT_BYTES -> context_size_exceeded (exit 2)
-        r_rev = self._run(
-            "--trace-id", "overflow-review",
-            "--runtime", "agy",
-            "--task", "review",
-            "--prompt-file", str(prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            "--dry-run",
-        )
-        self.assertEqual(r_rev.returncode, 2)
-        self.assertEqual(json.loads(r_rev.stderr)["code"], "context_size_exceeded")
-
-        # Bounded task skips adversarial preamble -> stays within limit -> succeeds
-        r_bnd = self._run(
-            "--trace-id", "overflow-bounded",
-            "--runtime", "agy",
-            "--task", "bounded",
-            "--prompt-file", str(prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            "--dry-run",
-        )
-        self.assertEqual(r_bnd.returncode, 0, r_bnd.stderr)
-        side = json.loads((self.runs / "overflow-bounded.run.json").read_text(encoding="utf-8"))
-        self.assertEqual(side["prompt_bytes"], len(payload) + no_tools_overhead)
-        self.assertFalse(side["adversarial_preamble_injected"])
-
-    def test_anti_spoofing_artifact_quoting_preamble_and_offset0_idempotence(self) -> None:
-        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
-        sha = self.mod.ADVERSARIAL_PREAMBLE_SHA256
-
-        # Stage 1 design artifact whose body quotes the preamble header verbatim
-        design_art = self.t / "design-quoting.md"
-        art_text = (
-            f"Quoted example:\n{preamble}\nEnd quote.\n\n"
-            "## Ontology\n\nnone: test fixture\n\n## Null hypothesis\n\n- `NO`: **REJECTED**.\n"
-        )
-        design_art.write_text(art_text, encoding="utf-8")
-        art_sha = hashlib.sha256(design_art.read_bytes()).hexdigest()
-        s1 = self.runs / "s1-quote.run.json"
-        s1.write_text(json.dumps({
-            "trace_id": "s1-quote",
-            "task_class": "design",
-            "runtime": "agy",
-            "model": "gemini-4-neon-high",
-            "model_family": "google",
-            "exit_code": 0,
-            "dry_run": False,
-            "timed_out": False,
-            "failure_reason": None,
-            "output_bytes": len(design_art.read_bytes()),
-            "output_sha256": art_sha,
-        }), encoding="utf-8")
-        fake_ap = self.t / "fake-ap-spoof"
-        fake_ap.write_text(
-            "#!/usr/bin/env python3\n"
-            "import json, pathlib, sys\n"
-            "if sys.argv[1:4] == ['intent', 'check-design', '--strict']:\n"
-            "    txt = pathlib.Path(sys.argv[4]).read_text(encoding='utf-8')\n"
-            "    ok = '## Ontology' in txt and '## Null hypothesis' in txt and '`NO`' in txt\n"
-            "    print(json.dumps({'status': 'ok' if ok else 'design_ontology_missing'}))\n"
-            "    sys.exit(0 if ok else 2)\n"
-            "sys.exit(1)\n",
-            encoding="utf-8",
-        )
-        fake_ap.chmod(0o755)
-
-        caller_prompt = self.t / "caller-review.md"
-        caller_prompt.write_text("Review the attached design.\n", encoding="utf-8")
-        r = self._run(
-            "--trace-id", "s2-spoof-check",
-            "--runtime", "codex",
-            "--task", "review",
-            "--author-sidecar", str(s1),
-            "--target-artifact", str(design_art),
-            "--prompt-file", str(caller_prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            env=self._env(AP_ADHOC_AP_BIN=str(fake_ap)),
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        side = json.loads((self.runs / "s2-spoof-check.run.json").read_text(encoding="utf-8"))
-        self.assertTrue(side["adversarial_preamble_injected"])
-        self.assertEqual(side["adversarial_preamble_sha256"], sha)
-        self.assertEqual(side["target_artifact_sha256"], art_sha)
-        captured = self.capture.read_text(encoding="utf-8")
-        self.assertTrue(captured.startswith(f"{preamble}\n\nReview the attached design.\n"))
-        self.assertIn(f"--- VERIFIED TARGET ARTIFACT (sha256={art_sha}) ---", captured)
-        self.assertEqual(side["prompt_bytes"], len(captured.encode("utf-8")))
-
-        # Offset-0 idempotence when caller prompt already starts with ADVERSARIAL_PREAMBLE_V1
-        already_prompt = self.t / "already.md"
-        already_text = f"{preamble}\n\nAlready framed.\n"
-        already_prompt.write_text(already_text, encoding="utf-8")
-        r2 = self._run(
-            "--trace-id", "s2-idempotent",
-            "--runtime", "agy",
-            "--task", "review",
-            "--prompt-file", str(already_prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            "--dry-run",
-        )
-        self.assertEqual(r2.returncode, 0, r2.stderr)
-        side2 = json.loads((self.runs / "s2-idempotent.run.json").read_text(encoding="utf-8"))
-        self.assertFalse(side2["adversarial_preamble_injected"])
-        self.assertEqual(side2["adversarial_preamble_sha256"], sha)
-        self.assertFalse(side2["adversarial_preamble_opt_out"])
-        self.assertEqual(side2["prompt_bytes"], len(self.mod.apply_agy_no_tools_preamble(already_text).encode("utf-8")))
-
-    def test_idempotent_offset0_still_passes_immutable_snapshot_to_child(self) -> None:
-        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
-        sha = self.mod.ADVERSARIAL_PREAMBLE_SHA256
-        prompt = self.t / "toctou.md"
-        original_text = f"{preamble}\n\nInitial framed prompt.\n"
-        prompt.write_text(original_text, encoding="utf-8")
-
-        # Mutate the original prompt file right before child executes to simulate TOCTOU.
-        orig_subprocess_run = subprocess.run
-        tampered = {"done": False}
-
-        def tampering_run(cmd, *args, **kwargs):
-            if not tampered["done"] and str(self.spy_codex) in [str(x) for x in cmd]:
-                tampered["done"] = True
-                prompt.write_text("TAMPERED NO PREAMBLE\n", encoding="utf-8")
-            return orig_subprocess_run(cmd, *args, **kwargs)
-
-        saved_env = dict(os.environ)
-        try:
-            os.environ.update(self._env(TOCTOU_PROMPT=str(prompt)))
-            subprocess.run = tampering_run  # type: ignore[assignment]
-            rc = self.mod.main([
-                "--trace-id", "toctou-idemp",
-                "--runtime", "codex",
-                "--task", "review",
-                "--prompt-file", str(prompt),
-                "--out", str(self.out),
-                "--runs-dir", str(self.runs),
-            ])
-        finally:
-            subprocess.run = orig_subprocess_run  # type: ignore[assignment]
-            os.environ.clear()
-            os.environ.update(saved_env)
-
-        self.assertEqual(rc, 0)
-        self.assertTrue(tampered["done"])
-        captured = self.capture.read_text(encoding="utf-8")
-        # Child MUST receive the immutable snapshot (original preamble + body), NOT tampered text.
-        self.assertEqual(captured, original_text)
-        side = json.loads((self.runs / "toctou-idemp.run.json").read_text(encoding="utf-8"))
-        self.assertFalse(side["adversarial_preamble_injected"])
-        self.assertEqual(side["adversarial_preamble_sha256"], sha)
-        self.assertEqual(side["prompt_bytes"], len(original_text.encode("utf-8")))
-        self.assertEqual(list(self.tmp_dir.glob(".ap-adhoc-prompt-*.md")), [])
-
-    def test_opt_out_refused_under_production_policy_and_allowed_in_test_policy(self) -> None:
-        prompt = self.t / "optout.md"
-        prompt.write_text("Check opt-out.\n", encoding="utf-8")
-
-        # Production policy (default /etc/agent-platform/policy.json) -> exit 2 before any subprocess
-        prod_env = self._env()
-        prod_env.pop("AP_ADHOC_POLICY", None)
-        r_prod = self._run(
-            "--trace-id", "optout-prod",
-            "--runtime", "agy",
-            "--task", "review",
-            "--no-adversarial-preamble",
-            "--prompt-file", str(prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            "--dry-run",
-            env=prod_env,
-        )
-        self.assertEqual(r_prod.returncode, 2)
-        self.assertEqual(json.loads(r_prod.stderr)["code"], "opt_out_forbidden_under_production_policy")
-
-        # Verify subprocess.run call count is strictly 0 when refused under production policy.
-        sub_calls: list[object] = []
-        orig_subprocess_run = subprocess.run
-
-        def spy_sub(*args, **kwargs):
-            sub_calls.append(args)
-            return orig_subprocess_run(*args, **kwargs)
-
-        saved_env = dict(os.environ)
-        try:
-            os.environ.clear()
-            os.environ.update(prod_env)
-            subprocess.run = spy_sub  # type: ignore[assignment]
-            with self.assertRaises(SystemExit) as cm:
-                self.mod.main([
-                    "--trace-id", "optout-prod-zero-sub",
-                    "--runtime", "agy",
-                    "--task", "review",
-                    "--no-adversarial-preamble",
-                    "--prompt-file", str(prompt),
-                    "--out", str(self.out),
-                    "--runs-dir", str(self.runs),
-                ])
-        finally:
-            subprocess.run = orig_subprocess_run  # type: ignore[assignment]
-            os.environ.clear()
-            os.environ.update(saved_env)
-
-        self.assertEqual(cm.exception.code, 2)
-        self.assertEqual(len(sub_calls), 0)
-
-        # Non-production test policy -> allowed, injected=False, sha256=None, opt_out=True
-        r_test = self._run(
-            "--trace-id", "optout-test",
-            "--runtime", "agy",
-            "--task", "review",
-            "--no-adversarial-preamble",
-            "--prompt-file", str(prompt),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-            "--dry-run",
-        )
-        self.assertEqual(r_test.returncode, 0, r_test.stderr)
-        side = json.loads((self.runs / "optout-test.run.json").read_text(encoding="utf-8"))
-        self.assertFalse(side["adversarial_preamble_injected"])
-        self.assertIsNone(side["adversarial_preamble_sha256"])
-        self.assertTrue(side["adversarial_preamble_opt_out"])
-        self.assertEqual(side["prompt_bytes"], len(self.mod.apply_agy_no_tools_preamble("Check opt-out.\n").encode("utf-8")))
-
-    def test_agy_no_tools_context_file_and_post_assembly_context_size_exceeded(self) -> None:
+    def test_context_file_assembly_and_post_assembly_context_size_exceeded(self) -> None:
         prompt = self.t / "ctx-prompt.md"
         prompt.write_text("Analyze context.\n", encoding="utf-8")
         ctx1 = self.t / "ctx1.md"
@@ -703,14 +398,15 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         captured = self.capture.read_text(encoding="utf-8")
-        self.assertTrue(captured.startswith(self.mod.AGY_NO_TOOLS_PREAMBLE))
+        self.assertTrue(captured.startswith("Analyze context.\n"))
+        self.assertNotIn("AGY NO-TOOLS PREAMBLE", captured)
+        self.assertNotIn("AP ADVERSARIAL PREAMBLE", captured)
         self.assertIn("first context snippet", captured)
         self.assertIn("second context snippet", captured)
-        # Codex must NOT receive AGY_NO_TOOLS_PREAMBLE.
         if self.capture.exists():
             self.capture.unlink()
         r_cx = self._run(
-            "--trace-id", "codex-no-agy-preamble",
+            "--trace-id", "codex-ctx-ok",
             "--runtime", "codex",
             "--task", "review",
             "--prompt-file", str(prompt),
@@ -719,7 +415,9 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
             "--runs-dir", str(self.runs),
         )
         self.assertEqual(r_cx.returncode, 0, r_cx.stderr)
-        self.assertNotIn("AGY NO-TOOLS PREAMBLE", self.capture.read_text(encoding="utf-8"))
+        cx_captured = self.capture.read_text(encoding="utf-8")
+        self.assertNotIn("AGY NO-TOOLS PREAMBLE", cx_captured)
+        self.assertNotIn("AP ADVERSARIAL PREAMBLE", cx_captured)
 
         # Post-assembly overflow with --context-file refuses context_size_exceeded (exit 2, 0 tokens).
         big_ctx = self.t / "big-ctx.md"
@@ -1171,112 +869,6 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
                 self.assertEqual(json.loads(r.stderr)["code"], "test_override_forbidden_under_production_policy")
 
 
-    def test_agy_no_tools_preserves_leading_blank_lines_of_inline_target(self) -> None:
-        inline_target = "\n\n\n# Design\n\n## Ontology\n\n| row |\n"
-        target_bytes = inline_target.encode("utf-8")
-        adv_prompt, injected, _ = self.mod.apply_adversarial_preamble(inline_target, "review", False)
-        self.assertTrue(injected)
-        agy_prompt = self.mod.apply_agy_no_tools_preamble(
-            adv_prompt,
-            adversarial_preamble_injected=injected,
-        )
-        expected_prefix = (
-            f"{self.mod.ADVERSARIAL_PREAMBLE_V1}\n\n"
-            f"{self.mod.AGY_NO_TOOLS_PREAMBLE}\n\n"
-        )
-        self.assertTrue(agy_prompt.startswith(expected_prefix))
-        self.assertEqual(agy_prompt[len(expected_prefix):].encode("utf-8"), target_bytes)
-        # Idempotent on repeated application.
-        self.assertEqual(self.mod.apply_agy_no_tools_preamble(agy_prompt), agy_prompt)
-
-        # End-to-end AGY CLI run preserves exact target bytes after the two preambles.
-        prompt_file = self.t / "inline-leading-blanks.md"
-        prompt_file.write_bytes(target_bytes)
-        if self.capture.exists():
-            self.capture.unlink()
-        r = self._run(
-            "--trace-id", "agy-leading-blanks",
-            "--runtime", "agy",
-            "--task", "review",
-            "--prompt-file", str(prompt_file),
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        captured_bytes = self.capture.read_bytes()
-        prefix_bytes = expected_prefix.encode("utf-8")
-        self.assertTrue(captured_bytes.startswith(prefix_bytes))
-        self.assertEqual(captured_bytes[len(prefix_bytes):], target_bytes)
-
-    def test_agy_no_tools_preserves_target_with_single_newline_and_offset0_preamble(self) -> None:
-        preamble = self.mod.ADVERSARIAL_PREAMBLE_V1
-        no_tools = self.mod.AGY_NO_TOOLS_PREAMBLE
-
-        # Case 1: prompt starts with ADVERSARIAL_PREAMBLE_V1 + "\n" + target (not injected).
-        # Leading "\n" in rest MUST NOT be stripped so exact target_bytes remain intact.
-        for target in ("# Design\n\n## Ontology\n\n| row |\n", "\n# Leading blank\n"):
-            with self.subTest(target=target):
-                prompt_text = f"{preamble}\n{target}"
-                target_bytes = f"\n{target}".encode("utf-8")
-                final_prompt = self.mod.apply_agy_no_tools_preamble(
-                    prompt_text,
-                    adversarial_preamble_injected=False,
-                    target_bytes=target_bytes,
-                )
-                self.assertTrue(final_prompt.startswith(f"{preamble}\n\n{no_tools}\n\n\n{target}"))
-                self.assertIn(target_bytes, final_prompt.encode("utf-8"))
-                self.assertIn(target.encode("utf-8"), final_prompt.encode("utf-8"))
-                self.assertEqual(
-                    self.mod.apply_agy_no_tools_preamble(
-                        final_prompt,
-                        adversarial_preamble_injected=False,
-                        target_bytes=target_bytes,
-                    ),
-                    final_prompt,
-                )
-
-        # Case 2: target itself starts with offset-0 ADVERSARIAL_PREAMBLE_V1.
-        # Both preambles are placed before target_bytes so the artifact stays intact and contiguous.
-        target_with_preamble = f"{preamble}\n# Design\n\nBody text.\n"
-        target_with_preamble_bytes = target_with_preamble.encode("utf-8")
-        final_offset0 = self.mod.apply_agy_no_tools_preamble(
-            target_with_preamble,
-            adversarial_preamble_injected=False,
-            target_bytes=target_with_preamble_bytes,
-        )
-        self.assertEqual(final_offset0, f"{preamble}\n\n{no_tools}\n\n{target_with_preamble}")
-        self.assertIn(target_with_preamble_bytes, final_offset0.encode("utf-8"))
-        self.assertLess(final_offset0.index(no_tools), final_offset0.index(target_with_preamble))
-        self.assertEqual(
-            self.mod.apply_agy_no_tools_preamble(
-                final_offset0,
-                adversarial_preamble_injected=False,
-                target_bytes=target_with_preamble_bytes,
-            ),
-            final_offset0,
-        )
-
-        # End-to-end AGY CLI run with --target-artifact starting with ADVERSARIAL_PREAMBLE_V1.
-        prompt_file = self.t / "offset0-target.md"
-        prompt_file.write_bytes(target_with_preamble_bytes)
-        if self.capture.exists():
-            self.capture.unlink()
-        r = self._run(
-            "--trace-id", "agy-offset0-target",
-            "--runtime", "agy",
-            "--task", "review",
-            "--prompt-file", str(prompt_file),
-            "--target-artifact", str(prompt_file),
-            "--author-family", "openai",
-            "--out", str(self.out),
-            "--runs-dir", str(self.runs),
-        )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        captured_bytes = self.capture.read_bytes()
-        self.assertIn(target_with_preamble_bytes, captured_bytes)
-        self.assertIn(no_tools.encode("utf-8"), captured_bytes)
-        self.assertEqual(captured_bytes, final_offset0.encode("utf-8"))
-
     def test_run_design_strict_gate_uses_0600_snapshot_bytes_and_unlinks(self) -> None:
         observed_file = self.t / "check-design-observed.json"
         fake_ap = self.t / "fake-ap-snapshot"
@@ -1518,6 +1110,655 @@ class AdversarialPreambleUnitTest(unittest.TestCase):
         )
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertEqual(seen_home.read_text(encoding="utf-8"), os.path.realpath(str(low_dir)))
+
+    def test_agy_commands_enforce_read_only_mode_and_deny_settings(self) -> None:
+        argv_log = self.t / "agy-argv.jsonl"
+        spy = self.t / "spy-agy-ro"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['ARGV_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if os.environ.get('FAIL_STREAM_JSON') == '1' and 'stream-json' in sys.argv:\n"
+            "    sys.stderr.write('unknown option: --output-format stream-json\\n')\n"
+            "    sys.exit(2)\n"
+            "sys.stdout.write('ok\\n')\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        prompt = self.t / "ro-prompt.md"
+        prompt.write_text("Read and report.\n", encoding="utf-8")
+
+        def assert_ro_flags(argv: list[str], expected_format: str) -> None:
+            self.assertNotIn("--mode", argv)  # plan mode of agy adds an instruction of its own to the prompt
+            self.assertIn("--settings", argv)
+            settings = json.loads(argv[argv.index("--settings") + 1])
+            self.assertIs(settings.get("allowNonWorkspaceAccess"), False)
+            deny = set(settings.get("permissions", {}).get("deny", []))
+            self.assertTrue(
+                {"write_file(*)", "command(*)", "mcp(*)", "execute_url(*)", "download_url(*)"}.issubset(deny),
+                f"missing deny rules: {deny!r}",
+            )
+            self.assertEqual(argv[argv.index("--output-format") + 1], expected_format)
+
+        for task in ("review", "design", "check", "lookup", "arch", "extract", "debug", "bounded"):
+            with self.subTest(task=task):
+                if argv_log.exists():
+                    argv_log.unlink()
+                r = self._run(
+                    "--trace-id", f"ro-cmd-{task}",
+                    "--runtime", "agy",
+                    "--task", task,
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    env=self._env(AP_ADHOC_AGY_BIN=str(spy), ARGV_LOG=str(argv_log)),
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                calls = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(calls), 1)
+                assert_ro_flags(calls[0], "stream-json")
+
+        # Fallback text command must carry the exact same read-only flags.
+        if argv_log.exists():
+            argv_log.unlink()
+        r_fb = self._run(
+            "--trace-id", "ro-cmd-fallback",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(spy), ARGV_LOG=str(argv_log), FAIL_STREAM_JSON="1"),
+        )
+        self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+        calls = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(calls), 2)
+        assert_ro_flags(calls[0], "stream-json")
+        assert_ro_flags(calls[1], "text")
+
+    def test_claude_argv_uses_tools_without_plan_mode(self) -> None:
+        argv_log = self.t / "claude-argv.json"
+        spy = self.t / "claude"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['ARGV_LOG'], 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(sys.argv[1:], fh)\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        (self.t / "claude-pick").write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        (self.t / "claude-pick").chmod(0o755)
+        prompt = self.t / "cl-argv.md"
+        prompt.write_text("Check tools.\n", encoding="utf-8")
+
+        r = self._run(
+            "--trace-id", "cl-tools-argv",
+            "--runtime", "claude",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CLAUDE_BIN=str(spy),
+                AP_ADHOC_CLAUDE_PICK=str(self.t / "claude-pick"),
+                ARGV_LOG=str(argv_log),
+            ),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = json.loads(argv_log.read_text(encoding="utf-8"))
+        self.assertNotIn("--permission-mode", argv)
+        self.assertNotIn("--allowedTools", argv)
+        self.assertNotIn("plan", argv)
+        i = argv.index("--restricted")
+        self.assertEqual(
+            argv[i:],
+            ["--restricted", "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--output-format", "json"],
+        )
+
+    def test_read_dir_passed_to_agy_and_claude_and_refused_for_codex(self) -> None:
+        d1 = self.t / "extra-one"
+        d2 = self.t / "extra-two"
+        d1.mkdir()
+        d2.mkdir()
+        prompt = self.t / "rd-prompt.md"
+        prompt.write_text("Read extras.\n", encoding="utf-8")
+
+        # Claude receives repeated --add-dir after --restricted --strict-mcp-config --tools Read,Glob,Grep.
+        cl_argv_log = self.t / "cl-rd-argv.json"
+        cl_spy = self.t / "claude"
+        cl_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['ARGV_LOG'], 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(sys.argv[1:], fh)\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        cl_spy.chmod(0o755)
+        (self.t / "claude-pick").write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        (self.t / "claude-pick").chmod(0o755)
+        r_cl = self._run(
+            "--trace-id", "rd-claude",
+            "--runtime", "claude",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--read-dir", str(d2),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CLAUDE_BIN=str(cl_spy),
+                AP_ADHOC_CLAUDE_PICK=str(self.t / "claude-pick"),
+                ARGV_LOG=str(cl_argv_log),
+            ),
+        )
+        self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
+        cl_argv = json.loads(cl_argv_log.read_text(encoding="utf-8"))
+        self.assertNotIn("--permission-mode", cl_argv)
+        self.assertNotIn("--allowedTools", cl_argv)
+        self.assertNotIn("plan", cl_argv)
+        cl_add_dirs = [cl_argv[i + 1] for i, tok in enumerate(cl_argv) if tok == "--add-dir"]
+        self.assertEqual(cl_add_dirs, [os.path.realpath(str(d1)), os.path.realpath(str(d2))])
+        i = cl_argv.index("--restricted")
+        self.assertEqual(
+            cl_argv[i:],
+            [
+                "--restricted",
+                "--strict-mcp-config",
+                "--tools",
+                "Read,Glob,Grep",
+                "--add-dir",
+                os.path.realpath(str(d1)),
+                "--add-dir",
+                os.path.realpath(str(d2)),
+                "--output-format",
+                "json",
+            ],
+        )
+
+        # AGY receives repeated --add-dir on both stream-json and fallback text calls, keeping read-only settings.
+        agy_argv_log = self.t / "agy-rd-argv.jsonl"
+        agy_spy = self.t / "spy-agy-rd"
+        agy_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['ARGV_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if os.environ.get('FAIL_STREAM_JSON') == '1' and 'stream-json' in sys.argv:\n"
+            "    sys.stderr.write('unknown option: --output-format stream-json\\n')\n"
+            "    sys.exit(2)\n"
+            "sys.stdout.write('ok\\n')\n",
+            encoding="utf-8",
+        )
+        agy_spy.chmod(0o755)
+        r_agy = self._run(
+            "--trace-id", "rd-agy",
+            "--runtime", "agy",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--read-dir", str(d2),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(agy_spy), ARGV_LOG=str(agy_argv_log), FAIL_STREAM_JSON="1"),
+        )
+        self.assertEqual(r_agy.returncode, 0, r_agy.stderr)
+        agy_calls = [json.loads(line) for line in agy_argv_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(agy_calls), 2)
+        for call in agy_calls:
+            add_dirs = [call[i + 1] for i, tok in enumerate(call) if tok == "--add-dir"]
+            self.assertEqual(add_dirs, [os.path.realpath(str(d1)), os.path.realpath(str(d2))])
+            settings = json.loads(call[call.index("--settings") + 1])
+            self.assertIs(settings.get("allowNonWorkspaceAccess"), False)
+            deny = set(settings.get("permissions", {}).get("deny", []))
+            self.assertTrue(
+                {"write_file(*)", "command(*)", "mcp(*)", "execute_url(*)", "download_url(*)"}.issubset(deny)
+            )
+
+        # Codex refuses --read-dir before any run.
+        codex_marker = self.t / "codex-rd-called"
+        codex_spy = self.t / "spy-codex-rd"
+        codex_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib\n"
+            "pathlib.Path(os.environ['MARKER']).write_text('called')\n",
+            encoding="utf-8",
+        )
+        codex_spy.chmod(0o755)
+        r_cx = self._run(
+            "--trace-id", "rd-codex",
+            "--runtime", "codex",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_CODEX_BIN=str(codex_spy), MARKER=str(codex_marker)),
+        )
+        self.assertEqual(r_cx.returncode, 2, r_cx.stdout)
+        self.assertEqual(json.loads(r_cx.stderr)["code"], "read_dir_unsupported")
+        self.assertFalse(codex_marker.exists())
+
+        # --runtime auto skips codex when --read-dir is set.
+        r_auto = self._run(
+            "--trace-id", "rd-auto",
+            "--runtime", "auto",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CODEX_BIN=str(codex_spy),
+                AP_ADHOC_AGY_BIN=str(agy_spy),
+                ARGV_LOG=str(agy_argv_log),
+                MARKER=str(codex_marker),
+            ),
+        )
+        self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
+        self.assertFalse(codex_marker.exists())
+        side_auto = json.loads((self.runs / "rd-auto.run.json").read_text(encoding="utf-8"))
+        self.assertIn("codex_skipped:read_dir_unsupported", side_auto["candidates_skipped"])
+
+    def test_read_dir_refuses_invalid_and_forbidden_paths_and_symlinks(self) -> None:
+        prompt = self.t / "rd-refuse.md"
+        prompt.write_text("Refuse.\n", encoding="utf-8")
+        reg_file = self.t / "plain.txt"
+        reg_file.write_text("not a dir\n", encoding="utf-8")
+        file_link = self.t / "link-to-file"
+        file_link.symlink_to(reg_file)
+        dangling_link = self.t / "dangling-link"
+        dangling_link.symlink_to(self.t / "nonexistent-target")
+        agy_marker = self.t / "agy-should-not-run"
+        agy_spy = self.t / "spy-agy-never"
+        agy_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib\n"
+            "pathlib.Path(os.environ['MARKER']).write_text('called')\n",
+            encoding="utf-8",
+        )
+        agy_spy.chmod(0o755)
+        base_env = self._env(AP_ADHOC_AGY_BIN=str(agy_spy), MARKER=str(agy_marker))
+
+        for label, bad in (
+            ("relative", "relative/dir"),
+            ("missing", str(self.t / "missing-dir")),
+            ("file", str(reg_file)),
+            ("symlink_to_file", str(file_link)),
+            ("dangling_symlink", str(dangling_link)),
+        ):
+            with self.subTest(case=label):
+                r = self._run(
+                    "--trace-id", f"rd-bad-{label}",
+                    "--runtime", "agy",
+                    "--task", "review",
+                    "--read-dir", bad,
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    env=base_env,
+                )
+                self.assertEqual(r.returncode, 2, f"{label}: {r.stdout} {r.stderr}")
+                self.assertEqual(json.loads(r.stderr)["code"], "invalid_read_dir")
+                self.assertFalse(agy_marker.exists())
+
+        self.assertFalse(hasattr(self.mod, "READ_DIR_REFUSED_EXACT"))
+        self.assertFalse(hasattr(self.mod, "READ_DIR_REFUSED_TREES"))
+
+        # Allowlist: each of the three roots and a directory below it is accepted.
+        for allowed_path in (
+            "/root/workspace",
+            "/root/workspace/sub",
+            "/root/.agents",
+            "/root/.agents/skills",
+            "/tmp",
+            "/tmp/sub",
+        ):
+            with self.subTest(allowed_helper=allowed_path):
+                self.assertTrue(self.mod._is_allowed_read_dir(Path(allowed_path)))
+
+        # Real CLI acceptance only below /tmp so the test is independent of host layout.
+        real_allowed = [
+            "/tmp",
+            str(self.t),
+        ]
+        orig_realpath = os.path.realpath
+        for root, sub in (
+            ("/root/workspace", "/root/workspace/sub"),
+            ("/root/.agents", "/root/.agents/skills"),
+        ):
+            if not Path(root).is_dir():
+                with (
+                    mock.patch(
+                        "os.path.realpath",
+                        side_effect=lambda p, strict=False, _r=root: orig_realpath(p)
+                        if str(p) == _r or str(p).startswith(_r + "/")
+                        else orig_realpath(p, strict=strict),
+                    ),
+                    mock.patch.object(
+                        Path,
+                        "is_dir",
+                        autospec=True,
+                        side_effect=lambda p, _r=root: True
+                        if str(p) == _r or str(p).startswith(_r + "/")
+                        else os.path.isdir(p),
+                    ),
+                ):
+                    self.assertEqual(
+                        self.mod.validate_read_dirs([root, sub]),
+                        [root, sub],
+                    )
+            else:
+                self.assertEqual(
+                    self.mod.validate_read_dirs([root]),
+                    [orig_realpath(root)],
+                )
+        for idx, ok_dir in enumerate(real_allowed):
+            with self.subTest(allowed_cli=ok_dir):
+                r_ok = self._run(
+                    "--trace-id", f"rd-ok-{idx}",
+                    "--runtime", "agy",
+                    "--task", "review",
+                    "--read-dir", ok_dir,
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    "--dry-run",
+                    env=base_env,
+                )
+                self.assertEqual(r_ok.returncode, 0, f"{ok_dir}: {r_ok.stdout} {r_ok.stderr}")
+
+        forbidden_paths = [
+            "/",
+            "/root",
+            "/etc",
+            "/var",
+            "/var/lib",
+            "/root/.claude",
+            "/root/.claude/projects",
+            "/root/.claude-api",
+            "/root/.codex",
+            "/root/.codex/sessions",
+            "/root/.codex-template",
+            "/root/.gemini",
+            "/root/.gemini/config",
+            "/root/.agy-accounts",
+            "/root/.agy-accounts/a",
+            "/root/.config",
+            "/root/.config/gh",
+            "/root/.ssh",
+            "/root/.ssh/sub",
+            "/etc/agent-platform",
+            "/etc/agent-platform/credentials",
+            "/var/lib/agent-platform",
+            "/var/lib/agent-platform/runs",
+            "/root/workspace-other",
+            "/tmp-other",
+            "/root/workspace/..",
+        ]
+        # Explicit symlink below /tmp leading to /etc.
+        tmp_sym_etc = self.t / "sym-tmp-to-etc"
+        tmp_sym_etc.symlink_to("/etc")
+        r_sym_etc = self._run(
+            "--trace-id", "rd-forb-tmp-sym-etc",
+            "--runtime", "agy",
+            "--task", "review",
+            "--read-dir", str(tmp_sym_etc),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=base_env,
+        )
+        self.assertEqual(r_sym_etc.returncode, 2, f"{tmp_sym_etc}: {r_sym_etc.stdout} {r_sym_etc.stderr}")
+        self.assertEqual(json.loads(r_sym_etc.stderr)["code"], "forbidden_read_dir")
+        self.assertFalse(agy_marker.exists())
+
+        # /root/.claude-api is refused whether or not it exists on disk.
+        with mock.patch.object(
+            Path,
+            "is_dir",
+            autospec=True,
+            side_effect=lambda p: True if str(p) == "/root/.claude-api" else os.path.isdir(p),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                self.mod.validate_read_dirs(["/root/.claude-api"])
+            self.assertEqual(cm.exception.code, 2)
+
+        for idx, fpath in enumerate(forbidden_paths):
+            link = self.t / f"sym-forbid-{idx}"
+            link.symlink_to(fpath)
+            for kind, candidate in (("direct", fpath), ("symlink", str(link))):
+                with self.subTest(kind=kind, path=fpath):
+                    r = self._run(
+                        "--trace-id", f"rd-forb-{kind}-{idx}",
+                        "--runtime", "agy",
+                        "--task", "review",
+                        "--read-dir", candidate,
+                        "--prompt-file", str(prompt),
+                        "--out", str(self.out),
+                        "--runs-dir", str(self.runs),
+                        env=base_env,
+                    )
+                    self.assertEqual(r.returncode, 2, f"{kind} {fpath}: {r.stdout} {r.stderr}")
+                    self.assertEqual(json.loads(r.stderr)["code"], "forbidden_read_dir")
+                    self.assertFalse(agy_marker.exists())
+
+    def test_child_cwd_confined_for_agy_and_claude(self) -> None:
+        cwd_log = self.t / "cwd-log.jsonl"
+        prompt = self.t / "cwd-prompt.md"
+        prompt.write_text("Check working directory.\n", encoding="utf-8")
+        tmp_caller = self.t / "caller-cwd"
+        tmp_caller.mkdir()
+
+        agy_spy = self.t / "spy-agy-cwd"
+        agy_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['CWD_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'cwd': os.getcwd(), 'entries': os.listdir(os.getcwd())}) + '\\n')\n"
+            "if os.environ.get('FAIL_STREAM_JSON') == '1' and 'stream-json' in sys.argv:\n"
+            "    sys.stderr.write('unknown option: --output-format stream-json\\n')\n"
+            "    sys.exit(2)\n"
+            "sys.stdout.write('ok\\n')\n",
+            encoding="utf-8",
+        )
+        agy_spy.chmod(0o755)
+
+        cl_spy = self.t / "spy-claude-cwd"
+        cl_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['CWD_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'cwd': os.getcwd(), 'entries': os.listdir(os.getcwd())}) + '\\n')\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        cl_spy.chmod(0o755)
+        cl_pick = self.t / "claude-pick"
+        cl_pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        cl_pick.chmod(0o755)
+
+        def run_case(runtime: str, caller_cwd: str, label: str, **extra_env: str):
+            if cwd_log.exists():
+                cwd_log.unlink()
+            env = self._env(
+                AP_ADHOC_AGY_BIN=str(agy_spy),
+                AP_ADHOC_CLAUDE_BIN=str(cl_spy),
+                AP_ADHOC_CLAUDE_PICK=str(cl_pick),
+                CWD_LOG=str(cwd_log),
+                **extra_env,
+            )
+            return self._run(
+                "--trace-id", f"cwd-{runtime}-{label}",
+                "--runtime", runtime,
+                "--task", "review",
+                "--prompt-file", str(prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+                env=env,
+                cwd=caller_cwd,
+            )
+
+        for runtime in ("agy", "claude"):
+            # Caller in '/' (and agy fallback) gets a new empty allowed directory removed afterwards.
+            extra = {"FAIL_STREAM_JSON": "1"} if runtime == "agy" else {}
+            with self.subTest(runtime=runtime, caller="/"):
+                r = run_case(runtime, "/", "root-slash", **extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(records), 2 if runtime == "agy" else 1)
+                seen_cwds = {os.path.realpath(rec["cwd"]) for rec in records}
+                self.assertEqual(len(seen_cwds), 1)
+                seen = next(iter(seen_cwds))
+                self.assertTrue(self.mod._is_allowed_read_dir(Path(seen)), seen)
+                self.assertNotEqual(seen, os.path.realpath("/"))
+                for rec in records:
+                    self.assertEqual(rec["entries"], [])
+                self.assertFalse(Path(seen).exists())
+
+            # Caller in '/root' (skip when it cannot be entered).
+            with self.subTest(runtime=runtime, caller="/root"):
+                if not (os.path.isdir("/root") and os.access("/root", os.X_OK)):
+                    self.skipTest("/root cannot be entered")
+                r = run_case(runtime, "/root", "root-home")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(records), 1)
+                seen = os.path.realpath(records[0]["cwd"])
+                self.assertTrue(self.mod._is_allowed_read_dir(Path(seen)), seen)
+                self.assertNotEqual(seen, os.path.realpath("/root"))
+                self.assertEqual(records[0]["entries"], [])
+                self.assertFalse(Path(seen).exists())
+
+            # Caller below /tmp keeps its directory.
+            with self.subTest(runtime=runtime, caller=str(tmp_caller)):
+                r = run_case(runtime, str(tmp_caller), "tmp")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(records), 1)
+                self.assertEqual(os.path.realpath(records[0]["cwd"]), os.path.realpath(str(tmp_caller)))
+
+            # Disallowed system temp directory refuses before running the child.
+            with self.subTest(runtime=runtime, caller="/", tmpdir="/var/tmp"):
+                import io
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch("os.getcwd", return_value="/"),
+                    mock.patch("tempfile.gettempdir", return_value="/var/tmp"),
+                    mock.patch("sys.stderr", stderr_buf),
+                    self.assertRaises(SystemExit) as cm,
+                ):
+                    self.mod._prepare_child_cwd(runtime)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertEqual(json.loads(stderr_buf.getvalue())["code"], "forbidden_read_dir")
+
+    def test_agy_refused_read_records_paths_and_prints_hint_line(self) -> None:
+        prompt = self.t / "rr-prompt.md"
+        prompt.write_text("Read outside cwd.\n", encoding="utf-8")
+        spy = self.t / "spy-agy-refused-read"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "mode = os.environ['RR_MODE']\n"
+            "sys.stdout.write(json.dumps({'event': 'init', 'conversation_id': 'rr-conv-1'}) + '\\n')\n"
+            "sys.stdout.write(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'user_input', 'text': 'permission check failed for read_file \"/should/ignore\"'}}) + '\\n')\n"
+            "if mode == 'single':\n"
+            "    sys.stdout.write(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_info': {'output': 'permission check failed for read_file \"/tmp/ext/a.md\"'}}}) + '\\n')\n"
+            "    sys.stderr.write('jetski: no output produced\\n')\n"
+            "elif mode == 'many':\n"
+            "    for i in range(25):\n"
+            "        p = f'/tmp/ext/file-{i}.md'\n"
+            "        for _ in range(2):\n"
+            "            sys.stdout.write(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_info': {'output': f'permission check failed for read_file \"{p}\"'}}}) + '\\n')\n"
+            "    sys.stderr.write('jetski: no output produced\\n')\n"
+            "elif mode == 'success':\n"
+            "    sys.stdout.write(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_info': {'output': 'permission check failed for read_file \"/tmp/ext/a.md\"'}}}) + '\\n')\n"
+            "    sys.stdout.write(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'answered anyway'}}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+
+        r1 = self._run(
+            "--trace-id", "rr-single",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(spy), RR_MODE="single"),
+        )
+        self.assertEqual(r1.returncode, 1, r1.stderr)
+        side1 = json.loads((self.runs / "rr-single.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side1["failure_reason"], "empty_output_jetski_no_output")
+        self.assertEqual(side1["refused_paths"], ["/tmp/ext/a.md"])
+        self.assertEqual(
+            r1.stderr.splitlines(),
+            ["read refused: /tmp/ext/a.md; name its directory with --read-dir"],
+        )
+
+        # Explicit stream-json mode also records refused_paths and prints one line.
+        r1s = self._run(
+            "--trace-id", "rr-single-sj",
+            "--runtime", "agy",
+            "--task", "review",
+            "--output-format", "stream-json",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(spy), RR_MODE="single"),
+        )
+        self.assertEqual(r1s.returncode, 1, r1s.stderr)
+        side1s = json.loads((self.runs / "rr-single-sj.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side1s["refused_paths"], ["/tmp/ext/a.md"])
+        self.assertEqual(
+            r1s.stderr.splitlines(),
+            ["read refused: /tmp/ext/a.md; name its directory with --read-dir"],
+        )
+
+        # Deduplicated and capped at 20 distinct paths; stderr still gets one line.
+        r2 = self._run(
+            "--trace-id", "rr-many",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(spy), RR_MODE="many"),
+        )
+        self.assertEqual(r2.returncode, 1, r2.stderr)
+        side2 = json.loads((self.runs / "rr-many.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side2["refused_paths"], [f"/tmp/ext/file-{i}.md" for i in range(20)])
+        self.assertEqual(
+            r2.stderr.splitlines(),
+            ["read refused: /tmp/ext/file-0.md; name its directory with --read-dir"],
+        )
+
+        # A run that ends with an answer does not record refused_paths or print the hint line.
+        r3 = self._run(
+            "--trace-id", "rr-success",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(spy), RR_MODE="success"),
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        side3 = json.loads((self.runs / "rr-success.run.json").read_text(encoding="utf-8"))
+        self.assertNotIn("refused_paths", side3)
+        self.assertNotIn("read refused:", r3.stderr)
 
 
 if __name__ == "__main__":

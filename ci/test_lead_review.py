@@ -1,0 +1,84 @@
+"""Tests of lead-review using fake CLIs on PATH."""
+import json, os, stat, subprocess, sys, tempfile, unittest
+from pathlib import Path
+REPO = Path(__file__).resolve().parent.parent
+REVIEW = REPO / "content/skills/lead/scripts/lead-review"
+HEAD, OLD, BASE = "a" * 40, "b" * 40, "c" * 40
+FAKE_BODY = """#!/usr/bin/env python3
+import json, os, sys
+cmd, a = os.path.basename(sys.argv[0]), sys.argv[1:]; S = json.loads(open(os.environ['FAKE_STATE']).read())
+body = sys.stdin.read() if cmd in ('ap', 'ont') else None
+open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': cmd, 'argv': a, 'extra': body}) + '\\n')
+if cmd == 'gh':
+    if S.get('gh_rc'): sys.exit(S['gh_rc'])
+    if a[:2] == ['pr', 'view']:
+        pr = a[2]; print(json.dumps({'files': [{'path': p} for p in S['files'].get(pr, [])]} if 'files' in a else S['pr'].get(pr, {'state': 'OPEN', 'headRefOid': S['head'], 'mergeable': 'MERGEABLE', 'isDraft': False, 'statusCheckRollup': [{'name': 'rust', 'conclusion': 'SUCCESS'}], 'title': 'T', 'body': 'B', 'additions': 1, 'deletions': 0, 'changedFiles': 1, 'headRefName': 'b'})))
+elif cmd == 'ap':
+    if a[:2] == ['review', 'start']: print(json.dumps({'review': {'object_type': 'review', 'native_key': 'rev-1'}}))
+    elif a[:2] == ['review', 'close']: print(json.dumps({'closed': True}))
+elif cmd == 'ont':
+    if S.get('ont_rc'): sys.exit(S['ont_rc'])
+    q = json.loads(body or '{}'); rows = S['reviews'] if q.get('object_type') == 'review' else S['merges']
+    ok = lambda r, w: True if not w else all(ok(r, c) for c in w['all']) if 'all' in w else r.get(w['eq'][0]) == w['eq'][1]
+    print(json.dumps({'result': {'objects': [{'id': {'object_type': q.get('object_type'), 'native_key': r['key']}, 'head': {'fields': {k: {'value': v} for k, v in r.items()}}} for r in rows if ok(r, q.get('where'))]}}))
+elif cmd == 'git':
+    if 'fetch' in a: sys.exit(S['fetch_rc'])
+    elif 'merge-base' in a and '--is-ancestor' not in a: print(S['mb_since'] if a[-1] == S['old'] else S['base'])
+    elif 'diff' in a: print(S['diff'], end=''); sys.exit(S['diff_rc'])
+    elif 'show' in a: print('Review policy')
+elif cmd == 'ap-adhoc-run':
+    open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': 'prompt', 'text': open(a[a.index('--prompt-file') + 1]).read()}) + '\\n')
+    open(a[a.index('--out') + 1], 'w').write(S['adhoc_out']); sys.exit(S['adhoc_rc'])
+"""
+class LeadReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.root = Path(self.tmp.name); self.bin, self.task = self.root / "bin", self.root / "task"
+        self.bin.mkdir(); (self.task / "reviews").mkdir(parents=True)
+        self.log, self.state = self.root / "calls.jsonl", self.root / "fake.json"
+        self.cfg = {"head": HEAD, "old": OLD, "base": BASE, "pr": {}, "files": {}, "reviews": [], "merges": [], "diff": "diff --git a/x.py b/x.py\n+ok\n",
+                    "diff_rc": 0, "fetch_rc": 0, "mb_since": BASE, "adhoc_out": f"Verdict: accept\n{HEAD}\n\nFine.\n", "adhoc_rc": 0}
+        self._save(); disp = self.bin / "_fake.py"; disp.write_text(FAKE_BODY); disp.chmod(disp.stat().st_mode | stat.S_IEXEC)
+        for name in ("gh", "ap", "ont", "git", "ap-adhoc-run"): (self.bin / name).symlink_to(disp)
+    def tearDown(self): self.tmp.cleanup()
+    def _save(self): self.state.write_text(json.dumps(self.cfg))
+    def _calls(self, cmd=None): return [r for r in ([json.loads(x) for x in self.log.read_text().splitlines() if x.strip()] if self.log.exists() else []) if cmd is None or r["cmd"] == cmd]
+    def _run(self, script, args, extra=None):
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", **(extra or {})}
+        return subprocess.run([sys.executable, str(script), *args], cwd=self.task, env=env, text=True, capture_output=True, timeout=30)
+    def _rargs(self, g, *extra): return ["10", "--intent", "i1", "--goal-file", str(g), "--author", "google", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
+    def test_02_review_rejects_bad_inputs_and_outputs(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        for patch, started in [({"diff": ""}, False), ({"diff_rc": 1}, False), ({"fetch_rc": 1}, False), ({"adhoc_out": f"> Verdict: accept\n{HEAD}\n"}, True), ({"adhoc_out": f"Verdict: accept\n{'d'*40}\n"}, True), ({"adhoc_rc": 1}, True)]:
+            self.log.unlink(missing_ok=True); self.cfg.update({"diff": "diff --git a/x b/x\n+1\n", "diff_rc": 0, "fetch_rc": 0, "adhoc_out": f"Verdict: accept\n{HEAD}\n\nok\n", "adhoc_rc": 0, **patch}); self._save()
+            self.assertEqual(self._run(REVIEW, self._rargs(g)).returncode, 2, patch); self.assertEqual(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")), started, patch)
+            if started: self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")), patch)
+    def test_03_rereview_findings_and_main_merge_full_diff(self):
+        g = self.task / "g.md"; g.write_text("Goal."); rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{OLD}\n\nFix bug at foo.py:12.\n")
+        self.cfg["reviews"] = [{"key": "rev0", "head": OLD, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]
+        for mb, src in [(BASE, OLD), ("e" * 40, BASE)]:
+            self.log.unlink(missing_ok=True); self.cfg["mb_since"] = mb; self._save()
+            r = self._run(REVIEW, self._rargs(g, "--since", OLD))
+            self.assertEqual(r.returncode, 0, r.stderr); self.assertEqual(next(c["argv"][-2:] for c in self._calls("git") if "diff" in c["argv"]), [src, HEAD]); self.assertIn("Fix bug at foo.py:12.", self._calls("prompt")[0]["text"])
+        self.cfg["reviews"] = []; self._save(); self.assertEqual(self._run(REVIEW, self._rargs(g, "--since", OLD)).returncode, 2)
+    def test_04_oversized_file_split_lossless(self):
+        g = self.task / "g.md"; g.write_text("Goal."); lines = ["diff --git a/big.py b/big.py"] + [f"+line_{i:03d}_payload_text" for i in range(25)]
+        self.cfg["diff"] = "\n".join(lines) + "\n"; self._save(); r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 0, r.stderr); prompts = [c["text"] for c in self._calls("prompt")]
+        self.assertGreaterEqual(len(prompts), 3); self.assertTrue(all("diff --git a/big.py b/big.py" in p for p in prompts)); self.assertTrue(all(ln in "\n".join(prompts) for ln in lines))
+    def test_16_review_read_dir_args(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        extra = [os.path.realpath(d) for d in ("/root/.agents", "/root/workspace/external/reference-docs") if os.path.isdir(d)]
+        def rds(clone):
+            self.log.unlink(missing_ok=True)
+            args = ["10", "--intent", "i1", "--goal-file", str(g), "--author", "google", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", clone, "--dir", str(self.task)]
+            r = self._run(REVIEW, args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            argv = self._calls("ap-adhoc-run")[0]["argv"]
+            return [argv[i + 1] for i, t in enumerate(argv) if t == "--read-dir"]
+        with tempfile.TemporaryDirectory(dir="/tmp") as ok_clone:
+            self.assertEqual(rds(ok_clone), [os.path.realpath(ok_clone), *extra])
+        bad_sym = self.task / "sym-etc"; bad_sym.symlink_to("/etc")
+        bad_file = self.task / "not-a-dir"; bad_file.write_text("x")
+        for refused in (str(self.task / "missing"), str(bad_sym), str(bad_file), "relative-clone", "/etc"):
+            self.assertEqual(rds(refused), extra, refused)
+if __name__ == "__main__": unittest.main()
