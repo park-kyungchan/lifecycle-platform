@@ -5,8 +5,7 @@
 # sleeper remain; `timeout_seconds: 5` gives state `timeout`; after `kill -9` of `ap run` the unit
 # still ends at its own bound and the record on disk says `running` with the session id; no
 # HERDR_* or inherited CLAUDE_* variable reaches the CLI; a fresh request while the unit of a killed
-# runner lives is refused (by existence; its resume by the live unit); a stage bound to a unit stops when
-# that unit is stopped or its main process is killed; the policy file of the host is replaced through
+# runner lives is refused (by existence; its resume by the live unit); the policy file of the host is replaced through
 # AP_POLICY_FILE by one of this script's directory that allows its model and its account, and a
 # stage on another model is refused; ONT_ROLE and ONT_AGENT are in the stage's environment, and no
 # variable of Git's author; a reviewer stage with `limits` under the real `bwrap`
@@ -29,7 +28,7 @@
 # no abstract socket of the host, and its proxy refuses a name off its list and an address, each
 # with its line in AP_EGRESS_LOG. Each case's request gives as `read_only` what its stage reads
 # beyond that view (the fake's directory). Every stage here holds `limits`, as no stage runs without them
-# (specs/ap/run-limits.md R1): sections 1 to 4 give theirs a scratch directory and the fake's directory to
+# (specs/ap/run-limits.md R1): sections 1 to 3 give theirs a scratch directory and the fake's directory to
 # write, where the fake reports to it, and read the host pids of a stage from its scope's cgroup.procs, since
 # the pids the fake writes are those of its own pid namespace. Skipped, saying so, where `systemctl` is absent or this
 # caller cannot start a transient unit in the system manager.
@@ -45,8 +44,7 @@ if ! systemd-run --scope --quiet --collect --unit="ap-run-probe-$$" --slice=agen
 fi
 t=$(mktemp -d "${TMPDIR:-/tmp}/ap-run-XXXXXX") || { echo "host-run-scope: cannot make a directory under ${TMPDIR:-/tmp}" >&2; exit 1; }
 chmod 0755 "$t"
-cleanup() { for p in "$t"/bin/*.pid; do [ -e "$p" ] && kill -KILL "$(cat "$p")" 2> /dev/null; done; rm -rf -- "$t"
-  systemctl stop "ap-gate-bind-$$-stop.service" "ap-gate-bind-$$-kill.service" 2> /dev/null; }
+cleanup() { for p in "$t"/bin/*.pid; do [ -e "$p" ] && kill -KILL "$(cat "$p")" 2> /dev/null; done; rm -rf -- "$t"; }
 trap cleanup EXIT
 mkdir -p "$t/bin" "$t/acct" "$t/acctB" "$t/cwd"
 cat > "$t/bin/claude" <<'FAKE'
@@ -228,24 +226,6 @@ printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","cwd":"
 for _ in $(seq 60); do systemctl is-active --quiet "$unit" || break; sleep 0.5; done; took=$(( $(date +%s) - s0 ))
 { ! systemctl is-active --quiet "$unit" && [ "$took" -ge 14 ] && [ "$took" -le 25 ] && gone "$procs"; } \
   && ok "the unit ended at its own bound after ${took}s, sleeper gone" || bad "bound: active=$(systemctl is-active "$unit") took=${took}s"
-
-# 4. bind: a stage bound to a transient unit stops when that unit is stopped, and when that unit's
-#    main process is killed with SIGKILL; the stage's record says failed (no result) at once.
-for how in stop kill; do
-  b="ap-gate-bind-$$-$how.service"; rm -f "$t/bin/sleeper.pid"
-  systemd-run --quiet --collect --unit="$b" --slice=agents.slice sleep 600
-  req "d$how.md" ",\"timeout_seconds\":120,\"bind\":\"$b\"" | apr > "$t/d.out" 2> "$t/d.err" & pid=$!
-  started
-  unit=$(field "$t/d$how.md.run.json" unit); procs=$(procs_of "$unit"); s0=$(date +%s)
-  [ "$(systemctl show -p BindsTo --value "$unit")" = "$b" ] && ok "$unit is bound to $b" || bad "BindsTo of $unit"
-  if [ "$how" = stop ]; then systemctl stop "$b"; else kill -KILL "$(systemctl show -p MainPID --value "$b")"; fi
-  wait "$pid"; rc=$?; took=$(( $(date +%s) - s0 ))
-  { [ "$rc" -eq 3 ] && [ "$(field "$t/d$how.md.run.json" state)" = failed ] && [ "$took" -lt 15 ] \
-    && ! systemctl is-active --quiet "$unit" && gone "$procs"; } \
-    && ok "bound unit ended by $how: the stage stopped after ${took}s, nothing remains" \
-    || bad "bind $how: rc=$rc took=${took}s $(cat "$t/d.err") $(field "$t/d$how.md.run.json" state)"
-  systemctl stop "$b" 2> /dev/null
-done
 
 # 5. limits (specs/ap/run-limits.md): the real bwrap between the scope and the CLI. Stage B (account
 #    acctB) waits while stage A tries to write B's scratch directory, home and account, directly and

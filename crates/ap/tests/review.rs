@@ -3674,6 +3674,24 @@ fn r6_a_packet_of_a_landed_head_records_the_admission_of_cross_family_false() {
 
 // spec: specs/ap/review.md#R6
 #[test]
+fn r6_a_packet_of_a_landed_head_with_a_unit_follows_the_family_rule() {
+    // `ap deliver` accepts such a review by kind, head and repository alone, so the unit does not open the family rule.
+    let policy = admission_policy(Some(true));
+    let mut r = landed_request("packet", Some("anthropic"));
+    r["unit"] = json!("u-1");
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    refusal(&mut s, "start", &r, "review_same_family", "model");
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+    // The owner's word beside a unit stays `invalid_input`.
+    r["owner_word"] = json!("w-1");
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    refusal(&mut s, "start", &r, "invalid_input", "owner_word");
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
 fn r6_other_kinds_and_a_packet_without_a_repository_start_as_before() {
     let policy = admission_policy(Some(true));
     // A design review of a head without a pull request and without an author family starts as before.

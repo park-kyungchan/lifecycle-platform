@@ -96,7 +96,7 @@ A closed review is refused with `review_already_closed`; retry with a new `attem
 A pull request without a unit that has 3 packet reviews with the verdict `repair` (revoked ones count) takes a new
 review only when `again` names a current order, decision or answer of the user said after the newest of them (routed
 to the request's `intent` when it has one), else `review_round_cap`, before GitHub is read (`specs/ap/review.md` R7).
-It does not launch a reviewer. On `work@33`, `start` writes `family` from `model` (omitting `runtime`, which the request does not carry) (`specs/ap/review.md` R5). Example stdin for `ap review start`:
+It does not launch a reviewer. On `work@33`, `start` writes `family` from `model` (omitting `runtime`, which the request does not carry) (`specs/ap/review.md` R5). `start` also takes `author_family` and, for a same-family look the owner has named, `owner_word`; a `packet` that names a repository is admitted by the same rule with or without a pull request, so a head that has landed is covered (`specs/ap/review.md` R6, R14). Example stdin for `ap review start`:
 
 ```json
 {"task_dir":"/root/workspace/work/example","kind":"packet","head":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","base":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repository":"owner/repo","pull_request":12,"runs":[{"object_type":"worker_run","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"run-key"}],"model":"reviewer-model","effort":"high","prompt":"/root/workspace/work/example/prompt.md"}
