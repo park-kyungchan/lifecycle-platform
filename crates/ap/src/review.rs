@@ -689,22 +689,46 @@ pub(crate) fn check_owner_word(
     }
     Ok(())
 }
-/// Whether `target` is `<repository>#<n>[,<n>...]:same_family_review` with 1 to 10 numbers (each without a
-/// sign or a leading zero, in any order) of which one is `pull_request` (`specs/ap/review.md` R14).
+/// Whether `target` is `<repository>#<n>[,<n>...][;<repository>#<n>[,<n>...]...]:same_family_review`: groups
+/// joined by `;`, each repository `owner/name` and named once, 1 to 10 numbers in all (each without a sign or a
+/// leading zero, in any order), and the group of `repository` holds `pull_request` (`specs/ap/review.md` R14).
+/// A target holding `@` (a break-glass target) never passes.
 fn same_family_target(target: &str, repository: &str, pull_request: u64) -> bool {
-    let Some((repo, list)) = target
-        .strip_suffix(":same_family_review")
-        .and_then(|t| t.split_once('#'))
-    else {
+    let Some(body) = target.strip_suffix(":same_family_review") else {
         return false;
     };
-    let numbers: Vec<&str> = list.split(',').collect();
+    let name = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    };
     let number =
-        |n: &&str| !n.is_empty() && !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit());
-    repo == repository
-        && (1..=10).contains(&numbers.len())
-        && numbers.iter().all(number)
-        && numbers.iter().any(|n| n.parse() == Ok(pull_request))
+        |n: &str| !n.is_empty() && !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit());
+    let mut seen: Vec<&str> = Vec::new();
+    let mut total = 0usize;
+    let mut found = false;
+    for group in body.split(';') {
+        let Some((repo, list)) = group.split_once('#') else {
+            return false;
+        };
+        let good_repo = repo
+            .split_once('/')
+            .is_some_and(|(o, n)| name(o) && name(n));
+        if !good_repo || seen.contains(&repo) {
+            return false;
+        }
+        seen.push(repo);
+        for n in list.split(',') {
+            if !number(n) {
+                return false;
+            }
+            total += 1;
+            if repo == repository && n.parse() == Ok(pull_request) {
+                found = true;
+            }
+        }
+    }
+    (1..=10).contains(&total) && found
 }
 /// The member `owner_word` of a start: absent (or null), or a key without whitespace of 1 to `WORD_KEY_MAX` bytes on
 /// a request with `pull_request` and without a unit; else `invalid_input` (field `owner_word`).
@@ -1526,5 +1550,32 @@ mod w16_attribution_tests {
             body.get("session").is_none(),
             "session must be omitted, got {body}"
         );
+    }
+}
+
+// spec: specs/ap/review.md#R14
+#[cfg(test)]
+mod r14_target_tests {
+    use super::same_family_target;
+
+    #[test]
+    fn each_repository_of_one_word_is_asked_with_its_own_numbers() {
+        let t = "owner/repo#12,3;other/x#7:same_family_review";
+        assert!(same_family_target(t, "owner/repo", 12));
+        assert!(same_family_target(t, "owner/repo", 3));
+        assert!(same_family_target(t, "other/x", 7));
+        assert!(!same_family_target(t, "owner/repo", 7));
+        assert!(!same_family_target(t, "other/x", 12));
+        assert!(!same_family_target(t, "other/y", 7));
+        for bad in [
+            "owner/repo#1,2,3,4,5,12;other/x#6,7,8,9,10:same_family_review",
+            "owner/repo#12;:same_family_review",
+            "owner/repo#12;other/x#7;owner/repo#3:same_family_review",
+            "owner/repo#12;other/x#7 :same_family_review",
+            "owner/repo#12;other/x#7@abc:same_family_review",
+            "owner/repo#12@abc;other/x#7",
+        ] {
+            assert!(!same_family_target(bad, "other/x", 7), "{bad}");
+        }
     }
 }

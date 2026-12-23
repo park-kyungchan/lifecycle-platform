@@ -70,6 +70,11 @@ class LeadReviewTest(unittest.TestCase):
         for extra, want in [((), None), (("--owner-word", "w-1"), "w-1")]:
             self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra)); self.assertEqual(r.returncode, 0, r.stderr)
             body = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"])); self.assertEqual(body.get("owner_word"), want, extra)
+        for extra, role in [(("--author", "anthropic"), "cross_family_review"), (("--author", "anthropic", "--owner-word", "w-1"), "same_family_review"), (("--owner-word", "w-1"), "cross_family_review"), (("--author", "anthropic", "--runtime", "agy", "--owner-word", "w-1"), "cross_family_review")]:
+            self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra)); self.assertEqual(r.returncode, 0, r.stderr)
+            for c in self._calls("ap-adhoc-run"):
+                self.assertEqual(c["argv"][c["argv"].index("--role") + 1], role, extra); self.assertEqual("--author-family" in c["argv"], role == "cross_family_review", extra)
+            self.assertTrue(self._calls("ap-adhoc-run"))
     def test_16_review_read_dir_args(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         extra = [os.path.realpath(d) for d in ("/root/.agents", "/root/workspace/external/reference-docs") if os.path.isdir(d)]

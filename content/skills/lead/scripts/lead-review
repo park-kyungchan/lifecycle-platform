@@ -73,10 +73,13 @@ def read_dir_args(raw_dirs):
         if rp.is_dir() and any(rp == root or root in rp.parents for root in ALLOWED_READ_ROOTS) and str(rp) not in seen:
             seen.add(str(rp)); out += ["--read-dir", str(rp)]
     return out
+# ap review start has checked the owner's word by now; only such a look may run on the author's own family.
+own = a.owner_word and a.runtime == "claude" and a.author == "anthropic"
+role, guard = ("same_family_review", []) if own else ("cross_family_review", ["--author-family", a.author])
 read_dirs = read_dir_args([a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
 def ask_part(i):
     src, out = f"{stem}.p{i + 1}.md", f"{stem}.p{i + 1}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt(f" Part {i + 1} of {len(parts)}." if len(parts) > 1 else "", parts[i]), encoding="utf-8")
-    r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-p{i + 1}-{head[:8]}", "--runtime", a.runtime, "--effort", a.effort, "--task", "review", "--role", "cross_family_review", "--lane", "execution_order", "--author-family", a.author, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
+    r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-p{i + 1}-{head[:8]}", "--runtime", a.runtime, "--effort", a.effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
     lines = (Path(out).read_text(encoding="utf-8", errors="replace") if os.path.isfile(out) else "").splitlines()
     return (lines[0].split()[1], "\n".join(lines[2:]).strip()) if r.returncode == 0 and len(lines) >= 2 and lines[0] in ("Verdict: accept", "Verdict: repair") and lines[1].strip() == head else None
 with cf.ThreadPoolExecutor(3) as pool: answers = list(pool.map(ask_part, range(len(parts))))

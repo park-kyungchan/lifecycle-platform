@@ -1532,6 +1532,13 @@ fn r14_an_owner_word_admits_a_same_family_review_of_its_pull_requests() {
         ("owner/repo#12:same_family_review", NOW),
         ("owner/repo#30,12,7:same_family_review", NOW),
         ("owner/repo#1,2,3,4,5,6,7,8,9,12:same_family_review", NOW),
+        // One message naming pull requests of two repositories: each group read for its own repository.
+        ("owner/repo#12;other/x#7:same_family_review", NOW),
+        ("other/x#7,8;owner/repo#12:same_family_review", NOW),
+        (
+            "other/x#1,2,3,4,5;owner/repo#6,7,8,9,12:same_family_review",
+            NOW,
+        ),
     ] {
         let mut s = Script::new(vec![
             word_get("w-1", same_family_word(target), now),
@@ -1641,6 +1648,26 @@ fn r14_an_owner_word_admits_a_same_family_review_of_its_pull_requests() {
         "owner/repo#12:break_glass",
         "#12:same_family_review",
         "",
+        // Two repositories: the number of the other repository, 11 numbers over two groups, an empty
+        // group, a trailing ';', a repeated repository, a space, a repository not owner/name, a
+        // break-glass target joined by ';'.
+        "owner/repo#7;other/x#12:same_family_review",
+        "other/x#12;owner/repo#7:same_family_review",
+        "owner/repo#1,2,3,4,5,12;other/x#6,7,8,9,10:same_family_review",
+        "owner/repo#12;:same_family_review",
+        ";owner/repo#12:same_family_review",
+        "owner/repo#12;;other/x#7:same_family_review",
+        "owner/repo#12;other/x#:same_family_review",
+        "owner/repo#12;other/x:same_family_review",
+        "owner/repo#12;owner/repo#7:same_family_review",
+        "owner/repo#7;owner/repo#12:same_family_review",
+        "owner/repo#12; other/x#7:same_family_review",
+        "owner/repo#12;other/x #7:same_family_review",
+        "owner/repo#12;x#7:same_family_review",
+        "owner/repo#12;a/b/c#7:same_family_review",
+        &format!("owner/repo#12@{HEAD};other/x#7:same_family_review"),
+        &format!("owner/repo#12;other/x#7@{HEAD}:same_family_review"),
+        &format!("other/x#7;owner/repo#12@{HEAD}"),
     ] {
         let mut s =
             Script::new(vec![word_get("w-1", same_family_word(target), NOW)]).with_policy(&policy);
