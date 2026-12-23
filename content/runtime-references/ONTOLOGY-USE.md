@@ -19,7 +19,7 @@ Read this when you need more from the store than `ap status --brief` gives, or w
 
 `ap explain <type>` says what a type is for, and `ont describe <<< '{"object_type":"unit"}'` prints every property of it, which is long; `ont describe < /dev/null` names all types, views and functions. The member `select` of `ont search` cuts an answer to the properties you name. A function takes its parameters on standard input: `ont fn sql_pace <<< '{"parameters":{"pool":"quota-agy"}}'`. Some answers are very large (all actions, all findings, all requests), so write such an answer to a file and read the part you need. Trust a filtered answer only when `basis.qualified` is true, and follow `continuation` until it is null.
 
-The views `requests_by_topic`, `criteria_of_intent`, `units_of_intent`, `units_live`, `runs_running`, `merge_queue`, `wave_handover`, `principles` (the user's standing wishes) and `bottlenecks` answer narrower questions. The view `holds_on_work` leaves out every hold that names no subject, so it does not show that nothing is held. The times of checks, landings and installations are on the objects of type `merge`; read a failed hosted run on GitHub.
+The views `requests_by_topic`, `criteria_of_intent`, `units_of_intent`, `units_live`, `runs_running`, `merge_queue`, `wave_handover`, `principles` (the user's standing wishes) and `bottlenecks` answer narrower questions. The view `holds_on_work` leaves out every hold that names no subject, so it does not show that nothing is held. `ap status --brief` names every active hold. The times of checks, landings and installations are on the objects of type `merge`; read a failed hosted run on GitHub.
 
 ## Writing
 
