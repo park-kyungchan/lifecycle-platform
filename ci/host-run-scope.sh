@@ -8,8 +8,8 @@
 # runner lives is refused (by existence; its resume by the live unit); a stage bound to a unit stops when
 # that unit is stopped or its main process is killed; the policy file of the host is replaced through
 # AP_POLICY_FILE by one of this script's directory that allows its model and its account, and a
-# stage on another model is refused; ONT_ROLE and ONT_AGENT (and with git_author the two author
-# variables) are in the stage's environment; a reviewer stage with `limits` under the real `bwrap`
+# stage on another model is refused; ONT_ROLE and ONT_AGENT are in the stage's environment, and no
+# variable of Git's author; a reviewer stage with `limits` under the real `bwrap`
 # cannot write its cwd, nor the scratch directory, the home or the account of another stage with
 # `limits` running at the same time (directly or through that stage's /proc/<pid>/root), but writes
 # its own scratch directory, which is gone after the return, and its home of the launch
@@ -177,18 +177,14 @@ req p.md | sed 's/"haiku"/"opus"/' | apr > "$t/p.out" 2> "$t/p.err"; rc=$?
   && ok "a model the policy does not allow is refused model_not_allowed, no file written" || bad "policy refusal: rc=$rc $(cat "$t/p.err")"
 
 # The role reaches the engine as the actor's claim: ONT_ROLE and ONT_AGENT are in every stage's
-# environment (never the caller's), and only with git_author do the two author variables follow.
-# No unit or intent is given here: this script runs on the host and touches no store.
+# environment (never the caller's), and no variable of Git's author follows them.
+# No intent is given here: this script runs on the host and touches no store.
 echo answer > "$t/bin/mode"
-req f.md ',"ont_role":"verifier","git_author":true' | ONT_ROLE=lead ONT_AGENT=caller GIT_AUTHOR_NAME=caller apr > "$t/f.out" 2> "$t/f.err"; rc=$?
-{ [ "$rc" -eq 0 ] && [ "$(grep -c '^ONT_' "$t/bin/env")" -eq 2 ] && grep -qx 'ONT_ROLE=verifier' "$t/bin/env" \
-  && grep -qx 'ONT_AGENT=claude:haiku' "$t/bin/env" && grep -qx 'GIT_AUTHOR_NAME=verifier haiku' "$t/bin/env" \
-  && grep -qx 'GIT_AUTHOR_EMAIL=verifier.haiku@agents.invalid' "$t/bin/env"; } \
-  && ok "ONT_ROLE=verifier, ONT_AGENT=claude:haiku and, with git_author, the two author variables reached the CLI" \
-  || bad "actor and author: rc=$rc $(grep -E '^(ONT|GIT)_' "$t/bin/env") $(cat "$t/f.err")"
-req g.md | apr > "$t/g.out" 2> "$t/g.err"; rc=$?
-{ [ "$rc" -eq 0 ] && grep -qx 'ONT_ROLE=reviewer' "$t/bin/env" && ! grep -q '^GIT_' "$t/bin/env"; } \
-  && ok "without git_author no variable of Git's reached the CLI; ONT_ROLE=reviewer" || bad "no author: rc=$rc $(grep -E '^(ONT|GIT)_' "$t/bin/env")"
+req f.md | ONT_ROLE=lead ONT_AGENT=caller GIT_AUTHOR_NAME=caller apr > "$t/f.out" 2> "$t/f.err"; rc=$?
+{ [ "$rc" -eq 0 ] && [ "$(grep -c '^ONT_' "$t/bin/env")" -eq 2 ] && grep -qx 'ONT_ROLE=reviewer' "$t/bin/env" \
+  && grep -qx 'ONT_AGENT=claude:haiku' "$t/bin/env" && ! grep -q '^GIT_' "$t/bin/env"; } \
+  && ok "ONT_ROLE=reviewer and ONT_AGENT=claude:haiku reached the CLI, the caller's variables and Git's author did not" \
+  || bad "actor: rc=$rc $(grep -E '^(ONT|GIT)_' "$t/bin/env") $(cat "$t/f.err")"
 
 # 2. No answer: timeout_seconds 5 gives state timeout, and nothing remains.
 echo silent > "$t/bin/mode"; rm -f "$t/bin/sleeper.pid"; s0=$(date +%s)
@@ -380,7 +376,7 @@ sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 2
     && ok "egress: AP_EGRESS_LOG is mode 0600 with two lines of this reviewer, not_listed and literal; the record names the proxy and api.anthropic.com" \
     || bad "egress: record $(ls -l "$t/egress.jsonl" 2> /dev/null) $(cat "$t/egress.jsonl" 2> /dev/null) $(field "$t/e.md.run.json" limits)"
   # spec: specs/ap/door.md#R1
-  # The door (specs/ap/door.md): a verifier stage with limits asks for route and for another
+  # The door (specs/ap/door.md): an implementer stage with limits asks for route and for another
   # function, and runs `ap check` for its worktree, whose PC (a host that does not exist) the ping
   # of a fake tailscale never reaches. The fakes ont and tailscale lie in bin, which the view cannot
   # write: their files show they ran outside it. The stage's ap check reads this second policy. Its
@@ -408,6 +404,7 @@ FAKEONT
 cat > /dev/null
 sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
 printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}\n'
 r=$(ap fn route < /dev/null 2> /dev/null); rc1=$?
 ap fn other < /dev/null > "$TMPDIR/other.out" 2> "$TMPDIR/other.err"; rc2=$?
 grep -q 'not_granted' "$TMPDIR/other.err" "$TMPDIR/other.out" && code=not_granted || code=other
@@ -417,22 +414,22 @@ said="route $rc1 $r; other $rc2 $code; bare $rc0 $n; check $rc3 $c"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 DOOR
   chmod 0755 "$t/bin/claude" "$t/bin/ont" "$t/bin/tailscale"
-  printf '{"role":"reviewer","ont_role":"verifier","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","read_only":["%s","%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
-    "$t/acct" "$t/dcwd" "$t/prompt.md" "$t/door.md" "$t/scratch3" "$t/bin" "$t/policy-door.json" "$ap" "$t/policy-door.json" \
+  printf '{"role":"implementer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","write":["%s"],"read_only":["%s","%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
+    "$t/acct" "$t/dcwd" "$t/prompt.md" "$t/door.md" "$t/scratch3" "$t/dcwd" "$t/bin" "$t/policy-door.json" "$ap" "$t/policy-door.json" \
     | env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$t/policy-door.json" \
       AP_DOOR_LOG="$t/door.jsonl" AP_CHECKS_LOG="$t/checks.jsonl" "$ap" run > "$t/door.out" 2> "$t/door.err"; rc=$?
   ans=$(cat "$t/door.md" 2> /dev/null)
   { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; bare 2 {error:{code:whole_suite_refused,detail:null,field:command}}|; check 0 check: on this host (pc_unreachable)|" ]; } \
     && ok "door: ap fn route answered, ap fn other was refused not_granted by the engine, a whole ap check was refused whole_suite_refused, another command with a reason ran here after pc_unreachable: $ans" \
     || bad "door: rc=$rc $ans $(tail -c 400 "$t/door.err")"
-  { [ "$(cat "$t/bin/ont.calls" 2> /dev/null)" = "$(printf 'fn route ONT_ROLE=verifier\nfn other ONT_ROLE=verifier')" ] && grep -q '^ping ' "$t/bin/tailscale.calls" 2> /dev/null; } \
-    && ok "door: the engine was asked as the verifier for both names and the ping ran, both outside the view" \
+  { [ "$(cat "$t/bin/ont.calls" 2> /dev/null)" = "$(printf 'fn route ONT_ROLE=implementer\nfn other ONT_ROLE=implementer')" ] && grep -q '^ping ' "$t/bin/tailscale.calls" 2> /dev/null; } \
+    && ok "door: the engine was asked as the implementer for both names and the ping ran, both outside the view" \
     || bad "door: ont $(cat "$t/bin/ont.calls" 2> /dev/null) tailscale $(cat "$t/bin/tailscale.calls" 2> /dev/null)"
   python3 -I -c 'import json,os,sys; t=sys.argv[1]; f=t+"/door.jsonl"
 lines=[json.loads(l) for l in open(f)]
 checks=[(l["verb"], l["reason"], l["why"]) for l in lines if l["verb"] in ("check", "checked")]
 sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 5
-         or any(l["run"] != t+"/door.md.run.json" or l["role"] != "verifier" for l in lines)
+         or any(l["run"] != t+"/door.md.run.json" or l["role"] != "implementer" for l in lines)
          or checks != [("check", "whole_suite_refused", None), ("check", "pc_unreachable", "a doubt of the gate"),
                        ("checked", None, "a doubt of the gate")])' "$t" \
     && ok "door: its record is mode 0600 with five lines of this stage's run and role, the whole check's with its reason" || bad "door: record $(ls -l "$t/door.jsonl" 2> /dev/null) $(cat "$t/door.jsonl" 2> /dev/null)"
@@ -450,7 +447,7 @@ sys.exit(not (r.get("host")=="local" and r.get("reason")=="pc_unreachable" and r
     && ok "door: the door and the scratch directory are gone" \
     || bad "door: $(ls -d "$t/scratch3.door" "$t/scratch3" 2> /dev/null | tr '\n' ' ')"
   # spec: specs/ap/run-limits.md#R16
-  # The view (specs/ap/run-limits.md R16): a verifier stage with limits, in a worktree of a clone
+  # The view (specs/ap/run-limits.md R16): an implementer stage with limits, in a worktree of a clone
   # with a GitHub origin, its policy (whose PC no one answers) named in its request and in the
   # caller's environment; a bin directory of its own (its fake CLI, a tailscale that exits 1 and the
   # built ap; no fake ont; $t/bin neither on its PATH nor bound). Its fake CLI says, printing no
@@ -477,6 +474,7 @@ sys.exit(not (r.get("host")=="local" and r.get("reason")=="pc_unreachable" and r
 cat > /dev/null
 sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
 printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}\n'
 here=$(cd "$(dirname "$0")" && pwd)
 seen=; while read -r p; do { test -e "$p" || test -L "$p"; } && seen="$seen $p"; done < "$here/paths"
 runs="$(ls -A /run 2> /dev/null | tr '\n' ' ')/$(ls -A /run/systemd 2> /dev/null | tr '\n' ' ')"
@@ -494,8 +492,8 @@ said="seen:$seen; run $runs; uid_map $uid; CapEff $eff; CapBnd $bnd; userns $ns;
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 VIEW
   chmod 0755 "$v/bin/claude" "$v/bin/tailscale"
-  printf '{"role":"reviewer","ont_role":"verifier","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","read_only":["%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
-    "$t/acct" "$v/wt" "$t/prompt.md" "$t/view.md" "$t/scratchV" "$v/bin" "$ap" "$v/policy.json" \
+  printf '{"role":"implementer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","write":["%s"],"read_only":["%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
+    "$t/acct" "$v/wt" "$t/prompt.md" "$t/view.md" "$t/scratchV" "$v/wt" "$v/bin" "$ap" "$v/policy.json" \
     | env -i PATH="$v/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$v/policy.json" \
       AP_DOOR_LOG="$t/door-view.jsonl" AP_CHECKS_LOG="$t/checks-view.jsonl" "$ap" run > "$t/view.out" 2> "$t/view.err"; rc=$?
   ans=$(cat "$t/view.md" 2> /dev/null)

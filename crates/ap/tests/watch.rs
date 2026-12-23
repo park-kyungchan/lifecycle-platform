@@ -5036,7 +5036,7 @@ impl RunFake {
             // A stage that must read (R17 of run) ran a tool before its answer: the fake `claude`
             // calls `tool` after `init` for such a role, in the modes that answer.
             let init = r#"init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; }"#;
-            let reads = r#"init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; case $ONT_ROLE in implementer|fixer|writer|verifier) case $mode in limit1|limitok|limitrej|noout|other|typed) ;; *) tool ;; esac ;; esac; }"#;
+            let reads = r#"init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; case $ONT_ROLE in implementer|fixer) case $mode in limit1|limitok|limitrej|noout|other) ;; *) tool ;; esac ;; esac; }"#;
             let text = if name == "claude" {
                 assert!(text.contains(init));
                 text.replacen(init, reads, 1)
@@ -5048,8 +5048,6 @@ impl RunFake {
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         std::fs::write(t.join("prompt.md"), "review this\n").unwrap();
-        std::fs::write(t.join("mcp.json"), "{}\n").unwrap();
-        std::fs::write(t.join("schema.json"), "{\"type\":\"object\"}\n").unwrap();
         Self {
             t,
             env: vec![
@@ -5198,8 +5196,6 @@ fn r26_runtimes_flag_lists_match_ap_run_stages() {
         "effort": "high",
         "cwd": rf.p("cwd"),
         "prompt": rf.p("prompt.md"),
-        "mcp_config": [rf.p("mcp.json")],
-        "answer_schema": rf.p("schema.json"),
         "resume": {"record": rf.p("claude-reviewer.run.json")},
         "out": rf.p("claude-extra"),
         "limits": reader,
@@ -5228,10 +5224,6 @@ fn r26_runtimes_flag_lists_match_ap_run_stages() {
         "limits": reader,
     }));
     for req in &requests {
-        if req.get("answer_schema").is_some() {
-            std::fs::write(rf.t.join("bin/mode-acc_claude"), "typed").unwrap();
-            std::fs::write(rf.t.join("bin/object"), "{\"ok\":true}").unwrap();
-        }
         let (v, exit) = ap::run::execute(&mut rf, req).unwrap();
         assert_eq!(exit, 0, "{req}: {v}");
     }

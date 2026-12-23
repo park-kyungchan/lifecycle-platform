@@ -4276,15 +4276,11 @@ pub(crate) struct Owed {
 /// file up to the placement, then the command on the PC with its row (R15), bound by `timeout`
 /// from `arrival`. Nothing of the worktree runs on this host. `served` says, once the PC answered,
 /// whether the request is still served: a request the door ended appends no row. The row carries
-/// the stage's run record and the head the stage sent (`door`). With `by_skips`, a whole check is read
+/// the stage's run record and the head the stage sent (`door`). A whole check is read
 /// against the `vps` rows of `ci/skips.json` (R27): a table not of its form makes it the stage's to
 /// run here; met rows, after an exit 0 on the PC, are owed, their `how` lines the stage's to run here.
 /// Beside the end it returns what the probe of R4 read for this request, which the row of a call the
 /// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "for_door carries the door's context, policy, timing, run identity, skip flag, and optional store"
-)]
 pub(crate) fn for_door(
     ctx: &Ctx,
     call: &Call,
@@ -4292,7 +4288,6 @@ pub(crate) fn for_door(
     (arrival, start): (Instant, SystemTime),
     door: (&str, Option<&str>),
     served: &dyn Fn() -> bool,
-    by_skips: bool,
     store: Option<&str>,
 ) -> (Ended, Option<Probe>) {
     let tree = match worktree(ctx, &call.dir) {
@@ -4307,7 +4302,7 @@ pub(crate) fn for_door(
         Err(f) => return (Ended::Here(f.code), None),
     };
     // R27: `whole` first, so a command that is not a whole check starts no git for this.
-    let owed = if by_skips && whole(&call.command) {
+    let owed = if whole(&call.command) {
         skip_reading(ctx, &tree.dir)
     } else {
         Skips::No

@@ -55,7 +55,7 @@ const FAKE_AGY: &str = include_str!("fixtures/fake-agy.sh");
 /// is new; the shared fixture is unchanged.
 fn fake_claude() -> String {
     let init = r#"init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; }"#;
-    let reads = r#"init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; case $ONT_ROLE in implementer|fixer|writer|verifier) case $mode in limit1|limitok|limitrej|quiet|noout|other|typed) ;; *) tool ;; esac ;; esac; }"#;
+    let reads = r#"init() { printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"; case $ONT_ROLE in implementer|fixer) case $mode in limit1|limitok|limitrej|quiet|noout|other) ;; *) tool ;; esac ;; esac; }"#;
     let default = "  *)       init; said";
     let quiet = "  quiet)   # a verdict and no tool\n           init; said \"Verdict: accept\"; result false 'Verdict: accept\\nhead' 3 ;;\n  *)       init; said";
     assert!(FAKE.contains(init) && FAKE.contains(default));
@@ -1029,15 +1029,12 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
         "turns",
         "tokens",
         "permission_denials",
-        "expect_file_before",
         "results",
         "expect_met",
         "unmet",
         "resumes",
         "limit",
         "attempts",
-        "compact_window",
-        "compact_percent",
         "cpu_seconds",
         "policy",
         "run_object",
@@ -1142,12 +1139,6 @@ fn a3_no_herdr_or_inherited_claude_variable_and_hooks_and_mcp_off() {
         launch.contains(&"RuntimeMaxSec=3310s".to_owned()),
         "{launch:?}"
     );
-    // A request that names an MCP configuration gets exactly that one.
-    f.reset_calls();
-    let mut r = f.request("m.md");
-    r["mcp_config"] = json!(["/etc/ap-test/mcp.json"]);
-    f.run(&r).unwrap();
-    assert!(f.calls()[0].contains("--strict-mcp-config --mcp-config /etc/ap-test/mcp.json"));
     // No request can put a HERDR_ or CLAUDE_ variable back.
     for name in ["HERDR_ENV", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CONFIG_DIR"] {
         let mut r = f.request("n.md");
@@ -1158,10 +1149,8 @@ fn a3_no_herdr_or_inherited_claude_variable_and_hooks_and_mcp_off() {
 
 // ---- A2: the cases of ci/test-lead-review.sh -------------------------------------------------
 
-/// (a) "integration on the Lead's account": the account and model come from the request, also
-/// for a reviewer with `integration` on the Lead's account; `integration` is a reviewer's member
-/// only (another role refuses `invalid_input`); a directory whose name only begins with the Lead's
-/// is another account; the account is required.
+/// (a) The account and model come from the request, also for a reviewer on the Lead's account; a
+/// directory whose name only begins with the Lead's is another account; the account is required.
 #[test]
 fn a2_account_and_model_from_the_request() {
     let mut f = Fake::new();
@@ -1173,7 +1162,6 @@ fn a2_account_and_model_from_the_request() {
     let mut r = f.request("i.md");
     r["account"] = json!(lead);
     r["model"] = json!("fable");
-    r["integration"] = json!(true);
     let (v, status) = f.run(&r).unwrap();
     assert_eq!(status, 0);
     let calls = f.calls();
@@ -1185,12 +1173,6 @@ fn a2_account_and_model_from_the_request() {
             .starts_with("Verdict: accept\n")
     );
     assert_eq!(v["account"], lead.as_str());
-    f.reset_calls();
-    let mut r = f.request("j.md");
-    r["role"] = json!("implementer");
-    r["integration"] = json!(true);
-    assert_eq!(code(f.run(&r)), "invalid_input@integration");
-    assert!(f.calls().is_empty());
     // A name that only begins with the Lead's directory is another account.
     let mut r = f.request("k.md");
     r["role"] = json!("fixer");
@@ -1222,12 +1204,7 @@ fn a1_lead_account_is_admitted_for_every_role() {
         alias.clone(),
     ];
     let mut n = 0;
-    for (role, integration) in [
-        ("implementer", false),
-        ("fixer", false),
-        ("reviewer", false),
-        ("reviewer", true),
-    ] {
+    for role in ["implementer", "fixer", "reviewer"] {
         for lead in spellings.iter().map(String::as_str) {
             // As `account`: the one launch is on it.
             n += 1;
@@ -1235,9 +1212,6 @@ fn a1_lead_account_is_admitted_for_every_role() {
             let mut r = f.request(&out);
             r["role"] = json!(role);
             r["account"] = json!(lead);
-            if integration {
-                r["integration"] = json!(true);
-            }
             f.reset_calls();
             let (v, status) = f.run(&r).unwrap();
             assert_eq!(
@@ -1257,9 +1231,6 @@ fn a1_lead_account_is_admitted_for_every_role() {
             let mut r = f.request(&out);
             r["role"] = json!(role);
             r["next_accounts"] = json!([lead]);
-            if integration {
-                r["integration"] = json!(true);
-            }
             f.mode("a1", "limit1");
             f.reset_calls();
             let (v, status) = f.run(&r).unwrap();
@@ -1273,11 +1244,6 @@ fn a1_lead_account_is_admitted_for_every_role() {
             f.clear("a1");
         }
     }
-    // `integration` is still a member of the reviewer only.
-    let mut r = f.request("j.md");
-    r["role"] = json!("fixer");
-    r["integration"] = json!(true);
-    assert_eq!(code(f.run(&r)), "invalid_input@integration");
     // A missing directory is `account_missing`, for the Lead's own account as for any other.
     let mut r = f.request("k.md");
     r["next_accounts"] = json!([f.p("no-such-account")]);
@@ -1695,7 +1661,6 @@ fn author_whose_cwd_is_read_only_is_refused() {
 
 // spec: specs/ap/run-limits.md#R1
 // spec: specs/ap/run.md#R2
-// spec: specs/ap/run.md#R53
 // spec: specs/ap/run.md#R65
 #[test]
 fn no_stage_without_limits() {
@@ -1708,7 +1673,7 @@ fn no_stage_without_limits() {
         ("codex", |f, out| f.codex(out)),
     ];
     for (runtime, make) in kinds {
-        for role in ["reviewer", "implementer", "fixer", "writer"] {
+        for role in ["reviewer", "implementer", "fixer"] {
             for host in [None, Some("pc")] {
                 let what = format!("{runtime} {role} host {host:?}");
                 let mut f = Fake::new();
@@ -1742,6 +1707,103 @@ fn no_stage_without_limits() {
                     "{what}"
                 );
             }
+        }
+    }
+}
+
+/// A request of each runtime that is admitted as it stands.
+type Make = fn(&Fake, &str) -> Value;
+const RUNTIMES: [(&str, Make); 3] = [
+    ("claude", |f, out| f.request(out)),
+    ("agy", |f, out| f.agy(out)),
+    ("codex", |f, out| f.codex(out)),
+];
+
+// spec: specs/ap/run.md#R2
+// spec: specs/ap/run-object.md#R1
+#[test]
+fn engine_members_are_refused_by_name() {
+    // The members of the old work engine: a request that holds one is refused `invalid_input`
+    // with the member as the field, on every runtime, before any effect. The role `writer` is
+    // refused as a role.
+    for (runtime, make) in RUNTIMES {
+        let mut f = Fake::new();
+        let rows = [
+            ("unit", json!("u1"), "unit"),
+            ("git_author", json!(true), "git_author"),
+            ("ont_role", json!("verifier"), "ont_role"),
+            ("not_on_pc", json!("./check test"), "not_on_pc"),
+            ("role", json!("writer"), "role"),
+        ];
+        for (member, value, field) in rows {
+            let mut r = make(&f, "e.md");
+            r[member] = value.clone();
+            let e = f.run(&r).unwrap_err();
+            assert_eq!(
+                (e.code, e.field.as_str()),
+                ("invalid_input", field),
+                "{runtime}: {member} {value}"
+            );
+            f.untouched("e.md");
+        }
+        // Without any of them the same request is admitted.
+        let r = make(&f, "e.md");
+        if runtime == "agy" {
+            f.agy_lines(&g_run("stage ok"));
+        }
+        let (v, status) = f.run(&r).unwrap_or_else(|e| panic!("{runtime}: {e:?}"));
+        assert_eq!((status, &v["state"]), (0, &json!("ok")), "{runtime}: {v}");
+    }
+}
+
+// spec: specs/ap/run.md#R2
+#[test]
+fn option_members_are_refused_by_name() {
+    // The options of the CLI that nobody gave: refused `invalid_input` with the member as the
+    // field (`expect.<member>` for the three members of `expect` that are gone), on every
+    // runtime, before any effect. `expect.first_line` stays.
+    for (runtime, make) in RUNTIMES {
+        let mut f = Fake::new();
+        let schema = f.p("schema.json");
+        std::fs::write(&schema, "{\"type\":\"object\"}").unwrap();
+        let rows = [
+            ("compact_window", json!(200_000), "compact_window"),
+            ("compact_percent", json!(50), "compact_percent"),
+            ("skills", json!(true), "skills"),
+            ("memory", json!(true), "memory"),
+            ("mcp_config", json!([f.p("mcp.json")]), "mcp_config"),
+            ("answer_schema", json!(schema), "answer_schema"),
+            ("integration", json!(true), "integration"),
+            ("continue_dirty", json!(true), "continue_dirty"),
+            ("bind", json!("some.service"), "bind"),
+            ("expect", json!({"file": f.p("e.txt")}), "expect.file"),
+            (
+                "expect",
+                json!({"first_line": "A", "second_line": "B"}),
+                "expect.second_line",
+            ),
+            ("expect", json!({"tool_call": true}), "expect.tool_call"),
+        ];
+        for (member, value, field) in rows {
+            let mut r = make(&f, "o.md");
+            r[member] = value.clone();
+            let e = f.run(&r).unwrap_err();
+            assert_eq!(
+                (e.code, e.field.as_str()),
+                ("invalid_input", field),
+                "{runtime}: {member} {value}"
+            );
+            f.untouched("o.md");
+        }
+        // `expect.first_line` alone is admitted.
+        if runtime == "claude" {
+            let mut r = make(&f, "o.md");
+            r["expect"] = json!({"first_line": "Verdict: *"});
+            let e = f.run(&r);
+            assert!(
+                !matches!(&e, Err(e) if e.field.starts_with("expect")),
+                "{runtime}: {e:?}"
+            );
         }
     }
 }
@@ -1853,7 +1915,8 @@ fn a_fresh_implementer_refuses_a_dirty_worktree() {
     let mut r = f.request("d.md");
     r["role"] = json!("implementer");
     assert_eq!(code(f.run(&r)), "worktree_dirty@cwd");
-    r["continue_dirty"] = json!(true);
+    // The same worktree with nothing to commit starts.
+    std::fs::remove_file(f.t.join("cwd/half.txt")).unwrap();
     let (v, _) = f.run(&r).unwrap();
     assert_eq!(v["state"], "ok");
     assert!(f.launches[0].contains(&"RuntimeMaxSec=5410s".to_owned()));
@@ -1867,19 +1930,6 @@ fn a_fresh_implementer_refuses_a_dirty_worktree() {
 #[test]
 fn ok_means_the_expected_result_and_denials_are_recorded() {
     let mut f = Fake::new();
-    f.mode("a1", "file");
-    let mut r = f.request("f.md");
-    r["role"] = json!("implementer");
-    r["expect"] = json!({"file": f.p("cwd/a.txt"), "first_line": "done"});
-    assert_eq!(f.run(&r).unwrap().0["state"], "ok");
-    r["expect"] = json!({"file": f.p("cwd/missing.txt")});
-    r["out"] = json!(f.p("f2.md"));
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!(
-        (status, v["state"].as_str(), v["unmet"].as_str()),
-        (3, Some("no_result"), Some("file"))
-    );
-    f.clear("a1");
     let mut r = f.request("g.md");
     r["expect"] = json!({"first_line": "Verdict: repair*"});
     let (v, _) = f.run(&r).unwrap();
@@ -2090,166 +2140,6 @@ fn asked_again_and_still_missing_the_first_line_is_no_result() {
         (f.launches.len(), v["attempts"][0]["asked"].clone()),
         (1, json!(false))
     );
-    // A missed `expect.file` is judged before the line: no ask.
-    let mut f = Fake::new();
-    f.asked("No verdict here.", "answer");
-    let mut r = f.request("m.md");
-    r["role"] = json!("implementer");
-    r["expect"] = json!({"first_line": "Verdict: *", "file": f.p("cwd/never.txt")});
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(
-        (v["state"].as_str(), v["unmet"].as_str()),
-        (Some("no_result"), Some("file"))
-    );
-    assert_eq!(f.launches.len(), 1);
-}
-
-/// What the session reads when its answer met `expect.first_line` and missed `expect.second_line`.
-const ASK_SECOND: &str = "Your last answer did not have as its second line the line your task asks for: give the whole answer again with the same first line, that line as its second line and nothing before them, and post, push, send or change nothing a second time.\n";
-
-/// `expect.second_line` is a pattern of the form of `first_line`, admitted only beside it, and
-/// refused with `answer_schema` as `first_line` is; every refusal is before any effect.
-// spec: specs/ap/run.md#R2
-// spec: specs/ap/run.md#R30
-#[test]
-fn second_line_is_admitted_only_beside_first_line() {
-    let mut f = Fake::new();
-    let bad = [
-        json!({"second_line": "Digest: *"}),
-        json!({"file": f.p("cwd/a.txt"), "second_line": "Digest: *"}),
-        json!({"first_line": "Verdict: *", "second_line": "x".repeat(201)}),
-        json!({"first_line": "Verdict: *", "second_line": "Digest:\n*"}),
-        json!({"first_line": "Verdict: *", "second_line": 7}),
-        json!({"first_line": "Verdict: *", "second_line": null}),
-    ];
-    for expect in bad {
-        let mut r = f.request("s.md");
-        r["expect"] = expect.clone();
-        assert_eq!(
-            code(f.run(&r)),
-            "invalid_input@expect.second_line",
-            "{expect}"
-        );
-    }
-    let mut r = f.request("s.md");
-    r["expect"] = json!({"first_line": "Verdict: *", "third_line": "x"});
-    assert_eq!(code(f.run(&r)), "invalid_input@expect");
-    let mut r = f.typed("s.md");
-    r["expect"] = json!({"first_line": "Verdict: *", "second_line": "*"});
-    assert_eq!(code(f.run(&r)), "invalid_input@answer_schema");
-    assert!(f.calls().is_empty(), "nothing started");
-    // A pattern of 200 bytes is admitted.
-    std::fs::write(f.t.join("bin/answer"), "Verdict: accept\nDigest: abc\n").unwrap();
-    f.mode("a1", "answer");
-    let mut r = f.request("ok.md");
-    r["expect"] =
-        json!({"first_line": "Verdict: *", "second_line": format!("*{}", "c".repeat(199))});
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["unmet"], "second_line", "{v}");
-}
-
-/// A Claude answer whose first line meets and whose second line misses is `no_result` with `unmet`
-/// `second_line` and is asked again once, in its own session, with the sentence of the second line;
-/// an answer that misses the first line keeps the sentence of R20.
-// spec: specs/ap/run.md#R16
-// spec: specs/ap/run.md#R17
-// spec: specs/ap/run.md#R20
-#[test]
-fn a_missed_second_line_is_asked_again_with_its_own_sentence() {
-    assert!(ASK_SECOND.ends_with(".\n") && !ASK_SECOND[..ASK_SECOND.len() - 1].contains('\n'));
-    assert!(!ASK_SECOND.contains(". "), "one sentence");
-    let expect = json!({"first_line": "Verdict: *", "second_line": "*abc*"});
-    // Asked, and the ask names it: ok.
-    let mut f = Fake::new();
-    std::fs::write(f.t.join("bin/answer"), "Verdict: accept\nDigest: abc\n").unwrap();
-    f.asked("Verdict: accept\nDigest: none", "answer");
-    let mut r = f.request("q.md");
-    r["expect"] = expect.clone();
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert_eq!(f.accounts(), ["a1", "a1"]);
-    let session = v["session"].as_str().unwrap();
-    assert!(f.calls()[1].ends_with(&format!("--resume {session}")));
-    assert_eq!(f.input(2), ASK_SECOND.as_bytes());
-    let attempts = v["attempts"].as_array().unwrap();
-    let pick = |k: &str| attempts.iter().map(|a| a[k].clone()).collect::<Vec<_>>();
-    assert_eq!(pick("asked"), [json!(false), json!(true)]);
-    assert_eq!(pick("state"), [json!("no_result"), json!("ok")]);
-    assert_eq!(
-        std::fs::read_to_string(f.p("q.md")).unwrap(),
-        "Verdict: accept\nDigest: abc\n"
-    );
-    // Asked, and the ask misses it again: no_result, asked once only.
-    let mut f = Fake::new();
-    std::fs::write(f.t.join("bin/answer"), "Verdict: accept\nDigest: none\n").unwrap();
-    f.asked("Verdict: accept\nDigest: none", "answer");
-    let mut r = f.request("n.md");
-    r["expect"] = expect.clone();
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!(
-        (status, v["state"].as_str(), v["unmet"].as_str()),
-        (3, Some("no_result"), Some("second_line")),
-        "{v}"
-    );
-    assert_eq!(
-        (f.launches.len(), v["expect_met"].clone()),
-        (2, json!(false))
-    );
-    // The first line missed: the sentence of R20, and the ask is judged on both lines.
-    let mut f = Fake::new();
-    std::fs::write(f.t.join("bin/answer"), "Verdict: accept\nDigest: abc\n").unwrap();
-    f.asked("No verdict here.", "answer");
-    let mut r = f.request("p.md");
-    r["expect"] = expect.clone();
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert_eq!(f.input(2), ASK.as_bytes());
-    // An answer of one line has an empty second line.
-    let mut f = Fake::new();
-    std::fs::write(f.t.join("bin/answer"), "Verdict: accept").unwrap();
-    f.mode("a1", "answer");
-    let mut r = f.request("one.md");
-    r["expect"] = json!({"first_line": "Verdict: *", "second_line": "?*"});
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["unmet"], "second_line");
-    r["out"] = json!(f.p("one2.md"));
-    r["expect"] = json!({"first_line": "Verdict: *", "second_line": "*"});
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")));
-}
-
-/// The result a stage is judged by meets both lines: a later result that meets only the first
-/// line does not unmake one that met both.
-// spec: specs/ap/run.md#R16
-#[test]
-fn the_result_judged_meets_the_second_line_too() {
-    let mut f = Fake::new();
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/three-results.skeleton"),
-        f.t.join("bin/skeleton"),
-    )
-    .unwrap();
-    let answers = "the check is still running\nDONE AP-GATE one\\nsecond ok\nDONE AP-GATE two\\nsecond missing";
-    std::fs::write(f.t.join("bin/answers"), answers).unwrap();
-    f.mode("a1", "skeleton");
-    let mut r = f.request("s.md");
-    r["role"] = json!("implementer");
-    r["expect"] = json!({"first_line": "DONE AP-GATE *", "second_line": "second ok"});
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert_eq!(
-        std::fs::read_to_string(f.p("s.md")).unwrap(),
-        "DONE AP-GATE one\nsecond ok"
-    );
-    // Without `second_line`, the last result that meets the first line, as before.
-    r["out"] = json!(f.p("s2.md"));
-    r["expect"] = json!({"first_line": "DONE AP-GATE *"});
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert_eq!(
-        std::fs::read_to_string(f.p("s2.md")).unwrap(),
-        "DONE AP-GATE two\nsecond missing"
-    );
 }
 
 /// An ask that ends cut, failed or at the bound ends the call with that state on its account: no
@@ -2417,46 +2307,6 @@ fn item01_a_finished_answer_is_not_a_cut() {
     let (v, status) = f.run(&f.request("c.md")).unwrap();
     assert_eq!((status, v["state"].as_str()), (75, Some("cut")));
     assert!(!Path::new(&f.p("c.md")).exists());
-}
-
-/// Item 2: `expect.file` is met only by a file this session wrote; a resume keeps the first
-/// launch as the reference.
-// spec: specs/ap/run.md#R19
-#[test]
-fn item02_expect_file_is_met_only_by_a_file_the_session_wrote() {
-    let mut f = Fake::new();
-    std::fs::write(f.t.join("cwd/REPORT.md"), "an old report\n").unwrap();
-    let mut r = f.request("e.md");
-    r["role"] = json!("implementer");
-    r["expect"] = json!({"file": f.p("cwd/REPORT.md")});
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!(
-        (status, v["state"].as_str(), v["unmet"].as_str()),
-        (3, Some("no_result"), Some("file")),
-        "{v}"
-    );
-    // A file the session rewrote with the same bytes was written by it.
-    std::fs::write(f.t.join("cwd/a.txt"), "ready\n").unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    f.mode("a1", "file");
-    r["expect"] = json!({"file": f.p("cwd/a.txt")});
-    r["out"] = json!(f.p("e2.md"));
-    assert_eq!(f.run(&r).unwrap().0["state"], "ok");
-    // A resume of the same unfinished stage keeps the earlier run's reference (absent), not its own.
-    std::fs::remove_file(f.t.join("cwd/a.txt")).unwrap();
-    f.mode("a1", "limit45");
-    let mut r = f.request("g.md");
-    r["role"] = json!("implementer");
-    r["expect"] = json!({"file": f.p("cwd/a.txt")});
-    assert_eq!(f.run(&r).unwrap().0["state"], "cut");
-    assert_eq!(
-        f.record("g.md")["expect_file_before"]["sha256"],
-        Value::Null
-    );
-    std::fs::write(f.t.join("cwd/a.txt"), "written before the cut\n").unwrap();
-    f.clear("a1");
-    let (v, _) = f.run(&f.resume(r, "g2.md", "g.md")).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
 }
 
 /// Item 3 (repair 3): a fresh run on an `out` whose record exists is refused by existence; a
@@ -2768,28 +2618,6 @@ fn is_active_that_does_not_answer_refuses_and_fails_the_stop() {
     assert_eq!(f.run(&resume).unwrap().0["state"], "ok");
 }
 
-/// "A fixer over an `ok` implementer that writes nothing": its reference is its own launch's, so
-/// the implementer's file does not meet its `expect`: `no_result`.
-// spec: specs/ap/run.md#R19
-#[test]
-fn a_fixer_over_an_ok_implementer_that_writes_nothing_is_no_result() {
-    let mut f = Fake::new();
-    f.mode("a1", "file");
-    let mut r = f.request("im.md");
-    r["role"] = json!("implementer");
-    r["expect"] = json!({"file": f.p("cwd/a.txt")});
-    assert_eq!(f.run(&r).unwrap().0["state"], "ok");
-    f.clear("a1");
-    let mut fix = f.resume(r, "fx.md", "im.md");
-    fix["role"] = json!("fixer");
-    let (v, status) = f.run(&fix).unwrap();
-    assert_eq!(
-        (status, v["state"].as_str(), v["unmet"].as_str()),
-        (3, Some("no_result"), Some("file")),
-        "{v}"
-    );
-}
-
 /// "A refused request leaves the earlier record and its session resumable".
 // spec: specs/ap/run.md#R7
 #[test]
@@ -2965,76 +2793,9 @@ fn an_out_named_like_a_derived_file_is_refused() {
 
 // ---- AP-GATE -----------------------------------------------------------------------------------
 
-/// A Claude stage of role `verifier` (a `reviewer` that says so by `ont_role`) has the Bash tool bound at
-/// ten minutes; every other role keeps 45 minutes. A look that stayed here for a command the PC does not
-/// serve (`not_on_pc`) says so in its record; the member is a reviewer's alone, with no `host`.
-// spec: specs/ap/run.md#R87
-// spec: specs/ap/run.md#R12
-#[test]
-fn verifier_bash_bound_is_ten_minutes() {
-    let mut f = Fake::new();
-    for (role, ont_role, ms) in [
-        ("reviewer", Some("verifier"), "600000"),
-        ("reviewer", None, "2700000"),
-        ("implementer", None, "2700000"),
-        ("fixer", None, "2700000"),
-    ] {
-        f.reset_calls();
-        let mut r = f.request(&format!("{role}-{ms}.md"));
-        r["role"] = json!(role);
-        if let Some(o) = ont_role {
-            r["ont_role"] = json!(o);
-        }
-        let (v, _) = f.run(&r).unwrap();
-        assert_eq!(v["state"], "ok", "{v}");
-        let call = &f.calls()[0];
-        let at = call.find("--settings ").unwrap() + "--settings ".len();
-        let json_end = at + call[at..].find(" --").unwrap();
-        let settings: Value = serde_json::from_str(&call[at..json_end]).unwrap();
-        assert_eq!(
-            settings["env"],
-            json!({"BASH_DEFAULT_TIMEOUT_MS": ms, "BASH_MAX_TIMEOUT_MS": ms,
-                "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}),
-            "{role} {ont_role:?}"
-        );
-    }
-    // `not_on_pc`: the record of a look kept here for the command of its questions.
-    let mut r = f.request("kept.md");
-    r["ont_role"] = json!("verifier");
-    r["not_on_pc"] = json!("ap status <key>");
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    let rec = f.record("kept.md");
-    assert_eq!(
-        (&rec["host"], &rec["host_reason"], &rec["host_command"]),
-        (
-            &json!("local"),
-            &json!("command_not_on_pc"),
-            &json!("ap status <key>")
-        )
-    );
-    // No such member on a record that asked for nothing, and no other form of it.
-    let plain = f.record("reviewer-2700000.md");
-    assert!(plain.get("host_reason").is_none() && plain.get("host_command").is_none());
-    for (name, bad) in [
-        ("empty", json!("")),
-        ("number", json!(3)),
-        ("control", json!("ap\nont")),
-        ("long", json!("x".repeat(201))),
-    ] {
-        let mut r = f.request(&format!("bad-{name}.md"));
-        r["not_on_pc"] = bad;
-        assert_eq!(code(f.run(&r)), "invalid_input@not_on_pc", "{name}");
-    }
-    let mut r = f.request("bad-implementer.md");
-    (r["role"], r["not_on_pc"]) = (json!("implementer"), json!("ont"));
-    assert_eq!(code(f.run(&r)), "invalid_input@not_on_pc");
-}
-
 /// Invariant 1 and 3: an implementer's and a fixer's launch carries the CLI's own settings with
 /// nothing in the request: the Bash time limits, no move to the background, no `Monitor`, no
-/// listing of skills and no auto-memory. `skills` and `memory` bring the two back; `bind` binds.
-// spec: specs/ap/run.md#R6
+/// listing of skills and no auto-memory.
 // spec: specs/ap/run.md#R9
 // spec: specs/ap/run.md#R12
 #[test]
@@ -3063,42 +2824,6 @@ fn gate_settings_of_every_implementer_and_fixer_launch() {
         let env = std::fs::read_to_string(f.t.join(format!("bin/env.{}", f.count()))).unwrap();
         assert!(!env.contains("BASH_MAX_TIMEOUT_MS"), "{env}");
     }
-    f.reset_calls();
-    let mut r = f.request("asked.md");
-    r["skills"] = json!(true);
-    r["memory"] = json!(true);
-    f.run(&r).unwrap();
-    let call = &f.calls()[0];
-    assert!(!call.contains("--disable-slash-commands") && !call.contains("autoMemoryEnabled"));
-    assert!(
-        call.contains("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS")
-            && call.contains("--disallowedTools Monitor")
-    );
-    // bind: the launch binds the scope to an active unit; an inactive or malformed one refuses.
-    f.alive.insert("chain-x.service".into());
-    let mut r = f.request("bound.md");
-    r["bind"] = json!("chain-x.service");
-    f.run(&r).unwrap();
-    let launch = f.launches.last().unwrap();
-    let at = launch.iter().position(|a| a == "--").unwrap();
-    let props = launch[..at].join(" ");
-    assert!(
-        props.contains("-p BindsTo=chain-x.service -p After=chain-x.service"),
-        "{props}"
-    );
-    r["out"] = json!(f.p("bound2.md"));
-    r["bind"] = json!("gone.service");
-    assert_eq!(code(f.run(&r)), "bind_inactive@bind");
-    for bad in [
-        json!("-x.service"),
-        json!("a b.service"),
-        json!("noext"),
-        json!(1),
-    ] {
-        r["bind"] = bad;
-        assert_eq!(code(f.run(&r)), "invalid_input@bind");
-    }
-    assert!(!Path::new(&f.p("bound2.md.run.json")).exists());
 }
 
 /// Invariant 2, on the skeleton of the real stream that emitted three results (the check moved to
@@ -3246,36 +2971,6 @@ fn x3_a_failed_write_of_the_session_at_the_thread_start_is_a_failed_write() {
     assert_eq!(f.record("b.md"), v);
 }
 
-// ---- V1: a typed answer (`answer_schema`) --------------------------------------------------
-
-/// The object the real CLI printed for the probe's schema (verdict, head, notes).
-const OBJECT: &str = r#"{"verdict":"accept","head":"0123abcd","notes":["ok"]}"#;
-/// A schema file whose text is not what a parser would print back.
-const SCHEMA: &str = "{\n  \"type\": \"object\",   \"required\": [\"verdict\"],\n  \"properties\": {\"verdict\": {\"enum\": [\"accept\", \"repair\"]}}\n}\n";
-
-impl Fake {
-    /// A request with the schema file `schema.json` (written with `SCHEMA`).
-    fn typed(&self, out: &str) -> Value {
-        std::fs::write(self.t.join("schema.json"), SCHEMA).unwrap();
-        let mut r = self.request(out);
-        r["answer_schema"] = json!(self.p("schema.json"));
-        r
-    }
-    /// The fake's `typed` mode: one result event per line (see the fixture).
-    fn objects(&self, lines: &[&str], texts: Option<&[&str]>) {
-        self.mode("a1", "typed");
-        std::fs::write(self.t.join("bin/object"), lines.join("\n")).unwrap();
-        let file = self.t.join("bin/resulttext");
-        match texts {
-            Some(texts) => std::fs::write(file, texts.join("\n")).unwrap(),
-            None => drop(std::fs::remove_file(file)),
-        }
-    }
-    /// The CLI's arguments of the launch `n` (from 0), without the program.
-    fn cli_of(&self, n: usize) -> Vec<String> {
-        cli_after_bwrap(&self.launches[n], 2)
-    }
-}
 /// The words of a launch after the `--` that ends the view's words (`bwrap … --`, every launch
 /// holds them: no stage runs without `limits`) and `skip - 1` words of the CLI's own: with 1 the
 /// CLI's name and its arguments, with 2 its arguments only.
@@ -3284,301 +2979,6 @@ fn cli_after_bwrap(launch: &[String], skip: usize) -> Vec<String> {
     assert_eq!(launch[unit + 1], BWRAP, "{launch:?}");
     let at = unit + 1 + launch[unit + 1..].iter().position(|a| a == "--").unwrap();
     launch[at + skip..].to_vec()
-}
-fn pretty(object: &str) -> String {
-    let v: Value = serde_json::from_str(object).unwrap();
-    format!("{}\n", serde_json::to_string_pretty(&v).unwrap())
-}
-fn without_schema(mut cli: Vec<String>) -> Vec<String> {
-    let at = cli.iter().position(|a| a == "--json-schema").unwrap();
-    cli.drain(at..at + 2);
-    cli
-}
-
-/// Point 1: a value that is no such file, and the combinations, refuse before any effect.
-// spec: specs/ap/run.md#R30
-#[test]
-fn v1_p1_an_answer_schema_that_is_not_a_json_object_file_is_refused_before_any_effect() {
-    let mut f = Fake::new();
-    let t = f.t.clone();
-    let big = format!("{{\"description\": \"{}\"}}", "x".repeat(65_536));
-    assert!(big.len() > 65_536);
-    let at_limit = format!("{{\"description\": \"{}\"}}", "x".repeat(65_536 - 19));
-    assert_eq!(at_limit.len(), 65_536);
-    std::fs::write(t.join("big.json"), big).unwrap();
-    std::fs::write(t.join("limit.json"), at_limit).unwrap();
-    std::fs::write(t.join("array.json"), "[1]").unwrap();
-    std::fs::write(t.join("text.json"), "not json").unwrap();
-    std::fs::write(t.join("empty.json"), "").unwrap();
-    std::fs::write(t.join("trail.json"), "{} x").unwrap();
-    std::fs::create_dir(t.join("dir.json")).unwrap();
-    std::os::unix::fs::symlink(t.join("nowhere.json"), t.join("dangling.json")).unwrap();
-    let bad = [
-        json!(null),
-        json!(7),
-        json!(""),
-        json!({"type": "object"}),
-        json!("schema.json"),
-        json!(f.p("missing.json")),
-        json!(f.p("dangling.json")),
-        json!(f.p("dir.json")),
-        json!(f.p("big.json")),
-        json!(f.p("array.json")),
-        json!(f.p("text.json")),
-        json!(f.p("empty.json")),
-        json!(f.p("trail.json")),
-    ];
-    for value in bad {
-        let mut r = f.request("s.md");
-        r["answer_schema"] = value.clone();
-        assert_eq!(code(f.run(&r)), "invalid_input@answer_schema", "{value}");
-    }
-    // The limit itself is admitted.
-    let mut r = f.request("ok.md");
-    r["answer_schema"] = json!(f.p("limit.json"));
-    f.objects(&[OBJECT], None);
-    assert_eq!(f.run(&r).unwrap().1, 0);
-    // The member with `expect.first_line`, with or without a `file`.
-    let mut r = f.typed("s.md");
-    r["expect"] = json!({"first_line": "Verdict: *"});
-    assert_eq!(code(f.run(&r)), "invalid_input@answer_schema");
-    r["expect"] = json!({"first_line": "Verdict: *", "file": f.p("e.md")});
-    assert_eq!(code(f.run(&r)), "invalid_input@answer_schema");
-    // `expect.file` alone is no obstacle.
-    let mut r = f.typed("file.md");
-    r["expect"] = json!({"file": f.p("e.md")});
-    assert_eq!(f.run(&r).unwrap().0["unmet"], "file");
-    // Before any effect: one launch only (the admitted ones above), and no file of a refused out.
-    assert_eq!(f.launches.len(), 2);
-    assert!(!t.join("s.md.run.json").exists() && !t.join("s.md").exists());
-    assert!(!t.join("s.md.stream.jsonl").exists());
-}
-
-/// Point 2: without the member nothing of a call changes: the argument list has no schema flag,
-/// the record no member, and a `structured_output` in the stream is not read.
-// spec: specs/ap/run.md#R33
-#[test]
-fn v1_p2_without_the_member_nothing_changes() {
-    let mut f = Fake::new();
-    f.objects(&[OBJECT], Some(&["unused"]));
-    let (v, status) = f.run(&f.request("n.md")).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert!(!f.cli_of(0).iter().any(|a| a == "--json-schema"));
-    assert!(v.get("answer_schema").is_none());
-    // The text of the `result` member, not the object, is the answer.
-    assert_eq!(std::fs::read_to_string(f.p("n.md")).unwrap(), OBJECT);
-    assert_ne!(
-        std::fs::read_to_string(f.p("n.md")).unwrap(),
-        pretty(OBJECT)
-    );
-    // A pattern still applies to the text, and a result without text is still no answer.
-    f.objects(&["null"], None);
-    let mut r = f.request("m.md");
-    r["expect"] = json!({"first_line": "Verdict: *"});
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, v["unmet"].as_str()), (3, Some("answer")), "{v}");
-}
-
-/// Point 3: the flag and the file's text, for a first run and a resume; nothing else changes; the
-/// record holds the file's path and digest from the launch on.
-// spec: specs/ap/run.md#R31
-#[test]
-fn v1_p3_the_argument_list_gains_the_schema_and_the_record_names_the_file() {
-    let mut f = Fake::new();
-    f.objects(&[OBJECT], None);
-    // A first run without and with the member.
-    let (plain, _) = f.run(&f.request("p.md")).unwrap();
-    let (v, status) = f.run(&f.typed("t.md")).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    let (plain_cli, cli) = (f.cli_of(0), f.cli_of(1));
-    let at = cli.iter().position(|a| a == "--json-schema").unwrap();
-    assert_eq!(cli[at + 1], SCHEMA, "the file's text, as it is");
-    assert_eq!(cli.len(), plain_cli.len() + 2);
-    // Everything else is the same but the session of the run.
-    let (mut a, mut b) = (without_schema(cli.clone()), plain_cli);
-    assert_eq!((a.pop().is_some(), b.pop().is_some()), (true, true));
-    assert_eq!(a, b);
-    assert!(cli.contains(&"--session-id".to_owned()) && !cli.contains(&"--resume".to_owned()));
-    assert_eq!(v["session"].as_str(), cli.last().map(String::as_str));
-    assert_ne!(v["session"], plain["session"]);
-    let want = json!({"path": f.p("schema.json"), "sha256": f.sha("schema.json")});
-    assert_eq!(v["answer_schema"], want);
-    assert_eq!(f.record("t.md")["answer_schema"], want);
-    // A resume, without and with the member: only the two arguments differ.
-    f.objects(&[OBJECT], None);
-    let (r1, _) = f
-        .run(&f.resume(f.request("r1.md"), "r1.md", "t.md"))
-        .unwrap();
-    assert_eq!(r1["state"], "ok");
-    let (r2, _) = f.run(&f.resume(f.typed("r2.md"), "r2.md", "t.md")).unwrap();
-    assert_eq!(
-        (r2["state"].as_str(), &r2["answer_schema"]),
-        (Some("ok"), &want)
-    );
-    let n = f.launches.len();
-    let (plain_cli, cli) = (f.cli_of(n - 2), f.cli_of(n - 1));
-    assert!(cli.contains(&"--resume".to_owned()) && !cli.contains(&"--session-id".to_owned()));
-    let at = cli.iter().position(|a| a == "--json-schema").unwrap();
-    assert_eq!(cli[at + 1], SCHEMA);
-    assert_eq!(without_schema(cli), plain_cli);
-    assert_eq!(r2["session"], v["session"]);
-}
-
-/// The record holds `answer_schema` while the CLI is still running (the fake copies it).
-// spec: specs/ap/run.md#R31
-#[test]
-fn v1_p3_the_running_record_names_the_schema_file() {
-    let mut f = Fake::new();
-    std::fs::write(f.t.join("bin/watch"), f.p("w.md.run.json")).unwrap();
-    f.mode("a1", "watch");
-    let (v, _) = f.run(&f.typed("w.md")).unwrap();
-    let seen: Value =
-        serde_json::from_slice(&std::fs::read(f.t.join("bin/seen.json")).unwrap()).unwrap();
-    assert_eq!(seen["state"], "running");
-    assert_eq!(
-        seen["answer_schema"],
-        json!({"path": f.p("schema.json"), "sha256": f.sha("schema.json")})
-    );
-    assert_eq!(v["answer_schema"], seen["answer_schema"]);
-}
-
-/// Point 4: the object is the answer: pretty-printed with one newline; the digest is the file's.
-// spec: specs/ap/run.md#R32
-#[test]
-fn v1_p4_the_answer_file_holds_the_object() {
-    let mut f = Fake::new();
-    // The `result` text is not the object's pretty text: the object is what is written.
-    f.objects(&[OBJECT], None);
-    let (v, status) = f.run(&f.typed("o.md")).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    let bytes = std::fs::read_to_string(f.p("o.md")).unwrap();
-    assert_eq!(bytes, pretty(OBJECT));
-    assert!(bytes.ends_with("}\n") && !bytes.ends_with("\n\n") && bytes.contains("\n  \"head\""));
-    assert_eq!(
-        v["answer"],
-        json!({"path": f.p("o.md"), "sha256": f.sha("o.md")})
-    );
-    assert_eq!(v["expect_met"], true);
-    assert!(v["unmet"].is_null());
-    // An object with no member is an object.
-    f.objects(&["{}"], None);
-    let (v, status) = f.run(&f.typed("e.md")).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert_eq!(std::fs::read_to_string(f.p("e.md")).unwrap(), "{}\n");
-    // No temporary file is left beside the answer.
-    let left = std::fs::read_dir(&f.t).unwrap().filter_map(Result::ok);
-    assert!(
-        left.filter(|e| e.file_name().to_string_lossy().ends_with(".ap-tmp"))
-            .count()
-            == 0
-    );
-}
-
-/// Point 4: among several results the last one with an object is chosen, a later one without does
-/// not unmake it (an implementer runs to the exit and sees them all).
-// spec: specs/ap/run.md#R32
-#[test]
-fn v1_p4_among_several_results_the_last_with_an_object_is_chosen() {
-    let mut f = Fake::new();
-    let (a, b) = (
-        r#"{"verdict":"accept","n":1}"#,
-        r#"{"verdict":"repair","n":2}"#,
-    );
-    let typed = |f: &Fake, out: &str| {
-        let mut r = f.typed(out);
-        r["role"] = json!("implementer");
-        r
-    };
-    f.objects(&[a, b, ""], Some(&["", "", "late prose"]));
-    let (v, status) = f.run(&typed(&f, "c1.md")).unwrap();
-    assert_eq!(
-        (status, v["state"].as_str(), v["results"].as_u64()),
-        (0, Some("ok"), Some(3)),
-        "{v}"
-    );
-    assert_eq!(std::fs::read_to_string(f.p("c1.md")).unwrap(), pretty(b));
-    f.objects(&["", a], Some(&["early prose", ""]));
-    let (v, status) = f.run(&typed(&f, "c2.md")).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert_eq!(std::fs::read_to_string(f.p("c2.md")).unwrap(), pretty(a));
-    // No result has an object: the last one is judged.
-    f.objects(&["", "null", "[1]"], Some(&["", "", "last prose"]));
-    let (v, _) = f.run(&typed(&f, "c3.md")).unwrap();
-    assert_eq!(
-        (v["state"].as_str(), v["unmet"].as_str()),
-        (Some("no_result"), Some("schema")),
-        "{v}"
-    );
-    assert_eq!(std::fs::read_to_string(f.p("c3.md")).unwrap(), "last prose");
-}
-
-/// Point 5: a chosen result without an object ends `no_result` with `unmet: schema`; the text is
-/// saved when it is not empty.
-// spec: specs/ap/run.md#R32
-#[test]
-fn v1_p5_a_result_without_an_object_is_no_result_schema() {
-    let mut f = Fake::new();
-    for (n, line) in ["", "null", "[1]", "\"text\"", "7", "true"]
-        .iter()
-        .enumerate()
-    {
-        let out = format!("m{n}.md");
-        f.objects(&[line], Some(&["prose of the model"]));
-        let (v, status) = f.run(&f.typed(&out)).unwrap();
-        assert_eq!(
-            (
-                status,
-                v["state"].as_str(),
-                v["unmet"].as_str(),
-                v["expect_met"].as_bool()
-            ),
-            (3, Some("no_result"), Some("schema"), Some(false)),
-            "{line} {v}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(f.p(&out)).unwrap(),
-            "prose of the model"
-        );
-        let sha = f.sha(&out);
-        assert_eq!(
-            v["answer"],
-            json!({"path": f.p(&out), "sha256": sha}),
-            "{line}"
-        );
-        assert_eq!(f.record(&out), v);
-    }
-    // Without text: no answer file and no answer in the record, the same cause.
-    f.objects(&[""], None);
-    let (v, status) = f.run(&f.typed("none.md")).unwrap();
-    assert_eq!(
-        (status, v["state"].as_str(), v["unmet"].as_str()),
-        (3, Some("no_result"), Some("schema")),
-        "{v}"
-    );
-    assert!(v["answer"].is_null() && !f.t.join("none.md").exists());
-}
-
-/// Point 5: an error and a cut end as today, also when an object came with them.
-// spec: specs/ap/run.md#R32
-#[test]
-fn v1_p5_an_error_and_a_cut_end_as_today() {
-    let mut f = Fake::new();
-    std::fs::write(f.t.join("bin/iserror"), "").unwrap();
-    f.objects(&[OBJECT], Some(&[""]));
-    let (v, status) = f.run(&f.typed("err.md")).unwrap();
-    assert_eq!(
-        (status, v["state"].as_str(), v["unmet"].is_null()),
-        (3, Some("failed"), true),
-        "{v}"
-    );
-    assert!(!f.t.join("err.md").exists());
-    // A cut: an error result with the usage-limit text (no object, as the CLI printed none).
-    f.objects(
-        &[""],
-        Some(&["You have hit your 5-hour limit · resets 6:30pm (UTC)"]),
-    );
-    let (v, status) = f.run(&f.typed("cut.md")).unwrap();
-    assert_eq!((status, v["state"].as_str()), (75, Some("cut")), "{v}");
 }
 
 // ---- CUT1: `limit` and `attempts` of the record, and the continuation ------------------------
@@ -4039,315 +3439,6 @@ fn cut1_a_call_whose_files_cannot_be_opened_writes_the_record_without_the_two_me
     );
     assert_eq!(f.record("h.md"), v);
     assert_eq!(f.count_now(), 0, "no CLI call");
-}
-
-// ---- The compaction window of a Claude stage (`compact_window`) ----------------------------------
-
-/// The `--settings` value of launch `n` (from 0), parsed.
-fn settings_at(f: &Fake, n: usize) -> Value {
-    let cli = f.cli_of(n);
-    let at = cli.iter().position(|a| a == "--settings").unwrap();
-    serde_json::from_str(&cli[at + 1]).unwrap()
-}
-
-// spec: specs/ap/run.md#R5
-#[test]
-fn compact_window_is_an_integer_from_100000_to_1000000() {
-    let mut f = Fake::new();
-    let refused = [
-        json!(99_999),
-        json!(1_000_001),
-        json!(0),
-        json!(-400_000),
-        json!(400_000.0),
-        json!(4e5),
-        json!("400000"),
-        json!(null),
-        json!(true),
-        json!([400_000]),
-    ];
-    for value in refused {
-        let mut r = f.request("w.md");
-        r["compact_window"] = value.clone();
-        assert_eq!(code(f.run(&r)), "invalid_input@compact_window", "{value}");
-    }
-    // A refusal comes before any effect: no record, no launch.
-    assert!(!f.t.join("w.md.run.json").exists());
-    assert_eq!(f.launches.len(), 0);
-    // Both bounds are admitted and reach the settings as decimal strings.
-    for (n, out) in [(100_000_u64, "lo.md"), (1_000_000, "hi.md")] {
-        let mut r = f.request(out);
-        r["compact_window"] = json!(n);
-        let (v, status) = f.run(&r).unwrap();
-        assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-        assert_eq!(
-            settings_at(&f, f.launches.len() - 1)["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"],
-            json!(n.to_string())
-        );
-    }
-}
-
-// spec: specs/ap/run.md#R5
-#[test]
-fn compact_window_starts_a_claude_stage_in_its_settings_and_nothing_else() {
-    let mut f = Fake::new();
-    let mut r = f.request("s.md");
-    r["compact_window"] = json!(400_000);
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    assert_eq!(
-        settings_at(&f, 0),
-        json!({"autoMemoryEnabled": false, "disableAllHooks": true, "env": {
-            "BASH_DEFAULT_TIMEOUT_MS": "2700000", "BASH_MAX_TIMEOUT_MS": "2700000",
-            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "400000",
-            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}})
-    );
-    let with = f.cli_of(0);
-    // Without the member: the settings of today, byte for byte.
-    let (v, _) = f.run(&f.request("t.md")).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    let call = f.calls().last().unwrap().clone();
-    assert!(
-        call.contains(
-            r#"--settings {"autoMemoryEnabled":false,"disableAllHooks":true,"env":{"BASH_DEFAULT_TIMEOUT_MS":"2700000","BASH_MAX_TIMEOUT_MS":"2700000","CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1"}} --disallowedTools"#
-        ),
-        "{call}"
-    );
-    let without = f.cli_of(1);
-    // Apart from the session id (new in each launch), the arguments differ in the settings only.
-    let (with, without) = (&with[..with.len() - 1], &without[..without.len() - 1]);
-    assert_eq!(with.len(), without.len());
-    let differ: Vec<_> = with.iter().zip(without).filter(|(a, b)| a != b).collect();
-    assert_eq!(differ.len(), 1, "{differ:?}");
-    assert!(
-        differ[0].0.starts_with("{\"autoMemoryEnabled\""),
-        "{differ:?}"
-    );
-}
-
-// spec: specs/ap/run.md#R5
-#[test]
-fn compact_window_a_resume_and_a_next_account_get_their_own_request_value() {
-    let mut f = Fake::new();
-    let mut r = f.request("first.md");
-    r["compact_window"] = json!(400_000);
-    let (first, _) = f.run(&r).unwrap();
-    assert_eq!(first["state"], "ok", "{first}");
-    // The resumed launch is cut before any tool ran, so it moves to the next account as a new session.
-    f.mode("a1", "limit1");
-    let before = f.launches.len();
-    let mut r = f.with_next("reviewer", "second.md", &["a2"]);
-    r["compact_window"] = json!(600_000);
-    let (v, status) = f.run(&f.resume(r, "second.md", "first.md")).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert_eq!(f.launches.len() - before, 2, "{v}");
-    let (resumed, moved) = (before, before + 1);
-    assert!(f.cli_of(resumed).contains(&"--resume".to_owned()));
-    assert!(f.cli_of(moved).contains(&"--session-id".to_owned()));
-    for n in [resumed, moved] {
-        assert_eq!(
-            settings_at(&f, n)["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"],
-            "600000",
-            "launch {n}"
-        );
-    }
-}
-
-// spec: specs/ap/run.md#R25
-#[test]
-fn compact_window_the_record_names_it_or_null_for_every_runtime() {
-    let mut f = Fake::new();
-    let mut r = f.request("with.md");
-    r["compact_window"] = json!(600_000);
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["compact_window"], 600_000);
-    assert_eq!(f.record("with.md")["compact_window"], 600_000);
-    let (v, _) = f.run(&f.request("none.md")).unwrap();
-    assert!(v["compact_window"].is_null());
-    assert!(f.record("none.md")["compact_window"].is_null());
-}
-
-#[test]
-fn compact_window_a_launch_that_could_not_start_names_it_in_its_record() {
-    let mut f = Fake::new();
-    // The first launch is cut after work and removes the program: the next launch cannot start.
-    f.mode("a1", "vanish");
-    let mut r = f.with_next("implementer", "g.md", &["a2"]);
-    r["compact_window"] = json!(400_000);
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!(
-        (status, v["state"].as_str(), v["unmet"].as_str()),
-        (3, Some("failed"), Some("launch")),
-        "{v}"
-    );
-    assert_eq!(v["attempts"].as_array().unwrap().len(), 2);
-    assert_eq!(v["compact_window"], 400_000);
-    assert_eq!(f.record("g.md"), v);
-}
-
-// spec: specs/ap/run.md#R29
-#[test]
-fn compact_window_a_call_whose_files_cannot_be_opened_keeps_three_members() {
-    let mut f = Fake::new();
-    // The stream file exists after the record was claimed: the files cannot be opened.
-    f.precreate = Some(f.p("h.md.stream.jsonl"));
-    let mut r = f.request("h.md");
-    r["compact_window"] = json!(400_000);
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!(status, 5, "{v}");
-    assert_eq!(
-        v,
-        json!({"state": "failed", "unmet": "launch", "account": f.p("a1")})
-    );
-    assert_eq!(f.record("h.md"), v);
-    assert_eq!(f.count_now(), 0, "no CLI call");
-}
-
-// ---- The auto-compact percent of a Claude stage (`compact_percent`) -------------------------------
-
-// spec: specs/ap/run.md#R2
-// spec: specs/ap/run.md#R5
-#[test]
-fn compact_percent_is_an_integer_from_1_to_100() {
-    let mut f = Fake::new();
-    let refused = [
-        json!(0),
-        json!(101),
-        json!(1.5),
-        json!(1e1),
-        json!("90"),
-        json!(null),
-    ];
-    for value in refused {
-        let mut r = f.request("p.md");
-        r["compact_percent"] = value.clone();
-        assert_eq!(code(f.run(&r)), "invalid_input@compact_percent", "{value}");
-    }
-    // A refusal comes before any effect: no record, no launch.
-    assert!(!f.t.join("p.md.run.json").exists());
-    assert_eq!(f.launches.len(), 0);
-    // Both bounds are admitted and reach the settings as decimal strings.
-    for (n, out) in [(1_u64, "lo.md"), (100, "hi.md")] {
-        let mut r = f.request(out);
-        r["compact_percent"] = json!(n);
-        let (v, status) = f.run(&r).unwrap();
-        assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-        assert_eq!(
-            settings_at(&f, f.launches.len() - 1)["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"],
-            json!(n.to_string())
-        );
-    }
-}
-
-// spec: specs/ap/run.md#R5
-// spec: specs/ap/run.md#R12
-#[test]
-fn compact_percent_starts_a_claude_stage_in_its_settings_and_nothing_else() {
-    let mut f = Fake::new();
-    let mut r = f.request("s.md");
-    r["compact_percent"] = json!(90);
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    let with = settings_at(&f, 0);
-    assert_eq!(
-        with["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"], "90",
-        "{with}"
-    );
-    let with_cli = f.cli_of(0);
-    // Without the member: no such variable, and the settings are otherwise the same.
-    let (v, _) = f.run(&f.request("t.md")).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    let without = settings_at(&f, 1);
-    assert!(
-        without["env"]
-            .get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
-            .is_none(),
-        "{without}"
-    );
-    let mut stripped = with.clone();
-    stripped["env"]
-        .as_object_mut()
-        .unwrap()
-        .remove("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE");
-    assert_eq!(stripped, without);
-    // Apart from the session id (new in each launch), the arguments differ in the settings only.
-    let without_cli = f.cli_of(1);
-    let (a, b) = (
-        &with_cli[..with_cli.len() - 1],
-        &without_cli[..without_cli.len() - 1],
-    );
-    assert_eq!(a.len(), b.len());
-    let differ: Vec<_> = a.iter().zip(b).filter(|(a, b)| a != b).collect();
-    assert_eq!(differ.len(), 1, "{differ:?}");
-    // With both members, both variables are set.
-    let mut r = f.request("both.md");
-    (r["compact_window"], r["compact_percent"]) = (json!(500_000), json!(90));
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    let env = &settings_at(&f, 2)["env"];
-    assert_eq!(
-        (
-            &env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"],
-            &env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]
-        ),
-        (&json!("500000"), &json!("90"))
-    );
-}
-
-// spec: specs/ap/run.md#R25
-// spec: specs/ap/run.md#R29
-#[test]
-fn compact_percent_the_record_names_it_or_null_for_every_runtime() {
-    let mut f = Fake::new();
-    let mut r = f.request("with.md");
-    r["compact_percent"] = json!(90);
-    let (v, _) = f.run(&r).unwrap();
-    assert_eq!(v["compact_percent"], 90);
-    assert_eq!(f.record("with.md")["compact_percent"], 90);
-    let (v, _) = f.run(&f.request("none.md")).unwrap();
-    assert!(v["compact_percent"].is_null(), "{v}");
-    assert!(v.as_object().unwrap().contains_key("compact_percent"));
-    assert!(f.record("none.md")["compact_percent"].is_null());
-    // The record of three members (R29) does not name it.
-    f.precreate = Some(f.p("h.md.stream.jsonl"));
-    let mut r = f.request("h.md");
-    r["compact_percent"] = json!(90);
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!(status, 5, "{v}");
-    assert_eq!(
-        v,
-        json!({"state": "failed", "unmet": "launch", "account": f.p("a1")})
-    );
-}
-
-// spec: specs/ap/run.md#R47
-#[test]
-fn compact_percent_on_agy_is_validated_and_ignored_with_a_warning() {
-    let mut f = Fake::new();
-    f.agy_lines(&g_run("stage ok"));
-    for value in [json!(0), json!(101), json!("90")] {
-        let mut r = f.agy("bad.md");
-        r["compact_percent"] = value.clone();
-        assert_eq!(code(f.run(&r)), "invalid_input@compact_percent", "{value}");
-    }
-    assert!(!Path::new(&f.p("bad.md.run.json")).exists());
-    let mut r = f.agy("cp.md");
-    r["compact_percent"] = json!(90);
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
-    assert!(v["compact_percent"].is_null(), "{v}");
-    assert!(f.record("cp.md")["compact_percent"].is_null());
-    assert!(
-        f.text("cp.md.err")
-            .contains("ap run: warning: compact_percent ignored for runtime agy"),
-        "{}",
-        f.text("cp.md.err")
-    );
-    // A request without the member writes no such line.
-    let (v, _) = f.run(&f.agy("none.md")).unwrap();
-    assert_eq!(v["state"], "ok", "{v}");
-    let err = std::fs::read_to_string(f.t.join("none.md.err")).unwrap_or_default();
-    assert!(!err.contains("compact_percent"), "{err}");
 }
 
 // ---- RF1: a resumed stage cut by a usage limit goes on as a new session on the next account -----
@@ -4959,14 +4050,10 @@ fn g1_refusals_name_their_field_and_come_before_any_effect() {
     };
     type Edit = Box<dyn Fn(&mut Value)>;
     let mut cases: Vec<(&str, Edit, &str)> = vec![
-        // `agy` admits `writer` with `limits` (R47, R53); without `limits` it refuses `limits`.
         (
             "role",
-            Box::new(|r| {
-                r["role"] = json!("writer");
-                r.as_object_mut().unwrap().remove("limits");
-            }),
-            "limits_required@limits",
+            Box::new(set("role", json!("writer"))),
+            "invalid_input@role",
         ),
         (
             "role",
@@ -4977,41 +4064,6 @@ fn g1_refusals_name_their_field_and_come_before_any_effect() {
             "next",
             Box::new(set("next_accounts", json!([other]))),
             "invalid_input@next_accounts",
-        ),
-        (
-            "mcp",
-            Box::new(set("mcp_config", json!([f.p("prompt.md")]))),
-            "invalid_input@mcp_config",
-        ),
-        (
-            "skills",
-            Box::new(set("skills", json!(true))),
-            "invalid_input@skills",
-        ),
-        (
-            "skills",
-            Box::new(set("skills", json!(false))),
-            "invalid_input@skills",
-        ),
-        (
-            "memory",
-            Box::new(set("memory", json!(true))),
-            "invalid_input@memory",
-        ),
-        (
-            "integration",
-            Box::new(set("integration", json!(false))),
-            "invalid_input@integration",
-        ),
-        (
-            "schema",
-            Box::new(set("answer_schema", json!(f.p("prompt.md")))),
-            "invalid_input@answer_schema",
-        ),
-        (
-            "window-out-of-range",
-            Box::new(set("compact_window", json!(10))),
-            "invalid_input@compact_window",
         ),
         (
             "mode",
@@ -5114,7 +4166,6 @@ fn g1_refusals_name_their_field_and_come_before_any_effect() {
     let mut r = f.agy("ok.md");
     r["prompt"] = json!(f.p("big.md"));
     r["next_accounts"] = json!([]);
-    r["mcp_config"] = json!([]);
     r["env"] = json!({"CODEX_HOME": "/x", "MUSE_X": "1", "XDG_CONFIG_HOME": "/y", "CARGO_HOME": "/c",
                       "GH_CONFIG_DIR": "/g", "RUSTUP_HOME": "/r"});
     let (v, status) = f.run(&r).unwrap();
@@ -5470,15 +4521,12 @@ fn g4_a_result_with_an_answer_is_ok_and_its_response_is_saved_byte_for_byte() {
         "turns",
         "tokens",
         "permission_denials",
-        "expect_file_before",
         "results",
         "expect_met",
         "unmet",
         "resumes",
         "limit",
         "attempts",
-        "compact_window",
-        "compact_percent",
         "cpu_seconds",
         "home",
         "policy",
@@ -5889,7 +4937,7 @@ fn agy_multi_step_response_uses_last_non_empty_agent_response_step() {
     ];
     f.agy_lines(&lines);
     let mut r = f.agy("multi.md");
-    r["expect"] = json!({"first_line": "Verdict: *", "second_line": "deadbeef"});
+    r["expect"] = json!({"first_line": "Verdict: *"});
     let (v, status) = f.run(&r).unwrap();
     assert_eq!(
         (status, v["state"].as_str(), v["expect_met"].as_bool()),
@@ -5911,7 +4959,7 @@ fn agy_multi_step_response_uses_last_non_empty_agent_response_step() {
     );
     f.agy_lines(&lines_no_nl);
     let mut r = f.agy("multi_nl.md");
-    r["expect"] = json!({"first_line": "Verdict: *", "second_line": "deadbeef"});
+    r["expect"] = json!({"first_line": "Verdict: *"});
     let (v, status) = f.run(&r).unwrap();
     assert_eq!(
         (status, v["state"].as_str(), v["expect_met"].as_bool()),
@@ -5932,7 +4980,7 @@ fn agy_step_delta_edge_cases_keep_existing_result_behavior() {
     // 1. Stream with no `text_delta`: keeps `result.response` as-is.
     f.agy_lines(&g_run("Verdict: accept\nabc\n"));
     let mut r = f.agy("no_delta.md");
-    r["expect"] = json!({"first_line": "Verdict: *", "second_line": "abc"});
+    r["expect"] = json!({"first_line": "Verdict: *"});
     let (v, status) = f.run(&r).unwrap();
     assert_eq!(
         (status, v["state"].as_str(), v["expect_met"].as_bool()),
@@ -6509,12 +5557,8 @@ fn policy_refusals_come_after_every_refusal_of_the_request_and_nothing_starts_be
     let mut p = f.open_policy();
     p["models"]["allowed"] = json!(["haiku"]);
     f.policy_is(&p);
-    // Every member of the request is read first, `skills` and `memory` among them.
-    for (key, value) in [
-        ("skills", json!("yes")),
-        ("memory", json!("yes")),
-        ("bind", json!("-bad")),
-    ] {
+    // Every member of the request is read first.
+    for (key, value) in [("next_accounts", json!("yes")), ("env", json!(1))] {
         let mut r = f.request("m.md");
         r[key] = value;
         assert_eq!(code(f.run(&r)), format!("invalid_input@{key}"));
@@ -6550,18 +5594,15 @@ fn policy_refusals_come_after_the_refusals_that_ask_the_host() {
     let mut p = f.open_policy();
     p["models"]["allowed"] = json!(["haiku"]);
     f.policy_is(&p);
-    let mut bound = f.request("b.md");
-    bound["bind"] = json!("ap-policy-test.service");
     let mut work = f.request("w.md");
     work["role"] = json!("implementer");
     f.rev_parse = Some((false, b"fatal: broken".to_vec()));
     assert_eq!(code(f.run(&work)), "worktree_unreadable@cwd");
     f.rev_parse = None;
-    assert_eq!(code(f.run(&bound)), "bind_inactive@bind");
     f.units = false;
     assert_eq!(code(f.run(&f.request("s.md"))), "systemd_absent@host");
     f.units = true;
-    // A dirty worktree, and a bind of the wrong shape after it: the order is the one without a policy.
+    // A dirty worktree: the order is the one without a policy.
     let git = |args: &[&str]| {
         let status = forks::forking(|| {
             Command::new("git")
@@ -6575,7 +5616,6 @@ fn policy_refusals_come_after_the_refusals_that_ask_the_host() {
     std::fs::write(f.p("cwd/dirty"), "x").unwrap();
     let mut dirty = f.request("g.md");
     dirty["role"] = json!("implementer");
-    dirty["bind"] = json!("-bad");
     assert_eq!(code(f.run(&dirty)), "worktree_dirty@cwd");
     f.policy = None;
     assert_eq!(code(f.run(&dirty)), "worktree_dirty@cwd");
@@ -6623,11 +5663,11 @@ impl Fake {
         self.ont = Some(FakeOnt::with(exist));
         self.p("scratch-store")
     }
-    /// A reviewer request for the unit `u-1` on `out`, its calls to the store naming the fake store.
-    fn for_unit(&mut self, out: &str) -> Value {
-        let store = self.store_with(&["unit:u-1", "intent:i-1"]);
+    /// A reviewer request for the intent `i-1` on `out`, its calls to the store naming the fake store.
+    fn for_intent(&mut self, out: &str) -> Value {
+        let store = self.store_with(&["intent:i-1"]);
         let mut r = self.request(out);
-        r["unit"] = json!("u-1");
+        r["intent"] = json!("i-1");
         r["store"] = json!(store);
         r
     }
@@ -6660,26 +5700,15 @@ fn run_object_r1_the_members_are_checked_before_any_effect() {
     let mut f = Fake::new();
     let store = f.p("scratch-store");
     let cases = [
-        (
-            json!({"unit": "u-1", "intent": "i-1"}),
-            "invalid_input@intent",
-        ),
         (json!({"store": store}), "invalid_input@store"),
         (
-            json!({"unit": "u-1", "store": "relative/store"}),
+            json!({"intent": "i-1", "store": "relative/store"}),
             "invalid_input@store",
         ),
-        (json!({"unit": "u 1"}), "invalid_input@unit"),
-        (json!({"unit": ""}), "invalid_input@unit"),
+        (json!({"intent": "i 1"}), "invalid_input@intent"),
+        (json!({"intent": ""}), "invalid_input@intent"),
         (json!({"intent": "i".repeat(65)}), "invalid_input@intent"),
-        (json!({"unit": 7}), "invalid_input@unit"),
-        (json!({"git_author": "true"}), "invalid_input@git_author"),
-        (json!({"ont_role": "fixer"}), "invalid_input@ont_role"),
-        (json!({"ont_role": "lead"}), "invalid_input@ont_role"),
-        (
-            json!({"ont_role": "verifier", "role": "implementer"}),
-            "invalid_input@ont_role",
-        ),
+        (json!({"intent": 7}), "invalid_input@intent"),
     ];
     for (extra, want) in cases {
         let mut r = f.request("x.md");
@@ -6689,9 +5718,8 @@ fn run_object_r1_the_members_are_checked_before_any_effect() {
         assert_eq!(code(f.run(&r)), want, "{extra}");
         f.untouched("x.md");
     }
-    // Accepted: a unit with a store, and `git_author` false as absence.
-    let mut r = f.for_unit("y.md");
-    r["git_author"] = json!(false);
+    // Accepted: an intent with a store.
+    let r = f.for_intent("y.md");
     assert_eq!(f.run(&r).unwrap().1, 0);
     assert!(f.stage_env().keys().all(|k| !k.starts_with("GIT_")));
 }
@@ -6730,24 +5758,16 @@ fn run_object_r3_every_stage_gets_its_role_and_never_lead() {
     // A file a shell sources before a command: the caller's is not inherited either.
     f.env.push(("BASH_ENV".into(), "/caller/rc".into()));
     f.env.push(("ENV".into(), "/caller/rc".into()));
-    for (role, ont_role, want) in [
-        ("implementer", None, "implementer"),
-        ("fixer", None, "fixer"),
-        ("reviewer", None, "reviewer"),
-        ("reviewer", Some("verifier"), "verifier"),
-    ] {
+    for role in ["implementer", "fixer", "reviewer"] {
         let mut r = f.request("x.md");
         r["role"] = json!(role);
-        if let Some(o) = ont_role {
-            r["ont_role"] = json!(o);
-        }
         let _ = std::fs::remove_file(f.p("x.md.run.json"));
         for suffix in ["", ".stream.jsonl", ".err"] {
             let _ = std::fs::remove_file(f.p(&format!("x.md{suffix}")));
         }
         assert_eq!(f.run(&r).unwrap().1, 0);
         let env = f.stage_env();
-        assert_eq!(env["ONT_ROLE"], want);
+        assert_eq!(env["ONT_ROLE"], role);
         assert!(
             !env.contains_key("GIT_AUTHOR_NAME"),
             "the caller's author is not inherited"
@@ -6782,60 +5802,21 @@ fn run_object_r4_the_agent_is_a_form_the_engine_accepts() {
     }
 }
 
-// spec: specs/ap/run-object.md#R5
-#[test]
-fn run_object_r5_git_author_names_the_stage_as_author_and_committer() {
-    let mut f = Fake::new();
-    // The caller's committer never reaches the stage.
-    f.env
-        .push(("GIT_COMMITTER_EMAIL".into(), "root@host".into()));
-    let mut r = f.request("a.md");
-    r["model"] = json!("opus[1m]");
-    r["git_author"] = json!(true);
-    assert_eq!(f.run(&r).unwrap().1, 0);
-    let env = f.stage_env();
-    assert_eq!(env["GIT_AUTHOR_NAME"], "reviewer opus[1m]");
-    assert_eq!(env["GIT_AUTHOR_EMAIL"], "reviewer.opus-1m-@agents.invalid");
-    assert_eq!(env["GIT_COMMITTER_NAME"], "reviewer opus[1m]");
-    assert_eq!(
-        env["GIT_COMMITTER_EMAIL"],
-        "reviewer.opus-1m-@agents.invalid"
-    );
-    // The finer role names the author and the committer too, on every runtime and role.
-    let mut r = f.request("b.md");
-    r["ont_role"] = json!("verifier");
-    r["git_author"] = json!(true);
-    assert_eq!(f.run(&r).unwrap().1, 0);
-    let env = f.stage_env();
-    assert_eq!(env["GIT_AUTHOR_NAME"], "verifier sonnet");
-    assert_eq!(env["GIT_AUTHOR_EMAIL"], "verifier.sonnet@agents.invalid");
-    assert_eq!(env["GIT_COMMITTER_NAME"], "verifier sonnet");
-    assert_eq!(env["GIT_COMMITTER_EMAIL"], "verifier.sonnet@agents.invalid");
-    // Without the member nothing of Git's environment is set.
-    assert_eq!(f.run(&f.request("c.md")).unwrap().1, 0);
-    assert!(f.stage_env().keys().all(|k| !k.starts_with("GIT_")));
-}
-
 // spec: specs/ap/run-object.md#R6
 #[test]
-fn run_object_r6_a_unit_or_an_intent_the_store_lacks_refuses_before_any_effect() {
+fn run_object_r6_an_intent_the_store_lacks_refuses_before_any_effect() {
     let mut f = Fake::new();
-    let store = f.store_with(&["unit:u-1"]);
-    for (member, key, want) in [
-        ("unit", "u-9", "unknown_unit@unit"),
-        ("intent", "i-9", "unknown_intent@intent"),
-    ] {
-        let mut r = f.request("x.md");
-        r[member] = json!(key);
-        r["store"] = json!(store);
-        assert_eq!(code(f.run(&r)), want);
-        assert!(f.launches.is_empty() && f.calls().is_empty());
-        assert!(!Path::new(&f.p("x.md.run.json")).exists());
-        assert_eq!(f.store().bodies("start_run").len(), 0);
-    }
+    let store = f.store_with(&["intent:i-1"]);
+    let mut r = f.request("x.md");
+    r["intent"] = json!("i-9");
+    r["store"] = json!(store);
+    assert_eq!(code(f.run(&r)), "unknown_intent@intent");
+    assert!(f.launches.is_empty() && f.calls().is_empty());
+    assert!(!Path::new(&f.p("x.md.run.json")).exists());
+    assert_eq!(f.store().bodies("start_run").len(), 0);
     let read = &f.store().calls[0];
     assert_eq!(read.0, ["get", "--store", store.as_str()]);
-    assert_eq!(read.1["id"]["native_key"], "u-9");
+    assert_eq!(read.1["id"]["native_key"], "i-9");
     // Any other answer or failure of the read does not refuse: the stage goes on.
     for (n, way) in [
         Way::Refuse("store_not_found"),
@@ -6846,7 +5827,7 @@ fn run_object_r6_a_unit_or_an_intent_the_store_lacks_refuses_before_any_effect()
     .enumerate()
     {
         let mut r = f.request(&format!("y{n}.md"));
-        r["unit"] = json!("u-9");
+        r["intent"] = json!("i-9");
         f.way("get", vec![way]);
         let (v, status) = f.run(&r).unwrap();
         assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
@@ -6862,7 +5843,7 @@ fn object_id(kind: &str, key: &str) -> Value {
 #[test]
 fn run_object_r7_the_start_comes_after_admission_and_before_the_first_launch() {
     let mut f = Fake::new();
-    let r = f.for_unit("a.md");
+    let r = f.for_intent("a.md");
     let store = f.p("scratch-store");
     let (v, status) = f.run(&r).unwrap();
     assert_eq!(status, 0, "{v}");
@@ -6898,27 +5879,13 @@ fn run_object_r7_the_start_comes_after_admission_and_before_the_first_launch() {
     assert_eq!(start["role"], "dispatch");
     assert_eq!(
         start["parameters"],
-        json!({"unit": object_id("unit", "u-1"), "role": "reviewer", "runtime": "claude", "model": "sonnet",
+        json!({"intent": object_id("intent", "i-1"), "role": "reviewer", "runtime": "claude", "model": "sonnet",
             "effort": "high", "account": "a1", "session": v["attempts"][0]["session"],
             "record": f.p("a.md.run.json"), "stream": f.p("a.md.stream.jsonl"),
             "host": object_id("host", "local"), "uses": object_id("account", "a1")})
     );
-    // The finer role is the object's and the actor's; an intent takes the place of a unit.
-    let mut r = f.for_unit("b.md");
-    r["ont_role"] = json!("verifier");
-    r["intent"] = json!("i-1");
-    r.as_object_mut().unwrap().remove("unit");
-    assert_eq!(f.run(&r).unwrap().1, 0);
-    let start = &f.store().bodies("start_run")[0];
-    assert_eq!(
-        (start["role"].clone(), start["parameters"]["role"].clone()),
-        (json!("dispatch"), json!("verifier"))
-    );
-    assert!(start["parameters"].get("unit").is_none());
-    assert_eq!(start["parameters"]["intent"], object_id("intent", "i-1"));
     // A resume names its session before the launch.
-    let mut r = f.for_unit("e.md");
-    r["unit"] = json!("u-1");
+    let r = f.for_intent("e.md");
     let earlier = f.run(&f.request("p.md")).unwrap().0;
     let r = f.resume(r, "e.md", "p.md");
     assert_eq!(f.run(&r).unwrap().1, 0);
@@ -6927,8 +5894,7 @@ fn run_object_r7_the_start_comes_after_admission_and_before_the_first_launch() {
         earlier["session"]
     );
     // A path that is no `file_path` of the schema is left out, not sent.
-    let mut r = f.for_unit("with space.md");
-    r["unit"] = json!("u-1");
+    let r = f.for_intent("with space.md");
     assert_eq!(f.run(&r).unwrap().1, 0);
     let parameters = &f.store().bodies("start_run")[0]["parameters"];
     assert!(
@@ -6937,7 +5903,7 @@ fn run_object_r7_the_start_comes_after_admission_and_before_the_first_launch() {
     );
     // A move to another account applies nothing.
     let mut f = Fake::new();
-    let mut r = f.for_unit("m.md");
+    let mut r = f.for_intent("m.md");
     r["next_accounts"] = json!([f.p("a2")]);
     f.mode("a1", "limit1");
     let (v, _) = f.run(&r).unwrap();
@@ -6949,7 +5915,7 @@ fn run_object_r7_the_start_comes_after_admission_and_before_the_first_launch() {
     );
     // The policy step is the last check of admission: a stage it refuses touches no store.
     let mut f = Fake::new();
-    let r = f.for_unit("n.md");
+    let r = f.for_intent("n.md");
     f.policy_is(&json!({"models": {"allowed": ["haiku"], "never": []}, "accounts": {"claude": [f.p("a1")]}}));
     assert_eq!(code(f.run(&r)), "model_not_allowed@model");
     assert!(f.store().calls.is_empty() && f.launches.is_empty());
@@ -6961,7 +5927,7 @@ fn run_object_r8_the_record_holds_the_key_before_the_launch() {
     let mut f = Fake::new();
     std::fs::write(f.t.join("bin/watch"), f.p("w.md.run.json")).unwrap();
     f.mode("a1", "watch");
-    let r = f.for_unit("w.md");
+    let r = f.for_intent("w.md");
     let (v, _) = f.run(&r).unwrap();
     let seen: Value =
         serde_json::from_slice(&std::fs::read(f.t.join("bin/seen.json")).unwrap()).unwrap();
@@ -6993,7 +5959,7 @@ fn run_object_r8_the_record_holds_the_key_before_the_launch() {
 #[test]
 fn run_object_r9_the_close_takes_the_end_state_the_tokens_and_the_last_session() {
     let mut f = Fake::new();
-    let r = f.for_unit("a.md");
+    let r = f.for_intent("a.md");
     let (v, _) = f.run(&r).unwrap();
     let close = &f.store().calls[2];
     assert_eq!(close.0[..4], ["action", "apply", "--client", "ap"]);
@@ -7018,7 +5984,7 @@ fn run_object_r9_the_close_takes_the_end_state_the_tokens_and_the_last_session()
     );
     // A stage that moved is one object and the close holds the last account's session.
     let mut f = Fake::new();
-    let mut r = f.for_unit("m.md");
+    let mut r = f.for_intent("m.md");
     r["next_accounts"] = json!([f.p("a2")]);
     f.mode("a1", "limit1");
     let (v, _) = f.run(&r).unwrap();
@@ -7033,7 +5999,7 @@ fn run_object_r9_the_close_takes_the_end_state_the_tokens_and_the_last_session()
     // A stage that failed is closed with that state; a count the record holds as null is left out.
     let mut f = Fake::new();
     f.mode("a1", "noout");
-    let r = f.for_unit("f.md");
+    let r = f.for_intent("f.md");
     let (v, status) = f.run(&r).unwrap();
     assert_eq!((status, v["state"].as_str()), (3, Some("failed")), "{v}");
     let close = &f.store().bodies("close_run")[0]["parameters"];
@@ -7043,7 +6009,7 @@ fn run_object_r9_the_close_takes_the_end_state_the_tokens_and_the_last_session()
     // utilization, else nothing.
     let mut f = Fake::new();
     f.stream("a1", &[ALLOWED]);
-    let r = f.for_unit("l.md");
+    let r = f.for_intent("l.md");
     let (v, _) = f.run(&r).unwrap();
     let sent = f.store().bodies("close_run")[0]["parameters"]["limit"]
         .as_str()
@@ -7064,7 +6030,7 @@ fn run_object_r9_the_close_takes_the_end_state_the_tokens_and_the_last_session()
     {
         let mut f = Fake::new();
         f.stream("a1", &[&event(status)]);
-        let r = f.for_unit(&format!("w{n}.md"));
+        let r = f.for_intent(&format!("w{n}.md"));
         let (v, status) = f.run(&r).unwrap();
         assert_eq!(status, 0, "{v}");
         assert!(v["limit"].to_string().len() > 300);
@@ -7087,7 +6053,7 @@ fn run_object_r9_the_close_takes_the_end_state_the_tokens_and_the_last_session()
 #[test]
 fn run_object_r10_the_store_never_stops_changes_or_delays_a_stage_beyond_its_bounds() {
     let mut f = Fake::new();
-    let r = f.for_unit("ref.md");
+    let r = f.for_intent("ref.md");
     let (plain, plain_status) = f.run(&f.request("plain.md")).unwrap();
     let (with, status) = f.run(&r).unwrap();
     assert_eq!(
@@ -7126,7 +6092,7 @@ fn run_object_r10_the_store_never_stops_changes_or_delays_a_stage_beyond_its_bou
     ];
     for (name, read, start, close, want) in cases {
         let mut f = Fake::new();
-        let r = f.for_unit(&format!("{name}.md"));
+        let r = f.for_intent(&format!("{name}.md"));
         f.way("get", read);
         f.way("start_run", start);
         f.way("close_run", close);
@@ -7155,7 +6121,7 @@ fn run_object_r10_the_store_never_stops_changes_or_delays_a_stage_beyond_its_bou
     // A stage that ends badly is judged by itself.
     let mut f = Fake::new();
     f.mode("a1", "noout");
-    let r = f.for_unit("bad.md");
+    let r = f.for_intent("bad.md");
     f.way("close_run", vec![Way::Lost]);
     let (v, status) = f.run(&r).unwrap();
     assert_eq!((status, v["state"].as_str()), (3, Some("failed")), "{v}");
@@ -7169,7 +6135,7 @@ fn run_object_r11_a_start_without_an_answer_is_repeated_after_the_end_with_the_s
     // The first start was not applied: the repeat applies it, late; the stage moved on meanwhile, so
     // the final record's account and session are not the first call's.
     let mut f = Fake::new();
-    let mut r = f.for_unit("a.md");
+    let mut r = f.for_intent("a.md");
     r["next_accounts"] = json!([f.p("a2")]);
     f.mode("a1", "limit1");
     f.way("start_run", vec![Way::Lost]);
@@ -7200,7 +6166,7 @@ fn run_object_r11_a_start_without_an_answer_is_repeated_after_the_end_with_the_s
     );
     // The first start was applied and its answer lost: the repeat is `already_applied`.
     let mut f = Fake::new();
-    let r = f.for_unit("b.md");
+    let r = f.for_intent("b.md");
     f.way("start_run", vec![Way::Silent]);
     let (v, _) = f.run(&r).unwrap();
     assert_eq!(
@@ -7210,15 +6176,15 @@ fn run_object_r11_a_start_without_an_answer_is_repeated_after_the_end_with_the_s
     assert_eq!(f.store().runs.len(), 1);
     // A refusal is an answer: nothing is repeated. A repeat that fails leaves the first code.
     let mut f = Fake::new();
-    let r = f.for_unit("c.md");
-    f.way("start_run", vec![Way::Refuse("unknown_unit")]);
+    let r = f.for_intent("c.md");
+    f.way("start_run", vec![Way::Refuse("unknown_intent")]);
     let (v, _) = f.run(&r).unwrap();
     assert_eq!(
         (
             f.store().bodies("start_run").len(),
             v["run_object"]["start"].clone()
         ),
-        (1, json!("unknown_unit"))
+        (1, json!("unknown_intent"))
     );
 }
 
@@ -7227,18 +6193,9 @@ fn run_object_r11_a_start_without_an_answer_is_repeated_after_the_end_with_the_s
 fn run_object_r15_every_start_run_names_host_local_and_the_account_it_uses() {
     let host = object_id("host", "local");
     let uses = object_id("account", "a1");
-    // A unit and an intent: both members, whatever the run is about.
+    // An intent: both members, whatever the run is about.
     let mut f = Fake::new();
-    let r = f.for_unit("a.md");
-    assert_eq!(f.run(&r).unwrap().1, 0);
-    let starts = f.store().bodies("start_run");
-    assert_eq!(starts[0]["parameters"]["host"], host);
-    assert_eq!(starts[0]["parameters"]["uses"], uses);
-    assert_eq!(starts[0]["parameters"]["unit"], object_id("unit", "u-1"));
-    let mut f = Fake::new();
-    let mut r = f.for_unit("b.md");
-    r.as_object_mut().unwrap().remove("unit");
-    r["intent"] = json!("i-1");
+    let r = f.for_intent("b.md");
     assert_eq!(f.run(&r).unwrap().1, 0);
     let starts = f.store().bodies("start_run");
     assert_eq!(starts[0]["parameters"]["host"], host);
@@ -7249,7 +6206,7 @@ fn run_object_r15_every_start_run_names_host_local_and_the_account_it_uses() {
     );
     // A move to another account keeps the first launch's `uses` and applies no second start.
     let mut f = Fake::new();
-    let mut r = f.for_unit("c.md");
+    let mut r = f.for_intent("c.md");
     r["next_accounts"] = json!([f.p("a2")]);
     f.mode("a1", "limit1");
     let (v, status) = f.run(&r).unwrap();
@@ -7260,7 +6217,7 @@ fn run_object_r15_every_start_run_names_host_local_and_the_account_it_uses() {
     assert_eq!(starts[0]["parameters"]["account"], "a1");
     // A start that gave no answer is repeated after the end with the same parameters.
     let mut f = Fake::new();
-    let mut r = f.for_unit("d.md");
+    let mut r = f.for_intent("d.md");
     r["next_accounts"] = json!([f.p("a2")]);
     f.mode("a1", "limit1");
     f.way("start_run", vec![Way::Lost]);
@@ -7271,7 +6228,7 @@ fn run_object_r15_every_start_run_names_host_local_and_the_account_it_uses() {
     assert_eq!(starts[0]["parameters"], starts[1]["parameters"]);
     assert_eq!(starts[1]["parameters"]["host"], host);
     assert_eq!(starts[1]["parameters"]["uses"], uses);
-    // A request without `unit` and `intent` calls no store.
+    // A request without `intent` calls no store.
     let mut f = Fake::new();
     f.store_with(&[]);
     let r = f.request("e.md");
@@ -7542,7 +6499,7 @@ fn engine_run_object_r16_run_leaves_what_ap_run_wrote_after_a_measure_pass() {
 #[test]
 fn run_object_r12_a_second_call_on_the_same_out_is_refused_before_the_store() {
     let mut f = Fake::new();
-    let r = f.for_unit("o.md");
+    let r = f.for_intent("o.md");
     let (first, _) = f.run(&r).unwrap();
     let (calls, applied, runs) = (
         f.store().calls.len(),
@@ -7564,7 +6521,7 @@ fn run_object_r13_a_request_without_the_members_never_reaches_the_store() {
     assert_eq!(f.events, ["probe", "launch"]);
     // The fallback record keeps its three members and nothing is started.
     let mut f = Fake::new();
-    let r = f.for_unit("h.md");
+    let r = f.for_intent("h.md");
     f.precreate = Some(f.p("h.md.stream.jsonl"));
     let (v, status) = f.run(&r).unwrap();
     assert_eq!(status, 5, "{v}");
@@ -10713,47 +9670,36 @@ fn limits_r18_each_role_reaches_the_names_of_its_list() {
         .map(|n| format!("CONNECT {n}:443 HTTP/1.1"))
         .collect();
     let all: Vec<&str> = all.iter().map(String::as_str).collect();
-    for (role, ont_role) in [
-        ("implementer", None),
-        ("fixer", None),
-        ("reviewer", Some("verifier")),
-    ] {
+    for role in ["implementer", "fixer"] {
         let mut f = Fake::new();
         f.egress(&all);
         let mut r = f.limited("x.md");
         r["role"] = json!(role);
-        if let Some(o) = ont_role {
-            r["ont_role"] = json!(o);
-        }
         let r = f.writes_cwd(r);
         let (v, _) = f.run(&r).unwrap();
         assert_eq!(v["state"], "ok", "{role}: {v}");
         assert_eq!(v["limits"]["egress"]["names"], json!(LISTED), "{role}");
         assert_eq!(f.exchanges("x.md"), [ADMITTED; 5], "{role}");
         let lines = f.egress_lines();
-        let want = ont_role.unwrap_or(role);
-        assert!(lines.iter().all(|l| l["role"] == want), "{lines:?}");
+        assert!(lines.iter().all(|l| l["role"] == role), "{lines:?}");
     }
-    for role in ["reviewer", "writer"] {
-        let mut f = Fake::new();
-        f.egress(&all);
-        let mut r = f.limited("x.md");
-        r["role"] = json!(role);
-        let (v, _) = f.run(&r).unwrap();
-        assert_eq!(v["state"], "ok", "{role}: {v}");
-        assert_eq!(v["limits"]["egress"]["names"], json!(["api.anthropic.com"]));
-        assert_eq!(
-            f.exchanges("x.md"),
-            [ADMITTED, FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN]
-        );
-        let reasons: Vec<Value> = f
-            .egress_lines()
-            .iter()
-            .map(|l| l["reason"].clone())
-            .collect();
-        assert_eq!(reasons[1..], vec![json!("not_listed"); 4], "{role}");
-        assert!(f.egress_lines().iter().all(|l| l["role"] == role));
-    }
+    // A reviewer reaches the model provider alone.
+    let mut f = Fake::new();
+    f.egress(&all);
+    let (v, _) = f.run(&f.limited("x.md")).unwrap();
+    assert_eq!(v["state"], "ok", "{v}");
+    assert_eq!(v["limits"]["egress"]["names"], json!(["api.anthropic.com"]));
+    assert_eq!(
+        f.exchanges("x.md"),
+        [ADMITTED, FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN]
+    );
+    let reasons: Vec<Value> = f
+        .egress_lines()
+        .iter()
+        .map(|l| l["reason"].clone())
+        .collect();
+    assert_eq!(reasons[1..], vec![json!("not_listed"); 4]);
+    assert!(f.egress_lines().iter().all(|l| l["role"] == "reviewer"));
 }
 
 // spec: specs/ap/run-limits.md#R18
@@ -11921,10 +10867,9 @@ impl Fake {
         }
         json!({"pc": pc})
     }
-    /// A look: a reviewer, `ont_role` verifier, `host` pc, `limits` of a scratch directory.
+    /// A look: a reviewer, `host` pc, `limits` of a scratch directory.
     fn look(&self, out: &str) -> Value {
         let mut r = self.request(out);
-        r["ont_role"] = json!("verifier");
         r["host"] = json!("pc");
         r["limits"] = json!({"scratch": self.p("scratch")});
         r["expect"] = json!({"first_line": "Verdict: *"});
@@ -12098,53 +11043,51 @@ fn pc_other_ok(f: &mut Fake, runtime: &str, role: &str, out: &str) -> (Value, u3
 
 // spec: specs/ap/run.md#R79
 #[test]
-fn pc_r79_agy_and_codex_reviewers_and_writers_run_on_the_pc_with_their_own_words() {
+fn pc_r79_agy_and_codex_reviewers_run_on_the_pc_with_their_own_words() {
     for runtime in ["agy", "codex"] {
-        for role in ["reviewer", "writer"] {
-            let mut f = Fake::new();
-            f.pc();
-            f.pc_runtimes();
-            f.pc_agy(&agy_token("a", &agy_stamp(7_200)));
-            f.pc_codex(7_200);
-            let (v, n) = pc_other_ok(&mut f, runtime, role, "x.md");
-            assert_eq!(v["runtime"], runtime);
-            assert_eq!(v["account"], "pc-stage");
-            assert!(v["home"].is_null(), "no home of this host: {v}");
-            // The view of the writer's tree is read-only, a reviewer's is not (R78).
-            let words = f.launch_words(n);
-            assert_eq!(words[14], role);
-            let cli = f.pc_cli_words(n);
-            let config = if runtime == "agy" {
-                format!("stage@pc-1:{}/.gemini/antigravity-cli", f.p("pchome"))
-            } else {
-                format!("stage@pc-1:{}/.codex", f.p("pchome"))
-            };
-            assert_eq!(v["attempts"][0]["pc_config"], config);
-            // The CLI's own words, none of Claude's.
-            assert_eq!(cli[0], runtime);
-            assert!(!cli.contains(&"--".to_owned()), "no leading `--`: {cli:?}");
-            let seen = if runtime == "agy" {
-                assert_eq!(&cli[1..3], ["--print", "/ap-prompt"], "{cli:?}");
-                f.pc_words("agy.args.1")
-            } else {
-                assert_eq!(&cli[1..3], ["exec", "--json"], "{cli:?}");
-                assert_eq!(cli.last().unwrap(), "-");
-                f.pc_words("codex.args.1")
-            };
-            if runtime == "agy" {
-                // The prompt is the CLI's argument, in place of the placeholder; its input is empty.
-                assert_eq!(seen[..2], ["--print", "review this\n"], "{seen:?}");
-                assert_eq!(f.pc_seen("agy.stdin.1"), "");
-                assert_eq!(f.pc_seen("agy.count").trim(), "1");
-            } else {
-                assert_eq!(f.pc_seen("codex.prompt.1"), "review this\n");
-                assert_eq!(&seen[..2], ["exec", "--json"]);
-                assert!(seen.contains(&CODEX_MODEL.to_owned()));
-                assert!(seen.contains(&f.p("cwd")));
-            }
-            let stderr = std::fs::read_to_string(f.p("x.md.err")).unwrap_or_default();
-            assert!(!stderr.contains("synthetic"), "{stderr}");
+        let role = "reviewer";
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_runtimes();
+        f.pc_agy(&agy_token("a", &agy_stamp(7_200)));
+        f.pc_codex(7_200);
+        let (v, n) = pc_other_ok(&mut f, runtime, role, "x.md");
+        assert_eq!(v["runtime"], runtime);
+        assert_eq!(v["account"], "pc-stage");
+        assert!(v["home"].is_null(), "no home of this host: {v}");
+        let words = f.launch_words(n);
+        assert_eq!(words[14], role);
+        let cli = f.pc_cli_words(n);
+        let config = if runtime == "agy" {
+            format!("stage@pc-1:{}/.gemini/antigravity-cli", f.p("pchome"))
+        } else {
+            format!("stage@pc-1:{}/.codex", f.p("pchome"))
+        };
+        assert_eq!(v["attempts"][0]["pc_config"], config);
+        // The CLI's own words, none of Claude's.
+        assert_eq!(cli[0], runtime);
+        assert!(!cli.contains(&"--".to_owned()), "no leading `--`: {cli:?}");
+        let seen = if runtime == "agy" {
+            assert_eq!(&cli[1..3], ["--print", "/ap-prompt"], "{cli:?}");
+            f.pc_words("agy.args.1")
+        } else {
+            assert_eq!(&cli[1..3], ["exec", "--json"], "{cli:?}");
+            assert_eq!(cli.last().unwrap(), "-");
+            f.pc_words("codex.args.1")
+        };
+        if runtime == "agy" {
+            // The prompt is the CLI's argument, in place of the placeholder; its input is empty.
+            assert_eq!(seen[..2], ["--print", "review this\n"], "{seen:?}");
+            assert_eq!(f.pc_seen("agy.stdin.1"), "");
+            assert_eq!(f.pc_seen("agy.count").trim(), "1");
+        } else {
+            assert_eq!(f.pc_seen("codex.prompt.1"), "review this\n");
+            assert_eq!(&seen[..2], ["exec", "--json"]);
+            assert!(seen.contains(&CODEX_MODEL.to_owned()));
+            assert!(seen.contains(&f.p("cwd")));
         }
+        let stderr = std::fs::read_to_string(f.p("x.md.err")).unwrap_or_default();
+        assert!(!stderr.contains("synthetic"), "{stderr}");
     }
 }
 
@@ -12683,9 +11626,7 @@ fn pc_r57_each_refusal_of_the_member_host_comes_before_any_effect() {
         with(&f, "host", json!("local")),
         with(&f, "host", json!(true)),
         with(&f, "host", json!(null)),
-        with(&f, "role", json!("implementer")),
-        with(&f, "mcp_config", json!([f.p("small.md")])),
-        with(&f, "expect", json!({"file": f.p("o.txt")})),
+        with(&f, "role", json!("writer")),
         with(&f, "resume", json!({"record": f.p("e.run.json")})),
         with(
             &f,
@@ -12723,7 +11664,11 @@ fn pc_r57_each_refusal_of_the_member_host_comes_before_any_effect() {
     // The ones that are the member's own say `host`.
     for r in [
         with(&f, "host", json!("local")),
-        with(&f, "mcp_config", json!([f.p("small.md")])),
+        with(
+            &f,
+            "limits",
+            json!({"scratch": f.p("scratch"), "write": [f.p("cwd")]}),
+        ),
         with(
             &f,
             "limits",
@@ -12744,26 +11689,23 @@ fn pc_r57_each_refusal_of_the_member_host_comes_before_any_effect() {
     assert!(f.launches.is_empty() && f.ts_calls().is_empty());
 }
 
-/// A Claude stage on the PC of `role`: a look without `ont_role`.
+/// A Claude stage on the PC of `role`: a look of that role.
 fn pc_stage(f: &Fake, role: &str, out: &str) -> Value {
     let mut r = f.look(out);
-    r.as_object_mut().unwrap().remove("ont_role");
     r["role"] = json!(role);
     r
 }
 
 // spec: specs/ap/run.md#R78
 #[test]
-fn pc_r78_a_claude_reviewer_without_ont_role_and_a_writer_are_admitted() {
-    for role in ["reviewer", "writer"] {
-        let mut f = Fake::new();
-        f.pc();
-        let r = pc_stage(&f, role, "x.md");
-        let (v, status) = f.run(&r).unwrap();
-        assert_eq!(status, 0, "{role} {v}");
-        assert_eq!(v["host"], "pc", "{role} {v}");
-        assert_eq!(f.ts_launches().len(), 1, "{role}");
-    }
+fn pc_r78_a_claude_reviewer_is_admitted() {
+    let mut f = Fake::new();
+    f.pc();
+    let r = pc_stage(&f, "reviewer", "x.md");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host"], "pc", "{v}");
+    assert_eq!(f.ts_launches().len(), 1);
 }
 
 // spec: specs/ap/run.md#R78
@@ -12778,7 +11720,7 @@ fn pc_r78_every_other_request_with_host_is_refused_before_any_effect() {
     std::fs::write(f.p("small.md"), "x").unwrap();
     for role in ["implementer", "fixer"] {
         let mut r = pc_stage(&f, role, "x.md");
-        r["mcp_config"] = json!([f.p("small.md")]);
+        r["limits"] = json!({"scratch": f.p("scratch"), "write": [f.p("cwd")]});
         cases.push((r, "invalid_input@host"));
     }
     for runtime in ["agy", "codex"] {
@@ -12788,50 +11730,9 @@ fn pc_r78_every_other_request_with_host_is_refused_before_any_effect() {
             cases.push((r, "invalid_input@host"));
         }
     }
-    // A writer's `limits` name its scratch directory alone (R53), checked first.
-    for limits in [
-        json!({"scratch": f.p("scratch"), "write": [f.p("cwd")]}),
-        json!({"scratch": f.p("scratch"), "read_only": [f.p("small.md")]}),
-    ] {
-        let mut r = pc_stage(&f, "writer", "x.md");
-        r["limits"] = limits;
-        cases.push((r, "invalid_input@limits"));
-    }
     for (r, want) in cases {
         assert_eq!(code(f.run(&r)), want, "{r}");
         assert!(f.launches.is_empty() && f.ts_calls().is_empty(), "{r}");
-    }
-}
-
-// spec: specs/ap/run.md#R78
-#[test]
-fn pc_r78_a_claude_writer_binds_its_tree_read_only() {
-    for role in ["writer", "reviewer"] {
-        let mut f = Fake::new();
-        f.pc();
-        let r = pc_stage(&f, role, "x.md");
-        let (v, status) = f.run(&r).unwrap();
-        assert_eq!(status, 0, "{role} {v}");
-        assert_eq!(v["host"], "pc", "{role} {v}");
-        let n = f.ts_launches()[0].0;
-        assert_eq!(f.launch_words(n)[14], role);
-        let words: Vec<String> = f.ts("bwrap.1").lines().map(str::to_owned).collect();
-        let has = |w: &[&str]| {
-            words
-                .windows(w.len())
-                .any(|x| x.iter().zip(w).all(|(a, b)| a == b))
-        };
-        let tree = format!("{}/trees/{}", f.p("pcwork"), f.key());
-        let cwd = f.p("cwd");
-        let (ro, rw) = (
-            has(&["--ro-bind", &tree, &cwd]),
-            has(&["--bind", &tree, &cwd]),
-        );
-        assert_eq!(
-            (ro, rw),
-            (role == "writer", role != "writer"),
-            "{role} {words:?}"
-        );
     }
 }
 
@@ -13130,14 +12031,14 @@ fn pc_r59_the_launch_words_and_the_payload_parts() {
             w[13].as_str(),
             w[14].as_str()
         ),
-        ("outside", "/ap-egress.sock", nonce.as_str(), "verifier")
+        ("outside", "/ap-egress.sock", nonce.as_str(), "reviewer")
     );
     assert!(w[15].contains("api.anthropic.com") && w[16].contains("10.0.0.0/8"));
     // The request's env and the claims, as NAME=value words; then the CLI's words as R11, R12 build them.
     let count: usize = w[17].parse().unwrap();
     let env: Vec<&String> = w[18..18 + count].iter().collect();
     assert!(env.contains(&&"FOO_BAR=a b'c \"d\"".to_owned()), "{env:?}");
-    assert!(env.contains(&&"ONT_ROLE=verifier".to_owned()));
+    assert!(env.contains(&&"ONT_ROLE=reviewer".to_owned()));
     assert!(env.iter().any(|e| e.starts_with("ONT_AGENT=claude:sonnet")));
     let cli = &w[18 + count..];
     assert_eq!(&cli[..2], ["claude", "--print"]);
@@ -13242,7 +12143,7 @@ fn pc_r59_the_sides_view_is_an_allow_list_and_the_proxy_comes_before_the_cli() {
             outside[2].as_str(),
             outside[3].as_str()
         ),
-        ("outside", nonce.as_str(), "verifier")
+        ("outside", nonce.as_str(), "reviewer")
     );
     assert!(
         outside[1].starts_with(&format!("{}/tmp/", f.p("pcwork")))
@@ -14206,8 +13107,8 @@ fn pc_r63_the_record_the_account_and_the_start_of_the_run() {
     let mut f = Fake::new();
     f.pc();
     let mut r = f.look("x.md");
-    let store = f.store_with(&["unit:u-1"]);
-    r["unit"] = json!("u-1");
+    let store = f.store_with(&["intent:i-1"]);
+    r["intent"] = json!("i-1");
     r["store"] = json!(store);
     let (v, status) = f.run(&r).unwrap();
     assert_eq!(status, 0, "{v}");
@@ -14274,8 +13175,8 @@ fn pc_r58_an_active_hold_on_host_pc_keeps_the_look_here_with_pc_held_and_no_ping
         std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
         let mut r = f.look("x.md");
         if unit {
-            let store = f.store_with(&["unit:u-1"]);
-            (r["unit"], r["store"]) = (json!("u-1"), json!(store));
+            let store = f.store_with(&["intent:i-1"]);
+            (r["intent"], r["store"]) = (json!("i-1"), json!(store));
         }
         f.hold_on("h-unit", "active", object_id("unit", "u-1"));
         f.hold_on("h-pc", "active", object_id("host", "pc"));
@@ -14402,12 +13303,12 @@ fn pc_r58_without_hosts_pc_stages_the_holds_are_not_read() {
     assert!(f.searches().is_empty() && f.ts_calls().is_empty());
 }
 
-/// A look of the unit `u-1` with a fake store whose host `pc` is not held, and the wall-clock
+/// A look of the intent `i-1` with a fake store whose host `pc` is not held, and the wall-clock
 /// seconds just before the call.
 fn pc_unit_look(f: &mut Fake, out: &str) -> (Value, u64) {
     let mut r = f.look(out);
-    let store = f.store_with(&["unit:u-1"]);
-    r["unit"] = json!("u-1");
+    let store = f.store_with(&["intent:i-1"]);
+    r["intent"] = json!("i-1");
     r["store"] = json!(store);
     (r, wall_ms() / 1000)
 }
@@ -14571,8 +13472,8 @@ fn pc_run_object_r15_the_start_names_the_host_of_the_placement() {
     f.mode("a1", "answer");
     std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
     let mut r = f.look("x.md");
-    let store = f.store_with(&["unit:u-1"]);
-    r["unit"] = json!("u-1");
+    let store = f.store_with(&["intent:i-1"]);
+    r["intent"] = json!("i-1");
     r["store"] = json!(store);
     let (v, status) = f.run(&r).unwrap();
     assert_eq!(
@@ -14641,9 +13542,8 @@ fn var<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 // spec: specs/ap/run.md#R47
-// spec: specs/ap/run.md#R53
 #[test]
-fn g_r47_an_agy_implementer_and_a_fixer_are_admitted_and_a_writer_is_not() {
+fn g_r47_an_agy_implementer_and_a_fixer_are_admitted() {
     let mut f = Fake::new();
     f.agy_lines(&g_run("stage ok"));
     for (i, role) in ["implementer", "fixer", "reviewer"].into_iter().enumerate() {
@@ -14657,32 +13557,6 @@ fn g_r47_an_agy_implementer_and_a_fixer_are_admitted_and_a_writer_is_not() {
         );
         assert_eq!(v["runtime"], "agy");
     }
-    // `writer` on `agy` requires `limits` with `scratch` only (R53), and runs cleanly under `bwrap`.
-    let mut r = f.agy("w.md");
-    r["role"] = json!("writer");
-    r.as_object_mut().unwrap().remove("limits");
-    assert_eq!(code(f.run(&r)), "limits_required@limits");
-    assert!(!Path::new(&f.p("w.md.run.json")).exists());
-    let mut rw = f.agy_limited("w-ok.md");
-    rw["role"] = json!("writer");
-    let (vw, status) = f.run(&rw).unwrap();
-    assert_eq!(
-        (status, &vw["state"], &vw["role"], &vw["runtime"]),
-        (0, &json!("ok"), &json!("writer"), &json!("agy")),
-        "{vw}"
-    );
-    // `compact_window` on `agy` is accepted as a warn/no-op (not refused; record stays null; warning in `.err`).
-    let mut rc = f.agy("cw.md");
-    rc["compact_window"] = json!(400_000);
-    let (vc, status) = f.run(&rc).unwrap();
-    assert_eq!((status, &vc["state"]), (0, &json!("ok")), "{vc}");
-    assert!(vc["compact_window"].is_null(), "{vc}");
-    assert!(
-        f.text("cw.md.err")
-            .contains("warning: compact_window ignored for runtime agy"),
-        "{}",
-        f.text("cw.md.err")
-    );
 }
 
 // spec: specs/ap/run.md#R49
@@ -14727,9 +13601,8 @@ fn g_r49_an_agy_stage_gets_the_toolchain_of_the_passwd_home_unless_the_request_n
         var(&env, "GH_CONFIG_DIR"),
         Some(format!("{home}/.config/gh").as_str())
     );
-    // A verifier's look without `show` never gets it.
-    let mut r = f.agy_limited("c.md");
-    r["ont_role"] = json!("verifier");
+    // A reviewer's look without `show` never gets it.
+    let r = f.agy_limited("c.md");
     f.run(&r).unwrap();
     let env = f.env_of(2);
     assert_eq!(var(&env, "GH_CONFIG_DIR"), None);
@@ -14750,10 +13623,7 @@ fn g_r49_an_agy_stage_gets_the_toolchain_of_the_passwd_home_unless_the_request_n
 fn limits_r1_agy_admits_limits_for_three_roles() {
     let mut f = Fake::new();
     f.agy_lines(&g_run("stage ok"));
-    for (i, role) in ["reviewer", "implementer", "fixer", "writer"]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, role) in ["reviewer", "implementer", "fixer"].into_iter().enumerate() {
         let mut r = f.agy_limited(&format!("x{i}.md"));
         r["role"] = json!(role);
         r["limits"]["scratch"] = json!(f.p(&format!("s{i}")));
@@ -14762,11 +13632,6 @@ fn limits_r1_agy_admits_limits_for_three_roles() {
         assert_eq!(v["state"], "ok", "{role}: {v}");
         assert_eq!(v["limits"]["scratch"], json!(f.p(&format!("s{i}"))));
     }
-    // A writer with extra `limits` members is refused `invalid_input@limits` (R53).
-    let mut r = f.agy_limited("w.md");
-    r["role"] = json!("writer");
-    r["limits"]["write"] = json!([f.p("cwd")]);
-    assert_eq!(code(f.run(&r)), "invalid_input@limits");
     // The paths of the request keep R1's rules on `agy`: a scratch inside the account is refused.
     let mut r = f.agy_limited("z.md");
     r["limits"]["scratch"] = json!(format!("{}/s", r["account"].as_str().unwrap()));
@@ -15048,19 +13913,11 @@ fn limits_r18_an_agy_stage_reaches_the_names_of_its_runtime_and_its_role() {
         "index.crates.io",
         "static.crates.io",
     ];
-    for (role, ont_role, build_too) in [
-        ("reviewer", None, false),
-        ("implementer", None, true),
-        ("fixer", None, true),
-        ("reviewer", Some("verifier"), true),
-    ] {
+    for (role, build_too) in [("reviewer", false), ("implementer", true), ("fixer", true)] {
         let mut f = Fake::new();
         f.agy_lines(&g_run("stage ok"));
         let mut r = f.agy_limited("x.md");
         r["role"] = json!(role);
-        if let Some(o) = ont_role {
-            r["ont_role"] = json!(o);
-        }
         let r = f.writes_cwd(r);
         let (v, _) = f.run(&r).unwrap();
         assert_eq!(v["state"], "ok", "{role}: {v}");
@@ -15879,7 +14736,7 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
     bad_role["role"] = json!("unknown");
     assert_eq!(code(f.run(&bad_role)), "invalid_input@role");
     f.untouched("bad-role.md");
-    for role in ["implementer", "fixer", "writer"] {
+    for role in ["implementer", "fixer"] {
         let mut f = Fake::new();
         let mut r = f.codex("author.md");
         r["role"] = json!(role);
@@ -15888,22 +14745,11 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
         assert_eq!(status, 0, "{record}");
         assert_eq!(record["role"], role);
     }
-    // Unbuilt members: skills, memory, integration, answer_schema, resume (`host` is admitted for a
-    // reviewer or a writer, R79).
-    let schema_file = f.p("schema.json");
-    std::fs::write(&schema_file, r#"{"type":"object"}"#).unwrap();
-    for (field, value) in [
-        ("skills", json!(true)),
-        ("memory", json!(true)),
-        ("integration", json!(true)),
-        ("answer_schema", json!(schema_file)),
-        ("resume", json!({"record": f.p("earlier.run.json")})),
-    ] {
-        let mut r = f.codex("unbuilt.md");
-        r[field] = value;
-        assert_eq!(code(f.run(&r)), format!("invalid_input@{field}"), "{field}");
-        f.untouched("unbuilt.md");
-    }
+    // The unbuilt member: resume (`host` is admitted for a reviewer, R79).
+    let mut r = f.codex("unbuilt.md");
+    r["resume"] = json!({"record": f.p("earlier.run.json")});
+    assert_eq!(code(f.run(&r)), "invalid_input@resume");
+    f.untouched("unbuilt.md");
     // A codex implementer or fixer with `host` is admitted only in a Git worktree with nothing to
     // commit (R84): in a `cwd` that is none it is refused before any launch, Git read and nothing else.
     for role in ["implementer", "fixer"] {
@@ -15924,7 +14770,7 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
         assert_eq!(code(f.run(&r)), "limits_required@limits");
         f.untouched("nolim.md");
     }
-    // Bare runtime rules: bypassPermissions only, single account, no mcp_config.
+    // Bare runtime rules: no `permission_mode`, a single account.
     {
         let mut r = f.codex("perm.md");
         r["permission_mode"] = json!("auto");
@@ -15936,12 +14782,6 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
         r["next_accounts"] = json!([f.codex_account("c2")]);
         assert_eq!(code(f.run(&r)), "invalid_input@next_accounts");
         f.untouched("next.md");
-    }
-    {
-        let mut r = f.codex("mcp.md");
-        r["mcp_config"] = json!([f.p("mcp.json")]);
-        assert_eq!(code(f.run(&r)), "invalid_input@mcp_config");
-        f.untouched("mcp.md");
     }
     // Leading '-' in model or effort; disallowed effort words (`xhigh`, `max`).
     {
@@ -16020,7 +14860,7 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
     );
     f.untouched("pol-no.md");
     // Policy with `codex/reviewer` naming the account passes, including with a symlinked auth.json,
-    // `ont_role: "verifier"`, efforts low/medium/high, and warn/no-op compact_window/compact_percent.
+    // and efforts low/medium/high.
     let link_acc = f.t.join("c-link");
     std::fs::create_dir_all(&link_acc).unwrap();
     let real_auth = f.t.join("real-codex-auth.json");
@@ -16033,10 +14873,10 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
     let link_acc_s = f.p("c-link");
     pol["accounts"]["codex/reviewer"] = json!([f.p("c1"), link_acc_s]);
     f.policy_is(&pol);
-    for (i, (effort, ont_role, acc)) in [
-        ("low", None, f.p("c1")),
-        ("medium", Some("verifier"), f.p("c1")),
-        ("high", None, f.p("c-link")),
+    for (i, (effort, acc)) in [
+        ("low", f.p("c1")),
+        ("medium", f.p("c1")),
+        ("high", f.p("c-link")),
     ]
     .into_iter()
     .enumerate()
@@ -16046,28 +14886,8 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
         r["effort"] = json!(effort);
         r["account"] = json!(acc);
         r["limits"]["scratch"] = json!(f.p(&format!("s-ok-{i}")));
-        if let Some(o) = ont_role {
-            r["ont_role"] = json!(o);
-        }
-        if i == 0 {
-            r["compact_window"] = json!(400_000);
-            r["compact_percent"] = json!(85);
-        }
         let (v, status) = f.run(&r).unwrap();
         assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-        if i == 0 {
-            assert!(v["compact_window"].is_null());
-            assert!(v["compact_percent"].is_null());
-            let err = f.text(&format!("{out}.err"));
-            assert!(
-                err.contains("warning: compact_window ignored for runtime codex"),
-                "{err}"
-            );
-            assert!(
-                err.contains("warning: compact_percent ignored for runtime codex"),
-                "{err}"
-            );
-        }
     }
     // Resuming a Codex record from a Claude request refuses `resume_runtime_differs@runtime`.
     f.policy = None;
@@ -16413,9 +15233,9 @@ fn codex_r68_failed_turn_is_failed_or_cut() {
 #[test]
 fn codex_r69_record_holds_tokens_home_and_no_limit() {
     let mut f = Fake::new();
-    f.ont = Some(FakeOnt::with(&["unit:u1"]));
+    f.ont = Some(FakeOnt::with(&["intent:i1"]));
     let mut r = f.codex("x.md");
-    r["unit"] = json!("u1");
+    r["intent"] = json!("i1");
     let (v, status) = f.run(&r).unwrap();
     assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
     let rec = f.record("x.md");
@@ -16448,17 +15268,16 @@ fn codex_r69_record_holds_tokens_home_and_no_limit() {
 // spec: specs/ap/run-limits.md#R18
 // spec: specs/ap/run-limits.md#R7
 #[test]
-fn limits_r18_a_codex_verifier_gets_build_egress_and_a_reviewer_does_not() {
-    for ont_role in [None, Some("verifier")] {
+fn limits_r18_a_codex_author_gets_build_egress_and_a_reviewer_does_not() {
+    for role in ["reviewer", "implementer"] {
         let mut f = Fake::new();
         let mut r = f.codex("x.md");
-        if let Some(o) = ont_role {
-            r["ont_role"] = json!(o);
-        }
+        r["role"] = json!(role);
+        let r = f.writes_cwd(r);
         let (v, status) = f.run(&r).unwrap();
         assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
         let mut expected = vec!["chatgpt.com", "api.openai.com"];
-        if ont_role.is_some() {
+        if role == "implementer" {
             expected.extend([
                 "github.com",
                 "api.github.com",
@@ -16466,11 +15285,7 @@ fn limits_r18_a_codex_verifier_gets_build_egress_and_a_reviewer_does_not() {
                 "static.crates.io",
             ]);
         }
-        assert_eq!(
-            v["limits"]["egress"]["names"],
-            json!(expected),
-            "{ont_role:?}"
-        );
+        assert_eq!(v["limits"]["egress"]["names"], json!(expected), "{role}");
     }
 }
 
@@ -17591,7 +16406,7 @@ struct Bounded {
     review_min_available_mb: Option<u64>,
 }
 impl Bounded {
-    fn run_as(&self, held: usize, role: &str, verifier: bool) -> (Fake, Value) {
+    fn run_as(&self, held: usize, role: &str) -> (Fake, Value) {
         let mut f = Fake::new();
         f.pc();
         f.mode("a1", "answer");
@@ -17610,12 +16425,6 @@ impl Bounded {
         } else {
             let mut r = f.look("x.md");
             r["role"] = json!(role);
-            if !verifier {
-                r.as_object_mut().unwrap().remove("ont_role");
-            }
-            if role == "writer" {
-                r.as_object_mut().unwrap().remove("expect");
-            }
             r
         };
         if matches!(role, "implementer" | "fixer") {
@@ -17628,7 +16437,7 @@ impl Bounded {
         (f, v)
     }
     fn look(&self, held: usize) -> (Fake, Value) {
-        self.run_as(held, "reviewer", true)
+        self.run_as(held, "reviewer")
     }
 }
 /// 4 CPUs at load 0.10 with `busy_load` 1.0: T 400, L 3; memory 1000 MB per reviewer by default.
@@ -17699,7 +16508,7 @@ fn pc_r77_count_below_the_bound_runs_on_the_pc() {
 #[test]
 fn pc_r77_bound_charges_memory_by_role() {
     // 22 CPUs at load 0.50 with 14,500 MB free (`min_available_mb` 3072, `review_min_available_mb` 1000):
-    // reviewers and writers get bound 14 (no cap of 4), while implementers and fixers keep bound 4.
+    // reviewers get bound 14 (no cap of 4), while implementers and fixers keep bound 4.
     let idle = Bounded {
         cpus: 22,
         load: "0.50",
@@ -17708,8 +16517,9 @@ fn pc_r77_bound_charges_memory_by_role() {
         min_available_mb: Some(3072),
         review_min_available_mb: Some(1000),
     };
-    for (role, verifier) in [("reviewer", false), ("reviewer", true), ("writer", false)] {
-        let (f, v) = idle.run_as(5, role, verifier);
+    {
+        let role = "reviewer";
+        let (f, v) = idle.run_as(5, role);
         assert_eq!(
             (&v["host"], &v["host_reason"], &v["host_bound"]),
             (
@@ -17717,10 +16527,10 @@ fn pc_r77_bound_charges_memory_by_role() {
                 &Value::Null,
                 &json!({"stages": 5, "bound": 14})
             ),
-            "{role} {verifier}: {v}"
+            "{role}: {v}"
         );
-        assert_eq!(f.ts_launches().len(), 1, "{role} {verifier}");
-        let (f, v) = idle.run_as(14, role, verifier);
+        assert_eq!(f.ts_launches().len(), 1, "{role}");
+        let (f, v) = idle.run_as(14, role);
         assert_eq!(
             (&v["host"], &v["host_reason"], &v["host_bound"]),
             (
@@ -17728,12 +16538,12 @@ fn pc_r77_bound_charges_memory_by_role() {
                 &json!("pc_memory_low"),
                 &json!({"stages": 14, "bound": 14})
             ),
-            "{role} {verifier}: {v}"
+            "{role}: {v}"
         );
-        assert!(f.ts_launches().is_empty(), "{role} {verifier}");
+        assert!(f.ts_launches().is_empty(), "{role}");
     }
     for role in ["implementer", "fixer"] {
-        let (f, v) = idle.run_as(3, role, false);
+        let (f, v) = idle.run_as(3, role);
         assert_eq!(
             (&v["host"], &v["host_reason"], &v["host_bound"]),
             (
@@ -17744,7 +16554,7 @@ fn pc_r77_bound_charges_memory_by_role() {
             "{role}: {v}"
         );
         assert_eq!(f.ts_launches().len(), 1, "{role}");
-        let (f, v) = idle.run_as(4, role, false);
+        let (f, v) = idle.run_as(4, role);
         assert_eq!(
             (&v["host"], &v["host_reason"], &v["host_bound"]),
             (
@@ -17765,7 +16575,7 @@ fn pc_r77_bound_charges_memory_by_role() {
         min_available_mb: Some(3072),
         review_min_available_mb: Some(1000),
     };
-    let (f, v) = tight.run_as(0, "reviewer", false);
+    let (f, v) = tight.run_as(0, "reviewer");
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
         (
@@ -17776,7 +16586,7 @@ fn pc_r77_bound_charges_memory_by_role() {
         "{v}"
     );
     assert_eq!(f.ts_launches().len(), 1);
-    let (f, v) = tight.run_as(0, "implementer", false);
+    let (f, v) = tight.run_as(0, "implementer");
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
         (
@@ -17792,7 +16602,7 @@ fn pc_r77_bound_charges_memory_by_role() {
         load: "19.00",
         ..idle
     };
-    let (f, v) = busy.run_as(3, "reviewer", false);
+    let (f, v) = busy.run_as(3, "reviewer");
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
         (
@@ -18317,17 +17127,12 @@ fn pc_r84_an_author_that_changed_nothing_gives_files_0() {
 fn pc_r84_an_author_is_admitted_as_a_reviewer_is_and_its_cwd_must_have_nothing_to_commit() {
     let mut f = Fake::new();
     f.pc();
-    // Something to commit: refused before any launch, `continue_dirty` or not.
+    // Something to commit: refused before any launch.
     std::fs::write(f.p("cwd/u.txt"), "x").unwrap();
     for role in ["implementer", "fixer"] {
-        for dirty in [false, true] {
-            let mut r = f.pc_author(role, "x.md");
-            if dirty {
-                r["continue_dirty"] = json!(true);
-            }
-            assert_eq!(code(f.run(&r)), "worktree_dirty@cwd", "{r}");
-            assert!(f.launches.is_empty() && f.ts_calls().is_empty(), "{r}");
-        }
+        let r = f.pc_author(role, "x.md");
+        assert_eq!(code(f.run(&r)), "worktree_dirty@cwd", "{r}");
+        assert!(f.launches.is_empty() && f.ts_calls().is_empty(), "{r}");
     }
     std::fs::remove_file(f.p("cwd/u.txt")).unwrap();
     std::fs::write(f.p("cwd/a.txt"), "staged\n").unwrap();
@@ -18342,18 +17147,14 @@ fn pc_r84_an_author_is_admitted_as_a_reviewer_is_and_its_cwd_must_have_nothing_t
     let mut r = f.pc_author("implementer", "x.md");
     r["cwd"] = json!(f.p("plain"));
     assert_eq!(code(f.run(&r)), "invalid_input@host", "{r}");
-    // Under the conditions of a reviewer only (R78): no `resume`, no `mcp_config`.
-    std::fs::write(f.p("small.md"), "x").unwrap();
+    // Under the conditions of a reviewer only (R78): no `resume`.
     let mut r = f.pc_author("implementer", "x.md");
-    r["mcp_config"] = json!([f.p("small.md")]);
+    r["resume"] = json!({"record": f.p("e.run.json")});
     assert_eq!(code(f.run(&r)), "invalid_input@host", "{r}");
     assert!(f.launches.is_empty() && f.ts_calls().is_empty());
-    // A request without `host` is as before: an implementer in a dirty worktree with
-    // `continue_dirty` runs here.
-    std::fs::write(f.p("cwd/u.txt"), "x").unwrap();
+    // A request without `host` is as before: an implementer runs here.
     let mut r = f.pc_author("implementer", "y.md");
     r.as_object_mut().unwrap().remove("host");
-    r["continue_dirty"] = json!(true);
     let (v, _) = f.run(&r).unwrap();
     assert!(v.get("patch").is_none() && v.get("host").is_none(), "{v}");
     assert!(f.ts_calls().is_empty());
@@ -18597,7 +17398,7 @@ fn a_role_without_a_ceiling_runs_on() {
     for (n, members) in [
         (0, None),
         (1, Some(json!({}))),
-        (2, Some(json!({"verifier": 1_000_000, "fixer": 1_000_000}))),
+        (2, Some(json!({"reviewer": 1_000_000, "fixer": 1_000_000}))),
     ] {
         if let Some(m) = members {
             policy["stage_tokens"] = m;
@@ -18621,7 +17422,7 @@ fn stage_tokens_ceiling_on_a_launch_on_the_pc_is_not_made_again_here() {
     f.pc_mode("tokens");
     let mut policy = f.open_policy();
     policy["hosts"] = f.hosts(true);
-    policy["stage_tokens"] = json!({"verifier": 1_000_000});
+    policy["stage_tokens"] = json!({"reviewer": 1_000_000});
     f.policy_is(&policy);
     let (v, status) = f.run(&f.look("x.md")).unwrap();
     assert_eq!(
@@ -18699,38 +17500,8 @@ fn no_tool_call(f: &Fake, v: &Value, status: u8, out: &str) {
 
 // spec: specs/ap/run.md#R17
 #[test]
-fn r17_a_verifier_that_ran_no_tool_is_not_ok() {
-    let mut f = Fake::new();
-    f.mode("a1", "quiet");
-    let mut r = f.request("v.md");
-    r["ont_role"] = json!("verifier");
-    let (v, status) = f.run(&r).unwrap();
-    no_tool_call(&f, &v, status, "v.md");
-    assert_eq!(
-        std::fs::read(f.p("v.md")).unwrap(),
-        b"Verdict: accept\nhead"
-    );
-    // One launch: this end is not asked again (R20 asks only for `first_line`).
-    assert_eq!(f.calls().len(), 1);
-    // The same answer with a tool run is ok, and says so in `attempts`.
-    f.mode("a1", "");
-    let mut r = f.request("w.md");
-    r["ont_role"] = json!("verifier");
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert_eq!(v["attempts"][0]["worked"], true);
-    assert_eq!(v["expect_met"], true);
-    // A reviewer that is not a verifier keeps today's state without a tool.
-    f.mode("a1", "quiet");
-    let (v, status) = f.run(&f.request("x.md")).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert_eq!(v["attempts"][0]["worked"], false);
-}
-
-// spec: specs/ap/run.md#R17
-#[test]
 fn r17_an_implementer_that_ran_no_tool_is_not_ok() {
-    for role in ["implementer", "fixer", "writer"] {
+    for role in ["implementer", "fixer"] {
         let mut f = Fake::new();
         f.mode("a1", "quiet");
         let mut r = f.request("i.md");
@@ -18781,41 +17552,4 @@ fn r17_an_implementer_that_ran_no_tool_is_not_ok() {
     let (v, _) = f.run(&r).unwrap();
     assert_eq!(v["unmet"], "first_line", "{v}");
     assert_eq!(f.calls().len(), 2, "the missed line is asked once");
-}
-
-// spec: specs/ap/run.md#R2
-// spec: specs/ap/run.md#R17
-#[test]
-fn r17_expect_tool_call_puts_a_reviewer_under_the_rule() {
-    let mut f = Fake::new();
-    f.mode("a1", "quiet");
-    let mut r = f.request("t.md");
-    r["expect"] = json!({"tool_call": true});
-    let (v, status) = f.run(&r).unwrap();
-    no_tool_call(&f, &v, status, "t.md");
-    // With the other members of `expect`, in the same request.
-    let mut r = f.request("t2.md");
-    r["expect"] = json!({"tool_call": true, "first_line": "Verdict: *"});
-    let (v, status) = f.run(&r).unwrap();
-    no_tool_call(&f, &v, status, "t2.md");
-    // False is the default: no tool is ok.
-    let mut r = f.request("t3.md");
-    r["expect"] = json!({"tool_call": false});
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    // A tool run meets it.
-    f.mode("a1", "file");
-    let mut r = f.request("t4.md");
-    r["expect"] = json!({"tool_call": true});
-    let (v, status) = f.run(&r).unwrap();
-    assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
-    assert_eq!(v["attempts"][0]["worked"], true);
-    // A value that is not a boolean is refused before anything starts.
-    f.reset_calls();
-    for bad in [json!("true"), json!(1), json!(null)] {
-        let mut r = f.request("t5.md");
-        r["expect"] = json!({"tool_call": bad});
-        assert_eq!(code(f.run(&r)), "invalid_input@expect", "{bad}");
-    }
-    assert!(f.calls().is_empty(), "nothing started");
 }

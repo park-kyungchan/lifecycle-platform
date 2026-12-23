@@ -94,7 +94,7 @@ const LOG_DEFAULT: &str = "/var/lib/agent-platform/egress.jsonl";
 /// The list of names of a role, its `ONT_ROLE` (R18).
 pub(crate) fn names(role: &str) -> &'static [&'static str] {
     match role {
-        "implementer" | "fixer" | "verifier" => &BUILD,
+        "implementer" | "fixer" => &BUILD,
         _ => &MODEL,
     }
 }
@@ -103,9 +103,9 @@ pub(crate) fn names(role: &str) -> &'static [&'static str] {
 /// own, and the model or build names for a Codex stage.
 pub(crate) fn names_for(runtime: Runtime, role: &str) -> &'static [&'static str] {
     match (runtime, role) {
-        (Runtime::Agy, "implementer" | "fixer" | "verifier") => &AGY_BUILD,
+        (Runtime::Agy, "implementer" | "fixer") => &AGY_BUILD,
         (Runtime::Agy, _) => &AGY_MODEL,
-        (Runtime::Codex, "implementer" | "fixer" | "verifier") => &CODEX_BUILD,
+        (Runtime::Codex, "implementer" | "fixer") => &CODEX_BUILD,
         (Runtime::Codex, _) => &CODEX_MODEL,
         _ => names(role),
     }
@@ -616,8 +616,7 @@ mod tests {
             assert!(!forbidden(a.parse().unwrap()), "{a}");
         }
         assert_eq!(names("reviewer"), ["api.anthropic.com"]);
-        assert_eq!(names("writer"), ["api.anthropic.com"]);
-        for role in ["implementer", "fixer", "verifier"] {
+        for role in ["implementer", "fixer"] {
             assert_eq!(names(role).len(), 5);
         }
     }
@@ -626,7 +625,7 @@ mod tests {
     #[test]
     fn names_for_gives_a_runtime_its_own_list() {
         use super::{Runtime, names_for};
-        for role in ["reviewer", "writer", "implementer", "fixer", "verifier"] {
+        for role in ["reviewer", "implementer", "fixer"] {
             assert_eq!(names_for(Runtime::Claude, role), names(role), "{role}");
         }
         let model = [
@@ -636,7 +635,7 @@ mod tests {
             "aicode.googleapis.com",
         ];
         assert_eq!(names_for(Runtime::Agy, "reviewer"), model);
-        for role in ["implementer", "fixer", "verifier"] {
+        for role in ["implementer", "fixer"] {
             let list = names_for(Runtime::Agy, role);
             assert_eq!(list[..4], model, "{role}");
             assert_eq!(
@@ -650,14 +649,12 @@ mod tests {
             );
         }
         assert!(!names_for(Runtime::Agy, "reviewer").contains(&"api.anthropic.com"));
-        for role in ["reviewer", "writer"] {
-            assert_eq!(
-                names_for(Runtime::Codex, role),
-                super::CODEX_MODEL,
-                "{role}"
-            );
-        }
-        for role in ["implementer", "fixer", "verifier"] {
+        assert_eq!(
+            names_for(Runtime::Codex, "reviewer"),
+            super::CODEX_MODEL,
+            "reviewer"
+        );
+        for role in ["implementer", "fixer"] {
             assert_eq!(
                 names_for(Runtime::Codex, role),
                 super::CODEX_BUILD,
