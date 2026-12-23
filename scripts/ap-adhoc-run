@@ -105,6 +105,23 @@ AGY_READ_ONLY_SETTINGS = json.dumps(
     },
     separators=(",", ":"),
 )
+READ_DIR_REFUSED_EXACT: tuple[Path, ...] = (
+    Path("/"),
+    Path("/root"),
+    Path("/etc"),
+)
+READ_DIR_REFUSED_TREES: tuple[Path, ...] = (
+    Path("/root/.claude"),
+    Path("/root/.codex"),
+    Path("/root/.gemini"),
+    Path("/root/.agy-accounts"),
+    Path("/root/.config"),
+    Path("/root/.ssh"),
+    Path("/etc/agent-platform"),
+    Path("/var/lib/agent-platform"),
+)
+MAX_REFUSED_PATHS = 20
+AGY_READ_REFUSED_RE = re.compile(r'permission check failed for read_file "([^"\r\n]+)"')
 
 # Derived strictly from the canonical model identifiers in /etc/agent-platform/policy.json.
 # Canonical production identifiers ALWAYS take precedence and cannot be relabelled.
@@ -240,6 +257,89 @@ def is_under_dir(path: Path, parent: Path) -> bool:
         return root in resolved.parents
     except OSError:
         return False
+
+
+def _is_refused_read_dir(resolved: Path) -> str | None:
+    if resolved in READ_DIR_REFUSED_EXACT:
+        return str(resolved)
+    for tree in READ_DIR_REFUSED_TREES:
+        for cand in (tree, Path(os.path.realpath(str(tree)))):
+            if resolved == cand or cand in resolved.parents or resolved in cand.parents:
+                return str(cand)
+    return None
+
+
+def validate_read_dirs(raw_dirs: list[str]) -> list[str]:
+    validated: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_dirs:
+        if not raw or "\x00" in raw or not os.path.isabs(raw):
+            refuse("invalid_read_dir", f"read-dir must be an absolute path: {raw!r}", exit_code=2)
+        resolved_hint = Path(os.path.realpath(raw))
+        refused = _is_refused_read_dir(resolved_hint)
+        if refused is not None:
+            refuse("forbidden_read_dir", f"{raw} resolves to forbidden path (rule: {refused})", exit_code=2)
+        try:
+            resolved_str = os.path.realpath(raw, strict=True)
+        except OSError:
+            refuse("invalid_read_dir", f"read-dir missing or unreadable: {raw}", exit_code=2)
+            raise AssertionError("unreachable")
+        resolved = Path(resolved_str)
+        refused = _is_refused_read_dir(resolved)
+        if refused is not None:
+            refuse("forbidden_read_dir", f"{raw} resolves to forbidden path (rule: {refused})", exit_code=2)
+        if not resolved.is_dir():
+            refuse("invalid_read_dir", f"read-dir is not a directory: {raw}", exit_code=2)
+        if resolved_str not in seen:
+            seen.add(resolved_str)
+            validated.append(resolved_str)
+    return validated
+
+
+def _iter_json_strings(obj: object):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_json_strings(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_json_strings(item)
+
+
+def _extract_refused_read_paths(raw_bytes: bytes) -> list[str]:
+    """Extract distinct paths (up to MAX_REFUSED_PATHS) from agy stream-json refused read_file events."""
+    if not raw_bytes:
+        return []
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
+    seen: set[str] = set()
+    paths: list[str] = []
+    for line in raw_text.split("\n"):
+        stripped = line.strip(" \t\r")
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped, parse_constant=_reject_json_constant)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ev = obj.get("event")
+        if ev == "init":
+            continue
+        if ev == "step_update":
+            su = obj.get("step_update")
+            if isinstance(su, dict) and su.get("step_type") == "user_input":
+                continue
+        for s in _iter_json_strings(obj):
+            for m in AGY_READ_REFUSED_RE.finditer(s):
+                p = m.group(1)
+                if p not in seen:
+                    seen.add(p)
+                    paths.append(p)
+                    if len(paths) >= MAX_REFUSED_PATHS:
+                        return paths
+    return paths
 
 
 def is_production_policy(policy_path: Path) -> bool:
@@ -1426,6 +1526,8 @@ def check_candidate_eligible(
         return False, f"{runtime}_incomplete_route", 2
     if runtime == "codex" and args.task != "review":
         return False, f"{runtime}_review_only", 2
+    if runtime == "codex" and getattr(args, "read_dir", None):
+        return False, "read_dir_unsupported", 2
     if runtime == "agy" and _is_opus_model(model) and args.task != "review":
         return False, "opus_review_only", 2
     ok_pol, why_pol = check_model_policy(model, policy_path)
@@ -1621,7 +1723,7 @@ def run_attempt(
     out_path: Path,
     log_path: Path,
     traceparent: str | None = None,
-) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int]:
+) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int, list[str]]:
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
     home = str(route["home"]).strip()
@@ -1636,6 +1738,9 @@ def run_attempt(
     attempt_t0 = time.monotonic()
     agy_effective_format = args.output_format
     agy_internal_stream_json = False
+    add_dir_args: list[str] = []
+    for rd in (getattr(args, "read_dir", None) or []):
+        add_dir_args += ["--add-dir", rd]
 
     if runtime == "agy":
         agy_bin = os.environ.get("AP_ADHOC_AGY_BIN", DEFAULT_AGY_BIN)
@@ -1658,6 +1763,7 @@ def run_attempt(
             "--model",
             model,
             *agy_read_only_args,
+            *add_dir_args,
             "--output-format",
             agy_effective_format,
             "--print-timeout",
@@ -1693,6 +1799,7 @@ def run_attempt(
                     "--model",
                     model,
                     *agy_read_only_args,
+                    *add_dir_args,
                     "--output-format",
                     "text",
                     "--print-timeout",
@@ -1761,10 +1868,11 @@ def run_attempt(
         if effort:
             cmd += ["--effort", effort]
         cmd += [
-            "--permission-mode",
-            "plan",
+            "--tools",
+            "Read,Glob,Grep",
             "--allowedTools",
             "Read,Glob,Grep",
+            *add_dir_args,
             "--output-format",
             "json",
         ]
@@ -1801,9 +1909,10 @@ def run_attempt(
     token_telemetry_status = "missing"
     native_session: str | None = None
     validate_format = args.output_format
+    raw_out = b""
+    got_answer = False
 
     if runtime == "agy":
-        raw_out = b""
         if out_path.is_file() and output_bytes > 0:
             try:
                 raw_out = out_path.read_bytes()
@@ -1821,6 +1930,7 @@ def run_attempt(
                     and isinstance(res_body.get("response"), str)
                     and res_body["response"].strip()
                 ):
+                    got_answer = True
                     unwrapped = res_body["response"].encode("utf-8")
                     write_atomic_bytes(out_path, unwrapped)
                     output_bytes = len(unwrapped)
@@ -1836,6 +1946,15 @@ def run_attempt(
                 validate_format = "text"
         elif args.output_format == "stream-json":
             _parsed_ok, _saw_ev, _events, native_session, parsed_tok, _has_usage = _extract_agy_stream_json(raw_out)
+            if _parsed_ok and _events and _events[-1].get("event") == "result":
+                _res_body = _events[-1].get("result")
+                if (
+                    isinstance(_res_body, dict)
+                    and _res_body.get("status") == "SUCCESS"
+                    and isinstance(_res_body.get("response"), str)
+                    and _res_body["response"].strip()
+                ):
+                    got_answer = True
             tokens = parsed_tok
             token_telemetry_status = _token_status(tokens, unsupported=False)
             validate_format = "stream-json"
@@ -1892,6 +2011,15 @@ def run_attempt(
                 )
     if failure_reason is not None and exit_code == 0:
         exit_code = 1
+    refused_paths: list[str] = []
+    if (
+        runtime == "agy"
+        and not timed_out
+        and not got_answer
+        and (exit_code != 0 or failure_reason in EMPTY_OUTPUT_REASONS)
+        and (agy_internal_stream_json or args.output_format == "stream-json")
+    ):
+        refused_paths = _extract_refused_read_paths(raw_out)
     return (
         exit_code,
         timed_out,
@@ -1903,6 +2031,7 @@ def run_attempt(
         token_telemetry_status,
         native_session,
         attempt_duration_seconds,
+        refused_paths,
     )
 
 
@@ -1922,6 +2051,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--floor", type=float, default=None, help="Optional picker weekly floor.")
     p.add_argument("--account", default=None, help="Optional account label/home.")
     p.add_argument("--cwd", default=None, help="Optional working directory passed to codex -C.")
+    p.add_argument(
+        "--read-dir",
+        action="append",
+        default=[],
+        help="Absolute existing directory passed as --add-dir to agy and claude (repeatable; refused for codex).",
+    )
     p.add_argument("--policy", default=None, help="Optional policy.json path override.")
     p.add_argument("--author-family", choices=VALID_MODEL_FAMILIES, default=None, help="Stage 1 author model family to exclude for independent cross-family review.")
     p.add_argument("--author-sidecar", default=None, help="Path to verified Stage 1 design ap-adhoc-run sidecar JSON.")
@@ -1959,6 +2094,9 @@ def main(argv: list[str] | None = None) -> int:
     runs_dir = Path(args.runs_dir)
     if is_under_work_dir(runs_dir):
         refuse("forbidden_runs_dir", str(runs_dir), exit_code=2)
+    if args.runtime == "codex" and args.read_dir:
+        refuse("read_dir_unsupported", "--read-dir is not supported for runtime=codex", exit_code=2)
+    args.read_dir = validate_read_dirs(args.read_dir)
     prompt_path = Path(args.prompt_file)
     prompt_bytes = _read_utf8_input_file(
         prompt_path, "prompt_file_missing", "prompt_contains_nul", "prompt_file_unreadable"
@@ -2117,6 +2255,7 @@ def main(argv: list[str] | None = None) -> int:
         final_tokens: dict[str, int | None] = _empty_tokens()
         final_token_status = "missing"
         final_native_session: str | None = None
+        final_refused_paths: list[str] = []
         attempts: list[dict] = []
 
         if not args.dry_run:
@@ -2169,6 +2308,7 @@ def main(argv: list[str] | None = None) -> int:
                     final_token_status,
                     final_native_session,
                     attempt_duration_seconds,
+                    final_refused_paths,
                 ) = run_attempt(
                     runtime, route, args, effective_prompt_path, prompt_text, out_path, log_path,
                     traceparent=child_traceparent,
@@ -2274,6 +2414,12 @@ def main(argv: list[str] | None = None) -> int:
             "candidates_skipped": skipped,
             "fallback_reason": fallback_reason,
         }
+        if final_refused_paths and exit_code != 0 and not timed_out and runtime == "agy":
+            sidecar["refused_paths"] = final_refused_paths
+            print(
+                f"read refused: {final_refused_paths[0]}; name its directory with --read-dir",
+                file=sys.stderr,
+            )
         write_atomic_json(sidecar_path, sidecar)
         print(json.dumps(sidecar, ensure_ascii=False))
         return exit_code
