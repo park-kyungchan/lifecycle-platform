@@ -1600,6 +1600,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         &record_path(&out),
         &format!("{out}.stream.jsonl"),
         &format!("{out}.err"),
+        &format!("{out}.patch"),
     ];
     require!(names.iter().all(|n| std::fs::symlink_metadata(n).is_err()) => "out_exists", "out");
     {
@@ -2588,6 +2589,34 @@ fn keep_pc_evidence(out: &str, (output, errs): &(File, File), record: &mut Value
         .and_then(|a| a.iter_mut().rev().find(|e| e["host"] == "pc"))
     {
         entry["evidence"] = evidence;
+    }
+}
+/// The patch of an author's launch that was not applied, written to `<out>.patch` (owner-only,
+/// created anew) and named in the record with `applied` false (`specs/ap/run.md` R84). A name
+/// already there is left, and said.
+fn keep_patch(out: &str, bytes: &[u8]) -> Option<Value> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = format!("{out}.patch");
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(OWNER_ONLY)
+        .open(&path);
+    let result = made.and_then(|mut f| f.write_all(bytes));
+    match result {
+        Ok(()) => Some(json!({
+            "path": path, "sha256": crate::host::digest(bytes), "bytes": bytes.len(), "applied": false
+        })),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                eprintln!("ap run: {path} exists and is left; the patch is not kept");
+            } else {
+                let _ = std::fs::remove_file(&path);
+                eprintln!("ap run: the patch could not be written to {path}: {e}");
+            }
+            None
+        }
     }
 }
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
@@ -3904,15 +3933,30 @@ fn attempt(
     };
     // The patch of an author whose launch on the PC ended `ok` is applied to `cwd`, or refused with
     // `cwd` as it was, which R62's way back follows (R84).
-    if let (Some(fetched), Some(made)) = (fetched, &staged)
-        && record["state"] == "ok"
-    {
-        match fetched.and_then(|bytes| pc::apply(s, q, made, &bytes)) {
-            Ok(patch) => record["patch"] = patch,
-            Err(reason) => {
-                record["patch_reason"] = json!(reason);
-                record["attempts"][earlier.len()]["patch_reason"] = json!(reason);
-            }
+    if let (Some(fetched), Some(made)) = (fetched, &staged) {
+        let bytes = fetched.as_ref().ok().cloned();
+        let ok = record["state"] == "ok";
+        let applied = if ok {
+            Some(fetched.and_then(|b| pc::apply(s, q, made, &b)))
+        } else {
+            None
+        };
+        let mut reason = None;
+        match applied {
+            Some(Ok(patch)) => record["patch"] = patch,
+            Some(Err(r)) => reason = Some(r),
+            None => reason = Some("not_ok"),
+        }
+        // A patch fetched and not applied is kept apart, never applied (R84).
+        if let Some(bytes) = bytes.filter(|b| reason.is_some() && !b.is_empty())
+            && let Some(kept) = keep_patch(&q.out, &bytes)
+        {
+            record["patch"] = kept;
+        }
+        // A launch that ended other than `ok` without a patch kept has its reason set by R62's end.
+        if let Some(r) = reason.filter(|r| *r != "not_ok" || !record["patch"].is_null()) {
+            record["patch_reason"] = json!(r);
+            record["attempts"][earlier.len()]["patch_reason"] = json!(r);
         }
     }
     mirror(&mut record, seen.worked);

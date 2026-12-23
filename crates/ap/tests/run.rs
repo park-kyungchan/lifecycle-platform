@@ -17190,14 +17190,14 @@ fn author_no_fallback(f: &mut Fake, reason: &str, want: Option<(String, String, 
             &v["host"],
             &v["host_reason"],
             &v["patch_reason"],
-            &v["patch"]
+            &v["patch"].get("applied").cloned().unwrap_or(json!(false))
         ),
         (
             &json!("failed"),
             &json!("pc"),
             &json!("pc_lost"),
             &json!(reason),
-            &Value::Null
+            &json!(false)
         ),
         "{reason} {v}"
     );
@@ -17221,6 +17221,56 @@ fn pc_r84_a_launch_on_the_pc_that_ends_other_than_ok_leaves_cwd_and_does_not_run
     f.pc_mode("nores");
     author_no_fallback(&mut f, "launch", None);
     assert!(f.ts_call("ap-stage-patch").len() <= 1);
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_patch_of_a_launch_that_ended_other_than_ok_is_kept_apart_and_not_applied() {
+    let patch = "diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+n\n";
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("nores");
+    std::fs::write(f.t.join("ts/patch-text"), patch).unwrap();
+    let before = f.cwd_state();
+    let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert_eq!(status, 3, "{v}");
+    let path = f.p("x.md.patch");
+    assert_eq!(v["patch"]["path"], json!(path), "{v}");
+    assert_eq!(v["patch"]["applied"], false, "{v}");
+    assert_eq!(v["patch"]["bytes"], patch.len(), "{v}");
+    assert_eq!(v["patch_reason"], "not_ok", "{v}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), patch);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(f.cwd_state(), before);
+    assert!(!f.t.join("cwd/n.txt").exists());
+    // The name is taken at the claim.
+    std::fs::remove_file(f.p("x.md.run.json")).unwrap();
+    let r = f.pc_author("implementer", "x.md");
+    assert_eq!(code(f.run(&r)), "out_exists@out");
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_an_ok_launch_applies_and_writes_no_patch_file_and_an_empty_patch_none() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    let (v, _) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert!(
+        v["patch"]["applied"].is_null() && v["patch"]["files"] == 3,
+        "{v}"
+    );
+    assert!(!f.t.join("x.md.patch").exists() && !Path::new(&f.p("x.md.patch")).exists());
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("nores");
+    let (v, _) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert!(v["patch"].is_null(), "{v}");
+    assert!(!Path::new(&f.p("x.md.patch")).exists());
 }
 
 // spec: specs/ap/run.md#R84
