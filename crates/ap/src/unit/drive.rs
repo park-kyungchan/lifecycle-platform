@@ -1835,12 +1835,27 @@ impl Run {
         written.map_err(|_| Halt::Stop("io_error".into(), name.into()))?;
         Ok(path.to_string_lossy().into_owned())
     }
-    /// A stage's end state and the first bytes of its answer.
+    /// A stage's end state and the first bytes of its answer, naming the record's placement or
+    /// patch reason when a stage asked for the PC.
     fn answered(out: &str, rec: &Value) -> String {
         let answer = std::fs::read(out).unwrap_or_default();
         let state = rec["state"].as_str().unwrap_or("failed");
+        let reason = match rec["host"].is_null() {
+            true => None,
+            false => match (rec["host_reason"].as_str(), rec["patch_reason"].as_str()) {
+                (Some(h), Some(p)) if p != h => Some(format!("{h}, {p}")),
+                (Some(h), _) => Some(h.to_owned()),
+                (None, Some(p)) => Some(p.to_owned()),
+                (None, None) if state != "ok" => rec["unmet"].as_str().map(str::to_owned),
+                (None, None) => None,
+            },
+        };
+        let head = match reason {
+            Some(r) => format!("{state} ({r})"),
+            None => state.to_owned(),
+        };
         cut(
-            &format!("{state}: {}", String::from_utf8_lossy(&answer)),
+            &format!("{head}: {}", String::from_utf8_lossy(&answer)),
             DETAIL,
         )
     }
@@ -2698,13 +2713,13 @@ impl Run {
         let from = from.filter(|_| new_session.is_none());
         // A fresh stage asks for the PC when its worktree has nothing to commit and the request is
         // one that `ap run` admits there (R59, `specs/ap/run.md` R84); a resume never asks.
-        let mut asks = from.is_none()
+        let asks = from.is_none()
             && self.nothing_to_commit(s)?
             && super::pc::author(s, &self.stage(&tier, role, role, ("", "")), files);
         // A head that does not merge cleanly with the base keeps the round here, with R38's limits
         // and the Git directory, so that its author can take `main` in and resolve (R59 (1)).
         let conflict = asks && self.conflicts(s);
-        asks &= !conflict;
+        let asks = asks && !conflict;
         let page = match conflict {
             true => format!("{page}\n{CONFLICT}\n"),
             false => page.to_owned(),
@@ -2738,89 +2753,77 @@ impl Run {
                 }
             }
         }
-        loop {
-            let n = self.next();
-            let out = self
-                .home
-                .join(format!("{n}.{role}.md"))
-                .to_string_lossy()
-                .into_owned();
-            // The head before a stage that asks, against which a launch here is read (R59 (6)).
-            let before = match asks {
-                true => Some(self.git(s, &self.wt, &["rev-parse", "HEAD"])?),
-                false => None,
-            };
-            let mut text = base.clone();
-            if asks {
-                text.push_str(&format!("\n{PATCH}"));
+        let n = self.next();
+        let out = self
+            .home
+            .join(format!("{n}.{role}.md"))
+            .to_string_lossy()
+            .into_owned();
+        let mut text = base;
+        if asks {
+            text.push_str(&format!("\n{PATCH}"));
+        }
+        // The credential: the stage token read anew, or the host's login; named in its file
+        // (R41). A stage that asks for the PC holds none (R59).
+        let token = match asks {
+            true => None,
+            false => self.stage_token(s)?,
+        };
+        let credential = match (asks, &token) {
+            (true, _) => "none",
+            (false, Some(_)) => "token",
+            (false, None) => "host",
+        };
+        self.prompt(&format!("{n}.credential"), &format!("{credential}\n"))?;
+        let (limits, mut env) = self.limits(s, n, !asks, token.is_none() && !asks, files)?;
+        if let Some(t) = token {
+            env["GH_TOKEN"] = json!(t);
+        }
+        let prompt = self.prompt(&format!("{n}.{role}.prompt.md"), &text)?;
+        let mut req = self.stage(&tier, role, role, (&prompt, &out));
+        req["git_author"] = json!(true);
+        (req["limits"], req["env"]) = (limits, env);
+        if asks {
+            req["host"] = json!("pc");
+        }
+        if new_session.is_some() {
+            req["continue_dirty"] = json!(true);
+        }
+        if let Some(a) = from {
+            for k in ["model", "effort", "runtime"]
+                .iter()
+                .filter(|k| a.rec[**k].is_string())
+            {
+                req[*k] = a.rec[*k].clone();
             }
-            // The credential: the stage token read anew, or the host's login; named in its file
-            // (R41). A stage that asks for the PC holds none (R59).
-            let token = match asks {
-                true => None,
-                false => self.stage_token(s)?,
-            };
-            let credential = match (asks, &token) {
-                (true, _) => "none",
-                (false, Some(_)) => "token",
-                (false, None) => "host",
-            };
-            self.prompt(&format!("{n}.credential"), &format!("{credential}\n"))?;
-            let (limits, mut env) = self.limits(s, n, !asks, token.is_none() && !asks, files)?;
-            if let Some(t) = token {
-                env["GH_TOKEN"] = json!(t);
-            }
-            let prompt = self.prompt(&format!("{n}.{role}.prompt.md"), &text)?;
-            let mut req = self.stage(&tier, role, role, (&prompt, &out));
-            req["git_author"] = json!(true);
-            (req["limits"], req["env"]) = (limits, env);
-            if asks {
-                req["host"] = json!("pc");
-            }
-            if new_session.is_some() {
-                req["continue_dirty"] = json!(true);
-            }
-            if let Some(a) = from {
-                for k in ["model", "effort", "runtime"]
-                    .iter()
-                    .filter(|k| a.rec[**k].is_string())
-                {
-                    req[*k] = a.rec[*k].clone();
-                }
-                req["resume"] = json!({"record": a.path});
-                // The members follow the runtime the resume settled (R4).
-                self.compact(&mut req);
-            }
-            let (rec, _) = crate::run::execute(s, &req).map_err(refused)?;
-            let admitted = json!({"stage": n, "role": role, "credential": credential});
-            self.done.credentials.push(admitted);
-            // The stage's commits reach `<G>` before anything reads the branch (R51).
-            self.import(s)?;
-            // A stage ended at its token ceiling is not run again, resumed or settled.
-            ceiling(role, &rec, &out)?;
-            if role == "fixer" {
-                self.done.fixer_answer = Some(out.clone());
-            }
-            // A stage that asked for the PC and did not complete there (`ap run` never falls back
-            // to this host for an author, `specs/ap/run.md` R84: `host_reason` names the placement
-            // reason or `pc_lost`, or `host` is not `pc`) is not published: the round runs once
-            // more without `host`, as an author here does today; both records stay (R59). One that
-            // moved the branch's head here did an author's work as today and is not run again.
-            if asks && (rec["host"] != "pc" || !rec["host_reason"].is_null()) {
-                let now = self.git(s, &self.wt, &["rev-parse", "HEAD"])?;
-                if before.as_deref() == Some(now.as_str()) {
-                    asks = false;
-                    continue;
-                }
-                return Ok((rec, out));
-            }
-            // The work of a stage that ran on the PC is committed and pushed by the run, and the
-            // pull request opened with its answer (R59).
-            if asks {
-                self.publish(s, n, role, &rec, &out)?;
-            }
+            req["resume"] = json!({"record": a.path});
+            // The members follow the runtime the resume settled (R4).
+            self.compact(&mut req);
+        }
+        let (rec, _) = crate::run::execute(s, &req).map_err(refused)?;
+        let admitted = json!({"stage": n, "role": role, "credential": credential});
+        self.done.credentials.push(admitted);
+        // The stage's commits reach `<G>` before anything reads the branch (R51).
+        self.import(s)?;
+        // A stage ended at its token ceiling is not run again, resumed or settled.
+        ceiling(role, &rec, &out)?;
+        if role == "fixer" {
+            self.done.fixer_answer = Some(out.clone());
+        }
+        // A stage that asked for the PC and did not complete there (`ap run` never falls back
+        // to this host for an author, `specs/ap/run.md` R84: `host_reason` names the placement
+        // reason or `pc_lost`, `host` is not `pc`, or `state` is not `ok`) is neither published
+        // nor run again on this host: the round ends as a failed stage ends today, with the
+        // record's reason reported (R59 (6)).
+        if asks && (rec["host"] != "pc" || !rec["host_reason"].is_null() || rec["state"] != "ok") {
             return Ok((rec, out));
         }
+        // The work of a stage that ran on the PC is committed and pushed by the run, and the
+        // pull request opened with its answer (R59).
+        if asks {
+            self.publish(s, n, role, &rec, &out)?;
+        }
+        Ok((rec, out))
     }
     /// Whether the pull request's head conflicts with the base (R59 (1)): `git merge-tree
     /// --write-tree <base> <head>` in the clone, which changes no worktree and no ref. No pull request
