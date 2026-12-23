@@ -173,7 +173,8 @@ SESSION_START_MANAGED_RE = re.compile(
     r'|"/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh"'
     r"|/root/\.agents/skills/forest-keeper/scripts/fk-compact-hook\.sh)"
     r"|(?:/usr/local/bin/)?ap\s+status\s+--brief(?:\s+2>&1\s*\|\|\s*true)?"
-    r"|timeout\s+-k\s+2\s+10\s+/usr/local/bin/ap\s+status\s+--brief\s+2>&1\s*\|\|\s*echo\s+'"
+    r'|(?:\[\s+-z\s+"\$\{AP_REQUEST_SKIP:-\}"\s+\]\s*\|\|\s*exit\s+0;\s+)?'
+    r"timeout\s+-k\s+2\s+10\s+/usr/local/bin/ap\s+status\s+--brief\s+2>&1\s*\|\|\s*echo\s+'"
     + re.escape(SESSION_START_FAILURE_NOTICE)
     + r"'"
     r")\s*$"

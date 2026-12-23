@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 WRAPPER = ROOT / "scripts" / "ap-adhoc-run"
@@ -1385,6 +1386,67 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                 self.assertEqual(json.loads(r.stderr)["code"], "invalid_read_dir")
                 self.assertFalse(agy_marker.exists())
 
+        self.assertFalse(hasattr(self.mod, "READ_DIR_REFUSED_EXACT"))
+        self.assertFalse(hasattr(self.mod, "READ_DIR_REFUSED_TREES"))
+
+        # Allowlist: each of the three roots and a directory below it is accepted.
+        for allowed_path in (
+            "/root/workspace",
+            "/root/workspace/sub",
+            "/root/.agents",
+            "/root/.agents/skills",
+            "/tmp",
+            "/tmp/sub",
+        ):
+            with self.subTest(allowed_helper=allowed_path):
+                self.assertTrue(self.mod._is_allowed_read_dir(Path(allowed_path)))
+
+        # Real CLI acceptance for every allowed root and subdir that exists on this host.
+        real_allowed = [
+            "/tmp",
+            str(self.t),
+            "/root/workspace",
+            str(ROOT),
+        ]
+        if Path("/root/.agents").is_dir():
+            real_allowed.append("/root/.agents")
+            agents_sub = next((p for p in Path("/root/.agents").iterdir() if p.is_dir()), None)
+            if agents_sub is not None:
+                real_allowed.append(str(agents_sub))
+        else:
+            # Verify /root/.agents and a subdirectory below it through validate_read_dirs as well.
+            orig_realpath = os.path.realpath
+            with (
+                mock.patch(
+                    "os.path.realpath",
+                    side_effect=lambda p, strict=False: orig_realpath(p) if str(p).startswith("/root/.agents") else orig_realpath(p, strict=strict),
+                ),
+                mock.patch.object(
+                    Path,
+                    "is_dir",
+                    autospec=True,
+                    side_effect=lambda p: True if str(p).startswith("/root/.agents") else os.path.isdir(p),
+                ),
+            ):
+                self.assertEqual(
+                    self.mod.validate_read_dirs(["/root/.agents", "/root/.agents/skills"]),
+                    ["/root/.agents", "/root/.agents/skills"],
+                )
+        for idx, ok_dir in enumerate(real_allowed):
+            with self.subTest(allowed_cli=ok_dir):
+                r_ok = self._run(
+                    "--trace-id", f"rd-ok-{idx}",
+                    "--runtime", "agy",
+                    "--task", "review",
+                    "--read-dir", ok_dir,
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    "--dry-run",
+                    env=base_env,
+                )
+                self.assertEqual(r_ok.returncode, 0, f"{ok_dir}: {r_ok.stdout} {r_ok.stderr}")
+
         forbidden_paths = [
             "/",
             "/root",
@@ -1393,8 +1455,10 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             "/var/lib",
             "/root/.claude",
             "/root/.claude/projects",
+            "/root/.claude-api",
             "/root/.codex",
             "/root/.codex/sessions",
+            "/root/.codex-template",
             "/root/.gemini",
             "/root/.gemini/config",
             "/root/.agy-accounts",
@@ -1407,7 +1471,38 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             "/etc/agent-platform/credentials",
             "/var/lib/agent-platform",
             "/var/lib/agent-platform/runs",
+            "/root/workspace-other",
+            "/tmp-other",
+            "/root/workspace/..",
         ]
+        # Explicit symlink below /tmp leading to /etc.
+        tmp_sym_etc = self.t / "sym-tmp-to-etc"
+        tmp_sym_etc.symlink_to("/etc")
+        r_sym_etc = self._run(
+            "--trace-id", "rd-forb-tmp-sym-etc",
+            "--runtime", "agy",
+            "--task", "review",
+            "--read-dir", str(tmp_sym_etc),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=base_env,
+        )
+        self.assertEqual(r_sym_etc.returncode, 2, f"{tmp_sym_etc}: {r_sym_etc.stdout} {r_sym_etc.stderr}")
+        self.assertEqual(json.loads(r_sym_etc.stderr)["code"], "forbidden_read_dir")
+        self.assertFalse(agy_marker.exists())
+
+        # /root/.claude-api is refused whether or not it exists on disk.
+        with mock.patch.object(
+            Path,
+            "is_dir",
+            autospec=True,
+            side_effect=lambda p: True if str(p) == "/root/.claude-api" else os.path.isdir(p),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                self.mod.validate_read_dirs(["/root/.claude-api"])
+            self.assertEqual(cm.exception.code, 2)
+
         for idx, fpath in enumerate(forbidden_paths):
             link = self.t / f"sym-forbid-{idx}"
             link.symlink_to(fpath)

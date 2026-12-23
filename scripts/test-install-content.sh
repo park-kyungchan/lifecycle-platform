@@ -456,6 +456,9 @@ PATH="$t/fakebin:$PATH" AP_CONTENT_DST=$t/dstfail AP_CONTENT_BACKUP_DIR=$t/bkfai
 mkdir -p "$t/fake-ap-dir"
 cat > "$t/fake-ap-dir/ap" <<'SH'
 #!/bin/sh
+if [ -n "${FAKE_AP_MARKER:-}" ]; then
+  : > "$FAKE_AP_MARKER"
+fi
 case "${FAKE_AP_MODE:-fail}" in
   ok)
     printf 'first rules:\n00.01 r1: keep\n'
@@ -480,10 +483,12 @@ ss_notice='The first rules and holds could not be read: do reversible work in Gi
 ss_cmd=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["SessionStart"][0]["hooks"][0]["command"])' "$repo_src/deploy/hooks/claude.json")
 ss_timeout=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["SessionStart"][0]["hooks"][0]["timeout"])' "$repo_src/deploy/hooks/claude.json")
 ss_cmd_test="${ss_cmd//\/usr\/local\/bin\/ap/$t/fake-ap-dir/ap}"
-FAKE_AP_MODE=fail sh -c "$ss_cmd_test" > "$t/ss-fail-out" 2> "$t/ss-fail-err"; rc_ss_fail=$?
-FAKE_AP_MODE=not_found sh -c "$ss_cmd_test" > "$t/ss-nf-out" 2> "$t/ss-nf-err"; rc_ss_nf=$?
-FAKE_AP_MODE=ok sh -c "$ss_cmd_test" > "$t/ss-ok-out" 2> "$t/ss-ok-err"; rc_ss_ok=$?
-FAKE_AP_MODE=hang timeout 14 sh -c "$ss_cmd_test" > "$t/ss-hang-out" 2> "$t/ss-hang-err"; rc_ss_hang=$?
+env -u AP_REQUEST_SKIP FAKE_AP_MODE=fail sh -c "$ss_cmd_test" > "$t/ss-fail-out" 2> "$t/ss-fail-err"; rc_ss_fail=$?
+env -u AP_REQUEST_SKIP FAKE_AP_MODE=not_found sh -c "$ss_cmd_test" > "$t/ss-nf-out" 2> "$t/ss-nf-err"; rc_ss_nf=$?
+env -u AP_REQUEST_SKIP FAKE_AP_MODE=ok FAKE_AP_MARKER="$t/ss-ok.called" sh -c "$ss_cmd_test" > "$t/ss-ok-out" 2> "$t/ss-ok-err"; rc_ss_ok=$?
+AP_REQUEST_SKIP= FAKE_AP_MODE=ok FAKE_AP_MARKER="$t/ss-empty.called" sh -c "$ss_cmd_test" > "$t/ss-empty-out" 2> "$t/ss-empty-err"; rc_ss_empty=$?
+AP_REQUEST_SKIP=1 FAKE_AP_MODE=fail FAKE_AP_MARKER="$t/ss-skip.called" sh -c "$ss_cmd_test" > "$t/ss-skip-out" 2> "$t/ss-skip-err"; rc_ss_skip=$?
+env -u AP_REQUEST_SKIP FAKE_AP_MODE=hang timeout 14 sh -c "$ss_cmd_test" > "$t/ss-hang-out" 2> "$t/ss-hang-err"; rc_ss_hang=$?
 { [ "$ss_timeout" -eq 15 ] \
   && [ "$rc_ss_fail" -eq 0 ] \
   && grep -Fq 'store_answer_unreadable' "$t/ss-fail-out" \
@@ -494,14 +499,23 @@ FAKE_AP_MODE=hang timeout 14 sh -c "$ss_cmd_test" > "$t/ss-hang-out" 2> "$t/ss-h
   && grep -Fq "$ss_notice" "$t/ss-nf-out" \
   && [ ! -s "$t/ss-nf-err" ] \
   && [ "$rc_ss_ok" -eq 0 ] \
+  && [ -f "$t/ss-ok.called" ] \
   && grep -Fq '00.01 r1: keep' "$t/ss-ok-out" \
   && ! grep -Fq "$ss_notice" "$t/ss-ok-out" \
   && [ ! -s "$t/ss-ok-err" ] \
+  && [ "$rc_ss_empty" -eq 0 ] \
+  && [ -f "$t/ss-empty.called" ] \
+  && grep -Fq '00.01 r1: keep' "$t/ss-empty-out" \
+  && [ ! -s "$t/ss-empty-err" ] \
+  && [ "$rc_ss_skip" -eq 0 ] \
+  && [ ! -e "$t/ss-skip.called" ] \
+  && [ ! -s "$t/ss-skip-out" ] \
+  && [ ! -s "$t/ss-skip-err" ] \
   && [ "$rc_ss_hang" -eq 0 ] \
   && grep -Fq "$ss_notice" "$t/ss-hang-out" \
   && [ ! -s "$t/ss-hang-err" ]; } \
-  && ok "SessionStart hook command bounds hangs below hook timeout, prints failure notice, and passes normal brief" \
-  || bad "SessionStart hook command rc_fail=$rc_ss_fail rc_nf=$rc_ss_nf rc_ok=$rc_ss_ok rc_hang=$rc_ss_hang hang_out=$(cat "$t/ss-hang-out") fail_out=$(cat "$t/ss-fail-out")"
+  && ok "SessionStart hook command bounds hangs, respects AP_REQUEST_SKIP, prints failure notice, and passes normal brief" \
+  || bad "SessionStart hook command rc_fail=$rc_ss_fail rc_nf=$rc_ss_nf rc_ok=$rc_ss_ok rc_empty=$rc_ss_empty rc_skip=$rc_ss_skip rc_hang=$rc_ss_hang hang_out=$(cat "$t/ss-hang-out") fail_out=$(cat "$t/ss-fail-out") skip_out=$(cat "$t/ss-skip-out")"
 
 rm -rf "$t/dstss" "$t/bkss" "$t/hss"
 mkdir -p "$t/hss"
@@ -525,6 +539,7 @@ cat > "$t/hss/settings.json" <<'JSON'
           {"type": "command", "command": "timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo 'custom notice'"},
           {"type": "command", "command": "/usr/local/bin/ap status --brief"},
           {"type": "command", "command": "/usr/local/bin/ap status --brief 2>&1 || true"},
+          {"type": "command", "command": "timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo 'The first rules and holds could not be read: do reversible work in Git only; do not merge, deliver or delete.'"},
           {"type": "command", "command": "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"},
           {"type": "command", "command": "bash '/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh'"}
         ]
@@ -550,7 +565,8 @@ notice = "The first rules and holds could not be read: do reversible work in Git
 old_canon = "/root/.agents/skills/forest-keeper/scripts/fk-compact-hook.sh"
 old_bare = "/usr/local/bin/ap status --brief"
 old_redirect = "/usr/local/bin/ap status --brief 2>&1 || true"
-new_canon = f"timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo \x27{notice}\x27"
+old_timeout = f"timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo \x27{notice}\x27"
+new_canon = f"[ -z \"${{AP_REQUEST_SKIP:-}}\" ] || exit 0; timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo \x27{notice}\x27"
 assert "bash \x27/root/.claude/hooks/herdr-agent-state.sh\x27 session" in cmds, cmds
 assert "/another/location/fk-compact-hook.sh" in cmds, cmds
 assert "echo fk-compact-hook.sh" in cmds, cmds
@@ -564,6 +580,7 @@ assert "timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo \x27custom
 assert old_canon not in cmds, cmds
 assert old_bare not in cmds, cmds
 assert old_redirect not in cmds, cmds
+assert old_timeout not in cmds, cmds
 assert not any("bash \x27" + old_canon in c for c in cmds), cmds
 assert cmds.count(new_canon) == 1, cmds
 managed = [g for g in ss if any(x["command"] == new_canon for x in g["hooks"])]
@@ -578,12 +595,15 @@ print("OK")
   && ok "W11 event-scoped merge replaces old hooks with timeout-bounded brief hook and preserves foreign hooks" \
   || bad "W11 event-scoped merge rc=$rc verify=$ss_verify err=$(cat "$t/err")"
 
-# Idempotent second install reports hooks=same.
+# Idempotent second install reports hooks=same and read-back check passes.
 AP_CONTENT_DST=$t/dstss AP_CONTENT_BACKUP_DIR=$t/bkss AP_CLAUDE_SETTINGS_FILES="$t/hss/settings.json" \
   inst install "$c_fail"; rc=$?
-{ [ "$rc" -eq 0 ] && grep -q 'hooks=same' "$t/out"; } \
-  && ok "W11 second SessionStart install is idempotent (hooks=same)" \
-  || bad "W11 idempotent SessionStart rc=$rc out=$(cat "$t/out")"
+ss_inst_out=$(cat "$t/out")
+AP_CONTENT_DST=$t/dstss AP_CONTENT_BACKUP_DIR=$t/bkss AP_CLAUDE_SETTINGS_FILES="$t/hss/settings.json" \
+  inst check; rc_ss_ck=$?
+{ [ "$rc" -eq 0 ] && printf '%s\n' "$ss_inst_out" | grep -q 'hooks=same' && [ "$rc_ss_ck" -eq 0 ]; } \
+  && ok "W11 second SessionStart install is idempotent (hooks=same) and check passes" \
+  || bad "W11 idempotent SessionStart rc=$rc ck=$rc_ss_ck out=$ss_inst_out"
 
 # W11-7: Obsolete managed event removal: remove SessionStart from deploy/hooks/claude.json -> active removal keeps herdr & foreign.
 python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.pop("SessionStart",None); json.dump(d,open(p,"w"),indent=2)' "$r/deploy/hooks/claude.json"
@@ -595,8 +615,10 @@ import json, sys
 h = json.load(open(sys.argv[1]))["hooks"]
 cmds = [x["command"] for g in h["SessionStart"] for x in g["hooks"]]
 notice = "The first rules and holds could not be read: do reversible work in Git only; do not merge, deliver or delete."
-new_canon = f"timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo \x27{notice}\x27"
+old_timeout = f"timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo \x27{notice}\x27"
+new_canon = f"[ -z \"${{AP_REQUEST_SKIP:-}}\" ] || exit 0; timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo \x27{notice}\x27"
 assert new_canon not in cmds, cmds
+assert old_timeout not in cmds, cmds
 assert "bash \x27/root/.claude/hooks/herdr-agent-state.sh\x27 session" in cmds, cmds
 assert "/another/location/fk-compact-hook.sh" in cmds, cmds
 assert "/another/location/ap status --brief" in cmds, cmds
@@ -660,7 +682,7 @@ if git -C "$repo_src" cat-file -e f01af09e:scripts/install-content.sh 2>/dev/nul
   [ "$rc_leg" -eq 0 ] || bad "W11 Path B legacy install rc=$rc_leg $(cat "$t/err")"
   # Confirm legacy installer actually deleted external dangling symlink on Claude/Gemini AND left SessionStart hook!
   [ ! -L "$t/clk-pb/user-dangling" ] && [ ! -L "$t/gsk-pb/user-dangling" ] || bad "W11 Path B legacy installer did not delete dangling link"
-  grep -Fq "$ss_cmd" "$t/hpb/settings.json" || bad "W11 Path B legacy installer unexpectedly removed SessionStart hook"
+  python3 -c 'import json,sys; h=json.load(open(sys.argv[1]))["hooks"]; cmds=[x["command"] for g in h.get("SessionStart",[]) for x in g.get("hooks",[])]; sys.exit(0 if sys.argv[2] in cmds else 1)' "$t/hpb/settings.json" "$ss_cmd" || bad "W11 Path B legacy installer unexpectedly removed SessionStart hook"
 else
   ln -sfn "$t/dstpb/skills/x" "$t/csk-pb/x"
   rm -f "$t/csk-pb/user-dangling" "$t/gsk-pb/user-dangling" "$t/clk-pb/user-dangling"
