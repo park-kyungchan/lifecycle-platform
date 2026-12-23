@@ -73,9 +73,8 @@ fn host() -> Value {
             "park-kyungchan/lifecycle-platform": {"clone": "/srv/lifecycle-platform"},
             "park-kyungchan/other": {"clone": "/srv/other"}
         },
-        "work": {"slots": 3, "slice": "agents.slice", "prefix": "ap-unit", "pages": 2, "page_prefix": "ap-page"},
+        "work": {"slots": 3, "slice": "agents.slice", "prefix": "ap-unit"},
         "hosts": {"pc": {"ssh": "u@pc", "work": "/home/u/work/ap-checks", "busy_load": 0.75}},
-        "writer": {"model": "opus", "effort": "high", "permission_mode": "auto", "directory": "/var/lib/pages"},
         "api": {"key_file": "/etc/agent-platform/credentials/anthropic-api-key",
             "stops_usd": {"standard": 160, "soak": 185}, "day_cap_usd": 40,
             "jobs": {
@@ -138,7 +137,7 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
     assert_eq!(
         answer,
         json!({"status": "ok", "path": PATH, "sha256": digest,
-            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "writer", "routing", "quota_routing", "measure", "merge", "roles", "ontology", "scheduling"]})
+            "readers": ["models", "quota", "units", "reviews", "repositories", "work", "check", "routing", "quota_routing", "measure", "merge", "roles", "ontology", "scheduling"]})
     );
     assert_eq!(fake.reads.get(), 1);
     assert!(fake.calls.is_empty());
@@ -151,7 +150,6 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
         "repositories",
         "work",
         "hosts",
-        "writer",
         "api",
     ] {
         p.as_object_mut().unwrap().remove(m);
@@ -258,16 +256,6 @@ fn r14_one_planted_fault_per_reader_is_refused_by_that_reader() {
         policy_invalid(
             "check",
             "hosts.pc.min_available_mb is not a whole number from 0 to 1048576"
-        )
-    );
-    assert_eq!(
-        refused(
-            "writer",
-            json!({"model": "opus", "effort": "high", "permission_mode": "auto", "timeout_seconds": 0})
-        ),
-        policy_invalid(
-            "writer",
-            "writer.timeout_seconds is not 1 to 86,400 seconds"
         )
     );
 }
@@ -418,26 +406,26 @@ fn stage_tokens_of_each_form() {
 }
 
 // spec: specs/ap/policy.md#R12
-// spec: specs/ap/policy.md#R12
 // spec: specs/ap/policy.md#R13
 #[test]
-fn r12_the_reader_writer_runs_last() {
-    // A writer of a wrong form beside a fault of `hosts`: the reader `check` comes first.
+fn r12_writer_is_retired_and_work_rejects_page_fields() {
+    // Top-level `writer` is no longer read by any policy check reader.
     let mut p = host();
     p["writer"] = json!("opus");
-    let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("writer"));
-    assert_eq!(failure.detail, json!("writer is not an object"));
-    p["hosts"] = json!({"vps": {}});
-    let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("check"));
-    // The prefix of the writers' units is judged by the reader `work`, only with a writer.
-    let mut p = host();
-    p["work"]["page_prefix"] = json!("ap-unit");
-    let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("work"));
-    p.as_object_mut().unwrap().remove("writer");
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+    // The retired `work.pages` and `work.page_prefix` members are rejected by the reader `work`.
+    for (field, value) in [("pages", json!(0)), ("page_prefix", json!("ap-page"))] {
+        let mut p = host();
+        p["work"][field] = value;
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!(reader, Some("work"), "{field}");
+        assert_eq!(failure.code, "policy_invalid", "{field}");
+        assert!(
+            failure.detail.as_str().unwrap().starts_with("work "),
+            "{field}: {}",
+            failure.detail
+        );
+    }
 }
 
 // spec: specs/ap/policy.md#R12
@@ -695,15 +683,15 @@ fn guarded_list_of_100_passes_and_101_is_policy_invalid() {
 // spec: specs/ap/routing.md#R1
 // spec: specs/ap/routing.md#R2
 #[test]
-fn routing_member_is_validated_by_the_reader_routing_after_writer() {
+fn routing_member_is_validated_by_the_reader_routing_after_check() {
     // A file without the member passes, and the reader is listed all the same.
     let mut p = host();
     p.as_object_mut().unwrap().remove("routing");
     let ans = check(&Fake::json(&p), None).unwrap();
     let readers = ans["readers"].as_array().unwrap();
-    let writer_idx = readers.iter().position(|r| r == "writer").unwrap();
+    let check_idx = readers.iter().position(|r| r == "check").unwrap();
     let routing_idx = readers.iter().position(|r| r == "routing").unwrap();
-    assert_eq!(routing_idx, writer_idx + 1);
+    assert_eq!(routing_idx, check_idx + 1);
     let set = |path: &[&str], v: Value| {
         let mut r = routing();
         let (last, up) = path.split_last().unwrap();
@@ -850,12 +838,12 @@ fn routing_member_is_validated_by_the_reader_routing_after_writer() {
     let mut p = host();
     p["routing"] = set(&["implementer_efforts"], json!(["low", "medium", "high"]));
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
-    // `routing` runs after `writer`: a fault in both is refused by `writer`.
+    // `routing` runs after `check`: a fault in both is refused by `check`.
     let mut p = host();
     p["routing"] = json!(1);
-    p["writer"] = json!("bad");
+    p["hosts"] = json!({"vps": {}});
     let Refusal { reader, .. } = check(&Fake::json(&p), None).unwrap_err();
-    assert_eq!(reader, Some("writer"));
+    assert_eq!(reader, Some("check"));
 }
 
 // spec: specs/ap/policy.md#R12
@@ -968,7 +956,6 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             "repositories",
             "work",
             "check",
-            "writer",
             "routing",
             "quota_routing",
             "measure",
@@ -1236,26 +1223,8 @@ fn r12_the_repository_policy_sets_every_stage_compaction() {
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
     let p: Value = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(
-        p["writer"],
-        json!({
-            "runtime": "agy",
-            "model": "gemini-helium-medium",
-            "effort": "medium",
-            "permission_mode": "bypassPermissions",
-            "timeout_seconds": 2400,
-            "small": {
-                "runtime": "agy",
-                "model": "gemini-helium-medium",
-                "effort": "medium"
-            },
-            "large": {
-                "runtime": "agy",
-                "model": "gemini-4-neon-high",
-                "effort": "high"
-            }
-        })
-    );
+    assert!(p.get("writer").is_none());
+    assert!(p["work"].get("pages").is_none());
     for member in ["units", "reviews"] {
         assert_eq!(
             (&p[member]["compact_window"], &p[member]["compact_percent"]),
@@ -2583,37 +2552,10 @@ fn r5_models_never_rejects_xhigh_models() {
 
 // spec: specs/ap/check.md#R16
 #[test]
-fn policy_check_validates_availability_class_staleness_slo_and_owing_use() {
+fn policy_check_validates_availability_class_and_staleness_slo() {
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let base: Value = serde_json::from_slice(bytes).unwrap();
-    assert_eq!(
-        base["owing_use"]["legacy_manual_cutoff"],
-        "2026-12-21T00:00:00Z"
-    );
     assert_eq!(check(&Fake::json(&base), None).unwrap()["status"], "ok");
-
-    // Absent owing_use still passes.
-    let mut without_owing = base.clone();
-    without_owing.as_object_mut().unwrap().remove("owing_use");
-    assert_eq!(
-        check(&Fake::json(&without_owing), None).unwrap()["status"],
-        "ok"
-    );
-
-    // Invalid owing_use cutoff refused.
-    let mut bad_owing = base.clone();
-    bad_owing["owing_use"]["legacy_manual_cutoff"] = json!("not-a-timestamp");
-    let Refusal { failure, .. } = check(&Fake::json(&bad_owing), None).unwrap_err();
-    assert_eq!(failure.code, "policy_invalid");
-    assert!(
-        failure
-            .detail
-            .as_str()
-            .unwrap()
-            .starts_with("owing_use.legacy_manual_cutoff "),
-        "{}",
-        failure.detail
-    );
 
     // Invalid availability_class and staleness_slo_hours refused.
     let mut bad_class = base.clone();

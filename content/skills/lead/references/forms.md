@@ -1,0 +1,65 @@
+# The forms a Lead uses
+
+Read the part you need, when you need it. The skill `lead` says when to use each.
+
+## An order
+
+Write it into a file, in English: the goal and who uses it first; the repository, branch and base; the files that may change; what may not be done; the test that decides, which the worker may not weaken; what is true now, with `path:line`; and the file and form of the result. Give only the context and tools it needs (`palantir/docs/foundry/ai-fde/best-practices.md:21-23`), but quote the corpus passages it rests on: a worker on the PC sees only its worktree and the files you name.
+
+- **On the PC**, `ap run` with `"host":"pc"` takes one order and returns one patch and one typed result with its questions and findings; the server pushes and lands. A worker stages, and its freedom grows with its record (`palantir/docs/foundry/ontology/why-ontology.md:124`). The members are in `git -C /root/workspace/platforms/lifecycle-platform show origin/main:specs/ap/run.md` (R57 and R84). When the PC is off, the work waits unless it is urgent.
+- **One answer without a change** is a run of the skill `agy-print` or `claude-print`. It cannot ask back.
+- **A worker that must be corrected on the way**, or that the user wants to watch, gets a tab (skill `herdr`).
+
+Take the result at once, check the claim that decides yourself, and close what the worker opened. A repair goes to a fresh worker with the order, the result and the findings.
+
+## A run that judges
+
+Ask neutral questions, let the answer be "no", ask what was not verified, and never name the verdict you expect.
+
+- **Counsel**, before a decision: the keys of the user's requests with the command that prints them, the raw sources, and for each question a recommendation, the strongest argument against it, the rule it would break and whether it can be undone. Your own design comes last or not at all. Where you do not follow it, write down why.
+- **Proposal**: a design from the same words and sources, without a sight of yours. Where two proposals differ is the question to settle.
+- **Attack**: the design or the change, to be broken by counterexamples and by running it.
+- **Review**: the finished diff against its goal and the `REVIEW.md` of the repository. These always block: loss or exposure of data, an effect that cannot be undone and has no guard, a new way to gain an effect, a credential or a way around a limit, and a check that was weakened. Anything else blocks only when a command or a test shows it and a real caller reaches it.
+
+For an act that cannot be undone, take a fresh run of your own family and one of another: each family has its own blind spots.
+
+## The interview
+
+For a new want, or when he changes the goal. An order that can be undone and leaves no question open starts at once.
+
+- **Before you ask:** what did he say earlier, what does the corpus say, what does the store show, what does one trial of 30 minutes show? List what he did not mention.
+- **First round:** at most five questions, each with your default, first those whose answer changes the design. Ask who decides what, on which facts, and what then happens (`palantir/docs/foundry/use-case-life-cycle/distilling-functional-requirements.md:33`), what must never happen, and what he does today.
+- **Second round:** show the draft criteria, each with one case that passes and one that fails, and ask which verdict feels wrong. A third round only when the second changed the outcome.
+- **It ends** when no open question would change the design and two fresh models that see only the stored text give the same verdict on three cases. Adjust a target after the first real trial, then lock it (`anthropic/writing/resources/articles/how-anthropics-engineers-turn-ideas-into-ai-agents.md:211`).
+- **Good:** "The encrypted backup restores on another machine with an empty database, and the store answers there": one claim, each step named by its check. **Bad:** "Agents decide from the Ontology more often and it saves work": two claims, and the share can rise without a saving.
+- **Its measure:** how many criteria or design decisions changed after the build began.
+
+## An intent and its criteria
+
+`ap intent` with `op` `draft`; the fields are in `git -C /root/workspace/platforms/lifecycle-platform show origin/main:specs/ap/intent.md`. A criterion measures the use of the result: what is counted, out of how many, over which period, today's value, and what keeps the number honest. While the user is away, `op` `assume` lets work go on that can be undone.
+
+Ask for the confirmation of an intent, and for the acceptance of an act that cannot be undone, as a message that the user types, never through a question dialog, because only typed words are recorded. A change of the outcome or the criteria needs a new confirmation.
+
+## A design
+
+It answers from facts read today: what is true now and where that is shown; who uses it first; what exists and is reused; what was decided and which options were rejected, "do not build it" among them; what must stay true and which check shows it; the order of landing, the way back of each step, and the point after which there is none. A change of the Ontology follows the skill `ontology-engineering`.
+
+## A decision
+
+`record_decision` takes the statement, the reason and the basis. When later work depends on it, add `expected` (the command that reads the result, with today's value), `undo` and `due_at`, at most two weeks away. `set_decision_expectation` adds the three afterwards. Somebody who did not take the decision judges it with `judge_decision`, and a failed one changes something.
+
+## An approval, a stop, a finding
+
+- "Proceed" and "기본대로" (reading: "take the defaults") cover work that can be undone, and make no standing rule. A question from the user is not a decision.
+- Where the store guards an act, record the user's word first: `grant_owner_word` from the message that names this act and this target, then the act, once, then `use_owner_word`. `lift_hold` and `start_install` take the word themselves.
+- On a stop, end the running effects first. In the same step read that each one has stopped and how far it got: finish no batch and undo nothing. If the stop covers a machine or a service, that one connection is your last use of it. Then set a hold with `set_hold`, tell the workers and confirm that they have stopped. Report what stopped, how far each got and what you could not verify, and only after that change the plan. The store checks only the record of an approval: whether the user really named this act and this target is your judgement.
+- Every finding is fixed, planned (`plan_finding_as_intent`), or dismissed with a reason (`dismiss_finding`).
+
+## Words that are easily misread
+
+- `메모리` (reading: "memory"): objects of the store, or the private memory of a CLI. Ask which one.
+- `온톨로지` (reading: "ontology"): objects, links and actions as Palantir means them, not a taxonomy.
+- `수업 세션` (reading: "class session"): a session that is teaching now. Never type into it and never close it.
+- `라우팅` (reading: "routing"): which file a reader is sent to, or which model a task goes to.
+- `컷오버` (reading: "cutover"): moving live consumers to the new thing, after checking each consumer and the way back.
+- `지표` or KPI (reading: "indicator"): write it as a criterion.

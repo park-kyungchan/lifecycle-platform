@@ -1522,7 +1522,7 @@ fn probe_sys(
     ok.then(|| probe_answer(&out)).flatten()
 }
 /// Placement over `hosts.pc` and optional `hosts.cloud` (R4, R19), using `System` so tests can
-/// drive every start, wait, probe, budget cap, switch event, and gated engine-push branch without
+/// drive every start, wait, probe, budget cap, and gated engine-push branch without
 /// network or `gcloud`.
 pub fn place_hosts(s: &mut impl System, hosts: &Hosts, p: &Placement<'_>) -> Place {
     place_hosts_noted(s, hosts, p, &mut |_| {})
@@ -1704,12 +1704,7 @@ fn place_pc(
     let Answer { probe, head, .. } = answer;
     match placement(&hosts.pc, &probe) {
         Some(reason) => (Place::Here(reason, Some(probe)), true),
-        None => {
-            let dir = env_val(&env, "AP_ORCHESTRATE_DIR")
-                .unwrap_or(crate::orchestrate::DEFAULT_STATE_DIR);
-            record_host_switch_pc_recovery(Path::new(dir));
-            (Place::Pc { probe, head }, false)
-        }
+        None => (Place::Pc { probe, head }, false),
     }
 }
 
@@ -2278,208 +2273,6 @@ fn finish_cloud_budget(
     Place::Here("cloud_budget", None)
 }
 
-const HOST_SWITCH_STATE_FILE: &str = "host-switch-state.json";
-const HOST_SWITCH_LOCK_FILE: &str = "host-switch-state.lock";
-
-fn lock_host_switch(dir: &Path) -> std::io::Result<File> {
-    use rustix::fs::{FlockOperation, flock};
-    fs::create_dir_all(dir)?;
-    let lock_path = dir.join(HOST_SWITCH_LOCK_FILE);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)?;
-    loop {
-        match flock(&file, FlockOperation::LockExclusive) {
-            Ok(()) => return Ok(file),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HostSwitchLatch {
-    pub active_host: Option<String>,
-    pub transition_id: Option<String>,
-    pub notified_transition_id: Option<String>,
-    pub reason: Option<String>,
-    pub epoch: Option<u64>,
-}
-
-/// Deterministic `check_host_switch` transition identifier (`hsw-<epoch>-<host>-<reason>`).
-pub fn mint_host_switch_transition_id(epoch: u64, host: &str, reason: &str) -> String {
-    format!("hsw-{epoch}-{host}-{reason}")
-}
-
-/// Reads the durable host-switch dedup latch from `<dir>/host-switch-state.json`.
-pub fn load_host_switch_latch(dir: &Path) -> HostSwitchLatch {
-    let Ok(bytes) = fs::read(dir.join(HOST_SWITCH_STATE_FILE)) else {
-        return HostSwitchLatch::default();
-    };
-    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return HostSwitchLatch::default();
-    };
-    HostSwitchLatch {
-        active_host: v["active_host"].as_str().map(str::to_owned),
-        transition_id: v["transition_id"].as_str().map(str::to_owned),
-        notified_transition_id: v["notified_transition_id"].as_str().map(str::to_owned),
-        reason: v["reason"].as_str().map(str::to_owned),
-        epoch: v["epoch"].as_u64(),
-    }
-}
-
-fn save_host_switch_latch(dir: &Path, latch: &HostSwitchLatch) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    fs::create_dir_all(dir)?;
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        ".{HOST_SWITCH_STATE_FILE}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-    let target = dir.join(HOST_SWITCH_STATE_FILE);
-    let body = json!({
-        "active_host": latch.active_host,
-        "transition_id": latch.transition_id,
-        "notified_transition_id": latch.notified_transition_id,
-        "reason": latch.reason,
-        "epoch": latch.epoch,
-    });
-    let bytes = serde_json::to_vec_pretty(&body)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let res = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        f.write_all(&bytes)?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, &target)?;
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
-}
-
-/// Resets the host-switch latch back to `active_host = "pc"` on `Place::Pc` recovery so the next
-/// outage immediately emits a fresh `transition_id`.
-pub fn record_host_switch_pc_recovery(dir: &Path) {
-    if !dir.exists() {
-        return;
-    }
-    let Ok(_lock) = lock_host_switch(dir) else {
-        return;
-    };
-    let target = dir.join(HOST_SWITCH_STATE_FILE);
-    let latch = load_host_switch_latch(dir);
-    if latch.active_host.as_deref() == Some("cloud")
-        || (target.exists() && latch.active_host.as_deref() != Some("pc"))
-    {
-        let reset = HostSwitchLatch {
-            active_host: Some("pc".to_owned()),
-            transition_id: None,
-            notified_transition_id: None,
-            reason: None,
-            epoch: None,
-        };
-        let _ = save_host_switch_latch(dir, &reset);
-    }
-}
-
-/// Emits one deduplicated `check_host_switch` orchestrate event on cloud transition (R4).
-///
-/// - Serializes with `record_host_switch_pc_recovery` via exclusive `flock` on
-///   `<dir>/host-switch-state.lock`.
-/// - On `pc -> cloud` (or any non-`host` state), mints deterministic `hsw-<epoch>-<host>-<reason>`.
-/// - Persists the pending latch (`notified_transition_id: None`) atomically BEFORE calling
-///   `orch.emit_event(id = Some(transition_id))` so crash/retry reuses the exact `transition_id`.
-/// - Persists `notified_transition_id` atomically ONLY after `emit_event` returns `Ok`.
-/// - Suppresses steady-state repeats while `active_host == host` and `notified_transition_id == transition_id`.
-/// - Returns `Ok(Some(transition_id))` when emitted, `Ok(None)` when suppressed, or `Err(msg)` when emit failed.
-pub fn emit_host_switch_in(
-    dir: &Path,
-    wall: SystemTime,
-    reason: &str,
-    host: &str,
-) -> Result<Option<String>, String> {
-    let _lock = lock_host_switch(dir).map_err(|e| format!("host_switch_lock_failed: {e}"))?;
-    let mut latch = load_host_switch_latch(dir);
-    let epoch = wall
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let (transition_id, emit_reason, emit_epoch) = if latch.active_host.as_deref() == Some(host) {
-        if latch.notified_transition_id.is_some()
-            && latch.notified_transition_id == latch.transition_id
-        {
-            return Ok(None);
-        }
-        if let Some(pending_tid) = latch.transition_id.clone() {
-            let pending_reason = latch.reason.clone().unwrap_or_else(|| reason.to_owned());
-            let pending_epoch = latch.epoch.unwrap_or(epoch);
-            (pending_tid, pending_reason, pending_epoch)
-        } else {
-            (
-                mint_host_switch_transition_id(epoch, host, reason),
-                reason.to_owned(),
-                epoch,
-            )
-        }
-    } else {
-        (
-            mint_host_switch_transition_id(epoch, host, reason),
-            reason.to_owned(),
-            epoch,
-        )
-    };
-    latch.active_host = Some(host.to_owned());
-    latch.transition_id = Some(transition_id.clone());
-    latch.notified_transition_id = None;
-    latch.reason = Some(emit_reason.clone());
-    latch.epoch = Some(emit_epoch);
-    save_host_switch_latch(dir, &latch)
-        .map_err(|e| format!("host_switch_pending_save_failed: {e}"))?;
-
-    let orch = crate::orchestrate::Orchestrator::new(dir);
-    let req = crate::orchestrate::EmitRequest {
-        id: Some(transition_id.clone()),
-        event_kind: "check_host_switch".to_owned(),
-        session: None,
-        signal_kind: None,
-        payload: json!({"reason": emit_reason, "host": host}),
-    };
-    match orch.emit_event(&req, wall) {
-        Ok(_) => {
-            latch.notified_transition_id = Some(transition_id.clone());
-            save_host_switch_latch(dir, &latch)
-                .map_err(|e| format!("host_switch_notified_save_failed: {e}"))?;
-            Ok(Some(transition_id))
-        }
-        Err(e) => Err(e.detail),
-    }
-}
-
-/// Emits one `check_host_switch` orchestrate event on cloud placement (R4); failure never fails
-/// the check.
-fn emit_host_switch(env: &[(String, String)], wall: SystemTime, reason: &str, host: &str) {
-    let dir = env_val(env, "AP_ORCHESTRATE_DIR").unwrap_or(crate::orchestrate::DEFAULT_STATE_DIR);
-    let _ = emit_host_switch_in(Path::new(dir), wall, reason, host);
-}
-
 fn note_cloud_unreachable(
     note: &mut dyn FnMut(&str),
     wake_start: Instant,
@@ -2876,7 +2669,6 @@ fn place_cloud<S: System>(
     } else if ans.probe.available_mb() < cloud.min_available_mb {
         Place::Here("cloud_memory_low", Some(ans.probe))
     } else {
-        emit_host_switch(env, s.wall(), pc_reason, "cloud");
         Place::Cloud {
             probe: ans.probe,
             head: ans.head,
@@ -5934,7 +5726,6 @@ mod tests {
             let checks_log = root.join("checks.jsonl").to_string_lossy().into_owned();
             let usage_file = root.join("cloud-usage.json").to_string_lossy().into_owned();
             let deliver_lock = root.join("ap-deliver.lock").to_string_lossy().into_owned();
-            let orch_dir = root.join("orchestrator").to_string_lossy().into_owned();
             // Default wall clock: 2026-12-09T04:00:00Z
             let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_788_800);
             Self {
@@ -5950,7 +5741,6 @@ mod tests {
                     ("AP_CHECKS_LOG".into(), checks_log),
                     ("AP_CLOUD_USAGE_FILE".into(), usage_file),
                     ("AP_DELIVER_LOCK".into(), deliver_lock),
-                    ("AP_ORCHESTRATE_DIR".into(), orch_dir),
                 ],
                 calls: vec![],
                 launches: vec![],
@@ -5973,10 +5763,6 @@ mod tests {
                 credit_pools: BTreeMap::new(),
                 held_hosts: std::collections::BTreeSet::new(),
             }
-        }
-        fn set_env(&mut self, key: &str, val: &str) {
-            self.env.retain(|(k, _)| k != key);
-            self.env.push((key.to_owned(), val.to_owned()));
         }
         fn hosts_with_cloud(wait_seconds: u64) -> Hosts {
             Hosts {
@@ -7477,81 +7263,6 @@ mod tests {
             ),
             Place::Cloud { .. }
         ));
-    }
-
-    // spec: specs/ap/check.md#R4
-    // spec: specs/ap/check.md#R15
-    #[test]
-    fn cloud_placement_emits_check_host_switch_event_and_default_rule_notifies_local() {
-        let scratch = std::env::temp_dir();
-        let store_req = json!({});
-        let pin = "1111111111111111111111111111111111111111";
-        let hosts = FakeCloudSys::hosts_with_cloud(240);
-        let mut sys = FakeCloudSys::new(pin);
-        sys.gcloud_describe = Ok(r#"{"status":"RUNNING"}"#.into());
-        sys.ssh_replies
-            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
-        let orch_dir = sys.root.join("orchestrator");
-        let orch = crate::orchestrate::Orchestrator::new(&orch_dir);
-        let rule = crate::orchestrate::default_check_host_switch_rule();
-        assert_eq!(rule.name, "check-host-switch-notify");
-        assert_eq!(rule.event_kind, "check_host_switch");
-        assert_eq!(rule.effect_action, "notify:local");
-        orch.upsert_rule(rule).unwrap();
-
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let p = place_hosts(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: Some(pin),
-                repository: "o/r",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-        );
-        assert!(matches!(
-            p,
-            Place::Cloud {
-                reason: "pc_unreachable",
-                ..
-            }
-        ));
-
-        let tick = orch.tick(sys.wall).unwrap();
-        assert_eq!(tick.events_processed, 1);
-        assert_eq!(tick.rules_fired, 1);
-        let outbox = fs::read_to_string(orch_dir.join("outbox.jsonl")).unwrap();
-        let entry: Value = serde_json::from_str(outbox.lines().next().unwrap()).unwrap();
-        assert_eq!(entry["rule"], "check-host-switch-notify");
-        let text = entry["text"].as_str().unwrap();
-        assert!(
-            text.contains("host=cloud") && text.contains("reason=pc_unreachable"),
-            "{text}"
-        );
-
-        // A failed orchestrate emit (e.g. state dir is a regular file) never fails placement.
-        let bad_orch = sys.root.join("not-a-dir");
-        fs::write(&bad_orch, "block").unwrap();
-        sys.set_env("AP_ORCHESTRATE_DIR", &bad_orch.to_string_lossy());
-        sys.ssh_replies
-            .push_back((0, format!("12 0.10 25165824 \nont 0.1.0 {pin}\n")));
-        let deadline = sys.now() + Duration::from_secs(2700);
-        let p2 = place_hosts(
-            &mut sys,
-            &hosts,
-            &Placement {
-                key: "0123456789abcdef",
-                pin: Some(pin),
-                repository: "o/r",
-                store_req: &store_req,
-                deadline,
-                scratch: &scratch,
-            },
-        );
-        assert!(matches!(p2, Place::Cloud { .. }), "{p2:?}");
     }
 
     // spec: specs/ap/deliver.md#R62

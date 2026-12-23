@@ -60,6 +60,7 @@ fn work59_enums_and_objects_contract() {
 }
 
 // spec: specs/ap/archive.md#R48
+// spec: specs/ap/archive.md#R49
 #[test]
 fn work59_submission_criteria_and_refusal_codes() {
     let s: Value = serde_json::from_str(SCHEMA).unwrap();

@@ -5,7 +5,7 @@ description: "One headless Claude Code run (\"claude -p\", \"claude로 리뷰\")
 
 # claude-print
 
-One prompt, one Claude Code run that is not interactive, usually one file as the answer. [DELEGATION.md](../../runtime-references/DELEGATION.md) says when a one-off run is the right way, and what a counsel, a proposal, an attack, a review and a lookup need in their prompt. This page holds only how to run it.
+One prompt, one Claude Code run that is not interactive, usually one file as the answer. [forms.md](../lead/references/forms.md) says when a one-off run is the right way, and what a counsel, a proposal, an attack and a review need in their prompt. This page holds only how to run it.
 
 ## Choose the model and the account
 
@@ -17,12 +17,12 @@ Run it in the background from a scratch directory, with the prompt in a file:
 
 ```bash
 AP_REQUEST_SKIP=1 CLAUDE_CONFIG_DIR=<home> timeout <seconds> claude -p \
-  --model <model> --effort <effort> --permission-mode plan \
-  --allowedTools "Read,Bash" --no-session-persistence \
+  --model <model> --effort <effort> \
+  --restricted --strict-mcp-config --tools "Read,Glob,Grep" --no-session-persistence \
   < prompt.md > report.md 2> run.err
 ```
 
-`AP_REQUEST_SKIP=1` is not optional: without it the hook records your prompt in the store as words of the user, and a later session could take it for an order. `--permission-mode plan` keeps the run from writing. The output file stays empty until the run ends, so an empty file is no sign of failure. Put no credential, token, cookie or student name into the prompt.
+`AP_REQUEST_SKIP=1` is not optional: without it the hook records your prompt in the store as words of the user, and a later session could take it for an order. `--restricted` with `--strict-mcp-config` and `--tools` leaves the run only tools that read, only inside the working directory, and without hooks and MCP servers; do not add `--allowedTools`, which opens every path again, or the plan mode, which puts an instruction of its own before your prompt. Add `--add-dir <dir>` for each further directory that the prompt names. The output file stays empty until the run ends, so an empty file is no sign of failure. Put no credential, token, cookie or student name into the prompt.
 
 A bounded piece of writing works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store.
 

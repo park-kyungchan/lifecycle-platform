@@ -204,4 +204,20 @@ class LeadLoopTest(unittest.TestCase):
         self.log.unlink(); self.cfg["reviews"] = []; self._save()
         self._set_items([{"key": "w", "kind": "work", "pr": "10", "intent": "i1", "goal": str(b), "model": "m", "author": "google", "repo": "o/r", "clone": "/tmp/other"}])
         self._run(LOOP, ["pass"], {"LEAD_NOW": str(t0 + 1200)}); sd = self._calls("systemd-run")[0]["argv"]; self.assertIn("--clone", sd); self.assertEqual(sd[sd.index("--clone") + 1], "/tmp/other")
+    def test_16_review_read_dir_args(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        extra = [os.path.realpath(d) for d in ("/root/.agents", "/root/workspace/external/reference-docs") if os.path.isdir(d)]
+        def rds(clone):
+            self.log.unlink(missing_ok=True)
+            args = ["10", "--intent", "i1", "--goal-file", str(g), "--author", "google", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", clone, "--dir", str(self.task)]
+            r = self._run(REVIEW, args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            argv = self._calls("ap-adhoc-run")[0]["argv"]
+            return [argv[i + 1] for i, t in enumerate(argv) if t == "--read-dir"]
+        with tempfile.TemporaryDirectory(dir="/tmp") as ok_clone:
+            self.assertEqual(rds(ok_clone), [os.path.realpath(ok_clone), *extra])
+        bad_sym = self.task / "sym-etc"; bad_sym.symlink_to("/etc")
+        bad_file = self.task / "not-a-dir"; bad_file.write_text("x")
+        for refused in (str(self.task / "missing"), str(bad_sym), str(bad_file), "relative-clone", "/etc"):
+            self.assertEqual(rds(refused), extra, refused)
 if __name__ == "__main__": unittest.main()

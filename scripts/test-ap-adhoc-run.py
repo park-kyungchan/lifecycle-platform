@@ -478,7 +478,7 @@ class ApAdhocRunTest(unittest.TestCase):
         )
         self.assertEqual(r_ex.returncode, 3, r_ex.stderr)
 
-        # Explicit claude ok path (plan mode, Read,Glob,Grep, CLAUDE_CONFIG_DIR).
+        # Explicit claude ok path (--restricted, --strict-mcp-config, --tools Read,Glob,Grep, CLAUDE_CONFIG_DIR).
         cl_prompt = self.t / "cl-ok.md"
         cl_prompt.write_text("CLAUDE_PROMPT review this\n", encoding="utf-8")
         r_cl_ok = subprocess.run(
@@ -819,8 +819,7 @@ class ApAdhocRunTest(unittest.TestCase):
             "account", "session", "started_at", "ended_at", "duration_seconds",
             "exit_code", "timed_out", "dry_run", "failure_reason",
             "permission_denied_observed", "tokens", "token_telemetry_status", "attempts",
-            "prompt_bytes", "adversarial_preamble_injected", "adversarial_preamble_sha256",
-            "adversarial_preamble_opt_out", "output_bytes", "output_sha256",
+            "prompt_bytes", "output_bytes", "output_sha256",
             "output_path", "log_path", "author_family", "author_provenance", "author_sidecar",
             "target_artifact_sha256", "candidates_skipped", "fallback_reason",
             "design_key", "lead_decision",

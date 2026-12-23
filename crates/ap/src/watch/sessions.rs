@@ -4,8 +4,7 @@
 //!      `"event":"result"` tail line.
 //!   2. `idle_lead_with_pending_work`: any `agent_session` in `idle` / `waiting` state while
 //!      open `severity=act` findings remain.
-//!   3. `host_state_stale`: any `host` row (`local`, `pc`) whose `observed_at` is older than 15m.
-use super::{Read, Reading, Severity, Signal, epoch};
+use super::{Read, Reading, Severity, Signal};
 use crate::host::System;
 use crate::store;
 use serde_json::{Value, json};
@@ -17,12 +16,7 @@ pub const DEFAULT_ADHOC_DIR: &str = "/var/lib/agent-platform/runs/adhoc";
 pub const ADHOC_DIR_ENV: &str = "AP_ADHOC_RUNS_DIR";
 pub const SILENT_AFTER_SECONDS: u64 = 180;
 pub const SILENT_WINDOW_SECONDS: u64 = 1800;
-pub const HOST_STALE_SECONDS: u64 = 900;
-pub const FAMILIES: [&str; 3] = [
-    "silent_adhoc_run",
-    "idle_lead_with_pending_work",
-    "host_state_stale",
-];
+pub const FAMILIES: [&str; 2] = ["silent_adhoc_run", "idle_lead_with_pending_work"];
 
 fn adhoc_dir(s: &impl System) -> String {
     s.environment()
@@ -87,14 +81,6 @@ pub(crate) fn scan_silent_adhoc(dir: &Path, now: u64) -> Vec<(String, u64)> {
     }
     silent.sort();
     silent
-}
-
-pub(crate) fn host_stale_severity(local_stale: bool) -> Severity {
-    if local_stale {
-        Severity::Act
-    } else {
-        Severity::Info
-    }
 }
 
 pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
@@ -167,42 +153,6 @@ pub(crate) fn detect(s: &mut impl System, now: u64) -> Reading {
         }
     }
 
-    // 3. Host observed_at freshness (local/pc >15m stale).
-    // PG17 `finding_severity` allows only `info | act | urgent` (never `warn`).
-    if let Ok(hosts) = store::search_bulk(s, None, "host", vec![]) {
-        let mut stale = Vec::new();
-        let mut local_stale = false;
-        for (key, fields) in hosts {
-            if !matches!(key.as_str(), "local" | "pc") {
-                continue;
-            }
-            let obs_ts = fields
-                .get("observed_at")
-                .and_then(Value::as_str)
-                .and_then(epoch);
-            let age_s = obs_ts.map_or(u64::MAX, |t| now.saturating_sub(t));
-            if age_s > HOST_STALE_SECONDS {
-                if key == "local" {
-                    local_stale = true;
-                }
-                stale.push(format!("{key}({}s)", age_s.min(99_999_999)));
-            }
-        }
-        stale.sort();
-        if !stale.is_empty() {
-            let sev = host_stale_severity(local_stale);
-            r.signals.push(Signal::new(
-                "host_state_stale".into(),
-                sev,
-                &format!(
-                    "{} host(s) observed_at older than {HOST_STALE_SECONDS}s",
-                    stale.len()
-                ),
-                format!("hosts={}", stale.join(", ")),
-            ));
-        }
-    }
-
     Ok(r)
 }
 
@@ -249,15 +199,5 @@ mod tests {
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].0, "stalled.jsonl");
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn host_stale_severity_uses_only_valid_finding_enum_values() {
-        let allowed = ["info", "act", "urgent"];
-        assert_eq!(host_stale_severity(true), Severity::Act);
-        assert_eq!(host_stale_severity(false), Severity::Info);
-        assert_eq!(host_stale_severity(false).as_str(), "info");
-        assert!(allowed.contains(&host_stale_severity(true).as_str()));
-        assert!(allowed.contains(&host_stale_severity(false).as_str()));
     }
 }

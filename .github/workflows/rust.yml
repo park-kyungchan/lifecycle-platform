@@ -244,16 +244,8 @@ jobs:
               fi
             fi
           fi
-          if [ -n "$base_sha" ] && git cat-file -e "$base_sha:ci/schema-design-debt.json" 2>/dev/null; then
-            python3 -I -B ci/check-schema-design.py --max-debt 92 --base-debt "$base_sha"
-          else
-            python3 -I -B ci/check-schema-design.py --max-debt 92
-          fi
           if [ -n "$base_sha" ] && git cat-file -e "$base_sha:ontology/work.schema.json" 2>/dev/null; then
             python3 -I -B ci/check-schema-downgrade.py --base-ref "$base_sha"
-            if ! git diff --quiet "$base_sha" HEAD -- ontology/work.schema.json; then
-              python3 -I -B ci/check-schema-criteria.py --base-ref "$base_sha"
-            fi
           fi
           if [ -n "$base_sha" ]; then
             python3 -I -B ci/check-policy-model-lists.py --git --base-ref "$base_sha"

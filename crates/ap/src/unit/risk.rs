@@ -1,5 +1,5 @@
-//! Risk-tier classification for units (`Tier1Low` / `Tier2Medium` / `Tier3High`), used by `ap work`
-//! to gate automatic Page Writer dispatch to high-risk draft units only.
+//! Risk-tier classification for units (`Low` / `Medium` / `High`) and high-risk reasons used by
+//! `ap unit` class validation.
 use crate::review::{Reading, write_set_pattern};
 use serde_json::Value;
 

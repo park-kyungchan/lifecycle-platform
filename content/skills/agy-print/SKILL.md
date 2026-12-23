@@ -5,7 +5,7 @@ description: "One headless Antigravity run (\"agy로\", \"helium/neon에게 시�
 
 # agy-print
 
-One prompt, one Antigravity run that is not interactive, one file as the answer. It is the usual way to have work that Claude wrote reviewed by another family. [DELEGATION.md](../../runtime-references/DELEGATION.md) says when a one-off run is the right way, and what each form needs in its prompt. For work that writes files or takes many steps, start a worker with the skill `herdr` instead. This page holds only how to run it.
+One prompt, one Antigravity run that is not interactive, one file as the answer. It is the usual way to have work that Claude wrote reviewed by another family. [forms.md](../lead/references/forms.md) says what each form needs in its prompt, and which way to take for work that writes files or takes many steps. This page holds only how to run it.
 
 ## Choose the model and the account
 

@@ -1089,6 +1089,8 @@ fn brief(s: &mut impl System, store: Option<&str>, key: &str) -> Result<Value, F
 /// The bytes of the first answer of a session, and the bytes of a line that names an intent of the task
 /// directory. What another line may use before the lines that matter most get more stands in `SECTIONS`.
 const FRONT_BYTES: usize = 2048;
+/// Maximum bytes of the `00.` first-rules block printed ahead of the front-door brief (R64).
+const RULES_BYTES: usize = 3072;
 const FRONT_WIDE: usize = 232;
 /// The first lines of the intents that are wide in a task directory: its own intents come first.
 const FRONT_OWN: usize = 4;
@@ -1102,9 +1104,9 @@ const SECTIONS: [(&str, &str, usize); 4] = [
     ("broken", "broken", 64),
     ("hold", "active holds", 64),
 ];
-/// `ap status` and `ap status --brief`: the rows of `sql_front_door`, read in one call, and the record of the
-/// last delivery, in at most `FRONT_BYTES` bytes (R64). A store whose schema has no such function is read by
-/// `searched_rows`.
+/// `ap status` and `ap status --brief`: the current `00.` first rules in at most `RULES_BYTES` bytes ahead
+/// of the rows of `sql_front_door` and the record of the last delivery in at most `FRONT_BYTES` bytes
+/// (R63, R64), or more when the active holds alone need more. A store whose schema has no such function is read by `searched_rows`.
 fn front_door(
     s: &mut impl System,
     store: Option<&str>,
@@ -1128,10 +1130,12 @@ fn front_door(
                 .ok_or_else(|| error("store_answer_unreadable", "fn"))?
                 .clone();
             add_unit_rows(s, store, &mut rows)?;
+            add_hold_rows(s, store, &mut rows)?;
             rows
         }
     };
     drop_landed_prs(s, store, &mut rows)?;
+    let mut brief = rules_lines(s, store)?;
     let parked = parked_line(s, store)?;
     let record = delivery(s);
     let installed = match record {
@@ -1151,7 +1155,101 @@ fn front_door(
         .wall()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    Ok(json!({"brief": front_lines(&rows, now, own, parked, installed)}))
+    brief.extend(front_lines(&rows, now, own, parked, installed));
+    Ok(json!({"brief": brief}))
+}
+/// Bounded `rules not shown: ...` line fitting within `max` bytes, naming each omitted key when
+/// all fit and counting the remainder otherwise.
+fn omitted_rules_line(keys: &[&str], max: usize) -> String {
+    let prefix = "rules not shown: ";
+    let whole = format!("{prefix}{}", keys.join(", "));
+    if whole.len() <= max {
+        return whole;
+    }
+    let mut buf = prefix.to_owned();
+    let mut shown = 0;
+    for (i, key) in keys.iter().enumerate() {
+        let sep = if shown == 0 { "" } else { ", " };
+        let rem = keys.len() - i - 1;
+        let tail = if rem > 0 {
+            format!(", (+{rem} more)")
+        } else {
+            String::new()
+        };
+        if buf.len() + sep.len() + key.len() + tail.len() <= max {
+            buf.push_str(sep);
+            buf.push_str(key);
+            shown += 1;
+        } else {
+            let rest = keys.len() - shown;
+            if shown == 0 {
+                let suffix = if rest > 1 {
+                    format!("..., (+{} more)", rest - 1)
+                } else {
+                    "...".to_owned()
+                };
+                let room = max.saturating_sub(buf.len() + suffix.len());
+                buf.push_str(cut(key, room).0);
+                buf.push_str(&suffix);
+            } else {
+                buf.push_str(&format!(", (+{rest} more)"));
+            }
+            break;
+        }
+    }
+    buf
+}
+/// Current principles whose `order_key` begins with `00.`, ordered by `order_key` then key and
+/// printed whole within `RULES_BYTES` bytes (R63, R64). Empty when the store holds none.
+fn rules_lines(s: &mut impl System, store: Option<&str>) -> Result<Vec<String>, Failure> {
+    let q = vec![eq("status", "current")];
+    let cols = &["order_key", "statement"];
+    let found = at(
+        store::search_selected(s, store, "principle", q, cols, store::BULK_PAGE),
+        "principles",
+    )?;
+    let mut rules: Vec<(String, String, String)> = found
+        .into_iter()
+        .filter_map(|(k, p)| {
+            let order = p["order_key"].as_str()?;
+            order.starts_with("00.").then(|| {
+                let key = one(&k);
+                let line = format!("{} {}: {}", one(order), key, one(text(&p["statement"])));
+                (order.to_owned(), key, line)
+            })
+        })
+        .collect();
+    if rules.is_empty() {
+        return Ok(vec![]);
+    }
+    rules.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let head = "first rules:".to_owned();
+    let head_bytes = head.len() + 1;
+    let total: usize = head_bytes + rules.iter().map(|(_, _, l)| l.len() + 1).sum::<usize>();
+    if total <= RULES_BYTES {
+        let mut out = Vec::with_capacity(rules.len() + 1);
+        out.push(head);
+        out.extend(rules.into_iter().map(|(_, _, l)| l));
+        return Ok(out);
+    }
+    let mut prefix = Vec::with_capacity(rules.len() + 1);
+    prefix.push(head_bytes);
+    for (_, _, l) in &rules {
+        prefix.push(prefix.last().copied().unwrap_or(0) + l.len() + 1);
+    }
+    let keys: Vec<&str> = rules.iter().map(|(_, k, _)| k.as_str()).collect();
+    for kept in (0..rules.len()).rev() {
+        let note = format!("rules not shown: {}", keys[kept..].join(", "));
+        if prefix[kept] + note.len() < RULES_BYTES {
+            let mut out = Vec::with_capacity(kept + 2);
+            out.push(head);
+            out.extend(rules.into_iter().take(kept).map(|(_, _, l)| l));
+            out.push(note);
+            return Ok(out);
+        }
+    }
+    let room = RULES_BYTES.saturating_sub(head_bytes + 1);
+    Ok(vec![head, omitted_rules_line(&keys, room)])
 }
 /// One line naming how many planned findings belong to a `met` or `retired` intent, with how many
 /// of them are `act` or `urgent`; none when there are none (R67).
@@ -1399,8 +1497,11 @@ fn front_lines(
         let used = fixed + share.iter().flatten().sum::<usize>();
         if used > FRONT_BYTES {
             let long = |n: &usize| lines[*n].len() > FRONT_KEPT;
-            let most = (0..4).max_by_key(|n| lines[*n].len()).unwrap_or(0);
-            let from = [2, 1, 3].into_iter().find(long).unwrap_or(most);
+            let most = [0, 1, 2]
+                .into_iter()
+                .max_by_key(|n| lines[*n].len())
+                .unwrap_or(0);
+            let from = [2, 1].into_iter().find(long).unwrap_or(most);
             if lines[from].pop().is_some() {
                 out[from] += 1;
                 continue;
@@ -1512,6 +1613,32 @@ fn add_unit_rows(
             .collect();
         if !parts.is_empty() {
             rows.push(more_row("unit", &parts.join(", ")));
+        }
+    }
+    Ok(())
+}
+/// When `sql_front_door` truncated active holds (a `more` row for `hold`), read all active holds
+/// directly so no active hold is ever omitted from the brief.
+fn add_hold_rows(
+    s: &mut impl System,
+    store: Option<&str>,
+    rows: &mut Vec<Value>,
+) -> Result<(), Failure> {
+    if !rows
+        .iter()
+        .any(|r| r["section"] == "more" && r["key"] == "hold")
+    {
+        return Ok(());
+    }
+    let mut holds = active_holds(s, store)?;
+    holds.sort_by_key(|(k, h)| (Reverse(text(&h["set_at"]).to_owned()), k.clone()));
+    rows.retain(|r| !(r["section"] == "more" && r["key"] == "hold"));
+    for (k, h) in &holds {
+        let seen = rows
+            .iter()
+            .any(|r| r["section"] == "hold" && r["key"] == k.as_str());
+        if !seen {
+            rows.push(front_row("hold", k, text(&h["effect"]), &h["set_at"]));
         }
     }
     Ok(())

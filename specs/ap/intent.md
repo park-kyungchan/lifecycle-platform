@@ -36,7 +36,7 @@ Purpose: the Lead of an objective drafts the user's `intent` from the request th
 
 ## Relocated Korean Host Glossary & Provenance Tags
 
-The Korean host terms and how to read them (`ap explain` answers the words of the schema only). `content/skills/lead/references/interview.md` holds the six that are misread most often:
+The Korean host terms and how to read them (`ap explain` answers the words of the schema only). `content/skills/lead/references/forms.md` holds the six that are misread most often:
 
 | Term | Means | Check |
 | --- | --- | --- |

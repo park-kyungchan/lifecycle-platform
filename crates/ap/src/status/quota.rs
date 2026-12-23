@@ -1715,11 +1715,12 @@ fn select_route(
 /// for a unit's implementer. Its active bars come from the same findings as the dispatch pass.
 /// `avoid` are the runtimes of the work a look judges (a unit's implementers and fixers as they ran, a page's
 /// writers): no candidate of those runtimes is selected, so a look stays cross-family (`specs/ap/policy.md` R22).
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "a route's inputs: the host, the policy, the store, the role, the request and three filters"
 )]
-pub(crate) fn select_live_route(
+fn select_live_route(
     s: &mut impl System,
     policy: &Value,
     store: Option<&str>,
@@ -1885,7 +1886,7 @@ fn not_live(snapshot: &Value, route: &SelectedRoute) -> Option<String> {
     ))
 }
 
-/// [`select_live_route`] for a look that knows the family of the work it judges (`specs/ap/policy.md` R22): the
+/// Select a live route for a look that knows the family of the work it judges (`specs/ap/policy.md` R22): the
 /// filter ([`avoids`]) refuses the static route and every candidate of `avoid.runtimes` or of the family
 /// `avoid.family`, and under `routing.cross_family == true` NEVER lifts avoids via `others_short` and fails
 /// closed (`cross_family_unavailable`) when `quota_routing` is absent, `tier_for` is `None`, or no eligible
@@ -4429,7 +4430,6 @@ mod tests {
     }
 
     // spec: specs/ap/policy.md#R22
-    // spec: specs/ap/unit-write.md#R1
     // spec: specs/ap/unit-review.md#R1
     #[test]
     fn live_quota_validates_before_probing_and_reads_the_explicit_store() {

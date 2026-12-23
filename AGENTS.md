@@ -16,7 +16,7 @@ Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it route
 
 ## The command `ap`
 
-Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver`, `request`, `intent`, `status`, `explain`, `work`, `policy`, `watch`, `check`, `fn`, `hook`, `measure`, `orchestrate`, `evolve`, `merge`, `wave`, `program`, `lead`. Documented in `crates/ap/README.md` and `specs/ap/`; `ap explain --here deliver R83` prints one rule, `ap explain <code>` a refusal. Keeps no registry of what Git, GitHub, Herdr, or the filesystem already list; grows only for a named domain use.
+Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver`, `request`, `intent`, `status`, `explain`, `work`, `policy`, `watch`, `check`, `fn`, `hook`, `measure`, `evolve`, `merge`. Documented in `crates/ap/README.md` and `specs/ap/`; `ap explain --here deliver R83` prints one rule, `ap explain <code>` a refusal. Keeps no registry of what Git, GitHub, Herdr, or the filesystem already list; grows only for a named domain use.
 
 ## Contracts you can break
 
@@ -24,17 +24,16 @@ Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver
 | --- | --- | --- |
 | `ontology/work.schema.json` | `ontology/README.md` (`nonempty_text` vs `<parameter>_empty`), `ont schema check`, `ontology/rehearsal.sh`, `ontology/try` (its table in the pull request, `specs/ap/ci.md` R16), `specs/ap/roles.md` R2 grants | `ap`, store readers |
 | `engine/` Git tree id | `specs/ap/deliver.md` R66; `engine/` changes need passing `ontology/rehearsal.sh` and PR answer shapes | `ap`, `ontology/rehearsal.sh` |
-| `content/` + `content/SHA256SUMS` | Sorted SHA-256 of every owned file under `content/`; `ci/check-content.py` | Every CLI loading `/root/.agents/` |
+| `content/` | Sorted SHA-256 manifest computed from the Git tree of `content/` (or `content/SHA256SUMS` on older commits); `ci/check-content.py` | Every CLI loading `/root/.agents/` |
 | `github/` rulesets & settings | `github/repositories.json`, `ruleset-main-checks.json`, `ruleset-main-pull-request.json`, `ruleset-tags.json`; `github/apply` | Named repos, `./check` |
 | `map.json` component map | `ci/check-map.py` across all coverage roots (`crates/`, `ci/`, `content/`, `deploy/`, `engine/`, `evals/`, `github/`, `host/`, `ontology/`, `scripts/`, `specs/`, `.github/`, root files) | `ap unit page`, `./check` |
 | `host/` host configuration | `host/README.md`, `host/etc/agent-platform/policy.json`, recorded copies, system Git config (`specs/ap/deliver.md` R71–R74) | `ap run`, `ap policy check`, `ap watch` |
 
-Update `map.json` in the same PR when adding, removing, renaming, or shortening coverage-root files; update `content/SHA256SUMS` for `content/` edits. Never edit `/root/.agents/`.
+Update `map.json` in the same PR when adding, removing, renaming, or shortening coverage-root files. Never edit `/root/.agents/`.
 
 ## Rules & pull requests
 
 - Work only in a task Git worktree on a branch from `origin/main`, never in a main checkout.
-- No model name, date, version, token count, effort, session/pane id, or git SHA in `content/AGENTS.md` or any `SKILL.md` frontmatter.
 - No credentials and no student/private data anywhere; fixtures are synthetic.
 - One PR per unit (plan + proof); never force-push (repairs are new commits).
 - Required check: `rust`; required status: `lead-review` (`REVIEW.md`). `ap deliver` installs `ap`, `content/`, `engine/`, `host/etc/`, and `deploy/` after merge (`merged` != `installed`).
