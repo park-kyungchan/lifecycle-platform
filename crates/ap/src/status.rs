@@ -1106,7 +1106,7 @@ const SECTIONS: [(&str, &str, usize); 4] = [
 ];
 /// `ap status` and `ap status --brief`: the current `00.` first rules in at most `RULES_BYTES` bytes ahead
 /// of the rows of `sql_front_door` and the record of the last delivery in at most `FRONT_BYTES` bytes
-/// (R63, R64). A store whose schema has no such function is read by `searched_rows`.
+/// (R63, R64), or more when the active holds alone need more. A store whose schema has no such function is read by `searched_rows`.
 fn front_door(
     s: &mut impl System,
     store: Option<&str>,
@@ -1130,6 +1130,7 @@ fn front_door(
                 .ok_or_else(|| error("store_answer_unreadable", "fn"))?
                 .clone();
             add_unit_rows(s, store, &mut rows)?;
+            add_hold_rows(s, store, &mut rows)?;
             rows
         }
     };
@@ -1496,8 +1497,11 @@ fn front_lines(
         let used = fixed + share.iter().flatten().sum::<usize>();
         if used > FRONT_BYTES {
             let long = |n: &usize| lines[*n].len() > FRONT_KEPT;
-            let most = (0..4).max_by_key(|n| lines[*n].len()).unwrap_or(0);
-            let from = [2, 1, 3].into_iter().find(long).unwrap_or(most);
+            let most = [0, 1, 2]
+                .into_iter()
+                .max_by_key(|n| lines[*n].len())
+                .unwrap_or(0);
+            let from = [2, 1].into_iter().find(long).unwrap_or(most);
             if lines[from].pop().is_some() {
                 out[from] += 1;
                 continue;
@@ -1609,6 +1613,32 @@ fn add_unit_rows(
             .collect();
         if !parts.is_empty() {
             rows.push(more_row("unit", &parts.join(", ")));
+        }
+    }
+    Ok(())
+}
+/// When `sql_front_door` truncated active holds (a `more` row for `hold`), read all active holds
+/// directly so no active hold is ever omitted from the brief.
+fn add_hold_rows(
+    s: &mut impl System,
+    store: Option<&str>,
+    rows: &mut Vec<Value>,
+) -> Result<(), Failure> {
+    if !rows
+        .iter()
+        .any(|r| r["section"] == "more" && r["key"] == "hold")
+    {
+        return Ok(());
+    }
+    let mut holds = active_holds(s, store)?;
+    holds.sort_by_key(|(k, h)| (Reverse(text(&h["set_at"]).to_owned()), k.clone()));
+    rows.retain(|r| !(r["section"] == "more" && r["key"] == "hold"));
+    for (k, h) in &holds {
+        let seen = rows
+            .iter()
+            .any(|r| r["section"] == "hold" && r["key"] == k.as_str());
+        if !seen {
+            rows.push(front_row("hold", k, text(&h["effect"]), &h["set_at"]));
         }
     }
     Ok(())

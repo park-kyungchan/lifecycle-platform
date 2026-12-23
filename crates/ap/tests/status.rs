@@ -6188,12 +6188,19 @@ fn r64_the_first_answer_stays_under_two_kilobytes_and_counts_what_it_leaves_out(
             .filter(|l| l.starts_with(&format!("{section}-")))
             .count()
     };
-    // At the work root: a line for each of fifteen intents, and three at least of every other section.
+    // At the work root: all five holds stay shown, at least three of owner and broken, and fourteen
+    // intents fit inside 2,048 bytes (the 15th intent yields to holds 4 and 5).
     let root = fixture().work_root().to_str().unwrap().to_owned();
     let (_, lines) = front(&with(15), &root);
     assert!(bytes_of(&lines) <= 2048, "{} {lines:?}", bytes_of(&lines));
-    assert_eq!(shown(&lines, "intent"), 15);
-    for (section, all) in [("owner", 9), ("broken", 20), ("hold", 5)] {
+    assert_eq!(shown(&lines, "intent"), 14);
+    assert_eq!(shown(&lines, "hold"), 5);
+    assert!(
+        !lines.last().unwrap().contains("hold:"),
+        "{}",
+        lines.last().unwrap()
+    );
+    for (section, all) in [("owner", 9), ("broken", 20)] {
         let n = shown(&lines, section);
         assert!(n >= 3, "{section} {n}");
         let last = lines.last().unwrap();
@@ -6223,7 +6230,7 @@ fn r64_the_first_answer_stays_under_two_kilobytes_and_counts_what_it_leaves_out(
     // A section with omitted rows but zero shown rows never claims `none`; an unknown section whose
     // key matches a section name is not miscounted into `out`; and `left out:` counts dropped entries.
     let rows = [
-        front_row("more", "hold", "3 not shown", ""),
+        front_row("more", "owner", "3 not shown", ""),
         front_row("unexpected", "broken", "something odd", ""),
         front_row(
             "more",
@@ -6243,7 +6250,7 @@ fn r64_the_first_answer_stays_under_two_kilobytes_and_counts_what_it_leaves_out(
     let (_, lines) = front(&rows, &root);
     assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
     assert!(
-        lines.contains(&"active holds: 3 not shown".to_owned()),
+        lines.contains(&"waits for the owner: 3 not shown".to_owned()),
         "{lines:?}"
     );
     assert!(
@@ -6251,9 +6258,318 @@ fn r64_the_first_answer_stays_under_two_kilobytes_and_counts_what_it_leaves_out(
         "unknown section must not count as broken: {lines:?}"
     );
     let last = lines.last().unwrap();
-    assert!(last.contains("hold: 3 not shown"), "{last}");
+    assert!(last.contains("owner: 3 not shown"), "{last}");
     assert!(last.contains("broken: something odd"), "{last}");
     assert!(last.contains("; (+2 more). Everything:"), "{last}");
+}
+
+// spec: specs/ap/status.md#R63
+// spec: specs/ap/status.md#R64
+// spec: specs/ap/status.md#R65
+#[test]
+fn active_holds_are_never_dropped_and_include_subjectless_holds() {
+    let root = fixture().work_root().to_str().unwrap().to_owned();
+    let long_text = "x".repeat(120);
+    let many = |section: &str, n: usize, text: &str| -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                front_row(
+                    section,
+                    &format!("{section}-{i:02}"),
+                    text,
+                    "2026-11-17T10:00:00Z",
+                )
+            })
+            .collect()
+    };
+    let count_prefix =
+        |lines: &[String], prefix: &str| lines.iter().filter(|l| l.starts_with(prefix)).count();
+    let hold_bytes = |lines: &[String]| -> usize {
+        lines
+            .iter()
+            .filter(|l| l.starts_with("hold-"))
+            .map(|l| l.len() + 1)
+            .sum()
+    };
+
+    // Five holds beside many broken, owner, and intent rows: all five shown with their effects.
+    let five = [
+        many("intent", 15, &long_text),
+        many("owner", 9, &long_text),
+        many("broken", 20, &long_text),
+        (0..5)
+            .map(|i| {
+                front_row(
+                    "hold",
+                    &format!("hold-{i:02}"),
+                    &format!("effect-{i:02} {}", "h".repeat(80)),
+                    "2026-11-17T10:00:00Z",
+                )
+            })
+            .collect(),
+    ]
+    .concat();
+    let (_, lines) = front(&five, &root);
+    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
+    assert_eq!(count_prefix(&lines, "hold-"), 5, "{lines:#?}");
+    for i in 0..5 {
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("hold-{i:02} ")))
+            .unwrap();
+        assert!(line.contains(&format!("effect-{i:02}")), "{line}");
+        assert!(line.len() + 1 >= 64, "{line}");
+    }
+    assert!(
+        !lines.last().unwrap().contains("hold:"),
+        "{}",
+        lines.last().unwrap()
+    );
+
+    // Twenty holds beside many broken, owner, and intent rows: all twenty shown within 2,048 bytes.
+    let twenty = [
+        many("intent", 15, &long_text),
+        many("owner", 9, &long_text),
+        many("broken", 20, &long_text),
+        many("hold", 20, &format!("eff {}", "h".repeat(80))),
+    ]
+    .concat();
+    let (_, lines) = front(&twenty, &root);
+    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
+    assert_eq!(count_prefix(&lines, "hold-"), 20, "{lines:#?}");
+    assert!(
+        !lines.last().unwrap().contains("hold:"),
+        "{}",
+        lines.last().unwrap()
+    );
+
+    // When `sql_front_door` emits a `more` row for `hold` (e.g. 25 active holds > limit 20), all
+    // active holds are read directly from the store, including holds without a subject.
+    let mut f = fixture();
+    f.objects.retain(|(t, _), _| t != "unit" && t != "hold");
+    let hold_effect = |i: usize| {
+        if i.is_multiple_of(5) {
+            format!("subjectless-{i:02} {}", "h".repeat(80))
+        } else {
+            format!("scoped-{i:02} {}", "h".repeat(80))
+        }
+    };
+    for i in 0..25 {
+        let more = if i % 5 == 0 {
+            json!({"effect": hold_effect(i)})
+        } else {
+            json!({"subject": oid("intent", "beta-index"), "effect": hold_effect(i)})
+        };
+        hold(
+            &mut f,
+            &format!("hold-{i:02}"),
+            "active",
+            "2026-11-17T10:00:00Z",
+            more,
+        );
+    }
+    let mut capped = [
+        many("intent", 15, &long_text),
+        many("owner", 9, &long_text),
+        many("broken", 20, &long_text),
+        (0..20)
+            .map(|i| {
+                front_row(
+                    "hold",
+                    &format!("hold-{i:02}"),
+                    &hold_effect(i),
+                    "2026-11-17T10:00:00Z",
+                )
+            })
+            .collect(),
+    ]
+    .concat();
+    capped.push(front_row("more", "hold", "5 not shown", ""));
+    f.fns.insert("sql_front_door".into(), json!(capped));
+    f.cwd = Some(root.clone());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
+    assert_eq!(count_prefix(&lines, "hold-"), 25, "{lines:#?}");
+    assert!(
+        !lines.last().unwrap().contains("hold:"),
+        "{}",
+        lines.last().unwrap()
+    );
+    for i in (0..25).step_by(5) {
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("hold-{i:02} ")))
+            .unwrap();
+        assert!(line.contains(&format!("subjectless-{i:02}")), "{line}");
+    }
+
+    // Holds alone exceeding 2,048 bytes: every hold stays shown (cut to at least 64 bytes), and
+    // everything else still obeys 2,048 bytes.
+    let thirty_five = [
+        many("intent", 10, &long_text),
+        many("owner", 10, &long_text),
+        many("broken", 10, &long_text),
+        many("hold", 35, &long_text),
+    ]
+    .concat();
+    let (_, lines) = front(&thirty_five, &root);
+    assert_eq!(count_prefix(&lines, "hold-"), 35, "{lines:#?}");
+    assert!(bytes_of(&lines) > 2048, "{}", bytes_of(&lines));
+    assert!(
+        bytes_of(&lines) - hold_bytes(&lines) <= 2048,
+        "{}",
+        bytes_of(&lines) - hold_bytes(&lines)
+    );
+    assert!(
+        !lines.last().unwrap().contains("hold:"),
+        "{}",
+        lines.last().unwrap()
+    );
+    for i in 0..35 {
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("hold-{i:02} ")))
+            .unwrap();
+        assert!(line.len() + 1 >= 64, "{line}");
+    }
+
+    // Without a hold (`sql_front_door`), the answer is byte for byte what it was.
+    let no_holds = [
+        front_row(
+            "intent",
+            "beta-index",
+            "install the reader (criteria: 1 open, 2 passed)",
+            "2026-11-17T10:00:00Z",
+        ),
+        front_row(
+            "owner",
+            "q-old",
+            "question: Which way?",
+            "2026-11-10T09:00:00Z",
+        ),
+        front_row(
+            "broken",
+            "act-rq-1",
+            "pull request 9 of o/r did not land: failed",
+            "2026-11-17T11:15:00Z",
+        ),
+    ];
+    let (_, lines) = front(&no_holds, &root);
+    assert_eq!(
+        lines,
+        [
+            "next steps of the open intents:",
+            "beta-index 2h: install the reader (criteria: 1 open, 2 passed)",
+            "waits for the owner:",
+            "q-old 7d: question: Which way?",
+            "broken:",
+            "- 45m: pull request 9 of o/r did not land: failed",
+            "active holds: none",
+            "installed: the last delivery ended current at 2026-11-17T11:30:00Z, main 0123abc",
+            "left out: nothing. Everything: ap status --all; one: ap status <key>",
+        ]
+    );
+
+    // Fallback path (no `sql_front_door`): 5 holds and 20 holds (with subjectless holds) are all
+    // shown beside many intents, questions, and findings; without a hold, `active holds: none`.
+    for hold_count in [5usize, 20usize] {
+        let mut fb = F::empty();
+        fb.cwd = Some(root.clone());
+        fb.files.insert(
+            CONFIG.into(),
+            json!({"state": "/var/lib/agent-platform/deliver"}).to_string(),
+        );
+        fb.files.insert(
+            LAST.into(),
+            json!({"at": "2026-11-17T11:30:00Z", "end": "current", "tip": "0123abc", "target": "/usr/local/bin/ap", "code": null}).to_string(),
+        );
+        for i in 0..15 {
+            intent(
+                &mut fb,
+                &format!("intent-{i:02}"),
+                "confirmed",
+                json!({"notes": format!("NEXT: {long_text}")}),
+            );
+        }
+        for i in 0..9 {
+            fb.put(
+                "question",
+                &format!("owner-{i:02}"),
+                json!({"state": "open", "to": "user", "class": "decision", "asked_at": "2026-11-17T10:00:00Z", "text": long_text}),
+            );
+        }
+        for i in 0..20 {
+            finding(
+                &mut fb,
+                &format!("broken-{i:02}"),
+                "act",
+                "open",
+                "2026-11-17T10:00:00Z",
+                json!({"summary": long_text}),
+            );
+        }
+        for i in 0..hold_count {
+            let more = if i % 2 == 0 {
+                json!({"effect": format!("nosubj-{i:02} {}", "h".repeat(80))})
+            } else {
+                json!({"subject": oid("intent", "intent-00"), "effect": format!("eff-{i:02} {}", "h".repeat(80))})
+            };
+            hold(
+                &mut fb,
+                &format!("hold-{i:02}"),
+                "active",
+                "2026-11-17T10:00:00Z",
+                more,
+            );
+        }
+        let fb_lines = brief_of(&mut fb, &Call::Open(None));
+        assert!(bytes_of(&fb_lines) <= 2048, "{}", bytes_of(&fb_lines));
+        assert_eq!(
+            count_prefix(&fb_lines, "hold-"),
+            hold_count,
+            "{fb_lines:#?}"
+        );
+        assert!(
+            !fb_lines.last().unwrap().contains("hold:"),
+            "{}",
+            fb_lines.last().unwrap()
+        );
+        for i in 0..hold_count {
+            let line = fb_lines
+                .iter()
+                .find(|l| l.starts_with(&format!("hold-{i:02} ")))
+                .unwrap();
+            let want = if i % 2 == 0 {
+                format!("nosubj-{i:02}")
+            } else {
+                format!("eff-{i:02}")
+            };
+            assert!(line.contains(&want), "{line}");
+        }
+    }
+
+    let mut fb_none = F::empty();
+    fb_none.cwd = Some(root);
+    fb_none.files.insert(
+        CONFIG.into(),
+        json!({"state": "/var/lib/agent-platform/deliver"}).to_string(),
+    );
+    fb_none.files.insert(
+        LAST.into(),
+        json!({"at": "2026-11-17T11:30:00Z", "end": "current", "tip": "0123abc", "target": "/usr/local/bin/ap", "code": null}).to_string(),
+    );
+    let fb_lines = brief_of(&mut fb_none, &Call::Open(None));
+    assert_eq!(
+        fb_lines,
+        [
+            "next steps of the open intents: none",
+            "waits for the owner: none",
+            "broken: none",
+            "active holds: none",
+            "installed: the last delivery ended current at 2026-11-17T11:30:00Z, main 0123abc",
+            "left out: not read: merges and installs (no sql_front_door). Everything: ap status --all; one: ap status <key>",
+        ]
+    );
 }
 
 // spec: specs/ap/status.md#R65
