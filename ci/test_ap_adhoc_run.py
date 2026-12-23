@@ -113,8 +113,9 @@ print(json.dumps({"type": "result", "is_error": failed, "result": "claude answer
 
 FAKE_CLAUDE_PICK = """#!/usr/bin/env python3
 import json, os, sys
-if sys.argv[sys.argv.index("--task") + 1] != "review":
-    assert "--allow-non-review" in sys.argv
+assert "--allow-non-review" not in sys.argv, "obsolete --allow-non-review passed"
+task = sys.argv[sys.argv.index("--task") + 1]
+assert task in ("review", "lookup", "check", "design", "author"), f"unknown task: {task}"
 print(json.dumps({"status": "ok", "account": ".claude", "home": os.environ["FAKE_HOME"],
                   "model": "opus", "effort": "high"}))
 """
@@ -1861,6 +1862,75 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         side3 = json.loads((self.runs / "rr-success.run.json").read_text(encoding="utf-8"))
         self.assertNotIn("refused_paths", side3)
         self.assertNotIn("read refused:", r3.stderr)
+
+
+    def test_pick_claude_args_accepted_by_real_claude_pick(self) -> None:
+        import argparse
+        picker_path = ROOT / "content" / "skills" / "claude-print" / "scripts" / "claude-pick"
+        loader = importlib.machinery.SourceFileLoader("real_claude_pick", str(picker_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        picker = importlib.util.module_from_spec(spec)
+        loader.exec_module(picker)
+
+        for task in (*self.mod.CLAUDE_PICK_TASKS, "bounded"):
+            for label, opts, expect_model in (
+                ("bare", dict(effort=None, floor=None, account=None, model=None), None),
+                ("opts_sonnet", dict(effort="high", floor=0.1, account="acct1", model="sonnet"), "sonnet"),
+                ("opts_non_picker_model", dict(effort="high", floor=0.1, account="acct1", model="claude-opus-5-5-high"), None),
+            ):
+                with self.subTest(task=task, case=label):
+                    captured: list[str] = []
+
+                    def fake_run_picker(cmd: list[str], *, task: str | None = None):
+                        captured.extend(cmd)
+                        return 0, {"status": "ok"}
+
+                    ns = argparse.Namespace(**opts)
+                    with mock.patch.object(self.mod, "run_picker", side_effect=fake_run_picker):
+                        self.mod._pick_claude(ns, task)
+                    argv = captured[3:]
+                    self.assertNotIn("--allow-non-review", argv)
+                    try:
+                        parsed = picker.parse_args(argv)
+                    except SystemExit as exc:
+                        self.fail(f"claude-pick parse_args rejected {argv!r} (exit={exc.code})")
+                    if expect_model is not None:
+                        self.assertEqual(argv[argv.index("--model") + 1], expect_model)
+                        self.assertEqual(parsed[1], expect_model)
+                    else:
+                        self.assertNotIn("--model", argv)
+
+    def test_pick_agy_args_accepted_by_real_agy_pick(self) -> None:
+        import argparse
+        picker_path = ROOT / "content" / "skills" / "agy-print" / "scripts" / "agy-pick"
+        loader = importlib.machinery.SourceFileLoader("real_agy_pick", str(picker_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        picker = importlib.util.module_from_spec(spec)
+        loader.exec_module(picker)
+
+        for task in (*picker.TASK_ROUTES.keys(),):
+            for label, include_account, opts in (
+                ("bare", False, dict(family=None, effort=None, floor=None, account=None, model=None)),
+                ("opts", True, dict(family="neon", effort="high", floor=0.1, account="acct1", model="gemini-4-neon-high")),
+                ("opus_family", False, dict(family="opus", effort="high", floor=0.1, account="acct1", model=None)),
+            ):
+                with self.subTest(task=task, case=label):
+                    captured: list[str] = []
+
+                    def fake_run_picker(cmd: list[str], *, task: str | None = None):
+                        captured.extend(cmd)
+                        return 0, {"status": "ok"}
+
+                    ns = argparse.Namespace(**opts)
+                    with mock.patch.object(self.mod, "run_picker", side_effect=fake_run_picker):
+                        self.mod._pick_agy(ns, task, include_account=include_account)
+                    argv = captured[3:]
+                    try:
+                        picker.parse_args(argv)
+                    except SystemExit as exc:
+                        self.fail(f"agy-pick parse_args rejected {argv!r} (exit={exc.code})")
 
 
 if __name__ == "__main__":

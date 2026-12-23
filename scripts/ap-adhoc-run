@@ -1506,11 +1506,16 @@ def _pick_agy(args: argparse.Namespace, task: str, *, include_account: bool) -> 
 
 def _pick_claude(args: argparse.Namespace, task: str) -> tuple[int, dict]:
     claude_pick = os.environ.get("AP_ADHOC_CLAUDE_PICK", DEFAULT_CLAUDE_PICK)
-    # claude-pick knows five task classes and is review-only unless told otherwise.
-    pick_task = task if task in CLAUDE_PICK_TASKS else "check"
+    # claude-pick knows review, lookup, check, design, author; map arch to design and unknown to check.
+    if task == "arch":
+        pick_task = "design"
+    elif task in CLAUDE_PICK_TASKS:
+        pick_task = task
+    else:
+        pick_task = "check"
     cmd = ["python3", "-I", claude_pick, "--task", pick_task]
-    if pick_task != "review":
-        cmd.append("--allow-non-review")
+    if args.model in ("opus", "sonnet", "haiku"):
+        cmd += ["--model", args.model]
     if args.effort:
         cmd += ["--effort", args.effort]
     if args.floor is not None:
