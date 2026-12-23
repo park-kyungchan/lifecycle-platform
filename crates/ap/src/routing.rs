@@ -1,9 +1,8 @@
 //! The routing map (`specs/ap/routing.md`): the policy's optional member `routing` (the order of the tiers, the
 //! size bound, the lowest implementer and verifier tier for each kind of work and size, and the bar on a tier's
 //! stop-and-repair rate), its reader, the live bars (the open or planned findings of the detector `ap-routing`)
-//! and the three tests a unit's tiers meet where `ap unit add`, `amend` and `ready` apply and where the dispatch
-//! pass would start a stage: `tier_not_in_order`, `tier_below_map`, `tier_over_bar` and
-//! `verifier_same_family`.
+//! and the three tests a unit's tiers meet under the policy's routing rules: `tier_not_in_order`,
+//! `tier_below_map`, `tier_over_bar` and `verifier_same_family`.
 use crate::host::{Failure, System, fail};
 use crate::store::{self, work::values};
 use serde_json::{Value, json};
@@ -211,7 +210,7 @@ fn efforts(v: &Value) -> Result<Vec<String>, Failure> {
     Ok(out)
 }
 
-/// The member `routing` of the host's policy file for `ap unit add`, `amend` and `ready` (R3): None when the file
+/// The member `routing` of the host's policy file (R3): None when the file
 /// is absent or has no member; `policy_invalid` (field `policy`) when it cannot be read, is not one JSON object or
 /// the member is of another form.
 pub fn of_host(s: &impl System) -> Result<Option<Routing>, Failure> {
@@ -510,7 +509,7 @@ pub fn check_qualified(policy: &Value, u: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The check of `ap unit add` and `amend` (R3): with the host's member `routing`, the effort test over
+/// The routing check of a unit (R3): with the host's member `routing`, the effort test over
 /// every unit with an implementer tier, then one search of the findings and the three tests over the unit `u` as the
 /// op leaves it; nothing without the member, and no search for a unit without a kind and both tiers.
 pub fn check_unit(s: &mut impl System, store: Option<&str>, u: &Value) -> Result<(), Failure> {
@@ -529,7 +528,7 @@ pub fn check_unit(s: &mut impl System, store: Option<&str>, u: &Value) -> Result
     map_tests(&r, &live, u)
 }
 
-/// The check of `ap unit ready` and `program_first` (R7, R16): runs the `routing` checks when present,
+/// The readiness routing check (R7, R16): runs the `routing` checks when present,
 /// then checks `ontology.qualified` for units of kind `schema` even when `routing` is absent.
 pub fn check_ready(s: &mut impl System, store: Option<&str>, u: &Value) -> Result<(), Failure> {
     let Some(policy) = crate::policy::policy(s)? else {

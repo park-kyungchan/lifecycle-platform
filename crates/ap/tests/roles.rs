@@ -647,11 +647,10 @@ fn every_apply_of_ap_claims_its_role() {
         "{draft:?}"
     );
     // The bodies of the other verbs are asserted where their fakes record them: `ap watch` (`watch.rs`),
-    // `ap review` (`review.rs`), `ap measure` (`measure.rs`), `ap unit` (`unit_object.rs`, `unit_review.rs`,
-    // `unit_run.rs`), `ap run` (`run.rs`), and `ap deliver` (`deliver.rs`). Every other verb of the table, by
-    // the role its source names where it builds the request: the verbs of the Lead, of the drivers (`dispatch`),
-    // of delivery, the watch and the pass of the measures.
-    let table: [(&str, &[&str]); 10] = [
+    // `ap review` (`review.rs`), `ap measure` (`measure.rs`), `ap run` (`run.rs`), and `ap deliver`
+    // (`deliver.rs`). Every other verb of the table, by the role its source names where it builds the
+    // request: the verbs of the Lead, of delivery, the watch and the pass of the measures.
+    let table: [(&str, &[&str]); 8] = [
         ("request.rs", &["lead", "lead", "lead"]),
         ("intent.rs", &["lead"]),
         ("review.rs", &["lead", "lead"]),
@@ -659,28 +658,13 @@ fn every_apply_of_ap_claims_its_role() {
         ("watch/quota_feed.rs", &["watch"]),
         ("deliver.rs", &["deliver"]),
         ("measure/sessions.rs", &["measure"]),
-        ("unit/object.rs", &["lead"]),
-        (
-            "unit/drive.rs",
-            &["dispatch", "dispatch", "dispatch", "lead"],
-        ),
         ("merge.rs", &["lead", "train"]),
     ];
     for (file, want) in table {
         assert_eq!(claims(file), want, "{file}");
     }
-    // R3 names the words of `ap unit` that claim `lead`, the deferral and the use among them (`specs/ap/unit.md`
-    // R50); their applies are asserted in `unit_object.rs`.
     let roles = fs::read_to_string(repo("specs/ap/roles.md")).unwrap();
-    assert!(
-        roles.contains(
-            "`ap unit add|amend|ready|drop|done|defer|undefer|used|review|approve|reject`"
-        )
-    );
-    let drive = fs::read_to_string(repo("crates/ap/src/unit/drive.rs")).unwrap();
-    assert!(
-        drive.contains("crate::merge::request(s, self.store(), &req, \"dispatch\", Some(rid))")
-    );
+    assert!(roles.contains("`lead` for `ap request`, `ap intent` and `ap review`"));
     let store = fs::read_to_string(repo("crates/ap/src/store.rs")).unwrap();
     for (action, claim) in [("start_run", "dispatch"), ("close_run", "dispatch")] {
         assert!(

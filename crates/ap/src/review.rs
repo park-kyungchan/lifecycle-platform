@@ -131,7 +131,7 @@ pub(crate) fn objects(
 }
 /// The closed reviews of kind `packet` of `head` that accepted, in `repository` (and of `task` when
 /// given): the search names `kind`, `head`, `status` and the task, properties every review has;
-/// `verdict` and `repository` are compared on the objects of the answer. `ap unit` and
+/// `verdict` and `repository` are compared on the objects of the answer. `ap review` and
 /// `ap deliver` read an accepting review only here.
 pub(crate) fn accepting(
     s: &mut impl System,
@@ -150,7 +150,7 @@ pub(crate) fn accepting(
     let accepts = |o: &Value| {
         field(o, "verdict") == "accept"
             && (field(o, "repository").as_str())
-                .is_some_and(|r| crate::unit::object::same_repository(r, repository))
+                .is_some_and(|r| crate::policy::same_repository(r, repository))
             && complete_id(&o["id"])
     };
     Ok(found.into_iter().filter(accepts).collect())
@@ -272,7 +272,7 @@ pub(crate) fn pr(s: &mut impl System, repository: &str, number: &Value) -> Resul
     )?;
     // A call that failed says why in its reply, redacted as every `gh` reply that reaches a detail.
     if !reply.success {
-        let said = crate::unit::redact(&reply.bytes);
+        let said = crate::host::redact(&reply.bytes);
         return Err(fail("review_head_differs", "pull_request", json!(said)));
     }
     parse(reply, "review_head_differs")
@@ -304,17 +304,17 @@ fn pr_packet_reviews(
         .filter(|o| {
             field(o, "repository")
                 .as_str()
-                .is_some_and(|repo| crate::unit::object::same_repository(repo, repository))
+                .is_some_and(|repo| crate::policy::same_repository(repo, repository))
                 && field(o, "pull_request").as_u64() == Some(number)
                 && complete_id(&o["id"])
         })
         .collect())
 }
 /// The most closed reviews with the verdict `repair` a subject takes before a new one needs the user's word
-/// (`specs/ap/review.md` R7, `specs/ap/unit-review.md` R34).
+/// (`specs/ap/review.md` R7).
 pub(crate) const REPAIR_CAP: usize = 3;
 /// A passing delegated decision that cleared the repair cap (`specs/ap/review.md` R7,
-/// `specs/ap/unit-review.md` R34): the gate queues a confirmation question to the user before
+/// (`specs/ap/review.md` R7): the gate queues a confirmation question to the user before
 /// applying `start_unit_review`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DelegatedCap {
@@ -375,7 +375,7 @@ fn routed_to_intent(q: &Value, intent: &str) -> bool {
     (q["route"] == "intent" && ref_key(&q["intent"], "intent") == Some(intent))
         || (q["route"] == "subject" && ref_key(&q["subject"], "intent") == Some(intent))
 }
-/// Check `again` against the repair cap of R7 (and of a plan look, `specs/ap/unit-review.md` R34):
+/// Check `again` against the repair cap of R7:
 /// tries a `request` key first (unchanged owner-word path); otherwise tries a `decision` key
 /// (delegated path requiring `kind == "approval_with_reason"`, matching `basis` first line
 /// `review-cap <subject>`, matching `intent` directly or via `wave.intent`, `at > after`, and
@@ -631,7 +631,7 @@ fn repair_cap(
         }
     }
 }
-/// The host's policy file as one JSON object, or null when it is absent or unreadable (as `ap unit run` reads it).
+/// The host's policy file as one JSON object, or null when it is absent or unreadable.
 fn policy_of(s: &impl System) -> Value {
     let file = s
         .policy_file()
@@ -773,7 +773,7 @@ fn resolve_unit_by_branch(
                 return false;
             }
             match field(o, "repository").as_str() {
-                Some(repo) => crate::unit::object::same_repository(repo, repository),
+                Some(repo) => crate::policy::same_repository(repo, repository),
                 None => true,
             }
         })
@@ -1070,7 +1070,7 @@ pub const DIFF_OPTIONS: [&str; 5] = [
     "-z",
 ];
 /// The words before the command word of every Git call of the driver: no hook and no fsmonitor
-/// program of the repository runs (`specs/ap/unit-run.md` R39).
+/// program of the repository runs.
 pub const GIT_SAFE: [&str; 4] = [
     "-c",
     "core.hooksPath=/dev/null",
@@ -1090,9 +1090,9 @@ pub(crate) fn git(
     String::from_utf8(reply.stdout).map_err(|_| error("process_failed", "git"))
 }
 /// The fixed script of the App's RS256 signature: the signing input and the key's path are its
-/// arguments, never part of its text (`specs/ap/unit-run.md` R42).
+/// arguments, never part of its text (`specs/ap/merge.md` R9).
 pub(crate) const SIGN: &str = r#"printf %s "$1" | openssl dgst -sha256 -sign "$2" -binary"#;
-/// Fixed shell script for App JWT GET calls (`specs/ap/unit-run.md` R42): writes Authorization
+/// Fixed shell script for App JWT GET calls (`specs/ap/merge.md` R9): writes Authorization
 /// and Accept headers from `AP_APP_JWT` to fd 3 and invokes `curl` with `-K /dev/fd/3` so zero
 /// JWT bytes appear in process `argv`.
 pub(crate) const APP_CURL_GET: &str = "\
@@ -1101,7 +1101,7 @@ header = \"Authorization: Bearer $AP_APP_JWT\"
 header = \"Accept: application/vnd.github+json\"
 EOF
 exec curl -sS --fail-with-body -K /dev/fd/3 \"$1\"";
-/// Fixed shell script for App JWT POST calls (`specs/ap/unit-run.md` R42): writes headers from
+/// Fixed shell script for App JWT POST calls (`specs/ap/merge.md` R9): writes headers from
 /// `AP_APP_JWT` to fd 3 and invokes `curl` with `-K /dev/fd/3` while reading the JSON request body
 /// from stdin fd 0 (`--data-binary @-`), with zero JWT bytes in process `argv`.
 pub(crate) const APP_CURL_POST: &str = "\
@@ -1139,15 +1139,15 @@ fn lead_app(s: &impl System, repository: &str) -> Result<Option<(u64, String)>, 
     };
     let g = &v["units"]["github"];
     let tokens = g["stage_tokens"].as_object();
-    let named = tokens.is_some_and(|m| crate::unit::object::member_of(m, repository).is_some());
+    let named = tokens.is_some_and(|m| crate::policy::member_of(m, repository).is_some());
     match g.get("lead_app").filter(|_| named) {
         None => Ok(None),
-        Some(app) => crate::unit::drive::lead_app(app).map(Some),
+        Some(app) => crate::policy::lead_app(app).map(Some),
     }
 }
 /// A step of the App that failed: `process_failed` with the reply through R22's one redaction.
 fn app_failed(field: &str, reply: &[u8]) -> Failure {
-    fail("process_failed", field, json!(crate::unit::redact(reply)))
+    fail("process_failed", field, json!(crate::host::redact(reply)))
 }
 /// One App JWT API call within 30 seconds via fd-3 curl (`AP_APP_JWT` in env, zero JWT bytes in
 /// `argv`): returns `member` of its JSON answer, or `Err` with the redacted reply of a failed
@@ -1223,7 +1223,7 @@ fn installation_token(
 /// The status `lead-review` on a head: `units.github.lead_app` takes priority over `stage_tokens`
 /// when `lead_app` is configured and `stage_tokens` names `repository` (minting a fresh
 /// installation token via fd-3 curl and passing it via `GH_TOKEN` in `call_env`, zero token bytes
-/// in `argv`); otherwise falls back through `gate::call_gh` (`specs/ap/unit-run.md` R42).
+/// in `argv`); otherwise falls back through `gate::call_gh` (`specs/ap/merge.md` R9).
 pub(crate) fn post(
     s: &mut impl System,
     f: &Value,
@@ -1257,12 +1257,10 @@ pub(crate) fn post(
         false => Err(fail(
             "process_failed",
             "gh",
-            json!(crate::unit::redact(&reply.bytes)),
+            json!(crate::host::redact(&reply.bytes)),
         )),
     }
 }
-/// The two forms of a write-set pattern, as the refusals of `specs/ap/unit.md` R11, R38 and R39 name them.
-pub(crate) const WRITE_SET_FORMS: [&str; 2] = ["<path>", "<dir>/**"];
 /// How the matcher reads a write-set pattern: the one path equal to the text, or the descendants of the
 /// literal text before a final `/**`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1270,7 +1268,7 @@ pub(crate) enum Reading<'a> {
     Exact(&'a str),
     Below(&'a str),
 }
-/// A write-set pattern: whether its text is of the grammar of `specs/ap/unit.md` R11 and how the matcher
+/// A write-set pattern: whether its text is of the grammar (`specs/ap/review.md` R13) and how the matcher
 /// reads it, which is the same reading for every text, of the grammar or not.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WritePattern<'a> {
@@ -1283,7 +1281,7 @@ fn exact_path(t: &str) -> bool {
         && t.split('/')
             .all(|c| !c.is_empty() && c != "." && c != ".." && !c.contains(['*', '?', '[']))
 }
-/// The one reading of a write-set pattern's text (`specs/ap/unit.md` R11, `specs/ap/unit-run.md` R16).
+/// The one reading of a write-set pattern's text (`specs/ap/review.md` R13).
 pub(crate) fn write_set_pattern(text: &str) -> WritePattern<'_> {
     let reading = match text.strip_suffix("/**") {
         Some(dir) => Reading::Below(dir),

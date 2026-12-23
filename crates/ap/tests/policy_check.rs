@@ -627,7 +627,6 @@ fn r13_the_command_prints_the_answer_and_writes_nothing() {
 }
 
 // spec: specs/ap/policy.md#R20
-// spec: specs/ap/unit-run.md#R3
 #[test]
 fn r20_approval_member_of_units_is_read_by_its_form() {
     let good = json!({"contract": "verifier", "guarded": ["ci/**", "check", "crates/ap/src/unit/drive.rs"], "sample": 2});
@@ -893,7 +892,7 @@ fn routing_member_is_validated_by_the_reader_routing_after_check() {
 }
 
 // spec: specs/ap/policy.md#R12
-// spec: specs/ap/unit.md#R55
+// spec: specs/ap/policy.md#R30
 #[test]
 fn r12_the_repository_policy_names_the_regrouped_repositories() {
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
@@ -1180,13 +1179,13 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             && models.contains(&json!("gemini-4-carbon-high")),
         "reviews.models lacks expected models: {models:?}"
     );
-    let r = ap::unit::routing::routing(&p).unwrap().unwrap();
+    let r = ap::routing::routing(&p).unwrap().unwrap();
     // A large unit with an agy/gemini-helium-high implementer and a claude/opus verifier, both at effort high, is accepted.
     let large = json!({"kind": "rust", "estimate_lines": 900, "write_set": ["src/list/**"],
         "implementer": {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"},
         "verifier": {"runtime": "claude", "model": "opus", "effort": "high"}});
     let live = std::collections::BTreeSet::new();
-    assert!(ap::unit::routing::judge(&r, &live, &large).is_ok());
+    assert!(ap::routing::judge(&r, &live, &large).is_ok());
     // Multi-provider quota_routing tiers (large, medium, review_large, review_medium), all efforts <= high.
     assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(2));
     assert_eq!(
@@ -1261,8 +1260,6 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
 }
 
 // spec: specs/ap/policy.md#R12
-// spec: specs/ap/unit-run.md#R3
-// spec: specs/ap/unit-review.md#R4
 #[test]
 fn r12_the_repository_policy_sets_every_stage_compaction() {
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
@@ -2670,4 +2667,258 @@ fn r17_every_author_the_map_admits_has_a_verifier_of_another_family() {
     // Without `cross_family` the test does not apply.
     alone["routing"]["cross_family"] = json!(false);
     assert_eq!(check(&Fake::json(&alone), None).unwrap()["status"], "ok");
+}
+
+// spec: specs/ap/policy.md#R12
+// spec: specs/ap/policy.md#R14
+#[test]
+fn units_member_parser_forms() {
+    let app = json!({"id": 1, "key": "/invented/app.pem"});
+    let many: serde_json::Map<String, Value> = (0..33)
+        .map(|i| (format!("invented/r{i}"), json!("/invented/t")))
+        .collect();
+    let lead = "units.github.lead_app";
+    let st = "units.github.stage_tokens";
+    for (units, prefix) in [
+        (json!([]), "units "),
+        (json!({"unknown": 1}), "units.unknown"),
+        (json!({"directory": "relative"}), "units.directory"),
+        (json!({"directory": "/a b"}), "units.directory"),
+        (
+            json!({"timeouts": {"implementer": 0}}),
+            "units.timeouts.implementer",
+        ),
+        (
+            json!({"timeouts": {"implementer": 86_401}}),
+            "units.timeouts.implementer",
+        ),
+        (json!({"timeouts": {"lead": 5}}), "units.timeouts.lead"),
+        (json!({"compact_window": 99_999}), "units.compact_window"),
+        (json!({"compact_window": 1_000_001}), "units.compact_window"),
+        (json!({"compact_percent": 0}), "units.compact_percent"),
+        (json!({"compact_percent": 101}), "units.compact_percent"),
+        (json!({"compact_percent": "90"}), "units.compact_percent"),
+        (json!({"github": []}), "units.github"),
+        (json!({"github": {"other": 1}}), "units.github.other"),
+        (
+            json!({"github": {"lead_app": {"id": 0, "key": "/k"}}}),
+            lead,
+        ),
+        (
+            json!({"github": {"lead_app": {"id": 4_294_967_296_u64, "key": "/k"}}}),
+            lead,
+        ),
+        (
+            json!({"github": {"lead_app": {"id": -1, "key": "/k"}}}),
+            lead,
+        ),
+        (
+            json!({"github": {"lead_app": {"id": 1.5, "key": "/k"}}}),
+            lead,
+        ),
+        (
+            json!({"github": {"lead_app": {"id": "1", "key": "/k"}}}),
+            lead,
+        ),
+        (json!({"github": {"lead_app": {"id": 1}}}), lead),
+        (json!({"github": {"lead_app": {"key": "/k"}}}), lead),
+        (
+            json!({"github": {"lead_app": {"id": 1, "key": "relative"}}}),
+            lead,
+        ),
+        (
+            json!({"github": {"lead_app": {"id": 1, "key": "/a b"}}}),
+            lead,
+        ),
+        (
+            json!({"github": {"lead_app": {"id": 1, "key": "/k", "other": 1}}}),
+            lead,
+        ),
+        (json!({"github": {"lead_app": [1, "/k"]}}), lead),
+        (json!({"github": {"lead_app": app, "stage_tokens": {}}}), st),
+        (
+            json!({"github": {"lead_app": app, "stage_tokens": many}}),
+            st,
+        ),
+        (json!({"github": {"lead_app": app, "stage_tokens": []}}), st),
+        (
+            json!({"github": {"lead_app": app, "stage_tokens": {"widgets": "/t"}}}),
+            st,
+        ),
+        (
+            json!({"github": {"lead_app": app, "stage_tokens": {"invented/..": "/t"}}}),
+            st,
+        ),
+        (
+            json!({"github": {"lead_app": app, "stage_tokens": {"in vented/w": "/t"}}}),
+            st,
+        ),
+        (
+            json!({"github": {"lead_app": app, "stage_tokens": {"invented/widgets": "t"}}}),
+            st,
+        ),
+        (
+            json!({"github": {"lead_app": app, "stage_tokens": {"invented/widgets": 1}}}),
+            st,
+        ),
+    ] {
+        let (reader, code, field, detail) = refused("units", units.clone());
+        assert_eq!(
+            (reader, code.as_str(), field.as_str()),
+            (Some("units"), "policy_invalid", "policy"),
+            "{units}"
+        );
+        assert!(
+            detail.as_str().is_some_and(|d| d.starts_with(prefix)),
+            "{units}: {detail}"
+        );
+    }
+    // Boundary valid values pass without opening any file.
+    let mut tokens: serde_json::Map<String, Value> = (0..31)
+        .map(|i| (format!("invented/r{i}"), json!("/invented/absent/t")))
+        .collect();
+    tokens.insert("in-vented/w.x_y".into(), json!("/invented/absent/u"));
+    let mut p = host();
+    p["units"] = json!({
+        "directory": "/var/lib/agent-platform/units",
+        "timeouts": {"implementer": 1, "verifier": 86_400, "fixer": 7_200},
+        "compact_window": 100_000,
+        "compact_percent": 100,
+        "github": {
+            "lead_app": {"id": 4_294_967_295_u64, "key": "/invented/absent/app.pem"},
+            "stage_tokens": tokens,
+        }
+    });
+    assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+}
+
+// spec: specs/ap/policy.md#R12
+// spec: specs/ap/policy.md#R14
+#[test]
+fn reviews_member_parser_forms() {
+    for (reviews, prefix) in [
+        (json!([]), "reviews "),
+        (json!({"colour": "blue"}), "reviews.colour"),
+        (json!({"runtime": ""}), "reviews.runtime"),
+        (json!({"model": 1}), "reviews.model"),
+        (json!({"effort": ""}), "reviews.effort"),
+        (json!({"permission_mode": ""}), "reviews.permission_mode"),
+        (json!({"task": ""}), "reviews.task"),
+        (json!({"account": "relative"}), "reviews.account"),
+        (json!({"account": "/a\0b"}), "reviews.account"),
+        (json!({"compact_window": "large"}), "reviews.compact_window"),
+        (json!({"compact_window": 99_999}), "reviews.compact_window"),
+        (
+            json!({"compact_window": 1_000_001}),
+            "reviews.compact_window",
+        ),
+        (json!({"compact_percent": 0}), "reviews.compact_percent"),
+        (json!({"compact_percent": 101}), "reviews.compact_percent"),
+        (json!({"models": []}), "reviews.models"),
+        (json!({"models": [""]}), "reviews.models"),
+        (json!({"next_accounts": []}), "reviews.next_accounts"),
+        (
+            json!({"next_accounts": ["relative"]}),
+            "reviews.next_accounts",
+        ),
+        (json!({"next_accounts": "/a"}), "reviews.next_accounts"),
+        (
+            json!({"next_accounts": ["/a", "/b", "/c", "/d", "/e"]}),
+            "reviews.next_accounts",
+        ),
+        (json!({"directory": "relative"}), "reviews.directory"),
+        (json!({"directory": "/a b"}), "reviews.directory"),
+    ] {
+        let (reader, code, field, detail) = refused("reviews", reviews.clone());
+        assert_eq!(
+            (reader, code.as_str(), field.as_str()),
+            (Some("reviews"), "policy_invalid", "policy"),
+            "{reviews}"
+        );
+        assert!(
+            detail.as_str().is_some_and(|d| d.starts_with(prefix)),
+            "{reviews}: {detail}"
+        );
+    }
+    let mut p = host();
+    p["reviews"] = json!({
+        "runtime": "claude",
+        "model": "opus",
+        "effort": "high",
+        "permission_mode": "auto",
+        "task": "t-1",
+        "account": "/invented/a1",
+        "next_accounts": ["/invented/a2", "/invented/a3", "/invented/a4", "/invented/a5"],
+        "compact_window": 1_000_000,
+        "compact_percent": 1,
+        "models": ["opus", "sonnet"],
+        "directory": "/var/lib/agent-platform/reviews",
+    });
+    assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+}
+
+// spec: specs/ap/policy.md#R30
+#[test]
+fn r30_an_old_name_reads_as_its_new_one() {
+    use ap::policy::{clone_of, current_name, member_of, same_repository};
+    const OLD: &str = "park-kyungchan/agent-platform";
+    const NEW: &str = "park-kyungchan/lifecycle-platform";
+    assert_eq!(current_name(OLD), NEW);
+    assert_eq!(
+        current_name("park-kyungchan/education-platform"),
+        "park-kyungchan/academy-platform"
+    );
+    assert_eq!(current_name(NEW), NEW);
+    assert_eq!(current_name("invented/widgets"), "invented/widgets");
+    assert!(same_repository(OLD, NEW) && same_repository(NEW, OLD) && same_repository(OLD, OLD));
+    assert!(!same_repository(OLD, "park-kyungchan/academy-platform"));
+    assert!(!same_repository("invented/widgets", "invented/gadgets"));
+    for (repositories, asked, want) in [
+        (
+            json!({NEW: {"clone": "/invented/new"}}),
+            OLD,
+            Some("/invented/new"),
+        ),
+        (
+            json!({NEW: {"clone": "/invented/new"}}),
+            NEW,
+            Some("/invented/new"),
+        ),
+        (
+            json!({OLD: {"clone": "/invented/old"}}),
+            NEW,
+            Some("/invented/old"),
+        ),
+        (
+            json!({OLD: {"clone": "/invented/old"}, NEW: {"clone": "/invented/new"}}),
+            OLD,
+            Some("/invented/old"),
+        ),
+        (
+            json!({NEW: {"clone": "/invented/new"}}),
+            "park-kyungchan/education-platform",
+            None,
+        ),
+    ] {
+        let f = Fake::json(&json!({"repositories": repositories}));
+        let got = clone_of(&f, asked);
+        match want {
+            Some(w) => assert_eq!(got.ok().as_deref(), Some(w), "{asked} {repositories}"),
+            None => assert_eq!(got.unwrap_err().code, "repository_not_mapped", "{asked}"),
+        }
+    }
+    let f = Fake::json(&json!({"repositories": {NEW: {"clone": "relative"}}}));
+    let e = clone_of(&f, OLD).unwrap_err();
+    assert_eq!(e.code, "policy_invalid");
+    assert_eq!(
+        e.detail,
+        json!(format!("repositories.{NEW}.clone is not an absolute path"))
+    );
+    let tokens = json!({NEW: "/invented/token"});
+    let tokens = tokens.as_object().unwrap();
+    assert_eq!(
+        member_of(tokens, OLD),
+        Some((NEW, &json!("/invented/token")))
+    );
+    assert_eq!(member_of(tokens, "invented/widgets"), None);
 }

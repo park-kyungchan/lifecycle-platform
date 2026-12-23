@@ -814,9 +814,158 @@ fn unit_installed_in(dirs: &[&Path], name: &str) -> bool {
     present(name) || template.as_deref().is_some_and(present)
 }
 
+/// The most bytes of a `gh` reply that a detail keeps: its end, where `gh` says why.
+const REPLY: usize = 200;
+/// What replaces a credential in a reply.
+const REDACTED: &str = "<redacted>";
+/// All redaction matchers shared by `redact_full` and `redact`.
+/// Ordered outer/longer formats first so a shorter `gh_token` substring inside a JWT or
+/// `github_pat_` can never split the outer token and leak trailing bytes.
+const MATCHERS: [Matcher; 6] = [
+    url_password,
+    token_variable,
+    jwt,
+    github_pat,
+    gh_token,
+    token_value,
+];
+/// Redacts every token (`gh[opsur]_`, `github_pat_`), RS256 JWT, URL password, `…TOKEN=` value
+/// and value after `token` or `Bearer` with `<redacted>`, without 200-byte truncation.
+pub(crate) fn redact_full(bytes: &[u8]) -> String {
+    let mut t = String::from_utf8_lossy(bytes).into_owned();
+    for find in MATCHERS {
+        t = replaced(&t, find);
+    }
+    t
+}
+/// The text of a failed `gh` call as a detail may hold it: every token, JWT, password of a URL,
+/// `…TOKEN=` value and value after `token` or `Bearer` replaced by `<redacted>`, then its last
+/// 200 bytes cut at a character boundary. The one redaction of every `gh` reply that reaches a
+/// detail.
+pub(crate) fn redact(bytes: &[u8]) -> String {
+    let t = redact_full(bytes);
+    let mut from = t.len().saturating_sub(REPLY);
+    while !t.is_char_boundary(from) {
+        from += 1;
+    }
+    t[from..].to_owned()
+}
+/// A matcher of the redaction: at byte `i`, the start and the end of the part a match replaces.
+type Matcher = fn(&[u8], usize) -> Option<(usize, usize)>;
+/// One pass of `find` over `t`: at each character, `find(bytes, i)` gives the start and the end of
+/// the part a match starting at `i` replaces, the text before that start kept.
+fn replaced(t: &str, find: Matcher) -> String {
+    let b = t.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(t.len()), 0);
+    while i < b.len() {
+        if let Some((from, to)) = find(b, i) {
+            out.push_str(&t[i..from]);
+            out.push_str(REDACTED);
+            i = to;
+            continue;
+        }
+        let next = (i + 1..=b.len())
+            .find(|j| t.is_char_boundary(*j))
+            .unwrap_or(b.len());
+        out.push_str(&t[i..next]);
+        i = next;
+    }
+    out
+}
+/// `[[:space:]]` of a POSIX class: no part of a character of more than one byte.
+fn space(c: u8) -> bool {
+    b" \t\n\x0b\x0c\r".contains(&c)
+}
+/// The end of the run from `i` of bytes that `keep` takes.
+fn run_of(b: &[u8], i: usize, keep: impl Fn(u8) -> bool) -> usize {
+    (i..b.len()).find(|j| !keep(b[*j])).unwrap_or(b.len())
+}
+/// The end of a run of at least one byte that `keep` takes, from `i`.
+fn some(b: &[u8], i: usize, keep: impl Fn(u8) -> bool) -> Option<usize> {
+    Some(run_of(b, i, keep)).filter(|end| *end > i)
+}
+/// True when `i` starts at a left token boundary (start of input, or preceded by a byte other
+/// than an ASCII letter, digit, `_`, or `-`).
+fn token_boundary(b: &[u8], i: usize) -> bool {
+    i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'-')
+}
+/// `gh[opsur]_[A-Za-z0-9]+` at a left token boundary.
+fn gh_token(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    if !token_boundary(b, i) {
+        return None;
+    }
+    let r = b.get(i..)?;
+    let head = r.starts_with(b"gh") && r.get(2).is_some_and(|c| b"opsur".contains(c));
+    let end = some(b, i + 4, |c| c.is_ascii_alphanumeric())
+        .filter(|_| head && r.get(3) == Some(&b'_'))?;
+    Some((i, end))
+}
+/// `github_pat_[A-Za-z0-9_]+` at a left token boundary.
+fn github_pat(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    if !token_boundary(b, i) {
+        return None;
+    }
+    const P: &[u8] = b"github_pat_";
+    let at = b.get(i..)?.starts_with(P).then_some(i + P.len())?;
+    let end = some(b, at, |c| c.is_ascii_alphanumeric() || c == b'_')?;
+    Some((i, end))
+}
+/// `eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+` at a left token boundary: compact JWS/JWT
+/// (e.g. RS256).
+fn jwt(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    if !token_boundary(b, i) {
+        return None;
+    }
+    const P: &[u8] = b"eyJ";
+    let b64 = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    let at = b.get(i..)?.starts_with(P).then_some(i + P.len())?;
+    let dot1 = some(b, at, b64)?;
+    if b.get(dot1) != Some(&b'.') {
+        return None;
+    }
+    let dot2 = some(b, dot1 + 1, b64)?;
+    if b.get(dot2) != Some(&b'.') {
+        return None;
+    }
+    let end = some(b, dot2 + 1, b64)?;
+    Some((i, end))
+}
+/// `https?://[^:/@[:space:]]+:[^@[:space:]]+@`: a URL that carries a user and a password.
+fn url_password(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    let r = b.get(i..)?;
+    let at = match () {
+        _ if r.starts_with(b"https://") => i + 8,
+        _ if r.starts_with(b"http://") => i + 7,
+        _ => return None,
+    };
+    let user = some(b, at, |c| !space(c) && !b":/@".contains(&c))?;
+    let pass = some(b, user + 1, |c| !space(c) && c != b'@').filter(|_| b[user] == b':')?;
+    (b.get(pass) == Some(&b'@')).then_some((i, pass + 1))
+}
+/// `[A-Z_]*TOKEN=[^[:space:]]+`: `GH_TOKEN=…`, `GITHUB_TOKEN=…`.
+fn token_variable(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    let name = run_of(b, i, |c| c.is_ascii_uppercase() || c == b'_');
+    if name < i + 5 || &b[name - 5..name] != b"TOKEN" || b.get(name) != Some(&b'=') {
+        return None;
+    }
+    let end = some(b, name + 1, |c| !space(c))?;
+    Some((i, end))
+}
+/// The run of non-space characters after `token` or `Bearer` (any case) and a run of spaces, `:`,
+/// `=` or `"`: `Authorization: Bearer …`, `"token": "…"`; the word and the run before it stay.
+fn token_value(b: &[u8], i: usize) -> Option<(usize, usize)> {
+    let r = b.get(i..)?;
+    let word = ["token", "bearer"]
+        .iter()
+        .find(|w| r.len() >= w.len() && r[..w.len()].eq_ignore_ascii_case(w.as_bytes()))?;
+    let value = some(b, i + word.len(), |c| b" :=\"".contains(&c))?;
+    let end = some(b, value, |c| !space(c))?;
+    Some((value, end))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{policy_path, unit_installed_in};
+    use super::{policy_path, redact, redact_full, unit_installed_in};
     use std::path::PathBuf;
     // spec: specs/ap/policy.md#R1
     #[test]
@@ -845,5 +994,106 @@ mod tests {
         assert!(!unit_installed_in(&dirs, "masked.service"));
         assert!(!unit_installed_in(&dirs, "../etc/passwd"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every pattern of the redaction, each replaced whole (or, after `token` and `Bearer`, its
+    /// value), and the cut to the last 200 bytes at a character boundary.
+    #[test]
+    fn a_gh_reply_is_redacted_then_cut() {
+        for (said, want) in [
+            ("bad ghp_Ab12 end", "bad <redacted> end"),
+            (
+                "x gho_a ghs_b ghu_c ghr_d",
+                "x <redacted> <redacted> <redacted> <redacted>",
+            ),
+            ("ghx_a gh_b", "ghx_a gh_b"),
+            ("p=github_pat_11AB_cd!", "p=<redacted>!"),
+            ("at https://me:pw@github.com/x", "at <redacted>github.com/x"),
+            ("http://me:p:w@h", "<redacted>h"),
+            (
+                "https://github.com/x and a@b",
+                "https://github.com/x and a@b",
+            ),
+            ("GH_TOKEN=abc next", "<redacted> next"),
+            ("aGITHUB_TOKEN=abc", "a<redacted>"),
+            ("TOKEN= x", "TOKEN= <redacted>"),
+            (
+                "Authorization: Bearer abc.def x",
+                "Authorization: Bearer <redacted> x",
+            ),
+            ("{\"token\": \"abc\"}", "{\"token\": \"<redacted>"),
+            ("Token=abc", "Token=<redacted>"),
+            ("tokens are fine", "tokens are fine"),
+            ("no secret here", "no secret here"),
+        ] {
+            assert_eq!(redact(said.as_bytes()), want, "{said}");
+        }
+        let long = format!("{}{}", "é".repeat(150), "x");
+        let cut = redact(long.as_bytes());
+        assert!(
+            cut.len() <= 200 && cut.len() >= 199 && cut.ends_with("éx"),
+            "{cut}"
+        );
+        assert_eq!(redact(b"\xff ok"), "\u{fffd} ok");
+    }
+
+    #[test]
+    fn redact_full_keeps_full_length_and_scrubs_jwt_and_ghs() {
+        let ghs = format!("ghs_{}", "b".repeat(36));
+        let pat = format!("github_pat_{}", "a".repeat(30));
+        let tok = format!(
+            "eyJ{}.eyJ{}.{}",
+            "h".repeat(12),
+            "p".repeat(16),
+            "s".repeat(20)
+        );
+        let pad = "z".repeat(260);
+        let raw = format!("prefix {pad} {ghs} {pat} {tok} suffix");
+        let full = redact_full(raw.as_bytes());
+        assert!(full.len() > 200, "{full}");
+        assert_eq!(
+            full,
+            format!("prefix {pad} <redacted> <redacted> <redacted> suffix")
+        );
+        for secret in [&ghs, &pat, &tok] {
+            assert!(!full.contains(secret.as_str()));
+            assert!(!redact(raw.as_bytes()).contains(secret.as_str()));
+        }
+        // Two-part or empty-header eyJ is not a JWT.
+        assert_eq!(
+            redact_full(b"eyJabc.def eyJ.eyJb.c"),
+            "eyJabc.def eyJ.eyJb.c"
+        );
+    }
+
+    #[test]
+    fn redact_outer_tokens_containing_ghs_substring_without_trailing_leak() {
+        let jwt_with_ghs = format!(
+            "eyJ{}.eyJ{}.{}tail_secret",
+            "h".repeat(12),
+            "p".repeat(16),
+            "sig_ghs_12345_"
+        );
+        let pat_with_ghs = format!(
+            "github_pat_{}_ghs_12345_{}",
+            "a".repeat(12),
+            "tail_secret_pat"
+        );
+        let raw_jwt = format!("err: {jwt_with_ghs} done");
+        let raw_pat = format!("err: {pat_with_ghs} done");
+        let red_jwt = redact_full(raw_jwt.as_bytes());
+        let red_pat = redact_full(raw_pat.as_bytes());
+        assert_eq!(red_jwt, "err: <redacted> done");
+        assert_eq!(red_pat, "err: <redacted> done");
+        assert!(!red_jwt.contains("tail_secret"));
+        assert!(!red_pat.contains("tail_secret_pat"));
+        assert_eq!(redact(raw_jwt.as_bytes()), "err: <redacted> done");
+        assert_eq!(redact(raw_pat.as_bytes()), "err: <redacted> done");
+
+        // Left token boundary prevents mid-identifier splitting while allowing punctuation delimiters.
+        let inner = format!("prefix_ghs_{}", "9".repeat(12));
+        assert_eq!(redact_full(inner.as_bytes()), inner);
+        let delimited = format!("auth=ghs_{}", "9".repeat(12));
+        assert_eq!(redact_full(delimited.as_bytes()), "auth=<redacted>");
     }
 }

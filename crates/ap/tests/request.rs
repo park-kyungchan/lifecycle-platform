@@ -3986,9 +3986,9 @@ fn r32_mask_secrets_masks_google_codes_redirect_urls_and_scan_forms_only() {
         assert_eq!(mask_secrets(&got), got, "not idempotent: {got}");
         for line in got.lines() {
             assert_eq!(
-                ap::unit::scan::form(line.as_bytes()),
+                ap::scan::form(line.as_bytes()),
                 None,
-                "unit::scan hit after mask: {line}"
+                "scan hit after mask: {line}"
             );
             assert_eq!(
                 ap::watch::record_scan::form(line.as_bytes()),

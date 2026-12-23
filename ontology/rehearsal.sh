@@ -770,7 +770,7 @@ apply("ask_question", "w-ask-lead", {"question": q_lead, "wave": wave, "unit": o
 apply("ask_question", "w-ask-gone", {"question": q_gone, "wave": wave, "from": "rehearsal-lead", "to": "design_lead", "class": "clarification",
                                      "text": "Lift the hold?"})
 apply("ask_question", "w-ask-parked-ok", {"question": q_parked, "wave": wave, "from": "rehearsal-lead", "to": "user", "class": "parked_act",
-                                          "text": "Lift the hold?", "command": "ap unit run w-u1", "readback": "ap status", "undo": "ap unit defer w-u1"})
+                                          "text": "Lift the hold?", "command": "ap run < req.json", "readback": "ap status", "undo": "ap status"})
 lead_refused("ask_question", "w-ask-parked", {"question": oid("question", "w-q-parked"), "from": "rehearsal-lead", "to": "user",
                                               "class": "parked_act", "text": "Run it?"}, "parked_act_unnamed")
 lead_refused("ask_question", "w-ask-nowave", {"question": oid("question", "w-q-nowave"), "wave": oid("wave", "absent"),

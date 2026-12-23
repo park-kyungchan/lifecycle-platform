@@ -6,7 +6,6 @@
     clippy::expect_used,
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
-use ap::unit::drive::scoped_run_line;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -553,7 +552,7 @@ fn map_every_ap_source_meets_a_component_with_existing_tests() {
     let mut files = vec![];
     walk(&root.join("crates/ap/src"), &root, &mut files);
     files.sort();
-    assert!(files.len() > 70, "{}", files.len());
+    assert!(files.len() > 40, "{}", files.len());
     let mut faults = vec![];
     for f in &files {
         // The most specific component: the longest entry of `paths`; a tie goes to the first.
@@ -660,49 +659,5 @@ fn skip_a_test_that_prints_a_skip_notes_the_id_of_a_declared_row() {
     assert!(
         faults.is_empty(),
         "a skip is printed and no row's id is noted: {faults:?}"
-    );
-}
-
-// spec: specs/ap/scope.md#R5
-#[test]
-fn packet_names_a_changed_scoped_run_or_a_removed_test() {
-    let map = |tests: &[&str]| {
-        json!({"components": [
-            {"name": "a", "tests": tests},
-            {"name": "b", "tests": ["t/b.rs"]}
-        ]})
-        .to_string()
-    };
-    let (two, one) = (map(&["t/a1.rs", "t/a2.rs"]), map(&["t/a1.rs"]));
-    // Nothing weaker: no line.
-    assert_eq!(scoped_run_line(&["crates/ap/src/run.rs"], None, None), None);
-    assert_eq!(scoped_run_line(&["map.json"], Some(&two), Some(&two)), None);
-    // A test added, a map not read, a path of another name: no line.
-    assert_eq!(scoped_run_line(&["map.json"], Some(&one), Some(&two)), None);
-    assert_eq!(scoped_run_line(&["map.json"], None, Some(&one)), None);
-    assert_eq!(
-        scoped_run_line(&["crates/ap/src/check/scoped.pyc"], None, None),
-        None
-    );
-    // The script changed.
-    let line = scoped_run_line(&["a.rs", "crates/ap/src/check/scoped.py"], None, None).unwrap();
-    assert_eq!(
-        line,
-        "scoped run weakened: crates/ap/src/check/scoped.py changed"
-    );
-    // A test removed from a component, named with the component.
-    let line = scoped_run_line(&["map.json"], Some(&two), Some(&one)).unwrap();
-    assert_eq!(line, "scoped run weakened: component a lost t/a2.rs");
-    // A component dropped loses its tests; both facts in one line.
-    let head = json!({"components": [{"name": "a", "tests": ["t/a1.rs", "t/a2.rs"]}]}).to_string();
-    let line = scoped_run_line(
-        &["map.json", "crates/ap/src/check/scoped.py"],
-        Some(&two),
-        Some(&head),
-    )
-    .unwrap();
-    assert_eq!(
-        line,
-        "scoped run weakened: crates/ap/src/check/scoped.py changed; component b lost t/b.rs"
     );
 }

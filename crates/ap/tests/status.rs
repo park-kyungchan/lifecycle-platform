@@ -3876,7 +3876,6 @@ fn r41_the_text_is_one_line_for_each_row_and_the_summary() {
 // spec: specs/ap/status.md#R39
 // spec: specs/ap/status.md#R40
 // spec: specs/ap/status.md#R41
-// spec: specs/ap/unit-run.md#R58
 #[test]
 fn indicators_scope_each_stop_by_its_detail_or_the_table() {
     let mut f = indicator_store();

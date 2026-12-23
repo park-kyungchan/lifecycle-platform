@@ -2628,7 +2628,7 @@ fn r25_a_design_named_by_its_absolute_path_keeps_the_intent() {
 }
 
 /// A design whose section `## Ontology` is a table of two rows: line 5 the header, 6 the separator, 7 and 8 rows.
-const TABLE: &str = "# An invented design\n\n## Ontology\n\n| Decision | Data | Logic | Action | Security | Answered by |\n|---|:---|---:|:-:|---|---|\n| Which unit runs next | unit, wave | the first ready unit | ap unit run | lead only | `ap status --sql-brief` |\n| Is a widget listed \\| twice | widget | count | none | read | gap widget-count |\n\n## Next\n";
+const TABLE: &str = "# An invented design\n\n## Ontology\n\n| Decision | Data | Logic | Action | Security | Answered by |\n|---|:---|---:|:-:|---|---|\n| Which stage runs next | unit, wave | the first ready unit | ap run | lead only | `ap status --sql-brief` |\n| Is a widget listed \\| twice | widget | count | none | read | gap widget-count |\n\n## Next\n";
 /// The design `TABLE` with line `n` (from 1) replaced by `line`, or cut after line `n - 1` when `line` is None.
 fn table_with(n: usize, line: Option<&str>) -> String {
     let mut lines: Vec<&str> = TABLE.split('\n').collect();

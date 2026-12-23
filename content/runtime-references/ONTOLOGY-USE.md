@@ -23,7 +23,7 @@ The views `requests_by_topic`, `criteria_of_intent`, `units_of_intent`, `units_l
 
 ## Writing
 
-The Lead writes with `ap request`, `ap intent`, `ap unit` and `ont action apply --client <cli>`; the last takes `action_type`, `request_id`, `agent`, `session`, `"role":"lead"` and `parameters`. `ont action list <name>` prints the form of one action (no standard input body; omit `<name>` and pass `<<< '{"domain":"work"}'` to list one domain).
+The Lead writes with `ap request`, `ap intent`, `ap review` and `ont action apply --client <cli>`; the last takes `action_type`, `request_id`, `agent`, `session`, `"role":"lead"` and `parameters`. `ont action list <name>` prints the form of one action (no standard input body; omit `<name>` and pass `<<< '{"domain":"work"}'` to list one domain).
 
 - A reference to an object is its full id, `{"object_type","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key"}`. The arguments of a view and of `ap` take the key alone.
 - When you do not know whether a write arrived, send the same body with the same `request_id` again. After `request_id_reused` take a new one.
@@ -32,7 +32,7 @@ The Lead writes with `ap request`, `ap intent`, `ap unit` and `ont action apply 
 
 Some actions are applied only by hand: `record_principle`, `amend_principle`, `retire_principle` and `set_intent_principles` for the user's standing wishes, where a new one names the request it comes from and retires the one it replaces; `revoke_owner_word` for a word that was recorded wrongly; `plan_finding_as_unit`; `answer_question` and `withdraw_question`; `set_suppression` and `end_suppression` for a pause of a quota pool; `declare_host` and `upsert_repository` for the inventory; and for archives `import_offload_archive`, `stamp_offload_verified_at`, `auto_prune_offload_archive`, `grant_standing_prune_policy`, `promote_standing_prune_policy` and `revoke_standing_prune_policy`, where every deletion needs the user's word.
 
-The schema still holds actions of the earlier way of orchestrating work: `open_wave`, `take_wave`, `block_wave`, `close_wave`, `upsert_automation_rule`, `start_agent_session` and `transition_agent_session`, of the retired PC attestation channel: `record_restore_attestation` and `record_key_canary`, and of the retired dispatch pass: `note_unit_wait`. Build nothing new on them.
+The schema still holds actions of the earlier way of orchestrating work: `open_wave`, `take_wave`, `block_wave`, `close_wave`, `upsert_automation_rule`, `start_agent_session` and `transition_agent_session`, of the retired PC attestation channel: `record_restore_attestation` and `record_key_canary`, of the retired dispatch pass: `note_unit_wait`, and of the retired unit verb: `add_unit`, `amend_unit`, `mark_plan_reviewed`, `mark_design_reviewed`, `defer_unit`, `undefer_unit`, `approve_unit`, `approve_unit_by_policy`, `record_use`, `drop_unit` and `record_approval_packet`. Build nothing new on them.
 
 Only the Lead restores a backup of the store: use `docs/runbooks/ap-pg.md` ("Restore a dump") of `lifecycle-platform` on a host that still has its store, and `docs/runbooks/recover-host.md` on a bare machine only. After the engine was installed, reconnect the `ont` MCP server of a running session.
 

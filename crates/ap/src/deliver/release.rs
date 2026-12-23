@@ -2,7 +2,7 @@
 //! the commit to install. They are taken only when GitHub, the manifest and the binaries themselves all name it.
 use super::{Call, No, Step, checked_merge, digest, git, hex64, run, scratch_file};
 use crate::host::{System, args};
-use crate::unit::object::same_repository;
+use crate::policy::same_repository;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,

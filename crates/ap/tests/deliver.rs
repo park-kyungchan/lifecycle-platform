@@ -9171,7 +9171,7 @@ fn etc_same_repository() {
 
 // spec: specs/ap/deliver.md#R25
 // spec: specs/ap/deliver.md#R27
-// spec: specs/ap/unit.md#R55
+// spec: specs/ap/policy.md#R30
 #[test]
 fn old_name_review_accepts() {
     const OLD: &str = "park-kyungchan/agent-platform";

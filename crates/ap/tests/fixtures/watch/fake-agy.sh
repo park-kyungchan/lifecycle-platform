@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A fake `agy` for the tests of `ap run` and `ap unit`. The lines below are copied from two real
+# A fake `agy` for the tests of `ap run`. The lines below are copied from two real
 # runs of `agy --print … --output-format stream-json` (Antigravity CLI 1.5.9, model
 # gemini-4-hydrogen-medium): a fresh one that ran one command, and a `--conversation` resume of it.
 # Every member is kept; only the conversation id is replaced by `@CID@` (the fake sets it to a new

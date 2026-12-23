@@ -80,7 +80,7 @@ both.
 
 | Form | What it does |
 | --- | --- |
-| `install <commit> [--past <commit>:<reason>]...` | Installs the file from `<commit>`, read from the objects of the Git repository of the working directory (no clone, no fetch, no remote), after the accepted check and `ap policy check` on the staged bytes. The accepted check starts at the commit the installer recorded: it must be an ancestor of `<commit>` through any parent (a commit of the former operations repository is, through the merge that imported its history) and not `<commit>` itself (`not_forward`); every commit of the first-parent walk from `<commit>` back to that record, or to the first merge whose first parent does not hold it, must pass `ap deliver accepts --clone <repo> <commit>` (`specs/ap/deliver.md` R75: `second_parent`, or `machine_merge` with a closed `landed` `merge` object of `check_conclusion` `success` in the store) and have a closed accepting review of its head in the store (a review that `ap unit run` carried to an updated head counts by the pull request of the review it was carried from); without a record `<commit>` alone. When the target already holds the bytes it writes nothing and keeps no copy; else it keeps the previous bytes in `/var/backups/agent-platform-etc/policy.json.before-<UTC stamp>`, replaces the target by rename and reads it back. Either way it records the commit and digest in `/var/lib/agent-platform/etc/installed` |
+| `install <commit> [--past <commit>:<reason>]...` | Installs the file from `<commit>`, read from the objects of the Git repository of the working directory (no clone, no fetch, no remote), after the accepted check and `ap policy check` on the staged bytes. The accepted check starts at the commit the installer recorded: it must be an ancestor of `<commit>` through any parent (a commit of the former operations repository is, through the merge that imported its history) and not `<commit>` itself (`not_forward`); every commit of the first-parent walk from `<commit>` back to that record, or to the first merge whose first parent does not hold it, must pass `ap deliver accepts --clone <repo> <commit>` (`specs/ap/deliver.md` R75: `second_parent`, or `machine_merge` with a closed `landed` `merge` object of `check_conclusion` `success` in the store) and have a closed accepting review of its head in the store (a carried review on an updated head counts by the pull request of the review it was carried from); without a record `<commit>` alone. When the target already holds the bytes it writes nothing and keeps no copy; else it keeps the previous bytes in `/var/backups/agent-platform-etc/policy.json.before-<UTC stamp>`, replaces the target by rename and reads it back. Either way it records the commit and digest in `/var/lib/agent-platform/etc/installed` |
 | `check [<commit>]` | Prints `same` (exit 0) or `differs <target>` (exit 1) against `<commit>`, by default the working directory's `HEAD`; it writes nothing but its lock |
 | `rollback <kept file>` | Puts one kept `policy.json.before-<stamp>` back, after `ap policy check`, keeping the current bytes first; it needs no repository |
 
@@ -96,8 +96,8 @@ The member `routing.order` names two AGY pairs: `["agy","gemini-4-hydrogen-high"
 A unit whose tier names a runtime outside `routing.order` is refused `tier_not_in_order` until a later policy unit adds it.
 Muse left the policy on the user's word of 2026-11-24: its models and its account are no longer in the file.
 
-- `host/` is a protected tree (`specs/ap/unit-run.md` R36): a change under it is a
-  unit of class `contract` or `effect`, which the Lead reads.
+- `host/` is a protected tree (`units.approval.guarded`): a change under it is a
+  change the Lead reads.
 - The Lead runs `install-etc.sh check` before a hand install and at each STATE
   checkpoint.
 - The fast path: when the user orders a change that must take effect at once, the
@@ -134,7 +134,7 @@ only when the user orders it, by the user's procedure and by no timer:
 | --- | --- |
 | `git/system.gitconfig` | The lines of `/etc/gitconfig`: the alias file for every repository, and the `includeIf "gitdir:…"` lines for the scopes below |
 | `git/work.gitconfig` | For a task directory: `core.hooksPath` (the hook directory), `push.default = upstream`, `agents.roster` (a glob of the Academy's roster files) |
-| `git/clones.gitconfig` | For the clone `lifecycle-platform`: `core.hooksPath` and `agents.roster`, no `push.default` (a branch made by `ap unit run` tracks `origin/main`, and `upstream` would push it to `main`) |
+| `git/clones.gitconfig` | For the clone `lifecycle-platform`: `core.hooksPath` and `agents.roster`, no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
 | `git/alias.gitconfig` | The alias `git task-new <name>` |
 | `git/hooks/pre-commit` | The roster check |
 
@@ -144,7 +144,7 @@ linked worktrees (the patterns end in a slash and carry no `.git`, so Git
 matches the main checkout's `.git` and every `.git/worktrees/<n>`).
 `lifecycle-platform` is named so that a commit under `engine/` and `host/` runs the
 roster check; every linked worktree of its main checkout is matched with it,
-the worktrees of `ap unit run` among them, which therefore need a readable
+the worktrees of stages among them, which therefore need a readable
 roster. `academy-platform` is not named: the Academy's own repository stays
 out of this configuration. The configuration is the system file, not
 `/root/.gitconfig`, so that a session whose `HOME` is not `/root` reads it too.

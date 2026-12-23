@@ -6,7 +6,7 @@ use serde::Serialize;
 const HELP: &str = "Usage: ap <verb> [< request.json]\n";
 /// Every verb the dispatch below knows: the verb, its request form, the heading of the section of
 /// `crates/ap/README.md` that documents it. `ap --help` prints one line of this table per verb.
-const VERBS: [(&str, &str, &str); 19] = [
+const VERBS: [(&str, &str, &str); 18] = [
     ("version", "version | --version", "The older verbs"),
     ("run", "run < request.json", "One stage"),
     ("gate", "gate < request.json", "The gate"),
@@ -14,11 +14,6 @@ const VERBS: [(&str, &str, &str); 19] = [
         "review",
         "review <start|close|revoke|reap> < request.json",
         "One review",
-    ),
-    (
-        "unit",
-        "unit add|amend|ready|drop|done [--store <path>] < request.json | unit defer|undefer|used [--store <path>] < request.json | unit ready <key> [--store <path>] [--session <id>] [--agent <name>] | unit done <key> --evidence <text> [--store <path>] [--session <id>] [--agent <name>] | unit used <key> --evidence <text> [--store <path>] [--session <id>] [--agent <name>] | unit page <key> [--for implementer|verifier|reviewer] [--digest] [--store <path>] | unit review [--store <path>] < request.json | unit review <key>|--intent <intent> [--store <path>] [--session <id>] [--agent <name>] [--again <reason>] | unit run <key> [--store <path>] | unit approve|reject [--store <path>] < request.json | unit approve <key> --head <hex> --reason <text> [--store <path>] [--session <id>] [--agent <name>]",
-        "One unit",
     ),
     (
         "deliver",
@@ -84,7 +79,6 @@ fn verb_line(verb: &str, form: &str, heading: &str) -> String {
 }
 const RUN_HELP: &str = "Usage: ap run < request.json\nOne headless Claude Code stage in a transient scope of agents.slice; one record <out>.run.json.\n";
 const GATE_HELP: &str = "Usage: ap gate < request.json\nWaits on a pull request's head for its required checks, and for an automatic review when the request names its reviewer; one JSON answer.\n";
-const UNIT_HELP: &str = "Usage: ap unit add|amend|ready|drop|done [--store <path>] < request.json\n       ap unit defer|undefer|used [--store <path>] < request.json\n       ap unit ready <key> [--store <path>] [--session <id>] [--agent <name>]\n       ap unit done <key> --evidence <text> [--store <path>] [--session <id>] [--agent <name>]\n       ap unit used <key> --evidence <text> [--store <path>] [--session <id>] [--agent <name>]\n       ap unit page <key> [--for implementer|verifier|reviewer] [--digest] [--store <path>]\n       ap unit review [--store <path>] < request.json\n       ap unit review <key>|--intent <intent> [--store <path>] [--session <id>] [--agent <name>] [--again <reason>]\n       ap unit run <key> [--store <path>]\n       ap unit approve|reject [--store <path>] < request.json\n       ap unit approve <key> --head <hex> --reason <text> [--store <path>] [--session <id>] [--agent <name>]\nadd, amend, ready, drop and done write the unit's page or state as an object of the store (done closes a non-repository or host effect unit with evidence; ready runs its acceptance checks on the base); defer and undefer record the user's deferral of a unit and its end, used the first real use of a merged or done unit's result; page prints the rendered page, or with --digest its SHA-256; review has the page of a unit or the plan of an intent reviewed by a fresh session and records the review; run drives one unit of the store to stopped, accepted or merged, its repairs and updates inside, and removes the worktree of an ended unit; approve and reject record the Lead's word on an accepted unit. The forms with a key read no standard input: the session is --session, else AP_SESSION_ID, else CLAUDE_CODE_SESSION_ID, else AGY_CONVERSATION_ID; the agent --agent, else lead; the request id is drawn anew; review chooses itself whether a look resumes the newest closed review's session or a new session gets the earlier reports; approve takes 7 to 40 hex digits of the head (README \"The unit object\").\n";
 const DELIVER_HELP: &str = "Usage: ap deliver [check] < request.json\n       ap deliver accepts --clone <dir> <commit>\nInstalls the accepted tip of main (ap and content) and records the attempt in the store; one JSON record. With check it only checks the request and prints {\"status\":\"ok\"} or the refusal record; it writes nothing. With accepts it runs the pinned merge-tree test for one commit of <dir> and prints {\"commit\",\"tree\"} without reading standard input or the store.\n";
 const INTENT_HELP: &str = "Usage: ap intent [--store <path>] [--text] < request.json\n       ap intent check-design [--strict] <absolute path>\nDrafts, amends, clarifies, leads, confirms and closes the intent of an objective with its success criteria, names its design record, or shows it; one JSON answer. The op design of an intent of the lane objective (a unit of that lane, or no unit yet) reads the design file and refuses it without a section ## Ontology of the fixed form (design_ontology_missing, design_ontology_malformed, design_unreadable). check-design reads that one file only, with no standard input, store or write, and prints {\"status\":\"ok\",\"path\",\"ontology\":\"table\"|\"none\",\"rows\",\"null_hypothesis\":{\"ok\", \"code\", ...},\"warnings\":[...]} with exit 0 (default warns on missing/malformed ## Null Hypothesis / ## Alternatives; --strict exits 2 with design_null_hypothesis_*), or {\"status\":<code>,\"field\",\"detail\"} with exit 2.\n";
 const STATUS_HELP: &str = "Usage: ap status [--store <path>]\n       ap status --brief [<intent>] [--directory <absolute path>] [--store <path>]\n       ap status <key> [--requests | --full] [--text] [--store <path>]\n       ap status --all [--text] [--store <path>]\n       ap status --wait <intent> [--timeout <seconds>] [--since-seq <seq>] [--store <path>]\n       ap status --wait --pr <n> [--repo <repository>] [--installed] [--timeout <seconds>] [--store <path>]\n       ap status --sql-brief [--text] [--store <path>]\n       ap status --indicators [<intent>] [--text] [--store <path>]\n       ap status --quota [--text]\nWithout an argument, as with --brief alone, it prints the current 00. first rules whole in at most 3,072 bytes ahead of what to do next in at most 2,048 bytes (5,120 bytes in all): the next step of each open intent (those of the task directory first), what waits for the owner, what is broken, the active holds, what is installed, and what was left out. --brief <intent> prints one intent in at most 40 short lines. A key prints one intent (with the newest five requests, or all of them with --requests) or one unit (short, or with every property with --full). --all prints everything that is asked, planned, running, waiting and broken. --wait returns, in one JSON answer, when a unit of the intent needs the Lead (unit_accepted, unit_stopped), a finding of severity act or urgent opens, every unit has ended, or the timeout (30 to 86400 seconds, default 14400) passes; with --since-seq <seq> it polls every 5 seconds and also wakes with seq_advanced when head_seq advances past <seq>; with --pr it returns when the pull request landed or was refused. --sql-brief prints routing, write-set overlaps, the queue of ready units and service health. --indicators prints, for each merged unit, its minutes from the first start to the merge, review rounds, repairs, first verdict, stop causes and tokens by role, and their medians. --quota prints what each configured account has left, from one reading that all callers share and that is made again when it is two minutes old; with --text in one short line per account, with the time to the reset and whether the present pace reaches the limit first. It reads only. What a word means: ap explain <word>.\n";
@@ -207,15 +201,6 @@ fn main() -> ExitCode {
             };
         }
         return ap::run::cli(&args[1..]);
-    }
-    if args.first().is_some_and(|arg| arg == "unit") {
-        if args.len() == 2 && args[1] == "--help" {
-            return match io::stdout().lock().write_all(UNIT_HELP.as_bytes()) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(_) => fail("io_error", "stdout", 4),
-            };
-        }
-        return ap::unit::cli(&args[1..]);
     }
     if args.first().is_some_and(|arg| arg == "request") {
         if args.len() == 2 && (args[1] == "--help" || args[1] == "help") {

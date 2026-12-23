@@ -850,7 +850,7 @@ class NoTestInputsTest(unittest.TestCase):
             "content/README.md",
             "content/skills/lead/SKILL.md",
             "specs/ap/ci.md",
-            "specs/ap/unit.md",
+            "specs/ap/review.md",
             "README.md",
         ]:
             with self.subTest(included=yes):
@@ -958,11 +958,11 @@ class NoTestInputsTest(unittest.TestCase):
                 'from pathlib import Path\n'
                 'HERE = Path(__file__).resolve().parent\n'
                 'ROOT = HERE.parent\n'
-                'BAD = ROOT / "specs" / "ap" / "unit.md"\n',
+                'BAD = ROOT / "specs" / "ap" / "review.md"\n',
                 encoding="utf-8",
             )
             py_hits = {p for _, _, p in scan_python_path_joins(py_bad, tmp) if in_no_test_set(p, cfg)}
-            self.assertEqual(py_hits, {"specs/ap/unit.md"})
+            self.assertEqual(py_hits, {"specs/ap/review.md"})
 
 
 class WorkflowDraftAndScopeTest(unittest.TestCase):

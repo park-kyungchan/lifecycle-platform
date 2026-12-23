@@ -1787,7 +1787,7 @@ fn r7_the_calls_of_a_code_mode_script_and_the_doors_lines_count_on_their_days() 
             synthetic("s-code", "2026-11-18T10:00:02Z", e, "u-search", "mcp__ont__ont_search", json!({})),
             synthetic("s-code", "2026-11-18T10:00:02Z", e, "u-index", "mcp__ont__ont_index", json!({})),
             synthetic("s-code", "2026-11-18T10:00:03Z", e, "u-bash",  "Bash",
-                bash("cd /x && git -C /x show HEAD:a && cat a > /dev/null; echo hi > out.txt | tee x\nap unit run k 2>&1 | tail -3")),
+                bash("cd /x && git -C /x show HEAD:a && cat a > /dev/null; echo hi > out.txt | tee x\nap intent draft < r.json 2>&1 | tail -3")),
             synthetic("s-code", "2026-11-18T10:00:04Z", e, "u-bash-2", "Bash",
                 bash("ont --store /s get < q.json; ap status --brief i; time ap request < r.json; sed -i s/a/b/ f; A=1 grep x y")),
             synthetic("s-code", "2026-11-18T10:00:05Z", e, "u-poll", "Poll", json!({})),
@@ -1815,7 +1815,7 @@ fn r7_the_calls_of_a_code_mode_script_and_the_doors_lines_count_on_their_days() 
     bed.pass(&mut f, "2026-11-18");
     let run = f.run_of("record", &record);
     let d18 = day(&run, "2026-11-18");
-    // Read, git show, cat, tail, grep; Edit, the redirect to out.txt, tee, sed -i; the apply, ap unit run, ap request;
+    // Read, git show, cat, tail, grep; Edit, the redirect to out.txt, tee, sed -i; the apply, ap intent draft, ap request;
     // the search, ont get, ap status.
     assert_eq!(
         (
@@ -1856,8 +1856,9 @@ fn r7_the_counts_of_one_call() {
         (1, 1),
         "a `>` or `;` inside quotes is no redirect and no split"
     );
-    let c =
-        measure::of_bash("ont action apply < x.json; ont fn route; ap intent show; ap unit page k");
+    let c = measure::of_bash(
+        "ont action apply < x.json; ont fn route; ap intent show; ap policy check",
+    );
     assert_eq!((c.store_writes, c.store_reads), (2, 1));
     assert_eq!(
         measure::of_tool("mcp__ont__ont_index", &json!({})),

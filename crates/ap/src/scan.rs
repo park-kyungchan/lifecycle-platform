@@ -1,4 +1,4 @@
-//! The scan of the added lines for a secret (`specs/ap/unit-run.md` R44): the five forms, the
+//! The scan of added lines and records for a secret (`specs/ap/watch.md` R50, `specs/ap/request.md` R32): the five forms, the
 //! admissions of a unit's `notes`, the reading of the diff between the base and the head one path at
 //! a time, and the detail of a stop. No byte of a hit line, of its value or of its digest leaves
 //! this module: a hit is a path, a line number and a form name.
@@ -7,7 +7,7 @@ use crate::review::{self, DIFF_OPTIONS, GIT_SAFE};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-/// The stdout byte bound of one per-path `git diff` scan (`specs/ap/unit-run.md` R44).
+/// The stdout byte bound of one per-path `git diff` scan.
 pub const DIFF_LIMIT: u64 = 16 * 1024 * 1024;
 /// The most bytes of the JSON text of a `secret_in_diff` detail (R22's cut never falls inside it).
 const DETAIL: usize = 1000;

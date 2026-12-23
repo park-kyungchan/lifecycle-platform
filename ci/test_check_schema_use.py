@@ -83,7 +83,7 @@ class CheckSchemaUseTest(unittest.TestCase):
                 "ontology/rehearsal.sh": "close_unit\n",
                 "ontology/README.md": "close_unit\n",
                 "evals/run": "close_unit\n",
-                "specs/ap/unit.md": "close_unit\n",
+                "specs/ap/sample.md": "close_unit\n",
             },
         )
         done = run(root)
@@ -198,7 +198,7 @@ class CheckSchemaUseTest(unittest.TestCase):
                 1,
                 "missing action crates/ap/src/unit/frames/implementer.md:3 close_unit\n"
                 "missing action evals/suite/cases.json:4 close_unit\n"
-                "missing action specs/ap/unit.md:2 close_unit\n",
+                "missing action specs/ap/sample.md:2 close_unit\n",
             ),
         )
 

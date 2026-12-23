@@ -23,6 +23,7 @@ use std::{
     os::{
         fd::AsRawFd,
         unix::{
+            ffi::OsStrExt,
             fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
             net::{UnixListener, UnixStream},
             process::CommandExt,
@@ -102,7 +103,7 @@ pub(crate) struct Stage {
     /// door's `check` read the objects the stage wrote there.
     pub objects: Option<Objects>,
 }
-/// What the door knows of an author stage of `ap unit run` (R4, R9), from its request's `limits`.
+/// What the door knows of an author stage (R4, R9), from its request's `limits`.
 pub(crate) struct Objects {
     /// `<U>`: the source of the `over` pair whose target is the source of a `read_only` pair.
     pub dir: String,
@@ -1409,8 +1410,7 @@ fn call_check(
     let r = req.clone();
     let served = move || r.ended().is_none();
     // `specs/ap/check.md` R27 places a whole check here by the declared skips only for an author
-    // stage: a verifier's worktree is read-only in its view (`specs/ap/unit-run.md` R38), and
-    // `./check` writes under it.
+    // stage: a verifier's worktree is read-only in its view, and `./check` writes under it.
     let by_skips = shared.stage.role != "verifier";
     let (ended, read) = check::for_door(
         &ctx,
@@ -1729,13 +1729,86 @@ fn git_dir(shared: &Shared, req: &Req, cwd: &str) -> Option<String> {
         (status.success() && !line.is_empty() && !line.contains('\n')).then_some(line)
     })
 }
+/// The most entries below an objects directory that `walk_objects` reads.
+const ENTRIES: usize = 10_000;
+/// Whether `e` says the entry is not there.
+fn absent(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+}
+/// What the walk of a unit's objects directory found (`specs/ap/door.md` R9).
+#[derive(Debug, PartialEq)]
+#[allow(dead_code, reason = "walk_objects keeps its typed outcome variants")]
+enum Walked {
+    /// No link and nothing that is neither a regular file nor a directory, `info/alternates` the
+    /// run's bytes and no `info/http-alternates`: the regular files, each with its path below the
+    /// directory.
+    Clear(Vec<(PathBuf, PathBuf)>),
+    /// The links, the entries of another kind, `info/http-alternates` and an `info/alternates` of
+    /// other bytes, in the order of their raw bytes.
+    Found(Vec<PathBuf>),
+    /// The first entry the walk could not read, or the directory for the bound.
+    Unreadable(PathBuf),
+}
+/// The walk of a unit's objects directory `dir`: each entry by `lstat`, no link followed or
+/// entered, no recursion, at most 10,000 entries; then `info/alternates` must hold exactly
+/// `alternates` and `info/http-alternates` must not exist (`specs/ap/door.md` R9).
+fn walk_objects(dir: &Path, alternates: &[u8]) -> Walked {
+    match dir.symlink_metadata() {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Walked::Found(vec![dir.to_path_buf()]),
+        Err(_) => return Walked::Unreadable(dir.to_path_buf()),
+    }
+    let (mut found, mut files) = (vec![], vec![]);
+    let mut todo = vec![dir.to_path_buf()];
+    let mut seen = 0;
+    while let Some(at) = todo.pop() {
+        let Ok(listing) = std::fs::read_dir(&at) else {
+            return Walked::Unreadable(at);
+        };
+        for entry in listing {
+            let Ok(entry) = entry else {
+                return Walked::Unreadable(at);
+            };
+            seen += 1;
+            if seen > ENTRIES {
+                return Walked::Unreadable(dir.to_path_buf());
+            }
+            let path = entry.path();
+            match path.symlink_metadata() {
+                Ok(m) if m.is_dir() => todo.push(path),
+                Ok(m) if m.is_file() => {
+                    let below = path.strip_prefix(dir).map(Path::to_path_buf);
+                    files.push((path.clone(), below.unwrap_or_default()));
+                }
+                Ok(_) => found.push(path),
+                Err(e) if absent(&e) => {}
+                Err(_) => return Walked::Unreadable(path),
+            }
+        }
+    }
+    let info = dir.join("info");
+    if info.join("http-alternates").symlink_metadata().is_ok() {
+        found.push(info.join("http-alternates"));
+    }
+    let named = info.join("alternates");
+    let ours = files.iter().any(|(p, _)| *p == named)
+        && std::fs::read(&named).is_ok_and(|b| b == alternates);
+    if !ours && !found.contains(&named) {
+        found.push(named);
+    }
+    found.sort_by(|a, b| a.as_os_str().as_bytes().cmp(b.as_os_str().as_bytes()));
+    match found.is_empty() {
+        true => Walked::Clear(files),
+        false => Walked::Found(found),
+    }
+}
 /// R9's check of an author's objects directory `<U>`: as the run left it, its `info/alternates`
 /// exactly `<V>` and a line feed, no `info/http-alternates`, no link, no entry of another kind,
 /// no entry it cannot read, at most 10,000 entries.
 fn objects_clear(u: &Objects) -> bool {
     let bytes = format!("{}\n", u.alternate);
-    let walked = crate::unit::drive::walk_objects(Path::new(&u.dir), bytes.as_bytes());
-    matches!(walked, crate::unit::drive::Walked::Clear(_))
+    let walked = walk_objects(Path::new(&u.dir), bytes.as_bytes());
+    matches!(walked, Walked::Clear(_))
 }
 /// At most 4,096 bytes of the file at `path`, opened without following a link (and without
 /// waiting on a FIFO): a regular file, else None.

@@ -1688,7 +1688,7 @@ fn r10_clause_is_served_as_route_is_and_a_name_off_the_list_is_still_refused() {
     let t = f.t.clone();
     let r = f.request("reviewer");
     let running = f.start(r, true);
-    let input = json!({"parameters": {"key": "o/r:specs/ap/unit.md#R11"}});
+    let input = json!({"parameters": {"key": "o/r:specs/ap/review.md#R13"}});
     let (out, _, closing) = ask(
         &door,
         &json!({"door": 1, "verb": "fn", "name": "clause", "input": input}),
@@ -3141,7 +3141,7 @@ env | sort > "$d/hook.env.$n"
 git cat-file -p :staged.txt > "$d/hook.read.$n" 2>/dev/null || { echo 'fake_unread: the staged blob' >&2; exit 1; }
 exit 0
 "#;
-/// The stage's commit as an author's view makes it (`specs/ap/unit-run.md` R38): its objects in
+/// The stage's commit as an author's view makes it (`specs/ap/door.md` R9): its objects in
 /// the unit's own directory `@U@`, the clone's objects `@O@` its alternate.
 const UNIT_COMMIT: &str = r#"export GIT_OBJECT_DIRECTORY=@U@ GIT_ALTERNATE_OBJECT_DIRECTORIES=@O@
 echo unit-only > staged.txt; git add staged.txt; git commit -q -m staged; echo $? > @D@/rc.1
@@ -3149,7 +3149,7 @@ exit 0
 "#;
 impl Fake {
     /// The unit's objects directory `<t>/uobj` with the run's alternates naming `<t>/base`, and an
-    /// implementer's request in the worktree whose `limits` name them as `ap unit run` does.
+    /// implementer's request in the worktree whose `limits` name them.
     fn unit_objects(&self) -> Value {
         fs::create_dir_all(self.t.join("uobj/info")).unwrap();
         fs::create_dir_all(self.t.join("base")).unwrap();

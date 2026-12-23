@@ -1304,7 +1304,7 @@ fn pr_already_landed(
         });
         unit_key = m["unit"]["native_key"].as_str();
     }
-    let cloned = crate::unit::object::clone_of(s, repo).ok();
+    let cloned = crate::policy::clone_of(s, repo).ok();
     if let Some(clone) = cloned.as_deref() {
         let targets = ["origin/main", "main"];
         let ancestor = head.is_some_and(|h| {

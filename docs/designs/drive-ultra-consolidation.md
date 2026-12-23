@@ -59,8 +59,7 @@ Mechanisms that exist:
 - F11. `ci/test_skips.py` copies `check` into a scratch repository and stands in for three named scripts of
   `scripts/` (lines 254 to 255): a script test added to `check` must be added there too.
 - F12. A stage home holds more than records: per home the directories `backups`, `cache`, `plugins`, `projects`,
-  `session-env`, `sessions` and `shell-snapshots` (listing of 11:42Z), and a resumed look needs its session's home
-  (`specs/ap/unit-review.md` R8).
+  `session-env`, `sessions` and `shell-snapshots` (listing of 11:42Z), and a resumed look needs its session's home.
 
 User decisions:
 

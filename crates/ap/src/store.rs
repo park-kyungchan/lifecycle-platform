@@ -1,7 +1,8 @@
-//! Every call of `ap request`, `ap intent`, `ap status`, the stage runner and the unit object (`ap unit
-//! add|amend|ready|drop|page|review`) to the store engine `ont`: one function per action they apply and one
-//! per read. An answer `store_busy` is asked again up to five times after a short wait; nothing else is. Also the request form both verbs share: the arguments, the members and their shapes.
-//! The forms of `ap unit` apply and validate the typed actions of the module `work` (`apply_action`, `validate_action`,
+//! Every call of `ap request`, `ap intent`, `ap status` and the stage runner to the store engine
+//! `ont`: one function per action they apply and one per read. An answer `store_busy` is asked again
+//! up to five times after a short wait; nothing else is. Also the request form both verbs share: the
+//! arguments, the members and their shapes.
+//! Callers apply and validate the typed actions of the module `work` (`apply_action`, `validate_action`,
 //! `close_run_action`) and read an object by its type (`get_of`, `head_of`, `head_now_of`, `search_of`).
 use crate::host::{Failure, LIMIT, System, error, fail, id, ont_within, unread};
 use serde_json::{Map, Value, json};
@@ -316,7 +317,7 @@ pub fn validate_action<A: work::Action>(
     let within = (RETRIES, 30_000);
     work::validate(&mut Ont { s, store, within }, action, call)
 }
-/// The `close_run` of a stage of `ap unit` as `once` sends it: the agent `ap-run` claiming the role `dispatch`,
+/// The `close_run` of a stage as `once` sends it: the agent `ap-run` claiming the role `dispatch`,
 /// without a session, one attempt of 15 seconds.
 pub fn close_run_action(
     s: &mut impl System,
@@ -334,7 +335,7 @@ pub fn close_run_action(
     let v = work::apply(&mut Ont { s, store, within }, action, &call)?;
     applied(&v)
 }
-/// The bytes of the request an action makes (`specs/ap/unit.md` R8): `action_type`, `request_id`, `agent`,
+/// The bytes of the request an action makes: `action_type`, `request_id`, `agent`,
 /// `session`, `role` and the `parameters` of the action, without `expected`.
 pub fn request_bytes<A: work::Action>(call: &work::Call, action: &A) -> usize {
     let body = json!({"action_type": A::NAME, "request_id": call.request_id, "agent": call.agent,
@@ -512,7 +513,7 @@ actions!(
     end_delegation,
     complete_unit
 );
-/// Schema version 11 on: an action of `ap unit run`, `ap unit reject` on a unit (`start_unit`,
+/// Schema version 11 on: a store action (`start_unit`,
 /// `resume_unit`, `record_head`, `stop_unit`, `accept_unit`, `reopen_unit`, `merge_unit`), with the
 /// actor's role.
 pub fn unit_action(
@@ -555,7 +556,7 @@ pub fn confirm_intent_delegated(
         Some(lead),
     )
 }
-/// Schema version 11 on: one `ont action validate` of a whole action request (`ap unit review`
+/// Schema version 11 on: one `ont action validate` of a whole action request (`ap review`
 /// reads the key its start will make); its answer as the engine gives it.
 pub fn validate(s: &mut impl System, store: Option<&str>, body: &Value) -> Result<Value, Failure> {
     call(s, store, &["action", "validate", "--client", "ap"], body)

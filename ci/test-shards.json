@@ -13,13 +13,9 @@
     "intent_clarify_warnings",
     "intent_draft_warnings",
     "review",
-    "pc_author_view",
-    "unit_review"
+    "pc_author_view"
   ],
   "unit-run": [
-    "unit_run",
-    "unit_object",
-    "unit",
     "routing",
     "gate",
     "deliver",
