@@ -203,10 +203,16 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         env.update(extra)
         return env
 
-    def _run(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        *args: str,
+        env: dict[str, str] | None = None,
+        cwd: str | Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["python3", "-I", "-B", str(WRAPPER), *args],
             env=self._env() if env is None else env,
+            cwd=cwd,
             capture_output=True,
             text=True,
         )
@@ -1420,36 +1426,41 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             with self.subTest(allowed_helper=allowed_path):
                 self.assertTrue(self.mod._is_allowed_read_dir(Path(allowed_path)))
 
-        # Real CLI acceptance for every allowed root and subdir that exists on this host.
+        # Real CLI acceptance only below /tmp so the test is independent of host layout.
         real_allowed = [
             "/tmp",
             str(self.t),
-            "/root/workspace",
-            str(ROOT),
         ]
-        if Path("/root/.agents").is_dir():
-            real_allowed.append("/root/.agents")
-            agents_sub = next((p for p in Path("/root/.agents").iterdir() if p.is_dir()), None)
-            if agents_sub is not None:
-                real_allowed.append(str(agents_sub))
-        else:
-            # Verify /root/.agents and a subdirectory below it through validate_read_dirs as well.
-            orig_realpath = os.path.realpath
-            with (
-                mock.patch(
-                    "os.path.realpath",
-                    side_effect=lambda p, strict=False: orig_realpath(p) if str(p).startswith("/root/.agents") else orig_realpath(p, strict=strict),
-                ),
-                mock.patch.object(
-                    Path,
-                    "is_dir",
-                    autospec=True,
-                    side_effect=lambda p: True if str(p).startswith("/root/.agents") else os.path.isdir(p),
-                ),
-            ):
+        orig_realpath = os.path.realpath
+        for root, sub in (
+            ("/root/workspace", "/root/workspace/sub"),
+            ("/root/.agents", "/root/.agents/skills"),
+        ):
+            if not Path(root).is_dir():
+                with (
+                    mock.patch(
+                        "os.path.realpath",
+                        side_effect=lambda p, strict=False, _r=root: orig_realpath(p)
+                        if str(p) == _r or str(p).startswith(_r + "/")
+                        else orig_realpath(p, strict=strict),
+                    ),
+                    mock.patch.object(
+                        Path,
+                        "is_dir",
+                        autospec=True,
+                        side_effect=lambda p, _r=root: True
+                        if str(p) == _r or str(p).startswith(_r + "/")
+                        else os.path.isdir(p),
+                    ),
+                ):
+                    self.assertEqual(
+                        self.mod.validate_read_dirs([root, sub]),
+                        [root, sub],
+                    )
+            else:
                 self.assertEqual(
-                    self.mod.validate_read_dirs(["/root/.agents", "/root/.agents/skills"]),
-                    ["/root/.agents", "/root/.agents/skills"],
+                    self.mod.validate_read_dirs([root]),
+                    [orig_realpath(root)],
                 )
         for idx, ok_dir in enumerate(real_allowed):
             with self.subTest(allowed_cli=ok_dir):
@@ -1540,6 +1551,118 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                     self.assertEqual(r.returncode, 2, f"{kind} {fpath}: {r.stdout} {r.stderr}")
                     self.assertEqual(json.loads(r.stderr)["code"], "forbidden_read_dir")
                     self.assertFalse(agy_marker.exists())
+
+    def test_child_cwd_confined_for_agy_and_claude(self) -> None:
+        cwd_log = self.t / "cwd-log.jsonl"
+        prompt = self.t / "cwd-prompt.md"
+        prompt.write_text("Check working directory.\n", encoding="utf-8")
+        tmp_caller = self.t / "caller-cwd"
+        tmp_caller.mkdir()
+
+        agy_spy = self.t / "spy-agy-cwd"
+        agy_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['CWD_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'cwd': os.getcwd(), 'entries': os.listdir(os.getcwd())}) + '\\n')\n"
+            "if os.environ.get('FAIL_STREAM_JSON') == '1' and 'stream-json' in sys.argv:\n"
+            "    sys.stderr.write('unknown option: --output-format stream-json\\n')\n"
+            "    sys.exit(2)\n"
+            "sys.stdout.write('ok\\n')\n",
+            encoding="utf-8",
+        )
+        agy_spy.chmod(0o755)
+
+        cl_spy = self.t / "spy-claude-cwd"
+        cl_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['CWD_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'cwd': os.getcwd(), 'entries': os.listdir(os.getcwd())}) + '\\n')\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        cl_spy.chmod(0o755)
+        cl_pick = self.t / "claude-pick"
+        cl_pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        cl_pick.chmod(0o755)
+
+        def run_case(runtime: str, caller_cwd: str, label: str, **extra_env: str):
+            if cwd_log.exists():
+                cwd_log.unlink()
+            env = self._env(
+                AP_ADHOC_AGY_BIN=str(agy_spy),
+                AP_ADHOC_CLAUDE_BIN=str(cl_spy),
+                AP_ADHOC_CLAUDE_PICK=str(cl_pick),
+                CWD_LOG=str(cwd_log),
+                **extra_env,
+            )
+            return self._run(
+                "--trace-id", f"cwd-{runtime}-{label}",
+                "--runtime", runtime,
+                "--task", "review",
+                "--prompt-file", str(prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+                env=env,
+                cwd=caller_cwd,
+            )
+
+        for runtime in ("agy", "claude"):
+            # Caller in '/' (and agy fallback) gets a new empty allowed directory removed afterwards.
+            extra = {"FAIL_STREAM_JSON": "1"} if runtime == "agy" else {}
+            with self.subTest(runtime=runtime, caller="/"):
+                r = run_case(runtime, "/", "root-slash", **extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(records), 2 if runtime == "agy" else 1)
+                seen_cwds = {os.path.realpath(rec["cwd"]) for rec in records}
+                self.assertEqual(len(seen_cwds), 1)
+                seen = next(iter(seen_cwds))
+                self.assertTrue(self.mod._is_allowed_read_dir(Path(seen)), seen)
+                self.assertNotEqual(seen, os.path.realpath("/"))
+                for rec in records:
+                    self.assertEqual(rec["entries"], [])
+                self.assertFalse(Path(seen).exists())
+
+            # Caller in '/root' (skip when it cannot be entered).
+            with self.subTest(runtime=runtime, caller="/root"):
+                if not (os.path.isdir("/root") and os.access("/root", os.X_OK)):
+                    self.skipTest("/root cannot be entered")
+                r = run_case(runtime, "/root", "root-home")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(records), 1)
+                seen = os.path.realpath(records[0]["cwd"])
+                self.assertTrue(self.mod._is_allowed_read_dir(Path(seen)), seen)
+                self.assertNotEqual(seen, os.path.realpath("/root"))
+                self.assertEqual(records[0]["entries"], [])
+                self.assertFalse(Path(seen).exists())
+
+            # Caller below /tmp keeps its directory.
+            with self.subTest(runtime=runtime, caller=str(tmp_caller)):
+                r = run_case(runtime, str(tmp_caller), "tmp")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(records), 1)
+                self.assertEqual(os.path.realpath(records[0]["cwd"]), os.path.realpath(str(tmp_caller)))
+
+            # Disallowed system temp directory refuses before running the child.
+            with self.subTest(runtime=runtime, caller="/", tmpdir="/var/tmp"):
+                import io
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch("os.getcwd", return_value="/"),
+                    mock.patch("tempfile.gettempdir", return_value="/var/tmp"),
+                    mock.patch("sys.stderr", stderr_buf),
+                    self.assertRaises(SystemExit) as cm,
+                ):
+                    self.mod._prepare_child_cwd(runtime)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertEqual(json.loads(stderr_buf.getvalue())["code"], "forbidden_read_dir")
 
     def test_agy_refused_read_records_paths_and_prints_hint_line(self) -> None:
         prompt = self.t / "rr-prompt.md"
