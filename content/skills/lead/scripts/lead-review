@@ -3,7 +3,7 @@
 import argparse, concurrent.futures as cf, json, os, re, subprocess, sys
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True)
-for f, d in [("--unit", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--author", "anthropic"), ("--session", os.environ.get("LEAD_SESSION") or "lead-loop"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
+for f, d in [("--unit", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--author", "anthropic"), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
 p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="agy", choices=("agy", "claude")); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
 def run(argv, timeout=60, **kw):
