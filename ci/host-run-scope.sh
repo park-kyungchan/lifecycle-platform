@@ -227,7 +227,7 @@ for _ in $(seq 60); do systemctl is-active --quiet "$unit" || break; sleep 0.5; 
 { ! systemctl is-active --quiet "$unit" && [ "$took" -ge 14 ] && [ "$took" -le 25 ] && gone "$procs"; } \
   && ok "the unit ended at its own bound after ${took}s, sleeper gone" || bad "bound: active=$(systemctl is-active "$unit") took=${took}s"
 
-# 5. limits (specs/ap/run-limits.md): the real bwrap between the scope and the CLI. Stage B (account
+# 4. limits (specs/ap/run-limits.md): the real bwrap between the scope and the CLI. Stage B (account
 #    acctB) waits while stage A tries to write B's scratch directory, home and account, directly and
 #    through /proc/<pid>/root of every process of B's scope (each stage has its own pid namespace).
 #    Each account holds what a Lead's session loads (settings.json, skills, CLAUDE.md) and an

@@ -3683,6 +3683,12 @@ fn r6_a_packet_of_a_landed_head_with_a_unit_follows_the_family_rule() {
     s.files.remove(PROMPT);
     refusal(&mut s, "start", &r, "review_same_family", "model");
     assert!(s.calls.is_empty(), "{:?}", s.calls);
+    // Without the author's family it is `invalid_input` (R6 (a)): only a unit beside a pull request needs none.
+    let mut none = landed_request("packet", None);
+    none["unit"] = json!("u-1");
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    refusal(&mut s, "start", &none, "invalid_input", "author_family");
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
     // The owner's word beside a unit stays `invalid_input`.
     r["owner_word"] = json!("w-1");
     let mut s = Script::new(vec![]).with_policy(&policy);
