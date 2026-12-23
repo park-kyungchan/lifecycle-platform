@@ -188,7 +188,7 @@ impl Fake {
     }
     fn search(&self, b: &Value) -> Answer {
         let kind = b["object_type"].as_str().unwrap();
-        let all = b["where"]["all"].as_array().cloned().unwrap_or_default();
+        let filter = b.get("where");
         let after = b["continuation"].as_str();
         let mut found: Vec<(String, Value)> = self
             .objects
@@ -196,14 +196,7 @@ impl Fake {
             .filter(|((k, key), f)| {
                 k == kind
                     && after.is_none_or(|a| key.as_str() > a)
-                    && all.iter().all(|c| match (c.get("eq"), c.get("in")) {
-                        (Some(e), _) => f[e[0].as_str().unwrap()] == e[1],
-                        (_, Some(i)) => i[1]
-                            .as_array()
-                            .unwrap()
-                            .contains(&f[i[0].as_str().unwrap()]),
-                        _ => panic!("filter {c}"),
-                    })
+                    && filter.is_none_or(|w| matches_filter(f, w))
             })
             .map(|((k, key), f)| {
                 let fields: serde_json::Map<String, Value> = f
@@ -385,10 +378,18 @@ impl System for Fake {
             "action" => self.apply(input),
             "log" => {
                 let action = input["action_type"].clone();
+                let since = input["since"].as_str();
+                let until = input["until"].as_str();
                 let rows: Vec<Value> = self
                     .log
                     .iter()
-                    .filter(|r| r["action_type"] == action)
+                    .filter(|r| {
+                        r["action_type"] == action
+                            && since
+                                .is_none_or(|s| r["submitted_at"].as_str().is_some_and(|t| t >= s))
+                            && until
+                                .is_none_or(|u| r["submitted_at"].as_str().is_some_and(|t| t <= u))
+                    })
                     .cloned()
                     .collect();
                 self.ok(json!({"rows": rows, "withheld": 0, "continuation": null}))
@@ -422,6 +423,53 @@ impl System for Fake {
     fn policy_file(&self) -> Option<PathBuf> {
         self.policy.clone()
     }
+}
+
+/// Evaluates a store `where` filter against an object's fields in the test fake.
+fn matches_filter(f: &Value, c: &Value) -> bool {
+    if let Some(arr) = c.get("all").and_then(Value::as_array) {
+        return arr.iter().all(|sub| matches_filter(f, sub));
+    }
+    if let Some(arr) = c.get("any").and_then(Value::as_array) {
+        return arr.iter().any(|sub| matches_filter(f, sub));
+    }
+    if let Some(prop) = c.get("unresolved").and_then(Value::as_str) {
+        return f.get(prop).is_none_or(Value::is_null);
+    }
+    if let Some(e) = c.get("eq") {
+        return f[e[0].as_str().unwrap()] == e[1];
+    }
+    if let Some(i) = c.get("in") {
+        return i[1]
+            .as_array()
+            .unwrap()
+            .contains(&f[i[0].as_str().unwrap()]);
+    }
+    for (op, cmp) in [
+        ("lt", std::cmp::Ordering::Less),
+        ("gt", std::cmp::Ordering::Greater),
+    ] {
+        if let Some(pair) = c.get(op) {
+            let (Some(a), Some(b)) = (f[pair[0].as_str().unwrap()].as_str(), pair[1].as_str())
+            else {
+                return false;
+            };
+            return a.cmp(b) == cmp;
+        }
+    }
+    if let Some(pair) = c.get("ge") {
+        let (Some(a), Some(b)) = (f[pair[0].as_str().unwrap()].as_str(), pair[1].as_str()) else {
+            return false;
+        };
+        return a >= b;
+    }
+    if let Some(pair) = c.get("le") {
+        let (Some(a), Some(b)) = (f[pair[0].as_str().unwrap()].as_str(), pair[1].as_str()) else {
+            return false;
+        };
+        return a <= b;
+    }
+    panic!("filter {c}")
 }
 
 /// The scratch layout of a pass: two accounts, the roots, the stage directories, and the records written there.
@@ -4448,7 +4496,7 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
     let mut base = cost_store(&bed);
     let mut f = cost_store(&bed);
     f.paging = true;
-    f.halve("run", false);
+    f.halve("run", true);
     f.halve("unit", false);
     for (name, p) in paged_asks() {
         let want = measure::answer(&mut base, name, STORE, &p).unwrap();
@@ -4459,17 +4507,19 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
             want,
             "{name} {p}"
         );
-        for kind in ["run", "unit"] {
-            let reads = f.reads(kind, false);
+        for (kind, filtered) in [("run", true), ("unit", false)] {
+            let reads = f.reads(kind, filtered);
             if kind == "unit" && !reads_units(name, &p) {
                 assert!(reads.is_empty(), "{name} {p}");
                 continue;
             }
-            // The first page asks 1,000 with no filter; each failed page is asked again with half the limit, and
+            // The first page asks 1,000; each failed page is asked again with half the limit, and
             // the read goes on at the limit it reached, each next page with the continuation of the last answer.
             let keys = f.keys(kind);
             assert!(keys.len() > 1);
-            assert_eq!(reads[0].0, json!({"object_type": kind, "limit": 1000}));
+            assert_eq!(reads[0].0["object_type"], kind);
+            assert_eq!(reads[0].0["limit"], 1000);
+            assert!(reads[0].0["select"].is_array(), "{name} {kind}");
             let limits: Vec<u64> = reads
                 .iter()
                 .map(|(b, _)| b["limit"].as_u64().unwrap())
@@ -4487,14 +4537,11 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
             assert!(
                 reads
                     .iter()
-                    .all(|(b, ms)| b.get("where").is_none() && *ms == 5_000)
+                    .all(|(b, ms)| b.get("where").is_some() == filtered && *ms == 5_000)
             );
         }
-        // The other reads keep their page: the indicators' bulk reads start at 1,000 and are not halved.
-        assert!(
-            (f.reads("run", true).iter()).all(|(b, _)| b["limit"] == 1000),
-            "{name}"
-        );
+        // No unfiltered full scan of `run` is issued by `cost` or `share`.
+        assert!(f.reads("run", false).is_empty(), "{name}");
     }
     assert_eq!(f.applies().len(), 0, "a function applies nothing");
     // At the limit 1 the failure is returned: exit 3, the run read asked at every limit once.
@@ -4502,14 +4549,14 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
         for name in ["cost", "share"] {
             let mut g = cost_store(&bed);
             g.fail
-                .extend(HALVED.iter().map(|l| ("run", false, *l, cause)));
+                .extend(HALVED.iter().map(|l| ("run", true, *l, cause)));
             let e = measure::answer(&mut g, name, STORE, &paged_asks()[0].1).unwrap_err();
             assert_eq!(
                 (e.code, e.detail["cause"].as_str(), measure::exit_of(&e)),
                 ("process_failed", Some(cause), 3),
                 "{name}"
             );
-            let limits: Vec<u64> = (g.reads("run", false).iter())
+            let limits: Vec<u64> = (g.reads("run", true).iter())
                 .map(|(b, _)| b["limit"].as_u64().unwrap())
                 .collect();
             assert_eq!(limits, HALVED, "{name} {cause}");
@@ -4518,10 +4565,10 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
     // Another failure of the call is returned at once, as on the base.
     for name in ["cost", "share"] {
         let mut g = cost_store(&bed);
-        g.fail.push(("run", false, 1000, "spawn"));
+        g.fail.push(("run", true, 1000, "spawn"));
         let e = measure::answer(&mut g, name, STORE, &paged_asks()[0].1).unwrap_err();
         assert_eq!((e.code, measure::exit_of(&e)), ("process_failed", 3));
-        assert_eq!(g.reads("run", false).len(), 1, "{name}");
+        assert_eq!(g.reads("run", true).len(), 1, "{name}");
     }
 }
 
@@ -4533,8 +4580,8 @@ fn cost_and_share_count_an_unqualified_page() {
     let mut f = cost_store(&bed);
     // Every page of the runs and units is unqualified, one object a page.
     f.paging = true;
-    f.unqualified = vec![("run", false), ("unit", false)];
-    f.halve("run", false);
+    f.unqualified = vec![("run", true), ("unit", false)];
+    f.halve("run", true);
     f.halve("unit", false);
     for (name, p) in paged_asks() {
         let want = measure::answer(&mut base, name, STORE, &p).unwrap();
@@ -4545,8 +4592,269 @@ fn cost_and_share_count_an_unqualified_page() {
             want,
             "{name} {p}"
         );
-        assert_eq!(f.reads("run", false).len(), 9 + f.keys("run").len());
+        assert_eq!(f.reads("run", true).len(), 9 + f.keys("run").len());
     }
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+// spec: specs/ap/measure.md#R12
+#[test]
+fn r9_cost_share_and_flow_accept_rfc3339_windows() {
+    let bed = Bed::new();
+    let mut f = cost_store(&bed);
+
+    // Midnight UTC RFC 3339 matches plain YYYY-MM-DD for cost, share, and flow.
+    let cost_day = cost(
+        &mut f,
+        json!({"since": "2026-11-16", "until": "2026-11-22"}),
+    );
+    let cost_rfc = cost(
+        &mut f,
+        json!({"since": "2026-11-16T00:00:00Z", "until": "2026-11-22T00:00:00Z"}),
+    );
+    assert_eq!(cost_rfc, cost_day);
+
+    let share_day = measure::answer(
+        &mut f,
+        "share",
+        STORE,
+        &json!({"since": "2026-11-16", "until": "2026-11-17"}),
+    )
+    .unwrap();
+    let share_rfc = measure::answer(
+        &mut f,
+        "share",
+        STORE,
+        &json!({"since": "2026-11-16T00:00:00Z", "until": "2026-11-17T10:30:00Z"}),
+    )
+    .unwrap();
+    assert_eq!(share_rfc, share_day);
+
+    // Mid-day RFC 3339 until in cost advances exclusive until to the next UTC day so that day counts.
+    let cost_mid = cost(
+        &mut f,
+        json!({"since": "2026-11-16T00:00:00Z", "until": "2026-11-17T10:30:00Z"}),
+    );
+    assert_eq!(cost_mid["since"], "2026-11-16");
+    assert_eq!(cost_mid["until"], "2026-11-18");
+    assert_eq!(cost_mid["total_usd"], 10.0);
+    assert_eq!(cost_mid["merged"], 1);
+
+    // Offset and fractional seconds normalize to UTC before day boundaries.
+    let cost_offset = cost(
+        &mut f,
+        json!({"since": "2026-11-16T09:00:00.250+09:00", "until": "2026-11-17T19:30:00+09:00"}),
+    );
+    assert_eq!(cost_offset, cost_mid);
+
+    // Same-day mid-day window includes that day in cost, while equal instants stay empty.
+    let same_day = cost(
+        &mut f,
+        json!({"since": "2026-11-16T00:00:00Z", "until": "2026-11-16T10:30:00Z"}),
+    );
+    assert_eq!(
+        (same_day["since"].as_str(), same_day["until"].as_str()),
+        (Some("2026-11-16"), Some("2026-11-17"))
+    );
+    assert_eq!(same_day["total_usd"], 7.0);
+
+    let empty = cost(
+        &mut f,
+        json!({"since": "2026-11-16T10:30:00Z", "until": "2026-11-16T10:30:00Z"}),
+    );
+    assert_eq!(
+        (empty["since"].as_str(), empty["until"].as_str()),
+        (Some("2026-11-16"), Some("2026-11-16"))
+    );
+    assert_eq!(empty["total_usd"], 0.0);
+
+    // Flow also accepts RFC 3339 inputs.
+    let flow_rfc = measure::answer(
+        &mut f,
+        "flow",
+        STORE,
+        &json!({"intent": "gadget", "since": "2026-11-16T00:00:00Z", "until": "2026-11-17T10:30:00Z"}),
+    )
+    .unwrap();
+    assert_eq!(flow_rfc["merged"], 1);
+
+    // Invalid RFC 3339 inputs are still refused invalid_input (exit 2).
+    for (p, field) in [
+        (
+            json!({"since": "2026-11-16T00:00:00", "until": "2026-11-17T00:00:00Z"}),
+            "since",
+        ),
+        (
+            json!({"since": "2026-11-16T00:00:00Z", "until": "2026-11-17T25:00:00Z"}),
+            "until",
+        ),
+        (
+            json!({"since": "2026-11-17T10:30:00Z", "until": "2026-11-17T10:00:00Z"}),
+            "until",
+        ),
+        (
+            json!({"since": "2026-08-01T00:00:00Z", "until": "2026-11-01T00:00:01Z"}),
+            "until",
+        ),
+    ] {
+        let e = measure::answer(&mut f, "cost", STORE, &p).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str(), measure::exit_of(&e)),
+            ("invalid_input", field, 2),
+            "{p}"
+        );
+    }
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
+fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.put("intent", "lc", json!({"status": "confirmed"}));
+    // Seed 500 historical runs outside the 14-day window (2026-12-08..2026-12-22).
+    for i in 0..500 {
+        f.put(
+            "run",
+            &format!("old-{i:04}"),
+            json!({
+                "role": "implementer",
+                "runtime": "claude",
+                "model": OPUS,
+                "status": "closed",
+                "started_at": "2026-11-01T10:00:00Z",
+                "ended_at": "2026-11-01T10:05:00Z",
+                "measured_at": "2026-11-01T11:00:00Z",
+                "days": [{"day": "2026-11-01", "messages": 2, "usd_micros": 9_000_000, "refusals": 0, "file_reads": 1, "file_writes": 0, "store_reads": 1, "store_writes": 0}],
+            }),
+        );
+    }
+    // In-window run and cross-boundary run (ended_at 1 day before since, day flushed on since).
+    f.put(
+        "run",
+        "in-1",
+        json!({
+            "role": "implementer",
+            "runtime": "agy",
+            "model": "gemini-4-neon-high",
+            "status": "closed",
+            "started_at": "2026-12-10T10:00:00Z",
+            "ended_at": "2026-12-10T10:15:00Z",
+            "measured_at": "2026-12-10T11:00:00Z",
+            "days": [{"day": "2026-12-10", "messages": 4, "usd_micros": 2_500_000, "refusals": 0, "file_reads": 1, "file_writes": 0, "store_reads": 3, "store_writes": 0}],
+        }),
+    );
+    f.put(
+        "run",
+        "edge-1",
+        json!({
+            "role": "reviewer",
+            "runtime": "claude",
+            "model": OPUS,
+            "status": "closed",
+            "started_at": "2026-12-07T23:50:00Z",
+            "ended_at": "2026-12-07T23:55:00Z",
+            "measured_at": "2026-12-08T01:00:00Z",
+            "days": [{"day": "2026-12-08", "messages": 1, "usd_micros": 500_000, "refusals": 0, "file_reads": 0, "file_writes": 0, "store_reads": 0, "store_writes": 0}],
+        }),
+    );
+    // Run started after until whose days entry falls in-window (e.g., later start_run measuring an earlier transcript).
+    f.put(
+        "run",
+        "late-start",
+        json!({
+            "role": "implementer",
+            "runtime": "claude",
+            "model": OPUS,
+            "status": "closed",
+            "started_at": "2026-12-25T10:00:00Z",
+            "ended_at": "2026-12-25T10:05:00Z",
+            "measured_at": "2026-12-25T10:06:00Z",
+            "days": [{"day": "2026-12-10", "messages": 1, "usd_micros": 1_000_000, "refusals": 0, "file_reads": 0, "file_writes": 0, "store_reads": 1, "store_writes": 0}],
+        }),
+    );
+    f.put(
+        "merge",
+        "m-old",
+        json!({"outcome": "landed", "closed_at": "2026-11-10T10:00:00Z"}),
+    );
+    f.put(
+        "merge",
+        "m-in",
+        json!({"outcome": "landed", "closed_at": "2026-12-15T12:00:00Z"}),
+    );
+    f.put(
+        "unit",
+        "u-old",
+        json!({"state": "merged", "intent": oid("intent", "lc"), "class": "plain"}),
+    );
+    f.put(
+        "unit",
+        "u-in",
+        json!({"state": "merged", "intent": oid("intent", "lc"), "class": "plain"}),
+    );
+    f.log.push(json!({"action_type": "merge_unit", "submitted_at": "2026-11-10T10:00:00Z", "parameters": {"unit": oid("unit", "u-old")}}));
+    f.log.push(json!({"action_type": "merge_unit", "submitted_at": "2026-12-15T12:00:00Z", "parameters": {"unit": oid("unit", "u-in")}}));
+
+    let started = std::time::Instant::now();
+    let v = cost(
+        &mut f,
+        json!({"since": "2026-12-08", "until": "2026-12-22"}),
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "14-day cost took {elapsed:?}"
+    );
+    assert_eq!(v["total_usd"], 4.0);
+    assert_eq!(v["merged"], 1);
+    assert_eq!(v["landed"], 1);
+
+    // Verify date-filtered queries and zero full-store indicators scan.
+    assert!(
+        f.reads("run", false).is_empty(),
+        "cost must not scan all runs"
+    );
+    assert_eq!(f.reads("run", true).len(), 1);
+    assert!(
+        f.reads("merge", false).is_empty(),
+        "cost must not scan all merges"
+    );
+    assert_eq!(f.reads("merge", true).len(), 1);
+    assert!(
+        f.reads("review", false).is_empty() && f.reads("review", true).is_empty(),
+        "cost must not invoke indicators review scan"
+    );
+    let log_calls: Vec<&Value> = f
+        .calls
+        .iter()
+        .filter(|(a, _)| a[0] == "log")
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(log_calls.len(), 1);
+    assert_eq!(log_calls[0]["action_type"], "merge_unit");
+    assert_eq!(log_calls[0]["domain"], "work");
+    assert_eq!(log_calls[0]["since"], "2026-12-08T00:00:00Z");
+    assert_eq!(log_calls[0]["until"], "2026-12-22T00:00:00Z");
+
+    // Verify share also uses date-filtered run queries with select projection.
+    f.calls.clear();
+    let sv = measure::answer(
+        &mut f,
+        "share",
+        STORE,
+        &json!({"since": "2026-12-08", "until": "2026-12-21"}),
+    )
+    .unwrap();
+    assert_eq!(sv["groups"][0]["runs"], 3);
+    assert!(
+        f.reads("run", false).is_empty(),
+        "share must not scan all runs"
+    );
+    assert_eq!(f.reads("run", true).len(), 1);
+    assert!(f.reads("run", true)[0].0["select"].is_array());
 }
 
 // spec: specs/ap/measure.md#R6

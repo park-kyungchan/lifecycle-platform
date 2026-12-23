@@ -3593,8 +3593,9 @@ struct Launch<'a> {
     pc: Option<&'a pc::Placed>,
     /// For a launch here of a request with `host`: the reason it is not on the PC (R63).
     reason: Option<&'static str>,
-    /// An `agy` automatic resume's existing stage home and prompt argument (`specs/ap/run.md` R70).
-    agy_resume: Option<(&'a str, &'a str)>,
+    /// An `agy` automatic resume's existing stage home, prompt argument, and prior launch's
+    /// per-bucket token counts (`specs/ap/run.md` R70, R71, R73).
+    agy_resume: Option<(&'a str, &'a str, [u64; 4])>,
     /// Whether the store took the reading of R58's probe (R76); none when no probe was parsed or
     /// the request has no `unit` or `intent`.
     reading: Option<bool>,
@@ -3750,7 +3751,7 @@ fn attempt(
     // An `agy` or `codex` stage's home: the record's on a resume, else a new one named by the fresh id.
     // A launch on the PC has no home here: its PC-side home is the PC's own (R59, R79).
     let agy_existing_home = agy_resume
-        .map(|(h, _)| h)
+        .map(|(h, _, _)| h)
         .or(q.home.as_deref())
         .filter(|_| pc.is_none());
     let home = match q.runtime {
@@ -4005,7 +4006,7 @@ fn attempt(
             }
         }
         Runtime::Agy => {
-            argv.extend(agy_args(q, resume, agy_resume.map(|(_, p)| p)));
+            argv.extend(agy_args(q, resume, agy_resume.map(|(_, p, _)| p)));
             // The stage's home is the CLI's `HOME`, in place of the caller's.
             env.retain(|(k, _)| k != "HOME");
             env.push((
@@ -4119,7 +4120,14 @@ fn attempt(
     // A reviewer's or a writer's stage ends at its first result; an implementer's or a fixer's only
     // at the CLI's exit or the bound, because a result is not final while a shell it started lives.
     // An `agy` launch that resumes its conversation in the same call (R70) reads the conversation's
-    // usage, which holds the launch before it.
+    // cumulative usage, which includes both earlier records (`q.spent`) and the first launch's
+    // tokens (`prev`), so `seen.spent` subtracts both before `add_usage` sums the launches.
+    let agy_spent = match (q.spent, agy_resume) {
+        (Some(base), Some((_, _, prev))) => {
+            Some(std::array::from_fn(|i| base[i].saturating_add(prev[i])))
+        }
+        (spent, _) => spent,
+    };
     let agy_before = q.spent.map_or(0, |t| t.iter().sum::<u64>())
         + if agy_resume.is_some() {
             tally.last.get()
@@ -4129,7 +4137,7 @@ fn attempt(
     let mut seen = Seen {
         first_only: first_result(&q.role),
         runtime: q.runtime,
-        spent: q.spent,
+        spent: agy_spent,
         ceiling: q.token_ceiling,
         before: tally.call.get(),
         agy_before,
@@ -4971,6 +4979,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 if let Some(prev) = earlier.last_mut() {
                     prev["resumed_after"] = json!(target.reason);
                 }
+                let prev_tokens = TOKENS.map(|k| last["tokens"][k].as_u64().unwrap_or(0));
                 let launch = Launch {
                     earlier: &earlier,
                     lead: None,
@@ -4983,7 +4992,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     bound: target.left,
                     pc: None,
                     reason,
-                    agy_resume: Some((&target.home, &target.prompt)),
+                    agy_resume: Some((&target.home, &target.prompt, prev_tokens)),
                     reading: host_reading,
                     host_bound,
                 };
