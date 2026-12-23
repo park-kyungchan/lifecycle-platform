@@ -57,6 +57,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 env > "$here/env"; cat /proc/self/cgroup > "$here/cgroup"; echo "$PPID" > "$here/parent"; cat > /dev/null
 sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
 printf '{"type":"system","subtype":"init","session_id":"%s","mcp_servers":[]}\n' "$sid"
+# An author that ran no tool did not work (specs/ap/run.md): every stage of the fake runs one.
+printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}\n'
 # A shell forked into the background that outlives the answer, as a real session's can.
 /bin/bash -c 'echo $$ > "'"$here"'/sleeper.pid"; sleep 600; :' &
 # Under limits $here is read-only: the fake reports its writes in its answer. Under limits its
@@ -422,17 +424,17 @@ DOOR
   { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; bare 2 {error:{code:whole_suite_refused,detail:null,field:command}}|; check 0 check: on this host (pc_unreachable)|" ]; } \
     && ok "door: ap fn route answered, ap fn other was refused not_granted by the engine, a whole ap check was refused whole_suite_refused, another command with a reason ran here after pc_unreachable: $ans" \
     || bad "door: rc=$rc $ans $(tail -c 400 "$t/door.err")"
-  { [ "$(cat "$t/bin/ont.calls" 2> /dev/null)" = "$(printf 'fn route ONT_ROLE=implementer\nfn other ONT_ROLE=implementer')" ] && grep -q '^ping ' "$t/bin/tailscale.calls" 2> /dev/null; } \
+  # The hold of the PC (specs/ap/check.md R4) is asked by the call run here, not by the stage.
+  { [ "$(grep -v '^fn sql_check_host ' "$t/bin/ont.calls" 2> /dev/null)" = "$(printf 'fn route ONT_ROLE=implementer\nfn other ONT_ROLE=implementer')" ] && grep -q '^ping ' "$t/bin/tailscale.calls" 2> /dev/null; } \
     && ok "door: the engine was asked as the implementer for both names and the ping ran, both outside the view" \
     || bad "door: ont $(cat "$t/bin/ont.calls" 2> /dev/null) tailscale $(cat "$t/bin/tailscale.calls" 2> /dev/null)"
   python3 -I -c 'import json,os,sys; t=sys.argv[1]; f=t+"/door.jsonl"
 lines=[json.loads(l) for l in open(f)]
 checks=[(l["verb"], l["reason"], l["why"]) for l in lines if l["verb"] in ("check", "checked")]
-sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 5
+sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 4
          or any(l["run"] != t+"/door.md.run.json" or l["role"] != "implementer" for l in lines)
-         or checks != [("check", "whole_suite_refused", None), ("check", "pc_unreachable", "a doubt of the gate"),
-                       ("checked", None, "a doubt of the gate")])' "$t" \
-    && ok "door: its record is mode 0600 with five lines of this stage's run and role, the whole check's with its reason" || bad "door: record $(ls -l "$t/door.jsonl" 2> /dev/null) $(cat "$t/door.jsonl" 2> /dev/null)"
+         or checks != [("check", "pc_unreachable", "a doubt of the gate"), ("checked", None, "a doubt of the gate")])' "$t" \
+    && ok "door: its record is mode 0600 with four lines of this stage's run and role, none of the refused whole check (specs/ap/door.md R17)" || bad "door: record $(ls -l "$t/door.jsonl" 2> /dev/null) $(cat "$t/door.jsonl" 2> /dev/null)"
   head=$(git -C "$t/dcwd" rev-parse HEAD)
   python3 -I -c 'import json,sys; t,head=sys.argv[1:3]
 rows=[json.loads(l) for l in open(t+"/checks.jsonl")]
