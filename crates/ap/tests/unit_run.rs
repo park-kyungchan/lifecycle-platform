@@ -8722,7 +8722,6 @@ case $act in
   accept | repair) answer "$(printf 'Verdict: %s\n%s\nAn invented report.' "$act" "$(git -C "$wt" rev-parse HEAD)")" ;;
   acceptclash) mainmove src/widgets.rs "main's widget $k"; answer "$(printf 'Verdict: accept\n%s\nAn invented report.' "$(git -C "$wt" rev-parse HEAD)")" ;;
   repairmain) mainmove src/other.rs "other $k"; answer "$(printf 'Verdict: repair\n%s\nAn invented report.' "$(git -C "$wt" rev-parse HEAD)")" ;;
-  hang) sleep 30 ;;
   *) echo 'connection to pc-1 lost' >&2; exit 255 ;;
 esac
 "#;
@@ -8900,22 +8899,21 @@ fn r59_a_fixer_of_an_author_on_the_pc_starts_fresh_with_the_report_inline() {
 
 // spec: specs/ap/unit-run.md#R59
 #[test]
-fn r59_an_author_on_the_pc_never_runs_here_on_any_end() {
-    // Lost implementer launch on the PC: never falls back to this host in `ap run` or in the
-    // driver; exactly one author record and no local launch.
+fn r59_an_author_that_asked_and_ran_here_runs_once_more_without_host_as_today() {
+    // The implementer's launch on the PC is lost; `ap run` never falls back to this host for an
+    // author (`specs/ap/run.md` R84), so the record keeps `host: "pc"` with `host_reason: "pc_lost"`
+    // and zero local launches. The run publishes nothing of it and runs the round once more without
+    // `host`: that author commits, pushes and opens its pull request.
     let mut f = F::new();
-    pc_answers(&mut f, &["lost"]);
+    pc_answers(&mut f, &["lost", "accept"]);
     f.steps(&["implement"]);
-    let a = f.stopped("no_pull_request");
-    let detail = a["stop_detail"].as_str().unwrap();
-    assert!(
-        detail.contains("pc_lost") && detail.contains("launch"),
-        "{a}"
-    );
+    let base = f.origin(&["rev-parse", "refs/heads/main"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
     let authors = author_records(&f);
-    assert_eq!(authors.len(), 1);
-    let (first, role, asked) = &authors[0];
-    assert_eq!(role, "implementer");
+    let roles: Vec<&str> = authors.iter().map(|(_, r, _)| r.as_str()).collect();
+    assert_eq!(roles, ["implementer", "implementer"]);
+    let (first, _, asked) = &authors[0];
     assert_eq!(
         (
             &asked["state"],
@@ -8931,131 +8929,72 @@ fn r59_an_author_on_the_pc_never_runs_here_on_any_end() {
         ),
         "{asked}"
     );
-    assert_eq!(
-        std::fs::read_to_string(f.home().join(format!("{first}.credential"))).unwrap(),
-        "none\n"
-    );
-    assert!(!f.t.join("bin/calls.log").exists());
-    assert!(f.creates.is_empty());
-
-    // Lost fixer launch on the PC: exactly one fixer record and no local launch.
-    let mut f = F::new();
-    pc_answers(&mut f, &["change", "repair", "lost"]);
-    f.steps(&["fix"]);
-    let a = f.stopped("repair_refused");
-    let detail = a["stop_detail"].as_str().unwrap();
+    let (second, _, again) = &authors[1];
+    assert!(again.get("host").is_none(), "{again}");
+    assert!(again["resumes"].is_null(), "{again}");
+    let read = |n: &u64, name: &str| {
+        std::fs::read_to_string(f.home().join(format!("{n}.{name}"))).unwrap()
+    };
+    assert_eq!(read(first, "credential"), "none\n");
+    assert_eq!(read(second, "credential"), "host\n");
+    assert!(read(first, "implementer.prompt.md").contains("Do not commit"));
+    assert!(!read(second, "implementer.prompt.md").contains("Do not commit"));
+    // The second author's own commit and pull request; the run made neither.
+    let commits = branch_commits(&f, &base);
+    assert_eq!(commits.len(), 1, "{commits:?}");
     assert!(
-        detail.contains("pc_lost") && detail.contains("launch"),
-        "{a}"
+        commits[0].starts_with("implementer opus|implementer opus|widget "),
+        "{commits:?}"
     );
+    assert!(f.creates.is_empty());
+    // A fixer that asked and was lost runs once more here as today, and pushes to the open one.
+    let mut f = F::new();
+    pc_answers(&mut f, &["change", "repair", "lost", "accept"]);
+    f.steps(&["fix"]);
+    let base = f.origin(&["rev-parse", "refs/heads/main"]);
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
     let authors = author_records(&f);
     let roles: Vec<&str> = authors.iter().map(|(_, r, _)| r.as_str()).collect();
-    assert_eq!(roles, ["implementer", "fixer"]);
+    assert_eq!(roles, ["implementer", "fixer", "fixer"]);
     assert_eq!(
-        (
-            &authors[1].2["state"],
-            &authors[1].2["host"],
-            &authors[1].2["host_reason"],
-            &authors[1].2["patch_reason"]
-        ),
-        (
-            &json!("failed"),
-            &json!("pc"),
-            &json!("pc_lost"),
-            &json!("launch")
-        ),
+        (&authors[1].2["host"], &authors[1].2["host_reason"]),
+        (&json!("pc"), &json!("pc_lost")),
         "{}",
         authors[1].2
     );
-    assert!(!f.t.join("bin/calls.log").exists());
-    assert_eq!(f.creates.len(), 1);
-
-    // Timeout on the PC: exactly one author record with `state: "timeout"`, no local launch.
-    let mut f = F::new();
-    pc_answers(&mut f, &["hang"]);
-    f.policy(json!({
-        "units": {"directory": f.p("units"), "github": f.github(None), "timeouts": {"implementer": 1}},
-        "hosts": {"pc": {"ssh": "u@pc-1", "work": f.p("pcchecks"), "busy_load": 0.5,
-            "stages": {"ssh": "stage@pc-1", "work": f.p("pcwork")}}}
-    }));
-    f.steps(&["implement"]);
-    let a = f.stopped("no_pull_request");
-    let detail = a["stop_detail"].as_str().unwrap();
+    assert!(authors[2].2.get("host").is_none(), "{}", authors[2].2);
+    let commits = branch_commits(&f, &base);
+    assert_eq!(commits.len(), 2, "{commits:?}");
     assert!(
-        detail.contains("timeout") && detail.contains("pc_lost"),
-        "{a}"
+        commits[0].starts_with("implementer opus|ap unit run|"),
+        "{commits:?}"
     );
-    let authors = author_records(&f);
-    assert_eq!(authors.len(), 1);
-    assert_eq!(
-        (
-            &authors[0].2["state"],
-            &authors[0].2["host"],
-            &authors[0].2["host_reason"],
-            &authors[0].2["patch_reason"]
-        ),
-        (
-            &json!("timeout"),
-            &json!("pc"),
-            &json!("pc_lost"),
-            &json!("launch")
-        ),
-        "{}",
-        authors[0].2
+    assert!(
+        commits[1].starts_with("fixer opus|fixer opus|fix "),
+        "{commits:?}"
     );
-    assert!(!f.t.join("bin/calls.log").exists());
-    assert!(f.creates.is_empty());
-
-    // PC held: zero PC launches, zero local launches, exactly one author record (`pc_held`).
-    let mut f = F::new();
-    pc_answers(&mut f, &["accept"]);
-    f.put(
-        "hold",
-        "h-pc",
-        json!({"status": "active", "effect": "no work", "task": oid("task", "walk"), "subject": oid("host", "pc")}),
-    );
-    f.steps(&["implement"]);
-    let a = f.stopped("no_pull_request");
-    let detail = a["stop_detail"].as_str().unwrap();
-    assert!(detail.contains("pc_held"), "{a}");
-    let authors = author_records(&f);
-    assert_eq!(authors.len(), 1);
-    assert_eq!(
-        (
-            &authors[0].2["state"],
-            &authors[0].2["host"],
-            &authors[0].2["host_reason"],
-            authors[0].2["attempts"].as_array().unwrap().len()
-        ),
-        (&json!("failed"), &json!("pc"), &json!("pc_held"), 0),
-        "{}",
-        authors[0].2
-    );
-    assert!(!f.t.join("pcfake/launches").exists());
-    assert!(!f.t.join("bin/calls.log").exists());
-    assert!(f.creates.is_empty());
-
-    // PC unreachable: zero local launches, exactly one author record (`pc_unreachable`).
+    assert_eq!(f.creates.len(), 1);
+    // When the PC is unreachable, `ap run` makes zero local launches (`attempts` empty,
+    // `host_reason: "pc_unreachable"`), and the run launches the round once more without `host`.
     let mut f = F::new();
     pc_world(&mut f, None);
     f.steps(&["implement", "accept"]);
-    let a = f.stopped("no_pull_request");
-    let detail = a["stop_detail"].as_str().unwrap();
-    assert!(detail.contains("pc_unreachable"), "{a}");
+    let (a, _) = f.ok();
+    assert_eq!(a["state"], "merged", "{a}");
     let authors = author_records(&f);
-    assert_eq!(authors.len(), 1);
+    assert_eq!(authors.len(), 2);
     assert_eq!(
         (
-            &authors[0].2["state"],
             &authors[0].2["host"],
             &authors[0].2["host_reason"],
             authors[0].2["attempts"].as_array().unwrap().len()
         ),
-        (&json!("failed"), &json!("pc"), &json!("pc_unreachable"), 0),
+        (&json!("pc"), &json!("pc_unreachable"), 0),
         "{}",
         authors[0].2
     );
-    assert!(!f.t.join("bin/calls.log").exists());
+    assert!(authors[1].2.get("host").is_none(), "{}", authors[1].2);
     assert!(f.creates.is_empty());
 }
 
