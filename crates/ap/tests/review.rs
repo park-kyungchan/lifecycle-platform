@@ -1481,7 +1481,7 @@ fn start_admits_sonnet_under_repository_policy() {
 fn start_always_refuses_same_family_under_cross_family_without_others_short_override() {
     let policy = admission_policy(Some(true));
     let want = json!({"family": "anthropic", "author_family": "anthropic"});
-    // Same-family is ALWAYS refused `review_same_family` under `cross_family: true` before any quota probe,
+    // Same-family without an owner word (R14) is refused `review_same_family` under `cross_family: true` before any quota probe,
     // regardless of whether `quota_routing` is present or other families are short.
     let no_quota = {
         let mut p = admission_policy(Some(true));
@@ -1496,6 +1496,245 @@ fn start_always_refuses_same_family_under_cross_family_without_others_short_over
         assert_eq!(detail, want);
     }
     let _ = quota_search;
+}
+
+/// The `ont get` of the owner word `key` with `fields`, answered by a store whose clock reads `now`.
+fn word_get(key: &str, fields: Value, now: u64) -> Step {
+    let mut s = get_of("owner_word", key, fields);
+    s.bytes = {
+        let mut v: Value = serde_json::from_slice(&s.bytes).unwrap();
+        v["now"] = json!(now);
+        serde_json::to_vec(&v).unwrap()
+    };
+    s
+}
+/// A granted `bypass_merge` word for `target`, of the request `rq-1`, granted at 2026-11-13T09:30:00Z.
+fn same_family_word(target: &str) -> Value {
+    json!({"status": "granted", "act_class": "bypass_merge", "target": target,
+        "request": id_of("request", "rq-1"), "granted_at": "2026-11-13T09:30:00Z"})
+}
+/// `admission_request("opus", Some("anthropic"))` with the owner word `w-1`.
+fn word_request() -> Value {
+    let mut r = admission_request("opus", Some("anthropic"));
+    r["owner_word"] = json!("w-1");
+    r
+}
+
+// spec: specs/ap/review.md#R14
+#[test]
+fn r14_an_owner_word_admits_a_same_family_review_of_its_pull_requests() {
+    let policy = admission_policy(Some(true));
+    let verified = || get_of("request", "rq-1", json!({"words_verified": true}));
+    // A good word for this pull request alone, or for a list holding it, in any order; the store's
+    // clock at the grant and 86,400 s after it: admitted, no quota read, `same_family_admitted` recorded.
+    for (target, now) in [
+        ("owner/repo#12:same_family_review", NOW - 86_400),
+        ("owner/repo#12:same_family_review", NOW),
+        ("owner/repo#30,12,7:same_family_review", NOW),
+        ("owner/repo#1,2,3,4,5,6,7,8,9,12:same_family_review", NOW),
+        // One message naming pull requests of two repositories: each group read for its own repository.
+        ("owner/repo#12;other/x#7:same_family_review", NOW),
+        ("other/x#7,8;owner/repo#12:same_family_review", NOW),
+        (
+            "other/x#1,2,3,4,5;owner/repo#6,7,8,9,12:same_family_review",
+            NOW,
+        ),
+    ] {
+        let mut s = Script::new(vec![
+            word_get("w-1", same_family_word(target), now),
+            verified(),
+            search_reviews(vec![]),
+            pr(HEAD, "OPEN", "main"),
+            admission_apply(
+                "opus",
+                "anthropic",
+                json!({"author_family": "anthropic", "same_family_admitted": true}),
+            ),
+        ])
+        .with_policy(&policy);
+        assert_eq!(
+            execute(&mut s, "start", &word_request()).unwrap().1,
+            0,
+            "{target}"
+        );
+        s.finish();
+    }
+
+    // Each refusal of the word, as `ap merge break-glass` refuses it; nothing applied, no quota read.
+    let with = |extra: Value| {
+        let mut w = same_family_word("owner/repo#12:same_family_review");
+        w.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        w
+    };
+    let cases: Vec<(Vec<Step>, &str)> = vec![
+        (
+            vec![unavailable_get("owner_word", "w-1")],
+            "word_not_granted",
+        ),
+        (
+            vec![word_get("w-1", with(json!({"status": "used"})), NOW)],
+            "word_not_granted",
+        ),
+        (
+            vec![word_get("w-1", with(json!({"status": "revoked"})), NOW)],
+            "word_not_granted",
+        ),
+        (
+            vec![word_get(
+                "w-1",
+                with(json!({"act_class": "lift_hold"})),
+                NOW,
+            )],
+            "word_other_act",
+        ),
+        (
+            vec![
+                word_get("w-1", with(json!({})), NOW),
+                get_of("request", "rq-1", json!({"words_verified": false})),
+            ],
+            "word_not_verified",
+        ),
+        (
+            vec![
+                word_get("w-1", with(json!({})), NOW),
+                unavailable_get("request", "rq-1"),
+            ],
+            "word_not_verified",
+        ),
+        (
+            vec![word_get("w-1", with(json!({"request": null})), NOW)],
+            "word_not_verified",
+        ),
+        (
+            vec![word_get("w-1", with(json!({})), NOW + 1), verified()],
+            "word_expired",
+        ),
+        (
+            vec![
+                word_get("w-1", with(json!({"granted_at": null})), NOW),
+                verified(),
+            ],
+            "word_expired",
+        ),
+    ];
+    for (steps, code) in cases {
+        let mut s = Script::new(steps).with_policy(&policy);
+        s.files.remove(PROMPT);
+        refusal(&mut s, "start", &word_request(), code, "owner_word");
+    }
+
+    // A word for another pull request, another repository, a break-glass target, or a target that is
+    // not of the form: `word_other_target`.
+    for target in [
+        "owner/repo#13:same_family_review",
+        "owner/repo#13,120,1:same_family_review",
+        "other/repo#12:same_family_review",
+        "owner/repo2#12:same_family_review",
+        &format!("owner/repo#12@{HEAD}"),
+        "owner/repo#12",
+        "owner/repo#012:same_family_review",
+        "owner/repo#0,12:same_family_review",
+        "owner/repo#12,:same_family_review",
+        "owner/repo#,12:same_family_review",
+        "owner/repo#12, 7:same_family_review",
+        "owner/repo#12:same_family_review ",
+        " owner/repo#12:same_family_review",
+        "owner/repo#12:same_family_review:same_family_review",
+        "owner/repo#12;7:same_family_review",
+        "owner/repo#+12:same_family_review",
+        "owner/repo#1,2,3,4,5,6,7,8,9,10,12:same_family_review",
+        "owner/repo#12:break_glass",
+        "#12:same_family_review",
+        "",
+        // Two repositories: the number of the other repository, 11 numbers over two groups, an empty
+        // group, a trailing ';', a repeated repository, a space, a repository not owner/name, a
+        // break-glass target joined by ';'.
+        "owner/repo#7;other/x#12:same_family_review",
+        "other/x#12;owner/repo#7:same_family_review",
+        "owner/repo#1,2,3,4,5,12;other/x#6,7,8,9,10:same_family_review",
+        "owner/repo#12;:same_family_review",
+        ";owner/repo#12:same_family_review",
+        "owner/repo#12;;other/x#7:same_family_review",
+        "owner/repo#12;other/x#:same_family_review",
+        "owner/repo#12;other/x:same_family_review",
+        "owner/repo#12;owner/repo#7:same_family_review",
+        "owner/repo#7;owner/repo#12:same_family_review",
+        "owner/repo#12; other/x#7:same_family_review",
+        "owner/repo#12;other/x #7:same_family_review",
+        "owner/repo#12;x#7:same_family_review",
+        "owner/repo#12;a/b/c#7:same_family_review",
+        &format!("owner/repo#12@{HEAD};other/x#7:same_family_review"),
+        &format!("owner/repo#12;other/x#7@{HEAD}:same_family_review"),
+        &format!("other/x#7;owner/repo#12@{HEAD}"),
+    ] {
+        let mut s =
+            Script::new(vec![word_get("w-1", same_family_word(target), NOW)]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let detail = refusal(
+            &mut s,
+            "start",
+            &word_request(),
+            "word_other_target",
+            "owner_word",
+        );
+        assert_eq!(detail, Value::Null, "{target}");
+    }
+
+    // The word's key: a string without whitespace of at most 120 bytes, else `invalid_input` before any call.
+    for bad in [
+        json!(""),
+        json!("w 1"),
+        json!("w\t1"),
+        json!("w".repeat(121)),
+        json!(5),
+    ] {
+        let mut r = word_request();
+        r["owner_word"] = bad.clone();
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        refusal(&mut s, "start", &r, "invalid_input", "owner_word");
+        assert!(s.calls.is_empty(), "{bad}: {:?}", s.calls);
+    }
+    // Beside a unit, or without a pull request: `invalid_input` before any call, whatever the policy.
+    for pol in [Some(&policy), None] {
+        let mut beside_unit = word_request();
+        beside_unit["unit"] = json!("u-1");
+        let mut no_pr = word_request();
+        no_pr.as_object_mut().unwrap().remove("pull_request");
+        for r in [beside_unit, no_pr] {
+            let mut s = Script::new(vec![]);
+            if let Some(p) = pol {
+                s = s.with_policy(p);
+            }
+            refusal(&mut s, "start", &r, "invalid_input", "owner_word");
+            assert!(s.calls.is_empty(), "{:?}", s.calls);
+        }
+    }
+    // A key of 120 bytes is read.
+    let mut r = word_request();
+    r["owner_word"] = json!("w".repeat(120));
+    let mut s =
+        Script::new(vec![unavailable_get("owner_word", &"w".repeat(120))]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    refusal(&mut s, "start", &r, "word_not_granted", "owner_word");
+
+    // With families that differ the word is not read: the usual quota path runs, nothing is admitted.
+    let mut r = admission_request("opus", Some("openai"));
+    r["owner_word"] = json!("w-1");
+    let mut s = Script::new(vec![
+        quota_search_accounts(&[("a", 0.40)]),
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply("opus", "anthropic", json!({"author_family": "openai"})),
+    ])
+    .with_policy(&policy);
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+    // ... and an exhausted quota stays refused, the word notwithstanding.
+    let mut s = Script::new(vec![quota_search_accounts(&[("a", 0.95)])]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    refusal(&mut s, "start", &r, "cross_family_unavailable", "model");
 }
 
 // spec: specs/ap/review.md#R6
@@ -3327,4 +3566,142 @@ fn r12_reap_abandons_stale_running_reviews_and_keeps_fresh_ones() {
             "older_than_seconds",
         );
     }
+}
+
+/// The `start_unit_review` apply of a review of `kind` of `owner/repo` at `HEAD` with no pull request, by `opus`,
+/// with the `extra` members.
+fn landed_apply(kind: &str, extra: Value) -> Step {
+    let prompt_hash = hash(b"Review this head\n");
+    let mut parameters = json!({"kind":kind,"head":HEAD,"base":BASE,"repository":"owner/repo","model":"opus","family":"anthropic","effort":"high","prompt":PROMPT,"prompt_sha256":prompt_hash});
+    for (k, v) in extra.as_object().unwrap() {
+        parameters[k] = v.clone();
+    }
+    apply(
+        "start_unit_review",
+        format!(
+            "rv-start-{}",
+            &hash(format!("example\n{kind}\n{HEAD}\n{prompt_hash}").as_bytes())[..40]
+        ),
+        parameters,
+    )
+}
+/// `admission_request("opus", author_family)` of `kind` without `pull_request`: a look at a head that has landed.
+fn landed_request(kind: &str, author_family: Option<&str>) -> Value {
+    let mut r = admission_request("opus", author_family);
+    r["kind"] = json!(kind);
+    r.as_object_mut().unwrap().remove("pull_request");
+    r
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_a_packet_of_a_landed_head_by_the_authors_family_is_refused() {
+    // `review_same_family` before the prompt and any write; no owner word can name a head without a pull request.
+    let policy = admission_policy(Some(true));
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    let detail = refusal(
+        &mut s,
+        "start",
+        &landed_request("packet", Some("anthropic")),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(
+        detail,
+        json!({"family": "anthropic", "author_family": "anthropic"})
+    );
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+    let mut r = landed_request("packet", Some("anthropic"));
+    r["owner_word"] = json!("w-1");
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    refusal(&mut s, "start", &r, "invalid_input", "owner_word");
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_a_packet_of_a_landed_head_needs_the_authors_family() {
+    let mut s = Script::new(vec![]).with_policy(&admission_policy(Some(true)));
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &landed_request("packet", None),
+        "invalid_input",
+        "author_family",
+    );
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_a_packet_of_a_landed_head_by_another_family_with_quota_starts() {
+    // It starts after the quota probe, nothing admitted, no hosting service read.
+    let mut s = Script::new(vec![
+        quota_search_accounts(&[("a", 0.40)]),
+        landed_apply("packet", json!({"author_family": "openai"})),
+    ])
+    .with_policy(&admission_policy(Some(true)));
+    let r = landed_request("packet", Some("openai"));
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_a_packet_of_a_landed_head_by_another_family_without_quota_is_refused() {
+    let mut s = Script::new(vec![quota_search_accounts(&[("a", 0.95)])])
+        .with_policy(&admission_policy(Some(true)));
+    s.files.remove(PROMPT);
+    let r = landed_request("packet", Some("openai"));
+    refusal(&mut s, "start", &r, "cross_family_unavailable", "model");
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_a_packet_of_a_landed_head_records_the_admission_of_cross_family_false() {
+    // With `cross_family` false the author's family is admitted and recorded, as with a pull request (R6 (c)).
+    let mut s = Script::new(vec![landed_apply(
+        "packet",
+        json!({"author_family": "anthropic", "same_family_admitted": true}),
+    )])
+    .with_policy(&admission_policy(Some(false)));
+    let r = landed_request("packet", Some("anthropic"));
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_other_kinds_and_a_packet_without_a_repository_start_as_before() {
+    let policy = admission_policy(Some(true));
+    // A design review of a head without a pull request and without an author family starts as before.
+    let mut s = Script::new(vec![landed_apply("design", json!({}))]).with_policy(&policy);
+    let r = landed_request("design", None);
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+    // So does one by the author's own family: no admission is read or recorded.
+    let mut s = Script::new(vec![landed_apply(
+        "design",
+        json!({"author_family": "anthropic"}),
+    )])
+    .with_policy(&policy);
+    let r = landed_request("design", Some("anthropic"));
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+    // A packet without a repository (and so without a pull request) starts as before.
+    let mut s = Script::new(vec![{
+        let mut a = landed_apply("packet", json!({"author_family": "anthropic"}));
+        a.body["parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("repository");
+        a
+    }])
+    .with_policy(&policy);
+    let mut r = landed_request("packet", Some("anthropic"));
+    r.as_object_mut().unwrap().remove("repository");
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
 }
