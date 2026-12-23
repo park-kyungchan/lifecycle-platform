@@ -1207,11 +1207,13 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         argv = json.loads(argv_log.read_text(encoding="utf-8"))
         self.assertNotIn("--permission-mode", argv)
+        self.assertNotIn("--allowedTools", argv)
         self.assertNotIn("plan", argv)
-        self.assertIn("--tools", argv)
-        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Glob,Grep")
-        self.assertIn("--allowedTools", argv)
-        self.assertEqual(argv[argv.index("--allowedTools") + 1], "Read,Glob,Grep")
+        i = argv.index("--restricted")
+        self.assertEqual(
+            argv[i:],
+            ["--restricted", "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--output-format", "json"],
+        )
 
     def test_read_dir_passed_to_agy_and_claude_and_refused_for_codex(self) -> None:
         d1 = self.t / "extra-one"
@@ -1221,7 +1223,7 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         prompt = self.t / "rd-prompt.md"
         prompt.write_text("Read extras.\n", encoding="utf-8")
 
-        # Claude receives repeated --add-dir alongside --tools and --allowedTools.
+        # Claude receives repeated --add-dir after --restricted --strict-mcp-config --tools Read,Glob,Grep.
         cl_argv_log = self.t / "cl-rd-argv.json"
         cl_spy = self.t / "claude"
         cl_spy.write_text(
@@ -1255,10 +1257,27 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         )
         self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
         cl_argv = json.loads(cl_argv_log.read_text(encoding="utf-8"))
+        self.assertNotIn("--permission-mode", cl_argv)
+        self.assertNotIn("--allowedTools", cl_argv)
+        self.assertNotIn("plan", cl_argv)
         cl_add_dirs = [cl_argv[i + 1] for i, tok in enumerate(cl_argv) if tok == "--add-dir"]
         self.assertEqual(cl_add_dirs, [os.path.realpath(str(d1)), os.path.realpath(str(d2))])
-        self.assertNotIn("plan", cl_argv)
-        self.assertEqual(cl_argv[cl_argv.index("--tools") + 1], "Read,Glob,Grep")
+        i = cl_argv.index("--restricted")
+        self.assertEqual(
+            cl_argv[i:],
+            [
+                "--restricted",
+                "--strict-mcp-config",
+                "--tools",
+                "Read,Glob,Grep",
+                "--add-dir",
+                os.path.realpath(str(d1)),
+                "--add-dir",
+                os.path.realpath(str(d2)),
+                "--output-format",
+                "json",
+            ],
+        )
 
         # AGY receives repeated --add-dir on both stream-json and fallback text calls, keeping read-only settings.
         agy_argv_log = self.t / "agy-rd-argv.jsonl"

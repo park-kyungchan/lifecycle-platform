@@ -478,7 +478,7 @@ class ApAdhocRunTest(unittest.TestCase):
         )
         self.assertEqual(r_ex.returncode, 3, r_ex.stderr)
 
-        # Explicit claude ok path (plan mode, Read,Glob,Grep, CLAUDE_CONFIG_DIR).
+        # Explicit claude ok path (--restricted, --strict-mcp-config, --tools Read,Glob,Grep, CLAUDE_CONFIG_DIR).
         cl_prompt = self.t / "cl-ok.md"
         cl_prompt.write_text("CLAUDE_PROMPT review this\n", encoding="utf-8")
         r_cl_ok = subprocess.run(

@@ -19,7 +19,7 @@ Wave 11 Stage 1 provenance binding & immutable canonical family gating):
    - Under production policy, accepts --author-sidecar only from the trusted DEFAULT_RUNS_DIR.
    - SHA-256 establishes artifact integrity within this trusted local execution workflow.
 7. Explicit 4-tier cross-family fallback for `--runtime auto --task review`:
-     Tier 1: claude (claude-pick, read-only plan mode)
+     Tier 1: claude (claude-pick, --restricted --strict-mcp-config --tools Read,Glob,Grep)
      Tier 2: codex (gpt-6.2-sol, --ignore-user-config -s read-only)
      Tier 3: agy (claude-opus-5-5-high, account a, policy-allowed, no Anthropic API key)
      Tier 4: agy (agy-pick, evaluated strictly by resolved model family)
@@ -1855,9 +1855,9 @@ def run_attempt(
         if effort:
             cmd += ["--effort", effort]
         cmd += [
+            "--restricted",
+            "--strict-mcp-config",
             "--tools",
-            "Read,Glob,Grep",
-            "--allowedTools",
             "Read,Glob,Grep",
             *add_dir_args,
             "--output-format",
