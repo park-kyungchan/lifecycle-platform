@@ -36,4 +36,4 @@ The user reads in a terminal: put aligned blocks into `text` fences of at most 8
 
 End with one line: what is complete, or what waits and what comes next.
 
-Make a standalone HTML page only when the user asks for one, as [standalone-html.md](references/standalone-html.md) describes.
+Make a standalone HTML page only when the user asks for one, as [standalone-html.md](references/standalone-html.md) describes. The page of an interview he has asked for once and for all: the skill [interview](../interview/SKILL.md) says when.
