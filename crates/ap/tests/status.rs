@@ -6348,7 +6348,7 @@ fn active_holds_are_never_dropped_and_include_subjectless_holds() {
     let mut f = fixture();
     f.objects.retain(|(t, _), _| t != "unit" && t != "hold");
     let hold_effect = |i: usize| {
-        if i % 5 == 0 {
+        if i.is_multiple_of(5) {
             format!("subjectless-{i:02} {}", "h".repeat(80))
         } else {
             format!("scoped-{i:02} {}", "h".repeat(80))
@@ -6386,7 +6386,7 @@ fn active_holds_are_never_dropped_and_include_subjectless_holds() {
     .concat();
     capped.push(front_row("more", "hold", "5 not shown", ""));
     f.fns.insert("sql_front_door".into(), json!(capped));
-    f.cwd = Some(root.clone().into());
+    f.cwd = Some(root.clone());
     let lines = brief_of(&mut f, &Call::Open(None));
     assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
     assert_eq!(count_prefix(&lines, "hold-"), 25, "{lines:#?}");
@@ -6474,7 +6474,7 @@ fn active_holds_are_never_dropped_and_include_subjectless_holds() {
     // shown beside many intents, questions, and findings; without a hold, `active holds: none`.
     for hold_count in [5usize, 20usize] {
         let mut fb = F::empty();
-        fb.cwd = Some(root.clone().into());
+        fb.cwd = Some(root.clone());
         fb.files.insert(
             CONFIG.into(),
             json!({"state": "/var/lib/agent-platform/deliver"}).to_string(),
@@ -6549,7 +6549,7 @@ fn active_holds_are_never_dropped_and_include_subjectless_holds() {
     }
 
     let mut fb_none = F::empty();
-    fb_none.cwd = Some(root.into());
+    fb_none.cwd = Some(root);
     fb_none.files.insert(
         CONFIG.into(),
         json!({"state": "/var/lib/agent-platform/deliver"}).to_string(),

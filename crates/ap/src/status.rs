@@ -1106,7 +1106,7 @@ const SECTIONS: [(&str, &str, usize); 4] = [
 ];
 /// `ap status` and `ap status --brief`: the current `00.` first rules in at most `RULES_BYTES` bytes ahead
 /// of the rows of `sql_front_door` and the record of the last delivery in at most `FRONT_BYTES` bytes
-/// (R63, R64). A store whose schema has no such function is read by `searched_rows`.
+/// (R63, R64), or more when the active holds alone need more. A store whose schema has no such function is read by `searched_rows`.
 fn front_door(
     s: &mut impl System,
     store: Option<&str>,
