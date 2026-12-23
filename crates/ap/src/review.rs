@@ -644,10 +644,87 @@ fn policy_of(s: &impl System) -> Value {
 fn names_unit(r: &Value) -> bool {
     r.get("unit").is_some_and(|u| !u.is_null())
 }
+/// An owner word is good within this many seconds of its grant, by the store's clock (`specs/ap/merge.md` R22,
+/// `specs/ap/review.md` R14).
+pub(crate) const WORD_SECONDS: u64 = 86_400;
+/// The longest key of an owner word.
+pub(crate) const WORD_KEY_MAX: usize = 120;
+/// The owner word `word` is granted, of the class `bypass_merge`, for a target `target` accepts, of a request
+/// with `words_verified` true, and at most `WORD_SECONDS` old by the store's clock; else the refusal
+/// `word_not_granted`, `word_other_act`, `word_other_target`, `word_not_verified` or `word_expired` (field
+/// `owner_word`), checked in that order. It reads the word and uses nothing: `ap merge break-glass` (`specs/ap/merge.md`
+/// R22) and the same-family admission of `ap review start` (`specs/ap/review.md` R14) share it.
+pub(crate) fn check_owner_word(
+    s: &mut impl System,
+    store: Option<&str>,
+    word: &str,
+    target: impl Fn(&str) -> bool,
+) -> Result<(), Failure> {
+    let refuse = |code: &'static str, detail: Value| Err(fail(code, "owner_word", detail));
+    let Some((_, w, now)) = crate::store::head_now(s, store, "owner_word", word)? else {
+        return refuse("word_not_granted", json!("unknown"));
+    };
+    if w["status"] != "granted" {
+        return refuse("word_not_granted", json!(w["status"]));
+    }
+    if w["act_class"] != "bypass_merge" {
+        return refuse("word_other_act", json!(w["act_class"]));
+    }
+    if !w["target"].as_str().is_some_and(target) {
+        return refuse("word_other_target", Value::Null);
+    }
+    let request = w["request"]["native_key"].as_str().unwrap_or_default();
+    let verified = match request {
+        "" => false,
+        key => crate::store::get(s, store, "request", key)?
+            .is_some_and(|q| q["words_verified"] == true),
+    };
+    if !verified {
+        return refuse("word_not_verified", Value::Null);
+    }
+    let now = now.ok_or_else(|| error("store_answer_unreadable", "owner_word"))?;
+    let granted = w["granted_at"].as_str().and_then(crate::run::parse_rfc3339);
+    if granted.is_none_or(|g| now > g + WORD_SECONDS) {
+        return refuse("word_expired", json!(w["granted_at"]));
+    }
+    Ok(())
+}
+/// Whether `target` is `<repository>#<n>[,<n>...]:same_family_review` with 1 to 10 numbers (each without a
+/// sign or a leading zero, in any order) of which one is `pull_request` (`specs/ap/review.md` R14).
+fn same_family_target(target: &str, repository: &str, pull_request: u64) -> bool {
+    let Some((repo, list)) = target
+        .strip_suffix(":same_family_review")
+        .and_then(|t| t.split_once('#'))
+    else {
+        return false;
+    };
+    let numbers: Vec<&str> = list.split(',').collect();
+    let number =
+        |n: &&str| !n.is_empty() && !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit());
+    repo == repository
+        && (1..=10).contains(&numbers.len())
+        && numbers.iter().all(number)
+        && numbers.iter().any(|n| n.parse() == Ok(pull_request))
+}
+/// The member `owner_word` of a start: absent (or null), or a key without whitespace of 1 to `WORD_KEY_MAX` bytes on
+/// a request with `pull_request` and without a unit; else `invalid_input` (field `owner_word`).
+fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
+    match r.get("owner_word") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|w| !w.is_empty() && w.len() <= WORD_KEY_MAX)
+            .filter(|w| !w.contains(char::is_whitespace))
+            .filter(|_| r.get("pull_request").is_some() && !names_unit(r))
+            .map(Some)
+            .ok_or_else(|| error("invalid_input", "owner_word")),
+    }
+}
 /// The admission of a start of a pull request without a unit (`specs/ap/review.md` R6): whether the review records
 /// `same_family_admitted` `true`. With `routing.cross_family` true (for PR reviews without
 /// a unit), both `author_family` and `family_of(model)` must be known and unequal (else `invalid_input`,
-/// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`), eligible runtimes
+/// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`; equal families are admitted
+/// only by the owner's word of R14, without the quota probe), eligible runtimes
 /// for `model` are resolved strictly from reviewer-applicable tiers of `quota_routing.tiers` (`review_large`
 /// else `large`, `review_medium` else `medium`) and mapped to configured accounts via `policy.accounts` R6
 /// precedence (filtered to exact `requested_account` when supplied), and at least one resolved pair must be
@@ -702,6 +779,16 @@ fn start_admission(
         ));
     };
     if model_family == author {
+        // The owner's word for this pull request admits it (R14); without it nothing opens.
+        if let Some(word) = owner_word(r)? {
+            let repository = text(r, "repository")?;
+            let number = r["pull_request"].as_u64().unwrap_or_default();
+            let store = r.get("store").and_then(Value::as_str);
+            check_owner_word(s, store, word, |t| {
+                same_family_target(t, repository, number)
+            })?;
+            return Ok(true);
+        }
         return Err(fail(
             "review_same_family",
             "model",
@@ -839,6 +926,7 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
                 .ok_or_else(|| error("invalid_input", "account"))?,
         ),
     };
+    owner_word(r)?;
     let admitted = start_admission(s, r, requested_account)?;
     let prompt = text(r, "prompt")?;
     let prompt_sha256 = digest(&file(s, prompt, "prompt", "review_prompt_unreadable")?);

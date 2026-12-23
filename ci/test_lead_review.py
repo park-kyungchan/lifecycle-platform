@@ -65,6 +65,11 @@ class LeadReviewTest(unittest.TestCase):
         self.cfg["diff"] = "\n".join(lines) + "\n"; self._save(); r = self._run(REVIEW, self._rargs(g, "--part", "180"))
         self.assertEqual(r.returncode, 0, r.stderr); prompts = [c["text"] for c in self._calls("prompt")]
         self.assertGreaterEqual(len(prompts), 3); self.assertTrue(all("diff --git a/big.py b/big.py" in p for p in prompts)); self.assertTrue(all(ln in "\n".join(prompts) for ln in lines))
+    def test_05_owner_word_passed_to_start(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        for extra, want in [((), None), (("--owner-word", "w-1"), "w-1")]:
+            self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra)); self.assertEqual(r.returncode, 0, r.stderr)
+            body = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"])); self.assertEqual(body.get("owner_word"), want, extra)
     def test_16_review_read_dir_args(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         extra = [os.path.realpath(d) for d in ("/root/.agents", "/root/workspace/external/reference-docs") if os.path.isdir(d)]

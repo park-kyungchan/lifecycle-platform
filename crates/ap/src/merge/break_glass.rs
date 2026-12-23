@@ -3,7 +3,7 @@
 //! exactly that repository, pull request and head. It merges nothing and asks GitHub for no bypass.
 use super::{
     Actor, FindingKind, FindingSeverity, Id, System, actions, digest, github, new_rid,
-    nonempty_text, open_finding_as, parse_utc_secs, review, store, store_refusal, valid_repo,
+    nonempty_text, open_finding_as, review, store, store_refusal, valid_repo,
     verify_policy_repository,
 };
 use crate::host::{Failure, error, fail, require, text};
@@ -18,10 +18,8 @@ const MEMBERS: [&str; 6] = [
     "agent",
     "session",
 ];
-/// A word is used within this many seconds of its grant.
-const WORD_SECONDS: u64 = 86_400;
 /// The status description is `break-glass <word>` in at most 140 bytes.
-const WORD_KEY_MAX: usize = 120;
+const WORD_KEY_MAX: usize = review::WORD_KEY_MAX;
 const DETECTOR: &str = "break_glass";
 
 fn hex40(s: &str) -> bool {
@@ -58,32 +56,8 @@ pub(super) fn execute(
 
     // The word: granted, for this act, for exactly this target, verified, within 24 hours.
     let refuse = |code: &'static str, field: &str, detail: Value| Err(fail(code, field, detail));
-    let Some((_, w, now)) = store::head_now(s, store, "owner_word", &word)? else {
-        return refuse("word_not_granted", "owner_word", json!("unknown"));
-    };
-    if w["status"] != "granted" {
-        return refuse("word_not_granted", "owner_word", json!(w["status"]));
-    }
-    if w["act_class"] != "bypass_merge" {
-        return refuse("word_other_act", "owner_word", json!(w["act_class"]));
-    }
     let target = format!("{repository}#{pull_request}@{head}");
-    if w["target"].as_str() != Some(target.as_str()) {
-        return refuse("word_other_target", "owner_word", Value::Null);
-    }
-    let request = w["request"]["native_key"].as_str().unwrap_or_default();
-    let verified = match request {
-        "" => false,
-        key => store::get(s, store, "request", key)?.is_some_and(|q| q["words_verified"] == true),
-    };
-    if !verified {
-        return refuse("word_not_verified", "owner_word", Value::Null);
-    }
-    let now = now.ok_or_else(|| error("store_answer_unreadable", "owner_word"))?;
-    let granted = w["granted_at"].as_str().and_then(parse_utc_secs);
-    if granted.is_none_or(|g| now > g + WORD_SECONDS) {
-        return refuse("word_expired", "owner_word", json!(w["granted_at"]));
-    }
+    review::check_owner_word(s, store, &word, |t| t == target)?;
 
     // The pull request: open and at this head.
     let pr = github::read_pr(s, &repository, pull_request)?;

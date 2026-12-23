@@ -53,6 +53,7 @@ It answers from facts read today: what is true now and where that is shown; who 
 
 - "Proceed" and "기본대로" (reading: "take the defaults") cover work that can be undone, and make no standing rule. A question from the user is not a decision.
 - Where the store guards an act, record the user's word first: `grant_owner_word` from the message that names this act and this target, then the act, once, then `use_owner_word`. `lift_hold` and `start_install` take the word themselves.
+- A review by the author's own family, when the owner names the pull request: `grant_owner_word` of the class `bypass_merge` with the target `<repository>#<n>[,<n>...]:same_family_review`, from a message that the owner typed, then `lead-review --owner-word <key>`. It holds 24 hours for those pull requests and opens nothing else.
 - On a stop, end the running effects first. In the same step read that each one has stopped and how far it got: finish no batch and undo nothing. If the stop covers a machine or a service, that one connection is your last use of it. Then set a hold with `set_hold`, tell the workers and confirm that they have stopped. Report what stopped, how far each got and what you could not verify, and only after that change the plan. The store checks only the record of an approval: whether the user really named this act and this target is your judgement.
 - Every finding is fixed, planned (`plan_finding_as_intent`), or dismissed with a reason (`dismiss_finding`).
 
