@@ -3540,3 +3540,141 @@ fn r12_reap_abandons_stale_running_reviews_and_keeps_fresh_ones() {
         );
     }
 }
+
+/// The `start_unit_review` apply of a review of `kind` of `owner/repo` at `HEAD` with no pull request, by `opus`,
+/// with the `extra` members.
+fn landed_apply(kind: &str, extra: Value) -> Step {
+    let prompt_hash = hash(b"Review this head\n");
+    let mut parameters = json!({"kind":kind,"head":HEAD,"base":BASE,"repository":"owner/repo","model":"opus","family":"anthropic","effort":"high","prompt":PROMPT,"prompt_sha256":prompt_hash});
+    for (k, v) in extra.as_object().unwrap() {
+        parameters[k] = v.clone();
+    }
+    apply(
+        "start_unit_review",
+        format!(
+            "rv-start-{}",
+            &hash(format!("example\n{kind}\n{HEAD}\n{prompt_hash}").as_bytes())[..40]
+        ),
+        parameters,
+    )
+}
+/// `admission_request("opus", author_family)` of `kind` without `pull_request`: a look at a head that has landed.
+fn landed_request(kind: &str, author_family: Option<&str>) -> Value {
+    let mut r = admission_request("opus", author_family);
+    r["kind"] = json!(kind);
+    r.as_object_mut().unwrap().remove("pull_request");
+    r
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_a_packet_of_a_landed_head_by_the_authors_family_is_refused() {
+    // `review_same_family` before the prompt and any write; no owner word can name a head without a pull request.
+    let policy = admission_policy(Some(true));
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    let detail = refusal(
+        &mut s,
+        "start",
+        &landed_request("packet", Some("anthropic")),
+        "review_same_family",
+        "model",
+    );
+    assert_eq!(
+        detail,
+        json!({"family": "anthropic", "author_family": "anthropic"})
+    );
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+    let mut r = landed_request("packet", Some("anthropic"));
+    r["owner_word"] = json!("w-1");
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    refusal(&mut s, "start", &r, "invalid_input", "owner_word");
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_a_packet_of_a_landed_head_needs_the_authors_family() {
+    let mut s = Script::new(vec![]).with_policy(&admission_policy(Some(true)));
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &landed_request("packet", None),
+        "invalid_input",
+        "author_family",
+    );
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_a_packet_of_a_landed_head_by_another_family_with_quota_starts() {
+    // It starts after the quota probe, nothing admitted, no hosting service read.
+    let mut s = Script::new(vec![
+        quota_search_accounts(&[("a", 0.40)]),
+        landed_apply("packet", json!({"author_family": "openai"})),
+    ])
+    .with_policy(&admission_policy(Some(true)));
+    let r = landed_request("packet", Some("openai"));
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_a_packet_of_a_landed_head_by_another_family_without_quota_is_refused() {
+    let mut s = Script::new(vec![quota_search_accounts(&[("a", 0.95)])])
+        .with_policy(&admission_policy(Some(true)));
+    s.files.remove(PROMPT);
+    let r = landed_request("packet", Some("openai"));
+    refusal(&mut s, "start", &r, "cross_family_unavailable", "model");
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_a_packet_of_a_landed_head_records_the_admission_of_cross_family_false() {
+    // With `cross_family` false the author's family is admitted and recorded, as with a pull request (R6 (c)).
+    let mut s = Script::new(vec![landed_apply(
+        "packet",
+        json!({"author_family": "anthropic", "same_family_admitted": true}),
+    )])
+    .with_policy(&admission_policy(Some(false)));
+    let r = landed_request("packet", Some("anthropic"));
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+}
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_other_kinds_and_a_packet_without_a_repository_start_as_before() {
+    let policy = admission_policy(Some(true));
+    // A design review of a head without a pull request and without an author family starts as before.
+    let mut s = Script::new(vec![landed_apply("design", json!({}))]).with_policy(&policy);
+    let r = landed_request("design", None);
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+    // So does one by the author's own family: no admission is read or recorded.
+    let mut s = Script::new(vec![landed_apply(
+        "design",
+        json!({"author_family": "anthropic"}),
+    )])
+    .with_policy(&policy);
+    let r = landed_request("design", Some("anthropic"));
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+    // A packet without a repository (and so without a pull request) starts as before.
+    let mut s = Script::new(vec![{
+        let mut a = landed_apply("packet", json!({"author_family": "anthropic"}));
+        a.body["parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("repository");
+        a
+    }])
+    .with_policy(&policy);
+    let mut r = landed_request("packet", Some("anthropic"));
+    r.as_object_mut().unwrap().remove("repository");
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+}

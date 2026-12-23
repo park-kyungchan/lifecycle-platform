@@ -720,9 +720,9 @@ fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
             .ok_or_else(|| error("invalid_input", "owner_word")),
     }
 }
-/// The admission of a start of a pull request without a unit (`specs/ap/review.md` R6): whether the review records
-/// `same_family_admitted` `true`. With `routing.cross_family` true (for PR reviews without
-/// a unit), both `author_family` and `family_of(model)` must be known and unequal (else `invalid_input`,
+/// The admission of a start without a unit of a pull request, or of a packet of a repository with or without one
+/// (`specs/ap/review.md` R6): whether the review records
+/// `same_family_admitted` `true`. With `routing.cross_family` true (for these starts), both `author_family` and `family_of(model)` must be known and unequal (else `invalid_input`,
 /// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`; equal families are admitted
 /// only by the owner's word of R14, without the quota probe), eligible runtimes
 /// for `model` are resolved strictly from reviewer-applicable tiers of `quota_routing.tiers` (`review_large`
@@ -736,7 +736,11 @@ fn start_admission(
     r: &Value,
     requested_account: Option<&str>,
 ) -> Result<bool, Failure> {
-    if r.get("pull_request").is_none() || names_unit(r) {
+    // A packet of a repository is admitted with or without its pull request: `accepting` finds the closed review
+    // by kind, head and repository alone, so a look at a landed head opens the gate of `ap deliver` as well.
+    let landed_packet = r.get("kind").and_then(Value::as_str) == Some("packet")
+        && r.get("repository").is_some_and(|v| !v.is_null());
+    if (r.get("pull_request").is_none() && !landed_packet) || names_unit(r) {
         return Ok(false);
     }
     let policy = policy_of(s);
