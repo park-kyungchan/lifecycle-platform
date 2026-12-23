@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""The fixed core of an interview page (skill interview): the questions of a round, the page, the answer that comes back.
+
+  interview form                        prints an example of r<N>.json with every field
+  interview check r<N>.json             refuses a round that he could not answer by leaving it alone
+  interview page r<N>.json design.html  prints the design with the questions and assets/answers.js at its marker
+  interview read r<N>.json answer.txt   prints every decision of the round as Markdown, from the text he pasted
+
+A refusal prints `<code>@<place>: <detail>` lines and exits 1.
+"""
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+ANSWERS_JS = Path(__file__).resolve().parent.parent / "assets/answers.js"
+MARKER = "<!-- interview -->"
+KINDS = ("questions", "proposals", "criteria")
+FORM = {
+    "id": "the-key-of-the-intent", "round": 1, "title": "the title he sees", "settled": ["what earlier rounds decided, one sentence each; the page shows it first"],
+    "questions": [
+        {"id": "1-1", "group": "a heading", "ask": "a question with options?", "why": "what hangs on the answer", "options": ["one", "other"], "default": 0},
+        {"id": "1-2", "group": "a heading", "ask": "a question where several may hold?", "why": "what hangs on it", "options": ["a", "b", "c"], "many": True, "default": [0, 2]},
+        {"id": "1-3", "group": "a heading", "ask": "a question for a slider, an order or a drawing?", "why": "what hangs on it", "default": 10},
+        {"id": "1-4", "group": "a heading", "ask": "a question that decides the design: he answers before he sees the default?", "why": "what hangs on it", "options": ["this", "that"], "default": 1, "first": True},
+    ],
+    "proposals": [{"id": "P1", "name": "a function he did not ask for", "text": "what he gets from it"}],
+    "criteria": [{"id": "C1", "group": "a heading", "text": "one claim that can be checked", "pass": "a case that passes", "fail": "a case that fails"}],
+}
+
+
+FIRST_AT_MOST = 5
+
+
+class Refused(Exception):
+    pass
+
+
+def one(text):
+    return re.sub(r"\s+", " ", str(text)).strip()
+
+
+def faults_of(round_):
+    faults, seen = [], set()
+
+    def need(item, place, *names):
+        for name in names:
+            if not (isinstance(item.get(name), str) and item[name].strip()):
+                faults.append(f"field_missing@{place}: {name}")
+
+    if not isinstance(round_, dict):
+        return ["round_not_an_object@round: see `interview form`"]
+    need(round_, "round", "id", "title")
+    if re.search(r"\s", str(round_.get("id"))):
+        faults.append("id_malformed@round: the key of the intent, without a space")
+    if type(round_.get("round")) is not int:
+        faults.append("field_missing@round: round, a number")
+    for kind in KINDS:
+        for index, item in enumerate(round_.get(kind) or []):
+            key = item.get("id")
+            place = f"{kind}/{key or index}"
+            if not (isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", key)) or key == "all":
+                faults.append(f"id_malformed@{place}: letters, digits, '.', '_' and '-'; never 'all'")
+            elif key in seen:
+                faults.append(f"id_twice@{place}: one id names one item of the round")
+            seen.add(str(key))
+            if kind == "proposals":
+                need(item, place, "name", "text")
+            elif kind == "criteria":
+                need(item, place, "text", "pass", "fail")
+                if one(item.get("pass", "")) == one(item.get("fail", "")):
+                    faults.append(f"same_case_twice@{place}: pass and fail show two verdicts")
+            else:
+                need(item, place, "ask", "why")
+                faults += default_faults(item, place)
+    if len([item for item in round_.get("questions") or [] if item.get("first")]) > FIRST_AT_MOST:
+        faults.append(f"first_too_many@questions: at most {FIRST_AT_MOST} may ask for an answer before the default is shown")
+    if not seen:
+        faults.append("round_empty@round: no question, proposal or criterion")
+    return faults
+
+
+def default_faults(item, place):
+    if item.get("default") is None:
+        return [f"default_missing@{place}: untouched must be an answer"]
+    options = item.get("options")
+    if options is None:
+        return []
+    if not isinstance(options, list) or len(options) < 2 or len({one(o) for o in options}) != len(options):
+        return [f"options_malformed@{place}: at least two, all different"]
+    picked = item["default"] if item.get("many") else [item["default"]]
+    if not isinstance(picked, list) or any(type(i) is not int or not 0 <= i < len(options) for i in picked) or picked != sorted(set(picked)):
+        return [f"default_malformed@{place}: the index of an option from 0, or with many a rising list of them"]
+    return []
+
+
+def load(path):
+    try:
+        round_ = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise Refused(f"round_unreadable@{path}: {error}")
+    faults = faults_of(round_)
+    if faults:
+        raise Refused("\n".join(faults))
+    return round_
+
+
+def digest_of(round_):
+    """Names the wording of a round: an answer to an older page of the same round is not read against the new one."""
+    return hashlib.sha256(json.dumps({kind: round_.get(kind) or [] for kind in KINDS}, sort_keys=True).encode()).hexdigest()[:8]
+
+
+def page(round_, design):
+    if design.count(MARKER) != 1:
+        raise Refused(f"marker_count@design: {design.count(MARKER)} times {MARKER}, needed once, before the design's own script")
+    data = json.dumps({**round_, "digest": digest_of(round_)}, ensure_ascii=False).replace("<", "\\x3c")  # no text of a question can end the script element
+    before, after = ANSWERS_JS.read_text(encoding="utf-8").split("/*ROUND*/")
+    return design.replace(MARKER, f"<script>\n{before}{data}{after}</script>")
+
+
+def items_of(round_):
+    return {item["id"]: (kind, item) for kind in KINDS for item in round_.get(kind) or []}
+
+
+def parse(round_, text):
+    """The items he changed (id -> [value or None, note]) and the ids he never had on the screen."""
+    head = re.search(r"\[인터뷰 답\]\s+(\S+)\s+라운드\s+(\d+)\s+판\s+([0-9a-f]{8})", text)
+    declared = re.search(r"고르거나\s+덧붙인\s+것\s+(\d+)개[^\n]*", text)
+    if not head or not declared:
+        raise Refused("answer_without_head@answer: the first two lines of the copied text are missing; read it yourself")
+    if (head.group(1), int(head.group(2))) != (round_["id"], round_["round"]):
+        raise Refused(f"answer_of_another_round@answer: {head.group(1)} round {head.group(2)}")
+    if head.group(3) != digest_of(round_):
+        raise Refused(f"answer_to_another_wording@answer: the page had {head.group(3)}, the round file is {digest_of(round_)}; read it with the file of that page")
+    if "[답 끝]" not in text:
+        raise Refused("answer_cut@answer: the last line of the copied text is missing")
+    text = text[:text.index("[답 끝]")]
+    items, changed, parts, unseen, key = items_of(round_), {}, {}, [], None
+    for line in text[declared.end():].splitlines():
+        line = line.strip()
+        tail = re.match(r"\[(꼭 답할 것 중 남음|화면에서 보지 않음)\](.*)", line)
+        if tail:
+            key, part, line = "[", tail.group(1), tail.group(2)
+        if key == "[":
+            unseen += line.split() if part == "화면에서 보지 않음" else []
+            continue
+        started = re.match(r"#([A-Za-z0-9][A-Za-z0-9_.-]*)(?:\s|$)", line)
+        if started:
+            key, part = started.group(1), "name"
+            if key != "all" and key not in items:
+                raise Refused(f"unknown_item@{key}: not in this round")
+            parts[key] = {"name": line}
+        elif key and line.startswith("→"):
+            part = "value"
+            parts[key][part] = line[1:].strip()
+        elif key and line.startswith("덧붙임:"):
+            part = "note"
+            parts[key][part] = line.split(":", 1)[1].strip()
+        elif key and line:  # a terminal broke a long line
+            parts[key][part] += " " + line
+    for key, part in parts.items():
+        value = value_of(*items[key], part["value"], key) if key != "all" and "value" in part else None
+        changed[key] = [value, part.get("note", "")]
+    count = len([key for key in changed if key != "all"])
+    if int(declared.group(1)) != count:
+        raise Refused(f"answer_cut@answer: it declares {declared.group(1)} changed items and holds {count}")
+    return items, changed, unseen
+
+
+def value_of(kind, item, text, key):
+    if text == "아직 안 정함":
+        return None
+    unreadable = Refused(f"answer_unreadable@{key}: {text}")
+    if kind != "questions":
+        words = {"proposals": {"넣기": True, "빼기": False}, "criteria": {"이상함": True, "맞음": False}}[kind]
+        if text not in words:
+            raise unreadable
+        return words[text]
+    if item.get("options") is None:
+        try:
+            return json.loads(text.removeprefix("=").strip())
+        except ValueError:
+            raise unreadable
+    found = re.match(r"\(([\d,]*)\)", text)
+    picked = [int(n) - 1 for n in found.group(1).split(",") if n] if found else None
+    if picked is None or any(not 0 <= i < len(item["options"]) for i in picked) or (not item.get("many") and len(picked) != 1):
+        raise unreadable
+    return picked if item.get("many") else picked[0]
+
+
+def shown(kind, item, value):
+    if kind == "proposals":
+        return "out" if value is False else "in"
+    if kind == "criteria":
+        return "feels wrong to him" if value else "agreed"
+    if value is None and item.get("first"):
+        return f"OPEN, he has not answered (the default would be: {shown(kind, item, item['default'])})"
+    value = item["default"] if value is None else value
+    if item.get("options") is None:
+        return json.dumps(value, ensure_ascii=False)
+    return " / ".join(one(item["options"][i]) for i in (value if item.get("many") else [value])) or "none"
+
+
+def read(round_, text):
+    items, changed, unseen = parse(round_, text)
+    still_open = [key for key, (_, item) in items.items() if item.get("first") and changed.get(key, [None])[0] is None]
+    out = [f"# {round_['title']}: the answers of round {round_['round']}", "",
+           f"{len(items)} items. {len([k for k in changed if k != 'all'])} he chose or commented (marked **his**): these are his decisions. "
+           f"Every other one stands at the default, which is an assumption of ours; {len(unseen)} of them he never had on the screen (marked *not seen*). "
+           f"Open: {', '.join(still_open) or 'none'}."]
+    if "all" in changed:
+        out += ["", f"**His words on the whole:** {changed['all'][1]}"]
+    heading = None
+    for key, (kind, item) in items.items():
+        title = one(item.get("group") or kind.capitalize())
+        if (kind, title) != heading:
+            heading = (kind, title)
+            out += ["", f"## {title}", ""]
+        value, note = changed.get(key, (None, ""))
+        mark = " **his**" if key in changed else " *not seen*" if key in unseen else ""
+        label = one(item["ask"] if kind == "questions" else item["name"] if kind == "proposals" else item["text"])
+        out.append(f"- {key}{mark} {label} → {shown(kind, item, value)}" + (f". His words: {note}" if note else ""))
+    return "\n".join(out)
+
+
+def main(argv):
+    try:
+        if argv == ["form"]:
+            print(json.dumps(FORM, ensure_ascii=False, indent=1))
+        elif len(argv) == 2 and argv[0] == "check":
+            round_ = load(argv[1])
+            print("ok: " + ", ".join(f"{len(round_.get(kind) or [])} {kind}" for kind in KINDS))
+        elif len(argv) == 3 and argv[0] == "page":
+            print(page(load(argv[1]), Path(argv[2]).read_text(encoding="utf-8")))
+        elif len(argv) == 3 and argv[0] == "read":
+            print(read(load(argv[1]), Path(argv[2]).read_text(encoding="utf-8")))
+        else:
+            print(__doc__.strip(), file=sys.stderr)
+            return 2
+    except (Refused, OSError) as refusal:
+        print(refusal, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
