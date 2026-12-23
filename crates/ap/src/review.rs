@@ -744,7 +744,8 @@ fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
             .ok_or_else(|| error("invalid_input", "owner_word")),
     }
 }
-/// The admission of a start without a unit of a pull request, or of a packet of a repository with or without one
+/// The admission of a start of a pull request without a unit, or of a packet of a repository without a pull request (with
+/// or without a unit)
 /// (`specs/ap/review.md` R6): whether the review records
 /// `same_family_admitted` `true`. With `routing.cross_family` true (for these starts), both `author_family` and `family_of(model)` must be known and unequal (else `invalid_input`,
 /// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`; equal families are admitted
@@ -764,7 +765,9 @@ fn start_admission(
     // by kind, head and repository alone, so a look at a landed head opens the gate of `ap deliver` as well.
     let landed_packet = r.get("kind").and_then(Value::as_str) == Some("packet")
         && r.get("repository").is_some_and(|v| !v.is_null());
-    if (r.get("pull_request").is_none() && !landed_packet) || names_unit(r) {
+    // A unit beside a pull request starts as on the base; beside none, only such a packet is admitted.
+    let has_pull_request = r.get("pull_request").is_some();
+    if (has_pull_request && names_unit(r)) || (!has_pull_request && !landed_packet) {
         return Ok(false);
     }
     let policy = policy_of(s);
