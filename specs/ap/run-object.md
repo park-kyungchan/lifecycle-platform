@@ -4,7 +4,7 @@ Purpose: a stage that works for an intent is one `run` object of the store (who 
 
 ## Requirements
 
-- R1: The request gains two optional members. `intent` is a key of 1 to 64 characters of ASCII letters, digits and `._-` (else `invalid_input`, field `intent`). `store` is an absolute path and only with `intent` (else `invalid_input`, field `store`). Every one of these refusals comes before any effect. The members `unit`, `git_author` and `ont_role` of an older `ap run` are no members: each refuses `invalid_input` with its own name as the field.
+- R1: The request gains two optional members. `intent` is a key of 1 to 64 characters of ASCII letters, digits and `._-` (else `invalid_input`, field `intent`). `store` is an absolute path and only with `intent` (else `invalid_input`, field `store`). Every one of these refusals comes before any effect.
 - R2: The request's `env` may not name `ONT_ROLE`, `ONT_AGENT`, `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`, `BASH_ENV` or `ENV` (`env_forbidden`, field `env`); a stage gets neither `BASH_ENV` nor `ENV` from the caller's environment either.
 - R3: Every stage, with or without `intent`, is started with `ONT_ROLE` set to its role (`implementer`, `fixer` or `reviewer`) and with no other role: no request and no variable of the caller's environment makes it `lead` or leaves it out.
 - R4: Every stage is started with `ONT_AGENT` set to `<runtime>:<model>` with every character outside `[A-Za-z0-9._:-]` replaced by `-` and the whole cut to 64 characters, so that the engine accepts it.
@@ -25,7 +25,7 @@ Purpose: a stage that works for an intent is one `run` object of the store (who 
 
 `intent` names an object of the store (introduced at schema version 11; live schema is `ontology/work.schema.json`); `store` is given to every `ont` call of the run as `--store`, as the older verbs give theirs; without it the calls reach the default store. A stage killed with its `ap run` leaves a `run` with status `running`: that is the truth the store holds, and the scope that comes back closes it, or the Lead, after it stopped the recorded scope by its name, with R14. `ap run` handles no signal (the standard library has none and `forbid(unsafe_code)` holds): after a signalled `ap run` the scope lives to its bound unless stopped.
 
-Refusals, all exit 2 before any effect: `invalid_input` (fields `intent`, `store`, and the removed members `unit`, `git_author`, `ont_role` by name; for R14 `close`, `store` and any other member's name), `env_forbidden` (field `env`), `unknown_intent`, and for R14 `unknown_run`, `record_mismatch` and `run_still_active` (field `close`); R14's failed store call is exit 3 with the store's code.
+Refusals, all exit 2 before any effect: `invalid_input` (fields `intent`, `store`; for R14 `close`, `store` and any other member's name), `env_forbidden` (field `env`), `unknown_intent`, and for R14 `unknown_run`, `record_mismatch` and `run_still_active` (field `close`); R14's failed store call is exit 3 with the store's code.
 
 The role is a claim, not a proof: an account's settings file or an MCP server's configuration can set the variables again, and the member `role` of an action request wins over `ONT_ROLE`, and a stage applies nothing: the driver claims `dispatch` for its run (R7, R9, R14); the engine logs the actor's role and does not authenticate it among callers of root (`specs/ap/roles.md` R6).
 
