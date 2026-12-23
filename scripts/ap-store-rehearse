@@ -22,12 +22,10 @@ Steps, each one JSON line {"step", "ok", "ms", ...} on stdout:
   dump       pg_dump -Fc of the scratch database
   restore    pg_restore into rehearse_<stamp>_restore, then an export of it verified equal to the source
   time       per command, --runs runs on the SQLite scratch directory and as many on a scratch directory whose
-             backend.json names the scratch database, each backend from the same state: ap status --sql-brief, one
-             ap work pass that starts nothing (a scratch policy: units directory under the scratch directory, work.pages
-             0, no repositories and a quota floor no host meets; systemd-run on PATH is a stub that records and
-             exits 1, systemctl one that passes only reading verbs), one ont action apply of record_check_run (an
-             action whose effect is a check_run of the work domain) and one ont search of units; a PostgreSQL command
-             refusal or non-zero exit records pass false and continues timing the remaining commands
+             backend.json names the scratch database, each backend from the same state: ap status --sql-brief,
+             one ont action apply of record_check_run (an action whose effect is a check_run of the work domain)
+             and one ont search of units; a PostgreSQL command refusal or non-zero exit records pass false and
+             continues timing the remaining commands
   cleanup    scratch-drop of both databases and removal of the scratch directory (kept with --keep), also on failure
 The last line is {"ok", "steps", "gate": [{"command", "sqlite_ms", "pg_ms", "limit_ms", "pass"}], "functions_gate",
 "load_1m"}, each time a median and the limit max(1.5 x SQLite median, SQLite median + 15 ms). Exit 0 when every step
@@ -63,7 +61,7 @@ ROLES = ["academy", "deliver", "dispatch", "fixer", "implementer", "lead", "meas
          "verifier", "watch", "writer"]
 READ_VERBS = "list-units|list-unit-files|is-active|is-failed|is-enabled|show|status|cat"
 RUNS_MAX = 50
-COMMANDS = ["ap status --sql-brief", "ap work", "ont action apply", "ont search"]
+COMMANDS = ["ap status --sql-brief", "ont action apply", "ont search"]
 # Seconds a program may take before the step fails.
 LONG = 4 * 3600
 SHORT = 900
@@ -368,8 +366,7 @@ class Rehearsal:
         os.makedirs(units, 0o700)
         path = os.path.join(self.root, "policy", f"{backend}-{i}.json")
         os.makedirs(os.path.dirname(path), 0o700, exist_ok=True)
-        # No `repositories`: every candidate waits on `run refused` (work.md R10); the floor of 6400% admits no
-        # start on any host (R13); the prefix matches no unit of the host.
+        # No `repositories`: a minimal scratch policy under the scratch directory.
         write(path, json.dumps({
             "work": {"slots": 1, "slice": "rehearse.slice", "prefix": "rehearse"},
             "units": {"directory": units},
@@ -385,9 +382,6 @@ class Rehearsal:
         if command == "ap status --sql-brief":
             argv = ["ap", "status", "--sql-brief", "--store", store]
             env["AP_POLICY_FILE"] = self.policy(f"status-{backend}", i)
-        elif command == "ap work":
-            argv = ["ap", "work", "--store", store]
-            env["AP_POLICY_FILE"] = self.policy(backend, i)
         elif command == "ont action apply":
             argv = ["ont", "--sql-store", store, "action", "apply"]
             env["ONT_ROLE"] = "measure"
@@ -407,10 +401,6 @@ class Rehearsal:
             raise Failure(step, f"{argv[0]} ran out of {SHORT} seconds") from None
         ms = ms_since(start)
         where = f"{command} on {backend}, run {i}"
-        if command == "ap work":
-            for log, what in ((self.started_log, "systemd-run"), (self.refused_log, "systemctl")):
-                if os.path.exists(log) and os.path.getsize(log):
-                    raise Failure(step, f"{where}: {what} was called: {first_line(open(log, 'rb').read())}")
         if cp.returncode != 0:
             if backend == "pg":
                 detail = f"exit {cp.returncode}: {first_line(cp.stdout) or first_line(cp.stderr)}"
@@ -427,11 +417,6 @@ class Rehearsal:
             if backend == "pg":
                 return None, f"refused {a.get('code')}"
             raise Failure(step, f"{where}: refused {a.get('code')}")
-        if command == "ap work":
-            if not isinstance(a.get("started"), list):
-                raise Failure(step, f"{where}: not a pass: {json.dumps(a)[:200]}")
-            if a["started"]:
-                raise Failure(step, f"{where}: the pass started {json.dumps(a['started'])[:200]}")
         return ms, None
 
     def times(self):

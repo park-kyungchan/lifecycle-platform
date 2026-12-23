@@ -70,7 +70,7 @@ found only by reading the host (the watch).
 ## The policy file
 
 `etc/agent-platform/policy.json` is the host's policy of models and accounts for `ap
-run` (and the settings `ap quota`, `ap unit` and `ap work` read from the same file).
+run` (and the settings `ap quota` and `ap unit` read from the same file).
 The host copy `/etc/agent-platform/policy.json` is installed from a merged commit and
 by no other means, but the fast path below. It is the only file under `etc/`.
 `deliver.json` is not here: its source is `deploy/deliver.json`, installed as

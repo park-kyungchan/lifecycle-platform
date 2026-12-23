@@ -179,8 +179,8 @@ anything.
    (the host policy's source then; it is `host/etc/` here now) and merges under the older `ap`, which installs nothing: its
    `scripts/install-etc.sh` runs `ap policy check` first, and an older `ap` refuses the member
    (`policy_invalid`).
-3. Before this change merges, the Lead stops `ap-work.timer` (then no pass starts a unit,
-   `specs/ap/work.md`); from this change's installation until step 4 every `ap unit run` refuses
+3. Before this change merges, the Lead stops the dispatch timer (now retired; then no pass starts a
+   unit); from this change's installation until step 4 every `ap unit run` refuses
    `github_not_mapped`.
 4. After that installation the Lead runs `scripts/install-etc.sh install <the merge of step 2>` in that
    repository's clone (or `ap deliver` does: `specs/ap/deliver.md` R54 to R56), then `ap policy check`,

@@ -9,7 +9,7 @@ use serde_json::Value;
 /// `hosts.pc.stages`, and `crate::run::pc::admitted` accepts the request's runtime (null is
 /// Claude), its `role` and whether it is plain: no `mcp_config`, no `expect.file`, and every file
 /// of `files` (its `limits.read_only`) a regular file of at most 1 MiB. The policy is read with
-/// `crate::work::policy` and `crate::check::hosts`; a policy that cannot be read means do not ask
+/// `crate::policy::policy` and `crate::check::hosts`; a policy that cannot be read means do not ask
 /// rather than a refusal. Reachability, load and memory stay with `ap run`'s placement
 /// (`specs/ap/run.md` R58), which may keep the stage here with its reason.
 pub fn free(s: &impl System, req: &Value, files: &[String]) -> bool {
@@ -30,7 +30,7 @@ fn asks(
     if !req["resume"].is_null() {
         return false;
     }
-    let Some(pc) = crate::work::policy(s)
+    let Some(pc) = crate::policy::policy(s)
         .ok()
         .flatten()
         .and_then(|v| crate::check::hosts(&v).ok().flatten())

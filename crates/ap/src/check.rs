@@ -5,7 +5,7 @@
 use crate::host::{Answer as Reply, Failure, Host, System, digest, fail, new_session_id};
 use crate::run::stamp;
 use crate::unit::drive::{SKIPS, SkipRow, skip_rows};
-use crate::{door, work};
+use crate::{door, policy};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -989,7 +989,7 @@ pub fn prepare(s: &impl System, argv: &[OsString]) -> Result<(Call, Tree, Option
         return Err(fail("whole_suite_refused", "command", Value::Null));
     }
     let tree = worktree(&Ctx::own(), &call.dir)?;
-    let configured = match work::policy(s)? {
+    let configured = match policy::policy(s)? {
         Some(v) => all_hosts(&v)?,
         None => None,
     };
@@ -4301,12 +4301,13 @@ pub(crate) fn for_door(
         Ok(t) => t,
         Err(f) => return (Ended::Here(f.code), None),
     };
-    let configured =
-        match work::policy(&PolicyAt(policy)).and_then(|v| v.map_or(Ok(None), |v| all_hosts(&v))) {
-            Ok(Some(h)) => h,
-            Ok(None) => return (Ended::Here("no_pc_in_policy"), None),
-            Err(f) => return (Ended::Here(f.code), None),
-        };
+    let configured = match policy::policy(&PolicyAt(policy))
+        .and_then(|v| v.map_or(Ok(None), |v| all_hosts(&v)))
+    {
+        Ok(Some(h)) => h,
+        Ok(None) => return (Ended::Here("no_pc_in_policy"), None),
+        Err(f) => return (Ended::Here(f.code), None),
+    };
     // R27: `whole` first, so a command that is not a whole check starts no git for this.
     let owed = if by_skips && whole(&call.command) {
         skip_reading(ctx, &tree.dir)

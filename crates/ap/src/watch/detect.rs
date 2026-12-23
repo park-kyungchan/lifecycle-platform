@@ -22,7 +22,7 @@ pub const PROC_STAT: &str = "/proc/stat";
 /// The root of the control groups whose top-level groups `cpu over` names (R12).
 pub const CGROUP: &str = "/sys/fs/cgroup";
 /// `quota.busy_limit` when the policy's `quota` names none: the default of `quota_config`
-/// (`crates/ap/src/work.rs`), which reads the same member for `ap work`.
+/// (`crates/ap/src/policy.rs`).
 const BUSY_LIMIT: i64 = 85;
 pub const APT: &str = "/var/log/apt/history.log";
 /// The checks log (`specs/ap/check.md` R15) and the door's record (`specs/ap/door.md` R6) `pc down`
@@ -34,14 +34,13 @@ const LOAD_SERIES: &str = "/var/lib/agent-platform/measure/load.jsonl";
 const PC_WINDOW: u64 = 3_600;
 /// The units `services` leaves to `delivery` and `records`.
 const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
-/// The timers `services` reads, each with its interval in seconds (R11); `ap-work`,
-/// `ap-watch-settings`, `ap-quota-feed`, `ap-storage-check`,
-/// `ap-disk-series`, `ap-restore-drill` and `ap-pg-dump` only once installed.
-pub const TIMERS: [(&str, u64); 10] = [
+/// The timers `services` reads, each with its interval in seconds (R11); `ap-watch-settings`,
+/// `ap-quota-feed`, `ap-storage-check`, `ap-disk-series`, `ap-restore-drill` and `ap-pg-dump`
+/// only once installed.
+pub const TIMERS: [(&str, u64); 9] = [
     ("ap-deliver", 600),
     ("ont-backup", 3_600),
     ("ap-watch", 300),
-    ("ap-work", 300),
     ("ap-watch-settings", 3_600),
     ("ap-quota-feed", 3_600),
     ("ap-storage-check", 86_400),
@@ -459,8 +458,7 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
         }
         if matches!(
             *name,
-            "ap-work"
-                | "ap-watch-settings"
+            "ap-watch-settings"
                 | "ap-quota-feed"
                 | "ap-storage-check"
                 | "ap-disk-series"

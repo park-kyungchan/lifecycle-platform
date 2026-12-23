@@ -684,8 +684,8 @@ Version 47 remains pinned at
 `1c236ca39b862e44b120c61f8f8cdb7a619318ad:ontology/work.schema.json`,
 sha256 `6553f2634d156d598dfe078edc20bacf88e490359dda2f69e3ceca92da273f7b`.
 Version 48 only widens one grant. Why: a compiled wave (one whose plan the Lead verified and whose digest the wave
-stores) advances without a standing Lead session: each pass of `ap work` readies the drafts of such a wave whose
-dependencies are merged (`specs/ap/work.md` R30). Every value type, object type, link type, action type, view, source,
+stores) was readied by the removed `ap work` command without a standing Lead session (`dispatch` may still apply
+`ready_unit`). Every value type, object type, link type, action type, view, source,
 function and grant not named below reads as on version 47 in canonical JSON; `version` is `48`.
 
 1. **Grants**: the grant of role `dispatch` gains the single action `ready_unit` (`specs/ap/roles.md` R2). It gains
@@ -694,7 +694,7 @@ function and grant not named below reads as on version 47 in canonical JSON; `ve
 
 ### What the store does not check
 - That a `ready_unit` applied as `dispatch` is one of a compiled wave, or that the wave's plan digest was verified:
-  `ap work` checks both before it applies (`specs/ap/work.md` R30); the criteria of `ready_unit` are those of version
+  the caller checked both before `ap work` was removed; the criteria of `ready_unit` are those of version
   47 whoever applies it.
 
 ## Version 49: the author family of a Dependabot pull request

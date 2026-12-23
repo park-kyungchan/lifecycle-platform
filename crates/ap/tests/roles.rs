@@ -486,7 +486,6 @@ fn roles_file_lists_every_role() {
 #[test]
 fn every_service_names_its_role() {
     let table: BTreeMap<&str, &str> = BTreeMap::from([
-        ("ap-work", "dispatch"),
         ("ap-deliver", "deliver"),
         ("ap-watch", "watch"),
         ("ap-watch-settings", "watch"),
@@ -648,17 +647,16 @@ fn every_apply_of_ap_claims_its_role() {
         "{draft:?}"
     );
     // The bodies of the other verbs are asserted where their fakes record them: `ap watch` (`watch.rs`),
-    // `ap review` (`review.rs`), `ap measure` (`measure.rs`), `ap work`
-    // (`work.rs`), `ap unit` (`unit_object.rs`, `unit_review.rs`, `unit_run.rs`), `ap run` (`run.rs`),
-    // and `ap deliver` (`deliver.rs`). Every other verb of the table, by the role its source names where it builds the request: the verbs of the Lead,
-    // of the drivers (`dispatch`), of delivery, the watch and the pass of the measures.
-    let table: [(&str, &[&str]); 11] = [
+    // `ap review` (`review.rs`), `ap measure` (`measure.rs`), `ap unit` (`unit_object.rs`, `unit_review.rs`,
+    // `unit_run.rs`), `ap run` (`run.rs`), and `ap deliver` (`deliver.rs`). Every other verb of the table, by
+    // the role its source names where it builds the request: the verbs of the Lead, of the drivers (`dispatch`),
+    // of delivery, the watch and the pass of the measures.
+    let table: [(&str, &[&str]); 10] = [
         ("request.rs", &["lead", "lead", "lead"]),
         ("intent.rs", &["lead"]),
         ("review.rs", &["lead", "lead"]),
         ("watch.rs", &["watch"]),
         ("watch/quota_feed.rs", &["watch"]),
-        ("work.rs", &["dispatch", "dispatch"]),
         ("deliver.rs", &["deliver"]),
         ("measure/sessions.rs", &["measure"]),
         ("unit/object.rs", &["lead"]),
@@ -690,6 +688,4 @@ fn every_apply_of_ap_claims_its_role() {
             "{action} {claim}"
         );
     }
-    let work = fs::read_to_string(repo("crates/ap/src/work.rs")).unwrap();
-    assert!(work.contains("\"ONT_ROLE=dispatch\""));
 }

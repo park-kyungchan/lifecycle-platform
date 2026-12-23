@@ -4,11 +4,11 @@
 use super::usage;
 use crate::host::{Failure, Host, LIMIT, System, args, error, fail, new_session_id};
 use crate::{
+    policy,
     run::{AGY_TOKEN, glob, parse_rfc3339, stamp},
     store,
     unit::routing,
     watch::epoch,
-    work,
 };
 use serde_json::{Value, json};
 use std::{
@@ -521,7 +521,7 @@ pub(crate) fn policy_runtime_accounts(policy: &Value, runtime: &str) -> Vec<Stri
 }
 
 fn report(s: &mut impl System) -> Result<Value, Failure> {
-    let policy = work::policy(s)?.ok_or_else(|| error("policy_absent", "policy"))?;
+    let policy = policy::policy(s)?.ok_or_else(|| error("policy_absent", "policy"))?;
     Ok(report_with_store(s, &policy, None))
 }
 

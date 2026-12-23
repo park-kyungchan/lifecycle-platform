@@ -562,7 +562,7 @@ pub(super) fn write_set_judged(s: &impl System, u: &Value) -> Result<(), Failure
     if class != Some("plain") && (class != Some("contract") || !reasons.is_empty()) {
         return Ok(());
     }
-    let approval = match crate::work::policy(s)? {
+    let approval = match crate::policy::policy(s)? {
         Some(policy) => super::drive::approval(&policy)?,
         None => None,
     };

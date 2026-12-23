@@ -215,7 +215,7 @@ fn efforts(v: &Value) -> Result<Vec<String>, Failure> {
 /// is absent or has no member; `policy_invalid` (field `policy`) when it cannot be read, is not one JSON object or
 /// the member is of another form.
 pub fn of_host(s: &impl System) -> Result<Option<Routing>, Failure> {
-    match crate::work::policy(s)? {
+    match crate::policy::policy(s)? {
         Some(p) => routing(&p),
         None => Ok(None),
     }
@@ -514,7 +514,7 @@ pub fn check_qualified(policy: &Value, u: &Value) -> Result<(), Failure> {
 /// every unit with an implementer tier, then one search of the findings and the three tests over the unit `u` as the
 /// op leaves it; nothing without the member, and no search for a unit without a kind and both tiers.
 pub fn check_unit(s: &mut impl System, store: Option<&str>, u: &Value) -> Result<(), Failure> {
-    let Some(policy) = crate::work::policy(s)? else {
+    let Some(policy) = crate::policy::policy(s)? else {
         return Ok(());
     };
     let Some(r) = routing(&policy)? else {
@@ -532,7 +532,7 @@ pub fn check_unit(s: &mut impl System, store: Option<&str>, u: &Value) -> Result
 /// The check of `ap unit ready` and `program_first` (R7, R16): runs the `routing` checks when present,
 /// then checks `ontology.qualified` for units of kind `schema` even when `routing` is absent.
 pub fn check_ready(s: &mut impl System, store: Option<&str>, u: &Value) -> Result<(), Failure> {
-    let Some(policy) = crate::work::policy(s)? else {
+    let Some(policy) = crate::policy::policy(s)? else {
         return Ok(());
     };
     if let Some(r) = routing(&policy)? {

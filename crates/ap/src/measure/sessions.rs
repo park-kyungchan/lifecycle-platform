@@ -1664,7 +1664,7 @@ struct Tally {
 /// of a readable policy are kept).
 fn load_policy(s: &impl System) -> (DomainClis, String, Vec<PathBuf>) {
     let empty_digest = || crate::host::digest(b"");
-    let root = match crate::work::policy(s) {
+    let root = match crate::policy::policy(s) {
         Ok(Some(v)) => v,
         Ok(None) => return (DomainClis::new(), empty_digest(), vec![]),
         Err(f) => {

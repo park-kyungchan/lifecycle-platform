@@ -5,13 +5,10 @@ mod usage;
 
 use crate::host::{Failure, Host, System, error, fail};
 use crate::store::{self, Found, Seen, at};
-use crate::unit::drive::{self, key_form};
-use crate::work;
 use serde_json::{Value, json};
 use std::{cmp::Reverse, ffi::OsString, io::Write, process::ExitCode};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
     time::Duration,
 };
 
@@ -414,13 +411,9 @@ fn open_findings(s: &mut impl System, store: Option<&str>) -> Result<Vec<Found>,
     list(s, store, "finding", "findings", all)
 }
 
-/// The file of `ap` that a delivery record names as its `target` when the call delivered `ap`, not
-/// the engine (`specs/ap/work.md` R26).
-pub(crate) const AP_TARGET: &str = "/usr/local/bin/ap";
 /// What this host's delivery files hold: the request of delivery (one JSON object, or none when it
 /// cannot be read), the state directory it names (the default without one), and the record of the
-/// last delivery (one JSON object, or none). The delivery line reads it, and the dispatch pass for a
-/// unit with `depends_delivered` (`specs/ap/work.md` R26).
+/// last delivery (one JSON object, or none).
 #[derive(Clone, Debug)]
 pub(crate) struct DeliveryFiles {
     pub request: Option<Value>,
@@ -1854,7 +1847,7 @@ fn first_overlaps(raw: Value) -> Value {
 /// no repository, so a path any repository declares is left out (R58). A policy that cannot be read
 /// leaves every row.
 fn without_shared_docs(s: &impl System, rows: Value) -> Value {
-    let policy = crate::work::policy(s).ok().flatten().unwrap_or_default();
+    let policy = crate::policy::policy(s).ok().flatten().unwrap_or_default();
     let all = policy.get("repositories").and_then(Value::as_object);
     let mut shared: Vec<String> = vec![];
     for (name, entry) in all.into_iter().flatten() {
@@ -2220,7 +2213,7 @@ fn summarize(rows: &[&Value]) -> Value {
         "unscoped": scopes().filter(|s| s.is_null()).count()})
 }
 
-/// `urgent` findings, merges of the intent, and the units that look idle.
+/// `urgent` findings and merges of the intent.
 #[derive(Clone)]
 struct Reading {
     at: u64,
@@ -2230,73 +2223,8 @@ struct Reading {
     /// Those of them a new key of which wakes the wait (R28): `urgent`, or `act` about the intent or the host.
     wakes: BTreeSet<String>,
     merges: Vec<Found>,
-    idle: BTreeSet<String>,
 }
-/// The units directory and run-unit prefix where `unit_idle` may be given, from the policy as `ap work`
-/// reads it (a scratch store is never read against the host's units directory).
-fn watched(s: &impl System, store: Option<&str>) -> Result<Option<(PathBuf, String)>, Failure> {
-    let policy = if store.is_some() == work::variable(s, "AP_POLICY_FILE").is_some() {
-        work::policy(s)?
-    } else {
-        None
-    };
-    let w = policy.as_ref().map(work::work).transpose()?.flatten();
-    let (Some(policy), Some(w)) = (policy, w) else {
-        return Ok(None);
-    };
-    if work::scratch(&policy, store).is_err() {
-        return Ok(None);
-    }
-    let (directory, _) = drive::units(&policy)?;
-    Ok(s.units().then(|| (PathBuf::from(directory), w.prefix)))
-}
-/// The units of the intent that no run drives and nothing will start: a cut `running` unit, or a `ready`
-/// or `accepted` one whose file `started` equals its revision, under no active hold; only a unit with a
-/// repository and a key of `ap unit add`'s form.
-fn idle(
-    s: &mut impl System,
-    store: Option<&str>,
-    intent: &str,
-    units: &[Found],
-) -> Result<BTreeSet<String>, Failure> {
-    let Some((root, prefix)) = watched(s, store)? else {
-        return Ok(BTreeSet::new());
-    };
-    let (mut given, mut cut) = (vec![], BTreeSet::new());
-    for (k, u) in units
-        .iter()
-        .filter(|(k, u)| key_form(k) && !text(&u["repository"]).is_empty())
-    {
-        match u["state"].as_str() {
-            Some("running") => {
-                cut.insert(k.clone());
-                given.push((k.clone(), String::new()));
-            }
-            Some("ready" | "accepted") => {
-                let head = at(store::head(s, store, "unit", k), "unit")?;
-                given.extend(head.map(|(revision, _)| (k.clone(), revision)));
-            }
-            _ => {}
-        }
-    }
-    let seen = work::observe(s, &root, &prefix, &given)?;
-    let mut idle: BTreeSet<String> = (given.into_iter().map(|g| g.0))
-        .filter(|k| !seen.in_flight.contains(k) && (cut.contains(k) || seen.started.contains(k)))
-        .collect();
-    if !idle.is_empty() {
-        let held = active_holds(s, store)?;
-        let named =
-            |k: &String, h: &Found| names_of(&h.1, "unit", k) || names_of(&h.1, "intent", intent);
-        idle.retain(|k| !held.iter().any(|h| named(k, h)));
-    }
-    Ok(idle)
-}
-fn reading_with_idle(
-    s: &mut impl System,
-    store: Option<&str>,
-    intent: &str,
-    check_idle: bool,
-) -> Result<Reading, Failure> {
+fn reading(s: &mut impl System, store: Option<&str>, intent: &str) -> Result<Reading, Failure> {
     let Some((_, _, now)) = at(store::head_now(s, store, "intent", intent), "intent")? else {
         return Err(error("unknown_intent", "intent"));
     };
@@ -2322,22 +2250,13 @@ fn reading_with_idle(
                     .is_some_and(|uk| unit_keys.contains(uk)))
     });
     merges.sort_by_key(|(k, _)| k.clone());
-    let idle = if check_idle {
-        idle(s, store, intent, &units)?
-    } else {
-        BTreeSet::new()
-    };
     Ok(Reading {
         at,
         units,
         findings,
         wakes,
         merges,
-        idle,
     })
-}
-fn reading(s: &mut impl System, store: Option<&str>, intent: &str) -> Result<Reading, Failure> {
-    reading_with_idle(s, store, intent, true)
 }
 fn answer(reason: &str, unit: Option<&String>, finding: Option<&String>, at: u64) -> Value {
     json!({"reason": reason, "unit": unit, "finding": finding, "at": utc(at)})
@@ -2363,7 +2282,7 @@ fn merge_answer(reason: &str, unit: Value, merge: &str, outcome: &Value, at: u64
     })
 }
 /// The first reason that holds at `r` (the order of the specification) against the first reading `b`.
-fn reason(r: &Reading, b: &Reading, before: &BTreeSet<String>) -> Option<Value> {
+fn reason(r: &Reading, b: &Reading) -> Option<Value> {
     let was = |k: &String, state: &str, m: &str| {
         (b.units.iter().find(|u| u.0 == *k && u.1["state"] == state)).map(|u| u.1[m].clone())
     };
@@ -2418,7 +2337,6 @@ fn reason(r: &Reading, b: &Reading, before: &BTreeSet<String>) -> Option<Value> 
         .map(|m| say_merge("merge_closed", m)),
         (r.units.iter().all(ended) && !r.merges.iter().any(merge_pending))
             .then(|| say("all_ended", None, None)),
-        (r.idle.intersection(before).next()).map(|k| say("unit_idle", Some(k), None)),
     ]
     .into_iter()
     .flatten()
@@ -2428,7 +2346,7 @@ fn reason(r: &Reading, b: &Reading, before: &BTreeSet<String>) -> Option<Value> 
 /// timeout passes. With `--since-seq <seq>` (`MF-05`), polls every 5 seconds: verifies the intent
 /// exists (`unknown_intent` exit 2) and checks `head_seq` before the first pause (`reason:
 /// "seq_advanced"`, `seq_from`, `seq_to` when `head_seq > since_seq`), falls back to `reading()`
-/// when `head_seq` is `null`, keeps the 30s `idle()` cadence and the 3-error stop.
+/// when `head_seq` is `null`, and keeps the 3-error stop.
 fn wait(
     s: &mut impl System,
     store: Option<&str>,
@@ -2438,8 +2356,7 @@ fn wait(
 ) -> Result<Value, Failure> {
     let Some(seq_from) = since_seq else {
         let began = s.now();
-        let (mut first, mut before, mut failed, mut last_at, mut last) =
-            (None, BTreeSet::new(), 0, None, None);
+        let (mut first, mut failed, mut last_at, mut last) = (None, 0, None, None);
         loop {
             match reading(s, store, intent) {
                 Err(f) if f.code == "unknown_intent" || failed == 2 => return Err(f),
@@ -2448,10 +2365,9 @@ fn wait(
                     failed = 0;
                     last_at = Some(r.at);
                     let b = first.get_or_insert_with(|| r.clone());
-                    if let Some(v) = reason(&r, b, &before) {
+                    if let Some(v) = reason(&r, b) {
                         return Ok(v);
                     }
-                    before = r.idle;
                 }
             }
             if s.now().duration_since(began) >= Duration::from_secs(timeout) {
@@ -2465,17 +2381,11 @@ fn wait(
     };
 
     const POLL_SECS: u64 = 5;
-    const IDLE_CADENCE_SECS: u64 = 30;
     let began = s.now();
-    let (mut first, mut before, mut failed, mut last_at, mut last) =
-        (None, BTreeSet::new(), 0u8, None, None);
-    let mut last_idle_at: Option<std::time::Instant> = None;
+    let (mut first, mut failed, mut last_at, mut last) = (None, 0u8, None, None);
     let mut head_seq_supported = true;
 
     loop {
-        let now = s.now();
-        let check_idle = last_idle_at
-            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(IDLE_CADENCE_SECS));
         let mut tick_err: Option<Failure> = None;
 
         if head_seq_supported {
@@ -2494,18 +2404,16 @@ fn wait(
                             if seq_to > seq_from {
                                 return Ok(seq_answer(seq_from, seq_to, at_ts));
                             }
-                            match reading_with_idle(s, store, intent, true) {
+                            match reading(s, store, intent) {
                                 Err(f) if f.code == "unknown_intent" => return Err(f),
                                 Err(f) => tick_err = Some(f),
                                 Ok(r) => {
                                     failed = 0;
                                     last_at = Some(r.at);
                                     let b = first.get_or_insert_with(|| r.clone());
-                                    if let Some(v) = reason(&r, b, &before) {
+                                    if let Some(v) = reason(&r, b) {
                                         return Ok(v);
                                     }
-                                    before = r.idle;
-                                    last_idle_at = Some(now);
                                 }
                             }
                         }
@@ -2527,24 +2435,7 @@ fn wait(
                                 .ok_or_else(|| error("store_answer_unreadable", "now"))?;
                             return Ok(seq_answer(seq_from, seq_to, at_ts));
                         }
-                        if check_idle {
-                            match reading_with_idle(s, store, intent, true) {
-                                Err(f) if f.code == "unknown_intent" => return Err(f),
-                                Err(f) => tick_err = Some(f),
-                                Ok(r) => {
-                                    failed = 0;
-                                    last_at = Some(r.at);
-                                    let b = first.get_or_insert_with(|| r.clone());
-                                    if let Some(v) = reason(&r, b, &before) {
-                                        return Ok(v);
-                                    }
-                                    before = r.idle;
-                                    last_idle_at = Some(now);
-                                }
-                            }
-                        } else {
-                            failed = 0;
-                        }
+                        failed = 0;
                     }
                     Ok((None, _)) => {
                         head_seq_supported = false;
@@ -2554,19 +2445,15 @@ fn wait(
         }
 
         if !head_seq_supported && tick_err.is_none() {
-            match reading_with_idle(s, store, intent, check_idle) {
+            match reading(s, store, intent) {
                 Err(f) if f.code == "unknown_intent" => return Err(f),
                 Err(f) => tick_err = Some(f),
                 Ok(r) => {
                     failed = 0;
                     last_at = Some(r.at);
                     let b = first.get_or_insert_with(|| r.clone());
-                    if let Some(v) = reason(&r, b, &before) {
+                    if let Some(v) = reason(&r, b) {
                         return Ok(v);
-                    }
-                    if check_idle {
-                        before = r.idle;
-                        last_idle_at = Some(now);
                     }
                 }
             }

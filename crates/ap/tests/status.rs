@@ -1877,8 +1877,6 @@ use std::{
 };
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
-const PREFIX: &str = "aptrial1";
-const SCRATCH: &str = "/invented/scratch/store.sqlite";
 
 /// What the next pause changes.
 type Step = Box<dyn FnOnce(&mut Wt)>;
@@ -1889,8 +1887,6 @@ struct Wt {
     policy: Option<PathBuf>,
     units: bool,
     env: Vec<(String, String)>,
-    /// The lines `systemctl list-units` prints; None is a failed call.
-    listed: Option<String>,
     /// The store fails every call.
     down: bool,
     script: VecDeque<Step>,
@@ -1905,7 +1901,7 @@ struct Wt {
     expected_pause: Duration,
 }
 impl Wt {
-    /// The intent `walk` and a policy file whose units directory is under the temporary directory.
+    /// The intent `walk` and a temporary directory.
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!(
             "ap-status-wait-{}-{}",
@@ -1917,13 +1913,12 @@ impl Wt {
         let dir = std::fs::canonicalize(&dir).unwrap();
         let mut f = F::empty();
         intent(&mut f, "walk", "confirmed", json!({}));
-        let mut w = Wt {
+        Wt {
             f,
             policy: Some(dir.join("policy.json")),
             dir,
             units: true,
             env: vec![],
-            listed: Some(String::new()),
             down: false,
             script: VecDeque::new(),
             pauses: 0,
@@ -1933,38 +1928,11 @@ impl Wt {
             base: Instant::now(),
             clock: Cell::default(),
             expected_pause: Duration::from_secs(30),
-        };
-        w.policy_is(json!({"work": {"prefix": PREFIX, "slice": "aptrial1.slice"}}));
-        w
-    }
-    fn units_dir(&self) -> PathBuf {
-        self.dir.join("units")
-    }
-    /// The policy file, with the units directory added to what is given.
-    fn policy_is(&mut self, mut p: Value) {
-        if p.get("units").is_none() && p.is_object() {
-            p["units"] = json!({"directory": self.units_dir().to_str().unwrap()});
         }
-        std::fs::write(self.dir.join("policy.json"), p.to_string()).unwrap();
-    }
-    /// The file `started` of a unit.
-    fn started(&self, key: &str, revision: &str) {
-        std::fs::create_dir_all(self.units_dir().join(key)).unwrap();
-        std::fs::write(self.units_dir().join(key).join("started"), revision).unwrap();
     }
     /// What the next pause changes.
     fn then(&mut self, step: impl FnOnce(&mut Wt) + 'static) {
         self.script.push_back(Box::new(step));
-    }
-    /// A run unit of the service manager that is live.
-    fn live(&mut self, key: &str) {
-        let line = format!("{PREFIX}-{key}.service loaded active running a run\n");
-        self.listed.get_or_insert_with(String::new).push_str(&line);
-    }
-    /// The scratch store with its policy of the environment.
-    fn scratch(&mut self) {
-        let path = self.dir.join("policy.json");
-        self.env = vec![("AP_POLICY_FILE".into(), path.to_str().unwrap().into())];
     }
     fn wait(&mut self, store: Option<&str>, timeout: u64) -> Result<Value, Failure> {
         let call = Call::Wait("walk".into(), timeout);
@@ -2010,23 +1978,6 @@ impl System for Wt {
         match program {
             "ont" if self.down => broken("ont"),
             "ont" => self.f.call(program, args, input, ms),
-            "systemctl" => {
-                let pattern = format!("{PREFIX}-*");
-                assert_eq!(
-                    args,
-                    ["list-units", "--all", "--plain", "--no-legend", &pattern]
-                );
-                self.systemctl += 1;
-                let Some(t) = self.listed.clone() else {
-                    return broken("systemctl");
-                };
-                Ok(Reply {
-                    success: true,
-                    exit: None,
-                    bytes: t.clone().into_bytes(),
-                    stdout: t.into_bytes(),
-                })
-            }
             other => panic!("a call the wait does not make: {other}"),
         }
     }
@@ -2219,30 +2170,20 @@ fn r24_the_wait_reads_and_writes_nothing_and_applies_no_action() {
     let mut w = Wt::new();
     wu(&mut w.f, "cut", "running", json!({}));
     wu(&mut w.f, "ran", "ready", json!({}));
-    w.started("ran", "r#1");
-    // A unit directory with a lock file the wait must not take over or remove, and no `work.lock`.
-    std::fs::create_dir_all(w.units_dir().join("cut")).unwrap();
-    std::fs::write(w.units_dir().join("cut").join("lock"), "").unwrap();
     let before = tree(&w.dir);
-    let at = w.answer(300);
-    assert_eq!(at["reason"], "unit_idle", "{at}");
+    let at = w.answer(30);
+    assert_eq!(at["reason"], "timeout", "{at}");
     assert_eq!(
         tree(&w.dir),
         before,
         "a file or directory was made, changed or removed"
     );
-    assert!(!w.units_dir().join("work.lock").exists());
-    // Only the reads of the store, one `systemctl` per reading, and the policy file.
+    // Only the reads of the store; no `systemctl` and no file read.
     for name in w.f.names() {
         assert!(["get", "search"].contains(&name), "ont {name}");
     }
-    assert_eq!(w.systemctl, 2);
-    assert!(w.reads.borrow().iter().all(|p| p.ends_with("policy.json")));
-    // Where the units directory is absent it is not made.
-    let mut w = Wt::new();
-    wu(&mut w.f, "cut", "running", json!({}));
-    assert_eq!(w.answer(30)["reason"], "unit_idle");
-    assert!(!w.units_dir().exists());
+    assert_eq!(w.systemctl, 0);
+    assert!(w.reads.borrow().is_empty());
 }
 
 // spec: specs/ap/status.md#R25
@@ -2866,153 +2807,6 @@ fn r29_all_ended_waits_for_open_and_uninstalled_landed_merges_of_the_intent() {
     }
 }
 
-/// A policy and a units directory where a cut run is read: the unit `cut` runs with no run alive.
-fn idle_fixture() -> Wt {
-    let mut w = Wt::new();
-    wu(&mut w.f, "cut", "running", json!({}));
-    w
-}
-
-// spec: specs/ap/status.md#R30
-#[test]
-fn r30_a_unit_no_run_drives_at_two_successive_readings_is_idle() {
-    let mut w = idle_fixture();
-    // A run that ended with its unit as it was: `ready` and `accepted` with `started` equal to the
-    // revision; and units that are not idle: no `started`, another revision, a live run.
-    wu(&mut w.f, "ran", "ready", json!({}));
-    wu(&mut w.f, "fin", "accepted", json!({}));
-    wu(&mut w.f, "fresh", "ready", json!({}));
-    wu(&mut w.f, "stale", "ready", json!({}));
-    wu(&mut w.f, "hot", "running", json!({}));
-    for k in ["ran", "fin"] {
-        w.started(k, "r#1");
-    }
-    w.started("stale", "r#0");
-    w.live("hot");
-    let v = w.answer(600);
-    assert_eq!(
-        v,
-        json!({"reason": "unit_idle", "unit": "cut", "finding": null, "at": w.at(1)})
-    );
-    assert_eq!(w.pauses, 1, "none at the first reading, one at the second");
-    // The reading breaks: idle at 0, a run alive at 1, idle at 2 and 3: the reason is at 3.
-    let mut w = idle_fixture();
-    w.then(|w| w.live("cut"));
-    w.then(|w| w.listed = Some(String::new()));
-    let v = w.answer(600);
-    assert_eq!(
-        (v["reason"].as_str(), v["unit"].as_str()),
-        (Some("unit_idle"), Some("cut"))
-    );
-    assert_eq!(w.pauses, 3);
-}
-
-// spec: specs/ap/status.md#R30
-#[test]
-fn r30_an_accepted_unit_whose_merge_run_lives_at_two_readings_gives_no_reason() {
-    let mut w = Wt::new();
-    wu(&mut w.f, "acc", "accepted", json!({}));
-    w.started("acc", "r#1");
-    w.live("acc");
-    let v = w.answer(90);
-    assert_eq!(v["reason"], "timeout", "{v}");
-    assert_eq!(w.pauses, 3);
-    // The same unit with its run gone is idle.
-    let mut w = Wt::new();
-    wu(&mut w.f, "acc", "accepted", json!({}));
-    w.started("acc", "r#1");
-    assert_eq!(w.answer(90)["reason"], "unit_idle");
-}
-
-// spec: specs/ap/status.md#R30
-#[test]
-fn r30_a_cut_run_of_a_unit_under_an_active_hold_gives_no_reason() {
-    let hold_on = |unit: Value, intent: Value, status: &str| {
-        let mut w = idle_fixture();
-        hold(
-            &mut w.f,
-            "h-1",
-            status,
-            "2026-11-17T10:00:00Z",
-            json!({"subject": if unit.is_null() { intent } else { unit }}),
-        );
-        w.answer(90)
-    };
-    let (unit, intent) = (oid("unit", "cut"), oid("intent", "walk"));
-    assert_eq!(
-        hold_on(unit.clone(), Value::Null, "active")["reason"],
-        "timeout"
-    );
-    assert_eq!(
-        hold_on(Value::Null, intent.clone(), "active")["reason"],
-        "timeout"
-    );
-    // A hold on another unit or intent, or one lifted, holds nothing.
-    let other = (oid("unit", "other"), oid("intent", "elsewhere"));
-    assert_eq!(hold_on(other.0, other.1, "active")["reason"], "unit_idle");
-    assert_eq!(hold_on(unit, intent, "lifted")["reason"], "unit_idle");
-}
-
-// spec: specs/ap/status.md#R31
-#[test]
-fn r31_unit_idle_is_given_only_where_the_policy_and_the_service_manager_say_where_to_look() {
-    let idle = |w: &mut Wt, store: Option<&str>| match w.wait(store, 90) {
-        Ok(v) => v["reason"].as_str().unwrap().to_owned(),
-        Err(e) => panic!("{} {} {}", e.code, e.field, e.detail),
-    };
-    // The control: it is given here.
-    assert_eq!(idle(&mut idle_fixture(), None), "unit_idle");
-    // No service manager.
-    let mut w = idle_fixture();
-    w.units = false;
-    assert_eq!(idle(&mut w, None), "timeout");
-    // No policy file, a policy without `work`.
-    let mut w = idle_fixture();
-    w.policy = None;
-    assert_eq!(idle(&mut w, None), "timeout");
-    let mut w = idle_fixture();
-    w.policy = Some(w.dir.join("absent.json"));
-    assert_eq!(idle(&mut w, None), "timeout");
-    let mut w = idle_fixture();
-    w.policy_is(json!({"units": {"directory": "/invented"}}));
-    assert_eq!(idle(&mut w, None), "timeout");
-    // `--store` without `AP_POLICY_FILE`, and `AP_POLICY_FILE` without `--store`: the file is not read.
-    let mut w = idle_fixture();
-    assert_eq!(idle(&mut w, Some(SCRATCH)), "timeout");
-    assert!(w.reads.borrow().is_empty(), "the policy file was read");
-    assert!(w.f.stores.iter().all(|s| s.as_deref() == Some(SCRATCH)));
-    let mut w = idle_fixture();
-    w.scratch();
-    assert_eq!(idle(&mut w, None), "timeout");
-    assert!(w.reads.borrow().is_empty(), "the policy file was read");
-    // `--store` with `AP_POLICY_FILE` and a policy `ap work` accepts with `--store`: given.
-    let mut w = idle_fixture();
-    w.scratch();
-    assert_eq!(idle(&mut w, Some(SCRATCH)), "unit_idle");
-    assert_eq!(w.systemctl, 2);
-    // ... and one it refuses with `--store`: without `units.directory`, `work.slice` or `work.prefix`.
-    let policies = [
-        json!({"work": {"prefix": PREFIX, "slice": "aptrial1.slice"}, "units": {"timeouts": {}}}),
-        json!({"work": {"prefix": PREFIX}, "units": {"directory": "/invented"}}),
-        json!({"work": {"slice": "aptrial1.slice"}, "units": {"directory": "/invented"}}),
-    ];
-    for p in policies {
-        let mut w = idle_fixture();
-        w.scratch();
-        w.policy_is(p.clone());
-        assert_eq!(idle(&mut w, Some(SCRATCH)), "timeout", "{p}");
-        assert_eq!(w.systemctl, 0, "no run unit is read");
-    }
-    // A unit without a repository, and keys that are not of `ap unit add`'s form, give none.
-    let mut w = Wt::new();
-    wu(&mut w.f, "cut", "running", json!({"repository": null}));
-    wu(&mut w.f, "empty", "running", json!({"repository": ""}));
-    for k in ["Cut_Run", "9lives", "-dash", "has space", &"k".repeat(60)] {
-        wu(&mut w.f, k, "running", json!({}));
-    }
-    assert_eq!(idle(&mut w, None), "timeout");
-}
-
 // spec: specs/ap/status.md#R32
 #[test]
 fn r32_the_timeout_ends_the_wait_after_the_reading_it_falls_in() {
@@ -3093,25 +2887,11 @@ fn r32_of_two_reasons_at_one_reading_the_first_in_the_order_is_given_and_the_sma
         );
     });
     assert_eq!(w.answer(600)["reason"], "finding");
-    // A finding before `unit_idle`, and `unit_idle` before `timeout`.
-    let mut w = idle_fixture();
-    w.then(|w| {
-        finding(
-            &mut w.f,
-            "f-new",
-            "act",
-            "open",
-            "2026-11-17T11:30:00Z",
-            json!({"subject": oid("intent", "walk")}),
-        )
-    });
-    assert_eq!(w.answer(30)["reason"], "finding");
-    let mut w = idle_fixture();
-    assert_eq!(
-        w.answer(30)["reason"],
-        "unit_idle",
-        "the timeout falls in the reading of the second idle"
-    );
+    // `all_ended` before `timeout` when the timeout falls in the reading where the last unit merges.
+    let mut w = Wt::new();
+    wu(&mut w.f, "m", "running", json!({"repository": null}));
+    w.then(|w| wu(&mut w.f, "m", "merged", json!({"repository": null})));
+    assert_eq!(w.answer(30)["reason"], "all_ended");
 }
 
 // spec: specs/ap/status.md#R32
@@ -3157,8 +2937,9 @@ fn r32_merge_reasons_follow_finding_precede_all_ended_and_pick_smallest_key() {
         json!({"reason": "finding", "unit": null, "finding": "f-new", "at": w.at(1)})
     );
 
-    // merge_installed beats merge_closed, and merge_closed beats all_ended and unit_idle.
-    let mut w = idle_fixture();
+    // merge_installed beats merge_closed, and merge_closed beats all_ended.
+    let mut w = Wt::new();
+    wu(&mut w.f, "u-1", "running", json!({}));
     wm(
         &mut w.f,
         "m-1",
@@ -3185,8 +2966,9 @@ fn r32_merge_reasons_follow_finding_precede_all_ended_and_pick_smallest_key() {
     });
     assert_eq!(w.answer(600)["reason"], "merge_installed");
 
-    // merge_closed beats unit_idle and picks the smallest merge key when two close together.
-    let mut w = idle_fixture();
+    // merge_closed beats all_ended and picks the smallest merge key when two close together.
+    let mut w = Wt::new();
+    wu(&mut w.f, "u-1", "merged", json!({}));
     wm(&mut w.f, "m-b", "queued", "pending", json!({}));
     wm(&mut w.f, "m-a", "queued", "pending", json!({}));
     w.then(|w| {
@@ -3244,16 +3026,6 @@ fn r33_a_reading_that_fails_is_no_reason_and_the_wait_compares_with_the_first_th
     wu(&mut w.f, "u", "running", json!({"repository": null}));
     let v = w.answer(150);
     assert_eq!(v["reason"], "timeout");
-    // The idle readings are successive across a failed one.
-    let mut w = idle_fixture();
-    w.then(|w| w.down = true);
-    w.then(|w| w.down = false);
-    let v = w.answer(600);
-    assert_eq!(
-        (v["reason"].as_str(), v["unit"].as_str()),
-        (Some("unit_idle"), Some("cut"))
-    );
-    assert_eq!(w.pauses, 2);
 }
 
 // spec: specs/ap/status.md#R33
@@ -3264,39 +3036,6 @@ fn r33_three_failed_readings_in_a_row_end_the_wait_with_the_last_error() {
     let e = w.wait(None, 600).expect_err("a store that is gone");
     assert_eq!((e.code, e.field.as_str()), ("process_failed", "ont"));
     assert_eq!(w.pauses, 2, "three readings");
-    // The service manager failing is a failed reading too.
-    let mut w = idle_fixture();
-    w.listed = None;
-    let e = w.wait(None, 600).expect_err("a service manager that fails");
-    assert_eq!((e.code, e.field.as_str()), ("reading_failed", "list_units"));
-    assert_eq!((w.pauses, w.systemctl), (2, 3));
-    // A policy that `ap work` refuses is a failed reading: its error ends the wait.
-    for policy in [
-        json!({"work": {"slots": 99}}),
-        json!({"work": "x"}),
-        json!({"work": {}, "units": {"directory": "relative"}}),
-    ] {
-        let mut w = idle_fixture();
-        w.policy_is(policy.clone());
-        let e = w.wait(None, 600).expect_err("a policy that is refused");
-        assert_eq!(
-            (e.code, e.field.as_str()),
-            ("policy_invalid", "policy"),
-            "{policy}"
-        );
-        assert_eq!(w.pauses, 2);
-        assert_eq!(ap::status::exit_code(true, &e), 3);
-    }
-    let mut w = idle_fixture();
-    std::fs::write(w.dir.join("policy.json"), "not json").unwrap();
-    assert_eq!(
-        w.wait(None, 600).expect_err("not json").code,
-        "policy_invalid"
-    );
-    // The policy's `quota` is not read: one that `ap quota` would refuse is no failure.
-    let mut w = idle_fixture();
-    w.policy_is(json!({"work": {"prefix": PREFIX}, "quota": "invalid"}));
-    assert_eq!(w.answer(600)["reason"], "unit_idle");
 }
 
 // spec: specs/ap/status.md#R33
@@ -3380,17 +3119,25 @@ fn mf05_wait_since_seq_parsing_immediate_wake_5s_poll_fallback_and_idle_cadence(
     assert_eq!(w.pauses, 1);
     assert_eq!(w.clock.get(), Duration::from_secs(5));
 
-    // 5. Restricted role (head_seq: null) falls back to reading() every 5s while keeping 30s
-    //    idle() cadence (only 2 systemctl calls across 0..=30s -> unit_idle at 30s).
+    // 5. Restricted role (head_seq: null) falls back to reading() every 5s.
     let mut w = Wt::new();
-    wu(&mut w.f, "cut", "running", json!({}));
+    wu(&mut w.f, "u-1", "running", json!({}));
     w.f.head_seq = None;
+    w.then(|_| {});
+    w.then(|w| {
+        wu(
+            &mut w.f,
+            "u-1",
+            "stopped",
+            json!({"ended_at": "2026-11-17T12:00:10Z"}),
+        )
+    });
     let v = w.wait_since_seq(None, 120, 10).unwrap();
-    assert_eq!(v["reason"], "unit_idle", "{v}");
-    assert_eq!(v["unit"], "cut");
-    assert_eq!(w.clock.get(), Duration::from_secs(30));
-    assert_eq!(w.pauses, 6, "6 pauses of 5s = 30s");
-    assert_eq!(w.systemctl, 2, "idle() only runs at 0s and 30s");
+    assert_eq!(v["reason"], "unit_stopped", "{v}");
+    assert_eq!(v["unit"], "u-1");
+    assert_eq!(w.clock.get(), Duration::from_secs(10));
+    assert_eq!(w.pauses, 2, "2 pauses of 5s = 10s");
+    assert_eq!(w.systemctl, 0);
 
     // 6. 3-consecutive-error stop preserved with --since-seq (exit 3).
     let mut w = Wt::new();

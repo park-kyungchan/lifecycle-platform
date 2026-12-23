@@ -2432,30 +2432,6 @@ fn r11_a_timer_never_fired_signals_only_after_three_intervals_of_uptime() {
 
 // spec: specs/ap/watch.md#R11
 #[test]
-fn r11_ap_work_is_read_once_installed() {
-    let mut f = F::quiet();
-    // Not installed (the healthy fake has no `ap-work` units, and the quiet pass opened nothing);
-    // installed, a timer that never fired signals.
-    f.show(
-        "ap-work.timer",
-        &[("LoadState", "loaded"), ("ActiveState", "active")],
-    );
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([k("services", "timer ap-work")]));
-    // 5-minute interval (300s): 3 intervals = 900s.
-    f.trigger_age.insert("ap-work.timer".into(), 800);
-    f.at(5);
-    let v = f.pass_close2();
-    assert_eq!(v["opened"], json!([]));
-    f.trigger_age.insert("ap-work.timer".into(), 901);
-    f.at(10);
-    let v = f.pass();
-    assert_eq!(v["opened"], json!([]), "a closed finding reopens");
-    assert_eq!(v["reopened"], json!([k("services", "timer ap-work")]));
-}
-
-// spec: specs/ap/watch.md#R11
-#[test]
 fn r11_ap_watch_settings_is_read_once_installed() {
     let mut f = F::quiet();
     f.show(

@@ -430,6 +430,51 @@ fn r12_writer_is_retired_and_work_rejects_page_fields() {
 }
 
 // spec: specs/ap/policy.md#R12
+// spec: specs/ap/policy.md#R14
+#[test]
+fn work_member_parser_forms() {
+    let prefix_err = "work.prefix is not 1 to 16 characters of a-z0-9- that begin with a letter and do not end with -";
+    let slice_err = "work.slice is not a slice name of a-z0-9 and .slice";
+    let slots_err = "work.slots is not an integer from 1 to 16";
+    let pool_err = "work.pacing_pool is not 1 to 80 bytes of A-Z, a-z, 0-9, -, _, .";
+    let cases = [
+        (json!({"prefix": "-ap"}), Some(prefix_err)),
+        (json!({"prefix": "ap-"}), Some(prefix_err)),
+        (json!({"prefix": "1ap"}), Some(prefix_err)),
+        (json!({"prefix": "Ap"}), Some(prefix_err)),
+        (json!({"prefix": "abcdefghijklmnopq"}), Some(prefix_err)),
+        (json!({"slice": "a-b.slice"}), Some(slice_err)),
+        (json!({"slice": "ab"}), Some(slice_err)),
+        (json!({"slots": 17}), Some(slots_err)),
+        (json!({"slots": "3"}), Some(slots_err)),
+        (json!(1), Some("work is not an object")),
+        (json!({"pacing_pool": "bad pool"}), Some(pool_err)),
+        (json!({"prefix": "ap-unit"}), None),
+        (json!({"slice": "agents.slice"}), None),
+        (json!({"slots": 3}), None),
+        (json!({"pacing_pool": "pool_1.a-b"}), None),
+    ];
+    for (work, err) in cases {
+        match err {
+            Some(detail) => assert_eq!(
+                refused("work", work.clone()),
+                policy_invalid("work", detail),
+                "{work}"
+            ),
+            None => {
+                let mut p = host();
+                p["work"] = work.clone();
+                assert_eq!(
+                    check(&Fake::json(&p), None).unwrap()["status"],
+                    "ok",
+                    "{work}"
+                );
+            }
+        }
+    }
+}
+
+// spec: specs/ap/policy.md#R12
 #[test]
 fn r12_the_first_refusal_in_the_order_of_the_readers_stops_the_check() {
     let mut p = host();

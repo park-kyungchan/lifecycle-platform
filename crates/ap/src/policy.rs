@@ -2,10 +2,10 @@
 //! effect (`specs/ap/policy.md` R12 to R16, R25); `ap policy guard`: a change of a guarded model list
 //! held to an owner request and, for a qualification list, an eval run (R26).
 use crate::host::{Answer, Failure, Host, System, error, fail};
+use crate::run;
 use crate::store::{self, work::objects};
 use crate::unit::{drive, object, page_review, routing};
-use crate::{run, work};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     ffi::OsString,
     io::{ErrorKind, Write},
@@ -219,6 +219,207 @@ pub struct RolePolicy {
 
 fn invalid(detail: String) -> Failure {
     fail("policy_invalid", "policy", json!(detail))
+}
+
+fn invalid_member(member: &str, why: &str) -> Failure {
+    invalid(format!("{member} {why}"))
+}
+
+/// The policy file as one JSON object; None when the host names none or it does not exist.
+pub(crate) fn policy(s: &impl System) -> Result<Option<Value>, Failure> {
+    let Some(file) = s.policy_file() else {
+        return Ok(None);
+    };
+    let Some(path) = file.to_str() else {
+        return Err(invalid_member("file", "path is not valid UTF-8"));
+    };
+    let bytes = match s.read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid_member("file", "is unreadable")),
+    };
+    let v: Value =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_member("file", "is not JSON"))?;
+    match v.is_object() {
+        true => Ok(Some(v)),
+        false => Err(invalid_member("file", "is not one JSON object")),
+    }
+}
+
+pub(crate) fn slice_ok(name: &str) -> bool {
+    name.strip_suffix(".slice").is_some_and(|n| {
+        (1..=32).contains(&n.len())
+            && n.bytes()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase())
+    })
+}
+
+fn prefix_ok(p: &str) -> bool {
+    (1..=16).contains(&p.len())
+        && p.starts_with(|c: char| c.is_ascii_lowercase())
+        && !p.ends_with('-')
+        && p.bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// The member `work` of the policy file.
+#[allow(dead_code, reason = "validated by ap policy check; fields stay typed")]
+pub(crate) struct Work {
+    slots: usize,
+    slice: String,
+    pub(crate) prefix: String,
+    /// Optional `credit_pool` key gated via `sql_pace` (`work@56`).
+    pacing_pool: Option<String>,
+}
+
+/// The member `work` as the policy check reads it; None when the policy has none.
+pub(crate) fn work(policy: &Value) -> Result<Option<Work>, Failure> {
+    let Some(w) = policy.get("work") else {
+        return Ok(None);
+    };
+    let w = w
+        .as_object()
+        .ok_or_else(|| invalid_member("work", "is not an object"))?;
+    if let Some(k) = w
+        .keys()
+        .find(|k| !["slots", "slice", "prefix", "pacing_pool"].contains(&k.as_str()))
+    {
+        return Err(invalid_member(
+            "work",
+            &format!("holds the member {k}, which is not read"),
+        ));
+    }
+    let slots = match w.get("slots") {
+        None => 3,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=16).contains(n))
+            .ok_or_else(|| invalid_member("work.slots", "is not an integer from 1 to 16"))?
+            as usize,
+    };
+    let text = |k: &str, ok: fn(&str) -> bool, default: &str, why: &str| match w.get(k) {
+        None => Ok(default.to_owned()),
+        Some(v) => v
+            .as_str()
+            .filter(|t| ok(t))
+            .map(str::to_owned)
+            .ok_or_else(|| invalid_member(&format!("work.{k}"), why)),
+    };
+    let form =
+        "is not 1 to 16 characters of a-z0-9- that begin with a letter and do not end with -";
+    let slice = text(
+        "slice",
+        slice_ok,
+        "agents.slice",
+        "is not a slice name of a-z0-9 and .slice",
+    )?;
+    let prefix = text("prefix", prefix_ok, "ap-unit", form)?;
+    let pacing_pool = match w.get("pacing_pool") {
+        None => None,
+        Some(v) => {
+            let p = v
+                .as_str()
+                .filter(|t| {
+                    !t.is_empty()
+                        && t.len() <= 80
+                        && t.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                })
+                .ok_or_else(|| {
+                    invalid_member(
+                        "work.pacing_pool",
+                        "is not 1 to 80 bytes of A-Z, a-z, 0-9, -, _, .",
+                    )
+                })?;
+            Some(p.to_owned())
+        }
+    };
+    Ok(Some(Work {
+        slots,
+        slice,
+        prefix,
+        pacing_pool,
+    }))
+}
+
+/// Inline host CPU load configuration (`quota` member of policy.json).
+#[allow(dead_code, reason = "validated by ap policy check; fields stay typed")]
+pub(crate) struct QuotaConfig {
+    pub(crate) slice: String,
+    pub(crate) busy_limit: i64,
+    pub(crate) floor: i64,
+    /// Per cent of one CPU: the slice's ceiling.
+    pub(crate) ceiling: i64,
+    /// Per cent of all CPUs kept under the ceiling.
+    pub(crate) margin: i64,
+}
+
+fn quota_number(
+    o: &Map<String, Value>,
+    key: &str,
+    default: i64,
+    range: (i64, i64),
+) -> Result<i64, Failure> {
+    let bad = || {
+        invalid_member(
+            &format!("quota.{key}"),
+            &format!("is not an integer from {} to {}", range.0, range.1),
+        )
+    };
+    o.get(key).map_or(Ok(default), |v| {
+        v.as_i64()
+            .filter(|n| (range.0..=range.1).contains(n))
+            .ok_or_else(bad)
+    })
+}
+
+/// The policy's `quota` member: None without a file or member.
+pub(crate) fn quota_config(s: &impl System) -> Result<Option<QuotaConfig>, Failure> {
+    let Some(file) = s.policy_file() else {
+        return Ok(None);
+    };
+    let path = file
+        .to_str()
+        .ok_or_else(|| invalid_member("file", "path is not valid UTF-8"))?;
+    let bytes = match s.read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid_member("file", "is unreadable")),
+    };
+    let value: Value =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_member("file", "is not JSON"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid_member("file", "is not one JSON object"))?;
+    let Some(q) = object.get("quota") else {
+        return Ok(None);
+    };
+    let q = q
+        .as_object()
+        .ok_or_else(|| invalid_member("quota", "is not an object"))?;
+    if let Some(key) = q
+        .keys()
+        .find(|k| !["slice", "busy_limit", "margin", "ceiling", "floor"].contains(&k.as_str()))
+    {
+        return Err(invalid_member(
+            "quota",
+            &format!("holds the member {key}, which is not read"),
+        ));
+    }
+    let slice = q
+        .get("slice")
+        .and_then(Value::as_str)
+        .filter(|n| slice_ok(n))
+        .ok_or_else(|| invalid_member("quota.slice", "is not a slice name of a-z0-9 and .slice"))?;
+    let ceiling = quota_number(q, "ceiling", 170, (10, 6_400))?;
+    let margin = quota_number(q, "margin", 5, (0, 50))?;
+    Ok(Some(QuotaConfig {
+        slice: slice.to_owned(),
+        busy_limit: quota_number(q, "busy_limit", 85, (10, 100))?,
+        floor: quota_number(q, "floor", 60.min(ceiling), (10, ceiling))?,
+        ceiling,
+        margin,
+    }))
 }
 
 /// The required suite name for `ontology.qualified` (R25).
@@ -1004,9 +1205,9 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
         })
     };
     at("models", run::policy(&w).map(drop))?;
-    at("quota", work::quota_config(&w).map(drop))?;
+    at("quota", quota_config(&w).map(drop))?;
     // The same reading of the file as one object, for the readers of a member.
-    let value = work::policy(&w).map_err(|failure| Refusal {
+    let value = policy(&w).map_err(|failure| Refusal {
         reader: Some("models"),
         failure,
     })?;
@@ -1024,7 +1225,7 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
         // Not an object: the reader refuses for any name.
         Some(_) => at("repositories", object::clone_of(&w, "").map(drop))?,
     }
-    at("work", work::work(&value).map(drop))?;
+    at("work", work(&value).map(drop))?;
     at("check", crate::check::hosts(&value).map(drop))?;
     at("routing", reviewable(&value))?;
     at(

@@ -3,6 +3,5 @@
 # An entry the schema holds again, or that no file uses any more, is printed stale_allow and is removed then.
 function and specs/ap/run.md says "ap fn and every other verb": the word after `ap fn` is no function.
 function ap specs/ap/verbs.md says "a function `ap` answers": the command, no function of the schema.
-function close specs/ap/work.md names the Rust function `close` of crates/ap/src/run.rs, no function of the schema.
 object_type rate_limit_event specs/ap/run.md names a line type of a launch's stream, no object type of the schema.
 object_type lesson_record evals/lesson/replay searches the lesson domain's store, whose schema is not this one.
