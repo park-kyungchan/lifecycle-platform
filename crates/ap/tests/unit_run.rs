@@ -5447,7 +5447,7 @@ fn r31_a_merge_refused_at_the_validate_or_not_made() {
         assert!(f.statuses.is_empty() && f.merges() == (0, 0), "{outcome}");
         assert!(a.get("detail").is_none(), "{outcome}: {a}");
 
-        // Repeat call (as `ap work` runs every pass): same refusal, ZERO new `request_merge`.
+        // Repeat call: same refusal, ZERO new `request_merge`.
         let (b, status) = f.ok();
         assert_eq!(
             (b["state"].as_str(), b["refused"].as_str(), status),

@@ -28,8 +28,6 @@ pub mod status;
 
 pub mod explain;
 
-pub mod work;
-
 pub mod policy;
 
 pub mod watch;

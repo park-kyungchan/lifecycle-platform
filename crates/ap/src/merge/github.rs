@@ -43,7 +43,7 @@ fn gh_error(detail: &str) -> Failure {
 }
 
 fn call_gh(s: &mut impl System, repository: &str, argv: &[String], ms: u64) -> Answer {
-    let policy = crate::work::policy(s).ok().flatten().unwrap_or_default();
+    let policy = crate::policy::policy(s).ok().flatten().unwrap_or_default();
     crate::gate::call_gh(s, &policy, Some(repository), argv, &Value::Null, ms)
 }
 

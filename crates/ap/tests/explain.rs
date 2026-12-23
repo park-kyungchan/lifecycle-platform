@@ -513,3 +513,13 @@ fn r8_the_command_reads_the_repository_it_stands_in_and_refuses_other_arguments(
         (Some(2), &json!("unknown_name"))
     );
 }
+
+// spec: specs/ap/verbs.md#R4
+#[test]
+fn verbs_r4_explain_knows_function_retired() {
+    let said = explain(&tree(), "function_retired").unwrap();
+    assert!(
+        said.contains("specs/ap/verbs.md#R4") && said.contains("function_retired"),
+        "{said}"
+    );
+}

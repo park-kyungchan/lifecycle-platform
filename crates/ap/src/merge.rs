@@ -270,7 +270,7 @@ fn start_service_best_effort(s: &mut impl System, service: &str) -> &'static str
 
 /// Checks that `repository` is listed in the host policy's `repositories` object (`specs/ap/merge.md` R2).
 fn verify_policy_repository(s: &impl System, repository: &str) -> Result<(), Failure> {
-    let policy = crate::work::policy(s)?;
+    let policy = crate::policy::policy(s)?;
     let Some(policy) = policy else {
         return Err(error("invalid_input", "repository"));
     };
@@ -3188,7 +3188,7 @@ fn execute_run(
     store: Option<&str>,
     once: bool,
 ) -> Result<(Value, u8), Failure> {
-    let policy_val = crate::work::policy(s)?.unwrap_or_else(|| json!({}));
+    let policy_val = crate::policy::policy(s)?.unwrap_or_else(|| json!({}));
     let merge_policy = policy::merge(&policy_val)?;
     let guarded = drive::approval(&policy_val)?
         .map(|a| a.guarded)

@@ -1122,7 +1122,7 @@ fn look_at(
     } else {
         None
     };
-    let policy = crate::work::policy(s)?.unwrap_or_default();
+    let policy = crate::policy::policy(s)?.unwrap_or_default();
     quota::config(&policy)?;
     let allowed_models = reviews
         .get("models")

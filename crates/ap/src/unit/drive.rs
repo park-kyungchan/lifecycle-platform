@@ -1521,8 +1521,7 @@ pub(crate) struct Checked {
     resolvable: crate::policy::Resolvable,
 }
 /// The checks `ap unit run` makes on the unit `u` of the key `key` before any action (R2 to R4): the
-/// key, the repository, the branch, the policy's entries and the tiers. The dispatch pass
-/// (`specs/ap/work.md` R10) calls the same function and checks bars separately (R27).
+/// key, the repository, the branch, the policy's entries and the tiers.
 pub(crate) fn checked(s: &mut impl System, key: &str, u: &Value) -> Result<Checked, Failure> {
     if !key_form(key) {
         return Err(error("invalid_input", "unit"));
@@ -6142,9 +6141,9 @@ fn decide_as(
     if !approve && object::lead_in_environment(s) {
         return Err(error("role_in_environment", "ONT_ROLE"));
     }
-    // The policy by the reader of `specs/ap/work.md` R2: a file not of its form is refused before
+    // The policy by `policy::policy`: a file not of its form is refused before
     // the lock and before any call to the store; an absent one gives the defaults (R35).
-    let policy = crate::work::policy(s)?.unwrap_or_default();
+    let policy = crate::policy::policy(s)?.unwrap_or_default();
     let (directory, _) = units(&policy)?;
     let (_, _lock) = locked(&directory, key)?;
     let u = at(store::get_of::<objects::Unit>(s, store, key), "unit")?;

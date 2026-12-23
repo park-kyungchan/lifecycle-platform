@@ -145,6 +145,8 @@ fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
         &["wave", "plan"][..],
         &["program", "status"][..],
         &["lead", "start"][..],
+        &["work"][..],
+        &["work", "--help"][..],
         &["no-such-verb"][..],
         &["--help", "run"][..],
         &["-h", "x"][..],
@@ -159,6 +161,22 @@ fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
         assert!(answer.stdout.is_empty(), "ap {args:?}");
         assert_eq!(answer.stderr, refusal, "ap {args:?}");
     }
+}
+
+// spec: specs/ap/verbs.md#R4
+#[test]
+fn verbs_r4_horizon_function_is_retired_with_exit_2() {
+    let answer = Command::new(env!("CARGO_BIN_EXE_ap"))
+        .env("ONT_FN_NAME", "horizon")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(answer.status.code(), Some(2));
+    assert!(answer.stdout.is_empty());
+    assert_eq!(
+        answer.stderr,
+        b"{\"error\":{\"code\":\"function_retired\",\"field\":\"horizon\",\"detail\":null}}\n"
+    );
 }
 
 // spec: specs/ap/verbs.md#R4

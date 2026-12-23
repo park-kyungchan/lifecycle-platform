@@ -28,11 +28,9 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
   (pull request 970), bringing the sum back to 180 %.
 - In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-deliver.service`, `ont-backup.service`,
   `ap-measure-sessions.service`, `ap-storage-check.service`, `ap-restore-drill.service`,
-  `ap-disk-series.service`, and every run `ap work` starts (a transient unit of the policy's `work.slice`).
-- In `system.slice`, under its 100 %: `ap-pg` (PostgreSQL), `ap-work.service` (timer disabled), `ap-watch.service`
-  (`deploy/ap-work.service:11`, `deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (disabled, no `Slice=`).
-- `ap work` starts a `ready` unit only while the busy share of all CPUs is at or under `busy_limit` and
-  `busy_limit` x CPUs - outside >= `floor` (`specs/ap/work.md` R13), with at most `work.slots` 4 units in flight.
+  `ap-disk-series.service`, and transient stage units placed under the policy's `work.slice`.
+- In `system.slice`, under its 100 %: `ap-pg` (PostgreSQL), `ap-watch.service`
+  (`deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (disabled, no `Slice=`).
 - `quota.ceiling` 120 equals the `agents.slice` drop-in. No running code sets the slice's quota at runtime: the
   turn of `ap quota` (with `ap-quota.service` and `ap-quota.timer`) is retired, so these drop-ins are the only
   setting of both slices' `CPUQuota`.
@@ -64,12 +62,11 @@ that signature.
 
 ## The interim hand drop-ins
 
-Before this record, three drop-ins were written on the host by hand (step 0):
+Before this record, interim drop-ins were written on the host by hand (step 0):
 
 - `/etc/systemd/system/agents.slice.d/10-ceiling.conf` at 120: the same path as the recorded copy, so the
   install above replaces it with the recorded bytes.
-- `/etc/systemd/system/ap-work.service.d/60-user-cpu-limit.conf`
-- `/etc/systemd/system/ap-watch.service.d/60-user-cpu-limit.conf`
+- `/etc/systemd/system/ap-watch.service.d/60-user-cpu-limit.conf` (and the retired dispatch service's matching drop-in)
 
 They stay until the read-back above and a watch pass without `drift` are read. Then the two service drop-ins
 are the Lead's to remove (`rm` both, `systemctl daemon-reload`): the cap of `system.slice` bounds both services.

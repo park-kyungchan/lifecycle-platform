@@ -3,10 +3,10 @@
 //! of `agy-ultra-5h` when present and not yet retired) in one `ont action batch` claiming `watch`.
 use super::{Severity, Signal, cut, epoch, refusal, replace_file};
 use crate::host::{System, id, new_session_id};
+use crate::policy;
 use crate::run::stamp;
 use crate::status::quota::{self, AccountSummary, RoutedWindow};
 use crate::store::{self, work::Action};
-use crate::work;
 use serde_json::{Value, json};
 use std::{
     path::Path,
@@ -428,7 +428,7 @@ pub(crate) fn low_signals(s: &impl System, dir: &Path, now: u64) -> Option<Vec<S
 
 /// Read live and observed quota and apply `upsert_credit_pool` in one `ont action batch` (R39).
 pub(crate) fn run(s: &mut impl System, dir: &Path) -> (Value, u8) {
-    let policy = match work::policy(s) {
+    let policy = match policy::policy(s) {
         Ok(Some(p)) => p,
         Ok(None) => return refusal("policy_absent", "policy", Value::Null, 3),
         Err(f) => return refusal(f.code, &f.field, f.detail, 3),

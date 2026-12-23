@@ -7509,7 +7509,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> (Value, u8) {
     // so one value names the PC worker (`specs/ap/deliver.md` R60, R62). On-demand `cloud` is synced
     // by `ap check` on wake; an explicit `cloud` member remains supported for Lead recovery.
     let hosts = if r.get("by").is_none() && r.get("pc").is_none() {
-        crate::work::policy(s)
+        crate::policy::policy(s)
             .ok()
             .flatten()
             .and_then(|policy| crate::check::all_hosts(&policy).ok().flatten())

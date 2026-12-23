@@ -366,7 +366,7 @@ pub(crate) fn refusal(code: &str, field: &str, detail: Value, exit: u8) -> (Valu
     )
 }
 
-/// The lock of a pass, let go by an explicit `LOCK_UN` before its descriptor closes (as `ap work`'s).
+/// The lock of a pass, let go by an explicit `LOCK_UN` before its descriptor closes.
 struct Held(File);
 impl Drop for Held {
     fn drop(&mut self) {

@@ -94,11 +94,8 @@ else:
     sys.exit(2)
 '''
 
-# ap: `status --sql-brief` and `work` answer a pass that starts nothing. FAKE_WORK_RUN calls systemd-run from PATH and
-# FAKE_WORK_STOP `systemctl stop` (each still answering no start); FAKE_WORK_STARTED answers a start; FAKE_WORK_SKIP a
-# skip. FAKE_AP_PG_EXTRA_MS slows it on the marked store.
+# ap: `status --sql-brief` answers a brief packet. FAKE_AP_PG_EXTRA_MS slows it on the marked store.
 FAKE_AP = PRELUDE + r'''
-import subprocess
 store = opt("--store")
 policy = os.environ.get("AP_POLICY_FILE")
 note(policy=json.load(open(policy)) if policy else None,
@@ -114,20 +111,6 @@ if argv[0] == "status":
         print(json.dumps({"status": "refused", "code": "function_step_bound"}))
         sys.exit(0)
     print(json.dumps({"intents": [], "next_units": []}))
-elif argv[0] == "work":
-    subprocess.run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "rehearse-*"])
-    if os.environ.get("FAKE_WORK_RUN"):
-        subprocess.run(["systemd-run", "--unit", "rehearse-x", "ap", "unit", "run", "x"])
-    if os.environ.get("FAKE_WORK_STOP"):
-        subprocess.run(["systemctl", "stop", "ap-unit-x"])
-    if is_pg and os.environ.get("FAKE_WORK_PG_EXIT"):
-        print("boom", file=sys.stderr)
-        sys.exit(int(os.environ["FAKE_WORK_PG_EXIT"]))
-    if os.environ.get("FAKE_WORK_SKIP"):
-        print(json.dumps({"skipped": "no service manager"}))
-    else:
-        started = ["x"] if os.environ.get("FAKE_WORK_STARTED") else []
-        print(json.dumps({"started": started, "cut": [], "waiting": []}))
 else:
     sys.exit(2)
 '''
@@ -222,7 +205,7 @@ class Rehearsal(Bed):
         self.assertEqual(final["functions_gate"], {"ok": True, "checked": 1, "passed": 1, "failed": 0, "failures": []})
         names = [line["step"] for line in lines[:-1]]
         self.assertEqual(names, ["start", "source", "create", "install", "copy", "verify", "bench_gate", "export",
-                                 "dump", "restore", "time ap status --sql-brief", "time ap work",
+                                 "dump", "restore", "time ap status --sql-brief",
                                  "time ont action apply", "time ont search", "cleanup"])
         for line in lines[:-1]:
             self.assertTrue(line["ok"], line)
@@ -231,7 +214,7 @@ class Rehearsal(Bed):
         self.assertEqual(lines[6]["checked"], 1)
         self.assertEqual([s["step"] for s in final["steps"]], names[1:])
         self.assertEqual([g["command"] for g in final["gate"]],
-                         ["ap status --sql-brief", "ap work", "ont action apply", "ont search"])
+                         ["ap status --sql-brief", "ont action apply", "ont search"])
         for g in final["gate"]:
             self.assertEqual(set(g), {"command", "sqlite_ms", "pg_ms", "limit_ms", "pass"})
             self.assertEqual(g["limit_ms"], round(max(1.5 * g["sqlite_ms"], g["sqlite_ms"] + 15), 1))
@@ -243,7 +226,7 @@ class Rehearsal(Bed):
         self.assertEqual(restore, db + "_restore")
         self.assertEqual(lines[3]["schema"], "work_install")
         self.assertEqual(lines[5]["sequences"], {"history.sequence": {"sqlite": 1, "pg": 1, "equal": True}})
-        self.assertEqual(lines[12]["action"], "record_check_run")
+        self.assertEqual(lines[11]["action"], "record_check_run")
 
         # The scratch databases: created and dropped through ap-pg, by psql on the postgres database as postgres.
         creates = [s for s in self.psql() if s.startswith("CREATE DATABASE")]
@@ -286,9 +269,9 @@ class Rehearsal(Bed):
         # The timed commands: each on both scratch stores, runs times, from a scratch directory, never with the
         # caller's store or role variables.
         ap = self.calls("ap")
-        self.assertEqual(len(ap), 2 * 2 * 3)
+        self.assertEqual(len(ap), 2 * 3)
         markers = [c["marker"] for c in ap if c["marker"]]
-        self.assertEqual(len(markers), 6)
+        self.assertEqual(len(markers), 3)
         self.assertEqual(markers[0], {"backend": "postgresql", "socket_dir": self.env["AP_REHEARSE_SOCKET"],
                                       "port": 5432, "database": db, "user": "ont_engine",
                                       "domains": [{"name": "work", "pg_schema": "work"}]})
@@ -305,8 +288,6 @@ class Rehearsal(Bed):
             self.assertEqual(policy["quota"]["floor"], 6400)
             self.assertTrue(policy["units"]["directory"].startswith(str(self.scratch)))
             self.assertTrue(c["units_exists"])
-        units = [c["policy"]["units"]["directory"] for c in ap if c["argv"][0] == "work"]
-        self.assertEqual(len(set(units)), len(units), "a fresh units directory a pass")
         ont = self.calls("ont")
         applies = [c for c in ont if "apply" in c["argv"]]
         self.assertEqual(len(applies), 6)
@@ -322,9 +303,7 @@ class Rehearsal(Bed):
             self.assertTrue(c["argv"][1].startswith(str(self.scratch)))
             self.assertEqual(c["roles_mode"], "0o600")
             self.assertEqual(list(c["roles"]["principals"]), [f"uid:{os.getuid()}"])
-        # The stub systemctl passed the reading verb through to the host's; nothing was recorded as started.
-        self.assertEqual(len(self.calls("systemctl")), 2 * 3)
-        self.assertEqual(self.calls("systemctl")[0]["argv"][0], "list-units")
+        self.assertEqual(self.calls("systemctl"), [])
         self.assert_clean()
         # The backup is never changed.
         self.assertEqual((self.backups / "work-20261216T170001Z.sqlite").read_text(), "newest")
@@ -343,7 +322,7 @@ class Rehearsal(Bed):
         final = lines[-1]
         self.assertFalse(final["ok"])
         failed = {g["command"] for g in final["gate"] if not g["pass"]}
-        self.assertEqual(failed, {"ap status --sql-brief", "ap work"})
+        self.assertEqual(failed, {"ap status --sql-brief"})
         self.assertNotIn("error", final)
         self.assert_dropped(*lines[0]["databases"])
         self.assert_clean()
@@ -368,7 +347,7 @@ class Rehearsal(Bed):
         self.assertEqual(final["functions_gate"]["failed"], 1)
         self.assertNotIn("error", final)
         self.assertEqual([g["command"] for g in final["gate"]],
-                         ["ap status --sql-brief", "ap work", "ont action apply", "ont search"])
+                         ["ap status --sql-brief", "ont action apply", "ont search"])
         self.assertTrue(all(g["pass"] for g in final["gate"]))
         self.assert_dropped(*lines[0]["databases"])
         self.assert_clean()
@@ -380,7 +359,7 @@ class Rehearsal(Bed):
         self.assertFalse(final["ok"])
         self.assertNotIn("error", final)
         self.assertEqual([g["command"] for g in final["gate"]],
-                         ["ap status --sql-brief", "ap work", "ont action apply", "ont search"])
+                         ["ap status --sql-brief", "ont action apply", "ont search"])
         first = final["gate"][0]
         self.assertIsNone(first["pg_ms"])
         self.assertFalse(first["pass"])
@@ -402,29 +381,6 @@ class Failures(Bed):
         self.assertEqual(len(failed), 1)
         self.assertFalse(failed[0]["ok"])
         self.assert_clean()
-
-    def test_a_pass_that_runs_systemd_run_fails(self):
-        cp, lines = self.run_script("--runs", "1", FAKE_WORK_RUN="1")
-        self.assert_failed_at(lines, cp, "time ap work")
-        self.assertIn("systemd-run was called", lines[-1]["error"]["detail"])
-        self.assertEqual(self.calls("systemd-run"), [], "the stub, not a fake, answered")
-        self.assert_dropped(*lines[0]["databases"])
-
-    def test_a_pass_that_stops_a_unit_fails_and_the_stop_never_reaches_systemctl(self):
-        cp, lines = self.run_script("--runs", "1", FAKE_WORK_STOP="1")
-        self.assert_failed_at(lines, cp, "time ap work")
-        self.assertIn("systemctl was called", lines[-1]["error"]["detail"])
-        self.assertEqual([c["argv"][0] for c in self.calls("systemctl")], ["list-units"])
-
-    def test_a_pass_that_answers_a_start_fails(self):
-        cp, lines = self.run_script("--runs", "1", FAKE_WORK_STARTED="1")
-        self.assert_failed_at(lines, cp, "time ap work")
-        self.assertIn("the pass started", lines[-1]["error"]["detail"])
-
-    def test_a_skipped_pass_fails(self):
-        cp, lines = self.run_script("--runs", "1", FAKE_WORK_SKIP="1")
-        self.assert_failed_at(lines, cp, "time ap work")
-        self.assertIn("not a pass", lines[-1]["error"]["detail"])
 
     def test_an_unequal_copy_stops_before_the_export_and_drops_the_database(self):
         cp, lines = self.run_script("--runs", "1", FAKE_UNEQUAL="1")
@@ -459,11 +415,6 @@ class Failures(Bed):
     def test_sqlite_refusal_still_fails_with_exit_2(self):
         cp, lines = self.run_script("--runs", "1", FAKE_STATUS_SQLITE_REFUSED="1")
         self.assert_failed_at(lines, cp, "time ap status --sql-brief")
-
-    def test_stub_trip_on_pg_exit_still_fails_with_exit_2(self):
-        cp, lines = self.run_script("--runs", "1", FAKE_WORK_RUN="1", FAKE_WORK_PG_EXIT="1")
-        self.assert_failed_at(lines, cp, "time ap work")
-        self.assertIn("systemd-run was called", lines[-1]["error"]["detail"])
 
 
 class Refusals(Bed):

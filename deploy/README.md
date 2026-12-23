@@ -30,7 +30,7 @@ The files of this directory make `ap deliver` run with no session in the path. T
 | `ap-dashboard-feed.timer` | Starts `ap-dashboard-feed.service` every five minutes, two minutes after each `ap watch` pass (`OnCalendar=*-*-* *:03/5:30 UTC`, `Persistent=false`; 288 pushes a day, at most 864 with every retry, under the 1,000 KV writes/day free-tier cap; skipped cleanly by `ConditionPathExists=` until Phase 1b secrets exist) | `/etc/systemd/system/ap-dashboard-feed.timer` |
 | `ap-restore-drill.service` | Monthly run of `scripts/restore-drill.sh` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `IOSchedulingClass=idle`, `UMask=0077`, `Environment=ONT_ROLE=measure`, R52 confinement lines; sweeps stale `/dev/shm/ap-restore-drill.*` dirs, decrypts newest remote `work-*.sqlite.gpg` in an ephemeral `0700` `/dev/shm` directory using the Secret Manager key, checks SHA-256 prefix, `PRAGMA integrity_check` and row counts, cleans up via `trap` and `ExecStopPost`, and records one `eval_run`; exits non-zero on failure so `ap watch` opens `failed ap-restore-drill.service`) | `/etc/systemd/system/ap-restore-drill.service` |
 | `ap-restore-drill.timer` | Starts `ap-restore-drill.service` monthly on day 1 at 04:00 UTC (`OnCalendar=*-*-01 04:00:00 UTC`, `RandomizedDelaySec=1h`, `Persistent=true`) | `/etc/systemd/system/ap-restore-drill.timer` |
-| `ap-merge.service` | One run of `/usr/local/bin/ap merge run` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `Environment=ONT_ROLE=train`, `Environment=HOME=/root`, `PATH` of `ap-work.service`, R52 confinement lines, `SuccessExitStatus=10`, no `TimeoutStartSec` so a run can wait `merge.check_minutes` per merge) | `/etc/systemd/system/ap-merge.service` |
+| `ap-merge.service` | One run of `/usr/local/bin/ap merge run` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `Environment=ONT_ROLE=train`, `Environment=HOME=/root`, `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`, R52 confinement lines, `SuccessExitStatus=10`, no `TimeoutStartSec` so a run can wait `merge.check_minutes` per merge) | `/etc/systemd/system/ap-merge.service` |
 | `deploy/hooks/` | Hook entries for Antigravity (`agy.json`) and Claude Code (`claude.json`), merged at each target's hook key by `scripts/install-content.sh` (section "The CLI hooks") | `/root/.gemini/config/hooks.json`, `/root/.agy-accounts/<account>/.gemini/config/hooks.json`, `/root/.claude/settings.json` (and every Claude Code account's `settings.json`) |
 | `ap-merge.timer` | Fallback sweep starting `ap-merge.service` one minute after boot and one minute after each run ended | `/etc/systemd/system/ap-merge.timer` |
 | `ap-record-triage.timer` | Starts `ap-record-triage.service` (`ap watch --triage-records`, `specs/ap/watch.md` R54) two minutes after it is enabled (`OnActiveSec=2min`, so that `ap deliver`'s `enable --now` of this new timer runs the triage once after its delivery) and one day after each run began (`OnUnitActiveSec=1d`); read the run with `journalctl -u ap-record-triage.service -n 3 -o cat` (one JSON line of counts) | `/etc/systemd/system/ap-record-triage.timer` |
@@ -113,7 +113,7 @@ Undo: an installed engine goes back with its own rollback, with the timer stoppe
 
 ## Roles
 
-Each service that applies to the store or reads it with a role has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-work` `dispatch`; `ap-deliver` `deliver`; `ap-watch`, `ap-watch-settings`, `ap-quota-feed`, `ap-credit-feed` and `ap-bypass-audit` `watch`; `ap-measure-sessions` `measure`; `ap-restore-drill` `measure` (records `eval_run` via `record_eval_run`); `ap-storage-check` `verifier` (read-only `ont describe`); `ap-merge` `train` (`specs/ap/merge.md` R3); `ont-backup.service`, `ont-serve.service`, `ap-disk-series.service`, `ap-live-copy.service`, `ap-load-series.service` and `ap-dashboard-feed.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`; `ap-disk-series.service` and `ap-load-series.service` do not invoke `ont`; `ap-dashboard-feed.service` invokes no `ont` and calls only `kcpalantir_feed.read_snapshot()` as PG17 role `kcpalantir_ro`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants, and `academy` (the role of the Academy's domain, for `uid:0` alone), are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
+Each service that applies to the store or reads it with a role has one line `Environment=ONT_ROLE=<role>` (`specs/ap/roles.md` R4): `ap-deliver` `deliver`; `ap-watch`, `ap-watch-settings`, `ap-quota-feed`, `ap-credit-feed` and `ap-bypass-audit` `watch`; `ap-measure-sessions` `measure`; `ap-restore-drill` `measure` (records `eval_run` via `record_eval_run`); `ap-storage-check` `verifier` (read-only `ont describe`); `ap-merge` `train` (`specs/ap/merge.md` R3); `ont-backup.service`, `ont-serve.service`, `ap-disk-series.service`, `ap-live-copy.service`, `ap-load-series.service` and `ap-dashboard-feed.service` have none (`ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`; `ap-disk-series.service` and `ap-load-series.service` do not invoke `ont`; `ap-dashboard-feed.service` invokes no `ont` and calls only `kcpalantir_feed.read_snapshot()` as PG17 role `kcpalantir_ro`). It is the role of the service's function calls and of a program it runs that is not `ap`; `ap` names its own role in each apply (R3). The roles of the grants, and `academy` (the role of the Academy's domain, for `uid:0` alone), are those of `deploy/roles.json`, `{"principals":{"ts:park-kyungchan@github":["lead"],"uid:0":[...]}}`, the file the engine reads beside the store (`/var/lib/ontology-platform/ont/roles.json`, mode 0644): without it every claimed role is refused `role_not_admitted` (`roles_file_absent`) and every apply with no role `not_granted`.
 
 A call of `ap deliver` installs a moving engine before running the roles step (`specs/ap/deliver.md` R42, R67, R58), so forward-only `roles.json` forms (such as `ts:` principals) wait until the new engine is installed and never brick an older engine; in that engine-move call the record's `roles` is `null` (R59). When the engine already names the tree id of `engine/` of the tip, `ap deliver` compares the blob `deploy/roles.json` of the tip with the host's file after the marker and before the schema and the pair (R58): equal bytes are `same`, a differing regular file is kept beside it as `roles.json.before-<12 hex>` and the tip's bytes are written (`written`), no blob at the tip is `absent`, and an entry that is not a regular file, or any failure, ends the call `roles_install_failed` (exit 4, `detail` `{"path"}`) with neither schema nor pair installed. The record's member `roles` is `{"before", "after", "result"}`. A change of the host's roles file by hand is put back only by the next merge's delivery (deliver.md R39, R58): the call that ends `current` does not look at it. No rollback of it is built: from the kept copy by hand (`install -m 0644 roles.json.before-<12 hex> roles.json` in that directory, read back by `sha256sum`).
 
@@ -127,7 +127,7 @@ python3 -I -c 'import json; r = json.load(open("/var/lib/agent-platform/deliver/
 
 The `ap` installed before this merge sends no role and puts no roles file, and the schema of this merge refuses an apply with no role, so the first delivery is the Lead's, by hand, in this order:
 
-1. Stop every timer of `deploy/` but `ont-backup.timer` (`systemctl stop ap-work.timer ap-deliver.timer ap-watch.timer ap-route.timer ap-clause.timer ap-resource.timer ap-quota.timer ap-measure.timer ap-measure-sessions.timer ap-api-nightly.timer ap-api-weekly.timer`), and read that no service of them runs.
+1. Stop every timer of `deploy/` but `ont-backup.timer` (`systemctl stop ap-deliver.timer ap-watch.timer ap-route.timer ap-clause.timer ap-resource.timer ap-quota.timer ap-measure.timer ap-measure-sessions.timer ap-api-nightly.timer ap-api-weekly.timer`), and read that no service of them runs.
 2. Install `deploy/roles.json` of the merge at `/var/lib/ontology-platform/ont/roles.json` (owner root, mode 0644: `git -C <clone> show <merge>:deploy/roles.json` into a temporary name of that directory, then `mv`), and read it back by `sha256sum` against the blob.
 3. Run `ONT_ROLE=deliver ap deliver < /etc/agent-platform/deliver.json` twice back to back, as the delivery of the schema 21 did (deliver.md R42 to R44): the first call installs the engine of the tip (its record's `target` is `/usr/local/bin/ont`), the second, at once after it, the schema and the pair; its record names the pair at the merge, `schema` `{"from": 21, "to": 22, ...}` with `migrate` `ok` and `roles` `same`. The `ap` before the merge sends no role in its applies; the engine takes the role of the environment when the body has none (engine action.md R12), so `ONT_ROLE=deliver` makes the applies of the second call after the schema step (`start_install`, `close_install`) claim `deliver`, which the grant holds. If the second call ends `store_refused` with `not_granted` or `role_not_admitted`, read the record and put the file back (point 2) before the call is run again.
 4. Start the timers stopped in point 1, and read `systemctl list-timers` and the next pass of each.
@@ -421,10 +421,7 @@ the six tables, then rows, count and SHA-256 of each type's heads, highest keys 
 `export` (`ont-pg-corpus export`: back to a new SQLite file at one REPEATABLE READ snapshot, verified equal); `dump` and
 `restore` (`pg_dump -Fc`, `pg_restore` into `rehearse_<stamp>_restore`, then an export of it verified equal); then, per
 command, `--runs` runs on a SQLite scratch copy and as many on a scratch directory whose `backend.json` names the
-scratch database: `ap status --sql-brief`, one `ap work` pass under a scratch policy that admits no start (units
-directory under the scratch directory, no `repositories`, a quota floor of 6400; `systemd-run` on
-`PATH` a stub that records and exits 1, `systemctl` one that passes only reading verbs: a start, a recorded call or an
-answer that is not a pass fails the rehearsal), one `ont action apply` of `record_check_run` and one `ont search` of
+scratch database: `ap status --sql-brief`, one `ont action apply` of `record_check_run` and one `ont search` of
 units. `cleanup` drops both databases and removes the scratch directory (`--keep` keeps the directory), also on
 failure. The last line is `{"ok","steps","gate":[{"command","sqlite_ms","pg_ms","limit_ms","pass"}],"load_1m"}`, each
 time a median, the limit `max(1.5 x SQLite median, SQLite median + 15 ms)`; exit 0 when every step and gate holds, 1
@@ -522,7 +519,7 @@ Undo: `systemctl disable --now ap-storage-check.timer`; the unit files and `/var
 
 The persistent CPU ceilings of `agents.slice` (`CPUQuota=120%`) and `system.slice` (`CPUQuota=100%`), their budget, their install and read-back and their undo are in `host/deployments/cpu-ceiling/README.md`. The turn of `ap quota`, with its `ap-quota.service` and `ap-quota.timer`, is retired: no running code sets a slice's quota at runtime, and the persistent `CPUQuota` of `agents.slice` and `system.slice` is those two drop-ins.
 
-The policy file (`/etc/agent-platform/policy.json`, or the path in `AP_POLICY_FILE`) names the slice in its member `quota`. The member is read by `ap work`, which bounds its starts by it (`specs/ap/work.md` R13), and by `ap policy check` (`specs/ap/policy.md` R12):
+The policy file (`/etc/agent-platform/policy.json`, or the path in `AP_POLICY_FILE`) names the slice in its member `quota`. The member is validated by `ap policy check` (`specs/ap/policy.md` R12):
 
 ```json
 {"quota": {"slice": "agents.slice", "busy_limit": 90, "margin": 5, "floor": 60, "ceiling": 120}}
@@ -536,44 +533,9 @@ Read the slices' ceilings:
 systemctl show -p CPUQuotaPerSecUSec agents.slice system.slice     # 1.200000s is 120 %, 1s is 100 %
 ```
 
-## The dispatch pass
-
-`ap work` (`specs/ap/work.md`) is one pass: under the lock `work.lock` of the units directory it reads the units of the store and the run units of the service manager once, starts each unit that may start now as `ap unit run <key>` in a transient unit `<prefix>-<key>.service` of the policy's slice, and notes on every `ready` unit that does not start what it waits on (`waits_on`). `ap-work.service` (`Type=oneshot`, run of `/usr/local/bin/ap work`, `TimeoutStartSec=300`, no `Slice=`: the pass runs outside the slice it fills) is one pass; `ap-work.timer` starts the first one two minutes after boot and each next one sixty seconds after the last ended. A run the pass starts is a transient unit of its own: the end of the pass's service does not end it, and the next pass sees it in flight. Each pass is a new process of the installed `ap`: a delivery of `ap` reaches the next pass with no restart.
-
-The policy file (`/etc/agent-platform/policy.json`) holds the member `work`; without it the pass answers `{"skipped":"no work"}` and starts nothing:
-
-```json
-{"work": {"slots": 3, "slice": "agents.slice", "prefix": "ap-unit"}}
-```
-
-Each member is optional: `slots` (1 to 16) is the number of units in flight, `slice` the slice of the runs, `prefix` the beginning of the name of each run's unit. The units directory is the member `units.directory` that `ap unit run` reads; when the policy has `quota` (section "The CPU quota"), a unit starts only while the busy share is at or under `quota.busy_limit` and the load outside the slice leaves it at least `quota.floor`. A `prefix` of `ap` would read the services `ap-work`, `ap-deliver` and `ap-quota` as runs of units named `work`, `deliver` and `quota`: keep the default, or another prefix that no other service of the host begins with.
-
-The service gives a run `HOME=/root` and `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin` (and `LANG` and `USER` where the service manager sets them); the stages need the CLIs and every program a stage or an acceptance check calls (Node.js for a repository whose check needs it, `cargo`). Where any of them lies outside these directories, add at install the drop-in `/etc/systemd/system/ap-work.service.d/path.conf` with the lines `[Service]` and `Environment=PATH=<the directories of the CLIs and the other programs>:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`, as for `cargo` above.
-
-`ap deliver` installs `ap-work.service` and `ap-work.timer` and enables the timer (section "The unit files"); without the member `work` in the policy file each pass starts nothing.
-
-Read the state:
-
-```sh
-systemctl list-timers ap-work.timer
-journalctl -u ap-work.service -n 5 -o cat             # one answer per pass: started, cut, not_restarted, waiting, in_flight
-systemctl list-units 'ap-unit-*'                      # the runs in flight
-```
-
-A unit listed under `cut` (a `running` unit no run holds) or `not_restarted` (its run ended with the unit as it was, or a pass was killed between its file `started` and the start) is started by no pass: read why with `ap status <key>` and call `ap unit run <key>`.
-
-The switch: remove the member `work` from the policy file. The next pass starts nothing; the runs in flight go on.
-
-Undo: disable the timer and wait until a pass that is going on has ended; the unit files stay in place. The runs in flight go on.
-
-```sh
-systemctl disable --now ap-work.timer
-systemctl is-active ap-work.service                   # until it answers inactive or failed, not activating
-```
-
 ## The merge train
 
-`ap merge run` (`specs/ap/merge.md`) serves each declared trunk once a pass, at most one merge a trunk, one thread and one lock file a trunk (`/var/lib/agent-platform/merge.lock.<trunk key>`, without blocking; a trunk another pass holds is listed `busy`) so that a wait for one trunk's check delays no other trunk, builds deterministic candidates, waits for required checks (`merge.check_minutes`, default 90), lands without bypass or force push (on `park-kyungchan/lifecycle-platform` the rulesets of `main` list no bypass actor, as `github/apply --check` reads them; a landing that would need one stops, `specs/ap/merge.md` R14), reads the real branch back before closing, and starts `ap-deliver.service` after a landing. `ap-merge.service` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `Environment=ONT_ROLE=train`, `Environment=HOME=/root`, `PATH` matching `ap-work.service` so `git`, `gh` and `openssl` are on the path and `gh` reads `/root/.config/gh`, the R52 confinement lines, `SuccessExitStatus=10`, and no `TimeoutStartSec` so a run can wait `merge.check_minutes` per merge) holds no credential of its own: it uses the host's `gh` login and the Lead's App as `ap unit run` does. `SuccessExitStatus=10` treats a pass in which one merge landed and another closed without landing as routine; exit 11 (merges tried, none landed) and exit 12 (a trunk ended in an error of `git`, `gh`, or the store) fail the unit. `ap-merge.timer` (`OnBootSec=1min`, `OnUnitInactiveSec=1min`) provides the one-minute fallback sweep; `ap deliver` installs both and enables the timer (`specs/ap/deliver.md` R48 to R50).
+`ap merge run` (`specs/ap/merge.md`) serves each declared trunk once a pass, at most one merge a trunk, one thread and one lock file a trunk (`/var/lib/agent-platform/merge.lock.<trunk key>`, without blocking; a trunk another pass holds is listed `busy`) so that a wait for one trunk's check delays no other trunk, builds deterministic candidates, waits for required checks (`merge.check_minutes`, default 90), lands without bypass or force push (on `park-kyungchan/lifecycle-platform` the rulesets of `main` list no bypass actor, as `github/apply --check` reads them; a landing that would need one stops, `specs/ap/merge.md` R14), reads the real branch back before closing, and starts `ap-deliver.service` after a landing. `ap-merge.service` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `Environment=ONT_ROLE=train`, `Environment=HOME=/root`, `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin` so `git`, `gh` and `openssl` are on the path and `gh` reads `/root/.config/gh`, the R52 confinement lines, `SuccessExitStatus=10`, and no `TimeoutStartSec` so a run can wait `merge.check_minutes` per merge) holds no credential of its own: it uses the host's `gh` login and the Lead's App as `ap unit run` does. `SuccessExitStatus=10` treats a pass in which one merge landed and another closed without landing as routine; exit 11 (merges tried, none landed) and exit 12 (a trunk ended in an error of `git`, `gh`, or the store) fail the unit. `ap-merge.timer` (`OnBootSec=1min`, `OnUnitInactiveSec=1min`) provides the one-minute fallback sweep; `ap deliver` installs both and enables the timer (`specs/ap/deliver.md` R48 to R50).
 
 Declare each repository's trunk once with `declare_trunk` (read `ap merge status` or `ont search` for `object_type: "trunk"` first, since `declare_trunk` refuses `trunk_exists`):
 
@@ -749,12 +711,12 @@ History: this step was done under the retired engine pin; the engine clone it na
 Because the `ap` installed before `pin-srv` runs `roles_step` before `engine_install`, letting it deliver `pin-srv` directly would write `ts:park-kyungchan@github` into `roles.json` before the new `ont` is installed. Before or right after merging `pin-srv`, stop the timers and install `ont` `3a1eda9f95d731ab3a43ba9afa7336e965c0c04b` first, then run `ap deliver`:
 
 ```sh
-systemctl stop ap-deliver.timer ap-work.timer
+systemctl stop ap-deliver.timer
 systemctl is-active ap-deliver.service       # must be inactive or failed, not activating
 bash /var/lib/agent-platform/deliver/ontology-platform/scripts/install-ont.sh install 3a1eda9f95d731ab3a43ba9afa7336e965c0c04b
 ont --version                                # ont 0.1.0 3a1eda9f95d731ab3a43ba9afa7336e965c0c04b
 ap deliver < /etc/agent-platform/deliver.json
-systemctl start ap-deliver.timer ap-work.timer
+systemctl start ap-deliver.timer
 ```
 
 With the new `ont` already at the pin, `ap deliver` installs `deploy/roles.json`, the new `ap` (which runs `engine_install` before `roles_step` on all future pin bumps), and `/etc/systemd/system/ont-serve.service`.

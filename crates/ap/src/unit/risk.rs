@@ -260,7 +260,7 @@ mod tests {
             "crates/ap/src/unit/risk.rs",
             "crates/ap/src/review.rs",
             "crates/ap/src/policy.rs",
-            "crates/ap/src/work.rs",
+            "crates/ap/src/status.rs",
             "crates/ap/src/unit/frames/implementer.md",
             "crates/ap/Cargo.toml",
             "crates/ap/build.rs",
@@ -288,7 +288,7 @@ mod tests {
         let guarded = vec!["ontology/**".to_owned()];
 
         // Plain class alone does not make a code change Low.
-        let plain = json!({"class": "plain", "write_set": ["crates/ap/src/work.rs"], "estimate_lines": 600});
+        let plain = json!({"class": "plain", "write_set": ["crates/ap/src/status.rs"], "estimate_lines": 600});
         assert_eq!(classify(&plain, &guarded), RiskTier::Medium);
         assert_eq!(classify(&plain, &guarded).as_str(), "medium");
 
@@ -380,7 +380,7 @@ mod tests {
             "class": "contract",
             "kind": "rust",
             "estimate_lines": 250,
-            "write_set": ["crates/ap/src/work.rs", "crates/ap/tests/work.rs"]
+            "write_set": ["crates/ap/src/status.rs", "crates/ap/tests/status.rs"]
         });
         assert_eq!(classify(&rust_code, &guarded), RiskTier::Medium);
         assert_eq!(classify(&rust_code, &guarded).as_str(), "medium");
