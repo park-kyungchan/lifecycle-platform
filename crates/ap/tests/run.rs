@@ -566,7 +566,7 @@ impl Fake {
     }
     fn request(&self, out: &str) -> Value {
         json!({"role":"reviewer","account":self.p("a1"),"model":"sonnet","effort":"high",
-               "permission_mode":"auto","cwd":self.p("cwd"),"prompt":self.p("prompt.md"),"out":self.p(out)})
+               "cwd":self.p("cwd"),"prompt":self.p("prompt.md"),"out":self.p(out)})
     }
     /// A request on `out` that continues the run whose out was `earlier`.
     fn resume(&self, mut r: Value, out: &str, earlier: &str) -> Value {
@@ -1521,6 +1521,238 @@ fn refusals_systemd_members() {
     f.units = false;
     assert_eq!(code(f.run(&f.request("r.md"))), "systemd_absent@host");
     assert!(f.calls().is_empty() && f.launches.is_empty());
+}
+// spec: specs/ap/run-limits.md#R23
+// spec: specs/ap/run.md#R2
+#[test]
+fn author_whose_cwd_is_read_only_is_refused() {
+    // The `limits` of a case, made once its `Fake` exists; a request on a made one (`cwd` and the
+    // directories the cases name).
+    type LimitsOf = Box<dyn Fn(&Fake) -> Value>;
+    type Admitted = (&'static str, String, LimitsOf);
+    // The refusal: `cwd_read_only`, field `limits`, before any effect (nothing claimed, asked or launched).
+    fn refused(f: &mut Fake, r: &Value, what: &str) {
+        let e = f.run(r).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_str()),
+            ("cwd_read_only", "limits"),
+            "{what}"
+        );
+        let cwd = r["cwd"].clone();
+        assert_eq!(
+            e.detail,
+            json!({"cwd": cwd, "hint": "add cwd to limits.write"}),
+            "{what}"
+        );
+        f.untouched(r["out"].as_str().unwrap().rsplit('/').next().unwrap());
+    }
+    fn fresh() -> Fake {
+        let f = Fake::new();
+        for d in ["cwd/sub", "cwd2", "src", "dst"] {
+            std::fs::create_dir_all(f.t.join(d)).unwrap();
+        }
+        f
+    }
+    for role in ["implementer", "fixer"] {
+        // The limits that leave `cwd` read-only: no `write`, a sibling that shares its prefix
+        // (`cwd2` beside `cwd`), a path below it, an `over` whose target is not it (its source
+        // is), a `read_only` entry, and `show` alone.
+        let refusals: Vec<(&str, LimitsOf)> = vec![
+            ("no write", Box::new(|f| json!({"scratch": f.p("scratch")}))),
+            (
+                "sibling with the same prefix",
+                Box::new(|f| json!({"scratch": f.p("scratch"), "write": [f.p("cwd2")]})),
+            ),
+            (
+                "a path below cwd",
+                Box::new(|f| json!({"scratch": f.p("scratch"), "write": [f.p("cwd/sub")]})),
+            ),
+            (
+                "none of several",
+                Box::new(
+                    |f| json!({"scratch": f.p("scratch"), "write": [f.p("cwd2"), f.p("cwd/sub"), f.p("src")]}),
+                ),
+            ),
+            (
+                "over's source is cwd, its target is not",
+                Box::new(
+                    |f| json!({"scratch": f.p("scratch"), "over": [[f.p("cwd"), f.p("dst")]]}),
+                ),
+            ),
+            (
+                "over's target is a sibling",
+                Box::new(
+                    |f| json!({"scratch": f.p("scratch"), "over": [[f.p("src"), f.p("cwd2")]]}),
+                ),
+            ),
+            (
+                "read_only is no write",
+                Box::new(|f| json!({"scratch": f.p("scratch"), "read_only": [f.p("cwd")]})),
+            ),
+        ];
+        for (what, limits) in &refusals {
+            let mut f = fresh();
+            let mut r = f.limited("a.md");
+            r["role"] = json!(role);
+            r["limits"] = limits(&f);
+            refused(&mut f, &r, &format!("{role}: {what}"));
+        }
+        // The same on the other runtimes with `limits`.
+        let mut f = fresh();
+        let mut r = f.agy("a.md");
+        r["role"] = json!(role);
+        r["limits"] = json!({"scratch": f.p("scratch")});
+        refused(&mut f, &r, &format!("{role}: agy"));
+        let mut f = fresh();
+        let mut r = f.codex("a.md");
+        r["role"] = json!(role);
+        r["limits"] = json!({"scratch": f.p("scratch"), "write": [f.p("cwd2")]});
+        refused(&mut f, &r, &format!("{role}: codex"));
+        // `cwd` itself, a path that holds it, or an `over` target that is it: not refused.
+        let admitted: Vec<Admitted> = vec![
+            (
+                "equal path",
+                "cwd".into(),
+                Box::new(|f| json!({"scratch": f.p("scratch"), "write": [f.p("cwd")]})),
+            ),
+            (
+                "equal path among others",
+                "cwd".into(),
+                Box::new(
+                    |f| json!({"scratch": f.p("scratch"), "write": [f.p("cwd2"), f.p("cwd")]}),
+                ),
+            ),
+            (
+                "parent path",
+                "cwd/sub".into(),
+                Box::new(|f| json!({"scratch": f.p("scratch"), "write": [f.p("cwd")]})),
+            ),
+            (
+                "over target is cwd",
+                "cwd".into(),
+                Box::new(
+                    |f| json!({"scratch": f.p("scratch"), "over": [[f.p("src"), f.p("cwd")]]}),
+                ),
+            ),
+        ];
+        for (what, cwd, limits) in &admitted {
+            let mut f = fresh();
+            let mut r = f.limited("a.md");
+            r["role"] = json!(role);
+            r["cwd"] = json!(f.p(cwd));
+            r["limits"] = limits(&f);
+            let (v, status) = f
+                .run(&r)
+                .unwrap_or_else(|e| panic!("{role}: {what}: {e:?}"));
+            assert_eq!(
+                (status, &v["state"]),
+                (0, &json!("ok")),
+                "{role}: {what}: {v}"
+            );
+        }
+    }
+    // A reviewer and a writer name no `write`: not affected, with or without it.
+    let mut f = fresh();
+    let (v, status) = f.run(&f.limited("r.md")).unwrap();
+    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+    // An author with `limits` and no `limits` at all: the rule is about `limits`.
+    let mut r = f.request("n.md");
+    r["role"] = json!("implementer");
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+    // `host` pc: the PC's author brings back a patch and has no `write` (R84): not affected.
+    for role in ["implementer", "fixer"] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let (v, status) = f.run(&f.pc_author(role, "p.md")).unwrap();
+        assert_eq!((status, &v["state"]), (0, &json!("ok")), "{role}: {v}");
+    }
+}
+
+// spec: specs/ap/run.md#R2
+// spec: specs/ap/run.md#R47
+// spec: specs/ap/run.md#R65
+#[test]
+fn permission_mode_is_no_member() {
+    type Make = fn(&Fake, &str) -> Value;
+    let kinds: [(&str, Make); 3] = [
+        ("claude", |f, out| f.request(out)),
+        ("agy", |f, out| f.agy(out)),
+        ("codex", |f, out| f.codex(out)),
+    ];
+    for (runtime, make) in kinds {
+        let mut f = Fake::new();
+        // Whatever it holds, a request that has it is refused before any effect, with the hint.
+        for value in [
+            json!("auto"),
+            json!("bypassPermissions"),
+            json!("acceptEdits"),
+            json!("yolo"),
+            json!(""),
+            json!(null),
+            json!(7),
+        ] {
+            let mut r = make(&f, "m.md");
+            r["permission_mode"] = value.clone();
+            let e = f.run(&r).unwrap_err();
+            assert_eq!(
+                (e.code, e.field.as_str()),
+                ("invalid_input", "permission_mode"),
+                "{runtime}: {value}"
+            );
+            assert_eq!(
+                e.detail,
+                json!({"hint": "leave it out: ap run sets it"}),
+                "{runtime}: {value}"
+            );
+            f.untouched("m.md");
+        }
+        // Without it the request is admitted and the stage runs.
+        let r = make(&f, "m.md");
+        assert!(r.get("permission_mode").is_none(), "{runtime}");
+        if runtime == "agy" {
+            f.agy_lines(&g_run("stage ok"));
+        }
+        let (v, status) = f.run(&r).unwrap_or_else(|e| panic!("{runtime}: {e:?}"));
+        assert_eq!((status, &v["state"]), (0, &json!("ok")), "{runtime}: {v}");
+        let launch = f.launches.last().unwrap();
+        match runtime {
+            // Claude's argv holds the flag once, and its value is `auto`.
+            "claude" => {
+                let cli = f.last_cli();
+                let at: Vec<usize> = (0..cli.len())
+                    .filter(|i| cli[*i] == "--permission-mode")
+                    .collect();
+                assert_eq!(at.len(), 1, "{cli:?}");
+                assert_eq!(cli[at[0] + 1], "auto", "{cli:?}");
+                assert_eq!(
+                    launch.iter().filter(|a| *a == "auto").count(),
+                    1,
+                    "{launch:?}"
+                );
+            }
+            // The other two keep the flags they have: no Claude flag, and their own.
+            "agy" => {
+                assert!(
+                    !launch.iter().any(|a| a == "--permission-mode"),
+                    "{launch:?}"
+                );
+                assert!(
+                    launch.iter().any(|a| a == "--dangerously-skip-permissions"),
+                    "{launch:?}"
+                );
+            }
+            _ => {
+                assert!(
+                    !launch.iter().any(|a| a == "--permission-mode"),
+                    "{launch:?}"
+                );
+                let flag = "--dangerously-bypass-approvals-and-sandbox";
+                assert!(launch.iter().any(|a| a == flag), "{launch:?}");
+            }
+        }
+    }
 }
 
 // spec: specs/ap/run.md#R9
@@ -4457,7 +4689,6 @@ fn retired_runtimes_refused_in_a_request_a_resumed_record_and_the_policy() {
         let mut r = f.request("r.md");
         r["role"] = json!("implementer");
         r["runtime"] = json!(word);
-        r["permission_mode"] = json!("bypassPermissions");
         assert_eq!(code(f.run(&r)), "invalid_input@runtime", "{word}");
         f.untouched("r.md");
         assert!(f.launches.is_empty());
@@ -4578,7 +4809,7 @@ impl Fake {
     }
     fn agy(&self, out: &str) -> Value {
         json!({"role":"reviewer","runtime":"agy","account":self.agy_home("g1"),"model":AGY_MODEL,
-               "effort":"medium","permission_mode":"bypassPermissions","cwd":self.p("cwd"),
+               "effort":"medium","cwd":self.p("cwd"),
                "prompt":self.p("prompt.md"),"out":self.p(out)})
     }
     /// The lines the fake prints for the home `g1` (one object per line).
@@ -4700,13 +4931,6 @@ fn g1_refusals_name_their_field_and_come_before_any_effect() {
         (
             "mode",
             Box::new(set("permission_mode", json!("acceptEdits"))),
-            "invalid_input@permission_mode",
-        ),
-        (
-            "mode",
-            Box::new(|r| {
-                r.as_object_mut().unwrap().remove("permission_mode");
-            }),
             "invalid_input@permission_mode",
         ),
         (
@@ -7344,6 +7568,18 @@ fn home_of(rec: &Value, n: usize) -> String {
 }
 impl Fake {
     /// A reviewer request on `out` whose `limits` name the scratch directory `<t>/scratch`.
+    /// The request with its `cwd` added to `limits.write` when its role is an implementer or a
+    /// fixer: the `limits` of an author name its worktree (`specs/ap/run-limits.md` R23).
+    fn writes_cwd(&self, mut r: Value) -> Value {
+        if matches!(r["role"].as_str(), Some("implementer" | "fixer")) {
+            let cwd = r["cwd"].clone();
+            match r["limits"]["write"].as_array_mut() {
+                Some(write) => write.push(cwd),
+                None => r["limits"]["write"] = json!([cwd]),
+            }
+        }
+        r
+    }
     fn limited(&self, out: &str) -> Value {
         // What `limits` hides under the home (a directory and a file), plus work-root `edu-*`
         // paths that are no longer hidden.
@@ -8680,14 +8916,15 @@ impl Fake {
         json!({"write": [self.p("w1"), self.p("w2")], "over": [[self.p("src"), self.p("dst")]],
             "read_only": [self.p("w1/keep")], "show": ["~/.config/gh"]})
     }
-    /// A request of `role` on `out` whose `limits` hold the four members of `named()`.
+    /// A request of `role` on `out` whose `limits` hold the four members of `named()` (and, for an
+    /// author, its `cwd` last in `write`).
     fn named_request(&self, out: &str, role: &str) -> Value {
         let mut r = self.limited(out);
         r["role"] = json!(role);
         for (k, v) in self.named().as_object().unwrap() {
             r["limits"][k] = v.clone();
         }
-        r
+        self.writes_cwd(r)
     }
 }
 
@@ -8874,7 +9111,7 @@ fn limits_r1_an_implementer_and_a_fixer_with_the_four_members() {
     // `edu-*` paths under the work root are admitted in `write` and `read_only` pairs and are not
     // in `limits.hidden`.
     let mut r_edu_w = f.named_request("edu-w.md", "implementer");
-    r_edu_w["limits"]["write"] = json!([f.p("work/edu-a")]);
+    r_edu_w["limits"]["write"] = json!([f.p("work/edu-a"), f.p("cwd")]);
     let (vw, status) = f.run(&r_edu_w).unwrap();
     assert_eq!((status, &vw["state"]), (0, &json!("ok")), "{vw}");
     assert!(
@@ -8918,22 +9155,22 @@ fn limits_r11_the_paths_a_request_names_exist_without_a_link_before_the_probe_an
         (
             "write absent",
             p("absent"),
-            Box::new(|r| set(r, "write", json!([p("w1"), p("absent")]))),
+            Box::new(|r| set(r, "write", json!([p("w1"), p("absent"), p("cwd")]))),
         ),
         (
             "write a file",
             p("file"),
-            Box::new(|r| set(r, "write", json!([p("file")]))),
+            Box::new(|r| set(r, "write", json!([p("file"), p("cwd")]))),
         ),
         (
             "write a link",
             p("w2link"),
-            Box::new(|r| set(r, "write", json!([p("w2link")]))),
+            Box::new(|r| set(r, "write", json!([p("w2link"), p("cwd")]))),
         ),
         (
             "write below a link",
             p("link/inner"),
-            Box::new(|r| set(r, "write", json!([p("link/inner")]))),
+            Box::new(|r| set(r, "write", json!([p("link/inner"), p("cwd")]))),
         ),
         (
             "over source absent",
@@ -8987,7 +9224,7 @@ fn limits_r11_the_paths_a_request_names_exist_without_a_link_before_the_probe_an
             Box::new(|r| {
                 set(r, "read_only", json!([p("gone-r")]));
                 set(r, "over", json!([[p("gone-o"), p("dst")]]));
-                set(r, "write", json!([p("gone-w")]));
+                set(r, "write", json!([p("gone-w"), p("cwd")]));
             }),
         ),
         (
@@ -9036,7 +9273,7 @@ fn limits_r5_the_named_paths_follow_the_scratch_in_their_order_and_the_record_na
     let mut f = Fake::new();
     std::fs::create_dir_all(f.t.join("home/.config/gh")).unwrap();
     let mut r = f.named_request("x.md", "implementer");
-    r["limits"]["write"] = json!([f.p("w2"), f.p("w1")]);
+    r["limits"]["write"] = json!([f.p("w2"), f.p("w1"), f.p("cwd")]);
     r["limits"]["over"] = json!([[f.p("src"), f.p("dst")], [f.p("w2"), f.p("src")]]);
     // A `read_only` pair binds its source read-only at its target.
     r["limits"]["read_only"] = json!([f.p("w1/keep"), f.p("dst"), [f.p("src"), f.p("w2")]]);
@@ -9051,6 +9288,9 @@ fn limits_r5_the_named_paths_follow_the_scratch_in_their_order_and_the_record_na
         "--bind",
         &f.p("w1"),
         &f.p("w1"),
+        "--bind",
+        &f.p("cwd"),
+        &f.p("cwd"),
         "--bind",
         &f.p("src"),
         &f.p("dst"),
@@ -9099,7 +9339,7 @@ fn limits_r5_the_named_paths_follow_the_scratch_in_their_order_and_the_record_na
         .map(|p| p.as_str().unwrap().to_owned())
         .collect();
     assert!(!hidden.contains(&gh), "{v}");
-    let want = json!({"scratch": s, "writable": [home_of(&v, 0), s, f.p("w2"), f.p("w1"), f.p("dst"), f.p("src")],
+    let want = json!({"scratch": s, "writable": [home_of(&v, 0), s, f.p("w2"), f.p("w1"), f.p("cwd"), f.p("dst"), f.p("src")],
         "bwrap": BWRAP, "hidden": hidden, "over": r["limits"]["over"], "read_only": r["limits"]["read_only"],
         "show": ["~/.config/gh"], "view": view.clone(), "egress": v["limits"]["egress"]});
     assert!(v["limits"]["egress"].is_object(), "{v}");
@@ -9110,7 +9350,7 @@ fn limits_r5_the_named_paths_follow_the_scratch_in_their_order_and_the_record_na
     f.clear("a1");
     let mut r = f.limited("y.md");
     r["role"] = json!("fixer");
-    r["limits"]["write"] = json!([f.p("w1")]);
+    r["limits"]["write"] = json!([f.p("w1"), f.p("cwd")]);
     let (v, _) = f.run(&r).unwrap();
     let after = f.after_unit(1);
     assert!(!after.contains(&gh), "{after:?}");
@@ -9118,15 +9358,23 @@ fn limits_r5_the_named_paths_follow_the_scratch_in_their_order_and_the_record_na
     assert_eq!(v["limits"]["view"], json!(view), "{v}");
     let b = plain.len() + 13;
     assert_eq!(
-        after[b..b + 3],
-        ["--bind", &f.p("w1"), &f.p("w1")].map(str::to_owned)
+        after[b..b + 6],
+        [
+            "--bind",
+            &f.p("w1"),
+            &f.p("w1"),
+            "--bind",
+            &f.p("cwd"),
+            &f.p("cwd")
+        ]
+        .map(str::to_owned)
     );
     // Then the words of the home (R14), whose one `--bind` is the home's.
     let home = home_of(&v, 0);
     let words = f.home_words(&[f.p("a1")], &f.p("a1"), &home);
-    assert_eq!(after[b + 3..b + 3 + words.len()], words[..], "{after:?}");
+    assert_eq!(after[b + 6..b + 6 + words.len()], words[..], "{after:?}");
     assert!(
-        !after[b + 3 + words.len()..].iter().any(|w| w == "--bind"),
+        !after[b + 6 + words.len()..].iter().any(|w| w == "--bind"),
         "{after:?}"
     );
     assert!(
@@ -9138,7 +9386,7 @@ fn limits_r5_the_named_paths_follow_the_scratch_in_their_order_and_the_record_na
     );
     assert_eq!(
         v["limits"]["writable"],
-        json!([home, f.p("scratch"), f.p("w1")])
+        json!([home, f.p("scratch"), f.p("w1"), f.p("cwd")])
     );
     for k in ["over", "read_only", "show", "write"] {
         assert!(v["limits"].get(k).is_none(), "{k}: {v}");
@@ -10437,6 +10685,7 @@ fn limits_r18_each_role_reaches_the_names_of_its_list() {
         if let Some(o) = ont_role {
             r["ont_role"] = json!(o);
         }
+        let r = f.writes_cwd(r);
         let (v, _) = f.run(&r).unwrap();
         assert_eq!(v["state"], "ok", "{role}: {v}");
         assert_eq!(v["limits"]["egress"]["names"], json!(LISTED), "{role}");
@@ -14443,6 +14692,7 @@ fn g_r49_an_agy_stage_gets_the_toolchain_of_the_passwd_home_unless_the_request_n
     r["limits"]["show"] = json!(["~/.config/gh"]);
     r["env"] =
         json!({"RUSTUP_HOME": "/given/rustup", "CARGO_HOME": "/given/cargo", "GH_TOKEN": "t"});
+    let r = f.writes_cwd(r);
     f.run(&r).unwrap();
     let env = f.env_of(1);
     assert_eq!(var(&env, "RUSTUP_HOME"), Some("/given/rustup"));
@@ -14487,6 +14737,7 @@ fn limits_r1_agy_admits_limits_for_three_roles() {
         let mut r = f.agy_limited(&format!("x{i}.md"));
         r["role"] = json!(role);
         r["limits"]["scratch"] = json!(f.p(&format!("s{i}")));
+        let r = f.writes_cwd(r);
         let (v, _) = f.run(&r).unwrap();
         assert_eq!(v["state"], "ok", "{role}: {v}");
         assert_eq!(v["limits"]["scratch"], json!(f.p(&format!("s{i}"))));
@@ -14790,6 +15041,7 @@ fn limits_r18_an_agy_stage_reaches_the_names_of_its_runtime_and_its_role() {
         if let Some(o) = ont_role {
             r["ont_role"] = json!(o);
         }
+        let r = f.writes_cwd(r);
         let (v, _) = f.run(&r).unwrap();
         assert_eq!(v["state"], "ok", "{role}: {v}");
         let mut want: Vec<&str> = model.to_vec();
@@ -15593,7 +15845,6 @@ impl Fake {
             "account": self.codex_account("c1"),
             "model": CODEX_MODEL,
             "effort": "high",
-            "permission_mode": "bypassPermissions",
             "cwd": self.p("cwd"),
             "prompt": self.p("prompt.md"),
             "out": self.p(out),
@@ -15624,6 +15875,7 @@ fn codex_r65_admits_fresh_limited_authors_and_reviewers() {
         let mut f = Fake::new();
         let mut r = f.codex("author.md");
         r["role"] = json!(role);
+        let r = f.writes_cwd(r);
         let (record, status) = f.run(&r).unwrap();
         assert_eq!(status, 0, "{record}");
         assert_eq!(record["role"], role);
@@ -16685,6 +16937,7 @@ fn r73_token_expired_under_limits_renews_via_r21_and_resumes_once() {
     r["role"] = json!("implementer");
     r["timeout_seconds"] = json!(5_400);
     r["limits"]["scratch"] = json!(f.p("scratch-lim-expired"));
+    let r = f.writes_cwd(r);
     std::fs::write(f.t.join("token"), &account).unwrap();
     f.agy_renew = Some(agy_token("b", &agy_stamp(3_600)));
 
@@ -18419,6 +18672,7 @@ fn stage_tokens_ceiling_sums_the_steps_of_an_agy_launch() {
     let mut r = f.agy_limited("o.md");
     r["role"] = json!("implementer");
     r["timeout_seconds"] = json!(30);
+    let r = f.writes_cwd(r);
     let (v, status) = f.run(&r).unwrap();
     assert_eq!(
         (status, v["state"].as_str(), v["unmet"].as_str()),
@@ -18490,6 +18744,7 @@ fn r17_an_implementer_that_ran_no_tool_is_not_ok() {
         let mut r = f.request("i.md");
         r["role"] = json!(role);
         r["limits"] = json!({"scratch": f.p("scratch")});
+        let r = f.writes_cwd(r);
         let (v, status) = f.run(&r).unwrap();
         no_tool_call(&f, &v, status, "i.md");
         // With a tool run it is ok.
@@ -18497,6 +18752,7 @@ fn r17_an_implementer_that_ran_no_tool_is_not_ok() {
         let mut r = f.request("j.md");
         r["role"] = json!(role);
         r["limits"] = json!({"scratch": f.p("scratch")});
+        let r = f.writes_cwd(r);
         let (v, status) = f.run(&r).unwrap();
         assert_eq!(
             (status, v["state"].as_str()),

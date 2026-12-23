@@ -101,7 +101,7 @@ def check_cases(a):
 
 def stage(a, **fields):
     """One stage through `ap run`: the request on stdin; its record, answer and stream are read afterwards."""
-    req = {"role": "reviewer", "account": a.account, "model": a.model, "effort": a.effort, "permission_mode": "auto", **fields}
+    req = {"role": "reviewer", "account": a.account, "model": a.model, "effort": a.effort, **fields}
     if a.next_account:
         req["next_accounts"] = a.next_account
     subprocess.run([a.ap, "run"], input=json.dumps(req), capture_output=True, text=True)

@@ -195,9 +195,10 @@ class LeadSuite(unittest.TestCase):
         (row,) = w.rows("answer")
         r = row["request"]
         self.assertEqual(row["argv"], ["run"])
-        self.assertEqual(sorted(r), sorted(["role", "account", "next_accounts", "model", "effort", "permission_mode", "cwd",
+        self.assertEqual(sorted(r), sorted(["role", "account", "next_accounts", "model", "effort", "cwd",
                                             "prompt", "out", "timeout_seconds"]))
-        self.assertEqual((r["role"], r["permission_mode"], r["timeout_seconds"]), ("reviewer", "auto", 900))
+        self.assertEqual((r["role"], r["timeout_seconds"]), ("reviewer", 900))
+        self.assertNotIn("permission_mode", r)
         self.assertEqual((r["account"], r["next_accounts"], r["model"], r["effort"]), (str(w.acct), [str(w.next)], "m1", "high"))
         self.assertEqual(r["out"], str(self.out() / "c-one.1.md"))
         self.assertEqual(r["prompt"], str(self.out() / "c-one.1.prompt.md"))
@@ -368,7 +369,8 @@ class LeadSuite(unittest.TestCase):
         self.assertNotIn("mapping", json.dumps(row["below"]))
         self.assertEqual(row["request"]["cwd"], row["root"])
         r = row["request"]
-        self.assertEqual((r["role"], r["permission_mode"], r["timeout_seconds"], r["out"]), ("reviewer", "auto", 1800, str(w.t / "sc" / "scorer.md")))
+        self.assertEqual((r["role"], r["timeout_seconds"], r["out"]), ("reviewer", 1800, str(w.t / "sc" / "scorer.md")))
+        self.assertNotIn("permission_mode", r)
         self.assertEqual(r["expect"], {"first_line": "Verdict: scored"})
         self.assertEqual(row["prompt_text"], "SCORER-PROMPT read scoring.md\n")
         for set_name in ("p.md", "q.md"):

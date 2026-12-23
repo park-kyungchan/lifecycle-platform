@@ -33,26 +33,20 @@ pub(crate) const ROLES: [(&str, u64); 4] = [
 fn first_result(role: &str) -> bool {
     role == "reviewer" || role == "writer"
 }
-pub(crate) const MODES: [&str; 6] = [
-    "acceptEdits",
-    "auto",
-    "bypassPermissions",
-    "manual",
-    "dontAsk",
-    "plan",
-];
+/// The permission mode of every Claude stage: `ap run` sets it, a request has no say (R2). Not
+/// `bypassPermissions`, which the CLI refuses to run as root.
+const CLAUDE_MODE: &str = "auto";
 /// The fixed short list of variables taken from this process; nothing else is inherited.
 pub(crate) const KEEP: [&str; 10] = [
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ",
 ];
-const MEMBERS: [&str; 31] = [
+const MEMBERS: [&str; 30] = [
     "role",
     "runtime",
     "account",
     "next_accounts",
     "model",
     "effort",
-    "permission_mode",
     "cwd",
     "prompt",
     "out",
@@ -242,7 +236,6 @@ struct Request {
     accounts: Vec<String>,
     model: String,
     effort: String,
-    mode: String,
     cwd: String,
     prompt: String,
     prompt_sha256: String,
@@ -1536,6 +1529,14 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     let object = r
         .as_object()
         .ok_or_else(|| error("invalid_input", "stdin"))?;
+    // `permission_mode` was a member once: `ap run` sets it now (R2), and says so.
+    if object.contains_key("permission_mode") {
+        return Err(fail(
+            "invalid_input",
+            "permission_mode",
+            json!({"hint": "leave it out: ap run sets it"}),
+        ));
+    }
     if let Some(k) = object.keys().find(|k| !MEMBERS.contains(&k.as_str())) {
         return Err(error("invalid_input", k));
     }
@@ -1583,10 +1584,6 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         require!(runtime.argument_ok(value) => "invalid_input", key);
     }
     require!(runtime.effort_ok(&model, &effort) => "invalid_input", "effort");
-    let mode = text(r, "permission_mode")?;
-    require!(MODES.contains(&mode) => "invalid_input", "permission_mode");
-    // No approval and no sandbox of the CLI's own: only when the request says so.
-    require!(!runtime.bare() || mode == "bypassPermissions" => "invalid_input", "permission_mode");
     let timeout = match r.get("timeout_seconds") {
         None => default,
         Some(v) => v
@@ -1693,6 +1690,24 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     // No writer stage without `limits` (R53); no Codex stage without `limits` (R65).
     require!(role != "writer" || limits.is_some() => "invalid_input", "limits");
     require!(runtime != Runtime::Codex || limits.is_some() => "invalid_input", "limits");
+    // An author here with `limits` writes its worktree only when `limits.write` (or the target of
+    // an `over`) is `cwd` or a directory that holds it, by whole path components (`/a/wt2` does not
+    // hold `/a/wt`): else its worktree is mounted read-only and the stage runs on for minutes (R23).
+    if let Some(l) = limits
+        .as_ref()
+        .filter(|_| !host && matches!(role, "implementer" | "fixer"))
+    {
+        let held = (l.write.iter())
+            .chain(l.over.iter().map(|(_, target)| target))
+            .any(|w| Path::new(&cwd).starts_with(w));
+        if !held {
+            return Err(fail(
+                "cwd_read_only",
+                "limits",
+                json!({"cwd": cwd, "hint": "add cwd to limits.write"}),
+            ));
+        }
+    }
     // A stage on the PC (R57, R78, R79, R84): a reviewer's or writer's, or an author's whose work
     // comes back as one patch, with `limits` of `scratch` and `read_only` files of at most 1 MiB,
     // and without `resume`, `mcp_config` and `expect.file`.
@@ -1936,7 +1951,6 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         accounts,
         model,
         effort,
-        mode: mode.to_owned(),
         cwd,
         prompt,
         prompt_sha256: digest(&bytes),
@@ -3372,7 +3386,7 @@ fn claude_args(q: &Request, argv: &mut Vec<String>, resume: Option<&str>, sessio
         "--effort",
         &q.effort,
         "--permission-mode",
-        &q.mode,
+        CLAUDE_MODE,
         "--permission-prompts",
         "none",
         "--setting-sources",

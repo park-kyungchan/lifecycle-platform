@@ -17,10 +17,11 @@
 # or skills (directly or through /proc/1/root), and a sign-in without its refreshToken and the
 # account's CLAUDE.md, each read-only; the account's sign-in and settings are unchanged after it, no
 # derived `*.sign-in` is left, and a resume whose home holds a link at `.credentials.json` launches
-# nothing and creates nothing at the link's target; an implementer whose `limits` name a
-# `write` directory, an `over` pair, a `read_only` file, a `read_only` pair and `show` writes that
-# directory and, through the target, the source, but neither its cwd, the `read_only` file nor the
-# pair's target, which shows the pair's source; a stage with `limits` sees
+# nothing and creates nothing at the link's target; an implementer whose `limits` name its cwd and
+# another `write` directory, an `over` pair, a `read_only` file, a `read_only` pair and `show` writes
+# those directories and, through the target, the source, but neither the `read_only` file nor the
+# pair's target, which shows the pair's source (an implementer whose `limits` do not write its cwd is
+# refused, specs/ap/run-limits.md R23); a stage with `limits` sees
 # only its view (specs/ap/run-limits.md R16): no key, login, store, socket of the host or other
 # account, its uid map not the host's, no capability, no user namespace of its own, and its `ap check`
 # reads its policy and asks the door; a reviewer stage with `limits` has `lo` alone in a network
@@ -91,7 +92,7 @@ elif [ "$(cat "$here/mode")" = named ]; then
   w() { if e=$( (: > "$1") 2>&1 ); then echo "$2 written"; else echo "$2 refused (${e##*: })"; fi; }
   c() { if e=$("$@" 2>&1); then echo "written"; else echo "refused (${e##*: })"; fi; }
   top=${here%/bin}
-  said="$(w "$top/wdir/x" write); $(w "$top/dst/y" over); $(w "$top/wdir/keep" keep); keep removal $(c rm -f "$top/wdir/keep"); keep rename $(c mv "$top/wdir/keep" "$top/wdir/moved"); $(w "$PWD/n" cwd); $(w "/proc/1/root$PWD/m" root); $(w "$top/pdst/z" pair); pair shows $(cat "$top/pdst/seen" 2>&1)"
+  said="$(w "$top/wdir/x" write); $(w "$top/dst/y" over); $(w "$top/wdir/keep" keep); keep removal $(c rm -f "$top/wdir/keep"); keep rename $(c mv "$top/wdir/keep" "$top/wdir/moved"); $(w "$PWD/n" cwd); $(w "/proc/1/root$top/pdst/m" root); $(w "$top/pdst/z" pair); pair shows $(cat "$top/pdst/seen" 2>&1)"
   printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
   exit 0
 elif [ "$(cat "$here/mode")" = egress ]; then
@@ -125,7 +126,7 @@ chmod 0755 "$t/bin/claude"
 printf 'Print the word ready and stop.\n' > "$t/prompt.md"
 # The host's policy (specs/ap/policy.md) is the file of this directory, never /etc/agent-platform/policy.json.
 printf '{"models":{"allowed":["haiku"],"never":[]},"accounts":{"claude":["%s","%s"]}}' "$t/acct" "$t/acctB" > "$t/policy.json"
-req() { printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","permission_mode":"auto","cwd":"%s","prompt":"%s","out":"%s"%s}' \
+req() { printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s"%s}' \
   "$t/acct" "$t/cwd" "$t/prompt.md" "$t/$1" "${2:-}"; }
 field() { python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); print(v.get(sys.argv[2]))' "$1" "$2"; }
 alive() { [ -e "/proc/$1" ] && [ "$(awk '{print $3}' "/proc/$1/stat" 2> /dev/null)" != Z ]; }
@@ -200,7 +201,7 @@ req c.md ',"timeout_seconds":5' | apr > "$t/c2.out" 2> "$t/c2.err"; rc=$?
   && systemctl is-active --quiet "$unit"; } \
   && ok "a second request on the same out while $unit lives is refused out_exists, record unchanged" || bad "second request: rc=$rc $(cat "$t/c2.err")"
 # A resume that names that record is refused while its unit lives.
-printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","permission_mode":"auto","cwd":"%s","prompt":"%s","out":"%s","resume":{"record":"%s"}}' \
+printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","resume":{"record":"%s"}}' \
   "$t/acct" "$t/cwd" "$t/prompt.md" "$t/c3.md" "$t/c.md.run.json" | apr > "$t/c3.out" 2> "$t/c3.err"; rc=$?
 { [ "$rc" -eq 2 ] && grep -q '"code":"run_still_active"' "$t/c3.err" && [ ! -e "$t/c3.md.run.json" ]; } \
   && ok "a resume of it while $unit lives is refused run_still_active, no file written" || bad "resume while alive: rc=$rc $(cat "$t/c3.err")"
@@ -247,7 +248,7 @@ else
   digests() { sha256sum "$t/acct/.credentials.json" "$t/acct/settings.json" "$t/acctB/.credentials.json" "$t/acctB/settings.json"; }
   before=$(digests)
   echo limits > "$t/bin/mode"
-  printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","permission_mode":"auto","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","read_only":["%s"]}}' \
+  printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","read_only":["%s"]}}' \
     "$t/acctB" "$t/cwd" "$t/prompt.md" "$t/lb.md" "$t/scratchB" "$t/bin" | apr > "$t/lb.out" 2> "$t/lb.err" & bpid=$!
   bhome=
   for _ in $(seq 100); do
@@ -298,7 +299,7 @@ sys.exit(r.get("home") != t+"/acctB/homes/"+r["session"] or r["limits"]["writabl
   { [ "$rc" -eq 0 ] && [ -d "$khome" ] && [ -f "$khome/.credentials.json" ] && [ ! -s "$khome/.credentials.json" ]; } \
     && ok "limits: a first launch left an empty .credentials.json in its home" || bad "limits: first launch: rc=$rc $(tail -c 400 "$t/k.err")"
   rm -f "$khome/.credentials.json"; ln -s "/oldroot$t/no-such-file" "$khome/.credentials.json"
-  printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","permission_mode":"auto","cwd":"%s","prompt":"%s","out":"%s","resume":{"record":"%s"},"limits":{"scratch":"%s","read_only":["%s"]}}' \
+  printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","resume":{"record":"%s"},"limits":{"scratch":"%s","read_only":["%s"]}}' \
     "$t/acct" "$t/cwd" "$t/prompt.md" "$t/k2.md" "$t/k.md.run.json" "$t/scratchK2" "$t/bin" | apr > "$t/k2.out" 2> "$t/k2.err"; rc=$?
   { [ "$rc" -eq 3 ] && [ "$(field "$t/k2.md.run.json" state)" = failed ] && [ "$(field "$t/k2.md.run.json" unmet)" = launch ] \
     && [ ! -e "$t/no-such-file" ] && [ -L "$khome/.credentials.json" ]; } \
@@ -306,19 +307,19 @@ sys.exit(r.get("home") != t+"/acctB/homes/"+r["session"] or r["limits"]["writabl
     || bad "limits: link in the home: rc=$rc $(field "$t/k2.md.run.json" state) $(field "$t/k2.md.run.json" unmet) $(ls -d "$t/no-such-file" 2> /dev/null)"
   # An implementer with the four members of limits (specs/ap/run-limits.md R1, R5, R7, R11).
   mkdir -p "$t/wdir" "$t/src" "$t/dst" "$t/psrc" "$t/pdst"; echo kept > "$t/wdir/keep"; echo seen > "$t/psrc/seen"; echo named > "$t/bin/mode"
-  req n.md ",\"limits\":{\"scratch\":\"$t/scratch2\",\"write\":[\"$t/wdir\"],\"over\":[[\"$t/src\",\"$t/dst\"]],\"read_only\":[\"$t/wdir/keep\",\"$t/bin\",[\"$t/psrc\",\"$t/pdst\"]],\"show\":[\"~/.config/gh\"]}" \
+  req n.md ",\"limits\":{\"scratch\":\"$t/scratch2\",\"write\":[\"$t/wdir\",\"$t/cwd\"],\"over\":[[\"$t/src\",\"$t/dst\"]],\"read_only\":[\"$t/wdir/keep\",\"$t/bin\",[\"$t/psrc\",\"$t/pdst\"]],\"show\":[\"~/.config/gh\"]}" \
     | sed 's/"role":"reviewer"/"role":"implementer"/' | apr > "$t/n.out" 2> "$t/n.err"; rc=$?
   ans=$(cat "$t/n.md" 2> /dev/null)
   { [ "$rc" -eq 0 ] && [ "$(field "$t/n.md.run.json" state)" = ok ] && [ -e "$t/wdir/x" ] && [ -e "$t/src/y" ] && [ ! -e "$t/dst/y" ] \
-    && [ "$(cat "$t/wdir/keep")" = kept ] && [ ! -e "$t/wdir/moved" ] && [ ! -e "$t/cwd/n" ] && [ ! -e "$t/cwd/m" ] \
+    && [ "$(cat "$t/wdir/keep")" = kept ] && [ ! -e "$t/wdir/moved" ] && [ -e "$t/cwd/n" ] && [ ! -e "$t/pdst/m" ] \
     && [ ! -e "$t/psrc/z" ] && [ ! -e "$t/pdst/z" ] \
-    && [[ "$ans" == "write written; over written; keep refused ("*"); keep removal refused ("*"); keep rename refused ("*"); cwd refused (Read-only file system); root refused ("*"); pair refused ("*"); pair shows seen" ]]; } \
-    && ok "limits: an implementer wrote its write directory and the over source, not the read_only file, the read_only pair's target (which shows its source), its cwd or /proc/1/root: $ans" \
+    && [[ "$ans" == "write written; over written; keep refused ("*"); keep removal refused ("*"); keep rename refused ("*"); cwd written; root refused ("*"); pair refused ("*"); pair shows seen" ]]; } \
+    && ok "limits: an implementer wrote its write directories (its cwd among them) and the over source, not the read_only file, the read_only pair's target (which shows its source) or the same through /proc/1/root: $ans" \
     || bad "limits: named paths: rc=$rc $ans $(tail -c 400 "$t/n.err")"
   python3 -I -c 'import json,sys; t=sys.argv[1]; l=json.load(open(t+"/n.md.run.json"))["limits"]
 hidden = l.pop("hidden", None); l.pop("view", None); l.pop("egress", None)
 r = json.load(open(t+"/n.md.run.json"))
-sys.exit(l != {"scratch": t+"/scratch2", "writable": [r["home"], t+"/scratch2", t+"/wdir", t+"/dst"], "bwrap": "/usr/bin/bwrap",
+sys.exit(l != {"scratch": t+"/scratch2", "writable": [r["home"], t+"/scratch2", t+"/wdir", t+"/cwd", t+"/dst"], "bwrap": "/usr/bin/bwrap",
                "over": [[t+"/src", t+"/dst"]], "read_only": [t+"/wdir/keep", t+"/bin", [t+"/psrc", t+"/pdst"]], "show": ["~/.config/gh"]}
          or not isinstance(hidden, list) or any(p.endswith("/.config/gh") for p in hidden))' "$t" \
     && ok "limits: the implementer's record names what it writes, the members as given, and ~/.config/gh shown" || bad "limits member of the implementer: $(field "$t/n.md.run.json" limits)"
@@ -393,7 +394,7 @@ said="route $rc1 $r; other $rc2 $code; bare $rc0 $n; check $rc3 $c"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 DOOR
   chmod 0755 "$t/bin/claude" "$t/bin/ont" "$t/bin/tailscale"
-  printf '{"role":"reviewer","ont_role":"verifier","account":"%s","model":"haiku","effort":"low","permission_mode":"auto","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","read_only":["%s","%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
+  printf '{"role":"reviewer","ont_role":"verifier","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","read_only":["%s","%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
     "$t/acct" "$t/dcwd" "$t/prompt.md" "$t/door.md" "$t/scratch3" "$t/bin" "$t/policy-door.json" "$ap" "$t/policy-door.json" \
     | env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$t/policy-door.json" \
       AP_DOOR_LOG="$t/door.jsonl" AP_CHECKS_LOG="$t/checks.jsonl" "$ap" run > "$t/door.out" 2> "$t/door.err"; rc=$?
@@ -470,7 +471,7 @@ said="seen:$seen; run $runs; uid_map $uid; CapEff $eff; CapBnd $bnd; userns $ns;
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 VIEW
   chmod 0755 "$v/bin/claude" "$v/bin/tailscale"
-  printf '{"role":"reviewer","ont_role":"verifier","account":"%s","model":"haiku","effort":"low","permission_mode":"auto","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","read_only":["%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
+  printf '{"role":"reviewer","ont_role":"verifier","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","timeout_seconds":90,"limits":{"scratch":"%s","read_only":["%s","%s"]},"env":{"AP_POLICY_FILE":"%s"}}' \
     "$t/acct" "$v/wt" "$t/prompt.md" "$t/view.md" "$t/scratchV" "$v/bin" "$ap" "$v/policy.json" \
     | env -i PATH="$v/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$v/policy.json" \
       AP_DOOR_LOG="$t/door-view.jsonl" AP_CHECKS_LOG="$t/checks-view.jsonl" "$ap" run > "$t/view.out" 2> "$t/view.err"; rc=$?
