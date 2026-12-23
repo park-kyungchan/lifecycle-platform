@@ -4,7 +4,7 @@
 Enforces (Opus S6 Phase-0 spec, Carbon FK-Skill MF-01/MF-02, Wave 7 cross-family fallback,
 Wave 11 Stage 1 provenance binding & immutable canonical family gating):
 1. stdin=DEVNULL for agy runs (prevents ont fn stdin hangs); prompt passed via file/stdin for claude & codex.
-2. timeout -k 15 <cap> with a protected hard ceiling (default 300s, max 1800s; timeout/kill counts as failure).
+2. timeout -k 15 <cap> with a protected hard ceiling (default 300s, max 5400s; timeout/kill counts as failure).
 3. Atomic JSON sidecar written strictly to /var/lib/agent-platform/runs/adhoc/<trace_id>.run.json
    (refuses any --runs-dir inside /root/workspace/work/).
 4. Strips ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, AP_FK_SESSION, and AP_FK_ROLE unconditionally
@@ -41,6 +41,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -61,7 +62,7 @@ DEFAULT_AGY_OPUS_HOME = "/root/.agy-accounts/a"
 DEFAULT_AGY_OPUS_ACCOUNT = ".agy-accounts/a"
 DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 DEFAULT_TIMEOUT_SECONDS = 300
-MAX_TIMEOUT_SECONDS = 1800
+MAX_TIMEOUT_SECONDS = 5400
 MAX_DESIGN_REVIEWS = 2
 REVISION_SUFFIX_RE = re.compile(r"(?:[-_.](?:r|v|rev|round)\d+[a-z]?)+$", re.I)
 LEAD_DECISION_RE = re.compile(r"act-[A-Za-z0-9._-]{1,116}")
@@ -1731,6 +1732,45 @@ def resolve_candidates(
     return candidates, skipped, initial_fallback
 
 
+def _run_child_with_signals(
+    cmd: list[str],
+    *,
+    sig_state: dict | None,
+    **kwargs: object,
+) -> subprocess.CompletedProcess[bytes]:
+    if sig_state is None:
+        return subprocess.run(cmd, **kwargs)  # type: ignore[arg-type]
+    if sig_state.get("signum") is not None:
+        return subprocess.CompletedProcess(cmd, 128 + int(sig_state["signum"]))
+    proc = subprocess.Popen(cmd, **kwargs)  # type: ignore[arg-type]
+    sig_state["proc"] = proc
+    try:
+        if sig_state.get("signum") is not None and proc.poll() is None:
+            try:
+                proc.send_signal(int(sig_state["signum"]))
+            except OSError:
+                pass
+        kill_deadline: float | None = None
+        while True:
+            try:
+                proc.wait(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if sig_state.get("signum") is not None:
+                    if kill_deadline is None:
+                        kill_deadline = time.monotonic() + KILL_GRACE_SECONDS
+                    elif time.monotonic() >= kill_deadline:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        proc.wait()
+                        break
+        return subprocess.CompletedProcess(cmd, proc.returncode)
+    finally:
+        sig_state["proc"] = None
+
+
 def run_attempt(
     runtime: str,
     route: dict,
@@ -1740,6 +1780,7 @@ def run_attempt(
     out_path: Path,
     log_path: Path,
     traceparent: str | None = None,
+    sig_state: dict | None = None,
 ) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int, list[str]]:
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
@@ -1792,8 +1833,8 @@ def run_attempt(
             with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
                 log_fh.write(f"=== attempt runtime=agy model={model} ===\n".encode("utf-8"))
                 log_fh.flush()
-                cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
-            if agy_internal_stream_json and cp.returncode not in (0, 124, 137):
+                cp = _run_child_with_signals(cmd, sig_state=sig_state, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
+            if agy_internal_stream_json and cp.returncode not in (0, 124, 137) and not (sig_state and sig_state.get("signum") is not None):
                 try:
                     with open(log_path, "rb") as lf:
                         lf.seek(log_offset)
@@ -1828,7 +1869,7 @@ def run_attempt(
                     with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
                         log_fh.write(f"=== attempt runtime=agy model={model} fallback=text ===\n".encode("utf-8"))
                         log_fh.flush()
-                        cp = subprocess.run(fallback_cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
+                        cp = _run_child_with_signals(fallback_cmd, sig_state=sig_state, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
         elif runtime == "codex":
             codex_bin = os.environ.get("AP_ADHOC_CODEX_BIN", DEFAULT_CODEX_BIN)
             env["CODEX_HOME"] = os.path.realpath(home)
@@ -1862,7 +1903,7 @@ def run_attempt(
             with open(prompt_path, "rb") as in_fh, open(log_path, "ab") as log_fh, tempfile.TemporaryFile() as ev_fh, tempfile.TemporaryFile() as err_fh:
                 log_fh.write(f"=== attempt runtime=codex model={model} ===\n".encode("utf-8"))
                 log_fh.flush()
-                cp = subprocess.run(cmd, stdin=in_fh, stdout=ev_fh, stderr=err_fh, env=env)
+                cp = _run_child_with_signals(cmd, sig_state=sig_state, stdin=in_fh, stdout=ev_fh, stderr=err_fh, env=env)
                 ev_fh.seek(0)
                 ev_bytes = ev_fh.read()
                 err_fh.seek(0)
@@ -1898,7 +1939,7 @@ def run_attempt(
             with open(prompt_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
                 log_fh.write(f"=== attempt runtime=claude model={model} ===\n".encode("utf-8"))
                 log_fh.flush()
-                cp = subprocess.run(cmd, stdin=in_fh, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
+                cp = _run_child_with_signals(cmd, sig_state=sig_state, stdin=in_fh, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
     finally:
         if tmp_cwd is not None:
             shutil.rmtree(tmp_cwd, ignore_errors=True)
@@ -2007,7 +2048,13 @@ def run_attempt(
     # (b) non-timeout (exit 0 OR non-zero) -> AGY_PERMISSION_DENIED_RE BEFORE JETSKI_NO_OUTPUT_RE -> "permission_auto_denied"
     # (c) remaining validate_attempt_output checks (exit 0)
     failure_reason: str | None = None
-    if timed_out:
+    if sig_state is not None and sig_state.get("signum") is not None:
+        signum = int(sig_state["signum"])
+        sig_name = signal.Signals(signum).name.lower()
+        failure_reason = f"signal_{sig_name}"
+        exit_code = 128 + signum
+        timed_out = False
+    elif timed_out:
         failure_reason = "timeout"
     elif permission_denied_observed:
         failure_reason = "permission_auto_denied"
@@ -2281,104 +2328,126 @@ def main(argv: list[str] | None = None) -> int:
         attempts: list[dict] = []
 
         if not args.dry_run:
-            attempts_run = 0
-            for idx, (cand_rt, cand_route) in enumerate(candidates):
-                cand_model = str(cand_route.get("model") or "").strip()
-                cand_home = str(cand_route.get("home") or "").strip()
-                if not cand_model or not cand_home:
-                    continue
-                # Defense-in-depth explicit conditional refusal (never Python assert).
-                cand_fam = model_family(cand_model, policy_families)
-                if effective_author_family is not None and cand_fam in (effective_author_family, "unknown"):
-                    refuse(
-                        "same_family_reviewer_forbidden",
-                        f"runtime={cand_rt} model={cand_model} family={cand_fam} author_family={effective_author_family}",
-                        exit_code=2,
-                    )
-                if cand_rt == "agy" and len(prompt_bytes) > MAX_AGY_PROMPT_BYTES:
-                    if idx + 1 < len(candidates):
-                        _append_bounded(fallback_transitions, "agy_prompt_too_large")
+            sig_state: dict[str, object] = {"signum": None, "proc": None}
+            prev_handlers: dict[int, object] = {}
+
+            def _handle_signal(signum: int, _frame: object) -> None:
+                if sig_state["signum"] is None:
+                    sig_state["signum"] = signum
+                proc = sig_state["proc"]
+                if isinstance(proc, subprocess.Popen) and proc.poll() is None:
+                    try:
+                        proc.send_signal(signum)
+                    except OSError:
+                        pass
+
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _handle_signal)
+
+            try:
+                attempts_run = 0
+                for idx, (cand_rt, cand_route) in enumerate(candidates):
+                    cand_model = str(cand_route.get("model") or "").strip()
+                    cand_home = str(cand_route.get("home") or "").strip()
+                    if not cand_model or not cand_home:
                         continue
-                    refuse(_agy_size_error_code(args), _size_detail(len(prompt_bytes)), exit_code=2)
-                if cand_rt == "codex":
-                    q_ok, q_why = check_codex_5h_quota(cand_home, args, policy_path)
-                    if not q_ok:
-                        q_code = q_why or "codex_5h_quota_unmeasured"
-                        _append_bounded(skipped, f"codex_skipped:{q_code}")
-                        _append_bounded(fallback_transitions, f"codex_dispatch_skipped:{q_code}")
-                        if args.runtime == "auto" and idx + 1 < len(candidates):
+                    # Defense-in-depth explicit conditional refusal (never Python assert).
+                    cand_fam = model_family(cand_model, policy_families)
+                    if effective_author_family is not None and cand_fam in (effective_author_family, "unknown"):
+                        refuse(
+                            "same_family_reviewer_forbidden",
+                            f"runtime={cand_rt} model={cand_model} family={cand_fam} author_family={effective_author_family}",
+                            exit_code=2,
+                        )
+                    if cand_rt == "agy" and len(prompt_bytes) > MAX_AGY_PROMPT_BYTES:
+                        if idx + 1 < len(candidates):
+                            _append_bounded(fallback_transitions, "agy_prompt_too_large")
                             continue
-                        if attempts_run == 0:
-                            refuse(q_code, f"runtime=codex reason={q_code}", exit_code=3)
-                        exit_code = 3
-                        failure_reason = q_code
+                        refuse(_agy_size_error_code(args), _size_detail(len(prompt_bytes)), exit_code=2)
+                    if cand_rt == "codex":
+                        q_ok, q_why = check_codex_5h_quota(cand_home, args, policy_path)
+                        if not q_ok:
+                            q_code = q_why or "codex_5h_quota_unmeasured"
+                            _append_bounded(skipped, f"codex_skipped:{q_code}")
+                            _append_bounded(fallback_transitions, f"codex_dispatch_skipped:{q_code}")
+                            if args.runtime == "auto" and idx + 1 < len(candidates):
+                                continue
+                            if attempts_run == 0:
+                                refuse(q_code, f"runtime=codex reason={q_code}", exit_code=3)
+                            exit_code = 3
+                            failure_reason = q_code
+                            break
+                    runtime, route = cand_rt, cand_route
+                    model = cand_model
+                    effort = str(cand_route.get("effort") or "").strip()
+                    account = str(cand_route.get("account") or "").strip()
+                    home = cand_home
+                    attempts_run += 1
+                    (
+                        exit_code,
+                        timed_out,
+                        output_bytes,
+                        diag,
+                        failure_reason,
+                        permission_denied_observed,
+                        final_tokens,
+                        final_token_status,
+                        final_native_session,
+                        attempt_duration_seconds,
+                        final_refused_paths,
+                    ) = run_attempt(
+                        runtime, route, args, effective_prompt_path, prompt_text, out_path, log_path,
+                        traceparent=child_traceparent,
+                        sig_state=sig_state,
+                    )
+                    attempts.append({
+                        "attempt_id": f"{args.trace_id}:attempt-{attempts_run}",
+                        "runtime": runtime,
+                        "model": model,
+                        "account": account,
+                        "session": final_native_session or args.session,
+                        "native_session_id": final_native_session,
+                        "exit_code": exit_code,
+                        "duration_seconds": attempt_duration_seconds,
+                        "tokens": dict(final_tokens),
+                        "token_telemetry_status": final_token_status,
+                    })
+                    if failure_reason is not None and exit_code == 0:
+                        exit_code = 1
+                    if exit_code == 0 and failure_reason is None:
                         break
-                runtime, route = cand_rt, cand_route
-                model = cand_model
-                effort = str(cand_route.get("effort") or "").strip()
-                account = str(cand_route.get("account") or "").strip()
-                home = cand_home
-                attempts_run += 1
-                (
-                    exit_code,
-                    timed_out,
-                    output_bytes,
-                    diag,
-                    failure_reason,
-                    permission_denied_observed,
-                    final_tokens,
-                    final_token_status,
-                    final_native_session,
-                    attempt_duration_seconds,
-                    final_refused_paths,
-                ) = run_attempt(
-                    runtime, route, args, effective_prompt_path, prompt_text, out_path, log_path,
-                    traceparent=child_traceparent,
-                )
-                attempts.append({
-                    "attempt_id": f"{args.trace_id}:attempt-{attempts_run}",
-                    "runtime": runtime,
-                    "model": model,
-                    "account": account,
-                    "session": final_native_session or args.session,
-                    "native_session_id": final_native_session,
-                    "exit_code": exit_code,
-                    "duration_seconds": attempt_duration_seconds,
-                    "tokens": dict(final_tokens),
-                    "token_telemetry_status": final_token_status,
-                })
-                if failure_reason is not None and exit_code == 0:
-                    exit_code = 1
-                if exit_code == 0 and failure_reason is None:
-                    break
-                if timed_out:
-                    break
-                if args.runtime != "auto" or idx + 1 >= len(candidates):
+                    if timed_out or sig_state["signum"] is not None:
+                        break
+                    if args.runtime != "auto" or idx + 1 >= len(candidates):
+                        if failure_reason in EMPTY_OUTPUT_REASONS:
+                            _append_bounded(fallback_transitions, f"{runtime}_{failure_reason}")
+                        break
                     if failure_reason in EMPTY_OUTPUT_REASONS:
                         _append_bounded(fallback_transitions, f"{runtime}_{failure_reason}")
+                        continue
+                    if runtime == "claude" and (
+                        exit_code == 3
+                        or bool(CLAUDE_EXHAUSTION_RE.search(diag))
+                        or bool(CLAUDE_EXHAUSTION_RE.search(_read_head_text(out_path, 4096)))
+                    ):
+                        _append_bounded(fallback_transitions, "claude_weekly_limit" if exit_code != 3 else "claude_exhausted")
+                        continue
+                    if runtime == "codex" and (exit_code == 3 or _codex_diag_is_exhausted(diag)):
+                        _append_bounded(fallback_transitions, "codex_5h_window" if exit_code != 3 else "codex_exhausted")
+                        continue
+                    if runtime == "agy" and _is_opus_model(model) and (
+                        exit_code == 3 or _is_exhausted_text(diag, ("quota", "rate limit", "resource_exhausted", "exhausted", "weekly limit", "usage limit"))
+                    ):
+                        _append_bounded(fallback_transitions, "agy_opus_exhausted")
+                        continue
                     break
-                if failure_reason in EMPTY_OUTPUT_REASONS:
-                    _append_bounded(fallback_transitions, f"{runtime}_{failure_reason}")
-                    continue
-                if runtime == "claude" and (
-                    exit_code == 3
-                    or bool(CLAUDE_EXHAUSTION_RE.search(diag))
-                    or bool(CLAUDE_EXHAUSTION_RE.search(_read_head_text(out_path, 4096)))
-                ):
-                    _append_bounded(fallback_transitions, "claude_weekly_limit" if exit_code != 3 else "claude_exhausted")
-                    continue
-                if runtime == "codex" and (exit_code == 3 or _codex_diag_is_exhausted(diag)):
-                    _append_bounded(fallback_transitions, "codex_5h_window" if exit_code != 3 else "codex_exhausted")
-                    continue
-                if runtime == "agy" and _is_opus_model(model) and (
-                    exit_code == 3 or _is_exhausted_text(diag, ("quota", "rate limit", "resource_exhausted", "exhausted", "weekly limit", "usage limit"))
-                ):
-                    _append_bounded(fallback_transitions, "agy_opus_exhausted")
-                    continue
-                break
-            if attempts_run == 0:
-                code = "no_cross_family_reviewer" if effective_author_family is not None else "no_runnable_candidate"
-                refuse(code, f"skipped={skipped}", exit_code=3)
+                if attempts_run == 0:
+                    code = "no_cross_family_reviewer" if effective_author_family is not None else "no_runnable_candidate"
+                    refuse(code, f"skipped={skipped}", exit_code=3)
+            finally:
+                for sig, handler in prev_handlers.items():
+                    signal.signal(sig, handler)
 
         if failure_reason is not None and exit_code == 0:
             exit_code = 1

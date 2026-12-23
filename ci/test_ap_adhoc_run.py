@@ -260,9 +260,111 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertEqual(side["failure_reason"], "codex_turn_failed")
         self.assertEqual(side["attempts"][0]["native_session_id"], "0199a1b2-1111-2222-3333-444455556666")
 
-    def test_time_limit_reaches_1800_seconds(self) -> None:
-        r = self._call("t-1800", "agy", "bounded", "--timeout", "1800", "--dry-run")
+    def test_time_limit_reaches_5400_seconds(self) -> None:
+        r = self._call("t-5400", "agy", "bounded", "--timeout", "5400", "--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
+        r_over = self._call("t-5401", "agy", "bounded", "--timeout", "5401", "--dry-run")
+        self.assertEqual(r_over.returncode, 2, r_over.stdout)
+        self.assertEqual(json.loads(r_over.stderr)["code"], "timeout_out_of_bounds")
+
+    def test_timeout_and_signals_keep_record_session_and_tokens(self) -> None:
+        import signal
+        import time
+
+        stream_agy = self.t / "stream-hang-agy"
+        stream_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys, time\n"
+            "prompt = next((a[8:] for a in sys.argv[1:] if a.startswith('--print=')), '')\n"
+            "sid = os.environ['TEST_SID']\n"
+            "sys.stdout.write(json.dumps({'event': 'init', 'conversation_id': sid}) + '\\n')\n"
+            "if 'WITH_RESULT' in prompt:\n"
+            "    sys.stdout.write(json.dumps({'event': 'result', 'result': {\n"
+            "        'status': 'SUCCESS', 'response': 'partial answer',\n"
+            "        'usage': {'input_tokens': 41, 'output_tokens': 13}\n"
+            "    }}) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "ready = os.environ.get('READY_FILE')\n"
+            "if ready:\n"
+            "    with open(ready, 'w', encoding='utf-8') as fh:\n"
+            "        fh.write('ready\\n')\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        stream_agy.chmod(0o755)
+
+        # 1) Timeout with init + result keeps timed_out, failure_reason, session, and tokens.
+        p_to = self.t / "p-to.md"
+        p_to.write_text("WITH_RESULT\n", encoding="utf-8")
+        r_to = self._run(
+            "--trace-id", "to-keep",
+            "--runtime", "agy",
+            "--task", "bounded",
+            "--prompt-file", str(p_to),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            "--timeout", "1",
+            env=self._env(AP_ADHOC_AGY_BIN=str(stream_agy), TEST_SID="sess-timeout-001"),
+        )
+        self.assertIn(r_to.returncode, (124, 137), r_to.stderr)
+        side_to = json.loads((self.runs / "to-keep.run.json").read_text(encoding="utf-8"))
+        self.assertTrue(side_to["timed_out"])
+        self.assertEqual(side_to["failure_reason"], "timeout")
+        self.assertEqual(side_to["session"], "sess-timeout-001")
+        self.assertEqual(side_to["attempts"][0]["native_session_id"], "sess-timeout-001")
+        self.assertEqual((side_to["tokens"]["input"], side_to["tokens"]["output"]), (41, 13))
+        self.assertEqual(side_to["token_telemetry_status"], "measured")
+
+        # 2) SIGTERM and SIGHUP to ap-adhoc-run still leave the sidecar record with session and tokens.
+        for sig, trace_id, sid, with_res, exp_rc, exp_reason in (
+            (signal.SIGTERM, "sig-term", "sess-sigterm-001", False, 143, "signal_sigterm"),
+            (signal.SIGHUP, "sig-hup", "sess-sighup-001", True, 129, "signal_sighup"),
+        ):
+            with self.subTest(signal=sig.name):
+                ready = self.t / f"{trace_id}.ready"
+                if ready.exists():
+                    ready.unlink()
+                prompt = self.t / f"{trace_id}.md"
+                prompt.write_text("WITH_RESULT\n" if with_res else "INIT_ONLY\n", encoding="utf-8")
+                proc = subprocess.Popen(
+                    [
+                        "python3", "-I", "-B", str(WRAPPER),
+                        "--trace-id", trace_id,
+                        "--runtime", "agy",
+                        "--task", "bounded",
+                        "--prompt-file", str(prompt),
+                        "--out", str(self.out),
+                        "--runs-dir", str(self.runs),
+                        "--timeout", "30",
+                    ],
+                    env=self._env(
+                        AP_ADHOC_AGY_BIN=str(stream_agy),
+                        TEST_SID=sid,
+                        READY_FILE=str(ready),
+                    ),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    self.assertIsNone(proc.poll(), f"{trace_id} exited before ready")
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists(), f"{trace_id} never became ready")
+                proc.send_signal(sig)
+                _out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, exp_rc, err)
+                side_path = self.runs / f"{trace_id}.run.json"
+                self.assertTrue(side_path.is_file(), f"missing sidecar for {trace_id}")
+                side = json.loads(side_path.read_text(encoding="utf-8"))
+                self.assertFalse(side["timed_out"])
+                self.assertEqual(side["exit_code"], exp_rc)
+                self.assertEqual(side["failure_reason"], exp_reason)
+                self.assertEqual(side["session"], sid)
+                self.assertEqual(side["attempts"][0]["native_session_id"], sid)
+                if with_res:
+                    self.assertEqual((side["tokens"]["input"], side["tokens"]["output"]), (41, 13))
+                    self.assertEqual(side["token_telemetry_status"], "measured")
 
     def test_size_refusal_names_the_limit_and_the_prompt_size(self) -> None:
         size = 121 * 1024
