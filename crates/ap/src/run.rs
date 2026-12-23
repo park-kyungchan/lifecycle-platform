@@ -76,6 +76,8 @@ const MEMBERS: [&str; 30] = [
 const SCHEMA_MAX: u64 = 65_536;
 /// The longest prompt that is one argument of a program, in bytes: Linux takes 131072 with the NUL.
 const ARGUMENT_MAX: usize = 131_071;
+/// The hint of the refusal `limits_required`: one line that shows both forms of `limits`.
+const LIMITS_HINT: &str = r#"add limits: on this server {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer), {"scratch": <new directory>} for a reviewer, a writer or host pc"#;
 /// The program that holds a stage with `limits` to its home and its scratch directory
 /// (`specs/ap/run-limits.md`).
 pub(crate) const BWRAP: &str = "/usr/bin/bwrap";
@@ -297,7 +299,7 @@ struct Request {
     actor_role: String,
     /// The scratch directory of `limits`, as written, and the home its hidden paths are under
     /// (`specs/ap/run-limits.md`).
-    limits: Option<Limits>,
+    limits: Limits,
     /// `host` `pc` (R57, R78): the stage may run on the PC; the policy's `hosts.pc` as read for it (None
     /// without a file or without `hosts`).
     host: bool,
@@ -1040,11 +1042,11 @@ fn listed_paths(o: &serde_json::Map<String, Value>, key: &str, max: usize) -> Op
 /// `specs/ap/run.md` R53) on the Claude CLI, a reviewer, an implementer or a fixer on `agy`, and
 /// on no other CLI; a `scratch`, an absolute path without `..`, apart from the accounts, the cwd, the out, the prompt
 /// and the paths it writes by its components as written; the optional `write`, `over`, `read_only`
-/// and `show`; never with `expect.file` (`specs/ap/run-limits.md` R1).
+/// and `show` (`specs/ap/run-limits.md` R1).
 fn scratch(
     s: &impl System,
     v: &Value,
-    (role, runtime, expect_file): (&str, Runtime, bool),
+    (role, runtime): (&str, Runtime),
     accounts: &[String],
     [cwd, out, prompt]: [&str; 3],
 ) -> Result<Limits, Failure> {
@@ -1121,7 +1123,7 @@ fn scratch(
     // A writer's `limits` names no path but its scratch directory (`specs/ap/run.md` R53).
     let only_scratch = role != "writer" || o.len() == 1;
     let runs = matches!(runtime, Runtime::Claude | Runtime::Agy | Runtime::Codex);
-    let stage = roles.contains(&role) && runs && !expect_file && only_scratch;
+    let stage = roles.contains(&role) && runs && only_scratch;
     require!(stage && !up && !inside && !holds && !held && !in_account => "invalid_input", "limits");
     // The hidden list's `~`: without a passwd entry for this user there is no list to hide (R10).
     let home = s.home().map(|h| h.to_string_lossy().into_owned());
@@ -1160,7 +1162,6 @@ const HOOK_SCRIPT: &str = "#!/bin/sh\nexec ap hook pre-commit\n";
 /// knows it, is an implementer or a fixer and `<hooks>/pre-commit` is a regular file (a link
 /// followed). Read once in the call.
 fn host_hooks(s: &impl System, q: &Request) -> Option<PathBuf> {
-    q.limits.as_ref()?;
     if !matches!(q.actor_role.as_str(), "implementer" | "fixer") {
         return None;
     }
@@ -1682,23 +1683,26 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         Some(v) => Some(scratch(
             s,
             v,
-            (role, runtime, expect_file.is_some()),
+            (role, runtime),
             &accounts,
             [&cwd, &out, &prompt],
         )?),
     };
-    // No writer stage without `limits` (R53); no Codex stage without `limits` (R65).
-    require!(role != "writer" || limits.is_some() => "invalid_input", "limits");
-    require!(runtime != Runtime::Codex || limits.is_some() => "invalid_input", "limits");
+    // No stage without `limits`, of any role or runtime, here or on the PC: a stage started
+    // without them runs unsandboxed and sees every login of the host (`specs/ap/run-limits.md` R1).
+    let Some(limits) = limits else {
+        return Err(fail(
+            "limits_required",
+            "limits",
+            json!({"hint": LIMITS_HINT}),
+        ));
+    };
     // An author here with `limits` writes its worktree only when `limits.write` (or the target of
     // an `over`) is `cwd` or a directory that holds it, by whole path components (`/a/wt2` does not
     // hold `/a/wt`): else its worktree is mounted read-only and the stage runs on for minutes (R23).
-    if let Some(l) = limits
-        .as_ref()
-        .filter(|_| !host && matches!(role, "implementer" | "fixer"))
-    {
-        let held = (l.write.iter())
-            .chain(l.over.iter().map(|(_, target)| target))
+    if !host && matches!(role, "implementer" | "fixer") {
+        let held = (limits.write.iter())
+            .chain(limits.over.iter().map(|(_, target)| target))
             .any(|w| Path::new(&cwd).starts_with(w));
         if !held {
             return Err(fail(
@@ -1714,10 +1718,10 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     if host {
         let regular =
             |p: &String| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20);
-        let fits = limits.as_ref().is_some_and(|l| {
-            let paths = l.read_only.iter().all(|(a, b)| a == b && regular(a));
-            l.write.is_empty() && l.over.is_empty() && !l.show && paths
-        });
+        let fits = {
+            let paths = limits.read_only.iter().all(|(a, b)| a == b && regular(a));
+            limits.write.is_empty() && limits.over.is_empty() && !limits.show && paths
+        };
         let plain = fits && resume.is_none() && mcp.is_empty() && expect_file.is_none();
         let admitted =
             pc::admitted(runtime, role, plain) || pc::author_admitted(runtime, role, plain);
@@ -1783,10 +1787,11 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         &format!("{out}.err"),
     ];
     require!(names.iter().all(|n| std::fs::symlink_metadata(n).is_err()) => "out_exists", "out");
-    if let Some(Limits { scratch, .. }) = &limits {
+    {
         // The host's state for `limits`, before the policy step: nothing at the path, a parent
         // that is a directory with no link in its path (R2), the named paths (R11), and a `bwrap`
         // that answers (R3).
+        let scratch = &limits.scratch;
         require!(std::fs::symlink_metadata(scratch).is_err() => "scratch_exists", "limits");
         let parent = Path::new(scratch).parent().is_some_and(|p| {
             // Resolved through every link, the parent is the path as written, component by
@@ -1795,8 +1800,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             resolved.is_ok_and(|r| r.is_dir() && r.components().eq(p.components()))
         });
         require!(parent => "scratch_parent_missing", "limits");
-    }
-    if let Some(l) = &limits {
+        let l = &limits;
         // The paths the request names exist: a directory (a `read_only` path may be a regular
         // file), with no link in its path (R11).
         let real = |p: &str, file: bool| {
@@ -1816,7 +1820,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         None => None,
         Some(file) => {
             let (rec, session, account, at) =
-                resumed_record(s, file, runtime, &accounts, &cwd, role, limits.is_some())?;
+                resumed_record(s, file, runtime, &accounts, &cwd, role)?;
             home = at;
             Some((rec, (session, account, file.clone())))
         }
@@ -2012,7 +2016,6 @@ fn resumed_record(
     accounts: &[String],
     cwd: &str,
     role: &str,
-    limits: bool,
 ) -> Result<(Value, String, String, Option<String>), Failure> {
     let rec: Value = std::fs::read(file)
         .ok()
@@ -2035,15 +2038,10 @@ fn resumed_record(
     if let Some(unit) = rec["unit"].as_str() {
         require!(ended(s, unit) => "run_still_active", "resume");
     }
-    // Under `limits` a session continues in its home, which a session that ran without
-    // them has not; a session that ran in a home continues only there (`specs/ap/run-limits.md`
-    // R14).
+    // A session continues in its home, which a session that ran without one (before `limits` was
+    // required) has not (`specs/ap/run-limits.md` R14).
     if runtime == Runtime::Claude {
-        let fits = match limits {
-            true => session_home(account, session).is_some(),
-            false => rec.get("home").is_none(),
-        };
-        require!(fits => "invalid_input", "resume");
+        require!(session_home(account, session).is_some() => "invalid_input", "resume");
     }
     let home = match runtime {
         Runtime::Agy => {
@@ -2661,10 +2659,9 @@ impl Drop for SignIn {
     }
 }
 /// A fresh `agy` stage's home: a new directory (mode 0700) under `<account>/homes` that holds
-/// links to `AGENTS.md` and `GEMINI.md` and, without `limits`, the account's token link (with
-/// `limits`, `prepare_agy_limited_home` creates a regular mountpoint over which `bwrap` binds the
-/// derived token without `refresh_token`).
-fn make_home(account: &str, home: &Path, with_limits: bool) -> std::io::Result<()> {
+/// links to `AGENTS.md` and `GEMINI.md` (`prepare_agy_limited_home` creates a regular mountpoint
+/// over which `bwrap` binds the derived token without `refresh_token`).
+fn make_home(account: &str, home: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, symlink};
     let mut dirs = std::fs::DirBuilder::new();
     dirs.mode(0o700);
@@ -2680,9 +2677,6 @@ fn make_home(account: &str, home: &Path, with_limits: bool) -> std::io::Result<(
     let (from, to) = (Path::new(account).join(".gemini"), home.join(".gemini"));
     for link in ["AGENTS.md", "GEMINI.md"] {
         symlink(from.join(link), to.join(link))?;
-    }
-    if !with_limits {
-        symlink(from.join(AGY_TOKEN), to.join(AGY_TOKEN))?;
     }
     Ok(())
 }
@@ -3750,37 +3744,34 @@ fn attempt(
     // A stage with `limits` runs in its home of the launch: a Claude stage's `<account>/homes/<session>`
     // (a new session's, or the one of the session it continues), an `agy` or `codex` stage's own home
     // above (`specs/ap/run-limits.md` R14, `specs/ap/run.md` R67).
-    let stage_home = q
-        .limits
-        .as_ref()
-        .filter(|_| pc.is_none())
-        .map(|_| match (&home, q.runtime) {
-            (Some(home), Runtime::Agy | Runtime::Codex) => home.clone(),
-            _ => Path::new(account).join("homes").join(&session),
-        });
+    let stage_home = pc.is_none().then(|| match (&home, q.runtime) {
+        (Some(home), Runtime::Agy | Runtime::Codex) => home.clone(),
+        _ => Path::new(account).join("homes").join(&session),
+    });
     if let Some(home) = &stage_home {
         record["home"] = json!(home);
     }
     // The stage's view of the host (R16), and the hidden paths of this launch as they exist when
     // it is prepared: those a bind of the launch holds or lies in, but the one shown (R7, R10).
     let workspace_root = effective_workspace_root(s);
-    let view = q
-        .limits
-        .as_ref()
-        .filter(|_| pc.is_none())
-        .map(|l| view(q, l, &workspace_root, hooks))
-        .unwrap_or_default();
-    let hidden = match (&q.limits, &stage_home) {
-        (Some(l), Some(home)) => {
+    let view = if pc.is_none() {
+        view(q, &q.limits, &workspace_root, hooks)
+    } else {
+        Default::default()
+    };
+    let hidden = match &stage_home {
+        Some(home) => {
+            let l = &q.limits;
             let mut targets = view.targets.clone();
             targets.push(account.to_owned());
             targets.extend(l.targets());
             targets.push(lossy(home));
             l.hidden(&workspace_root, &targets)
         }
-        _ => vec![],
+        None => vec![],
     };
-    if let (Some(l), Some(home)) = (&q.limits, &stage_home) {
+    if let Some(home) = &stage_home {
+        let l = &q.limits;
         let paths: Vec<&String> = hidden.iter().map(|(p, _)| p).collect();
         let mut writable = vec![home.to_string_lossy().into_owned()];
         writable.extend(l.writable().into_iter().map(str::to_owned));
@@ -3849,7 +3840,7 @@ fn attempt(
         return not_launched(record, "write");
     }
     if let (Some(home), None, Runtime::Agy) = (&home, agy_existing_home, q.runtime)
-        && make_home(account, home, stage_home.is_some()).is_err()
+        && make_home(account, home).is_err()
     {
         return not_launched(record, "launch");
     }
@@ -3916,9 +3907,7 @@ fn attempt(
             return not_launched(record, "launch");
         }
         // Snapshot the invoking user's global Codex configuration into the isolated home.
-        let Some(limits) = &q.limits else {
-            return not_launched(record, "launch");
-        };
+        let limits = &q.limits;
         let global_config = Path::new(&limits.home).join(".codex/config.toml");
         match std::fs::read(global_config) {
             Ok(config) => {
@@ -3976,7 +3965,10 @@ fn attempt(
         }
         Runtime::Claude => {
             claude_args(q, &mut argv, resume, &session);
-            let dir = stage_home.as_deref().unwrap_or(Path::new(account));
+            // The CLI's configuration directory is its home of the launch, never the account.
+            let Some(dir) = stage_home.as_deref() else {
+                return not_launched(record, "launch");
+            };
             env.push((
                 "CLAUDE_CONFIG_DIR".into(),
                 dir.to_string_lossy().into_owned(),
@@ -4002,7 +3994,7 @@ fn attempt(
             // are named by variables, each unless the request's `env` gave it (`specs/ap/run.md`
             // R49); the state of `gh` only to a stage whose `limits` show it.
             if let Some(passwd) = s.home() {
-                let shown = q.limits.as_ref().is_some_and(|l| l.show);
+                let shown = q.limits.show;
                 let at = |rel: &str| lossy(&passwd.join(rel));
                 let given = [
                     ("RUSTUP_HOME", at(".rustup"), true),
@@ -4024,7 +4016,9 @@ fn attempt(
             ));
         }
     }
-    if let Some(limits @ Limits { scratch, .. }) = q.limits.as_ref().filter(|_| pc.is_none()) {
+    if pc.is_none() {
+        let limits = &q.limits;
+        let scratch = limits.scratch.as_str();
         // After `systemd-run … --`, in front of the CLI: its own user namespace, in which it can
         // make no other, and its own pid namespace (no other stage in its `/proc`); a root built
         // from nothing but the view of R16, everything read-only but the launch's home, the
@@ -4461,7 +4455,7 @@ fn door_stage(q: &Request) -> crate::door::Stage {
         run: record_path(&q.out),
         cwd: q.cwd.clone(),
         store: q.store.clone(),
-        objects: q.limits.as_ref().and_then(unit_objects),
+        objects: unit_objects(&q.limits),
     }
 }
 /// The unit's objects directory of an author's `limits` (`specs/ap/door.md` R4, R9): the source of
@@ -4498,34 +4492,26 @@ type Removal<'a> = std::mem::DropGuard<&'a str, fn(&str)>;
 /// The scratch directory, after the claim and before the first launch here; the door; then the
 /// stage's network and its proxy (a failure of any is a call that launches nothing).
 fn make_here<'a>(s: &mut impl System, q: &'a Request, hooks: Option<&Path>) -> Here<'a> {
-    let scratch = q.limits.as_ref().map(|l| l.scratch.as_str());
-    let (made, ready) = scratch.map_or((false, true), |d| make_scratch(d, hooks.is_some()));
+    let scratch = q.limits.scratch.as_str();
+    let (made, ready) = make_scratch(scratch, hooks.is_some());
     // Only the call whose `mkdir` made it removes it, after its last launch (R8): the guard is
     // dropped where the removal runs, and on a panic that unwinds out of the call.
-    let removal = scratch
-        .filter(|_| made)
-        .map(|scratch| std::mem::DropGuard::new(scratch, remove_scratch as fn(&str)));
+    let removal = made.then(|| std::mem::DropGuard::new(scratch, remove_scratch as fn(&str)));
     // The door: opened after the scratch directory and before the first launch; one that cannot be
     // opened is a scratch directory that cannot be made (R13, `specs/ap/door.md` R1).
     let mut door = None;
-    let ready = match scratch {
-        Some(scratch) if ready => {
-            let opened = crate::door::open(s, door_stage(q), &crate::door::path_of(scratch));
-            door = opened.ok();
-            door.is_some()
-        }
-        _ => ready,
-    };
+    let mut ready = ready;
+    if ready {
+        door = crate::door::open(s, door_stage(q), &crate::door::path_of(scratch)).ok();
+        ready = door.is_some();
+    }
     // The stage's network and its proxy: after the door and before the first launch; one that
     // cannot be made is a scratch directory that cannot be made (`specs/ap/run-limits.md` R17).
     let mut proxy = None;
-    let ready = match scratch {
-        Some(_) if ready => {
-            proxy = egress::open(s, record_path(&q.out), q.runtime, &q.actor_role).ok();
-            proxy.is_some()
-        }
-        _ => ready,
-    };
+    if ready {
+        proxy = egress::open(s, record_path(&q.out), q.runtime, &q.actor_role).ok();
+        ready = proxy.is_some();
+    }
     Here {
         ready,
         proxy,

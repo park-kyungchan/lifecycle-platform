@@ -5076,6 +5076,10 @@ impl System for RunFake {
         if program == "env" {
             return failed("fatal: not a git repository\n");
         }
+        // The probe of `limits` (`specs/ap/run-limits.md` R3).
+        if program == "/usr/bin/bwrap" {
+            return ok("bubblewrap 0.9.0\n");
+        }
         assert_eq!(program, "systemctl", "{program} {args:?}");
         let unit = args.last().unwrap();
         match args[0].as_str() {
@@ -5168,6 +5172,10 @@ fn r26_a_help_printed_on_standard_error_is_read() {
 #[test]
 fn r26_runtimes_flag_lists_match_ap_run_stages() {
     let mut rf = RunFake::new();
+    // Every stage holds `limits`: its scratch directory and, for an author, its worktree.
+    let scratch = rf.p("scratch");
+    let reader = json!({"scratch": scratch});
+    let author = json!({"scratch": scratch, "write": [rf.p("cwd")]});
     let mut requests = vec![];
     for role in ["implementer", "fixer", "reviewer"] {
         requests.push(json!({
@@ -5179,6 +5187,7 @@ fn r26_runtimes_flag_lists_match_ap_run_stages() {
             "cwd": rf.p("cwd"),
             "prompt": rf.p("prompt.md"),
             "out": rf.p(&format!("claude-{role}")),
+            "limits": if role == "reviewer" { &reader } else { &author },
         }));
     }
     requests.push(json!({
@@ -5193,6 +5202,7 @@ fn r26_runtimes_flag_lists_match_ap_run_stages() {
         "answer_schema": rf.p("schema.json"),
         "resume": {"record": rf.p("claude-reviewer.run.json")},
         "out": rf.p("claude-extra"),
+        "limits": reader,
     }));
     requests.push(json!({
         "role": "reviewer",
@@ -5203,6 +5213,7 @@ fn r26_runtimes_flag_lists_match_ap_run_stages() {
         "cwd": rf.p("cwd"),
         "prompt": rf.p("prompt.md"),
         "out": rf.p("agy-reviewer"),
+        "limits": reader,
     }));
     requests.push(json!({
         "role": "reviewer",
@@ -5214,6 +5225,7 @@ fn r26_runtimes_flag_lists_match_ap_run_stages() {
         "prompt": rf.p("prompt.md"),
         "resume": {"record": rf.p("agy-reviewer.run.json")},
         "out": rf.p("agy-resume"),
+        "limits": reader,
     }));
     for req in &requests {
         if req.get("answer_schema").is_some() {

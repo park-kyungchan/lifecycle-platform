@@ -28,7 +28,10 @@
 # namespace of its own (specs/ap/run-limits.md R17 to R19): no address of the host, no name server,
 # no abstract socket of the host, and its proxy refuses a name off its list and an address, each
 # with its line in AP_EGRESS_LOG. Each case's request gives as `read_only` what its stage reads
-# beyond that view (the fake's directory). Skipped, saying so, where `systemctl` is absent or this
+# beyond that view (the fake's directory). Every stage here holds `limits`, as no stage runs without them
+# (specs/ap/run-limits.md R1): sections 1 to 4 give theirs a scratch directory and the fake's directory to
+# write, where the fake reports to it, and read the host pids of a stage from its scope's cgroup.procs, since
+# the pids the fake writes are those of its own pid namespace. Skipped, saying so, where `systemctl` is absent or this
 # caller cannot start a transient unit in the system manager.
 set -uo pipefail
 ap=$(realpath -- "${1:-${CARGO_TARGET_DIR:-$(cd "$(dirname "$0")/.." && pwd -P)/target}/debug/ap}")
@@ -118,6 +121,8 @@ print(s.makefile("rb").readline().decode().strip())' "$1" 2> /dev/null || echo "
   exit 0
 fi
 if [ "$(cat "$here/mode")" = answer ]; then
+  # While `hold` exists the answer waits for `release`, so that the script reads the scope's pids first.
+  [ -e "$here/hold" ] && for _ in $(seq 150); do [ -e "$here/release" ] && break; sleep 0.2; done
   printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"ready","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$sid"
 fi
 wait
@@ -126,10 +131,19 @@ chmod 0755 "$t/bin/claude"
 printf 'Print the word ready and stop.\n' > "$t/prompt.md"
 # The host's policy (specs/ap/policy.md) is the file of this directory, never /etc/agent-platform/policy.json.
 printf '{"models":{"allowed":["haiku"],"never":[]},"accounts":{"claude":["%s","%s"]}}' "$t/acct" "$t/acctB" > "$t/policy.json"
-req() { printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s"%s}' \
-  "$t/acct" "$t/cwd" "$t/prompt.md" "$t/$1" "${2:-}"; }
+# A request of a reviewer; without a `limits` member of its own it gets a scratch directory named for its
+# out and the fake's directory to write (the fake reports to it).
+req() { local lim=; case "${2:-}" in *'"limits"'*) ;;
+    *) lim=$(printf ',"limits":{"scratch":"%s/s-%s","write":["%s/bin"]}' "$t" "$1" "$t") ;; esac
+  printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s"%s%s}' \
+  "$t/acct" "$t/cwd" "$t/prompt.md" "$t/$1" "${2:-}" "$lim"; }
 field() { python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1])); print(v.get(sys.argv[2]))' "$1" "$2"; }
 alive() { [ -e "/proc/$1" ] && [ "$(awk '{print $3}' "/proc/$1/stat" 2> /dev/null)" != Z ]; }
+# The host's pids of a scope, read while its stage runs; none of them alive: the scope's processes are gone.
+procs_of() { cat "/sys/fs/cgroup$(systemctl show -p ControlGroup --value "$1")/cgroup.procs" 2> /dev/null; }
+gone() { local p; [ -n "$1" ] || return 1; for p in $1; do ! alive "$p" || return 1; done; }
+# Waits until the fake has written its sleeper's pid (it is then running in its scope).
+started() { for _ in $(seq 50); do [ -s "$t/bin/sleeper.pid" ] && return 0; sleep 0.2; done; return 1; }
 fails=0; ok() { echo "ok   $1"; }; bad() { echo "FAIL $1"; fails=$((fails+1)); }
 apr() { env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 HERDR_ENV=1 HERDR_PANE_ID=w0:p0 \
   CLAUDE_CODE_ENTRYPOINT=cli CLAUDE_CONFIG_DIR=/root/.claude AP_POLICY_FILE="$t/policy.json" \
@@ -137,9 +151,10 @@ apr() { env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 HERDR_ENV=
 
 # 1. An answer with a forked sleeper left behind: the run ends at the answer, in agents.slice, and
 #    nothing of it remains.
-echo answer > "$t/bin/mode"
-req a.md | apr > "$t/a.out" 2> "$t/a.err"; rc=$?
-unit=$(field "$t/a.md.run.json" unit)
+echo answer > "$t/bin/mode"; rm -f "$t/bin/sleeper.pid" "$t/bin/release"; : > "$t/bin/hold"
+req a.md | apr > "$t/a.out" 2> "$t/a.err" & pid=$!
+started; unit=$(field "$t/a.md.run.json" unit); procs=$(procs_of "$unit")
+: > "$t/bin/release"; wait "$pid"; rc=$?; rm -f "$t/bin/hold" "$t/bin/release"
 echo "     record: $(tr -d '\n ' < "$t/a.md.run.json" | cut -c1-400)"
 { [ "$rc" -eq 0 ] && [ "$(field "$t/a.md.run.json" state)" = ok ] && [ "$(cat "$t/a.md")" = ready ]; } \
   && ok "answered run: state ok, answer saved" || bad "answered run: rc=$rc $(cat "$t/a.err")"
@@ -147,9 +162,11 @@ grep -q "^0::/agents.slice/$unit\$" "$t/bin/cgroup" && ok "the CLI ran in $unit 
   || bad "cgroup: $(cat "$t/bin/cgroup")"
 { ! systemctl is-active --quiet "$unit" && [ -z "$(systemctl list-units --all --no-legend "$unit")" ]; } \
   && ok "no unit remains after the return" || bad "unit remains: $(systemctl list-units --all --no-legend "$unit")"
-sleeper=$(cat "$t/bin/sleeper.pid"); ! alive "$sleeper" && ok "the forked sleeper $sleeper is gone" || bad "sleeper $sleeper alive"
-{ ! grep -q '^HERDR_' "$t/bin/env" && [ "$(grep '^CLAUDE_' "$t/bin/env")" = "CLAUDE_CONFIG_DIR=$t/acct" ]; } \
-  && ok "no HERDR_* and no inherited CLAUDE_* reached the CLI" || bad "environment: $(grep -E '^(HERDR|CLAUDE)_' "$t/bin/env")"
+gone "$procs" && ok "the scope's processes ($(echo $procs)), the forked sleeper among them, are gone" || bad "the scope's processes: '$(echo $procs)'"
+{ ! grep -q '^HERDR_' "$t/bin/env" \
+  && [ "$(grep '^CLAUDE_' "$t/bin/env")" = "CLAUDE_CONFIG_DIR=$t/acct/homes/$(field "$t/a.md.run.json" session)" ]; } \
+  && ok "no HERDR_* and no inherited CLAUDE_* reached the CLI, whose CLAUDE_CONFIG_DIR is its home of the launch" \
+  || bad "environment: $(grep -E '^(HERDR|CLAUDE)_' "$t/bin/env")"
 
 # The record names the policy file this run was admitted under; a model the file does not allow is
 # refused before any effect.
@@ -175,21 +192,26 @@ req g.md | apr > "$t/g.out" 2> "$t/g.err"; rc=$?
 
 # 2. No answer: timeout_seconds 5 gives state timeout, and nothing remains.
 echo silent > "$t/bin/mode"; rm -f "$t/bin/sleeper.pid"; s0=$(date +%s)
-req b.md ',"timeout_seconds":5' | apr > "$t/b.out" 2> "$t/b.err"; rc=$?; took=$(( $(date +%s) - s0 ))
-unit=$(field "$t/b.md.run.json" unit)
+req b.md ',"timeout_seconds":5' | apr > "$t/b.out" 2> "$t/b.err" & pid=$!
+started; unit=$(field "$t/b.md.run.json" unit); procs=$(procs_of "$unit")
+wait "$pid"; rc=$?; took=$(( $(date +%s) - s0 ))
 { [ "$rc" -eq 3 ] && [ "$(field "$t/b.md.run.json" state)" = timeout ] && [ "$took" -ge 5 ] && [ "$took" -lt 15 ] && [ ! -e "$t/b.md" ]; } \
   && ok "timeout_seconds 5: state timeout after ${took}s" || bad "timeout: rc=$rc took=${took}s state=$(field "$t/b.md.run.json" state)"
-{ ! systemctl is-active --quiet "$unit" && ! alive "$(cat "$t/bin/sleeper.pid")"; } && ok "nothing of the timed-out run remains" || bad "timed-out run remains"
+{ ! systemctl is-active --quiet "$unit" && gone "$procs"; } && ok "nothing of the timed-out run remains" || bad "timed-out run remains: '$(echo $procs)'"
 
 # 3. kill -9 of ap run: the unit still ends at its own bound (RuntimeMaxSec = 5 + 10 s); the record
 #    on disk says running with the session id.
 rm -f "$t/bin/sleeper.pid" "$t/c.md.run.json"; s0=$(date +%s)
 req c.md ',"timeout_seconds":5' | apr > "$t/c.out" 2> "$t/c.err" & pid=$!
-rm -f "$t/bin/parent"
-for _ in $(seq 50); do [ -s "$t/bin/sleeper.pid" ] && [ -s "$t/bin/parent" ] && break; sleep 0.2; done
-unit=$(field "$t/c.md.run.json" unit); apid=$(cat "$t/bin/parent")
-# systemd-run --scope execs the CLI: the CLI's parent is ap run itself.
-[ "$(tr '\0' ' ' < "/proc/$apid/cmdline")" = "$ap run " ] && ok "the CLI is a child of ap run ($apid)" || bad "parent $apid: $(tr '\0' ' ' < "/proc/$apid/cmdline")"
+started
+unit=$(field "$t/c.md.run.json" unit); procs=$(procs_of "$unit")
+# systemd-run --scope execs bwrap: under `limits` the process of the scope whose parent is ap run itself is
+# bwrap (the CLI's own parent, in its pid namespace, is not a host pid).
+apid=; for p in $procs; do
+  pp=$(sed 's/^.*) //' "/proc/$p/stat" 2> /dev/null | cut -d' ' -f2)
+  [ "$(tr '\0' ' ' < "/proc/$pp/cmdline" 2> /dev/null)" = "$ap run " ] && { apid=$pp; break; }
+done
+[ -n "$apid" ] && ok "a process of the scope is a child of ap run ($apid)" || bad "no process of the scope ($(echo $procs)) is a child of ap run"
 [ "$(systemctl show -p Slice --value "$unit")" = agents.slice ] && ok "while it runs, $unit is in agents.slice" || bad "slice of $unit"
 kill -KILL "$apid"; wait "$pid" 2> /dev/null
 { [ "$(field "$t/c.md.run.json" state)" = running ] && [ "$(field "$t/c.md.run.json" session | wc -c)" -eq 37 ]; } \
@@ -202,11 +224,11 @@ req c.md ',"timeout_seconds":5' | apr > "$t/c2.out" 2> "$t/c2.err"; rc=$?
   && ok "a second request on the same out while $unit lives is refused out_exists, record unchanged" || bad "second request: rc=$rc $(cat "$t/c2.err")"
 # A resume that names that record is refused while its unit lives.
 printf '{"role":"reviewer","account":"%s","model":"haiku","effort":"low","cwd":"%s","prompt":"%s","out":"%s","resume":{"record":"%s"}}' \
-  "$t/acct" "$t/cwd" "$t/prompt.md" "$t/c3.md" "$t/c.md.run.json" | apr > "$t/c3.out" 2> "$t/c3.err"; rc=$?
+  "$t/acct" "$t/cwd" "$t/prompt.md" "$t/c3.md" "$t/c.md.run.json" | sed "s|}\$|,\"limits\":{\"scratch\":\"$t/s-c3.md\",\"write\":[\"$t/bin\"]}}|" | apr > "$t/c3.out" 2> "$t/c3.err"; rc=$?
 { [ "$rc" -eq 2 ] && grep -q '"code":"run_still_active"' "$t/c3.err" && [ ! -e "$t/c3.md.run.json" ]; } \
   && ok "a resume of it while $unit lives is refused run_still_active, no file written" || bad "resume while alive: rc=$rc $(cat "$t/c3.err")"
 for _ in $(seq 60); do systemctl is-active --quiet "$unit" || break; sleep 0.5; done; took=$(( $(date +%s) - s0 ))
-{ ! systemctl is-active --quiet "$unit" && [ "$took" -ge 14 ] && [ "$took" -le 25 ] && ! alive "$(cat "$t/bin/sleeper.pid")"; } \
+{ ! systemctl is-active --quiet "$unit" && [ "$took" -ge 14 ] && [ "$took" -le 25 ] && gone "$procs"; } \
   && ok "the unit ended at its own bound after ${took}s, sleeper gone" || bad "bound: active=$(systemctl is-active "$unit") took=${took}s"
 
 # 4. bind: a stage bound to a transient unit stops when that unit is stopped, and when that unit's
@@ -215,13 +237,13 @@ for how in stop kill; do
   b="ap-gate-bind-$$-$how.service"; rm -f "$t/bin/sleeper.pid"
   systemd-run --quiet --collect --unit="$b" --slice=agents.slice sleep 600
   req "d$how.md" ",\"timeout_seconds\":120,\"bind\":\"$b\"" | apr > "$t/d.out" 2> "$t/d.err" & pid=$!
-  for _ in $(seq 50); do [ -s "$t/bin/sleeper.pid" ] && break; sleep 0.2; done
-  unit=$(field "$t/d$how.md.run.json" unit); s0=$(date +%s)
+  started
+  unit=$(field "$t/d$how.md.run.json" unit); procs=$(procs_of "$unit"); s0=$(date +%s)
   [ "$(systemctl show -p BindsTo --value "$unit")" = "$b" ] && ok "$unit is bound to $b" || bad "BindsTo of $unit"
   if [ "$how" = stop ]; then systemctl stop "$b"; else kill -KILL "$(systemctl show -p MainPID --value "$b")"; fi
   wait "$pid"; rc=$?; took=$(( $(date +%s) - s0 ))
   { [ "$rc" -eq 3 ] && [ "$(field "$t/d$how.md.run.json" state)" = failed ] && [ "$took" -lt 15 ] \
-    && ! systemctl is-active --quiet "$unit" && ! alive "$(cat "$t/bin/sleeper.pid")"; } \
+    && ! systemctl is-active --quiet "$unit" && gone "$procs"; } \
     && ok "bound unit ended by $how: the stage stopped after ${took}s, nothing remains" \
     || bad "bind $how: rc=$rc took=${took}s $(cat "$t/d.err") $(field "$t/d$how.md.run.json" state)"
   systemctl stop "$b" 2> /dev/null
@@ -362,8 +384,9 @@ sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 2
   # function, and runs `ap check` for its worktree, whose PC (a host that does not exist) the ping
   # of a fake tailscale never reaches. The fakes ont and tailscale lie in bin, which the view cannot
   # write: their files show they ran outside it. The stage's ap check reads this second policy. Its
-  # whole check without a reason is refused reason_required and runs nothing; with --reason it runs
-  # here, and the door appends its row from the stage's report (specs/ap/door.md R3).
+  # whole check is refused whole_suite_refused, with a reason or without, and runs nothing; another
+  # command with --reason runs here, and the door appends its row from the stage's report
+  # (specs/ap/door.md R3, R17).
   printf '{"models":{"allowed":["haiku"],"never":[]},"accounts":{"claude":["%s","%s"]},"hosts":{"pc":{"ssh":"nobody@no-such-pc.invalid","work":"/nonexistent/ap-checks","busy_load":0.75}}}' \
     "$t/acct" "$t/acctB" > "$t/policy-door.json"
   mkdir -p "$t/dcwd"; printf '#!/bin/sh\necho checked\n' > "$t/dcwd/check"; chmod 0755 "$t/dcwd/check"
@@ -389,7 +412,7 @@ r=$(ap fn route < /dev/null 2> /dev/null); rc1=$?
 ap fn other < /dev/null > "$TMPDIR/other.out" 2> "$TMPDIR/other.err"; rc2=$?
 grep -q 'not_granted' "$TMPDIR/other.err" "$TMPDIR/other.out" && code=not_granted || code=other
 n=$({ ap check "$PWD" 2>&1; echo "rc=$?"; } | tr '\n' '|' | tr -d '"'); rc0=${n##*rc=}; rc0=${rc0%|}; n=${n%rc=*}
-c=$({ ap check "$PWD" --reason 'a doubt of the gate' 2>&1; echo "rc=$?"; } | tr '\n' '|'); rc3=${c##*rc=}; rc3=${rc3%|}; c=${c%rc=*}
+c=$({ ap check "$PWD" --reason 'a doubt of the gate' -- true 2>&1; echo "rc=$?"; } | tr '\n' '|'); rc3=${c##*rc=}; rc3=${rc3%|}; c=${c%rc=*}
 said="route $rc1 $r; other $rc2 $code; bare $rc0 $n; check $rc3 $c"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 DOOR
@@ -399,8 +422,8 @@ DOOR
     | env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$t/policy-door.json" \
       AP_DOOR_LOG="$t/door.jsonl" AP_CHECKS_LOG="$t/checks.jsonl" "$ap" run > "$t/door.out" 2> "$t/door.err"; rc=$?
   ans=$(cat "$t/door.md" 2> /dev/null)
-  { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; bare 2 {error:{code:reason_required,detail:null,field:reason}}|; check 0 check: on this host (pc_unreachable)|checked|" ]; } \
-    && ok "door: ap fn route answered, ap fn other was refused not_granted by the engine, a bare whole ap check was refused reason_required, one with a reason ran here after pc_unreachable: $ans" \
+  { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; bare 2 {error:{code:whole_suite_refused,detail:null,field:command}}|; check 0 check: on this host (pc_unreachable)|" ]; } \
+    && ok "door: ap fn route answered, ap fn other was refused not_granted by the engine, a whole ap check was refused whole_suite_refused, another command with a reason ran here after pc_unreachable: $ans" \
     || bad "door: rc=$rc $ans $(tail -c 400 "$t/door.err")"
   { [ "$(cat "$t/bin/ont.calls" 2> /dev/null)" = "$(printf 'fn route ONT_ROLE=verifier\nfn other ONT_ROLE=verifier')" ] && grep -q '^ping ' "$t/bin/tailscale.calls" 2> /dev/null; } \
     && ok "door: the engine was asked as the verifier for both names and the ping ran, both outside the view" \
@@ -410,7 +433,7 @@ lines=[json.loads(l) for l in open(f)]
 checks=[(l["verb"], l["reason"], l["why"]) for l in lines if l["verb"] in ("check", "checked")]
 sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 5
          or any(l["run"] != t+"/door.md.run.json" or l["role"] != "verifier" for l in lines)
-         or checks != [("check", "reason_required", None), ("check", "pc_unreachable", "a doubt of the gate"),
+         or checks != [("check", "whole_suite_refused", None), ("check", "pc_unreachable", "a doubt of the gate"),
                        ("checked", None, "a doubt of the gate")])' "$t" \
     && ok "door: its record is mode 0600 with five lines of this stage's run and role, the whole check's with its reason" || bad "door: record $(ls -l "$t/door.jsonl" 2> /dev/null) $(cat "$t/door.jsonl" 2> /dev/null)"
   head=$(git -C "$t/dcwd" rev-parse HEAD)
@@ -418,7 +441,7 @@ sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 5
 rows=[json.loads(l) for l in open(t+"/checks.jsonl")]
 r=rows[0] if len(rows)==1 else {}
 sys.exit(not (r.get("host")=="local" and r.get("reason")=="pc_unreachable" and r.get("head")==head
-         and r.get("dir")==t+"/dcwd" and r.get("repository")=="example/door" and r.get("command")==["./check"]
+         and r.get("dir")==t+"/dcwd" and r.get("repository")=="example/door" and r.get("command")==["true"]
          and r.get("exit")==0 and r.get("reported_by")=="stage" and r.get("run")==t+"/door.md.run.json"
          and "lock_wait_seconds" in r))' "$t" "$head" \
     && ok "door: the call run here left one row of the checks log, appended by the door from the stage's report, with the worktree's head" \

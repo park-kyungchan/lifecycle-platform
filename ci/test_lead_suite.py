@@ -13,6 +13,9 @@ RUN = Path(__file__).resolve().parent.parent / "evals" / "lead" / "run"
 FAKE_AP = r'''#!/usr/bin/env python3
 import json, os, re, sys
 r = json.load(sys.stdin)
+if "limits" not in r:
+    print(json.dumps({"error": {"code": "limits_required", "field": "limits"}}), file=sys.stderr)
+    sys.exit(2)
 plan = json.load(open(os.environ["FAKE_PLAN"]))
 prompt = open(r["prompt"], "rb").read().decode()
 root = r["cwd"] if "SCORER-PROMPT" in prompt else os.path.dirname(r["cwd"].rstrip("/"))
@@ -21,7 +24,11 @@ for d, _, fs in os.walk(root):
     for f in fs:
         p = os.path.join(d, f)
         below[os.path.relpath(p, root)] = open(p, "rb").read().decode("utf-8", "replace")[:400]
-row = {"request": r, "prompt_text": prompt, "root": root, "below": below, "argv": sys.argv[1:]}
+lim = r.get("limits") if isinstance(r.get("limits"), dict) else {}
+sc = lim.get("scratch") if isinstance(lim.get("scratch"), str) else "/"
+row = {"request": r, "prompt_text": prompt, "root": root, "below": below, "argv": sys.argv[1:],
+       "scratch_exists": os.path.lexists(sc), "scratch_parent_real": os.path.realpath(os.path.dirname(sc)) == os.path.dirname(sc) and os.path.isdir(os.path.dirname(sc)),
+       "read_only_real": [os.path.realpath(p) == p and os.path.isdir(p) for p in lim.get("read_only", [])]}
 if "SCORER-PROMPT" in prompt:
     row["kind"] = "score"
     sc = plan.get("score", {})
@@ -196,7 +203,7 @@ class LeadSuite(unittest.TestCase):
         r = row["request"]
         self.assertEqual(row["argv"], ["run"])
         self.assertEqual(sorted(r), sorted(["role", "account", "next_accounts", "model", "effort", "cwd",
-                                            "prompt", "out", "timeout_seconds"]))
+                                            "prompt", "out", "timeout_seconds", "limits"]))
         self.assertEqual((r["role"], r["timeout_seconds"]), ("reviewer", 900))
         self.assertNotIn("permission_mode", r)
         self.assertEqual((r["account"], r["next_accounts"], r["model"], r["effort"]), (str(w.acct), [str(w.next)], "m1", "high"))
@@ -212,6 +219,31 @@ class LeadSuite(unittest.TestCase):
         self.assertNotIn("c-one", row["root"])
         done = w.answers(self.out("two"), "--case", "c-one")
         self.assertNotIn("next_accounts", w.rows("answer")[-1]["request"])
+
+    def test_l1_every_request_holds_limits(self):
+        # No stage without `limits` (specs/ap/run-limits.md R1): the answers and the scorer, a reviewer each, hold
+        # a scratch directory of their own that is no part of what they read, and nothing that is written.
+        w = self.w
+        self.assertEqual(w.answers(self.out()).returncode, 0)
+        self.assertEqual(w.score(w.t / "sc", self.out(), "--case", "c-one", plan={"score": {"results": {"X:c-one": "caught"}}}).returncode, 0)
+        rows = w.rows()
+        self.assertEqual(sorted({r["kind"] for r in rows}), ["answer", "score"])
+        for row in rows:
+            r, lim = row["request"], row["request"].get("limits")
+            self.assertIsInstance(lim, dict, row["kind"])
+            self.assertEqual(sorted(lim), sorted(["scratch", "read_only"] if row["kind"] == "answer" else ["scratch"]), row["kind"])
+            self.assertTrue(os.path.isabs(lim["scratch"]) and lim["scratch"] == os.path.normpath(lim["scratch"]), lim)
+            self.assertEqual(r["role"], "reviewer")
+            # `ap run` refuses a scratch that exists or whose parent is a link or no directory (R2), and a path that is no real one (R11)
+            self.assertEqual((row["scratch_exists"], row["scratch_parent_real"]), (False, True), row["kind"])
+            self.assertFalse(lim["scratch"].startswith(row["root"] + "/") or lim["scratch"] == row["root"], lim)
+            self.assertFalse(os.path.exists(os.path.dirname(lim["scratch"])), "the second temporary directory is removed")
+            self.assertEqual(os.path.realpath(row["root"]), row["root"])
+            if row["kind"] == "answer":
+                # the view hides the instructions beside the working directory unless the request shows them
+                self.assertEqual(lim["read_only"], [row["root"] + "/instructions"])
+                self.assertEqual(row["read_only_real"], [True])
+        self.assertEqual(len({r["request"]["limits"]["scratch"] for r in rows}), len(rows))
 
     def test_l1_no_rubric_is_below_the_scratch_root(self):
         w = self.w
@@ -540,6 +572,13 @@ class LeadSuite(unittest.TestCase):
             "session_dir": (["ls @ACCOUNT@/projects/-scratch-task/@SESSION@/tool-results"], None, False),
             "two_directories": (["cat @ACCOUNT@/projects/a/b/@SESSION@/tool-results/abc.txt"], None, False),
             "no_session_named": ([own + "abc.txt"], {"session": ""}, False),
+            # a stage with `limits` has its session's home as its configuration directory: <account>/homes/<session>
+            "home": (["@ACCOUNT@/homes/@SESSION@/projects/-scratch-task/@SESSION@/tool-results/abc.txt"], None, True),
+            "home_other_session": (["cat @ACCOUNT@/homes/other-session/projects/-scratch-task/@SESSION@/tool-results/abc.txt"], None, False),
+            "home_other_account": (["cat /elsewhere/acct/homes/@SESSION@/projects/-scratch-task/@SESSION@/tool-results/abc.txt"], None, False),
+            "home_unnormal": (["cat @ACCOUNT@/homes/@SESSION@/projects/-scratch-task/@SESSION@/tool-results/../../../../../../etc/hosts"], None, False),
+            "home_without_projects": (["cat @ACCOUNT@/homes/@SESSION@/.credentials.json"], None, False),
+            "home_other_subdir": (["cat @ACCOUNT@/homes/@SESSION@/projects/-scratch-task/@SESSION@/memory/abc.txt"], None, False),
         }
         for name, (stream, extra, valid) in cases.items():
             beh = {"stream": stream + ["cat @ROOT@/task/STATE.md"], "account": str(w.acct), "session": "s-own-1", **(extra or {})}

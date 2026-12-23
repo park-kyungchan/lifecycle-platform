@@ -5,10 +5,13 @@
 # basename>` chooses the behaviour, `calls.log` gets one line per call, `env.<n>` the environment.
 here=$(cd "$(dirname "$0")" && pwd)
 n=$(( $(cat "$here/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$here/count"
-printf '%s|%s\n' "$CLAUDE_CONFIG_DIR" "$*" >> "$here/calls.log"
 env > "$here/env.$n"
 cat > "$here/prompt.$n"
+# The CLI's configuration directory is the home of the launch, `<account>/homes/<session>`
+# (`specs/ap/run-limits.md` R14): `env.<n>` holds it, `calls.log` and the state files the account.
+export STAGE_HOME=$CLAUDE_CONFIG_DIR
 case $CLAUDE_CONFIG_DIR in */homes/*) CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_DIR%/homes/*} ;; esac
+printf '%s|%s\n' "$CLAUDE_CONFIG_DIR" "$*" >> "$here/calls.log"
 sid=; prev=; for a in "$@"; do case "$prev" in --session-id|--resume) sid=$a ;; esac; prev=$a; done
 mode=$(cat "$here/mode-$(basename "$CLAUDE_CONFIG_DIR")" 2>/dev/null)
 err_file="$here/err-$(basename "$CLAUDE_CONFIG_DIR")"
