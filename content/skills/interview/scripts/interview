@@ -18,7 +18,7 @@ ANSWERS_JS = Path(__file__).resolve().parent.parent / "assets/answers.js"
 MARKER = "<!-- interview -->"
 KINDS = ("questions", "proposals", "criteria")
 FORM = {
-    "id": "the-key-of-the-intent", "round": 1, "title": "the title he sees",
+    "id": "the-key-of-the-intent", "round": 1, "title": "the title he sees", "settled": ["what earlier rounds decided, one sentence each; the page shows it first"],
     "questions": [
         {"id": "1-1", "group": "a heading", "ask": "a question with options?", "why": "what hangs on the answer", "options": ["one", "other"], "default": 0},
         {"id": "1-2", "group": "a heading", "ask": "a question where several may hold?", "why": "what hangs on it", "options": ["a", "b", "c"], "many": True, "default": [0, 2]},
