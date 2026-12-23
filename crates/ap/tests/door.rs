@@ -331,16 +331,12 @@ impl Fake {
         });
         assert!(made.status.success(), "{made:?}");
     }
-    /// A request of `role` (`verifier`: a reviewer with `ont_role` `verifier`) with `limits`.
+    /// A request of `role` with `limits`.
     fn request(&self, role: &str) -> Value {
         let mut r = json!({"role": role, "account": self.s("a1"), "model": "sonnet",
             "effort": "high", "cwd": self.s("repo"),
             "prompt": self.s("prompt.md"), "out": self.s("x.md"),
             "limits": {"scratch": self.s("scratch")}});
-        if role == "verifier" {
-            r["role"] = json!("reviewer");
-            r["ont_role"] = json!("verifier");
-        }
         // An author names its worktree in `limits.write` (`specs/ap/run-limits.md` R23).
         if matches!(role, "implementer" | "fixer") {
             r["limits"]["write"] = json!([self.s("repo")]);
@@ -752,7 +748,7 @@ fn r1_the_door_of_a_long_path_and_of_a_final_slash_is_reached() {
     let mut f = f;
     for (i, (scratch, door)) in cases.iter().enumerate() {
         let _ = fs::remove_file(f.t.join("bin/count"));
-        let mut r = f.request("verifier");
+        let mut r = f.request("implementer");
         r["limits"]["scratch"] = json!(scratch);
         r["out"] = json!(f.s(&format!("x{i}.md")));
         let (back, result) = f.run(r);
@@ -810,7 +806,7 @@ fn r2_every_other_request_is_refused_invalid_request_without_effect() {
         return;
     }
     let f = Fake::new().with_policy();
-    let r = f.request("verifier");
+    let r = f.request("reviewer");
     let door = f.door();
     let repo = f.s("repo");
     let running = f.start(r, true);
@@ -946,7 +942,7 @@ fn r2_every_other_request_is_refused_invalid_request_without_effect() {
             (&Value::Null, &json!("invalid_request"))
         );
         assert_eq!(l["run"], json!(f.s("x.md.run.json")));
-        assert_eq!(l["role"], json!("verifier"));
+        assert_eq!(l["role"], json!("reviewer"));
     }
     assert_eq!(lines[0]["verb"], Value::Null);
     assert_eq!(
@@ -1001,11 +997,11 @@ fn r2_the_door_serves_four_requests_at_once_and_the_fifth_waits() {
 
 // spec: specs/ap/door.md#R3
 #[test]
-fn r3_check_is_admitted_for_its_three_roles_and_its_own_cwd_alone() {
+fn r3_check_is_admitted_for_its_two_roles_and_its_own_cwd_alone() {
     if on_pc() {
         return;
     }
-    for role in ["implementer", "fixer", "verifier", "reviewer"] {
+    for role in ["implementer", "fixer", "reviewer"] {
         let f = Fake::new().with_policy();
         fs::write(f.t.join("pc/down"), "").unwrap();
         let other = f.s("elsewhere");
@@ -1115,7 +1111,7 @@ fn door_refuses_a_whole_suite_of_every_stage_role() {
         &["bash", "-c", "./check # all"],
         &["sh", "-c", "true\n# note\n./check test 2>/dev/null"],
     ];
-    for role in ["verifier", "implementer", "fixer", "reviewer"] {
+    for role in ["implementer", "fixer", "reviewer"] {
         let f = Fake::new().with_policy();
         fs::write(f.t.join("pc/down"), "").unwrap();
         let (door, repo, other) = (f.door(), f.s("repo"), f.s("elsewhere"));
@@ -1217,7 +1213,7 @@ fn door_admits_a_scoped_command_and_the_partial_modes() {
             "1",
         ],
     ];
-    for role in ["verifier", "implementer", "fixer"] {
+    for role in ["implementer", "fixer"] {
         let f = Fake::new().with_policy();
         fs::write(f.t.join("pc/down"), "").unwrap();
         let (door, repo) = (f.door(), f.s("repo"));
@@ -1479,7 +1475,7 @@ fn r4_a_policy_or_worktree_the_door_refuses_closes_here_with_its_code() {
     let f = Fake::new().with_policy();
     let (door, repo) = (f.door(), f.s("repo"));
     let t = f.t.clone();
-    let r = f.request("verifier");
+    let r = f.request("implementer");
     let running = f.start(r, true);
     let reasoned = check_request(&repo, &["./check", "content"]);
     fs::write(t.join("policy.json"), "{\"hosts\": []}").unwrap();
@@ -1559,7 +1555,7 @@ fn r5_fn_asks_the_engine_as_the_stage_for_a_function_of_the_list() {
     let f = Fake::new();
     let door = f.door();
     let t = f.t.clone();
-    let r = f.request("verifier");
+    let r = f.request("implementer");
     let running = f.start(r, true);
     let input = json!({"parameters": {"words": "the door", "limit": 2}});
     let (out, err, closing) = ask(
@@ -1593,7 +1589,7 @@ fn r5_fn_asks_the_engine_as_the_stage_for_a_function_of_the_list() {
         ),
         format!("HOME={}", t.join("home").display()),
         "LANG=C.UTF-8".into(),
-        "ONT_ROLE=verifier".into(),
+        "ONT_ROLE=implementer".into(),
         "ONT_AGENT=claude:sonnet".into(),
     ]
     .into();
@@ -1699,7 +1695,7 @@ fn r5_the_store_of_the_request_is_named_and_an_engine_that_cannot_start_is_127()
     }
     let f = Fake::new();
     let mut r = f.request("implementer");
-    r["unit"] = json!("u1");
+    r["intent"] = json!("i1");
     r["store"] = json!(f.s("store"));
     let door = f.door();
     let t = f.t.clone();
@@ -1802,7 +1798,7 @@ fn r6_the_line_is_appended_before_the_closing_is_sent() {
     let made = forks::forking(|| Command::new("mkfifo").arg(&log).status());
     assert!(made.unwrap().success());
     let door = f.door();
-    let r = f.request("verifier");
+    let r = f.request("implementer");
     let running = f.start(r, true);
     let mut s = UnixStream::connect(&door).unwrap();
     s.write_all(b"door please\n").unwrap();
@@ -1844,7 +1840,7 @@ fn r7_the_closing_ends_a_call_the_pc_holds_and_nothing_of_it_lives() {
     let (door, repo) = (f.door(), f.s("repo"));
     let pid_file = f.s("cmd.pid");
     let t = f.t.clone();
-    let r = f.request("verifier");
+    let r = f.request("implementer");
     let running = f.start(r, true);
     let mut s = UnixStream::connect(&door).unwrap();
     let script = format!("echo $$ > {pid_file}; exec sleep 600");
@@ -2005,7 +2001,7 @@ fn door_asks_the_engine_in_the_stage_role() {
     let f = Fake::new();
     let door = f.door();
     let t = f.t.clone();
-    let r = f.request("verifier");
+    let r = f.request("implementer");
     let running = f.start(r, true);
     let client = Fake::client_of(&t);
     // The fake engine's grant: `route` and `clause` answer, `cost` is refused `not_granted`.
@@ -2020,7 +2016,7 @@ fn door_asks_the_engine_in_the_stage_role() {
     // The engine was asked as the stage: its own `ONT_ROLE` and no other role.
     let env = fs::read_to_string(t.join("ont.env")).unwrap();
     let roles: Vec<&str> = env.lines().filter(|l| l.starts_with("ONT_ROLE=")).collect();
-    assert_eq!(roles, ["ONT_ROLE=verifier"]);
+    assert_eq!(roles, ["ONT_ROLE=implementer"]);
     // A name of another form is the door's own refusal, with no call of the engine.
     let (_, _, closing) = ask(
         &door,
@@ -2180,46 +2176,44 @@ fn r20_without_hosts_pc_the_door_is_asked_and_answers_here() {
     if on_pc() {
         return;
     }
-    for role in ["implementer", "verifier"] {
-        let f = Fake::new().with_policy();
-        f.policy_with_pc(false);
-        let (door, repo) = (f.door(), f.s("repo"));
-        let t = f.t.clone();
-        let r = f.request(role);
-        let running = f.start(r, true);
-        let show = "echo door=${AP_DOOR:-unset} in $PWD";
-        let out = check_client(&t, &door, &[&repo, "--", "sh", "-c", show]);
-        let placed = check_client(
-            &t,
-            &door,
-            &[&repo, "--", "./check", "test", "--shard", "one"],
-        );
-        let (f, result) = running.finish();
-        assert_eq!(result.unwrap().1, 0);
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
-        assert_eq!(text(&out.stderr), "check: on this host (no_pc_in_policy)\n");
-        assert_eq!(text(&out.stdout), format!("door=unset in {repo}\n"));
-        let lines = f.lines("door.jsonl");
-        for l in &lines {
-            eight(l);
-        }
-        let seen: Vec<(&Value, &Value)> =
-            lines.iter().map(|l| (&l["verb"], &l["reason"])).collect();
-        assert_eq!(placed.status.code(), Some(3), "{placed:?}");
-        assert_eq!(seen.len(), 4, "{role}");
-        // The rows are the door's; no `tailscale` ran on either side.
-        let rows = f.lines("checks.jsonl");
-        assert!(!rows.is_empty());
-        for row in &rows {
-            assert_eq!(
-                (&row["host"], &row["reason"], &row["reported_by"]),
-                (&json!("local"), &json!("no_pc_in_policy"), &json!("stage"))
-            );
-        }
-        assert!(!f.t.join("client-checks.jsonl").exists());
-        assert!(!f.t.join("client-tailscale").exists());
-        assert!(!f.t.join("pc/calls").exists());
+    let role = "implementer";
+    let f = Fake::new().with_policy();
+    f.policy_with_pc(false);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let t = f.t.clone();
+    let r = f.request(role);
+    let running = f.start(r, true);
+    let show = "echo door=${AP_DOOR:-unset} in $PWD";
+    let out = check_client(&t, &door, &[&repo, "--", "sh", "-c", show]);
+    let placed = check_client(
+        &t,
+        &door,
+        &[&repo, "--", "./check", "test", "--shard", "one"],
+    );
+    let (f, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(text(&out.stderr), "check: on this host (no_pc_in_policy)\n");
+    assert_eq!(text(&out.stdout), format!("door=unset in {repo}\n"));
+    let lines = f.lines("door.jsonl");
+    for l in &lines {
+        eight(l);
     }
+    let seen: Vec<(&Value, &Value)> = lines.iter().map(|l| (&l["verb"], &l["reason"])).collect();
+    assert_eq!(placed.status.code(), Some(3), "{placed:?}");
+    assert_eq!(seen.len(), 4, "{role}");
+    // The rows are the door's; no `tailscale` ran on either side.
+    let rows = f.lines("checks.jsonl");
+    assert!(!rows.is_empty());
+    for row in &rows {
+        assert_eq!(
+            (&row["host"], &row["reason"], &row["reported_by"]),
+            (&json!("local"), &json!("no_pc_in_policy"), &json!("stage"))
+        );
+    }
+    assert!(!f.t.join("client-checks.jsonl").exists());
+    assert!(!f.t.join("client-tailscale").exists());
+    assert!(!f.t.join("pc/calls").exists());
 }
 
 /// The keys of a row the door appends from a stage's report (`specs/ap/check.md` R15).
@@ -2836,12 +2830,11 @@ fn r4_r16_no_hook_script_and_no_bind_without_the_host_hook_or_for_another_role()
     // (port without a hooks directory, one whose directory holds no pre-commit, one whose
     // pre-commit is a directory, a role that is neither implementer nor fixer), and a fixer, which
     // gets the script as an implementer does.
-    let cases: [(&str, &str); 6] = [
+    let cases: [(&str, &str); 5] = [
         ("none", "implementer"),
         ("empty", "implementer"),
         ("directory", "implementer"),
         ("hook", "reviewer"),
-        ("hook", "verifier"),
         ("hook", "fixer"),
     ];
     for (hooks, role) in cases {
@@ -2978,17 +2971,16 @@ fn r9_hook_is_admitted_in_its_order_and_each_refusal_starts_nothing() {
     assert_eq!(hook_lines(&lines), reasons);
     assert!(!f.t.join("hook.count").exists(), "the hook ran");
     // A role the door does not admit, with the hook present.
-    for role in ["verifier", "reviewer"] {
-        let f = fresh();
-        let wt = f.s("wt");
-        let (f, closings) = hook_asks(f, role, &wt, &[hook_request(&wt, "index")]);
-        assert_eq!(closings, [refused("not_admitted", "role")], "{role}");
-        assert!(!f.t.join("hook.count").exists(), "{role}");
-        assert_eq!(
-            hook_lines(&f.lines("door.jsonl")),
-            [(Value::Null, json!("not_admitted"))]
-        );
-    }
+    let role = "reviewer";
+    let f = fresh();
+    let wt = f.s("wt");
+    let (f, closings) = hook_asks(f, role, &wt, &[hook_request(&wt, "index")]);
+    assert_eq!(closings, [refused("not_admitted", "role")], "{role}");
+    assert!(!f.t.join("hook.count").exists(), "{role}");
+    assert_eq!(
+        hook_lines(&f.lines("door.jsonl")),
+        [(Value::Null, json!("not_admitted"))]
+    );
     // No hooks directory, none holding a pre-commit.
     for hooks in ["none", "empty"] {
         let f = Fake::new();
@@ -3843,29 +3835,6 @@ fn r27_a_check_outside_every_vps_skip_row_or_not_whole_goes_to_the_pc() {
     for row in &rows {
         assert_eq!((&row["host"], &row["reason"]), (&json!("pc"), &Value::Null));
     }
-}
-
-// spec: specs/ap/check.md#R27
-#[test]
-fn r27_a_verifiers_check_is_placed_as_before() {
-    if on_pc() {
-        return;
-    }
-    let f = Fake::new().with_policy();
-    skip_rows_at_base(&f);
-    commit_changes(&f, &["crates/ap/src/door.rs"]);
-    let (door, repo) = (f.door(), f.s("repo"));
-    let r = f.request("verifier");
-    let running = f.start(r, true);
-    let (_, err, closing) = ask(&door, &check_request(&repo, PLACED));
-    assert_eq!(closing, Some(json!({"exit": 3})));
-    assert!(text(&err).starts_with("check: on pc ("), "{}", text(&err));
-    let (f, result) = running.finish();
-    assert_eq!(result.unwrap().1, 0);
-    assert_eq!(pings(&f.t), 1, "{}", f.text("pc/calls"));
-    let rows = f.lines("checks.jsonl");
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["host"], json!("pc"));
 }
 
 // spec: specs/ap/check.md#R27

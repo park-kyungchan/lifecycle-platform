@@ -365,15 +365,14 @@ fn parse(text: &str) -> Option<Found> {
     })
 }
 /// The admission of host `pc` (`specs/ap/run.md` R78, R79): a
-/// `reviewer` (`ont_role` `verifier` or none) or `writer` of runtime `claude`, `agy` or `codex`, whose
-/// request is `plain`: `limits` of `scratch` and at most `read_only` files of at most 1 MiB, and no
-/// `resume`, `mcp_config` or `expect.file`. An `implementer` or a `fixer` is `author_admitted`'s, which
-/// `ap run` alone reads.
+/// `reviewer` of runtime `claude`, `agy` or `codex`, whose request is `plain`: `limits` of `scratch`
+/// and at most `read_only` files of at most 1 MiB, and no `resume`. An `implementer` or a `fixer` is
+/// `author_admitted`'s, which `ap run` alone reads.
 pub(crate) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool {
     matches!(
         runtime,
         super::Runtime::Claude | super::Runtime::Agy | super::Runtime::Codex
-    ) && matches!(role, "reviewer" | "writer")
+    ) && role == "reviewer"
         && plain
 }
 /// The admission of an author on the PC by `ap run` (R84): an `implementer` or a `fixer` of the
@@ -387,10 +386,10 @@ pub(super) fn author(role: &str) -> bool {
 }
 /// The placement of a look (R58): once per call, after the claim of `out`. Before the ping the
 /// active holds are read once: one on host `pc` keeps the look here (`pc_held`), and so does a read
-/// that fails (`pc_hold_unread`), with nothing sent to the PC (R82). For a request with `unit`
-/// or `intent` whose probe was parsed, the probe's reading is recorded on the host object of the PC
+/// that fails (`pc_hold_unread`), with nothing sent to the PC (R82). For a request with an
+/// `intent` whose probe was parsed, the probe's reading is recorded on the host object of the PC
 /// before the decisions (R76), once and without a retry; whether the store took it changes no
-/// decision and is the second member (None when nothing was parsed or the request has no target).
+/// decision and is the second member (None when nothing was parsed or the request has no `intent`).
 /// The third is the count of stages the probe found and the bound R77 computed from it, once the
 /// probe was parsed, whatever was decided (R63).
 pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>, Option<(u64, u64)>) {
@@ -521,7 +520,7 @@ fn decide(
     let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
     let (bound, memory) = bound_of(&r, pc, &q.role, found.stages, found.stages_review);
     *counted = Some((found.stages, bound));
-    if q.target.is_some() {
+    if q.intent.is_some() {
         *reading = Some(check::record_host_readings(
             s,
             q.store.as_deref(),
@@ -702,7 +701,7 @@ pub(super) fn stage(
     drop(out);
     let input = File::open(&frame).map_err(|_| "stage")?;
     // The words of the PC's shell: each one quoted, since `tailscale ssh` joins them with spaces.
-    let outside = proxy::outside(q.runtime, &q.actor_role, Path::new(SOCKET), &nonce);
+    let outside = proxy::outside(q.runtime, &q.role, Path::new(SOCKET), &nonce);
     let mut words = vec![
         "bash".to_owned(),
         "-c".to_owned(),

@@ -509,7 +509,7 @@ mod tests {
             "api.github.com": ["1.1.1.1", "[fd7a:115c:a1e0::1]:99"],
             "index.crates.io": [],
         });
-        let mut p = Proxy::start("verifier", &RANGES.join(","), &seam);
+        let mut p = Proxy::start("implementer", &RANGES.join(","), &seam);
         let big = format!(
             "CONNECT api.anthropic.com:443 HTTP/1.1\r\nX: {}\r\n\r\n",
             "a".repeat(9_000)
@@ -628,7 +628,7 @@ mod tests {
             assert_eq!(r["status"], status, "{reason}");
             assert_eq!(r["reason"], reason);
             assert_eq!((&r["name"], &r["port"]), (&name, &port), "{reason}");
-            assert_eq!(r["role"], "verifier");
+            assert_eq!(r["role"], "implementer");
             assert!(at_format(r["at"].as_str().unwrap()));
         }
         // An incomplete request is a form fault too.
@@ -646,7 +646,7 @@ mod tests {
     // spec: specs/ap/pc-egress.md#R2
     #[test]
     fn a_request_not_complete_in_ten_seconds_is_refused() {
-        let mut p = Proxy::start("writer", "", &json!({}));
+        let mut p = Proxy::start("reviewer", "", &json!({}));
         let started = Instant::now();
         let mut c = p.connect();
         c.write_all(b"CONNECT api.anthro").unwrap();
@@ -855,7 +855,7 @@ mod tests {
     // spec: specs/ap/pc-egress.md#R4
     #[test]
     fn each_request_leaves_one_line_of_a_nul_byte_the_nonce_and_six_members() {
-        let mut p = Proxy::start("verifier", &RANGES.join(","), &json!({}));
+        let mut p = Proxy::start("implementer", &RANGES.join(","), &json!({}));
         for request in [
             "GET / HTTP/1.1\r\n\r\n",
             "CONNECT api.github.com:80 HTTP/1.1\r\n\r\n",
@@ -958,7 +958,7 @@ mod tests {
     // spec: specs/ap/pc-egress.md#R6
     #[test]
     fn the_words_of_outside_are_built_from_the_constants_of_this_hosts_proxy() {
-        for role in ["implementer", "fixer", "reviewer", "verifier", "writer"] {
+        for role in ["implementer", "fixer", "reviewer"] {
             let words = outside(Runtime::Claude, role, Path::new("/tmp/x/s"), "ab-12");
             let (listed, ranges) = (names(role).join(","), RANGES.join(","));
             let expected: Vec<&str> = vec!["outside", "/tmp/x/s", "ab-12", role, &listed, &ranges];
@@ -966,20 +966,20 @@ mod tests {
             assert_eq!(words[5].split(',').count(), 13);
         }
         assert_eq!(
-            outside(Runtime::Claude, "verifier", Path::new("/s"), "a")[4]
+            outside(Runtime::Claude, "implementer", Path::new("/s"), "a")[4]
                 .split(',')
                 .count(),
             5
         );
         assert_eq!(
-            outside(Runtime::Claude, "writer", Path::new("/s"), "a")[4],
+            outside(Runtime::Claude, "reviewer", Path::new("/s"), "a")[4],
             "api.anthropic.com"
         );
         // No range is written in the program, and no name but the one its self-check sends (R5).
         for range in RANGES {
             assert!(!PROGRAM.contains(range), "{range}");
         }
-        for name in names("verifier") {
+        for name in names("implementer") {
             let held = usize::from(*name == "api.anthropic.com");
             assert_eq!(PROGRAM.matches(name).count(), held, "{name}");
         }
@@ -988,7 +988,7 @@ mod tests {
     // spec: specs/ap/pc-egress.md#R6
     #[test]
     fn the_words_of_outside_for_agy_and_codex_hold_their_runtimes_model_hosts() {
-        for role in ["reviewer", "writer", "verifier"] {
+        for role in ["reviewer", "implementer"] {
             for runtime in [Runtime::Agy, Runtime::Codex] {
                 let words = outside(runtime, role, Path::new("/s"), "a");
                 assert_eq!(words[4], names_for(runtime, role).join(","), "{role}");
@@ -1131,7 +1131,7 @@ mod tests {
             "github.com": ["[fe80::1]:80"],
             "api.github.com": "not a list",
         });
-        let mut p = Proxy::start("verifier", "10.0.0.0/8,fe80::/10", &seam);
+        let mut p = Proxy::start("implementer", "10.0.0.0/8,fe80::/10", &seam);
         // The entry's port is the one connected to; a request for any but 443 is refused first.
         let server = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();

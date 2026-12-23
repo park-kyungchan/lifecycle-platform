@@ -43,10 +43,8 @@ use std::{
 mod service;
 pub use service::{DEFAULT_SERVICE_SOCKET, DOOR_HELP, SERVICE_SOCKET_ENV, call_service, door_cli};
 
-/// The roles whose `check` the door serves (R3).
-const CHECKERS: [&str; 3] = ["implementer", "fixer", "verifier"];
-/// The roles whose `hook` the door serves (R9).
-const COMMITTERS: [&str; 2] = ["implementer", "fixer"];
+/// The roles whose `check` (R3) and `hook` (R9) the door serves.
+const AUTHORS: [&str; 2] = ["implementer", "fixer"];
 /// The host's hook of R9, in the hooks directory the port names.
 const HOOK: &str = "pre-commit";
 /// The bounds of a `hook` request: its `git rev-parse`, the whole request from its arrival, and
@@ -1141,7 +1139,7 @@ fn check_of(
         command: command.clone(),
         why: reason.clone(),
     });
-    if !CHECKERS.contains(&shared.stage.role.as_str()) {
+    if !AUTHORS.contains(&shared.stage.role.as_str()) {
         return not_admitted("role");
     }
     // A whole-suite command of a stage is refused, with or without a reason (R17), whatever its
@@ -1250,7 +1248,7 @@ fn hook_of(shared: &Shared, o: &serde_json::Map<String, Value>) -> Result<What, 
     let Some(index) = o["index"].as_str().filter(|i| index_ok(i)) else {
         return invalid("index");
     };
-    if !COMMITTERS.contains(&shared.stage.role.as_str()) {
+    if !AUTHORS.contains(&shared.stage.role.as_str()) {
         return not_admitted("role");
     }
     let file = shared.hooks.as_ref().map(|h| h.join(HOOK));
@@ -1409,9 +1407,6 @@ fn call_check(
     };
     let r = req.clone();
     let served = move || r.ended().is_none();
-    // `specs/ap/check.md` R27 places a whole check here by the declared skips only for an author
-    // stage: a verifier's worktree is read-only in its view, and `./check` writes under it.
-    let by_skips = shared.stage.role != "verifier";
     let (ended, read) = check::for_door(
         &ctx,
         call,
@@ -1419,7 +1414,6 @@ fn call_check(
         (arrival, at),
         (&shared.stage.run, head),
         &served,
-        by_skips,
         shared.stage.store.as_deref(),
     );
     let closing = match ended {

@@ -1,5 +1,5 @@
-//! One stage of a unit: one headless Claude Code (or Antigravity CLI) session in a transient systemd
-//! scope under `agents.slice`, ended at its time bound, its exit or (a reviewer or a writer only)
+//! One stage: one headless Claude Code (or Antigravity CLI) session in a transient systemd
+//! scope under `agents.slice`, ended at its time bound, its exit or (a reviewer only)
 //! its first `result` event, after which the whole scope is stopped. One record `<out>.run.json` per run; no
 //! other ledger, no store write.
 use crate::host::{
@@ -13,7 +13,7 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::{FileExt, MetadataExt},
+    os::unix::fs::FileExt,
     path::{Component, Path, PathBuf},
     process::{Child, ExitCode},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -21,17 +21,15 @@ use std::{
 
 const SLICE: &str = "agents.slice";
 /// The default time bound of each role, in seconds.
-pub(crate) const ROLES: [(&str, u64); 4] = [
+pub(crate) const ROLES: [(&str, u64); 3] = [
     ("implementer", 5_400),
     ("fixer", 3_600),
     ("reviewer", 3_300),
-    ("writer", 5_400),
 ];
 /// A stage that ends at its first `result` and starts over on a next account without the
-/// continuation: a reviewer, and a page's writer, which is as a reviewer there (R15, R20, R21, R23,
-/// R53).
+/// continuation: a reviewer (R15, R20, R21, R23).
 fn first_result(role: &str) -> bool {
-    role == "reviewer" || role == "writer"
+    role == "reviewer"
 }
 /// The permission mode of every Claude stage: `ap run` sets it, a request has no say (R2). Not
 /// `bypassPermissions`, which the CLI refuses to run as root.
@@ -40,7 +38,7 @@ const CLAUDE_MODE: &str = "auto";
 pub(crate) const KEEP: [&str; 10] = [
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ",
 ];
-const MEMBERS: [&str; 30] = [
+const MEMBERS: [&str; 17] = [
     "role",
     "runtime",
     "account",
@@ -53,31 +51,16 @@ const MEMBERS: [&str; 30] = [
     "timeout_seconds",
     "expect",
     "resume",
-    "continue_dirty",
-    "integration",
-    "mcp_config",
     "env",
-    "bind",
-    "skills",
-    "memory",
-    "answer_schema",
-    "compact_window",
-    "compact_percent",
-    "unit",
     "intent",
     "store",
-    "git_author",
-    "ont_role",
     "limits",
     "host",
-    "not_on_pc",
 ];
-/// The largest file of `answer_schema`, in bytes.
-const SCHEMA_MAX: u64 = 65_536;
 /// The longest prompt that is one argument of a program, in bytes: Linux takes 131072 with the NUL.
 const ARGUMENT_MAX: usize = 131_071;
 /// The hint of the refusal `limits_required`: one line that shows both forms of `limits`.
-const LIMITS_HINT: &str = r#"add limits: on this server {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer), {"scratch": <new directory>} for a reviewer, a writer or host pc"#;
+const LIMITS_HINT: &str = r#"add limits: on this server {"scratch": <new directory>, "write": [<cwd>]} for an author (implementer, fixer), {"scratch": <new directory>} for a reviewer or host pc"#;
 /// The program that holds a stage with `limits` to its home and its scratch directory
 /// (`specs/ap/run-limits.md`).
 pub(crate) const BWRAP: &str = "/usr/bin/bwrap";
@@ -90,9 +73,6 @@ pub(crate) const MAX_TIMEOUT: u64 = 86_400;
 /// The Bash tool's default and maximum time limit, in milliseconds: a check of 40 minutes runs in
 /// the foreground of one call.
 const BASH_MS: &str = "2700000";
-/// The same bound for a verifier stage (R87): a look's own question is a test, a
-/// read or a queue wait that `ap check` ends typed (`AP_CHECK_MAX_SECONDS`), never a 45-minute hang.
-const BASH_VERIFIER_MS: &str = "600000";
 /// Only the account's settings load: a worktree's `.claude/settings*.json`, which an earlier
 /// stage may have written, cannot steer this one (shown live: its `env` reached the shell).
 const SOURCES: &str = "user";
@@ -107,9 +87,6 @@ const MOVED_WORK: &str = " This directory holds its work, committed or not. Read
 /// What the session of a Claude stage reads when it is asked again (R20): its answer's first line
 /// did not meet `expect.first_line`. One sentence, one newline; no prompt file follows.
 const ASK: &str = "Your last answer did not begin with the line your task asks it to begin with: give the whole answer again with that line as its first line and nothing before it, and post, push, send or change nothing a second time.\n";
-/// What the session reads when its answer's first line met `expect.first_line` and its second line
-/// missed `expect.second_line` (R20). One sentence, one newline.
-const ASK_SECOND: &str = "Your last answer did not have as its second line the line your task asks for: give the whole answer again with the same first line, that line as its second line and nothing before them, and post, push, send or change nothing a second time.\n";
 /// What an `agy` session reads when automatically resumed once after a mid-turn `NOT_FOUND` (404)
 /// or an expired oauth2 token (`specs/ap/run.md` R70, R73).
 const AGY_NOT_FOUND_PROMPT: &str =
@@ -154,26 +131,18 @@ impl Runtime {
     /// The members of the request this runtime does not build (each refuses by its name).
     fn unbuilt(self) -> &'static [&'static str] {
         match self {
-            Self::Claude => &[],
-            Self::Agy => &["skills", "memory", "integration", "answer_schema"],
-            Self::Codex => &["skills", "memory", "integration", "answer_schema", "resume"],
+            Self::Claude | Self::Agy => &[],
+            Self::Codex => &["resume"],
         }
     }
     /// The roles this runtime builds: Claude, `agy`, and `codex` run every stage role
-    /// (`reviewer`, `implementer`, `fixer`, `writer`; verifier via `reviewer` + `ont_role`),
-    /// with `codex` confined under `bwrap` (R47, R53, R65).
+    /// (`reviewer`, `implementer`, `fixer`), with `codex` confined under `bwrap` (R47, R65).
     fn role_ok(self, _role: &str) -> bool {
         match self {
             Self::Claude | Self::Agy | Self::Codex => true,
         }
     }
-    fn typed_answer(self) -> bool {
-        match self {
-            Self::Claude => true,
-            Self::Agy | Self::Codex => false,
-        }
-    }
-    /// No approval and no sandbox of the CLI's own, one account and no MCP file.
+    /// No approval and no sandbox of the CLI's own, and one account.
     fn bare(self) -> bool {
         match self {
             Self::Claude => false,
@@ -243,30 +212,17 @@ struct Request {
     prompt_sha256: String,
     out: String,
     timeout: u64,
-    expect_file: Option<String>,
     expect_line: Option<String>,
-    /// `expect.second_line`: given only with `expect_line` (R2).
-    expect_second: Option<String>,
-    /// The call must read: its role is an implementer, fixer, writer or verifier, or `expect.tool_call`
-    /// is true. An answer with no tool run in any launch of the call is then not `ok` (R17).
+    /// The call must read: its role is an implementer or a fixer. An answer with no tool run in any
+    /// launch of the call is then not `ok` (R17).
     must_read: bool,
-    /// The file of `answer_schema`: its path, text and digest as read.
-    schema: Option<(String, String, String)>,
-    mcp: Vec<String>,
     /// The session, account and record path of the earlier run this one continues.
     resume: Option<(String, String, String)>,
     /// The line a launch after a cut one of this resumed call reads first; None when the resumed
     /// record's paths do not allow it (then a cut ends the call).
     moved: Option<String>,
-    /// The expected file as it was before the session's first launch.
-    expect_before: Value,
     /// The environment of the CLI (and of `git`), without `CLAUDE_CONFIG_DIR`.
     base_env: Vec<(String, String)>,
-    /// The systemd unit whose end stops this stage's unit.
-    bind: Option<String>,
-    /// The account's skills and slash commands, and its auto-memory, load only when asked.
-    skills: bool,
-    memory: bool,
     runtime: Runtime,
     /// An `agy` stage on a resume: the conversation's tokens before this run.
     spent: Option<[u64; 4]>,
@@ -274,14 +230,6 @@ struct Request {
     /// call resumes (`specs/ap/run.md` R86).
     token_ceiling: Option<u64>,
     token_before: u64,
-    /// The compaction window the stated `CLAUDE_CODE_AUTO_COMPACT_WINDOW` gets (a Claude stage).
-    compact_window: Option<u64>,
-    /// True when an `agy` request supplied `compact_window` (accepted as warn/no-op).
-    compact_window_ignored: bool,
-    /// The auto-compact percent the stated `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` gets (a Claude stage).
-    compact_percent: Option<u64>,
-    /// True when an `agy` request supplied `compact_percent` (accepted as warn/no-op).
-    compact_percent_ignored: bool,
     /// An `agy` stage: the prompt's text, the one argument that carries it.
     argument: String,
     /// An `agy` stage on a resume: the home of the record, where the conversation lives.
@@ -292,20 +240,16 @@ struct Request {
     /// names, if any (`specs/ap/run.md` R54); empty and None without a policy or the members.
     key_accounts: Vec<(String, String)>,
     batch_key_file: Option<String>,
-    /// `unit` or `intent` and its key (`specs/ap/run-object.md`); the store its calls name.
-    target: Option<(&'static str, String)>,
+    /// The key of the `intent` the stage works for (`specs/ap/run-object.md`); the store its calls
+    /// name.
+    intent: Option<String>,
     store: Option<String>,
-    /// The stage's role as the actor's claim: `verifier` for a reviewer that says so.
-    actor_role: String,
     /// The scratch directory of `limits`, as written, and the home its hidden paths are under
     /// (`specs/ap/run-limits.md`).
     limits: Limits,
     /// `host` `pc` (R57, R78): the stage may run on the PC; the policy's `hosts.pc` as read for it (None
     /// without a file or without `hosts`).
     host: bool,
-    /// `not_on_pc`: the command of the stage's questions that the PC does not serve; the look runs
-    /// here and its record says so (R87).
-    not_on_pc: Option<String>,
     pc: Option<crate::check::Pc>,
     /// What the look's environment on the PC holds of this request: its `env`, `ONT_ROLE` and
     /// `ONT_AGENT` (R59).
@@ -933,13 +877,6 @@ fn path(r: &Value, key: &str) -> Result<String, Failure> {
     require!(Path::new(p).is_absolute() && !p.contains('\0') => "invalid_input", key);
     Ok(p.to_owned())
 }
-fn flag(r: &Value, key: &str) -> Result<bool, Failure> {
-    match r.get(key) {
-        None => Ok(false),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(error("invalid_input", key)),
-    }
-}
 fn word(r: &Value, key: &str, max: usize) -> Result<String, Failure> {
     let value = text(r, key)?;
     require!(word_ok(value, max) => "invalid_input", key);
@@ -1003,9 +940,9 @@ fn environment(r: &Value, runtime: Runtime) -> Result<Vec<(String, String)>, Fai
         })
         .collect()
 }
-/// `unit` or `intent` with its key, at most one of the two (`specs/ap/run-object.md` R1).
-fn target(r: &Value) -> Result<Option<(&'static str, String)>, Failure> {
-    let key = |name: &'static str| match r.get(name) {
+/// The key of `intent` (`specs/ap/run-object.md` R1).
+fn intent(r: &Value) -> Result<Option<String>, Failure> {
+    match r.get("intent") {
         None => Ok(None),
         Some(v) => v
             .as_str()
@@ -1014,12 +951,8 @@ fn target(r: &Value) -> Result<Option<(&'static str, String)>, Failure> {
                     && k.bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
             })
-            .map(|k| Some((name, k.to_owned())))
-            .ok_or_else(|| error("invalid_input", name)),
-    };
-    match (key("unit")?, key("intent")?) {
-        (Some(_), Some(_)) => Err(error("invalid_input", "intent")),
-        (a, b) => Ok(a.or(b)),
+            .map(|k| Some(k.to_owned()))
+            .ok_or_else(|| error("invalid_input", "intent")),
     }
 }
 /// A path of the lists of `limits`: absolute, not `/` and without a `..` component (R1).
@@ -1038,9 +971,8 @@ fn listed_paths(o: &serde_json::Map<String, Value>, key: &str, max: usize) -> Op
     let list = v.as_array().filter(|a| (1..=max).contains(&a.len()))?;
     list.iter().map(listed).collect()
 }
-/// The `limits` of a request: a reviewer, an implementer, a fixer or a writer (with `scratch` alone,
-/// `specs/ap/run.md` R53) on the Claude CLI, a reviewer, an implementer or a fixer on `agy`, and
-/// on no other CLI; a `scratch`, an absolute path without `..`, apart from the accounts, the cwd, the out, the prompt
+/// The `limits` of a request: a reviewer, an implementer or a fixer on the Claude, the `agy` or the
+/// Codex CLI; a `scratch`, an absolute path without `..`, apart from the accounts, the cwd, the out, the prompt
 /// and the paths it writes by its components as written; the optional `write`, `over`, `read_only`
 /// and `show` (`specs/ap/run-limits.md` R1).
 fn scratch(
@@ -1119,11 +1051,9 @@ fn scratch(
         .chain(writes.iter().copied())
         .chain(read_only.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]))
         .any(|p| accounts.iter().any(|a| Path::new(p).starts_with(a)));
-    let roles = ["reviewer", "implementer", "fixer", "writer"];
-    // A writer's `limits` names no path but its scratch directory (`specs/ap/run.md` R53).
-    let only_scratch = role != "writer" || o.len() == 1;
+    let roles = ["reviewer", "implementer", "fixer"];
     let runs = matches!(runtime, Runtime::Claude | Runtime::Agy | Runtime::Codex);
-    let stage = roles.contains(&role) && runs && only_scratch;
+    let stage = roles.contains(&role) && runs;
     require!(stage && !up && !inside && !holds && !held && !in_account => "invalid_input", "limits");
     // The hidden list's `~`: without a passwd entry for this user there is no list to hide (R10).
     let home = s.home().map(|h| h.to_string_lossy().into_owned());
@@ -1162,7 +1092,7 @@ const HOOK_SCRIPT: &str = "#!/bin/sh\nexec ap hook pre-commit\n";
 /// knows it, is an implementer or a fixer and `<hooks>/pre-commit` is a regular file (a link
 /// followed). Read once in the call.
 fn host_hooks(s: &impl System, q: &Request) -> Option<PathBuf> {
-    if !matches!(q.actor_role.as_str(), "implementer" | "fixer") {
+    if !matches!(q.role.as_str(), "implementer" | "fixer") {
         return None;
     }
     let hooks = s.git_hooks()?;
@@ -1208,13 +1138,8 @@ fn remove_scratch(scratch: &str) {
         let _ = std::fs::remove_dir_all(scratch);
     }
 }
-/// What every stage's environment gets: its role and agent as the actor's claim (R3, R4) and, with
-/// `git_author`, the author and the committer of its commits, the same two values (R5).
-fn identity(
-    runtime: Runtime,
-    (role, model): (&str, &str),
-    git_author: bool,
-) -> Vec<(String, String)> {
+/// What every stage's environment gets: its role and agent as the actor's claim (R3, R4).
+fn identity(runtime: Runtime, (role, model): (&str, &str)) -> Vec<(String, String)> {
     let clean = |text: String, kept: &str| -> String {
         let keep = |c: &char| c.is_ascii_alphanumeric() || kept.contains(*c);
         text.chars()
@@ -1225,20 +1150,10 @@ fn identity(
         .chars()
         .take(64)
         .collect();
-    let mut env = vec![
+    vec![
         ("ONT_ROLE".into(), role.into()),
         ("ONT_AGENT".into(), agent),
-    ];
-    if git_author {
-        let name = format!("{role} {model}");
-        let email = format!("{}@agents.invalid", clean(format!("{role}.{model}"), ".-"));
-        // The committer is the author: a commit carries no host name (`user@host`) of Git's default.
-        for who in ["AUTHOR", "COMMITTER"] {
-            env.push((format!("GIT_{who}_NAME"), name.clone()));
-            env.push((format!("GIT_{who}_EMAIL"), email.clone()));
-        }
-    }
-    env
+    ]
 }
 /// The host's policy as read (`specs/ap/policy.md`).
 pub(crate) struct Policy {
@@ -1503,29 +1418,11 @@ fn git(
     a.extend(args(command));
     s.call("env", &a, &Value::Null, 10_000)
 }
-/// The expected file as it is now: its digest and modification time, or nulls when absent.
-fn snapshot(path: &str) -> Value {
-    match std::fs::metadata(path) {
-        Ok(m) if m.is_file() => json!({
-            "path": path,
-            "sha256": std::fs::read(path).ok().map(|b| digest(&b)),
-            "modified": m.mtime().saturating_mul(1_000_000_000).saturating_add(m.mtime_nsec()),
-        }),
-        _ => json!({"path": path, "sha256": null, "modified": null}),
-    }
-}
-/// Met only by a nonempty file this session wrote: one that lay there unchanged since before the
-/// session's first launch does not meet it.
-fn written(path: &str, before: &Value) -> bool {
-    let now = snapshot(path);
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
-        && (now["sha256"] != before["sha256"] || now["modified"] != before["modified"])
-}
 fn request(s: &mut impl System, r: &Value) -> Result<Request, Failure> {
     request_at(s, r, true)
 }
-/// `at_cwd`: the stage's `cwd` is checked as it exists now. Both Claude and `agy` stages are
-/// admitted for every role (`reviewer`, `implementer`, `fixer`, `writer`; verifier via `ont_role`).
+/// `at_cwd`: the stage's `cwd` is checked as it exists now. Every runtime is admitted for every
+/// role (`reviewer`, `implementer`, `fixer`).
 fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, Failure> {
     let object = r
         .as_object()
@@ -1552,9 +1449,6 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         .find(|(name, _)| *name == role)
         .map(|(_, t)| *t)
         .ok_or_else(|| error("invalid_input", "role"))?;
-    let integration = flag(r, "integration")?;
-    require!(!integration || role == "reviewer" => "invalid_input", "integration");
-    let continue_dirty = flag(r, "continue_dirty")?;
     let resume = match r.get("resume") {
         None => None,
         Some(v) => {
@@ -1569,17 +1463,6 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         Some(v) if v == "pc" => true,
         Some(_) => return Err(error("invalid_input", "host")),
     };
-    // `not_on_pc` names a command the PC does not serve: the look of a `reviewer` that asks for no host.
-    let not_on_pc = match r.get("not_on_pc") {
-        None => None,
-        Some(v) => {
-            let command = v
-                .as_str()
-                .filter(|c| (1..=200).contains(&c.len()) && c.chars().all(|ch| !ch.is_control()));
-            require!(command.is_some() && !host && role == "reviewer" => "invalid_input", "not_on_pc");
-            command.map(str::to_owned)
-        }
-    };
     let (model, effort) = (word(r, "model", 40)?, word(r, "effort", 16)?);
     for (key, value) in [("model", &model), ("effort", &effort)] {
         require!(runtime.argument_ok(value) => "invalid_input", key);
@@ -1592,35 +1475,6 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             .filter(|t| (1..=MAX_TIMEOUT).contains(t))
             .ok_or_else(|| error("invalid_input", "timeout_seconds"))?,
     };
-    // An integer of the CLI's range; a fraction or an exponent is no integer here (as for timeout).
-    // On `agy`, `compact_window` is accepted as warn/no-op rather than refused (R47).
-    let (compact_window, compact_window_ignored) = match r.get("compact_window") {
-        None => (None, false),
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .filter(|n| (100_000..=1_000_000).contains(n))
-                .ok_or_else(|| error("invalid_input", "compact_window"))?;
-            match runtime {
-                Runtime::Claude => (Some(n), false),
-                Runtime::Agy | Runtime::Codex => (None, true),
-            }
-        }
-    };
-    // The auto-compact percent, read as `compact_window` is read; a warn/no-op on `agy`/`codex` (R47, R65).
-    let (compact_percent, compact_percent_ignored) = match r.get("compact_percent") {
-        None => (None, false),
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .filter(|n| (1..=100).contains(n))
-                .ok_or_else(|| error("invalid_input", "compact_percent"))?;
-            match runtime {
-                Runtime::Claude => (Some(n), false),
-                Runtime::Agy | Runtime::Codex => (None, true),
-            }
-        }
-    };
     let (account, cwd, prompt, out) = (
         path(r, "account")?,
         path(r, "cwd")?,
@@ -1630,53 +1484,34 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     let mut accounts = vec![account];
     accounts.extend(paths(r, "next_accounts", 4)?);
     require!(!runtime.bare() || accounts.len() == 1 => "invalid_input", "next_accounts");
-    let mcp = paths(r, "mcp_config", 8)?;
-    require!(!runtime.bare() || mcp.is_empty() => "invalid_input", "mcp_config");
     let env = environment(r, runtime)?;
-    let target = target(r)?;
+    let intent = intent(r)?;
     let store = match r.get("store") {
         None => None,
         Some(_) => {
-            require!(target.is_some() => "invalid_input", "store");
+            require!(intent.is_some() => "invalid_input", "store");
             Some(path(r, "store")?)
         }
     };
-    let git_author = flag(r, "git_author")?;
-    let actor_role = match r.get("ont_role") {
-        None => role,
-        Some(v) => {
-            require!(v == "verifier" && role == "reviewer" => "invalid_input", "ont_role");
-            "verifier"
-        }
-    };
-    let (mut expect_file, mut expect_line, mut expect_second) = (None, None, None);
-    let mut tool_call = false;
+    // `expect` holds `first_line` alone; the three members it had are refused by their names.
+    let mut expect_line = None;
     if let Some(e) = r.get("expect") {
-        let members = ["file", "first_line", "second_line", "tool_call"];
         let o = e
             .as_object()
-            .filter(|o| !o.is_empty() && o.keys().all(|k| members.contains(&k.as_str())))
+            .filter(|o| !o.is_empty())
             .ok_or_else(|| error("invalid_input", "expect"))?;
-        if let Some(v) = o.get("tool_call") {
-            tool_call = v
-                .as_bool()
-                .ok_or_else(|| error("invalid_input", "expect"))?;
+        if let Some(k) = ["file", "second_line", "tool_call"]
+            .into_iter()
+            .find(|k| o.contains_key(*k))
+        {
+            return Err(error("invalid_input", &format!("expect.{k}")));
         }
-        if o.contains_key("file") {
-            expect_file = Some(path(e, "file").map_err(|_| error("invalid_input", "expect"))?);
+        if o.keys().any(|k| k != "first_line") {
+            return Err(error("invalid_input", "expect"));
         }
-        if o.contains_key("first_line") {
-            let line = text(e, "first_line").map_err(|_| error("invalid_input", "expect"))?;
-            require!(line.len() <= 200 && !line.contains('\n') => "invalid_input", "expect");
-            expect_line = Some(line.to_owned());
-        }
-        if o.contains_key("second_line") {
-            let field = "expect.second_line";
-            require!(expect_line.is_some() => "invalid_input", field);
-            let line = text(e, "second_line").map_err(|_| error("invalid_input", field))?;
-            require!(line.len() <= 200 && !line.contains('\n') => "invalid_input", field);
-            expect_second = Some(line.to_owned());
-        }
+        let line = text(e, "first_line").map_err(|_| error("invalid_input", "expect"))?;
+        require!(line.len() <= 200 && !line.contains('\n') => "invalid_input", "expect");
+        expect_line = Some(line.to_owned());
     }
     let limits = match r.get("limits") {
         None => None,
@@ -1712,9 +1547,9 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             ));
         }
     }
-    // A stage on the PC (R57, R78, R79, R84): a reviewer's or writer's, or an author's whose work
-    // comes back as one patch, with `limits` of `scratch` and `read_only` files of at most 1 MiB,
-    // and without `resume`, `mcp_config` and `expect.file`.
+    // A stage on the PC (R57, R78, R79, R84): a reviewer's, or an author's whose work comes back as
+    // one patch, with `limits` of `scratch` and `read_only` files of at most 1 MiB, and without
+    // `resume`.
     if host {
         let regular =
             |p: &String| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() <= 1 << 20);
@@ -1722,31 +1557,11 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             let paths = limits.read_only.iter().all(|(a, b)| a == b && regular(a));
             limits.write.is_empty() && limits.over.is_empty() && !limits.show && paths
         };
-        let plain = fits && resume.is_none() && mcp.is_empty() && expect_file.is_none();
+        let plain = fits && resume.is_none();
         let admitted =
             pc::admitted(runtime, role, plain) || pc::author_admitted(runtime, role, plain);
         require!(admitted => "invalid_input", "host");
     }
-    // A typed answer is the Claude CLI's: its answer is the object, not a text with a first line.
-    let schema = match r.get("answer_schema") {
-        None => None,
-        Some(_) => {
-            require!(runtime.typed_answer() && expect_line.is_none() => "invalid_input", "answer_schema");
-            let file = path(r, "answer_schema")?;
-            let regular =
-                std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() <= SCHEMA_MAX);
-            let bytes = s
-                .read(&file)
-                .ok()
-                .filter(|b| regular && b.len() as u64 <= SCHEMA_MAX);
-            let text = bytes.and_then(|b| String::from_utf8(b).ok());
-            let object = text.as_deref().map(serde_json::from_str::<Value>);
-            require!(object.is_some_and(|v| v.is_ok_and(|v| v.is_object())) => "invalid_input", "answer_schema");
-            let text = text.unwrap_or_default();
-            let sha = digest(text.as_bytes());
-            Some((file, text, sha))
-        }
-    };
     for (i, a) in accounts.iter().enumerate() {
         admit(s, a, if i == 0 { "account" } else { "next_accounts" })?;
     }
@@ -1785,6 +1600,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         &record_path(&out),
         &format!("{out}.stream.jsonl"),
         &format!("{out}.err"),
+        &format!("{out}.patch"),
     ];
     require!(names.iter().all(|n| std::fs::symlink_metadata(n).is_err()) => "out_exists", "out");
     {
@@ -1840,16 +1656,15 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             )
             .map_err(|_| error("worktree_unreadable", "cwd"))?;
             require!(status.success => "worktree_unreadable", "cwd");
-            require!(status.stdout.is_empty() || continue_dirty => "worktree_dirty", "cwd");
+            require!(status.stdout.is_empty() => "worktree_dirty", "cwd");
         } else {
             let not_a_repository = !inside.success
                 && String::from_utf8_lossy(&inside.bytes).contains("not a git repository");
             require!(not_a_repository => "worktree_unreadable", "cwd");
         }
     }
-    // An author with `host` (R84): its `cwd` is a Git worktree with nothing to commit, whatever
-    // `continue_dirty` says, so that its patch applies to the commit it was sent and a way back
-    // finds `cwd` as it was.
+    // An author with `host` (R84): its `cwd` is a Git worktree with nothing to commit, so that its
+    // patch applies to the commit it was sent and a way back finds `cwd` as it was.
     if at_cwd && host && pc::author(role) {
         let clean = base_env(s, &[]);
         let inside = git(s, &clean, &cwd, &["rev-parse", "--is-inside-work-tree"])
@@ -1870,19 +1685,6 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         require!(status.success => "worktree_unreadable", "cwd");
         require!(status.stdout.is_empty() => "worktree_dirty", "cwd");
     }
-    // The reference for `expect.file` is the file before THIS run's launch; only a run that
-    // continues the same unfinished stage (same role, earlier state not `ok`) takes the earlier one.
-    let expect_before = match (&expect_file, &earlier) {
-        (None, _) => Value::Null,
-        (Some(f), Some((rec, _)))
-            if rec["role"] == role
-                && rec["state"] != "ok"
-                && rec["expect_file_before"]["path"] == f.as_str() =>
-        {
-            rec["expect_file_before"].clone()
-        }
-        (Some(f), _) => snapshot(f),
-    };
     // A move names the resumed record's two paths: only strings that cannot steer the prompt, and
     // that do not name the out file (as `out_named_in_prompt` for the prompt itself).
     let moved = earlier.as_ref().and_then(|(rec, _)| {
@@ -1898,31 +1700,8 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         Some(format!("{head}{p}{middle}{a}{tail}{work}\n\n"))
     });
     let mut base_env = base_env(s, &env);
-    base_env.extend(identity(runtime, (actor_role, &model), git_author));
+    base_env.extend(identity(runtime, (role, &model)));
     require!(s.units() => "systemd_absent", "host");
-    let bind = match r.get("bind") {
-        None => None,
-        Some(v) => {
-            let unit = v.as_str().filter(|u| {
-                u.len() <= 200
-                    && u.contains('.')
-                    && !u.starts_with('-')
-                    && u.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b":_.@-".contains(&c))
-            });
-            let unit = unit.ok_or_else(|| error("invalid_input", "bind"))?;
-            // A unit that is not active now would stop the stage at its launch.
-            let state = s.call(
-                "systemctl",
-                &args(&["is-active", unit]),
-                &Value::Null,
-                10_000,
-            );
-            require!(state.is_ok_and(|r| r.stdout == b"active\n") => "bind_inactive", "bind");
-            Some(unit.to_owned())
-        }
-    };
-    let (skills, memory) = (flag(r, "skills")?, flag(r, "memory")?);
     // The host's policy is the last check of admission: after every refusal `ap run` had before it,
     // the checks of the host's state included, and before any effect. A resumed call's record
     // account is one of `accounts` (`resume_account_differs`).
@@ -1932,7 +1711,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     }
     let pc = policy.as_ref().and_then(|p| p.pc.clone());
     let token_ceiling = policy.as_ref().and_then(|p| {
-        let found = p.stage_tokens.iter().find(|(r, _)| r == actor_role);
+        let found = p.stage_tokens.iter().find(|(r, _)| r == role);
         found.map(|(_, n)| *n)
     });
     let token_before = earlier
@@ -1942,7 +1721,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     let pc_env: Vec<(String, String)> = if host {
         let mut all = env.clone();
         all.extend(
-            identity(runtime, (actor_role, &model), false)
+            identity(runtime, (role, &model))
                 .into_iter()
                 .filter(|(k, _)| k == "ONT_ROLE" || k == "ONT_AGENT"),
         );
@@ -1960,13 +1739,8 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         prompt_sha256: digest(&bytes),
         out,
         timeout,
-        expect_file,
         expect_line,
-        expect_second,
-        must_read: tool_call
-            || matches!(actor_role, "implementer" | "fixer" | "writer" | "verifier"),
-        schema,
-        mcp,
+        must_read: matches!(role, "implementer" | "fixer"),
         spent: match (runtime, &earlier) {
             (Runtime::Agy, Some((_, (_, _, file)))) => spent(file),
             (Runtime::Agy, None) | (Runtime::Claude | Runtime::Codex, _) => Some([0; 4]),
@@ -1975,16 +1749,8 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         token_before,
         resume: earlier.map(|(_, r)| r),
         moved,
-        expect_before,
         base_env,
-        bind,
-        skills,
-        memory,
         runtime,
-        compact_window,
-        compact_window_ignored,
-        compact_percent,
-        compact_percent_ignored,
         argument: argument
             .filter(|_| runtime.prompt_argument())
             .unwrap_or_default(),
@@ -1995,13 +1761,11 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             .unwrap_or_default(),
         batch_key_file: policy.as_ref().and_then(|p| p.batch_key_file.clone()),
         policy: policy.map(|p| (p.path, p.sha256)),
-        target,
+        intent,
         store,
-        actor_role: actor_role.to_owned(),
         limits,
         pc,
         host,
-        not_on_pc,
         pc_env,
     })
 }
@@ -2827,6 +2591,34 @@ fn keep_pc_evidence(out: &str, (output, errs): &(File, File), record: &mut Value
         entry["evidence"] = evidence;
     }
 }
+/// The patch of an author's launch that was not applied, written to `<out>.patch` (owner-only,
+/// created anew) and named in the record with `applied` false (`specs/ap/run.md` R84). A name
+/// already there is left, and said.
+fn keep_patch(out: &str, bytes: &[u8]) -> Option<Value> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = format!("{out}.patch");
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(OWNER_ONLY)
+        .open(&path);
+    let result = made.and_then(|mut f| f.write_all(bytes));
+    match result {
+        Ok(()) => Some(json!({
+            "path": path, "sha256": crate::host::digest(bytes), "bytes": bytes.len(), "applied": false
+        })),
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                eprintln!("ap run: {path} exists and is left; the patch is not kept");
+            } else {
+                let _ = std::fs::remove_file(&path);
+                eprintln!("ap run: the patch could not be written to {path}: {e}");
+            }
+            None
+        }
+    }
+}
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|_| error("io_error", "record"))?;
     bytes.push(b'\n');
@@ -3216,44 +3008,22 @@ fn judge(
     if let Some(id) = e["session_id"].as_str().filter(|id| !id.is_empty()) {
         record["session"] = json!(id);
     }
-    // A typed answer is the object, as JSON text; a result without one is saved as its text.
-    let typed = q.schema.is_some();
-    let object = e["structured_output"].as_object().filter(|_| typed);
-    let body = match object {
-        Some(o) => [
-            serde_json::to_vec_pretty(o).unwrap_or_default(),
-            b"\n".to_vec(),
-        ]
-        .concat(),
-        None => e["result"].as_str().unwrap_or("").as_bytes().to_vec(),
-    };
-    let missed = typed && object.is_none();
+    // A result is saved as its text.
+    let body = e["result"].as_str().unwrap_or("").as_bytes().to_vec();
     if cut(seen, e) {
         "cut"
     } else if e["is_error"] == true {
         "failed"
-    } else if body.is_empty() && !missed {
+    } else if body.is_empty() {
         record["unmet"] = json!("answer");
         "no_result"
-    } else if !body.is_empty() && write(&q.out, &body).is_err() {
+    } else if write(&q.out, &body).is_err() {
         *write_failed = true;
         record["unmet"] = json!("write");
         "failed"
     } else {
-        if !body.is_empty() {
-            record["answer"] = json!({"path": q.out, "sha256": digest(&body)});
-        }
-        if missed {
-            record["unmet"] = json!("schema");
-            "no_result"
-        } else if q
-            .expect_file
-            .as_deref()
-            .is_some_and(|f| !written(f, &q.expect_before))
-        {
-            record["unmet"] = json!("file");
-            "no_result"
-        } else if q.expect_line.as_deref().is_some_and(|p| {
+        record["answer"] = json!({"path": q.out, "sha256": digest(&body)});
+        if q.expect_line.as_deref().is_some_and(|p| {
             !glob(
                 p,
                 e["result"]
@@ -3265,9 +3035,6 @@ fn judge(
             )
         }) {
             record["unmet"] = json!("first_line");
-            "no_result"
-        } else if !second_met(q, e["result"].as_str().unwrap_or("")) {
-            record["unmet"] = json!("second_line");
             "no_result"
         } else if q.must_read && !worked {
             record["unmet"] = json!("no_tool_call");
@@ -3310,35 +3077,23 @@ fn cut(seen: &Seen, e: &Value) -> bool {
         || (e["is_error"] == true
             && (seen.rejected || e["api_error_status"] == 429 || limit_text(answer)))
 }
-/// The result the stage is judged by: the last one whose answer meets `expect` (a later result
-/// does not unmake it), else the last one.
+/// The result the stage is judged by: the last one whose answer meets `expect.first_line` (a later
+/// result does not unmake it), else the last one.
 fn chosen<'a>(q: &Request, seen: &'a Seen) -> Option<&'a Value> {
     let meets = |e: &&Value| {
         let answer = e["result"].as_str().unwrap_or("");
-        let typed = q.schema.is_some();
         e["is_error"] != true
             && !cut(seen, e)
-            && if typed {
-                e["structured_output"].is_object()
-            } else {
-                !answer.is_empty()
-                    && q.expect_line
-                        .as_deref()
-                        .is_none_or(|p| glob(p, answer.lines().next().unwrap_or("")))
-                    && second_met(q, answer)
-            }
+            && !answer.is_empty()
+            && q.expect_line
+                .as_deref()
+                .is_none_or(|p| glob(p, answer.lines().next().unwrap_or("")))
     };
     seen.results
         .iter()
         .rev()
         .find(meets)
         .or(seen.results.last())
-}
-/// The answer's second line meets `expect.second_line`, or none is given (R16, R17).
-fn second_met(q: &Request, answer: &str) -> bool {
-    q.expect_second
-        .as_deref()
-        .is_none_or(|p| glob(p, answer.lines().nth(1).unwrap_or("")))
 }
 fn limit_text(text: &str) -> bool {
     let t = text.to_lowercase();
@@ -3347,27 +3102,14 @@ fn limit_text(text: &str) -> bool {
             || (t.contains("hit your") && t.contains("limit"))
             || t.contains("resets "))
 }
-/// The Claude Code CLI after `systemd-run … --`. No hook of any source; no auto-memory unless
-/// asked; the Bash tool runs a 40-minute check in the foreground and never moves a command to the
-/// background.
+/// The Claude Code CLI after `systemd-run … --`. No hook of any source, no auto-memory, no slash
+/// command and no MCP server; the Bash tool runs a 40-minute check in the foreground and never
+/// moves a command to the background.
 fn claude_args(q: &Request, argv: &mut Vec<String>, resume: Option<&str>, session: &str) {
-    let bash = if q.actor_role == "verifier" {
-        BASH_VERIFIER_MS
-    } else {
-        BASH_MS
-    };
     let mut settings = json!({"disableAllHooks": true, "env": {
-        "BASH_DEFAULT_TIMEOUT_MS": bash, "BASH_MAX_TIMEOUT_MS": bash,
+        "BASH_DEFAULT_TIMEOUT_MS": BASH_MS, "BASH_MAX_TIMEOUT_MS": BASH_MS,
         "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}});
-    if !q.memory {
-        settings["autoMemoryEnabled"] = json!(false);
-    }
-    if let Some(window) = q.compact_window {
-        settings["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = json!(window.to_string());
-    }
-    if let Some(p) = q.compact_percent {
-        settings["env"]["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"] = json!(p.to_string());
-    }
+    settings["autoMemoryEnabled"] = json!(false);
     argv.extend(args(&[
         "--",
         "claude",
@@ -3390,16 +3132,8 @@ fn claude_args(q: &Request, argv: &mut Vec<String>, resume: Option<&str>, sessio
         "--disallowedTools",
         "Monitor",
         "--strict-mcp-config",
+        "--disable-slash-commands",
     ]));
-    for m in &q.mcp {
-        argv.extend(args(&["--mcp-config", m]));
-    }
-    if !q.skills {
-        argv.push("--disable-slash-commands".into());
-    }
-    if let Some((_, text, _)) = &q.schema {
-        argv.extend(args(&["--json-schema", text]));
-    }
     argv.extend(args(&[
         if resume.is_some() {
             "--resume"
@@ -3572,7 +3306,7 @@ struct Launch<'a> {
     /// per-bucket token counts (`specs/ap/run.md` R70, R71, R73).
     agy_resume: Option<(&'a str, &'a str, [u64; 4])>,
     /// Whether the store took the reading of R58's probe (R76); none when no probe was parsed or
-    /// the request has no `unit` or `intent`.
+    /// the request has no `intent`.
     reading: Option<bool>,
     /// The count of stages in flight the probe found on the PC and the bound of R77 computed from
     /// it (R63); none when no probe was parsed.
@@ -3618,11 +3352,8 @@ fn attempt(
         "answer": null, "start": stamp(SystemTime::now()), "end": null, "state": "running",
         "turns": null,
         "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
-        "permission_denials": [], "results": 0, "expect_met": null,
-        "expect_file_before": q.expect_before, "unmet": null,
+        "permission_denials": [], "results": 0, "expect_met": null, "unmet": null,
         "resumes": q.resume.as_ref().map(|(_, _, file)| file), "limit": null,
-        "compact_window": q.compact_window,
-        "compact_percent": q.compact_percent,
         "policy": policy_member(q),
         "run_object": object.member(),
     });
@@ -3641,13 +3372,6 @@ fn attempt(
     }
     let mut attempts = earlier.to_vec();
     let mut entry = json!({"continued": continued, "asked": ask, "cpu_seconds": null});
-    // A look that stayed here for the command of its questions says so (R63).
-    if let Some(command) = &q.not_on_pc {
-        record["host"] = json!("local");
-        record["host_reason"] = json!("command_not_on_pc");
-        record["host_command"] = json!(command);
-        entry["host"] = json!("local");
-    }
     // A request with `host` says where each launch ran (R63).
     if q.host {
         let host = if pc.is_some() { "pc" } else { "local" };
@@ -3690,9 +3414,6 @@ fn attempt(
     // The sum of the launches' CPU, the earlier ones' from the first write (R64).
     record["cpu_seconds"] = cpu_sum(&record["attempts"]);
     mirror(&mut record, false);
-    if let Some((path, _, sha256)) = &q.schema {
-        record["answer_schema"] = json!({"path": path, "sha256": sha256});
-    }
     let not_launched = |mut record: Value, unmet: &str| {
         record["state"] = json!("failed");
         record["unmet"] = json!(unmet);
@@ -3817,23 +3538,9 @@ fn attempt(
         }
         None => input(q, lead, ask),
     };
-    let (Ok(prompt), Ok(stdout), Ok(mut stderr)) = (prompt, empty(output), empty(errs)) else {
+    let (Ok(prompt), Ok(stdout), Ok(stderr)) = (prompt, empty(output), empty(errs)) else {
         return not_launched(record, "launch");
     };
-    if q.compact_window_ignored {
-        let _ = writeln!(
-            stderr,
-            "ap run: warning: compact_window ignored for runtime {}",
-            q.runtime.word()
-        );
-    }
-    if q.compact_percent_ignored {
-        let _ = writeln!(
-            stderr,
-            "ap run: warning: compact_percent ignored for runtime {}",
-            q.runtime.word()
-        );
-    }
     let reader = output;
     // The record names the session BEFORE the launch.
     if !persist(&q.out, &record) {
@@ -3942,15 +3649,6 @@ fn attempt(
         "-p",
         "TimeoutStopSec=10s",
     ]);
-    if let Some(b) = &q.bind {
-        // The bound unit's end, for any reason, stops this one (`BindsTo` with `After`).
-        argv.extend(args(&[
-            "-p",
-            &format!("BindsTo={b}"),
-            "-p",
-            &format!("After={b}"),
-        ]));
-    }
     let mut env = q.base_env.clone();
     let cli = argv.len();
     match q.runtime {
@@ -4092,7 +3790,7 @@ fn attempt(
         Ok(child) => child,
         Err(_) => return not_launched(record, "launch"),
     };
-    // A reviewer's or a writer's stage ends at its first result; an implementer's or a fixer's only
+    // A reviewer's stage ends at its first result; an implementer's or a fixer's only
     // at the CLI's exit or the bound, because a result is not final while a shell it started lives.
     // An `agy` launch that resumes its conversation in the same call (R70) reads the conversation's
     // cumulative usage, which includes both earlier records (`q.spent`) and the first launch's
@@ -4235,25 +3933,40 @@ fn attempt(
     };
     // The patch of an author whose launch on the PC ended `ok` is applied to `cwd`, or refused with
     // `cwd` as it was, which R62's way back follows (R84).
-    if let (Some(fetched), Some(made)) = (fetched, &staged)
-        && record["state"] == "ok"
-    {
-        match fetched.and_then(|bytes| pc::apply(s, q, made, &bytes)) {
-            Ok(patch) => record["patch"] = patch,
-            Err(reason) => {
-                record["patch_reason"] = json!(reason);
-                record["attempts"][earlier.len()]["patch_reason"] = json!(reason);
-            }
+    if let (Some(fetched), Some(made)) = (fetched, &staged) {
+        let bytes = fetched.as_ref().ok().cloned();
+        let ok = record["state"] == "ok";
+        let applied = if ok {
+            Some(fetched.and_then(|b| pc::apply(s, q, made, &b)))
+        } else {
+            None
+        };
+        let mut reason = None;
+        match applied {
+            Some(Ok(patch)) => record["patch"] = patch,
+            Some(Err(r)) => reason = Some(r),
+            None => reason = Some("not_ok"),
+        }
+        // A patch fetched and not applied is kept apart, never applied (R84).
+        if let Some(bytes) = bytes.filter(|b| reason.is_some() && !b.is_empty())
+            && let Some(kept) = keep_patch(&q.out, &bytes)
+        {
+            record["patch"] = kept;
+        }
+        // A launch that ended other than `ok` without a patch kept has its reason set by R62's end.
+        if let Some(r) = reason.filter(|r| *r != "not_ok" || !record["patch"].is_null()) {
+            record["patch_reason"] = json!(r);
+            record["attempts"][earlier.len()]["patch_reason"] = json!(r);
         }
     }
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
     (record, seen.worked, saved && kept && !write_failed)
 }
-/// The `run` object of a stage that names a `unit` or an `intent` (`specs/ap/run-object.md`).
+/// The `run` object of a stage that names an `intent` (`specs/ap/run-object.md`).
 #[derive(Default)]
 struct Object {
-    target: Option<(&'static str, String)>,
+    intent: Option<String>,
     key: Option<String>,
     start: Option<String>,
     close: Option<String>,
@@ -4267,14 +3980,14 @@ struct Object {
 }
 impl Object {
     fn member(&self) -> Value {
-        match self.target {
+        match self.intent {
             None => Value::Null,
             Some(_) => json!({"key": self.key, "start": self.start, "close": self.close}),
         }
     }
     fn reference(&self) -> Value {
-        let (kind, key) = self.target.as_ref().map_or(("", ""), |(k, v)| (*k, v));
-        json!({ kind: crate::host::id(kind, key) })
+        let key = self.intent.as_deref().unwrap_or_default();
+        json!({"intent": crate::host::id("intent", key)})
     }
     /// The start: after admission and the claim, before the first launch. `account` is the first
     /// launch's; the paths and the session are as the stage will hold them.
@@ -4289,7 +4002,7 @@ impl Object {
         };
         let component = Path::new(account).file_name().and_then(|n| n.to_str());
         let mut p = self.reference();
-        p["role"] = json!(q.actor_role);
+        p["role"] = json!(q.role);
         p["runtime"] = json!(q.runtime.word());
         p["model"] = json!(q.model);
         p["effort"] = json!(q.effort);
@@ -4311,7 +4024,7 @@ impl Object {
     /// One `start_run` with the kept id and parameters (the first call, or its repeat after the end).
     fn apply(&mut self, s: &mut impl System, q: &Request, first: bool) {
         let call = (format!("{}-start", self.request), &self.parameters);
-        let done = store::start_run(s, q.store.as_deref(), (&call.0, &q.actor_role, call.1));
+        let done = store::start_run(s, q.store.as_deref(), (&call.0, &q.role, call.1));
         match done {
             Ok(a) => {
                 self.key = a
@@ -4334,7 +4047,7 @@ impl Object {
     }
     /// After the stage ended: the repeat of a start that gave no answer, then the close.
     fn finish(&mut self, s: &mut impl System, q: &Request, last: &Value) {
-        if self.target.is_none() {
+        if self.intent.is_none() {
             return;
         }
         if self.unanswered {
@@ -4361,7 +4074,7 @@ impl Object {
             .into_iter()
             .for_each(|o| o.retain(|_, v| !v.is_null()));
         let id = format!("{}-close", self.request);
-        let done = store::close_run(s, q.store.as_deref(), (&id, &q.actor_role, &p));
+        let done = store::close_run(s, q.store.as_deref(), (&id, &q.role, &p));
         self.close = Some(done.map_or_else(|f| store::code_of(&f), |a| a.outcome));
     }
 }
@@ -4450,7 +4163,7 @@ fn door_stage(q: &Request) -> crate::door::Stage {
         found.map(|(_, v)| v.clone()).unwrap_or_default()
     };
     crate::door::Stage {
-        role: q.actor_role.clone(),
+        role: q.role.clone(),
         agent: of("ONT_AGENT"),
         run: record_path(&q.out),
         cwd: q.cwd.clone(),
@@ -4509,7 +4222,7 @@ fn make_here<'a>(s: &mut impl System, q: &'a Request, hooks: Option<&Path>) -> H
     // cannot be made is a scratch directory that cannot be made (`specs/ap/run-limits.md` R17).
     let mut proxy = None;
     if ready {
-        proxy = egress::open(s, record_path(&q.out), q.runtime, &q.actor_role).ok();
+        proxy = egress::open(s, record_path(&q.out), q.runtime, &q.role).ok();
         ready = proxy.is_some();
     }
     Here {
@@ -4520,13 +4233,9 @@ fn make_here<'a>(s: &mut impl System, q: &'a Request, hooks: Option<&Path>) -> H
     }
 }
 /// The ask of R20: its sentence when the answer of `last` (the launch just ended) missed its first
-/// or its second line; no sentence for any other end.
+/// line; no sentence for any other end.
 fn asked(q: &Request, last: &Value) -> Option<&'static str> {
-    let lead = match last["unmet"].as_str() {
-        Some("first_line") => Some(ASK),
-        Some("second_line") => Some(ASK_SECOND),
-        _ => None,
-    };
+    let lead = (last["unmet"] == "first_line").then_some(ASK);
     lead.filter(|_| q.runtime == Runtime::Claude && last["state"] == "no_result")
 }
 /// The deadline of a call (R20, R62): its first launch's instant plus `timeout_seconds`.
@@ -4686,18 +4395,11 @@ fn agy_auto_resume(
 /// One `ap run` request. A refusal (exit 2) comes before any effect and writes no file.
 pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     let q = request(s, r)?;
-    // A unit or an intent the store does not have refuses the call, before any effect.
-    if let Some((kind, key)) = &q.target
-        && store::absent(s, q.store.as_deref(), kind, key)
+    // An intent the store does not have refuses the call, before any effect.
+    if let Some(key) = &q.intent
+        && store::absent(s, q.store.as_deref(), "intent", key)
     {
-        return Err(error(
-            if *kind == "unit" {
-                "unknown_unit"
-            } else {
-                "unknown_intent"
-            },
-            kind,
-        ));
+        return Err(error("unknown_intent", "intent"));
     }
     // The claim: the record is created exclusively, so of two requests on one `out` started at
     // the same instant only one passes. Every effect comes after it.
@@ -4731,7 +4433,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     };
     let (mut last, mut clean, mut worked_before) = (Value::Null, true, false);
     let mut object = Object {
-        target: q.target.clone(),
+        intent: q.intent.clone(),
         ..Object::default()
     };
     if let (Ok(output), Ok(errs)) = files {
@@ -4746,7 +4448,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             },
         };
         let author_pc_only = q.host && pc::author(&q.role);
-        if q.target.is_some() && !(author_pc_only && placed.is_none()) {
+        if q.intent.is_some() && !(author_pc_only && placed.is_none()) {
             let first = placed.as_ref().map_or(&accounts[0], |p| &p.account);
             let host = if placed.is_some() { "pc" } else { "local" };
             object.begin(s, &q, first, host);
@@ -4858,8 +4560,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "start": now, "end": now, "state": "failed", "turns": null,
                 "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
                 "permission_denials": [], "results": 0, "expect_met": null,
-                "expect_file_before": q.expect_before, "unmet": reason, "resumes": null,
-                "limit": null, "compact_window": q.compact_window, "compact_percent": q.compact_percent,
+                "unmet": reason, "resumes": null, "limit": null,
                 "policy": policy_member(&q), "run_object": object.member(),
                 "host": "pc", "host_reason": reason,
                 "host_reading": match host_reading {
@@ -4976,10 +4677,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 clean &= saved && persist(&q.out, &record);
                 last = record;
             }
-            // A Claude stage whose answer's first line missed `expect.first_line`, or whose second
-            // line missed `expect.second_line`, is asked once more, in its own session on its own
-            // account, within what is left of the bound of the launch that answered; whatever the
-            // ask ends in ends the call (R20).
+            // A Claude stage whose answer's first line missed `expect.first_line` is asked once
+            // more, in its own session on its own account, within what is left of the bound of the
+            // launch that answered; whatever the ask ends in ends the call (R20).
             let lead = asked(&q, &last).filter(|_| clean && !ask_spent && !out_of_time);
             let left = deadline.launch(s);
             if lead.is_some() && left.is_none() {
@@ -5523,14 +5223,12 @@ mod tests {
 
     // spec: specs/ap/run.md#R65
     #[test]
-    fn codex_admits_writer_role_and_caps_effort_at_high() {
+    fn codex_caps_effort_at_high() {
         use super::Runtime;
-        assert!(Runtime::Codex.role_ok("writer"));
         assert!(Runtime::Codex.effort_ok("gpt-6.2-sol", "low"));
         assert!(Runtime::Codex.effort_ok("gpt-6.2-sol", "medium"));
         assert!(Runtime::Codex.effort_ok("gpt-6.2-sol", "high"));
         assert!(!Runtime::Codex.effort_ok("gpt-6.2-sol", "xhigh"));
-        assert!(!Runtime::Codex.typed_answer());
     }
 
     // spec: specs/ap/run.md#R70
