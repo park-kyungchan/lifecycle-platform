@@ -27,7 +27,7 @@
       "hooks": [
         {
           "type": "command",
-          "command": "[ -z \"${AP_REQUEST_SKIP:-}\" ] || exit 0; timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo 'The first rules and holds could not be read: do reversible work in Git only; do not merge, deliver or delete.'",
+          "command": "timeout -k 2 10 /usr/local/bin/ap status --brief 2>&1 || echo 'The first rules and holds could not be read: do reversible work in Git only; do not merge, deliver or delete.'",
           "timeout": 15
         }
       ]
