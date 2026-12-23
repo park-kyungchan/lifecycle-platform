@@ -334,12 +334,16 @@ impl Fake {
     /// A request of `role` (`verifier`: a reviewer with `ont_role` `verifier`) with `limits`.
     fn request(&self, role: &str) -> Value {
         let mut r = json!({"role": role, "account": self.s("a1"), "model": "sonnet",
-            "effort": "high", "permission_mode": "auto", "cwd": self.s("repo"),
+            "effort": "high", "cwd": self.s("repo"),
             "prompt": self.s("prompt.md"), "out": self.s("x.md"),
             "limits": {"scratch": self.s("scratch")}});
         if role == "verifier" {
             r["role"] = json!("reviewer");
             r["ont_role"] = json!("verifier");
+        }
+        // An author names its worktree in `limits.write` (`specs/ap/run-limits.md` R23).
+        if matches!(role, "implementer" | "fixer") {
+            r["limits"]["write"] = json!([self.s("repo")]);
         }
         r
     }
@@ -2735,7 +2739,7 @@ fn r9_a_commit_in_the_stage_asks_the_door_and_the_host_hook_refuses_a_planted_wo
             .replace("@S@", &scratch),
     );
     let mut r = f.request("implementer");
-    r["cwd"] = json!(f.s("wt"));
+    in_cwd(&mut r, &f.s("wt"));
     let (f, result) = f.run(r);
     let (v, status) = result.unwrap();
     assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
@@ -2829,11 +2833,20 @@ fn r9_a_commit_in_the_stage_asks_the_door_and_the_host_hook_refuses_a_planted_wo
     assert!(!record.contains("PLANTED") && !record.contains("fake_refused"));
 }
 
+/// The request moved to `cwd`; an author writes it (`specs/ap/run-limits.md` R23), so `limits.write`
+/// is that directory alone.
+fn in_cwd(r: &mut Value, cwd: &str) {
+    r["cwd"] = json!(cwd);
+    if matches!(r["role"].as_str(), Some("implementer" | "fixer")) {
+        r["limits"]["write"] = json!([cwd]);
+    }
+}
+
 /// Runs a stage of `role` in `cwd`, held, asks its door each of `requests` and returns the port
 /// and the closing message of each; the stage's own end is 0.
 fn hook_asks(f: Fake, role: &str, cwd: &str, requests: &[Value]) -> (Fake, Vec<Option<Value>>) {
     let mut r = f.request(role);
-    r["cwd"] = json!(cwd);
+    in_cwd(&mut r, cwd);
     let door = f.door();
     let running = f.start(r, true);
     let closings = requests.iter().map(|q| ask(&door, q).2).collect();
@@ -3057,7 +3070,7 @@ fn r9_only_the_first_line_and_the_status_come_back() {
         f.worktree();
         let wt = f.s("wt");
         let mut r = f.request("implementer");
-        r["cwd"] = json!(wt);
+        in_cwd(&mut r, &wt);
         let door = f.door();
         let running = f.start(r, true);
         let (out, errs, closing) = ask(&door, &hook_request(&wt, "index"));
@@ -3160,7 +3173,7 @@ impl Fake {
         );
         let g = self.s("repo/.git/objects");
         let mut r = self.request("implementer");
-        r["cwd"] = json!(self.s("wt"));
+        in_cwd(&mut r, &self.s("wt"));
         r["limits"]["over"] = json!([[self.s("uobj"), g]]);
         r["limits"]["read_only"] = json!([
             [g, self.s("base")],
@@ -3240,7 +3253,7 @@ fn hook_reads_unit_objects() {
         let f = f.with_hook(&body, 0o755);
         f.worktree();
         let mut r = f.unit_objects();
-        r["cwd"] = json!(f.s("wt"));
+        in_cwd(&mut r, &f.s("wt"));
         let (door, wt, u) = (f.door(), f.s("wt"), f.t.join("uobj"));
         let running = f.start(r, true);
         tamper(&u);
