@@ -1,4 +1,4 @@
-//! The forks of a test binary and the advisory locks of its tests (`tests/door.rs`, `tests/run.rs`, `tests/unit_run.rs`).
+//! The forks of a test binary and the advisory locks of its tests (`tests/door.rs`, `tests/run.rs`).
 //!
 //! A child forked by one thread holds a copy of every descriptor of the process from its fork until its
 //! `exec` (each is close-on-exec), and with that copy any `flock` held through one: a lock a test closed

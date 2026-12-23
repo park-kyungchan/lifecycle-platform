@@ -16,7 +16,7 @@ Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it route
 
 ## The command `ap`
 
-Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver`, `request`, `intent`, `status`, `explain`, `policy`, `watch`, `check`, `fn`, `hook`, `measure`, `evolve`, `merge`. Documented in `crates/ap/README.md` and `specs/ap/`; `ap explain --here deliver R83` prints one rule, `ap explain <code>` a refusal. Keeps no registry of what Git, GitHub, Herdr, or the filesystem already list; grows only for a named domain use.
+Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `deliver`, `request`, `intent`, `status`, `explain`, `policy`, `watch`, `check`, `fn`, `hook`, `door`, `measure`, `evolve`, `merge`. Documented in `crates/ap/README.md` and `specs/ap/`; `ap explain --here deliver R83` prints one rule, `ap explain <code>` a refusal. Keeps no registry of what Git, GitHub, Herdr, or the filesystem already list; grows only for a named domain use.
 
 ## Contracts you can break
 
@@ -26,7 +26,7 @@ Active verbs (`ap --help`): `version`, `run`, `gate`, `review`, `unit`, `deliver
 | `engine/` Git tree id | `specs/ap/deliver.md` R66; `engine/` changes need passing `ontology/rehearsal.sh` and PR answer shapes | `ap`, `ontology/rehearsal.sh` |
 | `content/` | Sorted SHA-256 manifest computed from the Git tree of `content/` (or `content/SHA256SUMS` on older commits); `ci/check-content.py` | Every CLI loading `/root/.agents/` |
 | `github/` rulesets & settings | `github/repositories.json`, `ruleset-main-checks.json`, `ruleset-main-pull-request.json`, `ruleset-tags.json`; `github/apply` | Named repos, `./check` |
-| `map.json` component map | `ci/check-map.py` across all coverage roots (`crates/`, `ci/`, `content/`, `deploy/`, `engine/`, `evals/`, `github/`, `host/`, `ontology/`, `scripts/`, `specs/`, `.github/`, root files) | `ap unit page`, `./check` |
+| `map.json` component map | `ci/check-map.py` across all coverage roots (`crates/`, `ci/`, `content/`, `deploy/`, `engine/`, `evals/`, `github/`, `host/`, `ontology/`, `scripts/`, `specs/`, `.github/`, root files) | `scoped.py`, `./check` |
 | `host/` host configuration | `host/README.md`, `host/etc/agent-platform/policy.json`, recorded copies, system Git config (`specs/ap/deliver.md` R71–R74) | `ap run`, `ap policy check`, `ap watch` |
 
 Update `map.json` in the same PR when adding, removing, renaming, or shortening coverage-root files. Never edit `/root/.agents/`.

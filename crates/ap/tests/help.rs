@@ -147,6 +147,9 @@ fn verbs_r4_an_argument_list_that_reaches_no_verb_is_refused_usage() {
         &["lead", "start"][..],
         &["work"][..],
         &["work", "--help"][..],
+        &["unit"][..],
+        &["unit", "--help"][..],
+        &["unit", "run", "u1"][..],
         &["no-such-verb"][..],
         &["--help", "run"][..],
         &["-h", "x"][..],
@@ -181,19 +184,24 @@ fn verbs_r4_horizon_function_is_retired_with_exit_2() {
 
 // spec: specs/ap/verbs.md#R4
 #[test]
-fn verbs_r4_unit_write_is_refused_and_not_listed_in_help() {
-    let answer = ap(&["unit", "write", "u-example"]);
-    assert_eq!(answer.status.code(), Some(2));
-    assert!(answer.stdout.is_empty());
-    assert_eq!(
-        answer.stderr,
-        b"{\"error\":{\"code\":\"usage\",\"field\":\"args\"}}\n"
-    );
+fn verbs_r4_unit_is_retired_and_not_listed_in_help() {
+    let refusal =
+        b"{\"error\":{\"code\":\"usage\",\"field\":\"args\",\"hint\":\"Usage: ap <verb> [< request.json]\"}}\n";
+    for args in [
+        &["unit"][..],
+        &["unit", "--help"][..],
+        &["unit", "write", "u-example"][..],
+    ] {
+        let answer = ap(args);
+        assert_eq!(answer.status.code(), Some(2), "ap {args:?}");
+        assert!(answer.stdout.is_empty(), "ap {args:?}");
+        assert_eq!(answer.stderr, refusal, "ap {args:?}");
+    }
     let help = String::from_utf8(ap(&["--help"]).stdout).unwrap();
-    assert!(!help.contains("unit write"), "{help}");
-    let unit_help = String::from_utf8(ap(&["unit", "--help"]).stdout).unwrap();
-    assert!(!unit_help.contains("unit write"), "{unit_help}");
-    assert!(!unit_help.contains("The page writer"), "{unit_help}");
+    assert!(
+        !help.lines().any(|l| l.trim_start().starts_with("unit ")),
+        "{help}"
+    );
 }
 
 // spec: specs/ap/verbs.md#R1
@@ -295,25 +303,6 @@ fn r10_r75_the_help_names_deliver_accepts() {
     assert!(line.contains(form), "{line}");
     let deliver = String::from_utf8(ap(&["deliver", "--help"]).stdout).unwrap();
     assert!(deliver.contains(&format!("ap {form}")), "{deliver}");
-}
-
-// spec: specs/ap/unit.md#R50
-#[test]
-fn r50_the_help_names_defer_undefer_and_used_in_the_line_of_unit() {
-    let all = String::from_utf8(ap(&["--help"]).stdout).unwrap();
-    let line = all
-        .lines()
-        .find(|l| l.trim_start().starts_with("unit: "))
-        .unwrap();
-    assert!(
-        line.contains("unit defer|undefer|used [--store <path>] < request.json"),
-        "{line}"
-    );
-    let unit = String::from_utf8(ap(&["unit", "--help"]).stdout).unwrap();
-    assert!(
-        unit.contains("ap unit defer|undefer|used [--store <path>] < request.json"),
-        "{unit}"
-    );
 }
 
 // spec: specs/ap/merge.md#R1

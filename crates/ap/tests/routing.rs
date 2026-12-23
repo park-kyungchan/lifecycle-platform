@@ -1,5 +1,6 @@
-//! The routing map (`specs/ap/routing.md`) against a fake host: `ap unit add` and `amend` with the policy's member
-//! `routing` (the three refusals, the size, the row, the live bars, no check without the member), and the pass
+//! The routing map (`specs/ap/routing.md`) against a fake host: `routing::check_unit`,
+//! `routing::check_ready`, `routing::judge`, `routing::family` with the policy's member `routing`
+//! (the refusals, the size, the row, the live bars, no check without the member), and the pass
 //! `ap measure routing` over the merged units of a confirmed intent (the findings it opens, sees again, reopens and
 //! closes). The fake `ont` keeps a store in memory (search, get, log, render and the actions the tests apply); the
 //! policy file is written under a scratch directory. No test reads the host's store or policy file.
@@ -8,10 +9,9 @@
     clippy::expect_used,
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
-use ap::host::{Answer, Reply, System};
+use ap::host::{Answer, Failure, Reply, System};
 use ap::measure;
-use ap::unit::object::{Refusal, arguments, execute};
-use ap::unit::routing::{self, bar_key};
+use ap::routing::{self, bar_key};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -389,16 +389,13 @@ impl System for Fake {
     }
 }
 
-fn op(f: &mut Fake, words: &[&str], r: Value) -> Result<Value, Box<Refusal>> {
-    let mut argv: Vec<OsString> = words.iter().map(OsString::from).collect();
-    argv.extend(["--store", "/scratch/store.sqlite"].map(OsString::from));
-    let call = arguments(&argv).unwrap();
-    execute(f, &call, &r).map(|out| serde_json::from_str(&out).unwrap())
+fn check(f: &mut Fake, u: &Value) -> Result<(), Failure> {
+    routing::check_unit(f, Some("/scratch/store.sqlite"), u)
 }
 fn tier(model: &str) -> Value {
     json!({"runtime": "claude", "model": model, "effort": "high"})
 }
-/// The request of `add` of a unit of `kind` (none for null) with the two tiers' models.
+/// A unit object of `kind` (none for null) with the two tiers' models.
 fn unit(key: &str, kind: &str, implementer: &str, verifier: &str) -> Value {
     let mut r = json!({"request_id": format!("a-{key}"), "agent": "lead", "session": "s-lead",
         "unit": key, "lane": "objective", "class": "plain", "intent": "gadget",
@@ -413,8 +410,8 @@ fn unit(key: &str, kind: &str, implementer: &str, verifier: &str) -> Value {
     }
     r
 }
-fn refusal(e: &Refusal) -> (String, String, Value) {
-    (e.code.clone(), e.field.clone(), e.detail.clone())
+fn refusal(e: &Failure) -> (String, String, Value) {
+    (e.code.to_owned(), e.field.clone(), e.detail.clone())
 }
 fn pair(model: &str) -> Value {
     json!(["claude", model])
@@ -432,11 +429,10 @@ fn cross_family_refuses_a_verifier_on_its_implementers_runtime() {
         .push(json!(["agy", "gemini-4-neon-high"]));
     // Without the member a same-runtime pair passes (absent is false).
     f.policy(routing.clone());
-    let a = op(&mut f, &["add"], unit("u-same-off", "schema", OPUS, OPUS)).unwrap();
-    assert_eq!(a["state"], "draft");
+    check(&mut f, &unit("u-same-off", "schema", OPUS, OPUS)).unwrap();
     routing["cross_family"] = json!(true);
     f.policy(routing.clone());
-    let e = op(&mut f, &["add"], unit("u-same", "schema", OPUS, OPUS)).unwrap_err();
+    let e = check(&mut f, &unit("u-same", "schema", OPUS, OPUS)).unwrap_err();
     assert_eq!(
         refusal(&e),
         (
@@ -448,27 +444,23 @@ fn cross_family_refuses_a_verifier_on_its_implementers_runtime() {
     // Another family at or above the row passes.
     let mut other = unit("u-other", "schema", OPUS, OPUS);
     other["verifier"] = json!({"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"});
-    let a = op(&mut f, &["add"], other).unwrap();
-    assert_eq!(a["state"], "draft");
+    check(&mut f, &other).unwrap();
     // The family test runs right after the effort test, before the map's tests and on a unit without a kind.
-    let e = op(&mut f, &["add"], unit("u-low", "schema", HAIKU, HAIKU)).unwrap_err();
+    let e = check(&mut f, &unit("u-low", "schema", HAIKU, HAIKU)).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
-    let e = op(&mut f, &["add"], unit("u-kindless", "", OPUS, OPUS)).unwrap_err();
+    let e = check(&mut f, &unit("u-kindless", "", OPUS, OPUS)).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
-    // The dispatch pass waits on it by name (R8).
-    let parsed = ap::unit::routing::routing(&json!({"routing": routing.clone()}))
+    // The wait text names it (R8).
+    let parsed = ap::routing::routing(&json!({"routing": routing.clone()}))
         .unwrap()
         .unwrap();
     let refused =
-        ap::unit::routing::family(&parsed, &unit("u-wait", "", OPUS, OPUS), |_| false).unwrap_err();
-    assert_eq!(
-        ap::unit::routing::wait_text(&refused),
-        "verifier same family"
-    );
+        ap::routing::family(&parsed, &unit("u-wait", "", OPUS, OPUS), |_| false).unwrap_err();
+    assert_eq!(ap::routing::wait_text(&refused), "verifier same family");
     // The member is a boolean.
     routing["cross_family"] = json!("yes");
     f.policy(routing);
-    let e = op(&mut f, &["add"], unit("u-bad", "schema", OPUS, OPUS)).unwrap_err();
+    let e = check(&mut f, &unit("u-bad", "schema", OPUS, OPUS)).unwrap_err();
     assert_eq!(e.code, "policy_invalid");
 }
 
@@ -596,26 +588,26 @@ fn add_refuses_same_runtime_verifier_even_when_every_other_family_is_short() {
     // Without quota_routing: refused, and no quota snapshot is taken.
     let mut f = Fake::new();
     admission_policy(&mut f, false);
-    let e = op(&mut f, &["add"], unit("u-none", "schema", OPUS, OPUS)).unwrap_err();
+    let e = check(&mut f, &unit("u-none", "schema", OPUS, OPUS)).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
     assert_eq!(quota_reads(&f), 0, "{:?}", f.names());
     // The other family unmeasured: refused, no quota snapshot taken.
     let mut f = Fake::new();
     admission_policy(&mut f, true);
-    let e = op(&mut f, &["add"], unit("u-unmeasured", "schema", OPUS, OPUS)).unwrap_err();
+    let e = check(&mut f, &unit("u-unmeasured", "schema", OPUS, OPUS)).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
     assert_eq!(quota_reads(&f), 0, "{:?}", f.names());
     // The other family at 50 per cent: refused.
     let mut f = Fake::new();
     admission_policy(&mut f, true);
     observed(&mut f, "o", 0.5);
-    let e = op(&mut f, &["add"], unit("u-enough", "schema", OPUS, OPUS)).unwrap_err();
+    let e = check(&mut f, &unit("u-enough", "schema", OPUS, OPUS)).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
     // The other family at 5 per cent, under the minimum of 15: STILL refused fail-closed (no others_short override).
     let mut f = Fake::new();
     admission_policy(&mut f, true);
     observed(&mut f, "o", 0.95);
-    let e = op(&mut f, &["add"], unit("u-short", "schema", OPUS, OPUS)).unwrap_err();
+    let e = check(&mut f, &unit("u-short", "schema", OPUS, OPUS)).unwrap_err();
     assert_eq!(e.code, "verifier_same_family");
     assert_eq!(quota_reads(&f), 0, "{:?}", f.names());
     assert!(!routing::admitted(
@@ -633,8 +625,8 @@ fn add_refuses_same_runtime_verifier_even_when_every_other_family_is_short() {
 fn add_tier_below_map_names_the_rows_lowest_tier_by_kind_and_size() {
     let mut f = Fake::new();
     f.policy(map());
-    // The real run of the page: a unit of kind schema with a sonnet implementer.
-    let e = op(&mut f, &["add"], unit("u-schema", "schema", SONNET, OPUS)).unwrap_err();
+    // A unit of kind schema with a sonnet implementer.
+    let e = check(&mut f, &unit("u-schema", "schema", SONNET, OPUS)).unwrap_err();
     assert_eq!(
         refusal(&e),
         (
@@ -643,14 +635,14 @@ fn add_tier_below_map_names_the_rows_lowest_tier_by_kind_and_size() {
             json!({"lowest": pair(OPUS)})
         )
     );
-    // Nothing applied, one search of findings and no function: the check costs one search.
+    // One search of findings and no function: the check costs one search.
     assert_eq!(f.names(), ["search finding"]);
     assert_eq!(
         f.calls[0].1["where"]["all"],
         json!([{"eq": ["detector", "ap-routing"]}])
     );
     // The verifier's tier, by the row `default` of a kind the map does not name.
-    let e = op(&mut f, &["add"], unit("u-rust", "rust", HAIKU, HAIKU)).unwrap_err();
+    let e = check(&mut f, &unit("u-rust", "rust", HAIKU, HAIKU)).unwrap_err();
     assert_eq!(
         refusal(&e),
         (
@@ -660,7 +652,7 @@ fn add_tier_below_map_names_the_rows_lowest_tier_by_kind_and_size() {
         )
     );
     // Both fail: the implementer's is reported.
-    let e = op(&mut f, &["add"], unit("u-both", "schema", HAIKU, HAIKU)).unwrap_err();
+    let e = check(&mut f, &unit("u-both", "schema", HAIKU, HAIKU)).unwrap_err();
     assert_eq!(
         (e.field.as_str(), &e.detail),
         ("implementer", &json!({"lowest": pair(OPUS)}))
@@ -668,7 +660,7 @@ fn add_tier_below_map_names_the_rows_lowest_tier_by_kind_and_size() {
     // The size: large from `large_lines` on.
     let mut large = unit("u-large", "rust", HAIKU, SONNET);
     large["estimate_lines"] = json!(400);
-    let e = op(&mut f, &["add"], large.clone()).unwrap_err();
+    let e = check(&mut f, &large).unwrap_err();
     assert_eq!(
         refusal(&e),
         (
@@ -678,11 +670,9 @@ fn add_tier_below_map_names_the_rows_lowest_tier_by_kind_and_size() {
         )
     );
     large["estimate_lines"] = json!(399);
-    let a = op(&mut f, &["add"], large).unwrap();
-    assert_eq!(a["state"], "draft");
+    check(&mut f, &large).unwrap();
     // At or above the row passes.
-    let a = op(&mut f, &["add"], unit("u-ok", "schema", OPUS, OPUS)).unwrap();
-    assert_eq!(a["outcome"], "applied");
+    check(&mut f, &unit("u-ok", "schema", OPUS, OPUS)).unwrap();
     assert!(
         !f.names().iter().any(|n| n == "log" || n == "render"),
         "no function is called"
@@ -698,7 +688,7 @@ fn add_tier_not_in_order_names_the_order() {
     let order = json!({"order": [pair(HAIKU), pair(SONNET), pair(OPUS)]});
     let mut r = unit("u-codex", "rust", HAIKU, SONNET);
     r["implementer"] = json!({"runtime": "codex", "model": OPUS, "effort": "high"});
-    let e = op(&mut f, &["add"], r).unwrap_err();
+    let e = check(&mut f, &r).unwrap_err();
     assert_eq!(
         refusal(&e),
         (
@@ -707,12 +697,7 @@ fn add_tier_not_in_order_names_the_order() {
             order.clone()
         )
     );
-    let e = op(
-        &mut f,
-        &["add"],
-        unit("u-other", "rust", HAIKU, "claude-other"),
-    )
-    .unwrap_err();
+    let e = check(&mut f, &unit("u-other", "rust", HAIKU, "claude-other")).unwrap_err();
     assert_eq!(
         refusal(&e),
         ("tier_not_in_order".into(), "verifier".into(), order)
@@ -728,7 +713,7 @@ fn add_tier_over_bar_names_the_finding_and_the_lowest_tier_without_a_bar() {
     let mut f = Fake::new();
     f.policy(map());
     f.finding(&bar_key("claude", SONNET, "rust"), "open");
-    let e = op(&mut f, &["add"], unit("u1", "rust", SONNET, SONNET)).unwrap_err();
+    let e = check(&mut f, &unit("u1", "rust", SONNET, SONNET)).unwrap_err();
     assert_eq!(
         refusal(&e),
         (
@@ -738,46 +723,43 @@ fn add_tier_over_bar_names_the_finding_and_the_lowest_tier_without_a_bar() {
         )
     );
     // The bar holds the implementer only, and only on its kind.
-    op(&mut f, &["add"], unit("u2", "rust", HAIKU, SONNET)).unwrap();
-    op(&mut f, &["add"], unit("u3", "script", SONNET, SONNET)).unwrap();
+    check(&mut f, &unit("u2", "rust", HAIKU, SONNET)).unwrap();
+    check(&mut f, &unit("u3", "script", SONNET, SONNET)).unwrap();
     // A planned finding is a bar too; the lowest is the first pair from the row's on without one.
     f.finding(&bar_key("claude", HAIKU, "rust"), "planned");
-    let e = op(&mut f, &["add"], unit("u4", "rust", HAIKU, SONNET)).unwrap_err();
+    let e = check(&mut f, &unit("u4", "rust", HAIKU, SONNET)).unwrap_err();
     assert_eq!(
         e.detail,
         json!({"finding": "routing-bar-claude-claude-haiku-5-5-rust", "lowest": pair(OPUS)})
     );
     f.finding(&bar_key("claude", OPUS, "rust"), "open");
-    let e = op(&mut f, &["add"], unit("u5", "rust", OPUS, SONNET)).unwrap_err();
+    let e = check(&mut f, &unit("u5", "rust", OPUS, SONNET)).unwrap_err();
     assert_eq!(e.detail["lowest"], Value::Null);
     // A closed or dismissed finding is no bar (the Lead lifted it), and neither is a finding of another detector.
     f.finding(&bar_key("claude", OPUS, "rust"), "dismissed");
-    op(&mut f, &["add"], unit("u6", "rust", OPUS, SONNET)).unwrap();
+    check(&mut f, &unit("u6", "rust", OPUS, SONNET)).unwrap();
     f.finding(&bar_key("claude", OPUS, "rust"), "closed");
-    op(&mut f, &["add"], unit("u7", "rust", OPUS, SONNET)).unwrap();
+    check(&mut f, &unit("u7", "rust", OPUS, SONNET)).unwrap();
     f.finding(&bar_key("claude", OPUS, "rust"), "open");
     f.objects
         .get_mut(&("finding".into(), bar_key("claude", OPUS, "rust")))
         .unwrap()["detector"] = json!("watch:x");
-    op(&mut f, &["add"], unit("u8", "rust", OPUS, SONNET)).unwrap();
-    // A search that fails refuses the op, nothing applied.
+    check(&mut f, &unit("u8", "rust", OPUS, SONNET)).unwrap();
+    // A search that fails refuses the check.
     f.fail_search = true;
-    let before = f.applies().len();
-    let e = op(&mut f, &["add"], unit("u9", "rust", OPUS, SONNET)).unwrap_err();
-    assert_eq!(e.code, "store_unreadable");
-    assert_eq!(f.applies().len(), before);
+    let e = check(&mut f, &unit("u9", "rust", OPUS, SONNET)).unwrap_err();
+    assert_eq!(ap::store::code_of(&e), "store_unreadable");
 }
 
 // spec: specs/ap/routing.md#R3
 #[test]
 fn amend_tests_the_unit_as_the_amendment_leaves_it() {
     let mut f = Fake::new();
-    // Added before the map existed.
+    let mut u = unit("u-old", "schema", SONNET, SONNET);
     f.policy(Value::Null);
-    op(&mut f, &["add"], unit("u-old", "schema", SONNET, SONNET)).unwrap();
+    check(&mut f, &u).unwrap();
     f.policy(map());
-    let notes = json!({"request_id": "m1", "agent": "lead", "session": "s-lead", "unit": "u-old", "notes": "More."});
-    let e = op(&mut f, &["amend"], notes).unwrap_err();
+    let e = check(&mut f, &u).unwrap_err();
     assert_eq!(
         refusal(&e),
         (
@@ -786,15 +768,14 @@ fn amend_tests_the_unit_as_the_amendment_leaves_it() {
             json!({"lowest": pair(OPUS)})
         )
     );
-    let tiers = json!({"request_id": "m2", "agent": "lead", "session": "s-lead", "unit": "u-old",
-        "implementer": tier(OPUS), "verifier": tier(OPUS)});
-    let a = op(&mut f, &["amend"], tiers).unwrap();
-    assert_eq!(a["outcome"], "applied");
-    assert_eq!(f.obj("unit", "u-old")["implementer"]["model"], OPUS);
-    // The kind the amendment sets is the one tested.
-    let kind = json!({"request_id": "m3", "agent": "lead", "session": "s-lead", "unit": "u-old",
-        "kind": "rust", "implementer": tier(HAIKU), "verifier": tier(SONNET)});
-    op(&mut f, &["amend"], kind).unwrap();
+    u["implementer"] = tier(OPUS);
+    u["verifier"] = tier(OPUS);
+    check(&mut f, &u).unwrap();
+    // Changing kind to rust tests the unit under the new kind.
+    u["kind"] = json!("rust");
+    u["implementer"] = tier(HAIKU);
+    u["verifier"] = tier(SONNET);
+    check(&mut f, &u).unwrap();
 }
 
 // spec: specs/ap/routing.md#R3
@@ -803,10 +784,10 @@ fn amend_tests_the_unit_as_the_amendment_leaves_it() {
 fn without_the_routing_member_nothing_is_refused_or_searched() {
     let mut f = Fake::new();
     // No policy file at all.
-    op(&mut f, &["add"], unit("u1", "schema", HAIKU, HAIKU)).unwrap();
+    check(&mut f, &unit("u1", "schema", HAIKU, HAIKU)).unwrap();
     // A file without the member.
     f.policy(Value::Null);
-    op(&mut f, &["add"], unit("u2", "schema", HAIKU, HAIKU)).unwrap();
+    check(&mut f, &unit("u2", "schema", HAIKU, HAIKU)).unwrap();
     assert!(
         !f.names().iter().any(|n| n.starts_with("search")),
         "{:?}",
@@ -814,28 +795,20 @@ fn without_the_routing_member_nothing_is_refused_or_searched() {
     );
     // With the member, a unit without a kind is not checked and searches nothing.
     f.policy(map());
-    op(&mut f, &["add"], unit("u3", "", HAIKU, HAIKU)).unwrap();
+    check(&mut f, &unit("u3", "", HAIKU, HAIKU)).unwrap();
     assert!(
         !f.names().iter().any(|n| n.starts_with("search")),
         "{:?}",
         f.names()
     );
-    // A policy file that cannot be read as one object is refused before the apply.
+    // A policy file that cannot be read as one object is refused.
     f.raw_policy(b"{not json");
-    let e = op(&mut f, &["add"], unit("u4", "schema", OPUS, OPUS)).unwrap_err();
-    assert_eq!(
-        (e.code.as_str(), e.field.as_str()),
-        ("policy_invalid", "policy")
-    );
+    let e = check(&mut f, &unit("u4", "schema", OPUS, OPUS)).unwrap_err();
+    assert_eq!((e.code, e.field.as_str()), ("policy_invalid", "policy"));
     // A member of another form too.
     f.policy(json!({"order": []}));
-    let e = op(&mut f, &["add"], unit("u5", "schema", OPUS, OPUS)).unwrap_err();
-    assert_eq!(
-        (e.code.as_str(), e.field.as_str()),
-        ("policy_invalid", "policy")
-    );
-    assert!(f.obj("unit", "u3").is_object());
-    assert!(!f.objects.contains_key(&("unit".into(), "u4".into())));
+    let e = check(&mut f, &unit("u5", "schema", OPUS, OPUS)).unwrap_err();
+    assert_eq!((e.code, e.field.as_str()), ("policy_invalid", "policy"));
 }
 
 // spec: specs/ap/routing.md#R5
@@ -899,54 +872,48 @@ fn r5_an_implementer_effort_outside_the_list_is_refused() {
     };
     let mut f = Fake::new();
     f.policy(efforts.clone());
-    // An add whose implementer effort is xhigh: refused, nothing applied.
-    let e = op(
+    // An implementer effort of xhigh: refused.
+    let e = check(
         &mut f,
-        &["add"],
-        at(unit("u1", "rust", HAIKU, SONNET), "implementer", "xhigh"),
+        &at(unit("u1", "rust", HAIKU, SONNET), "implementer", "xhigh"),
     )
     .unwrap_err();
     assert_eq!(refusal(&e), refused());
-    assert!(!f.objects.contains_key(&("unit".into(), "u1".into())));
     // A unit without a kind at xhigh likewise, without a search.
     f.calls.clear();
-    let e = op(
+    let e = check(
         &mut f,
-        &["add"],
-        at(unit("u2", "", HAIKU, SONNET), "implementer", "xhigh"),
+        &at(unit("u2", "", HAIKU, SONNET), "implementer", "xhigh"),
     )
     .unwrap_err();
     assert_eq!(refusal(&e), refused());
-    assert!(!f.objects.contains_key(&("unit".into(), "u2".into())));
     assert!(
         !f.names().iter().any(|n| n.starts_with("search")),
         "{:?}",
         f.names()
     );
     // High passes; a verifier at xhigh is not tested.
-    op(&mut f, &["add"], unit("u3", "rust", HAIKU, SONNET)).unwrap();
-    op(
+    check(&mut f, &unit("u3", "rust", HAIKU, SONNET)).unwrap();
+    check(
         &mut f,
-        &["add"],
-        at(unit("u4", "rust", HAIKU, SONNET), "verifier", "xhigh"),
+        &at(unit("u4", "rust", HAIKU, SONNET), "verifier", "xhigh"),
     )
     .unwrap();
-    assert!(f.obj("unit", "u4").is_object());
-    // An amend to max is refused, and the unit keeps its tier.
-    let amend = json!({"request_id": "m1", "agent": "lead", "session": "s-lead", "unit": "u3",
-        "implementer": {"runtime": "claude", "model": HAIKU, "effort": "max"}});
-    let e = op(&mut f, &["amend"], amend).unwrap_err();
-    assert_eq!(refusal(&e), refused());
-    assert_eq!(f.obj("unit", "u3")["implementer"]["effort"], "high");
-    // Below the map at xhigh: the effort first; below the map at high: tier_below_map.
-    let e = op(
+    // Effort max is refused.
+    let e = check(
         &mut f,
-        &["add"],
-        at(unit("u5", "schema", SONNET, OPUS), "implementer", "xhigh"),
+        &at(unit("u3", "rust", HAIKU, SONNET), "implementer", "max"),
     )
     .unwrap_err();
     assert_eq!(refusal(&e), refused());
-    let e = op(&mut f, &["add"], unit("u6", "schema", SONNET, OPUS)).unwrap_err();
+    // Below the map at xhigh: the effort first; below the map at high: tier_below_map.
+    let e = check(
+        &mut f,
+        &at(unit("u5", "schema", SONNET, OPUS), "implementer", "xhigh"),
+    )
+    .unwrap_err();
+    assert_eq!(refusal(&e), refused());
+    let e = check(&mut f, &unit("u6", "schema", SONNET, OPUS)).unwrap_err();
     assert_eq!(
         refusal(&e),
         (
@@ -957,10 +924,9 @@ fn r5_an_implementer_effort_outside_the_list_is_refused() {
     );
     // Without the member, xhigh passes.
     f.policy(map());
-    op(
+    check(
         &mut f,
-        &["add"],
-        at(unit("u7", "rust", HAIKU, SONNET), "implementer", "xhigh"),
+        &at(unit("u7", "rust", HAIKU, SONNET), "implementer", "xhigh"),
     )
     .unwrap();
     // judge over an order with agy tiers: the effort in the model name is tested too.
@@ -1415,39 +1381,4 @@ fn tier_not_qualified_refuses_schema_unit_outside_ontology_qualified() {
     // Absent ontology: nothing is tested.
     f.policy(p_default["routing"].clone());
     assert!(routing::check_ready(&mut f, None, &u_bad_impl).is_ok());
-
-    // End-to-end via `ap unit ready` (before acceptance checks on base).
-    let mut g = Fake::new();
-    g.raw_policy(p_no_routing.to_string().as_bytes());
-    let mut ready_unit = json!({
-        "lane": "small",
-        "class": "contract",
-        "state": "draft",
-        "kind": "schema",
-        "objective": "obj",
-        "repository": "park-kyungchan/lifecycle-platform",
-        "write_set": ["ontology/work.schema.json"],
-        "acceptance": [{"kind": "fails_on_base", "check": "false"}],
-        "implementer": {"runtime": "claude", "model": SONNET, "effort": "high"},
-        "verifier": {"runtime": "claude", "model": OPUS, "effort": "high"}
-    });
-    ready_unit["page_digest"] = json!(ap::unit::render::page_digest(
-        "s-ready-refused",
-        &ready_unit
-    ));
-    g.put("unit", "s-ready-refused", ready_unit);
-    let e = op(
-        &mut g,
-        &["ready"],
-        json!({"request_id": "r-q-1", "agent": "lead", "session": "s1", "unit": "s-ready-refused"}),
-    )
-    .unwrap_err();
-    assert_eq!(
-        (e.code.as_str(), e.field.as_str(), &e.detail["qualified"]),
-        (
-            "tier_not_qualified",
-            "implementer",
-            &json!([["claude", OPUS]])
-        )
-    );
 }

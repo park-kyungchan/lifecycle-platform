@@ -209,7 +209,7 @@ fn call_gh_dependabot(
         let tokens_obj = tokens_val
             .as_object()
             .ok_or_else(|| "policy units.github.watch_tokens is not an object".to_owned())?;
-        if let Some((_, path_val)) = crate::unit::object::member_of(tokens_obj, repo) {
+        if let Some((_, path_val)) = crate::policy::member_of(tokens_obj, repo) {
             let path = path_val
                 .as_str()
                 .filter(|p| !p.is_empty())
@@ -542,7 +542,7 @@ fn is_http_401(reply: &Reply) -> bool {
         || text.starts_with("HTTP/1.1 401")
 }
 
-/// Read a stage token file in memory only, trimmed of one trailing newline (`specs/ap/unit-run.md` R41).
+/// Read a stage token file in memory only, trimmed of one trailing newline.
 /// Never returns token bytes in any error value.
 fn read_stage_token(s: &impl System, path: &str) -> Result<String, &'static str> {
     let bytes = s.read(path).map_err(|_| "token_unreadable")?;

@@ -4,8 +4,7 @@
 //! the worktree's state.
 use crate::host::{Answer as Reply, Failure, Host, System, digest, fail, new_session_id};
 use crate::run::stamp;
-use crate::unit::drive::{SKIPS, SkipRow, skip_rows};
-use crate::{door, policy};
+use crate::{door, policy, review};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -85,8 +84,8 @@ const GCP_POOLS: [&str; 2] = ["gcp-gdp-monthly", "gcp-free-trial"];
 const KRW_PER_USD: u128 = 1_500;
 /// The `ont` binary path on the cloud checks host (same as the PC).
 pub(crate) const DEFAULT_CLOUD_ONT: &str = "/home/apcheck/.cargo/bin/ont";
-/// The settings every `git` of a call gets before its command word, as the driver's own Git calls
-/// do (`specs/ap/unit-run.md` R39): no hook and no file-system monitor of the worktree runs.
+/// The settings every `git` of a call gets before its command word: no hook and no file-system
+/// monitor of the worktree runs.
 const GIT_SETTINGS: [&str; 4] = [
     "-c",
     "core.hooksPath=/dev/null",
@@ -3401,8 +3400,7 @@ impl LineBuf {
         line
     }
 }
-/// The name of the test of a failed-test line, as the unit driver reads it
-/// (`unit/drive.rs`, `specs/ap/unit-run.md` R56), cut to `FAILED_NAME_BYTES` at a character boundary.
+/// The name of the test of a failed-test line, cut to `FAILED_NAME_BYTES` at a character boundary.
 fn failed_test_name(line: &[u8]) -> Option<String> {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     let text = String::from_utf8_lossy(line);
@@ -4527,7 +4525,7 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     if paths.is_empty() {
         return Skips::No;
     }
-    // The rows at the base, as `ap unit run` reads a commit's (`specs/ap/unit-run.md` R49).
+    // The rows at the base commit (`specs/ap/check.md` R27).
     let at_base: Option<Vec<(SkipRow, Meta)>> =
         match git(ctx, dir, &["ls-tree", "-z", &origin, "--", SKIPS]) {
             None => None,
@@ -4578,6 +4576,52 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
         .cloned()
         .collect();
     Skips::Owed(owed, guarded)
+}
+/// The table of the declared skips of `./check` in a repository (`specs/ap/check.md` R23).
+pub(crate) const SKIPS: &str = "ci/skips.json";
+/// One row of `ci/skips.json` as its readers take it: its id, its `runs_on` as written (`vps-root`,
+/// `vps` or `ci`), and its covers (`specs/ap/check.md` R23, R27).
+pub(crate) type SkipRow = (String, String, Vec<String>);
+/// The rows of a text of `ci/skips.json`, or `None` when the text is not of its form: exactly
+/// `{"rows": [...]}`, each row exactly `id` (lower-case letters, digits and hyphens, unique), `file`
+/// (an exact path of the write-set grammar), `covers` (1 to 20 patterns of that grammar), `runs_on`
+/// (`vps-root`, `vps` or `ci`) and `how` (one line, not blank) (`specs/ap/check.md` R23).
+pub(crate) fn skip_rows(text: &str) -> Option<Vec<SkipRow>> {
+    let table: Value = serde_json::from_str(text).ok()?;
+    let table = table.as_object().filter(|m| m.len() == 1)?;
+    let mut seen = BTreeSet::new();
+    let mut rows = vec![];
+    for row in table.get("rows")?.as_array()? {
+        let r = row.as_object().filter(|r| r.len() == 5)?;
+        let id = r.get("id")?.as_str()?;
+        let id_ok = !id.is_empty()
+            && (id.bytes()).all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !id_ok || !seen.insert(id) {
+            return None;
+        }
+        let file = r.get("file")?.as_str()?;
+        if !review::write_set_pattern(file).grammar || file.ends_with("/**") {
+            return None;
+        }
+        let covers = r.get("covers")?.as_array()?;
+        if !(1..=20).contains(&covers.len()) {
+            return None;
+        }
+        let covers = (covers.iter())
+            .map(|c| c.as_str().filter(|c| review::write_set_pattern(c).grammar))
+            .map(|c| c.map(str::to_owned))
+            .collect::<Option<Vec<String>>>()?;
+        let runs_on = r.get("runs_on")?.as_str()?;
+        if !["vps-root", "vps", "ci"].contains(&runs_on) {
+            return None;
+        }
+        let how = r.get("how")?.as_str()?;
+        if how.trim().is_empty() || how.chars().any(char::is_control) {
+            return None;
+        }
+        rows.push((id.to_owned(), runs_on.to_owned(), covers));
+    }
+    Some(rows)
 }
 /// The rows of a text of `ci/skips.json` with their `how` lines and `file` (R23): `skip_rows` of the
 /// text, each row paired with the `how` and `file` of the row of the same index of the same text; `None` when the text is
@@ -8784,5 +8828,36 @@ mod tests {
         drop(held);
         assert!(try_lock_no_wait(lock_path.to_str().unwrap()).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R23
+    // spec: specs/ap/review.md#R13
+    #[test]
+    fn skip_rows_parser_forms() {
+        let ok = r#"{"rows": [{"id": "row-1", "file": "ci/x.sh", "covers": ["src/a.rs", "docs/**"], "runs_on": "vps", "how": "bash ci/x.sh"}]}"#;
+        assert_eq!(
+            skip_rows(ok),
+            Some(vec![(
+                "row-1".to_owned(),
+                "vps".to_owned(),
+                vec!["src/a.rs".to_owned(), "docs/**".to_owned()]
+            )])
+        );
+        assert_eq!(skip_rows(r#"{"rows": []}"#), Some(vec![]));
+        for bad in [
+            "invented\n",
+            r#"{"rows": [], "more": 1}"#,
+            r#"{"rows": [{"id": "Upper", "file": "ci/x.sh", "covers": ["docs/x"], "runs_on": "ci", "how": "x"}]}"#,
+            r#"{"rows": [{"id": "a", "file": "ci/x.sh", "covers": ["docs/x"], "runs_on": "ci", "how": "x"}, {"id": "a", "file": "ci/y.sh", "covers": ["docs/y"], "runs_on": "ci", "how": "y"}]}"#,
+            r#"{"rows": [{"id": "x", "file": "ci/**", "covers": ["docs/x"], "runs_on": "ci", "how": "x"}]}"#,
+            r#"{"rows": [{"id": "x", "file": "ci/x.sh", "covers": [], "runs_on": "ci", "how": "x"}]}"#,
+            r#"{"rows": [{"id": "x", "file": "ci/x.sh", "covers": ["docs/*"], "runs_on": "ci", "how": "x"}]}"#,
+            r#"{"rows": [{"id": "x", "file": "ci/x.sh", "covers": ["docs/x"], "runs_on": "pc", "how": "x"}]}"#,
+            r#"{"rows": [{"id": "x", "file": "ci/x.sh", "covers": ["docs/x"], "runs_on": "ci"}]}"#,
+            r#"{"rows": [{"id": "x", "file": "ci/x.sh", "covers": ["docs/x"], "runs_on": "ci", "how": "  "}]}"#,
+            r#"{"rows": [{"id": "x", "file": "ci/x.sh", "covers": ["docs/x"], "runs_on": "ci", "how": "a\nb"}]}"#,
+        ] {
+            assert_eq!(skip_rows(bad), None, "{bad}");
+        }
     }
 }

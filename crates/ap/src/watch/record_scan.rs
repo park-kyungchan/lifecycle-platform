@@ -1,16 +1,16 @@
 //! The detector `transcripts` of `ap watch` (`specs/ap/watch.md` R50): the session records of this
 //! host's Claude Code and Antigravity sessions under the four record roots of
-//! `specs/ap/request.md` R25, judged line by line by the five forms of `unit::scan::form` and by
+//! `specs/ap/request.md` R25, judged line by line by the five forms of `scan::form` and by
 //! two forms of pasted sign-in output. Only the bytes a record added since the last pass are read,
 //! at most `BOUND` bytes per pass. Record bytes are held in memory only: of a hit only its path,
 //! its line and its form are kept.
 use super::{EVIDENCE, Read, Reading, SUMMARY, Severity, Signal, cut, key, refusal};
 use crate::host::{System, digest, effective_uid, id, new_session_id};
+use crate::scan;
 use crate::store::{
     self,
     work::{Action, actions},
 };
-use crate::unit::scan;
 use serde_json::{Map, Value, json};
 use std::{
     cell::RefCell,
@@ -133,7 +133,7 @@ pub(crate) fn encoded_token_end(line: &[u8], i: usize) -> Option<usize> {
 fn encoded_token(line: &[u8]) -> bool {
     (0..line.len()).any(|i| encoded_token_end(line, i).is_some())
 }
-/// The form a line of a record holds: the first of `unit::scan::form`'s, else `oauth code`, else
+/// The form a line of a record holds: the first of `scan::form`'s, else `oauth code`, else
 /// `encoded token`; a line yields at most one hit.
 pub fn form(line: &[u8]) -> Option<&'static str> {
     scan::form(line)
@@ -867,7 +867,7 @@ fn unescape(bytes: &[u8]) -> Secret {
     }
     Secret(out)
 }
-/// The hit bytes of a line: every span that any form of `form` finds on it, reusing `unit::scan`
+/// The hit bytes of a line: every span that any form of `form` finds on it, reusing `scan`
 /// for the five diff-scan forms and adding pasted sign-in codes and decoded token leaves.
 fn spans(line: &[u8]) -> Vec<Secret> {
     let mut out = vec![];

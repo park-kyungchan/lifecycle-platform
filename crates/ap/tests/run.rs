@@ -2689,7 +2689,7 @@ fn verifier_bash_bound_is_ten_minutes() {
     // `not_on_pc`: the record of a look kept here for the command of its questions.
     let mut r = f.request("kept.md");
     r["ont_role"] = json!("verifier");
-    r["not_on_pc"] = json!("ap unit page <key>");
+    r["not_on_pc"] = json!("ap status <key>");
     let (v, _) = f.run(&r).unwrap();
     assert_eq!(v["state"], "ok", "{v}");
     let rec = f.record("kept.md");
@@ -2698,7 +2698,7 @@ fn verifier_bash_bound_is_ten_minutes() {
         (
             &json!("local"),
             &json!("command_not_on_pc"),
-            &json!("ap unit page <key>")
+            &json!("ap status <key>")
         )
     );
     // No such member on a record that asked for nothing, and no other form of it.

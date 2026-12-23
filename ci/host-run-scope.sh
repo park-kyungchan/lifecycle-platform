@@ -432,7 +432,7 @@ sys.exit(not (r.get("host")=="local" and r.get("reason")=="pc_unreachable" and r
   # built ap; no fake ont; $t/bin neither on its PATH nor bound). Its fake CLI says, printing no
   # content, which of the security audit's must-not-see paths exist in its view (test -e and test -L,
   # never an open), its uid map, its capability sets, and whether a user namespace, the system bus,
-  # `ont describe`, `ap unit run` of a unit and its door answer; and what its `ap check` printed.
+  # `ont describe`, `ap status --brief` and its door answer; and what its `ap check` printed.
   v=$t/view; mkdir -p "$v/bin"
   home=$(getent passwd "$(id -u)" | cut -d: -f6)
   git init -q -b main "$v/repo" && git -C "$v/repo" remote add origin https://github.com/example/view.git \
@@ -463,10 +463,10 @@ conn() { python3 -I -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.co
 conn /run/dbus/system_bus_socket && bus=connected || bus=failed
 conn "$AP_DOOR" && door=connected || door=failed
 echo '{}' | ont describe > /dev/null 2>&1 && ont=0 || ont=nonzero
-ap unit run view-probe-unit < /dev/null > /dev/null 2>&1 && run=0 || run=nonzero
+ap status --brief < /dev/null > /dev/null 2>&1 && st=0 || st=nonzero
 HOST_CARGO_LOCK="$TMPDIR/view.lock" ap check "$PWD" -- true > /dev/null 2> "$TMPDIR/check.err"; crc=$?
 c=$(tr '\n' '|' < "$TMPDIR/check.err" | tr -d '"\\')
-said="seen:$seen; run $runs; uid_map $uid; CapEff $eff; CapBnd $bnd; userns $ns; system_bus_socket $bus; ont describe $ont; ap unit run $run; door $door; check $crc $c"
+said="seen:$seen; run $runs; uid_map $uid; CapEff $eff; CapBnd $bnd; userns $ns; system_bus_socket $bus; ont describe $ont; ap status $st; door $door; check $crc $c"
 printf '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"%s","session_id":"%s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}\n' "$said" "$sid"
 VIEW
   chmod 0755 "$v/bin/claude" "$v/bin/tailscale"
@@ -488,8 +488,8 @@ VIEW
     && [[ "$ans" == *"; CapEff 0000000000000000; CapBnd 0000000000000000; userns failed;"* ]]; } \
     && ok "view: its uid_map is not the host's, CapEff and CapBnd are zero, and unshare --user fails" \
     || bad "view: namespace and capabilities: $ans"
-  { [[ "$ans" == *"; system_bus_socket failed; ont describe nonzero; ap unit run nonzero; door connected;"* ]]; } \
-    && ok "view: a connect to the system bus fails, ont describe and ap unit run exit non-zero, the door connects" \
+  { [[ "$ans" == *"; system_bus_socket failed; ont describe nonzero; ap status nonzero; door connected;"* ]]; } \
+    && ok "view: a connect to the system bus fails, ont describe and ap status exit non-zero, the door connects" \
     || bad "view: bus, store and door: $ans"
   { [[ "$ans" == *"; check 0 check: on this host (pc_unreachable)|"* ]] && [[ "$ans" != *no_pc_in_policy* ]] \
     && grep -q '^ping ' "$t/tailscale.calls" 2> /dev/null; } \

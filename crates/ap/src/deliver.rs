@@ -1082,7 +1082,7 @@ struct Chain<'a> {
 /// tip's review names, which the attempt names (R25, R27).
 type Accepted = (String, Value, Vec<Value>, String);
 /// Step 6: the head of the tip, its accepting review, and the accepting reviews oldest first. A review
-/// stored under an old name of the regroup accepts a commit of the new one (`specs/ap/unit.md` R55).
+/// stored under an old name of the regroup accepts a commit of the new one (`specs/ap/policy.md` R30).
 fn accepted(
     s: &mut impl System,
     c: &Call,
@@ -1187,7 +1187,7 @@ fn checked_merge(
             && field(o, "check_conclusion") == "success"
             && field(o, "repository")
                 .as_str()
-                .is_some_and(|r| crate::unit::object::same_repository(r, repository))
+                .is_some_and(|r| crate::policy::same_repository(r, repository))
             && complete_id(&o["id"])
     }))
 }
@@ -6596,7 +6596,7 @@ fn mark_merges(s: &mut impl System, c: &Call) -> Value {
         for m in &landed {
             if field(m, "repository")
                 .as_str()
-                .is_some_and(|r| crate::unit::object::same_repository(r, repo))
+                .is_some_and(|r| crate::policy::same_repository(r, repo))
             {
                 if let Some(h) = field(m, "merged_commit").as_str() {
                     all_commits.insert(h);
@@ -6709,7 +6709,7 @@ fn mark_merges(s: &mut impl System, c: &Call) -> Value {
     let has_other_repo = landed.iter().any(|m| {
         field(m, "repository")
             .as_str()
-            .is_some_and(|r| !crate::unit::object::same_repository(r, delivered_repo))
+            .is_some_and(|r| !crate::policy::same_repository(r, delivered_repo))
     });
     if has_other_repo && let Some(rows) = c.rec["checkouts"].as_array() {
         for row in rows {
@@ -6731,14 +6731,14 @@ fn mark_merges(s: &mut impl System, c: &Call) -> Value {
             };
             if seen_repos
                 .iter()
-                .any(|r| crate::unit::object::same_repository(r, &co_repo))
+                .any(|r| crate::policy::same_repository(r, &co_repo))
             {
                 continue;
             }
             if !landed.iter().any(|m| {
                 field(m, "repository")
                     .as_str()
-                    .is_some_and(|r| crate::unit::object::same_repository(r, &co_repo))
+                    .is_some_and(|r| crate::policy::same_repository(r, &co_repo))
             }) {
                 continue;
             }

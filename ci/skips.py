@@ -50,18 +50,18 @@ def control(text):
 
 
 def exact_path(text):
-    """A path of the write-set grammar's exact form (specs/ap/unit.md R11)."""
+    """A path of the write-set grammar's exact form (specs/ap/review.md R13)."""
     return bool(text) and all(c not in ("", ".", "..") and not any(x in c for x in "*?[") for c in text.split("/"))
 
 
 def pattern_ok(text):
-    """One pattern of the write-set grammar (specs/ap/unit.md R11): an exact path, or `<dir>/**`."""
+    """One pattern of the write-set grammar (specs/ap/review.md R13): an exact path, or `<dir>/**`."""
     path = text[:-3] if text.endswith("/**") else text
     return 1 <= len(text.encode()) <= 200 and not control(text) and exact_path(path)
 
 
 def meets(covers, path):
-    """Whether a pattern of `covers` covers `path`, as the matcher of the write set reads it (specs/ap/unit-run.md R16)."""
+    """Whether a pattern of `covers` covers `path`, as the matcher of the write set reads it (specs/ap/review.md R13)."""
     for c in covers:
         if c.endswith("/**"):
             if path.startswith(c[:-3] + "/") and len(path) > len(c) - 2:

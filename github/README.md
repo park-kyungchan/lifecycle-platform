@@ -132,7 +132,7 @@ stays on the host's login.
 
 ## The Lead's App and the stage tokens
 
-What follows holds for these files and for `specs/ap/unit-run.md` (R3, R38, R41 to R43). The paths in
+What follows holds for these files and for the policy's `units.github` member (`specs/ap/policy.md` R12, `specs/ap/merge.md` R9). The paths in
 the example are invented.
 
 (i) The secrets. The user writes each secret by hand to a root-owned file of mode `0600` under
@@ -152,8 +152,7 @@ itself); with an expiry. `Workflows` is there for the push of a workflow change,
 run's logs and jobs, and `Commit statuses` for reading the statuses of a head. It is in the file `units.github.stage_tokens` names for that repository, and it is replaced by writing
 that file again: the run reads it anew before each author stage. An implementer or a fixer of that
 repository pushes and writes to its pull request with it (`GH_TOKEN`) and does not see the host's login;
-no verifier holds a login or a token: `ap unit run` gives it the pull request's description as a file and
-posts its report. A repository the policy maps and `stage_tokens` does not name keeps the host's login
+no verifier holds a login or a token. A repository the policy maps and `stage_tokens` does not name keeps the host's login
 for its authors and its `lead-review` until the user writes its token (after the App is installed there)
 and the policy names it; `<n>.credential` in the unit's directory and `credentials` in the run's answer
 show each author's credential, `token` or `host`.
@@ -169,8 +168,7 @@ show each author's credential, `token` or `host`.
 }
 ```
 
-`ap unit run` refuses a policy without `lead_app` (`github_not_mapped`), before it makes or applies
-anything.
+`ap review` and `ap merge` read `lead_app` when posting or revoking `lead-review`.
 
 (v) The order, each step by the one named:
 
@@ -179,13 +177,10 @@ anything.
    (the host policy's source then; it is `host/etc/` here now) and merges under the older `ap`, which installs nothing: its
    `scripts/install-etc.sh` runs `ap policy check` first, and an older `ap` refuses the member
    (`policy_invalid`).
-3. Before this change merges, the Lead stops the dispatch timer (now retired; then no pass starts a
-   unit); from this change's installation until step 4 every `ap unit run` refuses
-   `github_not_mapped`.
+3. Before this change merges, the Lead stops the dispatch timer (now retired).
 4. After that installation the Lead runs `scripts/install-etc.sh install <the merge of step 2>` in that
-   repository's clone (or `ap deliver` does: `specs/ap/deliver.md` R54 to R56), then `ap policy check`,
-   and starts the timer again. A unit refused in between is started by no later pass, so the Lead runs it
-   with `ap unit run <key>`. The host's policy file is never edited by hand (the installer refuses
+   repository's clone (or `ap deliver` does: `specs/ap/deliver.md` R54 to R56), then `ap policy check`.
+   The host's policy file is never edited by hand (the installer refuses
    `target_changed`).
 5. One unit runs to its merge with a `lead-review` whose creator is the App.
 6. Only then, per repository with the App installed and its token named in `units.github.stage_tokens`,
@@ -200,10 +195,9 @@ request of it.
 
 (vi) What a stage token still reaches: every branch and pull request of its repository, another unit's
 too (a push, a close, a branch deleted, a tag created). None of that reaches `main`, which takes only a
-pull request: `ap unit run` posts `lead-review` on the judged head alone, merges with
-`--match-head-commit <that head>` and judges a moved head again (`specs/ap/unit-run.md` R30, R31). With `Workflows`, a stage can change a
+pull request: `ap merge` posts `lead-review` on the judged head alone and lands via the merge train (`specs/ap/merge.md` R9). With `Workflows`, a stage can change a
 workflow on its own branch, and that workflow runs on its push or pull request with the repository's
-Actions secrets (none is wanted, "Actions secrets" above), before `ap unit run`'s protected-path stop reads the diff; `main` still takes only a pull
+Actions secrets (none is wanted, "Actions secrets" above); `main` still takes only a pull
 request that passes `lead-review` and the required checks.
 
 (vii) What it does not reach: another repository and writing a commit status (it only reads them). A push

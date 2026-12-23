@@ -2,9 +2,10 @@
 //! effect (`specs/ap/policy.md` R12 to R16, R25); `ap policy guard`: a change of a guarded model list
 //! held to an owner request and, for a qualification list, an eval run (R26).
 use crate::host::{Answer, Failure, Host, System, error, fail};
+use crate::review;
+use crate::routing;
 use crate::run;
 use crate::store::{self, work::objects};
-use crate::unit::{drive, object, page_review, routing};
 use serde_json::{Map, Value, json};
 use std::{
     ffi::OsString,
@@ -34,8 +35,7 @@ const READERS: [&str; 14] = [
 /// The most entries of `repositories.<name>.generated` and of `repositories.<name>.shared_docs` (R24).
 const RESOLVABLE_MOST: usize = 20;
 /// The generated files and the shared documentation files a policy declares for one repository
-/// (`specs/ap/policy.md` R24): what the update of `ap unit run` resolves on a conflict, what its carry
-/// leaves out of the comparison, and (the shared documents) what no write-set overlap counts.
+/// (`specs/ap/policy.md` R24).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Resolvable {
     /// Each generated file's exact path with the argv that writes it again.
@@ -134,10 +134,363 @@ pub fn resolvable(name: &str, entry: &Value) -> Result<Resolvable, Failure> {
 /// reader finds it (an old name of the regroup read as its new one): none without the entry.
 pub fn resolvable_of(policy: &Value, repository: &str) -> Result<Resolvable, Failure> {
     let all = policy.get("repositories").and_then(Value::as_object);
-    match all.and_then(|all| object::member_of(all, repository)) {
+    match all.and_then(|all| member_of(all, repository)) {
         Some((name, entry)) if entry.is_object() => resolvable(name, entry),
         _ => Ok(Resolvable::default()),
     }
+}
+
+/// The repositories the regroup renamed, each old name with its new one (`specs/ap/policy.md` R30).
+const RENAMED: [(&str, &str); 2] = [
+    (
+        "park-kyungchan/agent-platform",
+        "park-kyungchan/lifecycle-platform",
+    ),
+    (
+        "park-kyungchan/education-platform",
+        "park-kyungchan/academy-platform",
+    ),
+];
+/// The current name of `repository` (`specs/ap/policy.md` R30): an old name of the regroup reads
+/// as its new one, any other name as itself.
+pub fn current_name(repository: &str) -> &str {
+    let renamed = RENAMED.iter().find(|(old, _)| *old == repository);
+    renamed.map_or(repository, |(_, new)| new)
+}
+/// Whether two names name the same repository (`specs/ap/policy.md` R30): equal once each reads as
+/// its current name.
+pub fn same_repository(a: &str, b: &str) -> bool {
+    current_name(a) == current_name(b)
+}
+/// The member of `map` (the policy's `repositories` or `units.github.stage_tokens`) that names
+/// `repository` (`specs/ap/policy.md` R30): the member of exactly that name, else the first one
+/// that names the same repository; with the member's own name.
+pub fn member_of<'a>(
+    map: &'a Map<String, Value>,
+    repository: &str,
+) -> Option<(&'a str, &'a Value)> {
+    if let Some((k, v)) = map.get_key_value(repository) {
+        return Some((k.as_str(), v));
+    }
+    let mut same = map.iter().filter(|(k, _)| same_repository(k, repository));
+    same.next().map(|(k, v)| (k.as_str(), v))
+}
+/// The clone of `repository` named by the host's policy file, an old name of the regroup read as
+/// its new one (`specs/ap/policy.md` R12, R30).
+pub fn clone_of(s: &impl System, repository: &str) -> Result<String, Failure> {
+    let unmapped = || error("repository_not_mapped", "repository");
+    let file = s.policy_file().ok_or_else(unmapped)?;
+    let Some(path) = file.to_str() else {
+        let missing =
+            std::fs::metadata(&file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        return Err(if missing {
+            unmapped()
+        } else {
+            invalid_member("file", "path is not valid UTF-8")
+        });
+    };
+    let bytes = match s.read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(unmapped()),
+        Err(_) => return Err(invalid_member("file", "is unreadable")),
+    };
+    let v: Value =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_member("file", "is not JSON"))?;
+    let v = v
+        .as_object()
+        .ok_or_else(|| invalid_member("file", "is not one JSON object"))?;
+    let Some(all) = v.get("repositories") else {
+        return Err(unmapped());
+    };
+    let all = all
+        .as_object()
+        .ok_or_else(|| invalid_member("repositories", "is not an object"))?;
+    let Some((named, entry)) = member_of(all, repository) else {
+        return Err(unmapped());
+    };
+    let member = format!("repositories.{named}");
+    let entry = entry
+        .as_object()
+        .ok_or_else(|| invalid_member(&member, "is not an object"))?;
+    let Some(clone) = entry.get("clone") else {
+        return Err(unmapped());
+    };
+    let absolute = |p: &&str| {
+        Path::new(p).is_absolute() && !p.contains('\0') && !p.split('/').any(|c| c == "..")
+    };
+    let clone = clone.as_str().filter(absolute);
+    let clone = clone
+        .ok_or_else(|| invalid_member(&format!("{member}.clone"), "is not an absolute path"))?;
+    Ok(clone.to_owned())
+}
+
+const UNITS_DIR: &str = "/var/lib/agent-platform/units";
+const UNIT_TIMEOUTS: [(&str, u64); 3] = [
+    ("implementer", 10_800),
+    ("verifier", 7_200),
+    ("fixer", 7_200),
+];
+/// The member `units.github`: the Lead's App, and the file of each repository's stage token.
+#[derive(Default)]
+#[allow(dead_code, reason = "validated by ap policy check; fields stay typed")]
+pub(crate) struct Github {
+    pub lead_app: Option<(u64, String)>,
+    pub stage_tokens: Map<String, Value>,
+}
+/// A path of the form `units.directory` has.
+fn path_form(d: &str) -> bool {
+    d.starts_with('/')
+        && (2..=400).contains(&d.len())
+        && d.bytes().all(|c| (b'!'..=b'~').contains(&c))
+}
+/// `<owner>/<name>` repository name form.
+fn repository_form(t: &str) -> bool {
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    };
+    matches!(t.split_once('/'), Some((o, n)) if part(o) && part(n) && n != "." && n != "..")
+}
+/// `units.github.lead_app`: exactly `{"id": <1 to 4,294,967,295>, "key": <path>}`.
+pub(crate) fn lead_app(v: &Value) -> Result<(u64, String), Failure> {
+    let m = v.as_object().filter(|m| m.len() == 2);
+    let id = m.and_then(|m| m.get("id")?.as_u64());
+    let id = id.filter(|n| (1..=u64::from(u32::MAX)).contains(n));
+    let key = m.and_then(|m| m.get("key")?.as_str().filter(|k| path_form(k)));
+    let why = "is not {\"id\": an integer of 1 to 4,294,967,295, \"key\": a path}";
+    id.zip(key.map(str::to_owned))
+        .ok_or_else(|| invalid_member("units.github.lead_app", why))
+}
+/// The member `units.github` read by its form alone: no file it names is opened.
+fn github_member(g: &Value) -> Result<Github, Failure> {
+    let g = g
+        .as_object()
+        .ok_or_else(|| invalid_member("units.github", "is not an object"))?;
+    let mut out = Github::default();
+    for (k, v) in g {
+        match k.as_str() {
+            "lead_app" => out.lead_app = Some(lead_app(v)?),
+            "stage_tokens" => {
+                let why = "is not 1 to 32 repositories <owner>/<name>, each with a path";
+                let m = v.as_object().filter(|m| (1..=32).contains(&m.len()));
+                let ok = m.is_some_and(|m| {
+                    m.iter()
+                        .all(|(r, p)| repository_form(r) && p.as_str().is_some_and(path_form))
+                });
+                match (m, ok) {
+                    (Some(m), true) => out.stage_tokens = m.clone(),
+                    _ => return Err(invalid_member("units.github.stage_tokens", why)),
+                }
+            }
+            other => {
+                let member = format!("units.github.{other}");
+                return Err(invalid_member(&member, "is not a member of this form"));
+            }
+        }
+    }
+    Ok(out)
+}
+/// The member `units.approval` (`specs/ap/policy.md` R20).
+#[derive(Clone, Debug)]
+#[allow(dead_code, reason = "validated by ap policy check; fields stay typed")]
+pub(crate) struct Approval {
+    pub by_verifier: bool,
+    pub guarded: Vec<String>,
+    pub sample: u64,
+}
+/// `units.approval` read by its form: exactly `contract`, `guarded` and `sample`.
+fn approval_member(v: &Value) -> Result<Approval, Failure> {
+    let m = v
+        .as_object()
+        .ok_or_else(|| invalid_member("units.approval", "is not an object"))?;
+    for k in m.keys() {
+        if !["contract", "guarded", "sample"].contains(&k.as_str()) {
+            let member = format!("units.approval.{k}");
+            return Err(invalid_member(&member, "is not a member of this form"));
+        }
+    }
+    let by_verifier = match m.get("contract").and_then(Value::as_str) {
+        Some("verifier") => true,
+        Some("lead") => false,
+        _ => {
+            return Err(invalid_member(
+                "units.approval.contract",
+                "is not lead or verifier",
+            ));
+        }
+    };
+    let list = m.get("guarded").and_then(Value::as_array);
+    let list = list.filter(|l| (1..=100).contains(&l.len()));
+    let patterns: Option<Vec<String>> = list.and_then(|l| {
+        l.iter()
+            .map(|p| p.as_str().filter(|t| review::write_set_pattern(t).grammar))
+            .map(|p| p.map(str::to_owned))
+            .collect()
+    });
+    let Some(guarded) = patterns else {
+        let why = "is not 1 to 100 patterns of the write set";
+        return Err(invalid_member("units.approval.guarded", why));
+    };
+    let sample = m.get("sample").and_then(Value::as_u64);
+    let Some(sample) = sample.filter(|n| (2..=100).contains(n)) else {
+        let why = "is not an integer of 2 to 100";
+        return Err(invalid_member("units.approval.sample", why));
+    };
+    Ok(Approval {
+        by_verifier,
+        guarded,
+        sample,
+    })
+}
+/// `units.approval` of the policy, or none (`specs/ap/policy.md` R20).
+pub(crate) fn approval(policy: &Value) -> Result<Option<Approval>, Failure> {
+    match policy.get("units").and_then(|u| u.get("approval")) {
+        None => Ok(None),
+        Some(a) => approval_member(a).map(Some),
+    }
+}
+/// The member `units` (`specs/ap/policy.md` R12, R20, R23): the directory and the timeouts by role.
+pub(crate) fn units(policy: &Value) -> Result<(String, Map<String, Value>), Failure> {
+    let mut timeouts: Map<String, Value> = UNIT_TIMEOUTS
+        .iter()
+        .map(|(k, t)| ((*k).to_owned(), json!(t)))
+        .collect();
+    let Some(m) = policy.get("units") else {
+        return Ok((UNITS_DIR.to_owned(), timeouts));
+    };
+    let m = m
+        .as_object()
+        .ok_or_else(|| invalid_member("units", "is not an object"))?;
+    let mut directory = UNITS_DIR.to_owned();
+    for (k, v) in m {
+        match (k.as_str(), v) {
+            ("directory", Value::String(d))
+                if d.starts_with('/')
+                    && (2..=400).contains(&d.len())
+                    && d.bytes().all(|c| (b'!'..=b'~').contains(&c)) =>
+            {
+                directory = d.clone();
+            }
+            ("github", g) => {
+                github_member(g)?;
+            }
+            ("approval", a) => {
+                approval_member(a)?;
+            }
+            ("compact_window", n) => {
+                if !n
+                    .as_u64()
+                    .is_some_and(|n| (100_000..=1_000_000).contains(&n))
+                {
+                    return Err(invalid_member(
+                        "units.compact_window",
+                        "is not an integer from 100000 to 1000000",
+                    ));
+                }
+            }
+            // Retired (`specs/ap/policy.md` R23): admitted, so that a file installed before stays valid.
+            ("check_rerun", _) => {}
+            ("compact_percent", n) => {
+                if !n.as_u64().is_some_and(|n| (1..=100).contains(&n)) {
+                    return Err(invalid_member(
+                        "units.compact_percent",
+                        "is not an integer from 1 to 100",
+                    ));
+                }
+            }
+            ("timeouts", Value::Object(t)) => {
+                for (name, n) in t {
+                    let seconds = n.as_u64().filter(|n| (1..=86_400).contains(n));
+                    if !timeouts.contains_key(name) || seconds.is_none() {
+                        let member = format!("units.timeouts.{name}");
+                        return Err(invalid_member(
+                            &member,
+                            "is not a timeout of 1 to 86,400 seconds",
+                        ));
+                    }
+                    timeouts.insert(name.clone(), n.clone());
+                }
+            }
+            _ => {
+                return Err(invalid_member(
+                    &format!("units.{k}"),
+                    "is not a member of this form",
+                ));
+            }
+        }
+    }
+    Ok((directory, timeouts))
+}
+/// The member `reviews` of the host's policy file, each member checked (`specs/ap/policy.md` R12);
+/// empty without a file or without the member.
+pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Failure> {
+    let Some(file) = s.policy_file() else {
+        return Ok(Map::new());
+    };
+    let Some(path) = file.to_str() else {
+        let missing =
+            std::fs::metadata(&file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        return match missing {
+            true => Ok(Map::new()),
+            false => Err(invalid_member("file", "path is not valid UTF-8")),
+        };
+    };
+    let bytes = match s.read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(_) => return Err(invalid_member("file", "is unreadable")),
+    };
+    let v: Value =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_member("file", "is not JSON"))?;
+    let v = v.as_object();
+    let v = v.ok_or_else(|| invalid_member("file", "is not one JSON object"))?;
+    let reviews = match v.get("reviews") {
+        None => return Ok(Map::new()),
+        Some(r) => r
+            .as_object()
+            .ok_or_else(|| invalid_member("reviews", "is not an object"))?,
+    };
+    for (k, v) in reviews {
+        let word = v.as_str().filter(|w| !w.is_empty());
+        let ok = match k.as_str() {
+            "runtime" | "model" | "effort" | "permission_mode" | "task" => word.is_some(),
+            "account" => word.is_some_and(|p| Path::new(p).is_absolute() && !p.contains('\0')),
+            "compact_window" => v
+                .as_u64()
+                .is_some_and(|n| (100_000..=1_000_000).contains(&n)),
+            "compact_percent" => v.as_u64().is_some_and(|n| (1..=100).contains(&n)),
+            "next_accounts" => v.as_array().is_some_and(|l| {
+                (1..=4).contains(&l.len())
+                    && l.iter().all(|p| {
+                        p.as_str()
+                            .is_some_and(|p| Path::new(p).is_absolute() && !p.contains('\0'))
+                    })
+            }),
+            "models" => v.as_array().is_some_and(|l| {
+                (1..=64).contains(&l.len())
+                    && l.iter().all(|m| m.as_str().is_some_and(|m| !m.is_empty()))
+            }),
+            "directory" => word.is_some_and(|d| {
+                d.starts_with('/')
+                    && (2..=400).contains(&d.len())
+                    && d.bytes().all(|c| (b'!'..=b'~').contains(&c))
+            }),
+            _ => {
+                return Err(invalid_member(
+                    &format!("reviews.{k}"),
+                    "is not a member of reviews",
+                ));
+            }
+        };
+        if !ok {
+            return Err(invalid_member(
+                &format!("reviews.{k}"),
+                "has the wrong form",
+            ));
+        }
+    }
+    Ok(reviews.clone())
 }
 
 /// Default required-check wait timeout in minutes for `ap merge` (`specs/ap/merge.md` R7).
@@ -812,7 +1165,7 @@ pub fn train_release(policy: &Value) -> Result<bool, Failure> {
             .ok_or_else(|| invalid("deliver.train_release is not a boolean".to_owned())),
     }
 }
-/// The path of the host's policy file in this repository (R27, R28; `specs/ap/unit-run.md` R60).
+/// The path of the host's policy file in this repository (R27, R28).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
 const OWNER_LISTS: [&str; 5] = [
@@ -1212,18 +1565,18 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
         failure,
     })?;
     let value = value.unwrap_or_default();
-    at("units", drive::units(&value).map(drop))?;
-    at("reviews", page_review::policy(&w).map(drop))?;
+    at("units", units(&value).map(drop))?;
+    at("reviews", reviews_policy(&w).map(drop))?;
     match value.get("repositories") {
         None => {}
         Some(Value::Object(all)) => {
             for key in all.keys() {
-                at("repositories", object::clone_of(&w, key).map(drop))?;
+                at("repositories", clone_of(&w, key).map(drop))?;
                 at("repositories", resolvable(key, &all[key]).map(drop))?;
             }
         }
         // Not an object: the reader refuses for any name.
-        Some(_) => at("repositories", object::clone_of(&w, "").map(drop))?,
+        Some(_) => at("repositories", clone_of(&w, "").map(drop))?,
     }
     at("work", work(&value).map(drop))?;
     at("check", crate::check::hosts(&value).map(drop))?;

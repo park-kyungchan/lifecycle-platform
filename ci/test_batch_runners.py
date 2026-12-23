@@ -2533,7 +2533,7 @@ class TestBatchInputScan(unittest.TestCase):
 
     @staticmethod
     def _planted_cases() -> list[tuple[str, str, str]]:
-        # Every piece is shorter than specs/ap/unit-run.md#R44 minimums and joined at runtime.
+        # Every piece is shorter than specs/ap/watch.md#R50 minimums and joined at runtime.
         return [
             ("input_secret", "private_key", "-----BEG" + "IN RSA PRI" + "VATE KEY-----"),
             ("input_secret", "private_key", "-----BEG" + "IN PRI" + "VATE KEY-----"),

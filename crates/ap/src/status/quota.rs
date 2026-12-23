@@ -3,11 +3,12 @@
 //! the newest recorded subscription-stage observation per account and window stand in.
 use super::usage;
 use crate::host::{Failure, Host, LIMIT, System, args, error, fail, new_session_id};
+#[cfg(test)]
+use crate::routing;
 use crate::{
     policy,
     run::{AGY_TOKEN, glob, parse_rfc3339, stamp},
     store,
-    unit::routing,
     watch::epoch,
 };
 use serde_json::{Value, json};
@@ -770,6 +771,7 @@ pub(crate) struct QuotaRouting {
 }
 
 /// The route chosen by the zero-token quota-aware selector.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SelectedRoute {
     pub runtime: String,
@@ -955,6 +957,7 @@ pub(crate) fn config(policy: &Value) -> Result<Option<QuotaRouting>, Failure> {
     }))
 }
 
+#[cfg(test)]
 fn family_tier(model: &str) -> Option<&'static str> {
     if model == "opus"
         || model == "claude-opus-5-5-high"
@@ -975,10 +978,12 @@ fn family_tier(model: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
 fn is_review_role(role: &str) -> bool {
     role == "reviewer"
 }
 
+#[cfg(test)]
 pub(crate) fn tier_for<'a>(
     cfg: &'a QuotaRouting,
     role: &str,
@@ -1333,6 +1338,7 @@ fn route_remaining(snapshot: &Value, runtime: &str, model: &str, account: &str) 
     routed_summary(snapshot, runtime, model, account).map(|summary| summary.min_pct)
 }
 
+#[cfg(test)]
 fn effort_rank(effort: &str) -> u8 {
     match effort {
         "low" => 1,
@@ -1342,6 +1348,7 @@ fn effort_rank(effort: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 fn account_capacity(cfg: &QuotaRouting, account: &str) -> f64 {
     cfg.capacity.get(account).copied().unwrap_or(1.0)
 }
@@ -1354,6 +1361,7 @@ fn read_live(snapshot: &Value, runtime: &str, account: &str) -> bool {
 }
 
 /// Sorts accounts with room: those with a live reading first, then by the room they have.
+#[cfg(test)]
 fn most_room_first(snapshot: &Value, runtime: &str, accounts: &mut [(String, f64)]) {
     accounts.sort_by(|a, b| {
         let live = |account: &str| read_live(snapshot, runtime, account);
@@ -1382,6 +1390,7 @@ pub(crate) fn review_account_ready(
                 .any(|(rt, a)| read_live(snapshot, rt, a) && room(rt, a)))
 }
 
+#[cfg(test)]
 fn order_route_accounts(
     cfg: &QuotaRouting,
     snapshot: &Value,
@@ -1411,6 +1420,7 @@ fn order_route_accounts(
 
 /// The route of [`route_with_room`]: on live readings alone when they give one, else on every reading. Without any, a
 /// strict cross-family look fails closed (`cross_family_unavailable`) and any other keeps the requested route.
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "route selection inputs: policy, config, snapshot, role, request, allowed models, strictness, bar filter"
@@ -1470,6 +1480,7 @@ fn select_route_inner(
 /// reviewer/verifier lookup under `routing.cross_family == true`), unmeasured accounts do NOT bypass
 /// `short` and returned `accounts` exclude all unmeasured and short accounts. With `live_only`, a
 /// reading that is not live gives no room to a strict look or to a candidate. `None` when nothing has room.
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "route selection inputs: policy, config, snapshot, role, request, allowed models, strictness, live readings only, bar filter"
@@ -1750,6 +1761,7 @@ fn select_live_route(
 
 /// What a look avoids: the runtimes of the work it judges, and that work's model family `F` as the caller knows it
 /// (`None` for a writer or an implementer, whose `avoid` is empty).
+#[cfg(test)]
 pub(crate) struct Avoid<'a> {
     pub runtimes: &'a [String],
     pub family: Option<&'a str>,
@@ -1759,6 +1771,7 @@ pub(crate) struct Avoid<'a> {
 /// `routing.map.*.{small,large}.implementer`, and `writer{,.small,.large}`) belongs to the `google` model family.
 /// When true and every avoided runtime is `agy`, no earlier `agy` author/fixer/writer stage could have run a
 /// non-`google` family.
+#[cfg(test)]
 pub(crate) fn agy_authors_pure_google(policy: &Value, cfg: &QuotaRouting) -> bool {
     for tier_name in ["large", "medium"] {
         if let Some(entries) = cfg.tiers.get(tier_name)
@@ -1819,6 +1832,7 @@ pub(crate) fn agy_authors_pure_google(policy: &Value, cfg: &QuotaRouting) -> boo
 /// Shared predicate for multi-family `agy` cross-family verifier admission (`specs/ap/policy.md` R22): true ONLY
 /// when `pure_agy_google` holds, `avoid.runtimes` is non-empty and consists solely of `"agy"`, `avoid.family` is
 /// `Some("google")`, `candidate_runtime == "agy"`, and `candidate_model` has a known non-`"google"` family.
+#[cfg(test)]
 pub(crate) fn allows_multi_family_agy(
     pure_agy_google: bool,
     avoid: &Avoid<'_>,
@@ -1837,6 +1851,7 @@ pub(crate) fn allows_multi_family_agy(
 /// (such as `agy/claude-opus-5-5-high`) is admitted ONLY when [`allows_multi_family_agy`] holds (pure-`google` `agy`
 /// author configuration and history), blocking `[claude, codex]` -> `agy/claude-*` as well as `[claude, agy]` and
 /// `[agy, claude]`; every other candidate fails closed on `avoid.runtimes` or matching `avoid.family`.
+#[cfg(test)]
 fn avoids(
     avoid: &Avoid<'_>,
     admitted: bool,
@@ -1856,6 +1871,7 @@ fn avoids(
 }
 
 /// A selected route, and for a look on the family it judges whether that look was admitted.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LiveRoute {
     pub route: SelectedRoute,
@@ -1867,6 +1883,7 @@ pub(crate) struct LiveRoute {
 }
 
 /// The sentence for a route whose first account has room only by a reading that is not live (R22).
+#[cfg(test)]
 fn not_live(snapshot: &Value, route: &SelectedRoute) -> Option<String> {
     let account = route.accounts.first()?;
     let row = account_row(snapshot, &route.runtime, account)?;
@@ -1891,6 +1908,7 @@ fn not_live(snapshot: &Value, route: &SelectedRoute) -> Option<String> {
 /// `avoid.family`, and under `routing.cross_family == true` NEVER lifts avoids via `others_short` and fails
 /// closed (`cross_family_unavailable`) when `quota_routing` is absent, `tier_for` is `None`, or no eligible
 /// measured cross-family candidate meets `min_remaining_percent`.
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "a route's inputs: the host, the policy, the store, the role, the request and three filters"
@@ -1921,6 +1939,7 @@ pub(crate) fn select_judged_route(
 }
 
 /// [`select_judged_route`] reusing an already-probed `existing_snapshot` when supplied.
+#[cfg(test)]
 #[allow(
     clippy::too_many_arguments,
     reason = "a route's inputs: the host, the policy, the store, the role, the request, three filters, and optional snapshot"
@@ -4028,7 +4047,7 @@ mod tests {
         .unwrap();
         assert_eq!(free.accounts, ["/claude-observed", "/claude-static"]);
         // Judging Claude's work, no Claude candidate is selected: with no other above the minimum, the static
-        // route stays (and `ap unit` refuses a same-family pair before a run, `specs/ap/routing.md` R5).
+        // route stays (and routing refuses a same-family pair, `specs/ap/routing.md` R5).
         // A short account goes after an unmeasured one: /claude-static has no measurement.
         let mut short_policy = policy.clone();
         short_policy["quota_routing"]["min_remaining_percent"] = json!(90);
@@ -4430,7 +4449,6 @@ mod tests {
     }
 
     // spec: specs/ap/policy.md#R22
-    // spec: specs/ap/unit-review.md#R1
     #[test]
     fn live_quota_validates_before_probing_and_reads_the_explicit_store() {
         let mut policy = sample_quota_policy();

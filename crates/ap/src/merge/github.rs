@@ -69,7 +69,7 @@ pub(super) fn read_pr(
         30_000,
     )?;
     if !reply.success {
-        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
+        return Err(gh_error(&crate::host::redact(&reply.bytes)));
     }
     let v: Value =
         serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_pr_json"))?;
@@ -124,7 +124,7 @@ pub(super) fn count_unresolved_threads(
     ]);
     let reply = call_gh(s, repository, &a, 30_000)?;
     if !reply.success {
-        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
+        return Err(gh_error(&crate::host::redact(&reply.bytes)));
     }
     let v: Value =
         serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_threads_json"))?;
@@ -149,7 +149,7 @@ pub(super) fn read_pr_base_sha(
     let path = format!("repos/{repository}/pulls/{number}");
     let reply = call_gh(s, repository, &args(&["api", &path]), 30_000)?;
     if !reply.success {
-        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
+        return Err(gh_error(&crate::host::redact(&reply.bytes)));
     }
     let v: Value =
         serde_json::from_slice(&reply.stdout).map_err(|_| gh_error("invalid_pull_json"))?;
@@ -177,7 +177,7 @@ pub(super) fn patch_pr_base(
         30_000,
     )?;
     if !reply.success {
-        return Err(gh_error(&crate::unit::redact(&reply.bytes)));
+        return Err(gh_error(&crate::host::redact(&reply.bytes)));
     }
     Ok(())
 }
@@ -239,7 +239,7 @@ pub(super) fn pr_merge(
         ]),
         60_000,
     )?;
-    Ok((reply.success, crate::unit::redact(&reply.bytes)))
+    Ok((reply.success, crate::host::redact(&reply.bytes)))
 }
 
 fn job_not_started(s: &mut impl System, repository: &str, check: &Value) -> bool {

@@ -105,7 +105,7 @@ fn request(r: &Value) -> Result<Request, Failure> {
         review: minutes(r, "autoreview_minutes", 40)?,
     })
 }
-/// The stage-token prefix required by `units.github.stage_tokens` (`specs/ap/unit-run.md` R41).
+/// The stage-token prefix required by `units.github.stage_tokens`.
 const STAGE_TOKEN_PREFIX: &str = "github_pat_";
 
 /// Reads the host policy file as JSON (`Value::Null` when absent, unreadable, or non-JSON).
@@ -119,7 +119,7 @@ fn policy_of(s: &impl System) -> Value {
 
 /// Calls `gh` for `repository` using `policy["units"]["github"]["stage_tokens"]` when mapped.
 ///
-/// When `repository` is mapped in `units.github.stage_tokens` (`unit::object::member_of`), reads
+/// When `repository` is mapped in `units.github.stage_tokens` (`policy::member_of`), reads
 /// the token file via `s.read`, validates strict `github_pat_` + 1..=255 ASCII alphanumeric/`_`
 /// (after optional trailing `\r\n`/`\n` trim), fails closed with `stage_token_unreadable`
 /// (`detail: {"reason": "read"|"form"}`) if unreadable or malformed (never falling back to
@@ -151,7 +151,7 @@ pub(crate) fn stage_token(
     let mapped = policy
         .pointer("/units/github/stage_tokens")
         .and_then(Value::as_object)
-        .and_then(|m| crate::unit::object::member_of(m, repository));
+        .and_then(|m| crate::policy::member_of(m, repository));
     let Some((_, entry)) = mapped else {
         return Ok(None);
     };
@@ -583,7 +583,7 @@ fn status(end: &str) -> u8 {
 pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     wait(s, r, false)
 }
-/// `execute` before a verifier round (`specs/ap/unit-run.md` R17): a draft stays a draft, and is marked
+/// `execute` before a verifier round: a draft stays a draft, and is marked
 /// ready only when the repository's workflow skipped its head because it is a draft's.
 pub fn execute_draft(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     wait(s, r, true)

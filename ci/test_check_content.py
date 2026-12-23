@@ -90,7 +90,7 @@ class CheckContent(Scratch, unittest.TestCase):
 
     def test_a_verb_the_command_has_passes(self):
         root = self.fixture()
-        self.append(root, 'Run `ap unit < request.json`, `ap run`, `ap gate` and `ap deliver`; see `crates/ap/README.md` sections "One stage" and "The gate" and README "One unit".')
+        self.append(root, 'Run `ap review start < request.json`, `ap run`, `ap gate` and `ap deliver`; see `crates/ap/README.md` sections "One stage" and "The gate" and README "One review".')
         code, out = run_check(root)
         self.assertEqual(code, 0, out)
 
@@ -111,7 +111,7 @@ class CheckContent(Scratch, unittest.TestCase):
 
     def test_a_section_named_after_the_word_readme_is_read_too(self):
         root = self.fixture()
-        line = self.append(root, '(README "One unit" and README "Gone")')
+        line = self.append(root, '(README "One review" and README "Gone")')
         code, out = run_check(root)
         self.assertEqual(code, 1, out)
         self.assertIn(f'unknown_readme_section@content/{TARGET}:{line}: "Gone"', out)
@@ -308,7 +308,7 @@ class QuotedNames(Scratch, unittest.TestCase):
         root = self.fixture()
         for line in ("Ask `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"<pool>\"}}'` or `ont fn <name>`.", "Print `ont render <<< '{\"view\":\"units_of_intent\",\"args\":{\"intent\":\"<key>\"}}'`.",
                      "Apply `set_hold`; the code `check_not_passed` comes from the source and `open_finding` from the schema.",
-                     "Run `ap check <dir> --timeout 60 -- cargo test --locked`, `ap review start`, `ap unit used <key> --evidence <text>` and `ap intent check-design --strict <path>`.",
+                     "Run `ap check <dir> --timeout 60 -- cargo test --locked`, `ap review start`, `ap status --brief` and `ap intent check-design --strict <path>`.",
                      "The map judge_the_moon stands in no backticks."):
             self.append(root, line)
         code, out = run_check(root)

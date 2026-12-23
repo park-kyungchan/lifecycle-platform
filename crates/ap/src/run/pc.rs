@@ -364,11 +364,11 @@ fn parse(text: &str) -> Option<Found> {
         head: head?,
     })
 }
-/// The admission of host `pc` that the askers of `ap unit` follow (`specs/ap/run.md` R78, R79): a
+/// The admission of host `pc` (`specs/ap/run.md` R78, R79): a
 /// `reviewer` (`ont_role` `verifier` or none) or `writer` of runtime `claude`, `agy` or `codex`, whose
 /// request is `plain`: `limits` of `scratch` and at most `read_only` files of at most 1 MiB, and no
 /// `resume`, `mcp_config` or `expect.file`. An `implementer` or a `fixer` is `author_admitted`'s, which
-/// `ap run` alone reads, so no asker of `ap unit` asks the PC for an author.
+/// `ap run` alone reads.
 pub(crate) fn admitted(runtime: super::Runtime, role: &str, plain: bool) -> bool {
     matches!(
         runtime,
@@ -437,7 +437,7 @@ fn bound_of(reading: &check::Reading, pc: &Pc, role: &str, total: u64, review: u
     };
     (load.min(memory), memory < load)
 }
-/// The filter of the one search of `held`: the active holds, as `ap status` and `ap unit run` read them.
+/// The filter of the one search of `held`: the active holds, as `ap status` reads them.
 fn active() -> Value {
     json!({"all": [{"eq": ["status", "active"]}]})
 }

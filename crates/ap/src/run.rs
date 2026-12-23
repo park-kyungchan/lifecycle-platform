@@ -527,6 +527,7 @@ fn hidden_now(home: &str, workspace_root: &Path) -> Vec<(String, bool)> {
 /// any related hidden path (including `.claude*`, `.gemini`, `.ssh`, `.gnupg`,
 /// `.google_authenticator`, `/etc/agent-platform/credentials`, `private/`), remounts `/`
 /// read-only, and drops all capabilities. None without a passwd entry for this user (R10).
+#[cfg(test)]
 pub(crate) fn check_view(s: &impl System, dir: &str) -> Option<Vec<String>> {
     let home = s.home()?.to_string_lossy().into_owned();
     let workspace_root = effective_workspace_root(s);
@@ -1503,7 +1504,7 @@ fn git(
             .map(|(k, v)| format!("{k}={v}")),
     );
     a.extend(args(&["LC_ALL=C", "git", "-C", cwd]));
-    // No hook or fsmonitor program of the worktree runs (`specs/ap/unit-run.md` R39).
+    // No hook or fsmonitor program of the worktree runs.
     a.extend(args(&crate::review::GIT_SAFE));
     a.extend(args(command));
     s.call("env", &a, &Value::Null, 10_000)
@@ -1528,11 +1529,6 @@ fn written(path: &str, before: &Value) -> bool {
 }
 fn request(s: &mut impl System, r: &Value) -> Result<Request, Failure> {
     request_at(s, r, true)
-}
-/// Every check of a request but those that need its `cwd` to exist: for a caller that admits a
-/// stage before the stage's worktree exists (`ap unit`).
-pub(crate) fn admit_stage(s: &mut impl System, r: &Value) -> Result<(), Failure> {
-    request_at(s, r, false).map(|_| ())
 }
 /// `at_cwd`: the stage's `cwd` is checked as it exists now. Both Claude and `agy` stages are
 /// admitted for every role (`reviewer`, `implementer`, `fixer`, `writer`; verifier via `ont_role`).
@@ -2043,35 +2039,6 @@ fn resumed_record(
     };
     let (session, account) = (session.to_owned(), account.to_owned());
     Ok((rec, session, account, home))
-}
-/// Whether the admission of a reviewer's stage under `limits` on `runtime` that resumes the record at
-/// `file`, in the record's own `cwd` and on the record's account and model, passes the checks of
-/// `resumed_record` and the policy's model and account rule: the choice of the key form of `ap unit
-/// review` (`specs/ap/unit-review.md` R32). Reads; applies nothing.
-pub(crate) fn resume_admitted(s: &mut impl System, file: &str, runtime: &str) -> bool {
-    let Some(runtime) = Runtime::of(Some(&json!(runtime))) else {
-        return false;
-    };
-    let read = std::fs::read(file).ok();
-    let Some(rec) = read.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
-        return false;
-    };
-    let (Some(account), Some(cwd), Some(model)) = (
-        rec["account"].as_str(),
-        rec["cwd"].as_str(),
-        rec["model"].as_str(),
-    ) else {
-        return false;
-    };
-    let accounts = [account.to_owned()];
-    if resumed_record(s, file, runtime, &accounts, cwd, "reviewer", true).is_err() {
-        return false;
-    }
-    match policy_for(s, false) {
-        Ok(None) => true,
-        Ok(Some(p)) => p.admit(runtime, "reviewer", model, &accounts).is_ok(),
-        Err(_) => false,
-    }
 }
 /// The `home` of an `agy` record that a resume runs in: a directory under `<account>/homes` (links
 /// and `..` resolved), the `homes` directory itself excluded. None otherwise.
@@ -5189,7 +5156,7 @@ pub fn close(s: &mut impl System, r: &Value) -> Result<Value, Refused> {
         p["duration_seconds"] = json!(d);
     }
     let out = record.strip_suffix(".run.json").unwrap_or(record);
-    // The stage's own request id: the close its `ap run` would have applied (unit-run R7).
+    // The stage's own request id: the close its `ap run` would have applied (`specs/ap/run-object.md` R14).
     let rid = format!("run-{}-close", &digest(out.as_bytes())[..32]);
     let role = run["role"].as_str().unwrap_or_default();
     store::close_run(s, store.as_deref(), (&rid, role, &p)).map_err(failed)?;

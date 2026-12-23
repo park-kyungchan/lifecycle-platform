@@ -11,7 +11,6 @@
 mod break_glass;
 mod github;
 mod shared;
-pub(crate) use github::require_head_check;
 
 use crate::accept::{self, MergeTree, Tree};
 use crate::host::{
@@ -21,7 +20,7 @@ use crate::host::{
 use crate::policy;
 use crate::review::{self, GIT_SAFE};
 use crate::store::{
-    self, Actor, Found, Seen,
+    self, Actor, Found, Seen, at,
     work::{
         Id, actions,
         interfaces::SubjectRef,
@@ -31,7 +30,6 @@ use crate::store::{
         },
     },
 };
-use crate::unit::{drive, object};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -277,7 +275,7 @@ fn verify_policy_repository(s: &impl System, repository: &str) -> Result<(), Fai
     let Some(repos) = policy.get("repositories").and_then(Value::as_object) else {
         return Err(error("invalid_input", "repository"));
     };
-    if object::member_of(repos, repository).is_none() {
+    if policy::member_of(repos, repository).is_none() {
         return Err(error("invalid_input", "repository"));
     }
     Ok(())
@@ -308,7 +306,7 @@ fn newest_closed_packet_review(
         .filter(|(_, f)| {
             f["repository"]
                 .as_str()
-                .is_some_and(|r| r == repository || object::same_repository(r, repository))
+                .is_some_and(|r| r == repository || policy::same_repository(r, repository))
                 && f["pull_request"].as_u64() == Some(pull_request)
         })
         .max_by(|(k1, f1), (k2, f2)| {
@@ -477,7 +475,7 @@ fn requests_summary(ledger: Option<&[(String, String)]>, repository: &str) -> Va
 }
 
 /// Core of `ap merge request` (`specs/ap/merge.md` R2, R15), callable in-process with an explicit
-/// store role and optional request id (used by `ap unit run` with role `dispatch`).
+/// store role and optional request id.
 pub(crate) fn request(
     s: &mut impl System,
     store: Option<&str>,
@@ -673,6 +671,61 @@ fn execute_withdraw(
     ))
 }
 
+/// The session that holds the lease of the wave of the unit `u` (`specs/ap/merge.md` R17): the
+/// wave's `lead_session` when its `lead_lease_until` is after the store's now. The wave is the one
+/// `wave_ref` names, else the waves of the unit's intent (view `waves_of_intent`) with the unit's
+/// number `wave`; a unit with neither reads nothing. None when no wave has a lease ahead: the
+/// caller keeps its check of the intent's Lead.
+fn wave_lease_holder(
+    s: &mut impl System,
+    store: Option<&str>,
+    u: &Value,
+) -> Result<Option<String>, Failure> {
+    let mut seen = Seen::default();
+    let waves = if let Some(key) = u["wave_ref"]["native_key"].as_str() {
+        let read = at(store::head_now_of::<objects::Wave>(s, store, key), "wave")?;
+        read.map(|(_, w, now)| {
+            seen.now = now;
+            w
+        })
+        .into_iter()
+        .collect()
+    } else if let (Some(number), Some(intent)) =
+        (u["wave"].as_u64(), u["intent"]["native_key"].as_str())
+    {
+        let args = json!({ "intent": intent });
+        let rows = at(store::view_rows(s, store, "waves_of_intent", args), "wave")?;
+        let mut waves = vec![];
+        for row in rows {
+            let key = row.get("Key").and_then(Value::as_str).unwrap_or_default();
+            let n = row.get("Number").and_then(Value::as_str);
+            if key.is_empty() || n.and_then(|n| n.parse::<u64>().ok()) != Some(number) {
+                continue;
+            }
+            let read = at(store::head_now_of::<objects::Wave>(s, store, key), "wave")?;
+            if let Some((_, w, now)) = read {
+                seen.now = seen.now.or(now);
+                waves.push(w);
+            }
+        }
+        waves
+    } else {
+        vec![]
+    };
+    let now = seen.now.unwrap_or_else(|| {
+        let since = s.wall().duration_since(UNIX_EPOCH);
+        since.map_or(0, |d| d.as_secs())
+    });
+    let ahead = |w: &Value| -> Option<String> {
+        let until = w["lead_lease_until"].as_str().and_then(crate::watch::epoch);
+        let holder = w["lead_session"].as_str().filter(|h| !h.is_empty());
+        holder
+            .filter(|_| until.is_some_and(|t| t > now))
+            .map(str::to_owned)
+    };
+    Ok(waves.iter().find_map(ahead))
+}
+
 // ---- Subcommand: approve (R13) -----------------------------------------------------------------
 
 fn execute_approve(
@@ -708,7 +761,7 @@ fn execute_approve(
     if let Some(unit_key) = m["unit"]["native_key"].as_str()
         && let Some(u) = store::get_of::<objects::Unit>(s, store, unit_key)?
     {
-        holder = drive::wave_lease_holder(s, store, &u)?;
+        holder = wave_lease_holder(s, store, &u)?;
     }
     // R13 & Decision (7): admitted only for the Lead of the merge's intent; without an intent,
     // needs the role `lead`.
@@ -1133,7 +1186,7 @@ fn git_stdout(s: &mut impl System, wt: &str, command: &[&str], ms: u64) -> Resul
         return Err(fail(
             "git_failed",
             "git",
-            json!(crate::unit::redact(&reply.bytes)),
+            json!(crate::host::redact(&reply.bytes)),
         ));
     }
     String::from_utf8(reply.stdout).map_err(|_| fail("git_failed", "git", json!("non_utf8")))
@@ -1159,7 +1212,7 @@ fn ls_remote_ref(
         return Err(fail(
             "git_failed",
             "git",
-            json!(crate::unit::redact(&reply.bytes)),
+            json!(crate::host::redact(&reply.bytes)),
         ));
     }
     let out = String::from_utf8_lossy(&reply.stdout);
@@ -1194,7 +1247,7 @@ fn ensure_trunk_clone<'a>(
         let wt_path = scratch.0.join("wt");
         let wt_str = wt_path.to_string_lossy().into_owned();
         let remote = remote_url_for(repository);
-        let reference = object::clone_of(s, repository).ok();
+        let reference = policy::clone_of(s, repository).ok();
         let mut cmd: Vec<&str> = vec!["clone", "--quiet"];
         if let Some(ref_path) = reference.as_deref() {
             cmd.extend(["--reference-if-able", ref_path]);
@@ -1205,7 +1258,7 @@ fn ensure_trunk_clone<'a>(
             return Err(fail(
                 "git_failed",
                 "git",
-                json!(crate::unit::redact(&reply.bytes)),
+                json!(crate::host::redact(&reply.bytes)),
             ));
         }
         clones.insert(
@@ -1232,7 +1285,7 @@ fn fetch_branch(s: &mut impl System, wt: &str, branch: &str) -> Result<String, F
         return Err(fail(
             "git_failed",
             "git",
-            json!(crate::unit::redact(&reply.bytes)),
+            json!(crate::host::redact(&reply.bytes)),
         ));
     }
     let spec = format!("refs/remotes/origin/{branch}^{{commit}}");
@@ -1433,7 +1486,7 @@ pub fn build_candidate(
         return Err(fail(
             "git_failed",
             "commit_tree",
-            json!(crate::unit::redact(&reply.bytes)),
+            json!(crate::host::redact(&reply.bytes)),
         ));
     }
     let candidate = String::from_utf8(reply.stdout)
@@ -1481,7 +1534,7 @@ fn diff_paths(
         return Err(fail(
             "git_failed",
             "diff",
-            json!(crate::unit::redact(&reply.bytes)),
+            json!(crate::host::redact(&reply.bytes)),
         ));
     }
     let mut set = BTreeSet::new();
@@ -1887,7 +1940,7 @@ fn post_lead_review_success(
     ) else {
         return Ok(());
     };
-    let reply = crate::unit::redact(f.detail.to_string().as_bytes());
+    let reply = crate::host::redact(f.detail.to_string().as_bytes());
     let key = format!(
         "lead-review-post-failed-{}",
         &digest(sm.key.as_bytes())[..16]
@@ -2174,7 +2227,7 @@ fn drive_from_r7(
                     return Err(fail(
                         "git_failed",
                         "push_train",
-                        json!(crate::unit::redact(&reply.bytes)),
+                        json!(crate::host::redact(&reply.bytes)),
                     ));
                 }
             }
@@ -2394,7 +2447,7 @@ fn drive_from_r7(
                                 "merge {} push to {} reported Bypassed rule violations",
                                 sm.key, sm.trunk_key
                             ),
-                            Some(&crate::unit::redact(&reply.bytes)),
+                            Some(&crate::host::redact(&reply.bytes)),
                         );
                     }
                     return read_back_and_close(s, store, wt, &sm, Some(check_seconds), None);
@@ -3190,7 +3243,7 @@ fn execute_run(
 ) -> Result<(Value, u8), Failure> {
     let policy_val = crate::policy::policy(s)?.unwrap_or_else(|| json!({}));
     let merge_policy = policy::merge(&policy_val)?;
-    let guarded = drive::approval(&policy_val)?
+    let guarded = policy::approval(&policy_val)?
         .map(|a| a.guarded)
         .unwrap_or_default();
     let cfg = WorkerConfig {

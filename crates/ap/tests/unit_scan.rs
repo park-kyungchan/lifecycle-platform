@@ -1,4 +1,4 @@
-//! The scan of the added lines for a secret (`specs/ap/unit-run.md` R44): the five forms, the reading
+//! The scan of added lines and records for a secret (`specs/ap/watch.md` R50): the five forms, the reading
 //! of two commits made with `git` in a temporary directory, the admissions and the detail. Every
 //! secret-shaped text here is built at run time from parts, so that no line of this file holds a form.
 #![allow(
@@ -6,9 +6,9 @@
     clippy::expect_used,
     reason = "a test fails by panicking, so an unwrap or an expect in its helpers is how it reports"
 )]
-// spec: specs/ap/unit-run.md#R44
+// spec: specs/ap/watch.md#R50
 use ap::host::Host;
-use ap::unit::scan::{Ended, Hit, added, admissions, detail, form, scan};
+use ap::scan::{Ended, Hit, added, admissions, detail, form, scan};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
@@ -388,7 +388,7 @@ fn a_moved_file_has_its_hits_at_the_new_path() {
     );
 }
 
-// spec: specs/ap/unit-run.md#R44
+// spec: specs/ap/watch.md#R50
 #[test]
 fn a_diff_between_one_and_sixteen_mib_is_scanned_and_catches_secrets() {
     let r = Repo::new();
@@ -405,7 +405,7 @@ fn a_diff_between_one_and_sixteen_mib_is_scanned_and_catches_secrets() {
     );
 }
 
-// spec: specs/ap/unit-run.md#R44
+// spec: specs/ap/watch.md#R50
 #[test]
 fn a_diff_past_the_ports_limit_ends_without_a_reply_and_names_its_path() {
     let r = Repo::new();

@@ -252,7 +252,7 @@ add_review() { # <key> <kind> <head> <status> <verdict> <repository> <pull_reque
     "$@" >>"$FAKE_ONT_DB"
 }
 repo=park-kyungchan/lifecycle-platform
-# The old name of the same repository (specs/ap/unit.md R55): a review stored under it counts as one of this repository.
+# The old name of the same repository (specs/ap/policy.md R30): a review stored under it counts as one of this repository.
 old_repo=park-kyungchan/agent-platform
 merge_pr() { # <n> <extra file or ->: a feature branch with policy version n, merged without a fast-forward
   local n=$1 branch=feature-$1
@@ -645,7 +645,7 @@ ok "install after a rollback with no commit recorded checks the commit alone" rc
 ok "and checks the target against the recorded digest" target_is 12
 ok "no staging directory is left after the cases" not compgen -G "$TMPDIR/etc-stage.*"
 
-# ---- a review that ap unit run carried to an updated head ----------------------------------------------------------
+# ---- a carried review on an updated head ----------------------------------------------------------
 # A carried review has carried_from and no pull_request: it counts by the number of the review it was carried from,
 # read with ont get. The merges 14 to 26 are added to the repository after every case above.
 add_row() { # <key> <kind> <head> <status> <verdict> <repository> <pull_request or -> <carried_from or ->

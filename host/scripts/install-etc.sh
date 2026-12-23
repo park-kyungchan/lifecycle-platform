@@ -121,12 +121,12 @@ source_ok() { # <commit>: the policy file is a regular blob there
 # ---- the accepted check --------------------------------------------------------------------------
 # ap deliver's step 6 for this repository: a merge whose second parent has the merge's tree and for which
 # the store holds a closed accepting review of kind packet for that head, this repository and the number of
-# the merge's subject. A review that `ap unit run` carried to an updated head (`carried_from`, no
+# the merge's subject. A carried review (`carried_from`, no
 # `pull_request`) counts by the number of the review it was carried from: that review is read with `ont get`,
 # must be of kind packet, closed, accept and of this repository, and holds the number or is itself carried,
 # followed the same way, at most 20 reviews in all. A `pull_request` that is present is never looked past.
 # The store is read through `ont search` and `ont get`; no GitHub read. A review keeps the repository it was
-# stored under: an old name of the regroup reads as its new one (specs/ap/unit.md R55), so a review of
+# stored under: an old name of the regroup reads as its new one (specs/ap/policy.md R30), so a review of
 # park-kyungchan/agent-platform counts for park-kyungchan/lifecycle-platform and the other way round.
 REVIEW_PY=$(
   cat <<'PY'

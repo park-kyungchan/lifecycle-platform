@@ -451,10 +451,10 @@ fn url_code_span(bytes: &[u8], i: usize) -> Option<(usize, usize, u8, &'static s
     None
 }
 /// Masks Google authorization codes (bare and in redirect URLs) and every secret shape recognised
-/// by `unit::scan` and `watch::record_scan`, replacing each span with `[removed: <kind>]` (R32).
+/// by `scan` and `watch::record_scan`, replacing each span with `[removed: <kind>]` (R32).
 pub fn mask_secrets(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut found: Vec<(usize, usize, u8, &'static str)> = crate::unit::scan::spans(bytes)
+    let mut found: Vec<(usize, usize, u8, &'static str)> = crate::scan::spans(bytes)
         .into_iter()
         .map(|s| {
             let (prio, label) = match s.form {

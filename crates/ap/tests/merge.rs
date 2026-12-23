@@ -402,6 +402,32 @@ impl FakeStore {
                     }
                 })
             }
+            Some("render") if input["view"] == "waves_of_intent" => {
+                let intent = input["args"]["intent"].as_str().unwrap_or_default();
+                let mut lines = vec![
+                    "| Key | Number | State |".to_owned(),
+                    "| --- | --- | --- |".to_owned(),
+                ];
+                let mut count = 0u64;
+                for (k, w) in &self.waves {
+                    if w["intent"]["native_key"].as_str() == Some(intent) {
+                        lines.push(format!(
+                            "| {k} | {} | {} |",
+                            w["number"].as_u64().unwrap_or(0),
+                            w["state"].as_str().unwrap_or("")
+                        ));
+                        count += 1;
+                    }
+                }
+                json!({
+                    "status": "ok",
+                    "now": now_secs,
+                    "schema": {"work": {"version": 34}},
+                    "truncated": false,
+                    "rows": count,
+                    "markdown": lines.join("\n"),
+                })
+            }
             Some("action") if argv.get(1).map(String::as_str) == Some("validate") => {
                 let action = input["action_type"].as_str().unwrap();
                 let params = &input["parameters"];
@@ -4254,6 +4280,26 @@ fn r17_a_lease_ahead_on_the_units_wave_admits_only_its_session_to_approve() {
         "not_the_lead"
     );
     let ok = bed.approve(&approve("lead-sess-1")).unwrap();
+    assert_eq!(ok.exit, 0, "{}", ok.value);
+    // Fallback without `wave_ref`: resolves via `wave` number + `intent` (`waves_of_intent`).
+    bed.store.units.insert(
+        "u-w".to_owned(),
+        json!({"state": "accepted", "head": head, "class": "plain", "repository": REPO,
+            "wave": 2, "intent": FakeStore::obj_id("intent", "int-1")}),
+    );
+    bed.store.waves.insert(
+        "w-2".to_owned(),
+        json!({"state": "running", "number": 2, "intent": FakeStore::obj_id("intent", "int-1"),
+            "lead_session": "s-holder-2", "lead_lease_until": format_utc(now + 3600)}),
+    );
+    bed.store.merges.clear();
+    bed.store.merges.insert("m-w".to_owned(), needs("rev-w"));
+    let e = bed.approve(&approve("lead-sess-1")).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_str(), e.detail),
+        ("not_the_lead", "session", json!("s-holder-2"))
+    );
+    let ok = bed.approve(&approve("s-holder-2")).unwrap();
     assert_eq!(ok.exit, 0, "{}", ok.value);
 }
 
