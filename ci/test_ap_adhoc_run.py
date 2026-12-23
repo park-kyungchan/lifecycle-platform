@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 WRAPPER = ROOT / "scripts" / "ap-adhoc-run"
@@ -202,10 +203,16 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         env.update(extra)
         return env
 
-    def _run(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        *args: str,
+        env: dict[str, str] | None = None,
+        cwd: str | Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["python3", "-I", "-B", str(WRAPPER), *args],
             env=self._env() if env is None else env,
+            cwd=cwd,
             capture_output=True,
             text=True,
         )
@@ -1169,6 +1176,589 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         assert_ro_flags(calls[0], "stream-json")
         assert_ro_flags(calls[1], "text")
+
+    def test_claude_argv_uses_tools_without_plan_mode(self) -> None:
+        argv_log = self.t / "claude-argv.json"
+        spy = self.t / "claude"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['ARGV_LOG'], 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(sys.argv[1:], fh)\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        (self.t / "claude-pick").write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        (self.t / "claude-pick").chmod(0o755)
+        prompt = self.t / "cl-argv.md"
+        prompt.write_text("Check tools.\n", encoding="utf-8")
+
+        r = self._run(
+            "--trace-id", "cl-tools-argv",
+            "--runtime", "claude",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CLAUDE_BIN=str(spy),
+                AP_ADHOC_CLAUDE_PICK=str(self.t / "claude-pick"),
+                ARGV_LOG=str(argv_log),
+            ),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = json.loads(argv_log.read_text(encoding="utf-8"))
+        self.assertNotIn("--permission-mode", argv)
+        self.assertNotIn("--allowedTools", argv)
+        self.assertNotIn("plan", argv)
+        i = argv.index("--restricted")
+        self.assertEqual(
+            argv[i:],
+            ["--restricted", "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--output-format", "json"],
+        )
+
+    def test_read_dir_passed_to_agy_and_claude_and_refused_for_codex(self) -> None:
+        d1 = self.t / "extra-one"
+        d2 = self.t / "extra-two"
+        d1.mkdir()
+        d2.mkdir()
+        prompt = self.t / "rd-prompt.md"
+        prompt.write_text("Read extras.\n", encoding="utf-8")
+
+        # Claude receives repeated --add-dir after --restricted --strict-mcp-config --tools Read,Glob,Grep.
+        cl_argv_log = self.t / "cl-rd-argv.json"
+        cl_spy = self.t / "claude"
+        cl_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['ARGV_LOG'], 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(sys.argv[1:], fh)\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        cl_spy.chmod(0o755)
+        (self.t / "claude-pick").write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        (self.t / "claude-pick").chmod(0o755)
+        r_cl = self._run(
+            "--trace-id", "rd-claude",
+            "--runtime", "claude",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--read-dir", str(d2),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CLAUDE_BIN=str(cl_spy),
+                AP_ADHOC_CLAUDE_PICK=str(self.t / "claude-pick"),
+                ARGV_LOG=str(cl_argv_log),
+            ),
+        )
+        self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
+        cl_argv = json.loads(cl_argv_log.read_text(encoding="utf-8"))
+        self.assertNotIn("--permission-mode", cl_argv)
+        self.assertNotIn("--allowedTools", cl_argv)
+        self.assertNotIn("plan", cl_argv)
+        cl_add_dirs = [cl_argv[i + 1] for i, tok in enumerate(cl_argv) if tok == "--add-dir"]
+        self.assertEqual(cl_add_dirs, [os.path.realpath(str(d1)), os.path.realpath(str(d2))])
+        i = cl_argv.index("--restricted")
+        self.assertEqual(
+            cl_argv[i:],
+            [
+                "--restricted",
+                "--strict-mcp-config",
+                "--tools",
+                "Read,Glob,Grep",
+                "--add-dir",
+                os.path.realpath(str(d1)),
+                "--add-dir",
+                os.path.realpath(str(d2)),
+                "--output-format",
+                "json",
+            ],
+        )
+
+        # AGY receives repeated --add-dir on both stream-json and fallback text calls, keeping read-only settings.
+        agy_argv_log = self.t / "agy-rd-argv.jsonl"
+        agy_spy = self.t / "spy-agy-rd"
+        agy_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['ARGV_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if os.environ.get('FAIL_STREAM_JSON') == '1' and 'stream-json' in sys.argv:\n"
+            "    sys.stderr.write('unknown option: --output-format stream-json\\n')\n"
+            "    sys.exit(2)\n"
+            "sys.stdout.write('ok\\n')\n",
+            encoding="utf-8",
+        )
+        agy_spy.chmod(0o755)
+        r_agy = self._run(
+            "--trace-id", "rd-agy",
+            "--runtime", "agy",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--read-dir", str(d2),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(agy_spy), ARGV_LOG=str(agy_argv_log), FAIL_STREAM_JSON="1"),
+        )
+        self.assertEqual(r_agy.returncode, 0, r_agy.stderr)
+        agy_calls = [json.loads(line) for line in agy_argv_log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(agy_calls), 2)
+        for call in agy_calls:
+            add_dirs = [call[i + 1] for i, tok in enumerate(call) if tok == "--add-dir"]
+            self.assertEqual(add_dirs, [os.path.realpath(str(d1)), os.path.realpath(str(d2))])
+            settings = json.loads(call[call.index("--settings") + 1])
+            self.assertIs(settings.get("allowNonWorkspaceAccess"), False)
+            deny = set(settings.get("permissions", {}).get("deny", []))
+            self.assertTrue(
+                {"write_file(*)", "command(*)", "mcp(*)", "execute_url(*)", "download_url(*)"}.issubset(deny)
+            )
+
+        # Codex refuses --read-dir before any run.
+        codex_marker = self.t / "codex-rd-called"
+        codex_spy = self.t / "spy-codex-rd"
+        codex_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib\n"
+            "pathlib.Path(os.environ['MARKER']).write_text('called')\n",
+            encoding="utf-8",
+        )
+        codex_spy.chmod(0o755)
+        r_cx = self._run(
+            "--trace-id", "rd-codex",
+            "--runtime", "codex",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_CODEX_BIN=str(codex_spy), MARKER=str(codex_marker)),
+        )
+        self.assertEqual(r_cx.returncode, 2, r_cx.stdout)
+        self.assertEqual(json.loads(r_cx.stderr)["code"], "read_dir_unsupported")
+        self.assertFalse(codex_marker.exists())
+
+        # --runtime auto skips codex when --read-dir is set.
+        r_auto = self._run(
+            "--trace-id", "rd-auto",
+            "--runtime", "auto",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CODEX_BIN=str(codex_spy),
+                AP_ADHOC_AGY_BIN=str(agy_spy),
+                ARGV_LOG=str(agy_argv_log),
+                MARKER=str(codex_marker),
+            ),
+        )
+        self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
+        self.assertFalse(codex_marker.exists())
+        side_auto = json.loads((self.runs / "rd-auto.run.json").read_text(encoding="utf-8"))
+        self.assertIn("codex_skipped:read_dir_unsupported", side_auto["candidates_skipped"])
+
+    def test_read_dir_refuses_invalid_and_forbidden_paths_and_symlinks(self) -> None:
+        prompt = self.t / "rd-refuse.md"
+        prompt.write_text("Refuse.\n", encoding="utf-8")
+        reg_file = self.t / "plain.txt"
+        reg_file.write_text("not a dir\n", encoding="utf-8")
+        file_link = self.t / "link-to-file"
+        file_link.symlink_to(reg_file)
+        dangling_link = self.t / "dangling-link"
+        dangling_link.symlink_to(self.t / "nonexistent-target")
+        agy_marker = self.t / "agy-should-not-run"
+        agy_spy = self.t / "spy-agy-never"
+        agy_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib\n"
+            "pathlib.Path(os.environ['MARKER']).write_text('called')\n",
+            encoding="utf-8",
+        )
+        agy_spy.chmod(0o755)
+        base_env = self._env(AP_ADHOC_AGY_BIN=str(agy_spy), MARKER=str(agy_marker))
+
+        for label, bad in (
+            ("relative", "relative/dir"),
+            ("missing", str(self.t / "missing-dir")),
+            ("file", str(reg_file)),
+            ("symlink_to_file", str(file_link)),
+            ("dangling_symlink", str(dangling_link)),
+        ):
+            with self.subTest(case=label):
+                r = self._run(
+                    "--trace-id", f"rd-bad-{label}",
+                    "--runtime", "agy",
+                    "--task", "review",
+                    "--read-dir", bad,
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    env=base_env,
+                )
+                self.assertEqual(r.returncode, 2, f"{label}: {r.stdout} {r.stderr}")
+                self.assertEqual(json.loads(r.stderr)["code"], "invalid_read_dir")
+                self.assertFalse(agy_marker.exists())
+
+        self.assertFalse(hasattr(self.mod, "READ_DIR_REFUSED_EXACT"))
+        self.assertFalse(hasattr(self.mod, "READ_DIR_REFUSED_TREES"))
+
+        # Allowlist: each of the three roots and a directory below it is accepted.
+        for allowed_path in (
+            "/root/workspace",
+            "/root/workspace/sub",
+            "/root/.agents",
+            "/root/.agents/skills",
+            "/tmp",
+            "/tmp/sub",
+        ):
+            with self.subTest(allowed_helper=allowed_path):
+                self.assertTrue(self.mod._is_allowed_read_dir(Path(allowed_path)))
+
+        # Real CLI acceptance only below /tmp so the test is independent of host layout.
+        real_allowed = [
+            "/tmp",
+            str(self.t),
+        ]
+        orig_realpath = os.path.realpath
+        for root, sub in (
+            ("/root/workspace", "/root/workspace/sub"),
+            ("/root/.agents", "/root/.agents/skills"),
+        ):
+            if not Path(root).is_dir():
+                with (
+                    mock.patch(
+                        "os.path.realpath",
+                        side_effect=lambda p, strict=False, _r=root: orig_realpath(p)
+                        if str(p) == _r or str(p).startswith(_r + "/")
+                        else orig_realpath(p, strict=strict),
+                    ),
+                    mock.patch.object(
+                        Path,
+                        "is_dir",
+                        autospec=True,
+                        side_effect=lambda p, _r=root: True
+                        if str(p) == _r or str(p).startswith(_r + "/")
+                        else os.path.isdir(p),
+                    ),
+                ):
+                    self.assertEqual(
+                        self.mod.validate_read_dirs([root, sub]),
+                        [root, sub],
+                    )
+            else:
+                self.assertEqual(
+                    self.mod.validate_read_dirs([root]),
+                    [orig_realpath(root)],
+                )
+        for idx, ok_dir in enumerate(real_allowed):
+            with self.subTest(allowed_cli=ok_dir):
+                r_ok = self._run(
+                    "--trace-id", f"rd-ok-{idx}",
+                    "--runtime", "agy",
+                    "--task", "review",
+                    "--read-dir", ok_dir,
+                    "--prompt-file", str(prompt),
+                    "--out", str(self.out),
+                    "--runs-dir", str(self.runs),
+                    "--dry-run",
+                    env=base_env,
+                )
+                self.assertEqual(r_ok.returncode, 0, f"{ok_dir}: {r_ok.stdout} {r_ok.stderr}")
+
+        forbidden_paths = [
+            "/",
+            "/root",
+            "/etc",
+            "/var",
+            "/var/lib",
+            "/root/.claude",
+            "/root/.claude/projects",
+            "/root/.claude-api",
+            "/root/.codex",
+            "/root/.codex/sessions",
+            "/root/.codex-template",
+            "/root/.gemini",
+            "/root/.gemini/config",
+            "/root/.agy-accounts",
+            "/root/.agy-accounts/a",
+            "/root/.config",
+            "/root/.config/gh",
+            "/root/.ssh",
+            "/root/.ssh/sub",
+            "/etc/agent-platform",
+            "/etc/agent-platform/credentials",
+            "/var/lib/agent-platform",
+            "/var/lib/agent-platform/runs",
+            "/root/workspace-other",
+            "/tmp-other",
+            "/root/workspace/..",
+        ]
+        # Explicit symlink below /tmp leading to /etc.
+        tmp_sym_etc = self.t / "sym-tmp-to-etc"
+        tmp_sym_etc.symlink_to("/etc")
+        r_sym_etc = self._run(
+            "--trace-id", "rd-forb-tmp-sym-etc",
+            "--runtime", "agy",
+            "--task", "review",
+            "--read-dir", str(tmp_sym_etc),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=base_env,
+        )
+        self.assertEqual(r_sym_etc.returncode, 2, f"{tmp_sym_etc}: {r_sym_etc.stdout} {r_sym_etc.stderr}")
+        self.assertEqual(json.loads(r_sym_etc.stderr)["code"], "forbidden_read_dir")
+        self.assertFalse(agy_marker.exists())
+
+        # /root/.claude-api is refused whether or not it exists on disk.
+        with mock.patch.object(
+            Path,
+            "is_dir",
+            autospec=True,
+            side_effect=lambda p: True if str(p) == "/root/.claude-api" else os.path.isdir(p),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                self.mod.validate_read_dirs(["/root/.claude-api"])
+            self.assertEqual(cm.exception.code, 2)
+
+        for idx, fpath in enumerate(forbidden_paths):
+            link = self.t / f"sym-forbid-{idx}"
+            link.symlink_to(fpath)
+            for kind, candidate in (("direct", fpath), ("symlink", str(link))):
+                with self.subTest(kind=kind, path=fpath):
+                    r = self._run(
+                        "--trace-id", f"rd-forb-{kind}-{idx}",
+                        "--runtime", "agy",
+                        "--task", "review",
+                        "--read-dir", candidate,
+                        "--prompt-file", str(prompt),
+                        "--out", str(self.out),
+                        "--runs-dir", str(self.runs),
+                        env=base_env,
+                    )
+                    self.assertEqual(r.returncode, 2, f"{kind} {fpath}: {r.stdout} {r.stderr}")
+                    self.assertEqual(json.loads(r.stderr)["code"], "forbidden_read_dir")
+                    self.assertFalse(agy_marker.exists())
+
+    def test_child_cwd_confined_for_agy_and_claude(self) -> None:
+        cwd_log = self.t / "cwd-log.jsonl"
+        prompt = self.t / "cwd-prompt.md"
+        prompt.write_text("Check working directory.\n", encoding="utf-8")
+        tmp_caller = self.t / "caller-cwd"
+        tmp_caller.mkdir()
+
+        agy_spy = self.t / "spy-agy-cwd"
+        agy_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['CWD_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'cwd': os.getcwd(), 'entries': os.listdir(os.getcwd())}) + '\\n')\n"
+            "if os.environ.get('FAIL_STREAM_JSON') == '1' and 'stream-json' in sys.argv:\n"
+            "    sys.stderr.write('unknown option: --output-format stream-json\\n')\n"
+            "    sys.exit(2)\n"
+            "sys.stdout.write('ok\\n')\n",
+            encoding="utf-8",
+        )
+        agy_spy.chmod(0o755)
+
+        cl_spy = self.t / "spy-claude-cwd"
+        cl_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['CWD_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'cwd': os.getcwd(), 'entries': os.listdir(os.getcwd())}) + '\\n')\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        cl_spy.chmod(0o755)
+        cl_pick = self.t / "claude-pick"
+        cl_pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        cl_pick.chmod(0o755)
+
+        def run_case(runtime: str, caller_cwd: str, label: str, **extra_env: str):
+            if cwd_log.exists():
+                cwd_log.unlink()
+            env = self._env(
+                AP_ADHOC_AGY_BIN=str(agy_spy),
+                AP_ADHOC_CLAUDE_BIN=str(cl_spy),
+                AP_ADHOC_CLAUDE_PICK=str(cl_pick),
+                CWD_LOG=str(cwd_log),
+                **extra_env,
+            )
+            return self._run(
+                "--trace-id", f"cwd-{runtime}-{label}",
+                "--runtime", runtime,
+                "--task", "review",
+                "--prompt-file", str(prompt),
+                "--out", str(self.out),
+                "--runs-dir", str(self.runs),
+                env=env,
+                cwd=caller_cwd,
+            )
+
+        for runtime in ("agy", "claude"):
+            # Caller in '/' (and agy fallback) gets a new empty allowed directory removed afterwards.
+            extra = {"FAIL_STREAM_JSON": "1"} if runtime == "agy" else {}
+            with self.subTest(runtime=runtime, caller="/"):
+                r = run_case(runtime, "/", "root-slash", **extra)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(records), 2 if runtime == "agy" else 1)
+                seen_cwds = {os.path.realpath(rec["cwd"]) for rec in records}
+                self.assertEqual(len(seen_cwds), 1)
+                seen = next(iter(seen_cwds))
+                self.assertTrue(self.mod._is_allowed_read_dir(Path(seen)), seen)
+                self.assertNotEqual(seen, os.path.realpath("/"))
+                for rec in records:
+                    self.assertEqual(rec["entries"], [])
+                self.assertFalse(Path(seen).exists())
+
+            # Caller in '/root' (skip when it cannot be entered).
+            with self.subTest(runtime=runtime, caller="/root"):
+                if not (os.path.isdir("/root") and os.access("/root", os.X_OK)):
+                    self.skipTest("/root cannot be entered")
+                r = run_case(runtime, "/root", "root-home")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(records), 1)
+                seen = os.path.realpath(records[0]["cwd"])
+                self.assertTrue(self.mod._is_allowed_read_dir(Path(seen)), seen)
+                self.assertNotEqual(seen, os.path.realpath("/root"))
+                self.assertEqual(records[0]["entries"], [])
+                self.assertFalse(Path(seen).exists())
+
+            # Caller below /tmp keeps its directory.
+            with self.subTest(runtime=runtime, caller=str(tmp_caller)):
+                r = run_case(runtime, str(tmp_caller), "tmp")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(records), 1)
+                self.assertEqual(os.path.realpath(records[0]["cwd"]), os.path.realpath(str(tmp_caller)))
+
+            # Disallowed system temp directory refuses before running the child.
+            with self.subTest(runtime=runtime, caller="/", tmpdir="/var/tmp"):
+                import io
+                stderr_buf = io.StringIO()
+                with (
+                    mock.patch("os.getcwd", return_value="/"),
+                    mock.patch("tempfile.gettempdir", return_value="/var/tmp"),
+                    mock.patch("sys.stderr", stderr_buf),
+                    self.assertRaises(SystemExit) as cm,
+                ):
+                    self.mod._prepare_child_cwd(runtime)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertEqual(json.loads(stderr_buf.getvalue())["code"], "forbidden_read_dir")
+
+    def test_agy_refused_read_records_paths_and_prints_hint_line(self) -> None:
+        prompt = self.t / "rr-prompt.md"
+        prompt.write_text("Read outside cwd.\n", encoding="utf-8")
+        spy = self.t / "spy-agy-refused-read"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "mode = os.environ['RR_MODE']\n"
+            "sys.stdout.write(json.dumps({'event': 'init', 'conversation_id': 'rr-conv-1'}) + '\\n')\n"
+            "sys.stdout.write(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'user_input', 'text': 'permission check failed for read_file \"/should/ignore\"'}}) + '\\n')\n"
+            "if mode == 'single':\n"
+            "    sys.stdout.write(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_info': {'output': 'permission check failed for read_file \"/tmp/ext/a.md\"'}}}) + '\\n')\n"
+            "    sys.stderr.write('jetski: no output produced\\n')\n"
+            "elif mode == 'many':\n"
+            "    for i in range(25):\n"
+            "        p = f'/tmp/ext/file-{i}.md'\n"
+            "        for _ in range(2):\n"
+            "            sys.stdout.write(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_info': {'output': f'permission check failed for read_file \"{p}\"'}}}) + '\\n')\n"
+            "    sys.stderr.write('jetski: no output produced\\n')\n"
+            "elif mode == 'success':\n"
+            "    sys.stdout.write(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'tool', 'tool_info': {'output': 'permission check failed for read_file \"/tmp/ext/a.md\"'}}}) + '\\n')\n"
+            "    sys.stdout.write(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'answered anyway'}}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+
+        r1 = self._run(
+            "--trace-id", "rr-single",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(spy), RR_MODE="single"),
+        )
+        self.assertEqual(r1.returncode, 1, r1.stderr)
+        side1 = json.loads((self.runs / "rr-single.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side1["failure_reason"], "empty_output_jetski_no_output")
+        self.assertEqual(side1["refused_paths"], ["/tmp/ext/a.md"])
+        self.assertEqual(
+            r1.stderr.splitlines(),
+            ["read refused: /tmp/ext/a.md; name its directory with --read-dir"],
+        )
+
+        # Explicit stream-json mode also records refused_paths and prints one line.
+        r1s = self._run(
+            "--trace-id", "rr-single-sj",
+            "--runtime", "agy",
+            "--task", "review",
+            "--output-format", "stream-json",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(spy), RR_MODE="single"),
+        )
+        self.assertEqual(r1s.returncode, 1, r1s.stderr)
+        side1s = json.loads((self.runs / "rr-single-sj.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side1s["refused_paths"], ["/tmp/ext/a.md"])
+        self.assertEqual(
+            r1s.stderr.splitlines(),
+            ["read refused: /tmp/ext/a.md; name its directory with --read-dir"],
+        )
+
+        # Deduplicated and capped at 20 distinct paths; stderr still gets one line.
+        r2 = self._run(
+            "--trace-id", "rr-many",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(spy), RR_MODE="many"),
+        )
+        self.assertEqual(r2.returncode, 1, r2.stderr)
+        side2 = json.loads((self.runs / "rr-many.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side2["refused_paths"], [f"/tmp/ext/file-{i}.md" for i in range(20)])
+        self.assertEqual(
+            r2.stderr.splitlines(),
+            ["read refused: /tmp/ext/file-0.md; name its directory with --read-dir"],
+        )
+
+        # A run that ends with an answer does not record refused_paths or print the hint line.
+        r3 = self._run(
+            "--trace-id", "rr-success",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(spy), RR_MODE="success"),
+        )
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        side3 = json.loads((self.runs / "rr-success.run.json").read_text(encoding="utf-8"))
+        self.assertNotIn("refused_paths", side3)
+        self.assertNotIn("read refused:", r3.stderr)
 
 
 if __name__ == "__main__":

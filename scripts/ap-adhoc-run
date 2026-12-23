@@ -19,7 +19,7 @@ Wave 11 Stage 1 provenance binding & immutable canonical family gating):
    - Under production policy, accepts --author-sidecar only from the trusted DEFAULT_RUNS_DIR.
    - SHA-256 establishes artifact integrity within this trusted local execution workflow.
 7. Explicit 4-tier cross-family fallback for `--runtime auto --task review`:
-     Tier 1: claude (claude-pick, read-only plan mode)
+     Tier 1: claude (claude-pick, --restricted --strict-mcp-config --tools Read,Glob,Grep)
      Tier 2: codex (gpt-6.2-sol, --ignore-user-config -s read-only)
      Tier 3: agy (claude-opus-5-5-high, account a, policy-allowed, no Anthropic API key)
      Tier 4: agy (agy-pick, evaluated strictly by resolved model family)
@@ -105,6 +105,13 @@ AGY_READ_ONLY_SETTINGS = json.dumps(
     },
     separators=(",", ":"),
 )
+READ_DIR_ALLOWED_ROOTS: tuple[Path, ...] = (
+    Path("/root/workspace"),
+    Path("/root/.agents"),
+    Path("/tmp"),
+)
+MAX_REFUSED_PATHS = 20
+AGY_READ_REFUSED_RE = re.compile(r'permission check failed for read_file "([^"\r\n]+)"')
 
 # Derived strictly from the canonical model identifiers in /etc/agent-platform/policy.json.
 # Canonical production identifiers ALWAYS take precedence and cannot be relabelled.
@@ -240,6 +247,116 @@ def is_under_dir(path: Path, parent: Path) -> bool:
         return root in resolved.parents
     except OSError:
         return False
+
+
+def _is_allowed_read_dir(resolved: Path) -> bool:
+    for root in READ_DIR_ALLOWED_ROOTS:
+        cand = Path(os.path.realpath(str(root)))
+        if resolved == cand or cand in resolved.parents:
+            return True
+    return False
+
+
+def _prepare_child_cwd(runtime: str) -> tuple[str | None, str | None]:
+    """Return (child_cwd, tmp_dir_to_remove) for read-only agy/claude child runs."""
+    if runtime not in ("agy", "claude"):
+        return None, None
+    try:
+        caller_cwd = Path(os.path.realpath(os.getcwd()))
+    except OSError:
+        caller_cwd = None
+    if caller_cwd is not None and _is_allowed_read_dir(caller_cwd):
+        return None, None
+    tmp_root = Path(os.path.realpath(tempfile.gettempdir()))
+    allowed_desc = ", ".join(str(r) for r in READ_DIR_ALLOWED_ROOTS)
+    if not _is_allowed_read_dir(tmp_root):
+        refuse(
+            "forbidden_read_dir",
+            f"temporary directory {tmp_root} resolves outside allowed roots ({allowed_desc})",
+            exit_code=2,
+        )
+    tmp_dir = tempfile.mkdtemp(prefix="ap-adhoc-cwd-", dir=str(tmp_root))
+    resolved_tmp = Path(os.path.realpath(tmp_dir))
+    if not _is_allowed_read_dir(resolved_tmp):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        refuse(
+            "forbidden_read_dir",
+            f"temporary directory {resolved_tmp} resolves outside allowed roots ({allowed_desc})",
+            exit_code=2,
+        )
+    return str(resolved_tmp), tmp_dir
+
+
+def validate_read_dirs(raw_dirs: list[str]) -> list[str]:
+    validated: list[str] = []
+    seen: set[str] = set()
+    allowed_desc = ", ".join(str(r) for r in READ_DIR_ALLOWED_ROOTS)
+    for raw in raw_dirs:
+        if not raw or "\x00" in raw or not os.path.isabs(raw):
+            refuse("invalid_read_dir", f"read-dir must be an absolute path: {raw!r}", exit_code=2)
+        resolved_hint = Path(os.path.realpath(raw))
+        if not _is_allowed_read_dir(resolved_hint):
+            refuse("forbidden_read_dir", f"{raw} resolves outside allowed roots ({allowed_desc})", exit_code=2)
+        try:
+            resolved_str = os.path.realpath(raw, strict=True)
+        except OSError:
+            refuse("invalid_read_dir", f"read-dir missing or unreadable: {raw}", exit_code=2)
+            raise AssertionError("unreachable")
+        resolved = Path(resolved_str)
+        if not _is_allowed_read_dir(resolved):
+            refuse("forbidden_read_dir", f"{raw} resolves outside allowed roots ({allowed_desc})", exit_code=2)
+        if not resolved.is_dir():
+            refuse("invalid_read_dir", f"read-dir is not a directory: {raw}", exit_code=2)
+        if resolved_str not in seen:
+            seen.add(resolved_str)
+            validated.append(resolved_str)
+    return validated
+
+
+def _iter_json_strings(obj: object):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_json_strings(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_json_strings(item)
+
+
+def _extract_refused_read_paths(raw_bytes: bytes) -> list[str]:
+    """Extract distinct paths (up to MAX_REFUSED_PATHS) from agy stream-json refused read_file events."""
+    if not raw_bytes:
+        return []
+    raw_text = raw_bytes.decode("utf-8", errors="replace")
+    seen: set[str] = set()
+    paths: list[str] = []
+    for line in raw_text.split("\n"):
+        stripped = line.strip(" \t\r")
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped, parse_constant=_reject_json_constant)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ev = obj.get("event")
+        if ev == "init":
+            continue
+        if ev == "step_update":
+            su = obj.get("step_update")
+            if isinstance(su, dict) and su.get("step_type") == "user_input":
+                continue
+        for s in _iter_json_strings(obj):
+            for m in AGY_READ_REFUSED_RE.finditer(s):
+                p = m.group(1)
+                if p not in seen:
+                    seen.add(p)
+                    paths.append(p)
+                    if len(paths) >= MAX_REFUSED_PATHS:
+                        return paths
+    return paths
 
 
 def is_production_policy(policy_path: Path) -> bool:
@@ -1426,6 +1543,8 @@ def check_candidate_eligible(
         return False, f"{runtime}_incomplete_route", 2
     if runtime == "codex" and args.task != "review":
         return False, f"{runtime}_review_only", 2
+    if runtime == "codex" and getattr(args, "read_dir", None):
+        return False, "read_dir_unsupported", 2
     if runtime == "agy" and _is_opus_model(model) and args.task != "review":
         return False, "opus_review_only", 2
     ok_pol, why_pol = check_model_policy(model, policy_path)
@@ -1621,157 +1740,168 @@ def run_attempt(
     out_path: Path,
     log_path: Path,
     traceparent: str | None = None,
-) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int]:
+) -> tuple[int, bool, int, str, str | None, bool, dict[str, int | None], str, str | None, int, list[str]]:
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
     home = str(route["home"]).strip()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    ensure_dir_0750(log_path.parent)
-    if out_path.exists():
-        out_path.unlink()
+    child_cwd, tmp_cwd = _prepare_child_cwd(runtime)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_dir_0750(log_path.parent)
+        if out_path.exists():
+            out_path.unlink()
 
-    env = sanitize_env(task=args.task, traceparent=traceparent)
-    log_offset = log_path.stat().st_size if log_path.exists() else 0
-    codex_diag: str | None = None
-    attempt_t0 = time.monotonic()
-    agy_effective_format = args.output_format
-    agy_internal_stream_json = False
+        env = sanitize_env(task=args.task, traceparent=traceparent)
+        log_offset = log_path.stat().st_size if log_path.exists() else 0
+        codex_diag: str | None = None
+        attempt_t0 = time.monotonic()
+        agy_effective_format = args.output_format
+        agy_internal_stream_json = False
+        add_dir_args: list[str] = []
+        for rd in (getattr(args, "read_dir", None) or []):
+            add_dir_args += ["--add-dir", rd]
 
-    if runtime == "agy":
-        agy_bin = os.environ.get("AP_ADHOC_AGY_BIN", DEFAULT_AGY_BIN)
-        env["HOME"] = home
-        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        print_mins = (args.timeout // 60) + 1
-        if args.output_format == "text":
-            agy_effective_format = "stream-json"
-            agy_internal_stream_json = True
-        agy_read_only_args = [
-            "--settings",
-            AGY_READ_ONLY_SETTINGS,
-        ]
-        cmd = [
-            "timeout",
-            "-k",
-            str(KILL_GRACE_SECONDS),
-            str(args.timeout),
-            agy_bin,
-            "--model",
-            model,
-            *agy_read_only_args,
-            "--output-format",
-            agy_effective_format,
-            "--print-timeout",
-            f"{print_mins}m",
-            f"--print={prompt_text}",
-        ]
-        with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
-            log_fh.write(f"=== attempt runtime=agy model={model} ===\n".encode("utf-8"))
-            log_fh.flush()
-            cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env)
-        if agy_internal_stream_json and cp.returncode not in (0, 124, 137):
-            try:
-                with open(log_path, "rb") as lf:
-                    lf.seek(log_offset)
-                    early_diag = lf.read().decode("utf-8", errors="replace").lower()
-            except OSError:
-                early_diag = ""
-            if (
-                "stream-json" in early_diag
-                and any(tok in early_diag for tok in ("unknown", "invalid", "unsupported", "unrecognized"))
-                and not AGY_PERMISSION_DENIED_RE.search(early_diag)
-            ):
-                agy_internal_stream_json = False
-                agy_effective_format = "text"
-                if out_path.exists():
-                    out_path.unlink()
-                fallback_cmd = [
-                    "timeout",
-                    "-k",
-                    str(KILL_GRACE_SECONDS),
-                    str(args.timeout),
-                    agy_bin,
-                    "--model",
-                    model,
-                    *agy_read_only_args,
-                    "--output-format",
-                    "text",
-                    "--print-timeout",
-                    f"{print_mins}m",
-                    f"--print={prompt_text}",
-                ]
-                with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
-                    log_fh.write(f"=== attempt runtime=agy model={model} fallback=text ===\n".encode("utf-8"))
-                    log_fh.flush()
-                    cp = subprocess.run(fallback_cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env)
-    elif runtime == "codex":
-        codex_bin = os.environ.get("AP_ADHOC_CODEX_BIN", DEFAULT_CODEX_BIN)
-        env["CODEX_HOME"] = os.path.realpath(home)
-        cmd = [
-            "timeout",
-            "-k",
-            str(KILL_GRACE_SECONDS),
-            str(args.timeout),
-            codex_bin,
-            "exec",
-            "--ignore-user-config",
-            "-m",
-            model,
-            "-c",
-            f'model_reasoning_effort="{effort or "high"}"',
-            "-c",
-            'approval_policy="never"',
-            "-s",
-            "read-only",
-        ]
-        if args.cwd:
-            cmd += ["-C", args.cwd]
-        cmd += [
-            "--json",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "-o",
-            str(out_path),
-            "-",
-        ]
-        with open(prompt_path, "rb") as in_fh, open(log_path, "ab") as log_fh, tempfile.TemporaryFile() as ev_fh, tempfile.TemporaryFile() as err_fh:
-            log_fh.write(f"=== attempt runtime=codex model={model} ===\n".encode("utf-8"))
-            log_fh.flush()
-            cp = subprocess.run(cmd, stdin=in_fh, stdout=ev_fh, stderr=err_fh, env=env)
-            ev_fh.seek(0)
-            ev_bytes = ev_fh.read()
-            err_fh.seek(0)
-            err_bytes = err_fh.read()
-            log_fh.write(ev_bytes + err_bytes)
-            log_fh.flush()
-            codex_events = _extract_codex_events(ev_bytes.decode("utf-8", errors="replace"))
-            codex_diag = "\n".join([err_bytes.decode("utf-8", errors="replace"), *codex_events[3]])
-    else:
-        claude_bin = os.environ.get("AP_ADHOC_CLAUDE_BIN", DEFAULT_CLAUDE_BIN)
-        env["CLAUDE_CONFIG_DIR"] = home
-        cmd = [
-            "timeout",
-            "-k",
-            str(KILL_GRACE_SECONDS),
-            str(args.timeout),
-            claude_bin,
-            "-p",
-            "--model",
-            model,
-        ]
-        if effort:
-            cmd += ["--effort", effort]
-        cmd += [
-            "--permission-mode",
-            "plan",
-            "--allowedTools",
-            "Read,Glob,Grep",
-            "--output-format",
-            "json",
-        ]
-        with open(prompt_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
-            log_fh.write(f"=== attempt runtime=claude model={model} ===\n".encode("utf-8"))
-            log_fh.flush()
-            cp = subprocess.run(cmd, stdin=in_fh, stdout=out_fh, stderr=log_fh, env=env)
+        if runtime == "agy":
+            agy_bin = os.environ.get("AP_ADHOC_AGY_BIN", DEFAULT_AGY_BIN)
+            env["HOME"] = home
+            env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+            print_mins = (args.timeout // 60) + 1
+            if args.output_format == "text":
+                agy_effective_format = "stream-json"
+                agy_internal_stream_json = True
+            agy_read_only_args = [
+                "--settings",
+                AGY_READ_ONLY_SETTINGS,
+            ]
+            cmd = [
+                "timeout",
+                "-k",
+                str(KILL_GRACE_SECONDS),
+                str(args.timeout),
+                agy_bin,
+                "--model",
+                model,
+                *agy_read_only_args,
+                *add_dir_args,
+                "--output-format",
+                agy_effective_format,
+                "--print-timeout",
+                f"{print_mins}m",
+                f"--print={prompt_text}",
+            ]
+            with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
+                log_fh.write(f"=== attempt runtime=agy model={model} ===\n".encode("utf-8"))
+                log_fh.flush()
+                cp = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
+            if agy_internal_stream_json and cp.returncode not in (0, 124, 137):
+                try:
+                    with open(log_path, "rb") as lf:
+                        lf.seek(log_offset)
+                        early_diag = lf.read().decode("utf-8", errors="replace").lower()
+                except OSError:
+                    early_diag = ""
+                if (
+                    "stream-json" in early_diag
+                    and any(tok in early_diag for tok in ("unknown", "invalid", "unsupported", "unrecognized"))
+                    and not AGY_PERMISSION_DENIED_RE.search(early_diag)
+                ):
+                    agy_internal_stream_json = False
+                    agy_effective_format = "text"
+                    if out_path.exists():
+                        out_path.unlink()
+                    fallback_cmd = [
+                        "timeout",
+                        "-k",
+                        str(KILL_GRACE_SECONDS),
+                        str(args.timeout),
+                        agy_bin,
+                        "--model",
+                        model,
+                        *agy_read_only_args,
+                        *add_dir_args,
+                        "--output-format",
+                        "text",
+                        "--print-timeout",
+                        f"{print_mins}m",
+                        f"--print={prompt_text}",
+                    ]
+                    with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
+                        log_fh.write(f"=== attempt runtime=agy model={model} fallback=text ===\n".encode("utf-8"))
+                        log_fh.flush()
+                        cp = subprocess.run(fallback_cmd, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
+        elif runtime == "codex":
+            codex_bin = os.environ.get("AP_ADHOC_CODEX_BIN", DEFAULT_CODEX_BIN)
+            env["CODEX_HOME"] = os.path.realpath(home)
+            cmd = [
+                "timeout",
+                "-k",
+                str(KILL_GRACE_SECONDS),
+                str(args.timeout),
+                codex_bin,
+                "exec",
+                "--ignore-user-config",
+                "-m",
+                model,
+                "-c",
+                f'model_reasoning_effort="{effort or "high"}"',
+                "-c",
+                'approval_policy="never"',
+                "-s",
+                "read-only",
+            ]
+            if args.cwd:
+                cmd += ["-C", args.cwd]
+            cmd += [
+                "--json",
+                "--ephemeral",
+                "--skip-git-repo-check",
+                "-o",
+                str(out_path),
+                "-",
+            ]
+            with open(prompt_path, "rb") as in_fh, open(log_path, "ab") as log_fh, tempfile.TemporaryFile() as ev_fh, tempfile.TemporaryFile() as err_fh:
+                log_fh.write(f"=== attempt runtime=codex model={model} ===\n".encode("utf-8"))
+                log_fh.flush()
+                cp = subprocess.run(cmd, stdin=in_fh, stdout=ev_fh, stderr=err_fh, env=env)
+                ev_fh.seek(0)
+                ev_bytes = ev_fh.read()
+                err_fh.seek(0)
+                err_bytes = err_fh.read()
+                log_fh.write(ev_bytes + err_bytes)
+                log_fh.flush()
+                codex_events = _extract_codex_events(ev_bytes.decode("utf-8", errors="replace"))
+                codex_diag = "\n".join([err_bytes.decode("utf-8", errors="replace"), *codex_events[3]])
+        else:
+            claude_bin = os.environ.get("AP_ADHOC_CLAUDE_BIN", DEFAULT_CLAUDE_BIN)
+            env["CLAUDE_CONFIG_DIR"] = home
+            cmd = [
+                "timeout",
+                "-k",
+                str(KILL_GRACE_SECONDS),
+                str(args.timeout),
+                claude_bin,
+                "-p",
+                "--model",
+                model,
+            ]
+            if effort:
+                cmd += ["--effort", effort]
+            cmd += [
+                "--restricted",
+                "--strict-mcp-config",
+                "--tools",
+                "Read,Glob,Grep",
+                *add_dir_args,
+                "--output-format",
+                "json",
+            ]
+            with open(prompt_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
+                log_fh.write(f"=== attempt runtime=claude model={model} ===\n".encode("utf-8"))
+                log_fh.flush()
+                cp = subprocess.run(cmd, stdin=in_fh, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
+    finally:
+        if tmp_cwd is not None:
+            shutil.rmtree(tmp_cwd, ignore_errors=True)
 
     claude_tokens, claude_session, claude_measured, claude_error = _empty_tokens(), None, False, False
     if runtime == "claude" and out_path.is_file():
@@ -1801,9 +1931,10 @@ def run_attempt(
     token_telemetry_status = "missing"
     native_session: str | None = None
     validate_format = args.output_format
+    raw_out = b""
+    got_answer = False
 
     if runtime == "agy":
-        raw_out = b""
         if out_path.is_file() and output_bytes > 0:
             try:
                 raw_out = out_path.read_bytes()
@@ -1821,6 +1952,7 @@ def run_attempt(
                     and isinstance(res_body.get("response"), str)
                     and res_body["response"].strip()
                 ):
+                    got_answer = True
                     unwrapped = res_body["response"].encode("utf-8")
                     write_atomic_bytes(out_path, unwrapped)
                     output_bytes = len(unwrapped)
@@ -1836,6 +1968,15 @@ def run_attempt(
                 validate_format = "text"
         elif args.output_format == "stream-json":
             _parsed_ok, _saw_ev, _events, native_session, parsed_tok, _has_usage = _extract_agy_stream_json(raw_out)
+            if _parsed_ok and _events and _events[-1].get("event") == "result":
+                _res_body = _events[-1].get("result")
+                if (
+                    isinstance(_res_body, dict)
+                    and _res_body.get("status") == "SUCCESS"
+                    and isinstance(_res_body.get("response"), str)
+                    and _res_body["response"].strip()
+                ):
+                    got_answer = True
             tokens = parsed_tok
             token_telemetry_status = _token_status(tokens, unsupported=False)
             validate_format = "stream-json"
@@ -1892,6 +2033,15 @@ def run_attempt(
                 )
     if failure_reason is not None and exit_code == 0:
         exit_code = 1
+    refused_paths: list[str] = []
+    if (
+        runtime == "agy"
+        and not timed_out
+        and not got_answer
+        and (exit_code != 0 or failure_reason in EMPTY_OUTPUT_REASONS)
+        and (agy_internal_stream_json or args.output_format == "stream-json")
+    ):
+        refused_paths = _extract_refused_read_paths(raw_out)
     return (
         exit_code,
         timed_out,
@@ -1903,6 +2053,7 @@ def run_attempt(
         token_telemetry_status,
         native_session,
         attempt_duration_seconds,
+        refused_paths,
     )
 
 
@@ -1922,6 +2073,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--floor", type=float, default=None, help="Optional picker weekly floor.")
     p.add_argument("--account", default=None, help="Optional account label/home.")
     p.add_argument("--cwd", default=None, help="Optional working directory passed to codex -C.")
+    p.add_argument(
+        "--read-dir",
+        action="append",
+        default=[],
+        help="Absolute existing directory passed as --add-dir to agy and claude (repeatable; refused for codex).",
+    )
     p.add_argument("--policy", default=None, help="Optional policy.json path override.")
     p.add_argument("--author-family", choices=VALID_MODEL_FAMILIES, default=None, help="Stage 1 author model family to exclude for independent cross-family review.")
     p.add_argument("--author-sidecar", default=None, help="Path to verified Stage 1 design ap-adhoc-run sidecar JSON.")
@@ -1959,6 +2116,9 @@ def main(argv: list[str] | None = None) -> int:
     runs_dir = Path(args.runs_dir)
     if is_under_work_dir(runs_dir):
         refuse("forbidden_runs_dir", str(runs_dir), exit_code=2)
+    if args.runtime == "codex" and args.read_dir:
+        refuse("read_dir_unsupported", "--read-dir is not supported for runtime=codex", exit_code=2)
+    args.read_dir = validate_read_dirs(args.read_dir)
     prompt_path = Path(args.prompt_file)
     prompt_bytes = _read_utf8_input_file(
         prompt_path, "prompt_file_missing", "prompt_contains_nul", "prompt_file_unreadable"
@@ -2117,6 +2277,7 @@ def main(argv: list[str] | None = None) -> int:
         final_tokens: dict[str, int | None] = _empty_tokens()
         final_token_status = "missing"
         final_native_session: str | None = None
+        final_refused_paths: list[str] = []
         attempts: list[dict] = []
 
         if not args.dry_run:
@@ -2169,6 +2330,7 @@ def main(argv: list[str] | None = None) -> int:
                     final_token_status,
                     final_native_session,
                     attempt_duration_seconds,
+                    final_refused_paths,
                 ) = run_attempt(
                     runtime, route, args, effective_prompt_path, prompt_text, out_path, log_path,
                     traceparent=child_traceparent,
@@ -2274,6 +2436,12 @@ def main(argv: list[str] | None = None) -> int:
             "candidates_skipped": skipped,
             "fallback_reason": fallback_reason,
         }
+        if final_refused_paths and exit_code != 0 and not timed_out and runtime == "agy":
+            sidecar["refused_paths"] = final_refused_paths
+            print(
+                f"read refused: {final_refused_paths[0]}; name its directory with --read-dir",
+                file=sys.stderr,
+            )
         write_atomic_json(sidecar_path, sidecar)
         print(json.dumps(sidecar, ensure_ascii=False))
         return exit_code
