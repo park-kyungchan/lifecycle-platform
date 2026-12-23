@@ -48,12 +48,12 @@ fi
 account_home=$HOME
 tree=$work/trees/$key repo=$work/repos/$key home=$work/homes/$session
 tmp=$work/tmp/$nonce in=$work/tmp/$nonce/in lines=$work/egress/$nonce.lines
-run= outside_pid= signin_pid= renew=
+run= outside_pid= build_gate_pid= signin_pid= renew= locked=0
 # Removes paths; a link is removed, never followed (find does not follow one, even as an argument).
 clean() { find "$@" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$@"; }
-# At the end: the keeping of the derived sign-in ends, the proxy's outside part ends (it removes its
-# socket), then the call's directories go, the derived sign-in with them; the lines file stays for the
-# fetch of the caller, which removes it.
+# At the end: the keeping of the derived sign-in ends, the build gate and proxy outside parts end
+# (removing their sockets), the role file beside the key lock goes, then the call's directories go,
+# the derived sign-in with them; the lines file stays for the fetch of the caller, which removes it.
 finish() {
   # A hang-up or a stop during the cleanup does not cut it short.
   trap '' HUP TERM INT
@@ -61,12 +61,19 @@ finish() {
     kill -TERM "$signin_pid" 2>/dev/null
     wait "$signin_pid" 2>/dev/null
   fi
+  if [ -n "$build_gate_pid" ]; then
+    kill -TERM "$build_gate_pid" 2>/dev/null
+    for _ in $(seq 1 50); do kill -0 "$build_gate_pid" 2>/dev/null || break; sleep 0.1; done
+    kill -KILL "$build_gate_pid" 2>/dev/null
+    wait "$build_gate_pid" 2>/dev/null
+  fi
   if [ -n "$outside_pid" ]; then
     kill -TERM "$outside_pid" 2>/dev/null
     for _ in $(seq 1 150); do kill -0 "$outside_pid" 2>/dev/null || break; sleep 0.1; done
     kill -KILL "$outside_pid" 2>/dev/null
     wait "$outside_pid" 2>/dev/null
   fi
+  if [ "$locked" -eq 1 ]; then rm -f -- "$work/locks/$key.role"; fi
   if [ -n "$run" ]; then clean "$run"; fi
   if [ -n "$renew" ]; then clean "$renew"; fi
   clean "$tmp"
@@ -98,6 +105,8 @@ exec 9>"$work/locks/$key" || bad "lock"
 wait=$((start + limit - $(date +%s)))
 [ "$wait" -ge 0 ] || wait=0
 flock -w "$wait" 9 || bad "lock"
+locked=1
+rm -f -- "$work/locks/$key.role" && printf '%s %s\n' "$$" "$role" > "$work/locks/$key.role" || bad "lock"
 touch -- "$work/used/$key"
 
 # A tree no call has used for seven days goes, under its key's lock (check.md R12).
@@ -109,7 +118,7 @@ for d in "$work"/trees/* "$work"/repos/*; do
   k=${d##*/}
   case $k in "$key" | *[!0-9a-f]*) continue ;; ????????????????) ;; *) continue ;; esac
   [ -e "$d" ] || continue
-  ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/used/$k" ) 8>"$work/locks/$k"
+  ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/used/$k" "$work/locks/$k.role" ) 8>"$work/locks/$k"
 done
 # What a call left without its cleanup, a day later: a temporary directory, a home, a lines file no
 # fetch removed.
@@ -199,43 +208,16 @@ if [ -f "$in/extra/ro-paths" ]; then
   done < "$in/extra/ro-paths"
 fi
 
-# An author's cargo (specs/ap/run.md R84): when this account's own CARGO_HOME (its login environment's,
-# else `~/.cargo`) has a `registry` that is a directory reached through no link that this account can
-# read, a CARGO_HOME of its own under its scratch, writable, with that `registry` and, where it can be
-# read the same way, that `git` bound read-only in it; cargo runs offline. Where the `git` cannot be
-# read, one line says so and the stage goes on without it. Where the `registry` cannot be read, nothing
-# of cargo is bound or set: the stage's cargo is the one it had, online through the stage's proxy, and
-# one line says so. Nothing else of the account's CARGO_HOME is bound or copied (no credentials file,
-# no config). A reviewer's or a writer's view is unchanged.
-cargo_binds=() cargo_env=()
-if [ "$role" = implementer ] || [ "$role" = fixer ]; then
-  own_cargo=${CARGO_HOME:-$account_home/.cargo}
-  case $own_cargo in /?*) own_cargo=${own_cargo%/} ;; *) own_cargo= ;; esac
-  # Whether `$own_cargo/$1` is a directory reached through no link that this account can read.
-  readable_cargo() {
-    local src=$own_cargo/$1
-    [ -n "$own_cargo" ] && [ "$(readlink -f -- "$src" 2>/dev/null)" = "$src" ] &&
-      [ -d "$src" ] && [ ! -L "$src" ] && [ -r "$src" ] && [ -x "$src" ]
-  }
-  if readable_cargo registry; then
-    mkdir -m 0700 -- "$run/scratch/cargo" || bad "work directory"
-    cargo_env=(--setenv CARGO_HOME "$scratch/cargo" --setenv CARGO_NET_OFFLINE true)
-    for sub in registry git; do
-      if readable_cargo "$sub"; then
-        mkdir -m 0700 -- "$run/scratch/cargo/$sub" || bad "work directory"
-        cargo_binds+=(--ro-bind "$own_cargo/$sub" "$scratch/cargo/$sub")
-      else
-        say "cargo: this account's $sub cannot be read here; the stage goes on without it"
-      fi
-    done
-  else
-    say "cargo: this account's registry cannot be read here; cargo stays online through the proxy"
-  fi
-fi
+found() {
+  local p
+  p=$(command -v "$1" 2>/dev/null) || return 1
+  case $p in /*) [ -f "$p" ] && printf '%s' "$p" ;; *) return 1 ;; esac
+}
+python=$(found python3) || bad "python3"
 
 # The look's `ap` (R61): the build of `ap check` in the look's own view, and nothing else of `ap`.
 {
-  printf '#!/bin/bash\ncwd=%q\ndeadline=%s\n' "$cwd" "$((start + limit))"
+  printf '#!/bin/bash\ncwd=%q\ndeadline=%s\npython=%q\nbuild_sock=/ap-egress/ap-build.sock\n' "$cwd" "$((start + limit))" "$python"
   cat <<'EOF'
 fail() {
   printf '%s\n' '{"error":{"code":"not_on_pc","field":"args","detail":"no door on the PC: ap fn and every other verb are not served here; read the worktree instead"}}' >&2
@@ -565,9 +547,162 @@ left=$((deadline - $(date +%s)))
 [ "$left" -ge "$timeout" ] || timeout=$left
 cd -- "$cwd" || exit 127
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 AP_CHECK_HOST=pc
-exec timeout -k 10 "$timeout" "${cmd[@]}"
+exec "$python" -I -c '
+import os, signal, socket, subprocess, sys, time
+sock_path, timeout_s, deadline_s, cmd = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4:]
+t_deadline = min(time.time() + timeout_s, float(deadline_s))
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    d, b = os.path.split(sock_path)
+    cwd_fd = os.open(".", os.O_RDONLY)
+    try:
+        if d: os.chdir(d)
+        s.connect(b)
+    finally: os.fchdir(cwd_fd); os.close(cwd_fd)
+    s.sendall(f"{timeout_s}\n".encode())
+    buf = b""
+    while b"\n" not in buf and len(buf) < 256:
+        chunk = s.recv(256)
+        if not chunk: break
+        buf += chunk
+except OSError as e:
+    sys.stderr.write(f"ap check: pc: build gate unavailable ({e})\n"); sys.exit(3)
+line = buf.split(b"\n", 1)[0].decode("ascii", "replace").strip()
+parts = line.split()
+if not parts: sys.stderr.write("ap check: pc: build gate closed\n"); sys.exit(3)
+if parts[0] == "timeout": sys.exit(124)
+if parts[0] == "queue_timeout": sys.stderr.write("ap check: pc: pc_queue_timeout\n"); sys.exit(75)
+if parts[0] == "memory_low":
+    a, m = (parts[1] if len(parts) > 1 else "0"), (parts[2] if len(parts) > 2 else "0")
+    sys.stderr.write(f"ap check: pc: pc_memory_low ({a} MB available, need {m} MB)\n"); sys.exit(75)
+if parts[0] != "ok" or len(parts) != 2 or not parts[1].isdigit():
+    sys.stderr.write(f"ap check: pc: build gate error ({line})\n"); sys.exit(3)
+left_f = t_deadline - time.time()
+if left_f <= 0: sys.exit(124)
+rem, env = max(1, int(round(left_f))), dict(os.environ)
+env["CARGO_BUILD_JOBS"] = parts[1]
+if cmd[0] == "cargo" and os.path.isdir("engine") and not os.path.islink("engine") and not os.path.islink("ci") and os.path.isfile("ci/engine.sh") and not os.path.islink("ci/engine.sh"):
+    run_cmd = ["timeout", "-k", "10", str(rem), "bash", "-c", "e=$(bash ci/engine.sh) || exit $?; [ -z \"$e\" ] || export ONT_BIN=$e; exec \"$@\"", "ap-check-engine", *cmd]
+else:
+    run_cmd = ["timeout", "-k", "10", str(rem), *cmd]
+child = subprocess.Popen(run_cmd, env=env, pass_fds=(s.fileno(),))
+def fwd(sig, _):
+    try: child.send_signal(sig)
+    except OSError: pass
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(sig, fwd)
+rc = child.wait(); s.close(); sys.exit(128 - rc if rc < 0 else rc)
+' "$build_sock" "$timeout" "$deadline" "${cmd[@]}"
 EOF
 } > "$run/bin/ap" && chmod 0755 -- "$run/bin/ap" || bad "ap"
+
+# Build gate limits from `hosts.pc` (specs/ap/run.md R61), defaulting to check.rs defaults when absent.
+build_max_slots=3 build_cargo_jobs=6 build_min_available_mb=2048 build_slot_wait_seconds=180
+if [ -f "$in/extra/build-limits" ] && [ ! -L "$in/extra/build-limits" ]; then
+  while IFS='=' read -r bk bv; do
+    case $bv in '' | *[!0-9]*) continue ;; esac
+    bv=$((10#$bv))
+    case $bk in
+      max_slots) [ "$bv" -ge 1 ] && [ "$bv" -le 32 ] && build_max_slots=$bv ;;
+      cargo_jobs) [ "$bv" -ge 1 ] && [ "$bv" -le 64 ] && build_cargo_jobs=$bv ;;
+      min_available_mb) [ "$bv" -le 1048576 ] && build_min_available_mb=$bv ;;
+      slot_wait_seconds) [ "$bv" -le 3600 ] && build_slot_wait_seconds=$bv ;;
+    esac
+  done < "$in/extra/build-limits"
+fi
+
+# The build gate (specs/ap/run.md R61): runs outside the sandbox on a socket in the same read-only
+# socket directory (`/ap-egress/ap-build.sock`), so the stage gains no writable host path while every
+# `ap check` call acquires a shared FIFO build slot under `<work>/locks`, checks `MemAvailable` against
+# `min_available_mb`, records `<key>` in the held slot for the probe, and receives `CARGO_BUILD_JOBS`.
+build_gate='import fcntl, os, select, signal, socket, sys, threading, time
+sock_path, locks_dir, stage_key = sys.argv[1], sys.argv[2], sys.argv[3]
+max_slots, min_avail_mb, cargo_jobs, wait_limit = (int(x) for x in sys.argv[4:8])
+def mem_avail():
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii", errors="ignore") as f:
+            for l in f:
+                if l.startswith("MemAvailable:"):
+                    p = l.split()
+                    if len(p) >= 2 and p[1].isdigit(): return int(p[1]) // 1024
+    except OSError: pass
+    return None
+def gone(c):
+    try:
+        r, _, _ = select.select([c], [], [], 0)
+        return bool(r) and len(c.recv(1, socket.MSG_PEEK)) == 0
+    except OSError: return True
+def handle(c):
+    qfd = sfd = None
+    try:
+        c.settimeout(5.0); buf = b""
+        while b"\n" not in buf and len(buf) < 64:
+            ch = c.recv(64)
+            if not ch: return
+            buf += ch
+        c.settimeout(None)
+        raw = buf.split(b"\n", 1)[0].decode("ascii", "ignore").strip()
+        if not raw.isdigit(): c.sendall(b"error\n"); return
+        ct = int(raw)
+        if ct < 1: c.sendall(b"timeout\n"); return
+        t0 = time.monotonic(); qd = t0 + min(wait_limit, ct); td = t0 + ct
+        qfd = os.open(os.path.join(locks_dir, "build-queue.lock"), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        while True:
+            if gone(c): return
+            try: fcntl.flock(qfd, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+            except OSError:
+                now = time.monotonic()
+                if now >= td: c.sendall(b"timeout\n"); return
+                if now >= qd: c.sendall(b"queue_timeout\n"); return
+                time.sleep(min(0.05, max(0.01, qd - now)))
+        while True:
+            if gone(c): return
+            held, free_fd = 0, None
+            for i in range(max_slots):
+                fd = os.open(os.path.join(locks_dir, f"build-slot.{i}"), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+                try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError: os.close(fd); held += 1; continue
+                if free_fd is None: free_fd = fd
+                else: os.close(fd)
+            avail = mem_avail()
+            mem_ok = True if min_avail_mb == 0 else (avail is not None and held < min(max_slots, avail // min_avail_mb))
+            if free_fd is not None and mem_ok:
+                sfd = free_fd; os.lseek(sfd, 0, os.SEEK_SET); os.ftruncate(sfd, 0)
+                os.write(sfd, (stage_key + "\n").encode("ascii")); os.close(qfd); qfd = None
+                c.sendall(f"ok {cargo_jobs}\n".encode("ascii"))
+                while c.recv(64): pass
+                return
+            if free_fd is not None: os.close(free_fd)
+            now = time.monotonic()
+            if now >= td: c.sendall(b"timeout\n"); return
+            if now >= qd:
+                c.sendall((f"memory_low {0 if avail is None else avail} {min_avail_mb}\n" if not mem_ok else "queue_timeout\n").encode("ascii")); return
+            time.sleep(min(0.25, max(0.01, qd - now)))
+    except OSError: pass
+    finally:
+        if qfd is not None: os.close(qfd)
+        if sfd is not None: os.close(sfd)
+        try: c.close()
+        except OSError: pass
+ppid = os.getppid(); d, b = os.path.split(sock_path); os.chdir(d)
+try: os.unlink(b)
+except FileNotFoundError: pass
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); srv.bind(b); os.chmod(b, 0o600); srv.listen(32); srv.settimeout(1.0)
+def stop(_, __):
+    try: os.unlink(b)
+    except OSError: pass
+    os._exit(0)
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP): signal.signal(sig, stop)
+while True:
+    if os.getppid() != ppid: stop(0, None)
+    try: conn, _ = srv.accept()
+    except OSError: continue
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+'
+build_sock=$run/sock/ap-build.sock
+( exec "$python" -I -c "$build_gate" "$build_sock" "$work/locks" "$key" "$build_max_slots" "$build_min_available_mb" "$build_cargo_jobs" "$build_slot_wait_seconds" </dev/null >/dev/null 2>&1 9>&- ) &
+build_gate_pid=$!
+for _ in $(seq 1 100); do [ -S "$build_sock" ] && break; kill -0 "$build_gate_pid" 2>/dev/null || break; sleep 0.1; done
+[ -S "$build_sock" ] || bad "build gate"
 
 # The proxy (pc-egress): its outside part here, outside the sandbox, on a socket in the directory the look
 # sees; the nonce is in its arguments and its error file only, which no view holds. Its lines go to
@@ -586,14 +721,8 @@ for _ in $(seq 1 100); do [ -S "$sockfile" ] && break; kill -0 "$outside_pid" 2>
 # the look's own network namespace, which has the loopback alone).
 rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
-found() {
-  local p
-  p=$(command -v "$1" 2>/dev/null) || return 1
-  case $p in /*) [ -f "$p" ] && printf '%s' "$p" ;; *) return 1 ;; esac
-}
 ont=$(found ont) || ont=
 claude=$(found "$kind") || bad "$kind"
-python=$(found python3) || bad "python3"
 system() { case $1 in /usr/* | /etc/* | /bin/* | /sbin/* | /lib/* | /lib32/* | /lib64/* | /libx32/* | "$rustup_home"/* | "$cargo_bin"/*) return 0 ;; esac; return 1; }
 view=(--tmpfs /tmp --ro-bind /usr /usr --ro-bind /etc /etc)
 for p in /bin /sbin /lib /lib32 /lib64 /libx32; do
@@ -623,6 +752,94 @@ fi
 system "$python" || view+=(--ro-bind "$python" "$python")
 view+=(--dev /dev --proc /proc)
 ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --die-with-parent --new-session)
+
+# Every stage's cargo (specs/ap/run.md R59, R84): when the tree holds Cargo.toml and Cargo.lock
+# (and/or engine/Cargo.toml and engine/Cargo.lock), populate `$work/cargo-home` with a locked
+# `cargo fetch` inside a sealed fetch sandbox (tree read-only, cwd `/tmp`, only `$work/cargo-home`
+# writable, serialized under `$work/locks/cargo-fetch.lock`), after an offline check. Then bind
+# `registry` (and `git` where readable) read-only into `$scratch/cargo`, with `CARGO_HOME` set to
+# `$scratch/cargo` and `CARGO_NET_OFFLINE=true`, from `$work/cargo-home` when it holds a readable
+# registry, else from the stage account's own `CARGO_HOME` (`${CARGO_HOME:-$account_home/.cargo}`).
+# Nothing else of either cargo home is bound or copied (no credentials file, no config).
+readable_dir() {
+  [ -n "$1" ] && [ "$(readlink -f -- "$1" 2>/dev/null)" = "$1" ] &&
+    [ -d "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] && [ -x "$1" ]
+}
+cargo_cache=$work/cargo-home
+fetch_ok=1
+manifests=()
+if [ -f "$tree/Cargo.toml" ] && [ ! -L "$tree/Cargo.toml" ] && [ -f "$tree/Cargo.lock" ] && [ ! -L "$tree/Cargo.lock" ]; then
+  manifests+=("$tree/Cargo.toml")
+fi
+if [ -d "$tree/engine" ] && [ ! -L "$tree/engine" ] &&
+  [ -f "$tree/engine/Cargo.toml" ] && [ ! -L "$tree/engine/Cargo.toml" ] &&
+  [ -f "$tree/engine/Cargo.lock" ] && [ ! -L "$tree/engine/Cargo.lock" ]; then
+  manifests+=("$tree/engine/Cargo.toml")
+fi
+if [ "${#manifests[@]}" -gt 0 ] && cargo_prog=$(found cargo); then
+  mkdir -p -- "$cargo_cache" || bad "work directory"
+  fetch_view=("${view[@]}")
+  system "$cargo_prog" || fetch_view+=(--ro-bind "$cargo_prog" "$cargo_prog")
+  fetch_ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent --new-session)
+  resolv=()
+  r=$(readlink -f /etc/resolv.conf 2>/dev/null) || r=
+  case $r in /etc/* | '') ;; /*) [ ! -f "$r" ] || resolv=(--ro-bind "$r" "$r") ;; esac
+  exec 8>"$work/locks/cargo-fetch.lock" || bad "lock"
+  left=$((start + limit - $(date +%s)))
+  [ "$left" -ge 1 ] || { exec 8>&-; bad "time"; }
+  fetch_wait=$((left < 180 ? left : 180))
+  if flock -w "$fetch_wait" 8; then
+    for manifest in "${manifests[@]}"; do
+      left=$((start + limit - $(date +%s)))
+      if [ "$left" -lt 1 ]; then fetch_ok=0; break; fi
+      fetch_left=$((left < 180 ? left : 180))
+      if ! timeout -k 10 "$fetch_left" nice -n 10 bwrap "${ns[@]}" "${fetch_view[@]}" \
+        --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$cargo_cache" "$cargo_cache" --remount-ro / \
+        --setenv CARGO_HOME "$cargo_cache" --setenv RUSTUP_HOME "$rustup_home" --setenv TMPDIR /tmp \
+        --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
+        --chdir /tmp -- cargo fetch --locked --offline --manifest-path "$manifest" </dev/null >/dev/null 2>&1 8>&- 9>&-; then
+        left=$((start + limit - $(date +%s)))
+        if [ "$left" -lt 1 ]; then fetch_ok=0; break; fi
+        fetch_left=$((left < 180 ? left : 180))
+        if ! timeout -k 10 "$fetch_left" nice -n 10 bwrap "${fetch_ns[@]}" "${fetch_view[@]}" ${resolv[@]+"${resolv[@]}"} \
+          --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$cargo_cache" "$cargo_cache" --remount-ro / \
+          --setenv CARGO_HOME "$cargo_cache" --setenv RUSTUP_HOME "$rustup_home" --setenv TMPDIR /tmp \
+          --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
+          --chdir /tmp -- cargo fetch --locked --manifest-path "$manifest" </dev/null >/dev/null 2>&1 8>&- 9>&-; then
+          fetch_ok=0
+          say "cargo: fetch failed for ${manifest#"$tree"/}"
+        fi
+      fi
+    done
+  else
+    fetch_ok=0
+    say "cargo: fetch lock timed out"
+  fi
+  exec 8>&-
+fi
+own_cargo=${CARGO_HOME:-$account_home/.cargo}
+case $own_cargo in /?*) own_cargo=${own_cargo%/} ;; *) own_cargo= ;; esac
+cargo_src=
+if [ "$fetch_ok" -eq 1 ] && readable_dir "$cargo_cache/registry"; then
+  cargo_src=$cargo_cache
+elif [ -n "$own_cargo" ] && readable_dir "$own_cargo/registry"; then
+  cargo_src=$own_cargo
+fi
+cargo_binds=() cargo_env=()
+if [ -n "$cargo_src" ]; then
+  mkdir -m 0700 -- "$run/scratch/cargo" || bad "work directory"
+  cargo_env=(--setenv CARGO_HOME "$scratch/cargo" --setenv CARGO_NET_OFFLINE true)
+  for sub in registry git; do
+    if readable_dir "$cargo_src/$sub"; then
+      mkdir -m 0700 -- "$run/scratch/cargo/$sub" || bad "work directory"
+      cargo_binds+=(--ro-bind "$cargo_src/$sub" "$scratch/cargo/$sub")
+    elif [ "$cargo_src" = "$own_cargo" ]; then
+      say "cargo: this account's $sub cannot be read here; the stage goes on without it"
+    fi
+  done
+elif [ "$role" = implementer ] || [ "$role" = fixer ]; then
+  say "cargo: this account's registry cannot be read here; cargo stays online through the proxy"
+fi
 
 # The look's sign-in (specs/ap/run.md R59, as specs/ap/run-limits.md R15 makes its own): never the
 # account's .credentials.json, which holds the refresh token, but a file derived from it under tmp/<id>
@@ -938,6 +1155,7 @@ case $kind in
 esac
 setenv+=(--setenv PATH "/ap-bin:$PATH"
   --setenv TMPDIR "$scratch/tmp" --setenv CARGO_TARGET_DIR "$scratch/target"
+  --setenv CARGO_BUILD_JOBS "$build_cargo_jobs"
   --setenv HTTPS_PROXY "$proxy" --setenv https_proxy "$proxy" --setenv HTTP_PROXY "$proxy" --setenv http_proxy "$proxy")
 # An author's own CARGO_HOME and offline cargo, when its registry was bound, after the request's
 # `CARGO_HOME`, so that they win.

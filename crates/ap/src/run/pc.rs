@@ -80,7 +80,14 @@ case $4 in '' | *[!0-9]*) ;; *)
   esac ;;
 esac
 printf 'expires %s\n' "$e"
-printf 'stages %s\n' "$(timeout 5 python3 -I -c "$6" "$1" </dev/null 2>/dev/null | head -n 1)"
+st=$(timeout 5 python3 -I -c "$6" "$1" </dev/null 2>/dev/null | head -n 1)
+st_n= st_r=
+if [ -n "$st" ]; then read -r st_n st_r <<EOF
+$st
+EOF
+fi
+printf 'stages %s\n' "$st_n"
+printf 'stages_review %s\n' "$st_r"
 printf 'head '
 [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null
 printf '\n'
@@ -112,45 +119,64 @@ except Exception:
 "#;
 /// The program that counts the stages in flight on the PC (R77): the regular files, not links, directly
 /// in the directory `locks` beside `repos` of its argument (the key's repository), whose name is 16
-/// characters of `0-9a-f` and on which a shared `flock` attempt that does not wait fails. A lock it
-/// gets is released at once; a file it cannot open is counted; a vanished one is not. It prints 0
-/// where `locks` is absent and nothing where `locks` cannot be listed (not a directory, a link,
+/// characters of `0-9a-f` and on which a shared `flock` attempt that does not wait fails, and how many
+/// of those are light (`reviewer`, `verifier` or `writer`, recorded beside the lock as `<pid> <role>`
+/// with a live PID and not currently holding an active `build-slot.<n>`). A lock it gets is released at
+/// once; a file it cannot open is counted as heavy (unknown role); a vanished one is not. It prints
+/// `0 0` where `locks` is absent and nothing where `locks` cannot be listed (not a directory, a link,
 /// unreadable), so that the probe is then unreadable (`pc_unreachable`) on purpose.
 const STAGES: &str = r#"import errno, fcntl, os, re, stat, sys
 d = os.path.join(os.path.dirname(os.path.dirname(sys.argv[1])), "locks")
 try:
     m = os.lstat(d)
 except FileNotFoundError:
-    print(0)
-    sys.exit(0)
-if not stat.S_ISDIR(m.st_mode):
-    sys.exit(1)
-n = 0
+    print("0 0"); sys.exit(0)
+if not stat.S_ISDIR(m.st_mode): sys.exit(1)
+building = set()
 for name in os.listdir(d):
-    if not re.fullmatch(r"[0-9a-f]{16}", name):
-        continue
+    if not re.fullmatch(r"build-slot\.[0-9]+", name): continue
     p = os.path.join(d, name)
     try:
-        if not stat.S_ISREG(os.lstat(p).st_mode):
-            continue
-    except FileNotFoundError:
-        continue
-    try:
+        if not stat.S_ISREG(os.lstat(p).st_mode): continue
         fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        continue
-    except OSError as e:
-        if e.errno != errno.ELOOP:
-            n += 1
-        continue
+    except OSError: continue
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        try: fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            k = os.read(fd, 64).decode("ascii", "ignore").strip()
+            if re.fullmatch(r"[0-9a-f]{16}", k): building.add(k)
+    finally: os.close(fd)
+def is_review(key):
+    if key in building: return False
+    try: rfd = os.open(os.path.join(d, key + ".role"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError: return False
+    try:
+        if not stat.S_ISREG(os.fstat(rfd).st_mode): return False
+        parts = os.read(rfd, 64).decode("ascii", "ignore").strip().split()
+        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0 or parts[1] not in ("reviewer", "verifier", "writer"): return False
+        try: os.kill(int(parts[0]), 0)
+        except ProcessLookupError: return False
+        except PermissionError: return True
+        return True
+    except OSError: return False
+    finally: os.close(rfd)
+n, r = 0, 0
+for name in os.listdir(d):
+    if not re.fullmatch(r"[0-9a-f]{16}", name): continue
+    p = os.path.join(d, name)
+    try:
+        if not stat.S_ISREG(os.lstat(p).st_mode): continue
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError: continue
+    except OSError as e:
+        if e.errno != errno.ELOOP: n += 1
+        continue
+    try: fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         n += 1
-    finally:
-        os.close(fd)
-print(n)
+        if is_review(name): r += 1
+    finally: os.close(fd)
+print(f"{n} {r}")
 "#;
 /// The fetch (R60): waits for the key's lock, which the PC's side holds to its end, and once it holds
 /// it prints the lines file of the launch and removes it; without the lock in time it prints nothing,
@@ -229,6 +255,11 @@ pub(super) struct Placed {
     head: Option<String>,
     /// The key of the look's `cwd` (`check.md` Interface).
     key: String,
+    /// Build gate limits from `hosts.pc` (R61).
+    max_slots: u64,
+    cargo_jobs: u64,
+    min_available_mb: u64,
+    slot_wait_seconds: u64,
 }
 
 /// The words of a `tailscale` call as the port runs them (R58): `/usr/bin/env -i` with the four
@@ -282,13 +313,20 @@ struct Found {
     expires: Option<u64>,
     /// The stages in flight on the PC at the probe (R77).
     stages: u64,
+    /// How many of `stages` are light (`reviewer`, `verifier` or `writer`) and not building (R77).
+    stages_review: u64,
     head: Option<String>,
+}
+fn parse_count(rest: &str) -> Option<u64> {
+    (matches!(rest.len(), 1..=4) && rest.bytes().all(|c| c.is_ascii_digit()))
+        .then(|| rest.parse::<u64>().ok())
+        .flatten()
 }
 fn parse(text: &str) -> Option<Found> {
     let mut lines = text.lines();
     let probe = check::probe_line(lines.next()?)?;
-    let (mut programs, mut ready, mut config, mut expires, mut stages, mut head) =
-        (None, None, None, None, None, None);
+    let (mut programs, mut ready, mut config, mut expires, mut stages, mut stages_review, mut head) =
+        (None, None, None, None, None, None, None);
     for line in lines {
         if let Some(rest) = line.strip_prefix("programs ") {
             programs = Some(rest == "yes yes yes");
@@ -299,23 +337,30 @@ fn parse(text: &str) -> Option<Found> {
         } else if let Some(rest) = line.strip_prefix("expires ") {
             expires = Some(rest.parse::<u64>().ok());
         } else if let Some(rest) = line.strip_prefix("stages ") {
-            stages = Some(
-                (matches!(rest.len(), 1..=4) && rest.bytes().all(|c| c.is_ascii_digit()))
-                    .then(|| rest.parse::<u64>().ok())
-                    .flatten(),
-            );
+            stages = Some(parse_count(rest));
+        } else if let Some(rest) = line.strip_prefix("stages_review ") {
+            stages_review = Some(parse_count(rest));
         } else if let Some(rest) = line.strip_prefix("head ") {
             head = Some(Some(rest.to_owned()).filter(|h| check::is_hex(h)));
         }
     }
     let config = config.filter(|c| c.starts_with('/') && !c.contains('\0'))?;
+    let stages = stages??;
+    let stages_review = match stages_review {
+        Some(v) => v?,
+        None => 0,
+    };
+    if stages_review > stages {
+        return None;
+    }
     Some(Found {
         probe,
         programs: programs?,
         ready: ready?,
         config,
         expires: expires?,
-        stages: stages??,
+        stages,
+        stages_review,
         head: head?,
     })
 }
@@ -353,17 +398,44 @@ pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>, O
     let place = decide(s, q, &mut reading, &mut counted);
     (place, reading, counted)
 }
-/// The bound on the PC's stages in flight (R77) from the probe's `reading` and `hosts.pc`, with whether
-/// the memory term is the one below the busy term (`pc_memory_low`). From whole numbers only:
-/// T = `busy_load` x CPUs x 100 rounded; L = (T - `load_x100`) / 100 rounded down, 0 when T is not
-/// above the load; M = `available_mb` / `min_available_mb` rounded down, none when that is 0.
-fn bound_of(reading: &check::Reading, pc: &Pc) -> (u64, bool) {
+/// The memory charged per stage on the PC by role (R77): roles that build (`implementer`, `fixer`)
+/// keep `hosts.pc.min_available_mb`, and reviewers and readers (`reviewer`, `writer`) take
+/// `hosts.pc.review_min_available_mb`.
+fn stage_min_mb(pc: &Pc, role: &str) -> u64 {
+    if author(role) {
+        pc.min_available_mb
+    } else {
+        pc.review_min_available_mb
+    }
+}
+/// The bound on the PC's stages in flight (R77) from the probe's `reading`, `hosts.pc`, the new
+/// stage's `role`, and the stages already in flight (`total`, of which `review` are non-building
+/// reviewers/writers and the rest heavy/unknown), with whether the memory term is the one below the
+/// busy term (`pc_memory_low`).
+/// From whole numbers only: T = `busy_load` x CPUs x 100 rounded; L = (T - `load_x100`) / 100
+/// rounded down, 0 when T is not above the load; when `new_mb` (`stage_min_mb`) is 0 there is no
+/// memory term; otherwise heavy stages in flight are charged `min_available_mb`, light stages
+/// `review_min_available_mb`, and M is the total count of stages that fits in `available_mb` so
+/// `total < M` holds if and only if `heavy * min_available_mb + review * review_min_available_mb +
+/// new_mb <= available_mb`.
+fn bound_of(reading: &check::Reading, pc: &Pc, role: &str, total: u64, review: u64) -> (u64, bool) {
     let t = (pc.busy_load * reading.cpus as f64 * 100.0).round() as i128;
     let load = ((t - i128::from(reading.load_x100)).max(0) / 100) as u64;
-    match reading.available_mb.checked_div(pc.min_available_mb) {
-        Some(memory) => (load.min(memory), memory < load),
-        None => (load, false),
+    let new_mb = stage_min_mb(pc, role);
+    if new_mb == 0 {
+        return (load, false);
     }
+    let heavy = total.saturating_sub(review);
+    let heavy_mb = heavy.saturating_mul(pc.min_available_mb);
+    let in_flight_mb = heavy_mb.saturating_add(review.saturating_mul(pc.review_min_available_mb));
+    let memory = if in_flight_mb <= reading.available_mb {
+        total.saturating_add((reading.available_mb - in_flight_mb) / new_mb)
+    } else if heavy_mb > reading.available_mb {
+        reading.available_mb / pc.min_available_mb
+    } else {
+        heavy.saturating_add((reading.available_mb - heavy_mb) / pc.review_min_available_mb)
+    };
+    (load.min(memory), memory < load)
 }
 /// The filter of the one search of `held`: the active holds, as `ap status` and `ap unit run` read them.
 fn active() -> Value {
@@ -447,7 +519,7 @@ fn decide(
     let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
     let at = crate::watch::utc(wall.as_secs());
     let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
-    let (bound, memory) = bound_of(&r, pc);
+    let (bound, memory) = bound_of(&r, pc, &q.role, found.stages, found.stages_review);
     *counted = Some((found.stages, bound));
     if q.target.is_some() {
         *reading = Some(check::record_host_readings(
@@ -474,8 +546,8 @@ fn decide(
         // `agy`'s sign-in is renewed by the PC's side (`run-limits.md` R22): no decision here.
         Runtime::Claude | Runtime::Codex | Runtime::Agy => {}
     }
-    if let Some(reason) = check::placement(pc, &found.probe) {
-        return Place::Here(reason);
+    if found.probe.available_mb() < stage_min_mb(pc, &q.role) {
+        return Place::Here("pc_memory_low");
     }
     // R77: the PC's own count of stages in flight, at or over the bound, keeps the look here.
     if found.stages >= bound {
@@ -488,6 +560,10 @@ fn decide(
         head: found.head,
         key,
         stages: stages.clone(),
+        max_slots: pc.max_slots,
+        cargo_jobs: pc.cargo_jobs,
+        min_available_mb: pc.min_available_mb,
+        slot_wait_seconds: pc.slot_wait_seconds,
     }))
 }
 
@@ -555,8 +631,16 @@ pub(super) fn stage(
         .create(&x)
         .map_err(|_| "stage")?;
     let git = |words: &[&str]| check::git(&ctx, &tree.dir, words);
-    let mut members = vec!["egress.py"];
+    let mut members = vec!["egress.py", "build-limits"];
     fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| "stage")?;
+    fs::write(
+        x.join("build-limits"),
+        format!(
+            "max_slots={}\ncargo_jobs={}\nmin_available_mb={}\nslot_wait_seconds={}\n",
+            p.max_slots, p.cargo_jobs, p.min_available_mb, p.slot_wait_seconds
+        ),
+    )
+    .map_err(|_| "stage")?;
     let main = git(&[
         "rev-parse",
         "-q",

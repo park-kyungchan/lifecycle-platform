@@ -159,9 +159,10 @@ fn r12_the_host_shape_passes_every_reader_after_one_read() {
     let mut p = host();
     p["store_url"] = json!("http://127.0.0.1:7432");
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
-    // The PC's optional memory bound is taken by the reader `check`.
+    // The PC's optional memory bounds are taken by the reader `check`.
     let mut p = host();
     p["hosts"]["pc"]["min_available_mb"] = json!(4096);
+    p["hosts"]["pc"]["review_min_available_mb"] = json!(1000);
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
     // The stage account of a look on the PC: `stages` with `ssh` and `work` passes every reader.
     let mut p = host();
