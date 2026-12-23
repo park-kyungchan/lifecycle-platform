@@ -15,12 +15,4 @@ One prompt, one Antigravity run that is not interactive, one file as the answer.
 
 `ap-adhoc-run --runtime agy --task <class> --trace-id <id> --prompt-file <file> --out <file>` picks, runs and keeps a record. For a review add `--author-family <family>`. `ap-adhoc-run --help` has the rest.
 
-By hand, in the background and from a scratch directory:
-
-```bash
-AP_REQUEST_SKIP=1 HOME=<home> AGY_CLI_DISABLE_AUTO_UPDATE=true timeout <seconds> \
-  agy -p "<prompt>" --model <model> --output-format stream-json \
-  --print-timeout <minutes>m > run.jsonl 2>&1
-```
-
-The answer is the last `result` event of `run.jsonl`. A review or a design run is never started with an option that skips permission prompts. For another run, add `--dangerously-skip-permissions` only when the user asked for it and the task is bounded. The run makes no commit, pull request, message, store action or write to the learning system. Put no credential, token, cookie or student name into the prompt.
+A bare `agy -p` leaves no record, so its tokens are lost to every measure; do not use it. A review or a design run is never started with an option that skips permission prompts. The run makes no commit, pull request, message, store action or write to the learning system. Put no credential, token, cookie or student name into the prompt.

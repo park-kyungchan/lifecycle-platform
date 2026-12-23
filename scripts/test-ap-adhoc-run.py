@@ -779,7 +779,7 @@ class ApAdhocRunTest(unittest.TestCase):
         for extra, expected_code in [
             (["--trace-id", "../escape", "--runs-dir", str(self.runs), "--prompt-file", str(self.prompt)], "invalid_trace_id"),
             (["--trace-id", "cap-0", "--runs-dir", str(self.runs), "--prompt-file", str(self.prompt), "--timeout", "0"], "timeout_out_of_bounds"),
-            (["--trace-id", "cap-1801", "--runs-dir", str(self.runs), "--prompt-file", str(self.prompt), "--timeout", "1801"], "timeout_out_of_bounds"),
+            (["--trace-id", "cap-5401", "--runs-dir", str(self.runs), "--prompt-file", str(self.prompt), "--timeout", "5401"], "timeout_out_of_bounds"),
             (["--trace-id", "miss", "--runs-dir", str(self.runs), "--prompt-file", str(self.t / "nope.md")], "prompt_file_missing"),
             (["--trace-id", "bad-dir", "--runs-dir", "/root/workspace/work/ws-work-consolidation/scratch/bad", "--prompt-file", str(self.prompt)], "forbidden_runs_dir"),
         ]:
