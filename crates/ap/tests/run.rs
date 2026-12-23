@@ -17608,20 +17608,22 @@ fn pc_r84_an_author_of_agy_or_codex_is_admitted_on_the_pc() {
 }
 
 /// An author whose patch did not come back: the worktree as `want` says (the state before the run
-/// unless given), the record's reasons, and one launch here after the one on the PC.
-fn author_way_back(f: &mut Fake, reason: &str, want: Option<(String, String, String)>) -> Value {
+/// unless given), the record's reasons, and zero local launches on this host (no VPS fallback).
+fn author_no_fallback(f: &mut Fake, reason: &str, want: Option<(String, String, String)>) -> Value {
     let before = f.cwd_state();
     let (v, code) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
-    assert_eq!(code, 0, "{reason} {v}");
+    assert_eq!(code, 3, "{reason} {v}");
     assert_eq!(
         (
+            &v["state"],
             &v["host"],
             &v["host_reason"],
             &v["patch_reason"],
             &v["patch"]
         ),
         (
-            &json!("local"),
+            &json!("failed"),
+            &json!("pc"),
             &json!("pc_lost"),
             &json!(reason),
             &Value::Null
@@ -17630,40 +17632,39 @@ fn author_way_back(f: &mut Fake, reason: &str, want: Option<(String, String, Str
     );
     assert_eq!(f.cwd_state(), want.unwrap_or(before), "{reason}");
     assert_eq!(f.ts_launches().len(), 1, "{reason}");
-    assert_eq!(f.here_launches(), 1, "{reason}");
+    assert_eq!(f.here_launches(), 0, "{reason}");
     let attempts = v["attempts"].as_array().unwrap();
-    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(attempts.len(), 1, "{v}");
     assert_eq!(
         (&attempts[0]["host"], &attempts[0]["patch_reason"]),
         (&json!("pc"), &json!(reason))
     );
-    assert_eq!(attempts[1]["host"], "local");
     v
 }
 
 // spec: specs/ap/run.md#R84
 #[test]
-fn pc_r84_a_launch_on_the_pc_that_ends_other_than_ok_leaves_cwd_and_runs_here() {
+fn pc_r84_a_launch_on_the_pc_that_ends_other_than_ok_leaves_cwd_and_does_not_run_here() {
     let mut f = Fake::new();
     f.pc();
     f.pc_mode("nores");
-    author_way_back(&mut f, "launch", None);
+    author_no_fallback(&mut f, "launch", None);
     assert!(f.ts_call("ap-stage-patch").len() <= 1);
 }
 
 // spec: specs/ap/run.md#R84
 #[test]
-fn pc_r84_a_patch_over_8_mib_leaves_cwd_and_runs_here() {
+fn pc_r84_a_patch_over_8_mib_leaves_cwd_and_does_not_run_here() {
     let mut f = Fake::new();
     f.pc();
     f.pc_mode("author-big");
-    author_way_back(&mut f, "pc_patch_too_large", None);
+    author_no_fallback(&mut f, "pc_patch_too_large", None);
     assert!(!f.t.join("cwd/c.bin").exists());
 }
 
 // spec: specs/ap/run.md#R84
 #[test]
-fn pc_r84_a_patch_that_does_not_apply_or_cannot_be_fetched_leaves_cwd_and_runs_here() {
+fn pc_r84_a_patch_that_does_not_apply_or_cannot_be_fetched_leaves_cwd_and_does_not_run_here() {
     // A patch whose context is not in cwd: `git apply --check` refuses it whole.
     let mut f = Fake::new();
     f.pc();
@@ -17674,29 +17675,67 @@ fn pc_r84_a_patch_that_does_not_apply_or_cannot_be_fetched_leaves_cwd_and_runs_h
          diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+n\n",
     )
     .unwrap();
-    author_way_back(&mut f, "pc_patch_refused", None);
+    author_no_fallback(&mut f, "pc_patch_refused", None);
     assert!(!f.t.join("cwd/n.txt").exists());
     // A fetch that fails.
     let mut f = Fake::new();
     f.pc();
     f.pc_mode("author");
     f.ts_flag("patch-fail");
-    author_way_back(&mut f, "pc_patch_refused", None);
+    author_no_fallback(&mut f, "pc_patch_refused", None);
 }
 
 // spec: specs/ap/run.md#R84
 #[test]
-fn pc_r84_a_cwd_that_moved_during_the_launch_refuses_the_patch_and_runs_here() {
+fn pc_r84_a_cwd_that_moved_during_the_launch_refuses_the_patch_and_does_not_run_here() {
     let mut f = Fake::new();
     f.pc();
     f.pc_mode("author-moved");
     let (head, index, _) = f.cwd_state();
-    author_way_back(
+    author_no_fallback(
         &mut f,
         "pc_patch_refused",
         Some((head, index, "?? moved.txt".to_owned())),
     );
     assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"one\n");
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_pc_unavailable_for_an_author_never_falls_back_to_here() {
+    for (role, reason, hold) in [
+        ("implementer", "pc_unreachable", false),
+        ("fixer", "pc_held", true),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        if hold {
+            f.hold_on("h-pc", "active", object_id("host", "pc"));
+        } else {
+            f.ts_flag("noping");
+        }
+        let (v, code) = f.run(&f.pc_author(role, "x.md")).unwrap();
+        assert_eq!(code, 3, "{role} {reason} {v}");
+        assert_eq!(
+            (
+                &v["state"],
+                &v["unmet"],
+                &v["host"],
+                &v["host_reason"],
+                &v["attempts"]
+            ),
+            (
+                &json!("failed"),
+                &json!(reason),
+                &json!("pc"),
+                &json!(reason),
+                &json!([])
+            ),
+            "{role} {reason} {v}"
+        );
+        assert_eq!(f.here_launches(), 0, "{role} {reason}");
+        assert!(f.ts_launches().is_empty(), "{role} {reason}");
+    }
 }
 
 // ---- The token ceiling of a stage (specs/ap/run.md R86) ---------------------------------------
