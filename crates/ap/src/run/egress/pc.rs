@@ -35,7 +35,7 @@ pub(crate) fn outside(runtime: Runtime, role: &str, socket: &Path, nonce: &str) 
 
 /// The egress log's path: `AP_EGRESS_LOG` of the port's environment when set and not empty (the last
 /// of several wins), else the default of R19.
-fn log_path(s: &impl System) -> String {
+pub(in crate::run) fn log_path(s: &impl System) -> String {
     s.environment()
         .into_iter()
         .rev()
