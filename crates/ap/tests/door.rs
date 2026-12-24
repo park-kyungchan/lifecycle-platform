@@ -3785,7 +3785,7 @@ fn r27_a_red_lost_or_busy_pc_check_owes_nothing() {
     let last = rows_of(&t).pop().unwrap();
     assert_eq!(
         (&last["host"], &last["reason"], &last["command"]),
-        (&json!("local"), &json!("pc_lost"), &json!(PLACED))
+        (&json!("not_run"), &json!("pc_lost"), &json!(PLACED))
     );
     assert_eq!(readings(&last), fake_readings().each_ref(), "{last}");
     fs::remove_file(t.join("pc/lose")).unwrap();
