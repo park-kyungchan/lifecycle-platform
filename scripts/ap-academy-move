@@ -2,7 +2,7 @@
 """ap-academy-move: move the store of the Academy from SQLite to its own PostgreSQL database, and back
 (docs/runbooks/ap-pg.md, "Move the Academy's store").
 
-Usage: ap-academy-move status | install [--until rehearsal] | back [--everything]
+Usage: ap-academy-move status | install [--until rehearsal] | back [--everything] | lift
 
 It stops at the first thing that is not as expected and names it. Each verb can be run again after any stop, a kill
 included: what is done is read from the host, never from a note of an earlier run. One JSON line per step on stdout
@@ -33,12 +33,20 @@ included: what is done is read from the host, never from a note of an earlier ru
             A stop before the marker is gone leaves the store on PostgreSQL, with every action.
             --everything: then drop the database and its role, and put the kept backup script back. A revert of this
             change needs it first: the older ap-pg would write the database's rows into the dumps of the work.
+  lift      ends a freeze that a cut `install` or `back` left, and moves nothing: for the time until somebody runs the cut
+            verb again, which then goes on as after any other stop. A timer may call it every few minutes.
+            whole      the store that the marker names (SQLite without one) answers with its schema version and its
+                       roster; no transaction from before is open; nobody is left who would write into the other store
+            timer      the backup timer runs again: first, for a cut after it leaves the freeze, and the next call ends it
+            lift       freeze.json goes
+            When `whole` fails, the freeze stays (freeze_stays, the cause in its detail) and nothing is changed. A freeze
+            of somebody else stays (freeze_foreign). Without a freeze it changes nothing, a stopped timer included.
 
 Exit 0 done, 1 stopped, 2 usage. Environment, for tests: AP_MOVE_CONFIG (the backup's settings, default
 /etc/agent-platform/backup-academy.json; they name the store), AP_MOVE_DIR (what this script keeps, 0700, default
 /var/lib/agent-platform/academy-move), AP_MOVE_SCRIPT (the installed backup script), AP_MOVE_TOOL (the ap-pg that
-script runs), AP_MOVE_WAIT (seconds to wait for a backup, a process or a transaction to end, default 900), and those of
-ap-pg.
+script runs), AP_MOVE_WAIT (seconds to wait for a backup, a process or a transaction to end, default 900, for `lift` never
+more than 5), and those of ap-pg.
 """
 import contextlib
 import datetime as dt
@@ -71,9 +79,11 @@ SIDECARS = ("-wal", "-shm", "-journal")
 # The programs that open the store once and may keep the backend they found; every other one is seen by its open file.
 ENGINES = ("ont", "edu-academy-mem")
 LONG, SHORT = 3600, 600
+# `lift` is called again soon, and the cut verb needs the lock that it holds: seconds for one call, and for one wait.
+LIFT_CALL, LIFT_WAIT = 60, 5.0
 SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 DATA_TABLES = ("history", "heads", "action_log", "action_edits")
-USAGE = "usage: ap-academy-move status | install [--until rehearsal] | back [--everything]"
+USAGE = "usage: ap-academy-move status | install [--until rehearsal] | back [--everything] | lift"
 
 
 class Stop(Exception):
@@ -200,6 +210,7 @@ class Move:
             self.wait = max(0.0, float(os.environ.get("AP_MOVE_WAIT") or "900"))
         except ValueError:
             raise Stop("settings_invalid", "AP_MOVE_WAIT is not a number") from None
+        self.limit = SHORT  # seconds for one read of a store
         settings = read_json(self.config)
         if not isinstance(settings, dict) or not all(isinstance(settings.get(k), str) and settings[k].startswith("/")
                                                      for k in ("store", "state")):
@@ -254,7 +265,7 @@ class Move:
         return cp.returncode, value, first_line(cp.stderr)
 
     def ont(self, store, *args, ask=None):
-        return self.answer(["ont", "--sql-store", store, *args], stdin=json.dumps(ask or {}).encode())
+        return self.answer(["ont", "--sql-store", store, *args], self.limit, stdin=json.dumps(ask or {}).encode())
 
     def ap_pg(self, *args):
         code, value, error = self.answer([sys.executable, "-I", "-B", os.path.join(HERE, "ap-pg"), *args], LONG)
@@ -264,8 +275,8 @@ class Move:
                                        f"{why.get('detail') or ''}".strip())
         return value
 
-    def pg_sql(self, text, database="postgres", timeout=SHORT):
-        return self.pg.psql(text, database, timeout)
+    def pg_sql(self, text, database="postgres", timeout=None):
+        return self.pg.psql(text, database, timeout or self.limit)
 
     def corpus(self, verb, *extra):
         code, value, error = self.answer(
@@ -299,11 +310,15 @@ class Move:
 
     # ---- what must hold before anything is changed ---------------------------------------------------------------
 
+    @staticmethod
+    def as_root():
+        # Another user sees neither the files that a process holds open nor the server's socket.
+        if os.geteuid() != 0 and not os.environ.get("AP_MOVE_CONFIG"):
+            raise Stop("not_root")
+
     def preflight(self):
         with self.step("preflight") as facts:
-            # Another user sees neither the files that a process holds open nor the server's socket.
-            if os.geteuid() != 0 and not os.environ.get("AP_MOVE_CONFIG"):
-                raise Stop("not_root")
+            self.as_root()
             moved = self.on_postgresql()
             # Once moved, the old file may be gone: it is kept for 30 days only.
             if os.path.islink(self.store) or os.path.islink(self.live) or not (moved or os.path.isfile(self.live)):
@@ -736,6 +751,66 @@ class Move:
                 put(self.script, self.kept_script, 0o755)
                 remove(self.kept_script)
 
+    # ---- lift ----------------------------------------------------------------------------------------------------
+
+    def end_freeze(self):
+        """The verb `lift`. It may run with nobody there, so all it ever changes is the freeze and the timer."""
+        self.wait, self.limit = min(self.wait, LIFT_WAIT), LIFT_CALL
+        try:
+            with self.step("whole") as facts:
+                self.as_root()
+                facts["frozen_for"] = self.frozen_for()
+                if facts["frozen_for"] is None:
+                    return
+                facts["schema_version"] = self.schema_version()
+                facts["read"] = len(self.roster(self.store))
+                self.nobody_from_before()
+        except Stop as e:
+            if e.code in ("not_root", "freeze_foreign", "signal"):
+                raise
+            raise Stop("freeze_stays", f"{e.code}: {e.detail}") from e
+        try:
+            self.start_timer()
+        finally:
+            # A timer that does not start is told, but keeps nobody from writing.
+            self.lift()
+
+    def schema_version(self):
+        """Of the store as the engine opens it, so the marker decides; one that is not this script's stops it."""
+        self.on_postgresql()
+        code, value, error = self.ont(self.store, "describe")
+        value = value if isinstance(value, dict) else {}
+        if code != 0:
+            raise Stop("read_failed", f"describe in {self.store}: {value.get('code') or error}")
+        domains = (value.get("result") or {}).get("domains") or []
+        version = next((d.get("version") for d in domains if d.get("domain") == DOMAIN), None)
+        if not isinstance(version, int):
+            raise Stop("read_failed", f"describe in {self.store} names no schema version of {DOMAIN}")
+        return version
+
+    def nobody_from_before(self):
+        """What the cut verb had not looked at yet, or looked at before it was cut: a transaction that began before the
+        freeze, and whoever found the other backend and would go on writing there once the freeze is gone."""
+        if self.on_postgresql():
+            self.until("transaction_open", self.transactions)
+            # The marker was renamed into its place at its ctime. A second more: a clock may tick between two readings.
+            age = time.time() - os.stat(self.path(MARKER)).st_ctime
+            marked = time.clock_gettime(time.CLOCK_BOOTTIME) - age + 1
+            self.until("store_in_use", lambda: self.holders(marked))
+        else:
+            with self.write_lock():
+                pass
+            self.until("database_in_use", self.left_in_the_database)
+
+    def left_in_the_database(self):
+        """Where SQLite is the store, a database that does not answer must not keep it frozen: then it is enough that
+        nobody at all has the store in use, for whoever is connected to the database was started on the store."""
+        try:
+            return self.sessions()
+        except self.pg.Fail as e:
+            held = self.holders()
+            return held and f"{self.pg.PRIVATE_DB} does not answer ({e.code}), and {held}"
+
     # ---- the verbs -----------------------------------------------------------------------------------------------
 
     def where(self):
@@ -777,7 +852,8 @@ def main(argv):
     if argv in (["--help"], ["-h"]):
         print(__doc__.strip())
         return 0
-    if argv not in (["status"], ["install"], ["install", "--until", "rehearsal"], ["back"], ["back", "--everything"]):
+    if argv not in (["status"], ["install"], ["install", "--until", "rehearsal"], ["back"], ["back", "--everything"],
+                    ["lift"]):
         emit({"ok": False, "error": "usage"})
         print(USAGE, file=sys.stderr)
         return 2
@@ -790,7 +866,10 @@ def main(argv):
             move.status()
         else:
             with move.alone():
-                move.install(len(argv) > 1) if verb == "install" else move.back(len(argv) > 1)
+                if verb == "lift":
+                    move.end_freeze()
+                else:
+                    move.install(len(argv) > 1) if verb == "install" else move.back(len(argv) > 1)
     except Exception as e:
         stop = as_stop(e)
         error = {"code": stop.code, "detail": stop.detail}

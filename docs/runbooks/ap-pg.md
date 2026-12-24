@@ -131,6 +131,7 @@ $M status                        # where things stand; changes nothing
 $M install --until rehearsal     # the backup script, the database, the rehearsal on a copy: the store is not touched
 $M install                       # the same, then the move; last line {"ok":true,...,"store":"postgresql","frozen":false}
 $M back                          # the way back, with every action since the move
+$M lift                          # after a cut (kill, power loss): ends the freeze that was left, moves nothing
 ```
 
 What it proves, and why a pasted list of commands did not:
@@ -147,6 +148,24 @@ What it proves, and why a pasted list of commands did not:
   holds for a session that is still connected to `academy` (`database_in_use`: the store stays on PostgreSQL).
 - **The store writes from `freeze` until `lift` nowhere; reads go on.** A stop in between puts it back on SQLite,
   unfrozen, with the timer running. After `lift` a stop leaves it on PostgreSQL, and the next `install` does the rest.
+
+**When a verb was cut and nobody can end it now**, `lift` lets the store take writes again. A stop or a signal undoes the
+freeze by itself; a kill or a power loss leaves it, and the terminal then reads but takes no note. `lift` works on the
+store that `backend.json` names (SQLite without one) and takes the freeze away when that store answers with its schema
+version and its roster, no transaction from before is open, and nobody is left who would write into the other store. The
+backup timer runs again. It never exports, swaps, removes or renames a store, writes no marker and waits for no backup.
+A timer may call it every few minutes: each look waits 5 seconds at most, and each read of a store ends after 60.
+
+- `freeze_stays`: the freeze is still there and nothing was changed. The detail begins with the cause: `read_failed`,
+  `transaction_open` or `store_locked`, `store_in_use` (started on SQLite before the marker, or has a file of it open),
+  `database_in_use` (still connected to `academy` though SQLite is the store), `marker_foreign`. End the cause, or call
+  it again.
+- `freeze_foreign`: somebody else has frozen the store; ask them.
+- `timer_stopped`: the store takes writes, but the hourly backup does not run: `systemctl start ont-backup-academy.timer`.
+  A later `lift` finds no freeze and does not start it.
+
+Then run the cut verb again, when there is time. It goes on as after any other stop, with what was written in between: an
+`install` cut before the marker begins anew, one cut after it does the rest on PostgreSQL, and `back` exports again.
 
 The marker, `/var/lib/ontology-platform/academy/backend.json` (0600), which only a host that is being recovered gets by
 hand:

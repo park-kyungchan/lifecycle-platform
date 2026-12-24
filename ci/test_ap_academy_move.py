@@ -3,6 +3,7 @@
 files; `ont`, `ont-pg-corpus`, `systemctl`, ap-pg and the rehearsal are fakes that keep the database in one more SQLite file.
 Every row is invented. The same way on a real server and with the real engine is ci/test_private_database.py."""
 import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -98,7 +99,9 @@ elif me == "ont":
             say({"status": "refused", "code": "backend_marker_invalid"}, 2)
         if marker and marker["database"] != "academy":
             sys.exit("store_failure@invented")
-        say({"status": "ok"})
+        if flag("describe-fails"):
+            say({"status": "refused", "code": "store_failure"}, 2)
+        say({"status": "ok", "result": {"domains": [] if flag("no-schema") else [{"domain": "academy_memory", "version": 6}]}})
     if argv[2] == "fn":
         if flag("kill-at-read") if marker else False:
             os.kill(os.getppid(), 9)
@@ -153,6 +156,8 @@ def private_dumps_dir():
 def psql(sql, db="postgres", timeout=0):
     with open(bed / "log", "a") as fh:
         fh.write("psql " + db + ": " + sql)
+    if (bed / "server-down").exists():
+        raise Fail("psql_failed", "container is not running")
     if "pg_stat_activity" in sql and "xact_start" not in sql:
         return (bed / "connected").read_text() if (bed / "connected").exists() else "0\n"
     if "pg_stat_activity" in sql:
@@ -197,6 +202,25 @@ if __name__ == "__main__":
     print(json.dumps(out))
     sys.exit(0 if out["ok"] else 1)
 '''.replace("PYTHON", sys.executable, 1)
+
+# The script, killed (SIGKILL: no way back runs) just before or after its `put` or `remove` of the file of a name.
+KILLED = r'''
+import importlib.machinery, importlib.util, os, signal, sys
+script, when, function, name, *argv = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader("ap_academy_move", script)
+move = importlib.util.module_from_spec(importlib.util.spec_from_loader("ap_academy_move", loader))
+loader.exec_module(move)
+real = getattr(move, function)
+def cut(path, *rest):
+    here = os.path.basename(path) == name
+    if here and when == "before":
+        os.kill(os.getpid(), signal.SIGKILL)
+    real(path, *rest)
+    if here:
+        os.kill(os.getpid(), signal.SIGKILL)
+setattr(move, function, cut)
+sys.exit(move.main(argv))
+'''
 
 
 class Bed(unittest.TestCase):
@@ -664,6 +688,213 @@ class Back(Bed):
         self.assertEqual(self.held(), ["before", "on-postgresql", "after-the-stop"])
 
 
+class Lift(Bed):
+    """A cut verb leaves a freeze, and nobody is there to run it again."""
+
+    def cut(self, when, function, name, *args):
+        cp = subprocess.run([sys.executable, "-I", "-B", "-c", KILLED,
+                             str(self.bed / "clone" / "scripts" / "ap-academy-move"), when, function, name, *args],
+                            capture_output=True, text=True, timeout=120, env=self.env)
+        self.assertEqual((cp.returncode, self.frozen(), (self.bed / "timer").exists()), (-signal.SIGKILL, True, False),
+                         (cp.stdout, cp.stderr))
+        self.assertFalse(self.act("while-frozen"))
+
+    def frozen(self):
+        return (self.store / "freeze.json").exists()
+
+    def picture(self):
+        """Every file of the bed and what it holds; the side files of SQLite come and go with a reader."""
+        return {str(p.relative_to(self.bed)): p.read_bytes() for p in self.bed.rglob("*")
+                if p.is_file() and p.name not in ("log", "lock") and not p.name.endswith(("-wal", "-shm"))}
+
+    def lifts(self, store):
+        """The freeze goes, the timer runs, and no other file is another one."""
+        before = self.picture()
+        code, last, steps = self.move("lift")
+        self.assertEqual((code, last), (0, {"ok": True, "verb": "lift", "store": store, "frozen": False}), steps)
+        self.assertEqual((list(steps), steps["whole"]["schema_version"]), (["whole", "timer", "lift"], 6))
+        before.pop("store/freeze.json")
+        self.assertEqual(self.picture(), {**before, "timer": b""})
+
+    def stays(self, cause):
+        """The freeze stays, and nothing at all is changed."""
+        before = self.picture()
+        code, last, steps = self.move("lift", AP_MOVE_WAIT="1")
+        self.assertEqual((code, last["error"]["code"], last["frozen"], list(steps)), (1, "freeze_stays", True, ["whole"]), last)
+        self.assertEqual(steps["whole"]["error"], cause)
+        self.assertTrue(last["error"]["detail"].startswith(f"{cause}: "), last)
+        self.assertEqual(self.picture(), before)
+        return last["error"]["detail"]
+
+    def ends(self, verb, store, *held):
+        """The cut verb again, to its end, with a note that was written in between."""
+        self.assertTrue(self.act("in-between"))
+        code, last, steps = self.move("status")
+        self.assertEqual((code, last["frozen"], steps["status"]["frozen_for"]), (0, False, None))
+        code, last, steps = self.move(verb)
+        self.assertEqual((code, last), (0, {"ok": True, "verb": verb, "store": store, "frozen": False}), steps)
+        self.assertEqual(self.held(), [*held, "in-between"])
+        self.assertTrue(self.act("after"))
+        self.assertTrue((self.bed / "timer").exists())
+        return steps
+
+    def test_install_cut_before_the_marker_is_lifted_on_sqlite_and_then_begins_anew(self):
+        self.cut("after", "put", "freeze.json", "install")
+        self.lifts("sqlite")
+        self.assertIn("copy", self.ends("install", "postgresql", "before"))
+
+    def test_install_cut_between_marker_and_lift_is_lifted_on_postgresql_and_copies_nothing_again(self):
+        self.cut("before", "remove", "freeze.json", "install")
+        self.lifts("postgresql")
+        self.assertEqual(list(self.ends("install", "postgresql", "before")), ["preflight", "indexes", "dump", "timer"])
+
+    def test_back_cut_after_its_freeze_is_lifted_on_postgresql(self):
+        self.moved()
+        self.act("on-postgresql")
+        self.cut("after", "put", "freeze.json", "back")
+        self.lifts("postgresql")
+        self.ends("back", "sqlite", "before", "on-postgresql")
+
+    def test_back_cut_in_its_swap_is_lifted_on_postgresql_and_exports_again(self):
+        for when in ("before", "after"):  # the export takes the place of the older file
+            with self.subTest(when):
+                self.setUp()
+                self.moved()
+                self.act("on-postgresql")
+                self.cut(when, "put", "academy_memory.sqlite", "back")
+                self.lifts("postgresql")
+                self.ends("back", "sqlite", "before", "on-postgresql")
+
+    def test_back_cut_after_the_marker_is_gone_is_lifted_on_sqlite(self):
+        self.moved()
+        self.act("on-postgresql")
+        self.cut("after", "remove", "backend.json", "back")
+        self.lifts("sqlite")
+        self.assertNotIn("export", self.ends("back", "sqlite", "before", "on-postgresql"))
+
+    def test_a_store_that_does_not_answer_stays_frozen_until_it_does(self):
+        self.cut("before", "remove", "freeze.json", "install")
+        for flag in ("describe-fails", "no-schema", "read-fails"):
+            self.flag(flag)
+            self.stays("read_failed")
+            (self.bed / flag).unlink()
+        self.lifts("postgresql")
+        self.setUp()
+        self.cut("after", "put", "freeze.json", "install")
+        whole = self.live.read_bytes()
+        self.live.write_bytes(b"cut short")
+        self.stays("read_failed")
+        self.live.write_bytes(whole)
+        self.lifts("sqlite")
+
+    def test_a_transaction_from_before_keeps_the_freeze_in_both_stores(self):
+        self.cut("after", "put", "freeze.json", "install")
+        # Of a process of its own: this one reads the file in `picture`, and closing it would drop its locks.
+        writer = subprocess.Popen([sys.executable, "-I", "-c", "import sqlite3, sys\n"
+                                   "c = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+                                   "c.execute('BEGIN IMMEDIATE'); print(flush=True); sys.stdin.read()", str(self.live)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        writer.stdout.read(1)
+        try:
+            self.stays("store_locked")
+        finally:
+            writer.communicate()
+        self.lifts("sqlite")
+        self.moved()
+        self.cut("after", "put", "freeze.json", "back")
+        self.flag("transactions", "1\n")
+        self.stays("transaction_open")
+        (self.bed / "transactions").unlink()
+        self.lifts("postgresql")
+
+    def test_who_would_go_on_writing_into_the_old_sqlite_store_keeps_the_freeze(self):
+        self.cut("before", "remove", "freeze.json", "install")
+        with open(self.live, "rb"):
+            self.assertIn(f"({os.getpid()})", self.stays("store_in_use"))
+        engine = self.bed / "engine" / "ont"
+        engine.parent.mkdir()
+        shutil.copy(shutil.which("bash"), engine)
+        time.sleep(1.1)  # the second in which the marker was set counts as before it
+        old = subprocess.Popen([str(engine), "-c", "echo; read _"], env={"INVENTED_STORE": str(self.store)},
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        old.stdout.read(1)
+        try:
+            marker = (self.store / "backend.json").read_bytes()
+            (self.store / "backend.json").unlink()
+            (self.store / "backend.json").write_bytes(marker)  # set after that engine was started
+            self.assertIn(f"ont ({old.pid})", self.stays("store_in_use"))
+        finally:
+            old.communicate(b"\n")
+        time.sleep(1.1)
+        new = subprocess.Popen([str(engine), "-c", "echo; read _"], env={"INVENTED_STORE": str(self.store)},
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        new.stdout.read(1)
+        try:
+            self.lifts("postgresql")  # it has found PostgreSQL
+        finally:
+            new.communicate(b"\n")
+
+    def test_who_is_still_connected_to_the_database_keeps_the_freeze_on_sqlite(self):
+        self.moved()
+        self.cut("after", "remove", "backend.json", "back")
+        self.flag("connected", "1\n")
+        self.stays("database_in_use")
+        (self.bed / "connected").unlink()
+        self.lifts("sqlite")
+
+    def test_a_database_that_is_down_does_not_keep_sqlite_frozen_unless_somebody_has_the_store_in_use(self):
+        self.cut("after", "put", "freeze.json", "install")
+        self.flag("server-down")
+        with open(self.live, "rb"):
+            self.assertIn("psql_failed", self.stays("database_in_use"))
+        self.lifts("sqlite")
+
+    def test_a_freeze_or_a_marker_of_somebody_else_stays(self):
+        (self.bed / "timer").unlink()
+        for text in ('{"reason":"cutover"}', "{}", '{"reason":"ap-academy-move","for":"lift"}'):
+            (self.store / "freeze.json").write_text(text)
+            before = self.picture()
+            code, last, steps = self.move("lift")
+            self.assertEqual((code, last["error"]["code"], last["frozen"], list(steps)), (1, "freeze_foreign", True, ["whole"]))
+            self.assertEqual(self.picture(), before)
+        (self.store / "freeze.json").write_text('{"reason":"ap-academy-move","for":"install"}')
+        (self.store / "backend.json").write_text('{"backend":"closed"}')
+        self.stays("marker_foreign")
+
+    def test_without_a_freeze_and_a_second_time_it_answers_ok_and_changes_nothing(self):
+        self.cut("before", "remove", "freeze.json", "install")
+        self.lifts("postgresql")
+        (self.bed / "timer").unlink()  # somebody has stopped it since
+        for _ in range(2):
+            before, log = self.picture(), self.log()
+            code, last, steps = self.move("lift")
+            self.assertEqual((code, last), (0, {"ok": True, "verb": "lift", "store": "postgresql", "frozen": False}))
+            self.assertEqual((list(steps), steps["whole"]["frozen_for"]), (["whole"], None))
+            self.assertEqual((self.picture(), self.log()), (before, log))
+
+    def test_a_lift_that_is_cut_itself_is_ended_by_the_next_one(self):
+        self.cut("before", "remove", "freeze.json", "install")
+        cp = subprocess.run([sys.executable, "-I", "-B", "-c", KILLED, str(self.bed / "clone" / "scripts" / "ap-academy-move"),
+                             "before", "remove", "freeze.json", "lift"], capture_output=True, timeout=120, env=self.env)
+        self.assertEqual((cp.returncode, self.frozen(), (self.bed / "timer").exists()), (-signal.SIGKILL, True, True),
+                         "a timer that is started last would stay stopped for good")
+        self.lifts("postgresql")
+
+    def test_a_timer_that_does_not_start_is_told_and_keeps_nobody_from_writing(self):
+        self.cut("before", "remove", "freeze.json", "install")
+        self.flag("timer-broken")
+        code, last, steps = self.move("lift")
+        self.assertEqual((code, last["error"]["code"], last["frozen"], steps["lift"]["ok"]), (1, "timer_stopped", False, True))
+        self.assertTrue(self.act("written"))
+
+    def test_it_never_runs_beside_another_verb(self):
+        self.cut("before", "remove", "freeze.json", "install")
+        with open(self.bed / "keep" / "lock", "ab") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            code, last, steps = self.move("lift")
+        self.assertEqual((code, last["error"]["code"], last["frozen"], steps), (1, "already_running", True, {}))
+
+
 class Answers(Bed):
     def test_status_changes_nothing_and_usage_exits_2(self):
         before = sorted(p.relative_to(self.bed) for p in self.bed.rglob("*") if p.name != "log")
@@ -671,7 +902,7 @@ class Answers(Bed):
         self.assertEqual((code, last["store"], steps["status"]["timer"], steps["status"]["script_current"]),
                          (0, "sqlite", "active", False))
         self.assertEqual(sorted(p.relative_to(self.bed) for p in self.bed.rglob("*") if p.name != "log"), before)
-        for args in ([], ["install", "--until"], ["install", "now"], ["back", "--all"], ["status", "x"]):
+        for args in ([], ["install", "--until"], ["install", "now"], ["back", "--all"], ["status", "x"], ["lift", "now"]):
             cp = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts" / "ap-academy-move"), *args],
                                 capture_output=True, text=True, timeout=30, env=self.env)
             self.assertEqual((cp.returncode, json.loads(cp.stdout)["error"]), (2, "usage"), args)

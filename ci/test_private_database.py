@@ -431,6 +431,13 @@ class PrivateDatabase(unittest.TestCase):
         code, last, steps = host.move("install")
         self.assertEqual((code, last["store"], "copy" in steps), (0, "postgresql", False), steps)
 
+        # A freeze that a cut verb left: the engine reads the schema version and the roster behind it, and takes a write again.
+        (host.live / "freeze.json").write_text('{"reason":"ap-academy-move","for":"back"}')
+        self.assertNotEqual(host.remind("while-frozen"), 0)
+        code, last, steps = host.move("lift")
+        self.assertEqual((code, last), (0, {"ok": True, "verb": "lift", "store": "postgresql", "frozen": False}), steps)
+        self.assertEqual(host.remind("after-the-lift"), 0)
+
         # The monthly drill, on the copy that lies on the remote.
         cp = subprocess.run(["bash", str(ROOT / "scripts" / "restore-drill.sh")], capture_output=True, text=True, timeout=120,
                             env={**host.env, "AP_DRILL_DOMAIN": "academy_memory", "AP_DRILL_SHM_BASE": str(host.shm),
