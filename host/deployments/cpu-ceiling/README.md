@@ -1,37 +1,39 @@
 # CPU ceilings of the slices
 
 The persistent CPU caps of this host's slices. Unlike the other copies under
-`deployments/`, these two files were not captured from the host: the repository's copy is the source, and the
+`deployments/`, these files were not captured from the host: the repository's copy is the source, and the
 Lead installs it on the host from the merged commit (below). The watch's `drift` (`specs/ap/watch.md` R27) then
 compares each host file with its row of `host-artifacts.json`. A change of a value is a change of the copy and
 of its row's `sha256` in one pull request, installed again from its merge.
 
 | Copy | Host path | Value |
 | --- | --- | --- |
-| `agents.slice.d/10-ceiling.conf` | `/etc/systemd/system/agents.slice.d/10-ceiling.conf` | `CPUQuota=120%` |
+| `agents.slice.d/10-ceiling.conf` | `/etc/systemd/system/agents.slice.d/10-ceiling.conf` | `CPUQuota=25%` |
+| `lanes.slice.d/10-ceiling.conf` | `/etc/systemd/system/lanes.slice.d/10-ceiling.conf` | `CPUQuota=55%`, `CPUWeight=20` |
+| `user-0.slice.d/10-ceiling.conf` | `/etc/systemd/system/user-0.slice.d/10-ceiling.conf` | `CPUQuota=80%` |
 | `system.slice.d/10-ceiling.conf` | `/etc/systemd/system/system.slice.d/10-ceiling.conf` | `CPUQuota=100%` |
 
-Each file is the two lines `[Slice]` and its `CPUQuota=` line, nothing else: a changed byte is a new digest.
+Each file is the line `[Slice]` and its setting lines, nothing else: a changed byte is a new digest.
 
 ## The budget
 
 Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %. The policy's `quota.busy_limit` is
 90, i.e. 180 % of one CPU:
 
-- `agents.slice` 120 % + `system.slice` 100 % = 220 %, which exceeds 180 % for a while. This temporary overcommit is
-  accepted under decision `lcv-d10-store-cpu-20261222`. PostgreSQL (`ap-pg`) has run in `system.slice` since
-  2026-12-19, and a 40 % ceiling throttled about 9 % of scheduling periods. Measured on 2026-12-22 with eight calls
-  each, `ont fn sql_work_brief` median dropped from about 700 ms at 40 % to about 100 ms at 100 %, and
-  `ap status --brief` took 8.5 s at 40 % against 3.6 s at 120 %. Under contention, `agents.slice` has the lower
-  `CPUWeight` (30 against systemd's default 100 in `system.slice`), so the store and system services keep priority.
-  `agents.slice` stays at 120 % for now and will drop to 80 % when the release is no longer compiled on this host
-  (pull request 970), bringing the sum back to 180 %.
+- `user-0.slice` 80 % (root's logins and the Lead's sessions) + `lanes.slice` 55 % (the workers a Lead starts) +
+  `agents.slice` 25 % (the timers and the stages of `ap run`) = 160 %. That leaves 20 % for `system.slice`, whose mean
+  use was 11 % over the 13 hours before 2026-12-24T17:00Z (5,600 of 49,800 seconds), so that the usual sum stays under
+  180 %. Why: the host's provider throttles the host when its processors stay busy (steal was 16 % that day).
+- `system.slice` keeps 100 %: PostgreSQL (`ap-pg`) and `ssh.service` run there and are not to wait for the others.
+  The three ceilings and that one add to 260 %, so the sum is a budget and not a bound: a database trial in
+  `system.slice` can still fill a processor, and such trials belong on the PC. At 100 % the slice was still throttled in
+  2 % of its periods.
 - In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-deliver.service`, `ont-backup.service`,
   `ap-measure-sessions.service`, `ap-storage-check.service`, `ap-restore-drill.service`,
   `ap-disk-series.service`, and transient stage units placed under the policy's `work.slice`.
 - In `system.slice`, under its 100 %: `ap-pg` (PostgreSQL), `ap-watch.service`
   (`deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (disabled, no `Slice=`).
-- `quota.ceiling` 120 equals the `agents.slice` drop-in. No running code sets the slice's quota at runtime: the
+- `quota.ceiling` 25 equals the `agents.slice` drop-in. No running code sets the slice's quota at runtime: the
   turn of `ap quota` (with `ap-quota.service` and `ap-quota.timer`) is retired, so these drop-ins are the only
   setting of both slices' `CPUQuota`.
 
@@ -39,9 +41,9 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
 
 The Lead, as root, from the merged commit `<merge>` (in delivery's clone or any clone holding it):
 
-1. The policy (`busy_limit` 90, `ceiling` 120, `work.slots` 4) arrives by delivery, or by
+1. The policy (`busy_limit` 90, `ceiling` 25) arrives by delivery, or by
    `host/scripts/install-etc.sh install <merge>`.
-2. Each drop-in, for `<s>` of `agents` and `system`:
+2. Each drop-in, for `<s>` of `agents`, `lanes`, `user-0` and `system`:
 
    ```sh
    git show <merge>:host/deployments/cpu-ceiling/<s>.slice.d/10-ceiling.conf > <temporary file>
@@ -52,9 +54,13 @@ The Lead, as root, from the merged commit `<merge>` (in delivery's clone or any 
 3. `systemctl daemon-reload`, then read back:
 
    ```sh
-   systemctl show -p CPUQuotaPerSecUSec agents.slice     # CPUQuotaPerSecUSec=1.200000s
+   systemctl show -p CPUQuotaPerSecUSec agents.slice lanes.slice user-0.slice     # 250ms, 550ms, 800ms
    systemctl show -p CPUQuotaPerSecUSec system.slice     # CPUQuotaPerSecUSec=1s
    ```
+
+The ceilings set by hand on 2026-12-24 (`systemctl set-property --runtime`) lie in `/run/systemd/system.control/` and win
+over these files until the next boot. After the read-back of the files, the Lead removes the `50-CPUQuota.conf` and
+`50-CPUWeight.conf` of the three slices there, reloads systemd and reads the values again.
 
 Install the drop-ins before or at the delivery of the merge: from then on the watch reads the rows, and a host
 file absent or of other bytes opens `drift deployments/cpu-ceiling/...`. The next watch pass opens no finding of
@@ -74,20 +80,9 @@ This record removes none of them.
 
 ## Undo
 
-To undo this change, revert the pull request so both the recorded files and their rows in `host-artifacts.json`
-return to the previous commit, then install the earlier recorded files from the reverting merge `<revert>` (or
-the earlier commit), reload systemd, and read both quotas back. Do not remove files that `host-artifacts.json`
-still names, because the watch opens `drift deployments/cpu-ceiling/... absent` for them.
-
-```sh
-for s in agents system; do
-  git show <revert>:host/deployments/cpu-ceiling/${s}.slice.d/10-ceiling.conf > <temporary file>
-  install -D -m 0644 <temporary file> /etc/systemd/system/${s}.slice.d/10-ceiling.conf
-  sha256sum /etc/systemd/system/${s}.slice.d/10-ceiling.conf     # equals the row's sha256
-done
-systemctl daemon-reload
-systemctl show -p CPUQuotaPerSecUSec agents.slice     # CPUQuotaPerSecUSec=1.200000s
-systemctl show -p CPUQuotaPerSecUSec system.slice     # CPUQuotaPerSecUSec=400ms
-```
-
-The next watch pass opens no `drift` finding for `deployments/cpu-ceiling/...`.
+Revert the pull request and deliver the revert, so that `ap`, the policy, the recorded files and their rows return to the
+previous commit together: an `ap` from before `hosts.pc.max_authors` refuses a policy that holds it (`policy_invalid`), and a
+rollback of `ap` alone leaves the policy as it is (`specs/ap/check.md` R16). For `agents` and
+`system`, install the earlier file from the reverting merge as above. `lanes` and `user-0` have no earlier file: remove
+`/etc/systemd/system/<s>.slice.d/10-ceiling.conf` for both. Then `systemctl daemon-reload` and read the quotas back. Do
+not remove a file that `host-artifacts.json` still names, because the watch opens `drift ... absent` for it.

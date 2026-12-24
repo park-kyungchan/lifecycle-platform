@@ -121,8 +121,9 @@ except Exception:
 /// The program that counts the stages in flight on the PC (R77): the regular files, not links, directly
 /// in the directory `locks` beside `repos` of its argument (the key's repository), whose name is 16
 /// characters of `0-9a-f` and on which a shared `flock` attempt that does not wait fails, and how many
-/// of those are light (`reviewer`, `verifier` or `writer`, recorded beside the lock as `<pid> <role>`
-/// with a live PID and not currently holding an active `build-slot.<n>`). A lock it gets is released at
+/// of those are light (`reviewer`, `verifier` or `writer`, or an author, `implementer` or `fixer` (R89),
+/// recorded beside the lock as `<pid> <role>` with a live PID and not currently holding an active
+/// `build-slot.<n>`). A lock it gets is released at
 /// once; a file it cannot open is counted as heavy (unknown role); a vanished one is not. It prints
 /// `0 0` where `locks` is absent and nothing where `locks` cannot be listed (not a directory, a link,
 /// unreadable), so that the probe is then unreadable (`pc_unreachable`) on purpose.
@@ -147,14 +148,14 @@ for name in os.listdir(d):
             k = os.read(fd, 64).decode("ascii", "ignore").strip()
             if re.fullmatch(r"[0-9a-f]{16}", k): building.add(k)
     finally: os.close(fd)
-def is_review(key):
+def is_light(key):
     if key in building: return False
     try: rfd = os.open(os.path.join(d, key + ".role"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError: return False
     try:
         if not stat.S_ISREG(os.fstat(rfd).st_mode): return False
         parts = os.read(rfd, 64).decode("ascii", "ignore").strip().split()
-        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0 or parts[1] not in ("reviewer", "verifier", "writer"): return False
+        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0 or parts[1] not in ("reviewer", "verifier", "writer", "implementer", "fixer"): return False
         try: os.kill(int(parts[0]), 0)
         except ProcessLookupError: return False
         except PermissionError: return True
@@ -175,7 +176,7 @@ for name in os.listdir(d):
     try: fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         n += 1
-        if is_review(name): r += 1
+        if is_light(name): r += 1
     finally: os.close(fd)
 print(f"{n} {r}")
 "#;
@@ -435,14 +436,18 @@ fn stage_min_mb(pc: &Pc, role: &str) -> u64 {
 /// reviewers/writers and the rest heavy/unknown), with whether the memory term is the one below the
 /// busy term (`pc_memory_low`).
 /// From whole numbers only: T = `busy_load` x CPUs x 100 rounded; L = (T - `load_x100`) / 100
-/// rounded down, 0 when T is not above the load; when `new_mb` (`stage_min_mb`) is 0 there is no
+/// rounded down, but never under half of T / 100 (R90: a stage mostly waits for its model); when `new_mb` (`stage_min_mb`) is 0 there is no
 /// memory term; otherwise heavy stages in flight are charged `min_available_mb`, light stages
 /// `review_min_available_mb`, and M is the total count of stages that fits in `available_mb` so
 /// `total < M` holds if and only if `heavy * min_available_mb + review * review_min_available_mb +
 /// new_mb <= available_mb`.
 fn bound_of(reading: &check::Reading, pc: &Pc, role: &str, total: u64, review: u64) -> (u64, bool) {
     let t = (pc.busy_load * reading.cpus as f64 * 100.0).round() as i128;
-    let load = ((t - i128::from(reading.load_x100)).max(0) / 100) as u64;
+    let load = (t - i128::from(reading.load_x100)).max(t / 2).max(0) as u64 / 100;
+    let load = match pc.max_authors {
+        Some(most) if author(role) => load.min(most),
+        _ => load,
+    };
     let new_mb = stage_min_mb(pc, role);
     if new_mb == 0 {
         return (load, false);

@@ -13,7 +13,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 CHECK = REPO / "check"
-ENV = {k: v for k, v in os.environ.items() if k not in ("CHECK_SKIPS", "CHECK_SKIPS_KEEP")}
+ENV = {k: v for k, v in os.environ.items() if k not in ("CHECK_SKIPS", "CHECK_SKIPS_KEEP", "AP_CHECK_HOST")}
 
 RUN = '''
 import os, sys, time
@@ -221,6 +221,32 @@ class CheckJobs(unittest.TestCase):
                 self.assertFalse(any(w == "shell" for w, _ in events), "no later step of the mode runs")
                 # The failed-test line of unittest stays on a line of its own.
                 self.assertIn("FAIL: test_it (test_a.T.test_it)", out)
+
+    # spec: specs/ap/check.md#R46
+    def test_on_the_pc_the_python_steps_take_half_of_the_processors_at_most_eight(self):
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        nproc = bin_dir / "nproc"
+        cases = [
+            # (AP_CHECK_HOST, processors, words, the peak of running steps)
+            ("pc", 22, ("content",), 8), ("pc", 6, ("content",), 3), ("pc", 2, ("content",), 1),
+            ("pc", 22, ("python",), 8), ("pc", 2, ("python",), 4), ("pc", 22, ("content", "--jobs", "2"), 2),
+            ("", 22, ("content",), 1), ("local", 22, ("content",), 1),
+        ]
+        for host, cpus, args, peak in cases:
+            with self.subTest(host=host, cpus=cpus, args=args):
+                nproc.write_text(f"#!/bin/sh\necho {cpus}\n")
+                nproc.chmod(0o755)
+                extra = {"PATH": f"{bin_dir}:{ENV['PATH']}", "AP_CHECK_HOST": host}
+                # The first steps, as many as the bound, wait for each other on a slow host too; the rest do not wait.
+                extra["JOBS_DELAY"] = ",".join(
+                    f"{name}={3 if peak > 1 and i < peak else 0}" for i, name in enumerate(ORDER))
+                code, out, err, events = self.run_check(*args, extra=extra)
+                self.assertEqual(code, 0, (out, err))
+                self.assertEqual(self.max_running(events), peak)
+                # A step's `unittest -v` writes its test id before the line when both outputs are one.
+                self.assertEqual([line.split(" ... ")[-1] for line in out if line.endswith(": begin")],
+                                 [f"{n}: begin" for n in ORDER if n != "check-policy-model-lists"])  # its output is discarded
 
     # spec: specs/ap/check.md#R42
     def test_parallel_success_goes_on_with_the_shell_steps_and_the_skips_line(self):
