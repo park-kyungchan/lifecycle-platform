@@ -424,7 +424,8 @@ enum GhCiMock {
 
 /// The check runs `v` of the tip as the Actions API shows them at `path`: each is the one job of a
 /// workflow run of its own, newer with a higher id and newest with no usable one; a check of another
-/// app is a job of another workflow file. None when `path` asks for the check runs themselves.
+/// app is a job of another workflow file. A check that names a `run_attempt` is a job of a run at its
+/// second attempt. None when `path` asks for the check runs themselves.
 fn actions_view(v: &Value, path: &str) -> Option<Value> {
     let mut checks = v["check_runs"].as_array().cloned();
     if let Some(all) = checks.as_mut() {
@@ -446,14 +447,19 @@ fn actions_view(v: &Value, path: &str) -> Option<Value> {
                 };
                 json!({"id": id, "head_sha": sha, "event": "workflow_dispatch",
                     "path": format!(".github/workflows/{file}.yml"), "status": c["status"],
-                    "conclusion": c["conclusion"], "created_at": "2026-12-20T09:00:00Z"})
+                    "conclusion": c["conclusion"], "created_at": "2026-12-20T09:00:00Z",
+                    "run_attempt": c["run_attempt"].as_u64().map_or(1, |_| 2)})
             })
             .collect();
         return Some(json!({"total_count": v["total_count"], "workflow_runs": runs}));
     }
     let id = path.split_once("/actions/runs/")?.1;
     let id: usize = id.split_once("/jobs?filter=latest&")?.0.parse().ok()?;
-    Some(json!({"total_count": 1, "jobs": [checks?[id - 1]]}))
+    let mut job = checks?[id - 1].clone();
+    if job["run_attempt"].is_null() {
+        job["run_attempt"] = json!(1);
+    }
+    Some(json!({"total_count": 1, "jobs": [job]}))
 }
 
 #[derive(Clone)]
@@ -11773,6 +11779,28 @@ fn r82_r83_ci_gate_passed_live_fixture_and_unconfigured() {
     assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
     assert_eq!(v["ci_gate"]["state"], "passed", "{v}");
     assert_eq!(w.gh_calls.len(), 2);
+}
+
+// spec: specs/ap/gate.md#R11
+/// The tip's run is at its second attempt: the green job of the first one passes no delivery.
+#[test]
+fn a_former_attempt_of_the_tips_run_does_not_pass_the_gate() {
+    for (attempt, state) in [(1, "pending"), (2, "passed")] {
+        let mut w = W::new();
+        let mut checks = hf2_live_rust_fixture();
+        for c in checks["check_runs"].as_array_mut().unwrap() {
+            c["run_attempt"] = json!(attempt);
+        }
+        w.gh_ci = Some(GhCiMock::OkJson(checks));
+        let mut r = w.request();
+        r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
+        let (v, _) = w.run_with(&r);
+        if state == "passed" {
+            assert_eq!(v["ci_gate"]["state"], state, "{v}");
+        } else {
+            assert_eq!(end(&v), ("refused", "deliver_ci_pending"), "{v}");
+        }
+    }
 }
 
 // spec: specs/ap/deliver.md#R83

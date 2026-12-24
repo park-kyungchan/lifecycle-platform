@@ -15,6 +15,8 @@ const H: &str = "1111111111111111111111111111111111111111";
 const H2: &str = "2222222222222222222222222222222222222222";
 const OLD: &str = "0000000000000000000000000000000000000000";
 
+const BRANCH: &str = "feat/x";
+
 type EnvCall = (String, Vec<String>, Value, Vec<(String, String)>);
 
 struct Gh {
@@ -39,6 +41,13 @@ struct Gh {
     status_fails: bool,
     /// A newer run of this status that lists a job `scope` and no job `rust`.
     newer_without_job: Option<&'static str>,
+    /// Further runs of the head with their jobs, as the Actions API lists them.
+    more_runs: Vec<(Value, Vec<Value>)>,
+    /// The `run_attempt` of every run and that of its jobs.
+    attempts: (Value, Value),
+    /// The branch of the pull request, and the entries that the list of its pull requests has.
+    branch: &'static str,
+    pulls: Vec<Value>,
     /// REST answers for `repos/{repo}/actions/runs/{id}/jobs?per_page=100`, keyed by endpoint path.
     jobs: std::collections::BTreeMap<String, Value>,
     /// `gh` cannot be started (also `gh --version`).
@@ -70,6 +79,10 @@ impl Gh {
             lost_page: None,
             status_fails: false,
             newer_without_job: None,
+            more_runs: vec![],
+            attempts: (json!(1), json!(1)),
+            branch: BRANCH,
+            pulls: vec![pull(7, "2026-12-01T00:00:00Z", None, H)],
             jobs: Default::default(),
             missing: false,
             threads_fail: false,
@@ -85,7 +98,8 @@ impl Gh {
         let lower = |v: &Value| v.as_str().map(str::to_ascii_lowercase);
         let job = |i: usize, n: &Value| {
             json!({"id": 5000 + i, "name": n["name"], "status": lower(&n["status"]),
-                "conclusion": lower(&n["conclusion"]), "steps": [{"name": "Run ./check"}]})
+                "conclusion": lower(&n["conclusion"]), "steps": [{"name": "Run ./check"}],
+                "run_attempt": self.attempts.1})
         };
         let all = || {
             let nodes = self.nodes.iter().enumerate();
@@ -105,6 +119,8 @@ impl Gh {
                 let run = json!({"id": 1000 + i, "head_sha": self.head, "path": self.workflow,
                     "event": of["event"], "html_url": of["url"], "status": lower(&n["status"]),
                     "conclusion": lower(&n["conclusion"]),
+                    "run_attempt": self.attempts.0, "head_branch": self.branch,
+                    "head_repository": {"full_name": format!("{}/{}", self.repo.0, self.repo.1)},
                     "created_at": made.unwrap_or("2026-12-10T00:00:00Z")});
                 let jobs = others.iter().cloned().chain([job(i, n)]).collect();
                 (run, jobs)
@@ -113,14 +129,16 @@ impl Gh {
                 let ended = (status == "COMPLETED").then_some("cancelled");
                 let run = json!({"id": 9000, "head_sha": self.head, "path": self.workflow,
                     "event": "pull_request", "html_url": "https://github.com/o/r/actions/runs/9000",
-                    "status": lower(&json!(status)), "conclusion": ended,
+                    "status": lower(&json!(status)), "conclusion": ended, "run_attempt": 1,
+                    "head_branch": self.branch, "head_repository": {"full_name": "o/r"},
                     "created_at": "2026-12-11T00:00:00Z"});
                 (
                     run,
                     vec![json!({"id": 9001, "name": "scope", "status": "completed",
-                    "conclusion": "success", "steps": []})],
+                    "conclusion": "success", "steps": [], "run_attempt": 1})],
                 )
             }))
+            .chain(self.more_runs.iter().cloned())
             .collect()
     }
     /// What the REST API says at `path`; None for a path of `jobs`.
@@ -151,6 +169,14 @@ impl Gh {
                 .collect();
             let all = json!({"state": "success", "statuses": statuses});
             return Some(reply(true, all.to_string(), ""));
+        }
+        if let Some((_, asked)) = path.split_once("/pulls?") {
+            let page: usize = asked.rsplit_once("&page=")?.1.parse().ok()?;
+            if self.lost_page.is_some_and(|lost| page >= lost) {
+                return Some(reply(false, String::new(), "HTTP 502"));
+            }
+            let shown: Vec<&Value> = self.pulls.iter().skip((page - 1) * 100).take(100).collect();
+            return Some(reply(true, json!(shown).to_string(), ""));
         }
         let (member, all) = if let Some((_, asked)) = path.split_once("/actions/runs?head_sha=") {
             let of_head = asked.split('&').next() == Some(&self.head);
@@ -317,6 +343,9 @@ impl System for Gh {
         let nodes = commits.pointer("/nodes/0/commit/statusCheckRollup/contexts/nodes");
         self.nodes = nodes.and_then(Value::as_array).cloned().unwrap_or_default();
         self.head = pr["headRefOid"].as_str().unwrap_or_default().to_owned();
+        if pr.is_object() {
+            pr["headRefName"] = json!(self.branch);
+        }
         Ok(ok(v))
     }
     fn now(&self) -> Instant {
@@ -330,6 +359,27 @@ impl System for Gh {
 fn check(name: &str, status: &str, conclusion: Option<&str>, required: bool) -> Value {
     json!({"__typename":"CheckRun","name":name,"status":status,"conclusion":conclusion,"isRequired":required,
            "checkSuite":{"workflowRun":{"event":"pull_request","url":format!("https://github.com/o/r/actions/runs/{name}")}}})
+}
+/// An entry of the list of the branch's pull requests.
+fn pull(number: u64, made: &str, closed: Option<&str>, head: &str) -> Value {
+    json!({"number": number, "created_at": made, "closed_at": closed,
+        "head": {"ref": BRANCH, "sha": head}})
+}
+/// A run of the head with one job `rust`, made at `made`, of a branch of a repository.
+fn run_of(
+    id: u64,
+    made: &str,
+    conclusion: &str,
+    branch: &str,
+    repository: Value,
+) -> (Value, Vec<Value>) {
+    let run = json!({"id": id, "head_sha": H, "path": ".github/workflows/rust.yml",
+        "event": "pull_request", "html_url": format!("https://github.com/o/r/actions/runs/{id}"),
+        "status": "completed", "conclusion": conclusion, "run_attempt": 1, "created_at": made,
+        "head_branch": branch, "head_repository": repository});
+    let job = json!({"id": id + 1, "name": "rust", "status": "completed",
+        "conclusion": conclusion, "run_attempt": 1, "steps": [{}]});
+    (run, vec![job])
 }
 fn marker(author: &str, kind: &str, commit: &str, status: &str) -> Value {
     let state = json!({"code_review":{"commit_sha":commit,"has_any_findings":false,"has_unresolved_findings":false,"status":status}});
@@ -887,6 +937,194 @@ fn a_newer_run_without_its_job_is_waited_for() {
         let (v, _) = gate(&mut gh, json!({"autoreview": false, "check_minutes": 1}));
         assert_eq!(v["end"], "check_timeout", "{status}: {v}");
         assert_eq!(v["checks"][0]["state"], "PENDING", "{status}: {v}");
+    }
+}
+
+// spec: specs/ap/gate.md#R9
+/// A run of a fork or of another branch that holds the same commit decides nothing: a newer green one
+/// passes no red head, and a newer red one, or one that lists no job, holds no green head up.
+#[test]
+fn a_run_of_a_fork_or_of_another_branch_does_not_count() {
+    let one = |conclusion: &str| {
+        let checks = vec![check("rust", "COMPLETED", Some(conclusion), true)];
+        view("OPEN", false, H, checks, vec![])
+    };
+    let none = view("OPEN", false, H, vec![], vec![]);
+    let ours = json!({"full_name": "o/r"});
+    let fork = json!({"full_name": "stranger/r"});
+    for (branch, repository) in [(BRANCH, fork), (BRANCH, Value::Null), ("x", ours)] {
+        for (view, theirs, end) in [
+            (one("FAILURE"), "success", "check_failed"),
+            (one("SUCCESS"), "failure", "passed"),
+            (none.clone(), "success", "check_timeout"),
+        ] {
+            let mut gh = Gh::new(vec![view]);
+            let made = "2026-12-11T00:00:00Z";
+            let (run, jobs) = run_of(9100, made, theirs, branch, repository.clone());
+            gh.more_runs = vec![(run.clone(), jobs)];
+            let (v, _) = gate(&mut gh, json!({"autoreview": false, "check_minutes": 1}));
+            assert_eq!(v["end"], end, "{branch} {repository} {theirs}: {v}");
+            // The same run while it waits for an approval, with no job at all.
+            if end == "passed" {
+                let mut run = run;
+                (run["status"], run["conclusion"]) = (json!("action_required"), Value::Null);
+                gh.more_runs = vec![(run, vec![])];
+                let (v, _) = gate(&mut gh, json!({"autoreview": false, "check_minutes": 1}));
+                assert_eq!(v["end"], end, "waiting: {v}");
+            }
+        }
+    }
+}
+
+// spec: specs/ap/gate.md#R10
+/// Another pull request of the same branch may have made the deciding run: the head does not pass,
+/// whatever the run concluded and also before it ends, and the answer says why and what to do.
+#[test]
+fn a_run_that_another_pull_request_may_have_made_does_not_pass() {
+    let (red, green) = ("2026-12-10T10:00:00Z", "2026-12-10T12:00:00Z");
+    let before = "2026-12-10T11:59:57Z";
+    let ambiguous = [
+        ("open", pull(9, before, None, H)),
+        (
+            "closed after the run",
+            pull(9, before, Some("2026-12-10T13:00:00Z"), OLD),
+        ),
+        ("closed with the run", pull(9, before, Some(green), OLD)),
+        // Opened and closed at once: GitHub made its run three seconds later.
+        (
+            "closed before its run was made",
+            pull(9, before, Some("2026-12-10T11:59:58Z"), H),
+        ),
+    ];
+    for (label, other) in ambiguous {
+        for newest in ["SUCCESS", "FAILURE", "pending"] {
+            let last = match newest {
+                "pending" => {
+                    let mut c = check("rust", "IN_PROGRESS", None, true);
+                    c["checkSuite"]["workflowRun"]["createdAt"] = json!(green);
+                    c
+                }
+                _ => started("rust", newest, green),
+            };
+            for first in ["FAILURE", "SUCCESS"] {
+                let checks = vec![started("rust", first, red), last.clone()];
+                let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
+                gh.pulls.push(other.clone());
+                let (v, code) = gate(&mut gh, json!({}));
+                let end = (v["end"].as_str(), code);
+                assert_eq!(end, (Some("check_failed"), 11), "{label} {newest}: {v}");
+                let entry = &v["failed_check"];
+                assert_eq!(entry["state"], "AMBIGUOUS", "{label} {newest}: {v}");
+                assert_eq!(entry["cause"], "other_pull_request");
+                assert_eq!(entry["pull_requests"], json!([9]));
+                let hint = entry["hint"].as_str().unwrap();
+                assert!(
+                    hint.contains("close") && hint.contains("push a new commit"),
+                    "{hint}"
+                );
+                assert!(
+                    gh.clock.is_zero(),
+                    "{label} {newest}: it cannot pass by waiting"
+                );
+            }
+        }
+    }
+    // One made after the run, and an old one of a branch name that is used again, made no such run.
+    let clear = [
+        pull(9, "2026-12-10T12:00:01Z", None, H),
+        pull(3, "2026-12-01T00:00:00Z", Some("2026-12-02T00:00:00Z"), OLD),
+    ];
+    for other in clear {
+        let checks = vec![started("rust", "SUCCESS", green)];
+        let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
+        gh.pulls.insert(0, other.clone());
+        let (v, _) = gate(&mut gh, json!({"autoreview": false}));
+        assert_eq!(v["end"], "passed", "{other}: {v}");
+    }
+}
+
+// spec: specs/ap/gate.md#R10
+/// The list of the branch's pull requests is read whole, by the encoded name of the branch; a list
+/// that is not whole, does not hold the pull request itself or holds a broken entry passes nothing.
+#[test]
+fn the_pull_requests_of_the_branch_are_read_whole_or_not_at_all() {
+    let old = |n: u64| pull(n, "2026-12-01T00:00:00Z", Some("2026-12-02T00:00:00Z"), OLD);
+    let many = || {
+        (100..220)
+            .map(old)
+            .chain([pull(7, "2026-12-01T00:00:00Z", None, H)])
+    };
+    let without = |member: &str| {
+        let mut entry = pull(9, "2026-12-01T00:00:00Z", None, H);
+        entry.as_object_mut().unwrap().remove(member);
+        vec![pull(7, "2026-12-01T00:00:00Z", None, H), entry]
+    };
+    let mut on_page_two: Vec<Value> = many().collect();
+    on_page_two.push(pull(9, "2026-12-01T00:00:00Z", None, H));
+    for (label, pulls, lost, end) in [
+        ("two pages", many().collect(), None, "passed"),
+        ("the other on page two", on_page_two, None, "check_failed"),
+        (
+            "page two lost",
+            many().collect(),
+            Some(2),
+            "github_unreadable",
+        ),
+        ("not itself", vec![old(3)], None, "github_unreadable"),
+        ("empty", vec![], None, "github_unreadable"),
+        ("no number", without("number"), None, "github_unreadable"),
+        ("no time", without("created_at"), None, "github_unreadable"),
+        (
+            "no closing time",
+            without("closed_at"),
+            None,
+            "github_unreadable",
+        ),
+        ("no head", without("head"), None, "github_unreadable"),
+        (
+            "too many",
+            (100..1200).map(old).collect(),
+            None,
+            "github_unreadable",
+        ),
+    ] {
+        let mut gh = Gh::new(vec![green(vec![])]);
+        (gh.pulls, gh.lost_page) = (pulls, lost);
+        let (v, _) = gate(&mut gh, json!({"autoreview": false, "check_minutes": 1}));
+        assert_eq!(v["end"], end, "{label}: {v}");
+        assert!(gh.clock <= Duration::from_secs(60), "{label}: bounded");
+    }
+    let mut gh = Gh::new(vec![green(vec![])]);
+    gh.branch = "a/b&state=open#é+%";
+    gh.pulls[0]["head"]["ref"] = json!(gh.branch);
+    let (v, _) = gate(&mut gh, json!({"autoreview": false}));
+    assert_eq!(v["end"], "passed", "{v}");
+    let asked = gh.calls.iter().find(|c| c[1].contains("/pulls?")).unwrap();
+    assert_eq!(
+        asked[1],
+        "repos/o/r/pulls?state=all&head=o:a/b%26state%3Dopen%23%C3%A9%2B%25&per_page=100&page=1"
+    );
+}
+
+// spec: specs/ap/gate.md#R11
+/// The runs and the jobs are two calls: a job of another attempt than the run's is not the job of
+/// that run, so the green job of the former attempt passes nothing while the rerun begins.
+#[test]
+fn a_job_of_another_attempt_does_not_count() {
+    for (attempts, end) in [
+        ((json!(2), json!(2)), "passed"),
+        ((json!(2), json!(1)), "check_timeout"),
+        ((json!(1), json!(2)), "check_timeout"),
+        ((json!(2), Value::Null), "github_unreadable"),
+        ((Value::Null, Value::Null), "github_unreadable"),
+    ] {
+        let mut gh = Gh::new(vec![green(vec![])]);
+        gh.attempts = attempts.clone();
+        let (v, _) = gate(&mut gh, json!({"autoreview": false, "check_minutes": 1}));
+        assert_eq!(v["end"], end, "{attempts:?}: {v}");
+        if end == "check_timeout" {
+            assert_eq!(v["checks"][0]["state"], "PENDING", "{v}");
+        }
     }
 }
 

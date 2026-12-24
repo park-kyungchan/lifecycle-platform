@@ -919,6 +919,8 @@ struct Bed<'a> {
     /// The checks of each head as the last reading of its pull request gave them, by head: the runs
     /// of the event `pull_request` that the Actions API lists.
     head_checks: BTreeMap<String, Value>,
+    /// Entries of the list of a branch's pull requests beside those of `prs`.
+    other_pulls: Vec<Value>,
     /// The jobs of the runs listed last, by run id.
     run_jobs: BTreeMap<u64, Value>,
     /// What GitHub says to every read of the runs in place of them: its stdout and stderr.
@@ -996,6 +998,7 @@ impl<'a> Bed<'a> {
             prs: BTreeMap::new(),
             commit_checks: BTreeMap::new(),
             head_checks: BTreeMap::new(),
+            other_pulls: vec![],
             run_jobs: BTreeMap::new(),
             actions_say: None,
             status_posts: vec![],
@@ -1054,13 +1057,17 @@ impl<'a> Bed<'a> {
     /// The answer of the Actions API that lists `runs` (event, time made, the one job) of `commit`.
     fn list_runs(&mut self, commit: &str, runs: Vec<(&str, String, Value)>) -> Reply {
         let mut listed = vec![];
-        for (id, (event, made, job)) in (700_u64..).zip(runs) {
+        let branch = self.prs.values().find(|p| p.head_oid == commit);
+        let branch = branch.map(|p| p.head_ref.clone());
+        for (id, (event, made, mut job)) in (700_u64..).zip(runs) {
+            job["run_attempt"] = json!(1);
             let url = job.get("run_url").cloned();
             let url = url.unwrap_or_else(|| json!("https://github.com/o/r/actions/runs/777"));
             listed.push(
                 json!({"id": id, "head_sha": commit, "event": event, "created_at": made,
                 "path": ".github/workflows/rust.yml", "status": job["status"],
-                "conclusion": job["conclusion"], "html_url": url}),
+                "conclusion": job["conclusion"], "html_url": url, "run_attempt": 1,
+                "head_branch": branch, "head_repository": {"full_name": REPO}}),
             );
             self.run_jobs.insert(id, job);
         }
@@ -1361,6 +1368,7 @@ impl System for Bed<'_> {
                                     "state": pr.state,
                                     "isDraft": false,
                                     "headRefOid": pr.head_oid,
+                                    "headRefName": pr.head_ref,
                                     "timelineItems": {"nodes": changes},
                                 }
                             }
@@ -1418,6 +1426,23 @@ impl System for Bed<'_> {
                     }
                     let cur = pr.base_shas.front().cloned().unwrap_or_default();
                     let bytes = serde_json::to_vec(&json!({"base": {"sha": cur}})).unwrap();
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        stdout: bytes.clone(),
+                        bytes,
+                    });
+                }
+                if argv.len() == 2 && argv[1].contains("/pulls?state=all&head=o:") {
+                    let branch = argv[1].split("&head=o:").nth(1).unwrap();
+                    let branch = branch.split('&').next().unwrap();
+                    let own = self.prs.iter().filter(|(_, p)| p.head_ref == branch);
+                    let own = own.map(|(n, p)| {
+                        json!({"number": n, "created_at": "2026-12-09T00:00:00Z",
+                            "closed_at": null, "head": {"ref": branch, "sha": p.head_oid}})
+                    });
+                    let all: Vec<Value> = own.chain(self.other_pulls.clone()).collect();
+                    let bytes = serde_json::to_vec(&all).unwrap();
                     return Ok(Reply {
                         success: true,
                         exit: Some(0),
@@ -1843,6 +1868,47 @@ fn r2_only_a_head_whose_check_passed_on_its_present_base_is_queued() {
     pr.base_changed = Some(t2);
     let out = bed.req(&req_body(10, &head)).unwrap();
     assert_eq!(out.value["status"], "queued");
+}
+
+// spec: specs/ap/gate.md#R10
+/// Another pull request of the branch may have made the green run: the request is refused with the
+/// cause and the way forward, and a merge that waits for the check closes without landing.
+#[test]
+fn a_run_of_another_pull_request_neither_queues_nor_lands() {
+    let repo = BareRepo::new("two-prs");
+    let base = repo.tip("main");
+    let head = repo.commit_on("feat/two", "a.txt", "new a\n", "pr change");
+    let mut bed = Bed::new(&repo);
+    bed.add_pr(10, "feat/two", &head, &base);
+    bed.add_accept_review("rev-10", 10, &head);
+    let other = json!({"number": 11, "created_at": "2026-12-09T23:59:57Z",
+        "closed_at": "2026-12-09T23:59:58Z", "head": {"ref": "feat/two", "sha": head}});
+    bed.other_pulls = vec![other.clone()];
+    let err = bed.req(&req_body(10, &head)).unwrap_err();
+    assert_eq!((err.code, err.field.as_str()), ("check_not_passed", "head"));
+    let entry = &err.detail["checks"][0];
+    assert_eq!(entry["state"], "AMBIGUOUS", "{entry}");
+    assert_eq!(entry["cause"], "other_pull_request");
+    assert_eq!(entry["pull_requests"], json!([11]));
+    assert!(
+        entry["hint"]
+            .as_str()
+            .unwrap()
+            .contains("push a new commit")
+    );
+    assert!(bed.store.applied_actions.is_empty());
+
+    // Queued while it was alone, and the other one made its run before the train read the check.
+    bed.other_pulls.clear();
+    let out = bed.req(&req_body(10, &head)).unwrap();
+    let key = out.value["merge"].as_str().unwrap().to_owned();
+    bed.other_pulls = vec![other];
+    bed.run_once().unwrap();
+    let merge = &bed.store.merges[&key];
+    assert_eq!(merge["outcome"], "check_failed", "{merge}");
+    assert_eq!(merge["check_conclusion"], "ambiguous");
+    assert_eq!(merge["detail"], "other_pull_request:11");
+    assert_eq!(repo.tip("main"), base);
 }
 
 fn ledger_lines(repo: &BareRepo) -> Vec<Value> {
