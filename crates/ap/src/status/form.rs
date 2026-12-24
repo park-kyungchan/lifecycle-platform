@@ -1,4 +1,4 @@
-//! The form of a task directory, as one line of the brief (`specs/ap/status.md` R68).
+//! The form of a task directory, as one line of the brief (`specs/ap/status.md` R69).
 use super::one;
 use std::path::{Component, Path};
 
@@ -79,9 +79,9 @@ mod tests {
         at
     }
 
-    // spec: specs/ap/status.md#R68
+    // spec: specs/ap/status.md#R69
     #[test]
-    fn r68_a_directory_in_the_form_or_without_a_start_file_gives_no_line() {
+    fn r69_a_directory_in_the_form_or_without_a_start_file_gives_no_line() {
         let w = work("quiet");
         let one = w.join("one");
         fs::write(one.join("STATE.md"), "x").unwrap();
@@ -101,9 +101,9 @@ mod tests {
         fs::remove_dir_all(&w).unwrap();
     }
 
-    // spec: specs/ap/status.md#R68
+    // spec: specs/ap/status.md#R69
     #[test]
-    fn r68_names_outside_the_form_and_a_long_start_file_are_named_within_the_bound() {
+    fn r69_names_outside_the_form_and_a_long_start_file_are_named_within_the_bound() {
         let w = work("loud");
         let one = w.join("one");
         fs::write(one.join("START.md"), "a line\n".repeat(41)).unwrap();
