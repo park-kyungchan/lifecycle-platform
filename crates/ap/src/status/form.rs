@@ -4,8 +4,7 @@ use std::path::{Component, Path};
 
 /// What a task directory may hold at its top; names that begin with a dot are not looked at.
 /// The same list stands in `content/runtime-references/TASK-DIRECTORY.md`.
-const NAMES: [&str; 11] = [
-    "AGENTS.md",
+const NAMES: [&str; 10] = [
     "CLAUDE.md",
     "START.md",
     "DESIGN.md",
@@ -89,7 +88,7 @@ mod tests {
         assert_eq!(line(&w, &dir, 232), None);
         fs::remove_file(one.join("STATE.md")).unwrap();
         fs::write(one.join("START.md"), "a line\n".repeat(40)).unwrap();
-        for name in &NAMES[5..] {
+        for name in &NAMES[4..] {
             fs::create_dir_all(one.join(name)).unwrap();
         }
         fs::create_dir_all(one.join(".claude")).unwrap();
