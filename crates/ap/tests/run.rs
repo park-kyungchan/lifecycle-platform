@@ -16597,18 +16597,18 @@ fn pc_r77_bound_charges_memory_by_role() {
         "{v}"
     );
     assert!(f.ts_launches().is_empty());
-    // High CPU load still caps a reviewer by the CPU term (`pc_busy`).
+    // High CPU load still caps a reviewer by the CPU term (`pc_busy`), at half of the processors (R90).
     let busy = Bounded {
         load: "19.00",
         ..idle
     };
-    let (f, v) = busy.run_as(3, "reviewer");
+    let (f, v) = busy.run_as(11, "reviewer");
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
         (
             &json!("local"),
             &json!("pc_busy"),
-            &json!({"stages": 3, "bound": 3})
+            &json!({"stages": 11, "bound": 11})
         ),
         "{v}"
     );
@@ -16803,6 +16803,28 @@ fn pc_r77_bound_weighs_in_flight_roles_and_unknown_locks() {
             "symlink/dead-pid .role must be charged as heavy: {v}"
         );
         assert!(f.ts_launches().is_empty());
+    }
+}
+
+// spec: specs/ap/run.md#R90
+#[test]
+fn pc_r90_a_load_of_every_processor_still_admits_stages_to_half_of_them() {
+    let full = Bounded {
+        cpus: 22,
+        load: "23.67",
+        mem_kb: 14_500 * 1024,
+        busy_load: 1.0,
+        min_available_mb: Some(3072),
+        review_min_available_mb: Some(1000),
+    };
+    for (held, reason) in [(0, Value::Null), (10, Value::Null), (11, json!("pc_busy"))] {
+        let (f, v) = full.run_as(held, "reviewer");
+        assert_eq!(
+            (&v["host_reason"], &v["host_bound"]),
+            (&reason, &json!({"stages": held, "bound": 11})),
+            "{held}: {v}"
+        );
+        assert_eq!(f.ts_launches().len(), usize::from(held < 11), "{held}");
     }
 }
 

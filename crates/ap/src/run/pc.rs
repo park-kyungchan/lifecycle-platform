@@ -413,14 +413,14 @@ fn stage_min_mb(pc: &Pc, role: &str) -> u64 {
 /// reviewers/writers and the rest heavy/unknown), with whether the memory term is the one below the
 /// busy term (`pc_memory_low`).
 /// From whole numbers only: T = `busy_load` x CPUs x 100 rounded; L = (T - `load_x100`) / 100
-/// rounded down, 0 when T is not above the load; when `new_mb` (`stage_min_mb`) is 0 there is no
+/// rounded down, but never under half of T / 100 (R90: a stage mostly waits for its model); when `new_mb` (`stage_min_mb`) is 0 there is no
 /// memory term; otherwise heavy stages in flight are charged `min_available_mb`, light stages
 /// `review_min_available_mb`, and M is the total count of stages that fits in `available_mb` so
 /// `total < M` holds if and only if `heavy * min_available_mb + review * review_min_available_mb +
 /// new_mb <= available_mb`.
 fn bound_of(reading: &check::Reading, pc: &Pc, role: &str, total: u64, review: u64) -> (u64, bool) {
     let t = (pc.busy_load * reading.cpus as f64 * 100.0).round() as i128;
-    let load = ((t - i128::from(reading.load_x100)).max(0) / 100) as u64;
+    let load = (t - i128::from(reading.load_x100)).max(t / 2).max(0) as u64 / 100;
     let new_mb = stage_min_mb(pc, role);
     if new_mb == 0 {
         return (load, false);

@@ -15,7 +15,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "ci" / "skips.py"
-ENV = {k: v for k, v in os.environ.items() if k != "CHECK_SKIPS"}
+ENV = {k: v for k, v in os.environ.items() if k not in ("CHECK_SKIPS", "AP_CHECK_HOST")}
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
 
 

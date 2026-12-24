@@ -227,8 +227,6 @@ class CheckJobs(unittest.TestCase):
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         nproc = bin_dir / "nproc"
-        # Every step waits long enough for the others to start, so the peak is the bound.
-        delays = ",".join(f"{name}=0.6" for name in ORDER)
         cases = [
             # (AP_CHECK_HOST, processors, words, the peak of running steps)
             ("pc", 22, ("content",), 8), ("pc", 6, ("content",), 3), ("pc", 2, ("content",), 1),
@@ -240,11 +238,14 @@ class CheckJobs(unittest.TestCase):
                 nproc.write_text(f"#!/bin/sh\necho {cpus}\n")
                 nproc.chmod(0o755)
                 extra = {"PATH": f"{bin_dir}:{ENV['PATH']}", "AP_CHECK_HOST": host}
-                extra["JOBS_DELAY"] = delays if peak > 1 else ",".join(f"{name}=0" for name in ORDER)
+                # The first steps, as many as the bound, wait for each other on a slow host too; the rest do not wait.
+                extra["JOBS_DELAY"] = ",".join(
+                    f"{name}={3 if peak > 1 and i < peak else 0}" for i, name in enumerate(ORDER))
                 code, out, err, events = self.run_check(*args, extra=extra)
                 self.assertEqual(code, 0, (out, err))
                 self.assertEqual(self.max_running(events), peak)
-                self.assertEqual([line for line in out if line.endswith(": begin")], [f"{n}: begin" for n in ORDER])
+                self.assertEqual([line for line in out if line.endswith(": begin")],
+                                 [f"{n}: begin" for n in ORDER if n != "check-policy-model-lists"])  # its output is discarded
 
     # spec: specs/ap/check.md#R42
     def test_parallel_success_goes_on_with_the_shell_steps_and_the_skips_line(self):
