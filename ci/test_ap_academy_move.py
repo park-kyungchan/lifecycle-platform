@@ -1,0 +1,589 @@
+"""Offline tests of scripts/ap-academy-move, the installation of the Academy's database and its way back
+(docs/runbooks/ap-pg.md). Real are the script, scripts/backup-store.sh with its lock and its last.json, and the SQLite
+files; `ont`, `ont-pg-corpus`, `systemctl`, ap-pg and the rehearsal are fakes that keep the database in one more SQLite file.
+Every row is invented. The same way on a real server and with the real engine is ci/test_private_database.py."""
+import contextlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+TABLES = ("heads", "history", "action_log", "action_edits", "fn_calls")
+
+FAKE = r'''#!PYTHON
+import hashlib, json, os, shutil, sqlite3, subprocess, sys, time
+from pathlib import Path
+me, argv, env = os.path.basename(sys.argv[0]), sys.argv[1:], os.environ.get
+bed = Path(os.environ["BED"])
+with open(bed / "log", "a") as fh:
+    fh.write(" ".join([me, *argv]) + "\n")
+
+def flag(name):
+    """A switch of the test: a file in the bed. Its number counts down; empty means always."""
+    p = bed / name
+    if not p.exists():
+        return False
+    n = p.read_text().strip()
+    if n:
+        p.unlink() if n == "1" else p.write_text(str(int(n) - 1))
+    return True
+
+def say(value, code=0):
+    print(json.dumps(value))
+    sys.exit(code)
+
+def ids(path):
+    c = sqlite3.connect(path)
+    return [r[0] for r in c.execute("SELECT action_id FROM action_log ORDER BY seq")]
+
+if me == "systemctl":
+    verb, unit = argv
+    timer = bed / "timer"
+    if verb == "is-active":
+        if unit.endswith(".timer"):
+            print("active" if timer.exists() else "inactive")
+        else:
+            print("activating" if flag("service-runs") else "inactive")
+    elif unit.endswith(".timer"):
+        if verb == "stop" and timer.exists():
+            timer.unlink()
+        if verb == "start" and not flag("timer-broken"):
+            timer.write_text("")
+    elif verb == "start":
+        if flag("by-hand"):
+            # Another run took the lock a moment ago, with a snapshot from before the freeze, and is still encrypting.
+            lock = open(bed / "state" / "lock", "a")
+            subprocess.Popen(["flock", str(bed / "state" / "lock"), "sleep", "1"], stdout=subprocess.DEVNULL)
+            while subprocess.run(["flock", "-n", str(bed / "state" / "lock"), "true"]).returncode == 0:
+                time.sleep(0.02)
+        sys.exit(subprocess.run(["bash", str(bed / "installed" / "backup-store.sh")], env={
+            **os.environ, "AP_BACKUP_CONFIG": env("AP_MOVE_CONFIG"), "AP_PG_BIN": str(bed / "clone" / "scripts" / "ap-pg")},
+            stdout=open(bed / "service.log", "a")).returncode)
+elif me == "ont":
+    store = Path(argv[1])
+    marker = json.loads((store / "backend.json").read_text()) if (store / "backend.json").exists() else None
+    if argv[2:] == ["backup"]:
+        if flag("backup-fails"):
+            say({"status": "refused", "code": "store_failure"}, 2)
+        stamp, files = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), []
+        (store / "backup").mkdir(exist_ok=True)
+        for source in sorted(store.glob("*.sqlite")):
+            name = source.stem + "-" + stamp + ".sqlite"
+            n = 2
+            while (store / "backup" / name).exists():
+                name, n = f"{source.stem}-{stamp}-{n}.sqlite", n + 1
+            to = store / "backup" / name
+            a, b = sqlite3.connect(source), sqlite3.connect(to)
+            a.backup(b)
+            if source.stem == "academy_memory" and flag("backup-loses-a-row"):
+                b.execute("DELETE FROM action_log WHERE seq = (SELECT max(seq) FROM action_log)")
+                b.commit()
+            a.close(), b.close()
+            files.append({"domain": source.stem, "path": str(to), "sha256": hashlib.sha256(to.read_bytes()).hexdigest()})
+        say({"status": "ok", "result": {"files": files, "retention_failure": None}})
+    if argv[2] == "describe":
+        if marker and marker["database"] != "academy" and not flag("old-engine"):
+            say({"status": "refused", "code": "backend_marker_invalid"}, 2)
+        if marker and marker["database"] != "academy":
+            sys.exit("store_failure@invented")
+        say({"status": "ok"})
+    if argv[2] == "fn":
+        if flag("kill-at-read") if marker else False:
+            os.kill(os.getppid(), 9)
+            time.sleep(1)
+        if marker and flag("read-fails"):
+            say({"status": "refused", "code": "store_failure"}, 2)
+        answer = ids(bed / "database.sqlite" if marker else store / "academy_memory.sqlite")
+        say({"answer": answer + (["other"] if marker and flag("read-differs") else [])})
+    if argv[2:4] == ["pg", "reconcile-indexes"]:
+        say({"status": "ok"})
+    sys.exit(9)
+elif me == "ont-pg-corpus":
+    base = bed / "database.sqlite"
+    if argv[0] == "sync-and-bench":
+        source = Path(argv[argv.index("--sqlite-dir") + 1]) / "academy_memory.sqlite"
+        shutil.copyfile(source, base)
+        say({"ok": not flag("copy-differs"), "copy": {"rows": {}}, "functions": {"f": {"equal": True}}})
+    if argv[0] == "export":
+        to = Path(argv[argv.index("--to") + 1])
+        shutil.copyfile(base, to)
+        c = sqlite3.connect(to)
+        rows = {t: c.execute(f"SELECT count(*) FROM {t}").fetchone()[0] for t in TABLES}
+        say({"ok": not flag("export-differs"), "rows": rows})
+    sys.exit(9)
+'''.replace("PYTHON", sys.executable, 1).replace("in TABLES", f"in {TABLES}")
+
+# The parts of ap-pg that the script calls, as a program and as a module.
+FAKE_AP_PG = r'''#!PYTHON
+import json, os, re, sqlite3, sys, time
+from pathlib import Path
+SOCKET_DIR, PORT, PRIVATE_DB, PRIVATE_ROLE = "socket", 5432, "academy", "academy_engine"
+PRIVATE_DUMP_NAME = re.compile(r"^ap-pg-academy-\d{8}T\d{6}Z\.dump$")
+bed = Path(os.environ["BED"])
+base, made = bed / "database.sqlite", bed / "database-made"
+
+class Fail(Exception):
+    def __init__(self, code, detail=None):
+        super().__init__(code)
+        self.code, self.detail = code, detail
+
+def run_dir():
+    return str(bed / "run")
+
+def private_dumps_dir():
+    return str(bed / "pg" / "dumps-academy")
+
+def psql(sql, db="postgres", timeout=0):
+    with open(bed / "log", "a") as fh:
+        fh.write("psql " + db + ": " + sql)
+    if "pg_stat_activity" in sql:
+        return (bed / "transactions").read_text() if (bed / "transactions").exists() else "0\n"
+    if "FROM pg_namespace" in sql:
+        return "%d\n" % base.exists()
+    if "action_id FROM" in sql:
+        return "".join(r[0] + "\n" for r in sqlite3.connect(base).execute("SELECT action_id FROM action_log"))
+    if "FROM pg_database" in sql:
+        return "%d\n" % made.exists()
+    if sql.startswith("DROP SCHEMA"):
+        base.unlink()
+    if sql.startswith("DROP DATABASE"):
+        if (bed / "sessions").exists():
+            raise Fail("psql_failed", "database is being accessed by other users")
+        made.unlink()
+        base.unlink(missing_ok=True)
+    return ""
+
+if __name__ == "__main__":
+    verb = sys.argv[1]
+    with open(bed / "log", "a") as fh:
+        fh.write("ap-pg " + " ".join(sys.argv[1:]) + "\n")
+    out = {"ok": True, "verb": verb}
+    if verb == "private-create":
+        out["changed"] = [] if made.exists() else ["database"]
+        made.write_text("")
+    if verb == "private-check":
+        out.update(role_enters=["academy"], wrong=[])
+        if (bed / "door-open").exists():
+            out.update(ok=False, wrong=["engine_enters"])
+    if verb == "dump-private":
+        d = Path(private_dumps_dir())
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / time.strftime("ap-pg-academy-%Y%m%dT%H%M%SZ.dump", time.gmtime())
+        f.write_bytes(base.read_bytes())
+        out.update(file=str(f), databases=["academy"], bytes=f.stat().st_size)
+        if (bed / "dump-fails").exists():
+            out = {"ok": False, "verb": verb, "error": "low_disk"}
+    if verb == "restore":
+        out["relations"] = 6
+    print(json.dumps(out))
+    sys.exit(0 if out["ok"] else 1)
+'''.replace("PYTHON", sys.executable, 1)
+
+
+class Bed(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.bed = Path(tmp.name).resolve()
+        for d in ("bin", "clone/scripts", "installed", "state", "store/backup", "keep", "run", "pg"):
+            (self.bed / d).mkdir(parents=True)
+        for name in ("ont", "ont-pg-corpus", "systemctl"):
+            self.program(self.bed / "bin" / name, FAKE)
+        scripts = self.bed / "clone" / "scripts"
+        for name in ("ap-academy-move", "backup-store.sh"):
+            shutil.copy(ROOT / "scripts" / name, scripts / name)
+        self.program(scripts / "ap-pg", FAKE_AP_PG)
+        self.program(scripts / "ap-academy-rehearse", "import json, os, sys\n"
+                     "ok = not os.path.exists(os.environ['BED'] + '/rehearsal-fails')\n"
+                     "assert os.environ['AP_REHEARSE_BACKUP_DIR'].endswith('/store/backup')\n"
+                     "print(json.dumps({'ok': ok, 'stand_still_ms': 1, 'error': None if ok else {'step': 'compare'}}))\n"
+                     "sys.exit(0 if ok else 2)\n")
+        self.program(self.bed / "installed" / "backup-store.sh", (ROOT / "scripts" / "backup-store.sh").read_text()
+                     + "# the older one\n")
+        self.older = (self.bed / "installed" / "backup-store.sh").read_bytes()
+        self.store, self.live = self.bed / "store", self.bed / "store" / "academy_memory.sqlite"
+        for name in ("academy_memory", "academy_read"):
+            with contextlib.closing(sqlite3.connect(self.store / f"{name}.sqlite")) as c:
+                c.executescript("PRAGMA journal_mode=WAL; CREATE TABLE action_log(seq INTEGER PRIMARY KEY, action_id TEXT);"
+                                + "".join(f"CREATE TABLE {t}(n INTEGER);" for t in TABLES if t != "action_log"))
+        (self.store / "roles.json").write_text(json.dumps({"principals": {f"uid:{os.getuid()}": ["academy"]}}))
+        (self.store / "roles.json").chmod(0o600)
+        (self.bed / "timer").write_text("")
+        (self.bed / "config.json").write_text(json.dumps({"store": str(self.store), "state": str(self.bed / "state")}))
+        self.env = {"PATH": f"{self.bed / 'bin'}:/usr/local/bin:/usr/bin:/bin", "BED": str(self.bed), "HOME": str(self.bed),
+                    "AP_MOVE_CONFIG": str(self.bed / "config.json"), "AP_MOVE_DIR": str(self.bed / "keep"),
+                    "AP_MOVE_SCRIPT": str(self.bed / "installed" / "backup-store.sh"),
+                    "AP_MOVE_TOOL": str(scripts / "ap-pg"), "AP_MOVE_WAIT": "20", "AP_PG_DIR": str(self.bed / "pg")}
+        (self.bed / "log").touch()
+        self.assertTrue(self.act("before"))
+
+    @staticmethod
+    def program(path, text):
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def flag(self, name, value=""):
+        (self.bed / name).write_text(value)
+
+    def act(self, key):
+        """What the engine does with an action: refused while frozen, else into the store that the marker names."""
+        if (self.store / "freeze.json").exists():
+            return False
+        path = self.bed / "database.sqlite" if self.marked() else self.live
+        with contextlib.closing(sqlite3.connect(path)) as c:
+            c.execute("INSERT INTO action_log(action_id) VALUES (?)", (key,))
+            c.commit()
+        return True
+
+    def marked(self):
+        return (self.store / "backend.json").exists()
+
+    def held(self, path=None):
+        with contextlib.closing(sqlite3.connect(path or (self.bed / "database.sqlite" if self.marked() else self.live))) as c:
+            return [r[0] for r in c.execute("SELECT action_id FROM action_log ORDER BY seq")]
+
+    def move(self, *args, **env):
+        cp = subprocess.run([sys.executable, "-I", "-B", str(self.bed / "clone" / "scripts" / "ap-academy-move"), *args],
+                            capture_output=True, text=True, timeout=120, env={**self.env, **env})
+        lines = [json.loads(l) for l in cp.stdout.splitlines()]
+        self.assertEqual("", cp.stderr if args else "")
+        return cp.returncode, lines[-1] if lines else {}, {l["step"]: l for l in lines[:-1]}
+
+    def log(self):
+        return (self.bed / "log").read_text().splitlines()
+
+    def moved(self):
+        code, last, steps = self.move("install")
+        self.assertEqual((code, last), (0, {"ok": True, "verb": "install", "store": "postgresql", "frozen": False}), steps)
+        return steps
+
+    def stopped(self, args, error, store="sqlite", **env):
+        """The verb stops with `error`, and leaves a store that takes writes and a timer that runs."""
+        code, last, steps = self.move(*args, **env)
+        self.assertEqual((code, last.get("error", {}).get("code"), last["store"], last["frozen"]), (1, error, store, False),
+                         (last, steps))
+        self.assertTrue((self.bed / "timer").exists())
+        self.assertTrue(self.act("after-the-stop"))
+        return last, steps
+
+
+class Install(Bed):
+    def test_the_whole_way_there_moves_every_action_and_the_timer_runs_again(self):
+        steps = self.moved()
+        self.assertEqual(list(steps), ["preflight", "script", "database", "rehearsal", "quiet", "freeze", "backup", "compare",
+                                       "copy", "cache", "marker", "lift", "indexes", "dump", "timer"])
+        self.assertEqual(self.held(), ["before"])
+        self.assertGreater(steps["backup"]["at"], steps["freeze"]["at"], "whole seconds: the same one proves nothing")
+        self.assertGreater(steps["dump"]["at"], steps["backup"]["at"])
+        self.assertTrue((self.bed / "timer").exists())
+        self.assertTrue((self.bed / "store-read" / "academy_read.sqlite").exists())
+        self.assertFalse((self.bed / "store-read" / "backend.json").exists())
+        # A host that is being recovered gets the marker by hand, from the runbook.
+        written = re.search(r"```json\n(\{\"backend\".*?)\n```", (ROOT / "docs/runbooks/ap-pg.md").read_text())
+        self.assertEqual({**json.loads((self.store / "backend.json").read_text()), "socket_dir": "/run/ap-pg/socket"},
+                         json.loads(written.group(1)))
+        self.assertEqual((self.bed / "keep" / "backup-store.sh.before").read_bytes(), self.older)
+        self.assertEqual((self.bed / "installed" / "backup-store.sh").read_bytes(),
+                         (ROOT / "scripts" / "backup-store.sh").read_bytes())
+        self.assertFalse((self.bed / "keep" / "copy").exists(), "no copy of the store is left behind")
+        self.assertTrue(any(l.startswith("ap-pg scratch-drop rehearse_first_") for l in self.log()))
+
+    def test_until_rehearsal_touches_neither_the_store_nor_the_timer(self):
+        before = self.live.read_bytes()
+        code, last, steps = self.move("install", "--until", "rehearsal")
+        self.assertEqual((code, last["store"], list(steps)[-1]), (0, "sqlite", "rehearsal"))
+        self.assertEqual(self.live.read_bytes(), before)
+        self.assertFalse(any(l.startswith("systemctl") for l in self.log()))
+
+    # The finding: a run that began before the freeze still holds the lock.
+    def test_a_start_that_was_busy_is_no_backup_and_the_file_of_the_earlier_run_is_not_taken(self):
+        subprocess.run([str(self.bed / "bin" / "systemctl"), "start", "ont-backup-academy.service"], env=self.env, check=True)
+        self.act("acknowledged-after-that-run")
+        self.flag("by-hand", "1")
+        steps = self.moved()
+        self.assertIn("backup: busy", (self.bed / "service.log").read_text())
+        self.assertEqual(self.held(), ["before", "acknowledged-after-that-run"])
+        self.assertGreater(steps["backup"]["at"], steps["freeze"]["at"])
+
+    def test_a_backup_that_never_becomes_later_than_the_freeze_stops_and_unfreezes(self):
+        self.program(self.bed / "clone" / "scripts" / "backup-store.sh", "#!/bin/sh\necho 'backup: busy'\n")
+        (self.bed / "state" / "last.json").write_text(json.dumps({"at": "2026-11-01T00:00:00Z", "code": None}))
+        last, _ = self.stopped(["install"], "backup_not_proven")
+        self.assertIn("2026-11-01T00:00:00Z", last["error"]["detail"])
+
+    def test_the_file_is_the_one_the_record_names_and_not_the_last_by_name(self):
+        decoy = self.store / "backup" / "academy_memory-20991231T235959Z.sqlite"
+        shutil.copy(self.live, decoy)
+        self.act("later-than-the-decoy")
+        steps = self.moved()
+        self.assertNotEqual(steps["backup"]["file"], decoy.name)
+        self.assertEqual(self.held(), ["before", "later-than-the-decoy"])
+
+    def test_it_waits_for_a_running_service_before_it_freezes(self):
+        self.flag("service-runs", "3")
+        self.moved()
+        lines = self.log()
+        asked = [i for i, l in enumerate(lines) if l == "systemctl is-active ont-backup-academy.service"]
+        self.assertEqual(len(asked), 4)
+        self.assertLess(lines.index("systemctl stop ont-backup-academy.timer"), asked[0])
+        self.assertLess(asked[-1], lines.index("systemctl start ont-backup-academy.service"))
+
+    def test_a_service_that_does_not_end_stops_it_before_the_freeze(self):
+        self.flag("service-runs")
+        _, steps = self.stopped(["install"], "backup_runs", AP_MOVE_WAIT="1")
+        self.assertNotIn("freeze", steps)
+
+    def test_a_run_by_hand_that_holds_the_lock_stops_it_before_the_freeze(self):
+        hand = subprocess.Popen(["flock", str(self.bed / "state" / "lock"), "sleep", "30"])
+        self.addCleanup(hand.wait)
+        self.addCleanup(hand.kill)
+        while subprocess.run(["flock", "-n", str(self.bed / "state" / "lock"), "true"]).returncode == 0:
+            time.sleep(0.02)
+        _, steps = self.stopped(["install"], "backup_runs", AP_MOVE_WAIT="1")
+        self.assertNotIn("freeze", steps)
+
+    def test_a_failed_backup_a_failed_remote_and_a_lost_row_each_stop_it(self):
+        self.flag("backup-fails", "1")
+        self.stopped(["install"], "backup_failed")
+        (self.bed / "config.json").write_text(json.dumps({"store": str(self.store), "state": str(self.bed / "state"),
+                                                          "remote": "nowhere:x"}))
+        last, _ = self.stopped(["install"], "backup_failed")
+        self.assertIn("recipient_missing", last["error"]["detail"])
+        (self.bed / "config.json").write_text(json.dumps({"store": str(self.store), "state": str(self.bed / "state")}))
+        self.flag("backup-loses-a-row", "1")
+        last, _ = self.stopped(["install"], "backup_differs")
+        self.assertIn("action_log", last["error"]["detail"])
+        self.assertEqual(self.moved()["compare"]["rows"]["action_log"], 4)
+
+    def test_a_process_that_has_the_store_open_or_an_engine_started_on_it_stops_it(self):
+        with open(self.live, "rb"):
+            last, _ = self.stopped(["install"], "store_in_use", AP_MOVE_WAIT="1")
+        self.assertIn(f"({os.getpid()})", last["error"]["detail"])
+        engine = self.bed / "engine" / "ont"
+        engine.parent.mkdir()
+        # A shell that waits in a builtin: `sleep` may be one program of many, which runs under its own name only.
+        shutil.copy(shutil.which("bash"), engine)
+        for env, stops in (({"INVENTED_STORE": str(self.store)}, True), ({"INVENTED_STORE": f"{self.store}-read"}, False)):
+            old = subprocess.Popen([str(engine), "-c", "echo; read _"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            old.stdout.read(1)
+            try:
+                if stops:
+                    last, _ = self.stopped(["install"], "store_in_use", AP_MOVE_WAIT="1")
+                    self.assertIn(f"ont ({old.pid})", last["error"]["detail"])
+                else:
+                    self.moved()
+            finally:
+                old.communicate(b"\n")
+
+    def test_a_copy_a_read_or_a_door_that_is_wrong_leaves_the_store_on_sqlite(self):
+        for flag, error in (("copy-differs", "sync_failed"), ("read-fails", "read_failed"), ("read-differs", "read_differs")):
+            with self.subTest(flag):
+                self.flag(flag, "1")
+                self.stopped(["install"], error)
+        for flag, error in (("door-open", "ap_pg_failed"), ("rehearsal-fails", "rehearsal_failed")):
+            with self.subTest(flag):
+                self.flag(flag)
+                _, steps = self.stopped(["install"], error)
+                self.assertNotIn("quiet", steps)
+                (self.bed / flag).unlink()
+
+    def test_a_row_of_the_cache_domain_that_would_lose_its_backup_stops_it(self):
+        with contextlib.closing(sqlite3.connect(self.store / "academy_read.sqlite")) as c:
+            c.execute("INSERT INTO heads VALUES (1)")
+            c.commit()
+        last, _ = self.stopped(["install"], "cache_holds_rows")
+        self.assertIn("{'heads': 1}", last["error"]["detail"])
+
+    def test_an_old_engine_or_another_ap_pg_in_the_checkout_stops_it_before_anything(self):
+        self.flag("old-engine")
+        _, steps = self.stopped(["install"], "engine_old")
+        self.assertEqual(list(steps), ["preflight"])
+        (self.bed / "old-engine").unlink()
+        self.program(self.bed / "other-ap-pg", FAKE_AP_PG + "\n")
+        self.stopped(["install"], "tool_differs", AP_MOVE_TOOL=str(self.bed / "other-ap-pg"))
+        self.assertEqual((self.bed / "installed" / "backup-store.sh").read_bytes(), self.older)
+
+    def test_a_marker_or_a_freeze_of_somebody_else_is_left_as_it_is(self):
+        for name, text, error in (("backend.json", '{"backend":"sqlite"}', "marker_foreign"),
+                                  ("freeze.json", '{"reason":"cutover"}', "freeze_foreign"), ("freeze.json", "{}", "freeze_foreign")):
+            (self.store / name).write_text(text)
+            for args in (["install"], ["back"], ["back", "--everything"]):
+                code, last, steps = self.move(*args)
+                self.assertEqual((code, last["error"]["code"], list(steps)), (1, error, ["preflight"]))
+            self.assertEqual((self.store / name).read_text(), text)
+            (self.store / name).unlink()
+
+    def test_two_at_once_are_refused(self):
+        held = subprocess.Popen(["flock", str(self.bed / "keep" / "lock"), "sleep", "30"])
+        self.addCleanup(held.wait)
+        self.addCleanup(held.kill)
+        while subprocess.run(["flock", "-n", str(self.bed / "keep" / "lock"), "true"]).returncode == 0:
+            time.sleep(0.02)
+        self.stopped(["install"], "already_running")
+
+    # Again after a stop.
+    def test_a_kill_while_frozen_is_mended_by_the_next_run_before_and_after_the_marker(self):
+        (self.store / "freeze.json").write_text('{"reason":"ap-academy-move","for":"install"}')
+        (self.bed / "timer").unlink()
+        self.moved()
+        self.act("on-postgresql")
+        self.assertEqual(self.held(), ["before", "on-postgresql"])
+
+        self.setUp()
+        self.flag("kill-at-read", "1")
+        code, last, steps = self.move("install")
+        self.assertEqual((code, self.marked(), (self.store / "freeze.json").exists()), (-signal.SIGKILL, True, True), steps)
+        self.assertFalse(self.act("while-frozen"))
+        self.assertFalse((self.bed / "timer").exists())
+        steps = self.moved()
+        self.assertNotIn("copy", steps, "the marker stands: the copy is not made a second time")
+        self.assertTrue((self.bed / "timer").exists())
+
+    def test_a_dump_that_fails_after_the_lift_leaves_postgresql_and_the_next_run_ends_it(self):
+        self.flag("dump-fails")
+        self.stopped(["install"], "backup_failed", store="postgresql")
+        (self.bed / "dump-fails").unlink()
+        steps = self.moved()
+        self.assertEqual(list(steps), ["preflight", "indexes", "dump", "timer"])
+        self.assertEqual(self.held(), ["before", "after-the-stop"], "an install on PostgreSQL never copies again")
+
+    def test_a_signal_while_frozen_puts_the_store_back(self):
+        self.flag("service-runs", "")
+        proc = subprocess.Popen([sys.executable, "-I", "-B", str(self.bed / "clone" / "scripts" / "ap-academy-move"), "install"],
+                                stdout=subprocess.PIPE, text=True, env=self.env)
+        deadline = time.monotonic() + 60
+        while "systemctl stop ont-backup-academy.timer" not in "\n".join(self.log()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        (self.bed / "service-runs").unlink()
+        self.flag("service-runs", "1")
+        while not (self.store / "freeze.json").exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        proc.terminate()
+        out = [json.loads(l) for l in proc.communicate(timeout=60)[0].splitlines()]
+        self.assertEqual((proc.returncode, out[-1]["error"]["code"], out[-1]["store"], out[-1]["frozen"]),
+                         (1, "signal", "sqlite", False), out)
+        self.assertTrue((self.bed / "timer").exists())
+
+    def test_a_failure_after_the_freeze_is_gone_never_moves_the_store_again(self):
+        """The freeze is lifted, somebody writes, and only then the step fails (its line cannot be printed): the action
+        lies where the marker points, so the marker stays, there and on the way back."""
+        name = str(self.bed / "clone" / "scripts" / "ap-academy-move")
+        loader = importlib.machinery.SourceFileLoader("ap_academy_move", name)
+        script = importlib.util.module_from_spec(importlib.util.spec_from_loader("ap_academy_move", loader))
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+
+        def cut(obj):
+            if obj.get("step") == "lift":
+                self.assertTrue(self.act(f"just-after-the-lift-{self.marked()}"))
+                raise BrokenPipeError
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            loader.exec_module(script)
+            with mock.patch.object(script, "emit", cut):
+                for verb, on_postgresql in ((lambda m: m.install(False), True), (lambda m: m.back(False), False)):
+                    with self.assertRaises(BrokenPipeError):
+                        verb(script.Move())
+                    self.assertEqual((self.marked(), (self.store / "freeze.json").exists()), (on_postgresql, False))
+                    self.assertIn(f"just-after-the-lift-{on_postgresql}", self.held())
+                    self.assertTrue((self.bed / "timer").exists())
+        self.assertIn("just-after-the-lift-True", self.held(), "what PostgreSQL took came back")
+
+    def test_a_timer_that_does_not_start_is_a_failure_and_does_not_hide_the_first_one(self):
+        self.flag("timer-broken")
+        self.flag("copy-differs", "1")
+        code, last, _ = self.move("install")
+        self.assertEqual((code, last["error"]["code"], last["error"]["after"]), (1, "timer_stopped", "sync_failed"))
+
+
+class Back(Bed):
+    def test_the_way_back_brings_every_action_since_the_move_and_keeps_the_older_file(self):
+        self.moved()
+        self.act("on-postgresql")
+        code, last, steps = self.move("back")
+        self.assertEqual((code, last), (0, {"ok": True, "verb": "back", "store": "sqlite", "frozen": False}), steps)
+        self.assertEqual(list(steps), ["preflight", "quiet", "freeze", "export", "swap", "marker", "lift", "backup", "timer"])
+        self.assertEqual(self.held(), ["before", "on-postgresql"])
+        self.assertEqual(self.held(steps["swap"]["kept"]), ["before"])
+        self.assertGreater(steps["backup"]["at"], steps["freeze"]["at"])
+        self.assertTrue(self.act("home"))
+        # And there again: the copy of the first move is an earlier state of this store, and is replaced.
+        self.assertTrue(self.moved()["copy"]["earlier_copy_removed"])
+        self.assertEqual(self.held(), ["before", "on-postgresql", "home"])
+
+    def test_a_stop_on_the_way_back_leaves_postgresql_with_every_action(self):
+        self.moved()
+        self.act("on-postgresql")
+        self.flag("export-differs", "1")
+        self.stopped(["back"], "export_failed", store="postgresql")
+        (self.bed / "transactions").write_text("1\n")
+        self.stopped(["back"], "transaction_open", store="postgresql", AP_MOVE_WAIT="1")
+        (self.bed / "transactions").unlink()
+        self.assertEqual(self.held(), ["before", "on-postgresql", "after-the-stop", "after-the-stop"])
+
+    def test_a_kill_on_the_way_back_is_ended_by_back_and_not_by_install(self):
+        self.moved()
+        self.act("on-postgresql")
+        (self.store / "freeze.json").write_text('{"reason":"ap-academy-move","for":"back"}')
+        code, last, _ = self.move("install")
+        self.assertEqual((code, last["error"]["code"], last["frozen"]), (1, "way_back_begun", True))
+        self.assertEqual(self.move("back")[0], 0)
+        self.assertEqual(self.held(), ["before", "on-postgresql"])
+
+    def test_the_way_back_works_when_the_old_file_is_gone(self):
+        self.moved()
+        self.live.unlink()
+        self.assertEqual(self.move("back")[0], 0)
+        self.assertEqual(self.held(), ["before"])
+
+    def test_an_action_that_only_the_database_holds_is_never_dropped(self):
+        self.moved()
+        self.act("only-there")
+        (self.store / "backend.json").unlink()  # by hand, without the way back
+        self.stopped(["install"], "database_is_newer")
+        self.stopped(["back", "--everything"], "database_is_newer")
+        self.assertIn("only-there", self.held(self.bed / "database.sqlite"))
+
+    def test_everything_drops_the_database_after_a_proven_backup_and_puts_the_script_back(self):
+        self.moved()
+        self.act("on-postgresql")
+        (self.bed / "sessions").write_text("")
+        self.stopped(["back", "--everything"], "psql_failed")
+        self.assertTrue((self.bed / "database-made").exists())
+        (self.bed / "sessions").unlink()
+        for again in (False, True):
+            code, last, steps = self.move("back", "--everything")
+            self.assertEqual((code, last["store"], steps["drop"]["database"]), (0, "sqlite", not again), steps)
+        self.assertLess(list(steps).index("backup"), list(steps).index("drop"))
+        self.assertFalse((self.bed / "database-made").exists())
+        self.assertEqual((self.bed / "installed" / "backup-store.sh").read_bytes(), self.older)
+        self.assertEqual(self.held(), ["before", "on-postgresql", "after-the-stop"])
+
+
+class Answers(Bed):
+    def test_status_changes_nothing_and_usage_exits_2(self):
+        before = sorted(p.relative_to(self.bed) for p in self.bed.rglob("*") if p.name != "log")
+        code, last, steps = self.move("status")
+        self.assertEqual((code, last["store"], steps["status"]["timer"], steps["status"]["script_current"]),
+                         (0, "sqlite", "active", False))
+        self.assertEqual(sorted(p.relative_to(self.bed) for p in self.bed.rglob("*") if p.name != "log"), before)
+        for args in ([], ["install", "--until"], ["install", "now"], ["back", "--all"], ["status", "x"]):
+            cp = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts" / "ap-academy-move"), *args],
+                                capture_output=True, text=True, timeout=30, env=self.env)
+            self.assertEqual((cp.returncode, json.loads(cp.stdout)["error"]), (2, "usage"), args)
+
+
+if __name__ == "__main__":
+    unittest.main()

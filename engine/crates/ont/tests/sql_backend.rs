@@ -714,21 +714,30 @@ fn a_breaking_install_over_heads_names_the_pointers_and_counts_on_pg() {
 
 // spec: specs/ont/store-pg.md#R37
 // spec: specs/ont/store-pg.md#R48
+// spec: specs/ont/store-pg.md#R49
 #[test]
-fn marker_refuses_academy_domain_or_schema_on_corpus_before_connecting() {
+fn marker_refuses_academy_outside_its_database_and_others_inside_it_before_connecting() {
     let t = T::new();
     let mock = Mock::new(&t, true);
-    for domains in [
+    let academy = [
         json!([{"name":"academy","pg_schema":"academy"}]),
         json!([{"name":"academy_memory","pg_schema":"academy_memory"}]),
         json!([{"name":"work","pg_schema":"academy_pg"}]),
         json!([{"name":"academy_work","pg_schema":"work"}]),
-    ] {
+    ];
+    let elsewhere = ["corpus", "rehearse_copy"]
+        .into_iter()
+        .flat_map(|db| academy.iter().map(move |d| (db, d.clone())));
+    let inside = [
+        ("academy", json!([{"name":"work","pg_schema":"work"}])),
+        ("academy", json!([{"name":"work","pg_schema":"academy_pg"}])),
+    ];
+    for (database, domains) in elsewhere.chain(inside) {
         let marker = json!({
             "backend": "postgresql",
             "socket_dir": t.socket_dir(),
             "port": PORT,
-            "database": "corpus",
+            "database": database,
             "user": "ont_engine",
             "domains": domains,
         });

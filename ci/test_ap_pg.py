@@ -5,6 +5,7 @@ runs as a subprocess against a fake `docker` and a fake `systemctl` on PATH that
 AP_PG_DIR and RUNTIME_DIRECTORY in temporary directories; probe's socket answers from a mock server on a Unix socket in
 RUNTIME_DIRECTORY."""
 import base64
+import contextlib
 import hashlib
 import hmac
 import importlib.machinery
@@ -12,6 +13,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import struct
@@ -22,6 +24,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "ap-pg"
@@ -61,6 +64,16 @@ def rules(name):
     with open(path) as fh:
         return [l.split() for l in fh if l.strip() and not l.lstrip().startswith("#")]
 
+def private(**change):
+    """What private-create made so far: the catalog of the fake server, one file beside the log."""
+    path = os.environ["FAKE_LOG"] + ".private"
+    held = json.load(open(path)) if os.path.exists(path) else {}
+    if change:
+        held.update(change)
+        with open(path, "w") as fh:
+            json.dump(held, fh)
+    return held
+
 if argv[:1] == ["exec"]:
     name, cmd = rest[0], rest[1:]
     if name != env("FAKE_NAME", "ap-pg"):
@@ -77,6 +90,8 @@ if argv[:1] == ["exec"]:
         db = cmd[cmd.index("-d") + 1]
         sys.stdout.buffer.write(b"PGDMP fake archive of " + db.encode())
         sys.exit(int(env("FAKE_DUMP_RC", "0")))
+    if cmd[0] == "pg_restore":
+        sys.exit(int(env("FAKE_RESTORE_RC", "0")))
     if cmd[0] == "psql":
         rc = int(env("FAKE_PSQL_RC", "0"))
         if rc:
@@ -85,16 +100,40 @@ if argv[:1] == ["exec"]:
         if "pg_available_extensions" in stdin:
             print("1\t17.12 (Debian 17.12-1.pgdg120+1)\t%s" % env("FAKE_VECTOR", "1.0.0"))
         elif "FROM pg_database WHERE datallowconn" in stdin:
-            print("corpus\npostgres")
+            names = env("FAKE_DATABASES", "corpus\npostgres").split("\n")
+            print("\n".join(sorted(names + (["academy"] if private().get("database") else []))))
+        elif "FROM pg_authid" in stdin:
+            p = private()
+            print("%s\t0\t%d\t%s\t%s" % ("ok" if p.get("role") else "absent", 1 if p.get("database") else 0,
+                                          "PUBLIC" if p.get("public") else "", p.get("grant", "")))
+        elif stdin.startswith("CREATE ROLE academy_engine "):
+            private(role=True)
+        elif stdin == "CREATE DATABASE academy;\n":
+            private(database=True, public=True)
+        elif stdin.startswith("REVOKE ALL ON DATABASE academy FROM PUBLIC"):
+            private(public=False)
+        elif "GRANT CONNECT, CREATE ON DATABASE academy TO academy_engine" in stdin:
+            private(grant="CONNECT,CREATE")
+        elif "relkind IN" in stdin:
+            print(env("FAKE_OWN", "0\t0"))
         elif "pg_hba_file_rules" in stdin:
             hba, ident = rules("pg_hba.conf"), rules("pg_ident.conf")
             errors, trust = int(env("FAKE_HBA_ERRORS", "0")), int(env("FAKE_HBA_TRUST", "0"))
             trust += sum(1 for r in hba if "trust" in r)
             ont_maps = sum(1 for r in ident if len(r) == 3 and r[0] == "ont" and r[2] == "ont_engine")
             feed_maps = sum(1 for r in ident if len(r) == 3 and r[0] == "kcpalantir" and r[2] == "kcpalantir_ro")
-            print("%d\t%d\t%d\t0\t%d\t%d" % (errors, trust, len(hba) + errors + int(env("FAKE_HBA_TRUST", "0")), ont_maps, feed_maps))
+            own_maps = sum(1 for r in ident if r == ["academy", "root", "academy_engine"])
+            print("%d\t%d\t%d\t0\t%d\t%d\t%d" % (errors, trust, len(hba) + errors + int(env("FAKE_HBA_TRUST", "0")), ont_maps, feed_maps, own_maps))
         elif "pg_reload_conf" in stdin:
+            # The postmaster reads the files FAKE_RELOAD_LAG new connections later.
+            private(loaded=private().get("loaded", 0) + 1, lag=int(env("FAKE_RELOAD_LAG", "0")))
             print("t")
+        elif "pg_conf_load_time" in stdin:
+            p = private()
+            late = p.get("lag", 0) > 0
+            if late:
+                private(lag=p["lag"] - 1)
+            print(p.get("loaded", 0) - late)
         elif "FROM pg_extension" in stdin:
             if env("FAKE_VECTOR", "1.0.0"):
                 print(env("FAKE_VECTOR", "1.0.0"))
@@ -178,7 +217,14 @@ class Bed(unittest.TestCase):
         return json.loads((self.pg / "secrets.json").read_text())
 
 
-HBA = "local all postgres peer\nlocal all ont_engine peer map=ont\nlocal corpus kcpalantir_ro peer map=kcpalantir\nhost all all all scram-sha-256\n"
+HBA = ("local all postgres peer\n"
+       "local academy academy_engine peer map=academy\n"
+       "local academy all reject\n"
+       "local all ont_engine peer map=ont\n"
+       "local corpus kcpalantir_ro peer map=kcpalantir\n"
+       "host academy all all reject\n"
+       "host all all all scram-sha-256\n")
+IDENT = "ont root ont_engine\nkcpalantir kcpalantir-feed kcpalantir_ro\nacademy root academy_engine\n"
 # What the image's initdb leaves: synthetic, with the trust lines roles replaces.
 INITDB_HBA = "# synthetic\nlocal all all trust\nhost all all 127.0.0.1/32 trust\nhost all all all scram-sha-256\n"
 
@@ -241,6 +287,53 @@ class PgSocket:
                 pass
 
     def close(self):
+        self.sock.close()
+        self.thread.join(30)
+
+
+class DoorServer:
+    """A mock server on a Unix socket that admits the (role, database) pairs of `doors` as peer does and refuses the
+    others with an error, for as many connections as come."""
+
+    def __init__(self, path, doors):
+        self.doors = set(doors)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(path))
+        self.sock.listen(16)
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        read, send = PgSocket.read, PgSocket.send
+        while True:
+            try:
+                conn = self.sock.accept()[0]
+            except OSError:
+                return
+            with conn:
+                try:
+                    (length,) = struct.unpack("!i", read(conn, 4))
+                    words = [w.decode() for w in read(conn, length - 4)[4:].split(b"\0")]
+                    asked = dict(zip(words[0::2], words[1::2]))
+                    if (asked["user"], asked["database"]) not in self.doors:
+                        send(conn, b"E", b"SFATAL\0C28000\0Mno entry\0\0")
+                        continue
+                    send(conn, b"R", struct.pack("!i", 0))
+                    send(conn, b"Z", b"I")
+                    head = read(conn, 5)
+                    read(conn, struct.unpack("!i", head[1:])[0] - 4)
+                    send(conn, b"T", b"\x00\x01?column?\x00" + bytes(6) + struct.pack("!ihih", 23, 4, -1, 0))
+                    send(conn, b"D", struct.pack("!hi", 1, 1) + b"1")
+                    send(conn, b"C", b"SELECT 1\0")
+                    send(conn, b"Z", b"I")
+                    read(conn, 5)
+                except OSError:
+                    pass
+
+    def close(self):
+        with contextlib.suppress(OSError):
+            self.sock.shutdown(socket.SHUT_RDWR)
         self.sock.close()
         self.thread.join(30)
 
@@ -328,7 +421,7 @@ class Roles(Bed):
         hba = (data / "pg_hba.conf").read_text()
         self.assertEqual(hba, HBA)
         self.assertNotIn("trust", hba)
-        self.assertEqual((data / "pg_ident.conf").read_text(), "ont root ont_engine\nkcpalantir kcpalantir-feed kcpalantir_ro\n")
+        self.assertEqual((data / "pg_ident.conf").read_text(), IDENT)
         for name in ("pg_hba.conf", "pg_ident.conf"):
             self.assertEqual(stat.S_IMODE((data / name).stat().st_mode), 0o600, name)
         # The replaced file is kept once, with its stamp; no new file is left behind.
@@ -338,7 +431,7 @@ class Roles(Bed):
         self.assertEqual((data / before[0]).read_text(), INITDB_HBA)
         self.assertEqual(stat.S_IMODE((data / before[0]).stat().st_mode), 0o600)
         self.assertEqual(sorted(os.listdir(data)), sorted(["pg_hba.conf", "pg_ident.conf", before[0]]))
-        self.assertEqual(out["hba"], {"rules": 4, "before": before[0]})
+        self.assertEqual(out["hba"], {"rules": 7, "before": before[0]})
         # The role, then the reload, then the readback.
         psql = [c["stdin"] for c in self.calls("docker") if "psql" in c["argv"]]
         cluster, database = psql[0], psql[1]
@@ -364,12 +457,12 @@ class Roles(Bed):
             self.assertEqual((code, bad["ok"], bad["error"]), (1, False, "hba_unreadable"), env)
         # The script writes exactly these texts.
         self.assertEqual(appg.HBA, HBA)
-        self.assertEqual(appg.IDENT, "ont root ont_engine\nkcpalantir kcpalantir-feed kcpalantir_ro\n")
+        self.assertEqual(appg.IDENT, IDENT)
 
     def test_roles_write_no_backup_when_there_was_no_file(self):
         self.ap_pg("prepare")
         code, out, _ = self.ap_pg("roles")
-        self.assertEqual((code, out["hba"]), (0, {"rules": 4, "before": None}))
+        self.assertEqual((code, out["hba"]), (0, {"rules": 7, "before": None}))
         self.assertEqual((self.pg / "data" / "pg_hba.conf").read_text(), HBA)
 
     def test_roles_wait_for_the_server_and_fail_when_it_never_answers(self):
@@ -828,6 +921,182 @@ class Dump(Bed):
         self.assertNotEqual(cp.returncode, 0)
 
 
+class PrivateDatabase(Bed):
+    """The database of personal data (engine/specs/ont/store-pg.md R49): its doors, its dump and its restore."""
+    DOORS = [("academy_engine", "academy"), ("ont_engine", "corpus"), ("ont_engine", "postgres")]
+
+    def server(self, doors=None):
+        server = DoorServer(self.run_dir / "socket" / ".s.PGSQL.5432", self.DOORS if doors is None else doors)
+        self.addCleanup(server.close)
+
+    def created(self):
+        self.ap_pg("prepare")
+        self.server()
+        code, out, _ = self.ap_pg("private-create")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        return out
+
+    def statements(self):
+        return [c["stdin"] for c in self.calls("docker") if "psql" in c["argv"] and not c["stdin"].startswith("SELECT")]
+
+    def test_private_create_makes_role_doors_database_and_grants_and_a_second_run_changes_nothing(self):
+        out = self.created()
+        self.assertEqual(out["changed"], ["role", "pg_hba.conf", "database", "revoke", "grant"])
+        self.assertEqual((out["role_enters"], out["engine_enters"], out["wrong"]),
+                         (["academy"], ["corpus", "postgres"], []))
+        first = self.statements()
+        self.assertIn("NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS", first[0])
+        files = {n: (self.pg / "data" / n).stat().st_mtime_ns for n in ("pg_hba.conf", "pg_ident.conf")}
+        code, again, _ = self.ap_pg("private-create")
+        self.assertEqual((code, again["changed"]), (0, []))
+        self.assertEqual(self.statements(), first)
+        self.assertEqual({n: (self.pg / "data" / n).stat().st_mtime_ns for n in files}, files)
+
+    def test_the_doors_stand_before_the_database_exists(self):
+        self.created()
+        stdins = [c["stdin"] for c in self.calls("docker")]
+        self.assertLess(stdins.index("SELECT pg_reload_conf();\n"), stdins.index("CREATE DATABASE academy;\n"))
+
+    def test_the_database_waits_until_a_new_connection_meets_the_new_rules(self):
+        self.ap_pg("prepare")
+        self.server()
+        code, out, _ = self.ap_pg("private-create", FAKE_RELOAD_LAG="3")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        stdins = [c["stdin"] for c in self.calls("docker")]
+        between = stdins[stdins.index("SELECT pg_reload_conf();\n") + 1:stdins.index("CREATE DATABASE academy;\n")]
+        self.assertEqual([s for s in between if "pg_conf_load_time" in s], between)
+        self.assertEqual(len(between), 4, "three old answers and the first new one")
+
+    def test_a_server_that_never_reads_the_new_rules_gets_no_private_database(self):
+        self.ap_pg("prepare")
+        with mock.patch.dict(os.environ, {**self.env, "FAKE_RELOAD_LAG": "1000"}), \
+                mock.patch.object(appg, "RELOAD_WAIT", 0), self.assertRaises(appg.Fail) as ctx:
+            appg.private_create([])
+        self.assertEqual(ctx.exception.code, "reload_timeout")
+        self.assertNotIn("CREATE DATABASE academy;\n", [c["stdin"] for c in self.calls("docker")])
+
+    def test_private_check_fails_when_a_role_passes_a_door_of_the_other(self):
+        for extra, finding in ((("ont_engine", "academy"), "engine_enters"), (("academy_engine", "corpus"), "role_enters")):
+            with self.subTest(finding):
+                self.tearDown()
+                self.setUp()
+                self.ap_pg("prepare")
+                self.server([*self.DOORS, extra])
+                code, out, _ = self.ap_pg("private-create")
+                self.assertEqual((code, out["error"], out["detail"]), (1, "private_check", finding))
+                code, out, _ = self.ap_pg("private-check")
+                self.assertEqual((code, out["ok"], out["wrong"]), (1, False, [finding]))
+
+    def test_the_shared_dumps_hold_neither_the_private_database_nor_a_scratch_copy(self):
+        self.created()
+        for verb in ("dump", "dump-hot"):
+            code, out, _ = self.ap_pg(verb, FAKE_DATABASES="corpus\npostgres\nrehearse_copy")
+            self.assertEqual((code, out["databases"]), (0, ["corpus", "postgres"]), verb)
+            with tarfile.open(out["file"]) as tar:
+                self.assertEqual(tar.getnames(), ["corpus.dump", "postgres.dump"])
+
+    def test_the_private_dump_holds_that_database_alone_in_a_directory_of_its_own(self):
+        self.created()
+        code, out, _ = self.ap_pg("dump-private")
+        self.assertEqual((code, out["ok"], out["databases"]), (0, True, ["academy"]), out)
+        path = Path(out["file"])
+        self.assertEqual(path.parent, self.pg / "dumps-academy")
+        self.assertRegex(path.name, r"^ap-pg-academy-\d{8}T\d{6}Z\.dump$")
+        self.assertEqual((stat.S_IMODE(path.stat().st_mode), stat.S_IMODE(path.parent.stat().st_mode)), (0o600, 0o700))
+        with tarfile.open(path) as tar:
+            self.assertEqual(tar.getnames(), ["academy.dump"])
+        self.assertEqual([n for n in os.listdir(self.pg / "dumps") if n.endswith(".dump")], [])
+
+    def test_a_private_dump_that_cannot_be_read_back_leaves_no_file(self):
+        self.created()
+        code, out, _ = self.ap_pg("dump-private", FAKE_RESTORE_RC="1")
+        self.assertEqual((code, out["error"]), (1, "dump_unreadable"))
+        self.assertEqual([n for n in os.listdir(self.pg / "dumps-academy") if not n.endswith(".lock")], [])
+
+    def test_the_private_dump_without_the_database_is_refused(self):
+        self.ap_pg("prepare")
+        code, out, _ = self.ap_pg("dump-private")
+        self.assertEqual((code, out["error"]), (1, "database_missing"))
+
+    def test_every_dump_is_refused_below_the_free_disk_limit(self):
+        self.created()
+        low = type("Usage", (), {"free": appg.MIN_FREE_BYTES - 1})()
+        self.assertEqual(appg.MIN_FREE_BYTES, 10 * 1024**3)
+        for verb in (appg.dump, appg.dump_hot, appg.dump_private):
+            with mock.patch.dict(os.environ, self.env), mock.patch.object(appg.shutil, "disk_usage", return_value=low):
+                with self.assertRaises(appg.Fail) as ctx:
+                    verb([])
+            self.assertEqual(ctx.exception.code, "low_disk")
+        self.assertFalse(any("pg_dump" in c["argv"] for c in self.calls("docker")))
+
+    def test_restore_refuses_the_other_database_a_full_target_and_an_archive_it_does_not_hold(self):
+        self.created()
+        _, own, _ = self.ap_pg("dump-private")
+        _, shared, _ = self.ap_pg("dump")
+        before = len(self.calls("docker"))
+        for path, source, into, error in (
+                (own["file"], "academy", "corpus", "target_refused"),
+                (shared["file"], "corpus", "academy", "target_refused"),
+                (own["file"], "academy", "elsewhere", "target_refused"),
+                (own["file"], "corpus", "rehearse_a", "member_missing"),
+                (shared["file"], "academy", "rehearse_a", "member_missing")):
+            code, out, _ = self.ap_pg("restore", "--file", path, "--database", source, "--into", into)
+            self.assertEqual((code, out["error"]), (1, error), (source, into))
+        self.assertEqual(len(self.calls("docker")), before, "refused before any statement")
+        code, out, _ = self.ap_pg("restore", "--file", own["file"], "--database", "academy", "--into", "academy",
+                                  FAKE_OWN="1\t1")
+        self.assertEqual((code, out["error"]), (1, "target_not_empty"))
+        self.assertFalse(any("--single-transaction" in c["argv"] for c in self.calls("docker")))
+
+    def test_a_scratch_copy_of_the_private_database_is_closed_to_the_role_of_the_work(self):
+        self.created()
+        _, own, _ = self.ap_pg("dump-private")
+        _, shared, _ = self.ap_pg("dump")
+        code, out, _ = self.ap_pg("restore", "--file", own["file"], "--database", "academy", "--into", "rehearse_a")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertIn('CREATE DATABASE "rehearse_a" ALLOW_CONNECTIONS false;\n', self.statements())
+        self.assertIn('REVOKE ALL ON DATABASE "rehearse_a" FROM PUBLIC;\nALTER DATABASE "rehearse_a" ALLOW_CONNECTIONS '
+                      'true;\n', self.statements())
+        self.ap_pg("restore", "--file", shared["file"], "--database", "corpus", "--into", "rehearse_b")
+        self.assertIn('CREATE DATABASE "rehearse_b" OWNER ont_engine;\n', self.statements())
+
+    def test_a_failed_restore_drops_the_scratch_copy_it_made(self):
+        self.created()
+        _, own, _ = self.ap_pg("dump-private")
+        code, out, _ = self.ap_pg("restore", "--file", own["file"], "--database", "academy", "--into", "rehearse_a",
+                                  FAKE_RESTORE_RC="1")
+        self.assertEqual((code, out["error"]), (1, "pg_restore_failed"))
+        self.assertEqual(self.statements()[-1], 'DROP DATABASE IF EXISTS "rehearse_a" WITH (FORCE);\n')
+
+    def test_the_name_comes_from_the_file_the_engine_compiles_in(self):
+        """A copy of the script beside a changed file follows it; without a valid file no verb runs, for a dump that
+        does not know which database is private would write it into the dump of the others."""
+        root = Path(self.tmp.name) / "copy"
+        (root / "scripts").mkdir(parents=True)
+        shutil.copy(SCRIPT, root / "scripts" / "ap-pg")
+        named = root / "engine" / "crates" / "ont-pg" / "private-database.json"
+        named.parent.mkdir(parents=True)
+
+        def run(*args):
+            cp = subprocess.run([sys.executable, "-I", "-B", str(root / "scripts" / "ap-pg"), *args], timeout=60,
+                                capture_output=True, text=True, env=self.env)
+            return cp.returncode, json.loads(cp.stdout)
+
+        named.write_text('{"database": "vault", "role": "vault_engine", "domain_prefix": "vault"}')
+        run("prepare")
+        self.assertEqual(run("dump-private")[1]["detail"], "vault is absent: run private-create")
+        for bad in (None, "{}", '{"database": "corpus", "role": "x", "domain_prefix": "x"}',
+                    '{"database": "vault", "role": "ont_engine", "domain_prefix": "x"}'):
+            named.unlink() if bad is None else named.write_text(bad)
+            self.assertEqual(run("dump-hot"), (1, {"ok": False, "error": "private_database_invalid"}), bad)
+
+    def test_the_file_of_the_name_is_the_one_the_engine_reads(self):
+        wire = (REPO_ROOT / "engine" / "crates" / "ont-pg" / "src" / "wire.rs").read_text()
+        self.assertIn('include_str!("../private-database.json")', wire)
+        self.assertEqual(Path(appg.PRIVATE_FILE).resolve(),
+                         REPO_ROOT / "engine" / "crates" / "ont-pg" / "private-database.json")
+
+
 class Undo(Bed):
     def test_undo_keeps_the_data_directory(self):
         self.ap_pg("prepare")
@@ -899,7 +1168,8 @@ class Scratch(Bed):
 
 class Usage(Bed):
     def test_usage_exits_2(self):
-        for args in ((), ("start",), ("probe", "--x"), ("undo", "--confirm")):
+        for args in ((), ("start",), ("probe", "--x"), ("undo", "--confirm"), ("restore",), ("restore", "--keep"),
+                     ("dump-domain",), ("verify-dump", "--database", "corpus")):
             code, out, _ = self.ap_pg(*args)
             self.assertEqual((code, out["ok"], out["error"]), (2, False, "usage"), args)
 
