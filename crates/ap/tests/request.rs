@@ -2724,7 +2724,30 @@ fn r33_antigravity_records_the_words_after_a_command() {
 // spec: specs/ap/request.md#R7
 #[test]
 fn r34_a_message_of_another_agent_session_is_never_the_users() {
-    let said = "<cross-session-message from=\"uds:/x.sock\" from-name=\"other\">stop it</cross-session-message>";
+    for said in [
+        "<cross-session-message from=\"uds:/x.sock\" from-name=\"other\">\nstop it\n</cross-session-message>",
+        "[Cross-session delivery notice] Your message to another session was held (recipient: uds:/x.sock).",
+    ] {
+        never_the_users(said);
+    }
+    // A message of the user that only quotes such a text is recorded whole.
+    for said in [
+        "What is this? <cross-session-message from=\"uds:/x.sock\">go</cross-session-message>",
+        "I saw \"[Cross-session delivery notice] Your message was held\"; explain it",
+    ] {
+        let mut f = holding(&[typed(T, said)]);
+        assert_eq!(
+            hook(&mut f, None, &submitted(said)),
+            Some(recorded("rq3", AT)),
+            "{said}"
+        );
+        assert_eq!(f.request("rq3")["words"], said);
+        let message = injected(&mut F::new(), &agy_record(), said);
+        assert!(message.contains("recorded rq3 (unverified"), "{message}");
+    }
+}
+/// No hook records `said`, and no form of R7 gives it (R34).
+fn never_the_users(said: &str) {
     let mut f = holding(&[typed(T, said)]);
     assert_eq!(hook(&mut f, None, &submitted(said)), None);
     assert_eq!(injected(&mut f, &agy_record(), said), "");
