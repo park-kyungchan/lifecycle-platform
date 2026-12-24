@@ -69,6 +69,7 @@ struct F {
     head_seq: Option<u64>,
     /// The working directory of the process; none cannot be read.
     cwd: Option<String>,
+    work: Option<std::path::PathBuf>,
     /// Pre-canned `ont fn <name>` answers keyed by function name.
     fns: BTreeMap<String, Value>,
     /// Pre-canned `ont fn <name>` refusals keyed by function name, before `fns`.
@@ -104,6 +105,7 @@ impl F {
             log_loops: false,
             head_seq: None,
             cwd: None,
+            work: None,
             fns: BTreeMap::new(),
             fn_refusals: BTreeMap::new(),
             policy: None,
@@ -388,6 +390,9 @@ impl System for F {
     }
     fn wall(&self) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW)
+    }
+    fn work_root(&self) -> std::path::PathBuf {
+        (self.work.clone()).unwrap_or_else(|| self.workspace_root().join("work"))
     }
     fn cwd(&self) -> std::io::Result<std::path::PathBuf> {
         match &self.cwd {
@@ -6637,6 +6642,32 @@ fn r4_r17_parked_findings_lists_non_private_and_counts_private_apart() {
 
 // spec: specs/ap/status.md#R67
 // spec: specs/ap/status.md#R64
+#[test]
+fn r68_brief_names_what_left_the_form_of_the_task_directory() {
+    let mut f = fixture();
+    let work = std::env::temp_dir().join(format!("ap-brief-form-{}", std::process::id()));
+    let one = work.join("one");
+    std::fs::create_dir_all(one.join("words")).unwrap();
+    std::fs::write(one.join("START.md"), "purpose\n").unwrap();
+    f.fns.insert("sql_front_door".into(), json!([]));
+    f.cwd = Some(one.join("wt/x").to_str().unwrap().into());
+    f.work = Some(work.clone());
+    let lines = brief_of(&mut f, &Call::Open(None));
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("form of this directory: outside it words; "))
+        .unwrap_or_else(|| panic!("{lines:#?}"));
+    let installed = lines.iter().position(|l| l.starts_with("installed: "));
+    assert!(installed.is_some_and(|i| i > at), "{lines:#?}");
+    assert!(bytes_of(&lines) <= 2048, "{}", bytes_of(&lines));
+    std::fs::remove_dir(one.join("words")).unwrap();
+    let lines = brief_of(&mut f, &Call::Open(None));
+    assert!(
+        !lines.iter().any(|l| l.starts_with("form of")),
+        "{lines:#?}"
+    );
+    std::fs::remove_dir_all(&work).unwrap();
+}
 #[test]
 fn r67_brief_names_parked_findings_and_stays_under_two_kilobytes() {
     let mut f = fixture();
