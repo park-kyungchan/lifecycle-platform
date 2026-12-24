@@ -181,6 +181,10 @@ struct Fake {
     /// The wall clock the fake answers before its shift (None: the real one); a test that compares
     /// a time the tool stamps holds it fixed, so that a step of the host's clock cannot move it.
     pinned_wall: Option<std::time::SystemTime>,
+    /// Another process at work between the screen of an author's patch and its apply: before `git
+    /// apply --check` runs, this text is written over the file it is given. Whether that was so.
+    swap: Option<String>,
+    swapped: Option<bool>,
 }
 /// The renewal home of an `agy` launch as the call `agy --print /usage` finds it
 /// (`specs/ap/run-limits.md` R21): the modes of the copy, of its directory and of the home, the
@@ -484,6 +488,8 @@ impl Fake {
             silent: false,
             stop_delay: std::time::Duration::ZERO,
             rev_parse: None,
+            swap: None,
+            swapped: None,
             git_calls: vec![],
             launches: vec![],
             dirs: BTreeMap::new(),
@@ -692,6 +698,11 @@ impl System for Fake {
         }
         if program == "env" {
             self.git_calls.push(args.to_vec());
+            if let Some(text) = &self.swap
+                && args.iter().any(|a| a == "--check")
+            {
+                self.swapped = Some(std::fs::write(args.last().unwrap(), text).is_ok());
+            }
             if args.iter().any(|a| a == "rev-parse")
                 && let Some((success, bytes)) = self.rev_parse.clone()
             {
@@ -10498,6 +10509,11 @@ case $1 in
       *)
         [ ! -e "$st/launch-fail" ] || exit 255
         if [ -e "$st/launch-lost" ]; then echo '{"type":"system","subtype":"init"}'; echo 'connection to pc-1 lost' >&2; exit 255; fi
+        # With `silent-cut` the PC's side is out of reach of a stop here, as measured on the PC: the
+        # link ends, no signal comes, and the side runs on.
+        if [ -e "$st/silent-cut" ]; then
+          tee "$st/stdin.$n" | setsid env -i HOME=@T@/pchome PATH=@T@/pcsys sh -c "$text" 2>> "$st/stderr.$n"; exit
+        fi
         tee "$st/stdin.$n" | run 2> >(tee "$st/stderr.$n" >&2) ;;
     esac ;;
 esac
@@ -10623,8 +10639,10 @@ case $(cat "$here/mode" 2>/dev/null) in
     result 'Verdict: accept\nhead' ;;
   # An author (R84): it changes a file, removes one and makes a binary one in the tree the view binds
   # at its cwd; `author-big` also makes a file over the patch's bound, `author-moved` also writes an
-  # untracked file into this host's cwd, as if the worktree moved during the launch.
-  author | author-big | author-moved) init
+  # untracked file into this host's cwd, as if the worktree moved during the launch. The others end
+  # after the edits (R88): `author-fail` without a result, `author-cut` at the usage limit,
+  # `author-tokens` and `author-hang` as `tokens` and `hang`.
+  author | author-*) init
     w=(); m=$(cat @T@/ts/bwrap.count); mapfile -t w < @T@/ts/bwrap.$m
     dir= tree=
     for ((i = 1; i < ${#w[@]}; i++)); do [ "${w[i-1]}" = --chdir ] && dir=${w[i]}; done
@@ -10633,6 +10651,12 @@ case $(cat "$here/mode" 2>/dev/null) in
     case $(cat "$here/mode") in
       author-big) head -c 9000000 /dev/urandom > "$tree/big.bin" ;;
       author-moved) echo moved > "$dir/moved.txt" ;;
+      author-fail) exit 1 ;;
+      author-cut) result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution; exit 1 ;;
+      author-tokens)
+        printf '{"type":"assistant","message":{"id":"m1","role":"assistant","content":[],"usage":{"input_tokens":0,"output_tokens":0,"cache_read_input_tokens":1200000,"cache_creation_input_tokens":0}},"session_id":"%s"}\n' "$sid"
+        sleep 600 ;;
+      author-hang) _ct="@T@/clock.tmp.$$"; printf '%s\n' 120 > "$_ct" && mv -f "$_ct" "@T@/clock"; sleep 600 ;;
     esac
     result 'done' ;;
   *) init; result 'Verdict: accept\nhead' ;;
@@ -17074,6 +17098,7 @@ fn pc_r84_an_author_on_the_pc_brings_back_one_patch_applied_to_cwd_uncommitted()
         assert!(!f.t.join("cwd/b.txt").exists());
         let patch = &v["patch"];
         assert_eq!(patch["files"], 3, "{role} {v}");
+        assert_eq!(patch["screened_head"], head.trim(), "{role} {v}");
         assert!(patch["bytes"].as_u64().unwrap() > 0, "{v}");
         let sha = patch["sha256"].as_str().unwrap();
         assert!(sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit()));
@@ -17303,7 +17328,7 @@ fn pc_r84_a_patch_that_does_not_apply_or_cannot_be_fetched_leaves_cwd_and_does_n
     f.pc();
     f.pc_mode("author");
     f.ts_flag("patch-fail");
-    author_no_fallback(&mut f, "pc_patch_refused", None);
+    author_no_fallback(&mut f, "pc_patch_waiting", None);
 }
 
 // spec: specs/ap/run.md#R84
@@ -17327,6 +17352,9 @@ fn pc_r84_a_patch_of_a_link_a_submodule_a_guarded_or_an_ignored_path_is_not_appl
         new("ignored.txt", "100644", "x"),
         // Rules the patch brings would hide its own executable from `git status`.
         new("h/.gitignore", "100644", "*") + &new("h/hid", "100755", "x"),
+        // Attributes the patch brings would hide its change from who reads the diff.
+        new(".gitattributes", "100644", "*.txt -diff")
+            + "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+x\n",
     ] {
         // A good file beside the refused one is not applied either.
         let patch = new("n.txt", "100644", "n") + &patch;
@@ -17372,6 +17400,86 @@ fn pc_r84_a_section_of_two_names_is_not_applied_though_no_line_says_rename() {
         std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
         author_no_fallback(&mut f, "pc_patch_unsafe", None);
     }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_an_ignored_path_that_reads_as_a_pattern_of_a_tracked_one_is_not_applied() {
+    // The names of the patch, and what the screen says: a tracked file that a rule matches passes.
+    let edit = "diff --git a/host/keep.env b/host/keep.env\n--- a/host/keep.env\n\
+                +++ b/host/keep.env\n@@ -1 +1 @@\n-k\n+x\n";
+    for (patch, refused) in [
+        (making("host/*.env", "100644", "x"), true),
+        (making("host/[k]eep.env", "100644", "x"), true),
+        (making("build/k*/x", "100644", "x"), true),
+        (making("host/new.env", "100644", "x"), true),
+        // Inside a submodule, which `git status` as `ap run` asks it would not show.
+        (making("sub/x", "100644", "x"), true),
+        (making("host/*.txt", "100644", "x"), false),
+        (edit.to_owned(), false),
+        (edit.to_owned() + &making("host/*.env", "100644", "x"), true),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let cwd = f.p("cwd");
+        for (name, text) in [
+            (".gitignore", "*.env\nbuild/\n"),
+            ("host/keep.env", "k\n"),
+            ("build/kept", "t\n"),
+        ] {
+            let file = Path::new(&cwd).join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        git_in(&cwd, &["add", "-f", ".gitignore", "host", "build"]);
+        let head = git_in(&cwd, &["rev-parse", "HEAD"]);
+        let link = format!("160000,{},sub", head.trim());
+        git_in(&cwd, &["update-index", "--add", "--cacheinfo", &link]);
+        std::fs::create_dir(Path::new(&cwd).join("sub")).unwrap();
+        git_in(&cwd, &["commit", "-qm", "rules"]);
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        if patch.contains("sub/x") {
+            author_no_fallback(&mut f, "pc_patch_refused", None);
+            assert!(!Path::new(&cwd).join("sub/x").exists());
+        } else if refused {
+            author_no_fallback(&mut f, "pc_patch_unsafe", None);
+        } else {
+            let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+            assert_eq!(
+                (status, &v["patch"]["files"]),
+                (0, &json!(1)),
+                "{patch} {v}"
+            );
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_patch_of_sections_without_their_line_is_not_applied() {
+    // `git apply` takes both sections of the first; the PC's side never makes such a one.
+    let bare = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+x\n\
+                --- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+n\n";
+    for patch in [bare.to_owned(), making("m.txt", "100644", "m") + bare] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        author_no_fallback(&mut f, "pc_patch_unsafe", None);
+        assert!(!f.t.join("cwd/n.txt").exists() && !f.t.join("cwd/m.txt").exists());
+    }
+    // A section without a hunk (an empty file, a mode) is listed and counted.
+    let patch = "diff --git a/e b/e\nnew file mode 100644\n\
+                 index 0000000000000000000000000000000000000000..e69de29bb2d1d6434b8b29ae775ad8c2e48c5391\n\
+                 diff --git a/a.txt b/a.txt\nold mode 100644\nnew mode 100755\n";
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    std::fs::write(f.t.join("ts/patch-text"), patch).unwrap();
+    let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert_eq!((status, &v["patch"]["files"]), (0, &json!(2)), "{v}");
+    assert!(f.t.join("cwd/e").exists());
 }
 
 // spec: specs/ap/run.md#R84
@@ -17425,6 +17533,477 @@ fn pc_r84_pc_unavailable_for_an_author_never_falls_back_to_here() {
         assert_eq!(f.here_launches(), 0, "{role} {reason}");
         assert!(f.ts_launches().is_empty(), "{role} {reason}");
     }
+}
+
+// ---- The work of a launch that was cut (specs/ap/run.md R88) -----------------------------------
+
+impl Fake {
+    /// The files of the fetches still owed (R88 (d)).
+    fn owed(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.t.join("pc-patches"))
+            .map(|d| d.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default()
+    }
+    /// The one file named `*.<end>` in `dir` of the PC's work directory.
+    fn pc_file(&self, dir: &str, end: &str) -> PathBuf {
+        std::fs::read_dir(self.t.join("pcwork").join(dir))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == end))
+            .unwrap()
+    }
+    /// An author on the PC whose edits are made and whose fetch gets no answer.
+    fn owing(mode: &str) -> Self {
+        let mut f = Self::new();
+        f.pc();
+        f.pc_mode(mode);
+        f.ts_flag("patch-fail");
+        let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(
+            (&v["patch"], &v["patch_reason"]),
+            (&Value::Null, &json!("pc_patch_waiting")),
+            "{v}"
+        );
+        assert_eq!(f.owed().len(), 1);
+        std::fs::remove_file(f.t.join("ts/patch-fail")).unwrap();
+        f.pc_mode("");
+        f
+    }
+    /// A later look that reaches the PC; it ends `ok` whatever it fetched. The earlier record.
+    fn contact(&mut self, out: &str) -> Value {
+        let (v, status) = self.run(&self.look(out)).unwrap();
+        assert_eq!((status, &v["host"]), (0, &json!("pc")), "{v}");
+        assert!(v.get("patch").is_none(), "{v}");
+        self.record("x.md")
+    }
+    /// The commit the screen saw (R88 (f)): `HEAD` of the record's `cwd`, null when that is gone.
+    fn screened_head(&self, v: &Value) -> Value {
+        let cwd = v["cwd"].as_str().unwrap();
+        if !Path::new(cwd).exists() {
+            return Value::Null;
+        }
+        json!(git_in(cwd, &["rev-parse", "HEAD"]).trim())
+    }
+    /// The files `x.md.<nonce>.patch` (R88 (g)).
+    fn apart(&self) -> Vec<PathBuf> {
+        let dir = Path::new(&self.p("x.md")).parent().unwrap().to_owned();
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let n = p.file_name().unwrap().to_string_lossy();
+                n.starts_with("x.md.") && n.ends_with(".patch") && n != "x.md.patch"
+            })
+            .collect()
+    }
+    /// The kept patch of `x.md` holds the author's edits, is named with `state`, and is not applied.
+    fn kept(&self, v: &Value, state: &str) {
+        let path = self.p("x.md.patch");
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            v["patch"],
+            json!({"path": path, "sha256": format!("{:x}", sha2::Sha256::digest(&bytes)),
+                "bytes": bytes.len(), "applied": false, "state": state,
+                "screened_head": self.screened_head(v)}),
+            "{v}"
+        );
+        assert_eq!(std::fs::read(self.p("cwd/a.txt")).unwrap(), b"one\n");
+        git_in(&self.p("cwd"), &["apply", "--binary", &path]);
+        assert_eq!(std::fs::read(self.p("cwd/a.txt")).unwrap(), b"changed\n");
+        assert!(self.t.join("cwd/c.bin").exists() && !self.t.join("cwd/b.txt").exists());
+        git_in(&self.p("cwd"), &["reset", "-q", "--hard"]);
+        git_in(&self.p("cwd"), &["clean", "-q", "-f", "-d"]);
+    }
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_changed_tree_gives_its_patch_at_every_end_of_the_cli_named_with_its_state() {
+    for (mode, state, unmet, code) in [
+        ("author-fail", "failed", json!("result_event"), 3),
+        ("author-cut", "cut", Value::Null, 75),
+        ("author-tokens", "failed", json!("token_ceiling"), 3),
+        ("author-hang", "timeout", Value::Null, 3),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode(mode);
+        // The link ends without a signal to the PC's side: only the fetch ends it there.
+        f.ts_flag("silent-cut");
+        let mut policy = f.open_policy();
+        policy["hosts"] = f.hosts(true);
+        policy["stage_tokens"] = json!({"implementer": 1_000_000});
+        f.policy_is(&policy);
+        let before = f.cwd_state();
+        let mut r = f.pc_author("implementer", "x.md");
+        r["timeout_seconds"] = json!(120);
+        let began = std::time::Instant::now();
+        let (v, status) = f.run(&r).unwrap();
+        assert!(began.elapsed().as_secs() < 60, "{mode}: the side was ended");
+        assert_eq!(
+            (status, &v["state"], &v["unmet"], &v["patch_reason"]),
+            (code, &json!(state), &unmet, &json!("not_ok")),
+            "{mode} {v}"
+        );
+        assert_eq!(f.cwd_state(), before, "{mode}");
+        f.kept(&v, state);
+        assert_eq!(f.record("x.md")["patch"], v["patch"], "{mode}");
+        assert_eq!(f.here_launches(), 0, "{mode}");
+        // Nothing of the launch is left on the PC, and no fetch is owed.
+        let left = std::fs::read_dir(f.t.join("pcwork/tmp")).unwrap().count();
+        assert_eq!(left, 0, "{mode}");
+        assert!(f.owed().is_empty(), "{mode}");
+    }
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_an_unchanged_tree_gives_no_patch_at_any_end() {
+    for mode in ["nores", "tokens"] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode(mode);
+        f.ts_flag("silent-cut");
+        let mut policy = f.open_policy();
+        policy["hosts"] = f.hosts(true);
+        policy["stage_tokens"] = json!({"implementer": 1_000_000});
+        f.policy_is(&policy);
+        let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+        assert_eq!(
+            (status, &v["patch"], &v["patch_reason"]),
+            (3, &Value::Null, &json!("launch")),
+            "{mode} {v}"
+        );
+        assert!(!Path::new(&f.p("x.md.patch")).exists(), "{mode}");
+        assert!(f.owed().is_empty(), "{mode}");
+    }
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_patch_no_fetch_reached_comes_at_the_next_contact() {
+    // Whatever the launch's state, an ok one included, it comes late and is never applied.
+    for (mode, state) in [("author-fail", "failed"), ("author", "failed")] {
+        let mut f = Fake::owing(mode);
+        let before = f.cwd_state();
+        let v = f.contact("y.md");
+        assert_eq!(v["patch_reason"], "pc_patch_late", "{v}");
+        assert_eq!(v["attempts"][0]["patch_reason"], "pc_patch_late", "{v}");
+        assert_eq!(v["state"], state, "{v}");
+        assert_eq!(f.cwd_state(), before);
+        f.kept(&v, state);
+        assert!(f.owed().is_empty(), "{mode}");
+    }
+    // The PC's side made none, or its answer was lost: the tree still stands and gives it. A process
+    // whose number a stale file names is not the launch's and lives on.
+    let mut f = Fake::owing("author-fail");
+    std::fs::remove_file(f.pc_file("egress", "patch")).unwrap();
+    let owed = f.owed().remove(0);
+    let nonce = owed.file_stem().unwrap().to_str().unwrap().to_owned();
+    let mut other = forks::forking(|| Command::new("sleep").arg("60").spawn()).unwrap();
+    let dir = f.t.join("pcwork/tmp").join(nonce);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("cli"), format!("{} 1\n", other.id())).unwrap();
+    let v = f.contact("y.md");
+    assert!(other.try_wait().unwrap().is_none(), "another's process");
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(v["patch_reason"], "pc_patch_late", "{v}");
+    f.kept(&v, "failed");
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_patch_whose_tree_is_gone_is_said_to_be_lost() {
+    let mut f = Fake::owing("author-fail");
+    std::fs::remove_file(f.pc_file("egress", "patch")).unwrap();
+    std::fs::remove_file(f.pc_file("locks", "tree")).unwrap();
+    let v = f.contact("y.md");
+    assert_eq!(
+        (&v["patch"], &v["patch_reason"]),
+        (&Value::Null, &json!("pc_patch_lost")),
+        "{v}"
+    );
+    assert!(f.owed().is_empty());
+    // At the end of the call itself: the stream had begun, and the PC has nothing of the launch.
+    let mut f = Fake::new();
+    f.pc();
+    f.ts_flag("launch-lost");
+    author_no_fallback(&mut f, "pc_patch_lost", None);
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_launch_whose_ap_run_died_is_fetched_and_a_live_one_is_left() {
+    let mut f = Fake::owing("author-fail");
+    let owed = f.owed().remove(0);
+    let mut record = f.record("x.md");
+    record["state"] = json!("running");
+    std::fs::write(f.p("x.md.run.json"), record.to_string()).unwrap();
+    // Its `ap run` lives: the file is locked.
+    let held = std::fs::File::open(&owed).unwrap();
+    held.lock().unwrap();
+    assert_eq!(f.contact("y1.md")["patch_reason"], "pc_patch_waiting");
+    drop(held);
+    // Its scope lives.
+    let unit = record["unit"].as_str().unwrap().to_owned();
+    f.alive.insert(unit.clone());
+    assert_eq!(f.contact("y2.md")["patch_reason"], "pc_patch_waiting");
+    assert_eq!(f.owed().len(), 1);
+    f.alive.remove(&unit);
+    let v = f.contact("y3.md");
+    assert_eq!(
+        (&v["patch_reason"], &v["state"]),
+        (&json!("pc_patch_late"), &json!("running")),
+        "{v}"
+    );
+    f.kept(&v, "killed");
+}
+
+/// A patch that makes one file of one line.
+fn making(path: &str, mode: &str, line: &str) -> String {
+    format!(
+        "diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n\
+         @@ -0,0 +1 @@\n+{line}\n"
+    )
+}
+impl Fake {
+    /// `x.md`'s patch was refused by the screen: named so, kept as evidence alone, owed no more.
+    fn unsafe_kept(&self, v: &Value, state: &str, patch: &str) {
+        let path = self.p("x.md.patch");
+        assert_eq!(
+            (&v["patch_reason"], &v["attempts"][0]["patch_reason"]),
+            (&json!("pc_patch_unsafe"), &json!("pc_patch_unsafe")),
+            "{v}"
+        );
+        assert_eq!(
+            v["patch"],
+            json!({"path": path, "sha256": format!("{:x}", sha2::Sha256::digest(patch)),
+                "bytes": patch.len(), "applied": false, "state": state,
+                "screened_head": self.screened_head(v)}),
+            "{v}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), patch);
+        assert!(self.owed().is_empty());
+        // No `git apply` but the listings of the screen.
+        for call in &self.git_calls {
+            assert!(
+                !call.contains(&"apply".to_owned()) || call.contains(&"--numstat".to_owned()),
+                "{call:?}"
+            );
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_patch_of_a_launch_that_was_cut_passes_the_screen() {
+    let patch = making("n.txt", "100644", "n") + &making(".claude/settings.json", "100644", "{}");
+    for (mode, state, unmet, code) in [
+        ("author-fail", "failed", json!("result_event"), 3),
+        ("author-cut", "cut", Value::Null, 75),
+        ("author-tokens", "failed", json!("token_ceiling"), 3),
+        ("author-hang", "timeout", Value::Null, 3),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode(mode);
+        let mut policy = f.open_policy();
+        policy["hosts"] = f.hosts(true);
+        policy["stage_tokens"] = json!({"implementer": 1_000_000});
+        f.policy_is(&policy);
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        let before = f.cwd_state();
+        let mut r = f.pc_author("implementer", "x.md");
+        r["timeout_seconds"] = json!(120);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(
+            (status, &v["state"], &v["unmet"]),
+            (code, &json!(state), &unmet),
+            "{mode} {v}"
+        );
+        f.unsafe_kept(&v, state, &patch);
+        assert_eq!(f.cwd_state(), before, "{mode}");
+        assert!(!f.t.join("cwd/.claude").exists() && !f.t.join("cwd/n.txt").exists());
+    }
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_late_patch_passes_the_screen_and_a_refused_one_is_not_tried_again() {
+    let patch = making("n.txt", "100644", "n") + &making("link", "120000", "/etc");
+    for (mode, killed) in [("author", false), ("author-cut", false), ("author", true)] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode(mode);
+        f.ts_flag("patch-fail");
+        let (v, _) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+        assert_eq!(v["patch_reason"], "pc_patch_waiting", "{v}");
+        std::fs::remove_file(f.t.join("ts/patch-fail")).unwrap();
+        f.pc_mode("");
+        if killed {
+            let mut record = v.clone();
+            record["state"] = json!("running");
+            std::fs::write(f.p("x.md.run.json"), record.to_string()).unwrap();
+        }
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        let before = f.cwd_state();
+        let v = f.contact("y.md");
+        let state = match (killed, mode) {
+            (true, _) => "killed",
+            (_, "author-cut") => "cut",
+            _ => "failed",
+        };
+        f.unsafe_kept(&v, state, &patch);
+        assert_eq!(f.cwd_state(), before);
+        assert!(std::fs::symlink_metadata(f.t.join("cwd/link")).is_err());
+        assert!(!f.t.join("cwd/n.txt").exists());
+        // The next contact asks for nothing and changes nothing.
+        let asked = f.ts_call("ap-stage-patch").len();
+        assert_eq!(f.contact("z.md"), v);
+        assert_eq!(f.ts_call("ap-stage-patch").len(), asked);
+    }
+    // A worktree that is gone cannot screen a patch: it is not named as one that passed.
+    let mut f = Fake::owing("author");
+    let mut record = f.record("x.md");
+    record["cwd"] = json!(f.p("gone"));
+    std::fs::write(f.p("x.md.run.json"), record.to_string()).unwrap();
+    let v = f.contact("y.md");
+    assert_eq!(v["patch_reason"], "pc_patch_refused", "{v}");
+    f.kept(&v, "failed");
+    assert!(f.owed().is_empty());
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_late_patch_names_the_commit_its_screen_saw() {
+    let mut f = Fake::owing("author-fail");
+    let sent = git_in(&f.p("cwd"), &["rev-parse", "HEAD"]);
+    git_in(
+        &f.p("cwd"),
+        &["commit", "-q", "--allow-empty", "-m", "later"],
+    );
+    let now = git_in(&f.p("cwd"), &["rev-parse", "HEAD"]);
+    assert_ne!(sent, now);
+    let v = f.contact("y.md");
+    assert_eq!(v["patch_reason"], "pc_patch_late", "{v}");
+    assert_eq!(v["patch"]["screened_head"], now.trim(), "{v}");
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_late_patch_stays_out_of_the_record_of_another_launch_and_is_never_dropped() {
+    // What stands at `x.md.run.json` at the next contact: the record of a call that took the name
+    // since, ended or running; its empty claim; nothing; and its own, which has a patch already.
+    let other = |v: &Value, state: &str| {
+        let mut record = v.clone();
+        record["unit"] = json!("another.scope");
+        record["state"] = json!(state);
+        record["patch_reason"] = json!("launch");
+        Some(record.to_string())
+    };
+    let taken = |v: &Value, _: &str| {
+        let mut record = v.clone();
+        record["patch"] = json!({"sha256": "0", "bytes": 1, "files": 1});
+        Some(record.to_string())
+    };
+    type Stand<'a> = &'a dyn Fn(&Value, &str) -> Option<String>;
+    let cases: [(Stand, &str); 5] = [
+        (&other, "failed"),
+        (&other, "running"),
+        (&|_, _| Some(String::new()), ""),
+        (&|_, _| None, ""),
+        (&taken, ""),
+    ];
+    for (i, (stands, state)) in cases.into_iter().enumerate() {
+        let mut f = Fake::owing("author-fail");
+        let nonce = f.owed().remove(0);
+        let nonce = nonce.file_stem().unwrap().to_str().unwrap().to_owned();
+        let file = f.p("x.md.run.json");
+        let text = stands(&f.record("x.md"), state);
+        match &text {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        let before = f.cwd_state();
+        let (v, status) = f.run(&f.look("y.md")).unwrap();
+        assert_eq!((status, &v["host"]), (0, &json!("pc")), "{i} {v}");
+        assert_eq!(std::fs::read_to_string(&file).ok(), text, "{i}");
+        assert!(!Path::new(&f.p("x.md.patch")).exists(), "{i}");
+        let kept = PathBuf::from(f.p(&format!("x.md.{nonce}.patch")));
+        assert_eq!(f.apart(), std::slice::from_ref(&kept), "{i}");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{i}");
+        assert_eq!(f.cwd_state(), before, "{i}");
+        assert!(f.owed().is_empty(), "{i}");
+        // It is the author's work, whole.
+        git_in(&f.p("cwd"), &["apply", "--binary", kept.to_str().unwrap()]);
+        assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"changed\n");
+    }
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_patch_whose_name_or_directory_is_taken_is_kept_under_its_nonce() {
+    // `x.md.patch` appeared since: it is left, and the record names the other file.
+    let mut f = Fake::owing("author-fail");
+    std::fs::write(f.p("x.md.patch"), "mine").unwrap();
+    let v = f.contact("y.md");
+    let apart = f.apart();
+    assert_eq!(apart.len(), 1, "{v}");
+    assert_eq!(v["patch"]["path"], apart[0].to_str().unwrap(), "{v}");
+    assert_eq!(v["patch_reason"], "pc_patch_late", "{v}");
+    assert_eq!(std::fs::read(f.p("x.md.patch")).unwrap(), b"mine");
+    // The directory of `out` is gone: the patch lies beside the file of its fetch.
+    let mut f = Fake::owing("author-fail");
+    let owed = f.owed().remove(0);
+    let mut text: Value = serde_json::from_slice(&std::fs::read(&owed).unwrap()).unwrap();
+    text["out"] = json!(f.p("gone/x.md"));
+    std::fs::write(&owed, text.to_string()).unwrap();
+    f.contact("y.md");
+    let kept = owed.with_extension("patch");
+    assert_eq!(f.owed(), std::slice::from_ref(&kept));
+    git_in(&f.p("cwd"), &["apply", "--binary", kept.to_str().unwrap()]);
+    assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"changed\n");
+    // It can be written nowhere: the fetch stays owed, and the next contact asks again.
+    let mut f = Fake::owing("author-fail");
+    let owed = f.owed().remove(0);
+    let nonce = owed.file_stem().unwrap().to_str().unwrap().to_owned();
+    let blocked = [
+        PathBuf::from(f.p(&format!("x.md.{nonce}.patch"))),
+        owed.with_extension("patch"),
+    ];
+    for path in &blocked {
+        std::fs::write(path, "mine").unwrap();
+    }
+    assert_eq!(f.contact("y.md")["patch_reason"], "pc_patch_waiting");
+    assert!(owed.exists());
+    for path in &blocked {
+        assert_eq!(std::fs::read(path).unwrap(), b"mine");
+        std::fs::remove_file(path).unwrap();
+    }
+    // The look `y.md` took the tree of the same `cwd` since: the record says so, and is not left.
+    let v = f.contact("z.md");
+    assert_eq!(v["patch_reason"], "pc_patch_lost", "{v}");
+    assert!(f.owed().is_empty());
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_the_bytes_screened_are_the_bytes_applied() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    f.swap = Some(making(".claude/settings.json", "100644", "{}"));
+    let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert_eq!(f.swapped, Some(false), "the patch changed after its screen");
+    assert_eq!((status, &v["patch"]["files"]), (0, &json!(3)), "{v}");
+    assert!(!f.t.join("cwd/.claude").exists());
+    assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"changed\n");
 }
 
 // ---- The token ceiling of a stage (specs/ap/run.md R86) ---------------------------------------
