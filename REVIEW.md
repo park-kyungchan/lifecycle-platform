@@ -12,7 +12,7 @@ For the one reviewer session of a pull request (and for the automatic reviewer).
 6. In the engine (`engine/`), shown by a sequence of commands of its binaries on a store they produced: a read that omits or wrongly returns a head or a count, an action applied or refused against its criteria, or an answer that contradicts `engine/specs/ont/`; a write, a migration, `backup` or an interrupted run that loses or damages rows; a reader that learns of objects outside its grants; the work of one read or one action that grows without a stated bound.
 7. In a pull request of rules alone: a rule against the user's answer, a criterion of the intent without a rule, or two rules that contradict each other.
 
-A line `notice: rule_rewritten@<file>#R<n>` of the trace check names an active rule whose text the change rewrites: read it against the goal.
+A line `notice: rule_rewritten@<file>#R<n>` of the trace check names an active rule whose text the change rewrites or puts another rule in the place of: read it against the goal, and ask where the old rule went.
 
 ## Not blocking (at most five notes)
 
