@@ -5235,11 +5235,8 @@ fn r2_request_auto_carries_unit_and_intent_from_accepting_review() {
         "draft unit must not be auto-carried: {}",
         bed3.store.merges[&m3]
     );
-    assert!(
-        bed3.store.merges[&m3].get("intent").is_none(),
-        "draft unit intent must not be auto-carried: {}",
-        bed3.store.merges[&m3]
-    );
+    // The review names the intent itself, so the merge takes it (R25).
+    assert_eq!(bed3.store.merges[&m3]["intent"]["native_key"], "int-draft");
 
     // Case 4: accepting review names an accepted unit at a DIFFERENT head -> NOT auto-carried.
     let repo4 = BareRepo::new("r2-autocarry-other-head-skipped");
@@ -5300,6 +5297,114 @@ fn r2_request_auto_carries_unit_and_intent_from_accepting_review() {
         .to_owned();
     assert_eq!(bed5.store.merges[&m5]["unit"]["native_key"], "u-ac5");
     assert_eq!(bed5.store.merges[&m5]["intent"]["native_key"], "int-ac5");
+}
+
+/// A bed with one pull request whose accepting review names `of_review` (no unit), and its head.
+fn intent_bed<'a>(repo: &'a BareRepo, of_review: Option<&str>) -> (Bed<'a>, String) {
+    let base = repo.tip("main");
+    let head = repo.commit_from("main", "feat/in", "in.txt", "in\n", "in");
+    let mut bed = Bed::new(repo);
+    bed.add_pr(46, "feat/in", &head, &base);
+    bed.add_accept_review("rev-46", 46, &head);
+    if let Some(intent) = of_review {
+        bed.store.reviews.get_mut("rev-46").unwrap()["intent"] =
+            FakeStore::obj_id("intent", intent);
+    }
+    (bed, head)
+}
+
+// spec: specs/ap/merge.md#R25
+#[test]
+fn r25_a_merge_takes_the_intent_of_its_accepting_review() {
+    // Omitted, null and the same key, each without a unit.
+    for (name, given) in [
+        ("omitted", None),
+        ("null", Some(Value::Null)),
+        ("same", Some(json!("int-rv"))),
+    ] {
+        let repo = BareRepo::new(&format!("r25-take-{name}"));
+        let (mut bed, head) = intent_bed(&repo, Some("int-rv"));
+        let mut body = req_body(46, &head);
+        if let Some(given) = given {
+            body["intent"] = given;
+        }
+        let out = bed.req(&body).unwrap();
+        assert_eq!(out.value["intent"], "int-rv", "{name}");
+        let m = out.value["merge"].as_str().unwrap();
+        assert_eq!(
+            bed.store.merges[m]["intent"],
+            FakeStore::obj_id("intent", "int-rv"),
+            "{name}"
+        );
+    }
+}
+
+// spec: specs/ap/merge.md#R25
+#[test]
+fn r25_another_intent_than_the_reviews_is_refused() {
+    let repo = BareRepo::new("r25-differs");
+    let (mut bed, head) = intent_bed(&repo, Some("int-rv"));
+    // An accepted unit at the head changes nothing, carried or named.
+    bed.store.units.insert(
+        "u-in".to_owned(),
+        json!({
+            "state": "accepted",
+            "head": head,
+            "class": "plain",
+            "repository": REPO,
+            "intent": FakeStore::obj_id("intent", "int-other"),
+        }),
+    );
+    let mut body = req_body(46, &head);
+    body["intent"] = json!("int-other");
+    for unit_on_review in [false, true] {
+        if unit_on_review {
+            bed.store.reviews.get_mut("rev-46").unwrap()["unit"] =
+                FakeStore::obj_id("unit", "u-in");
+        }
+        for unit in [Value::Null, json!("u-in")] {
+            body["unit"] = unit;
+            let err = bed.req(&body).unwrap_err();
+            assert_eq!(err.code, "review_intent_differs", "{body}");
+            assert_eq!(err.field, "intent");
+            assert_eq!(err.detail["intent"], "int-rv");
+            assert_eq!(err.detail["review"], "rev-46");
+            assert!(err.detail["hint"].as_str().is_some_and(|h| !h.is_empty()));
+        }
+    }
+    assert!(bed.store.merges.is_empty());
+    assert!(bed.store.applied_actions.is_empty());
+    assert!(bed.systemctl_calls.is_empty());
+    let last = ledger_lines(&repo).pop().unwrap();
+    assert_eq!(last["outcome"], "review_intent_differs");
+    assert_eq!(last["field"], "intent");
+}
+
+// spec: specs/ap/merge.md#R25
+#[test]
+fn r25_a_merge_without_any_intent_is_queued_and_the_answer_says_so() {
+    let repo = BareRepo::new("r25-none");
+    let (mut bed, head) = intent_bed(&repo, None);
+    let out = bed.req(&req_body(46, &head)).unwrap();
+    assert_eq!(out.exit, 0);
+    assert_eq!(out.value["status"], "queued");
+    assert_eq!(out.value.get("intent"), Some(&Value::Null));
+    let m = out.value["merge"].as_str().unwrap();
+    assert!(
+        bed.store.merges[m].get("intent").is_none(),
+        "{}",
+        bed.store.merges[m]
+    );
+
+    // A review that names none leaves the request's intent as it is.
+    let repo = BareRepo::new("r25-given-only");
+    let (mut bed, head) = intent_bed(&repo, None);
+    let mut body = req_body(46, &head);
+    body["intent"] = json!("int-given");
+    let out = bed.req(&body).unwrap();
+    assert_eq!(out.value["intent"], "int-given");
+    let m = out.value["merge"].as_str().unwrap();
+    assert_eq!(bed.store.merges[m]["intent"]["native_key"], "int-given");
 }
 
 #[test]
