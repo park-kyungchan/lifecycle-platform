@@ -115,8 +115,11 @@ impl Gh {
                     "event": "pull_request", "html_url": "https://github.com/o/r/actions/runs/9000",
                     "status": lower(&json!(status)), "conclusion": ended,
                     "created_at": "2026-12-11T00:00:00Z"});
-                (run, vec![json!({"id": 9001, "name": "scope", "status": "completed",
-                    "conclusion": "success", "steps": []})])
+                (
+                    run,
+                    vec![json!({"id": 9001, "name": "scope", "status": "completed",
+                    "conclusion": "success", "steps": []})],
+                )
             }))
             .collect()
     }
@@ -132,14 +135,15 @@ impl Gh {
             stdout: stdout.into_bytes(),
         };
         if let Some(sha) = path.strip_suffix("/status?per_page=100") {
-            assert!(sha.ends_with(&format!("/commits/{}", self.head)), "{path}");
+            // The head the gate judged, also when the pull request has moved on.
+            let of_head = sha.ends_with(&format!("/commits/{}", self.head));
             if self.status_fails {
                 return Some(reply(false, String::new(), "HTTP 502"));
             }
             let statuses: Vec<Value> = self
                 .nodes
                 .iter()
-                .filter(|n| n["__typename"] == "StatusContext")
+                .filter(|n| of_head && n["__typename"] == "StatusContext")
                 .map(|n| {
                     json!({"context": n["context"], "target_url": n["targetUrl"],
                         "state": n["state"].as_str().map(str::to_ascii_lowercase)})
@@ -157,8 +161,9 @@ impl Gh {
                 .split_once("/actions/runs/")?
                 .1
                 .split_once("/jobs?filter=latest&")?;
+            let id: u64 = id.parse().ok()?;
             let mut runs = self.runs().into_iter();
-            let found = runs.find(|(run, _)| run["id"].to_string() == id);
+            let found = runs.find(|(run, _)| run["id"] == id);
             ("jobs", found.expect("the run of the jobs").1)
         };
         if let Some((stdout, stderr)) = self.actions_say {
@@ -855,7 +860,11 @@ fn the_required_check_is_a_job_of_one_workflow_file() {
         (("o", "r"), rust, "passed"),
         (("o", "r"), other, "check_timeout"),
         (("park-kyungchan", "lifecycle-corpus"), other, "passed"),
-        (("park-kyungchan", "lifecycle-corpus"), rust, "check_timeout"),
+        (
+            ("park-kyungchan", "lifecycle-corpus"),
+            rust,
+            "check_timeout",
+        ),
     ] {
         let mut gh = Gh::new(vec![green(vec![])]);
         (gh.repo, gh.workflow) = (repo, file);
@@ -906,13 +915,19 @@ fn a_reading_that_github_refuses_ends_at_once_with_its_text() {
     let graphql = r#"{"data":{"repository":{"pullRequest":{"comments":{"nodes":[{"body":"private words"}]}}}},"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by personal access token"}]}"#;
     let said = |stdout: &str| json!({"__reply": {"stdout": stdout, "stderr": "gh: failed"}});
     let (v, _) = gate(&mut Gh::new(vec![said(graphql)]), json!({}));
-    assert_eq!((v["unreadable"].as_str(), v["detail"].as_str()), (Some("forbidden"), Some(text)));
+    assert_eq!(
+        (v["unreadable"].as_str(), v["detail"].as_str()),
+        (Some("forbidden"), Some(text))
+    );
     // A comment that quotes the text is no refusal, and is not shown.
     let quoted = graphql.replace("private words", text).replace(
         r#"{"type":"FORBIDDEN","message":"Resource not accessible by personal access token"}"#,
         r#"{"type":"INTERNAL","message":"went wrong with Bearer abc.def"}"#,
     );
-    let (v, _) = gate(&mut Gh::new(vec![said(&quoted)]), json!({"check_minutes": 1}));
+    let (v, _) = gate(
+        &mut Gh::new(vec![said(&quoted)]),
+        json!({"check_minutes": 1}),
+    );
     assert_eq!(v["unreadable"], "no_answer", "{v}");
     assert_eq!(v["detail"], "went wrong with Bearer <redacted>");
 }
@@ -1471,7 +1486,10 @@ fn gate_uses_stage_token_env_when_mapped_and_fails_closed_otherwise() {
         assert!(!argv.iter().any(|w| w.contains(&token)));
     }
     assert_eq!(v["credential"], "token", "{v}");
-    let (v, _) = gate(&mut Gh::new(vec![green(vec![bot(H, "completed")])]), json!({}));
+    let (v, _) = gate(
+        &mut Gh::new(vec![green(vec![bot(H, "completed")])]),
+        json!({}),
+    );
     assert_eq!(v["credential"], "host", "{v}");
 
     // Missing token file fails closed with stage_token_unreadable (reason: read) and zero gh calls.

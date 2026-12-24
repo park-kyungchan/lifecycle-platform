@@ -125,6 +125,10 @@ of them (`actions_secrets` is empty for each), and no deploy key is named here.
 | A stage token, one fine-grained personal access token per repository (lifecycle-platform, academy-platform, lifecycle-corpus) | The file `units.github.stage_tokens` names for that repository, read anew before each author stage; `GH_TOKEN` of that repository's implementer and fixer | `Repository access` that repository alone; `Contents: read and write`, `Pull requests: read and write`, `Workflows: read and write`, `Actions: read-only`, `Commit statuses: read-only` (and `Metadata: read-only`, added by GitHub) | The expiry set at its creation, shown on the token's page; the user writes a new token to the file before it | An author's push and its writes to its own pull request |
 | The host's login (`gh` of the host, with the OAuth scope `workflow`) | The host's `gh` configuration; never given to a stage | The account's | None; the user revokes it from the account's settings | The Lead's and the user's hand work (`github/apply`, an archive, the removal of a classic protection, the pushes of (vii) below), the run's merge and update push, and the run again of a required check whose job never started (`check_not_started`) |
 
+A stage token cannot read the check runs of a private repository (`statusCheckRollup`, `commits/<sha>/check-runs`:
+a fine-grained token has no permission `Checks`), so `ap` reads the required check from the workflow runs and
+jobs, which `Actions: read-only` reaches (`specs/ap/gate.md` R5), and never with the host's login instead.
+
 `Workflows` on a stage token is also what the merge and the update push of a pull request that changes
 `.github/workflows/` need, once those two calls move from the host's login to the token. `Actions` is
 read-only on a stage token, so the run again of a `check_not_started` check, which writes to Actions,

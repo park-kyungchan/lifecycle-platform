@@ -439,7 +439,11 @@ fn actions_view(v: &Value, path: &str) -> Option<Value> {
             .zip(&all)
             .filter(|_| page.ends_with("&page=1"))
             .map(|(id, c): (u64, _)| {
-                let file = if c["app"]["id"] == 15368 { "rust" } else { "other" };
+                let file = if c["app"]["id"] == 15368 {
+                    "rust"
+                } else {
+                    "other"
+                };
                 json!({"id": id, "head_sha": sha, "event": "workflow_dispatch",
                     "path": format!(".github/workflows/{file}.yml"), "status": c["status"],
                     "conclusion": c["conclusion"], "created_at": "2026-12-20T09:00:00Z"})
@@ -11824,7 +11828,11 @@ fn r83_the_landing_record_of_the_tip_passes_the_gate_without_github() {
         );
         assert_eq!(w.gh_calls.len(), 1, "{check} {row:?}");
         // The train's own check is read from the Actions API, another one from the check runs.
-        let path = if check == "rust" { "/actions/runs?" } else { "/check-runs?" };
+        let path = if check == "rust" {
+            "/actions/runs?"
+        } else {
+            "/check-runs?"
+        };
         assert!(w.gh_calls[0][1].contains(path), "{:?}", w.gh_calls);
         assert!(w.applies("start_install").is_empty(), "{check} {row:?}");
     }

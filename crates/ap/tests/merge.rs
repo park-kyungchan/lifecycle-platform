@@ -1057,9 +1057,11 @@ impl<'a> Bed<'a> {
         for (id, (event, made, job)) in (700_u64..).zip(runs) {
             let url = job.get("run_url").cloned();
             let url = url.unwrap_or_else(|| json!("https://github.com/o/r/actions/runs/777"));
-            listed.push(json!({"id": id, "head_sha": commit, "event": event, "created_at": made,
+            listed.push(
+                json!({"id": id, "head_sha": commit, "event": event, "created_at": made,
                 "path": ".github/workflows/rust.yml", "status": job["status"],
-                "conclusion": job["conclusion"], "html_url": url}));
+                "conclusion": job["conclusion"], "html_url": url}),
+            );
             self.run_jobs.insert(id, job);
         }
         let list = json!({"total_count": listed.len(), "workflow_runs": listed});
@@ -1530,7 +1532,8 @@ impl System for Bed<'_> {
                     // One workflow run, whose latest attempt holds the newest of these checks.
                     let latest = v["check_runs"].as_array().unwrap().iter();
                     let latest = latest.max_by_key(|c| c["id"].as_u64());
-                    let run = latest.map(|c| ("push", "2026-12-10T00:00:00Z".to_owned(), c.clone()));
+                    let run =
+                        latest.map(|c| ("push", "2026-12-10T00:00:00Z".to_owned(), c.clone()));
                     return Ok(self.list_runs(&commit, run.into_iter().collect()));
                 }
             }
