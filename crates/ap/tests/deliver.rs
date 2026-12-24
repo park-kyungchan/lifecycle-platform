@@ -11761,10 +11761,10 @@ fn r82_r83_ci_gate_passed_live_fixture_and_unconfigured() {
     assert_eq!(v["ci_gate"]["app_id"], 15368);
     // The run of the tip, then its job: a stage token reads both in a private repository.
     let runs = format!(
-        "repos/o/r/actions/runs?head_sha={}&per_page=100&page=1",
+        "repos/o/r/actions/runs?head_sha={}&per_page=30&page=1",
         c(2)
     );
-    let jobs = "repos/o/r/actions/runs/1/jobs?filter=latest&per_page=100&page=1";
+    let jobs = "repos/o/r/actions/runs/1/jobs?filter=latest&per_page=30&page=1";
     assert_eq!(w.gh_calls, [args(&["api", &runs]), args(&["api", jobs])]);
 
     // E-2: default repo matched case-insensitively with NO explicit ci_gate.

@@ -175,7 +175,7 @@ impl Gh {
             if self.lost_page.is_some_and(|lost| page >= lost) {
                 return Some(reply(false, String::new(), "HTTP 502"));
             }
-            let shown: Vec<&Value> = self.pulls.iter().skip((page - 1) * 100).take(100).collect();
+            let shown: Vec<&Value> = self.pulls.iter().skip((page - 1) * 30).take(30).collect();
             return Some(reply(true, json!(shown).to_string(), ""));
         }
         let (member, all) = if let Some((_, asked)) = path.split_once("/actions/runs?head_sha=") {
@@ -195,11 +195,11 @@ impl Gh {
         if let Some((stdout, stderr)) = self.actions_say {
             return Some(reply(false, stdout.to_owned(), stderr));
         }
-        let page: usize = path.rsplit_once("&per_page=100&page=")?.1.parse().ok()?;
+        let page: usize = path.rsplit_once("&per_page=30&page=")?.1.parse().ok()?;
         if self.lost_page.is_some_and(|lost| page >= lost) {
             return Some(reply(false, String::new(), "HTTP 502"));
         }
-        let shown: Vec<&Value> = all.iter().skip((page - 1) * 100).take(100).collect();
+        let shown: Vec<&Value> = all.iter().skip((page - 1) * 30).take(30).collect();
         let answer = json!({"total_count": all.len(), member: shown});
         Some(reply(true, answer.to_string(), ""))
     }
@@ -869,16 +869,16 @@ fn a_check_that_fails_or_goes_pending_during_the_review_wait() {
 }
 
 // spec: specs/ap/gate.md#R6
-/// More than 100 entries: every page of the runs and of the jobs is read, and a list of which a page
+/// More entries than one page holds: every page of the runs and of the jobs is read, and a list of which a page
 /// cannot be read is no reading.
 #[test]
 fn every_page_of_runs_and_jobs_is_read() {
-    // The job `rust` is on the second page of the jobs of its run.
+    // The job `rust` is on the last page of the jobs of its run.
     let mut checks: Vec<Value> = (0..120)
         .map(|i| check(&format!("c{i}"), "COMPLETED", Some("SUCCESS"), true))
         .collect();
     checks.push(check("rust", "COMPLETED", Some("FAILURE"), true));
-    // The newest run is on the second page of the runs, behind older ones that passed.
+    // The newest run is on the last page of the runs, behind older ones that passed.
     let mut runs: Vec<Value> = (0..120)
         .map(|_| started("rust", "SUCCESS", "2026-12-10T14:09:38Z"))
         .collect();
@@ -1059,11 +1059,16 @@ fn the_pull_requests_of_the_branch_are_read_whole_or_not_at_all() {
         entry.as_object_mut().unwrap().remove(member);
         vec![pull(7, "2026-12-01T00:00:00Z", None, H), entry]
     };
-    let mut on_page_two: Vec<Value> = many().collect();
-    on_page_two.push(pull(9, "2026-12-01T00:00:00Z", None, H));
+    let mut on_last_page: Vec<Value> = many().collect();
+    on_last_page.push(pull(9, "2026-12-01T00:00:00Z", None, H));
     for (label, pulls, lost, end) in [
-        ("two pages", many().collect(), None, "passed"),
-        ("the other on page two", on_page_two, None, "check_failed"),
+        ("many pages", many().collect(), None, "passed"),
+        (
+            "the other on the last page",
+            on_last_page,
+            None,
+            "check_failed",
+        ),
         (
             "page two lost",
             many().collect(),
@@ -1095,14 +1100,15 @@ fn the_pull_requests_of_the_branch_are_read_whole_or_not_at_all() {
         assert!(gh.clock <= Duration::from_secs(60), "{label}: bounded");
     }
     let mut gh = Gh::new(vec![green(vec![])]);
-    gh.branch = "a/b&state=open#é+%";
+    // `gh api` puts the name of the repository in the place of a bare `:repo`.
+    gh.branch = "repo/b&state=open#é+%";
     gh.pulls[0]["head"]["ref"] = json!(gh.branch);
     let (v, _) = gate(&mut gh, json!({"autoreview": false}));
     assert_eq!(v["end"], "passed", "{v}");
     let asked = gh.calls.iter().find(|c| c[1].contains("/pulls?")).unwrap();
     assert_eq!(
         asked[1],
-        "repos/o/r/pulls?state=all&head=o:a/b%26state%3Dopen%23%C3%A9%2B%25&per_page=100&page=1"
+        "repos/o/r/pulls?state=all&head=o%3Arepo/b%26state%3Dopen%23%C3%A9%2B%25&per_page=30&page=1"
     );
 }
 
@@ -1146,6 +1152,16 @@ fn a_reading_that_github_refuses_ends_at_once_with_its_text() {
     );
     assert_eq!(v["detail"], text);
     assert!(gh.clock.is_zero(), "no retry");
+    // The same when the answer lists errors that hold no message of their own.
+    let listed =
+        r#"{"message":"Resource not accessible by personal access token","errors":[{"code":"x"}]}"#;
+    let mut gh = Gh::new(vec![green(vec![])]);
+    gh.actions_say = Some((listed, "gh: failed"));
+    let (v, _) = gate(&mut gh, json!({"check_minutes": 1}));
+    assert_eq!(
+        (v["unreadable"].as_str(), v["detail"].as_str()),
+        (Some("forbidden"), Some(text))
+    );
     for (_, _, _, env) in &gh.env_calls {
         assert!(!env.iter().any(|(k, _)| k == "GH_CONFIG_DIR"), "{env:?}");
     }

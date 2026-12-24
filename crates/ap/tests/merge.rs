@@ -916,6 +916,8 @@ struct Bed<'a> {
     prs: BTreeMap<u64, FakePr>,
     /// The checks of a candidate in `machine_merge` mode, keyed by commit SHA (or `"*"` default).
     commit_checks: BTreeMap<String, VecDeque<Value>>,
+    /// The job of a run that a person started by hand on every candidate, newer than its push run.
+    manual_run: Option<Value>,
     /// The checks of each head as the last reading of its pull request gave them, by head: the runs
     /// of the event `pull_request` that the Actions API lists.
     head_checks: BTreeMap<String, Value>,
@@ -997,6 +999,7 @@ impl<'a> Bed<'a> {
             store,
             prs: BTreeMap::new(),
             commit_checks: BTreeMap::new(),
+            manual_run: None,
             head_checks: BTreeMap::new(),
             other_pulls: vec![],
             run_jobs: BTreeMap::new(),
@@ -1433,8 +1436,8 @@ impl System for Bed<'_> {
                         bytes,
                     });
                 }
-                if argv.len() == 2 && argv[1].contains("/pulls?state=all&head=o:") {
-                    let branch = argv[1].split("&head=o:").nth(1).unwrap();
+                if argv.len() == 2 && argv[1].contains("/pulls?state=all&head=o%3A") {
+                    let branch = argv[1].split("&head=o%3A").nth(1).unwrap();
                     let branch = branch.split('&').next().unwrap();
                     let own = self.prs.iter().filter(|(_, p)| p.head_ref == branch);
                     let own = own.map(|(n, p)| {
@@ -1559,7 +1562,10 @@ impl System for Bed<'_> {
                     let latest = latest.max_by_key(|c| c["id"].as_u64());
                     let run =
                         latest.map(|c| ("push", "2026-12-10T00:00:00Z".to_owned(), c.clone()));
-                    return Ok(self.list_runs(&commit, run.into_iter().collect()));
+                    let manual = self.manual_run.clone();
+                    let manual = manual
+                        .map(|job| ("workflow_dispatch", "2026-12-10T00:01:00Z".to_owned(), job));
+                    return Ok(self.list_runs(&commit, run.into_iter().chain(manual).collect()));
                 }
             }
             panic!("unexpected gh call: {argv:?}");
@@ -2278,6 +2284,45 @@ fn r7_machine_merge_pushes_train_branch_and_failed_check_deletes_it() {
     );
     // Main unchanged!
     assert_eq!(repo.tip("main"), tip);
+}
+
+// spec: specs/ap/gate.md#R6
+/// A run started by hand on a candidate leaves gates out: newer than the push run and green or still
+/// pending, it does not stand for the red push run, and red it does not fail a green one.
+#[test]
+fn a_manual_run_never_judges_a_candidate() {
+    let job = |status: &str, conclusion: Value| json!({"id": 5, "name": "rust", "status": status, "conclusion": conclusion});
+    for (label, push, manual, outcome) in [
+        (
+            "green",
+            "failure",
+            job("completed", json!("success")),
+            "check_failed",
+        ),
+        (
+            "pending",
+            "failure",
+            job("in_progress", Value::Null),
+            "check_failed",
+        ),
+        (
+            "red",
+            "success",
+            job("completed", json!("failure")),
+            "landed",
+        ),
+    ] {
+        let repo = BareRepo::new(&format!("manual-{label}"));
+        let mut run = job("completed", json!(push));
+        run["id"] = json!(1);
+        let (mut bed, m, tip) = rerun_bed(&repo, 7, &[vec![run]]);
+        bed.manual_run = Some(manual);
+        let out = bed.run_all().unwrap();
+        let merge = &bed.store.merges[&m];
+        assert_eq!(merge["outcome"], outcome, "{label}: {}", out.value);
+        assert_eq!(merge["check_conclusion"], push, "{label}: {}", out.value);
+        assert_eq!(repo.tip("main") == tip, push == "failure", "{label}");
+    }
 }
 
 const RERUN_PATH: &str = "repos/o/r/actions/runs/777/rerun-failed-jobs";
