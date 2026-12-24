@@ -524,10 +524,24 @@ const CONTAINED: usize = 20;
 const CREDENTIAL_BOUND: u64 = 4 * 1024 * 1024;
 /// The words one of which the name of a `*.json` file of an account directory holds.
 const ACCOUNT_WORDS: [&str; 4] = ["cred", "oauth", "token", "auth"];
-/// The rclone configuration under the home, and its keys that name a thing and open nothing: the
-/// identifier of the OAuth client and of the folder. They are no credential values.
+/// The rclone configuration and the sign-in of Codex under the home, each with its keys that name a
+/// thing and open nothing (an OAuth client, a folder, an account, a time). They are no credential
+/// values; every other key of the file is one.
 const RCLONE: &str = ".config/rclone/rclone.conf";
-const RCLONE_IDENTIFIERS: [&str; 2] = ["client_id", "root_folder_id"];
+const CODEX: &str = ".codex/auth.json";
+const IDENTIFIERS: [(&str, &[&str]); 2] = [
+    (RCLONE, &["client_id", "root_folder_id"]),
+    (
+        CODEX,
+        &[
+            "client_id",
+            "issuer",
+            "account_id",
+            "login_owner_id",
+            "last_refresh",
+        ],
+    ),
+];
 /// The endings of a file read as `key = value`, `key: value` or `KEY=value` lines.
 const KEY_VALUE_ENDINGS: [&str; 7] = [".conf", ".ini", ".cfg", ".yml", ".yaml", ".env", ".toml"];
 
@@ -698,10 +712,13 @@ impl Credentials {
         } else {
             found.push((String::new(), Secret(trim(&bytes.0).to_vec())));
         }
-        let rclone = path.ends_with(RCLONE);
+        let identifiers = IDENTIFIERS
+            .iter()
+            .find(|(file, _)| path.ends_with(file))
+            .map_or(&[][..], |(_, keys)| keys);
         for (member, value) in found {
             let key = member.rsplit('.').next().unwrap_or_default();
-            if value.0.len() < SHORTEST || (rclone && RCLONE_IDENTIFIERS.contains(&key)) {
+            if value.0.len() < SHORTEST || identifiers.contains(&key) {
                 continue;
             }
             let mut label = match member.as_str() {
@@ -839,9 +856,10 @@ fn credentials(s: &impl System, credentials: &Path) -> Credentials {
     match s.home() {
         Some(home) => {
             c.take(&home.join(RCLONE));
+            c.take(&home.join(CODEX));
             c.take(&home.join(".config/gh/hosts.yml"));
         }
-        None => c.unreadable += 2,
+        None => c.unreadable += 3,
     }
     c
 }

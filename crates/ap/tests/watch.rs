@@ -9440,6 +9440,77 @@ fn record_triage_leaves_out_the_identifiers_of_the_rclone_configuration() {
 
 // spec: specs/ap/watch.md#R54
 #[test]
+fn record_triage_reads_the_sign_in_of_codex_behind_its_link() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = github_secret();
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s1.jsonl",
+        &format!("{{\"content\":\"use {secret} now\"}}\n"),
+        now - 60,
+    );
+    f.at(5);
+    f.pass();
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    // The same value under every name, so that only the name decides.
+    let auth = f.home.join(".codex/auth.json");
+    put_file(
+        &auth,
+        &json!({
+            "OPENAI_API_KEY": secret,
+            "last_refresh": secret,
+            "tokens": {
+                "access_token": secret, "id_token": secret, "refresh_token": secret,
+                "account_id": secret, "login_owner_id": secret,
+                "oauth_provenance": {"client_id": secret, "issuer": secret},
+            },
+        })
+        .to_string(),
+    );
+    // The account the policy names holds a link to it, which is counted and not followed.
+    let account = f.home.join(".codex-template");
+    std::fs::create_dir_all(&account).unwrap();
+    std::os::unix::fs::symlink(&auth, account.join("auth.json")).unwrap();
+    set_policy(
+        &mut f,
+        json!({"accounts": {"codex": account.to_string_lossy()}}),
+    );
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!(
+        (
+            exit,
+            &v["matched_credentials"],
+            &v["credentials_unreadable"]
+        ),
+        (0, &json!(4), &json!(1)),
+        "{v}"
+    );
+    for (member, opened) in [
+        ("OPENAI_API_KEY", true),
+        ("tokens.access_token", true),
+        ("tokens.id_token", true),
+        ("tokens.refresh_token", true),
+        ("last_refresh", false),
+        ("tokens.account_id", false),
+        ("tokens.login_owner_id", false),
+        ("tokens.oauth_provenance.client_id", false),
+        ("tokens.oauth_provenance.issuer", false),
+    ] {
+        let label = format!("{}#{member}", auth.display());
+        assert_eq!(
+            f.findings.contains_key(&k("triage", &label)),
+            opened,
+            "{label}"
+        );
+    }
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
 fn record_triage_match_opens_one_urgent_finding_per_credential() {
     let mut f = F::quiet();
     let now = f.now();
