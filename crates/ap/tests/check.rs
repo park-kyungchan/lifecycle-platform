@@ -5439,6 +5439,7 @@ fn check_traceparent_validation_and_pc_env_prefix() {
         max_slots: 3,
         cargo_jobs: 6,
         slot_wait_seconds: 180,
+        max_authors: None,
         stages: None,
     };
     assert_eq!(

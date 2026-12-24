@@ -421,6 +421,10 @@ fn stage_min_mb(pc: &Pc, role: &str) -> u64 {
 fn bound_of(reading: &check::Reading, pc: &Pc, role: &str, total: u64, review: u64) -> (u64, bool) {
     let t = (pc.busy_load * reading.cpus as f64 * 100.0).round() as i128;
     let load = (t - i128::from(reading.load_x100)).max(t / 2).max(0) as u64 / 100;
+    let load = match pc.max_authors {
+        Some(most) if author(role) => load.min(most),
+        _ => load,
+    };
     let new_mb = stage_min_mb(pc, role);
     if new_mb == 0 {
         return (load, false);

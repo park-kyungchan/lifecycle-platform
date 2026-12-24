@@ -277,6 +277,8 @@ pub struct Pc {
     pub max_slots: u64,
     pub cargo_jobs: u64,
     pub slot_wait_seconds: u64,
+    /// The most stages in flight beside which an author is still placed, plus one (`specs/ap/run.md` R91).
+    pub max_authors: Option<u64>,
     /// The stage account of `hosts.pc.stages` (R16): where a look of `ap run` runs; `ap check`
     /// reads it and ignores it.
     pub stages: Option<Stages>,
@@ -330,6 +332,7 @@ impl Cloud {
             max_slots: DEFAULT_PC_MAX_SLOTS,
             cargo_jobs: DEFAULT_PC_CARGO_JOBS,
             slot_wait_seconds: DEFAULT_PC_SLOT_WAIT_SECONDS,
+            max_authors: None,
             stages: None,
         }
     }
@@ -445,6 +448,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                         "stages",
                         "max_slots",
                         "cargo_jobs",
+                        "max_authors",
                         "slot_wait_seconds",
                         "availability_class",
                         "staleness_slo_hours",
@@ -455,7 +459,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
         .ok_or_else(|| {
             invalid(
                 "hosts.pc",
-                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, review_min_available_mb, stages, max_slots, cargo_jobs, slot_wait_seconds, availability_class and staleness_slo_hours besides",
+                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, review_min_available_mb, stages, max_slots, cargo_jobs, max_authors, slot_wait_seconds, availability_class and staleness_slo_hours besides",
             )
         })?;
     let ssh = (m["ssh"].as_str())
@@ -508,6 +512,13 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
             .filter(|n| (MIN_PC_CARGO_JOBS..=MAX_PC_CARGO_JOBS).contains(n))
             .ok_or_else(|| invalid("hosts.pc.cargo_jobs", "is not a whole number from 1 to 64"))?,
     };
+    let max_authors = (m.get("max_authors"))
+        .map(|v| {
+            v.as_u64().filter(|n| (1..=32).contains(n)).ok_or_else(|| {
+                invalid("hosts.pc.max_authors", "is not a whole number from 1 to 32")
+            })
+        })
+        .transpose()?;
     let slot_wait_seconds = match m.get("slot_wait_seconds") {
         None => DEFAULT_PC_SLOT_WAIT_SECONDS,
         Some(v) => v
@@ -554,6 +565,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
         busy_load,
         min_available_mb,
         review_min_available_mb,
+        max_authors,
         max_slots,
         cargo_jobs,
         slot_wait_seconds,
@@ -5295,6 +5307,7 @@ mod tests {
                 max_slots: 3,
                 cargo_jobs: 6,
                 slot_wait_seconds: 180,
+                max_authors: None,
                 stages: None,
             })
         );
@@ -5362,7 +5375,8 @@ mod tests {
             assert_eq!(read.unwrap().unwrap().review_min_available_mb, good);
         }
         for bad in [json!(0), json!(33), json!(3.5), json!("3"), json!(null)] {
-            starts(with("max_slots", bad), "hosts.pc.max_slots");
+            starts(with("max_slots", bad.clone()), "hosts.pc.max_slots");
+            starts(with("max_authors", bad), "hosts.pc.max_authors");
         }
         for good in [1, 3, 32] {
             assert_eq!(
@@ -5515,6 +5529,7 @@ mod tests {
             max_slots: 3,
             cargo_jobs: 6,
             slot_wait_seconds: 180,
+            max_authors: None,
             stages: None,
         };
         let probe = |load: &str, wsl: u64, windows: Option<u64>| Probe {
@@ -5856,6 +5871,7 @@ mod tests {
                     max_slots: 3,
                     cargo_jobs: 6,
                     slot_wait_seconds: 180,
+                    max_authors: None,
                     stages: None,
                 },
                 cloud: Some(Cloud {

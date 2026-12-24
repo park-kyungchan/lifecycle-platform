@@ -16828,6 +16828,45 @@ fn pc_r90_a_load_of_every_processor_still_admits_stages_to_half_of_them() {
     }
 }
 
+// spec: specs/ap/run.md#R91
+#[test]
+fn pc_r91_the_policys_most_authors_bounds_authors_and_no_reviewer() {
+    for (role, held, reason, bound) in [
+        ("implementer", 5, Value::Null, 6),
+        ("fixer", 6, json!("pc_busy"), 6),
+        ("reviewer", 6, Value::Null, 14),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        f.pc_readings(22, "0.50", 14_500 * 1024);
+        let mut open = f.open_policy();
+        let mut hosts = f.hosts(true);
+        hosts["pc"]["busy_load"] = json!(1.0);
+        hosts["pc"]["min_available_mb"] = json!(3072);
+        hosts["pc"]["review_min_available_mb"] = json!(1000);
+        hosts["pc"]["max_authors"] = json!(6);
+        open["hosts"] = hosts;
+        f.policy_is(&open);
+        let _locks: Vec<Held> = (0..held)
+            .map(|i| f.pc_hold_role(&format!("{:016x}", 0x5555 + i), "reviewer"))
+            .collect();
+        let mut req = if role == "reviewer" {
+            f.look("x.md")
+        } else {
+            f.pc_author(role, "x.md")
+        };
+        req["expect"] = json!({"first_line": "Verdict: *"});
+        let (v, _) = f.run(&req).unwrap();
+        assert_eq!(
+            (&v["host_reason"], &v["host_bound"]),
+            (&reason, &json!({"stages": held, "bound": bound})),
+            "{role}: {v}"
+        );
+    }
+}
+
 // spec: specs/ap/run.md#R89
 #[test]
 fn pc_r89_an_author_is_charged_as_a_build_only_while_it_builds() {

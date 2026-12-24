@@ -243,6 +243,7 @@
       "review_min_available_mb": 1000,
       "max_slots": 3,
       "cargo_jobs": 4,
+      "max_authors": 6,
       "stages": {
         "ssh": "apstage@ap-stages",
         "work": "/home/apstage/work/ap-stages"
