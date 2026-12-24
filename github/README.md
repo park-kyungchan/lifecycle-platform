@@ -26,7 +26,8 @@ The file names three repositories. Two are the repositories of the host, by the 
 `education-platform`); GitHub renamed both and redirects the old names. The third, `park-kyungchan/lifecycle-corpus`,
 is the repository of the corpus of design sources, whose clone is under /root/workspace/external.
 
-The three repositories are public. Each entry wants the same: the four merge settings; the Actions policy
+lifecycle-platform and lifecycle-corpus are public, academy-platform is private. Each entry wants the
+same: the four merge settings; the Actions policy
 `selected` with the actions GitHub owns, no other verified creator, SHA pinning, and the patterns its
 workflows use (lifecycle-platform `Swatinem/rust-cache@*`; academy-platform `Swatinem/rust-cache@*` and
 `oven-sh/setup-bun@*`; lifecycle-corpus none); Dependabot alerts and Dependabot security pull requests on;
