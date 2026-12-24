@@ -524,6 +524,10 @@ const CONTAINED: usize = 20;
 const CREDENTIAL_BOUND: u64 = 4 * 1024 * 1024;
 /// The words one of which the name of a `*.json` file of an account directory holds.
 const ACCOUNT_WORDS: [&str; 4] = ["cred", "oauth", "token", "auth"];
+/// The rclone configuration under the home, and its keys that name a thing and open nothing: the
+/// identifier of the OAuth client and of the folder. They are no credential values.
+const RCLONE: &str = ".config/rclone/rclone.conf";
+const RCLONE_IDENTIFIERS: [&str; 2] = ["client_id", "root_folder_id"];
 /// The endings of a file read as `key = value`, `key: value` or `KEY=value` lines.
 const KEY_VALUE_ENDINGS: [&str; 7] = [".conf", ".ini", ".cfg", ".yml", ".yaml", ".env", ".toml"];
 
@@ -694,8 +698,10 @@ impl Credentials {
         } else {
             found.push((String::new(), Secret(trim(&bytes.0).to_vec())));
         }
+        let rclone = path.ends_with(RCLONE);
         for (member, value) in found {
-            if value.0.len() < SHORTEST {
+            let key = member.rsplit('.').next().unwrap_or_default();
+            if value.0.len() < SHORTEST || (rclone && RCLONE_IDENTIFIERS.contains(&key)) {
                 continue;
             }
             let mut label = match member.as_str() {
@@ -832,7 +838,7 @@ fn credentials(s: &impl System, credentials: &Path) -> Credentials {
     }
     match s.home() {
         Some(home) => {
-            c.take(&home.join(".config/rclone/rclone.conf"));
+            c.take(&home.join(RCLONE));
             c.take(&home.join(".config/gh/hosts.yml"));
         }
         None => c.unreadable += 2,

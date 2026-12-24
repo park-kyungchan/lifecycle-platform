@@ -9388,6 +9388,58 @@ fn record_triage_batch_gives_each_action_a_request_id() {
 
 // spec: specs/ap/watch.md#R54
 #[test]
+fn record_triage_leaves_out_the_identifiers_of_the_rclone_configuration() {
+    let mut f = F::quiet();
+    let now = f.now();
+    let secret = github_secret();
+    put_record(
+        &f,
+        ".claude/projects/-root-work/s1.jsonl",
+        &format!("{{\"content\":\"use {secret} now\"}}\n"),
+        now - 60,
+    );
+    f.at(5);
+    f.pass();
+    f.files
+        .insert("/proc/self/status".into(), b"Uid:\t0\t0\t0\t0\n".to_vec());
+    let creds = credentials_dir(&f);
+    set_policy(&mut f, json!({"accounts": {}}));
+    // The same value under every name, so that only the name decides.
+    let rclone = f.home.join(".config/rclone/rclone.conf");
+    put_file(
+        &rclone,
+        &format!(
+            "[a.b]\nclient_id = {secret}\nroot_folder_id = {secret}\nclient_secret = {secret}\n\
+             token = {{\"access_token\":\"{secret}\",\"refresh_token\":\"{secret}\"}}\n"
+        ),
+    );
+    // The same name in another credential file is still a credential.
+    let other = creds.join("other.conf");
+    put_file(&other, &format!("client_id = {secret}\n"));
+    f.reset();
+    let (v, exit) = triage(&mut f, &creds);
+    assert_eq!((exit, &v["matched_credentials"]), (0, &json!(4)), "{v}");
+    for (label, opened) in [
+        (format!("{}#a.b.client_secret", rclone.display()), true),
+        (format!("{}#a.b.token.access_token", rclone.display()), true),
+        (
+            format!("{}#a.b.token.refresh_token", rclone.display()),
+            true,
+        ),
+        (format!("{}#client_id", other.display()), true),
+        (format!("{}#a.b.client_id", rclone.display()), false),
+        (format!("{}#a.b.root_folder_id", rclone.display()), false),
+    ] {
+        assert_eq!(
+            f.findings.contains_key(&k("triage", &label)),
+            opened,
+            "{label}"
+        );
+    }
+}
+
+// spec: specs/ap/watch.md#R54
+#[test]
 fn record_triage_match_opens_one_urgent_finding_per_credential() {
     let mut f = F::quiet();
     let now = f.now();
