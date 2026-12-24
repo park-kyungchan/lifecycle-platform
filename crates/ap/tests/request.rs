@@ -2571,7 +2571,9 @@ fn commanded(t: &str, name: &str, args: Option<&str>) -> Value {
     let short = name.trim_start_matches('/');
     typed(
         t,
-        &format!("<command-message>{short}</command-message>\n<command-name>{name}</command-name>{args}"),
+        &format!(
+            "<command-message>{short}</command-message>\n<command-name>{name}</command-name>{args}"
+        ),
     )
 }
 /// The hook reading, with the command's name for the words of a command.
@@ -2612,7 +2614,10 @@ fn r33_the_words_after_a_command_are_recorded_and_verified_at_stop() {
     let row = f.request("rq3").clone();
     assert_eq!(row["words"], said);
     assert_eq!(row["reading"], hook_reading(Some("/claude-print")));
-    assert_eq!((&row["kind"], &row["words_verified"]), (&json!("order"), &json!(false)));
+    assert_eq!(
+        (&row["kind"], &row["words_verified"]),
+        (&json!("order"), &json!(false))
+    );
     // `Stop` finds the line of the command and keeps the reading.
     f.files.insert(
         hooked(),
@@ -2623,7 +2628,10 @@ fn r33_the_words_after_a_command_are_recorded_and_verified_at_stop() {
     let (_, new) = (f.requests().into_iter())
         .find(|(_, o)| o["status"] == "current")
         .unwrap();
-    assert_eq!((&new["words"], &new["words_verified"]), (&json!(said), &json!(true)));
+    assert_eq!(
+        (&new["words"], &new["words_verified"]),
+        (&json!(said), &json!(true))
+    );
     assert_eq!(new["reading"], hook_reading(Some("/claude-print")));
     // The record holds the line already: verified at once; a line break ends the name too.
     let mut f = holding(&[commanded(T, "/plugin:cmd", Some("go on"))]);
@@ -2646,7 +2654,10 @@ fn r33_the_words_after_a_command_are_recorded_and_verified_at_stop() {
     f.files.insert(hooked(), lines(&[typed(T, "/tmp is full")]));
     hook(&mut f, None, &stopped("sess-1")).unwrap();
     let row = f.request("rq3");
-    assert_eq!((&row["words"], &row["status"]), (&json!("is full"), &json!("current")));
+    assert_eq!(
+        (&row["words"], &row["status"]),
+        (&json!("is full"), &json!("current"))
+    );
     assert_eq!(row["reading"], hook_reading(Some("/tmp")));
     // The name is masked and cut as it goes into the reading.
     let token = format!("ghp_{}", invented_run(36));
@@ -2655,7 +2666,12 @@ fn r33_the_words_after_a_command_are_recorded_and_verified_at_stop() {
     let reading = f.request("rq3")["reading"].as_str().unwrap().to_owned();
     assert!(!reading.contains(&token), "{reading}");
     let mut f = F::new();
-    hook(&mut f, None, &submitted(&format!("/{} go", "a:".repeat(900)))).unwrap();
+    hook(
+        &mut f,
+        None,
+        &submitted(&format!("/{} go", "a:".repeat(900))),
+    )
+    .unwrap();
     assert!(f.request("rq3")["reading"].as_str().unwrap().len() < 200);
 }
 // spec: specs/ap/request.md#R33
@@ -2691,7 +2707,10 @@ fn r33_antigravity_records_the_words_after_a_command() {
     let message = injected(&mut f, &agy_record(), "/plan build it");
     assert!(message.contains("(verified, unrouted)"), "{message}");
     let row = f.request("rq3").clone();
-    assert_eq!((&row["words"], &row["reading"]), (&json!("build it"), &json!(hook_reading(Some("/plan")))));
+    assert_eq!(
+        (&row["words"], &row["reading"]),
+        (&json!("build it"), &json!(hook_reading(Some("/plan"))))
+    );
     // Unverified first, then verified at `Stop`.
     let mut f = F::new();
     let message = injected(&mut f, &agy_record(), "/plan build it");
@@ -2729,7 +2748,15 @@ fn r34_a_message_of_another_agent_session_is_never_the_users() {
 fn r35_words_that_begin_with_a_stop_get_a_hint_and_keep_their_kind() {
     let hint = " Its words begin with a stop: if it is one, end the effects first and supersede it with kind stop.";
     for said in [
-        "멈춰", "중단해줘", "중지!", " 그만하자", "스톱", "stop", "Stop, please", "HALT.", "stop중",
+        "멈춰",
+        "중단해줘",
+        "중지!",
+        " 그만하자",
+        "스톱",
+        "stop",
+        "Stop, please",
+        "HALT.",
+        "stop중",
         "/lead 중단하고 보고해",
     ] {
         let mut f = F::new();
@@ -2740,7 +2767,10 @@ fn r35_words_that_begin_with_a_stop_get_a_hint_and_keep_their_kind() {
         );
         assert_eq!(f.request("rq3")["kind"], "order", "{said}");
         let mut f = F::new();
-        assert!(injected(&mut f, &agy_record(), said).ends_with(hint), "{said}");
+        assert!(
+            injected(&mut f, &agy_record(), said).ends_with(hint),
+            "{said}"
+        );
     }
     let mut f = holding(&[typed(T, "stop")]);
     assert_eq!(
@@ -2749,7 +2779,13 @@ fn r35_words_that_begin_with_a_stop_get_a_hint_and_keep_their_kind() {
     );
     // Other words that begin so, and a stop at the end, get none.
     for said in [
-        "중단원 평가를 만들어줘", "그만큼 더", "stopwatch", "stop-hook is broken", "halting", "작업 중단", "go on",
+        "중단원 평가를 만들어줘",
+        "그만큼 더",
+        "stopwatch",
+        "stop-hook is broken",
+        "halting",
+        "작업 중단",
+        "go on",
     ] {
         let mut f = F::new();
         assert_eq!(
