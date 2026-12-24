@@ -6,6 +6,8 @@ Read the part you need, when you need it. The skill `lead` says when to use each
 
 Write it into a file, in English: the goal and who uses it first; the repository, branch and base; the files that may change; what may not be done; what is already decided, and what the worker may decide alone; the test that decides, which the worker may not weaken; what is true now, with `path:line`; and the file and form of the result. Give only the context and tools it needs (`palantir/docs/foundry/ai-fde/best-practices.md:21-23`), but quote the corpus passages it rests on: a worker on the PC sees only its worktree and the files you name.
 
+- **No open question.** The order names the ids of the decisions it carries (`r<N>-answers.md`), and the plan gives every id a step or "not built". Before the first order of a plan goes out, a fresh light run reads only what the worker will see and lists what it would have to guess. Answer each guess about what is wanted; mark each about the way as the worker's to decide.
+- **A front end or a way to present something** follows the skill [front-end](../../front-end/SKILL.md), before any order to build.
 - **On the PC**, `ap run` with `"host":"pc"` takes one order and returns one patch and one typed result with its questions and findings; the server pushes and lands. The scratch directory in `limits` must not exist yet, `cwd` is a clean worktree, and a worker whose premise is wrong stops and says so: run it again with a corrected order. A worker stages, and its freedom grows with its record (`palantir/docs/foundry/ontology/why-ontology.md:124`). The members are in `git -C /root/workspace/platforms/lifecycle-platform show origin/main:specs/ap/run.md` (R57 and R84). When the PC is off, the work waits unless it is urgent.
 - **On this server**, an author (`implementer` or `fixer`) needs `limits` `{"scratch": <new directory>, "write": [<cwd>]}`: without `cwd` in `write` its worktree is read-only and `ap run` refuses it (`cwd_read_only`). Leave out `permission_mode`. Example: `{"role":"implementer","account":"/a","model":"sonnet","effort":"high","cwd":"/w/wt","prompt":"/w/p.md","out":"/w/o.md","limits":{"scratch":"/w/sc","write":["/w/wt"]}}`
 - **One answer without a change** is a run of the skill `agy-print` or `claude-print`. It cannot ask back.
@@ -27,7 +29,7 @@ For an act that cannot be undone, take a fresh run of your own family and one of
 
 ## The interview
 
-For a new want, or when he changes the goal, follow the skill [interview](../../interview/SKILL.md): it has the rounds, the page he answers on and the way back of his answer. An order that can be undone and leaves no question open starts at once.
+For a new want, or when he changes the goal, follow the skill [interview](../../interview/SKILL.md): it has the rounds of intent, design and plan. An order that can be undone and leaves no question open starts at once.
 
 ## An intent and its criteria
 

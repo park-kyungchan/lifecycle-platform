@@ -2,7 +2,7 @@
 """The fixed core of an interview page (skill interview): the questions of a round, the page, the answer that comes back.
 
   interview form                        prints an example of r<N>.json with every field
-  interview check r<N>.json             refuses a round that he could not answer by leaving it alone
+  interview check r<N>.json             refuses a round that he could not answer by leaving it alone, or without its basis and counsels
   interview page r<N>.json design.html  prints the design with the questions and assets/answers.js at its marker
   interview read r<N>.json answer.txt   prints every decision of the round as Markdown, from the text he pasted
 
@@ -18,9 +18,12 @@ ANSWERS_JS = Path(__file__).resolve().parent.parent / "assets/answers.js"
 MARKER = "<!-- interview -->"
 KINDS = ("questions", "proposals", "criteria")
 FORM = {
-    "id": "the-key-of-the-intent", "round": 1, "title": "the title he sees", "settled": ["what earlier rounds decided, one sentence each; the page shows it first"],
+    "id": "the-key-of-the-intent", "round": 1, "stage": "intent", "title": "the title he sees",
+    "whole": "what this work is a part of, and which part this round settles", "basis": ["palantir/<path>:<line> what follows from it, or: searched in vain for <words>"],
+    "counsel": {"claude": "r1.claude.md", "agy": "none: why it is missing"}, "changed": "what the counsels changed and by which fact, or: nothing",
+    "settled": ["what earlier rounds decided, one sentence each; the page shows it first"],
     "questions": [
-        {"id": "1-1", "group": "a heading", "ask": "a question with options?", "why": "what hangs on the answer", "options": ["one", "other"], "default": 0},
+        {"id": "1-1", "group": "a heading", "ask": "a question with options?", "why": "what hangs on the answer", "options": ["one", "other"], "default": 0, "show": "in design and plan: what he does or sees differently"},
         {"id": "1-2", "group": "a heading", "ask": "a question where several may hold?", "why": "what hangs on it", "options": ["a", "b", "c"], "many": True, "default": [0, 2]},
         {"id": "1-3", "group": "a heading", "ask": "a question for a slider, an order or a drawing?", "why": "what hangs on it", "default": 10},
         {"id": "1-4", "group": "a heading", "ask": "a question that decides the design: he answers before he sees the default?", "why": "what hangs on it", "options": ["this", "that"], "default": 1, "first": True},
@@ -31,6 +34,8 @@ FORM = {
 
 
 FIRST_AT_MOST = 5
+STAGES = ("intent", "design", "plan")
+FAMILIES = ("claude", "agy")
 
 
 class Refused(Exception):
@@ -81,6 +86,32 @@ def faults_of(round_):
     return faults
 
 
+def proof_faults(round_, folder):
+    """What shows how a round came about. An answer is read without it, so that rounds from before this rule stay readable."""
+    faults = []
+    if round_.get("stage") not in STAGES:
+        faults.append(f"stage_unknown@round: {', '.join(STAGES)}")
+    faults += [f"field_missing@round: {name}" for name in ("whole", "changed") if not (isinstance(round_.get(name), str) and round_[name].strip())]
+    basis = round_.get("basis")
+    if not (isinstance(basis, list) and basis and all(isinstance(line, str) and line.strip() for line in basis)):
+        faults.append("field_missing@round: basis, a list of path:line or of the words searched in vain")
+    counsel, came = round_.get("counsel") if isinstance(round_.get("counsel"), dict) else {}, 0
+    for family in FAMILIES:
+        said = one(counsel.get(family) or "")
+        if re.match(r"none: \S", said):
+            continue
+        if said and (folder / said).is_file() and (folder / said).stat().st_size:
+            came += 1
+        else:
+            faults.append(f"counsel_missing@{family}: its answer file beside the round, or 'none: <reason>'")
+    if not came and not any(fault.startswith("counsel_missing") for fault in faults):
+        faults.append("counsel_missing@round: at least one family must have answered")
+    if round_.get("stage") in STAGES[1:]:
+        faults += [f"show_missing@questions/{item.get('id')}: what he does or sees differently" for item in round_.get("questions") or []
+                   if not (isinstance(item.get("show"), str) and item["show"].strip())]
+    return faults
+
+
 def default_faults(item, place):
     if item.get("default") is None:
         return [f"default_missing@{place}: untouched must be an answer"]
@@ -95,12 +126,14 @@ def default_faults(item, place):
     return []
 
 
-def load(path):
+def load(path, proof=False):
     try:
         round_ = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise Refused(f"round_unreadable@{path}: {error}")
     faults = faults_of(round_)
+    if proof and isinstance(round_, dict):
+        faults += proof_faults(round_, Path(path).resolve().parent)
     if faults:
         raise Refused("\n".join(faults))
     return round_
@@ -231,10 +264,10 @@ def main(argv):
         if argv == ["form"]:
             print(json.dumps(FORM, ensure_ascii=False, indent=1))
         elif len(argv) == 2 and argv[0] == "check":
-            round_ = load(argv[1])
+            round_ = load(argv[1], proof=True)
             print("ok: " + ", ".join(f"{len(round_.get(kind) or [])} {kind}" for kind in KINDS))
         elif len(argv) == 3 and argv[0] == "page":
-            print(page(load(argv[1]), Path(argv[2]).read_text(encoding="utf-8")))
+            print(page(load(argv[1], proof=True), Path(argv[2]).read_text(encoding="utf-8")))
         elif len(argv) == 3 and argv[0] == "read":
             print(read(load(argv[1]), Path(argv[2]).read_text(encoding="utf-8")))
         else:

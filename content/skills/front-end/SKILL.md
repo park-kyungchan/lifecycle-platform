@@ -1,0 +1,16 @@
+---
+name: front-end
+description: "Use when you design, order or change anything the user or a pupil looks at or plays with: a screen, a page, an artifact, a 3D scene, an icon, a way to present something (3D 디자인, 프론트엔드, 화면, 내용전달방식, 아이콘). How a daring design is ordered, judged and shown."
+---
+
+# Front end
+
+The user's standing order, which goes word for word into every order for a design:
+
+> 3D 디자인과 내용전달방식 등 프론트엔드에 관한 것은, 절대 기존 고정관념에 얽매이지 말고 항상 창의적이고 획기적이고 도전적인 것으로 제안해라 (reading: in 3D design, in the way something is told and in everything of the front end, never be bound by fixed ideas; always propose what is creative, groundbreaking and daring.)
+
+- **Who designs:** a strong model (Opus 5.6, or its like in the policy file) in a fresh run, from his words, the facts and what a person does with the thing. Give it no layout of yours and no earlier page as a pattern. A light model may build what was designed.
+- **What to ask for:** praise words alone lead every design to the same look (`anthropic/writing/engineering/harness-design-long-running-apps.md:55`, below `/root/workspace/external/reference-docs/`). Ask for three ideas drawn from the subject itself that differ in form and handling, not in colour, one of them chosen with a reason, and for the habits it leaves out, the look of the last design among them.
+- **How it is judged:** first by whether it could belong to no other subject and holds together as one thing, then by craft (the same article, lines 38 to 45). Daring in form, plain in reading: an effect that makes reading, answering or working slower is a fault.
+- **Before he sees it:** open it in a browser at the size he uses, work through it once as he would, and look at the pictures. What he has to judge by handling is shown as something he can handle, with two ways side by side where the choice is open.
+- A page follows [standalone-html.md](../report/references/standalone-html.md); a page with questions the skill [interview](../interview/SKILL.md).

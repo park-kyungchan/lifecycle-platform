@@ -45,10 +45,10 @@ Who builds a thing neither writes nor judges its criterion (`palantir/docs/found
 
 ## From want to first use
 
-1. **Interview, then intent**: here thought pays most. With a specification from an in-depth interview, models of different strength built alike (`anthropic/writing/blog/spending-your-effort.md:82-86`, one author's trial). First, without the user: his earlier words, the corpus, the store, one trial. Then the rounds with him, as the skill [interview](../interview/SKILL.md) describes, until no open question would change the design. The intent stands in the store (`ap intent`), its criteria agreed before the build.
+1. **Interview, then intent**: here thought pays most. With a specification from an in-depth interview, models of different strength built alike (`anthropic/writing/blog/spending-your-effort.md:82-86`, one author's trial). First, without the user: his earlier words, the corpus, the store, one trial. Then the rounds with him, as the skill [interview](../interview/SKILL.md) describes. When no open question would change the design, propose to him that it is enough; he may want more. The intent stands in the store (`ap intent`), its criteria agreed before the build.
 2. **Trial**: an unknown engine, interface or speed is tried in a scratch directory for at most 30 minutes.
-3. **Design**: only work that is hard to undo gets a reviewed design: a store schema, the engine, security, the policy file, delivery, a deletion of data, a change of the whole host, or an effect outside it. One file, at most 150 lines, one attack by another family; open objections become tests.
-4. **Plan**: one file, `<task directory>/START.md`, with the pull requests in order. Write no kickoff, result or corpus files; the files of an interview are kept.
+3. **Design**: only work that is hard to undo gets a reviewed design: a store schema, the engine, security, the policy file, delivery, a deletion of data, a change of the whole host, or an effect outside it. One file, at most 150 lines, one attack by another family; open objections become tests. He sees it as a page he answers (skill interview, "A design round and a plan round").
+4. **Plan**: one file, `<task directory>/START.md`, with the pull requests in order, shown to him on the same kind of page. Write no kickoff, result or corpus files; the files of an interview are kept.
 5. **Order**: who uses it first, the test that decides, the files it may change, the way back.
 6. **Landing**: [BUILD-AND-DELIVERY.md](../../runtime-references/BUILD-AND-DELIVERY.md). Without one real use it is not done.
 
