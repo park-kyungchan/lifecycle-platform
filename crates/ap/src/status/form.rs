@@ -41,9 +41,10 @@ pub(super) fn line(work: &Path, dir: &str, max: usize) -> Option<String> {
         .filter(|n| !n.starts_with('.') && !NAMES.contains(&n.as_str()))
         .collect();
     outside.sort();
-    let length = (long > START_LINES)
-        .then(|| format!("START.md has {long} lines, at most {START_LINES}; "))
-        .unwrap_or_default();
+    let length = match long > START_LINES {
+        true => format!("START.md has {long} lines, at most {START_LINES}; "),
+        false => String::new(),
+    };
     if outside.is_empty() && length.is_empty() {
         return None;
     }
