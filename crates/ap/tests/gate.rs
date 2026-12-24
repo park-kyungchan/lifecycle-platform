@@ -1,5 +1,5 @@
-//! `ap gate` against a fake GitHub: every `gh api graphql` reading is scripted, `gh pr ready` is
-//! recorded, and the clock is virtual (a pause moves it). Each test names the case of
+//! `ap gate` against a fake GitHub: every `gh api graphql` reading is scripted, the checks of a
+//! reading are served as the workflow runs and jobs of its head, `gh pr ready` is recorded, and the clock is virtual (a pause moves it). Each test names the case of
 //! `await-autoreview.sh` or of the gate part of `deliver.sh` it now holds.
 #![allow(
     clippy::unwrap_used,
@@ -26,8 +26,19 @@ struct Gh {
     clock: Duration,
     /// The next this many `gh pr ready` calls without `--undo` fail.
     ready_fails: usize,
-    /// The readings of further pages of check entries, by cursor.
-    pages: std::collections::BTreeMap<String, Value>,
+    /// The head and the entries of the checks of the last reading, served by the Actions API.
+    head: String,
+    nodes: Vec<Value>,
+    /// The workflow file the runs name.
+    workflow: &'static str,
+    /// How GitHub answers a read of the Actions API in place of the runs: its stdout and stderr.
+    actions_say: Option<(&'static str, &'static str)>,
+    /// The first page of a list that cannot be read, from 2.
+    lost_page: Option<usize>,
+    /// The status of the head cannot be read.
+    status_fails: bool,
+    /// A newer run of this status that lists a job `scope` and no job `rust`.
+    newer_without_job: Option<&'static str>,
     /// REST answers for `repos/{repo}/actions/runs/{id}/jobs?per_page=100`, keyed by endpoint path.
     jobs: std::collections::BTreeMap<String, Value>,
     /// `gh` cannot be started (also `gh --version`).
@@ -52,7 +63,13 @@ impl Gh {
             base: Instant::now(),
             clock: Duration::ZERO,
             ready_fails: 0,
-            pages: Default::default(),
+            head: String::new(),
+            nodes: vec![],
+            workflow: ".github/workflows/rust.yml",
+            actions_say: None,
+            lost_page: None,
+            status_fails: false,
+            newer_without_job: None,
             jobs: Default::default(),
             missing: false,
             threads_fail: false,
@@ -61,6 +78,99 @@ impl Gh {
             files: Default::default(),
             env_calls: vec![],
         }
+    }
+    /// The workflow runs of the head with their jobs: one run for each entry `rust`, which the other
+    /// entries are jobs of too. An entry without a workflow run has none.
+    fn runs(&self) -> Vec<(Value, Vec<Value>)> {
+        let lower = |v: &Value| v.as_str().map(str::to_ascii_lowercase);
+        let job = |i: usize, n: &Value| {
+            json!({"id": 5000 + i, "name": n["name"], "status": lower(&n["status"]),
+                "conclusion": lower(&n["conclusion"]), "steps": [{"name": "Run ./check"}]})
+        };
+        let all = || {
+            let nodes = self.nodes.iter().enumerate();
+            nodes.filter(|(_, n)| n["__typename"] == "CheckRun")
+        };
+        let others: Vec<Value> = all()
+            .filter(|(_, n)| n["name"] != "rust")
+            .map(|(i, n)| job(i, n))
+            .collect();
+        all()
+            .filter(|(_, n)| n["name"] == "rust")
+            .filter(|(_, n)| n["checkSuite"]["workflowRun"].is_object())
+            .map(|(i, n)| {
+                let of = &n["checkSuite"]["workflowRun"];
+                let made = [&of["createdAt"], &n["startedAt"]];
+                let made = made.into_iter().find_map(Value::as_str);
+                let run = json!({"id": 1000 + i, "head_sha": self.head, "path": self.workflow,
+                    "event": of["event"], "html_url": of["url"], "status": lower(&n["status"]),
+                    "conclusion": lower(&n["conclusion"]),
+                    "created_at": made.unwrap_or("2026-12-10T00:00:00Z")});
+                let jobs = others.iter().cloned().chain([job(i, n)]).collect();
+                (run, jobs)
+            })
+            .chain(self.newer_without_job.map(|status| {
+                let ended = (status == "COMPLETED").then_some("cancelled");
+                let run = json!({"id": 9000, "head_sha": self.head, "path": self.workflow,
+                    "event": "pull_request", "html_url": "https://github.com/o/r/actions/runs/9000",
+                    "status": lower(&json!(status)), "conclusion": ended,
+                    "created_at": "2026-12-11T00:00:00Z"});
+                (run, vec![json!({"id": 9001, "name": "scope", "status": "completed",
+                    "conclusion": "success", "steps": []})])
+            }))
+            .collect()
+    }
+    /// What the REST API says at `path`; None for a path of `jobs`.
+    fn rest(&self, path: &str) -> Option<Reply> {
+        let reply = |success: bool, stdout: String, stderr: &str| Reply {
+            success,
+            exit: None,
+            bytes: match stdout.is_empty() {
+                true => stderr.as_bytes().to_vec(),
+                false => stdout.as_bytes().to_vec(),
+            },
+            stdout: stdout.into_bytes(),
+        };
+        if let Some(sha) = path.strip_suffix("/status?per_page=100") {
+            assert!(sha.ends_with(&format!("/commits/{}", self.head)), "{path}");
+            if self.status_fails {
+                return Some(reply(false, String::new(), "HTTP 502"));
+            }
+            let statuses: Vec<Value> = self
+                .nodes
+                .iter()
+                .filter(|n| n["__typename"] == "StatusContext")
+                .map(|n| {
+                    json!({"context": n["context"], "target_url": n["targetUrl"],
+                        "state": n["state"].as_str().map(str::to_ascii_lowercase)})
+                })
+                .collect();
+            let all = json!({"state": "success", "statuses": statuses});
+            return Some(reply(true, all.to_string(), ""));
+        }
+        let (member, all) = if let Some((_, asked)) = path.split_once("/actions/runs?head_sha=") {
+            let of_head = asked.split('&').next() == Some(&self.head);
+            let runs = self.runs().into_iter().filter(|_| of_head);
+            ("workflow_runs", runs.map(|(run, _)| run).collect())
+        } else {
+            let (id, _) = path
+                .split_once("/actions/runs/")?
+                .1
+                .split_once("/jobs?filter=latest&")?;
+            let mut runs = self.runs().into_iter();
+            let found = runs.find(|(run, _)| run["id"].to_string() == id);
+            ("jobs", found.expect("the run of the jobs").1)
+        };
+        if let Some((stdout, stderr)) = self.actions_say {
+            return Some(reply(false, stdout.to_owned(), stderr));
+        }
+        let page: usize = path.rsplit_once("&per_page=100&page=")?.1.parse().ok()?;
+        if self.lost_page.is_some_and(|lost| page >= lost) {
+            return Some(reply(false, String::new(), "HTTP 502"));
+        }
+        let shown: Vec<&Value> = all.iter().skip((page - 1) * 100).take(100).collect();
+        let answer = json!({"total_count": all.len(), member: shown});
+        Some(reply(true, answer.to_string(), ""))
     }
     fn readies(&self) -> Vec<String> {
         let ready = self.calls.iter().filter(|c| c[0] == "pr");
@@ -136,6 +246,9 @@ impl System for Gh {
             });
         }
         if args.len() == 2 && args[0] == "api" && args[1].starts_with("repos/") {
+            if let Some(said) = self.rest(&args[1]) {
+                return Ok(said);
+            }
             return match self.jobs.get(&args[1]) {
                 Some(v) if !v.is_null() => Ok(ok(v.clone())),
                 _ => Ok(Reply {
@@ -166,13 +279,11 @@ impl System for Gh {
             };
             return Ok(ok(self.threads.get(page).cloned().unwrap_or(json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}))));
         }
-        if let Some(cursor) = args.iter().find_map(|a| a.strip_prefix("after=")) {
-            return match self.pages.get(cursor) {
-                Some(v) if !v.is_null() => Ok(ok(v.clone())),
-                _ => failed(),
-            };
+        // A stage token cannot read these of a private repository (specs/ap/gate.md R5).
+        for unreadable in ["statusCheckRollup", "checkSuite", "CheckRun"] {
+            assert!(!query.contains(unreadable), "{query}");
         }
-        let v = if self.views.len() > 1 {
+        let mut v = if self.views.len() > 1 {
             self.views.remove(0)
         } else {
             self.views[0].clone()
@@ -195,6 +306,12 @@ impl System for Gh {
                 stdout,
             });
         }
+        let pr = &mut v["data"]["repository"]["pullRequest"];
+        let commits = pr.as_object_mut().and_then(|p| p.remove("commits"));
+        let commits = commits.unwrap_or_default();
+        let nodes = commits.pointer("/nodes/0/commit/statusCheckRollup/contexts/nodes");
+        self.nodes = nodes.and_then(Value::as_array).cloned().unwrap_or_default();
+        self.head = pr["headRefOid"].as_str().unwrap_or_default().to_owned();
         Ok(ok(v))
     }
     fn now(&self) -> Instant {
@@ -696,38 +813,121 @@ fn a_check_that_fails_or_goes_pending_during_the_review_wait() {
     );
 }
 
-/// More than 100 entries: every page is read (a failure on page two ends `check_failed`), and a
-/// page that cannot be read is no reading of passed checks.
+// spec: specs/ap/gate.md#R6
+/// More than 100 entries: every page of the runs and of the jobs is read, and a list of which a page
+/// cannot be read is no reading.
 #[test]
-fn every_page_of_check_entries_is_read() {
-    let first = |next: &str| {
-        let mut v = green(vec![bot(H, "completed")]);
-        let passed: Vec<Value> = (0..100)
-            .map(|i| check(&format!("c{i}"), "COMPLETED", Some("SUCCESS"), true))
-            .collect();
-        v["data"]["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
-            ["contexts"] = json!({"pageInfo":{"hasNextPage":true,"endCursor":next},"nodes":passed});
-        v
-    };
-    let mut gh = Gh::new(vec![first("p2")]);
-    gh.pages.insert(
-        "p2".into(),
-        view(
-            "OPEN",
-            false,
-            H,
-            vec![check("late", "COMPLETED", Some("FAILURE"), true)],
-            vec![],
-        ),
-    );
+fn every_page_of_runs_and_jobs_is_read() {
+    // The job `rust` is on the second page of the jobs of its run.
+    let mut checks: Vec<Value> = (0..120)
+        .map(|i| check(&format!("c{i}"), "COMPLETED", Some("SUCCESS"), true))
+        .collect();
+    checks.push(check("rust", "COMPLETED", Some("FAILURE"), true));
+    // The newest run is on the second page of the runs, behind older ones that passed.
+    let mut runs: Vec<Value> = (0..120)
+        .map(|_| started("rust", "SUCCESS", "2026-12-10T14:09:38Z"))
+        .collect();
+    runs.push(started("rust", "FAILURE", "2026-12-10T14:14:26Z"));
+    for nodes in [checks, runs] {
+        let one = view("OPEN", false, H, nodes, vec![]);
+        let mut gh = Gh::new(vec![one.clone()]);
+        let (v, code) = gate(&mut gh, json!({}));
+        assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
+        let mut gh = Gh::new(vec![one]);
+        gh.lost_page = Some(2);
+        let (v, code) = gate(&mut gh, json!({"check_minutes": 1}));
+        assert_eq!(
+            (v["end"].as_str(), code, v["unreadable"].as_str()),
+            (Some("github_unreadable"), 12, Some("no_answer"))
+        );
+        assert_eq!(v["detail"], "HTTP 502");
+        assert_eq!(gh.clock, Duration::from_secs(60), "read again to the bound");
+    }
+}
+
+// spec: specs/ap/gate.md#R5
+/// The required check is the job `rust` of the repository's own workflow file: the corpus has
+/// another file, and a job `rust` of any other file passes nothing.
+#[test]
+fn the_required_check_is_a_job_of_one_workflow_file() {
+    let (rust, other) = (".github/workflows/rust.yml", ".github/workflows/check.yml");
+    for (repo, file, end) in [
+        (("o", "r"), rust, "passed"),
+        (("o", "r"), other, "check_timeout"),
+        (("park-kyungchan", "lifecycle-corpus"), other, "passed"),
+        (("park-kyungchan", "lifecycle-corpus"), rust, "check_timeout"),
+    ] {
+        let mut gh = Gh::new(vec![green(vec![])]);
+        (gh.repo, gh.workflow) = (repo, file);
+        let request = json!({"repository": format!("{}/{}", repo.0, repo.1), "pull_request": 7,
+            "check_minutes": 1});
+        let (v, _) = execute(&mut gh, &request).unwrap();
+        assert_eq!(v["end"], end, "{repo:?} {file}: {v}");
+    }
+}
+
+// spec: specs/ap/gate.md#R6
+/// A newer run that has not ended wins over an older one that passed, also before it lists its job
+/// `rust` (a job that needs others is listed late); a run that ended without the job passes nothing.
+#[test]
+fn a_newer_run_without_its_job_is_waited_for() {
+    for status in ["IN_PROGRESS", "COMPLETED"] {
+        // The newer run lists only `scope`.
+        let mut gh = Gh::new(vec![green(vec![])]);
+        gh.newer_without_job = Some(status);
+        let (v, _) = gate(&mut gh, json!({"autoreview": false, "check_minutes": 1}));
+        assert_eq!(v["end"], "check_timeout", "{status}: {v}");
+        assert_eq!(v["checks"][0]["state"], "PENDING", "{status}: {v}");
+    }
+}
+
+// spec: specs/ap/gate.md#R7
+/// GitHub refuses the credential the read: the gate ends at once with what GitHub said, tries no
+/// other credential, and never passes. Another failure is read again and says at the bound what
+/// `gh` said, without a token and without a word of the rest of the answer.
+#[test]
+fn a_reading_that_github_refuses_ends_at_once_with_its_text() {
+    let text = "Resource not accessible by personal access token";
+    let rest = r#"{"message":"Resource not accessible by personal access token","status":"403"}"#;
+    let mut gh = Gh::new(vec![green(vec![])]);
+    gh.actions_say = Some((rest, "gh: Resource not accessible (HTTP 403)"));
     let (v, code) = gate(&mut gh, json!({}));
-    assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
-    assert_eq!(v["failed_check"]["name"], "late");
-    let mut gh = Gh::new(vec![first("gone")]);
-    let (v, code) = gate(&mut gh, json!({"check_minutes": 1}));
     assert_eq!(
         (v["end"].as_str(), code, v["unreadable"].as_str()),
-        (Some("github_unreadable"), 12, Some("no_answer"))
+        (Some("github_unreadable"), 12, Some("forbidden")),
+        "{v}"
+    );
+    assert_eq!(v["detail"], text);
+    assert!(gh.clock.is_zero(), "no retry");
+    for (_, _, _, env) in &gh.env_calls {
+        assert!(!env.iter().any(|(k, _)| k == "GH_CONFIG_DIR"), "{env:?}");
+    }
+    // The same of a GraphQL answer, whose data is kept out of the detail.
+    let graphql = r#"{"data":{"repository":{"pullRequest":{"comments":{"nodes":[{"body":"private words"}]}}}},"errors":[{"type":"FORBIDDEN","message":"Resource not accessible by personal access token"}]}"#;
+    let said = |stdout: &str| json!({"__reply": {"stdout": stdout, "stderr": "gh: failed"}});
+    let (v, _) = gate(&mut Gh::new(vec![said(graphql)]), json!({}));
+    assert_eq!((v["unreadable"].as_str(), v["detail"].as_str()), (Some("forbidden"), Some(text)));
+    // A comment that quotes the text is no refusal, and is not shown.
+    let quoted = graphql.replace("private words", text).replace(
+        r#"{"type":"FORBIDDEN","message":"Resource not accessible by personal access token"}"#,
+        r#"{"type":"INTERNAL","message":"went wrong with Bearer abc.def"}"#,
+    );
+    let (v, _) = gate(&mut Gh::new(vec![said(&quoted)]), json!({"check_minutes": 1}));
+    assert_eq!(v["unreadable"], "no_answer", "{v}");
+    assert_eq!(v["detail"], "went wrong with Bearer <redacted>");
+}
+
+// spec: specs/ap/gate.md#R8
+/// The status `lead-review` that cannot be read has no state, and decides nothing.
+#[test]
+fn a_lead_review_that_cannot_be_read_has_no_state() {
+    let mut gh = Gh::new(vec![green(vec![bot(H, "completed")])]);
+    gh.status_fails = true;
+    let (v, code) = gate(&mut gh, json!({}));
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert_eq!(
+        v["checks"][1],
+        json!({"name": "lead-review", "state": null, "run": null, "judged": false})
     );
 }
 
@@ -739,11 +939,9 @@ fn owner_and_name_are_passed_as_strings() {
     gh.repo = ("123", "true");
     let (v, _) = execute(&mut gh, &json!({"repository":"123/true","pull_request":7})).unwrap();
     assert_eq!(v["end"], "passed");
-    assert!(
-        gh.calls
-            .iter()
-            .all(|c| c[2..6] == ["-f", "owner=123", "-f", "name=true"])
-    );
+    let mut graphql = gh.calls.iter().filter(|c| c[1] == "graphql").peekable();
+    assert!(graphql.peek().is_some());
+    assert!(graphql.all(|c| c[2..6] == ["-f", "owner=123", "-f", "name=true"]));
 }
 
 /// A failure that is permanent at the first reading ends `github_unreadable` at once and names its
@@ -872,10 +1070,10 @@ fn lead_review_failed_or_pending_does_not_block_the_checks() {
     }
 }
 
-/// Only the STATUS `lead-review` is left out of the judgment: a required check run of that name
-/// is judged like any other.
+// spec: specs/ap/gate.md#R5
+/// Only the job `rust` is judged: another job that failed, whatever its name, decides nothing by itself.
 #[test]
-fn a_check_run_named_lead_review_is_judged() {
+fn only_the_job_rust_is_judged() {
     let checks = vec![
         check("rust", "COMPLETED", Some("SUCCESS"), true),
         check("lead-review", "COMPLETED", Some("FAILURE"), true),
@@ -888,9 +1086,8 @@ fn a_check_run_named_lead_review_is_judged() {
         vec![bot(H, "completed")],
     )]);
     let (v, code) = gate(&mut gh, json!({}));
-    assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
-    assert_eq!(v["failed_check"]["name"], "lead-review");
-    assert!(v["failed_check"].get("judged").is_none());
+    assert_eq!((v["end"].as_str(), code), (Some("passed"), 0), "{v}");
+    assert_eq!(v["checks"].as_array().unwrap().len(), 1, "{v}");
 }
 
 /// Leaving out `lead-review` changes nothing for the other checks: a failed `rust` still ends
@@ -1126,15 +1323,6 @@ fn skipped_run_is_no_evidence() {
             "draft {draft}: {v}"
         );
     }
-    // A name's newer SKIPPED run does not hide its older FAILURE beside another name's SUCCESS.
-    let checks = vec![
-        started("rust", "SUCCESS", "2026-12-10T14:09:38Z"),
-        started("lint", "SKIPPED", "2026-12-10T14:09:38Z"),
-        started("lint", "FAILURE", "2026-12-10T14:01:00Z"),
-    ];
-    let mut gh = Gh::new(vec![view("OPEN", false, H, checks, vec![])]);
-    let (v, code) = gate(&mut gh, json!({}));
-    assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
 }
 
 // spec: specs/ap/merge.md#R7
@@ -1160,9 +1348,8 @@ fn gate_waits_for_the_check_after_its_ready_mark() {
 }
 
 // spec: specs/ap/merge.md#R7
-/// Only check runs are grouped, and nothing older or tied can hide a failure: a status context of
-/// the same name, a run tied at the newest start, and a completed run without `startedAt` keep
-/// every entry judged.
+/// Nothing hides the failure of the newest run: not a commit status of the same name, not a run made at the
+/// same time before it (the lower id), and not an older run.
 #[test]
 fn gate_never_hides_a_failed_run_behind_another_entry() {
     let status = json!({"__typename":"StatusContext","context":"rust","state":"SUCCESS",
@@ -1183,7 +1370,7 @@ fn gate_never_hides_a_failed_run_behind_another_entry() {
         let (v, code) = gate(&mut gh, json!({}));
         assert_eq!((v["end"].as_str(), code), (Some("check_failed"), 11), "{v}");
     }
-    // A queued run (pending, no startedAt) is newer than a started SKIPPED one: it is waited for.
+    // A queued run beside a SKIPPED one is waited for.
     let mut gh = Gh::new(vec![
         view(
             "OPEN",
@@ -1243,6 +1430,7 @@ fn gate_ends_at_the_bound_when_no_run_follows_its_ready_mark() {
     assert_eq!(v["marked_ready"], true);
 }
 
+// spec: specs/ap/gate.md#R7
 #[test]
 fn gate_uses_stage_token_env_when_mapped_and_fails_closed_otherwise() {
     let token = format!("github_pat_{}", "g".repeat(30));
@@ -1282,6 +1470,9 @@ fn gate_uses_stage_token_env_when_mapped_and_fails_closed_otherwise() {
         assert_eq!(env, &vec![("GH_TOKEN".to_owned(), token.clone())]);
         assert!(!argv.iter().any(|w| w.contains(&token)));
     }
+    assert_eq!(v["credential"], "token", "{v}");
+    let (v, _) = gate(&mut Gh::new(vec![green(vec![bot(H, "completed")])]), json!({}));
+    assert_eq!(v["credential"], "host", "{v}");
 
     // Missing token file fails closed with stage_token_unreadable (reason: read) and zero gh calls.
     let mut gh_missing = Gh::new(vec![green(vec![])]);

@@ -381,7 +381,7 @@ struct W {
     wall_override: Option<std::time::SystemTime>,
     /// Optional scripted reply for the next `mark_merge_installed` action (R76 tests).
     mark_merge_reply: Option<Value>,
-    /// Optional mock for `gh api .../check-runs` (HF-2 R82..R85).
+    /// Optional mock for the check runs of the tip, also as the Actions API shows them (R82..R85).
     gh_ci: Option<GhCiMock>,
     /// Recorded `gh` argv invocations (HF-2 R82..R85).
     gh_calls: Vec<Vec<String>>,
@@ -420,6 +420,36 @@ enum GhCiMock {
     },
     SpawnError,
     Panic,
+}
+
+/// The check runs `v` of the tip as the Actions API shows them at `path`: each is the one job of a
+/// workflow run of its own, newer with a higher id and newest with no usable one; a check of another
+/// app is a job of another workflow file. None when `path` asks for the check runs themselves.
+fn actions_view(v: &Value, path: &str) -> Option<Value> {
+    let mut checks = v["check_runs"].as_array().cloned();
+    if let Some(all) = checks.as_mut() {
+        all.sort_by_key(|c| c["id"].as_u64().filter(|id| *id > 0).unwrap_or(u64::MAX));
+    }
+    if let Some((_, rest)) = path.split_once("/actions/runs?head_sha=") {
+        let (sha, page) = rest.split_once('&')?;
+        let Some(all) = checks else {
+            return Some(json!({"total_count": v["total_count"]}));
+        };
+        let runs: Vec<Value> = (1..)
+            .zip(&all)
+            .filter(|_| page.ends_with("&page=1"))
+            .map(|(id, c): (u64, _)| {
+                let file = if c["app"]["id"] == 15368 { "rust" } else { "other" };
+                json!({"id": id, "head_sha": sha, "event": "workflow_dispatch",
+                    "path": format!(".github/workflows/{file}.yml"), "status": c["status"],
+                    "conclusion": c["conclusion"], "created_at": "2026-12-20T09:00:00Z"})
+            })
+            .collect();
+        return Some(json!({"total_count": v["total_count"], "workflow_runs": runs}));
+    }
+    let id = path.split_once("/actions/runs/")?.1;
+    let id: usize = id.split_once("/jobs?filter=latest&")?.0.parse().ok()?;
+    Some(json!({"total_count": 1, "jobs": [checks?[id - 1]]}))
 }
 
 #[derive(Clone)]
@@ -1810,7 +1840,10 @@ impl System for W {
             "gh" => {
                 self.gh_calls.push(a.to_vec());
                 match self.gh_ci.clone() {
-                    Some(GhCiMock::OkJson(v)) => Self::text(true, &v.to_string()),
+                    Some(GhCiMock::OkJson(v)) => {
+                        let v = actions_view(&v, a.get(1).map_or("", String::as_str)).unwrap_or(v);
+                        Self::text(true, &v.to_string())
+                    }
                     Some(GhCiMock::Raw {
                         success,
                         exit,
@@ -11716,12 +11749,13 @@ fn r82_r83_ci_gate_passed_live_fixture_and_unconfigured() {
     assert_eq!(v["ci_gate"]["source"], "github", "{v}");
     assert_eq!(v["ci_gate"]["check_run_id"], 156152395392u64);
     assert_eq!(v["ci_gate"]["app_id"], 15368);
-    assert_eq!(w.gh_calls.len(), 1);
-    let expected_endpoint = format!(
-        "/repos/o/r/commits/{}/check-runs?check_name=rust&filter=all&per_page=100",
+    // The run of the tip, then its job: a stage token reads both in a private repository.
+    let runs = format!(
+        "repos/o/r/actions/runs?head_sha={}&per_page=100&page=1",
         c(2)
     );
-    assert_eq!(w.gh_calls[0], args(&["api", &expected_endpoint]));
+    let jobs = "repos/o/r/actions/runs/1/jobs?filter=latest&per_page=100&page=1";
+    assert_eq!(w.gh_calls, [args(&["api", &runs]), args(&["api", jobs])]);
 
     // E-2: default repo matched case-insensitively with NO explicit ci_gate.
     let mut w = W::new();
@@ -11734,7 +11768,7 @@ fn r82_r83_ci_gate_passed_live_fixture_and_unconfigured() {
     let (v, exit) = w.run_with(&r);
     assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
     assert_eq!(v["ci_gate"]["state"], "passed", "{v}");
-    assert_eq!(w.gh_calls.len(), 1);
+    assert_eq!(w.gh_calls.len(), 2);
 }
 
 // spec: specs/ap/deliver.md#R83
@@ -11789,6 +11823,9 @@ fn r83_the_landing_record_of_the_tip_passes_the_gate_without_github() {
             "{check} {row:?}: {v}"
         );
         assert_eq!(w.gh_calls.len(), 1, "{check} {row:?}");
+        // The train's own check is read from the Actions API, another one from the check runs.
+        let path = if check == "rust" { "/actions/runs?" } else { "/check-runs?" };
+        assert!(w.gh_calls[0][1].contains(path), "{:?}", w.gh_calls);
         assert!(w.applies("start_install").is_empty(), "{check} {row:?}");
     }
 }
@@ -11977,8 +12014,28 @@ fn r83_ci_gate_unverified_errors_and_truncation() {
 
 // spec: specs/ap/deliver.md#R83
 #[test]
+fn r83_a_refused_reading_of_the_tip_says_what_github_said() {
+    let mut w = W::new();
+    w.gh_ci = Some(GhCiMock::Raw {
+        success: false,
+        exit: Some(1),
+        stdout: r#"{"message":"Resource not accessible by personal access token"}"#.into(),
+    });
+    let mut r = w.request();
+    r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
+    let (v, exit) = w.run_with(&r);
+    let refused = (2, ("refused", "deliver_ci_unverified"));
+    assert_eq!((exit, end(&v)), refused, "{v}");
+    assert_eq!(v["detail"]["why"], "actions_unreadable", "{v}");
+    let said = "Resource not accessible by personal access token";
+    assert_eq!(v["detail"]["said"], said, "{v}");
+    assert_eq!(w.gh_calls.len(), 1, "no other credential, no retry");
+}
+
+// spec: specs/ap/deliver.md#R83
+#[test]
 fn r83_ci_gate_wrong_app_id_and_rerun_selection() {
-    // Spoofed app.id ignored -> deliver_ci_pending.
+    // A job `rust` of another workflow file is no evidence -> deliver_ci_pending.
     let mut w = W::new();
     w.gh_ci = Some(GhCiMock::OkJson(json!({
         "total_count": 1,
@@ -12275,8 +12332,8 @@ fn r82_ci_gate_uses_stage_tokens_and_fails_closed_on_bad_token() {
     r["ci_gate"] = json!({"required_check": "rust", "app_id": 15368});
     let (v, exit) = w.run_with(&r);
     assert_eq!((exit, end(&v)), (0, ("installed", "")), "{v}");
-    assert_eq!(w.gh_calls.len(), 1);
-    assert_eq!(w.gh_env_keys, vec![vec!["GH_TOKEN".to_owned()]]);
+    assert_eq!(w.gh_calls.len(), 2);
+    assert_eq!(w.gh_env_keys, vec![vec!["GH_TOKEN".to_owned()]; 2]);
 
     // Malformed stage token fails closed as deliver_ci_unverified without invoking gh.
     let mut w2 = W::new();

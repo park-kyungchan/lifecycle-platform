@@ -893,12 +893,36 @@ type CheckPollHook = Box<dyn FnMut(&mut FakeStore) + Send>;
 
 type EnvCall = (String, Vec<String>, Value, Vec<(String, String)>);
 
+/// The workflow run of each node of a pull request's checks: its event, the time it was made and its
+/// job, whose id grows with the place. A node without a workflow run has none.
+fn runs_of_nodes(nodes: &Value) -> Vec<(&str, String, Value)> {
+    let lower = |v: &Value| json!(v.as_str().map(str::to_ascii_lowercase));
+    let nodes = nodes.as_array().unwrap().iter().zip(1_u64..);
+    nodes
+        .filter_map(|(n, id)| {
+            let run = &n["checkSuite"]["workflowRun"];
+            let made = run["createdAt"].as_str().or(n["startedAt"].as_str());
+            let job = json!({"id": id, "name": n["name"], "status": lower(&n["status"]),
+                "conclusion": lower(&n["conclusion"]), "steps": [{}], "run_url": run["url"]});
+            let made = made.unwrap_or("2026-12-10T00:00:00Z").to_owned();
+            Some((run["event"].as_str()?, made, job))
+        })
+        .collect()
+}
+
 struct Bed<'a> {
     repo: &'a BareRepo,
     store: FakeStore,
     prs: BTreeMap<u64, FakePr>,
-    /// Commit check-runs for `machine_merge` mode, keyed by commit SHA (or `"*"` default).
+    /// The checks of a candidate in `machine_merge` mode, keyed by commit SHA (or `"*"` default).
     commit_checks: BTreeMap<String, VecDeque<Value>>,
+    /// The checks of each head as the last reading of its pull request gave them, by head: the runs
+    /// of the event `pull_request` that the Actions API lists.
+    head_checks: BTreeMap<String, Value>,
+    /// The jobs of the runs listed last, by run id.
+    run_jobs: BTreeMap<u64, Value>,
+    /// What GitHub says to every read of the runs in place of them: its stdout and stderr.
+    actions_say: Option<(&'static str, &'static str)>,
     /// Recorded `lead-review` status posts: `(commit, state, description)`.
     status_posts: Vec<(String, String, String)>,
     /// When true, a POST of a status is refused by GitHub (it is not recorded).
@@ -971,6 +995,9 @@ impl<'a> Bed<'a> {
             store,
             prs: BTreeMap::new(),
             commit_checks: BTreeMap::new(),
+            head_checks: BTreeMap::new(),
+            run_jobs: BTreeMap::new(),
+            actions_say: None,
             status_posts: vec![],
             status_post_fails: false,
             gh_calls: vec![],
@@ -1022,6 +1049,27 @@ impl<'a> Bed<'a> {
                 }])]),
             },
         );
+    }
+
+    /// The answer of the Actions API that lists `runs` (event, time made, the one job) of `commit`.
+    fn list_runs(&mut self, commit: &str, runs: Vec<(&str, String, Value)>) -> Reply {
+        let mut listed = vec![];
+        for (id, (event, made, job)) in (700_u64..).zip(runs) {
+            let url = job.get("run_url").cloned();
+            let url = url.unwrap_or_else(|| json!("https://github.com/o/r/actions/runs/777"));
+            listed.push(json!({"id": id, "head_sha": commit, "event": event, "created_at": made,
+                "path": ".github/workflows/rust.yml", "status": job["status"],
+                "conclusion": job["conclusion"], "html_url": url}));
+            self.run_jobs.insert(id, job);
+        }
+        let list = json!({"total_count": listed.len(), "workflow_runs": listed});
+        let bytes = serde_json::to_vec(&list).unwrap();
+        Reply {
+            success: true,
+            exit: Some(0),
+            stdout: bytes.clone(),
+            bytes,
+        }
     }
 
     fn add_accept_review(&mut self, key: &str, pr_num: u64, head: &str) {
@@ -1301,6 +1349,7 @@ impl System for Bed<'_> {
                     } else {
                         pr.pr_checks.front().cloned().unwrap_or_else(|| json!([]))
                     };
+                    self.head_checks.insert(pr.head_oid.clone(), checks);
                     let changes = pr.base_changed.map(|t| json!({"createdAt": t}));
                     let changes: Vec<Value> = changes.into_iter().collect();
                     let v = json!({
@@ -1311,19 +1360,6 @@ impl System for Bed<'_> {
                                     "isDraft": false,
                                     "headRefOid": pr.head_oid,
                                     "timelineItems": {"nodes": changes},
-                                    "commits": {
-                                        "nodes": [{
-                                            "commit": {
-                                                "oid": pr.head_oid,
-                                                "statusCheckRollup": {
-                                                    "contexts": {
-                                                        "pageInfo": {"hasNextPage": false, "endCursor": null},
-                                                        "nodes": checks,
-                                                    }
-                                                }
-                                            }
-                                        }]
-                                    }
                                 }
                             }
                         }
@@ -1420,6 +1456,19 @@ impl System for Bed<'_> {
                         },
                     });
                 }
+                if argv.len() == 2 && argv[1].contains("/jobs?filter=latest&") {
+                    let id = argv[1].split("/actions/runs/").nth(1).unwrap();
+                    let id: u64 = id.split('/').next().unwrap().parse().unwrap();
+                    let bytes = serde_json::to_vec(&json!({"total_count": 1,
+                        "jobs": [self.run_jobs[&id]]}))
+                    .unwrap();
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        stdout: bytes.clone(),
+                        bytes,
+                    });
+                }
                 if argv.len() == 2 && argv[1].contains("/actions/runs/") {
                     let v = if argv[1].contains("/jobs") {
                         let mut jobs: Vec<Value> = self
@@ -1444,23 +1493,29 @@ impl System for Bed<'_> {
                         bytes,
                     });
                 }
-                if argv.len() == 2 && argv[1].contains("/check-runs") {
+                if argv.len() == 2 && argv[1].contains("/actions/runs?head_sha=") {
+                    if let Some((stdout, stderr)) = self.actions_say {
+                        let said = if stdout.is_empty() { stderr } else { stdout };
+                        return Ok(Reply {
+                            success: false,
+                            exit: Some(1),
+                            stdout: stdout.as_bytes().to_vec(),
+                            bytes: said.as_bytes().to_vec(),
+                        });
+                    }
+                    let commit = argv[1].split("?head_sha=").nth(1).unwrap();
+                    let commit = commit.split('&').next().unwrap().to_owned();
+                    if let Some(nodes) = self.head_checks.get(&commit).cloned() {
+                        return Ok(self.list_runs(&commit, runs_of_nodes(&nodes)));
+                    }
                     if let Some(jump) = self.check_read_jumps.pop_front() {
                         self.clock += Duration::from_secs(jump);
                     }
                     if let Some(mut hook) = self.on_check_poll.take() {
                         hook(&mut self.store);
                     }
-                    let commit = argv[1]
-                        .split("/commits/")
-                        .nth(1)
-                        .unwrap()
-                        .split('/')
-                        .next()
-                        .unwrap()
-                        .to_owned();
                     let lookup_key = if self.commit_checks.contains_key(&commit) {
-                        commit
+                        commit.clone()
                     } else {
                         "*".to_owned()
                     };
@@ -1472,13 +1527,11 @@ impl System for Bed<'_> {
                             .unwrap_or_else(|| json!({"check_runs": []})),
                         None => json!({"check_runs": []}),
                     };
-                    let bytes = serde_json::to_vec(&v).unwrap();
-                    return Ok(Reply {
-                        success: true,
-                        exit: Some(0),
-                        stdout: bytes.clone(),
-                        bytes,
-                    });
+                    // One workflow run, whose latest attempt holds the newest of these checks.
+                    let latest = v["check_runs"].as_array().unwrap().iter();
+                    let latest = latest.max_by_key(|c| c["id"].as_u64());
+                    let run = latest.map(|c| ("push", "2026-12-10T00:00:00Z".to_owned(), c.clone()));
+                    return Ok(self.list_runs(&commit, run.into_iter().collect()));
                 }
             }
             panic!("unexpected gh call: {argv:?}");
@@ -1705,7 +1758,7 @@ fn r2_unresolved_review_thread_is_refused_before_the_store() {
     assert_eq!(bed.store.applied_actions.len(), 1);
 }
 
-/// A completed run of `rust` as the pull request's rollup lists it, its workflow run made at
+/// A completed run of `rust` on the head of a pull request, its workflow run made at
 /// `created` and the check itself started at `started` (later than `created` after a rerun).
 fn rust_node(conclusion: &str, created: &str, started: &str) -> Value {
     json!({"__typename": "CheckRun", "name": "rust", "status": "COMPLETED", "conclusion": conclusion,
@@ -1737,18 +1790,16 @@ fn r2_only_a_head_whose_check_passed_on_its_present_base_is_queued() {
     let mut pending = rust_node("SUCCESS", t2, t2);
     pending["status"] = json!("IN_PROGRESS");
     pending["conclusion"] = Value::Null;
-    // Another check that passed does not stand for `rust`, required or not.
+    // Another job that passed does not stand for `rust`.
     let mut other = passed.clone();
     other["name"] = json!("lint");
-    let mut not_required = passed.clone();
-    not_required["isRequired"] = json!(false);
     let mut no_run = passed.clone();
     no_run["checkSuite"]["workflowRun"] = Value::Null;
     let manual = manual_node("SUCCESS", t3);
 
     let refused = [
         ("none", json!([]), None),
-        ("others only", json!([other, not_required]), None),
+        ("others only", json!([other]), None),
         ("pending", json!([passed, pending]), None),
         ("failed", json!([rust_node("FAILURE", t1, t1)]), None),
         ("skipped only", json!([rust_node("SKIPPED", t1, t1)]), None),
@@ -2162,14 +2213,14 @@ fn r7_machine_merge_pushes_train_branch_and_failed_check_deletes_it() {
 
 const RERUN_PATH: &str = "repos/o/r/actions/runs/777/rerun-failed-jobs";
 
-/// A `rust` check run of the candidate as the check-runs API lists it.
+/// A job `rust` of the candidate as the Actions API lists it: its id is that of its check run.
 fn rust_run(id: u64, status: &str, conclusion: Value) -> Value {
     json!({"id": id, "name": "rust", "status": status, "conclusion": conclusion,
         "html_url": format!("https://github.com/o/r/actions/runs/777/job/{id}"),
         "app": {"id": 15368, "slug": "github-actions"}})
 }
 
-/// A machine merge of pull request `n` with the given check-runs answers, in order.
+/// A machine merge of pull request `n` with the given jobs `rust` at each reading, in order.
 fn rerun_bed<'a>(repo: &'a BareRepo, n: u64, answers: &[Vec<Value>]) -> (Bed<'a>, String, String) {
     let base = repo.tip("main");
     let branch = format!("feat/rr{n}");
@@ -5270,6 +5321,7 @@ fn merge_github_calls_use_stage_token_env_and_fail_closed() {
 
     let out = bed.req(&req_body(50, &head)).unwrap();
     assert_eq!(out.exit, 0, "{:?}", out.value);
+    assert_eq!(out.value["credential"], "token", "{:?}", out.value);
     assert!(!bed.env_calls.is_empty());
     for (prog, argv, _, env) in &bed.env_calls {
         assert_eq!(prog, "gh");
@@ -5284,6 +5336,62 @@ fn merge_github_calls_use_stage_token_env_and_fail_closed() {
     assert_eq!(err.code, "stage_token_unreadable");
     assert_eq!(err.detail, json!({"reason": "read"}));
     assert_eq!(bed.gh_calls.len(), before);
+}
+
+/// GitHub refuses the stage token the checks of a private repository.
+const REFUSED: &str =
+    r#"{"message":"Resource not accessible by personal access token","status":"403"}"#;
+const REFUSED_TEXT: &str = "Resource not accessible by personal access token";
+
+// spec: specs/ap/gate.md#R7
+// spec: specs/ap/merge.md#R2
+#[test]
+fn a_request_whose_check_cannot_be_read_says_what_github_said_and_queues_nothing() {
+    let repo = BareRepo::new("check-unread");
+    let base = repo.tip("main");
+    let head = repo.commit_from("main", "feat/un", "t.txt", "un\n", "un");
+    let mut bed = Bed::new(&repo);
+    bed.add_pr(52, "feat/un", &head, &base);
+    bed.add_accept_review("rev-52", 52, &head);
+    for (say, detail) in [
+        ((REFUSED, "gh: refused (HTTP 403)"), REFUSED_TEXT),
+        (("", "HTTP 502"), "HTTP 502"),
+        (("", ""), "no_answer"),
+    ] {
+        bed.actions_say = Some(say);
+        let err = bed.req(&req_body(52, &head)).unwrap_err();
+        assert_eq!((err.code, err.field.as_str()), ("process_failed", "gh"));
+        assert_eq!(err.detail, detail);
+        assert!(bed.store.applied_actions.is_empty(), "{detail}");
+    }
+    for (_, argv, _, env) in &bed.env_calls {
+        assert!(!env.iter().any(|(k, _)| k == "GH_CONFIG_DIR"), "{argv:?}");
+    }
+    bed.actions_say = None;
+    let out = bed.req(&req_body(52, &head)).unwrap();
+    assert_eq!(out.value["credential"], "host", "{}", out.value);
+}
+
+// spec: specs/ap/gate.md#R7
+// spec: specs/ap/merge.md#R7
+#[test]
+fn a_candidate_whose_check_cannot_be_read_never_lands() {
+    for (say, detail, waits) in [
+        ((REFUSED, "gh: refused (HTTP 403)"), REFUSED_TEXT, false),
+        (("", "HTTP 502"), "HTTP 502", true),
+    ] {
+        let repo = BareRepo::new("candidate-unread");
+        let passed = vec![rust_run(10, "completed", json!("success"))];
+        let (mut bed, m, tip) = rerun_bed(&repo, 53, &[passed]);
+        bed.actions_say = Some(say);
+        let before = bed.clock;
+        let out = bed.run_all().unwrap();
+        assert_eq!(out.exit, 12, "{}", out.value);
+        assert!(out.value.to_string().contains(detail), "{}", out.value);
+        assert_eq!(bed.clock > before + Duration::from_secs(3600), waits);
+        assert_ne!(bed.store.merges[&m]["outcome"], "landed");
+        assert_eq!(repo.tip("main"), tip);
+    }
 }
 
 #[test]
