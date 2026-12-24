@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import tempfile
@@ -7,7 +8,7 @@ from pathlib import Path
 SCRIPT = Path(__file__).with_name("check-spec-trace.py")
 REPO = Path(__file__).resolve().parent.parent
 
-# A planted citation is built from parts here, so that this file holds none in the literal form.
+# A planted citation is built from parts here, so that the only one in the literal form is that of R18 below.
 WORD = "spec" + ":"
 
 
@@ -15,10 +16,11 @@ def cite(spec_path, n):
     return f"{WORD} {spec_path}#R{n}"
 
 
-def run(*args, cwd=None):
+def run(*args, cwd=None, env=None):
     return subprocess.run(
         [sys.executable, "-I", "-B", str(SCRIPT), *args],
         cwd=str(cwd) if cwd else None,
+        env=env,
         capture_output=True,
         text=True,
     )
@@ -325,6 +327,235 @@ class CheckSpecTraceTest(unittest.TestCase):
             r = run(d)
             self.assertEqual(r.returncode, 2)
             self.assertEqual(r.stdout, "spec_trace_unreadable git ls-files failed\n")
+
+
+SCHEMA = "ontology/work.schema.json"
+A = "specs/ap/a.md"
+ENGINE_SPEC = "engine/specs/ont/e.md"
+
+
+# spec: specs/ap/ci.md#R18
+class RulesBeforeGuardedCodeTest(unittest.TestCase):
+    """A repository of two commits: the base, which refs/remotes/origin/main names, and the change."""
+
+    def git(self, *words):
+        p = subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *words],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return p.stdout.strip()
+
+    def write(self, files):
+        for rel, content in files.items():
+            p = self.root / rel
+            if content is None:
+                p.unlink()
+                continue
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+        self.git("add", "-A")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.git("init", "-q", "-b", "main")
+
+    def start(self, rules, more=None):
+        """The base: a.md with these rules, and a test file."""
+        self.write(
+            {
+                A: rules,
+                "tests/a.rs": "fn t() {}\n",
+                SCHEMA: "{}\n",
+                "engine/src/lib.rs": "// one\n",
+                "host/etc/agent-platform/policy.json": "{}\n",
+                **(more or {}),
+            }
+        )
+        self.git("commit", "-q", "-m", "base")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def change(self, files, guarded=SCHEMA):
+        """The faults and notices of a change of these files, with a guarded path unless it is None."""
+        if guarded:
+            files = {guarded: "changed\n", **files}
+        self.write(files)
+        self.git("commit", "-q", "-m", "change")
+        return self.said()
+
+    def said(self, **env):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+        r = run(str(self.root), env={**clean, **env})
+        lines = [x for x in r.stdout.splitlines() if "rule_" in x]
+        faults = [x for x in lines if not x.startswith("notice: ")]
+        # A notice is no fault: it neither counts nor changes the exit status.
+        others = [x for x in r.stdout.splitlines()[:-1] if x not in lines]
+        self.assertEqual(r.returncode, 1 if faults or others else 0, r.stdout + r.stderr)
+        self.assertTrue(r.stdout.endswith(f" {len(faults) + len(others)} errors\n"), r.stdout)
+        # A fault of the comparison names the way forward after its place.
+        for x in faults:
+            if x.startswith(("rule_not_accepted@", "rule_removed@")):
+                self.assertRegex(x, r"^\S+ .*(\[draft\]|Retired with)")
+        return [x if x.startswith("notice: ") else x.split(" ")[0] for x in lines]
+
+    def test_a_new_active_rule_with_guarded_code_is_not_accepted(self):
+        for guarded in (SCHEMA, "engine/src/lib.rs", "host/etc/agent-platform/policy.json"):
+            with self.subTest(guarded=guarded):
+                self.setUp()
+                self.start("- R1: one.\n")
+                self.assertEqual(
+                    self.change({A: "- R1: one.\n- R2: two.\n"}, guarded), [f"rule_not_accepted@{A}#R2"]
+                )
+
+    def test_a_new_rule_of_the_engine_and_of_a_new_file_is_not_accepted(self):
+        self.start("- R1: one.\n", {ENGINE_SPEC: "- R1: e.\n"})
+        self.assertEqual(
+            self.change({ENGINE_SPEC: "- R1: e.\n- R2: f.\n", "specs/ap/new.md": "- R1: n.\n"}, "engine/src/lib.rs"),
+            [f"rule_not_accepted@{ENGINE_SPEC}#R2", "rule_not_accepted@specs/ap/new.md#R1"],
+        )
+
+    def test_a_draft_reworded_while_it_becomes_active_and_a_retired_number_used_again_are_not_accepted(self):
+        self.start("- R1 [draft]: one.\n- R2: Retired with a test.\n")
+        self.assertEqual(
+            self.change({A: "- R1: one, or not.\n- R2: two.\n"}),
+            [f"rule_not_accepted@{A}#R1", f"rule_not_accepted@{A}#R2"],
+        )
+
+    def test_a_removed_rule_is_a_fault(self):
+        self.start("- R1: one.\n- R2: two.\n- R3 [draft]: three.\n", {"specs/ap/b.md": "- R1: b.\n"})
+        self.assertEqual(
+            self.change({A: "- R1: one.\n", "specs/ap/b.md": None}),
+            [f"rule_removed@{A}#R2", f"rule_removed@{A}#R3", "rule_removed@specs/ap/b.md#R1"],
+        )
+
+    def test_an_active_rule_that_becomes_a_draft_of_another_text_is_removed(self):
+        self.start("- R1: one.\n")
+        self.assertEqual(
+            self.change({A: "- R1 [draft]: other.\n"}), [f"rule_not_accepted@{A}#R1", f"rule_removed@{A}#R1"]
+        )
+
+    def test_a_draft_the_base_does_not_hold_is_not_accepted(self):
+        base = "- R1: one.\n- R2 [draft]: two.\n"
+        for label, rules, number in (
+            ("new", base + "- R3 [draft]: three.\n", 3),
+            ("reworded", base.replace("two.", "two, or not."), 2),
+        ):
+            with self.subTest(label=label):
+                self.setUp()
+                self.start(base)
+                self.assertEqual(self.change({A: rules}), [f"rule_not_accepted@{A}#R{number}"])
+
+    def test_an_active_rule_whose_place_another_text_takes_is_always_reported(self):
+        one = f"notice: rule_rewritten@{A}#R1"
+        cases = {
+            "an accepted draft in its place": ("- R1: one.\n- R2 [draft]: two.\n", "- R1: two.\n", [one]),
+            "renumbered over it": ("- R1: one.\n- R2: two.\n", "- R1: two.\n", [one]),
+            "its new text stands twice": ("- R1: one.\n- R2: two.\n", "- R1: two.\n- R2: two.\n", [one]),
+            "its old text stood twice": ("- R1: one.\n- R2: one.\n", "- R1: two.\n- R2: one.\n", [one]),
+            "its number stands twice": (
+                "- R1: one.\n- R2 [draft]: two.\n",
+                "- R1: two.\n- R1: Retired with a test.\n",
+                [one],
+            ),
+        }
+        for label, (base, rules, said) in cases.items():
+            with self.subTest(label=label):
+                self.setUp()
+                # Outside specs/ap/, so that a number that stands twice is no other fault here.
+                path = "specs/x/a.md"
+                self.start("- R9: nine.\n", {path: base})
+                self.assertEqual(self.change({path: rules}), [x.replace(A, path) for x in said])
+
+    def test_a_new_rule_at_a_number_whose_rule_only_moved_is_not_accepted(self):
+        self.start("- R1: one.\n- R2: two.\n")
+        self.assertEqual(
+            self.change({A: "- R1: new.\n- R2: one.\n- R3: two.\n"}), [f"rule_not_accepted@{A}#R1"]
+        )
+
+    def test_a_guarded_path_that_is_gone_is_a_fault(self):
+        self.start("- R1 [draft]: one.\n")
+        self.write({SCHEMA: None, "ontology/other.json": "{}\n"})
+        self.git("commit", "-q", "-m", "rename")
+        r = run(str(self.root), env={k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual([x.split(" ")[0] for x in r.stdout.splitlines()[:-1]], [f"guarded_path_gone@{SCHEMA}"])
+
+    def test_a_rule_in_another_spelling_is_a_fault_in_every_change(self):
+        odd = (
+            "- R2 `[draft]`: two.", "- R2 [Draft]: two.", "- R2[draft]: two.", "- R2 (draft): two.",
+            "- **R2**: two.", "* R2: two.", "  - R2: two.", "-  R2: two.", "- R2 : two.",
+        )
+        for path in (A, ENGINE_SPEC):
+            for line in odd:
+                with self.subTest(path=path, line=line):
+                    self.setUp()
+                    self.start("- R1 [draft]: one.\n")
+                    self.assertEqual(
+                        self.change({path: f"- R1 [draft]: one.\n{line}\n"}, None), [f"rule_misspelled@{path}:2"]
+                    )
+        self.setUp()
+        prose = "- R1 [draft]: one.\n  - R1 and R2 hold: both.\n\nR1: a word.\n(R3 retired with x: y.)\n"
+        self.start("- R1 [draft]: one.\n")
+        self.assertEqual(self.change({A: prose}, None), [])
+
+    def test_a_rewritten_active_rule_is_a_notice_also_when_only_a_continuation_line_differs(self):
+        self.start("- R1: one.\n- R2: two:\n  - a;\n\n  - b.\n")
+        self.assertEqual(
+            self.change({A: "- R1: one more.\n- R2: two:\n  - a;\n\n  - c.\n"}),
+            [f"notice: rule_rewritten@{A}#R1", f"notice: rule_rewritten@{A}#R2"],
+        )
+
+    def test_accepted_cases_say_nothing(self):
+        base = "- R1: one\n  and more.\n- R2 [draft]: two.\n- R3: three.\n"
+        cases = {
+            "a draft becomes active with its text": {A: base.replace(" [draft]", "")},
+            "back to a draft, as a revert does": {A: base.replace("R3:", "R3 [draft]:")},
+            "a rule retired": {A: base.replace("three.", "Retired with a test.")},
+            "a text at another number": {A: base.replace("R3:", "R9:")},
+            "a text in another file": {A: base.replace("- R3: three.\n", ""), "specs/ap/b.md": "- R1: three.\n"},
+            "only the line breaks differ": {A: base.replace("one\n  and more.", "one and\n  more.")},
+            "text outside the rules": {A: "# A\n\n" + base + "\nA sentence.\n"},
+            "no specification": {"tests/a.rs": "fn u() {}\n"},
+        }
+        for label, files in cases.items():
+            with self.subTest(label=label):
+                self.setUp()
+                self.start(base)
+                self.assertEqual(self.change(files), [])
+
+    def test_a_change_without_a_guarded_path_says_nothing(self):
+        rules = {A: "- R2: two.\n"}
+        self.start("- R1: one.\n", {ENGINE_SPEC: "- R1: e.\n"})
+        # Markdown under engine/ guards nothing: a pull request of rules alone passes.
+        self.assertEqual(self.change({**rules, ENGINE_SPEC: "- R1: e.\n- R2: f.\n"}, None), [])
+
+    def test_without_a_base_nothing_is_compared(self):
+        self.start("- R1: one.\n")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        self.assertEqual(self.change({A: "- R2: two.\n"}), [])
+
+    def test_in_github_actions_the_base_is_the_first_parent_of_a_merge(self):
+        self.start("- R1: one.\n")
+        self.git("checkout", "-q", "-b", "topic")
+        self.change({A: "- R1: one.\n- R2: two.\n"})
+        ci = {"GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "pull_request", "GITHUB_REF": "refs/pull/1/merge"}
+        # The topic's own head has one parent, so it has no base there.
+        self.assertEqual(self.said(**ci), [])
+        self.git("checkout", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "-m", "merge", "topic")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        fault = [f"rule_not_accepted@{A}#R2"]
+        self.assertEqual(self.said(**ci), fault)
+        push = {**ci, "GITHUB_EVENT_NAME": "push"}
+        self.assertEqual(self.said(**{**push, "GITHUB_REF": "refs/heads/train/x"}), fault)
+        # The trunk, the schedule and a manual run compare nothing.
+        self.assertEqual(self.said(**{**push, "GITHUB_REF": "refs/heads/main"}), [])
+        for event in ("schedule", "workflow_dispatch"):
+            self.assertEqual(self.said(**{**ci, "GITHUB_EVENT_NAME": event}), [])
 
 
 if __name__ == "__main__":

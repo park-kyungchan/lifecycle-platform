@@ -1,5 +1,6 @@
 //! `ap status`: what to do next, what waits for the owner, what is broken and what is held; one intent or
 //! unit; and the whole answer (README "The status", `specs/ap/status.md`). It writes nothing.
+mod form;
 pub(crate) mod quota;
 mod usage;
 
@@ -1148,7 +1149,9 @@ fn front_door(
         .wall()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    brief.extend(front_lines(&rows, now, own, parked, installed));
+    let form = form::line(&s.work_root(), &dir, FRONT_WIDE);
+    let extra = form.into_iter().chain(parked).collect();
+    brief.extend(front_lines(&rows, now, own, extra, installed));
     Ok(json!({"brief": brief}))
 }
 /// Bounded `rules not shown: ...` line fitting within `max` bytes, naming each omitted key when
@@ -1421,7 +1424,7 @@ fn front_lines(
     rows: &[Value],
     now: u64,
     own: bool,
-    parked: Option<String>,
+    extra: Vec<String>,
     installed: String,
 ) -> Vec<String> {
     let place = |name: &str| SECTIONS.iter().position(|s| s.0 == name);
@@ -1483,7 +1486,7 @@ fn front_lines(
             .collect();
         let fixed: usize = heads
             .iter()
-            .chain(parked.iter())
+            .chain(&extra)
             .chain([&installed, &last])
             .map(|l| l.len() + 1)
             .sum();
@@ -1517,9 +1520,7 @@ fn front_lines(
                 });
             }
         }
-        if let Some(p) = parked {
-            all.push(p);
-        }
+        all.extend(extra);
         all.extend([installed, last]);
         return all;
     }

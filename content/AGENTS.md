@@ -54,6 +54,6 @@ Write to the user in Korean, as the skill `report` describes. Everything else is
 ## Where things are
 
 - Repositories are under `/root/workspace/platforms/<repo>/`. These checkouts can lag, so read a file with `git -C /root/workspace/platforms/<repo> show origin/main:<path>` and edit only in a worktree of your own.
-- Task directories are `/root/workspace/work/<scope>-<topic>/`, with worktrees under `wt/`. The store holds the state of the work; START.md holds the plan.
+- Task directories are `/root/workspace/work/<scope>-<topic>/`, with worktrees under `wt/`. The store holds the state and the user's words; what else may stand there, and nothing more, is in `/root/.agents/runtime-references/TASK-DIRECTORY.md`.
 - The design sources are in `/root/workspace/external/reference-docs/`: start at `palantir/START.md` for the Ontology and at `ROUTES.md` for everything else.
 - Skills are in `/root/.agents/skills/`, and short references on the tools of this host in `/root/.agents/runtime-references/`.
