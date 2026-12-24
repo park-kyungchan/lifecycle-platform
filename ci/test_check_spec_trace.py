@@ -396,7 +396,11 @@ class RulesBeforeGuardedCodeTest(unittest.TestCase):
         others = [x for x in r.stdout.splitlines()[:-1] if x not in lines]
         self.assertEqual(r.returncode, 1 if faults or others else 0, r.stdout + r.stderr)
         self.assertTrue(r.stdout.endswith(f" {len(faults) + len(others)} errors\n"), r.stdout)
-        return lines
+        # A fault of the comparison names the way forward after its place.
+        for x in faults:
+            if x.startswith(("rule_not_accepted@", "rule_removed@")):
+                self.assertRegex(x, r"^\S+ .*(\[draft\]|Retired with)")
+        return [x if x.startswith("notice: ") else x.split(" ")[0] for x in lines]
 
     def test_a_new_active_rule_with_guarded_code_is_not_accepted(self):
         for guarded in (SCHEMA, "engine/src/lib.rs", "host/etc/agent-platform/policy.json"):
@@ -430,7 +434,73 @@ class RulesBeforeGuardedCodeTest(unittest.TestCase):
 
     def test_an_active_rule_that_becomes_a_draft_of_another_text_is_removed(self):
         self.start("- R1: one.\n")
-        self.assertEqual(self.change({A: "- R1 [draft]: other.\n"}), [f"rule_removed@{A}#R1"])
+        self.assertEqual(
+            self.change({A: "- R1 [draft]: other.\n"}), [f"rule_not_accepted@{A}#R1", f"rule_removed@{A}#R1"]
+        )
+
+    def test_a_draft_the_base_does_not_hold_is_not_accepted(self):
+        base = "- R1: one.\n- R2 [draft]: two.\n"
+        for label, rules, number in (
+            ("new", base + "- R3 [draft]: three.\n", 3),
+            ("reworded", base.replace("two.", "two, or not."), 2),
+        ):
+            with self.subTest(label=label):
+                self.setUp()
+                self.start(base)
+                self.assertEqual(self.change({A: rules}), [f"rule_not_accepted@{A}#R{number}"])
+
+    def test_an_active_rule_whose_place_another_text_takes_is_always_reported(self):
+        one = f"notice: rule_rewritten@{A}#R1"
+        cases = {
+            "an accepted draft in its place": ("- R1: one.\n- R2 [draft]: two.\n", "- R1: two.\n", [one]),
+            "renumbered over it": ("- R1: one.\n- R2: two.\n", "- R1: two.\n", [one]),
+            "its new text stands twice": ("- R1: one.\n- R2: two.\n", "- R1: two.\n- R2: two.\n", [one]),
+            "its old text stood twice": ("- R1: one.\n- R2: one.\n", "- R1: two.\n- R2: one.\n", [one]),
+            "its number stands twice": (
+                "- R1: one.\n- R2 [draft]: two.\n",
+                "- R1: two.\n- R1: Retired with a test.\n",
+                [one],
+            ),
+        }
+        for label, (base, rules, said) in cases.items():
+            with self.subTest(label=label):
+                self.setUp()
+                # Outside specs/ap/, so that a number that stands twice is no other fault here.
+                path = "specs/x/a.md"
+                self.start("- R9: nine.\n", {path: base})
+                self.assertEqual(self.change({path: rules}), [x.replace(A, path) for x in said])
+
+    def test_a_new_rule_at_a_number_whose_rule_only_moved_is_not_accepted(self):
+        self.start("- R1: one.\n- R2: two.\n")
+        self.assertEqual(
+            self.change({A: "- R1: new.\n- R2: one.\n- R3: two.\n"}), [f"rule_not_accepted@{A}#R1"]
+        )
+
+    def test_a_guarded_path_that_is_gone_is_a_fault(self):
+        self.start("- R1 [draft]: one.\n")
+        self.write({SCHEMA: None, "ontology/other.json": "{}\n"})
+        self.git("commit", "-q", "-m", "rename")
+        r = run(str(self.root), env={k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual([x.split(" ")[0] for x in r.stdout.splitlines()[:-1]], [f"guarded_path_gone@{SCHEMA}"])
+
+    def test_a_rule_in_another_spelling_is_a_fault_in_every_change(self):
+        odd = (
+            "- R2 `[draft]`: two.", "- R2 [Draft]: two.", "- R2[draft]: two.", "- R2 (draft): two.",
+            "- **R2**: two.", "* R2: two.", "  - R2: two.", "-  R2: two.", "- R2 : two.",
+        )
+        for path in (A, ENGINE_SPEC):
+            for line in odd:
+                with self.subTest(path=path, line=line):
+                    self.setUp()
+                    self.start("- R1 [draft]: one.\n")
+                    self.assertEqual(
+                        self.change({path: f"- R1 [draft]: one.\n{line}\n"}, None), [f"rule_misspelled@{path}:2"]
+                    )
+        self.setUp()
+        prose = "- R1 [draft]: one.\n  - R1 and R2 hold: both.\n\nR1: a word.\n(R3 retired with x: y.)\n"
+        self.start("- R1 [draft]: one.\n")
+        self.assertEqual(self.change({A: prose}, None), [])
 
     def test_a_rewritten_active_rule_is_a_notice_also_when_only_a_continuation_line_differs(self):
         self.start("- R1: one.\n- R2: two:\n  - a;\n\n  - b.\n")
@@ -444,8 +514,6 @@ class RulesBeforeGuardedCodeTest(unittest.TestCase):
         cases = {
             "a draft becomes active with its text": {A: base.replace(" [draft]", "")},
             "back to a draft, as a revert does": {A: base.replace("R3:", "R3 [draft]:")},
-            "a new draft": {A: base + "- R4 [draft]: four.\n"},
-            "a draft reworded as a draft": {A: base.replace("two.", "two, or not.")},
             "a rule retired": {A: base.replace("three.", "Retired with a test.")},
             "a text at another number": {A: base.replace("R3:", "R9:")},
             "a text in another file": {A: base.replace("- R3: three.\n", ""), "specs/ap/b.md": "- R1: three.\n"},
