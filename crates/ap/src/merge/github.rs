@@ -1,6 +1,8 @@
 //! GitHub calls of `ap merge` (`specs/ap/merge.md` R2, R4, R7, R9): pull-request views,
-//! required-check polling (both PR GraphQL rollup in `up_to_date` mode and commit check-runs
-//! in `machine_merge` mode), base SHA re-sync (DRILL.md), and the merge button without bypass.
+//! required-check polling (of the pull request's head in `up_to_date` mode and of the candidate commit
+//! in `machine_merge` mode, both from the Actions API: `specs/ap/gate.md` R5), base SHA re-sync
+//! (DRILL.md), and the merge button without bypass.
+use crate::gate::{Of, REQUIRED_CHECK, Unread, required_check};
 use crate::host::{Answer, Failure, System, args, fail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -8,8 +10,6 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_secs(30);
 const BASE_SYNC_PAUSE: Duration = Duration::from_secs(5);
 const BASE_SYNC_TRIES: usize = 3;
-const GITHUB_ACTIONS_APP_ID: u64 = 15368;
-const REQUIRED_CHECK_NAME: &str = "rust";
 
 const REVIEW_THREADS_QUERY: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved}}}}}";
 
@@ -274,20 +274,19 @@ fn job_not_started(s: &mut impl System, repository: &str, check: &Value) -> bool
 /// Refuses `check_not_passed` (field `head`) unless the required check `rust` stands passed on `head`
 /// as R7 judges it (R2, R22), and its workflow run was made after the last change of the pull request's
 /// base. A run tests the merge into the base of the time it was made, and so does every rerun of it. An
-/// entry without such a run (another app's check, a status) does not stand for the check.
+/// entry without such a run does not stand for the check. Returns the credential of the reading.
 pub(crate) fn require_head_check(
     s: &mut impl System,
     repository: &str,
     number: u64,
     head: &str,
-) -> Result<(), Failure> {
+) -> Result<&'static str, Failure> {
     let refuse = |detail: Value| Err(fail("check_not_passed", "head", detail));
-    let view = crate::gate::read(s, repository, number)?.ok_or_else(|| gh_error("no_answer"))?;
+    let view = crate::gate::read(s, repository, number)?.map_err(|said| gh_error(&said))?;
     if view.head != head {
         return Err(fail("head_differs", "head", json!({"head": view.head})));
     }
-    let mut checks = view.checks;
-    checks.retain(|c| c["name"] == REQUIRED_CHECK_NAME);
+    let checks = view.checks;
     let passed = |c: &Value| c["state"] == "SUCCESS" && c["created"].is_string();
     if checks.is_empty() || !checks.iter().all(passed) {
         return refuse(json!({"checks": checks}));
@@ -303,7 +302,7 @@ pub(crate) fn require_head_check(
             return refuse(json!({"base_changed_at": changed}));
         }
     }
-    Ok(())
+    Ok(view.credential)
 }
 
 /// Waits for required checks on pull request `number` at commit `head` (`up_to_date` mode, R7).
@@ -316,10 +315,10 @@ pub(super) fn wait_pr_checks(
 ) -> Result<CheckOutcome, Failure> {
     loop {
         let view = match crate::gate::read(s, repository, number)? {
-            Some(v) => v,
-            None => {
+            Ok(v) => v,
+            Err(said) => {
                 if s.now() >= deadline {
-                    return Err(gh_error("no_answer"));
+                    return Err(gh_error(&said));
                 }
                 s.pause(POLL);
                 continue;
@@ -340,7 +339,10 @@ pub(super) fn wait_pr_checks(
                 .as_str()
                 .unwrap_or("failure")
                 .to_ascii_lowercase();
-            let detail = if job_not_started(s, repository, bad) {
+            let detail = if let Some(cause) = bad["cause"].as_str() {
+                // The run may be another pull request's (`specs/ap/gate.md` R10).
+                Some(format!("{cause}:{}", bad["pull_requests"][0]))
+            } else if job_not_started(s, repository, bad) {
                 Some("check_not_started".to_owned())
             } else {
                 None
@@ -357,58 +359,28 @@ pub(super) fn wait_pr_checks(
     }
 }
 
-fn is_github_actions_app(run: &Value) -> bool {
-    let Some(app) = run.get("app").and_then(Value::as_object) else {
-        return false;
-    };
-    if let Some(id) = app.get("id").and_then(Value::as_u64) {
-        id == GITHUB_ACTIONS_APP_ID
-    } else {
-        app.get("slug").and_then(Value::as_str) == Some("github-actions")
-    }
-}
-
-/// Reads the latest GitHub Actions `rust` check run on `commit` via REST API.
-/// With `after_id`, only check runs newer than that id are looked at (R18: the check run of a
-/// rerun, not the failed one it replaces).
+/// Reads the job `rust` of the newest push run of the candidate `commit` (`specs/ap/gate.md` R6), whose id is that of its
+/// check run: null while there is none, and as inner error what `gh` said when GitHub gave no answer
+/// this time. With `after_id`, only a job newer than that id is looked at (R18: the job of a rerun, not
+/// the failed one it replaces).
 fn read_commit_check_run(
     s: &mut impl System,
     repository: &str,
     commit: &str,
     after_id: Option<u64>,
-) -> Result<Option<Value>, Failure> {
-    let path = format!("repos/{repository}/commits/{commit}/check-runs?per_page=100");
-    let reply = call_gh(s, repository, &args(&["api", &path]), 30_000)?;
-    if !reply.success {
-        if String::from_utf8_lossy(&reply.bytes).contains("gh auth login") {
-            return Err(gh_error("no_login"));
+) -> Result<Result<Value, String>, Failure> {
+    let policy = crate::policy::policy(s).ok().flatten().unwrap_or_default();
+    match required_check(s, &policy, repository, commit, Of::Candidate, 30_000) {
+        Ok(found) => {
+            let newer = |j: &Value| after_id.is_none_or(|a| j["id"].as_u64().unwrap_or(0) > a);
+            Ok(Ok(found
+                .and_then(|f| f.job)
+                .filter(newer)
+                .unwrap_or_default()))
         }
-        return Ok(None);
+        Err(Unread::Transient(said)) => Ok(Err(said)),
+        Err(u) => Err(u.failure()),
     }
-    let Ok(v) = serde_json::from_slice::<Value>(&reply.stdout) else {
-        return Ok(None);
-    };
-    let Some(runs) = v["check_runs"].as_array() else {
-        return Ok(None);
-    };
-    let latest = runs
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r["name"] == REQUIRED_CHECK_NAME && is_github_actions_app(r))
-        .filter(|(_, r)| after_id.is_none_or(|a| r["id"].as_u64().unwrap_or(0) > a))
-        .max_by(|(i1, r1), (i2, r2)| {
-            fn key(i: usize, r: &Value) -> (&str, &str, u64, usize) {
-                (
-                    r["completed_at"].as_str().unwrap_or(""),
-                    r["started_at"].as_str().unwrap_or(""),
-                    r["id"].as_u64().unwrap_or(0),
-                    i,
-                )
-            }
-            key(*i1, r1).cmp(&key(*i2, r2))
-        })
-        .map(|(_, r)| r.clone());
-    Ok(Some(latest.unwrap_or(Value::Null)))
 }
 
 fn gh_json(s: &mut impl System, repository: &str, path: &str) -> Option<Value> {
@@ -451,7 +423,7 @@ fn rerun_failed_jobs(
     .and_then(|v| {
         v["jobs"].as_array().map(|jobs| {
             jobs.iter()
-                .filter(|j| j["conclusion"] == "failure" && j["name"] != REQUIRED_CHECK_NAME)
+                .filter(|j| j["conclusion"] == "failure" && j["name"] != REQUIRED_CHECK)
                 .filter_map(|j| j["name"].as_str())
                 .collect::<Vec<_>>()
                 .join(",")
@@ -528,19 +500,19 @@ fn poll_commit_check(
         let read = match read_commit_check_run(s, repository, candidate, after_id) {
             Ok(v) => v,
             Err(f) if f.code == "stage_token_unreadable" => return Err(f),
-            Err(_) if after_id.is_some() => None,
+            Err(f) if after_id.is_some() => Err(f.code.to_owned()),
             Err(f) => return Err(f),
         };
         let run = match read {
-            Some(v) => v,
-            None => {
+            Ok(v) => v,
+            Err(said) => {
                 if s.now() >= deadline {
                     if after_id.is_some() {
                         // R18: no answer about the rerun before the time of the check is over closes
                         // check_failed (rerun_check_time), never an error that leaves the merge open.
                         return Ok((CheckOutcome::TimedOut, Value::Null));
                     }
-                    return Err(gh_error("no_answer"));
+                    return Err(gh_error(&said));
                 }
                 s.pause(POLL);
                 continue;

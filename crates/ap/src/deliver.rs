@@ -7,6 +7,7 @@
 //! `host/scripts/install-etc.sh` of its clone at the tip T.
 mod release;
 
+use crate::gate::{Of, Unread, required_check};
 use crate::host::{Host, LIMIT, System, args, complete_id, digest, id, ont, refused};
 use crate::review::{accepting, field, objects};
 use crate::run::{stamp, write};
@@ -2447,124 +2448,127 @@ enum CiGateVerdict {
     },
 }
 
-/// Evaluates the fail-closed post-merge CI truth gate for `tip` against `request`'s effective CI
-/// policy (`effective_ci_policy`, `filter=all`, required check + `app_id`, newest `check_run_id`,
-/// missing/truncated fail-closed, `cancelled` pending) using `crate::gate::call_gh`
-/// (`stage_tokens[repo]`). Asked only for a tip the train has no landing record of (R83).
-fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) -> CiGateVerdict {
-    let Some((required_check, app_id)) = effective_ci_policy(request) else {
-        return CiGateVerdict::Unconfigured;
-    };
-    let repository = request["repository"].as_str().unwrap_or_default();
+/// The newest run of the train's own check on `tip`, from the Actions API (`specs/ap/gate.md` R5, R6):
+/// its job, and None without a run or while the run lists none; the error is the detail's members.
+fn actions_check(s: &mut impl System, repository: &str, tip: &str) -> Result<Option<Value>, Value> {
+    let policy = policy_of(s);
+    match required_check(s, &policy, repository, tip, Of::Tip, 15_000) {
+        Ok(found) => Ok(found.and_then(|f| f.job)),
+        Err(Unread::Token(_)) => Err(json!({"why": "stage_token_unreadable"})),
+        Err(u) => Err(json!({"why": "actions_unreadable", "said": u.failure().detail})),
+    }
+}
+/// The newest check run `required_check` of `app_id` on `tip`, for a policy that names another check
+/// than the train's: `filter=all`, and an answer that is missing, truncated or without ids is an error.
+fn check_run(
+    s: &mut impl System,
+    repository: &str,
+    tip: &str,
+    (required_check, app_id): (&str, u64),
+) -> Result<Option<Value>, Value> {
     // E-4: always pass `filter=all` so reruns cannot be masked by `filter=latest`.
     let endpoint = format!(
         "/repos/{repository}/commits/{tip}/check-runs?check_name={required_check}&filter=all&per_page=100"
     );
     let policy = policy_of(s);
     let gh_args = args(&["api", &endpoint]);
-    match crate::gate::call_gh(s, &policy, Some(repository), &gh_args, &Value::Null, 15_000) {
-        Err(f) => {
-            let why = if f.code == "stage_token_unreadable" {
-                "stage_token_unreadable"
-            } else {
-                "gh_error"
-            };
-            CiGateVerdict::Unverified {
-                detail: json!({"why": why, "repository": repository, "tip": tip, "required_check": required_check}),
+    let reply = crate::gate::call_gh(s, &policy, Some(repository), &gh_args, &Value::Null, 15_000)
+        .map_err(|f| match f.code {
+            "stage_token_unreadable" => json!({"why": f.code}),
+            _ => json!({"why": "gh_error"}),
+        })?;
+    if !reply.success {
+        return Err(json!({"why": "gh_exit", "exit": reply.exit}));
+    }
+    let body: Value =
+        serde_json::from_slice(&reply.stdout).map_err(|_| json!({"why": "invalid_json"}))?;
+    let (Some(runs), Some(total)) = (body["check_runs"].as_array(), body["total_count"].as_u64())
+    else {
+        return Err(json!({"why": "missing_check_runs"}));
+    };
+    if total > runs.len() as u64 {
+        return Err(
+            json!({"why": "truncated_check_runs", "total_count": total, "returned": runs.len()}),
+        );
+    }
+    let matching = runs.iter().filter(|r| {
+        r["name"].as_str() == Some(required_check) && r["app"]["id"].as_u64() == Some(app_id)
+    });
+    let matching: Vec<&Value> = matching.collect();
+    if matching
+        .iter()
+        .any(|r| r["id"].as_u64().is_none_or(|id| id == 0))
+    {
+        return Err(json!({"why": "invalid_check_run_id"}));
+    }
+    let newest = matching.into_iter().max_by_key(|r| r["id"].as_u64());
+    Ok(newest.cloned())
+}
+/// Evaluates the fail-closed post-merge CI truth gate for `tip` against `request`'s effective CI
+/// policy (`effective_ci_policy`; `cancelled` is pending) with the credential of `crate::gate::call_gh`
+/// (`stage_tokens[repo]`). Asked only for a tip the train has no landing record of (R83).
+fn evaluate_ci_gate(s: &mut impl System, request: &Value, tip: &str) -> CiGateVerdict {
+    let Some((required_check, app_id)) = effective_ci_policy(request) else {
+        return CiGateVerdict::Unconfigured;
+    };
+    let repository = request["repository"].as_str().unwrap_or_default();
+    let found = match (required_check.as_str(), app_id) == (DEFAULT_CI_CHECK, DEFAULT_CI_APP_ID) {
+        true => actions_check(s, repository, tip),
+        false => check_run(s, repository, tip, (&required_check, app_id)),
+    };
+    let of = json!({"repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id});
+    let about = |mut detail: Value| {
+        if let (Some(d), Some(of)) = (detail.as_object_mut(), of.as_object()) {
+            d.extend(of.clone());
+        }
+        detail
+    };
+    let run = match found {
+        Err(why) => {
+            return CiGateVerdict::Unverified {
+                detail: about(why),
                 required_check,
                 app_id,
-            }
+            };
         }
-        Ok(reply) if !reply.success => CiGateVerdict::Unverified {
-            detail: json!({"why": "gh_exit", "exit": reply.exit, "repository": repository, "tip": tip, "required_check": required_check}),
+        Ok(None) => {
+            return CiGateVerdict::Pending {
+                check_run_id: None,
+                detail: about(json!({"why": "no_matching_check_run"})),
+                required_check,
+                app_id,
+            };
+        }
+        Ok(Some(run)) => run,
+    };
+    let check_run_id = run["id"].as_u64();
+    let ended = run["status"] == "completed";
+    let conclusion = run["conclusion"].as_str();
+    if ended && conclusion == Some("success") {
+        return CiGateVerdict::Passed {
+            check_run_id,
             required_check,
             app_id,
-        },
-        Ok(reply) => match serde_json::from_slice::<Value>(&reply.stdout) {
-            Err(_) => CiGateVerdict::Unverified {
-                detail: json!({"why": "invalid_json", "repository": repository, "tip": tip, "required_check": required_check}),
-                required_check,
-                app_id,
-            },
-            Ok(body) => {
-                let runs = body.get("check_runs").and_then(Value::as_array);
-                let total = body.get("total_count").and_then(Value::as_u64);
-                match (runs, total) {
-                    (None, _) | (_, None) => CiGateVerdict::Unverified {
-                        detail: json!({"why": "missing_check_runs", "repository": repository, "tip": tip, "required_check": required_check}),
-                        required_check,
-                        app_id,
-                    },
-                    (Some(runs), Some(total)) if total > runs.len() as u64 => {
-                        CiGateVerdict::Unverified {
-                            detail: json!({"why": "truncated_check_runs", "total_count": total, "returned": runs.len(), "repository": repository, "tip": tip, "required_check": required_check}),
-                            required_check,
-                            app_id,
-                        }
-                    }
-                    (Some(runs), Some(_)) => {
-                        let matching: Vec<&Value> = runs
-                            .iter()
-                            .filter(|r| {
-                                r["name"].as_str() == Some(required_check.as_str())
-                                    && r["app"]["id"].as_u64() == Some(app_id)
-                            })
-                            .collect();
-                        if matching
-                            .iter()
-                            .any(|r| r["id"].as_u64().is_none_or(|id| id == 0))
-                        {
-                            CiGateVerdict::Unverified {
-                                detail: json!({"why": "invalid_check_run_id", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
-                                required_check,
-                                app_id,
-                            }
-                        } else {
-                            let latest = matching
-                                .into_iter()
-                                .max_by_key(|r| r["id"].as_u64().unwrap_or(0));
-                            match latest {
-                                None => CiGateVerdict::Pending {
-                                    check_run_id: None,
-                                    detail: json!({"why": "no_matching_check_run", "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
-                                    required_check,
-                                    app_id,
-                                },
-                                Some(run) => {
-                                    let run_id = run["id"].as_u64();
-                                    let status = run["status"].as_str().unwrap_or("");
-                                    let conclusion = run["conclusion"].as_str();
-                                    if status == "completed" && conclusion == Some("success") {
-                                        CiGateVerdict::Passed {
-                                            check_run_id: run_id,
-                                            required_check,
-                                            app_id,
-                                        }
-                                    } else if status != "completed"
-                                        || conclusion == Some("cancelled")
-                                    {
-                                        // E-3: map `cancelled` to `deliver_ci_pending` (30m watch grace).
-                                        CiGateVerdict::Pending {
-                                            check_run_id: run_id,
-                                            detail: json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
-                                            required_check,
-                                            app_id,
-                                        }
-                                    } else {
-                                        CiGateVerdict::Failed {
-                                            check_run_id: run_id,
-                                            detail: json!({"status": status, "conclusion": run["conclusion"], "check_run_id": run_id, "repository": repository, "tip": tip, "required_check": required_check, "app_id": app_id}),
-                                            required_check,
-                                            app_id,
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
+        };
+    }
+    let detail = about(
+        json!({"status": run["status"], "conclusion": run["conclusion"], "check_run_id": check_run_id}),
+    );
+    // E-3: map `cancelled` to `deliver_ci_pending` (30m watch grace).
+    if !ended || conclusion == Some("cancelled") {
+        CiGateVerdict::Pending {
+            check_run_id,
+            required_check,
+            app_id,
+            detail,
+        }
+    } else {
+        CiGateVerdict::Failed {
+            check_run_id,
+            required_check,
+            app_id,
+            detail,
+        }
     }
 }
 

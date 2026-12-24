@@ -7,6 +7,9 @@ use crate::host::{Answer, Failure, System, args, error, fail, require, text};
 use serde_json::{Value, json};
 use std::{ffi::OsString, io::Read, io::Write, process::ExitCode, time::Duration};
 
+mod required;
+pub(crate) use required::{Found, Of, REQUIRED_CHECK, required_check};
+
 const LEAD_REVIEW: &str = "lead-review";
 const MARKER: &str = "codex-review-state:v1";
 const POLL: Duration = Duration::from_secs(30);
@@ -18,11 +21,9 @@ const MEMBERS: [&str; 6] = [
     "check_minutes",
     "autoreview_minutes",
 ];
-const VIEW: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid
+/// Without the checks: a stage token cannot read `statusCheckRollup` in a private repository (R5).
+const VIEW: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid headRefName
 timelineItems(last:1,itemTypes:[BASE_REF_CHANGED_EVENT,AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]){nodes{... on BaseRefChangedEvent{createdAt} ... on AutomaticBaseChangeSucceededEvent{createdAt}}}
-commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{__typename
-... on CheckRun{name status conclusion startedAt isRequired(pullRequestNumber:$n) checkSuite{workflowRun{url event createdAt}}}
-... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$n)}}}}}}}
 comments(last:100){nodes{author{__typename login} body}}}}}";
 const THREADS: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){
 reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{id isResolved path line
@@ -43,14 +44,16 @@ pub(crate) struct View {
     pub head: String,
     /// The last change of the pull request's base branch, if any (`[{createdAt}]`).
     pub base_changes: Value,
-    /// Every entry of a required check on the head (`{name, state, run, created}`, the last one the
-    /// time its workflow run was made), and the status `lead-review` with `judged: false`.
+    /// The entry of the required check on the head (`{name, state, run, created}`, the last one the
+    /// time its workflow run was made; one that is `AMBIGUOUS` has its cause too), if it has one; not read for a pull request that is not open.
     pub checks: Vec<Value>,
     /// The head has runs of a required check and all of them were skipped: the workflow leaves
     /// drafts out.
     skipped: bool,
     /// The `code_review` member of the last marker in a comment of the reviewer's login.
     marker: Value,
+    /// The credential of the reading (`specs/ap/gate.md` R7).
+    pub credential: &'static str,
 }
 
 fn minutes(r: &Value, key: &str, default: u64) -> Result<Duration, Failure> {
@@ -141,6 +144,18 @@ pub(crate) fn call_gh(
     }
 }
 
+/// The entry of `units.github.stage_tokens` for `repository`.
+fn stage_token_entry<'a>(policy: &'a Value, repository: &str) -> Option<&'a Value> {
+    let mapped = policy.pointer("/units/github/stage_tokens")?.as_object()?;
+    crate::policy::member_of(mapped, repository).map(|(_, entry)| entry)
+}
+/// The credential `call_gh` reads `repository` with (R7): `token` or `host`.
+fn credential(policy: &Value, repository: &str) -> &'static str {
+    match stage_token_entry(policy, repository) {
+        Some(_) => "token",
+        None => "host",
+    }
+}
 /// The token that `units.github.stage_tokens` names for `repository`: none when it names none, and
 /// `stage_token_unreadable` when its file cannot be read or holds another form.
 pub(crate) fn stage_token(
@@ -148,11 +163,7 @@ pub(crate) fn stage_token(
     policy: &Value,
     repository: &str,
 ) -> Result<Option<String>, Failure> {
-    let mapped = policy
-        .pointer("/units/github/stage_tokens")
-        .and_then(Value::as_object)
-        .and_then(|m| crate::policy::member_of(m, repository));
-    let Some((_, entry)) = mapped else {
+    let Some(entry) = stage_token_entry(policy, repository) else {
         return Ok(None);
     };
     let unreadable = |reason: &str| {
@@ -211,12 +222,109 @@ pub(crate) fn call_gh_host_login(
     s.call_env("gh", args, input, ms, &[("GH_CONFIG_DIR", &gh_config_dir)])
 }
 
-/// A failed reading: `Fatal(cause)` when waiting cannot make it pass, `Transient` when it can,
-/// and `Token(failure)` when `stage_tokens` failed closed.
-enum Unread {
-    Transient,
+/// A failed reading, with what `gh` said (`said`): `Transient` when waiting can make it pass, `Fatal`
+/// (its cause) and `Forbidden` (GitHub refuses the credential this read) when it cannot, and `Token`
+/// when `stage_tokens` failed closed.
+pub(crate) enum Unread {
+    Transient(String),
     Fatal(&'static str),
+    Forbidden(String),
     Token(Failure),
+}
+impl Unread {
+    pub(crate) fn failure(self) -> Failure {
+        let detail = match self {
+            Unread::Token(f) => return f,
+            Unread::Fatal(cause) => json!(cause),
+            Unread::Transient(said) | Unread::Forbidden(said) => json!(said),
+        };
+        fail("process_failed", "gh", detail)
+    }
+}
+/// GitHub's message to a fine-grained token that may not make a read.
+const REFUSED: &str = "Resource not accessible by personal access token";
+const NO_ANSWER: &str = "no_answer";
+
+/// The errors of an answer of GitHub: those it lists, and a REST answer itself, whose message is its own.
+fn errors(v: &Value) -> Vec<&Value> {
+    match v["errors"].as_array() {
+        Some(errors) => errors.iter().chain(v.get("message").map(|_| v)).collect(),
+        None => vec![v],
+    }
+}
+/// What a failed call said, as a detail may hold it: the messages of the answer alone, since the rest
+/// can hold private words, else the whole text when it is no JSON; `no_answer` when it said nothing.
+fn said(v: &Value, bytes: &[u8]) -> String {
+    let messages = errors(v).into_iter().filter_map(|e| e["message"].as_str());
+    let text = match v {
+        Value::Null => crate::host::redact(bytes),
+        _ => crate::host::redact(messages.collect::<Vec<_>>().join("; ").as_bytes()),
+    };
+    match text.trim() {
+        "" => NO_ANSWER.to_owned(),
+        text => text.to_owned(),
+    }
+}
+/// The JSON of an answer of `gh api`, or why there is none.
+fn answer(s: &mut impl System, reply: Answer) -> Result<Value, Unread> {
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(f) if f.code == "stage_token_unreadable" => return Err(Unread::Token(f)),
+        Err(_) => {
+            let started = s
+                .call("gh", &args(&["--version"]), &Value::Null, 10_000)
+                .is_ok();
+            return Err(if started {
+                Unread::Transient(NO_ANSWER.to_owned())
+            } else {
+                Unread::Fatal("gh_not_started")
+            });
+        }
+    };
+    let v: Value = serde_json::from_slice(&reply.stdout).unwrap_or(Value::Null);
+    if errors(&v).iter().any(|e| e["type"] == "NOT_FOUND") {
+        return Err(Unread::Fatal("not_found"));
+    }
+    if reply.success && (v.is_object() || v.is_array()) && v.get("errors").is_none() {
+        return Ok(v);
+    }
+    let text = String::from_utf8_lossy(&reply.bytes);
+    // `gh` exits 4 with this text when it has no login.
+    if !reply.success && text.contains("gh auth login") {
+        return Err(Unread::Fatal("no_login"));
+    }
+    // The text counts in a message only: a comment in the same answer may quote it.
+    let refused = |e: &&Value| {
+        e["type"] == "FORBIDDEN" || e["message"].as_str().is_some_and(|m| m.contains(REFUSED))
+    };
+    let said = said(&v, &reply.bytes);
+    Err(
+        match errors(&v).iter().any(refused) || (v.is_null() && text.contains(REFUSED)) {
+            true => Unread::Forbidden(said),
+            false => Unread::Transient(said),
+        },
+    )
+}
+/// One read of the REST API for `repository`, with the credential of `call_gh`.
+fn get(
+    s: &mut impl System,
+    policy: &Value,
+    repository: &str,
+    path: &str,
+    ms: u64,
+) -> Result<Value, Unread> {
+    let reply = call_gh(
+        s,
+        policy,
+        Some(repository),
+        &args(&["api", path]),
+        &Value::Null,
+        ms,
+    );
+    answer(s, reply)
+}
+fn malformed() -> Unread {
+    Unread::Transient("malformed_answer".to_owned())
 }
 /// One GraphQL read of the pull request.
 fn graphql(
@@ -226,7 +334,7 @@ fn graphql(
     query: &str,
     after: Option<&str>,
 ) -> Result<Value, Unread> {
-    let (owner, name) = q.repository.split_once('/').ok_or(Unread::Transient)?;
+    let (owner, name) = q.repository.split_once('/').ok_or_else(malformed)?;
     // `-f`: the owner and the name stay strings (a repository named `123` or `true`).
     let (owner, name, n) = (
         format!("owner={owner}"),
@@ -238,32 +346,11 @@ fn graphql(
         a.extend(args(&["-f", &format!("after={c}")]));
     }
     a.extend(args(&["-f", &format!("query={query}")]));
-    let reply = match call_gh(s, policy, Some(&q.repository), &a, &Value::Null, 60_000) {
-        Ok(reply) => reply,
-        Err(f) if f.code == "stage_token_unreadable" => return Err(Unread::Token(f)),
-        Err(_) => {
-            let started = s
-                .call("gh", &args(&["--version"]), &Value::Null, 10_000)
-                .is_ok();
-            return Err(if started {
-                Unread::Transient
-            } else {
-                Unread::Fatal("gh_not_started")
-            });
-        }
-    };
-    let v: Value = serde_json::from_slice(&reply.stdout).unwrap_or(Value::Null);
-    let errors = v["errors"].as_array().into_iter().flatten();
-    if errors.into_iter().any(|e| e["type"] == "NOT_FOUND") {
-        return Err(Unread::Fatal("not_found"));
-    }
-    // `gh` exits 4 with this text when it has no login.
-    if !reply.success && String::from_utf8_lossy(&reply.bytes).contains("gh auth login") {
-        return Err(Unread::Fatal("no_login"));
-    }
+    let reply = call_gh(s, policy, Some(&q.repository), &a, &Value::Null, 60_000);
+    let v = answer(s, reply)?;
     match v.pointer("/data/repository/pullRequest") {
-        Some(pr) if reply.success && pr.is_object() => Ok(pr.clone()),
-        _ => Err(Unread::Transient),
+        Some(pr) if pr.is_object() => Ok(pr.clone()),
+        _ => Err(malformed()),
     }
 }
 /// A login as the REST API spells it: a bot's carries `[bot]`, so a user cannot pass for one.
@@ -274,140 +361,44 @@ fn login(author: &Value) -> Value {
         _ => Value::Null,
     }
 }
-/// The entries of a required check as judged here (`specs/ap/merge.md` R7): of the check runs of
-/// one name on the head, the runs that concluded `SKIPPED` are set aside first (a skipped run is no
-/// evidence either way: a workflow that skips drafts leaves one beside the ready mark's run), and of
-/// the rest only the newest decides. A name whose runs are all `SKIPPED` is returned as one `PENDING`
-/// entry, which every reader waits for. Only check runs are grouped (a status context is kept as it is). A
-/// pending run without `startedAt` (queued) is newer than every started one; when a completed run
-/// of a name has no `startedAt` the runs of that name cannot be ordered and every entry is judged,
-/// as before; runs tied at the newest start are all judged. Order of first appearance is kept and
-/// the members `started` and `check_run` are removed.
-fn latest_per_name(entries: Vec<Value>) -> Vec<Value> {
-    let run = |e: &Value| e["check_run"] == true;
-    let name = |e: &Value| e["name"].as_str().unwrap_or_default().to_owned();
-    let started = |e: &Value| e["started"].as_str().map(str::to_owned);
-    let skipped = |e: &Value| e["state"] == "SKIPPED";
-    let mut keep = vec![true; entries.len()];
-    let mut waiting = vec![false; entries.len()];
-    for (i, e) in entries.iter().enumerate() {
-        if !run(e) {
-            continue;
-        }
-        let named: Vec<&Value> = entries
-            .iter()
-            .filter(|o| run(o) && name(o) == name(e))
-            .collect();
-        let same: Vec<&Value> = named.iter().copied().filter(|o| !skipped(o)).collect();
-        if same.is_empty() {
-            // Only SKIPPED runs: one entry of the name remains, as a pending one, so that every
-            // reader waits for it (the gate and the train alike) and none passes or fails it.
-            let first = entries.iter().position(|o| run(o) && name(o) == name(e));
-            keep[i] = first == Some(i);
-            waiting[i] = keep[i];
-            continue;
-        }
-        if skipped(e) {
-            keep[i] = false;
-            continue;
-        }
-        let unordered = same
-            .iter()
-            .any(|o| started(o).is_none() && o["state"] != "PENDING");
-        if same.len() < 2 || unordered {
-            continue;
-        }
-        keep[i] = if same.iter().any(|o| started(o).is_none()) {
-            started(e).is_none()
-        } else {
-            started(e) == same.iter().filter_map(|o| started(o)).max()
-        };
+/// What makes a run that counts, when another pull request may have made the newest one.
+const AMBIGUOUS_HINT: &str = "close the other pull requests of this branch (pull_requests), then push a new commit: its run counts";
+/// The entry of the required check (`specs/ap/merge.md` R7): a run that has not ended, that lists no
+/// job `rust`, or whose job was skipped is `PENDING`, which every reader waits for. One that another
+/// pull request may have made is `AMBIGUOUS` (`specs/ap/gate.md` R10), which waiting does not change.
+fn entry(found: &Found) -> Value {
+    if !found.others.is_empty() {
+        return json!({"name": REQUIRED_CHECK, "state": "AMBIGUOUS", "run": found.run["html_url"],
+            "created": found.run["created_at"], "cause": "other_pull_request",
+            "pull_requests": found.others, "hint": AMBIGUOUS_HINT});
     }
-    entries
-        .into_iter()
-        .zip(keep.into_iter().zip(waiting))
-        .filter(|(_, (k, _))| *k)
-        .map(|(mut e, (_, w))| {
-            if let Some(o) = e.as_object_mut() {
-                o.remove("started");
-                o.remove("check_run");
-                if w {
-                    o.insert("state".to_owned(), json!("PENDING"));
-                }
-            }
-            e
-        })
-        .collect()
+    let job = found.job.as_ref().filter(|j| j["status"] == "completed");
+    let state = match job {
+        Some(job) if !found.skipped() => {
+            let conclusion = job["conclusion"].as_str().unwrap_or("failure");
+            conclusion.to_ascii_uppercase()
+        }
+        _ => "PENDING".to_owned(),
+    };
+    json!({"name": REQUIRED_CHECK, "state": state, "run": found.run["html_url"],
+        "created": found.run["created_at"]})
 }
 fn view(s: &mut impl System, policy: &Value, q: &Request) -> Result<View, Unread> {
     let pr = graphql(s, policy, q, VIEW, None)?;
-    let head = pr["headRefOid"]
-        .as_str()
-        .ok_or(Unread::Transient)?
-        .to_owned();
-    let mut commit = pr["commits"]["nodes"][0]["commit"].clone();
-    let mut checks = vec![];
-    // A rollup of another commit is no reading of the head: its checks wait. Every page of the
-    // entries is read; a reading that could not be completed is no reading.
-    let mut pages = 0;
-    while commit["oid"] == head.as_str() {
-        let contexts = &commit["statusCheckRollup"]["contexts"];
-        let nodes = contexts["nodes"].as_array();
-        // The status `lead-review` is the output of the accept, not a check before the review: it
-        // is listed with `judged: false` and not judged. A check run of that name is judged.
-        for c in nodes.into_iter().flatten() {
-            let status = c["__typename"] == "StatusContext" && c["context"] == LEAD_REVIEW;
-            // A run of another event, as the one a person starts by hand, has no base and leaves
-            // gates out: it is no evidence for the pull request (`specs/ap/merge.md` R7).
-            let workflow = &c["checkSuite"]["workflowRun"];
-            let foreign = workflow.is_object() && workflow["event"] != "pull_request";
-            if foreign || (c["isRequired"] != true && !status) {
-                continue;
-            }
-            let state = match (c["status"].as_str(), c["state"].as_str()) {
-                (Some("COMPLETED"), _) => c["conclusion"].clone(),
-                (Some(_), _) | (None, Some("PENDING" | "EXPECTED")) => json!("PENDING"),
-                (None, _) => c["state"].clone(),
+    let head = pr["headRefOid"].as_str().ok_or_else(malformed)?.to_owned();
+    let state = pr["state"].as_str().ok_or_else(malformed)?.to_owned();
+    // The checks of a pull request that is merged or closed decide nothing.
+    let found = match state.as_str() {
+        "OPEN" => {
+            let of = Of::Head {
+                number: q.number,
+                branch: pr["headRefName"].as_str().ok_or_else(malformed)?,
             };
-            let name = c.get("name").unwrap_or(&c["context"]);
-            let run = if workflow.is_object() {
-                &workflow["url"]
-            } else {
-                &c["targetUrl"]
-            };
-            let mut entry = json!({"name": name, "state": state, "run": run,
-                "created": workflow["createdAt"]});
-            if c["__typename"] == "CheckRun" {
-                entry["check_run"] = json!(true);
-                if let Some(started) = c["startedAt"].as_str() {
-                    entry["started"] = json!(started);
-                }
-            }
-            if status {
-                entry["judged"] = json!(false);
-            }
-            checks.push(entry);
+            required_check(s, policy, &q.repository, &head, of, 60_000)?
         }
-        if contexts["pageInfo"]["hasNextPage"] != true {
-            break;
-        }
-        // More entries and no cursor to read them with: no reading.
-        let cursor = contexts["pageInfo"]["endCursor"]
-            .as_str()
-            .ok_or(Unread::Transient)?;
-        pages += 1;
-        if pages == 50 {
-            return Err(Unread::Transient);
-        }
-        commit =
-            graphql(s, policy, q, VIEW, Some(cursor))?["commits"]["nodes"][0]["commit"].clone();
-        if commit["oid"] != head.as_str() {
-            return Err(Unread::Transient);
-        }
-    }
-    let mut judged = checks.iter().filter(|c| c["judged"] != false).peekable();
-    let skipped = judged.peek().is_some() && judged.all(|c| c["state"] == "SKIPPED");
-    let checks = latest_per_name(checks);
+        _ => None,
+    };
+    let skipped = found.as_ref().is_some_and(Found::skipped);
     let mut marker = Value::Null;
     for c in pr["comments"]["nodes"].as_array().into_iter().flatten() {
         let body = c["body"].as_str().unwrap_or("");
@@ -426,32 +417,42 @@ fn view(s: &mut impl System, policy: &Value, q: &Request) -> Result<View, Unread
         }
     }
     Ok(View {
-        state: pr["state"].as_str().ok_or(Unread::Transient)?.to_owned(),
-        draft: pr["isDraft"].as_bool().ok_or(Unread::Transient)?,
+        state,
+        draft: pr["isDraft"].as_bool().ok_or_else(malformed)?,
         head,
         base_changes: pr["timelineItems"]["nodes"].clone(),
-        checks,
+        checks: found.iter().map(entry).collect(),
         skipped,
         marker,
+        credential: credential(policy, &q.repository),
     })
 }
-/// The same reading for `ap merge`, of the judged checks alone: `None` when GitHub gave no answer
-/// this time.
+/// The status `lead-review` of the head as an entry that is not judged (R8): none when the head has
+/// none, and one without a state when it cannot be read.
+fn lead_review(s: &mut impl System, policy: &Value, q: &Request, head: &str) -> Option<Value> {
+    let path = format!("repos/{}/commits/{head}/status?per_page=100", q.repository);
+    let entry = |state: Value, run: &Value| json!({"name": LEAD_REVIEW, "state": state, "run": run, "judged": false});
+    let Ok(v) = get(s, policy, &q.repository, &path, 60_000) else {
+        return Some(entry(Value::Null, &Value::Null));
+    };
+    let mut statuses = v["statuses"].as_array().into_iter().flatten();
+    let found = statuses.find(|c| c["context"] == LEAD_REVIEW)?;
+    let state = found["state"].as_str().map(str::to_ascii_uppercase);
+    Some(entry(json!(state), &found["target_url"]))
+}
+/// The same reading for `ap merge`: the inner error is what `gh` said when GitHub gave no answer this
+/// time, which can pass.
 pub(crate) fn read(
     s: &mut impl System,
     repository: &str,
     number: u64,
-) -> Result<Option<View>, Failure> {
+) -> Result<Result<View, String>, Failure> {
     let q = request(&json!({"repository": repository, "pull_request": number}))?;
     let policy = policy_of(s);
     match view(s, &policy, &q) {
-        Ok(mut v) => {
-            v.checks.retain(|c| c["judged"] != false);
-            Ok(Some(v))
-        }
-        Err(Unread::Transient) => Ok(None),
-        Err(Unread::Fatal(cause)) => Err(fail("process_failed", "gh", json!(cause))),
-        Err(Unread::Token(f)) => Err(f),
+        Ok(v) => Ok(Ok(v)),
+        Err(Unread::Transient(said)) => Ok(Err(said)),
+        Err(u) => Err(u.failure()),
     }
 }
 /// Every unresolved review thread, and the number of threads, resolved or not, whose first comment
@@ -592,12 +593,12 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
     let q = request(r)?;
     let policy = policy_of(s);
     let mut a = json!({"end": null, "repository": q.repository, "pull_request": q.number,
-        "head": null, "marked_ready": false, "checks": [],
+        "head": null, "credential": credential(&policy, &q.repository), "marked_ready": false, "checks": [],
         "autoreview": {"login": q.login, "state": if q.login.is_some() { "waiting" } else { "off" },
             "commit": null, "has_unresolved_findings": null, "toggled": false, "threads_on_head": null}});
     let mut deadline = s.now() + q.check;
     // The head GitHub reported at the first reading; a caller's `head` is only compared with it.
-    let (mut head, mut reviewing) = (None::<String>, false);
+    let (mut head, mut reviewing, mut judging) = (None::<String>, false, false);
     let end = loop {
         let v = match view(s, &policy, &q) {
             Ok(mut v) => {
@@ -616,8 +617,15 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
                 a["unreadable"] = json!(cause);
                 break "github_unreadable";
             }
-            Err(Unread::Transient) if s.now() >= deadline => {
-                a["unreadable"] = json!("no_answer");
+            Err(Unread::Forbidden(said)) if head.is_none() || s.now() >= deadline => {
+                (a["unreadable"], a["detail"]) = (json!("forbidden"), json!(said));
+                break "github_unreadable";
+            }
+            Err(Unread::Transient(said)) if s.now() >= deadline => {
+                a["unreadable"] = json!(NO_ANSWER);
+                if said != NO_ANSWER {
+                    a["detail"] = json!(said);
+                }
                 break "github_unreadable";
             }
             Err(_) => {
@@ -651,20 +659,23 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
         // The checks are judged at every reading, also while the gate waits for the review: a
         // rerun that is pending is waited for (until the bound of the phase).
         a["checks"] = json!(v.checks);
-        // A check whose runs are all SKIPPED has no evidence either way: `latest_per_name` returns
-        // it as a pending one, which waits, ready mark or not (`specs/ap/merge.md` R7).
+        judging = true;
+        // A check whose runs are all SKIPPED has no evidence either way: it is a pending one, which
+        // waits, ready mark or not (`specs/ap/merge.md` R7).
         let waits = |c: &Value| c["state"] == "PENDING";
-        let judged: Vec<_> = v.checks.iter().filter(|c| c["judged"] != false).collect();
-        let bad = judged.iter().find(|c| c["state"] != "SUCCESS" && !waits(c));
+        let bad = v
+            .checks
+            .iter()
+            .find(|c| c["state"] != "SUCCESS" && !waits(c));
         if let Some(c) = bad {
-            a["failed_check"] = (*c).clone();
+            a["failed_check"] = c.clone();
             if let Some(run_id) = job_not_started(s, &policy, &q, c)? {
                 a["run_id"] = json!(run_id);
                 break "check_not_started";
             }
             break "check_failed";
         }
-        if judged.is_empty() || judged.iter().any(|c| waits(c)) {
+        if v.checks.is_empty() || v.checks.iter().any(waits) {
             if s.now() >= deadline {
                 break "check_timeout";
             }
@@ -713,6 +724,12 @@ fn wait(s: &mut impl System, r: &Value, keep_draft: bool) -> Result<(Value, u8),
         s.pause(POLL);
     };
     a["end"] = json!(end);
+    if let Some(head) = head.as_deref().filter(|_| judging) {
+        let status = lead_review(s, &policy, &q, head);
+        if let Some(checks) = a["checks"].as_array_mut() {
+            checks.extend(status);
+        }
+    }
     (a["threads"], a["autoreview"]["threads_on_head"]) = match &head {
         Some(head) if end != "github_unreadable" => threads(s, &policy, &q, head)?,
         _ => (Value::Null, Value::Null),
