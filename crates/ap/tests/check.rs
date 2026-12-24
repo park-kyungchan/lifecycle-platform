@@ -5236,8 +5236,11 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
     )
     .unwrap();
     let run = |role: Option<&str>, args: &[&str]| {
-        let mut c = Command::new(copy_root.join("check"));
-        c.args(args)
+        // Read by `bash`, not executed: a child that another test forked while the copy was written may
+        // still hold it open, and executing it then fails with "Text file busy".
+        let mut c = Command::new("bash");
+        c.arg(copy_root.join("check"))
+            .args(args)
             .env("TMPDIR", copy_root.join("absent"))
             .env_remove("ONT_ROLE")
             .env_remove("CHECK_SKIPS_KEEP");
