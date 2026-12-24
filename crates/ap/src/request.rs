@@ -220,22 +220,25 @@ struct Words {
     record: Option<String>,
     said_at: String,
 }
-/// A message of another agent session (R34): never the user's, whatever its line says.
-const PEER: &str = "<cross-session-message";
+/// A message of another agent session, and the harness's notice on one sent to it (R34): never the
+/// user's, whatever its line says.
+const PEER: [&str; 2] = ["<cross-session-message", "[Cross-session delivery notice]"];
 /// The prefixes of a harness or channel envelope (R7 (b)): a message that begins with one is no human's.
-const ENVELOPES: [&str; 9] = [
+const ENVELOPES: [&str; 8] = [
     "<event>",
     "<event ",
     "<task-notification>",
     "<task-notification ",
     "<agent-message>",
     "<agent-message ",
-    PEER,
     "<command-message>",
     "<local-command-",
 ];
+fn peer(text: &str) -> bool {
+    PEER.iter().any(|p| text.starts_with(p))
+}
 fn envelope(text: &str) -> bool {
-    ENVELOPES.iter().any(|p| text.starts_with(p))
+    peer(text) || ENVELOPES.iter().any(|p| text.starts_with(p))
 }
 /// A message of the general Lead (R27 (b)): `ORCH` followed by the end or a byte that is not an ASCII
 /// letter, digit or `_`. The hook skips it as an envelope; `words_from` still reads it (R7 (b)).
@@ -283,7 +286,7 @@ fn agy_line_words(content: &str) -> &str {
 /// Whether the words `w` of a line are none of the user's: another session's message (R34), an
 /// envelope outside a line `by_user` (R7 (b), (c)), or a command without words (R33) in the line `said`.
 fn not_his(w: &str, said: &str, by_user: bool) -> bool {
-    w.starts_with(PEER) || (!by_user && envelope(w)) || (w.is_empty() && !said.is_empty())
+    peer(w) || (!by_user && envelope(w)) || (w.is_empty() && !said.is_empty())
 }
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
 /// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once; exactly one is the words.
