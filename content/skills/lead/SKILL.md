@@ -48,9 +48,10 @@ Who builds a thing neither writes nor judges its criterion (`palantir/docs/found
 1. **Interview, then intent**: here thought pays most. With a specification from an in-depth interview, models of different strength built alike (`anthropic/writing/blog/spending-your-effort.md:82-86`, one author's trial). First, without the user: his earlier words, the corpus, the store, one trial. Then the rounds with him, as the skill [interview](../interview/SKILL.md) describes. When no open question would change the design, propose to him that it is enough; he may want more. The intent stands in the store (`ap intent`), its criteria agreed before the build.
 2. **Trial**: an unknown engine, interface or speed is tried in a scratch directory for at most 30 minutes.
 3. **Design**: only work that is hard to undo gets a reviewed design: a store schema, the engine, security, the policy file, delivery, a deletion of data, a change of the whole host, or an effect outside it. One file, at most 150 lines, one attack by another family; open objections become tests. He sees it as a page he answers (skill interview, "A design round and a plan round").
-4. **Plan**: with several pull requests one file, `<task directory>/PLAN.md`: their order, the test of each and the way back, shown to him on the same kind of page. Every other file has its place in [TASK-DIRECTORY.md](../../runtime-references/TASK-DIRECTORY.md), or is not written.
-5. **Order**: who uses it first, the test that decides, the files it may change, the way back.
-6. **Landing**: [BUILD-AND-DELIVERY.md](../../runtime-references/BUILD-AND-DELIVERY.md). Without one real use it is not done.
+4. **Spec**: what the code must do, as numbered rules in `specs/` of the repository, never in the task directory. It is written before the code it binds, in the same pull request, and each rule is named by a test. Where the design was reviewed, the spec goes into the first pull request, before the others start.
+5. **Plan**: with several pull requests one file, `<task directory>/PLAN.md`: their order, the test of each and the way back, shown to him on the same kind of page. Every other file has its place in [TASK-DIRECTORY.md](../../runtime-references/TASK-DIRECTORY.md), or is not written.
+6. **Order**: who uses it first, the test that decides, the files it may change, the way back.
+7. **Landing**: [BUILD-AND-DELIVERY.md](../../runtime-references/BUILD-AND-DELIVERY.md). Without one real use it is not done.
 
 | Work | Who | Where |
 | --- | --- | --- |

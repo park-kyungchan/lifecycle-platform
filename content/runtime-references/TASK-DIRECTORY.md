@@ -5,7 +5,7 @@ One work, one directory `/root/workspace/work/<scope>-<topic>/`. A repair of an 
 | Path | What belongs in it | Limit | Ends |
 | --- | --- | --- | --- |
 | **CLAUDE.md** | `@START.md`, no more | 1 line | with the work |
-| **START.md** | the purpose, the key of the intent, a map of what lies where, what must not be done. No state, no copied words | 40 lines | with the work |
+| **START.md** | the purpose, the key of the intent, a map of what lies where with the paths of the specs, what must not be done. No state, no copied words | 40 lines | with the work |
 | **DESIGN.md** | only for work that is hard to undo | 150 lines | fixed at the first use |
 | **PLAN.md** | only with several pull requests: their order, the test of each, the way back. No state | 80 lines | at the last landing |
 | `interview/` | the files of the rounds (skill `interview`) | | kept |
@@ -14,6 +14,26 @@ One work, one directory `/root/workspace/work/<scope>-<topic>/`. A repair of an 
 | `reviews/` | goals and findings of reviews | | at landing |
 | `real/` | private data, mode 0700 | | on the user's word |
 | `wt/` | worktrees | | after the merge |
+
+## The road of a work
+
+| Step | What it leaves | Where | Left out when |
+| --- | --- | --- | --- |
+| 1 Request | his words, verbatim | store | never |
+| 2 Interview | questions, answers, decisions | `interview/` | his words settle it |
+| 3 Intent | the outcome, criteria with a case that passes and one that fails | store | never |
+| 4 Design | the way, what it will not do | **DESIGN.md** | a revert undoes the work |
+| 5 Spec | numbered rules, each named by a test | `specs/` of the repository | no behaviour changes |
+| 6 Plan | the pull requests in order, test and way back of each | **PLAN.md** | one pull request |
+| 7 Order | what one worker does, may change, must prove | `orders/` | the Lead builds it alone |
+| 8 Build | code and tests | `wt/`, then a pull request | nothing is built |
+| 9 Check and review | the hosted check, a verdict, findings | GitHub, store, `reviews/` | never for a merge |
+| 10 Merge | the commit on main | repository | nothing was built |
+| 11 Delivery | the installed version | the host | nothing to install |
+| 12 First use | what one real use showed | store | never |
+| 13 Close | each criterion passed with its evidence; the intent is met | store | never |
+
+Research and counsel go before steps 3 to 6 and leave their files in `research/`. A finding of step 9 goes back to 8; an answer or a use that changes the outcome goes back to 3.
 
 ## Each thing has one home
 

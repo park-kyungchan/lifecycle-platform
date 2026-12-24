@@ -22,8 +22,15 @@ the target; otherwise each number written (both ends of a 'to', not those betwee
 not a requirement of the target (draft and retired ones count) is reference_missing with
 the target, '#' and R<n>. References are not counted as citations.
 
+A change of a guarded path (GUARDED: the work schema, the engine's code, the policy file) may not
+bring its own rules: an active requirement of a specification that the change touches, engine/specs/
+included, is rule_not_accepted when the base holds neither its number in that file, in any form, nor
+its text in a specification that the change touches. Such a rule lands first, alone, as a draft. The
+base is HEAD^1 of a merge commit in GitHub Actions, else the merge base of HEAD with
+refs/remotes/origin/main; without a base nothing is compared.
+
 Faults, one line each, sorted: requirement_untested, citation_missing, citation_retired,
-requirement_duplicate, reference_missing. The last line counts requirements, citations and
+requirement_duplicate, reference_missing, rule_not_accepted. The last line counts requirements, citations and
 errors; exit 1 on a fault, 0 without one, 2 when the files cannot be listed or the argument
 is bad. Reads only the tracked files; writes nothing. Every path under engine/ is skipped as
 a source of requirements, citations and references: the Ontology engine's citations name
@@ -48,6 +55,9 @@ REF_RE = re.compile(
 REF_NUM_RE = re.compile(r"R([0-9]+)")
 # The Ontology engine's tree, with specifications and citations of its own.
 SKIPPED = "engine/"
+# Paths whose change is hard to undo: their rules are accepted before their code (specs/ap/ci.md R19).
+GUARDED = ("ontology/work.schema.json", "engine/", "host/etc/agent-platform/policy.json")
+RULE_RE = re.compile(r"^- (R[0-9]+)( \[draft\])?:(.*)$")
 
 
 def unreadable(reason):
@@ -123,6 +133,43 @@ def reference_faults(root, tracked, targets):
     return faults
 
 
+def git_text(root, *words):
+    p = subprocess.run(["git", "-C", str(root), "-c", "core.quotePath=false", *words], capture_output=True)
+    return p.stdout.decode("utf-8", "surrogateescape") if p.returncode == 0 else None
+
+
+def base_commit(root):
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        merged = git_text(root, "rev-parse", "--verify", "--quiet", "HEAD^2^{commit}")
+        base = git_text(root, "rev-parse", "--verify", "--quiet", "HEAD^1^{commit}") if merged else None
+    else:
+        base = git_text(root, "merge-base", "refs/remotes/origin/main", "HEAD")
+    return base.strip() if base else None
+
+
+def rules_of(text):
+    return [m.groups() for m in map(RULE_RE.match, (text or "").splitlines()) if m]
+
+
+def acceptance_faults(root):
+    """rule_not_accepted for each new active rule that comes in one change with guarded code."""
+    base = base_commit(root)
+    listed = git_text(root, "diff", "--no-renames", "--name-only", "-z", base) if base else None
+    changed = [p for p in (listed or "").split("\0") if p]
+    if not any(p.startswith(GUARDED) and not p.endswith(".md") for p in changed):
+        return []
+    specs = [p for p in changed if p.endswith(".md") and p.startswith(("specs/", "engine/specs/"))]
+    before = {p: rules_of(git_text(root, "show", f"{base}:{p}")) for p in specs}
+    texts = {text for rules in before.values() for _, _, text in rules}
+    faults = []
+    for p in specs:
+        held = {number for number, _, _ in before[p]}
+        for number, draft, text in rules_of("\n".join(read_lines(root, p) or [])):
+            if not draft and number not in held and text not in texts:
+                faults.append(f"rule_not_accepted@{p}#{number}")
+    return faults
+
+
 def main(argv):
     args = argv[1:]
     if len(args) > 1:
@@ -191,6 +238,7 @@ def main(argv):
             faults.append(f"requirement_untested@{rid}")
 
     faults.extend(reference_faults(root, tracked, targets))
+    faults.extend(acceptance_faults(root))
 
     for f in sorted(set(faults)):
         print(f)
