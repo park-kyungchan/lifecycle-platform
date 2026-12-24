@@ -2108,11 +2108,11 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
         "check: not run (pc_unreachable); push for hosted CI or pass --here\n"
     );
     assert!(out.stdout.is_empty(), "{out:?}");
-    // No door at the path: `no_door`.
+    // No door at the path: `no_door`, which runs nothing here either (check.md R47).
     let out = check(Some("/nonexistent/door"), &["sh", "-c", show]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(text(&out.stderr), "check: on this host (no_door)\n");
-    assert_eq!(text(&out.stdout), format!("door=unset in {repo}\n"));
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert_eq!(text(&out.stderr), not_run("no_door"));
+    assert!(out.stdout.is_empty(), "{out:?}");
     // A policy without `hosts.pc`: the door is asked and closes here (two lines: `check`, `checked`).
     fs::remove_file(t.join("pc/down")).unwrap();
     let lines_before = fs::read_to_string(t.join("door.jsonl"))
@@ -2129,12 +2129,16 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
         .lines()
         .count();
     assert_eq!(lines_before + 2, lines_after);
+    // Under that policy no worker exists, so a call without a door runs here.
+    let out = check(Some("/nonexistent/door"), &["sh", "-c", show]);
+    assert_eq!(text(&out.stderr), "check: on this host (no_door)\n");
+    assert_eq!(text(&out.stdout), format!("door=unset in {repo}\n"));
     // Without `AP_DOOR` a command here has none either, and `ap check` appends its own row.
     let out = check(None, &["sh", "-c", show]);
     assert_eq!(text(&out.stdout), format!("door=unset in {repo}\n"));
     write(&t.join("policy.json"), &policy, 0o644);
     let (f, _) = running.finish();
-    // The door refused (a reviewer's check): `door_refused`.
+    // The door refused (a reviewer's check): `door_refused`, and nothing runs here (check.md R47).
     let (f, door_refused) = {
         let mut r = f.request("reviewer");
         r["out"] = json!(f.s("y.md"));
@@ -2146,28 +2150,22 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
         let (f, _) = running.finish();
         (f, out)
     };
-    assert_eq!(door_refused.status.code(), Some(0), "{door_refused:?}");
-    assert_eq!(
-        text(&door_refused.stderr),
-        "check: on this host (door_refused)\n"
-    );
-    assert_eq!(
-        text(&door_refused.stdout),
-        format!("door=unset in {repo}\n")
-    );
+    assert_eq!(door_refused.status.code(), Some(75), "{door_refused:?}");
+    assert_eq!(text(&door_refused.stderr), not_run("door_refused"));
+    assert!(door_refused.stdout.is_empty(), "{door_refused:?}");
     // The client started no `tailscale` and appended no row: every row is the door's, the PC's one
-    // and one of each call run here after `here` or a refusal (not after `no_door`).
+    // and one of each call that `here` or a refusal left to the stage (not after `no_door`).
     assert!(!f.t.join("client-tailscale").exists());
     assert_eq!(f.lines("client-checks.jsonl").len(), 1);
     let rows = f.lines("checks.jsonl");
-    let reasons: Vec<&Value> = rows.iter().map(|r| &r["reason"]).collect();
+    let placed: Vec<(&Value, &Value)> = rows.iter().map(|r| (&r["host"], &r["reason"])).collect();
     assert_eq!(
-        reasons,
+        placed,
         [
-            &Value::Null,
-            &json!("pc_unreachable"),
-            &json!("no_pc_in_policy"),
-            &json!("door_refused")
+            (&json!("pc"), &Value::Null),
+            (&json!("not_run"), &json!("pc_unreachable")),
+            (&json!("local"), &json!("no_pc_in_policy")),
+            (&json!("not_run"), &json!("door_refused"))
         ]
     );
 }
@@ -2345,9 +2343,15 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
         keys.sort_unstable();
         assert_eq!(keys, REPORTED_KEYS, "{row}");
         assert_eq!(row["failed_tests"], Value::Null, "{row}");
+        // A command that did not start ran on no host.
+        let host = if row["exit"].is_null() {
+            "not_run"
+        } else {
+            "local"
+        };
         assert_eq!(
             (&row["host"], &row["reported_by"], &row["run"]),
-            (&json!("local"), &json!("stage"), &run)
+            (&json!(host), &json!("stage"), &run)
         );
         for k in REPORTED_KEYS.iter().filter(|k| k.starts_with("pc_")) {
             assert_eq!(row[*k], Value::Null, "{k}");
@@ -2555,7 +2559,7 @@ fn r15_a_stage_report_of_a_call_the_pc_did_not_take_keeps_the_probe_readings() {
                 &row["exit"]
             ),
             (
-                &json!("local"),
+                &json!("not_run"),
                 &json!("stage"),
                 &json!(["true"]),
                 &Value::Null

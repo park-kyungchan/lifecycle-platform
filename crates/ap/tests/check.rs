@@ -3698,15 +3698,14 @@ fn r20_a_verifiers_bare_whole_check_runs_nothing_when_the_door_does_not_answer()
             assert!(!w.p("pc/calls").exists());
         }
     }
-    // A partial shard command stays allowed for a verifier even when the door is down (`no_door`).
+    // A partial shard command is no refusal for a verifier; with the door down it is not run (R47).
     let partial = call("verifier", &[&d, "--", "./check", "test", "--shard", "one"]);
-    assert_eq!(partial.status.code(), Some(0), "{partial:?}");
+    assert_eq!(partial.status.code(), Some(75), "{partial:?}");
     assert_eq!(
         String::from_utf8_lossy(&partial.stderr),
-        "check: on this host (no_door)\n"
+        "check: not run (no_door); push for hosted CI or pass --here\n"
     );
-    let ran = fs::read_to_string(&marker).unwrap();
-    assert_eq!(ran.lines().count(), 1, "{ran}");
+    assert!(!marker.exists());
     assert!(!w.p("checks.jsonl").exists());
     assert!(!w.p("pc/calls").exists());
 }
@@ -3849,6 +3848,47 @@ fn r27_an_owed_how_past_the_deadline_is_124_and_the_rest_do_not_start() {
 }
 
 // spec: specs/ap/check.md#R20
+// spec: specs/ap/check.md#R47
+#[test]
+fn r47_under_the_door_only_a_call_without_a_worker_to_ask_runs_here() {
+    let w = World::new();
+    let d = w.dir();
+    let call = "a".repeat(32);
+    let here = |reason: &str| serde_json::json!({"here": reason, "call": call});
+    let refused = serde_json::json!({"refused": {"code": "not_admitted", "field": "role"}, "call": call});
+    // The policy names `hosts.pc`. A closing, the reason of its line, and whether the command runs.
+    let cases = [
+        (here("pc_queue_timeout"), "pc_queue_timeout", false),
+        (here("budget_floor pool 5"), "budget_floor pool 5", false),
+        (here("not_a_worktree"), "not_a_worktree", false),
+        (refused, "door_refused", false),
+        (here("no_pc_in_policy"), "no_pc_in_policy", true),
+        (here("skip_rows_here"), "skip_rows_here", true),
+    ];
+    for (i, (closing, reason, runs)) in cases.iter().enumerate() {
+        let (door, lines) = fake_door(&w, &format!("door{i}"), closing);
+        let out = door_client(&w, &door, &[&d, "--", "echo", "ran"]);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        // The report says that the command did not start, by a null exit.
+        let exit = if *runs {
+            assert_eq!(err, format!("check: on this host ({reason})\n"));
+            assert_eq!(out.stdout, b"ran\n", "{closing}");
+            assert_eq!(out.status.code(), Some(0), "{closing}: {out:?}");
+            Value::from(0)
+        } else {
+            let line = format!("check: not run ({reason}); push for hosted CI or pass --here\n");
+            assert_eq!(err, line);
+            assert!(out.stdout.is_empty(), "{closing}: {out:?}");
+            assert_eq!(out.status.code(), Some(75), "{closing}: {out:?}");
+            Value::Null
+        };
+        let lines = lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 2, "{closing}: {lines:?}");
+        assert_eq!((&lines[1]["verb"], &lines[1]["exit"]), (&"checked".into(), &exit));
+    }
+}
+
+// spec: specs/ap/check.md#R20
 // spec: specs/ap/check.md#R27
 #[test]
 fn r27_an_owed_closing_of_another_form_is_no_door() {
@@ -3872,14 +3912,13 @@ fn r27_an_owed_closing_of_another_form_is_no_door() {
     for (i, closing) in cases.iter().enumerate() {
         let (door, lines) = fake_door(&w, &format!("door{i}"), closing);
         let out = door_client(&w, &door, &[&d]);
-        assert_eq!(out.status.code(), Some(0), "{closing}: {out:?}");
+        assert_eq!(out.status.code(), Some(75), "{closing}: {out:?}");
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            "check: on this host (no_door)\n",
+            "check: not run (no_door); push for hosted CI or pass --here\n",
             "{closing}"
         );
-        let runs = fs::read_to_string(&ran).unwrap().lines().count();
-        assert_eq!(runs, i + 1, "{closing}");
+        assert!(!ran.exists(), "{closing}");
         assert!(!Path::new(&m).exists(), "{closing}");
         assert_eq!(lines.lock().unwrap().len(), 1, "{closing}");
     }

@@ -8791,7 +8791,7 @@ mod tests {
 
     // spec: specs/ap/check.md#R47
     #[test]
-    fn r47_only_a_reason_of_a_worker_keeps_a_call_off_this_host() {
+    fn r47_a_policy_with_a_pc_keeps_a_call_no_worker_took_off_this_host() {
         for yes in [
             "pc_unreachable",
             "pc_queue_timeout",
@@ -8800,16 +8800,14 @@ mod tests {
             "cloud_lost",
             "budget_floor x 5",
         ] {
-            assert!(kept_off(yes), "{yes}");
+            assert!(kept_off(yes, true) && kept_off(yes, false), "{yes}");
         }
-        for no in [
-            "here_asked",
-            "no_pc_in_policy",
-            "no_door",
-            "door_refused",
-            "skip_rows_owed",
-        ] {
-            assert!(!kept_off(no), "{no}");
+        // Without a worker in the policy these run here; with one they do not.
+        for policy in ["no_door", "door_refused", "not_a_worktree"] {
+            assert!(kept_off(policy, true) && !kept_off(policy, false), "{policy}");
+        }
+        for no in ["no_pc_in_policy", "skip_rows_here"] {
+            assert!(!kept_off(no, true) && !kept_off(no, false), "{no}");
         }
     }
 
