@@ -263,8 +263,9 @@ fn unwrap_agy_user_request(content: &str) -> &str {
         })
         .unwrap_or(content)
 }
-/// The name of a slash command, `None` for any other line, and the words of the user (R33) in the
-/// `content` of a line of type `user`: a command's `<command-args>`, empty without them.
+/// The name of a command and the user's words (R33) in the `content` of a line of type `user`: only the
+/// mark `<command-name>` makes it a command, with the words of `<command-args>`, empty without them;
+/// any other line is the words whole, without a name.
 fn line_said(content: &str) -> (Option<&str>, &str) {
     let name = content
         .strip_prefix("<command-message>")
@@ -278,15 +279,24 @@ fn line_said(content: &str) -> (Option<&str>, &str) {
         .and_then(|(_, a)| a.rsplit_once("</command-args>"));
     (Some(name), args.map_or("", |(a, _)| a.trim()))
 }
-/// The words of the user in the `content` of an Antigravity `USER_INPUT` line (R7 (d), R33).
-fn agy_line_words(content: &str) -> &str {
-    let said = unwrap_agy_user_request(content);
-    slash_command(said).map_or(said, |(_, words)| words)
-}
-/// Whether the words `w` of a line are none of the user's: another session's message (R34), an
-/// envelope outside a line `by_user` (R7 (b), (c)), or a command without words (R33) in the line `said`.
-fn not_his(w: &str, said: &str, by_user: bool) -> bool {
-    peer(w) || (!by_user && envelope(w)) || (w.is_empty() && !said.is_empty())
+/// The command's name and the user's words in the `content` of a line `by_user` (R7 (a), or (d) when
+/// `agy`) or of a queued one (R7 (b), (c)). `None` when the line itself is another session's message
+/// (R34) or, queued, an envelope, and for a command without words (R33).
+fn user_said(content: &str, by_user: bool, agy: bool) -> Option<(Option<&str>, &str)> {
+    let line = if agy {
+        unwrap_agy_user_request(content)
+    } else {
+        content
+    };
+    if peer(line) || (!by_user && envelope(line)) {
+        return None;
+    }
+    let (name, words) = if by_user && !agy {
+        line_said(line)
+    } else {
+        (None, line)
+    };
+    (name.is_none() || !words.is_empty()).then_some((name, words))
 }
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
 /// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once; exactly one is the words.
@@ -331,13 +341,10 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
             continue;
         };
-        let said = w;
-        let w = match (agy_user, by_user) {
-            (true, _) => agy_line_words(said),
-            (_, true) => line_said(said).1,
-            _ => said,
+        let Some((_, w)) = user_said(w, by_user, agy_user) else {
+            continue;
         };
-        if !not_his(w, said, by_user) && time.starts_with(at) && !found.iter().any(|f| f == w) {
+        if time.starts_with(at) && !found.iter().any(|f| f == w) {
             found.push(w.to_owned());
         }
     }
@@ -1056,7 +1063,7 @@ fn hook_actor(session: &str) -> Actor<'_> {
 /// The reading the hook stores: no agent has read the message yet.
 const HOOK_READING: &str =
     "Recorded by the hook of the CLI; kind and reading are not yet an agent's.";
-/// The hook reading, with the masked name of the slash command whose words are recorded (R33).
+/// The hook reading, with the masked name of the command that the record's line is marked with (R33).
 fn hook_reading(command: Option<&str>) -> String {
     let Some(name) = command else {
         return HOOK_READING.to_owned();
@@ -1064,8 +1071,9 @@ fn hook_reading(command: Option<&str>) -> String {
     let name: String = mask_secrets(name).chars().take(80).collect();
     format!("{HOOK_READING} Command: {name}.")
 }
-/// The sentence of the hook's line when the words of `prompt` begin with a stop (R35), else empty: a
-/// hint for the agent, which reads the whole message; the stored kind stays `order`.
+/// The sentence of the hook's line when `prompt`, or the text after its first token when it has the
+/// form of a slash command, begins with a stop (R35), else empty: a hint for the agent, which reads the
+/// whole message; the stored kind stays `order`.
 fn stop_hint(prompt: &str) -> &'static str {
     let words = slash_command(prompt)
         .map_or(prompt, |(_, w)| w)
@@ -1156,9 +1164,8 @@ fn agy_prompt_recorded(
     let Some(prompt) = r["lastUserInput"].as_str().filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
-    let command = slash_command(prompt);
-    let (name, words) = command.map_or((None, prompt), |(name, words)| (Some(name), words));
-    if envelope(prompt) || lead_message(prompt) || words.is_empty() {
+    let bare = slash_command(prompt).is_some_and(|(_, words)| words.is_empty());
+    if envelope(prompt) || lead_message(prompt) || bare {
         return Ok(None);
     }
     let session =
@@ -1170,7 +1177,7 @@ fn agy_prompt_recorded(
     let (verified, at, rid) = match line {
         Some((bytes, at)) => {
             match from_record(&bytes, &at) {
-                Ok(w) if w == words => {}
+                Ok(w) if w == prompt => {}
                 Ok(_) => return Err("words_not_found".to_owned()),
                 Err(f) => return Err(f.code.to_owned()),
             }
@@ -1193,7 +1200,7 @@ fn agy_prompt_recorded(
             (false, at, rid)
         }
     };
-    let (text, truncated) = bound(words.to_owned());
+    let (text, truncated) = bound(prompt.to_owned());
     let w = Words {
         text,
         verified,
@@ -1202,8 +1209,7 @@ fn agy_prompt_recorded(
         said_at: format!("{at}Z"),
     };
     let topic = agy_hook_topic(s, r);
-    let reading = hook_reading(name);
-    let p = params(&w, (&reading, "order", &topic), session, Some("agy"));
+    let p = params(&w, (HOOK_READING, "order", &topic), session, Some("agy"));
     let actor = Actor {
         agent: "hook",
         session,
@@ -1369,9 +1375,9 @@ fn prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<St
         }
     }
 }
-/// The name and the words (R33) of a prompt that is a slash command: its first token (up to the first
-/// ASCII whitespace byte) is `/` and one or more bytes of ASCII letters, digits, `_`, `:` or `-`; the
-/// words are the rest without the whitespace at both ends.
+/// The first token and the rest of a prompt that has the form of a slash command, which a path of one
+/// component has too (R33): the token (up to the first ASCII whitespace byte) is `/` and one or more
+/// bytes of ASCII letters, digits, `_`, `:` or `-`; the rest is without the whitespace at both ends.
 fn slash_command(prompt: &str) -> Option<(&str, &str)> {
     let end = prompt
         .bytes()
@@ -1407,16 +1413,22 @@ fn prompt_recorded(
         return Ok(None);
     }
     let command = slash_command(prompt);
-    let (name, words) = command.map_or((None, prompt), |(name, words)| (Some(name), words));
-    if r.get("agent_id").is_some_and(|a| !a.is_null()) || words.is_empty() {
+    let bare = command.is_some_and(|(_, words)| words.is_empty());
+    if r.get("agent_id").is_some_and(|a| !a.is_null()) || bare {
         return Err(not_found());
     }
     let line = match s.read(path) {
-        Ok(bytes) => prompt_line(&bytes, (name, words)).map(|at| (bytes, at)),
+        Ok(bytes) => prompt_line(&bytes, prompt).map(|(at, marked)| (bytes, at, marked)),
         Err(_) => None,
     };
+    // Only a line marked as a command takes the name off the words (R33).
+    let marked = matches!(line, Some((_, _, true)));
+    let (name, words) = match command {
+        Some((name, words)) if marked => (Some(name), words),
+        _ => (None, prompt),
+    };
     let (verified, at) = match line {
-        Some((bytes, at)) => {
+        Some((bytes, at, _)) => {
             match from_record(&bytes, &at) {
                 Ok(w) if w == words => {}
                 Ok(_) => return Err(not_found()),
@@ -1467,9 +1479,14 @@ fn prompt_recorded(
     Ok(Some((key, verified.then_some(at))))
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the prompt's line: the last line of a typed prompt (`origin.kind`
-/// `human`) that says `prompt` (a command's name and the words), when no answer of the main thread
-/// follows it.
-fn prompt_line(bytes: &[u8], prompt: (Option<&str>, &str)) -> Option<String> {
+/// `human`) that is `prompt` whole or is marked as a command with its name and words (R33; then `true`),
+/// when no answer of the main thread follows it.
+fn prompt_line(bytes: &[u8], prompt: &str) -> Option<(String, bool)> {
+    let command = slash_command(prompt);
+    let is_prompt = |(name, words): (Option<&str>, &str)| match name {
+        Some(name) => command == Some((name, words)),
+        None => words == prompt,
+    };
     let mut found = None;
     let mut answered = false;
     for line in bytes.split(|b| *b == b'\n') {
@@ -1484,18 +1501,19 @@ fn prompt_line(bytes: &[u8], prompt: (Option<&str>, &str)) -> Option<String> {
                     .into_iter()
                     .any(flagged)
                     && v["origin"]["kind"] == "human"
-                    && v["message"]["content"].as_str().map(line_said) == Some(prompt) =>
+                    && let Some(said) = v["message"]["content"].as_str().map(line_said)
+                    && is_prompt(said) =>
             {
-                found = Some(v["timestamp"].clone());
+                found = Some((v["timestamp"].clone(), said.0.is_some()));
                 answered = false;
             }
             _ => {}
         }
     }
-    let time = found.filter(|_| !answered)?;
+    let (time, marked) = found.filter(|_| !answered)?;
     let at = time.as_str()?.as_bytes().get(..19)?;
     let at = std::str::from_utf8(at).ok().filter(|a| utc(a, false))?;
-    Some(at.to_owned())
+    Some((at.to_owned(), marked))
 }
 /// The topic of a hook's request: the first component of `cwd` below the work root, else its last
 /// component, each byte outside the topic set as `-`, at most 120 bytes; `hook` when that is empty.
@@ -1574,9 +1592,33 @@ fn route_from_fields(old: &Value) -> Result<Option<Route>, ()> {
         _ => Err(()),
     }
 }
-/// Returns true when the session record `bytes` holds a user line matching `(words, truncated)`
-/// after `bound()`: R7(a)-(c) for Claude Code (`claude == true`), R7(d) for Antigravity (`claude == false`).
-fn record_has_user_words(bytes: &[u8], claude: bool, words: &str, truncated: bool) -> bool {
+/// Whether the stored prompt `(stored, truncated)`, masked and bounded, is the command `name` with
+/// `words`: its name, whitespace and the words (R28, R33).
+fn is_command(stored: &str, truncated: bool, name: &str, words: &str) -> bool {
+    let (name, words) = (mask_secrets(name), mask_secrets(words));
+    let rest = stored
+        .strip_prefix(&name)
+        .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace()))
+        .map(str::trim_start);
+    let same = rest.is_some_and(|r| {
+        if truncated {
+            !r.is_empty() && words.starts_with(r)
+        } else {
+            r.trim_end() == words
+        }
+    });
+    same && bound(format!("{name} {words}")).1 == truncated
+}
+/// What `Stop` stores for the unverified prompt `(words, truncated)` when the session record `bytes`
+/// holds its line (R28): the words and whether they are cut, and the name when a line is marked as that
+/// command, which goes before any other line. R7 (a) to (c) for Claude Code (`claude`), else R7 (d).
+fn settled(
+    bytes: &[u8],
+    claude: bool,
+    words: &str,
+    truncated: bool,
+) -> Option<(String, bool, Option<String>)> {
+    let mut whole = None;
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -1622,15 +1664,9 @@ fn record_has_user_words(bytes: &[u8], claude: bool, words: &str, truncated: boo
         let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
             continue;
         };
-        let said = w;
-        let w = match (claude, by_user) {
-            (false, _) => agy_line_words(said),
-            (_, true) => line_said(said).1,
-            _ => said,
-        };
-        if not_his(w, said, by_user) {
+        let Some((name, w)) = user_said(w, by_user, !claude) else {
             continue;
-        }
+        };
         let Some(at) = time
             .as_bytes()
             .get(..19)
@@ -1641,16 +1677,24 @@ fn record_has_user_words(bytes: &[u8], claude: bool, words: &str, truncated: boo
         if !utc(at, false) {
             continue;
         }
-        let (bounded, is_trunc) = bound(w.to_owned());
-        if bounded == words && is_trunc == truncated {
-            return true;
+        if let Some(name) = name {
+            if is_command(words, truncated, name, w) {
+                let (text, cut) = bound(w.to_owned());
+                return Some((text, cut, Some(name.to_owned())));
+            }
+        } else if whole.is_none() {
+            let (text, cut) = bound(w.to_owned());
+            if text == words && cut == truncated {
+                whole = Some((text, cut, None));
+            }
         }
     }
-    false
+    whole
 }
 /// Re-reads the admitted session record at Stop and supersedes each current unverified hook record
-/// of `session` whose user line is now present in the record with a verified one (same words, same
-/// `said_at`, carrying over any existing route). Returns `Err(())` only when the store search fails.
+/// of `session` whose user line is now present in the record with a verified one (the words that line
+/// settles, same `said_at`, carrying over any existing route). Returns `Err(())` only when the store
+/// search fails.
 fn upgrade_unverified_hook_records(
     s: &mut impl System,
     store: Option<&str>,
@@ -1666,10 +1710,7 @@ fn upgrade_unverified_hook_records(
         json!({"eq": ["words_verified", false]}),
     ];
     let mut unverified = store::search(s, store, "request", all).map_err(|_| ())?;
-    unverified.retain(|(_, f)| {
-        let reading = f["reading"].as_str().unwrap_or_default();
-        f["session"] == session && reading.starts_with(HOOK_READING)
-    });
+    unverified.retain(|(_, f)| f["session"] == session && f["reading"] == HOOK_READING);
     if unverified.is_empty() {
         return Ok(());
     }
@@ -1696,19 +1737,19 @@ fn upgrade_unverified_hook_records(
         let Ok(route) = route_from_fields(&f) else {
             continue;
         };
-        if !record_has_user_words(&bytes, claude, words, truncated) {
+        let Some((text, truncated, command)) = settled(&bytes, claude, words, truncated) else {
             continue;
-        }
+        };
         let w = Words {
-            text: words.to_owned(),
+            text,
             verified: true,
             truncated,
             record: Some(path.to_owned()),
             said_at: said_at.to_owned(),
         };
         let runtime = f["runtime"].as_str();
-        let reading = f["reading"].as_str().unwrap_or(HOOK_READING);
-        let mut p = params(&w, (reading, kind, topic), session, runtime);
+        let reading = hook_reading(command.as_deref());
+        let mut p = params(&w, (&reading, kind, topic), session, runtime);
         p["request"] = id("request", &old_key);
         let rid_base = format!(
             "hook-v-{}",
@@ -1728,7 +1769,7 @@ fn upgrade_unverified_hook_records(
         let Ok(back) = read_back(s, store, (topic, said_at), &new_key) else {
             continue;
         };
-        if back["words"].as_str() != Some(words) {
+        if back["words"].as_str() != Some(w.text.as_str()) {
             continue;
         }
         if let Some(route) = route {
