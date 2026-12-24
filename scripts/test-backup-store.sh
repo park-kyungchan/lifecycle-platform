@@ -687,6 +687,39 @@ env -u AP_PG_BIN AP_BACKUP_CONFIG="$t/c.json" bash "$sib/backup-store.sh" > "$t/
 { [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && nothing_left && state_clean; } \
   && ok "pg dump-hot invalid dump basename: exit 4, backup_failed, nothing encrypted or copied" || bad "pg bad path name rc=$rc"
 
+# The marker of another database than `corpus` (the private one): `ap-pg dump-private`, whose answer must name that
+# database alone, with this job's own key file and remote directory. AP_PG_HELD, AP_PG_VERB and AP_PG_DIRNAME make the
+# fake answer as a tool that dumped the other store would.
+cat > "$fake/ap-pg-own" <<'FAKE'
+#!/usr/bin/env bash
+echo "ap-pg $*" >> "$FAKE_LOG"
+d=$AP_PG_DIR/${AP_PG_DIRNAME:-dumps-academy}; mkdir -p "$d"; f=$d/ap-pg-academy-20261219T000000Z.dump
+tar -cf "$f" -C "$FAKE_DIR/pg-own" .
+printf '{"ok":true,"verb":"%s","file":"%s","databases":%s,"bytes":%s,"kept":1,"removed":[]}\n' \
+  "${AP_PG_VERB:-$1}" "$f" "${AP_PG_HELD:-[\"academy\"]}" "$(stat -c %s "$f")"
+FAKE
+chmod +x "$fake/ap-pg-own"
+mkdir -p "$t/pg-own"; printf 'PGDMP-own' > "$t/pg-own/academy.dump"
+ownstore=$t/own-store; mkdir -p "$ownstore" "$t/remote/r/own"
+printf '%s\n' '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"academy","user":"academy_engine","domains":[{"name":"academy_memory","pg_schema":"academy_memory"}]}' > "$ownstore/backend.json"
+ownkey=$t/own.pub; echo PUBKEY-OWN > "$ownkey"; ownkey_sha=$(sha256sum < "$ownkey" | cut -d' ' -f1)
+rm -rf "$state"; printf '{"store":"%s","state":"%s","remote":"r:own","recipient":"%s"}\n' "$ownstore" "$state" "$ownkey" > "$t/c.json"
+before=$(ls "$t/remote/r/dir")
+: > "$t/calls.log"; AP_PG_BIN=$fake/ap-pg-own run; own_name=$(rec 'r["remote_name"]')
+{ [ "$rc" -eq 0 ] && [ "$(rec 'r["remote"]')" = copied ] && [ "$(grep '^ap-pg ' "$t/calls.log")" = 'ap-pg dump-private' ] \
+  && [[ "$own_name" =~ ^pg-academy-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.dump\.gpg$ ]] \
+  && [ "$(ls "$t/remote/r/own")" = "$own_name" ] && [ "$(ls "$t/remote/r/dir")" = "$before" ] \
+  && [ "$(rec 'r["recipient_sha256"]')" = "$ownkey_sha" ] && [ "$ownkey_sha" != "$rcp_sha" ] \
+  && grep -q "^gpg .* --recipient-file $ownkey " "$t/calls.log" && ! grep -q "$rcp" "$t/calls.log" && state_clean; } \
+  && ok "pg marker of the private database: dump-private, own name, own key file, own remote directory" \
+  || bad "pg private rc=$rc name=$own_name $(cat "$t/out" "$t/err" "$t/calls.log")"
+printf 'PGDMP-own-2' > "$t/pg-own/academy.dump"
+for wrong in 'AP_PG_HELD=["academy","corpus"]' 'AP_PG_HELD=["corpus"]' AP_PG_VERB=dump-hot AP_PG_DIRNAME=dumps; do
+  : > "$t/calls.log"; export "${wrong?}"; AP_PG_BIN=$fake/ap-pg-own run; unset "${wrong%%=*}"
+  { [ "$rc" -eq 4 ] && [ "$(rec 'r["code"]')" = backup_failed ] && nothing_left && state_clean; } \
+    && ok "pg private, a dump of $wrong: exit 4, backup_failed, nothing encrypted or copied" || bad "pg private $wrong rc=$rc"
+done
+
 # Academy SQLite store: Tier-1 `ONT_ROLE=academy ont --sql-store <dir> describe == ok`,
 # `--verify-restore` closes the same-digest unchanged bypass, and remote uploads are append-only
 # (zero `rclone deletefile` calls; older remote copies stay intact).

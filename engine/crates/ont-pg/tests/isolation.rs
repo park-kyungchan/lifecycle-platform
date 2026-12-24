@@ -16,7 +16,8 @@ use ont_pg::sync::{copy_domain, export_domain, reader_check_schema, reconcile_pg
 use ont_pg::wire::{OID_TEXT, PgConn, PgConnectionScope};
 use ont_pg::{
     Password, PgConfig, PgDomain, PgStore, PgStoreConfig, ReconcileOptions,
-    check_pg_connection_policy, probe_engine_indexes, reconcile_engine_indexes_on_conn,
+    check_pg_connection_policy, private_database, probe_engine_indexes,
+    reconcile_engine_indexes_on_conn,
 };
 use ont_sql::{Install, StoreBackend};
 use serde_json::{Value, json};
@@ -450,12 +451,13 @@ fn connect_checked_enforces_pre_socket_post_connect_search_path_and_allowed_sche
     );
     assert!(mock.sqls().is_empty(), "{:?}", mock.sqls());
 
-    // 5. Post-connect enforcement: even if client config says database="scratch",
-    //    if the server reports current_database() == "corpus", academy* is refused!
+    // 5. Post-connect enforcement: even if the client config names the private
+    //    database, if the server reports current_database() == "corpus", academy*
+    //    is refused!
     let redirect_mock = MockPg::new(Some("corpus"), |_| Reply::Done("OK"));
     assert_eq!(
         PgConn::connect_checked(
-            &redirect_mock.wire("ont_engine", "scratch"),
+            &redirect_mock.wire("academy_engine", "academy"),
             PgConnectionScope::Domain {
                 domain: "academy_memory",
                 pg_schema: "academy_memory",
@@ -643,6 +645,134 @@ fn two_tier_reader_check_schema_preserves_r14_kcpalantir_ro_42501() {
     );
     assert!(!bad_ok, "{bad}");
     assert_eq!(mock.connections(), before);
+}
+
+// spec: specs/ont/store-pg.md#R49
+#[test]
+fn only_the_private_database_takes_a_restricted_schema_or_a_private_domain() {
+    let private = private_database().expect("private-database.json has its form");
+    let home = private.database.as_str();
+    let domain = format!("{}_memory", private.domain_prefix);
+    let restricted = Schema::parse(&schema_bytes(&domain, 1, Some("restricted"))).unwrap();
+    let unmarked = Schema::parse(&schema_bytes(&domain, 1, None)).unwrap();
+    let desk_restricted = Schema::parse(&schema_bytes("desk", 1, Some("restricted"))).unwrap();
+    let desk = Schema::parse(&schema_bytes("desk", 1, Some("none"))).unwrap();
+
+    // Accepted at home, with the mark and before the schema carries it.
+    for schema in [&restricted, &unmarked] {
+        assert!(check_pg_connection_policy(home, &domain, &domain, Some(schema)).is_ok());
+        assert!(install_ddl(schema, home, &domain, None).is_ok());
+    }
+    // Refused everywhere else: also in a scratch database, in another spelling of the
+    // name (another database to PostgreSQL) and in a name that only begins like it.
+    let upper = home.to_uppercase();
+    let longer = format!("{home}_two");
+    for database in ["corpus", "postgres", "rehearse_copy", &upper, &longer] {
+        for schema in [&restricted, &unmarked] {
+            assert_eq!(
+                install_ddl(schema, database, &domain, None)
+                    .unwrap_err()
+                    .code,
+                "store_failure",
+                "{database}"
+            );
+        }
+        // The name alone refuses, before a schema is known (a marker, a connection).
+        for (name, pg_schema) in [
+            (domain.as_str(), "plain"),
+            ("plain", domain.as_str()),
+            ("ACADEMY", "plain"),
+        ] {
+            assert!(
+                check_pg_connection_policy(database, name, pg_schema, None).is_err(),
+                "{database} {name} {pg_schema}"
+            );
+        }
+        // The mark alone refuses, whatever the domain is called.
+        assert!(
+            check_pg_connection_policy(database, "desk", "desk", Some(&desk_restricted)).is_err(),
+            "{database}"
+        );
+    }
+    // The other way round: no other domain enters the private database.
+    for (name, pg_schema) in [
+        ("work", "work"),
+        ("work", domain.as_str()),
+        (domain.as_str(), "work"),
+    ] {
+        assert!(check_pg_connection_policy(home, name, pg_schema, None).is_err());
+    }
+    assert!(check_pg_connection_policy(home, &domain, &domain, Some(&desk)).is_err());
+}
+
+// spec: specs/ont/store-pg.md#R49
+#[test]
+fn a_store_that_already_holds_a_restricted_schema_opens_in_the_private_database_only() {
+    // A dump restored elsewhere, or a row written past the engine: the schema is
+    // there already, so the install gate is passed and the open has to refuse, and
+    // with it every read and every action.
+    let answer = |domain: &str| {
+        let bytes = schema_bytes(domain, 1, Some("restricted"));
+        let sha = sha256_hex(&bytes);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        move |sql: &str| {
+            if sql.contains("schema_installs ORDER BY version DESC") {
+                Reply::Rows(
+                    vec![("version", 20), ("sha256", 25), ("bytes", 17)],
+                    vec![vec![
+                        Some("1".into()),
+                        Some(sha.clone()),
+                        Some(format!("\\x{hex}")),
+                    ]],
+                )
+            } else {
+                Reply::Done("OK")
+            }
+        }
+    };
+    let config = |mock: &MockPg, database: &str, domain: &str| {
+        PgStoreConfig::with_domains(
+            mock.wire("ont_engine", database),
+            vec![PgDomain {
+                name: domain.into(),
+                pg_schema: domain.into(),
+                reader_role: None,
+            }],
+        )
+    };
+    let private = private_database().unwrap();
+    let memory = format!("{}_memory", private.domain_prefix);
+
+    let home = MockPg::new(None, answer(&memory));
+    let store = PgStore::open(config(&home, &private.database, &memory).unwrap()).unwrap();
+    assert_eq!(store.domains(), [memory.as_str()]);
+
+    // A private name is refused before any connection, another one once its schema is read.
+    let away = MockPg::new(None, answer(&memory));
+    assert_eq!(
+        config(&away, "rehearse_copy", &memory).unwrap_err().code,
+        "store_failure"
+    );
+    assert_eq!(away.connections(), 0);
+    let desk = MockPg::new(None, answer("desk"));
+    for database in ["corpus", "rehearse_copy"] {
+        assert_eq!(
+            PgStore::open(config(&desk, database, "desk").unwrap())
+                .unwrap_err()
+                .code,
+            "store_failure",
+            "{database}"
+        );
+    }
+
+    // The server's own word on its database decides, not the client's.
+    let lying = MockPg::new(Some("corpus"), answer(&memory));
+    assert_eq!(
+        PgStore::open(config(&lying, &private.database, &memory).unwrap())
+            .unwrap_err()
+            .code,
+        "store_failure"
+    );
 }
 
 fn collect_deps_dirs(exe: &Path) -> Vec<PathBuf> {

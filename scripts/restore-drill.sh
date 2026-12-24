@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Monthly restore drill for encrypted Ontology store backups (deploy/README.md, "Monthly restore drill").
 #
-# Takes the newest work-*.sqlite.gpg from the rclone remote named in AP_BACKUP_CONFIG
-# (default /etc/agent-platform/backup.json), sweeps any stale ap-restore-drill.* directories
+# Takes the newest <domain>-*.sqlite.gpg (AP_DRILL_DOMAIN, default work) from the rclone remote named in AP_BACKUP_CONFIG
+# (default /etc/agent-platform/backup.json); for a store whose marker names PostgreSQL the newest pg-hot-*.dump.gpg, or
+# pg-<database>-*.dump.gpg when the marker's database is not `corpus`, which is restored by `ap-pg restore` into a
+# scratch database that belongs to postgres, closed to the role of the work. It sweeps any stale ap-restore-drill.* directories
 # under AP_DRILL_SHM_BASE (default /dev/shm) left by a prior killed run, fetches the decryption key
 # from Google Secret Manager (default secret vps-store-backup-key-2026-12 in project
 # project-7a7ef156-6ea9-43dd-a46) into an ephemeral 0700 directory under AP_DRILL_SHM_BASE (removed
@@ -15,7 +17,8 @@
 #      for the default store and none for another) holds an archived row: reads one row back from the newest
 #      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed).
 # Cleans up /dev/shm, then records one eval_run (suite backup-restore-drill, effort deterministic)
-# through `ont action apply` (action record_eval_run, role from ONT_ROLE, default measure).
+# through `ont action apply` (action record_eval_run, role from ONT_ROLE, default measure) in the store of the settings,
+# or in the one that AP_DRILL_RECORD_STORE names: the store of the Academy has no such action.
 #
 # Exits 0 only when the drill and eval_run recording both succeed; exits non-zero on any failure so
 # ap watch's `services` detector opens `failed ap-restore-drill.service`
@@ -28,6 +31,7 @@ cfg=${AP_BACKUP_CONFIG-/etc/agent-platform/backup.json}
 secret=${AP_DRILL_SECRET:-vps-store-backup-key-2026-12}
 project=${AP_DRILL_PROJECT:-project-7a7ef156-6ea9-43dd-a46}
 shm_base=${AP_DRILL_SHM_BASE-/dev/shm}
+domain=${AP_DRILL_DOMAIN:-work}
 while [ "${shm_base%/}" != "$shm_base" ]; do shm_base=${shm_base%/}; done
 ont_bin=${ONT_BIN:-ont}
 ont_role=${ONT_ROLE:-measure}
@@ -45,6 +49,8 @@ fi
 [ -n "$cfg" ] || { echo "refuse: AP_BACKUP_CONFIG is empty" >&2; exit 2; }
 [ -n "$secret" ] && [ -n "$project" ] || { echo "refuse: secret or project is empty" >&2; exit 2; }
 [ -n "$shm_base" ] && [[ "$shm_base" = /* ]] && [ -d "$shm_base" ] || { echo "refuse: AP_DRILL_SHM_BASE is invalid" >&2; exit 2; }
+
+[[ "$domain" =~ ^[a-z][a-z0-9_]{0,63}$ ]] || { echo "refuse: AP_DRILL_DOMAIN is invalid" >&2; exit 2; }
 
 # Validate backup.json (same contract as scripts/backup-store.sh); remote is required for a drill.
 mapfile -t cfgv < <(python3 -I -c '
@@ -66,6 +72,7 @@ print(store, remote, archive, sep="\n")
 store=${cfgv[0]}
 remote=${cfgv[1]}
 archive_dir=${cfgv[2]}
+record_store=${AP_DRILL_RECORD_STORE:-$store}
 
 # Parse `<store>/backend.json` using the `engine/crates/ont/src/backend.rs` R36-R37 contract.
 mapfile -t bkv < <(python3 -I -c '
@@ -166,6 +173,11 @@ print("postgresql", database, ",".join(schemas), sep="\n")
 store_backend=${bkv[0]}
 pg_database=${bkv[1]}
 pg_schemas_csv=${bkv[2]}
+# The kind in the name of a dump, as scripts/backup-store.sh and ap-pg write it, and the directory of the plain dumps.
+pg_kind=hot; pg_dumps=$pg_dir/dumps
+if [ "$store_backend" = postgresql ] && [ "$pg_database" != corpus ]; then
+  pg_kind=$pg_database; pg_dumps=$pg_dir/dumps-$pg_database
+fi
 if [ "$store_backend" = postgresql ] && [ "${#ap_pg_cmd[@]}" -eq 0 ]; then
   echo "refuse: ap-pg script not found" >&2
   exit 2
@@ -242,15 +254,15 @@ case "$base" in *:|*/) ;; *) base=$base/ ;; esac
 
 # 1. Locate newest backup on remote.
 if [ "$store_backend" = postgresql ]; then
-  remote_include='pg-hot-*.dump.gpg'
-  remote_re='^pg-hot-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.dump\.gpg$'
+  remote_include="pg-$pg_kind-*.dump.gpg"
+  remote_re="^pg-$pg_kind-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\\.dump\\.gpg\$"
   enc_local="$work_dir/backup.dump.gpg"
-  plain_local="$work_dir/ap-pg-hot.dump"
+  plain_local="$work_dir/ap-pg-$pg_kind.dump"
 else
-  remote_include='work-*.sqlite.gpg'
-  remote_re='^work-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.sqlite\.gpg$'
+  remote_include="$domain-*.sqlite.gpg"
+  remote_re="^$domain-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\\.sqlite\\.gpg\$"
   enc_local="$work_dir/backup.sqlite.gpg"
-  plain_local="$work_dir/work.sqlite"
+  plain_local="$work_dir/$domain.sqlite"
 fi
 
 if [ -z "$fail_code" ]; then
@@ -330,18 +342,24 @@ fi
 actual_sha=""
 if [ -z "$fail_code" ]; then
   actual_sha=$(sha256sum -- "$plain_local" 2> /dev/null | cut -c1-64 || true)
-  if [ "$store_backend" = postgresql ]; then
-    sha_prefix=$(printf '%s' "$remote_file" | sed -E 's/^pg-hot-[0-9]{8}T[0-9]{6}Z-([0-9a-f]{12})\.dump\.gpg$/\1/')
-  else
-    sha_prefix=$(printf '%s' "$remote_file" | sed -E 's/^work-[0-9]{8}T[0-9]{6}Z-([0-9a-f]{12})\.sqlite\.gpg$/\1/')
-  fi
+  # The name matched remote_re: the twelve digits stand before its last two extensions.
+  sha_prefix=${remote_file%.gpg}; sha_prefix=${sha_prefix%.*}; sha_prefix=${sha_prefix##*-}
   if [ "${#actual_sha}" -ne 64 ] || [ "${actual_sha:0:12}" != "$sha_prefix" ]; then
     fail_code=sha_prefix_mismatch
   fi
 fi
 
 # 6. Inspect restored backup (PostgreSQL scratch restore + counts, or SQLite PRAGMA integrity_check + counts).
-if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
+if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ] && [ "$pg_kind" != hot ]; then
+  # `scratch-create` would give the copy to ont_engine, the role of the work: the restore of ap-pg does not.
+  # scratch_db is set first, so cleanup() drops the database even if the answer cannot be read.
+  scratch_db="rehearse_drill_${stamp,,}"
+  restored=$("${ap_pg_cmd[@]}" restore --file "$plain_local" --database "$pg_database" --into "$scratch_db" 2> /dev/null) || restored=""
+  if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("into") == sys.argv[2]' "$restored" "$scratch_db" 2> /dev/null; then
+    fail_code=pg_restore_failed
+  fi
+  rm -f -- "$plain_local"
+elif [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
   if ! python3 -I - "$plain_local" "$pg_database" "$work_dir/restore.dump" <<'PY'
 import os, sys, tarfile
 
@@ -387,11 +405,13 @@ PY
       fail_code=pg_restore_failed
     fi
   fi
+fi
+if [ "$store_backend" = postgresql ]; then
   if [ -z "$fail_code" ]; then
-    if inspect_json=$(python3 -I - "$pg_container" "$scratch_db" "$pg_schemas_csv" "$actual_sha" "$pg_dir/dumps" "$remote_file" <<'PY'
+    if inspect_json=$(python3 -I - "$pg_container" "$scratch_db" "$pg_schemas_csv" "$actual_sha" "$pg_dumps" "$remote_file" "$pg_kind" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 
-container, scratch_db, schemas_csv, restored_sha, dumps_dir, remote_file = sys.argv[1:7]
+container, scratch_db, schemas_csv, restored_sha, dumps_dir, remote_file, kind = sys.argv[1:8]
 TABLES = ("heads", "history", "action_log")
 schemas = [s for s in schemas_csv.split(",") if s]
 
@@ -440,8 +460,8 @@ if any(set(counts[s].keys()) != set(TABLES) for s in schemas):
 
 local_name = None
 local_sha_match = None
-stamp_pat = re.compile(r"ap-pg-hot-(\d{8}T\d{6}Z)\.dump")
-remote_m = re.fullmatch(r"pg-hot-(\d{8}T\d{6}Z)-[0-9a-f]{12}\.dump\.gpg", remote_file)
+stamp_pat = re.compile(rf"ap-pg-{kind}-(\d{{8}}T\d{{6}}Z)\.dump")
+remote_m = re.fullmatch(rf"pg-{kind}-(\d{{8}}T\d{{6}}Z)-[0-9a-f]{{12}}\.dump\.gpg", remote_file)
 remote_stamp = remote_m.group(1) if remote_m else None
 if os.path.isdir(dumps_dir):
     stamped = sorted(n for n in os.listdir(dumps_dir) if stamp_pat.fullmatch(n))
@@ -492,10 +512,10 @@ print("1" if d.get("ok") else "0", d.get("code") or "-", d.get("integrity") or "
     scratch_db=""
   fi
 elif [ -z "$fail_code" ]; then
-  if inspect_json=$(python3 -I - "$work_dir/work.sqlite" "$actual_sha" "$store/backup" <<'PY'
+  if inspect_json=$(python3 -I - "$plain_local" "$actual_sha" "$store/backup" "$domain" <<'PY'
 import hashlib, json, os, re, sqlite3, sys
 
-restored_path, restored_sha, backup_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+restored_path, restored_sha, backup_dir, domain = sys.argv[1:5]
 TABLES = ("heads", "history", "action_log")
 
 def file_sha256(path):
@@ -530,11 +550,11 @@ if integrity != "ok":
 local_path = None
 if os.path.isdir(backup_dir):
     entries = os.listdir(backup_dir)
-    stamped = sorted(n for n in entries if re.fullmatch(r"work-[0-9]{8}T[0-9]{6}Z\.sqlite", n))
+    stamped = sorted(n for n in entries if re.fullmatch(rf"{domain}-[0-9]{{8}}T[0-9]{{6}}Z\.sqlite", n))
     if stamped:
         local_path = os.path.join(backup_dir, stamped[-1])
     else:
-        others = [os.path.join(backup_dir, n) for n in entries if re.fullmatch(r"work-.+\.sqlite", n) and n != "work-install.sqlite"]
+        others = [os.path.join(backup_dir, n) for n in entries if re.fullmatch(rf"{domain}-.+\.sqlite", n) and n != f"{domain}-install.sqlite"]
         if others:
             local_path = max(others, key=lambda p: os.path.getmtime(p))
 
@@ -648,9 +668,8 @@ else
 fi
 
 eval_recorded=false
-target_model="work-sqlite"
-[ "$store_backend" != postgresql ] || target_model="work-postgresql"
-if python3 -I - "$ont_bin" "$store" "$ont_role" "drill-${stamp}-$$" "$drill_passed" "$drill_failed" "$score_bps" "$target_model" <<'PY'
+target_model=$domain-$store_backend
+if python3 -I - "$ont_bin" "$record_store" "$ont_role" "drill-${stamp}-$$" "$drill_passed" "$drill_failed" "$score_bps" "$target_model" <<'PY'
 import json, os, subprocess, sys
 
 ont_bin, store, role, req_id = sys.argv[1:5]

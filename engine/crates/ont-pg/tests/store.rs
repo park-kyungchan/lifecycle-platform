@@ -2380,6 +2380,21 @@ fn export_is_one_repeatable_read_snapshot() {
     assert_eq!(opened.schema_set().pin(DOMAIN), Some(&pin));
     let copy = opened.snapshot(DOMAIN).unwrap();
     assert_eq!(reconcile_sqlite(copy.connection()).unwrap(), source);
+    // And it answers the functions of kind sql: the views and expression indexes of the installed
+    // schema are there, statement by statement as an install makes them.
+    let made = |c: &ont_sql::rusqlite::Connection| {
+        c.prepare("SELECT name, sql FROM sqlite_schema WHERE type='view' OR name LIKE 'idx_ont_%' ORDER BY name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<(String, String)>, _>>()
+            .unwrap()
+    };
+    let store = ont_sql::Store::open_read_only(&source_dir).unwrap();
+    let installed = made(store.snapshot(DOMAIN).unwrap().connection());
+    assert!(installed.iter().any(|(n, _)| n.starts_with("object_")));
+    assert_eq!(made(copy.connection()), installed);
+    drop(store);
     drop(copy);
     drop(opened);
 

@@ -904,7 +904,7 @@ fn parse_marker(bytes: &[u8]) -> Result<Option<(PgStoreConfig, bool)>, Failure> 
         if ont_pg::check_pg_connection_policy(&database, &name, &pg_schema, None).is_err() {
             return Err(invalid(
                 &at,
-                "domain and pg_schema must satisfy PostgreSQL zero-PII isolation policy",
+                "domain and pg_schema must satisfy the PostgreSQL isolation policy of personal data",
             ));
         }
         domains.push(PgDomain {
