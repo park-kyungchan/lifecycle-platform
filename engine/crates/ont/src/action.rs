@@ -1248,16 +1248,15 @@ impl Eval<'_, '_> {
             Condition::Actor(v) => {
                 let want = self.resolve(v, ctx, false)?;
                 Ok(match want {
+                    // The principal alone: `agent` is the caller's claim
+                    // (`specs/ont/action.md` R103).
                     Some(Value::String(s)) => {
-                        self.actor.get("agent").and_then(|x| x.as_str()) == Some(s.as_str())
-                            || self.actor.get("principal").and_then(|x| x.as_str())
-                                == Some(s.as_str())
+                        self.actor.get("principal").and_then(|x| x.as_str()) == Some(s.as_str())
                     }
                     Some(Value::Object(m)) => {
                         m.iter().all(|(k, val)| self.actor.get(k) == Some(val))
                     }
-                    Some(other) => self.actor.get("agent") == Some(&other),
-                    None => false,
+                    Some(_) | None => false,
                 })
             }
             Condition::Linked(link) => self.linked(link),

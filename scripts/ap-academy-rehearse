@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""ap-academy-rehearse: rehearse the move of academy_memory to its own PostgreSQL database, on a copy and a server
+of its own, and compare both sides.
+
+Usage: ap-academy-rehearse [--backup <file>] [--runs 5] [--bin <dir>]
+
+It touches no live store and not the container ap-pg. The source is the newest academy_memory-<UTC>.sqlite of
+/var/lib/ontology-platform/academy/backup (or --backup <file>), read only by copying it into a scratch directory; a
+file of the live store that is not under backup/ is refused (exit 2) before any read. The engine admits this domain in
+one database name only (engine/specs/ont/store-pg.md R49), so no rehearse_* database of ap-pg can take it: the copy goes
+into a database of that name on a second server, a container ap-academy-rehearse-<pid> of the image that
+deploy/ap-pg.service pins, without a network, with at most 512 MB, whose files lie in the scratch directory. It is set up
+by the same verbs of ap-pg as the installation: prepare, roles, private-create.
+
+Steps, each one JSON line {"step", "ok", "ms", ...} on stdout; counts, digests and times, never a value of the store:
+  start      the backup chosen, the container's name, the scratch directory
+  source     the copy of the backup (0400)
+  server     ap-pg prepare, the container, ap-pg roles
+  private    ap-pg private-create, then once more: the second run must change nothing
+  copy       ont-pg-corpus sync-and-bench: the six tables into the schema academy_memory
+  compare    its reconcile: rows, count and SHA-256 of each type's heads, highest keys, history SHA-256 equal
+  functions  every function of the schema answers the same bytes on both sides (their number and times)
+  export     ont-pg-corpus export to a new SQLite file at one snapshot, verified equal to the source
+  cleanup    the container and the scratch directory are removed, also after a failure or a signal
+The last line is {"ok", "steps", "stand_still_ms"}: the sum of copy, compare and export, which is how long the store of the
+Academy takes no write at the real move. Exit 0 when every step holds, 2 on usage or a failed step.
+
+--bin names the directory of the ont-pg-corpus to use (default: PATH), for a rehearsal before the engine is installed.
+Environment: AP_REHEARSE_BACKUP_DIR (where the default backup is looked for), TMPDIR (the scratch directory's parent).
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+LIVE = "/var/lib/ontology-platform/academy"
+DOMAIN = "academy_memory"
+BACKUP_NAME = re.compile(rf"^{DOMAIN}-\d{{8}}T\d{{6}}Z\.sqlite$")
+UNIT = os.path.join(HERE, "..", "deploy", "ap-pg.service")
+IMAGE = re.compile(r"\bpgvector/pgvector@sha256:[0-9a-f]{64}\b")
+MEMORY = "512m"
+# A quarter of the memory, as the server's own guidance has it; ap-pg's 384 MB would not fit.
+SETTINGS = ["-c", "shared_buffers=128MB", "-c", "maintenance_work_mem=64MB"]
+IO_TIMEOUT_MS = "600000"
+LONG = 3600
+SHORT = 600
+USAGE = "usage: ap-academy-rehearse [--backup <file>] [--runs 5] [--bin <dir>]"
+
+
+class Failure(Exception):
+    def __init__(self, step, detail):
+        super().__init__(detail)
+        self.step, self.detail = step, detail
+
+
+class Usage(Exception):
+    pass
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def first_line(data):
+    lines = data.decode("utf-8", "replace").strip().splitlines()
+    return lines[0].strip()[:300] if lines else ""
+
+
+def under(path, root):
+    return path == root or path.startswith(root + "/")
+
+
+def parse(argv):
+    opts = {"--backup": None, "--runs": "5", "--bin": None}
+    it, seen = iter(argv), set()
+    for arg in it:
+        value = next(it, None)
+        if arg not in opts or arg in seen or not value:
+            raise Usage(f"{arg[:80]} is unknown, given twice or without a value")
+        seen.add(arg)
+        opts[arg] = value
+    if not re.fullmatch(r"[1-9][0-9]?", opts["--runs"]):
+        raise Usage("--runs is an integer from 1 to 99")
+    return opts
+
+
+def choose_backup(given):
+    """The source, by its path alone: no file of the live store but its backups is ever opened."""
+    folder = os.environ.get("AP_REHEARSE_BACKUP_DIR") or LIVE + "/backup"
+    if given is None:
+        try:
+            names = sorted(n for n in os.listdir(folder) if BACKUP_NAME.match(n))
+        except OSError as e:
+            raise Usage(f"cannot list {folder}: {e.strerror}") from None
+        if not names:
+            raise Usage(f"no {DOMAIN}-<UTC>.sqlite in {folder}")
+        given = os.path.join(folder, names[-1])
+    for path in (os.path.abspath(given), os.path.realpath(given)):
+        for live in (LIVE, os.path.realpath(LIVE)):
+            if under(path, live) and not path.startswith(live + "/backup/"):
+                raise Usage(f"{path} is in the live store and not one of its backups")
+    if not os.path.isfile(given):
+        raise Usage(f"{given} is not a file")
+    return os.path.abspath(given)
+
+
+def all_equal(value):
+    """Every `equal` member of an answer is true, and there is at least one."""
+    found = []
+
+    def walk(v):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                found.append(x is True) if k == "equal" else walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+    walk(value)
+    return bool(found) and all(found)
+
+
+class Rehearsal:
+    def __init__(self, opts, backup, root):
+        self.backup, self.root, self.runs = backup, root, opts["--runs"]
+        self.name = f"ap-academy-rehearse-{os.getpid()}"
+        self.source = os.path.join(root, "source")
+        self.run_dir = os.path.join(root, "run")
+        self.pg = os.path.join(root, "pg")
+        self.ap_pg = os.path.join(HERE, "ap-pg")
+        self.steps = []
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("AP_PG_", "ONT_", "PG"))}
+        self.env.update({"AP_PG_DIR": self.pg, "RUNTIME_DIRECTORY": self.run_dir, "AP_PG_CONTAINER": self.name,
+                         "AP_PG_WAIT": "120"})
+        self.tool = os.path.join(os.path.abspath(opts["--bin"]), "ont-pg-corpus") if opts["--bin"] else "ont-pg-corpus"
+
+    def step(self, name, start, ok=True, ms=None, **detail):
+        line = {"step": name, "ok": ok, "ms": round((time.monotonic() - start) * 1000, 1) if ms is None else ms}
+        self.steps.append(dict(line))
+        emit({**line, **detail})
+        if not ok:
+            raise Failure(name, detail.get("error") or f"{name} does not hold")
+
+    def call(self, step, argv, timeout=SHORT):
+        try:
+            return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, cwd=self.root,
+                                  env=self.env, check=False)
+        except FileNotFoundError:
+            raise Failure(step, f"{argv[0]} not found") from None
+        except subprocess.TimeoutExpired:
+            raise Failure(step, f"{os.path.basename(argv[0])} ran out of {timeout} seconds") from None
+
+    def answer(self, step, argv, timeout=SHORT):
+        cp = self.call(step, argv, timeout)
+        try:
+            value = json.loads(cp.stdout.decode().strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Failure(step, f"exit {cp.returncode}, no JSON answer: {first_line(cp.stderr)}") from None
+        return cp, value
+
+    def verb(self, step, verb):
+        cp, value = self.answer(step, [sys.executable, "-I", "-B", self.ap_pg, verb])
+        if cp.returncode != 0:
+            raise Failure(step, f"ap-pg {verb}: {value.get('error')} {value.get('detail') or ''}".strip())
+        return value
+
+    def private(self):
+        """The database and role of ap-pg, which reads them from the engine's file."""
+        loader = importlib.machinery.SourceFileLoader("ap_pg", self.ap_pg)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader("ap_pg", loader))
+        loader.exec_module(module)
+        return module.PRIVATE_DB, module.PRIVATE_ROLE
+
+    def copy_source(self):
+        start = time.monotonic()
+        os.mkdir(self.source, 0o700)
+        target = os.path.join(self.source, f"{DOMAIN}.sqlite")
+        shutil.copyfile(self.backup, target)
+        os.chmod(target, 0o400)
+        self.step("source", start, bytes=os.path.getsize(target))
+
+    def server(self):
+        start = time.monotonic()
+        with open(UNIT, encoding="utf-8") as fh:
+            image = IMAGE.search(fh.read())
+        if image is None:
+            raise Failure("server", "deploy/ap-pg.service names no pinned image")
+        self.verb("server", "prepare")
+        cp = self.call("server", [
+            "docker", "run", "--detach", "--rm", "--name", self.name, "--network", "none", "--memory", MEMORY,
+            "--memory-swap", MEMORY, "--cpus", "1", "--volume", f"{self.pg}/data:/var/lib/postgresql/data",
+            "--volume", f"{self.run_dir}/bootstrap-password:/run/secrets/ap-pg-bootstrap:ro",
+            "--volume", f"{self.run_dir}/socket:/var/run/postgresql",
+            "--env", "POSTGRES_PASSWORD_FILE=/run/secrets/ap-pg-bootstrap", image.group(0), "postgres", *SETTINGS])
+        if cp.returncode != 0:
+            raise Failure("server", f"docker run: {first_line(cp.stderr)}")
+        self.verb("server", "roles")
+        self.step("server", start, image=image.group(0), memory=MEMORY)
+
+    def database(self):
+        start = time.monotonic()
+        first, again = self.verb("private", "private-create"), self.verb("private", "private-create")
+        self.step("private", start, again["changed"] == [], database=first["database"], role=first["role"],
+                  changed=first["changed"], changed_again=again["changed"])
+        self.db, self.role = self.private()
+
+    def corpus(self, verb, *extra):
+        return [self.tool, verb, "--domain", DOMAIN, "--schema", DOMAIN, "--host", f"{self.run_dir}/socket", "--user",
+                self.role, "--database", self.db, "--io-timeout-ms", IO_TIMEOUT_MS, "--sqlite-dir", self.source, *extra]
+
+    def copy(self):
+        start = time.monotonic()
+        # One run of the tool answers these three steps; the last one takes the rest of its time.
+        cp, a = self.answer("copy", self.corpus("sync-and-bench", "--runs", self.runs), LONG)
+        if "ms" not in (a.get("copy") or {}):
+            raise Failure("copy", first_line(cp.stderr) or "nothing was copied")
+        sums, functions = a.get("reconcile") or {}, a.get("functions") or {}
+        self.moved = [a["copy"]["ms"], a.get("reconcile_ms") or 0]
+        self.step("copy", start, ms=self.moved[0], rows=a["copy"].get("rows"))
+        heads = sums.get("heads") or {}
+        self.step("compare", start, all_equal(sums) and (a.get("pin") or {}).get("equal") is True,
+                  ms=self.moved[1], types=len(heads), tables=sums.get("tables"),
+                  history_sha256=sums.get("history_sha256"))
+        unequal = sorted(n for n, f in functions.items() if f.get("equal") is not True)
+        rest = round((time.monotonic() - start) * 1000 - sum(self.moved), 1)
+        self.step("functions", start, bool(functions) and not unequal and cp.returncode == 0 and a.get("ok") is True,
+                  ms=rest, compared=len(functions), unequal=unequal,
+                  times={n: [f.get("sqlite_median_ms"), f.get("pg_median_ms")] for n, f in functions.items()},
+                  **({} if a.get("ok") is True else {"error": first_line(cp.stderr) or "an answer differs"}))
+
+    def export(self):
+        start = time.monotonic()
+        back = os.path.join(self.root, "export")
+        os.mkdir(back, 0o700)
+        cp, a = self.answer("export", self.corpus("export", "--to", os.path.join(back, f"{DOMAIN}.sqlite")), LONG)
+        ok = cp.returncode == 0 and a.get("ok") is True
+        self.moved += [a.get("export_ms") or 0, a.get("verify_ms") or 0]
+        self.step("export", start, ok, rows=a.get("rows"),
+                  **({} if ok else {"error": first_line(cp.stderr) or "the export and its source differ"}))
+
+    def cleanup(self):
+        start = time.monotonic()
+        behind = []
+        try:
+            subprocess.run(["docker", "rm", "--force", "--volumes", self.name], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=SHORT, check=False)
+            if subprocess.run(["docker", "container", "inspect", self.name], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=SHORT, check=False).returncode == 0:
+                behind.append(self.name)
+        except (OSError, subprocess.TimeoutExpired):
+            behind.append(f"{self.name} (docker does not answer)")
+        finally:
+            # Whatever docker does, the copy of the Academy's data goes.
+            shutil.rmtree(self.root, ignore_errors=True)
+        if os.path.exists(self.root):
+            behind.append(self.root)
+        line = {"step": "cleanup", "ok": not behind, "ms": round((time.monotonic() - start) * 1000, 1)}
+        self.steps.append(line)
+        emit({**line, "error": f"left behind: {', '.join(behind)}"} if behind else line)
+        return not behind
+
+
+def terminate(signum, _frame):
+    raise Failure("signal", f"signal {signum}")
+
+
+def main(argv):
+    if argv[:1] in (["--help"], ["-h"]):
+        print(__doc__.strip())
+        return 0
+    try:
+        opts = parse(argv)
+        backup = choose_backup(opts["--backup"])
+    except Usage as e:
+        emit({"ok": False, "error": "usage", "detail": str(e)})
+        print(USAGE, file=sys.stderr)
+        return 2
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, terminate)
+    r = Rehearsal(opts, backup, tempfile.mkdtemp(prefix="ap-academy-rehearse-"))
+    failure = None
+    try:
+        r.step("start", time.monotonic(), backup=backup, container=r.name, scratch=r.root)
+        r.copy_source()
+        r.server()
+        r.database()
+        r.copy()
+        r.export()
+    except Failure as e:
+        failure = e
+    except OSError as e:
+        failure = Failure("scratch", f"{e.strerror}: {e.filename}")
+    finally:
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(s, signal.SIG_IGN)
+        clean = r.cleanup()
+    final = {"ok": failure is None and clean, "steps": r.steps}
+    if failure is None:
+        final["stand_still_ms"] = round(sum(r.moved), 1)
+    else:
+        final["error"] = {"step": failure.step, "detail": failure.detail}
+    emit(final)
+    return 0 if final["ok"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -154,6 +154,11 @@ fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {
             "Group by a bounded property whose compact JSON value fits within 1024 bytes."
         }
         "headers_too_large" => "Reduce HTTP request header size.",
+        "cross_origin_request" => "Call ont serve from a program, not from a web page.",
+        "host_not_allowed" => {
+            "Use the listening address as Host, or start ont serve with --allow-host NAME:PORT."
+        }
+        "content_type_not_json" => "Send POST with Content-Type: application/json.",
         "index_busy" => "Another ont index is running; retry shortly.",
         "index_lock_unavailable" => "Check permissions and lock file path for the store directory.",
         "install_requires_commit" => {

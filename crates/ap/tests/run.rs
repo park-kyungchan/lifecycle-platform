@@ -17308,6 +17308,74 @@ fn pc_r84_a_patch_that_does_not_apply_or_cannot_be_fetched_leaves_cwd_and_does_n
 
 // spec: specs/ap/run.md#R84
 #[test]
+fn pc_r84_a_patch_of_a_link_a_submodule_a_guarded_or_an_ignored_path_is_not_applied() {
+    let new = |path: &str, mode: &str, line: &str| {
+        format!(
+            "diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n\
+             @@ -0,0 +1 @@\n+{line}\n"
+        )
+    };
+    let commit = "Subproject commit 1111111111111111111111111111111111111111";
+    for patch in [
+        new("link", "120000", "/etc"),
+        new("sub", "160000", commit),
+        new(".claude/settings.json", "100644", "{}"),
+        new("d/.Gemini/settings.json", "100644", "{}"),
+        new(".codex/config.toml", "100644", "x"),
+        new(".githooks/pre-commit", "100755", "x"),
+        new(".mcp.json", "100644", "{}"),
+        new("ignored.txt", "100644", "x"),
+        // Rules the patch brings would hide its own executable from `git status`.
+        new("h/.gitignore", "100644", "*") + &new("h/hid", "100755", "x"),
+    ] {
+        // A good file beside the refused one is not applied either.
+        let patch = new("n.txt", "100644", "n") + &patch;
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let exclude = git_in(&f.p("cwd"), &["rev-parse", "--git-path", "info/exclude"]);
+        let exclude = Path::new(&f.p("cwd")).join(exclude);
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(exclude, "ignored.txt\n").unwrap();
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        author_no_fallback(&mut f, "pc_patch_unsafe", None);
+        assert!(!f.t.join("cwd/n.txt").exists(), "{patch}");
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_section_of_two_names_is_not_applied_though_no_line_says_rename() {
+    let moved = |old: &str, new: &str, was: &str| {
+        format!(
+            "diff --git \"a/{old}\" \"b/{new}\"\n--- \"a/{old}\"\n+++ \"b/{new}\"\n\
+             @@ -1 +1 @@\n-{was}\n+x\n"
+        )
+    };
+    let link = "diff --git a/link b/y\n--- a/link\n+++ b/y\n@@ -1 +1 @@\n-/etc\n\
+                \\ No newline at end of file\n+/tmp\n\\ No newline at end of file\n";
+    for patch in [
+        link.to_owned(),
+        moved(".claude/s", "z", "keep"),
+        moved(".claude/s", "z\\tq", "keep"),
+        moved("a.txt", "z", "one"),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let cwd = f.p("cwd");
+        std::os::unix::fs::symlink("/etc", f.t.join("cwd/link")).unwrap();
+        std::fs::create_dir(f.t.join("cwd/.claude")).unwrap();
+        std::fs::write(f.t.join("cwd/.claude/s"), "keep\n").unwrap();
+        git_in(&cwd, &["add", "-f", "link", ".claude/s"]);
+        git_in(&cwd, &["commit", "-qm", "l"]);
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        author_no_fallback(&mut f, "pc_patch_unsafe", None);
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
 fn pc_r84_a_cwd_that_moved_during_the_launch_refuses_the_patch_and_does_not_run_here() {
     let mut f = Fake::new();
     f.pc();

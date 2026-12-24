@@ -1,0 +1,5 @@
+{
+  "database": "academy",
+  "role": "academy_engine",
+  "domain_prefix": "academy"
+}

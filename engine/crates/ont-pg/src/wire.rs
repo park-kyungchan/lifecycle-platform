@@ -7,13 +7,14 @@ use crate::scram::{ScramClient, base64_encode};
 use crate::store::PgDomain;
 use ont_core::schema::{PiiClassification, Schema, valid_name};
 use ont_sql::Refusal;
+use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
 const PROTOCOL_3: i32 = 196_608;
@@ -493,12 +494,47 @@ fn unix_connect(path: std::path::PathBuf, timeout: Duration) -> Result<UnixStrea
     }
 }
 
-/// Enforce zero-PII isolation policy for PostgreSQL connections and DDL.
+/// The one database that may hold personal data, and the prefix of the domains
+/// that live there and nowhere else (R49).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateDatabase {
+    pub database: String,
+    pub domain_prefix: String,
+}
+
+/// The private database of `private-database.json`: the only place that names
+/// it, read by `scripts/ap-pg` too, and compiled in so that no flag, variable
+/// or host file moves the boundary at run time. `None` when the file does not
+/// have its form, which [`check_pg_connection_policy`] refuses.
+pub fn private_database() -> Option<&'static PrivateDatabase> {
+    static PRIVATE: OnceLock<Option<PrivateDatabase>> = OnceLock::new();
+    PRIVATE
+        .get_or_init(|| {
+            let raw: Value = serde_json::from_str(include_str!("../private-database.json")).ok()?;
+            let name = |key: &str| {
+                raw.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|n| valid_name(n))
+                    .map(str::to_string)
+            };
+            Some(PrivateDatabase {
+                database: name("database")?,
+                domain_prefix: name("domain_prefix")?,
+            })
+        })
+        .as_ref()
+}
+
+/// Enforce the isolation of personal data for PostgreSQL connections and DDL
+/// (R48, R49).
 ///
-/// - Rejects any `academy*` domain, `pg_schema`, or `schema.domain` (ASCII
-///   case-insensitive) on the zero-PII `corpus` database.
-/// - Rejects any schema declaring [`PiiClassification::Restricted`] on
-///   PostgreSQL (first install and upgrade alike; no runtime override exists).
+/// - A domain, `pg_schema` or `schema.domain` with the private prefix (ASCII
+///   case-insensitive) is refused in every database but the private one, and
+///   the private database refuses every other domain, so that neither one's
+///   dump can hold a row of the other.
+/// - A schema declaring [`PiiClassification::Restricted`] is refused in every
+///   database but the private one (first install, upgrade, open and write
+///   alike; no runtime override exists).
 /// - On the `corpus` database, when a [`Schema`] is provided, requires
 ///   `schema.is_zero_pii()` (`"work"` and `"corpus"` default to `"none"` when
 ///   omitted; all other domains require explicit `"pii_classification": "none"`).
@@ -508,29 +544,40 @@ pub fn check_pg_connection_policy(
     pg_schema: &str,
     schema: Option<&Schema>,
 ) -> Result<(), PgError> {
-    let is_corpus_db = database.eq_ignore_ascii_case("corpus");
-    let is_academy = |name: &str| {
-        name.len() >= 7
-            && name
-                .get(..7)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("academy"))
-    };
-    if is_corpus_db
-        && (is_academy(domain)
-            || is_academy(pg_schema)
-            || schema.is_some_and(|s| is_academy(&s.domain)))
-    {
+    let Some(private) = private_database() else {
         return Err(PgError::client(
-            "pii policy violation: academy domain or schema is forbidden on corpus database",
+            "pii policy violation: private-database.json is not valid",
+        ));
+    };
+    // The names as given: PostgreSQL's database names differ by case, so
+    // `Academy` is another database than `academy` and not a private one.
+    let in_private = database == private.database;
+    let prefix = private.domain_prefix.as_str();
+    let is_private = |name: &str| {
+        name.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    let mut names = [domain, pg_schema]
+        .into_iter()
+        .chain(schema.map(|s| s.domain.as_str()));
+    if in_private {
+        if !names.all(is_private) {
+            return Err(PgError::client(
+                "pii policy violation: the private database holds only its own domains",
+            ));
+        }
+    } else if names.any(is_private) {
+        return Err(PgError::client(
+            "pii policy violation: a private domain or schema is forbidden outside the private database",
         ));
     }
     if let Some(s) = schema {
-        if s.pii_classification == Some(PiiClassification::Restricted) {
+        if s.pii_classification == Some(PiiClassification::Restricted) && !in_private {
             return Err(PgError::client(
-                "pii policy violation: restricted schema is forbidden on PostgreSQL",
+                "pii policy violation: a restricted schema is forbidden outside the private database",
             ));
         }
-        if is_corpus_db && !s.is_zero_pii() {
+        if database.eq_ignore_ascii_case("corpus") && !s.is_zero_pii() {
             return Err(PgError::client(
                 "pii policy violation: non-legacy domain requires explicit pii_classification=\"none\" on corpus database",
             ));
