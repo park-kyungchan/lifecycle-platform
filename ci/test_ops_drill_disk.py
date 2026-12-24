@@ -1534,6 +1534,16 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
             if own == of_work:
                 self.private_remote()
 
+    def test_a_private_store_that_went_back_to_sqlite_still_sweeps_the_copies_of_its_drill(self) -> None:
+        (self.store_dir / "backend.json").unlink()
+        of_work, of_academy = "rehearse_drill_20261201t000000z", "rehearse_drill_academy_20261201t000000z"
+        for domain, dropped in (("academy_memory", [f"ap-pg scratch-drop {of_academy}"]), ("work", [])):
+            with self.subTest(domain):
+                self.calls_log.unlink(missing_ok=True)
+                self.run_drill({"AP_DRILL_DOMAIN": domain, "FAKE_STALE_DBS": f"{of_work} {of_academy}"})
+                calls = self.calls_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual([c for c in calls if c.startswith("ap-pg ")], dropped)
+
     def test_pg_restore_failure_still_drops_scratch_db_and_cleans_shm(self) -> None:
         tar_path = self.make_pg_tar()
         sha = sha256_file(tar_path)

@@ -143,14 +143,21 @@ What it proves, and why a pasted list of commands did not:
   when `last.json` has an `at` in a later second than the freeze, no `code`, and `remote` `copied` or `unchanged`. It
   takes the file that this record names, and compares it with the live store row by row.
 - **Nobody goes on with the old store.** A process with a file of the store open, or an engine that was started on it (it
-  keeps the backend it found), stops the move and is named by its pid. It looks once more between the marker and `lift`:
-  who came in between stops it with `store_in_use`, and the store is back on SQLite, unfrozen. On the way back the same
-  holds for a session that is still connected to `academy` (`database_in_use`: the store stays on PostgreSQL).
-- **The store writes from `freeze` until `lift` nowhere; reads go on.** A stop in between puts it back on SQLite,
-  unfrozen, with the timer running. After `lift` a stop leaves it on PostgreSQL, and the next `install` does the rest.
+  keeps the backend it found), stops the move and is named by its pid. `lift` looks once more, each time and in both
+  directions: with the marker, for whoever has kept SQLite (`store_in_use`); without it, for whoever is still connected to
+  `academy` (`database_in_use`), also when `back` is run again after a kill. A database that is dropped or down does not
+  stop `back`; while it is down, only an engine that was started on the store and does not have its SQLite file open
+  does, because it may connect again.
+- **The store writes from `freeze` until `lift` nowhere; reads go on.** A stop in between puts it back where it was
+  (`install`: SQLite; `back`: PostgreSQL, or SQLite when a killed run had taken the marker away already), unfrozen, with
+  the timer running. After `lift` a stop of `install` leaves it on PostgreSQL, and the next `install` does the rest.
+- **A stop asks the same before it unfreezes.** Whoever opened the store meanwhile has the one that the stop leaves. Then
+  `install` or `back` ends with `freeze_stays` and `"frozen":true`: the detail says who it is, `"after"` what had stopped
+  the verb. When that process has ended, `$M lift`, or the same verb again.
 
 **When a verb was cut and nobody can end it now**, `lift` lets the store take writes again. A stop or a signal undoes the
-freeze by itself; a kill or a power loss leaves it, and the terminal then reads but takes no note. `lift` works on the
+freeze by itself unless it says `freeze_stays`; a kill or a power loss leaves it, and the terminal then reads but takes no
+note. `lift` works on the
 store that `backend.json` names (SQLite without one) and takes the freeze away when that store answers with its schema
 version and its roster, no transaction from before is open, and nobody is left who would write into the other store. The
 backup timer runs again. It never exports, swaps, removes or renames a store, writes no marker and waits for no backup.
@@ -161,6 +168,10 @@ A timer may call it every few minutes: each look waits 5 seconds at most, and ea
   `database_in_use` (still connected to `academy` though SQLite is the store), `marker_foreign`. End the cause, or call
   it again.
 - `freeze_foreign`: somebody else has frozen the store; ask them.
+- `already_running`: another verb of this script is at work, an `install` or `back` that freezes the store for good reason
+  among them. Nothing was looked at or changed, and nothing is to be done: that verb ends its freeze itself, and if it is
+  cut, the next call finds it. The exit status is 1 here too, so whoever calls `lift` from a timer counts this answer as
+  no failure.
 - `timer_stopped`: the store takes writes, but the hourly backup does not run: `systemctl start ont-backup-academy.timer`.
   A later `lift` finds no freeze and does not start it.
 
@@ -190,20 +201,24 @@ needs a backup first.
 ### After the way back: the older store that is kept
 
 Each `back` from PostgreSQL keeps the SQLite file that the export replaced as
-`/var/lib/agent-platform/academy-move/academy_memory.before-<stamp>.sqlite` (0600, the name is in the step `swap`). It
-is the store as it stood at the move, in plain, with everything personal in it, and no backup job reads or prunes it.
+`/var/lib/agent-platform/academy-move/academy_memory.before-<stamp>.sqlite` (0600, the name is in the step `swap`), in
+plain, with everything personal in it, and no backup job reads or prunes it. Mostly there is one, the store as it stood
+at the move. When `back` was cut or stopped after its swap and run again, there are more: the **oldest** `<stamp>` since
+that move is the store at the move, each later one is only the export of the run before.
 
 - When it may go: `back` has ended with `"ok":true` (its step `backup` proves a copy of the present store), 30 days
   have passed since, and a drill of the Academy (`ap-restore-drill-academy.service`) has passed after the way back. Until
   then it is the one file that shows what the store was before the move.
 - By whom: never by itself. No script, timer or agent removes it, because deleting data is the user's word: whoever
-  leads the work names the file and the three facts to the user, and removes that one file only after a yes to it.
+  leads the work names the file, which of the two it is, and the three facts to the user, and removes that one file only
+  after a yes to it.
 
 ### Before a revert of this change
 
 ```sh
 $M back --everything             # the way back, a proven backup of the SQLite store, then DROP DATABASE academy, its role,
-                                 # and the backup script that was installed before
+                                 # the scratch copies of it that a killed drill or `install` left, and the backup script
+                                 # that was installed before
 ```
 
 Then revert. In the other order the older `ap-pg` does not know the private database: `dump` and `dump-hot` would write
@@ -216,7 +231,9 @@ and admit nobody without the database.
 
 The Academy has a monthly drill of its own (`ap-restore-drill-academy.service`, apart from the drill of the work, so that
 a failure of one hides nothing of the other). It restores the newest copy of the Academy's remote: before the move
-`academy_memory-*.sqlite.gpg`, after it `pg-academy-*.dump.gpg`, into a scratch database that belongs to `postgres`.
+`academy_memory-*.sqlite.gpg`, after it `pg-academy-*.dump.gpg`, into a scratch database that belongs to `postgres`. A
+scratch database that a killed drill left is a full copy of the store: the next drill of the Academy drops it, also when
+the store has gone back to SQLite meanwhile.
 
 `ap deliver` refreshes the DDL of `work` and `corpus` only. After an engine change of the DDL, by hand, with a dump of
 the schema that has been restored once (the engine asks for its manifest):

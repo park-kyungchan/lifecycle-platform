@@ -111,6 +111,11 @@ elif me == "ont":
             late = subprocess.Popen(["sleep", "60"], stdin=open(store / "academy_memory.sqlite"),
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             (bed / "late.pid").write_text(str(late.pid))
+        if not marker and flag("opened-home"):
+            # Somebody has found SQLite after `back` took the marker away.
+            late = subprocess.Popen(["sleep", "60"], stdin=open(store / "academy_memory.sqlite"),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (bed / "late.pid").write_text(str(late.pid))
         if marker and flag("read-fails"):
             say({"status": "refused", "code": "store_failure"}, 2)
         answer = ids(bed / "database.sqlite" if marker else store / "academy_memory.sqlite")
@@ -166,6 +171,8 @@ def psql(sql, db="postgres", timeout=0):
         return "%d\n" % base.exists()
     if "action_id FROM" in sql:
         return "".join(r[0] + "\n" for r in sqlite3.connect(base).execute("SELECT action_id FROM action_log"))
+    if "LIKE 'rehearse" in sql:
+        return (bed / "copies").read_text() if (bed / "copies").exists() else ""
     if "FROM pg_database" in sql:
         return "%d\n" % made.exists()
     if sql.startswith("DROP SCHEMA"):
@@ -310,6 +317,48 @@ class Bed(unittest.TestCase):
         loader.exec_module(script)
         return script
 
+    def cut(self, when, function, name, *args):
+        cp = subprocess.run([sys.executable, "-I", "-B", "-c", KILLED,
+                             str(self.bed / "clone" / "scripts" / "ap-academy-move"), when, function, name, *args],
+                            capture_output=True, text=True, timeout=120, env=self.env)
+        self.assertEqual((cp.returncode, self.frozen(), (self.bed / "timer").exists()), (-signal.SIGKILL, True, False),
+                         (cp.stdout, cp.stderr))
+        self.assertFalse(self.act("while-frozen"))
+
+    def frozen(self):
+        return (self.store / "freeze.json").exists()
+
+    def late_one(self):
+        pid = int((self.bed / "late.pid").read_text())
+        os.kill(pid, signal.SIGKILL)
+        return pid
+
+    @contextlib.contextmanager
+    def engine(self):
+        """An engine that was started on the store and has no file of it open: it may have found PostgreSQL."""
+        program = self.bed / "engine" / "ont"
+        program.parent.mkdir(exist_ok=True)
+        shutil.copy(shutil.which("bash"), program)
+        old = subprocess.Popen([str(program), "-c", "echo; read _"], env={"INVENTED_STORE": str(self.store)},
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        old.stdout.read(1)
+        try:
+            yield old
+        finally:
+            old.communicate(b"\n")
+
+    def stays_frozen(self, args, cause, first=None, store="sqlite"):
+        """The verb stops and leaves the freeze, for somebody still has the other store; the answer names who and `lift`."""
+        code, last, steps = self.move(*args, AP_MOVE_WAIT="1")
+        error = last.get("error", {})
+        self.assertEqual((code, error.get("code"), last["store"], last["frozen"]), (1, "freeze_stays", store, True), (last, steps))
+        self.assertTrue(error["detail"].startswith(f"{cause}: "), error)
+        self.assertIn("ap-academy-move lift", error["detail"])
+        self.assertEqual(error["after"], first or cause)
+        self.assertTrue((self.bed / "timer").exists())
+        self.assertFalse(self.act("into-the-wrong-store"))
+        return steps
+
     def stopped(self, args, error, store="sqlite", **env):
         """The verb stops with `error`, and leaves a store that takes writes and a timer that runs."""
         code, last, steps = self.move(*args, **env)
@@ -428,16 +477,11 @@ class Install(Bed):
             finally:
                 old.communicate(b"\n")
 
-    def late_one(self):
-        pid = int((self.bed / "late.pid").read_text())
-        os.kill(pid, signal.SIGKILL)
-        return pid
-
     def test_who_opened_the_old_store_after_the_last_look_stops_the_move_before_the_lift(self):
         self.flag("opened-late", "1")
         last, steps = self.stopped(["install"], "store_in_use", AP_MOVE_WAIT="1")
         self.assertIn(f"sleep ({self.late_one()})", last["error"]["detail"])
-        self.assertEqual((steps["marker"]["ok"], "lift" in steps, steps["return"]["store"]), (False, False, "sqlite"))
+        self.assertEqual((steps["lift"]["ok"], steps["return"]["store"]), (False, "sqlite"))
         self.assertEqual(self.held(), ["before", "after-the-stop"])
         # The same on the way that goes on after a kill between the marker and the lift.
         self.flag("kill-at-read", "1")
@@ -644,7 +688,7 @@ class Back(Bed):
         self.act("on-postgresql")
         self.flag("connected", "1\n")
         _, steps = self.stopped(["back"], "database_in_use", store="postgresql", AP_MOVE_WAIT="1")
-        self.assertEqual(("lift" in steps, steps["return"]["store"]), (False, "postgresql"))
+        self.assertEqual((steps["lift"]["ok"], steps["return"]["store"]), (False, "postgresql"))
         (self.bed / "connected").unlink()
         self.assertEqual(self.move("back")[0], 0)
         self.assertEqual(self.held(), ["before", "on-postgresql", "after-the-stop"])
@@ -690,17 +734,6 @@ class Back(Bed):
 
 class Lift(Bed):
     """A cut verb leaves a freeze, and nobody is there to run it again."""
-
-    def cut(self, when, function, name, *args):
-        cp = subprocess.run([sys.executable, "-I", "-B", "-c", KILLED,
-                             str(self.bed / "clone" / "scripts" / "ap-academy-move"), when, function, name, *args],
-                            capture_output=True, text=True, timeout=120, env=self.env)
-        self.assertEqual((cp.returncode, self.frozen(), (self.bed / "timer").exists()), (-signal.SIGKILL, True, False),
-                         (cp.stdout, cp.stderr))
-        self.assertFalse(self.act("while-frozen"))
-
-    def frozen(self):
-        return (self.store / "freeze.json").exists()
 
     def picture(self):
         """Every file of the bed and what it holds; the side files of SQLite come and go with a reader."""
@@ -842,12 +875,13 @@ class Lift(Bed):
         (self.bed / "connected").unlink()
         self.lifts("sqlite")
 
-    def test_a_database_that_is_down_does_not_keep_sqlite_frozen_unless_somebody_has_the_store_in_use(self):
+    def test_with_the_database_down_only_an_engine_that_may_have_found_it_keeps_sqlite_frozen(self):
         self.cut("after", "put", "freeze.json", "install")
         self.flag("server-down")
-        with open(self.live, "rb"):
-            self.assertIn("psql_failed", self.stays("database_in_use"))
-        self.lifts("sqlite")
+        with self.engine() as old:
+            self.assertIn(f"ont ({old.pid})", self.stays("database_in_use"))
+        with open(self.live, "rb"):  # whoever has the SQLite file open has found the right store
+            self.lifts("sqlite")
 
     def test_a_freeze_or_a_marker_of_somebody_else_stays(self):
         (self.bed / "timer").unlink()
@@ -880,6 +914,23 @@ class Lift(Bed):
                          "a timer that is started last would stay stopped for good")
         self.lifts("postgresql")
 
+    def test_somebody_who_comes_between_the_two_looks_of_lift_keeps_the_freeze(self):
+        self.cut("before", "remove", "freeze.json", "install")
+        with mock.patch.dict(os.environ, {**self.env, "AP_MOVE_WAIT": "1"}, clear=True), contextlib.ExitStack() as held:
+            script = self.loaded()
+            start = script.Move.start_timer
+
+            def and_come(move):
+                start(move)
+                old = held.enter_context(subprocess.Popen(["sleep", "60"], stdin=held.enter_context(open(self.live, "rb"))))
+                held.callback(old.kill)
+
+            with mock.patch.object(script.Move, "start_timer", and_come), mock.patch.object(script, "emit", lambda obj: None):
+                with self.assertRaises(script.Stop) as ctx:
+                    script.Move().end_freeze()
+        self.assertEqual((ctx.exception.code, self.frozen()), ("freeze_stays", True))
+        self.assertTrue(ctx.exception.detail.startswith("store_in_use: "), ctx.exception.detail)
+
     def test_a_timer_that_does_not_start_is_told_and_keeps_nobody_from_writing(self):
         self.cut("before", "remove", "freeze.json", "install")
         self.flag("timer-broken")
@@ -893,6 +944,109 @@ class Lift(Bed):
             fcntl.flock(fh, fcntl.LOCK_EX)
             code, last, steps = self.move("lift")
         self.assertEqual((code, last["error"]["code"], last["frozen"], steps), (1, "already_running", True, {}))
+
+
+class Asked(Bed):
+    """No way takes the freeze away without asking who still has the store that is left and would go on writing there."""
+
+    def home_again(self):
+        self.moved()
+        self.act("on-postgresql")
+        self.cut("after", "remove", "backend.json", "back")
+
+    def test_one_place_takes_the_freeze_away_and_it_asks_first(self):
+        script = (ROOT / "scripts" / "ap-academy-move").read_text()
+        self.assertEqual(script.count("remove(self.path(FROZEN))"), 1)
+        self.assertIn("self.nobody_elsewhere()\n        remove(self.path(FROZEN))", script)
+
+    def test_back_again_after_its_marker_is_gone_asks_who_is_still_connected(self):
+        self.home_again()
+        self.flag("connected", "1\n")
+        for _ in range(2):
+            steps = self.stays_frozen(["back"], "database_in_use")
+            self.assertEqual((steps["lift"]["ok"], steps["return"]["ok"]), (False, False))
+        (self.bed / "connected").unlink()
+        self.assertEqual(self.move("back")[:2], (0, {"ok": True, "verb": "back", "store": "sqlite", "frozen": False}))
+        self.assertEqual(self.held(), ["before", "on-postgresql"])
+
+    def test_back_again_ends_with_the_database_down_unless_an_engine_may_have_found_it(self):
+        self.home_again()
+        self.flag("server-down")
+        with self.engine():
+            self.stays_frozen(["back"], "database_in_use")
+        with open(self.live, "rb"):
+            self.assertEqual(self.move("back")[:2], (0, {"ok": True, "verb": "back", "store": "sqlite", "frozen": False}))
+
+    def test_back_again_ends_with_the_database_dropped(self):
+        self.home_again()
+        (self.bed / "database-made").unlink()
+        (self.bed / "database.sqlite").unlink()
+        code, last, steps = self.move("back", "--everything")
+        self.assertEqual((code, last["store"], last["frozen"], steps["drop"]["database"]), (0, "sqlite", False, False), steps)
+        self.assertEqual(self.held(), ["before", "on-postgresql"])
+
+    def test_a_stop_of_install_with_somebody_connected_stays_frozen_and_so_does_the_next_install(self):
+        self.flag("connected", "1\n")
+        self.flag("read-differs", "1")
+        self.stays_frozen(["install"], "database_in_use", first="read_differs")
+        steps = self.stays_frozen(["install"], "database_in_use")
+        self.assertNotIn("rehearsal", steps, "it asks before it begins anew")
+        self.assertEqual(self.move("lift", AP_MOVE_WAIT="1")[1]["error"]["code"], "freeze_stays")
+        (self.bed / "connected").unlink()
+        self.assertEqual(self.move("lift")[0], 0)
+        self.moved()
+        self.assertEqual(self.held(), ["before"])
+
+    def test_install_cut_on_its_way_back_asks_when_it_is_run_again(self):
+        self.flag("read-differs", "1")
+        self.cut("after", "remove", "backend.json", "install")
+        self.flag("connected", "1\n")
+        self.stays_frozen(["install"], "database_in_use")
+        (self.bed / "connected").unlink()
+        self.moved()
+
+    def test_a_stop_of_back_with_the_sqlite_store_open_stays_frozen_on_postgresql(self):
+        self.moved()
+        self.act("on-postgresql")
+        with open(self.live, "rb"):
+            self.stays_frozen(["back"], "store_in_use", store="postgresql")
+        self.assertEqual(self.move("lift")[1]["frozen"], False)
+        # Somebody who came in while `back` waited for the last session of the database.
+        self.flag("connected", "1\n")
+        self.flag("opened-home", "1")
+        self.stays_frozen(["back"], "store_in_use", first="database_in_use", store="postgresql")
+        self.late_one()
+        (self.bed / "connected").unlink()
+        self.assertEqual(self.move("lift")[1]["store"], "postgresql")
+        self.assertEqual(self.move("back")[0], 0)
+        self.assertEqual(self.held(), ["before", "on-postgresql"])
+
+    def test_an_engine_that_has_long_been_on_postgresql_does_not_keep_a_stopped_back_frozen(self):
+        self.moved()
+        time.sleep(1.1)  # the second in which the marker was set counts as before it
+        self.flag("export-differs", "1")
+        with self.engine():
+            self.stopped(["back"], "export_failed", store="postgresql", AP_MOVE_WAIT="1")
+
+
+class Copies(Bed):
+    """A scratch database with the Academy's rows does not outlive what made it."""
+
+    def test_everything_drops_the_copies_that_killed_runs_left_and_no_other(self):
+        self.moved()
+        self.flag("copies", "rehearse_drill_academy_20261201t000000z\nrehearse_first_4711\n"
+                            "rehearse_drill_20261201t000000z\nrehearse_other\n")
+        code, _, steps = self.move("back", "--everything")
+        self.assertEqual((code, steps["drop"]["copies"]), (0, 2), steps)
+        dropped = [l.split()[-1] for l in self.log() if l.startswith("ap-pg scratch-drop")]
+        self.assertEqual(dropped[-2:], ["rehearse_drill_academy_20261201t000000z", "rehearse_first_4711"])
+        self.assertFalse({"rehearse_drill_20261201t000000z", "rehearse_other"} & set(dropped))
+
+    def test_the_proof_of_the_first_dump_drops_what_a_killed_one_left(self):
+        self.moved()
+        proof = [l for l in self.log() if "rehearse_first_" in l]
+        self.assertEqual([l.split()[1] for l in proof], ["scratch-drop", "restore", "scratch-drop"])
+        self.assertEqual(len({l.split()[-1] for l in proof}), 1, "one name for every run, so the next one finds it")
 
 
 class Answers(Bed):

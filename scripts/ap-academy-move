@@ -20,20 +20,23 @@ included: what is done is read from the host, never from a note of an earlier ru
             compare    the live file equals that backup, row by row, and no process holds the live file
             copy       ont-pg-corpus sync-and-bench of that backup into the database
             cache      academy_read, which holds no row, gets a directory without a marker
-            marker     backend.json; a read through it answers as the backup does, and nobody has kept the SQLite file
-            lift       freeze.json goes: from here on the store writes to PostgreSQL
+            marker     backend.json; a read through it answers as the backup does
+            lift       nobody has kept the SQLite file; freeze.json goes: from here on the store writes to PostgreSQL
             indexes    ont pg reconcile-indexes
             dump       a backup run of the new kind, proven the same way, restored into a scratch database and dropped
             timer      the backup timer runs again
-            A stop between freeze and lift puts the store back on SQLite and lifts the freeze, for nothing was
-            written meanwhile. A stop after lift leaves the store on PostgreSQL; the next install does what is left.
+            A stop between freeze and lift puts the store back on SQLite, for nothing was written meanwhile, and lifts
+            the freeze. A stop after lift leaves the store on PostgreSQL; the next install does what is left.
   back      quiet, freeze, then with the marker set: export (every action since the move, one snapshot, verified),
-            swap (the export becomes the SQLite store; the older file is kept), marker (removed, and no session is left
-            in the database), lift, backup, timer.
-            A stop before the marker is gone leaves the store on PostgreSQL, with every action.
+            swap (the export becomes the SQLite store; the older file is kept), marker (removed), lift (no session is
+            left in the database, or the database is down or gone), backup, timer.
+            A stop before the lift leaves the store on PostgreSQL, with every action; run again after a kill that came
+            when the marker was gone, it ends on SQLite.
             --everything: then drop the database and its role, and put the kept backup script back. A revert of this
             change needs it first: the older ap-pg would write the database's rows into the dumps of the work.
-  lift      ends a freeze that a cut `install` or `back` left, and moves nothing: for the time until somebody runs the cut
+            No verb takes the freeze away while somebody has the store that is left, and would go on writing there. A stop
+            of install or back then leaves the store frozen (freeze_stays, who it is in its detail): `lift` ends it.
+  lift      ends a freeze that a cut or stopped verb left, and moves nothing: for the time until somebody runs that
             verb again, which then goes on as after any other stop. A timer may call it every few minutes.
             whole      the store that the marker names (SQLite without one) answers with its schema version and its
                        roster; no transaction from before is open; nobody is left who would write into the other store
@@ -181,6 +184,15 @@ def started(pid):
         return int(fh.read().rpartition(b")")[2].split()[19]) / os.sysconf("SC_CLK_TCK")
 
 
+def open_files(pid):
+    """What a process holds open, in bytes. A file that is closed meanwhile hides none of the others."""
+    out = []
+    for n in os.listdir(f"/proc/{pid}/fd"):
+        with contextlib.suppress(FileNotFoundError):
+            out.append(os.readlink(os.fsencode(f"/proc/{pid}/fd/{n}")))
+    return out
+
+
 def contents(connection):
     """{table: [rows, SHA-256 of the sorted digests of its rows]}: equal for equal rows in whatever order they lie."""
     connection.text_factory = bytes
@@ -211,6 +223,7 @@ class Move:
         except ValueError:
             raise Stop("settings_invalid", "AP_MOVE_WAIT is not a number") from None
         self.limit = SHORT  # seconds for one read of a store
+        self.marked = None  # when this run set the marker, in seconds since boot
         settings = read_json(self.config)
         if not isinstance(settings, dict) or not all(isinstance(settings.get(k), str) and settings[k].startswith("/")
                                                      for k in ("store", "state")):
@@ -430,8 +443,35 @@ class Move:
 
     def lift(self):
         with self.step("lift"):
-            remove(self.path(FROZEN))
+            self.unfreeze()
             return time.time()
+
+    def unfreeze(self):
+        """The one place that takes the freeze away, so no way there leaves the question out."""
+        self.nobody_elsewhere()
+        remove(self.path(FROZEN))
+
+    def nobody_elsewhere(self):
+        """Nobody has the store that the marker does not name: a process keeps the backend it found when it opened the
+        store and looks only at the freeze again, so without one it would go on writing there."""
+        if self.on_postgresql():
+            marked = self.marked
+            if marked is None:
+                # Renamed into its place at its ctime. A second more: a clock may tick between two readings.
+                age = time.time() - os.stat(self.path(MARKER)).st_ctime
+                marked = time.clock_gettime(time.CLOCK_BOOTTIME) - age + 1
+            self.until("store_in_use", lambda: self.holders(marked))
+        else:
+            self.until("database_in_use", self.left_in_the_database)
+
+    def left_in_the_database(self):
+        """A database that is down or dropped does not keep SQLite frozen. But an engine that found it connects again once
+        it is back, so while it is down, an engine counts unless it has the SQLite file open: that one found SQLite."""
+        try:
+            return self.sessions()
+        except self.pg.Fail as e:
+            held = self.holders(on_sqlite=False)
+            return held and f"{self.pg.PRIVATE_DB} does not answer ({e.code}), and {held}"
 
     def transactions(self):
         """Who is inside a transaction of the database: one that began before the freeze may still commit."""
@@ -445,20 +485,22 @@ class Move:
                         f" AND datname = '{self.pg.PRIVATE_DB}' AND pid <> pg_backend_pid();\n").strip()
         return None if n == "0" else f"{n} sessions in {self.pg.PRIVATE_DB}"
 
-    def holders(self, marked=None):
+    def holders(self, marked=None, on_sqlite=True):
         """Who would go on with the store as it was: a process with a file of it open, or an engine that was started on
         it and keeps the backend it found. Named by pid and program only. `marked` is the moment since boot at which the
-        marker stood: an engine started later has found PostgreSQL, so only an open file counts against it."""
-        found, inside, name = [], os.fsencode(self.store + "/"), os.fsencode(self.store)
+        marker stood: an engine started later has found PostgreSQL, so only an open file counts against it. Without
+        `on_sqlite`, only an engine that may have found PostgreSQL: one that does not have the SQLite file open."""
+        found, inside, name, live = [], os.fsencode(self.store + "/"), os.fsencode(self.store), os.fsencode(self.live)
         for pid in filter(str.isdigit, os.listdir("/proc")):
             if int(pid) == os.getpid():
                 continue
             try:
                 with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as fh:
                     comm = fh.read().strip()
-                held = any(os.readlink(entry).startswith(inside)
-                           for entry in map(os.fsencode, (f"/proc/{pid}/fd/{n}" for n in os.listdir(f"/proc/{pid}/fd")))
-                           if os.path.islink(entry))
+                files = open_files(pid)
+                if not on_sqlite and any(f.startswith(live) for f in files):
+                    continue
+                held = on_sqlite and any(f.startswith(inside) for f in files)
                 if not held and comm in ENGINES and (marked is None or started(pid) <= marked):
                     for source in ("cmdline", "environ"):
                         with open(f"/proc/{pid}/{source}", "rb") as fh:
@@ -573,17 +615,19 @@ class Move:
             if code != 0:
                 raise Stop("read_failed", f"{CACHE} in {apart}: {value.get('code') if isinstance(value, dict) else error}")
 
+    def mark(self):
+        """The marker, unless it stands: a second one would be younger than engines that have rightly found PostgreSQL."""
+        if not self.on_postgresql():
+            put(self.path(MARKER), json.dumps(self.marker).encode() + b"\n", 0o600)
+            self.marked = time.clock_gettime(time.CLOCK_BOOTTIME)
+
     def set_marker(self, copy):
         with self.step("marker") as facts:
-            put(self.path(MARKER), json.dumps(self.marker).encode() + b"\n", 0o600)
-            marked = time.clock_gettime(time.CLOCK_BOOTTIME)
+            self.mark()
             answer = self.roster(self.store)
             facts["read"] = len(answer)
             if copy is not None and answer != self.roster(copy):
                 raise Stop("read_differs", f"{READ} answers otherwise than the backup")
-            # Who opened the store between the last look and the marker has the old backend and would write there after
-            # the lift. Here, so that no way to the lift can leave it out, the one after a kill included.
-            self.until("store_in_use", lambda: self.holders(marked))
 
     def finish(self, lifted):
         with self.step("indexes"):
@@ -592,10 +636,12 @@ class Move:
                 raise Stop("indexes_failed", value.get("code") if isinstance(value, dict) else error)
         with self.step("dump") as facts:
             record = self.proven_backup(lifted)
-            db, scratch = self.pg.PRIVATE_DB, f"rehearse_first_{os.getpid()}"
+            # One name for every run, of which there is one at a time: what a killed one left is dropped by the next.
+            db, scratch = self.pg.PRIVATE_DB, "rehearse_first_dump"
             if (os.path.dirname(record["backup"]) != os.path.realpath(self.pg.private_dumps_dir())
                     or not self.pg.PRIVATE_DUMP_NAME.fullmatch(os.path.basename(record["backup"]))):
                 raise Stop("backup_failed", f"last.json names {record['backup']}, not a dump of {db}")
+            self.ap_pg("scratch-drop", scratch)
             try:
                 back = self.ap_pg("restore", "--file", record["backup"], "--database", db, "--into", scratch)
             finally:
@@ -627,9 +673,14 @@ class Move:
                 self.start_timer()
             return
         if frozen:
-            # A killed run: SQLite is the store and nothing else was written, so it begins anew, unfrozen.
-            self.lift()
-            self.start_timer()
+            # A cut run: SQLite is the store and nothing else was written, so it begins anew, unfrozen.
+            try:
+                self.lift()
+            except BaseException:
+                self.return_to(postgresql=False)
+                raise
+            finally:
+                self.start_timer()
         self.install_script()
         self.database()
         self.rehearse()
@@ -658,19 +709,29 @@ class Move:
 
     def return_to(self, postgresql):
         """The store as it was before this run froze it, for nobody could write meanwhile: first where it lives, then the
-        freeze. No signal cuts this. Once the freeze is gone somebody may have written where the marker points, so a
-        failure from then on (the line of `lift` that cannot be printed, a signal) changes nothing here."""
+        freeze. Whoever opened the store before that has the one that is left now, so it is asked here too, for a moment
+        only; when somebody is there, the freeze stays, and the answer names who, and the verb that ends it. No signal
+        cuts this. Once the freeze is gone somebody may have written where the marker points, so a failure from then on
+        (the line of `lift` that cannot be printed, a signal) changes nothing here."""
         for s in SIGNALS:
             signal.signal(s, signal.SIG_IGN)
         if not os.path.lexists(self.path(FROZEN)):
             return
-        with self.step("return") as facts:
-            facts["store"] = "postgresql" if postgresql else "sqlite"
-            if postgresql:
-                put(self.path(MARKER), json.dumps(self.marker).encode() + b"\n", 0o600)
-            else:
-                remove(self.path(MARKER))
-            remove(self.path(FROZEN))
+        self.wait, self.limit = min(self.wait, LIFT_WAIT), LIFT_CALL
+        try:
+            with self.step("return") as facts:
+                facts["store"] = "postgresql" if postgresql else "sqlite"
+                if postgresql:
+                    self.mark()
+                else:
+                    remove(self.path(MARKER))
+                self.unfreeze()
+            return
+        except Stop as e:
+            if not os.path.lexists(self.path(FROZEN)):
+                raise
+            why = f"{e.code}: {e.detail}; when that is over, `ap-academy-move lift` ends the freeze"
+        raise Stop("freeze_stays", why)  # out here its context is the failure that led to the return
 
     # ---- back ----------------------------------------------------------------------------------------------------
 
@@ -717,8 +778,6 @@ class Move:
                     with self.step("marker") as facts:
                         remove(self.path(MARKER))
                         facts["read"] = len(self.roster(self.store))
-                        # Who found the marker a moment ago is connected, and would write there after the lift.
-                        self.until("database_in_use", self.sessions)
                 lifted = self.lift()
             except BaseException:
                 self.return_to(postgresql=moved)
@@ -745,6 +804,12 @@ class Move:
                 self.database_is_behind(backup)
                 self.pg_sql(f"DROP DATABASE {db};\n", timeout=300)
             self.pg_sql(f"DROP ROLE IF EXISTS {role};\n")
+            # Copies of its rows, left by a drill or a step `dump` that was killed.
+            asked = self.pg_sql("SELECT datname FROM pg_database WHERE datname LIKE 'rehearse%';\n").split()
+            copies = [n for n in asked if re.fullmatch(rf"rehearse_drill_{db}_\d{{8}}t\d{{6}}z|rehearse_first_\w+", n)]
+            for name in copies:
+                self.ap_pg("scratch-drop", name)
+            facts["copies"] = len(copies)
             facts["database"] = exists
             facts["script"] = os.path.exists(self.kept_script)
             if facts["script"]:
@@ -756,24 +821,30 @@ class Move:
     def end_freeze(self):
         """The verb `lift`. It may run with nobody there, so all it ever changes is the freeze and the timer."""
         self.wait, self.limit = min(self.wait, LIFT_WAIT), LIFT_CALL
-        try:
-            with self.step("whole") as facts:
-                self.as_root()
-                facts["frozen_for"] = self.frozen_for()
-                if facts["frozen_for"] is None:
-                    return
-                facts["schema_version"] = self.schema_version()
-                facts["read"] = len(self.roster(self.store))
-                self.nobody_from_before()
-        except Stop as e:
-            if e.code in ("not_root", "freeze_foreign", "signal"):
-                raise
-            raise Stop("freeze_stays", f"{e.code}: {e.detail}") from e
+        with self.or_it_stays(), self.step("whole") as facts:
+            self.as_root()
+            facts["frozen_for"] = self.frozen_for()
+            if facts["frozen_for"] is None:
+                return
+            facts["schema_version"] = self.schema_version()
+            facts["read"] = len(self.roster(self.store))
+            self.nothing_from_before()
+            self.nobody_elsewhere()  # `lift` asks again, but then the timer runs already
         try:
             self.start_timer()
         finally:
             # A timer that does not start is told, but keeps nobody from writing.
-            self.lift()
+            with self.or_it_stays():
+                self.lift()
+
+    @contextlib.contextmanager
+    def or_it_stays(self):
+        try:
+            yield
+        except Stop as e:
+            if e.code in ("not_root", "freeze_foreign", "signal") or not os.path.lexists(self.path(FROZEN)):
+                raise
+            raise Stop("freeze_stays", f"{e.code}: {e.detail}") from e
 
     def schema_version(self):
         """Of the store as the engine opens it, so the marker decides; one that is not this script's stops it."""
@@ -788,28 +859,13 @@ class Move:
             raise Stop("read_failed", f"describe in {self.store} names no schema version of {DOMAIN}")
         return version
 
-    def nobody_from_before(self):
-        """What the cut verb had not looked at yet, or looked at before it was cut: a transaction that began before the
-        freeze, and whoever found the other backend and would go on writing there once the freeze is gone."""
+    def nothing_from_before(self):
+        """A transaction that began before the freeze has ended: the cut verb may not have looked yet."""
         if self.on_postgresql():
             self.until("transaction_open", self.transactions)
-            # The marker was renamed into its place at its ctime. A second more: a clock may tick between two readings.
-            age = time.time() - os.stat(self.path(MARKER)).st_ctime
-            marked = time.clock_gettime(time.CLOCK_BOOTTIME) - age + 1
-            self.until("store_in_use", lambda: self.holders(marked))
         else:
             with self.write_lock():
                 pass
-            self.until("database_in_use", self.left_in_the_database)
-
-    def left_in_the_database(self):
-        """Where SQLite is the store, a database that does not answer must not keep it frozen: then it is enough that
-        nobody at all has the store in use, for whoever is connected to the database was started on the store."""
-        try:
-            return self.sessions()
-        except self.pg.Fail as e:
-            held = self.holders()
-            return held and f"{self.pg.PRIVATE_DB} does not answer ({e.code}), and {held}"
 
     # ---- the verbs -----------------------------------------------------------------------------------------------
 

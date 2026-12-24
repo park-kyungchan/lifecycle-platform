@@ -222,13 +222,23 @@ for stale_dir in "$shm_base"/ap-restore-drill.*; do
 done
 
 # Sweep the stale scratch databases that a prior SIGKILL, OOM, or timeout of this very drill left on PostgreSQL. The name
-# tells whose they are: the other drill may be running on the same server.
+# tells whose they are: the other drill may be running on the same server. A private store that went back to SQLite may
+# have left one too, a full copy of its data, and no marker names its database any more: the file of ap-pg does.
+sweep=""
 if [ "$store_backend" = postgresql ]; then
+  sweep=$drill_db
+elif [ "${#ap_pg_cmd[@]}" -gt 0 ]; then
+  sweep=$(python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+if sys.argv[2].startswith(d["domain_prefix"]): print("rehearse_drill_" + d["database"] + "_")' \
+    "$(dirname -- "${BASH_SOURCE[0]}")/../engine/crates/ont-pg/private-database.json" "$domain" 2> /dev/null) || sweep=""
+fi
+if [ -n "$sweep" ]; then
   if stale_dbs=$(docker exec --user postgres -i "$pg_container" \
     psql -X -q -v ON_ERROR_STOP=1 -A -t -U postgres -d postgres \
     <<< "SELECT datname FROM pg_database WHERE datname LIKE 'rehearse_drill_%' ORDER BY datname;" 2> /dev/null); then
     while IFS= read -r stale_db; do
-      [[ "$stale_db" =~ ^${drill_db}[0-9]{8}t[0-9]{6}z$ ]] || continue
+      [[ "$stale_db" =~ ^${sweep}[0-9]{8}t[0-9]{6}z$ ]] || continue
       "${ap_pg_cmd[@]}" scratch-drop "$stale_db" > /dev/null 2>&1 || true
     done <<< "$stale_dbs"
   fi
