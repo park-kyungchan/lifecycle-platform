@@ -2696,14 +2696,14 @@ fn r33_a_line_not_marked_as_a_command_keeps_its_first_word() {
             hook(&mut f, None, &submitted(said)),
             Some(recorded("rq3", AT))
         );
-        assert_eq!(stored(&f.request("rq3")), whole(said, true));
+        assert_eq!(stored(f.request("rq3")), whole(said, true));
         // Before the record holds it: whole and unverified, then the same words verified at `Stop`.
         let mut f = F::new();
         assert_eq!(
             hook(&mut f, None, &submitted(said)),
             Some(unverified("rq3"))
         );
-        assert_eq!(stored(&f.request("rq3")), whole(said, false));
+        assert_eq!(stored(f.request("rq3")), whole(said, false));
         let new = at_stop(&mut f, &[typed(T, said), answer(T)]);
         assert_eq!(stored(&new), whole(said, true));
         assert_eq!(from_record_words(&lines(&[typed(T, said)]), AT), said);
@@ -2792,7 +2792,7 @@ fn r33_antigravity_records_the_whole_line() {
             f.files.insert(agy_record(), held.clone());
             let message = injected(&mut f, &agy_record(), said);
             assert!(message.contains("(verified, unrouted)"), "{message}");
-            assert_eq!(stored(&f.request("rq3")), whole(said, true));
+            assert_eq!(stored(f.request("rq3")), whole(said, true));
             assert_eq!(from_record_words(&held, AT), said);
             // Unverified first; a line of the remainder verifies nothing, the line itself does.
             let mut f = F::new();
@@ -2853,7 +2853,7 @@ fn r34_a_command_with_a_quoted_envelope_is_the_users() {
         hook(&mut f, None, &submitted(&prompt)),
         Some(recorded("rq3", AT))
     );
-    assert_eq!(stored(&f.request("rq3")), settled);
+    assert_eq!(stored(f.request("rq3")), settled);
     let mut f = F::new();
     hook(&mut f, None, &submitted(&prompt)).unwrap();
     assert_eq!(
