@@ -373,9 +373,11 @@ class Install(Bed):
         self.assertIn(f"({os.getpid()})", last["error"]["detail"])
         engine = self.bed / "engine" / "ont"
         engine.parent.mkdir()
-        shutil.copy(shutil.which("sleep"), engine)
+        # A shell that waits in a builtin: `sleep` may be one program of many, which runs under its own name only.
+        shutil.copy(shutil.which("bash"), engine)
         for env, stops in (({"INVENTED_STORE": str(self.store)}, True), ({"INVENTED_STORE": f"{self.store}-read"}, False)):
-            old = subprocess.Popen([str(engine), "30"], env=env)
+            old = subprocess.Popen([str(engine), "-c", "echo; read _"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            old.stdout.read(1)
             try:
                 if stops:
                     last, _ = self.stopped(["install"], "store_in_use", AP_MOVE_WAIT="1")
@@ -383,8 +385,7 @@ class Install(Bed):
                 else:
                     self.moved()
             finally:
-                old.kill()
-                old.wait()
+                old.communicate(b"\n")
 
     def test_a_copy_a_read_or_a_door_that_is_wrong_leaves_the_store_on_sqlite(self):
         for flag, error in (("copy-differs", "sync_failed"), ("read-fails", "read_failed"), ("read-differs", "read_differs")):
