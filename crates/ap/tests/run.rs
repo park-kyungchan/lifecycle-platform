@@ -11822,10 +11822,7 @@ fn pc_r58_each_reason_runs_the_look_here_within_the_call() {
             "pc_signed_out",
             Box::new(|f| f.credentials(200_000, 90_000_000)),
         ),
-        (
-            "pc_busy",
-            Box::new(|f| std::fs::write(f.t.join("ts/load"), "9.50\n").unwrap()),
-        ),
+        ("pc_busy", Box::new(Fake::pc_busy)),
         (
             "pc_memory_low",
             Box::new(|f| std::fs::write(f.t.join("ts/mem"), "1024\n").unwrap()),
@@ -13278,7 +13275,7 @@ fn pc_r58_a_hold_of_another_subject_or_a_lifted_one_changes_no_placement() {
     f.mode("a1", "answer");
     std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
     f.hold_on("h-local", "active", object_id("host", "local"));
-    std::fs::write(f.t.join("ts/load"), "9.50\n").unwrap();
+    f.pc_busy();
     let (v, _) = f.run(&f.look("y.md")).unwrap();
     assert_eq!(
         (&v["host"], &v["host_reason"]),
@@ -13403,7 +13400,7 @@ fn pc_r76_a_refused_or_lost_write_is_said_and_changes_no_placement() {
             f.mode("a1", "answer");
             std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
             if busy {
-                std::fs::write(f.t.join("ts/load"), "9.50\n").unwrap();
+                f.pc_busy();
             }
         };
         // The same call without a store: the host and its reason the write may not change.
@@ -16314,6 +16311,12 @@ impl Drop for Held {
     }
 }
 impl Fake {
+    /// A PC that takes no stage more: a load over all of its 4 processors, which leaves places for half
+    /// of them (R90), and as many stages in flight.
+    fn pc_busy(&self) {
+        std::fs::write(self.t.join("ts/load"), "9.50\n").unwrap();
+        std::fs::write(self.t.join("ts/stages-line"), "stages 2\n").unwrap();
+    }
     /// The PC's `locks` directory, made.
     fn pc_locks(&self) -> PathBuf {
         let dir = self.t.join("pcwork/locks");
