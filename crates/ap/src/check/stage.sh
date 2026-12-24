@@ -106,6 +106,8 @@ section() {
 section tar && head -c "$len" | tar -x -C "$in" -f - || bad "payload"
 section extra && head -c "$len" | tar -x -C "$in/extra" -f - || bad "payload"
 cat > "$in/stdin" || bad "payload"
+# `make_patch` (specs/ap/run.md R84, R88), read whole before the CLI.
+. "$in/extra/patch.sh" || bad "payload"
 
 # One look per worktree at a time: the lock of the key, held to the end. The wait counts against the
 # time limit.
@@ -126,7 +128,7 @@ for d in "$work"/trees/* "$work"/repos/*; do
   k=${d##*/}
   case $k in "$key" | *[!0-9a-f]*) continue ;; ????????????????) ;; *) continue ;; esac
   [ -e "$d" ] || continue
-  ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/used/$k" "$work/locks/$k.role" ) 8>"$work/locks/$k"
+  ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/used/$k" "$work/locks/$k.role" "$work/locks/$k.tree" ) 8>"$work/locks/$k"
 done
 # What a call left without its cleanup, a day later: a temporary directory, a home, a lines file no
 # fetch removed.
@@ -137,7 +139,10 @@ for d in tmp homes egress; do
   done
 done
 
-# The repository and the tree as `ap check` keeps them (check.md R6), and the ref origin/main.
+# The repository and the tree as `ap check` keeps them (check.md R6), and the ref origin/main. The file
+# <key>.tree names the launch whose tree stands, for the fetch of its patch (run.md R88): the earlier one's
+# goes before its tree does, an author's own is written once its tree is placed.
+rm -f -- "$work/locks/$key.tree" || bad "lock"
 g() { git --git-dir="$repo" --work-tree="$tree" -c core.hooksPath=/dev/null -c gc.auto=0 -c maintenance.auto=false "$@"; }
 if [ -L "$repo" ] || [ ! -d "$repo" ] || [ ! -f "$repo/HEAD" ] || [ -L "$repo/HEAD" ]; then
   clean "$repo"
@@ -167,6 +172,9 @@ tar -x -p -C "$tree" -f "$in/tree.tar" || bad "files"
 [ ! -e "$tree/.git" ] && [ ! -L "$tree/.git" ] && mkdir -- "$tree/.git" || bad "files"
 g update-index -z --index-info < "$in/index-info" || bad "index"
 g update-index -q --refresh >/dev/null 2>&1
+if [ "$role" = implementer ] || [ "$role" = fixer ]; then
+  printf '%s %s\n' "$nonce" "$head" > "$work/locks/$key.tree" || bad "lock"
+fi
 
 # The look's home, where the CLI keeps its session (so an ask resumes in it), and what it may read of
 # the account's Claude configuration directory: its CLAUDE.md, and a sign-in derived from the account's
@@ -1185,42 +1193,23 @@ if [ "$kind" = agy ]; then
   cli[agy_at]=${cli[agy_at]%x}
   stdin=/dev/null
 fi
-cat -- "$stdin" | timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
+# A link that ends sends no signal here: the fetch of the patch ends the CLI by `timeout`'s number and start
+# time (the 22nd field of its `stat`), which the exec keeps (run.md R88).
+cat -- "$stdin" | { read -r -a st < "/proc/$BASHPID/stat" && printf '%s %s\n' "$BASHPID" "${st[21]}" > "$tmp/cli"
+exec timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
   "$treebind" "$tree" "$cwd" --ro-bind "$repo" "$cwd/.git" \
   ${readonly_binds[@]+"${readonly_binds[@]}"} \
   --bind "$run/scratch" "$scratch" ${cargo_binds[@]+"${cargo_binds[@]}"} \
   --bind "$home" "$home" ${credentials[@]+"${credentials[@]}"} \
   --ro-bind "$run/sock" /ap-egress --ro-bind "$run/bin" /ap-bin \
   --remount-ro / "${setenv[@]}" --chdir "$cwd" -- \
-  bash -c "$inner" ap-inner "$prog" /ap-egress/ap-egress.sock "$port" "${cli[@]}" 9>&-
+  bash -c "$inner" ap-inner "$prog" /ap-egress/ap-egress.sock "$port" "${cli[@]}" 9>&-; }
 rc=${PIPESTATUS[1]}
 touch -- "$work/used/$key"
 
-# An author's work comes back as one patch (specs/ap/run.md R84): when the CLI ended 0, the binary diff of
-# the tree against the commit it was sent, new and deleted files included, made with an index and an
-# object directory of its own under tmp/<nonce> (the repository's objects only read as an alternate), so
-# that nothing of it writes a ref, a pack, an object, an index or a lock of the key's repository. At
-# most 8 MiB and one byte of it are kept, as <work>/egress/<nonce>.patch (mode 0600), which the caller's
-# fetch reads and removes under the key's lock; one byte more says it is over the bound.
-if [ "$rc" -eq 0 ] && { [ "$role" = implementer ] || [ "$role" = fixer ]; }; then
-  made=$tmp/patch patch=$work/egress/$nonce.patch
-  (
-    export GIT_INDEX_FILE=$made/index GIT_OBJECT_DIRECTORY=$made/objects GIT_ALTERNATE_OBJECT_DIRECTORIES=$repo/objects
-    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-    umask 077
-    mkdir -- "$made" "$made/objects" || exit 1
-    if [ -f "$repo/index" ] && [ ! -L "$repo/index" ]; then
-      cp -- "$repo/index" "$made/index" && g read-tree -m "$head" || exit 1
-    else
-      g read-tree "$head" || exit 1
-    fi
-    cd -- "$tree" && g add -A || exit 1
-    g diff --cached --binary --full-index --no-renames --no-ext-diff --no-textconv --no-color \
-      --src-prefix=a/ --dst-prefix=b/ "$head" -- | head -c 8388609 > "$made/out"
-    made_rc=${PIPESTATUS[0]}
-    size=$(wc -c < "$made/out") || exit 1
-    [ "$made_rc" -eq 0 ] || [ "$size" -gt 8388608 ] || exit 1
-    mv -- "$made/out" "$patch"
-  ) </dev/null >/dev/null 2>&1 || say "patch"
+# An author's work comes back as one patch (specs/ap/run.md R84), whatever ended the CLI (R88), as
+# <work>/egress/<nonce>.patch (mode 0600), which the caller's fetch reads and removes under the key's lock.
+if [ "$role" = implementer ] || [ "$role" = fixer ]; then
+  make_patch "$repo" "$tree" "$head" "$tmp/patch" "$work/egress/$nonce.patch" || say "patch"
 fi
 exit "$rc"

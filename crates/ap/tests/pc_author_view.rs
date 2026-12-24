@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const STAGE: &str = include_str!("../src/check/stage.sh");
+const PATCH: &str = include_str!("../src/check/patch.sh");
 const KEY: &str = "0123456789abcdef";
 const NONCE: &str = "abc-1";
 const SESSION: &str = "01234567-89ab-cdef-0123-456789abcdef";
@@ -149,7 +150,12 @@ fn stage(t: &T, role: &str, cargo_home: Option<&str>) -> (i32, String, Vec<Strin
     );
     let extra = t.p("payload/extra");
     std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
-    let second = tar_of(&extra, &["egress.py"], &t.p("payload/second.tar"));
+    std::fs::write(format!("{extra}/patch.sh"), PATCH).unwrap();
+    let second = tar_of(
+        &extra,
+        &["egress.py", "patch.sh"],
+        &t.p("payload/second.tar"),
+    );
     let mut payload = format!("tar {}\n", first.len()).into_bytes();
     payload.extend(&first);
     payload.extend(format!("extra {}\n", second.len()).bytes());
@@ -532,7 +538,12 @@ exit 0
     );
     let extra = t.p("payload/extra");
     std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
-    let second = tar_of(&extra, &["egress.py"], &t.p("payload/second.tar"));
+    std::fs::write(format!("{extra}/patch.sh"), PATCH).unwrap();
+    let second = tar_of(
+        &extra,
+        &["egress.py", "patch.sh"],
+        &t.p("payload/second.tar"),
+    );
     let mut payload = format!("tar {}\n", first.len()).into_bytes();
     payload.extend(&first);
     payload.extend(format!("extra {}\n", second.len()).bytes());
@@ -761,10 +772,11 @@ esac
     let make_payload = |extra_limits: &str| -> Vec<u8> {
         let extra = t.p("payload/extra");
         std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
+        std::fs::write(format!("{extra}/patch.sh"), PATCH).unwrap();
         std::fs::write(format!("{extra}/build-limits"), extra_limits).unwrap();
         let second = tar_of(
             &extra,
-            &["egress.py", "build-limits"],
+            &["egress.py", "patch.sh", "build-limits"],
             &t.p("payload/second.tar"),
         );
         let mut payload = format!("tar {}\n", first.len()).into_bytes();
@@ -1209,7 +1221,12 @@ exit 0
     );
     let extra = t.p("payload/extra");
     std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
-    let second = tar_of(&extra, &["egress.py"], &t.p("payload/second.tar"));
+    std::fs::write(format!("{extra}/patch.sh"), PATCH).unwrap();
+    let second = tar_of(
+        &extra,
+        &["egress.py", "patch.sh"],
+        &t.p("payload/second.tar"),
+    );
     let mut payload = format!("tar {}\n", first.len()).into_bytes();
     payload.extend(&first);
     payload.extend(format!("extra {}\n", second.len()).bytes());
