@@ -561,6 +561,25 @@ pub(crate) fn request(
         ));
     }
 
+    // R25: the accepting review names the work of the head; a request cannot name another.
+    let of_review = review_fields["intent"]["native_key"]
+        .as_str()
+        .filter(|k| !k.is_empty());
+    if let (Some(given), Some(of_review)) = (intent.as_deref(), of_review)
+        && given != of_review
+    {
+        return Err(fail(
+            "review_intent_differs",
+            "intent",
+            json!({
+                "intent": of_review,
+                "review": review_key,
+                "hint": "leave intent out, or have a new review name the intent you mean",
+            }),
+        ));
+    }
+    let intent = intent.or_else(|| of_review.map(str::to_owned));
+
     let (unit, intent) = match unit {
         Some(u) => (Some(u), intent),
         None => match review_fields["unit"]["native_key"]
@@ -570,19 +589,12 @@ pub(crate) fn request(
         {
             Some(uk) => match store::get_of::<objects::Unit>(s, store, &uk)? {
                 Some(u) if u["state"] == "accepted" && u["head"] == head => {
-                    let intent = match intent {
-                        Some(i) => Some(i),
-                        None => review_fields["intent"]["native_key"]
+                    let intent = intent.or_else(|| {
+                        u["intent"]["native_key"]
                             .as_str()
                             .filter(|k| !k.is_empty())
                             .map(str::to_owned)
-                            .or_else(|| {
-                                u["intent"]["native_key"]
-                                    .as_str()
-                                    .filter(|k| !k.is_empty())
-                                    .map(str::to_owned)
-                            }),
-                    };
+                    });
                     (Some(uk), intent)
                 }
                 _ => (None, intent),
@@ -625,6 +637,7 @@ pub(crate) fn request(
             "merge": merge_key,
             "status": "queued",
             "position": position,
+            "intent": intent,
             "worker": worker,
         }),
         0,

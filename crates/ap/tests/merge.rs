@@ -5181,11 +5181,8 @@ fn r2_request_auto_carries_unit_and_intent_from_accepting_review() {
         "draft unit must not be auto-carried: {}",
         bed3.store.merges[&m3]
     );
-    assert!(
-        bed3.store.merges[&m3].get("intent").is_none(),
-        "draft unit intent must not be auto-carried: {}",
-        bed3.store.merges[&m3]
-    );
+    // The review names the intent itself, so the merge takes it (R25).
+    assert_eq!(bed3.store.merges[&m3]["intent"]["native_key"], "int-draft");
 
     // Case 4: accepting review names an accepted unit at a DIFFERENT head -> NOT auto-carried.
     let repo4 = BareRepo::new("r2-autocarry-other-head-skipped");
@@ -5314,16 +5311,18 @@ fn r25_another_intent_than_the_reviews_is_refused() {
         for unit in [Value::Null, json!("u-in")] {
             body["unit"] = unit;
             let err = bed.req(&body).unwrap_err();
-            assert_eq!(err.code, "intent_differs", "{body}");
+            assert_eq!(err.code, "review_intent_differs", "{body}");
             assert_eq!(err.field, "intent");
-            assert_eq!(err.detail, json!({"intent": "int-rv", "review": "rev-46"}));
+            assert_eq!(err.detail["intent"], "int-rv");
+            assert_eq!(err.detail["review"], "rev-46");
+            assert!(err.detail["hint"].as_str().is_some_and(|h| !h.is_empty()));
         }
     }
     assert!(bed.store.merges.is_empty());
     assert!(bed.store.applied_actions.is_empty());
     assert!(bed.systemctl_calls.is_empty());
     let last = ledger_lines(&repo).pop().unwrap();
-    assert_eq!(last["outcome"], "intent_differs");
+    assert_eq!(last["outcome"], "review_intent_differs");
     assert_eq!(last["field"], "intent");
 }
 
