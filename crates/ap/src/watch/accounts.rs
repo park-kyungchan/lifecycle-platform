@@ -2,7 +2,8 @@
 //! expiry from `<dir>/.credentials.json` (the one exception to reading no credential file), recent
 //! `run` usage limits from the store, and the stage sign-ins no run used for 30 days, from the
 //! store's `run` objects and the policy's account directories only (no file of a sign-in is read),
-//! and the weekly windows the quota feed read as low (R40).
+//! the weekly windows the quota feed read as low (R40), and the end of the Claude sign-in of the PC's
+//! stage account, read there as one number (R59).
 use super::{Read, Reading, Severity, Signal, epoch, quota_feed, utc};
 use crate::host::System;
 use crate::store;
@@ -22,6 +23,15 @@ const RUN_WINDOW: u64 = 90 * 86_400;
 const UNUSED_AFTER: u64 = 30 * 86_400;
 /// The runtimes whose policy keys name stage sign-ins (R51): the part of a key before its first `/`.
 const RUNTIMES: [&str; 3] = ["claude", "agy", "codex"];
+
+/// The PC's side of R59, run by `sh` in the stage account: it prints `end <ms>` or `end -` and nothing
+/// else of the sign-in.
+const PC_SIGN_IN: &str = r#"[ -r "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1
+exec timeout 10 python3 -I -c 'import json, sys
+try: v = json.load(open(sys.argv[1]))["claudeAiOauth"]["refreshTokenExpiresAt"]
+except Exception: v = None
+print("end", v if type(v) is int and v >= 0 else "-")' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/.credentials.json" 2>/dev/null"#;
+const PC_SIGN_IN_MS: u64 = 15_000;
 
 enum Expiry {
     NotJson,
@@ -133,6 +143,74 @@ fn collect_sign_in(
         }
     }
     Ok(())
+}
+
+/// `sign-in pc` (R59). False when the PC gave no readable answer or a hold keeps it untouched, which
+/// leaves the family unknown.
+fn collect_pc_sign_in(
+    s: &mut impl System,
+    now: u64,
+    policy: &Value,
+    out: &mut Vec<Signal>,
+) -> bool {
+    let Some(ssh) = policy
+        .pointer("/hosts/pc/stages/ssh")
+        .and_then(Value::as_str)
+        .filter(|ssh| crate::check::ssh_ok(ssh))
+    else {
+        return true;
+    };
+    if store::host_active_holds(s, None, "pc").is_ok_and(|n| n > 0) {
+        return false;
+    }
+    let env = s.environment();
+    let scratch = std::env::temp_dir();
+    let answer = crate::deliver::tailscale_ssh(
+        s,
+        &crate::deliver::SshCall {
+            env: &env,
+            cwd: "/",
+            ssh,
+            cmd: &format!("sh -c {}", crate::check::quote(PC_SIGN_IN)),
+            stdin: None,
+            ms: PC_SIGN_IN_MS,
+            scratch: &scratch,
+        },
+    );
+    let Some((true, text, _)) = answer else {
+        return false;
+    };
+    let Some(end) = text.trim_end().strip_prefix("end ") else {
+        return false;
+    };
+    if end == "-" {
+        out.push(Signal::new(
+            "sign-in pc absent".into(),
+            Severity::Act,
+            "The Claude sign-in of the PC's stage account is absent; the user signs in there (U1)",
+            "credentials_expiry_missing".into(),
+        ));
+        return true;
+    }
+    let Ok(end) = end.parse::<u64>().map(|ms| ms / 1_000) else {
+        return false;
+    };
+    if end <= now.saturating_add(SIGN_IN_WINDOW) {
+        let (severity, what) = if end <= now {
+            (Severity::Urgent, "has expired")
+        } else {
+            (Severity::Act, "expires within 72 hours")
+        };
+        out.push(Signal::new(
+            "sign-in pc".into(),
+            severity,
+            &format!(
+                "The Claude sign-in of the PC's stage account {what}; the user signs in there (U1)"
+            ),
+            format!("expires_at {}", utc(end)),
+        ));
+    }
+    true
 }
 
 fn record_window(
@@ -345,7 +423,7 @@ pub(crate) fn detect(
         Ok(None) => {
             return Ok(Read {
                 signals: vec![],
-                unknown: ["sign-in", "limit", "unused", "quota low"]
+                unknown: ["sign-in", "sign-in pc", "limit", "unused", "quota low"]
                     .map(str::to_owned)
                     .into(),
                 state: None,
@@ -366,6 +444,9 @@ pub(crate) fn detect(
             policy_sign_ins(accounts)
         }
     };
+    if !collect_pc_sign_in(s, now, policy, &mut r.signals) {
+        r.unknown.push("sign-in pc".into());
+    }
     let runs = match runs_cache {
         Some(Ok(r)) => r.clone(),
         Some(Err(e)) => return Err(e.clone()),

@@ -2099,12 +2099,15 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
         err.starts_with("check: on pc (") && err.ends_with("check err\n"),
         "{err}"
     );
-    // The door closed with `here`: the line and the command here, without `AP_DOOR`.
+    // The door closed with `here` because the PC did not take it: the line, and no command (check.md R47).
     fs::write(t.join("pc/down"), "").unwrap();
     let out = check(Some(&door), &["sh", "-c", show]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(text(&out.stderr), "check: on this host (pc_unreachable)\n");
-    assert_eq!(text(&out.stdout), format!("door=unset in {repo}\n"));
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert_eq!(
+        text(&out.stderr),
+        "check: not run (pc_unreachable); push for hosted CI or pass --here\n"
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
     // No door at the path: `no_door`.
     let out = check(Some("/nonexistent/door"), &["sh", "-c", show]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -2259,7 +2262,8 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
         return;
     }
     let f = Fake::new().with_policy();
-    fs::write(f.t.join("pc/down"), "").unwrap();
+    // Without `hosts.pc` a call runs here; one that the PC did not take does not (check.md R47).
+    f.policy_with_pc(false);
     write(&f.t.join("build.lock"), "", 0o644);
     let (door, repo) = (f.door(), f.s("repo"));
     let t = f.t.clone();
@@ -2296,7 +2300,10 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
     let four = check_client(&t, &door, &[&repo, "--", "sh", "-c", "echo out; exit 4"]);
     assert_eq!(four.status.code(), Some(4), "{four:?}");
     assert_eq!(text(&four.stdout), "out\n");
-    assert_eq!(text(&four.stderr), "check: on this host (pc_unreachable)\n");
+    assert_eq!(
+        text(&four.stderr),
+        "check: on this host (no_pc_in_policy)\n"
+    );
     // A command that does not start: 127, and its row's exit is null.
     let none = check_client(&t, &door, &[&repo, "--", "/nonexistent/program"]);
     assert_eq!(none.status.code(), Some(127), "{none:?}");
@@ -2365,7 +2372,7 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
     assert_eq!(
         (&rows[0]["reason"], &rows[0]["exit"], &rows[0]["command"]),
         (
-            &json!("pc_unreachable"),
+            &json!("no_pc_in_policy"),
             &json!(4),
             &json!(["sh", "-c", "echo out; exit 4"])
         )
@@ -2417,7 +2424,7 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
     let (check, checked) = (json!("check"), json!("checked"));
     let (sh, prog, tru) = (json!("sh"), json!("/nonexistent/program"), json!("true"));
     let (null, zero) = (Value::Null, json!(0));
-    let (here, gone) = (json!("pc_unreachable"), json!("not_admitted"));
+    let (here, gone) = (json!("no_pc_in_policy"), json!("not_admitted"));
     assert_eq!(
         seen,
         [
@@ -2460,11 +2467,17 @@ fn fake_readings() -> [Value; 6] {
     ]
 }
 
+/// The line of a call that neither the PC nor this host ran (`specs/ap/check.md` R47).
+fn not_run(reason: &str) -> String {
+    format!("check: not run ({reason}); push for hosted CI or pass --here\n")
+}
+
+// spec: specs/ap/check.md#R47
 // spec: specs/ap/check.md#R15
 // spec: specs/ap/door.md#R3
 // spec: specs/ap/door.md#R4
 #[test]
-fn r15_a_stage_report_of_a_call_placed_here_keeps_the_probe_readings() {
+fn r15_a_stage_report_of_a_call_the_pc_did_not_take_keeps_the_probe_readings() {
     if on_pc() {
         return;
     }
@@ -2492,22 +2505,22 @@ fn r15_a_stage_report_of_a_call_placed_here_keeps_the_probe_readings() {
     )
     .unwrap();
     let low = check_client(&t, &door, &[&repo, "--", "true"]);
-    assert_eq!(low.status.code(), Some(0), "{low:?}");
-    assert_eq!(text(&low.stderr), "check: on this host (pc_memory_low)\n");
+    assert_eq!(low.status.code(), Some(75), "{low:?}");
+    assert_eq!(text(&low.stderr), not_run("pc_memory_low"));
     fs::write(t.join("pc/meminfo"), meminfo).unwrap();
     // Lost: the probe answered and the PC took the call, whose status never came back.
     write(&t.join("pc/lose"), "", 0o644);
     let lost = check_client(&t, &door, &[&repo, "--", "true"]);
-    assert_eq!(lost.status.code(), Some(0), "{lost:?}");
+    assert_eq!(lost.status.code(), Some(75), "{lost:?}");
     let err = text(&lost.stderr);
     assert!(err.starts_with("check: on pc ("), "{err}");
-    assert!(err.ends_with("check: on this host (pc_lost)\n"), "{err}");
+    assert!(err.ends_with(&not_run("pc_lost")), "{err}");
     fs::remove_file(t.join("pc/lose")).unwrap();
     // Down: no probe answered.
     write(&t.join("pc/down"), "", 0o644);
     let down = check_client(&t, &door, &[&repo, "--", "true"]);
-    assert_eq!(down.status.code(), Some(0), "{down:?}");
-    assert_eq!(text(&down.stderr), "check: on this host (pc_unreachable)\n");
+    assert_eq!(down.status.code(), Some(75), "{down:?}");
+    assert_eq!(text(&down.stderr), not_run("pc_unreachable"));
     fs::remove_file(t.join("pc/down")).unwrap();
     let (f, result) = running.finish();
     assert_eq!(result.unwrap().1, 0);
@@ -2545,11 +2558,11 @@ fn r15_a_stage_report_of_a_call_placed_here_keeps_the_probe_readings() {
                 &json!("local"),
                 &json!("stage"),
                 &json!(["true"]),
-                &json!(0)
+                &Value::Null
             ),
             "{row}"
         );
-        // No build lock: no wait is measured.
+        // The command did not start: no exit above, and no wait is measured.
         assert_eq!(row["lock_wait_seconds"], Value::Null, "{row}");
     }
     let reasons: Vec<&Value> = rows.iter().map(|r| &r["reason"]).collect();
@@ -2599,7 +2612,7 @@ fn r3_r15_a_row_names_the_head_the_stage_reported_after_a_commit_in_the_stage() 
         return;
     }
     let f = Fake::new().with_policy();
-    fs::write(f.t.join("pc/down"), "").unwrap();
+    f.policy_with_pc(false);
     let repo = f.s("repo");
     let before = text(
         &Command::new("git")
@@ -3749,7 +3762,7 @@ fn r27_a_red_lost_or_busy_pc_check_owes_nothing() {
     // Red on the PC: its exit alone.
     let (_, err, closing) = ask(&door, &check_request(&repo, PLACED));
     assert_eq!(closing, Some(json!({"exit": 3})), "{}", text(&err));
-    // Lost: here, and the client runs the whole check here once.
+    // Lost: the door says `here`, and the client runs nothing (R47).
     write(&t.join("pc/lose"), "", 0o644);
     let (_, _, closing) = ask(&door, &check_request(&repo, PLACED));
     let (closing, call) = split(closing);
@@ -3760,10 +3773,10 @@ fn r27_a_red_lost_or_busy_pc_check_owes_nothing() {
         &door,
         &[&repo, "--", "./check", "test", "--shard", "one"],
     );
-    assert_eq!(ran.status.code(), Some(3), "{ran:?}");
-    assert_eq!(text(&ran.stdout), format!("check ran in {repo}\n"));
+    assert_eq!(ran.status.code(), Some(75), "{ran:?}");
+    assert!(ran.stdout.is_empty(), "{ran:?}");
     let err = text(&ran.stderr);
-    assert!(err.contains("check: on this host (pc_lost)\n"), "{err}");
+    assert!(err.ends_with(&not_run("pc_lost")), "{err}");
     assert!(!err.contains("skip_rows_owed"), "{err}");
     let last = rows_of(&t).pop().unwrap();
     assert_eq!(

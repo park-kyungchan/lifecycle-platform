@@ -300,6 +300,7 @@ fn pc() -> ap::check::Pc {
         max_slots: 3,
         cargo_jobs: 6,
         slot_wait_seconds: 180,
+        max_authors: None,
         stages: None,
     }
 }

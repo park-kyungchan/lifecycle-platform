@@ -11846,10 +11846,7 @@ fn pc_r58_each_reason_runs_the_look_here_within_the_call() {
             "pc_signed_out",
             Box::new(|f| f.credentials(200_000, 90_000_000)),
         ),
-        (
-            "pc_busy",
-            Box::new(|f| std::fs::write(f.t.join("ts/load"), "9.50\n").unwrap()),
-        ),
+        ("pc_busy", Box::new(Fake::pc_busy)),
         (
             "pc_memory_low",
             Box::new(|f| std::fs::write(f.t.join("ts/mem"), "1024\n").unwrap()),
@@ -13302,7 +13299,7 @@ fn pc_r58_a_hold_of_another_subject_or_a_lifted_one_changes_no_placement() {
     f.mode("a1", "answer");
     std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
     f.hold_on("h-local", "active", object_id("host", "local"));
-    std::fs::write(f.t.join("ts/load"), "9.50\n").unwrap();
+    f.pc_busy();
     let (v, _) = f.run(&f.look("y.md")).unwrap();
     assert_eq!(
         (&v["host"], &v["host_reason"]),
@@ -13427,7 +13424,7 @@ fn pc_r76_a_refused_or_lost_write_is_said_and_changes_no_placement() {
             f.mode("a1", "answer");
             std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
             if busy {
-                std::fs::write(f.t.join("ts/load"), "9.50\n").unwrap();
+                f.pc_busy();
             }
         };
         // The same call without a store: the host and its reason the write may not change.
@@ -16338,6 +16335,12 @@ impl Drop for Held {
     }
 }
 impl Fake {
+    /// A PC that takes no stage more: a load over all of its 4 processors, which leaves places for half
+    /// of them (R90), and as many stages in flight.
+    fn pc_busy(&self) {
+        std::fs::write(self.t.join("ts/load"), "9.50\n").unwrap();
+        std::fs::write(self.t.join("ts/stages-line"), "stages 2\n").unwrap();
+    }
     /// The PC's `locks` directory, made.
     fn pc_locks(&self) -> PathBuf {
         let dir = self.t.join("pcwork/locks");
@@ -16532,7 +16535,7 @@ fn pc_r77_count_below_the_bound_runs_on_the_pc() {
 #[test]
 fn pc_r77_bound_charges_memory_by_role() {
     // 22 CPUs at load 0.50 with 14,500 MB free (`min_available_mb` 3072, `review_min_available_mb` 1000):
-    // reviewers get bound 14 (no cap of 4), while implementers and fixers keep bound 4.
+    // reviewers get bound 14, implementers and fixers 12: 11 light stages in flight leave one build (R89).
     let idle = Bounded {
         cpus: 22,
         load: "0.50",
@@ -16567,24 +16570,24 @@ fn pc_r77_bound_charges_memory_by_role() {
         assert!(f.ts_launches().is_empty(), "{role}");
     }
     for role in ["implementer", "fixer"] {
-        let (f, v) = idle.run_as(3, role);
+        let (f, v) = idle.run_as(11, role);
         assert_eq!(
             (&v["host"], &v["host_reason"], &v["host_bound"]),
             (
                 &json!("pc"),
                 &Value::Null,
-                &json!({"stages": 3, "bound": 4})
+                &json!({"stages": 11, "bound": 12})
             ),
             "{role}: {v}"
         );
         assert_eq!(f.ts_launches().len(), 1, "{role}");
-        let (f, v) = idle.run_as(4, role);
+        let (f, v) = idle.run_as(12, role);
         assert_eq!(
             (&v["host"], &v["host_reason"], &v["host_bound"]),
             (
                 &json!("pc"),
                 &json!("pc_memory_low"),
-                &json!({"stages": 4, "bound": 4})
+                &json!({"stages": 12, "bound": 12})
             ),
             "{role}: {v}"
         );
@@ -16621,18 +16624,18 @@ fn pc_r77_bound_charges_memory_by_role() {
         "{v}"
     );
     assert!(f.ts_launches().is_empty());
-    // High CPU load still caps a reviewer by the CPU term (`pc_busy`).
+    // High CPU load still caps a reviewer by the CPU term (`pc_busy`), at half of the processors (R90).
     let busy = Bounded {
         load: "19.00",
         ..idle
     };
-    let (f, v) = busy.run_as(3, "reviewer");
+    let (f, v) = busy.run_as(11, "reviewer");
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
         (
             &json!("local"),
             &json!("pc_busy"),
-            &json!({"stages": 3, "bound": 3})
+            &json!({"stages": 11, "bound": 11})
         ),
         "{v}"
     );
@@ -16680,8 +16683,8 @@ fn pc_r77_bound_weighs_in_flight_roles_and_unknown_locks() {
         (f, v)
     };
 
-    // 4 implementers in flight (4 * 3072 = 12,288 MB): bound for a new reviewer is 6 (at most 2 fit).
-    let (f, v) = run_mix(&[Some("implementer"); 4], &[], "reviewer");
+    // 4 building implementers in flight (4 * 3072 = 12,288 MB): bound for a new reviewer is 6 (at most 2 fit).
+    let (f, v) = run_mix(&[Some("implementer"); 4], &[0, 1, 2, 3], "reviewer");
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
         (
@@ -16703,7 +16706,7 @@ fn pc_r77_bound_weighs_in_flight_roles_and_unknown_locks() {
             Some("reviewer"),
             Some("reviewer"),
         ],
-        &[],
+        &[0, 1, 2, 3],
         "reviewer",
     );
     assert_eq!(
@@ -16717,8 +16720,8 @@ fn pc_r77_bound_weighs_in_flight_roles_and_unknown_locks() {
     );
     assert!(f.ts_launches().is_empty());
 
-    // 1 implementer in flight (3,072 MB): bound for a reviewer is 12 (not 14); 1 + 11 refuses next.
-    let (f, v) = run_mix(&[Some("implementer")], &[], "reviewer");
+    // 1 building implementer in flight (3,072 MB): bound for a reviewer is 12 (not 14); 1 + 11 refuses next.
+    let (f, v) = run_mix(&[Some("implementer")], &[0], "reviewer");
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
         (
@@ -16731,7 +16734,7 @@ fn pc_r77_bound_weighs_in_flight_roles_and_unknown_locks() {
     assert_eq!(f.ts_launches().len(), 1);
     let mut one_plus_eleven = vec![Some("implementer")];
     one_plus_eleven.extend([Some("reviewer"); 11]);
-    let (f, v) = run_mix(&one_plus_eleven, &[], "reviewer");
+    let (f, v) = run_mix(&one_plus_eleven, &[0], "reviewer");
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
         (
@@ -16827,6 +16830,102 @@ fn pc_r77_bound_weighs_in_flight_roles_and_unknown_locks() {
             "symlink/dead-pid .role must be charged as heavy: {v}"
         );
         assert!(f.ts_launches().is_empty());
+    }
+}
+
+// spec: specs/ap/run.md#R90
+#[test]
+fn pc_r90_a_load_of_every_processor_still_admits_stages_to_half_of_them() {
+    let full = Bounded {
+        cpus: 22,
+        load: "23.67",
+        mem_kb: 14_500 * 1024,
+        busy_load: 1.0,
+        min_available_mb: Some(3072),
+        review_min_available_mb: Some(1000),
+    };
+    for (held, reason) in [(0, Value::Null), (10, Value::Null), (11, json!("pc_busy"))] {
+        let (f, v) = full.run_as(held, "reviewer");
+        assert_eq!(
+            (&v["host_reason"], &v["host_bound"]),
+            (&reason, &json!({"stages": held, "bound": 11})),
+            "{held}: {v}"
+        );
+        assert_eq!(f.ts_launches().len(), usize::from(held < 11), "{held}");
+    }
+}
+
+// spec: specs/ap/run.md#R91
+#[test]
+fn pc_r91_the_policys_most_authors_bounds_authors_and_no_reviewer() {
+    for (role, held, reason, bound) in [
+        ("implementer", 5, Value::Null, 6),
+        ("fixer", 6, json!("pc_busy"), 6),
+        ("reviewer", 6, Value::Null, 14),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.mode("a1", "answer");
+        std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+        f.pc_readings(22, "0.50", 14_500 * 1024);
+        let mut open = f.open_policy();
+        let mut hosts = f.hosts(true);
+        hosts["pc"]["busy_load"] = json!(1.0);
+        hosts["pc"]["min_available_mb"] = json!(3072);
+        hosts["pc"]["review_min_available_mb"] = json!(1000);
+        hosts["pc"]["max_authors"] = json!(6);
+        open["hosts"] = hosts;
+        f.policy_is(&open);
+        let _locks: Vec<Held> = (0..held)
+            .map(|i| f.pc_hold_role(&format!("{:016x}", 0x5555 + i), "reviewer"))
+            .collect();
+        let mut req = if role == "reviewer" {
+            f.look("x.md")
+        } else {
+            f.pc_author(role, "x.md")
+        };
+        req["expect"] = json!({"first_line": "Verdict: *"});
+        let (v, _) = f.run(&req).unwrap();
+        assert_eq!(
+            (&v["host_reason"], &v["host_bound"]),
+            (&reason, &json!({"stages": held, "bound": bound})),
+            "{role}: {v}"
+        );
+    }
+}
+
+// spec: specs/ap/run.md#R89
+#[test]
+fn pc_r89_an_author_is_charged_as_a_build_only_while_it_builds() {
+    // 22 CPUs, 14,500 MB free, 3,072 MB per build and 1,000 MB per light stage: with four authors in
+    // flight a fifth is placed, and with all four building it is refused.
+    for role in ["implementer", "fixer"] {
+        for (building, host_reason, bound) in [
+            (0, Value::Null, 7),
+            (1, Value::Null, 6),
+            (4, json!("pc_memory_low"), 4),
+        ] {
+            let mut f = Fake::new();
+            f.pc();
+            f.mode("a1", "answer");
+            std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+            f.pc_readings(22, "0.50", 14_500 * 1024);
+            f.pc_role_bound_policy(1.0, Some(3072), Some(1000));
+            let names: Vec<String> = (0..4).map(|i| format!("{:016x}", 0x4444 + i)).collect();
+            let _locks: Vec<Held> = names.iter().map(|n| f.pc_hold_role(n, role)).collect();
+            let _slots: Vec<_> = (0..building)
+                .map(|i| f.pc_hold_build_slot(i, &names[i]))
+                .collect();
+            let mut req = f.pc_author(role, "x.md");
+            req["expect"] = json!({"first_line": "Verdict: *"});
+            let (v, _) = f.run(&req).unwrap();
+            assert_eq!(
+                (&v["host_reason"], &v["host_bound"]),
+                (&host_reason, &json!({"stages": 4, "bound": bound})),
+                "{role}, {building} building: {v}"
+            );
+            assert_eq!(f.ts_launches().len(), usize::from(building < 4));
+        }
     }
 }
 

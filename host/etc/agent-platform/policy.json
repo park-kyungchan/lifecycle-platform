@@ -220,8 +220,8 @@
     "slice": "agents.slice",
     "busy_limit": 90,
     "margin": 5,
-    "floor": 60,
-    "ceiling": 120
+    "floor": 10,
+    "ceiling": 25
   },
   "stage_tokens": {
     "implementer": 40000000,
@@ -241,8 +241,9 @@
       "busy_load": 1.0,
       "min_available_mb": 3072,
       "review_min_available_mb": 1000,
-      "max_slots": 4,
-      "cargo_jobs": 8,
+      "max_slots": 3,
+      "cargo_jobs": 4,
+      "max_authors": 6,
       "stages": {
         "ssh": "apstage@ap-stages",
         "work": "/home/apstage/work/ap-stages"

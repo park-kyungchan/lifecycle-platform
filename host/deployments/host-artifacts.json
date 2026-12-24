@@ -44,7 +44,19 @@
   {
     "source": "/etc/systemd/system/agents.slice.d/10-ceiling.conf",
     "destination": "deployments/cpu-ceiling/agents.slice.d/10-ceiling.conf",
-    "sha256": "c76cd362b9ccb9db4c89cb032608167dae553d50de0855dada5d4cb872e9590b",
+    "sha256": "f174bf8479bda3ec6cccc769f0b461585197a8ecaf6577f2f29f942b183c79fa",
+    "sanitization": "none; the repository's copy is the source, installed from the merged commit"
+  },
+  {
+    "source": "/etc/systemd/system/lanes.slice.d/10-ceiling.conf",
+    "destination": "deployments/cpu-ceiling/lanes.slice.d/10-ceiling.conf",
+    "sha256": "e5e32d539e454d9edfdd1d24bf83080b16f6d2912109f86fe5d0962f463533c2",
+    "sanitization": "none; the repository's copy is the source, installed from the merged commit"
+  },
+  {
+    "source": "/etc/systemd/system/user-0.slice.d/10-ceiling.conf",
+    "destination": "deployments/cpu-ceiling/user-0.slice.d/10-ceiling.conf",
+    "sha256": "d4d7a1ef559db780f425cd49028a9a47a40db7864b3895a9de25f82756d97661",
     "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   },
   {

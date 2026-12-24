@@ -1141,8 +1141,9 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert_eq!(p["routing"]["cross_family"], json!(true));
     assert_eq!(p["work"]["slots"], json!(5));
     assert_eq!(p["hosts"]["pc"]["min_available_mb"], json!(3072));
-    assert_eq!(p["hosts"]["pc"]["max_slots"], json!(4));
-    assert_eq!(p["hosts"]["pc"]["cargo_jobs"], json!(8));
+    assert_eq!(p["hosts"]["pc"]["max_slots"], json!(3));
+    assert_eq!(p["hosts"]["pc"]["cargo_jobs"], json!(4));
+    assert_eq!(p["hosts"]["pc"]["max_authors"], json!(6));
     assert_eq!(
         p["stage_tokens"],
         json!({

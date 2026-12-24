@@ -21,6 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The place of a call that ran on no host.
+const NOWHERE: &str = "nowhere";
 /// The variable that names the file of the skips of `./check` (`specs/ap/check.md` R22).
 const CHECK_SKIPS: &str = "CHECK_SKIPS";
 /// A test that cannot run here notes its row's id (`ci/skips.json`) as one line of the file `var`
@@ -597,11 +599,17 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
         ));
     };
     policy("");
+    // `place` is where the command ran; a call that the PC does not take runs nowhere (R47).
     let run = |reason: &str, place: &str| {
         let out = w.ap(&[&[d.as_str()][..], &where_].concat());
-        assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert_eq!(lines(&out.stderr)[0], reason);
-        assert_eq!(lines(&out.stdout), [format!("in {place}")]);
+        if place == NOWHERE {
+            assert_eq!(out.status.code(), Some(75), "{out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+        } else {
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert_eq!(lines(&out.stdout), [format!("in {place}")]);
+        }
         let r = w.records().pop().unwrap();
         (r["host"].clone(), r["reason"].clone())
     };
@@ -618,13 +626,19 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     );
     write(&w.p("pc/probe-fails"), "", 0o644);
     assert_eq!(
-        run("check: on this host (pc_unreachable)", &d),
-        ("local".into(), "pc_unreachable".into())
+        run(
+            "check: not run (pc_unreachable); push for hosted CI or pass --here",
+            NOWHERE
+        ),
+        ("not_run".into(), "pc_unreachable".into())
     );
     write(&w.p("pc/down"), "", 0o644);
     assert_eq!(
-        run("check: on this host (pc_unreachable)", &d),
-        ("local".into(), "pc_unreachable".into())
+        run(
+            "check: not run (pc_unreachable); push for hosted CI or pass --here",
+            NOWHERE
+        ),
+        ("not_run".into(), "pc_unreachable".into())
     );
     let _ = fs::remove_file(w.p("pc/down"));
     let _ = fs::remove_file(w.p("pc/probe-fails"));
@@ -651,8 +665,11 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     assert_eq!(run(&pc_("2048"), tree), ("pc".into(), Value::Null));
     write(&w.p("pc/windows-free"), "2097151", 0o644);
     assert_eq!(
-        run("check: on this host (pc_memory_low)", &d),
-        ("local".into(), "pc_memory_low".into())
+        run(
+            "check: not run (pc_memory_low); push for hosted CI or pass --here",
+            NOWHERE
+        ),
+        ("not_run".into(), "pc_memory_low".into())
     );
     let r = w.records().pop().unwrap();
     assert_eq!(memory(&r), serde_json::json!([4, 0.2, 16384, 2047, 2047]));
@@ -661,8 +678,11 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     write(&w.p("pc/windows-free"), "8388608", 0o644);
     meminfo(&w, 2_097_151);
     assert_eq!(
-        run("check: on this host (pc_memory_low)", &d),
-        ("local".into(), "pc_memory_low".into())
+        run(
+            "check: not run (pc_memory_low); push for hosted CI or pass --here",
+            NOWHERE
+        ),
+        ("not_run".into(), "pc_memory_low".into())
     );
     assert_eq!(
         memory(&w.records().pop().unwrap()),
@@ -671,8 +691,11 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     // High load and short of memory: pc_memory_low, with what the probe read.
     write(&w.p("pc/loadavg"), "3.00 0.10 0.10 1/100 1\n", 0o644);
     assert_eq!(
-        run("check: on this host (pc_memory_low)", &d),
-        ("local".into(), "pc_memory_low".into())
+        run(
+            "check: not run (pc_memory_low); push for hosted CI or pass --here",
+            NOWHERE
+        ),
+        ("not_run".into(), "pc_memory_low".into())
     );
     assert_eq!(
         memory(&w.records().pop().unwrap()),
@@ -696,14 +719,20 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     // The policy's bound is the one taken.
     policy(r#", "min_available_mb": 4096"#);
     assert_eq!(
-        run("check: on this host (pc_memory_low)", &d),
-        ("local".into(), "pc_memory_low".into())
+        run(
+            "check: not run (pc_memory_low); push for hosted CI or pass --here",
+            NOWHERE
+        ),
+        ("not_run".into(), "pc_memory_low".into())
     );
     // Linux's memory unread: the probe did not answer, and nothing of it is kept.
     write(&w.p("pc/meminfo"), "MemTotal: 32000000 kB\n", 0o644);
     assert_eq!(
-        run("check: on this host (pc_unreachable)", &d),
-        ("local".into(), "pc_unreachable".into())
+        run(
+            "check: not run (pc_unreachable); push for hosted CI or pass --here",
+            NOWHERE
+        ),
+        ("not_run".into(), "pc_unreachable".into())
     );
     let r = w.records().pop().unwrap();
     assert_eq!(
@@ -1603,10 +1632,10 @@ fn r10_at_the_timeout_the_status_is_124_and_no_process_is_left() {
         "sleep 3; :",
         "ap-check-cut-c3",
     ]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
     assert_eq!(
         lines(&out.stderr).last().unwrap(),
-        "check: on this host (pc_lost)"
+        "check: not run (pc_lost); push for hosted CI or pass --here"
     );
     let t = Instant::now();
     while running(&sampler(&w)) && t.elapsed() < Duration::from_secs(10) {
@@ -1678,9 +1707,74 @@ fn sampler(w: &World) -> String {
     format!("ap-check-sampler {}", w.s("pc/work/tmp/"))
 }
 
+// spec: specs/ap/check.md#R49
+#[test]
+fn r49_the_cache_goes_back_after_the_status_and_changes_neither_status_nor_files() {
+    let w = World::new();
+    let d = w.dir();
+    // A stand-in of python3 that notes the paths it got, says something and fails; the rest goes to the real one.
+    write(
+        &w.p("pc/bin/python3"),
+        &format!(
+            "#!/bin/sh\ncase $* in *posix_fadvise*) shift 3; echo \"$@\" >> {0}; echo loud; echo loud >&2; exit 9 ;; esac\n\
+             exec /usr/bin/python3 \"$@\"\n",
+            w.s("pc/uncached")
+        ),
+        0o755,
+    );
+    let out = w.ap(&[&d, "--", "sh", "-c", "echo kept; exit 3"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(lines(&out.stdout), ["kept"]);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("loud"),
+        "{out:?}"
+    );
+    let given = fs::read_to_string(w.p("pc/uncached")).unwrap();
+    let key = w.tree().file_name().unwrap().to_str().unwrap().to_owned();
+    let paths: Vec<String> = ["targets", "trees", "repos"]
+        .iter()
+        .map(|top| format!("{}/{key}", w.s(&format!("pc/work/{top}"))))
+        .collect();
+    assert_eq!(given.trim_end(), paths.join(" "));
+}
+
+// spec: specs/ap/check.md#R48
+#[test]
+fn r48_the_pcs_side_pins_itself_on_wsl_alone_right_after_the_profile() {
+    for script in [
+        include_str!("../src/check/pc.sh"),
+        include_str!("../src/check/stage.sh"),
+    ] {
+        let (_, after) = script.split_once(". \"$HOME/.profile\"").unwrap();
+        let (_, block) = after.split_once("grep -qi microsoft").unwrap();
+        let block = format!("grep -qi microsoft{}", block.split_once("\n}\n").unwrap().0) + "\n}\n";
+        // The block with the kernel's name, the count of processors and taskset replaced.
+        for (kernel, cpus, want) in [
+            ("6.18.58.1-microsoft-standard-WSL2", "22", "-cp 0-13"),
+            ("6.18.58.1-microsoft-standard-WSL2", "8", "-cp 0-4"),
+            ("6.18.58.1-microsoft-standard-WSL2", "2", ""),
+            ("6.8.0-155-generic", "22", ""),
+        ] {
+            let text = format!(
+                "grep() {{ case '{kernel}' in *microsoft*) ;; *) return 1 ;; esac; }}\n\
+                 getconf() {{ echo {cpus}; }}\ntaskset() {{ echo \"$1 $2\" >&3; }}\n{block}"
+            );
+            let out = Command::new("bash")
+                .args(["-c", &format!("exec 3>&1\n{text}")])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim_end(),
+                want,
+                "{kernel} {cpus}"
+            );
+        }
+    }
+}
+
 // spec: specs/ap/check.md#R11
 #[test]
-fn r11_a_lost_call_runs_here_once_and_the_commands_255_is_its_own() {
+fn r11_a_lost_call_does_not_run_here_and_the_commands_255_is_its_own() {
     let w = World::new();
     let d = w.dir();
     let tree = w.tree();
@@ -1688,36 +1782,36 @@ fn r11_a_lost_call_runs_here_once_and_the_commands_255_is_its_own() {
     let args = [&[d.as_str()][..], &where_].concat();
     write(&w.p("pc/lose"), "", 0o644);
     let out = w.ap(&args);
-    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(out.status.code(), Some(75));
     assert_eq!(
         lines(&out.stderr),
         [
             "check: on pc (4 CPUs, load 0.10, 8192 MB available)",
-            "check: on this host (pc_lost)"
+            "check: not run (pc_lost); push for hosted CI or pass --here"
         ]
     );
-    assert_eq!(lines(&out.stdout), [format!("in {d}")]);
+    assert!(out.stdout.is_empty(), "{out:?}");
     let r = w.records().pop().unwrap();
     assert_eq!(
         (r["host"].as_str(), r["reason"].as_str()),
-        (Some("local"), Some("pc_lost"))
+        (Some("not_run"), Some("pc_lost"))
     );
     // What the probe read is kept; no lowest memory came back.
     assert_eq!(
         (&r["pc_available_mb"], &r["pc_min_wsl_available_mb"]),
         (&Value::from(8192), &Value::Null)
     );
-    // The command ran there, but its status never came back: once more here.
+    // The command ran there, but its status never came back: it does not run once more here.
     fs::remove_file(w.p("pc/lose")).unwrap();
     write(&w.p("pc/lose-after"), "", 0o644);
     let out = w.ap(&args);
     assert_eq!(
         lines(&out.stdout),
-        [format!("in {}", tree.to_str().unwrap()), format!("in {d}")]
+        [format!("in {}", tree.to_str().unwrap())]
     );
     assert_eq!(
         lines(&out.stderr).last().unwrap(),
-        "check: on this host (pc_lost)"
+        "check: not run (pc_lost); push for hosted CI or pass --here"
     );
     // The command's own 255 comes back as its status.
     fs::remove_file(w.p("pc/lose-after")).unwrap();
@@ -1792,7 +1886,7 @@ fn r12_a_tree_unused_for_seven_days_is_removed_under_its_lock() {
 // spec: specs/ap/check.md#R9
 // spec: specs/ap/check.md#R16
 #[test]
-fn r9_slot_queue_bounds_concurrency_sets_cargo_jobs_and_falls_back_on_queue_timeout() {
+fn r9_slot_queue_bounds_concurrency_sets_cargo_jobs_and_runs_nowhere_on_queue_timeout() {
     let w = World::new();
     let d = w.dir();
     w.policy(&format!(
@@ -1809,7 +1903,7 @@ fn r9_slot_queue_bounds_concurrency_sets_cargo_jobs_and_falls_back_on_queue_time
     ]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(lines(&out.stdout), ["jobs=4"]);
-    // All 2 slots held: slot_wait_seconds=1 expires before the 30s timeout and falls back with pc_queue_timeout.
+    // All 2 slots held: slot_wait_seconds=1 expires before the 30s timeout: not run, pc_queue_timeout (R47).
     fs::create_dir_all(w.p("pc/work/locks")).unwrap();
     let s0 = fs::File::create(w.p("pc/work/locks/slot.0")).unwrap();
     let s1 = fs::File::create(w.p("pc/work/locks/slot.1")).unwrap();
@@ -1817,19 +1911,19 @@ fn r9_slot_queue_bounds_concurrency_sets_cargo_jobs_and_falls_back_on_queue_time
     rustix::fs::flock(&s1, rustix::fs::FlockOperation::LockExclusive).unwrap();
     let t = Instant::now();
     let out = w.ap(&[&d, "--timeout", "30", "--", "sh", "-c", "echo \"in $PWD\""]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
-    assert_eq!(lines(&out.stdout), [format!("in {d}")]);
+    assert!(out.stdout.is_empty(), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("check: on this host (pc_queue_timeout)"),
+        err.contains("check: not run (pc_queue_timeout); push for hosted CI or pass --here"),
         "{err}"
     );
     let r = w.records().pop().unwrap();
     assert_eq!(
         (&r["host"], &r["reason"]),
         (
-            &serde_json::json!("local"),
+            &serde_json::json!("not_run"),
             &serde_json::json!("pc_queue_timeout")
         )
     );
@@ -2553,22 +2647,23 @@ fn r18_the_dependencies_are_fetched_once_before_the_command_and_a_failed_fetch_i
         assert_eq!(calls(), [format!("command {tree}")], "{change}");
     }
     sh(&w.repo, "rm Cargo.lock && echo l > Cargo.lock");
-    // A step that fails: the PC's side failed before the command; the command runs here once.
+    // A step that fails: the PC's side failed before the command; the command runs nowhere (R47).
     write(&w.p("pc/cargo-fails"), "", 0o644);
     let out = w.ap(&args);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
     let err = lines(&out.stderr);
     assert!(err.contains(&"check: pc: fetch".to_owned()), "{out:?}");
-    assert_eq!(err.last().unwrap(), "check: on this host (pc_lost)");
-    assert_eq!(lines(&out.stdout).len(), 1, "{out:?}");
-    assert!(lines(&out.stdout)[0].starts_with("ran "), "{out:?}");
+    assert_eq!(
+        err.last().unwrap(),
+        "check: not run (pc_lost); push for hosted CI or pass --here"
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
     let c = calls();
-    assert_eq!(c.len(), 4, "{c:?}");
-    assert_eq!(c[3], format!("command {d}"));
+    assert_eq!(c.len(), 3, "{c:?}");
     let r = w.records().pop().unwrap();
     assert_eq!(
         (r["host"].as_str(), r["reason"].as_str()),
-        (Some("local"), Some("pc_lost"))
+        (Some("not_run"), Some("pc_lost"))
     );
     // A step the bound ends: the call's end with 124 and no reading; no command ran; nothing is left.
     fs::remove_file(w.p("pc/cargo-fails")).unwrap();
@@ -2685,22 +2780,24 @@ fn r18_the_engine_workspace_is_fetched_too() {
         assert_eq!(calls(), [format!("command {tree}")], "{change}");
     }
     sh(&w.repo, "rm engine && mv engine-real engine");
-    // The engine's step that fails: the PC's side failed before the command; it runs here once.
+    // The engine's step that fails: the PC's side failed before the command; it runs nowhere (R47).
     write(&w.p("pc/cargo-fails"), "", 0o644);
     let out = w.ap(&args);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
     let err = lines(&out.stderr);
     assert!(err.contains(&"check: pc: fetch".to_owned()), "{out:?}");
-    assert_eq!(err.last().unwrap(), "check: on this host (pc_lost)");
-    assert_eq!(lines(&out.stdout), ["ran"], "{out:?}");
+    assert_eq!(
+        err.last().unwrap(),
+        "check: not run (pc_lost); push for hosted CI or pass --here"
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
     let c = calls();
-    assert_eq!(c.len(), 4, "{c:?}");
+    assert_eq!(c.len(), 3, "{c:?}");
     step(&c[..3], &format!("{tree}/engine/Cargo.toml"));
-    assert_eq!(c[3], format!("command {d}"));
     let r = w.records().pop().unwrap();
     assert_eq!(
         (r["host"].as_str(), r["reason"].as_str()),
-        (Some("local"), Some("pc_lost"))
+        (Some("not_run"), Some("pc_lost"))
     );
 }
 
@@ -3004,25 +3101,25 @@ impl World {
             "{what}"
         );
     }
-    /// Checks that the call ran here as `pc_engine_differs`, the PC's script not started and the
+    /// Checks that the call ran nowhere as `pc_engine_differs`, the PC's script not started and the
     /// probe's readings kept in the record with the load `load`.
-    fn ran_here_for_the_engine(&self, what: &str, out: &Output, load: f64) {
-        assert_eq!(out.status.code(), Some(0), "{what}: {out:?}");
+    fn ran_nowhere_for_the_engine(&self, what: &str, out: &Output, load: f64) {
+        assert_eq!(out.status.code(), Some(75), "{what}: {out:?}");
         // Delivery pushes to a checks account alone, so this PC's engine cannot be renewed: no wait.
         assert_eq!(
             lines(&out.stderr),
             [
                 "check: pc engine sync refused (not_a_checks_account)",
-                "check: on this host (pc_engine_differs)"
+                "check: not run (pc_engine_differs); push for hosted CI or pass --here"
             ],
             "{what}"
         );
-        assert_eq!(lines(&out.stdout), [format!("in {}", self.dir())], "{what}");
+        assert!(out.stdout.is_empty(), "{what}: {out:?}");
         assert!(!self.p("pc/remote").exists(), "{what}");
         let r = self.records().pop().unwrap();
         assert_eq!(
             (r["host"].as_str(), r["reason"].as_str()),
-            (Some("local"), Some("pc_engine_differs")),
+            (Some("not_run"), Some("pc_engine_differs")),
             "{what}"
         );
         for (k, v) in [
@@ -3069,7 +3166,7 @@ fn r19_a_clean_engine_this_host_has_and_the_pc_lacks_keeps_the_call_here() {
     };
     let differs = |what: &str, load: f64| {
         let _ = fs::remove_file(w.p("pc/remote"));
-        w.ran_here_for_the_engine(what, &w.ap(&args), load);
+        w.ran_nowhere_for_the_engine(what, &w.ap(&args), load);
     };
     // Another revision on the PC: once `ont --version` there, in the probe, and once the host's engine.
     differs("another engine", 0.1);
@@ -3140,15 +3237,15 @@ fn r19_a_call_waits_for_a_pc_whose_engine_a_running_delivery_renews() {
     let delivery = fs::File::create(w.p("ap-deliver.lock")).unwrap();
     rustix::fs::flock(&delivery, rustix::fs::FlockOperation::LockExclusive).unwrap();
     let args = [&[d.as_str()][..], &WHERE].concat();
-    // The wait is bounded: a PC that stays at the old engine leaves the call to this host.
+    // The wait is bounded: a PC that stays at the old engine leaves the call not run.
     policy(1);
     let out = w.ap(&args);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
     assert_eq!(
         lines(&out.stderr),
         [
             "check: waiting up to 1s for the pc (pc_engine_differs)",
-            "check: on this host (pc_engine_differs)"
+            "check: not run (pc_engine_differs); push for hosted CI or pass --here"
         ]
     );
     assert_eq!(w.records().pop().unwrap()["reason"], "pc_engine_differs");
@@ -3395,7 +3492,7 @@ fn r25_only_a_clean_engine_tree_this_host_has_is_named() {
     let args = [&[d.as_str()][..], &WHERE].concat();
     let here = |what: &str| {
         let _ = fs::remove_file(w.p("pc/remote"));
-        w.ran_here_for_the_engine(what, &w.ap(&args), 0.1);
+        w.ran_nowhere_for_the_engine(what, &w.ap(&args), 0.1);
     };
     let pc = |what: &str| w.ran_on_pc(what, &w.ap(&args));
     here("the clean engine");
@@ -3958,23 +4055,23 @@ exit 2
     assert_eq!(cloud_rec["host"], "cloud", "{cloud_rec}");
     assert_eq!(cloud_rec["reason"], "pc_unreachable", "{cloud_rec}");
 
-    // 3. PC down + light command, VM stopped and its start failing -> runs here
+    // 3. PC down + light command, VM stopped and its start failing -> not run (R47)
     // (`cloud_start_failed`).
     fs::remove_file(w.p("cloud/running")).unwrap();
     write(&w.p("cloud/start-fails"), "", 0o644);
     let out = w.ap(&[&d, "--", "sh", "-c", "echo start-fails"]);
     fs::remove_file(w.p("cloud/start-fails")).unwrap();
-    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
     assert_eq!(
         lines(&out.stderr)[0],
-        "check: on this host (cloud_start_failed)"
+        "check: not run (cloud_start_failed); push for hosted CI or pass --here"
     );
     let rec = w.records().last().unwrap().clone();
-    assert_eq!(rec["host"], "local", "{rec}");
+    assert_eq!(rec["host"], "not_run", "{rec}");
     assert_eq!(rec["reason"], "cloud_start_failed", "{rec}");
 
     // 4. Cloud lost mid-check: a whole check ends `not_run` (exit 75) without running on this host,
-    // while a targeted command still runs here once with `cloud_lost`.
+    // and so does a targeted command (R47).
     write(&w.p("cloud/lose"), "", 0o644);
     let out = w.ap(&[&d]);
     assert_eq!(out.status.code(), Some(75), "{out:?}");
@@ -3991,15 +4088,16 @@ exit 2
     assert_eq!(lost_rec["exit"], 75, "{lost_rec}");
     assert_eq!(lost_rec["pc_cpus"], 12, "{lost_rec}");
     let out = w.ap(&[&d, "--", "sh", "-c", "echo cloud-lost-targeted"]);
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(lines(&out.stdout), ["cloud-lost-targeted"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
     let err = lines(&out.stderr);
     assert!(
-        err.iter().any(|l| l == "check: on this host (cloud_lost)"),
+        err.iter()
+            .any(|l| l == "check: not run (cloud_lost); push for hosted CI or pass --here"),
         "{err:?}"
     );
     let lost_rec = w.records().last().unwrap().clone();
-    assert_eq!(lost_rec["host"], "local", "{lost_rec}");
+    assert_eq!(lost_rec["host"], "not_run", "{lost_rec}");
     assert_eq!(lost_rec["reason"], "cloud_lost", "{lost_rec}");
     assert_eq!(lost_rec["pc_cpus"], 12, "{lost_rec}");
     fs::remove_file(w.p("cloud/lose")).unwrap();
@@ -4020,22 +4118,19 @@ exit 2
         .lines()
         .count();
     let out = w.ap(&[&d, "--", "sh", "-c", "echo held-by-floor"]);
-    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
     assert_eq!(
         lines(&out.stderr)[0],
-        "check: on this host (budget_floor gcp-gdp-monthly 5)"
+        "check: not run (budget_floor gcp-gdp-monthly 5); push for hosted CI or pass --here"
     );
-    assert!(
-        lines(&out.stdout).iter().any(|l| l == "held-by-floor"),
-        "{out:?}"
-    );
+    assert!(out.stdout.is_empty(), "{out:?}");
     let gcalls_after = fs::read_to_string(w.p("cloud/gcloud-calls"))
         .unwrap()
         .lines()
         .count();
     assert_eq!(gcalls_after, gcalls_before);
     let rec = w.records().last().unwrap().clone();
-    assert_eq!(rec["host"], "local", "{rec}");
+    assert_eq!(rec["host"], "not_run", "{rec}");
     assert_eq!(rec["reason"], "budget_floor gcp-gdp-monthly 5", "{rec}");
     assert!(
         fs::read_to_string(w.p("cloud/ont-calls"))
@@ -4071,7 +4166,7 @@ exit 2
     let rec = w.records().last().unwrap().clone();
     assert_eq!(rec["host"], "cloud", "{rec}");
     assert_eq!(rec["reason"], "pc_queue_timeout", "{rec}");
-    // The cloud host does not take it either: this host runs it, and the row keeps the PC's reason.
+    // The cloud host does not take it either: it is not run (R47), and the row keeps the PC's reason.
     fs::remove_file(w.p("cloud/running")).unwrap();
     write(&w.p("cloud/start-fails"), "", 0o644);
     let out = w.ap(&[&d, "--", "sh", "-c", "echo last-resort"]);
@@ -4082,7 +4177,7 @@ exit 2
         "{err:?}"
     );
     let rec = w.records().last().unwrap().clone();
-    assert_eq!(rec["host"], "local", "{rec}");
+    assert_eq!(rec["host"], "not_run", "{rec}");
     assert_eq!(rec["reason"], "pc_queue_timeout", "{rec}");
     drop(slot);
     fs::remove_file(w.p("cloud/start-fails")).unwrap();
@@ -4261,21 +4356,21 @@ exit 2
         )
     );
 
-    // 3. Targeted command when both are held still runs locally (`pc_held`).
+    // 3. A targeted command when both are held is not run either (`pc_held`, R47).
     let out = w.ap(&[&d, "--", "sh", "-c", "echo \"in $PWD\""]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(lines(&out.stdout), [format!("in {d}")]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(
         lines(&out.stderr),
         [
             "check: cloud not used (cloud_held)",
-            "check: on this host (pc_held)"
+            "check: not run (pc_held); push for hosted CI or pass --here"
         ]
     );
     let r = w.records().pop().unwrap();
     assert_eq!(
         (&r["host"], &r["reason"]),
-        (&Value::from("local"), &Value::from("pc_held"))
+        (&Value::from("not_run"), &Value::from("pc_held"))
     );
 
     // 4. `--here` still runs a whole check locally even when both workers are held.
@@ -4321,14 +4416,18 @@ fn r44_whole_check_never_runs_on_vps_without_here_and_no_pc_policy_stays() {
         0o755,
     );
 
-    // Whole checks (`./check`, `./check --jobs <N>`, `./check all`, `./check test` without
-    // `--shard`) end 75 `not_run` without running `./check`.
+    // Every command, a whole check, a part of it or another one, ends 75 `not_run` and does not run (R47).
     for extra in [
         &[][..],
         &["--", "./check", "--jobs", "4"][..],
         &["--", "./check", "all"][..],
         &["--", "./check", "all", "--jobs", "4"][..],
         &["--", "./check", "test"][..],
+        &["--", "./check", "content"][..],
+        &["--", "./check", "python", "--jobs", "4"][..],
+        &["--", "./check", "test", "--shard", "tail"][..],
+        &["--", "cargo", "--version"][..],
+        &["--", "sh", "-c", "echo ran"][..],
     ] {
         let mut args = vec![d.as_str()];
         args.extend_from_slice(extra);
@@ -4355,27 +4454,6 @@ fn r44_whole_check_never_runs_on_vps_without_here_and_no_pc_policy_stays() {
                 &Value::Null,
                 &Value::Null
             )
-        );
-    }
-
-    // Partial checks (`./check content`, `./check python --jobs 4`, `./check test --shard <name>`,
-    // and `./check test --shard=<name>`) still run locally when no worker answers.
-    for extra in [
-        &["--", "./check", "content"][..],
-        &["--", "./check", "python", "--jobs", "4"][..],
-        &["--", "./check", "test", "--shard", "tail"][..],
-        &["--", "./check", "test", "--shard=tail"][..],
-    ] {
-        let mut args = vec![d.as_str()];
-        args.extend_from_slice(extra);
-        let out = w.ap(&args);
-        assert_eq!(out.status.code(), Some(3), "{extra:?}: {out:?}");
-        assert_eq!(lines(&out.stdout), [format!("check ran in {d}")]);
-        let r = w.records().pop().unwrap();
-        assert_eq!(
-            (&r["host"], &r["reason"]),
-            (&Value::from("local"), &Value::from("pc_unreachable")),
-            "{extra:?}: {r:?}"
         );
     }
 
@@ -5158,8 +5236,11 @@ fn root_check_refuses_all_and_test_in_a_stage_view() {
     )
     .unwrap();
     let run = |role: Option<&str>, args: &[&str]| {
-        let mut c = Command::new(copy_root.join("check"));
-        c.args(args)
+        // Read by `bash`, not executed: a child that another test forked while the copy was written may
+        // still hold it open, and executing it then fails with "Text file busy".
+        let mut c = Command::new("bash");
+        c.arg(copy_root.join("check"))
+            .args(args)
             .env("TMPDIR", copy_root.join("absent"))
             .env_remove("ONT_ROLE")
             .env_remove("CHECK_SKIPS_KEEP");
@@ -5361,6 +5442,7 @@ fn check_traceparent_validation_and_pc_env_prefix() {
         max_slots: 3,
         cargo_jobs: 6,
         slot_wait_seconds: 180,
+        max_authors: None,
         stages: None,
     };
     assert_eq!(

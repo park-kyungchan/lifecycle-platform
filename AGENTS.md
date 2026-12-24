@@ -4,7 +4,7 @@ Start at `map.json` (components, entries, specs, tests) and `README.md`. This re
 
 ## The check
 
-Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it routes `./check` (or any Cargo command after `--`) to the PC check host through a bounded FIFO slot queue (default `max_slots=3`, `cargo_jobs=6`) when configured and admitted, waits for a busy PC within a bound, then uses the cloud host, and runs on this host last, on `/var/lib/agent-platform/build.lock` and giving way to a delivery (`--here`: at once; never run bare `./check` when `ap check` is available, and never wrap `ap check` or `./check` in `flock`):
+Run through `ap check <worktree>` before pushing (`specs/ap/check.md`); it routes `./check` (or any Cargo command after `--`) to the PC check host through a bounded FIFO slot queue (default `max_slots=3`, `cargo_jobs=6`) when configured and admitted, waits for a busy PC within a bound, then uses the cloud host, and else ends 75 `not run`: no command falls back to this host (`--here` runs one here, on `/var/lib/agent-platform/build.lock` and giving way to a delivery; never run bare `./check` when `ap check` is available, and never wrap `ap check` or `./check` in `flock`):
 
 - `ap check <worktree> --timeout 2700`: full suite (`check: ok`); CI `rust` requires `python`, `lint`, `test`, `engine`.
 - `ap check <worktree> -- ./check content`: Python and shell steps, no Rust build (`check: ok (content)`); enough for `content/` or doc edits.

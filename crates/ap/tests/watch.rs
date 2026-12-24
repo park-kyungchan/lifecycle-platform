@@ -210,6 +210,8 @@ struct F {
     ont_version: Answer,
     /// `tailscale ssh` response for R33 (`Ok((exit, stdout))` or `Err(())` to hang/timeout).
     pc_ssh: Result<(i32, String), ()>,
+    /// The answer of the PC's stage account (R59).
+    stage_ssh: Result<(i32, String), ()>,
     cloud_ssh: Option<Result<(i32, String), ()>>,
     /// Simulated `sql_check_host(host="pc")` response (`None` => `active_holds: 0`).
     pc_active_holds: Option<Result<u64, String>>,
@@ -318,6 +320,7 @@ impl F {
             ap_version: ok(&format!("ap 0.1.0 {}\n", installed())),
             ont_version: ok(&format!("ont 0.1.0 {}\n", installed())),
             pc_ssh: Ok((0, format!("{}\n", sha("ont-binary\n")))),
+            stage_ssh: Ok((255, String::new())),
             cloud_ssh: None,
             pc_active_holds: None,
             journalctl_out: BTreeMap::new(),
@@ -1431,6 +1434,8 @@ impl System for F {
         let [stdin, stdout, stderr] = files;
         let reply = if argv.get(2).map(String::as_str) == Some("apcheck@gce-checks") {
             self.cloud_ssh.as_ref().unwrap_or(&self.pc_ssh)
+        } else if argv.get(2).is_some_and(|a| a.starts_with("apstage@")) {
+            &self.stage_ssh
         } else {
             &self.pc_ssh
         };
@@ -4064,6 +4069,74 @@ fn r21_accounts_sign_in_expiry_absent_and_no_secret_bytes() {
     f.at(75 * 60);
     let v = f.pass();
     assert_eq!(v["detectors"]["accounts"]["state"], "unreadable");
+}
+
+// spec: specs/ap/watch.md#R59
+#[test]
+fn r59_the_pc_sign_in_is_said_before_its_end_and_outlives_a_silent_pc() {
+    let mut f = F::quiet();
+    let stages = json!({"ssh": "apstage@ap-stages", "work": "/invented/stages"});
+    set_policy(
+        &mut f,
+        json!({"hosts": {"pc": {"ssh": "apcheck@ap-checks", "work": "/invented/work", "busy_load": 0.5,
+            "stages": stages}}}),
+    );
+    let end = |hours: u64| Ok((0, format!("end {}\n", (BASE + hours * 3_600) * 1_000)));
+    let calls = |f: &F| -> Vec<Vec<String>> {
+        let all = f.calls.borrow();
+        all.iter()
+            .filter(|(p, a, _)| p == "tailscale" && a[1] == "apstage@ap-stages")
+            .map(|(_, a, _)| a.clone())
+            .collect()
+    };
+    let key = k("accounts", "sign-in pc");
+    let absent = k("accounts", "sign-in pc absent");
+    // Far away: one call, no signal, and only the end's name is asked of the file.
+    f.stage_ssh = end(200);
+    assert!(f.pass()["opened"].as_array().unwrap().is_empty());
+    let asked = calls(&f);
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0][2].contains("refreshTokenExpiresAt"));
+    assert!(!asked[0][2].contains("accessToken") && !asked[0][2].contains("claude --print"));
+    // 72 hours ahead: act, with the end alone as evidence.
+    f.stage_ssh = end(72);
+    f.at(5);
+    assert_eq!(f.pass()["opened"], json!([key]));
+    assert_eq!(f.finding(&key)["severity"], "act");
+    let evidence = f.finding(&key)["evidence"].as_str().unwrap().to_owned();
+    assert!(evidence.contains(&utc(BASE + 72 * 3_600)), "{evidence}");
+    // Past: urgent.
+    f.at(73 * 60);
+    f.pass();
+    assert_eq!(f.finding(&key)["severity"], "urgent");
+    // No answer, a failure, another line and a hold on the PC close nothing; the hold makes no call.
+    for (i, reply) in [
+        Ok((255, String::new())),
+        Ok((0, "hello\n".into())),
+        Ok((0, "end x\n".into())),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.stage_ssh = reply;
+        f.at(73 * 60 + 5 * (i as u64 + 1));
+        assert_eq!(f.pass_close2()["closed"], json!([]), "{i}");
+        assert_eq!(f.finding(&key)["state"], "open", "{i}");
+    }
+    f.stage_ssh = end(400);
+    f.pc_active_holds = Some(Ok(1));
+    let before = calls(&f).len();
+    f.at(74 * 60);
+    assert_eq!(f.pass_close2()["closed"], json!([]));
+    assert_eq!(calls(&f).len(), before);
+    // A new sign-in closes it; a file without an end is absent.
+    f.pc_active_holds = None;
+    f.at(75 * 60);
+    assert_eq!(f.pass_close2()["closed"], json!([key]));
+    f.stage_ssh = Ok((0, "end -\n".into()));
+    f.at(76 * 60);
+    assert_eq!(f.pass()["opened"], json!([absent]));
+    assert_eq!(f.finding(&absent)["severity"], "act");
 }
 
 // spec: specs/ap/watch.md#R22
