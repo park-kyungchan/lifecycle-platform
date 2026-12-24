@@ -69,6 +69,14 @@ const SUBSTANCE: [(&str, usize); 6] = [
     ("constraints", 800),
     ("directory", 300),
 ];
+/// How the statement of a criterion about the first real use begins (R30).
+const FIRST_USE: &str = "First use:";
+/// The check of the criterion that `draft` adds itself (R30).
+const FIRST_USE_CHECK: &str = "The evidence names the day, who used it, and what that use showed, read from a record of it; a test or a trial by its author is no use.";
+/// The findings a refusal `findings_left` names by key (R31).
+const FINDINGS_NAMED: usize = 20;
+/// What to do with each finding left on an intent, by the store's own actions (R31).
+const FINDINGS_HINT: &str = "For each finding: move it to an open intent (ont action plan_finding_as_intent), close it when the change is made (close_finding), or dismiss it with a reason (dismiss_finding); then retire the intent.";
 /// Maximum clarification questions across rounds.
 const MAX_QUESTIONS: usize = 25;
 /// Valid SDD entry modes on an intent.
@@ -705,6 +713,55 @@ fn criteria(r: &Value, key: &str) -> Result<Vec<Value>, Failure> {
     };
     list.iter().enumerate().map(one).collect()
 }
+/// The criterion of the first use that `draft` adds when none of the `given` ones is about it (R30).
+fn first_use(r: &Value, key: &str, given: &[Value]) -> Option<Value> {
+    let about = |c: &Value| {
+        let statement = c["statement"].as_str();
+        statement.is_some_and(|t| t.starts_with(FIRST_USE))
+    };
+    if given.iter().any(about) {
+        return None;
+    }
+    let user = r["first_user"].as_str().unwrap_or_default();
+    let user = user.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let said = |user: &str| {
+        format!("{FIRST_USE} {user} has used it once for real, and what it showed is recorded")
+    };
+    let room = 600 - said("").len();
+    let statement = match user.len() > room {
+        true => said(&format!("{}...", crate::status::cut(user, room - 3).0)),
+        false => said(user),
+    };
+    Some(json!({"intent": id("intent", key), "statement": statement, "check": FIRST_USE_CHECK}))
+}
+/// `findings_left` when a finding `open` or `planned` has the intent `key` as its `intent` (R31). An intent
+/// that has ended already is the store's to answer.
+fn findings_settled(s: &mut impl System, store: Option<&str>, key: &str) -> Result<(), Failure> {
+    // `intent` is optional on a finding, so a filter on it is not qualified: the rows are kept here.
+    let live = vec![json!({"in": ["state", ["open", "planned"]]})];
+    let live = store::search_selected(s, store, "finding", live, &["intent"], store::BULK_PAGE);
+    let mut left: Vec<String> = at(live, "findings")?
+        .into_iter()
+        .filter(|(_, f)| f["intent"]["native_key"] == key)
+        .map(|(k, _)| k)
+        .collect();
+    if left.is_empty() {
+        return Ok(());
+    }
+    let intent = at(store::get(s, store, "intent", key), "intent")?;
+    let ended = |i: &Value| matches!(i["status"].as_str(), Some("met" | "retired"));
+    if intent.as_ref().is_none_or(ended) {
+        return Ok(());
+    }
+    let count = left.len();
+    left.sort();
+    left.truncate(FINDINGS_NAMED);
+    Err(fail(
+        "findings_left",
+        "intent",
+        json!({"count": count, "findings": left, "hint": FINDINGS_HINT}),
+    ))
+}
 /// The `answers` of `answer`: 1 to 25 objects of exactly `question` (a position from 1) and `answer`
 /// (1 to 600 bytes), no position twice; the pairs of position and answer, from the request alone.
 fn answers(r: &Value) -> Result<Vec<(usize, String)>, Failure> {
@@ -1117,7 +1174,12 @@ fn write<S: System>(
     let actor = actor_of(r)?;
     let mut plan: Plan<S> = plan(op, r)?;
     let added = match op {
-        "draft" => criteria(r, plan.key.as_deref().unwrap_or_default())?,
+        "draft" => {
+            let k = plan.key.as_deref().unwrap_or_default();
+            let mut all = criteria(r, k)?;
+            all.extend(first_use(r, k, &all));
+            all
+        }
         _ => vec![],
     };
     let given = match op {
@@ -1127,6 +1189,9 @@ fn write<S: System>(
     let lead = lead_check(s, store, &plan, &actor)?;
     if op == "design" && objective(s, store, plan.key.as_deref().unwrap_or_default())? {
         design_checked(s, plan.p["design"].as_str().unwrap_or_default())?;
+    }
+    if op == "retire" {
+        findings_settled(s, store, plan.key.as_deref().unwrap_or_default())?;
     }
     if op == "answer" {
         plan.p["questions"] = answered(s, store, plan.key.as_deref().unwrap_or_default(), &given)?;
