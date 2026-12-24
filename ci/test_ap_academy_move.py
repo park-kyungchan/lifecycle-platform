@@ -3,6 +3,8 @@
 files; `ont`, `ont-pg-corpus`, `systemctl`, ap-pg and the rehearsal are fakes that keep the database in one more SQLite file.
 Every row is invented. The same way on a real server and with the real engine is ci/test_private_database.py."""
 import contextlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -15,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TABLES = ("heads", "history", "action_log", "action_edits", "fn_calls")
@@ -471,6 +474,31 @@ class Install(Bed):
         self.assertEqual((proc.returncode, out[-1]["error"]["code"], out[-1]["store"], out[-1]["frozen"]),
                          (1, "signal", "sqlite", False), out)
         self.assertTrue((self.bed / "timer").exists())
+
+    def test_a_failure_after_the_freeze_is_gone_never_moves_the_store_again(self):
+        """The freeze is lifted, somebody writes, and only then the step fails (its line cannot be printed): the action
+        lies where the marker points, so the marker stays, there and on the way back."""
+        name = str(self.bed / "clone" / "scripts" / "ap-academy-move")
+        loader = importlib.machinery.SourceFileLoader("ap_academy_move", name)
+        script = importlib.util.module_from_spec(importlib.util.spec_from_loader("ap_academy_move", loader))
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+
+        def cut(obj):
+            if obj.get("step") == "lift":
+                self.assertTrue(self.act(f"just-after-the-lift-{self.marked()}"))
+                raise BrokenPipeError
+
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            loader.exec_module(script)
+            with mock.patch.object(script, "emit", cut):
+                for verb, on_postgresql in ((lambda m: m.install(False), True), (lambda m: m.back(False), False)):
+                    with self.assertRaises(BrokenPipeError):
+                        verb(script.Move())
+                    self.assertEqual((self.marked(), (self.store / "freeze.json").exists()), (on_postgresql, False))
+                    self.assertIn(f"just-after-the-lift-{on_postgresql}", self.held())
+                    self.assertTrue((self.bed / "timer").exists())
+        self.assertIn("just-after-the-lift-True", self.held(), "what PostgreSQL took came back")
 
     def test_a_timer_that_does_not_start_is_a_failure_and_does_not_hide_the_first_one(self):
         self.flag("timer-broken")

@@ -293,7 +293,8 @@ class Move:
 
     def preflight(self):
         with self.step("preflight") as facts:
-            if os.geteuid() != 0:
+            # Another user sees neither the files that a process holds open nor the server's socket.
+            if os.geteuid() != 0 and not os.environ.get("AP_MOVE_CONFIG"):
                 raise Stop("not_root")
             moved = self.on_postgresql()
             # Once moved, the old file may be gone: it is kept for 30 days only.
@@ -429,8 +430,9 @@ class Move:
                            for entry in map(os.fsencode, (f"/proc/{pid}/fd/{n}" for n in os.listdir(f"/proc/{pid}/fd")))
                            if os.path.islink(entry))
                 if not held and comm in ENGINES:
-                    words = b"".join(open(f"/proc/{pid}/{n}", "rb").read() for n in ("cmdline", "environ"))
-                    held = re.search(re.escape(name) + rb"(?=[/\0]|$)", words) is not None
+                    for source in ("cmdline", "environ"):
+                        with open(f"/proc/{pid}/{source}", "rb") as fh:
+                            held = held or re.search(re.escape(name) + rb"(?=[/\0]|$)", fh.read()) is not None
             except OSError:
                 continue  # it ended while it was read
             if held:
@@ -619,9 +621,12 @@ class Move:
 
     def return_to(self, postgresql):
         """The store as it was before this run froze it, for nobody could write meanwhile: first where it lives, then the
-        freeze. No signal cuts this."""
+        freeze. No signal cuts this. Once the freeze is gone somebody may have written where the marker points, so a
+        failure from then on (the line of `lift` that cannot be printed, a signal) changes nothing here."""
         for s in SIGNALS:
             signal.signal(s, signal.SIG_IGN)
+        if not os.path.lexists(self.path(FROZEN)):
+            return
         with self.step("return") as facts:
             facts["store"] = "postgresql" if postgresql else "sqlite"
             if postgresql:
