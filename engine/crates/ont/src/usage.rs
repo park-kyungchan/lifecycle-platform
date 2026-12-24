@@ -280,8 +280,14 @@ const SPECS: &[Spec] = &[
         command: Serve,
         words: &["serve"],
         files: &[0],
-        form: "serve --bind ADDR:PORT [--tailscale-socket PATH] [--client NAME]",
-        options: &["--bind", "--tailscale-socket", "--client", "--sql-store"],
+        form: "serve --bind ADDR:PORT [--tailscale-socket PATH] [--client NAME] [--allow-host NAME:PORT]",
+        options: &[
+            "--bind",
+            "--tailscale-socket",
+            "--client",
+            "--sql-store",
+            "--allow-host",
+        ],
         stdin: false,
         fields: "HTTP/1.1 tailnet server: GET /healthz, POST /mcp, POST /v1/<op>",
         example: "ont serve --bind 100.64.0.1:8080",
@@ -395,6 +401,10 @@ pub(crate) const OPTIONS: &[(&str, &str)] = &[
     (
         "--tailscale-socket",
         "PATH (absolute, default /run/tailscale/tailscaled.sock)",
+    ),
+    (
+        "--allow-host",
+        "NAME:PORT (another Host value ont serve answers; repeatable)",
     ),
     (
         "--source-repository",
@@ -585,9 +595,9 @@ mod tests {
     fn usage_and_dispatch_have_the_same_commands_and_options() {
         let help = help(&[]).unwrap_or(Value::Null);
         assert_eq!(help["commands"].as_array().map(Vec::len), Some(SPECS.len()));
-        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added, and by 2392 bytes when pg check-ddl/refresh-ddl/rollback-ddl were added (Wave 10 Track A), and by 161 bytes when --reason and --verified-backup were added to pg rollback-ddl (Wave 10C), and by ~600 bytes when pg reconcile-indexes was added (Wave 18), and by ~550 bytes when backup retire-stale-v2 and --no-prune were added.
+        // Help text budget in bytes, raised from 5500 by 406 bytes when serve was added (2026-11-24) and by 74 bytes when --sql-store was added, and by 163 bytes when store convert was added, and by 150 bytes when aggregate and log took --sql-store, and by 93 bytes when describe, render and backup took --sql-store, and by 28 bytes when action validate and apply took --sql-store, and by 494 bytes when action batch was added, and by 13 bytes when fn took --sql-store; mcp and serve taking --sql-store (28 bytes) fit under it; and by 310 bytes when schema plan was added (the entry 196, --markdown 16, --accepted-by 68, schema install's --sql-store and --accepted-by 30), and by 494 bytes when scenario was added, and by 383 bytes when --door-assertion-fd (345) and log actor_trust (38) were added, and by 2392 bytes when pg check-ddl/refresh-ddl/rollback-ddl were added (Wave 10 Track A), and by 161 bytes when --reason and --verified-backup were added to pg rollback-ddl (Wave 10C), and by ~600 bytes when pg reconcile-indexes was added (Wave 18), and by ~550 bytes when backup retire-stale-v2 and --no-prune were added, and by 118 bytes when serve took --allow-host.
         assert!(
-            help.to_string().len() < 11400,
+            help.to_string().len() < 11518,
             "help length {}",
             help.to_string().len()
         );

@@ -763,7 +763,13 @@ fn a_read_by_a_role_without_a_grant_is_refused_over_mcp() {
     assert_eq!(options("mcp"), json!(["--client", "--sql-store"]));
     assert_eq!(
         options("serve"),
-        json!(["--bind", "--tailscale-socket", "--client", "--sql-store"])
+        json!([
+            "--bind",
+            "--tailscale-socket",
+            "--client",
+            "--sql-store",
+            "--allow-host"
+        ])
     );
     let name = "a_read_by_a_role_without_a_grant_is_refused_over_mcp";
     let t = desk_vault("mcp");

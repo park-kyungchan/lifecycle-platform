@@ -425,9 +425,12 @@ fn http_req(
     body: &[u8],
 ) -> RawResponse {
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n",
         body.len()
     );
+    if method == "POST" {
+        req.push_str("Content-Type: application/json\r\n");
+    }
     for (k, v) in extra_headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -711,6 +714,7 @@ fn tailscale_whois_real_unix_socket_chunked_tags_and_rejection_cases() {
             store: t.store(),
             now: Some(NOW),
             client: String::new(),
+            allowed_hosts: Vec::new(),
         },
         resolver,
     );
@@ -817,6 +821,7 @@ fn tailscale_whois_real_unix_socket_chunked_tags_and_rejection_cases() {
             store: missing_store.clone(),
             now: Some(NOW),
             client: String::new(),
+            allowed_hosts: Vec::new(),
         },
         Arc::new(TailscaleWhois::new(sock_path.clone())),
     );
@@ -868,6 +873,7 @@ fn tailscale_whois_real_unix_socket_chunked_tags_and_rejection_cases() {
             store: missing_store,
             now: Some(NOW),
             client: String::new(),
+            allowed_hosts: Vec::new(),
         },
         Arc::new(TailscaleWhois::new(t.path("no-such-socket.sock"))),
     );
@@ -896,6 +902,7 @@ fn all_v1_endpoints_status_codes_and_excluded_admin_endpoints() {
             store: t.store(),
             now: Some(NOW),
             client: String::new(),
+            allowed_hosts: Vec::new(),
         },
         resolver,
     );
@@ -1081,6 +1088,7 @@ fn all_v1_endpoints_status_codes_and_excluded_admin_endpoints() {
             store: bad_store,
             now: Some(NOW),
             client: String::new(),
+            allowed_hosts: Vec::new(),
         },
         MockResolver::ok("ts:alice@example.com", "laptop-1"),
     );
@@ -1338,6 +1346,7 @@ fn server_env_ont_role_and_ont_agent_are_never_inherited_by_remote_requests() {
             store: t.store(),
             now: Some(NOW),
             client: String::new(),
+            allowed_hosts: Vec::new(),
         },
         MockResolver::ok("ts:alice@example.com", "laptop-1"),
     );
@@ -1471,6 +1480,7 @@ fn mcp_over_http_methods_notifications_ont_index_refusal_and_bounds() {
             store: t.store(),
             now: Some(NOW),
             client: String::new(),
+            allowed_hosts: Vec::new(),
         },
         MockResolver::ok("ts:alice@example.com", "laptop-1"),
     );
@@ -1625,7 +1635,8 @@ fn mcp_over_http_methods_notifications_ont_index_refusal_and_bounds() {
 
     // Body > mcp::MAX_LINE -> 413 JSON-RPC -32600 request_too_large (detected from Content-Length)
     let oversize_head = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+        "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        srv.addr,
         ont::mcp::MAX_LINE + 1
     );
     let r = send_raw(srv.addr, oversize_head.as_bytes());
@@ -1712,6 +1723,7 @@ fn http_framing_header_limit_concurrency_cap_and_panic_containment() {
             store: t.store(),
             now: Some(NOW),
             client: String::new(),
+            allowed_hosts: Vec::new(),
         },
         Arc::clone(&gate) as Arc<dyn PeerIdentityResolver>,
     );
@@ -1879,5 +1891,81 @@ fn concurrent_http_writes_serialize_without_store_busy() {
         .len();
     assert_eq!(objects, WRITERS);
 
+    srv.stop();
+}
+
+#[test]
+fn a_web_page_in_an_admitted_browser_is_refused_before_routing() {
+    // spec: specs/ont/serve.md#R18
+    let t = Temp::new("browser");
+    let fn_prog = t.write_script("fn.sh", "echo '{}'");
+    t.install_schema(&synthetic_schema(&fn_prog));
+    let srv = RunningServer::start(
+        Config {
+            store: t.store(),
+            now: Some(NOW),
+            client: String::new(),
+            allowed_hosts: vec!["ont.example.ts.net:7432".to_string()],
+        },
+        MockResolver::ok("ts:alice@example.com", "laptop-1"),
+    );
+    let own = format!("Host: {}\r\n", srv.addr);
+    let json_type = "Content-Type: application/json\r\n";
+    let send = |method: &str, path: &str, headers: &str| {
+        let body = if method == "POST" { "{}" } else { "" };
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        send_raw(srv.addr, req.as_bytes())
+    };
+
+    for path in ["/v1/action/apply", "/v1/describe", "/mcp"] {
+        for (headers, code) in [
+            (
+                format!("{own}{json_type}Origin: https://page.example\r\n"),
+                "cross_origin_request",
+            ),
+            (
+                format!("{own}{json_type}Origin: null\r\n"),
+                "cross_origin_request",
+            ),
+            (
+                format!("{own}{json_type}Sec-Fetch-Site: cross-site\r\n"),
+                "cross_origin_request",
+            ),
+            (
+                format!("{own}{json_type}Sec-Fetch-Site: same-site\r\n"),
+                "cross_origin_request",
+            ),
+            (
+                format!("Host: page.example:7432\r\n{json_type}"),
+                "host_not_allowed",
+            ),
+            (json_type.to_string(), "host_not_allowed"),
+            (own.clone(), "content_type_not_json"),
+            (
+                format!("{own}Content-Type: text/plain\r\n"),
+                "content_type_not_json",
+            ),
+        ] {
+            let r = send("POST", path, &headers);
+            assert_eq!(r.status, 403, "{path} {headers:?}: {}", r.body);
+            assert_eq!(r.json()["code"], code, "{path} {headers:?}");
+        }
+    }
+    // A rebound name cannot read either.
+    let r = send("GET", "/healthz", "Host: page.example:7432\r\n");
+    assert_eq!(r.status, 403, "{}", r.body);
+
+    for headers in [
+        format!("{own}Content-Type: Application/JSON; charset=utf-8\r\n"),
+        format!("{own}{json_type}Sec-Fetch-Site: same-origin\r\n"),
+        format!("{own}{json_type}Sec-Fetch-Site: none\r\n"),
+        format!("Host: ONT.example.ts.net:7432\r\n{json_type}"),
+    ] {
+        let r = send("POST", "/v1/describe", &headers);
+        assert_eq!(r.status, 200, "{headers:?}: {}", r.body);
+    }
     srv.stop();
 }

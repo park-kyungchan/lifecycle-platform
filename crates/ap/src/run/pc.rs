@@ -816,8 +816,104 @@ pub(super) fn take_patch(
     }
     Ok(bytes.to_vec())
 }
+/// The directories an author's patch never touches (R84): Git's own, and those where Git or an
+/// agent CLI of this host reads hooks and settings.
+const GUARDED: [&str; 5] = [".git", ".claude", ".gemini", ".codex", ".githooks"];
+/// Whether every mode the patch names is a regular file's (no symlink, no submodule) and no line
+/// renames or copies: the PC's side makes its patch with `--no-renames` (R84).
+fn plain_modes(bytes: &[u8]) -> bool {
+    const MODES: [&[u8]; 4] = [
+        b"new file mode ",
+        b"deleted file mode ",
+        b"old mode ",
+        b"new mode ",
+    ];
+    bytes.split(|b| *b == b'\n').all(|line| {
+        if line.starts_with(b"rename ") || line.starts_with(b"copy ") {
+            return false;
+        }
+        MODES
+            .iter()
+            .find_map(|p| line.strip_prefix(*p))
+            .or_else(|| {
+                line.strip_prefix(b"index ")
+                    .and_then(|rest| rest.splitn(2, |b| *b == b' ').nth(1))
+            })
+            .is_none_or(|mode| mode == b"100644" || mode == b"100755")
+    })
+}
+/// The screen of an author's patch before anything of it is applied (R84): `pc_patch_unsafe` when
+/// it creates or changes a symlink or a submodule, touches a path under a directory of `GUARDED`, or
+/// writes a path Git ignores; `pc_patch_refused` when Git cannot say.
+fn screen(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    file: &str,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
+    const REFUSED: &str = "pc_patch_refused";
+    const UNSAFE: &str = "pc_patch_unsafe";
+    if !plain_modes(bytes) {
+        return Err(UNSAFE);
+    }
+    // The paths as `git apply` itself reads them.
+    let listed = super::git(s, env, cwd, &["apply", "--numstat", "-z", file])
+        .ok()
+        .filter(|r| r.success)
+        .ok_or(REFUSED)?
+        .stdout;
+    let mut paths = vec![];
+    for record in listed.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let path = record.splitn(3, |b| *b == b'\t').nth(2).ok_or(REFUSED)?;
+        let path = std::str::from_utf8(path).map_err(|_| UNSAFE)?;
+        if path
+            .split('/')
+            .any(|part| GUARDED.iter().any(|d| part.eq_ignore_ascii_case(d)))
+        {
+            return Err(UNSAFE);
+        }
+        // `./`: a name that starts with `:` is a path, not pathspec magic.
+        paths.push(format!("./{path}"));
+    }
+    if paths.is_empty() {
+        return Err(REFUSED);
+    }
+    let top = super::git(s, env, cwd, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .filter(|r| r.success)
+        .and_then(|r| check::line(r.stdout))
+        .ok_or(REFUSED)?;
+    for chunk in paths.chunks(100) {
+        let chunk = chunk.iter().map(String::as_str);
+        // What the index holds there now, so that a section without a mode line is seen too.
+        let mut words = vec!["--literal-pathspecs", "ls-files", "-s", "-z", "--"];
+        words.extend(chunk.clone());
+        let held = super::git(s, env, &top, &words)
+            .ok()
+            .filter(|r| r.success)
+            .ok_or(REFUSED)?
+            .stdout;
+        if held
+            .split(|b| *b == 0)
+            .any(|e| e.starts_with(b"120000 ") || e.starts_with(b"160000 "))
+        {
+            return Err(UNSAFE);
+        }
+        // Exit 1: none of them is ignored; 0: one is.
+        let mut words = vec!["check-ignore", "--"];
+        words.extend(chunk);
+        match super::git(s, env, &top, &words).map_err(|_| REFUSED)?.exit {
+            Some(1) => {}
+            Some(0) => return Err(UNSAFE),
+            _ => return Err(REFUSED),
+        }
+    }
+    Ok(())
+}
 /// The apply of an author's patch to `cwd` (R84): `cwd` must still be at the commit the launch was
-/// sent and have nothing to commit, and the patch must apply there whole (`git apply --check`); then
+/// sent and have nothing to commit, the patch must pass `screen` and apply there whole
+/// (`git apply --check`); then
 /// it is applied to the working tree alone, so `HEAD` and the index stay as they were. Returns the
 /// record's `patch` (`sha256`, `bytes`, `files`), or `pc_patch_refused` with `cwd` as it was: a
 /// patch that applied in part is undone (the files it named, back to `HEAD`, and the files it made,
@@ -871,6 +967,7 @@ pub(super) fn apply<I: System>(
     let file = dir.join("patch");
     fs::write(&file, bytes).map_err(|_| REFUSED)?;
     let file = file.to_str().ok_or(REFUSED)?.to_owned();
+    screen(s, &clean, &q.cwd, &file, bytes)?;
     let words = |check: bool| {
         let mut w = vec!["apply", "--binary", "--whitespace=nowarn"];
         if check {
