@@ -2262,7 +2262,8 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
         return;
     }
     let f = Fake::new().with_policy();
-    fs::write(f.t.join("pc/down"), "").unwrap();
+    // Without `hosts.pc` a call runs here; one that the PC did not take does not (check.md R47).
+    f.policy_with_pc(false);
     write(&f.t.join("build.lock"), "", 0o644);
     let (door, repo) = (f.door(), f.s("repo"));
     let t = f.t.clone();
@@ -2295,18 +2296,16 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
     .to_owned();
     let r = f.request("implementer");
     let running = f.start(r, true);
-    // `--here` runs the command although the PC did not take it (check.md R47). Its status is
-    // `ap check`'s; its row comes from the door.
-    let four = check_client(
-        &t,
-        &door,
-        &[&repo, "--here", "--", "sh", "-c", "echo out; exit 4"],
-    );
+    // The command's status is `ap check`'s; its row comes from the door.
+    let four = check_client(&t, &door, &[&repo, "--", "sh", "-c", "echo out; exit 4"]);
     assert_eq!(four.status.code(), Some(4), "{four:?}");
     assert_eq!(text(&four.stdout), "out\n");
-    assert_eq!(text(&four.stderr), "check: on this host (pc_unreachable)\n");
+    assert_eq!(
+        text(&four.stderr),
+        "check: on this host (no_pc_in_policy)\n"
+    );
     // A command that does not start: 127, and its row's exit is null.
-    let none = check_client(&t, &door, &[&repo, "--here", "--", "/nonexistent/program"]);
+    let none = check_client(&t, &door, &[&repo, "--", "/nonexistent/program"]);
     assert_eq!(none.status.code(), Some(127), "{none:?}");
     // Refused by its dir: the command runs in the other worktree, as `door_refused`.
     let refused_dir = check_client(&t, &door, &[&other, "--", "true"]);
@@ -2373,7 +2372,7 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
     assert_eq!(
         (&rows[0]["reason"], &rows[0]["exit"], &rows[0]["command"]),
         (
-            &json!("pc_unreachable"),
+            &json!("no_pc_in_policy"),
             &json!(4),
             &json!(["sh", "-c", "echo out; exit 4"])
         )
@@ -2425,7 +2424,7 @@ fn r20_a_check_run_here_under_the_door_leaves_one_row_through_the_door() {
     let (check, checked) = (json!("check"), json!("checked"));
     let (sh, prog, tru) = (json!("sh"), json!("/nonexistent/program"), json!("true"));
     let (null, zero) = (Value::Null, json!(0));
-    let (here, gone) = (json!("pc_unreachable"), json!("not_admitted"));
+    let (here, gone) = (json!("no_pc_in_policy"), json!("not_admitted"));
     assert_eq!(
         seen,
         [
@@ -2600,7 +2599,7 @@ const COMMIT_THEN_CHECK: &str = r#"export AP_POLICY_FILE=@D@/policy.json HOST_CA
 cd @R@ || exit 1
 git -c user.name=t -c user.email=t@e commit -q --allow-empty -m two || exit 1
 git rev-parse HEAD > @D@/new-head
-ap check @R@ --here -- sh -c true
+ap check @R@ -- sh -c true
 echo $? > @D@/check.rc
 "#;
 
@@ -2613,7 +2612,7 @@ fn r3_r15_a_row_names_the_head_the_stage_reported_after_a_commit_in_the_stage() 
         return;
     }
     let f = Fake::new().with_policy();
-    fs::write(f.t.join("pc/down"), "").unwrap();
+    f.policy_with_pc(false);
     let repo = f.s("repo");
     let before = text(
         &Command::new("git")

@@ -5066,7 +5066,7 @@ fn under_door(
         Some((door::Closing::Refused(..), id)) => ("door_refused".to_owned(), id),
         Some((door::Closing::Ended(_), _)) | None => ("no_door".to_owned(), None),
     };
-    let ran = if kept_off(&reason) && !call.here {
+    let ran = if kept_off(&reason) {
         say_not_run(&reason);
         Ran {
             exit: 75,
