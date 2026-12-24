@@ -244,7 +244,8 @@ class CheckJobs(unittest.TestCase):
                 code, out, err, events = self.run_check(*args, extra=extra)
                 self.assertEqual(code, 0, (out, err))
                 self.assertEqual(self.max_running(events), peak)
-                self.assertEqual([line for line in out if line.endswith(": begin")],
+                # A step's `unittest -v` writes its test id before the line when both outputs are one.
+                self.assertEqual([line.split(" ... ")[-1] for line in out if line.endswith(": begin")],
                                  [f"{n}: begin" for n in ORDER if n != "check-policy-model-lists"])  # its output is discarded
 
     # spec: specs/ap/check.md#R42
