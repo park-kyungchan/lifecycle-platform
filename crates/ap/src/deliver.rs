@@ -2452,7 +2452,7 @@ enum CiGateVerdict {
 /// its job, and None without a run or while the run lists none; the error is the detail's members.
 fn actions_check(s: &mut impl System, repository: &str, tip: &str) -> Result<Option<Value>, Value> {
     let policy = policy_of(s);
-    match required_check(s, &policy, repository, tip, Of::Commit, 15_000) {
+    match required_check(s, &policy, repository, tip, Of::Tip, 15_000) {
         Ok(found) => Ok(found.and_then(|f| f.job)),
         Err(Unread::Token(_)) => Err(json!({"why": "stage_token_unreadable"})),
         Err(u) => Err(json!({"why": "actions_unreadable", "said": u.failure().detail})),

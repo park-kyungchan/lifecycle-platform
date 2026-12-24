@@ -245,10 +245,10 @@ impl Unread {
 const REFUSED: &str = "Resource not accessible by personal access token";
 const NO_ANSWER: &str = "no_answer";
 
-/// The errors of an answer of GitHub: the list of a GraphQL answer, or a REST answer itself.
+/// The errors of an answer of GitHub: those it lists, and a REST answer itself, whose message is its own.
 fn errors(v: &Value) -> Vec<&Value> {
     match v["errors"].as_array() {
-        Some(errors) => errors.iter().collect(),
+        Some(errors) => errors.iter().chain(v.get("message").map(|_| v)).collect(),
         None => vec![v],
     }
 }

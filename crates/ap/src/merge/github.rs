@@ -359,7 +359,7 @@ pub(super) fn wait_pr_checks(
     }
 }
 
-/// Reads the job `rust` of the newest run of `commit` (`specs/ap/gate.md` R6), whose id is that of its
+/// Reads the job `rust` of the newest push run of the candidate `commit` (`specs/ap/gate.md` R6), whose id is that of its
 /// check run: null while there is none, and as inner error what `gh` said when GitHub gave no answer
 /// this time. With `after_id`, only a job newer than that id is looked at (R18: the job of a rerun, not
 /// the failed one it replaces).
@@ -370,7 +370,7 @@ fn read_commit_check_run(
     after_id: Option<u64>,
 ) -> Result<Result<Value, String>, Failure> {
     let policy = crate::policy::policy(s).ok().flatten().unwrap_or_default();
-    match required_check(s, &policy, repository, commit, Of::Commit, 30_000) {
+    match required_check(s, &policy, repository, commit, Of::Candidate, 30_000) {
         Ok(found) => {
             let newer = |j: &Value| after_id.is_none_or(|a| j["id"].as_u64().unwrap_or(0) > a);
             Ok(Ok(found

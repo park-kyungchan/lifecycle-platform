@@ -14,6 +14,8 @@ const CORPUS: (&str, &str) = (
     "park-kyungchan/lifecycle-corpus",
     ".github/workflows/check.yml",
 );
+/// An entry is about 20 KB and an answer of `gh` is bounded at 1 MiB (`host.rs`).
+const PER_PAGE: usize = 30;
 const MOST_PAGES: u32 = 10;
 
 /// What a commit is to its runs: which events count, and whether a skipped job is set aside.
@@ -21,14 +23,17 @@ const MOST_PAGES: u32 = 10;
 pub(crate) enum Of<'a> {
     /// The head of this pull request, whose branch has this name.
     Head { number: u64, branch: &'a str },
-    /// A commit itself: a candidate of the train or the tip of the trunk.
-    Commit,
+    /// A candidate of the train, judged by the run of its push alone.
+    Candidate,
+    /// The tip of the trunk.
+    Tip,
 }
 impl Of<'_> {
     fn events(self) -> &'static [&'static str] {
         match self {
             Of::Head { .. } => &["pull_request"],
-            Of::Commit => &["push", "workflow_dispatch", "schedule"],
+            Of::Candidate => &["push"],
+            Of::Tip => &["push", "workflow_dispatch", "schedule"],
         }
     }
     /// A run of a head is one of its own branch in the repository itself (R9).
@@ -39,7 +44,7 @@ impl Of<'_> {
                 run["head_branch"] == branch
                     && from.is_some_and(|from| same_repository(from, repository))
             }
-            Of::Commit => true,
+            Of::Candidate | Of::Tip => true,
         }
     }
 }
@@ -185,13 +190,14 @@ fn pulls(
     }
     let mut all = vec![];
     for page in 1..=MOST_PAGES {
+        // `gh api` would replace a bare `:repo`, `:owner` or `:branch` at the start of the name.
         let path = format!(
-            "repos/{repository}/pulls?state=all&head={owner}:{name}&per_page=100&page={page}"
+            "repos/{repository}/pulls?state=all&head={owner}%3A{name}&per_page={PER_PAGE}&page={page}"
         );
         let answer = get(s, policy, repository, &path, ms)?;
         let shown = answer.as_array().ok_or_else(malformed)?;
         all.extend(shown.iter().cloned());
-        if shown.len() < 100 {
+        if shown.len() < PER_PAGE {
             return Ok(all);
         }
     }
@@ -210,7 +216,7 @@ fn list(
 ) -> Result<Vec<Value>, Unread> {
     let mut all = vec![];
     for page in 1..=MOST_PAGES {
-        let path = format!("{path}&per_page=100&page={page}");
+        let path = format!("{path}&per_page={PER_PAGE}&page={page}");
         let answer = get(s, policy, repository, &path, ms)?;
         let (Some(total), Some(shown)) =
             (answer["total_count"].as_u64(), answer[member].as_array())
