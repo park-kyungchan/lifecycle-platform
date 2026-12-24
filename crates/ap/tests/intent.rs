@@ -1983,7 +1983,7 @@ fn r18_show_skips_log_for_zero_or_one_criterion_and_preserves_unlogged_before_lo
         &mut f,
         &with(
             draft(),
-            json!({"criteria": [{"statement": "Logged.", "check": "c1"}]}),
+            json!({"criteria": [{"statement": "First use: logged.", "check": "c1"}]}),
         ),
     );
     // Inject an unlogged criterion with a strictly later distinct timestamp.
@@ -2022,7 +2022,7 @@ fn r18_show_breaks_early_once_all_criteria_found_without_reading_trailing_log_pa
         &mut f,
         &with(
             draft(),
-            json!({"criteria": [{"statement": "Early.", "check": "c0"}]}),
+            json!({"criteria": [{"statement": "First use: early.", "check": "c0"}]}),
         ),
     );
     f.now = "2026-11-17T12:00:02Z".into();
@@ -2101,7 +2101,7 @@ fn r18_show_pushes_param_intent_key_and_selects_request_fields_with_exact_orderi
             json!({"criteria": [
                 {"statement": "First.", "check": "c1"},
                 {"statement": "Second.", "check": "c2"},
-                {"statement": "Third.", "check": "c3"}
+                {"statement": "First use: third.", "check": "c3"}
             ]}),
         ),
     );
