@@ -5746,7 +5746,7 @@ fn pc_key() -> String {
 // spec: specs/ap/watch.md#R58
 // spec: specs/ap/watch.md#R7
 #[test]
-fn r58_more_than_two_fallbacks_to_this_host_in_24_hours_open_one_finding() {
+fn r58_more_than_two_checks_without_a_worker_in_24_hours_open_one_finding() {
     let key = k("host", "check fallback");
     let day = 86_400;
     let mut f = F::quiet();
@@ -5788,6 +5788,53 @@ fn r58_more_than_two_fallbacks_to_this_host_in_24_hours_open_one_finding() {
     put(&mut f, CHECKS_LOG, &lines);
     let v = f.pass_close2();
     assert_eq!(v["closed"], json!([key]), "{v}");
+}
+
+// spec: specs/ap/watch.md#R58
+#[test]
+fn r58_checks_that_did_not_run_count_and_are_not_said_to_have_run_here() {
+    let key = k("host", "check fallback");
+    let mut f = F::quiet();
+    pc_policy(&mut f);
+    f.at(20);
+    let now = f.now();
+    // The rows of `specs/ap/check.md` R47: a call of its own (exit 75) and a stage's report (exit null).
+    let row = |ago: u64, reason: &str, stage: bool| {
+        let mut v: Value =
+            serde_json::from_str(&checks_line(now - ago, "not_run", json!(reason))).unwrap();
+        v["exit"] = json!(75);
+        if stage {
+            v["exit"] = Value::Null;
+            v["reported_by"] = json!("stage");
+        }
+        v.to_string()
+    };
+    // Two without a worker; a hold, a refusal of the door and a skip row past its time are none.
+    let mut lines = vec![
+        row(7_200, "pc_queue_timeout", false),
+        row(7_100, "pc_held", false),
+        row(7_000, "door_refused", true),
+        row(6_900, "skip_rows_owed", true),
+        row(6_800, "pc_queue_timeout", true),
+    ];
+    put(&mut f, CHECKS_LOG, &lines);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([]), "{v}");
+    lines.push(row(6_000, "cloud_unreachable", false));
+    put(&mut f, CHECKS_LOG, &lines);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([key]), "{v}");
+    let o = f.finding(&key);
+    let summary = o["summary"].as_str().unwrap();
+    assert!(summary.contains("no worker took"), "{summary}");
+    assert!(!summary.contains("this host ran"), "{summary}");
+    assert_eq!(
+        o["evidence"],
+        format!(
+            "3 in 24 hours: cloud_unreachable 1, pc_queue_timeout 2; the newest at {}",
+            utc(now - 6_000)
+        )
+    );
 }
 
 // spec: specs/ap/watch.md#R30
@@ -7275,7 +7322,7 @@ fn r30_r33_stopped_cloud_is_never_pc_down_or_drift_and_drift_runs_only_when_it_a
     let v = f.pass();
     assert_eq!(v["detectors"]["host"]["state"], "ok", "{v}");
     assert_eq!(drift_state(&v), "ok", "{v}");
-    // The calls that fell back to this host are the finding of R58, and no other.
+    // The calls no worker took are the finding of R58, and no other.
     assert_eq!(opened(&v), [k("host", "check fallback")], "{v}");
     assert!(
         !f.programs().iter().any(|(p, _)| p == "gcloud"),

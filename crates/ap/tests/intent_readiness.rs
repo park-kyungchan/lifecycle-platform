@@ -719,3 +719,25 @@ fn readiness_advisories_cover_recon_and_na_and_missing_entry_mode() {
         "partial focus must trigger missing_canonical_focus: {res3}"
     );
 }
+
+// spec: specs/ap/intent.md#R32
+#[test]
+fn r32_readiness_blocks_a_confirmation_on_the_first_use_alone() {
+    let mut f = Fake::new();
+    f.add_intent("demo", json!({}));
+    f.put(
+        "c1",
+        json!({"object_type":"criterion","intent":oid("intent","demo"),"statement":"First use: u has used it","check":"c","state":"open","added_at":"2026-11-17T12:00:00Z"}),
+    );
+    let ask = json!({"op":"readiness","intent":"demo","for":"confirm","agent":"agy","session":"lead-s1","by":"q-yes"});
+    let confirm = json!({"op":"confirm","request_id":"m1","intent":"demo","agent":"agy","session":"lead-s1","by":"q-yes"});
+    assert_parity(
+        f.clone(),
+        ask.clone(),
+        confirm.clone(),
+        false,
+        &["no_criterion"],
+    );
+    f.add_criterion("c2", "demo", "open");
+    assert_parity(f, ask, confirm, true, &[]);
+}

@@ -6635,6 +6635,25 @@ fn r4_r17_parked_findings_lists_non_private_and_counts_private_apart() {
     assert_eq!(body[10], "3 lessons/academy/phone counted apart");
 }
 
+// spec: specs/ap/status.md#R68
+#[test]
+fn r68_open_criteria_of_ended_intents_are_not_counted_over_all_intents() {
+    let mut f = fixture();
+    let before = run(&mut f, &Call::Overview)["intents"].clone();
+    intent(&mut f, "old-retired", "retired", json!({}));
+    criterion(&mut f, "c-orphan-1", "old-retired", "open");
+    criterion(&mut f, "c-orphan-2", "old-retired", "open");
+    criterion(&mut f, "c-orphan-3", "gamma-done", "open");
+    let v = run(&mut f, &Call::Overview);
+    assert_eq!(v["intents"], before);
+    let open = v["intents"].as_array().unwrap().iter();
+    let open: u64 = open.map(|i| i["criteria"]["open"].as_u64().unwrap()).sum();
+    assert_eq!(open, 1);
+    // Asked by its key, the ended intent still shows what the store holds.
+    let one = run(&mut f, &Call::Key("old-retired".into()));
+    assert_eq!(one["criteria"].as_array().unwrap().len(), 2);
+}
+
 // spec: specs/ap/status.md#R67
 // spec: specs/ap/status.md#R64
 #[test]

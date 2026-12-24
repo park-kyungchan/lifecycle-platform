@@ -939,8 +939,9 @@ fn pc_down(
     Ok(())
 }
 
-/// `check fallback` (R58): more than two checks of the last 24 hours ran on this host because no worker
-/// took them, by the rows of the checks log. A hold (`pc_held`) is the owner's word, not a fallback.
+/// `check fallback` (R58): more than two checks of the last 24 hours were taken by no worker, by the
+/// rows of the checks log: `not_run`, or `local` in a row of an `ap` that still ran them here. A hold
+/// (`pc_held`) is the owner's word and does not count.
 fn check_fallback(
     s: &mut impl System,
     now: u64,
@@ -967,13 +968,13 @@ fn check_fallback(
         }
         // The first word of a reason: a floor's row names its pool and amount after it.
         let word = row["reason"].as_str().and_then(|w| w.split(' ').next());
-        let Some(word) = word.filter(|_| row["host"] == "local") else {
+        let Some(word) = word.filter(|_| row["host"] == "not_run" || row["host"] == "local") else {
             continue;
         };
-        let fell_back = ["pc_", "cloud_", "budget_floor", "floor_invalid"]
+        let untaken = ["pc_", "cloud_", "budget_floor", "floor_invalid"]
             .iter()
             .any(|p| word.starts_with(p));
-        if fell_back && word != "pc_held" {
+        if untaken && word != "pc_held" {
             *reasons.entry(clean_token(word, 40, "-")).or_default() += 1;
             newest = newest.max(end);
         }
@@ -984,8 +985,8 @@ fn check_fallback(
         r.signals.push(Signal::new(
             "check fallback".into(),
             Severity::Act,
-            "this host ran checks that no worker took; repair what the reasons name \
-             (`specs/ap/check.md` R4)",
+            "no worker took these checks, so they did not run; repair what the reasons name \
+             (`specs/ap/check.md` R4, R47)",
             format!(
                 "{count} in 24 hours: {}; the newest at {}",
                 by.join(", "),

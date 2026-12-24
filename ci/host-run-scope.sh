@@ -363,8 +363,8 @@ sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 2
   # of a fake tailscale never reaches. The fakes ont and tailscale lie in bin, which the view cannot
   # write: their files show they ran outside it. The stage's ap check reads this second policy. Its
   # whole check is refused whole_suite_refused, with a reason or without, and runs nothing; another
-  # command with --reason runs here, and the door appends its row from the stage's report
-  # (specs/ap/door.md R3, R17).
+  # command with --reason is not run, because no worker takes it (specs/ap/check.md R47), and the
+  # door appends its row from the stage's report (specs/ap/door.md R3, R17).
   printf '{"models":{"allowed":["haiku"],"never":[]},"accounts":{"claude":["%s","%s"]},"hosts":{"pc":{"ssh":"nobody@no-such-pc.invalid","work":"/nonexistent/ap-checks","busy_load":0.75}}}' \
     "$t/acct" "$t/acctB" > "$t/policy-door.json"
   mkdir -p "$t/dcwd"; printf '#!/bin/sh\necho checked\n' > "$t/dcwd/check"; chmod 0755 "$t/dcwd/check"
@@ -401,10 +401,10 @@ DOOR
     | env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$t/policy-door.json" \
       AP_DOOR_LOG="$t/door.jsonl" AP_CHECKS_LOG="$t/checks.jsonl" "$ap" run > "$t/door.out" 2> "$t/door.err"; rc=$?
   ans=$(cat "$t/door.md" 2> /dev/null)
-  { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; bare 2 {error:{code:whole_suite_refused,detail:null,field:command}}|; check 0 check: on this host (pc_unreachable)|" ]; } \
-    && ok "door: ap fn route answered, ap fn other was refused not_granted by the engine, a whole ap check was refused whole_suite_refused, another command with a reason ran here after pc_unreachable: $ans" \
+  { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; bare 2 {error:{code:whole_suite_refused,detail:null,field:command}}|; check 75 check: not run (pc_unreachable); push for hosted CI or pass --here|" ]; } \
+    && ok "door: ap fn route answered, ap fn other was refused not_granted by the engine, a whole ap check was refused whole_suite_refused, another command with a reason was not run after pc_unreachable: $ans" \
     || bad "door: rc=$rc $ans $(tail -c 400 "$t/door.err")"
-  # The hold of the PC (specs/ap/check.md R4) is asked by the call run here, not by the stage.
+  # The hold of the PC (specs/ap/check.md R4) is asked by the door, not by the stage.
   { [ "$(grep -v '^fn sql_check_host ' "$t/bin/ont.calls" 2> /dev/null)" = "$(printf 'fn route ONT_ROLE=implementer\nfn other ONT_ROLE=implementer')" ] && grep -q '^ping ' "$t/bin/tailscale.calls" 2> /dev/null; } \
     && ok "door: the engine was asked as the implementer for both names and the ping ran, both outside the view" \
     || bad "door: ont $(cat "$t/bin/ont.calls" 2> /dev/null) tailscale $(cat "$t/bin/tailscale.calls" 2> /dev/null)"
@@ -419,11 +419,11 @@ sys.exit(oct(os.stat(f).st_mode & 0o777) != "0o600" or len(lines) != 4
   python3 -I -c 'import json,sys; t,head=sys.argv[1:3]
 rows=[json.loads(l) for l in open(t+"/checks.jsonl")]
 r=rows[0] if len(rows)==1 else {}
-sys.exit(not (r.get("host")=="local" and r.get("reason")=="pc_unreachable" and r.get("head")==head
+sys.exit(not (r.get("host")=="not_run" and r.get("reason")=="pc_unreachable" and r.get("head")==head
          and r.get("dir")==t+"/dcwd" and r.get("repository")=="example/door" and r.get("command")==["true"]
-         and r.get("exit")==0 and r.get("reported_by")=="stage" and r.get("run")==t+"/door.md.run.json"
+         and "exit" in r and r["exit"] is None and r.get("reported_by")=="stage" and r.get("run")==t+"/door.md.run.json"
          and "lock_wait_seconds" in r))' "$t" "$head" \
-    && ok "door: the call run here left one row of the checks log, appended by the door from the stage's report, with the worktree's head" \
+    && ok "door: the call that did not run left one row of the checks log, host not_run and exit null, appended by the door from the stage's report, with the worktree's head" \
     || bad "door: checks log $(cat "$t/checks.jsonl" 2> /dev/null)"
   { [ ! -e "$t/scratch3.door" ] && [ ! -e "$t/scratch3" ]; } \
     && ok "door: the door and the scratch directory are gone" \
@@ -495,9 +495,9 @@ VIEW
   { [[ "$ans" == *"; system_bus_socket failed; ont describe nonzero; ap status nonzero; door connected;"* ]]; } \
     && ok "view: a connect to the system bus fails, ont describe and ap status exit non-zero, the door connects" \
     || bad "view: bus, store and door: $ans"
-  { [[ "$ans" == *"; check 0 check: on this host (pc_unreachable)|"* ]] && [[ "$ans" != *no_pc_in_policy* ]] \
+  { [[ "$ans" == *"; check 75 check: not run (pc_unreachable); push for hosted CI or pass --here|"* ]] && [[ "$ans" != *no_pc_in_policy* ]] \
     && grep -q '^ping ' "$t/tailscale.calls" 2> /dev/null; } \
-    && ok "view: ap check read its policy and asked the door, whose ping failed: check: on this host (pc_unreachable)" \
+    && ok "view: ap check read its policy and asked the door, whose ping failed: check: not run (pc_unreachable)" \
     || bad "view: ap check: $ans $(cat "$t/tailscale.calls" 2> /dev/null)"
 fi
 

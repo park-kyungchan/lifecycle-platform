@@ -49,13 +49,19 @@ impl System for Fake {
                     .collect();
                 ok(json!({
                     "objects": [{
-                        "id": oid("intent", key),
+                        "id": body["id"],
                         "head": "r#1",
                         "observations": [{"revision": "r#1", "fields": fields}]
                     }]
                 }))
             }
             ["action", "apply", ..] => {
+                if body["action_type"] == "add_criterion" {
+                    let made = json!({"object_type":"criterion","state":"open"});
+                    self.objects.insert("cr1".into(), made);
+                    let edit = json!({"change":"initial","id":oid("criterion", "cr1")});
+                    return ok(json!({"outcome":"applied","edits":[edit]}));
+                }
                 let key = body["parameters"]["intent"]["native_key"].as_str().unwrap();
                 self.objects.insert(
                     key.into(),

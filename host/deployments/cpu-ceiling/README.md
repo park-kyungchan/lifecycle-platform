@@ -80,7 +80,9 @@ This record removes none of them.
 
 ## Undo
 
-Revert the pull request, so that the recorded files and their rows return to the previous commit. For `agents` and
+Revert the pull request and deliver the revert, so that `ap`, the policy, the recorded files and their rows return to the
+previous commit together: an `ap` from before `hosts.pc.max_authors` refuses a policy that holds it (`policy_invalid`), and a
+rollback of `ap` alone leaves the policy as it is (`specs/ap/check.md` R16). For `agents` and
 `system`, install the earlier file from the reverting merge as above. `lanes` and `user-0` have no earlier file: remove
 `/etc/systemd/system/<s>.slice.d/10-ceiling.conf` for both. Then `systemctl daemon-reload` and read the quotas back. Do
 not remove a file that `host-artifacts.json` still names, because the watch opens `drift ... absent` for it.

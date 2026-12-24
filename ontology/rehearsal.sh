@@ -2687,6 +2687,17 @@ assert fields(f_move)["intent"] == i_open and fields(f_move)["first_seen_at"] ==
 apply("close_intent", "w61-close-after-move", {"intent": i_move, "reason": "Met after moving the finding."})
 assert fields(i_move)["status"] == "met", fields(i_move)
 
+# An open criterion alone holds a confirmed intent back from met: the first use that `ap intent draft` adds
+# (specs/ap/intent.md R30) is such a one. It does not hold it back from retired (R31).
+i_first, c_first = owing_intent("w61-first-use")
+lead_refused("close_intent", "w61-close-open-criterion", {"intent": i_first, "reason": "Met."}, "criterion_not_passed")
+apply("check_criterion", "w61-c-first", {"criterion": c_first, "state": "pass", "evidence": "Rehearsal."})
+apply("close_intent", "w61-close-first-use", {"intent": i_first, "reason": "Met after its first use."})
+assert fields(i_first)["status"] == "met", fields(i_first)
+i_unused, c_unused = owing_intent("w61-unused")
+apply("retire_intent", "w61-retire-unused", {"intent": i_unused, "reason": "Retired before its first use."})
+assert (fields(i_unused)["status"], fields(c_unused)["state"]) == ("retired", "open"), fields(i_unused)
+
 # Closing the planned finding lets the intent close.
 f_close = open_f("w61-f-close")
 apply("plan_finding_as_intent", "w61-plan-close", {"finding": f_close, "intent": i_close})
