@@ -3222,6 +3222,113 @@ fn r30_an_intent_does_not_close_as_met_before_its_first_use() {
     assert_eq!(run(&mut f, &close("x2"))["status"], "met");
 }
 
+/// A drafted intent `widget-report` with the `given` criteria and the one `draft` adds, its Lead `s-lead`,
+/// and `q-yes` routed to it.
+fn to_confirm(given: Value) -> F {
+    let q = match given.as_array().is_some_and(Vec::is_empty) {
+        true => without(draft(), "criteria"),
+        false => with(draft(), json!({"criteria": given})),
+    };
+    let mut f = F::new();
+    run(&mut f, &q);
+    f.route("q-name", "widget-report");
+    let lead = json!({"intent": "widget-report", "lead_session": "s-lead", "by": "q-name"});
+    run(&mut f, &with(writer("lead", "l1"), lead));
+    f.route("q-yes", "widget-report");
+    f.calls.clear();
+    f
+}
+fn by_word(rid: &str, intent: &str) -> Value {
+    with(
+        writer("confirm", rid),
+        json!({"intent": intent, "by": "q-yes"}),
+    )
+}
+/// `confirm` of `q` is refused because only the first use stands, and nothing is applied.
+fn only_the_first_use(f: &mut F, q: &Value) {
+    let before = f.objects.clone();
+    f.calls.clear();
+    let e = refusal(f, q);
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str()),
+        ("no_criterion", "intent")
+    );
+    assert_eq!(e.after, None);
+    let message = e.detail["message"].as_str().unwrap();
+    assert!(message.contains("first use"), "{message}");
+    let hint = e.detail["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("`criterion`") && hint.contains("`add`"),
+        "{hint}"
+    );
+    assert!(f.applies().is_empty());
+    assert_eq!(f.objects, before);
+}
+
+// spec: specs/ap/intent.md#R32
+#[test]
+fn r32_the_first_use_alone_confirms_no_intent_in_either_way() {
+    // By the user's word and under a delegation, from `draft` and from `assumed`.
+    let mut f = to_confirm(json!([]));
+    only_the_first_use(&mut f, &by_word("c1", "widget-report"));
+    only_the_first_use(&mut f, &delegated("s-lead"));
+    run(&mut f, &assume("s-lead"));
+    only_the_first_use(&mut f, &by_word("c2", "widget-report"));
+    only_the_first_use(&mut f, &delegated("s-lead"));
+    // A first use the Lead wrote stands for no success criterion either, and two of them do not.
+    let own = json!([{"statement": "First use: the reader finds a widget.", "check": "ask"},
+        {"statement": "First use: a second reader too.", "check": "ask"}]);
+    only_the_first_use(&mut to_confirm(own), &by_word("c1", "widget-report"));
+    // Another criterion that is waived is none, as the store's gate has it.
+    let mut f = to_confirm(json!([{"statement": "All listed.", "check": "count rows"}]));
+    f.modify("cr1", json!({"state": "waived"}));
+    only_the_first_use(&mut f, &by_word("c1", "widget-report"));
+}
+
+// spec: specs/ap/intent.md#R32
+#[test]
+fn r32_one_criterion_beside_the_first_use_confirms_as_before() {
+    let given = json!([{"statement": "All listed.", "check": "count rows"}]);
+    let v = run(
+        &mut to_confirm(given.clone()),
+        &by_word("c1", "widget-report"),
+    );
+    assert_eq!(v["status"], "confirmed");
+    let mut f = to_confirm(given);
+    assert_eq!(run(&mut f, &delegated("s-lead"))["status"], "confirmed");
+    // The same call again is the store's to answer, also when the other criterion was waived since.
+    f.modify("cr1", json!({"state": "waived"}));
+    assert_eq!(
+        run(&mut f, &delegated("s-lead"))["outcome"],
+        "already_applied"
+    );
+    // An intent from before R30: no first use, one other criterion.
+    let mut f = F::new();
+    f.put(
+        "old-one",
+        json!({"object_type": "intent", "status": "draft", "outcome": "O", "first_user": "U",
+            "amended_at": "2026-11-17T11:00:00Z"}),
+    );
+    f.put(
+        "old-criterion",
+        json!({"object_type": "criterion", "intent": oid("intent", "old-one"), "statement": "All listed.",
+            "check": "count rows", "state": "open", "added_at": "2026-11-17T11:00:00Z"}),
+    );
+    f.route("q-yes", "old-one");
+    assert_eq!(run(&mut f, &by_word("c1", "old-one"))["status"], "confirmed");
+    // One with no criterion at all is refused by the store, in its own words.
+    let mut f = F::new();
+    f.put(
+        "bare",
+        json!({"object_type": "intent", "status": "draft", "outcome": "O", "first_user": "U",
+            "amended_at": "2026-11-17T11:00:00Z"}),
+    );
+    f.route("q-yes", "bare");
+    let e = refusal(&mut f, &by_word("c1", "bare"));
+    assert_eq!(e.code, "no_criterion");
+    assert_eq!(e.detail["failed"], json!(["no_criterion"]));
+}
+
 /// A finding of `f` in `state`, with the references `more`.
 fn finding(f: &mut F, key: &str, state: &str, more: Value) {
     let base = json!({"object_type": "finding", "kind": "drift", "severity": "act", "state": state,
