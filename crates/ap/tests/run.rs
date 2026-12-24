@@ -17962,7 +17962,7 @@ fn pc_r88_a_patch_whose_name_or_directory_is_taken_is_kept_under_its_nonce() {
     assert_eq!(f.owed(), [kept.clone()]);
     git_in(&f.p("cwd"), &["apply", "--binary", kept.to_str().unwrap()]);
     assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"changed\n");
-    // It can be written nowhere: the fetch stays owed, and the next contact brings it.
+    // It can be written nowhere: the fetch stays owed, and the next contact asks again.
     let mut f = Fake::owing("author-fail");
     let owed = f.owed().remove(0);
     let nonce = owed.file_stem().unwrap().to_str().unwrap().to_owned();
@@ -17979,9 +17979,9 @@ fn pc_r88_a_patch_whose_name_or_directory_is_taken_is_kept_under_its_nonce() {
         assert_eq!(std::fs::read(path).unwrap(), b"mine");
         std::fs::remove_file(path).unwrap();
     }
+    // The look `y.md` took the tree of the same `cwd` since: the record says so, and is not left.
     let v = f.contact("z.md");
-    assert_eq!(v["patch_reason"], "pc_patch_late", "{v}");
-    f.kept(&v, "failed");
+    assert_eq!(v["patch_reason"], "pc_patch_lost", "{v}");
     assert!(f.owed().is_empty());
 }
 

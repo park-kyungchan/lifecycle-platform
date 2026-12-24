@@ -854,6 +854,11 @@ impl Owed {
         let _ = fs::remove_file(&self.0);
     }
 }
+/// Where a patch of the launch `nonce` goes when the directory of its `out` cannot take it (R88 (g)):
+/// beside the file of its fetch.
+pub(super) fn aside(s: &impl System, nonce: &str) -> PathBuf {
+    owed_dir(s).join(format!("{nonce}.patch"))
+}
 /// The directory of those files, beside the egress log.
 fn owed_dir(s: &impl System) -> PathBuf {
     Path::new(&proxy::log_path(s)).with_file_name("pc-patches")
@@ -905,6 +910,7 @@ pub(super) fn collect(s: &mut impl System, q: &Request) {
     let mut paths: Vec<PathBuf> = fs::read_dir(owed_dir(s))
         .map(|d| d.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
+    paths.retain(|p| p.extension().is_some_and(|x| x == "json"));
     paths.sort();
     for path in paths {
         // Another call that held the lock may have settled the file before this one got it.
@@ -933,15 +939,18 @@ pub(super) fn collect(s: &mut impl System, q: &Request) {
         }
         match take_patch(s, &stages, key, nonce) {
             Fetched::Silent => return,
-            fetched => super::late_patch(s, out, fetched),
+            fetched => {
+                if super::late_patch(s, out, unit, nonce, fetched) {
+                    Owed(path, file).settle();
+                }
+            }
         }
-        Owed(path, file).settle();
     }
 }
 /// The names an author's patch never touches (R84): Git's own, those where Git or an agent CLI of
-/// this host reads hooks and settings, and `.gitignore`, whose new rules could hide the files the
-/// same patch makes.
-const GUARDED: [&str; 7] = [
+/// this host reads hooks and settings, `.gitignore`, whose new rules could hide the files the same
+/// patch makes, and `.gitattributes`, whose `-diff` hides a change from who reads the diff.
+const GUARDED: [&str; 8] = [
     ".git",
     ".claude",
     ".gemini",
@@ -949,6 +958,7 @@ const GUARDED: [&str; 7] = [
     ".githooks",
     ".mcp.json",
     ".gitignore",
+    ".gitattributes",
 ];
 /// Whether every mode the patch names is a regular file's (no symlink, no submodule) and no line
 /// renames or copies: the PC's side makes its patch with `--no-renames` (R84).
@@ -998,6 +1008,28 @@ fn sealed(bytes: &[u8]) -> std::io::Result<File> {
     )?;
     Ok(file)
 }
+/// The commit `cwd` stands at, None when Git cannot say: read just before the screen, whose verdict
+/// holds for it alone, and named in the record (R88 (f)).
+pub(super) fn head(s: &mut impl System, cwd: &str) -> Option<String> {
+    let clean = super::base_env(s, &[]);
+    super::git(
+        s,
+        &clean,
+        cwd,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+    )
+    .ok()
+    .filter(|r| r.success)
+    .and_then(|r| check::line(r.stdout))
+}
+/// The number of sections a patch says it has: its `diff --git` lines. Every line of a hunk begins
+/// with another character, and a line of binary data holds no space.
+fn sections(bytes: &[u8]) -> usize {
+    bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| l.starts_with(b"diff --git "))
+        .count()
+}
 /// Every way a patch comes back from the PC goes through here (R88 (f)), before anything of it
 /// touches `cwd` and before the record names it. An empty patch has nothing to screen.
 pub(super) fn screened<'a>(
@@ -1017,8 +1049,9 @@ pub(super) fn screened<'a>(
     Ok(patch)
 }
 /// The screen of an author's patch before anything of it is applied (R84): `pc_patch_unsafe` when
-/// it creates or changes a symlink or a submodule, holds a section whose old and new names differ,
-/// touches a path with a component of `GUARDED`, or writes a path Git ignores; `pc_patch_refused` when Git cannot say.
+/// it creates or changes a symlink or a submodule, holds a section whose old and new names differ
+/// or one without its `diff --git` line, touches a path with a component of `GUARDED`, or writes a
+/// path Git ignores; `pc_patch_refused` when Git cannot say.
 fn screen(
     s: &mut impl System,
     env: &[(String, String)],
@@ -1053,6 +1086,10 @@ fn screen(
     if new.map(path_of).collect::<Vec<_>>() != old {
         return Err(UNSAFE);
     }
+    // Git also applies a section of `---` and `+++` alone; the PC's side makes none.
+    if old.len() != sections(bytes) {
+        return Err(UNSAFE);
+    }
     let mut paths = vec![];
     for path in old {
         let path = path.ok_or(REFUSED)?;
@@ -1084,19 +1121,35 @@ fn screen(
             .filter(|r| r.success)
             .ok_or(REFUSED)?
             .stdout;
+        let held: Vec<&[u8]> = held.split(|b| *b == 0).collect();
         if held
-            .split(|b| *b == 0)
+            .iter()
             .any(|e| e.starts_with(b"120000 ") || e.starts_with(b"160000 "))
         {
             return Err(UNSAFE);
         }
-        // Exit 1: none of them is ignored; 0: one is.
-        let mut words = vec!["check-ignore", "--"];
-        words.extend(chunk);
-        match super::git(s, env, &top, &words).map_err(|_| REFUSED)?.exit {
-            Some(1) => {}
-            Some(0) => return Err(UNSAFE),
-            _ => return Err(REFUSED),
+        // `check-ignore` takes a path as a pattern: a new `*.env` beside a tracked `keep.env` is "not
+        // ignored". So the paths the index does not hold by their literal name are asked again with
+        // `--no-index`. The first call stays: it alone fails for a path inside a submodule.
+        let tracked: Vec<&[u8]> = held
+            .iter()
+            .filter_map(|e| e.splitn(2, |b| *b == b'\t').nth(1))
+            .collect();
+        let new = chunk
+            .clone()
+            .filter(|p| !tracked.contains(&&p.as_bytes()[2..]));
+        let new: Vec<&str> = new.collect();
+        let mut asks = vec![[&["check-ignore", "--"][..], &chunk.collect::<Vec<_>>()].concat()];
+        if !new.is_empty() {
+            asks.push([&["check-ignore", "--no-index", "--"][..], &new].concat());
+        }
+        for words in asks {
+            // Exit 1: none of them is ignored; 0: one is.
+            match super::git(s, env, &top, &words).map_err(|_| REFUSED)?.exit {
+                Some(1) => {}
+                Some(0) => return Err(UNSAFE),
+                _ => return Err(REFUSED),
+            }
         }
     }
     Ok(())
@@ -1104,9 +1157,9 @@ fn screen(
 /// The apply of an author's patch to `cwd` (R84): `cwd` must still be at the commit the launch was
 /// sent and have nothing to commit, and the patch, which passed the screen, must apply there whole
 /// (`git apply --check`); then it is applied to the working tree alone, so `HEAD` and the index stay
-/// as they were. Returns the record's `patch` (`sha256`, `bytes`, `files`), or `pc_patch_refused`
-/// with `cwd` as it was: a patch that applied in part is undone (the files it named, back to `HEAD`,
-/// and the files it made, removed).
+/// as they were. Returns the record's `patch` (`sha256`, `bytes`, `files`; the caller adds the
+/// commit the screen saw), or `pc_patch_refused` with `cwd` as it was: a patch that applied in part
+/// is undone (the files it named, back to `HEAD`, and the files it made, removed).
 pub(super) fn apply<I: System>(
     s: &mut I,
     q: &Request,
@@ -1130,10 +1183,7 @@ pub(super) fn apply<I: System>(
     if head != staged.head || !status.is_empty() {
         return Err(REFUSED);
     }
-    let files = bytes
-        .split(|b| *b == b'\n')
-        .filter(|l| l.starts_with(b"diff --git "))
-        .count();
+    let files = sections(bytes);
     let member = json!({"sha256": digest(bytes), "bytes": bytes.len(), "files": files});
     if files == 0 {
         return if bytes.is_empty() {
