@@ -9,7 +9,7 @@ One prompt, one Claude Code run that is not interactive, usually one file as the
 
 ## Choose the model and the account
 
-`scripts/claude-pick --task <review|lookup|check|design|author>` prints one JSON line with the model, the effort and the account home, chosen by the policy file and the quota that is left. `--model`, `--effort`, `--floor` and `--account` override it. It refuses what the policy does not admit, and stops with `exhausted` (exit 3) when no account has room; choose another admitted reviewer then, and say so. Claude reviews only work that another model family wrote. `claude-pick` leaves out the API-key account, which is on hold (`act-rq-5803d722`); do not name it by hand.
+`scripts/claude-pick --task <review|lookup|check|design|author>` prints one JSON line with the model, the effort and the account home, chosen by the policy file and the quota that is left. `--model`, `--effort`, `--floor` and `--account` override it. It refuses what the policy does not admit, and stops with `exhausted` (exit 3) when no account has room; choose another admitted reviewer then, and say so. Claude reviews only work that another model family wrote; a counsel is no review, so a Claude session may take the counsel of a fresh Claude run. `claude-pick` leaves out the API-key account, which is on hold (`act-rq-5803d722`); do not name it by hand.
 
 ## Run it
 
@@ -26,4 +26,4 @@ AP_REQUEST_SKIP=1 CLAUDE_CONFIG_DIR=<home> timeout <seconds> claude -p \
 
 A bounded piece of writing works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store.
 
-`ap-adhoc-run --runtime claude --task review` does a review run in one call and keeps a record of it.
+`ap-adhoc-run --runtime claude --task review` does a review run in one call and keeps a record of it. A counsel goes the same way, with `--task design --role counsel`, so that its cost and its use can be counted.

@@ -18,9 +18,10 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 
 - Start, and start again after a compaction, with `ap status --brief` in the task directory: the user's first rules, the next step, the holds, what waits.
 - If the store does not answer, the holds are unknown. Do only work in Git that can be undone, keep the user's words in the task directory, and do not merge, deliver or delete.
-- Whether you lead or not, start a design or a decision at Palantir's corpus, and name its `path:line` or what you searched in vain.
+- Whether you lead or not, keep in view the whole that your work serves, and start a design or a decision at the corpus: Palantir's for the Ontology and the platform, Anthropic's for agents, context and harnesses. Name its `path:line` or what you searched in vain.
 - A change goes the direct way: a worktree from `origin/main`, tests and code, a pull request, the hosted check, one look by another model family (light if a revert undoes the change), the merge train, delivery, and one real use. `/root/.agents/runtime-references/BUILD-AND-DELIVERY.md` has the commands.
 - A change that is hard to undo (a store schema, the engine, security, the policy file, delivery, a deletion of data, a change of the whole host, an effect outside this host) gets a reviewed design first, as the skill `lead` describes.
+- Before you settle an intent, a design, a plan, a deployment or anything else that affects the whole host, take counsel from two fresh runs that do not see your view, one with the skill `claude-print` and one with `agy-print`, because your own context leans toward what it already holds. Ask once for each decision, not once for each stage. Carrying out what was decided needs no counsel, nor does a fix that one revert undoes and whose right result already stands in a specification, a test or a decision. Put your care into intent, design and plan, so that whoever carries them out meets no open question.
 - When a rule was broken, add a check at the act that broke it, not another sentence here.
 
 ## Evidence

@@ -216,6 +216,7 @@ class OwnerRules(Scratch, unittest.TestCase):
                             ("- Keep SSH host-key checking", "SSH host keys and the Tailscale boundary stay"),
                             ("- Verify the recovery copy", "the recovery copy is verified before a deletion"),
                             ("- A change that is hard to undo", "hard-to-undo changes get a reviewed design"),
+                            ("- Before you settle an intent", "counsel of both families before a decision"),
                             ("Write to the user in Korean", "write to the user in Korean")):
             with self.subTest(rule=rule):
                 root = self.fixture()
