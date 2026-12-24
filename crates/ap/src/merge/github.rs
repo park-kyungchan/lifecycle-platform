@@ -339,7 +339,10 @@ pub(super) fn wait_pr_checks(
                 .as_str()
                 .unwrap_or("failure")
                 .to_ascii_lowercase();
-            let detail = if job_not_started(s, repository, bad) {
+            let detail = if let Some(cause) = bad["cause"].as_str() {
+                // The run may be another pull request's (`specs/ap/gate.md` R10).
+                Some(format!("{cause}:{}", bad["pull_requests"][0]))
+            } else if job_not_started(s, repository, bad) {
                 Some("check_not_started".to_owned())
             } else {
                 None

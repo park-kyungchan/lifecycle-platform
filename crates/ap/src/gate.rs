@@ -22,7 +22,7 @@ const MEMBERS: [&str; 6] = [
     "autoreview_minutes",
 ];
 /// Without the checks: a stage token cannot read `statusCheckRollup` in a private repository (R5).
-const VIEW: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid
+const VIEW: &str = "query($owner:String!,$name:String!,$n:Int!){repository(owner:$owner,name:$name){pullRequest(number:$n){state isDraft headRefOid headRefName
 timelineItems(last:1,itemTypes:[BASE_REF_CHANGED_EVENT,AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]){nodes{... on BaseRefChangedEvent{createdAt} ... on AutomaticBaseChangeSucceededEvent{createdAt}}}
 comments(last:100){nodes{author{__typename login} body}}}}}";
 const THREADS: &str = "query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$n){
@@ -45,7 +45,7 @@ pub(crate) struct View {
     /// The last change of the pull request's base branch, if any (`[{createdAt}]`).
     pub base_changes: Value,
     /// The entry of the required check on the head (`{name, state, run, created}`, the last one the
-    /// time its workflow run was made), if it has one; not read for a pull request that is not open.
+    /// time its workflow run was made; one that is `AMBIGUOUS` has its cause too), if it has one; not read for a pull request that is not open.
     pub checks: Vec<Value>,
     /// The head has runs of a required check and all of them were skipped: the workflow leaves
     /// drafts out.
@@ -285,7 +285,7 @@ fn answer(s: &mut impl System, reply: Answer) -> Result<Value, Unread> {
     if errors(&v).iter().any(|e| e["type"] == "NOT_FOUND") {
         return Err(Unread::Fatal("not_found"));
     }
-    if reply.success && v.is_object() && v.get("errors").is_none() {
+    if reply.success && (v.is_object() || v.is_array()) && v.get("errors").is_none() {
         return Ok(v);
     }
     let text = String::from_utf8_lossy(&reply.bytes);
@@ -361,9 +361,17 @@ fn login(author: &Value) -> Value {
         _ => Value::Null,
     }
 }
+/// What makes a run that counts, when another pull request may have made the newest one.
+const AMBIGUOUS_HINT: &str = "close the other pull requests of this branch (pull_requests), then push a new commit: its run counts";
 /// The entry of the required check (`specs/ap/merge.md` R7): a run that has not ended, that lists no
-/// job `rust`, or whose job was skipped is `PENDING`, which every reader waits for.
+/// job `rust`, or whose job was skipped is `PENDING`, which every reader waits for. One that another
+/// pull request may have made is `AMBIGUOUS` (`specs/ap/gate.md` R10), which waiting does not change.
 fn entry(found: &Found) -> Value {
+    if !found.others.is_empty() {
+        return json!({"name": REQUIRED_CHECK, "state": "AMBIGUOUS", "run": found.run["html_url"],
+            "created": found.run["created_at"], "cause": "other_pull_request",
+            "pull_requests": found.others, "hint": AMBIGUOUS_HINT});
+    }
     let job = found.job.as_ref().filter(|j| j["status"] == "completed");
     let state = match job {
         Some(job) if !found.skipped() => {
@@ -381,7 +389,13 @@ fn view(s: &mut impl System, policy: &Value, q: &Request) -> Result<View, Unread
     let state = pr["state"].as_str().ok_or_else(malformed)?.to_owned();
     // The checks of a pull request that is merged or closed decide nothing.
     let found = match state.as_str() {
-        "OPEN" => required_check(s, policy, &q.repository, &head, Of::Head, 60_000)?,
+        "OPEN" => {
+            let of = Of::Head {
+                number: q.number,
+                branch: pr["headRefName"].as_str().ok_or_else(malformed)?,
+            };
+            required_check(s, policy, &q.repository, &head, of, 60_000)?
+        }
         _ => None,
     };
     let skipped = found.as_ref().is_some_and(Found::skipped);
