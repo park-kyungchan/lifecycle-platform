@@ -1142,8 +1142,19 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertIn("/var/lib/agent-platform/measure/disk.jsonl", text)
         self.assertIn("authorized Lead restores only", text)
         self.assertIn("content/runtime-references/ONTOLOGY-USE.md", text)
-        self.assertIn("docs/runbooks/ap-pg.md:154-157", text)
         self.assertIn("pg-hot-*.dump.gpg", text)
+        # The hot restore is cited by its section, and the section holds it: line numbers moved unseen.
+        named = re.search(
+            r'hot restore procedure of `docs/runbooks/ap-pg\.md` \(section "([^"]+)"', text
+        )
+        self.assertIsNotNone(named, "deploy/README.md names no section for the hot restore")
+        runbook = (REPO_ROOT / "docs/runbooks/ap-pg.md").read_text(encoding="utf-8")
+        sections = [
+            part for part in re.split(r"(?m)^## ", runbook)[1:] if part.startswith(named.group(1))
+        ]
+        self.assertEqual(len(sections), 1, named.group(1))
+        self.assertIn("Hot restore procedure", sections[0])
+        self.assertRegex(sections[0], r"(?m)^3\. For a full disaster recovery")
 
 
 class TestRestoreDrillPg(unittest.TestCase):
