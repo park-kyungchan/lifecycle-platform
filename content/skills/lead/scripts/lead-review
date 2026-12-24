@@ -43,7 +43,8 @@ if mb_r.returncode or not base: fail("merge_base_failed", mb_r.stderr.strip())
 # Narrow the diff to what came after --since only when main was not merged in between.
 s_mb = run(git + ["merge-base", "origin/main", a.since]) if a.since else None
 narrow = bool(s_mb and s_mb.returncode == 0 and s_mb.stdout.strip() == base and run(git + ["merge-base", "--is-ancestor", a.since, head]).returncode == 0)
-diff_r = run(git + ["diff", "--no-color", a.since if narrow else base, head])
+# The attributes come from the base: a `.gitattributes` of the change itself (`-diff`) would hide its lines here.
+diff_r = run(git + [f"--attr-source={base}", "diff", "--no-color", a.since if narrow else base, head])
 if diff_r.returncode or not diff_r.stdout.strip(): fail("empty_diff" if not diff_r.returncode else "diff_failed", diff_r.stderr.strip() or "diff is empty")
 earlier = ""
 if a.since:

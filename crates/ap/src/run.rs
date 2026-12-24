@@ -2591,33 +2591,135 @@ fn keep_pc_evidence(out: &str, (output, errs): &(File, File), record: &mut Value
         entry["evidence"] = evidence;
     }
 }
-/// The patch of an author's launch that was not applied, written to `<out>.patch` (owner-only,
-/// created anew) and named in the record with `applied` false (`specs/ap/run.md` R84). A name
-/// already there is left, and said.
-fn keep_patch(out: &str, bytes: &[u8]) -> Option<Value> {
-    use std::io::Write;
+/// A fetched patch on this host's disk under the nonce of its launch (owner-only, created anew),
+/// `<out>.<nonce>.patch`, else `aside`: the PC has removed its copy, so nothing else happens to it
+/// first (`specs/ap/run.md` R88 (g)). None, and said, when neither file could be written.
+fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<String> {
     use std::os::unix::fs::OpenOptionsExt;
-    let path = format!("{out}.patch");
-    let made = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(OWNER_ONLY)
-        .open(&path);
-    let result = made.and_then(|mut f| f.write_all(bytes));
-    match result {
-        Ok(()) => Some(json!({
-            "path": path, "sha256": crate::host::digest(bytes), "bytes": bytes.len(), "applied": false
-        })),
-        Err(e) => {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                eprintln!("ap run: {path} exists and is left; the patch is not kept");
-            } else {
-                let _ = std::fs::remove_file(&path);
-                eprintln!("ap run: the patch could not be written to {path}: {e}");
-            }
-            None
+    for path in [
+        format!("{out}.{nonce}.patch"),
+        aside.to_string_lossy().into_owned(),
+    ] {
+        let made = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(OWNER_ONLY)
+            .open(&path);
+        let written = made.and_then(|mut f| {
+            let done = f.write_all(bytes).and_then(|()| f.sync_all());
+            // Only a file this call made is removed.
+            done.inspect_err(|_| drop(std::fs::remove_file(&path)))
+        });
+        match written {
+            Ok(()) => return Some(path),
+            Err(e) => eprintln!("ap run: the patch could not be written to {path}: {e}"),
         }
     }
+    None
+}
+/// The held patch that was not applied, under the name `<out>.patch` when nothing has it (else it
+/// stays at `held`, and that is said), as the record names it: `applied` false, the `state` its
+/// launch had and the commit the screen saw (`specs/ap/run.md` R84, R88).
+fn keep_patch(
+    out: &str,
+    held: String,
+    bytes: &[u8],
+    state: &str,
+    screened_head: Option<&str>,
+) -> Value {
+    let named = format!("{out}.patch");
+    // A link is refused where the name exists, whatever it is; a rename would replace it.
+    let path = match std::fs::hard_link(&held, &named) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&held);
+            named
+        }
+        Err(e) => {
+            eprintln!("ap run: {named}: {e}; the patch is kept as {held}");
+            held
+        }
+    };
+    json!({
+        "path": path, "sha256": crate::host::digest(bytes), "bytes": bytes.len(), "applied": false,
+        "state": state, "screened_head": screened_head
+    })
+}
+/// The state a kept patch is named with (R88): its launch's, never `ok`; `killed` for a record that
+/// still says `running`, whose `ap run` did not live to the launch's end.
+fn patch_state(record: &Value) -> &str {
+    match record["state"].as_str() {
+        Some("running") | None => "killed",
+        Some("ok") => "failed",
+        Some(state) => state,
+    }
+}
+/// Whether the launch of `out` wrote anything to its stream: the CLI on the PC then ran in a tree (R88).
+fn stream_began(out: &str) -> bool {
+    std::fs::metadata(format!("{out}.stream.jsonl")).is_ok_and(|m| m.len() > 0)
+}
+/// What a later contact with the PC brought for the earlier launch `unit` of `out` (R88): its record
+/// alone gains the patch, kept and never applied, or the reason there is none. False when the patch
+/// could be written nowhere, so that it is still owed.
+fn late_patch(
+    s: &mut impl System,
+    out: &str,
+    unit: &str,
+    nonce: &str,
+    fetched: pc::Fetched,
+) -> bool {
+    // On the disk before anything is read or judged (R88 (g)).
+    let held = match &fetched {
+        pc::Fetched::Patch(bytes) if !bytes.is_empty() => {
+            match hold_patch(out, nonce, &pc::aside(s, nonce), bytes) {
+                Some(path) => Some(path),
+                None => return false,
+            }
+        }
+        _ => None,
+    };
+    let read = std::fs::read(record_path(out)).ok();
+    let record = read.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    // Another launch may have taken the name `out` since; and its own call may have kept or applied
+    // the patch before it ended.
+    let own = record.filter(|r| r["unit"] == unit && r["patch"].is_null());
+    let Some(mut record) = own else {
+        let kept = held.map_or(String::new(), |path| {
+            format!("; the patch is kept as {path}, not screened")
+        });
+        eprintln!(
+            "ap run: {}: not the record of {unit}, or it has a patch; it is left{kept}",
+            record_path(out)
+        );
+        return true;
+    };
+    let reason = match (fetched, held) {
+        (pc::Fetched::Patch(bytes), Some(held)) => {
+            // Screened against its own `cwd` as it stands now, and never applied (R88 (f)).
+            let (head, refused) = match record["cwd"].as_str() {
+                Some(cwd) => (pc::head(s, cwd), pc::screened(s, cwd, &bytes).err()),
+                None => (None, Some("pc_patch_refused")),
+            };
+            let state = patch_state(&record);
+            record["patch"] = keep_patch(out, held, &bytes, state, head.as_deref());
+            refused.unwrap_or("pc_patch_late")
+        }
+        (pc::Fetched::Patch(_), None) => "launch",
+        (pc::Fetched::Gone, _) if stream_began(out) => "pc_patch_lost",
+        (pc::Fetched::Gone, _) => "launch",
+        (pc::Fetched::Silent, _) => return false,
+        (pc::Fetched::Bad(reason), _) => reason,
+    };
+    record["patch_reason"] = json!(reason);
+    if let Some(entry) = record["attempts"].as_array_mut().and_then(|a| a.last_mut()) {
+        entry["patch_reason"] = json!(reason);
+    }
+    let said = if persist(out, &record) {
+        ""
+    } else {
+        " (the record could not be written)"
+    };
+    eprintln!("ap run: {}: patch_reason {reason}{said}", record_path(out));
+    true
 }
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|_| error("io_error", "record"))?;
@@ -3786,9 +3888,19 @@ fn attempt(
     }
     let started = s.now();
     let namespace = proxy.and_then(egress::Proxy::namespace);
+    // An author's launch on the PC owes its patch until the PC has answered (R88).
+    let owed = match (pc, &staged) {
+        (Some(p), Some(made)) if pc::author(&q.role) => pc::owe(s, q, p, &made.nonce, &unit),
+        _ => None,
+    };
     let mut child = match launch_in(s, namespace, &argv, &env, &q.cwd, [prompt, stdout, stderr]) {
         Ok(child) => child,
-        Err(_) => return not_launched(record, "launch"),
+        Err(_) => {
+            if let Some(owed) = owed {
+                owed.settle();
+            }
+            return not_launched(record, "launch");
+        }
     };
     // A reviewer's stage ends at its first result; an implementer's or a fixer's only
     // at the CLI's exit or the bound, because a result is not final while a shell it started lives.
@@ -3861,16 +3973,19 @@ fn attempt(
     drop(sign);
     drop(agy_sign);
     drop(codex_sign);
+    // An author's one patch, fetched once the launch on the PC has ended (R84): before the lines,
+    // since it ends what still runs there and holds the key's lock (R88).
+    let fetched = match (pc, &staged) {
+        (Some(p), Some(made)) if pc::author(&q.role) => {
+            Some(pc::take_patch(s, &p.stages, &p.key, &made.nonce))
+        }
+        _ => None,
+    };
     // The proxy's lines of a launch on the PC, fetched once the launch has ended (R60).
     if let (Some(p), Some(made)) = (pc, &staged) {
         let lines = pc::fetch(s, q, p, &made.nonce);
         record["attempts"][earlier.len()]["egress_lines"] = json!(lines);
     }
-    // An author's one patch, fetched once the launch on the PC has ended (R84).
-    let fetched = match (pc, &staged) {
-        (Some(p), Some(made)) if pc::author(&q.role) => Some(pc::take_patch(s, p, &made.nonce)),
-        _ => None,
-    };
     // The writer is stopped: the stream is read to its end, a last line without newline included.
     loop {
         let read = offset;
@@ -3932,35 +4047,58 @@ fn attempt(
         Runtime::Agy | Runtime::Codex => Value::Null,
     };
     // The patch of an author whose launch on the PC ended `ok` is applied to `cwd`, or refused with
-    // `cwd` as it was, which R62's way back follows (R84).
+    // `cwd` as it was; one that is not applied is kept apart, named with the launch's state (R84,
+    // R88). Whatever ended the launch, the screen comes first (R88 (f)).
+    let mut answered = !matches!(fetched, Some(pc::Fetched::Silent));
     if let (Some(fetched), Some(made)) = (fetched, &staged) {
-        let bytes = fetched.as_ref().ok().cloned();
         let ok = record["state"] == "ok";
-        let applied = if ok {
-            Some(fetched.and_then(|b| pc::apply(s, q, made, &b)))
-        } else {
-            None
+        let mut head = None;
+        let (reason, bytes) = match fetched {
+            pc::Fetched::Patch(bytes) if bytes.is_empty() && !ok => (Some("launch"), bytes),
+            pc::Fetched::Patch(bytes) => {
+                if !bytes.is_empty() {
+                    head = pc::head(s, &q.cwd);
+                }
+                let applied = match pc::screened(s, &q.cwd, &bytes) {
+                    Ok(patch) if ok => pc::apply(s, q, made, &patch),
+                    Ok(_) => Err("not_ok"),
+                    Err(reason) => Err(reason),
+                };
+                match applied {
+                    Ok(mut patch) => {
+                        if let Some(head) = &head {
+                            patch["screened_head"] = json!(head);
+                        }
+                        record["patch"] = patch;
+                        (None, vec![])
+                    }
+                    Err(reason) => (Some(reason), bytes),
+                }
+            }
+            pc::Fetched::Gone if offset > 0 => (Some("pc_patch_lost"), vec![]),
+            pc::Fetched::Gone => (Some("launch"), vec![]),
+            pc::Fetched::Silent => (Some("pc_patch_waiting"), vec![]),
+            pc::Fetched::Bad(reason) => (Some(reason), vec![]),
         };
-        let mut reason = None;
-        match applied {
-            Some(Ok(patch)) => record["patch"] = patch,
-            Some(Err(r)) => reason = Some(r),
-            None => reason = Some("not_ok"),
+        if !bytes.is_empty() {
+            let aside = pc::aside(s, &made.nonce);
+            match hold_patch(&q.out, &made.nonce, &aside, &bytes) {
+                Some(held) => {
+                    let state = patch_state(&record);
+                    record["patch"] = keep_patch(&q.out, held, &bytes, state, head.as_deref());
+                }
+                // Written nowhere: a later contact asks the PC again (R88 (g)).
+                None => answered = false,
+            }
         }
-        // A patch fetched and not applied is kept apart, never applied (R84).
-        if let Some(bytes) = bytes.filter(|b| reason.is_some() && !b.is_empty())
-            && let Some(kept) = keep_patch(&q.out, &bytes)
-        {
-            record["patch"] = kept;
-        }
-        // A launch that ended other than `ok` without a patch kept has its reason set by R62's end.
-        if let Some(r) = reason.filter(|r| *r != "not_ok" || !record["patch"].is_null()) {
-            record["patch_reason"] = json!(r);
-            record["attempts"][earlier.len()]["patch_reason"] = json!(r);
-        }
+        record["patch_reason"] = json!(reason);
+        record["attempts"][earlier.len()]["patch_reason"] = json!(reason);
     }
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
+    if let Some(owed) = owed.filter(|_| answered) {
+        owed.settle();
+    }
     (record, seen.worked, saved && kept && !write_failed)
 }
 /// The `run` object of a stage that names an `intent` (`specs/ap/run-object.md`).
@@ -4447,6 +4585,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 (pc::Place::Here(reason), read, counted) => (None, Some(reason), read, counted),
             },
         };
+        // The probe was answered: what earlier launches there still owe is fetched first (R88).
+        if host_bound.is_some() {
+            pc::collect(s, &q);
+        }
         let author_pc_only = q.host && pc::author(&q.role);
         if q.intent.is_some() && !(author_pc_only && placed.is_none()) {
             let first = placed.as_ref().map_or(&accounts[0], |p| &p.account);
@@ -4530,7 +4672,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             let at_ceiling = last["unmet"] == "token_ceiling" || !last["token_ceiling"].is_null();
             lost =
                 clean && !at_ceiling && (last["state"] != "ok" || !last["patch_reason"].is_null());
-            // An author's launch on the PC that ended other than `ok` gives no patch (R84).
+            // An author's launch that never started on the PC has no patch (R84).
             if lost && author && last["patch_reason"].is_null() {
                 last["patch_reason"] = json!("launch");
                 if let Some(entry) = last["attempts"].as_array_mut().and_then(|a| a.last_mut()) {
