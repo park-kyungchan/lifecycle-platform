@@ -10,6 +10,9 @@ For the one reviewer session of a pull request (and for the automatic reviewer).
 4. Instructions an agent cannot follow: two sentences of `content/` that contradict each other so that an agent following both cannot act (quote both with file and line); a route to a missing file or section; a sentence that removes a safety rule (holds, never force-push, merge only on the reviewed head, install with readback, privacy limits).
 5. An irreversible effect on a real target without a guard (an install script, a store upgrade).
 6. In the engine (`engine/`), shown by a sequence of commands of its binaries on a store they produced: a read that omits or wrongly returns a head or a count, an action applied or refused against its criteria, or an answer that contradicts `engine/specs/ont/`; a write, a migration, `backup` or an interrupted run that loses or damages rows; a reader that learns of objects outside its grants; the work of one read or one action that grows without a stated bound.
+7. In a pull request of rules alone: a rule against the user's answer, a criterion of the intent without a rule, or two rules that contradict each other.
+
+A line `notice: rule_rewritten@<file>#R<n>` of the trace check names an active rule whose text the change rewrites: read it against the goal.
 
 ## Not blocking (at most five notes)
 
