@@ -4184,7 +4184,7 @@ pub(crate) enum Ended {
     Here(&'static str),
 }
 /// What the reading of R27 found: nothing to owe (no reading, or no met `vps` row), a table not of
-/// its form or paths Git cannot list (R46: the whole check runs here), or the met rows.
+/// its form or paths Git cannot list (R50: the whole check runs here), or the met rows.
 enum Skips {
     No,
     Here,
@@ -4201,7 +4201,7 @@ struct Meta {
 }
 /// A line that names `CHECK_SKIPS`, as a pattern of `git diff -G` and `git grep -E`: its letters
 /// with nothing but bytes that do not print between them, because bash drops a NUL byte from a
-/// script (`specs/ap/check.md` R46).
+/// script (`specs/ap/check.md` R50).
 const NAMES_SKIPS: &str = "C[^[:print:]]*H[^[:print:]]*E[^[:print:]]*C[^[:print:]]*K[^[:print:]]*_\
                            [^[:print:]]*S[^[:print:]]*K[^[:print:]]*I[^[:print:]]*P[^[:print:]]*S";
 /// Whether an untracked file (the NUL-separated paths of `git ls-files -z --others`) holds a line
@@ -4283,7 +4283,7 @@ pub(crate) struct Owed {
 /// whether the request is still served: a request the door ended appends no row. The row carries
 /// the stage's run record and the head the stage sent (`door`). A whole check is read
 /// against the `vps` rows of `ci/skips.json` (R27): a table not of its form, or paths Git cannot
-/// list (R46), makes it the stage's to run here; met rows, after an exit 0 on the PC, are owed, their
+/// list (R50), makes it the stage's to run here; met rows, after an exit 0 on the PC, are owed, their
 /// `how` lines the stage's to run here.
 /// Beside the end it returns what the probe of R4 read for this request, which the row of a call the
 /// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer.
@@ -4481,7 +4481,7 @@ pub(crate) fn for_door(
 /// worktree taken together. The base is the merge base of `refs/remotes/origin/main` and `HEAD`; the
 /// paths are those of the worktree's files (through the index, which is not written) against it and
 /// the untracked ones. `No` when there is no reading or no met row; `Here` when either table is not
-/// of its form, or when Git cannot list the paths (R46). Nothing of the worktree runs; no link at
+/// of its form, or when Git cannot list the paths (R50). Nothing of the worktree runs; no link at
 /// `ci` or `ci/skips.json` is followed.
 fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     let rev = |words: &[&str]| git(ctx, dir, words).and_then(line).filter(|h| is_hex(h));
@@ -4496,7 +4496,7 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     let Some(base) = rev(&["merge-base", &origin, "HEAD"]) else {
         return Skips::No;
     };
-    // No attribute of the change converts or hides a file of these two readings (R46).
+    // No attribute of the change converts or hides a file of these two readings (R50).
     let attributes = format!("--attr-source={base}");
     let changed = git(
         ctx,
@@ -4517,7 +4517,7 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
         dir,
         &["ls-files", "-z", "--others", "--exclude-standard"],
     );
-    // Git cannot say which rows are met: the whole check runs here (R46).
+    // Git cannot say which rows are met: the whole check runs here (R50).
     let (Some(changed), Some(untracked)) = (changed, untracked) else {
         return Skips::Here;
     };
@@ -5258,7 +5258,7 @@ mod tests {
         dir
     }
 
-    // spec: specs/ap/check.md#R46
+    // spec: specs/ap/check.md#R50
     #[test]
     fn r46_no_attribute_and_no_nul_byte_hides_a_line_from_the_guard() {
         // (case, the files the worktree then holds, whether the guard of row `a` holds)
@@ -5318,7 +5318,7 @@ mod tests {
         assert!(wrong.is_empty(), "guard wrong for {wrong:?}");
     }
 
-    // spec: specs/ap/check.md#R46
+    // spec: specs/ap/check.md#R50
     #[test]
     fn r46_a_git_that_cannot_say_fails_closed() {
         const GIT: &str = r#"#!/bin/sh
