@@ -6,6 +6,7 @@ is removed at the end.
 It runs only where AP_PRIVATE_DB_BIN names a directory with `ont` and `ont-pg-corpus` built from this tree, for root and
 with docker; elsewhere it is a declared skip (ci/skips.json, private-database-server). The schema of the Academy and the
 cache of edu-ops are read from the checkout AP_ACADEMY_REPO at origin/main, so the test holds for the present ones."""
+import contextlib
 import json
 import os
 import shutil
@@ -15,12 +16,15 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 AP_PG = ROOT / "scripts" / "ap-pg"
 REHEARSE = ROOT / "scripts" / "ap-academy-rehearse"
+MOVE = ROOT / "scripts" / "ap-academy-move"
 ACADEMY = Path(os.environ.get("AP_ACADEMY_REPO") or "/root/workspace/platforms/academy-platform")
 BIN = os.environ.get("AP_PRIVATE_DB_BIN")
 RUNS = bool(BIN) and os.geteuid() == 0 and shutil.which("docker") is not None and ACADEMY.is_dir()
@@ -388,50 +392,171 @@ class PrivateDatabase(unittest.TestCase):
         code, out = W.ont(apart, "describe", stdin=ask)
         self.assertEqual(code, 0, out)
 
-    # The installation's own steps (docs/runbooks/ap-pg.md, "Move the Academy's store"), there and back.
-    def test_g_the_move_and_its_way_back_lose_no_action_and_admit_none_in_between(self):
+    # The installation itself (docs/runbooks/ap-pg.md, "Move the Academy's store"): scripts/ap-academy-move, there and back.
+    # Real are the engine, the server, scripts/backup-store.sh, gpg, rclone (onto a directory) and the restore drill;
+    # `systemctl` runs the backup script as the service does, and `gcloud` hands out a key made here.
+    def test_g_the_move_and_its_way_back_lose_no_acknowledged_action(self):
         self.assertEqual(W.psql("DROP DATABASE academy WITH (FORCE);\n").returncode, 0)
-        self.assertEqual(W.ap_pg("private-create")[0], 0)
-        live = W.store("live")
-        shutil.copy(W.lite / "academy_memory.sqlite", live / "academy_memory.sqlite")
+        host = Host(W)
+        self.addCleanup(host.close)
+        with host.writer() as writer:
+            # The finding of the review: a run by hand has its snapshot, holds the lock and still encrypts, while an action
+            # is acknowledged. The timer's service would only answer `busy` and exit 0.
+            hold = W.root / "hold"
+            hold.write_text("")
+            by_hand = subprocess.Popen(["bash", str(host.script)], env={**host.env, "PATH": f"{host.slow}:{host.env['PATH']}"},
+                                       stdout=subprocess.DEVNULL)
+            host.until(lambda: list((host.live / "backup").glob("academy_memory-*.sqlite")))
+            self.assertEqual(host.remind("after-the-snapshot-of-that-run"), 0)
+            install = subprocess.Popen([sys.executable, "-I", "-B", str(MOVE), "install"], env=host.env, text=True,
+                                       stdout=subprocess.PIPE)
+            host.until(lambda: not (host.root / "timer").exists())
+            time.sleep(1)
+            self.assertFalse((host.live / "freeze.json").exists(), "it waits for the run by hand before it freezes")
+            hold.unlink()
+            out = install.communicate(timeout=300)[0]
+            self.assertEqual(by_hand.wait(timeout=60), 0)
+        self.assertNotIn(ACADEMY_MARK, out)
+        lines = [json.loads(l) for l in out.splitlines()]
+        self.assertEqual((install.returncode, lines[-1]), (0, {"ok": True, "verb": "install", "store": "postgresql",
+                                                               "frozen": False}), out)
+        steps = {l["step"]: l for l in lines[:-1]}
+        self.assertEqual((steps["dump"]["remote"], (host.root / "timer").exists()), ("copied", True))
+        host.check(self, writer, "after-the-snapshot-of-that-run")
+        self.assertTrue(json.loads((host.live / "backend.json").read_text())["database"] == "academy")
+        self.assertEqual(W.ont(Path(f"{host.live}-read"), "describe", stdin={"domain": "academy_read"})[0], 0)
+        self.assertEqual(W.ap_pg("private-check")[1]["wrong"], [])
 
-        def remind(key):
-            return W.ont(live, "action", "apply", stdin={"action_type": "open_reminder", "request_id": key, "parameters": {
-                "reminder": W.ref("reminder", key, W.schema), "text": "invented"}})
+        # Again on PostgreSQL: nothing is copied a second time.
+        code, last, steps = host.move("install")
+        self.assertEqual((code, last["store"], "copy" in steps), (0, "postgresql", False), steps)
 
-        def held(key):
-            return W.ont(live, "get", stdin={"id": W.ref("reminder", key, W.schema)})[0] == 0
+        # The monthly drill, on the copy that lies on the remote.
+        cp = subprocess.run(["bash", str(ROOT / "scripts" / "restore-drill.sh")], capture_output=True, text=True, timeout=120,
+                            env={**host.env, "AP_DRILL_DOMAIN": "academy_memory", "AP_DRILL_SHM_BASE": str(host.shm),
+                                 "AP_DRILL_RECORD_STORE": "/invented/work", "ONT_BIN": str(host.bin / "record")})
+        drill = json.loads(cp.stdout)
+        self.assertEqual((cp.returncode, drill["status"], drill["local_sha_match"]), (0, "ok", True), (cp.stdout, cp.stderr))
+        self.assertRegex(drill["remote_file"], r"^pg-academy-")
+        self.assertGreaterEqual(drill["counts"]["academy_memory"]["heads"], W.objects)
+        self.assertEqual(W.psql("SELECT count(*) FROM pg_database WHERE datname ~ '^rehearse_';\n").stdout.strip(), "0")
 
-        def tool(verb, *args):
-            cp = subprocess.run([str(Path(BIN) / "ont-pg-corpus"), verb, "--domain", "academy_memory", "--host",
-                                 str(W.run / "socket"), "--user", "academy_engine", "--database", "academy", *args],
-                                capture_output=True, text=True, timeout=300, env=W.env)
-            self.assertEqual((cp.returncode, json.loads(cp.stdout)["ok"]), (0, True), cp.stderr)
-
-        self.assertEqual(remind("before")[0], 0)
-        (live / "freeze.json").write_text("{}")
-        self.assertNotEqual(remind("while-frozen")[0], 0)
-        code, out = W.ont(live, "backup")
+        # What the runbook does before a refresh of the DDL.
+        code, dumped = W.ap_pg("dump-domain", "--database", "academy", "--schema", "academy_memory")
+        self.assertEqual(code, 0, dumped)
+        code, out = W.ap_pg("verify-dump", "--file", dumped["file"], "--database", "academy", "--schema", "academy_memory",
+                            "--verify-restore")
+        self.assertEqual((code, out.get("staging_restore_verified")), (0, True), out)
+        code, out = W.ont(host.live, "pg", "refresh-ddl", "--domain", "academy_memory", "--dry-run")
         self.assertEqual(code, 0, out)
-        copy = W.root / "move"
-        copy.mkdir()
-        shutil.copy(out["result"]["files"][0]["path"], copy / "academy_memory.sqlite")
-        tool("sync-and-bench", "--sqlite-dir", str(copy), "--runs", "1")
-        W.mark(live, "academy", "academy_engine", ["academy_memory"])
-        self.assertNotEqual(remind("while-frozen")[0], 0)
-        (live / "freeze.json").unlink()
-        code, out = W.ont(live, "pg", "reconcile-indexes", "--domain", "academy_memory")
-        self.assertEqual(code, 0, out)
-        self.assertEqual((held("before"), held("while-frozen")), (True, False))
-        self.assertEqual(remind("after")[0], 0)
 
-        (live / "freeze.json").write_text("{}")
-        tool("export", "--to", str(copy / "back.sqlite"))
-        (live / "backend.json").unlink()
-        os.replace(copy / "back.sqlite", live / "academy_memory.sqlite")
-        (live / "freeze.json").unlink()
-        self.assertEqual((held("before"), held("after"), held("while-frozen")), (True, True, False))
-        self.assertEqual(remind("home-again")[0], 0)
+        with host.writer() as writer:
+            code, last, steps = host.move("back", "--everything")
+        self.assertEqual((code, last), (0, {"ok": True, "verb": "back", "store": "sqlite", "frozen": False}), steps)
+        host.check(self, writer, "after-the-snapshot-of-that-run")
+        self.assertEqual(host.remind("home-again"), 0)
+        self.assertEqual(W.psql("SELECT (SELECT count(*) FROM pg_database WHERE datname = 'academy'),"
+                                " (SELECT count(*) FROM pg_roles WHERE rolname = 'academy_engine');\n").stdout.strip(), "0|0")
+        self.assertEqual(host.script.read_text(), host.older)
+
+
+class Host:
+    """What the installation finds on the host, made in the scratch directory of `world`."""
+
+    def __init__(self, world):
+        self.world, self.root = world, world.root / "host"
+        self.live, self.bin, self.slow = world.store("live"), self.root / "bin", self.root / "slow"
+        for d in (self.root, self.bin, self.slow, self.root / "remote"):
+            d.mkdir()
+        shutil.copy(world.lite / "academy_memory.sqlite", self.live)
+        schema = world.root / "academy-read.schema.json"
+        schema.write_bytes(academy_file("ontology/academy-read.schema.json"))
+        code, out = world.ont(self.live, "schema", "install", str(schema))
+        assert code == 0, out
+        self.shm = Path(tempfile.mkdtemp(prefix="ap-move-test-", dir="/dev/shm"))
+        self.gpg = Path(tempfile.mkdtemp(prefix="mv.", dir="/tmp"))  # an agent's socket allows a short path only
+        gpg = ["gpg", "--homedir", str(self.gpg), "--batch", "--quiet", "--pinentry-mode", "loopback", "--passphrase", ""]
+        subprocess.run([*gpg, "--quick-generate-key", "move@example.invalid", "default", "default", "never"], check=True,
+                       capture_output=True, timeout=120)
+        for name, verb in (("public.asc", "--export"), ("secret.asc", "--export-secret-keys")):
+            (self.root / name).write_bytes(subprocess.run([*gpg, "--armor", verb], check=True, capture_output=True,
+                                                          timeout=60).stdout)
+        (world.root / ".config" / "rclone").mkdir(parents=True)
+        (world.root / ".config" / "rclone" / "rclone.conf").write_text(f"[r]\ntype = alias\nremote = {self.root / 'remote'}\n")
+        config = self.root / "backup-academy.json"
+        config.write_text(json.dumps({"store": str(self.live), "state": str(self.root / "state"), "remote": "r:academy",
+                                      "recipient": str(self.root / "public.asc")}))
+        self.script = self.root / "backup-store.sh"
+        self.older = (ROOT / "scripts" / "backup-store.sh").read_text() + "# the older one\n"
+        self.script.write_text(self.older)
+        self.env = {**world.env, "PATH": f"{self.bin}:{world.env['PATH']}", "AP_BACKUP_CONFIG": str(config),
+                    "AP_MOVE_CONFIG": str(config), "AP_MOVE_DIR": str(self.root / "keep"), "AP_MOVE_SCRIPT": str(self.script),
+                    "AP_MOVE_TOOL": str(AP_PG), "AP_MOVE_WAIT": "60", "AP_PG_BIN": str(AP_PG)}
+        (self.root / "timer").write_text("")
+        for path, text in ((self.bin / "systemctl", f"""case "$1 $2" in
+  "is-active ont-backup-academy.timer") [ -e {self.root}/timer ] && echo active || echo inactive ;;
+  "stop ont-backup-academy.timer") unlink {self.root}/timer ;;
+  "start ont-backup-academy.timer") touch {self.root}/timer ;;
+  "is-active ont-backup-academy.service") echo inactive ;;
+  "start ont-backup-academy.service") exec bash {self.script} ;;
+  *) exit 9 ;;
+esac"""),
+                           (self.bin / "gcloud", f"cat {self.root}/secret.asc"),
+                           (self.bin / "record", """cat > /dev/null; echo '{"status":"ok","result":{"outcome":"applied"}}'"""),
+                           (self.slow / "gpg", f"""while [ -e {world.root}/hold ]; do sleep 0.1; done; exec {shutil.which('gpg')} "$@" """)):
+            path.write_text(f"#!/usr/bin/env bash\n{text}\n")
+            path.chmod(0o755)
+
+    def close(self):
+        subprocess.run(["gpgconf", "--homedir", str(self.gpg), "--kill", "all"], capture_output=True, timeout=60, check=False)
+        for d in (self.gpg, self.shm):
+            shutil.rmtree(d, ignore_errors=True)
+
+    @staticmethod
+    def until(holds):
+        deadline = time.monotonic() + 60
+        while not holds():
+            assert time.monotonic() < deadline, "waited 60 seconds in vain"
+            time.sleep(0.05)
+
+    def remind(self, key):
+        return self.world.ont(self.live, "action", "apply", stdin={
+            "action_type": "open_reminder", "request_id": key,
+            "parameters": {"reminder": self.world.ref("reminder", key, self.world.schema), "text": "invented"}})[0]
+
+    @contextlib.contextmanager
+    def writer(self):
+        """Somebody who writes all the while: {key: whether the engine acknowledged it}."""
+        said, stop = {}, threading.Event()
+
+        def write():
+            while not stop.is_set():
+                key = f"w-{time.monotonic_ns()}"
+                said[key] = self.remind(key) == 0
+                time.sleep(0.3)
+        thread = threading.Thread(target=write)
+        thread.start()
+        try:
+            yield said
+        finally:
+            stop.set()
+            thread.join()
+
+    def check(self, test, said, *more):
+        """The store holds each acknowledged action and none of the refused ones."""
+        held = {k: self.world.ont(self.live, "get", stdin={"id": self.world.ref("reminder", k, self.world.schema)})[0] == 0
+                for k in said}
+        test.assertEqual(held, said)
+        test.assertEqual(set(said.values()), {True, False}, "some were written, and some met the freeze")
+        for key in more:
+            test.assertEqual(self.world.ont(self.live, "get", stdin={
+                "id": self.world.ref("reminder", key, self.world.schema)})[0], 0, key)
+
+    def move(self, *args):
+        cp = subprocess.run([sys.executable, "-I", "-B", str(MOVE), *args], capture_output=True, text=True, timeout=300,
+                            env=self.env)
+        lines = [json.loads(l) for l in cp.stdout.splitlines()]
+        return cp.returncode, lines[-1], {l["step"]: l for l in lines[:-1]}
 
 
 if __name__ == "__main__":

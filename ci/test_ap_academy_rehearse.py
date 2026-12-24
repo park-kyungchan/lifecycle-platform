@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "ap-academy-rehearse"
 loader = importlib.machinery.SourceFileLoader("ap_academy_rehearse", str(SCRIPT))
@@ -73,6 +74,22 @@ class Rehearse(unittest.TestCase):
         name = lines[0]["container"]
         self.assertIn(f"rm --force --volumes {name}", self.log.read_text())
         self.assertEqual(os.listdir(self.root / "scratch"), [])
+
+    def test_the_copy_goes_even_when_docker_is_missing_or_hangs(self):
+        source = self.root / "copy.sqlite"
+        source.write_bytes(b"invented")
+        (self.root / "bin" / "docker").unlink()
+        code, lines = self.run_it("--backup", str(source), PATH=str(self.root / "bin"))
+        self.assertEqual((code, lines[-1]["ok"], lines[-2]["step"], lines[-2]["ok"]), (2, False, "cleanup", False), lines)
+        self.assertIn("docker does not answer", lines[-2]["error"])
+        self.assertEqual(os.listdir(self.root / "scratch"), [])
+
+        copy = self.root / "scratch" / "hangs"
+        copy.mkdir()
+        held = rehearse.Rehearsal({"--runs": "1", "--bin": None}, str(source), str(copy))
+        with mock.patch.object(rehearse.subprocess, "run", side_effect=subprocess.TimeoutExpired("docker", 600)):
+            self.assertFalse(held.cleanup())
+        self.assertFalse(copy.exists())
 
     def test_the_server_has_no_network_and_at_most_512_mb_and_is_not_the_hosts(self):
         source = self.root / "copy.sqlite"

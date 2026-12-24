@@ -10,11 +10,11 @@ one tool of the service; each verb prints one JSON line on stdout and exits 0 do
 | Verb | What it does |
 | --- | --- |
 | `prepare` | (`ExecStartPre`) makes `AP_PG_DIR` (default `/var/lib/agent-platform/pg`, mode 0700) with `data/`, `dumps/` and `secrets.json` (0600, root): generated passwords of `postgres`, `corpus_writer` and `corpus_reader`, written once and never rewritten (an invalid file fails the verb and stays as it is). Writes a fresh throwaway bootstrap password to `/run/ap-pg/bootstrap-password` (systemd's `RuntimeDirectory`, 0700) for the image's first `initdb`, and makes `/run/ap-pg/socket` (0700, owner postgres), mounted as the container's `/var/run/postgresql`. |
-| `roles` | (`ExecStartPost`) waits until the server answers on TCP inside the container (`AP_PG_WAIT`, default 480 seconds), then over `docker exec -i --user postgres ap-pg psql` (peer) with SQL on stdin: creates or updates the login roles `corpus_writer` and `corpus_reader` and sets the `postgres` password, all from `secrets.json` as SCRAM-SHA-256 verifiers computed by the script (no password reaches the server, its log or the journal); creates the database `corpus` when absent; in it, `CREATE EXTENSION IF NOT EXISTS vector`, `corpus_writer` usage and create on `public` and DML on its tables, `corpus_reader` `SELECT` on `public`'s tables now and, by default privileges of `postgres` and `corpus_writer`, later; creates or updates `ont_engine` (section "The engine's socket"). Then writes `pg_hba.conf` and `pg_ident.conf` in the data directory (keeping the first `pg_hba.conf` it replaces as `pg_hba.conf.before-<UTC stamp>`), runs `SELECT pg_reload_conf()` and reads back `pg_hba_file_rules` and `pg_ident_file_mappings`: an error row, a `trust` row, other than 3 rules or other than the one mapping fails the verb with `hba_unreadable`. Removes the bootstrap file. Idempotent. |
+| `roles` | (`ExecStartPost`) waits until the server answers on TCP inside the container (`AP_PG_WAIT`, default 480 seconds), then over `docker exec -i --user postgres ap-pg psql` (peer) with SQL on stdin: creates or updates the login roles `corpus_writer` and `corpus_reader` and sets the `postgres` password, all from `secrets.json` as SCRAM-SHA-256 verifiers computed by the script (no password reaches the server, its log or the journal); creates the database `corpus` when absent; in it, `CREATE EXTENSION IF NOT EXISTS vector`, `corpus_writer` usage and create on `public` and DML on its tables, `corpus_reader` `SELECT` on `public`'s tables now and, by default privileges of `postgres` and `corpus_writer`, later; creates or updates `ont_engine` (section "The engine's socket"). Then writes `pg_hba.conf` and `pg_ident.conf` in the data directory (keeping the first `pg_hba.conf` it replaces as `pg_hba.conf.before-<UTC stamp>`), runs `SELECT pg_reload_conf()` and reads back `pg_hba_file_rules` and `pg_ident_file_mappings`: an error row, a `trust` row, other than the 7 rules or other than the three mappings (section "The engine's socket") fails the verb with `hba_unreadable`. Removes the bootstrap file. Idempotent. |
 | `probe` | `{"ok","version","vector","listen","memory","socket"}`: `ok` only when `SELECT 1` answers, extension `vector` is available and `docker port ap-pg 5432/tcp` is `127.0.0.1:5432` alone; `memory` holds `{"current_bytes","anon_bytes","file_bytes","shmem_bytes","limit_bytes"}` read from the container's cgroup v2 `memory.current`, `memory.stat` (`anon`/`file`/`shmem`) and `memory.max` (`"max"` as `null`) under `AP_PG_CGROUP_ROOT` (default `/sys/fs/cgroup`, checking `system.slice/docker-<id>.scope` then `docker/<id>`), or `null` when the container id or cgroup directory is absent; `socket` is true when `SELECT 1` answers as `ont_engine` in the database `corpus` through `/run/ap-pg/socket/.s.PGSQL.5432` without a password, and does not enter `ok`. The deliver health gate of lifecycle-platform runs it beside its other probes (`crates/ap/src/deliver_apollo.rs`). |
 | `dump` | as the container's `postgres` (`docker exec --user postgres`, peer), one `pg_dump -Fc` per database (every connectable non-template database but `academy` and `rehearse_*`: `corpus`, `postgres`) as members `<database>.dump` of one tar file `dumps/ap-pg-<UTC stamp>.dump` (0600); keeps the newest 3; refuses with `low_disk` when free space on `dumps/` is below 10 GiB. |
 | `dump-hot` | as the container's `postgres`, one `pg_dump -Fc -N public` of the same databases as members `<database>.dump` of `dumps/ap-pg-hot-<UTC stamp>.dump` (0600); excludes immutable `public` vector tables (~1.65 MiB vs ~551 MiB full dump); tiered retention: newest 8 dumps, newest 1 per UTC hour (24h), newest 1 per UTC day (3d); refuses with `low_disk` when free space on `dumps/` is below 10 GiB. |
-| `private-create` | makes the database `academy` and its role `academy_engine`, both named by `engine/crates/ont-pg/private-database.json` (section "The database of personal data"); answers `"changed"`, which is `[]` on a second run. |
+| `private-create` | makes the database `academy` and its role `academy_engine`, both named by `engine/crates/ont-pg/private-database.json` (section "The database of personal data"), after a new connection has met the new `pg_hba.conf`; answers `"changed"`, which is `[]` on a second run. |
 | `private-check` | reads the separation back and tries it on the socket; exit 1 with `"wrong"` naming each fact that does not hold. Changes nothing. |
 | `dump-private` | one `pg_dump -Fc` of `academy` alone as `dumps-academy/ap-pg-academy-<UTC stamp>.dump` (0600), read back with `pg_restore --list`; the retention and the `low_disk` limit of `dump-hot`. |
 | `restore --file <dump> --database <db> --into <name>` | one database's archive out of any of the three dump files, in one transaction, into a scratch database it makes (`rehearse_*`) or into the database itself while that holds nothing of its own; `target_refused` for any other name, `target_not_empty` otherwise. The scratch copy of `academy` belongs to `postgres`, so `ont_engine` cannot open it. |
@@ -118,68 +118,84 @@ python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg private
 
 ### Move the Academy's store
 
-One root shell runs all steps, so that `$W` and `$S` stay set. Each step has its way back; steps 1 to 3 do not touch the
-store. No service restarts, so the store of the work never stands still. The store of the Academy takes no write from
-step 4 until step 6 lifts `freeze.json`; reads go on. `ci/test_private_database.py` runs steps 2 to 6 and the way
-back on a server of its own.
+`scripts/ap-academy-move` does it, there and back, step by step; its `--help` names each step. It stops at the first
+thing that is not as expected, prints one JSON line per step and a last line that says where the data live
+(`"store"`) and whether they take a write (`"frozen"`), and can be run again after any stop, a kill included. Before
+it: the merged commit is delivered (the installed `ont` and the checkout's `scripts/ap-pg` are of it; the script checks
+both). No service restarts, so the store of the work never stands still. Tests: `ci/test_ap_academy_move.py` (every
+stop), `ci/test_private_database.py` (there and back on a server of its own, with somebody who writes all the while).
 
 ```sh
-set -euo pipefail
-R=/root/workspace/platforms/lifecycle-platform; P="python3 -I -B $R/scripts/ap-pg"
-S=/var/lib/ontology-platform/academy; D=/var/lib/agent-platform/pg/data; W=$(mktemp -d)
+M="python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-academy-move"
+$M status                        # where things stand; changes nothing
+$M install --until rehearsal     # the backup script, the database, the rehearsal on a copy: the store is not touched
+$M install                       # the same, then the move; last line {"ok":true,...,"store":"postgresql","frozen":false}
+$M back                          # the way back, with every action since the move
+```
 
-# 1. The backup script, before any marker: the older one would copy the dump of the work to the Academy's remote.
-cp -p /usr/local/lib/agent-platform/backup-store.sh "$W/backup-store.sh"
-install -m 755 "$R/scripts/backup-store.sh" /usr/local/lib/agent-platform/backup-store.sh
-#    back: install -m 755 "$W/backup-store.sh" /usr/local/lib/agent-platform/backup-store.sh
+What it proves, and why a pasted list of commands did not:
 
-# 2. The database, its role and the two doors (a reload, no restart).
-cp -p $D/pg_hba.conf $D/pg_ident.conf "$W/"
-$P private-create && $P private-check
-#    back: docker exec --user postgres ap-pg psql -U postgres -c 'DROP DATABASE academy' -c 'DROP ROLE academy_engine'
-#          cp -p "$W/pg_hba.conf" "$W/pg_ident.conf" $D/; docker exec --user postgres ap-pg psql -U postgres -c 'SELECT pg_reload_conf()'
-#          (the next start of ap-pg.service writes the doors again, which admit nobody without the database)
+- **The backup is of after the freeze.** `systemctl start` waits for a run that was going on, and `backup-store.sh`
+  exits 0 with `backup: busy` when a run by hand holds its lock: neither is a new backup. So the script stops the timer,
+  waits until the service has ended and the lock is free, freezes, passes once through the store's write lock (the
+  engine looks at `freeze.json` again under it, so no action is in flight any more), starts the backup, and goes on only
+  when `last.json` has an `at` in a later second than the freeze, no `code`, and `remote` `copied` or `unchanged`. It
+  takes the file that this record names, and compares it with the live store row by row.
+- **Nobody goes on with the old store.** A process with a file of the store open, or an engine that was started on it (it
+  keeps the backend it found), stops the move and is named by its pid.
+- **The store writes from `freeze` until `lift` nowhere; reads go on.** A stop in between puts it back on SQLite,
+  unfrozen, with the timer running. After `lift` a stop leaves it on PostgreSQL, and the next `install` does the rest.
 
-# 3. The rehearsal, on the newest backup and a server of its own. Go on only at "ok":true; it leaves nothing.
-python3 -I -B $R/scripts/ap-academy-rehearse
+The marker, `/var/lib/ontology-platform/academy/backend.json` (0600), which only a host that is being recovered gets by
+hand:
 
-# 4. Freeze; a last backup, locally and to the remote; copy that backup and compare (counts, digests, every function).
-systemctl stop ont-backup-academy.timer
-printf '{}\n' > $S/freeze.json
-systemctl start ont-backup-academy.service
-mkdir "$W/copy"; cp "$(ls $S/backup/academy_memory-*.sqlite | LC_ALL=C sort | tail -n 1)" "$W/copy/academy_memory.sqlite"
-PG="--domain academy_memory --host /run/ap-pg/socket --user academy_engine --database academy"
-ont-pg-corpus sync-and-bench $PG --sqlite-dir "$W/copy" --runs 1 > "$W/copy.json"
-python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["ok"] is True' "$W/copy.json"
-#    back: rm $S/freeze.json; systemctl start ont-backup-academy.timer; the copy goes with step 2's way back
-
-# 5. The cache domain gets a directory without a marker, and the marker is written beside the store.
-install -d -m 700 $S-read; cp -p $S/academy_read.sqlite $S/roles.json $S-read/
-printf '%s\n' '{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"academy","user":"academy_engine","domains":[{"name":"academy_memory","pg_schema":"academy_memory"}]}' > "$W/backend.json"
-install -m 600 "$W/backend.json" $S/backend.json
-#    back, while frozen: rm $S/backend.json; the SQLite file is as it was
-
-# 6. Lift the freeze, build the engine's index, take the first backup of the new kind and restore it.
-rm $S/freeze.json
-ONT_ROLE=academy ont --sql-store $S pg reconcile-indexes --domain academy_memory
-printf '{}' | ONT_ROLE=academy ont --sql-store $S fn sql_roster_overview > /dev/null && echo reads
-systemctl start ont-backup-academy.service ont-backup-academy.timer
-$P restore --file "$(ls /var/lib/agent-platform/pg/dumps-academy/*.dump | tail -n 1)" --database academy --into rehearse_first
-$P scratch-drop rehearse_first
-#    back, after the first write: the export holds every action since the move
-#          printf '{}\n' > $S/freeze.json; ont-pg-corpus export $PG --to "$W/back.sqlite"      # "ok":true
-#          rm $S/backend.json; mv "$W/back.sqlite" $S/academy_memory.sqlite; rm $S/freeze.json
-rm -rf -- "$W"                                                     # only when no way back is wanted any more
+```json
+{"backend":"postgresql","socket_dir":"/run/ap-pg/socket","port":5432,"database":"academy","user":"academy_engine","domains":[{"name":"academy_memory","pg_schema":"academy_memory"}]}
 ```
 
 `academy_memory.sqlite` stays where it is for 30 days; with the marker set nothing opens it, and it grows old from the
-first action on. `edu-ops` keeps its cache in a SQLite file that it opens itself, so a marker does not concern it. The
-engine's domain `academy_read` is different: a marker makes the engine open no SQLite file of that directory
-(`unknown_domain`, the failure of 2026-12-19), hence the directory of its own in step 5.
+first action on: never remove `backend.json` by hand, `back` exports first. `edu-ops` keeps its cache in a SQLite file
+that it opens itself (`/var/lib/academy-read/edu-ops-cache.sqlite`), so a marker does not concern it.
 
-Not covered: the monthly restore drill reads the store of the work only, and `ap deliver` refreshes the DDL of `work` and
-`corpus` only, so after an engine change of the DDL run `ont pg refresh-ddl --sql-store /var/lib/ontology-platform/academy
---domain academy_memory` by hand.
+The engine's domain `academy_read` is different: a marker makes the engine open no SQLite file of that directory
+(`unknown_domain`, the failure of 2026-12-19), so it gets the directory `/var/lib/ontology-platform/academy-read`
+without a marker. No job backs that directory up, because the domain can be made again: its schema is
+`ontology/academy-read.schema.json` of academy-platform, its rows come from `ont index` over the spool of LMS records
+(`docs/academy-capture.md` there), and `edu-ops` runs no index into it (`cli.ts` passes `ontRunner: null`). On
+2026-12-24 it held no row. A row found at the move stops it (`cache_holds_rows`): then somebody uses the domain, and it
+needs a backup first.
+
+### Before a revert of this change
+
+```sh
+$M back --everything             # the way back, a proven backup of the SQLite store, then DROP DATABASE academy, its role,
+                                 # and the backup script that was installed before
+```
+
+Then revert. In the other order the older `ap-pg` does not know the private database: `dump` and `dump-hot` would write
+its rows into the dumps of the work, and those to the remote of the work. The dumps already made
+(`/var/lib/agent-platform/pg/dumps-academy/` and `pg-academy-*` on the Academy's remote) and
+`/var/lib/ontology-platform/academy-read` stay; the lines of `pg_hba.conf` go with the next start of `ap-pg.service`
+and admit nobody without the database.
+
+### After the move
+
+The monthly drill (`ap-restore-drill.service`) restores the newest copy of the Academy's remote too: before the move
+`academy_memory-*.sqlite.gpg`, after it `pg-academy-*.dump.gpg`, into a scratch database that belongs to `postgres`.
+
+`ap deliver` refreshes the DDL of `work` and `corpus` only. After an engine change of the DDL, by hand, with a dump of
+the schema that has been restored once (the engine asks for its manifest):
+
+```sh
+P="python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-pg"
+D="--database academy --schema academy_memory"
+$P dump-domain $D                                        # "file": /var/lib/agent-platform/pg/ddl-backups/ap-pg-domain-academy-academy_memory-<stamp>.dump
+$P verify-dump --file <that file> $D --verify-restore    # "manifest": <that file>.verify.json, "staging_restore_verified":true
+ONT_ROLE=academy ont pg refresh-ddl --sql-store /var/lib/ontology-platform/academy --domain academy_memory --verified-backup <the manifest>
+```
+
+That dump holds the Academy's rows in plain and is pruned by nothing: remove it and its manifest when the refresh is
+read back.
 
 ## Install and read back
 
@@ -250,7 +266,7 @@ A rehearsal that was killed (SIGKILL) leaves its databases: drop each name the l
 | `deploy/ap-pg-dump-hot.timer` | Every 15m (`*:00,15,30,45:00 UTC`) | Runs `scripts/ap-pg dump-hot` (`pg_dump -Fc -N public`, excluding `rehearse_*` and `academy`) with tiered retention (`8` recent, `24` hourly, `3` daily) and a 10 GiB free-space floor. Hot dumps exclude `public`, so Ontology schemas must not reference non-extension objects in `public`. |
 | `scripts/ap-pg` | Split full + hot | `dump` keeps flat `KEEP = 3` for full backups; `dump-hot` keeps tiered `8/24/3` for hot (`-N public`) backups. Both refuse with `low_disk` when free space on `dumps/` is below 10 GiB. |
 | `scripts/backup-store.sh` | PG-aware | Copies the dump of the marker's database: `dump-hot` for `corpus` (remote name `pg-hot-…`), else `dump-private` (`pg-<database>-…`), and refuses an answer that names another database. Key file and remote directory are those of the job's own configuration. |
-| `scripts/restore-drill.sh` | Follow-up | Currently drills encrypted `work-*.sqlite.gpg` backups; add PG dump drill support alongside cutover. |
+| `scripts/restore-drill.sh` | PG-aware | Restores the newest `pg-hot-*.dump.gpg` for a marker on `corpus`, `pg-<database>-*.dump.gpg` for one on another database (by `ap-pg restore`, into a copy closed to `ont_engine`), `<AP_DRILL_DOMAIN>-*.sqlite.gpg` without a marker. |
 
 Hot restore procedure (`ap-pg-hot-*.dump` contains only non-`public` schemas; **do not** run `pg_restore --clean --if-exists` against the live `corpus` database because `pg_dump -Fc -N public` can omit/conflict with `public` objects and `DROP EXTENSION vector` fails):
 

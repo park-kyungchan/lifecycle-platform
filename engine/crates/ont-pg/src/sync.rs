@@ -635,6 +635,7 @@ fn export_domain_inner(
         let _ = pg.rollback();
     }
     let read = read?;
+    ont_sql::restore_views(&tx)?;
     lite(tx.commit())?;
     Ok(read)
 }

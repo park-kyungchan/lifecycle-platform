@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""ap-academy-move: move the store of the Academy from SQLite to its own PostgreSQL database, and back
+(docs/runbooks/ap-pg.md, "Move the Academy's store").
+
+Usage: ap-academy-move status | install [--until rehearsal] | back [--everything]
+
+It stops at the first thing that is not as expected and names it. Each verb can be run again after any stop, a kill
+included: what is done is read from the host, never from a note of an earlier run. One JSON line per step on stdout
+{"step","ok","ms",...}: counts, names of files and codes, never a value of the store. The last line is
+{"ok","verb","store","frozen","error"?}: store is where the Academy's data live now, sqlite or postgresql.
+
+  status    where things stand. Changes nothing.
+  install   script     the host's backup script is this tree's (the older one is kept)
+            database   ap-pg private-create, then private-check
+            rehearsal  ap-academy-rehearse on the newest backup, on a server of its own (--until rehearsal ends here:
+                       nothing so far touches the store)
+            quiet      the backup timer is stopped and no backup runs
+            freeze     freeze.json, then the store's write lock once: no action is in flight any more
+            backup     a backup run whose last.json is later than the freeze and has no failure; the file it names
+            compare    the live file equals that backup, row by row, and no process holds the live file
+            copy       ont-pg-corpus sync-and-bench of that backup into the database
+            cache      academy_read, which holds no row, gets a directory without a marker
+            marker     backend.json; a read through it answers as the backup does
+            lift       freeze.json goes: from here on the store writes to PostgreSQL
+            indexes    ont pg reconcile-indexes
+            dump       a backup run of the new kind, proven the same way, restored into a scratch database and dropped
+            timer      the backup timer runs again
+            A stop between freeze and lift puts the store back on SQLite and lifts the freeze, for nothing was
+            written meanwhile. A stop after lift leaves the store on PostgreSQL; the next install does what is left.
+  back      quiet, freeze, then with the marker set: export (every action since the move, one snapshot, verified),
+            swap (the export becomes the SQLite store; the older file is kept), marker (removed), lift, backup, timer.
+            A stop before the marker is gone leaves the store on PostgreSQL, with every action.
+            --everything: then drop the database and its role, and put the kept backup script back. A revert of this
+            change needs it first: the older ap-pg would write the database's rows into the dumps of the work.
+
+Exit 0 done, 1 stopped, 2 usage. Environment, for tests: AP_MOVE_CONFIG (the backup's settings, default
+/etc/agent-platform/backup-academy.json; they name the store), AP_MOVE_DIR (what this script keeps, 0700, default
+/var/lib/agent-platform/academy-move), AP_MOVE_SCRIPT (the installed backup script), AP_MOVE_TOOL (the ap-pg that
+script runs), AP_MOVE_WAIT (seconds to wait for a backup, a process or a transaction to end, default 900), and those of
+ap-pg.
+"""
+import contextlib
+import datetime as dt
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+DOMAIN = "academy_memory"
+CACHE = "academy_read"
+TIMER = "ont-backup-academy.timer"
+SERVICE = "ont-backup-academy.service"
+READ = "sql_roster_overview"
+REASON = "ap-academy-move"
+FROZEN = "freeze.json"
+MARKER = "backend.json"
+SIDECARS = ("-wal", "-shm", "-journal")
+# The programs that open the store once and may keep the backend they found; every other one is seen by its open file.
+ENGINES = ("ont", "edu-academy-mem")
+LONG, SHORT = 3600, 600
+SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+DATA_TABLES = ("history", "heads", "action_log", "action_edits")
+USAGE = "usage: ap-academy-move status | install [--until rehearsal] | back [--everything]"
+
+
+class Stop(Exception):
+    def __init__(self, code, detail=None):
+        super().__init__(code)
+        self.code, self.detail = code, detail
+
+
+def as_stop(e):
+    """Any failure as a code and a detail that hold no row of the store."""
+    if isinstance(e, Stop):
+        return e
+    if isinstance(e, OSError):
+        return Stop("os_error", f"{e.strerror}: {e.filename}")
+    if isinstance(e, sqlite3.Error):
+        return Stop("sqlite_error", str(e))
+    if isinstance(getattr(e, "code", None), str):  # the Fail of ap-pg's own functions
+        return Stop(e.code, getattr(e, "detail", None))
+    return Stop("unexpected", type(e).__name__)
+
+
+def load_ap_pg():
+    loader = importlib.machinery.SourceFileLoader("ap_pg", os.path.join(HERE, "ap-pg"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("ap_pg", loader))
+    loader.exec_module(module)
+    return module
+
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def first_line(data):
+    lines = data.decode("utf-8", "replace").strip().splitlines()
+    return lines[0].strip()[:300] if lines else ""
+
+
+def second(moment):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
+
+
+def read_json(path):
+    try:
+        with open(path, "rb") as fh:
+            return json.loads(fh.read())
+    except (OSError, ValueError):
+        return None
+
+
+def same_bytes(a, b):
+    try:
+        with open(a, "rb") as x, open(b, "rb") as y:
+            return x.read() == y.read()
+    except OSError:
+        return False
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def put(path, source, mode):
+    """`source` (bytes, or the path of a file) at `path`, whole or not at all: a new file, synced, renamed over it."""
+    tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.new")
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(tmp)
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode), "wb") as out:
+        if isinstance(source, bytes):
+            out.write(source)
+        else:
+            with open(source, "rb") as fh:
+                shutil.copyfileobj(fh, out, 1 << 20)
+        os.fchmod(out.fileno(), mode)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(tmp, path)
+    fsync_dir(os.path.dirname(path))
+
+
+def remove(path):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+    fsync_dir(os.path.dirname(path))
+
+
+def contents(connection):
+    """{table: [rows, SHA-256 of the sorted digests of its rows]}: equal for equal rows in whatever order they lie."""
+    connection.text_factory = bytes
+    out = {}
+    for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                                      " ORDER BY name").fetchall():
+        name = name.decode()
+        rows = sorted(hashlib.sha256(repr(r).encode()).digest() for r in connection.execute(f'SELECT * FROM "{name}"'))
+        out[name] = [len(rows), hashlib.sha256(b"".join(rows)).hexdigest()]
+    return out
+
+
+def contents_of_copy(path):
+    """Of a file that nobody writes, so no sidecar is made beside it."""
+    with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)) as c:
+        return contents(c)
+
+
+class Move:
+    def __init__(self):
+        self.pg = load_ap_pg()
+        self.config = os.environ.get("AP_MOVE_CONFIG") or "/etc/agent-platform/backup-academy.json"
+        self.dir = os.environ.get("AP_MOVE_DIR") or "/var/lib/agent-platform/academy-move"
+        self.script = os.environ.get("AP_MOVE_SCRIPT") or "/usr/local/lib/agent-platform/backup-store.sh"
+        self.tool = os.environ.get("AP_MOVE_TOOL") or "/root/workspace/platforms/lifecycle-platform/scripts/ap-pg"
+        try:
+            self.wait = max(0.0, float(os.environ.get("AP_MOVE_WAIT") or "900"))
+        except ValueError:
+            raise Stop("settings_invalid", "AP_MOVE_WAIT is not a number") from None
+        settings = read_json(self.config)
+        if not isinstance(settings, dict) or not all(isinstance(settings.get(k), str) and settings[k].startswith("/")
+                                                     for k in ("store", "state")):
+            raise Stop("settings_invalid", f"{self.config} names no store and state")
+        self.store, self.state = settings["store"].rstrip("/"), settings["state"].rstrip("/")
+        self.remote = bool(settings.get("remote"))
+        self.live = os.path.join(self.store, f"{DOMAIN}.sqlite")
+        self.socket = os.path.join(self.pg.run_dir(), self.pg.SOCKET_DIR)
+        self.marker = {"backend": "postgresql", "socket_dir": self.socket, "port": self.pg.PORT,
+                       "database": self.pg.PRIVATE_DB, "user": self.pg.PRIVATE_ROLE,
+                       "domains": [{"name": DOMAIN, "pg_schema": DOMAIN}]}
+        self.kept_script = os.path.join(self.dir, "backup-store.sh.before")
+        self.env = {**os.environ, "ONT_ROLE": "academy"}
+
+    # ---- the host as it is ---------------------------------------------------------------------------------------
+
+    def path(self, name):
+        return os.path.join(self.store, name)
+
+    def on_postgresql(self):
+        """Whether the marker is this script's. Any other marker stops everything."""
+        if not os.path.lexists(self.path(MARKER)):
+            return False
+        if os.path.islink(self.path(MARKER)) or read_json(self.path(MARKER)) != self.marker:
+            raise Stop("marker_foreign", f"{self.path(MARKER)} is not the marker of this move")
+        return True
+
+    def frozen_for(self):
+        """None, `install` or `back`. A freeze that this script did not set is somebody else's, and stops it."""
+        if not os.path.lexists(self.path(FROZEN)):
+            return None
+        held = None if os.path.islink(self.path(FROZEN)) else read_json(self.path(FROZEN))
+        if not isinstance(held, dict) or held.get("reason") != REASON or held.get("for") not in ("install", "back"):
+            raise Stop("freeze_foreign", f"{self.path(FROZEN)} was not set by this script")
+        return held["for"]
+
+    def run(self, argv, timeout=SHORT, stdin=b""):
+        try:
+            return subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout, env=self.env, check=False)
+        except FileNotFoundError:
+            raise Stop("program_missing", f"{argv[0]} not found") from None
+        except subprocess.TimeoutExpired:
+            raise Stop("timeout", f"{os.path.basename(argv[0])} ran out of {timeout} seconds") from None
+
+    def answer(self, argv, timeout=SHORT, stdin=b""):
+        """(exit status, last line of stdout as JSON or None, first line of stderr)."""
+        cp = self.run(argv, timeout, stdin)
+        try:
+            value = json.loads(cp.stdout.decode().strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            value = None
+        return cp.returncode, value, first_line(cp.stderr)
+
+    def ont(self, store, *args, ask=None):
+        return self.answer(["ont", "--sql-store", store, *args], stdin=json.dumps(ask or {}).encode())
+
+    def ap_pg(self, *args):
+        code, value, error = self.answer([sys.executable, "-I", "-B", os.path.join(HERE, "ap-pg"), *args], LONG)
+        if code != 0 or not isinstance(value, dict) or value.get("ok") is not True:
+            why = value if isinstance(value, dict) else {}
+            raise Stop("ap_pg_failed", f"{args[0]}: {why.get('error') or why.get('wrong') or error} "
+                                       f"{why.get('detail') or ''}".strip())
+        return value
+
+    def pg_sql(self, text, database="postgres", timeout=SHORT):
+        return self.pg.psql(text, database, timeout)
+
+    def corpus(self, verb, *extra):
+        code, value, error = self.answer(
+            ["ont-pg-corpus", verb, "--domain", DOMAIN, "--schema", DOMAIN, "--host", self.socket, "--user",
+             self.pg.PRIVATE_ROLE, "--database", self.pg.PRIVATE_DB, *extra], LONG)
+        if code != 0 or not isinstance(value, dict) or value.get("ok") is not True:
+            raise Stop(f"{verb.split('-')[0]}_failed", error or "an answer or a sum differs")
+        return value
+
+    @contextlib.contextmanager
+    def step(self, name):
+        start, facts = time.monotonic(), {}
+        try:
+            yield facts
+        except Exception as e:
+            stop = as_stop(e)
+            emit({"step": name, "ok": False, "ms": round((time.monotonic() - start) * 1000), "error": stop.code,
+                  "detail": stop.detail, **facts})
+            if stop is e:
+                raise
+            raise stop from e
+        emit({"step": name, "ok": True, "ms": round((time.monotonic() - start) * 1000), **facts})
+
+    def until(self, code, blocked):
+        """Until `blocked()` answers nothing; its last answer is the detail when that takes too long."""
+        deadline = time.monotonic() + self.wait
+        while held := blocked():
+            if time.monotonic() >= deadline:
+                raise Stop(code, f"{held} (waited {int(self.wait)} seconds)")
+            time.sleep(0.25)
+
+    # ---- what must hold before anything is changed ---------------------------------------------------------------
+
+    def preflight(self):
+        with self.step("preflight") as facts:
+            if os.geteuid() != 0:
+                raise Stop("not_root")
+            moved = self.on_postgresql()
+            # Once moved, the old file may be gone: it is kept for 30 days only.
+            if os.path.islink(self.store) or os.path.islink(self.live) or not (moved or os.path.isfile(self.live)):
+                raise Stop("store_missing", f"{self.live} is not a file")
+            # The backup's service runs the ap-pg of the host's checkout, not the one beside this file.
+            if not same_bytes(self.tool, os.path.join(HERE, "ap-pg")):
+                raise Stop("tool_differs", f"{self.tool} is not the ap-pg of this tree: deliver first")
+            self.engine_knows_the_rule()
+            facts.update(on_postgresql=moved, frozen_for=self.frozen_for())
+
+    def engine_knows_the_rule(self):
+        """The installed engine refuses the Academy's domain in any other database, before it connects (R49)."""
+        with tempfile.TemporaryDirectory(prefix="rule-", dir=self.dir) as d:
+            put(os.path.join(d, "roles.json"), json.dumps({"principals": {"uid:0": ["academy"]}}).encode(), 0o600)
+            put(os.path.join(d, MARKER), json.dumps({**self.marker, "socket_dir": d, "database": "rehearse_rule"}).encode(),
+                0o600)
+            _, value, _ = self.ont(d, "describe")
+        if not isinstance(value, dict) or value.get("code") != "backend_marker_invalid":
+            raise Stop("engine_old", "the installed ont lets the Academy into another database: deliver first")
+
+    # ---- the backup ----------------------------------------------------------------------------------------------
+
+    def service_runs(self):
+        state = first_line(self.run(["systemctl", "is-active", SERVICE]).stdout)
+        return None if state in ("inactive", "failed") else f"{SERVICE} is {state or 'unknown'}"
+
+    def backup_runs(self):
+        """What still backs up: the service in any state but ended, or a run by hand, which holds the lock."""
+        if held := self.service_runs():
+            return held
+        try:
+            with open(os.path.join(self.state, "lock"), "rb") as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            pass
+        except BlockingIOError:
+            return "a backup holds its lock"
+        return None
+
+    def quiet(self):
+        with self.step("quiet"):
+            cp = self.run(["systemctl", "stop", TIMER])
+            state = first_line(self.run(["systemctl", "is-active", TIMER]).stdout)
+            if cp.returncode != 0 or state != "inactive":
+                raise Stop("timer_runs", f"{TIMER} is {state or 'unknown'} after a stop")
+            self.until("backup_runs", self.backup_runs)
+
+    def start_timer(self):
+        with self.step("timer"):
+            self.run(["systemctl", "start", TIMER])
+            state = first_line(self.run(["systemctl", "is-active", TIMER]).stdout)
+            if state != "active":
+                raise Stop("timer_stopped", f"{TIMER} is {state or 'unknown'}: the hourly backup does not run")
+
+    def proven_backup(self, after):
+        """The record of a backup that began in a later second than `after` and succeeded.
+
+        A start proves nothing: it waits for a run that was going on, and the script exits 0 without a backup when a run
+        by hand holds the lock. Only the record tells: its `at` is taken under the lock, before the store is read."""
+        for _ in range(3):
+            time.sleep(max(0.0, int(after) + 1 - time.time()))
+            cp = self.run(["systemctl", "start", SERVICE], LONG)
+            record = read_json(os.path.join(self.state, "last.json"))
+            record = record if isinstance(record, dict) else {}
+            if str(record.get("at") or "") > second(after):
+                break
+            if cp.returncode != 0:
+                raise Stop("backup_failed", f"{SERVICE} failed and wrote no record")
+            self.until("backup_runs", self.backup_runs)
+        else:
+            raise Stop("backup_not_proven", f"last.json is of {record.get('at')}, not later than {second(after)}")
+        if record.get("code") is not None or record.get("store") != self.store:
+            raise Stop("backup_failed", f"last.json: code {record.get('code')}, remote {record.get('remote')}")
+        if self.remote and record.get("remote") not in ("copied", "unchanged"):
+            raise Stop("backup_failed", f"last.json: remote {record.get('remote')}")
+        if not isinstance(record.get("backup"), str) or not os.path.isfile(record["backup"]):
+            raise Stop("backup_failed", "last.json names no file")
+        return record
+
+    # ---- the store -----------------------------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def write_lock(self):
+        """The live file under its write lock. The engine looks at freeze.json again once it holds that lock, so after
+        the freeze whoever got it before us has ended, and whoever comes after us is refused."""
+        with contextlib.closing(sqlite3.connect(f"file:{self.live}?mode=rw", uri=True, isolation_level=None,
+                                                timeout=max(self.wait, 1.0))) as c:
+            try:
+                c.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as e:
+                raise Stop("store_locked", str(e)) from None
+            try:
+                yield c
+            finally:
+                c.execute("ROLLBACK")
+
+    def freeze(self, purpose):
+        with self.step("freeze") as facts:
+            now = time.time()
+            put(self.path(FROZEN), json.dumps({"reason": REASON, "for": purpose, "at": second(now)}).encode(), 0o600)
+            if self.on_postgresql():
+                self.until("transaction_open", self.transactions)
+            else:
+                with self.write_lock():
+                    pass
+            # Read after the lock: everything that was in flight is behind this moment.
+            facts["at"] = second(time.time())
+            return time.time()
+
+    def lift(self):
+        with self.step("lift"):
+            remove(self.path(FROZEN))
+            return time.time()
+
+    def transactions(self):
+        """Who is inside a transaction of the database: one that began before the freeze may still commit."""
+        n = self.pg_sql("SELECT count(*) FROM pg_stat_activity WHERE xact_start IS NOT NULL"
+                         f" AND datname = '{self.pg.PRIVATE_DB}' AND pid <> pg_backend_pid();\n").strip()
+        return None if n == "0" else f"{n} open transactions in {self.pg.PRIVATE_DB}"
+
+    def holders(self):
+        """Who would go on with the store as it was: a process with a file of it open, or an engine that was started on
+        it and keeps the backend it found. Named by pid and program only."""
+        found, inside, name = [], os.fsencode(self.store + "/"), os.fsencode(self.store)
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            if int(pid) == os.getpid():
+                continue
+            try:
+                with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as fh:
+                    comm = fh.read().strip()
+                held = any(os.readlink(entry).startswith(inside)
+                           for entry in map(os.fsencode, (f"/proc/{pid}/fd/{n}" for n in os.listdir(f"/proc/{pid}/fd")))
+                           if os.path.islink(entry))
+                if not held and comm in ENGINES:
+                    words = b"".join(open(f"/proc/{pid}/{n}", "rb").read() for n in ("cmdline", "environ"))
+                    held = re.search(re.escape(name) + rb"(?=[/\0]|$)", words) is not None
+            except OSError:
+                continue  # it ended while it was read
+            if held:
+                found.append(f"{comm} ({pid})")
+        return f"the store is in use by {', '.join(sorted(found))}" if found else None
+
+    def roster(self, store):
+        code, value, error = self.ont(store, "fn", READ)
+        if code != 0 or not isinstance(value, dict) or "answer" not in value:
+            code = value.get("code") if isinstance(value, dict) else error
+            raise Stop("read_failed", f"{READ} in {store}: {code}")
+        return value["answer"]
+
+    # ---- install -------------------------------------------------------------------------------------------------
+
+    def install_script(self):
+        with self.step("script") as facts:
+            new = os.path.join(HERE, "backup-store.sh")
+            facts["changed"] = not same_bytes(new, self.script)
+            if facts["changed"]:
+                if not os.path.isfile(self.script):
+                    raise Stop("script_missing", f"{self.script} is absent")
+                if not os.path.exists(self.kept_script):
+                    put(self.kept_script, self.script, 0o755)
+                put(self.script, new, 0o755)
+
+    def database(self):
+        with self.step("database") as facts:
+            facts["changed"] = self.ap_pg("private-create")["changed"]
+            facts["role_enters"] = self.ap_pg("private-check")["role_enters"]
+
+    def rehearse(self):
+        with self.step("rehearsal") as facts:
+            self.env["AP_REHEARSE_BACKUP_DIR"] = self.path("backup")
+            code, value, error = self.answer([sys.executable, "-I", "-B", os.path.join(HERE, "ap-academy-rehearse")], LONG)
+            if code != 0 or not isinstance(value, dict) or value.get("ok") is not True:
+                raise Stop("rehearsal_failed", json.dumps(value.get("error")) if isinstance(value, dict) else error)
+            facts["stand_still_ms"] = value.get("stand_still_ms")
+
+    def backed_up(self, frozen):
+        """The copy of the store that goes into PostgreSQL: the file that the proven record names, and no other."""
+        with self.step("backup") as facts:
+            record = self.proven_backup(frozen)
+            named = re.fullmatch(rf"{DOMAIN}(-\d{{8}}T\d{{6}}Z(?:-\d+)?\.sqlite)", os.path.basename(record["backup"]))
+            if named is None or os.path.dirname(record["backup"]) != self.path("backup"):
+                raise Stop("backup_failed", f"last.json names {record['backup']}, not a backup of {DOMAIN}")
+            copy = os.path.join(self.dir, "copy")
+            shutil.rmtree(copy, ignore_errors=True)
+            os.mkdir(copy, 0o700)
+            shutil.copyfile(record["backup"], os.path.join(copy, f"{DOMAIN}.sqlite"))
+            put(os.path.join(copy, "roles.json"), self.path("roles.json"), 0o600)
+            facts.update(at=record["at"], file=os.path.basename(record["backup"]), remote=record["remote"])
+            return copy, self.path(f"backup/{CACHE}{named.group(1)}")
+
+    def compare(self, copy):
+        with self.step("compare") as facts:
+            self.until("store_in_use", self.holders)
+            with self.write_lock() as live:
+                here = contents(live)
+            there = contents_of_copy(os.path.join(copy, f"{DOMAIN}.sqlite"))
+            facts["rows"] = {t: n for t, (n, _) in here.items()}
+            if here != there:
+                raise Stop("backup_differs", "the live store holds other rows than its backup in "
+                           + ", ".join(sorted(t for t in here.keys() | there.keys() if here.get(t) != there.get(t))))
+
+    def database_is_behind(self, sqlite_file):
+        """Whether the database holds the schema of an earlier copy. A database with an action that the SQLite file lacks
+        is not an earlier copy, and stops everything that would remove it."""
+        q = f"SELECT count(*) FROM pg_namespace WHERE nspname = '{DOMAIN}';\n"
+        if self.pg_sql(q, self.pg.PRIVATE_DB).strip() == "0":
+            return False
+        ids = self.pg_sql(f"SELECT action_id FROM {DOMAIN}.action_log WHERE action_id IS NOT NULL;\n", self.pg.PRIVATE_DB)
+        with contextlib.closing(sqlite3.connect(f"file:{sqlite_file}?mode=ro&immutable=1", uri=True)) as c:
+            known = {row[0] for row in c.execute("SELECT action_id FROM action_log WHERE action_id IS NOT NULL")}
+        more = len(set(ids.split()) - known)
+        if more:
+            raise Stop("database_is_newer", f"{self.pg.PRIVATE_DB} holds {more} actions that the SQLite store does not")
+        return True
+
+    def copy_over(self, copy):
+        with self.step("copy") as facts:
+            facts["earlier_copy_removed"] = self.database_is_behind(os.path.join(copy, f"{DOMAIN}.sqlite"))
+            if facts["earlier_copy_removed"]:
+                self.pg_sql(f"DROP SCHEMA {DOMAIN} CASCADE;\n", self.pg.PRIVATE_DB)
+            a = self.corpus("sync-and-bench", "--sqlite-dir", copy, "--runs", "1")
+            facts.update(rows=(a.get("copy") or {}).get("rows"), functions=len(a.get("functions") or {}))
+
+    def cache(self, backup):
+        """The engine's cache domain. With a marker the engine opens no SQLite file of that directory, so it gets one of
+        its own. No job backs that directory up: the domain is made again from its schema and an index of the LMS
+        records, and it holds no row. A row found there would have no backup, so it stops the move."""
+        with self.step("cache") as facts:
+            facts["domain"] = os.path.isfile(self.path(f"{CACHE}.sqlite"))
+            if not facts["domain"]:
+                return
+            if not os.path.isfile(backup):
+                raise Stop("backup_failed", f"the backup holds no {CACHE}")
+            rows = {t: n for t, (n, _) in contents_of_copy(backup).items() if t in DATA_TABLES and n}
+            if rows:
+                raise Stop("cache_holds_rows", f"{CACHE} holds {rows}, and nothing would back them up after the move")
+            apart = self.store + "-read"
+            if not os.path.isdir(apart):
+                os.mkdir(apart, 0o700)
+            if not os.path.exists(os.path.join(apart, f"{CACHE}.sqlite")):
+                put(os.path.join(apart, "roles.json"), self.path("roles.json"), 0o600)
+                put(os.path.join(apart, f"{CACHE}.sqlite"), backup, 0o600)
+            code, value, error = self.ont(apart, "describe", ask={"domain": CACHE})
+            if code != 0:
+                raise Stop("read_failed", f"{CACHE} in {apart}: {value.get('code') if isinstance(value, dict) else error}")
+
+    def set_marker(self, copy):
+        with self.step("marker") as facts:
+            put(self.path(MARKER), json.dumps(self.marker).encode() + b"\n", 0o600)
+            answer = self.roster(self.store)
+            facts["read"] = len(answer)
+            if copy is not None and answer != self.roster(copy):
+                raise Stop("read_differs", f"{READ} answers otherwise than the backup")
+
+    def finish(self, lifted):
+        with self.step("indexes"):
+            code, value, error = self.ont(self.store, "pg", "reconcile-indexes", "--domain", DOMAIN)
+            if code != 0:
+                raise Stop("indexes_failed", value.get("code") if isinstance(value, dict) else error)
+        with self.step("dump") as facts:
+            record = self.proven_backup(lifted)
+            db, scratch = self.pg.PRIVATE_DB, f"rehearse_first_{os.getpid()}"
+            if (os.path.dirname(record["backup"]) != os.path.realpath(self.pg.private_dumps_dir())
+                    or not self.pg.PRIVATE_DUMP_NAME.fullmatch(os.path.basename(record["backup"]))):
+                raise Stop("backup_failed", f"last.json names {record['backup']}, not a dump of {db}")
+            try:
+                back = self.ap_pg("restore", "--file", record["backup"], "--database", db, "--into", scratch)
+            finally:
+                self.ap_pg("scratch-drop", scratch)
+            facts.update(at=record["at"], file=os.path.basename(record["backup"]), remote=record["remote"],
+                         restored_relations=back["relations"])
+
+    def install(self, until):
+        self.preflight()
+        moved, frozen = self.on_postgresql(), self.frozen_for()
+        if frozen == "back":
+            raise Stop("way_back_begun", "run `ap-academy-move back` to its end first")
+        if moved:
+            # Killed between marker and lift, or stopped after it: nothing of the copy is repeated.
+            try:
+                lifted = time.time()
+                if frozen:
+                    try:
+                        self.set_marker(None)
+                        lifted = self.lift()
+                    except BaseException:
+                        self.return_to(postgresql=False)
+                        raise
+                self.finish(lifted)
+            finally:
+                self.start_timer()
+            return
+        if frozen:
+            # A killed run: SQLite is the store and nothing else was written, so it begins anew, unfrozen.
+            self.lift()
+            self.start_timer()
+        self.install_script()
+        self.database()
+        self.rehearse()
+        if until:
+            return
+        try:
+            self.quiet()
+            try:
+                moment = self.freeze("install")
+                copy, cache = self.backed_up(moment)
+                self.compare(copy)
+                self.copy_over(copy)
+                self.cache(cache)
+                # The copy and the comparison took a while; who opened the store meanwhile would keep the old backend.
+                self.until("store_in_use", self.holders)
+                self.set_marker(copy)
+                lifted = self.lift()
+            except BaseException:
+                self.return_to(postgresql=False)
+                raise
+            finally:
+                shutil.rmtree(os.path.join(self.dir, "copy"), ignore_errors=True)
+            self.finish(lifted)
+        finally:
+            self.start_timer()
+
+    def return_to(self, postgresql):
+        """The store as it was before this run froze it, for nobody could write meanwhile: first where it lives, then the
+        freeze. No signal cuts this."""
+        for s in SIGNALS:
+            signal.signal(s, signal.SIG_IGN)
+        with self.step("return") as facts:
+            facts["store"] = "postgresql" if postgresql else "sqlite"
+            if postgresql:
+                put(self.path(MARKER), json.dumps(self.marker).encode() + b"\n", 0o600)
+            else:
+                remove(self.path(MARKER))
+            remove(self.path(FROZEN))
+
+    # ---- back ----------------------------------------------------------------------------------------------------
+
+    def export(self):
+        with self.step("export") as facts:
+            folder = os.path.join(self.dir, "export")
+            shutil.rmtree(folder, ignore_errors=True)
+            os.mkdir(folder, 0o700)
+            path = os.path.join(folder, f"{DOMAIN}.sqlite")
+            facts["rows"] = self.corpus("export", "--to", path).get("rows")
+            if {t: n for t, (n, _) in contents_of_copy(path).items()} != facts["rows"]:
+                raise Stop("export_differs", "the file holds other counts than the database answered")
+            return path
+
+    def swap(self, export):
+        """The export in place of the SQLite file that has grown old, while the marker still keeps everybody off it."""
+        with self.step("swap") as facts:
+            self.until("store_in_use", self.holders)
+            before = contents_of_copy(export)
+            if os.path.exists(self.live):
+                with self.write_lock():
+                    pass  # closing the last connection writes the -wal back and removes it
+                if any(os.path.exists(self.live + s) and s != "-shm" and os.path.getsize(self.live + s) for s in SIDECARS):
+                    raise Stop("sidecar_left", f"{self.live} has a journal that is not written back")
+                kept = os.path.join(self.dir, f"{DOMAIN}.before-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}.sqlite")
+                put(kept, self.live, 0o600)
+                facts["kept"] = kept
+                for s in SIDECARS:
+                    remove(self.live + s)
+            put(self.live, export, 0o600)
+            if contents_of_copy(self.live) != before:
+                raise Stop("swap_differs", f"{self.live} is not the export")
+            facts["rows"] = {t: n for t, (n, _) in before.items()}
+
+    def back(self, everything):
+        self.preflight()
+        moved = self.on_postgresql()
+        try:
+            self.quiet()
+            try:
+                self.freeze("back")
+                if moved:
+                    self.swap(self.export())
+                    with self.step("marker") as facts:
+                        remove(self.path(MARKER))
+                        facts["read"] = len(self.roster(self.store))
+                lifted = self.lift()
+            except BaseException:
+                self.return_to(postgresql=moved)
+                raise
+            finally:
+                shutil.rmtree(os.path.join(self.dir, "export"), ignore_errors=True)
+            with self.step("backup") as facts:
+                record = self.proven_backup(lifted)
+                if os.path.dirname(record["backup"]) != self.path("backup"):
+                    raise Stop("backup_failed", f"last.json names {record['backup']}, not a backup of the SQLite store")
+                facts.update(at=record["at"], file=os.path.basename(record["backup"]), remote=record["remote"])
+            if everything:
+                self.remove_the_rest(record["backup"])
+        finally:
+            self.start_timer()
+
+    def remove_the_rest(self, backup):
+        """What a revert of this change would otherwise put into the dumps of the work."""
+        db, role = self.pg.PRIVATE_DB, self.pg.PRIVATE_ROLE
+        with self.step("drop") as facts:
+            exists = self.pg_sql(f"SELECT count(*) FROM pg_database WHERE datname = '{db}';\n").strip() == "1"
+            if exists:
+                # The backup, proven a moment ago, holds every action of the database, or this stops.
+                self.database_is_behind(backup)
+                self.pg_sql(f"DROP DATABASE {db};\n", timeout=300)
+            self.pg_sql(f"DROP ROLE IF EXISTS {role};\n")
+            facts["database"] = exists
+            facts["script"] = os.path.exists(self.kept_script)
+            if facts["script"]:
+                put(self.script, self.kept_script, 0o755)
+                remove(self.kept_script)
+
+    # ---- the verbs -----------------------------------------------------------------------------------------------
+
+    def where(self):
+        """The end of every answer: where the data live and whether they take a write."""
+        return {"store": "postgresql" if os.path.lexists(self.path(MARKER)) else "sqlite",
+                "frozen": os.path.lexists(self.path(FROZEN))}
+
+    @contextlib.contextmanager
+    def alone(self):
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        if os.path.islink(self.dir) or os.stat(self.dir).st_uid != os.geteuid():
+            raise Stop("dir_invalid", f"{self.dir} is not a directory of this user")
+        os.chmod(self.dir, stat.S_IRWXU)
+        with open(os.path.join(self.dir, "lock"), "ab") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Stop("already_running", "another ap-academy-move holds its lock") from None
+            yield
+
+    def status(self):
+        record = read_json(os.path.join(self.state, "last.json"))
+        record = record if isinstance(record, dict) else {}
+        self.on_postgresql()
+        emit({"step": "status", "ok": True, "frozen_for": self.frozen_for(),
+              "script_current": same_bytes(os.path.join(HERE, "backup-store.sh"), self.script),
+              "timer": first_line(self.run(["systemctl", "is-active", TIMER]).stdout), "service": self.service_runs(),
+              "last_backup": {k: record.get(k) for k in ("at", "code", "remote")}})
+
+
+def terminate(signum, _frame):
+    # Once: a second signal must not cut the way back that the first one began.
+    for s in SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
+    raise Stop("signal", f"signal {signum}")
+
+
+def main(argv):
+    if argv in (["--help"], ["-h"]):
+        print(__doc__.strip())
+        return 0
+    if argv not in (["status"], ["install"], ["install", "--until", "rehearsal"], ["back"], ["back", "--everything"]):
+        emit({"ok": False, "error": "usage"})
+        print(USAGE, file=sys.stderr)
+        return 2
+    for s in SIGNALS:
+        signal.signal(s, terminate)
+    verb, move, error = argv[0], None, None
+    try:
+        move = Move()
+        if verb == "status":
+            move.status()
+        else:
+            with move.alone():
+                move.install(len(argv) > 1) if verb == "install" else move.back(len(argv) > 1)
+    except Exception as e:
+        stop = as_stop(e)
+        error = {"code": stop.code, "detail": stop.detail}
+        # A failure on the way out (the timer, say) does not hide the one that led there.
+        first = e.__context__ if isinstance(e.__context__, Stop) and e.__cause__ is None else None
+        if first is not None:
+            error["after"] = first.code
+    emit({"ok": error is None, "verb": verb, **(move.where() if move else {}), **({"error": error} if error else {})})
+    return 0 if error is None else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

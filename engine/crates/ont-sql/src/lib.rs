@@ -10,7 +10,7 @@ mod read;
 mod select;
 mod write;
 
-pub use install::Install;
+pub use install::{Install, restore_views};
 pub use plan::{MAX_PLAN_KEYS, Plan, PlanChange, PlanHead, PlanHeads, PlanPin, Planned, plan_over};
 pub use read::{
     ActionLogQuery, AppliedAction, CandidatePushdown, DomainRead, HEADS_BY_KEYS_MAX, Head,

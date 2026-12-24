@@ -138,6 +138,7 @@ KEEP_RECENT = 8
 KEEP_HOURLY = 24
 KEEP_DAILY = 3
 MIN_FREE_BYTES = 10 * 1024**3  # refuse to write dumps when free space on dumps/ is below 10 GiB
+RELOAD_WAIT = 60  # seconds private-create waits until the server has read a new pg_hba.conf
 PG_UID = 999  # the postgres user of the Debian-based postgres and pgvector images
 SCRAM_ITERATIONS = 4096
 DUMP_NAME = re.compile(r"^ap-pg-\d{8}T\d{6}Z\.dump$")
@@ -1041,6 +1042,20 @@ def private_check_facts():
             "hba_rules": rules}
 
 
+def reload_and_wait():
+    """pg_reload_conf(), then until a new connection carries the new files. The postmaster reads them on a signal, some
+    time after the call returns; a new backend inherits the postmaster's load time, so a later one than before proves
+    that the rules which admitted this very connection are the new ones."""
+    loaded = "SELECT extract(epoch FROM pg_conf_load_time());\n"
+    before = psql(loaded)
+    psql("SELECT pg_reload_conf();\n")
+    deadline = time.monotonic() + RELOAD_WAIT
+    while psql(loaded) == before:
+        if time.monotonic() >= deadline:
+            raise Fail("reload_timeout", f"the server did not load pg_hba.conf within {RELOAD_WAIT} seconds")
+        time.sleep(0.2)
+
+
 def private_create(_args):
     wait_ready()
     changed = []
@@ -1054,10 +1069,8 @@ def private_create(_args):
     # The doors before the database: a new database admits PUBLIC until the REVOKE below.
     if not hba_is_written():
         write_hba()
-        psql("SELECT pg_reload_conf();\n")
+        reload_and_wait()
         changed.append("pg_hba.conf")
-        # The postmaster reads the files on a signal, so the first new connection may still meet the old rules.
-        time.sleep(1.0)
     if not facts["exists"]:
         psql(f"CREATE DATABASE {PRIVATE_DB};\n", timeout=300)
         changed.append("database")
@@ -1608,7 +1621,7 @@ def main(argv):
         emit({"ok": False, "verb": verb, "error": e.code, "detail": e.detail})
         if verb in DUMP_SERVICES:
             emit_pass(verb, "failed", e.code)
-        return 1
+        return 2 if e.code == "usage" else 1
     except OSError as e:
         emit({"ok": False, "verb": verb, "error": "os_error", "detail": f"{e.strerror}: {e.filename}"})
         if verb in DUMP_SERVICES:

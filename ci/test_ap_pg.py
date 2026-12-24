@@ -125,7 +125,15 @@ if argv[:1] == ["exec"]:
             own_maps = sum(1 for r in ident if r == ["academy", "root", "academy_engine"])
             print("%d\t%d\t%d\t0\t%d\t%d\t%d" % (errors, trust, len(hba) + errors + int(env("FAKE_HBA_TRUST", "0")), ont_maps, feed_maps, own_maps))
         elif "pg_reload_conf" in stdin:
+            # The postmaster reads the files FAKE_RELOAD_LAG new connections later.
+            private(loaded=private().get("loaded", 0) + 1, lag=int(env("FAKE_RELOAD_LAG", "0")))
             print("t")
+        elif "pg_conf_load_time" in stdin:
+            p = private()
+            late = p.get("lag", 0) > 0
+            if late:
+                private(lag=p["lag"] - 1)
+            print(p.get("loaded", 0) - late)
         elif "FROM pg_extension" in stdin:
             if env("FAKE_VECTOR", "1.0.0"):
                 print(env("FAKE_VECTOR", "1.0.0"))
@@ -949,6 +957,24 @@ class PrivateDatabase(Bed):
         stdins = [c["stdin"] for c in self.calls("docker")]
         self.assertLess(stdins.index("SELECT pg_reload_conf();\n"), stdins.index("CREATE DATABASE academy;\n"))
 
+    def test_the_database_waits_until_a_new_connection_meets_the_new_rules(self):
+        self.ap_pg("prepare")
+        self.server()
+        code, out, _ = self.ap_pg("private-create", FAKE_RELOAD_LAG="3")
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        stdins = [c["stdin"] for c in self.calls("docker")]
+        between = stdins[stdins.index("SELECT pg_reload_conf();\n") + 1:stdins.index("CREATE DATABASE academy;\n")]
+        self.assertEqual([s for s in between if "pg_conf_load_time" in s], between)
+        self.assertEqual(len(between), 4, "three old answers and the first new one")
+
+    def test_a_server_that_never_reads_the_new_rules_gets_no_private_database(self):
+        self.ap_pg("prepare")
+        with mock.patch.dict(os.environ, {**self.env, "FAKE_RELOAD_LAG": "1000"}), \
+                mock.patch.object(appg, "RELOAD_WAIT", 0), self.assertRaises(appg.Fail) as ctx:
+            appg.private_create([])
+        self.assertEqual(ctx.exception.code, "reload_timeout")
+        self.assertNotIn("CREATE DATABASE academy;\n", [c["stdin"] for c in self.calls("docker")])
+
     def test_private_check_fails_when_a_role_passes_a_door_of_the_other(self):
         for extra, finding in ((("ont_engine", "academy"), "engine_enters"), (("academy_engine", "corpus"), "role_enters")):
             with self.subTest(finding):
@@ -1142,7 +1168,8 @@ class Scratch(Bed):
 
 class Usage(Bed):
     def test_usage_exits_2(self):
-        for args in ((), ("start",), ("probe", "--x"), ("undo", "--confirm")):
+        for args in ((), ("start",), ("probe", "--x"), ("undo", "--confirm"), ("restore",), ("restore", "--keep"),
+                     ("dump-domain",), ("verify-dump", "--database", "corpus")):
             code, out, _ = self.ap_pg(*args)
             self.assertEqual((code, out["ok"], out["error"]), (2, False, "usage"), args)
 

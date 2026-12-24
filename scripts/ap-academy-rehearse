@@ -248,16 +248,24 @@ class Rehearsal:
 
     def cleanup(self):
         start = time.monotonic()
-        subprocess.run(["docker", "rm", "--force", "--volumes", self.name], stdin=subprocess.DEVNULL,
-                       capture_output=True, timeout=SHORT, check=False)
-        left = subprocess.run(["docker", "container", "inspect", self.name], stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=SHORT, check=False).returncode == 0
-        shutil.rmtree(self.root, ignore_errors=True)
-        ok = not left and not os.path.exists(self.root)
-        line = {"step": "cleanup", "ok": ok, "ms": round((time.monotonic() - start) * 1000, 1)}
+        behind = []
+        try:
+            subprocess.run(["docker", "rm", "--force", "--volumes", self.name], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=SHORT, check=False)
+            if subprocess.run(["docker", "container", "inspect", self.name], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=SHORT, check=False).returncode == 0:
+                behind.append(self.name)
+        except (OSError, subprocess.TimeoutExpired):
+            behind.append(f"{self.name} (docker does not answer)")
+        finally:
+            # Whatever docker does, the copy of the Academy's data goes.
+            shutil.rmtree(self.root, ignore_errors=True)
+        if os.path.exists(self.root):
+            behind.append(self.root)
+        line = {"step": "cleanup", "ok": not behind, "ms": round((time.monotonic() - start) * 1000, 1)}
         self.steps.append(line)
-        emit(line if ok else {**line, "error": f"left behind: {self.name if left else self.root}"})
-        return ok
+        emit({**line, "error": f"left behind: {', '.join(behind)}"} if behind else line)
+        return not behind
 
 
 def terminate(signum, _frame):

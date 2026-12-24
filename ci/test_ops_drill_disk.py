@@ -318,6 +318,32 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         calls = self.calls_log.read_text(encoding="utf-8")
         self.assertIn(f"--secret {SECRET_NAME} --project {PROJECT_ID}", calls)
 
+    def test_the_domain_and_the_store_of_the_record_are_settings(self) -> None:
+        """The Academy's SQLite store: its own names on the remote, and a record in the store of the work."""
+        db = self.tmp / "academy.sqlite"
+        make_work_db(db, heads=3, history=5, action_log=4)
+        sha = sha256_file(db)
+        name = f"academy_memory-20261209T020000Z-{sha[:12]}.sqlite.gpg"
+        self.encrypt_to_remote(db, name)
+        self.encrypt_to_remote(db, f"academy_read-20261210T020000Z-{sha[:12]}.sqlite.gpg")
+        self.encrypt_to_remote(db, f"work-20261211T020000Z-{sha[:12]}.sqlite.gpg")
+        local = self.store_dir / "backup" / "academy_memory-20261209T020000Z.sqlite"
+        local.parent.mkdir()
+        shutil.copy2(db, local)
+
+        proc = self.run_drill({"AP_DRILL_DOMAIN": "academy_memory", "AP_DRILL_RECORD_STORE": "/invented/work"})
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual((summary["remote_file"], summary["local_backup"], summary["local_sha_match"]), (name, local.name, True))
+        self.assertIn("ont --store /invented/work action apply", self.calls_log.read_text(encoding="utf-8"))
+        body = json.loads(self.ont_body_log.read_text(encoding="utf-8"))
+        self.assertEqual(body["parameters"]["target_model"], "academy_memory-sqlite")
+
+        self.calls_log.unlink()
+        proc = self.run_drill({"AP_DRILL_DOMAIN": ".*"})
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse(self.calls_log.exists(), "refused before any call")
+
     def test_happy_path_without_local_backup(self) -> None:
         db = self.tmp / "only-remote.sqlite"
         make_work_db(db, heads=2, history=2, action_log=2)
@@ -1075,6 +1101,12 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         tmr = (DEPLOY_DIR / "ap-restore-drill.timer").read_text(encoding="utf-8")
         script = DRILL_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh", svc)
+        self.assertIn(
+            "ExecStart=/usr/bin/env AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json AP_DRILL_DOMAIN=academy_memory "
+            "AP_DRILL_RECORD_STORE=/var/lib/ontology-platform/ont/v2 "
+            "/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh\n",
+            svc,
+        )
         self.assertIn("ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'", svc)
         self.assertIn("Environment=ONT_ROLE=measure", svc)
         self.assertIn("UMask=0077", svc)
@@ -1247,6 +1279,14 @@ case "$1" in
     [[ "$2" =~ ^rehearse_[a-z0-9_]{1,54}$ ]] || exit 2
     printf '{"ok":true,"verb":"scratch-drop","database":"%s"}\\n' "$2"
     ;;
+  restore)
+    [ "$2 $4 $6" = "--file --database --into" ] && [ -s "$3" ] && [[ "$7" =~ ^rehearse_drill_[a-z0-9]+$ ]] || exit 2
+    if [ -n "${FAKE_RESTORE_FAIL:-}" ]; then
+      echo '{"ok":false,"verb":"restore","error":"pg_restore_failed"}'
+      exit 1
+    fi
+    printf '{"ok":true,"verb":"restore","database":"%s","into":"%s","relations":6}\\n' "$5" "$7"
+    ;;
   *) exit 9 ;;
 esac
 """,
@@ -1398,6 +1438,45 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         self.assertRegex(scratch_db, r"^rehearse_drill_[0-9]{8}t[0-9]{6}z$")
         self.assertEqual(drop_calls[0].split()[-1], scratch_db)
         self.assertTrue(any("pg_restore -U postgres -d " + scratch_db in c for c in calls))
+
+    def private_remote(self) -> tuple[str, str]:
+        """The Academy's marker, its newest dump on the remote and in its own directory, and a hot dump of the work."""
+        marker = {**self.valid_marker, "database": "academy", "user": "academy_engine",
+                  "domains": [{"name": "academy_memory", "pg_schema": "academy_memory"}]}
+        (self.store_dir / "backend.json").write_text(json.dumps(marker), encoding="utf-8")
+        own = self.make_pg_tar(name="ap-pg-academy-20261219T010000Z.dump", member="academy.dump", data=b"PGDMP-OWN")
+        (self.pg_dir / "dumps-academy").mkdir()
+        shutil.copy2(own, self.pg_dir / "dumps-academy")
+        name = f"pg-academy-20261219T010000Z-{sha256_file(own)[:12]}.dump.gpg"
+        self.encrypt_to_remote(own, name)
+        hot = self.make_pg_tar(name="ap-pg-hot-20261220T010000Z.dump", data=b"PGDMP-OTHER")
+        shutil.copy2(hot, self.pg_dir / "dumps")
+        self.encrypt_to_remote(hot, f"pg-hot-20261220T010000Z-{sha256_file(hot)[:12]}.dump.gpg")
+        return name, own.name
+
+    def test_a_private_dump_is_restored_into_a_copy_closed_to_the_role_of_the_work(self) -> None:
+        name, own = self.private_remote()
+        proc = self.run_drill({"AP_DRILL_DOMAIN": "academy_memory", "AP_DRILL_RECORD_STORE": "/invented/work"})
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual((summary["remote_file"], summary["local_backup"], summary["local_sha_match"]), (name, own, True))
+        self.assertEqual(summary["counts"], {"academy_memory": {"heads": 2, "history": 1, "action_log": 0}})
+        calls = self.calls_log.read_text(encoding="utf-8").splitlines()
+        self.assertFalse(any("scratch-create" in c for c in calls), "scratch-create would give the copy to ont_engine")
+        restored = [c.split()[-1] for c in calls if c.startswith("ap-pg restore ")]
+        self.assertEqual([c for c in calls if c.startswith("ap-pg scratch-drop ")], [f"ap-pg scratch-drop {restored[0]}"])
+        self.assertTrue(any(c.startswith("ont --store /invented/work action apply") for c in calls))
+        body = json.loads(self.ont_body_log.read_text(encoding="utf-8"))
+        self.assertEqual(body["parameters"]["target_model"], "academy_memory-postgresql")
+        self.assertEqual(list(self.shm_base.glob("ap-restore-drill.*")), [])
+
+    def test_a_private_dump_that_does_not_restore_fails_the_drill_and_leaves_nothing(self) -> None:
+        self.private_remote()
+        proc = self.run_drill({"FAKE_RESTORE_FAIL": "1"})
+        summary = json.loads(proc.stdout.strip())
+        self.assertEqual((proc.returncode, summary["code"]), (1, "pg_restore_failed"))
+        self.assertIn("ap-pg scratch-drop rehearse_drill_", self.calls_log.read_text(encoding="utf-8"))
+        self.assertEqual(list(self.shm_base.glob("ap-restore-drill.*")), [])
 
     def test_pg_restore_failure_still_drops_scratch_db_and_cleans_shm(self) -> None:
         tar_path = self.make_pg_tar()
