@@ -23,6 +23,8 @@ The first sentence is the answer: the overall state, the result or the recommend
 4. **Decisions**: what the user has to decide, your recommendation with its reason, and the alternative.
 5. **Footnotes** for the terms marked in the text.
 
+A report that settles an intent, a design, a plan, a deployment or a matter of the whole host carries one line that proves how it was decided: `근거` (reading: "basis"), the `path:line` of the corpus or what was searched in vain, and `자문` (reading: "counsel"), which families answered and what they changed, or "nothing". He cannot see that a rule was followed unless you show it.
+
 A report on progress also says what is not done or not verified, and what you decided yourself and why. [board-sample.md](references/board-sample.md) shows the whole form and the form of an explanation; read it before your first full report in a session.
 
 The user reads in a terminal: put aligned blocks into `text` fences of at most 80 columns and use no Markdown tables.

@@ -40,6 +40,7 @@ class Case(unittest.TestCase):
         round_ = copy.deepcopy(self.form)
         if change:
             change(round_)
+        (self.dir / "r1.claude.md").write_text("an answer", encoding="utf-8")
         path = self.dir / "r1.json"
         path.write_text(json.dumps(round_, ensure_ascii=False), encoding="utf-8")
         return path
@@ -67,6 +68,13 @@ class Check(Case):
             "id_twice@proposals/1-1": lambda r: r["proposals"][0].update(id="1-1"),
             "id_malformed@questions/all": lambda r: r["questions"][0].update(id="all"),
             "first_too_many@questions": lambda r: r.update(questions=[{**r["questions"][3], "id": f"q{n}"} for n in range(6)]),
+            "stage_unknown@round": lambda r: r.update(stage="build"),
+            "field_missing@round: whole": lambda r: r.pop("whole"),
+            "field_missing@round: basis": lambda r: r.update(basis=[" "]),
+            "counsel_missing@claude": lambda r: r["counsel"].update(claude="absent.md"),
+            "counsel_missing@agy": lambda r: r["counsel"].update(agy="none: "),
+            "counsel_missing@round": lambda r: r["counsel"].update(claude="none: no quota"),
+            "show_missing@questions/1-2": lambda r: r.update(stage="design"),
             "round_empty@round": lambda r: r.update(questions=[], proposals=[], criteria=[]),
         }
         for code, change in faults.items():
@@ -74,6 +82,20 @@ class Check(Case):
                 status, _, err = run("check", self.round(change))
                 self.assertEqual(status, 1)
                 self.assertIn(code, err)
+
+
+    def test_a_page_needs_the_proof_too_and_an_old_answer_does_not(self):
+        old = self.round(lambda r: [r.pop(name) for name in ("stage", "whole", "basis", "counsel", "changed")])
+        design = self.dir / "design.html"
+        design.write_text("<!-- interview -->", encoding="utf-8")
+        status, out, err = run("page", old, design)
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("stage_unknown@round", err)
+        self.assertEqual(run("read", old, self.answer(count=0))[0], 0)
+
+    def test_a_plan_round_with_what_he_sees_passes(self):
+        path = self.round(lambda r: (r.update(stage="plan"), [q.update(show="he prints from the screen") for q in r["questions"]]))
+        self.assertEqual(run("check", path)[0], 0)
 
 
 class Page(Case):
@@ -175,6 +197,8 @@ console.log(Interview.text());""")
 
     def test_an_answer_to_an_older_wording_is_dropped(self):
         out = self.node("Interview.set('1-1', 1); Interview.round.questions[0].options[1] = 'new'; console.log(Interview.get('1-1'));")
+        self.assertEqual(out.strip(), "0")
+        out = self.node("Interview.set('1-1', 1); Interview.round.questions[0].show = 'another scene'; console.log(Interview.get('1-1'));")
         self.assertEqual(out.strip(), "0")
 
 

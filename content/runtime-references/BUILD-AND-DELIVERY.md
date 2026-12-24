@@ -10,7 +10,7 @@ Read this when you change a repository of this host. These are the commands of t
 6. **Delivery.** After the merge, `ap deliver` installs `ap`, the engine, the schema, `content/` and the host configuration of `lifecycle-platform` without a call from you. Read the result in `/var/lib/agent-platform/deliver/last.json`. `academy-platform` is installed by hand with its `scripts/deliver-host.sh`, and `--undo` takes it back. By hand, install only from a clean checkout of a merged commit, with the way back ready. The policy file and other host configuration change the same way, in `host/`, and never in `/etc`.
 7. **Use.** Run it once for real and say what it showed. Then remove your own merged worktree, without `--force`, and its branch.
 
-Each step proves only itself: a merged commit is not installed yet, and a session that is already running keeps the instructions and the `ont` server that it started with. When an installation has an uncertain end, read the target before you try again.
+Each step proves only itself: a merged commit is not installed yet, and a session that is already running keeps the instructions and the `ont` server that it started with. After a delivery that changes `content/`, the session that asked for it reads the installed files again before its next act. When an installation has an uncertain end, read the target before you try again.
 
 ## Changing these instructions
 

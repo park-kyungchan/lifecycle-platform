@@ -1,11 +1,11 @@
 ---
 name: interview
-description: "Use when an intent, its criteria or a design needs the user's decisions over several rounds (Intent interview, 인터뷰 진행, 기준 정하기, 라운드), or when you have more than about five questions for him: the rounds, the page he answers on, its free design, and how his answer comes back into the task."
+description: "Use when an intent, a design or a plan needs the user's decisions (Intent interview, Design/Plan 인터뷰, 설계와 계획을 페이지로, 인터뷰 진행, 기준 정하기, 라운드), or when you have more than about five questions for him: the rounds, the page he answers on, and how his answer comes back into the task."
 ---
 
 # Interview
 
-An interview turns what the user wants into decisions that a build can be judged by. Here thought pays most: with a specification from an in-depth interview, models of different strength built alike (`anthropic/writing/blog/spending-your-effort.md:82-86`, one author's trial). The user chose the way below on 2026-12-23, after a page with 70 questions and 64 criteria on which he changed twelve answers and pasted them back. The corpus describes the same thing: a page made for this one piece of work that ends with a copy button (`anthropic/writing/blog/using-claude-code-the-unreasonable-effectiveness-of-html.md`, "Custom editing interfaces"). Paths that begin with `palantir/` or `anthropic/` are below `/root/workspace/external/reference-docs/`.
+An interview turns what the user wants into decisions that a build can be judged by. He chose this way on 2026-12-23 and asked on 2026-12-24 for design and plan in the same form. The corpus describes the same thing: a page made for this one piece of work that ends with a copy button (`anthropic/writing/blog/using-claude-code-the-unreasonable-effectiveness-of-html.md`, "Custom editing interfaces"), and a team that put every design decision on one page with an example and a recommendation (`anthropic/writing/resources/articles/how-the-claude-code-team-uses-artifacts.md:96-98`). Paths that begin with `palantir/` or `anthropic/` are below `/root/workspace/external/reference-docs/`.
 
 ## Message or page
 
@@ -23,25 +23,31 @@ Read what he said earlier, what the corpus says, what the store and the data sho
 - **Propose unasked** what he did not think of, each proposal one that he can take out.
 - **Show each criterion with one case that passes and one that fails**, and ask which verdict feels wrong.
 - **A later round** holds only what his answer opened, what new facts changed, and answers of his that contradict each other. Its `settled` list stands at the top of the page, so that he does not decide twice.
-- **It ends** when no open question would change the design, and two fresh models that see only the stored text give the same verdict on three cases. Settle what the product does before the design begins. Adjust a target after the first real trial, then lock it (`anthropic/writing/resources/articles/how-anthropics-engineers-turn-ideas-into-ai-agents.md:211`).
-- **Good criterion:** "The encrypted backup restores on another machine with an empty database, and the store answers there": one claim, each step named by its check. **Bad:** "Agents decide from the Ontology more often and it saves work": two claims, and the share can rise without a saving.
+- **It is enough** when no open question would change the design, and two fresh models that see only the stored text give the same verdict on three cases. Then only propose to him that it ends: say why, and what one more round could still ask. He decides; meanwhile go on with what can be undone. Adjust a target after the first real trial, then lock it (`anthropic/writing/resources/articles/how-anthropics-engineers-turn-ideas-into-ai-agents.md:211`).
 - **The measure of an interview** is how many criteria or design decisions changed after the build began.
+
+## A design round and a plan round
+
+Write the draft first (the design file, or `<task directory>/START.md`), take the counsels on it, and make the page from it; his answers correct the draft. The rounds of one work are numbered on, whatever their `stage`.
+
+- **Whose question is it?** Play both ways through one real case of his. If he would do, see, wait, pay, risk and lose the same, decide it yourself and list it at the end by its effect, one line each, under `우리가 정한 것` (reading: "what we decided"). Libraries, names, schemas, tests, models and pull requests are never questions. Every question of these two stages has a `show`: what he does or sees differently.
+- **Design**: one round, a second only for what he opened, about 20 items at most. Three to five real cases that he can play, among them one that fails and one that must never happen; which datum goes where and who sees it; where two ways remain, both on the same case, side by side, with the best argument for each; what it will not do.
+- **Plan**: one round, on the page of the design when the work is small. Each step is what he can use after it, what he must do himself, what pauses meanwhile, and the way back, with the point after which there is none. He may reorder, cut, and choose the first day of use.
+- An answer that changes the intent goes back to the intent. Only work that is hard to undo or new to him gets these pages.
 
 ## The page: a fixed core, a free design
 
 What is the same in every work is small, and the scripts hold it. Keep the files of a round in `<task directory>/interview/`: `r<N>.json` (the questions), `r<N>.html` (the page), `r<N>-answer.txt` (his words as pasted) and `r<N>-answers.md` (every decision, for the sessions that follow).
 
-1. Write `r<N>.json`; `scripts/interview form` prints an example with every field. `scripts/interview check r<N>.json` refuses a question without a default or a reason and a criterion without both cases.
+1. Write `r<N>.json`; `scripts/interview form` prints an example with every field. `scripts/interview check r<N>.json` refuses a question without a default or a reason and a criterion without both cases. It also refuses a round that does not name its `stage`, its place in the `whole`, its `basis` in the corpus, the answer files of both counsels and what they `changed`: the page shows these first, in a few plain lines.
 2. Have the page designed. It holds the line `<!-- interview -->` once, and `scripts/interview page r<N>.json design.html > r<N>.html` puts the questions and [answers.js](assets/answers.js) there. The design draws the questions from `Interview.round` and keeps his choices through that one object; its first lines say how. Saving in the browser, the copied text and the way back work alike then, whatever the page looks like.
 3. Before he sees it, let two fresh runs that do not know your view read his words, the sources and the questions (skills `agy-print` and `claude-print`): which question is missing, which default leans, which one a source already answers. Then open the page in a browser: no error, `Interview.missing()` is empty (every item is on the page), one changed answer survives a reload, and the copied text goes through step 5.
 4. Give him the page. In Claude Code it is an artifact of the server `claude-artifacts`, which begins private: read who can open it before every update, and put nothing private on a page that others can open. Without that server, keep the file in the task directory and name its path. Say in one or two sentences what it settles, that untouched means the default, and that he presses the copy button and pastes here.
 5. `scripts/interview read r<N>.json r<N>-answer.txt > r<N>-answers.md` turns the paste into the list of all decisions. It refuses a cut answer and one to another round or wording. A paste that he wrote or cut by hand you read yourself.
 
-**The design is free, and it is made anew for each work.** Whoever designs it chooses the form that fits this intent, for example a picture he can touch, a flow, a map, a chart, a model of the thing itself, or a comparison he can play with, and may give questions a slider, an order or a drawing instead of options. Give the design to a strong model (Opus 5.6, or its like in the policy file; skill `claude-print`), with the questions, the facts and the user's words, without a layout of yours and without an earlier page as a pattern. Praise words alone lead every page to the same look (`anthropic/writing/engineering/harness-design-long-running-apps.md:55`), so ask it for three ideas drawn from the subject itself, one of them chosen with a reason, and for the habits it leaves out, the look of the last page among them. Put this sentence of the user into its order, word for word:
+**The design is free, and it is made anew for each work**, as the skill [front-end](../front-end/SKILL.md) says. It chooses the form that fits this work, for example a picture he can touch, a flow, a map, a model of the thing itself, or a comparison he can play with, and may give questions a slider, an order or a drawing instead of options.
 
-> 절대 고정관념에 얽매이지 말고 opus-5.6과 같은 모델이 창의적이고 획기적이고 도전적인 디자인으로 만들라고 해야돼 (reading: tell it that it must never be bound by fixed ideas, and that a model like Opus 5.6 is to make a design that is creative, groundbreaking and daring.)
-
-The limits are few: he can see each question, its reason, its options and, but for the `first` ones, which one is the default without searching; plain Korean, as the skill `report` describes; and what [standalone-html.md](../report/references/standalone-html.md) asks of every page. An effect that makes answering slower is a fault of the design.
+The limits are few: he can see each question, its reason, its options and, but for the `first` ones, which one is the default without searching; plain Korean, as the skill `report` describes; and what [standalone-html.md](../report/references/standalone-html.md) asks of every page.
 
 ## His answer
 

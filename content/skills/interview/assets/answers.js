@@ -1,6 +1,7 @@
 // The part of an interview page that is the same in every work (skill interview). The design around it is free.
 // scripts/interview puts this file and the questions into the page. A design uses only the object Interview:
-//   Interview.round                  {id, round, title, questions, proposals, criteria}, as in r<N>.json
+//   Interview.round                  {id, round, stage, title, whole, basis, counsel, changed, settled, questions, proposals,
+//                                    criteria}, as in r<N>.json
 //   Interview.get(id)                the present answer: an option's index, a list of indexes (many), or the value of a
 //                                    question without options; for a proposal true while it stays in; for a criterion
 //                                    true once it is marked as odd; null for a question with "first" until he answers:
@@ -24,7 +25,7 @@ const Interview = (round => {
   const one = text => String(text).replace(/\s+/g, ' ').trim();
   const name = id => { const { kind, item } = items[id]; return one(kind === 'question' ? item.ask : kind === 'proposal' ? item.name : item.text); };
   // An answer belongs to the wording it was given to: after an update that changes a question, its old answer is dropped.
-  const wording = id => JSON.stringify([name(id), items[id].item.options || null]);
+  const wording = id => JSON.stringify([name(id), items[id].item.options || null, ...(items[id].item.show ? [items[id].item.show] : [])]);
   const byDefault = id => { const { kind, item } = items[id]; return kind === 'question' ? (item.first ? null : item.default) : kind === 'proposal'; };
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   let kept = { answers: {}, notes: {}, seen: {} };
