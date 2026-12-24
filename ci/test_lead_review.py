@@ -1,5 +1,5 @@
 """Tests of lead-review using fake CLIs on PATH."""
-import json, os, stat, subprocess, sys, tempfile, unittest
+import json, os, shutil, stat, subprocess, sys, tempfile, unittest
 from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 REVIEW = REPO / "content/skills/lead/scripts/lead-review"
@@ -91,4 +91,18 @@ class LeadReviewTest(unittest.TestCase):
         bad_file = self.task / "not-a-dir"; bad_file.write_text("x")
         for refused in (str(self.task / "missing"), str(bad_sym), str(bad_file), "relative-clone", "/etc"):
             self.assertEqual(rds(refused), extra, refused)
+    def test_17_a_change_cannot_hide_itself_by_its_attributes(self):
+        g = self.task / "g.md"; g.write_text("Goal."); repo = self.root / "repo"; repo.mkdir(); real = shutil.which("git")
+        def git(*w): return subprocess.run([real, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *w], check=True, text=True, capture_output=True).stdout.strip()
+        git("init", "-q"); (repo / "a.rs").write_text("one\n"); git("add", "."); git("commit", "-qm", "base"); base = git("rev-parse", "HEAD"); git("update-ref", "refs/remotes/origin/main", base)
+        (repo / ".gitattributes").write_text("*.rs -diff\n"); (repo / "a.rs").write_text("one\nadded_first\n"); git("add", "."); git("commit", "-qm", "first"); first = git("rev-parse", "HEAD")
+        (repo / "a.rs").write_text("one\nadded_first\nadded_second\n"); git("commit", "-qam", "second"); head = git("rev-parse", "HEAD")
+        # The real Git reads the author's own worktree, where the attributes stand; only the fetch is not made.
+        (self.bin / "git").unlink(); (self.bin / "git").write_text(f'#!/bin/bash\nfor w; do [ "$w" != fetch ] || exit 0; done\nexec {real} "$@"\n'); (self.bin / "git").chmod(0o755)
+        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\nFix it.\n")
+        self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n", "reviews": [{"key": "rev0", "head": first, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]}); self._save()
+        for extra, lines in [((), ["+added_first", "+added_second"]), (("--since", first), ["+added_second"])]:
+            self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
+            text = "\n".join(c["text"] for c in self._calls("prompt")); self.assertNotIn("Binary files", text, extra)
+            for line in lines: self.assertIn(line, text, extra)
 if __name__ == "__main__": unittest.main()

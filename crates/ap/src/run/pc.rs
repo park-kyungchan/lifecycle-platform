@@ -1,6 +1,7 @@
 //! A look on the PC (`specs/ap/run.md` R57 to R63): the placement by one ping and one probe, the
 //! launch through `tailscale ssh` of the fixed script `check/stage.sh` with one payload, and the
-//! fetch of the proxy's lines; for an author (R84), the fetch of its one patch and its apply to `cwd`.
+//! fetch of the proxy's lines; for an author, the fetch of its one patch and its apply to `cwd` (R84), and
+//! the fetch of a patch that an earlier launch still owes (R88).
 //! Everything that reaches the PC is that script, its arguments, the
 //! probe's and the fetch's texts and the payload; every `tailscale` child gets `PATH`, `HOME`, `USER`
 //! and `LOGNAME` alone.
@@ -192,21 +193,43 @@ flock -w 25 9 || exit 1
 f=$work/egress/$nonce.lines
 if [ -f "$f" ] && [ ! -L "$f" ]; then cat -- "$f" && rm -f -- "$f" || exit 1; fi
 exit 0"#;
-/// The fetch of an author's patch (R84), after the launch on the PC has ended: waits for the key's
-/// lock, as the fetch of the lines does, and once it holds it prints `patch <bytes>` and the patch
-/// file of the launch, or `too_large <bytes>` without it when it is over the bound (the fourth
-/// argument), or `none` where the PC's side made none; it removes the file. Without the lock in time
-/// it prints nothing, leaves the file and fails.
+/// The maker of an author's patch (R84, R88): the PC's side reads it from the payload, the fetch of
+/// the patch holds it in its own text.
+const MAKE_PATCH: &str = include_str!("../check/patch.sh");
+/// The fetch of an author's patch (R84, R88), after the launch has ended here, `MAKE_PATCH` before
+/// it. A link that ends sends the PC's side no signal, so it first ends the process that bounds the
+/// CLI there, when the one the launch named (its number and its start time) still runs. Then it waits
+/// for the key's lock, as the fetch of the lines does, and once it holds it makes the patch when there
+/// is none and the tree that stands is this launch's; it prints `patch <bytes>` and the patch, or
+/// `too_large <bytes>` without it when it is over the bound (the fourth argument), `unmade` when it
+/// could not be made, or `none` where neither a patch nor the tree is there; it removes the patch.
+/// Without the lock in time it prints nothing, leaves all and fails.
 const PATCH_FETCH: &str = r#"work=$1 key=$2 nonce=$3 max=$4
 case $key in ????????????????) ;; *) exit 2 ;; esac
 case $key in *[!0-9a-f]*) exit 2 ;; esac
 case $nonce in '' | *[!0-9a-f-]*) exit 2 ;; esac
 case $max in '' | *[!0-9]*) exit 2 ;; esac
 case $work in /*) ;; *) exit 2 ;; esac
+pid= began=
+running() { local st; read -r -a st 2>/dev/null < "/proc/$pid/stat" && [ "${st[21]-}" = "$began" ]; }
+c=$work/tmp/$nonce/cli
+if [ -f "$c" ] && [ ! -L "$c" ] && read -r pid began < "$c"; then
+  case $pid:$began in :* | *: | *[!0-9:]*) ;; *)
+    if running && kill -TERM "$pid" 2>/dev/null; then
+      for _ in {1..110}; do running || break; sleep 0.1; done
+    fi ;;
+  esac
+fi
 mkdir -p -- "$work/locks" || exit 1
 exec 9>"$work/locks/$key" || exit 1
 flock -w 25 9 || exit 1
-f=$work/egress/$nonce.patch
+f=$work/egress/$nonce.patch t=$work/locks/$key.tree of= head=
+if [ ! -e "$f" ] && [ -f "$t" ] && [ ! -L "$t" ] && read -r of head < "$t" && [ "$of" = "$nonce" ]; then
+  case $head in '' | *[!0-9a-f]*) echo unmade; exit 0 ;; esac
+  made=$work/tmp/$nonce.fetch
+  mkdir -p -- "$work/tmp" && rm -rf -- "$made" &&
+    make_patch "$work/repos/$key" "$work/trees/$key" "$head" "$made" "$f" || { echo unmade; exit 0; }
+fi
 if [ -f "$f" ] && [ ! -L "$f" ]; then
   n=$(wc -c < "$f") || exit 1
   n=${n//[!0-9]/}
@@ -246,7 +269,7 @@ pub(super) enum Place {
 }
 /// The stage account of a look placed on the PC.
 pub(super) struct Placed {
-    stages: Stages,
+    pub(super) stages: Stages,
     /// `pc-<the user of stages.ssh>`: the `account` of the launch (R63).
     pub(super) account: String,
     /// `<stages.ssh>:<the Claude configuration directory>` (R63).
@@ -254,7 +277,7 @@ pub(super) struct Placed {
     /// The `HEAD` of the key's repository on the PC, if it has one.
     head: Option<String>,
     /// The key of the look's `cwd` (`check.md` Interface).
-    key: String,
+    pub(super) key: String,
     /// Build gate limits from `hosts.pc` (R61).
     max_slots: u64,
     cargo_jobs: u64,
@@ -630,8 +653,9 @@ pub(super) fn stage(
         .create(&x)
         .map_err(|_| "stage")?;
     let git = |words: &[&str]| check::git(&ctx, &tree.dir, words);
-    let mut members = vec!["egress.py", "build-limits"];
+    let mut members = vec!["egress.py", "patch.sh", "build-limits"];
     fs::write(x.join("egress.py"), proxy::PROGRAM).map_err(|_| "stage")?;
+    fs::write(x.join("patch.sh"), MAKE_PATCH).map_err(|_| "stage")?;
     fs::write(
         x.join("build-limits"),
         format!(
@@ -767,71 +791,383 @@ pub(super) fn limits_member(q: &Request) -> Value {
     }
     limits
 }
-/// The fetch of an author's patch (R84), once the launch on the PC has ended: its bytes, or the reason
-/// it cannot be applied: `pc_patch_too_large` over 8 MiB, `pc_patch_refused` when the fetch failed (no
-/// answer, no lock in time, an answer that cannot be read) or the PC's side made no patch.
-pub(super) fn take_patch(
-    s: &mut impl System,
-    p: &Placed,
-    nonce: &str,
-) -> Result<Vec<u8>, &'static str> {
-    const REFUSED: &str = "pc_patch_refused";
+/// What the PC answered to the fetch of an author's patch (R84, R88).
+pub(super) enum Fetched {
+    /// The patch; empty when the tree is as it was sent.
+    Patch(Vec<u8>),
+    /// Neither a patch nor the launch's tree is there.
+    Gone,
+    /// No answer, or no lock in time: a later contact may have one.
+    Silent,
+    /// `pc_patch_too_large` over 8 MiB, or `pc_patch_refused` when the patch could not be made or the
+    /// answer cannot be read.
+    Bad(&'static str),
+}
+/// The fetch of an author's patch (R84), once the launch on the PC has ended.
+pub(super) fn take_patch(s: &mut impl System, stages: &Stages, key: &str, nonce: &str) -> Fetched {
     let text = format!(
         "bash -c {} ap-stage-patch {} {} {} {}",
-        quote(PATCH_FETCH),
-        quote(&p.stages.work),
-        quote(&p.key),
+        quote(&format!("{MAKE_PATCH}{PATCH_FETCH}")),
+        quote(&stages.work),
+        quote(key),
         quote(nonce),
         quote(&PATCH_MAX.to_string())
     );
-    let (program, args) = through_env(s, &["ssh", &p.stages.ssh, &text]);
-    let reply = s
-        .call_limit(&program, &args, &Value::Null, 30_000, PATCH_MAX + 64)
-        .map_err(|_| REFUSED)?;
-    if !reply.success {
-        return Err(REFUSED);
+    let (program, args) = through_env(s, &["ssh", &stages.ssh, &text]);
+    match s.call_limit(&program, &args, &Value::Null, 30_000, PATCH_MAX + 64) {
+        Ok(reply) if reply.success => answer(&reply.stdout),
+        _ => Fetched::Silent,
     }
-    let out = reply.stdout;
-    let at = out.iter().position(|b| *b == b'\n').ok_or(REFUSED)?;
-    let head = std::str::from_utf8(&out[..at]).map_err(|_| REFUSED)?;
+}
+/// The answer of `PATCH_FETCH`.
+fn answer(out: &[u8]) -> Fetched {
+    const REFUSED: Fetched = Fetched::Bad("pc_patch_refused");
+    const TOO_LARGE: Fetched = Fetched::Bad("pc_patch_too_large");
+    let Some(at) = out.iter().position(|b| *b == b'\n') else {
+        return REFUSED;
+    };
+    let head = String::from_utf8_lossy(&out[..at]);
     let size = |n: &str| {
         (!n.is_empty() && n.len() <= 20 && n.bytes().all(|c| c.is_ascii_digit()))
             .then(|| n.parse::<u64>().ok())
             .flatten()
     };
+    if head == "none" {
+        return Fetched::Gone;
+    }
     if let Some(n) = head.strip_prefix("too_large ").and_then(size) {
-        return Err(if n > PATCH_MAX {
-            "pc_patch_too_large"
-        } else {
-            REFUSED
-        });
+        return if n > PATCH_MAX { TOO_LARGE } else { REFUSED };
     }
-    let n = head.strip_prefix("patch ").and_then(size).ok_or(REFUSED)?;
     let bytes = &out[at + 1..];
-    if bytes.len() as u64 != n {
-        return Err(REFUSED);
+    match head.strip_prefix("patch ").and_then(size) {
+        Some(n) if n > PATCH_MAX => TOO_LARGE,
+        Some(n) if bytes.len() as u64 == n => Fetched::Patch(bytes.to_vec()),
+        _ => REFUSED,
     }
-    if n > PATCH_MAX {
+}
+/// The file that says that an author's launch on the PC may still owe its patch (R88 (d)), locked
+/// while the `ap run` that made the launch lives.
+pub(super) struct Owed(PathBuf, #[allow(dead_code, reason = "holds the lock")] File);
+impl Owed {
+    /// The PC answered, or nothing was launched: nothing is owed.
+    pub(super) fn settle(self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+/// Where a patch of the launch `nonce` goes when the directory of its `out` cannot take it (R88 (g)):
+/// beside the file of its fetch.
+pub(super) fn aside(s: &impl System, nonce: &str) -> PathBuf {
+    owed_dir(s).join(format!("{nonce}.patch"))
+}
+/// The directory of those files, beside the egress log.
+fn owed_dir(s: &impl System) -> PathBuf {
+    Path::new(&proxy::log_path(s)).with_file_name("pc-patches")
+}
+/// Writes the file for a launch about to start. Without it the launch goes on: a fetch with no
+/// answer is then not made again, which is said.
+pub(super) fn owe(
+    s: &impl System,
+    q: &Request,
+    p: &Placed,
+    nonce: &str,
+    unit: &str,
+) -> Option<Owed> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = owed_dir(s);
+    let path = dir.join(format!("{nonce}.json"));
+    let text = json!({"out": q.out, "unit": unit, "nonce": nonce, "key": p.key,
+        "ssh": p.stages.ssh, "work": p.stages.work});
+    let made = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .and_then(|()| {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600).open(&path)
+        })
+        .and_then(|mut f| {
+            f.lock()?;
+            f.write_all(text.to_string().as_bytes())?;
+            Ok(f)
+        });
+    match made {
+        Ok(f) => Some(Owed(path, f)),
+        Err(e) => {
+            eprintln!(
+                "ap run: {}: {e}; a patch the PC still owes is not asked for again",
+                path.display()
+            );
+            None
+        }
+    }
+}
+/// The patches earlier launches of the same stage account still owe (R88 (d)), fetched now that the
+/// PC has answered: each whose `ap run` and scope have ended, up to the first that gets no answer.
+pub(super) fn collect(s: &mut impl System, q: &Request) {
+    let Some(stages) = q.pc.as_ref().and_then(|p| p.stages.clone()) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = fs::read_dir(owed_dir(s))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    paths.retain(|p| p.extension().is_some_and(|x| x == "json"));
+    paths.sort();
+    for path in paths {
+        // Another call that held the lock may have settled the file before this one got it.
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        if file.try_lock().is_err() || !path.exists() {
+            continue;
+        }
+        let owed: Value = fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let member = |k: &str| owed[k].as_str();
+        let (Some(out), Some(unit), Some(nonce), Some(key)) = (
+            member("out"),
+            member("unit"),
+            member("nonce"),
+            member("key"),
+        ) else {
+            continue;
+        };
+        let same = member("ssh") == Some(&stages.ssh) && member("work") == Some(&stages.work);
+        if !same || !super::ended(s, unit) {
+            continue;
+        }
+        match take_patch(s, &stages, key, nonce) {
+            Fetched::Silent => return,
+            fetched => {
+                if super::late_patch(s, out, unit, nonce, fetched) {
+                    Owed(path, file).settle();
+                }
+            }
+        }
+    }
+}
+/// The names an author's patch never touches (R84): Git's own, those where Git or an agent CLI of
+/// this host reads hooks and settings, `.gitignore`, whose new rules could hide the files the same
+/// patch makes, and `.gitattributes`, whose `-diff` hides a change from who reads the diff.
+const GUARDED: [&str; 8] = [
+    ".git",
+    ".claude",
+    ".gemini",
+    ".codex",
+    ".githooks",
+    ".mcp.json",
+    ".gitignore",
+    ".gitattributes",
+];
+/// Whether every mode the patch names is a regular file's (no symlink, no submodule) and no line
+/// renames or copies: the PC's side makes its patch with `--no-renames` (R84).
+fn plain_modes(bytes: &[u8]) -> bool {
+    const MODES: [&[u8]; 4] = [
+        b"new file mode ",
+        b"deleted file mode ",
+        b"old mode ",
+        b"new mode ",
+    ];
+    bytes.split(|b| *b == b'\n').all(|line| {
+        if line.starts_with(b"rename ") || line.starts_with(b"copy ") {
+            return false;
+        }
+        MODES
+            .iter()
+            .find_map(|p| line.strip_prefix(*p))
+            .or_else(|| {
+                line.strip_prefix(b"index ")
+                    .and_then(|rest| rest.splitn(2, |b| *b == b' ').nth(1))
+            })
+            .is_none_or(|mode| mode == b"100644" || mode == b"100755")
+    })
+}
+/// A patch from the PC that passed the screen (R84, R88 (f)), the only thing `apply` takes. The file
+/// is sealed memory: what Git screened there is what it applies, whatever another process does.
+pub(super) struct Screened<'a> {
+    bytes: &'a [u8],
+    file: File,
+}
+impl Screened<'_> {
+    /// The sealed file, by a path that Git, a child of this process, opens.
+    fn path(&self) -> String {
+        use std::os::fd::AsRawFd;
+        format!("/proc/{}/fd/{}", std::process::id(), self.file.as_raw_fd())
+    }
+}
+/// The bytes in a memory file that can neither change nor be opened to change.
+fn sealed(bytes: &[u8]) -> std::io::Result<File> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+    let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+    let mut file = File::from(memfd_create("ap-patch", flags)?);
+    file.write_all(bytes)?;
+    fcntl_add_seals(
+        &file,
+        SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+    )?;
+    Ok(file)
+}
+/// The commit `cwd` stands at, None when Git cannot say: read just before the screen, whose verdict
+/// holds for it alone, and named in the record (R88 (f)).
+pub(super) fn head(s: &mut impl System, cwd: &str) -> Option<String> {
+    let clean = super::base_env(s, &[]);
+    super::git(
+        s,
+        &clean,
+        cwd,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+    )
+    .ok()
+    .filter(|r| r.success)
+    .and_then(|r| check::line(r.stdout))
+}
+/// The number of sections a patch says it has: its `diff --git` lines. Every line of a hunk begins
+/// with another character, and a line of binary data holds no space.
+fn sections(bytes: &[u8]) -> usize {
+    bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| l.starts_with(b"diff --git "))
+        .count()
+}
+/// Every way a patch comes back from the PC goes through here (R88 (f)), before anything of it
+/// touches `cwd` and before the record names it. An empty patch has nothing to screen.
+pub(super) fn screened<'a>(
+    s: &mut impl System,
+    cwd: &str,
+    bytes: &'a [u8],
+) -> Result<Screened<'a>, &'static str> {
+    if bytes.len() as u64 > PATCH_MAX {
         return Err("pc_patch_too_large");
     }
-    Ok(bytes.to_vec())
+    let file = sealed(bytes).map_err(|_| "pc_patch_refused")?;
+    let patch = Screened { bytes, file };
+    if !bytes.is_empty() {
+        let clean = super::base_env(s, &[]);
+        screen(s, &clean, cwd, &patch.path(), bytes)?;
+    }
+    Ok(patch)
+}
+/// The screen of an author's patch before anything of it is applied (R84): `pc_patch_unsafe` when
+/// it creates or changes a symlink or a submodule, holds a section whose old and new names differ
+/// or one without its `diff --git` line, touches a path with a component of `GUARDED`, or writes a
+/// path Git ignores; `pc_patch_refused` when Git cannot say.
+fn screen(
+    s: &mut impl System,
+    env: &[(String, String)],
+    cwd: &str,
+    file: &str,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
+    const REFUSED: &str = "pc_patch_refused";
+    const UNSAFE: &str = "pc_patch_unsafe";
+    if !plain_modes(bytes) {
+        return Err(UNSAFE);
+    }
+    // The paths as `git apply` itself reads them. It lists one name a section, the new one; read in
+    // reverse it lists the old one, the sections last first. A section of two names (with no
+    // `rename` line, too) deletes the first and makes the second in its mode, so it is refused.
+    let mut names = |words: &[&str]| {
+        super::git(s, env, cwd, words)
+            .ok()
+            .filter(|r| r.success)
+            .map(|r| r.stdout)
+            .ok_or(REFUSED)
+    };
+    let listed = names(&["apply", "--numstat", "-z", file])?;
+    let reversed = names(&["apply", "-R", "--numstat", "-z", file])?;
+    let path_of = |record: &[u8]| -> Option<Vec<u8>> {
+        record.splitn(3, |b| *b == b'\t').nth(2).map(<[u8]>::to_vec)
+    };
+    let new = listed.split(|b| *b == 0).filter(|r| !r.is_empty());
+    let old = reversed.split(|b| *b == 0).filter(|r| !r.is_empty());
+    let mut old: Vec<_> = old.map(path_of).collect();
+    old.reverse();
+    if new.map(path_of).collect::<Vec<_>>() != old {
+        return Err(UNSAFE);
+    }
+    // Git also applies a section of `---` and `+++` alone; the PC's side makes none.
+    if old.len() != sections(bytes) {
+        return Err(UNSAFE);
+    }
+    let mut paths = vec![];
+    for path in old {
+        let path = path.ok_or(REFUSED)?;
+        let path = std::str::from_utf8(&path).map_err(|_| UNSAFE)?;
+        if path
+            .split('/')
+            .any(|part| GUARDED.iter().any(|d| part.eq_ignore_ascii_case(d)))
+        {
+            return Err(UNSAFE);
+        }
+        // `./`: a name that starts with `:` is a path, not pathspec magic.
+        paths.push(format!("./{path}"));
+    }
+    if paths.is_empty() {
+        return Err(REFUSED);
+    }
+    let top = super::git(s, env, cwd, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .filter(|r| r.success)
+        .and_then(|r| check::line(r.stdout))
+        .ok_or(REFUSED)?;
+    for chunk in paths.chunks(100) {
+        let chunk = chunk.iter().map(String::as_str);
+        // What the index holds there now, so that a section without a mode line is seen too.
+        let mut words = vec!["--literal-pathspecs", "ls-files", "-s", "-z", "--"];
+        words.extend(chunk.clone());
+        let held = super::git(s, env, &top, &words)
+            .ok()
+            .filter(|r| r.success)
+            .ok_or(REFUSED)?
+            .stdout;
+        let held: Vec<&[u8]> = held.split(|b| *b == 0).collect();
+        if held
+            .iter()
+            .any(|e| e.starts_with(b"120000 ") || e.starts_with(b"160000 "))
+        {
+            return Err(UNSAFE);
+        }
+        // `check-ignore` takes a path as a pattern: a new `*.env` beside a tracked `keep.env` is "not
+        // ignored". So the paths the index does not hold by their literal name are asked again with
+        // `--no-index`. The first call stays: it alone fails for a path inside a submodule.
+        let tracked: Vec<&[u8]> = held
+            .iter()
+            .filter_map(|e| e.splitn(2, |b| *b == b'\t').nth(1))
+            .collect();
+        let new = chunk
+            .clone()
+            .filter(|p| !tracked.contains(&&p.as_bytes()[2..]));
+        let new: Vec<&str> = new.collect();
+        let mut asks = vec![[&["check-ignore", "--"][..], &chunk.collect::<Vec<_>>()].concat()];
+        if !new.is_empty() {
+            asks.push([&["check-ignore", "--no-index", "--"][..], &new].concat());
+        }
+        for words in asks {
+            // Exit 1: none of them is ignored; 0: one is.
+            match super::git(s, env, &top, &words).map_err(|_| REFUSED)?.exit {
+                Some(1) => {}
+                Some(0) => return Err(UNSAFE),
+                _ => return Err(REFUSED),
+            }
+        }
+    }
+    Ok(())
 }
 /// The apply of an author's patch to `cwd` (R84): `cwd` must still be at the commit the launch was
-/// sent and have nothing to commit, and the patch must apply there whole (`git apply --check`); then
-/// it is applied to the working tree alone, so `HEAD` and the index stay as they were. Returns the
-/// record's `patch` (`sha256`, `bytes`, `files`), or `pc_patch_refused` with `cwd` as it was: a
-/// patch that applied in part is undone (the files it named, back to `HEAD`, and the files it made,
-/// removed).
+/// sent and have nothing to commit, and the patch, which passed the screen, must apply there whole
+/// (`git apply --check`); then it is applied to the working tree alone, so `HEAD` and the index stay
+/// as they were. Returns the record's `patch` (`sha256`, `bytes`, `files`; the caller adds the
+/// commit the screen saw), or `pc_patch_refused` with `cwd` as it was: a patch that applied in part
+/// is undone (the files it named, back to `HEAD`, and the files it made, removed).
 pub(super) fn apply<I: System>(
     s: &mut I,
     q: &Request,
     staged: &Staged,
-    bytes: &[u8],
+    patch: &Screened,
 ) -> Result<Value, &'static str> {
     const REFUSED: &str = "pc_patch_refused";
-    if bytes.len() as u64 > PATCH_MAX {
-        return Err("pc_patch_too_large");
-    }
+    let bytes = patch.bytes;
     let clean = super::base_env(s, &[]);
     let git = |s: &mut I, words: &[&str]| {
         super::git(s, &clean, &q.cwd, words)
@@ -847,10 +1183,7 @@ pub(super) fn apply<I: System>(
     if head != staged.head || !status.is_empty() {
         return Err(REFUSED);
     }
-    let files = bytes
-        .split(|b| *b == b'\n')
-        .filter(|l| l.starts_with(b"diff --git "))
-        .count();
+    let files = sections(bytes);
     let member = json!({"sha256": digest(bytes), "bytes": bytes.len(), "files": files});
     if files == 0 {
         return if bytes.is_empty() {
@@ -859,18 +1192,7 @@ pub(super) fn apply<I: System>(
             Err(REFUSED)
         };
     }
-    let dir = Ctx::own().temp_dir().join(format!(
-        "ap-patch.{}",
-        new_session_id(s).map_err(|_| REFUSED)?
-    ));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|_| REFUSED)?;
-    let guard = Stage(dir.clone());
-    let file = dir.join("patch");
-    fs::write(&file, bytes).map_err(|_| REFUSED)?;
-    let file = file.to_str().ok_or(REFUSED)?.to_owned();
+    let file = patch.path();
     let words = |check: bool| {
         let mut w = vec!["apply", "--binary", "--whitespace=nowarn"];
         if check {
@@ -889,6 +1211,5 @@ pub(super) fn apply<I: System>(
         let _ = git(s, &["clean", "-q", "-f", "-d"]);
         return Err(REFUSED);
     }
-    drop(guard);
     Ok(member)
 }

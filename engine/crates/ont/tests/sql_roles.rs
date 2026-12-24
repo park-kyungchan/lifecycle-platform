@@ -763,7 +763,13 @@ fn a_read_by_a_role_without_a_grant_is_refused_over_mcp() {
     assert_eq!(options("mcp"), json!(["--client", "--sql-store"]));
     assert_eq!(
         options("serve"),
-        json!(["--bind", "--tailscale-socket", "--client", "--sql-store"])
+        json!([
+            "--bind",
+            "--tailscale-socket",
+            "--client",
+            "--sql-store",
+            "--allow-host"
+        ])
     );
     let name = "a_read_by_a_role_without_a_grant_is_refused_over_mcp";
     let t = desk_vault("mcp");
@@ -1021,6 +1027,7 @@ impl Running {
             store: t.store(),
             now: Some(NOW),
             client: String::new(),
+            allowed_hosts: Vec::new(),
         };
         let dir = t.dir();
         let handle = thread::spawn(move || {
@@ -1060,9 +1067,12 @@ fn http(
         body.to_string()
     };
     let mut request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n",
         body.len()
     );
+    if method == "POST" {
+        request.push_str("Content-Type: application/json\r\n");
+    }
     for (k, v) in headers {
         request.push_str(&format!("{k}: {v}\r\n"));
     }

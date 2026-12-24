@@ -1337,6 +1337,12 @@ fn sql_criteria_read_the_engine_written_host() {
         ),
         ("named_agent_tag", json!("claimed-agent")),
         ("word_agent_tag", json!("agent")),
+        (
+            "named_principal_tag",
+            json!(format!("uid:{}", kernel_uid())),
+        ),
+        ("other_principal_tag", json!("uid:4000000000")),
+        ("claimed_member_tag", json!({"agent":"claimed-agent"})),
     ] {
         schema["action_types"][name] = json!({
             "description":"Create a tag when the actor matches.",
@@ -1367,24 +1373,26 @@ fn sql_criteria_read_the_engine_written_host() {
         (2, Some("submission_criteria")),
         "{ans}"
     );
-    // The string form holds for the claimed agent equal to its operand.
-    let (code, ans) = go("named_agent_tag", "d", Some("claimed-agent"));
+    // The string form is the principal alone: a claimed agent equal to the
+    // operand, under another principal, holds nothing.
+    for (action, label, agent) in [
+        ("named_agent_tag", "d", Some("claimed-agent")),
+        ("named_agent_tag", "e", None),
+        ("other_principal_tag", "f", Some("uid:4000000000")),
+        ("word_agent_tag", "g", Some("agent")),
+    ] {
+        let (code, ans) = go(action, label, agent);
+        assert_eq!(
+            (code, ans["code"].as_str()),
+            (2, Some("submission_criteria")),
+            "{action}: {ans}"
+        );
+        assert_eq!(ans["failed"], json!(["actor_matches"]));
+    }
+    let (code, ans) = go("named_principal_tag", "h", None);
     assert_eq!(code, 0, "{ans}");
-    let (code, ans) = go("named_agent_tag", "e", None);
-    assert_eq!(
-        (code, ans["code"].as_str()),
-        (2, Some("submission_criteria")),
-        "{ans}"
-    );
-    // The word `agent` is no longer the principal.
-    let (code, ans) = go("word_agent_tag", "f", None);
-    assert_eq!(
-        (code, ans["code"].as_str()),
-        (2, Some("submission_criteria")),
-        "{ans}"
-    );
-    assert_eq!(ans["failed"], json!(["actor_matches"]));
-    let (code, ans) = go("word_agent_tag", "g", Some("agent"));
+    // The object form still reads the claim.
+    let (code, ans) = go("claimed_member_tag", "i", Some("claimed-agent"));
     assert_eq!(code, 0, "{ans}");
 }
 
