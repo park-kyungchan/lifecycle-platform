@@ -4184,7 +4184,7 @@ pub(crate) enum Ended {
     Here(&'static str),
 }
 /// What the reading of R27 found: nothing to owe (no reading, or no met `vps` row), a table not of
-/// its form (the whole check runs here), or the met rows.
+/// its form or paths Git cannot list (R46: the whole check runs here), or the met rows.
 enum Skips {
     No,
     Here,
@@ -4199,6 +4199,11 @@ struct Meta {
     how: String,
     file: String,
 }
+/// A line that names `CHECK_SKIPS`, as a pattern of `git diff -G` and `git grep -E`: its letters
+/// with nothing but bytes that do not print between them, because bash drops a NUL byte from a
+/// script (`specs/ap/check.md` R46).
+const NAMES_SKIPS: &str = "C[^[:print:]]*H[^[:print:]]*E[^[:print:]]*C[^[:print:]]*K[^[:print:]]*_\
+                           [^[:print:]]*S[^[:print:]]*K[^[:print:]]*I[^[:print:]]*P[^[:print:]]*S";
 /// Whether an untracked file (the NUL-separated paths of `git ls-files -z --others`) holds a line
 /// that names `CHECK_SKIPS`, read by `git grep` of those paths only (it opens regular files alone).
 /// True too when the paths cannot be given to Git or the call fails, so that the guard errs toward
@@ -4228,9 +4233,9 @@ fn untracked_names_skips(ctx: &Ctx, dir: &str, untracked: &[u8]) -> bool {
                 "--untracked",
                 "--exclude-standard",
                 "-l",
-                "-F",
+                "-E",
                 "-e",
-                "CHECK_SKIPS",
+                NAMES_SKIPS,
                 "--",
             ])
             .args(&pathspecs)
@@ -4277,8 +4282,9 @@ pub(crate) struct Owed {
 /// from `arrival`. Nothing of the worktree runs on this host. `served` says, once the PC answered,
 /// whether the request is still served: a request the door ended appends no row. The row carries
 /// the stage's run record and the head the stage sent (`door`). A whole check is read
-/// against the `vps` rows of `ci/skips.json` (R27): a table not of its form makes it the stage's to
-/// run here; met rows, after an exit 0 on the PC, are owed, their `how` lines the stage's to run here.
+/// against the `vps` rows of `ci/skips.json` (R27): a table not of its form, or paths Git cannot
+/// list (R46), makes it the stage's to run here; met rows, after an exit 0 on the PC, are owed, their
+/// `how` lines the stage's to run here.
 /// Beside the end it returns what the probe of R4 read for this request, which the row of a call the
 /// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer.
 pub(crate) fn for_door(
@@ -4475,7 +4481,8 @@ pub(crate) fn for_door(
 /// worktree taken together. The base is the merge base of `refs/remotes/origin/main` and `HEAD`; the
 /// paths are those of the worktree's files (through the index, which is not written) against it and
 /// the untracked ones. `No` when there is no reading or no met row; `Here` when either table is not
-/// of its form. Nothing of the worktree runs; no link at `ci` or `ci/skips.json` is followed.
+/// of its form, or when Git cannot list the paths (R46). Nothing of the worktree runs; no link at
+/// `ci` or `ci/skips.json` is followed.
 fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     let rev = |words: &[&str]| git(ctx, dir, words).and_then(line).filter(|h| is_hex(h));
     let Some(origin) = rev(&[
@@ -4489,10 +4496,13 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     let Some(base) = rev(&["merge-base", &origin, "HEAD"]) else {
         return Skips::No;
     };
+    // No attribute of the change converts or hides a file of these two readings (R46).
+    let attributes = format!("--attr-source={base}");
     let changed = git(
         ctx,
         dir,
         &[
+            &attributes,
             "--no-optional-locks",
             "diff",
             "--name-only",
@@ -4507,8 +4517,9 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
         dir,
         &["ls-files", "-z", "--others", "--exclude-standard"],
     );
+    // Git cannot say which rows are met: the whole check runs here (R46).
     let (Some(changed), Some(untracked)) = (changed, untracked) else {
-        return Skips::No;
+        return Skips::Here;
     };
     let new_file_names_skips = untracked_names_skips(ctx, dir, &untracked);
     let text = [
@@ -4548,13 +4559,17 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
         ctx,
         dir,
         &[
+            &attributes,
             "--no-optional-locks",
             "diff",
+            "--text",
+            "--no-textconv",
+            "--no-ext-diff",
             "--name-only",
             "-z",
             "--no-renames",
             "-G",
-            "CHECK_SKIPS",
+            NAMES_SKIPS,
             &base,
             "--",
         ],
@@ -5229,7 +5244,11 @@ mod tests {
         fs::create_dir_all(dir.join("ci")).unwrap();
         test_git(&dir, &["init", "-q"]);
         let row = json!({"id": "a", "file": "tests/a.rs", "covers": ["cover.rs"], "runs_on": "vps", "how": "true"});
-        fs::write(dir.join("ci/skips.json"), json!({"rows": [row]}).to_string()).unwrap();
+        fs::write(
+            dir.join("ci/skips.json"),
+            json!({"rows": [row]}).to_string(),
+        )
+        .unwrap();
         fs::write(dir.join("cover.rs"), "one\n").unwrap();
         fs::write(dir.join("run.sh"), BASE_SCRIPT).unwrap();
         test_git(&dir, &["add", "-A"]);
@@ -5319,15 +5338,26 @@ exec /usr/bin/git "$@"
         fs::create_dir_all(&bin).unwrap();
         // Written by a child, so that no thread of this process holds the script open to write.
         let st = Command::new("sh")
-            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh", GIT])
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                GIT,
+            ])
             .arg(bin.join("git"))
             .status()
             .unwrap();
         assert!(st.success());
         let read = |broken: &str| {
             let path = format!("{}:/usr/bin:/bin", bin.display());
-            let vars = vec![("PATH".to_owned(), path), ("BREAK".to_owned(), broken.to_owned())];
-            skip_reading(&Ctx::of(Arc::new(vars), Arc::new(Own)), dir.to_str().unwrap())
+            let vars = vec![
+                ("PATH".to_owned(), path),
+                ("BREAK".to_owned(), broken.to_owned()),
+            ];
+            skip_reading(
+                &Ctx::of(Arc::new(vars), Arc::new(Own)),
+                dir.to_str().unwrap(),
+            )
         };
         let mut wrong = vec![];
         for broken in ["listing", "others"] {

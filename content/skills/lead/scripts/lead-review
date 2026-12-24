@@ -6,8 +6,8 @@ p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("-
 for f, d in [("--unit", None), ("--owner-word", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--author", "anthropic"), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
 p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="agy", choices=("agy", "claude")); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
-def run(argv, timeout=60, **kw):
-    try: return subprocess.run(argv, text=True, errors="replace", capture_output=True, timeout=timeout, **kw)
+def run(argv, timeout=60, errors="replace", **kw):
+    try: return subprocess.run(argv, text=True, errors=errors, capture_output=True, timeout=timeout, **kw)
     except (subprocess.TimeoutExpired, OSError) as exc: return subprocess.CompletedProcess(argv, 124, "", str(exc))
 def fail(code, msg):
     if a.status_file: Path(a.status_file).write_text(json.dumps({"code": code, "detail": msg[:300]}), encoding="utf-8")
@@ -43,9 +43,23 @@ if mb_r.returncode or not base: fail("merge_base_failed", mb_r.stderr.strip())
 # Narrow the diff to what came after --since only when main was not merged in between.
 s_mb = run(git + ["merge-base", "origin/main", a.since]) if a.since else None
 narrow = bool(s_mb and s_mb.returncode == 0 and s_mb.stdout.strip() == base and run(git + ["merge-base", "--is-ancestor", a.since, head]).returncode == 0)
-# The attributes come from the base: a `.gitattributes` of the change itself (`-diff`) would hide its lines here.
-diff_r = run(git + [f"--attr-source={base}", "diff", "--no-color", a.since if narrow else base, head])
-if diff_r.returncode or not diff_r.stdout.strip(): fail("empty_diff" if not diff_r.returncode else "diff_failed", diff_r.stderr.strip() or "diff is empty")
+# No line may be hidden. A `.gitattributes` of the change (`-diff`) is not read (the attributes come from the base), and every
+# file is shown as text, because a NUL byte also makes Git print only "Binary files differ". Left out, by name, are only the
+# pictures and fonts that Git takes for binary. The shown paths are listed, not the others excluded: a pathspec takes a
+# directory's content with it, so an exclusion of `x.png` would also drop `x.png/run.sh`.
+PICTURES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".bmp", ".tif", ".tiff", ".ttf", ".otf", ".woff", ".woff2", ".eot")
+diff_git = git + [f"--attr-source={base}", "diff", "--no-color", "--no-ext-diff", "--no-textconv"]
+ends = [a.since if narrow else base, head]
+stat_r = run(diff_git + ["--numstat", "-z", "--no-renames", *ends], errors="surrogateescape")
+if stat_r.returncode: fail("diff_failed", stat_r.stderr.strip())
+stats = [f for f in (x.split("\t", 2) for x in stat_r.stdout.split("\0")) if len(f) == 3]
+named = [p for added, _, p in stats if added == "-" and p.lower().endswith(PICTURES)]
+shown = [f":(top,literal){p}" for _, _, p in stats if p not in named] if named else []
+diff_r = run(diff_git + ["--text", *ends, *(["--", *shown] if named else [])]) if shown or not named else subprocess.CompletedProcess([], 0, "", "")
+if diff_r.returncode: fail("diff_failed", diff_r.stderr.strip())
+quoted = lambda p: p if p.isprintable() else ascii(p)
+diff = diff_r.stdout.replace("\0", "\u2400") + "".join(f"diff --git a/{quoted(p)} b/{quoted(p)}\nBinary files differ (a picture or a font, not shown)\n" for p in named)
+if not diff.strip(): fail("empty_diff", "diff is empty")
 earlier = ""
 if a.since:
     or_r = run(["ont", "search"], input=json.dumps({"object_type": "review", "where": {"all": [{"eq": ["head", a.since]}, {"eq": ["verdict", "repair"]}]}, "limit": 20}))
@@ -54,12 +68,12 @@ if a.since:
     old = reps[-1]["report"]["value"] if reps else ""
     if not old or not os.path.isfile(old): fail("earlier_report_missing", f"repair report missing for {a.since}")
     earlier = "\n\n## The review before this one asked for a repair\nCheck each of its blocking findings: each finding still open is blocking and must be repeated. Any finding outside the diff below that you cannot judge stays open.\n" + Path(old).read_text(encoding="utf-8", errors="replace")
-parts = split_diff(diff_r.stdout, a.part)
+parts = split_diff(diff, a.part)
 if not parts: fail("empty_diff", "diff split produced no parts")
 pol_r = run(git + ["show", "origin/main:REVIEW.md"]); policy = pol_r.stdout if pol_r.returncode == 0 else (Path(a.clone, "REVIEW.md").read_text(encoding="utf-8") if Path(a.clone, "REVIEW.md").is_file() else "")
 goal = Path(a.goal_file).read_text(encoding="utf-8") + earlier; rdir = Path(a.dir) / "reviews"; rdir.mkdir(parents=True, exist_ok=True); stem = str(rdir / f"pr{a.pr}-r{a.round}-{head[:8]}")
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
-prompt = lambda note, body: f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author family: {a.author}. Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\n\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
+prompt = lambda note, body: f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author family: {a.author}. Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line); only a picture or a font that Git takes for binary is named and not shown, so judge any line that runs or reads one.\n\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
 Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))"), encoding="utf-8")
 model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if a.family == "neon" else "gemini-helium-") + a.effort)
 rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "model": model, "effort": a.effort, "prompt": stem + ".prompt.md", "author_family": a.author, "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
