@@ -310,6 +310,13 @@ impl F {
             "retire_intent" => {
                 need(open, "intent_closed");
                 need(p["reason"] != "", "reason_empty");
+                let mut all = self.objects.values();
+                let planned = |o: &Value| {
+                    o["object_type"] == "finding"
+                        && o["state"] == "planned"
+                        && o["intent"] == p["intent"]
+                };
+                need(!all.any(planned), "findings_planned");
             }
             "end_delegation" => {
                 need(word("request", &["delegation"]), "not_a_delegation");
@@ -529,10 +536,13 @@ impl F {
     fn search(&self, body: &Value) -> Answer {
         let kind = body["object_type"].as_str().unwrap();
         let all = body["where"]["all"].as_array().unwrap();
-        let on = |c: &Value| c["eq"][0].as_str().unwrap().to_owned();
+        let on = |c: &Value| {
+            let field = c["eq"][0].as_str().or(c["in"][0].as_str());
+            field.unwrap().to_owned()
+        };
         // As on the engine with explicit `missing` values on `request.intent`/`request.subject`:
         // filtering on optional `intent` or `subject` of a request is not qualified.
-        let by_opt_ref = kind == "request"
+        let by_opt_ref = ["request", "finding"].contains(&kind)
             && all
                 .iter()
                 .any(|c| matches!(on(c).as_str(), "intent" | "subject"));
@@ -548,8 +558,11 @@ impl F {
             }
             fields
         };
-        let matches =
-            |o: &Value| o["object_type"] == kind && all.iter().all(|c| o[on(c)] == c["eq"][1]);
+        let holds = |o: &Value, c: &Value| match c["in"][1].as_array() {
+            Some(any) => any.contains(&o[on(c)]),
+            None => o[on(c)] == c["eq"][1],
+        };
+        let matches = |o: &Value| o["object_type"] == kind && all.iter().all(|c| holds(o, c));
         let found: Vec<_> = (self.objects.iter())
             .filter(|(_, o)| matches(o))
             .map(|(k, o)| json!({"id": oid(kind, k), "head": {"fields": fields_for(o)}}))
@@ -637,7 +650,7 @@ fn draft() -> Value {
         writer("draft", "d1"),
         json!({"intent": "widget-report", "outcome": "Every widget is listed.", "first_user": "An invented reader.",
             "origin": "q-start", "criteria": [{"statement": "All listed.", "check": "count rows"},
-            {"statement": "It builds.", "check": "make report", "baseline": "none"}]}),
+            {"statement": "First use: a reader has built it.", "check": "make report", "baseline": "none"}]}),
     )
 }
 fn run(f: &mut F, q: &Value) -> Value {
@@ -1447,7 +1460,7 @@ fn r12_draft_applies_the_draft_then_each_criterion_in_order_checked_first() {
             .as_array()
             .unwrap()
             .len(),
-        12
+        13
     );
     let mut f = F::new();
     let v = run(&mut f, &without(draft(), "criteria"));
@@ -1457,7 +1470,7 @@ fn r12_draft_applies_the_draft_then_each_criterion_in_order_checked_first() {
             "intent": "widget-report",
             "outcome": "applied",
             "status": "draft",
-            "criteria": [],
+            "criteria": ["cr1"],
             "warnings": [{
                 "code": "missing_entry_mode",
                 "field": "entry_mode",
@@ -1475,7 +1488,7 @@ fn r12_draft_applies_the_draft_then_each_criterion_in_order_checked_first() {
     );
     assert_eq!(
         v,
-        json!({"intent": "widget-report", "outcome": "applied", "status": "draft", "criteria": []})
+        json!({"intent": "widget-report", "outcome": "applied", "status": "draft", "criteria": ["cr1"]})
     );
 }
 
@@ -1891,7 +1904,7 @@ fn r18_show_prints_the_criteria_of_a_draft_in_the_order_it_listed_them() {
     let q = with(
         draft(),
         json!({"criteria": [{"statement": "First.", "check": "c1"}, {"statement": "Second.", "check": "c2"},
-            {"statement": "Third.", "check": "c3"}]}),
+            {"statement": "First use: third.", "check": "c3"}]}),
     );
     run(&mut f, &q);
     let keys = |v: &Value| {
@@ -1911,7 +1924,8 @@ fn r18_show_prints_the_criteria_of_a_draft_in_the_order_it_listed_them() {
     let text = text_of(&show(&mut f));
     let at = |w: &str| text.find(w).unwrap();
     assert!(
-        at("[open] First.") < at("[open] Second.") && at("[open] Second.") < at("[open] Third.")
+        at("[open] First.") < at("[open] Second.")
+            && at("[open] Second.") < at("[open] First use: third.")
     );
     // A criterion added later comes last.
     run(
@@ -2169,7 +2183,7 @@ fn r19_show_answers_the_intent_as_stored_and_how_it_was_confirmed() {
     assert_eq!(v["confirmed"], "no");
     assert_eq!(
         v["criteria"][1],
-        json!({"criterion": "cr2", "statement": "It builds.", "check": "make report", "baseline": "none",
+        json!({"criterion": "cr2", "statement": "First use: a reader has built it.", "check": "make report", "baseline": "none",
             "state": "open", "evidence": null, "checked_at": null})
     );
     assert_eq!(
@@ -2224,7 +2238,7 @@ fn r20_show_text_prints_plain_lines() {
         text_of(&show(&mut f)),
         "widget-report assumed (assumed: The user is away.)\noutcome: Every widget is listed.\nfirst user: An invented reader.\n\
          not included: No charts.\nquestion: Which format? (default: Markdown; answer: )\n\
-         [pass] All listed. — count rows\n[open] It builds. — make report\nnotes: Next: the report.\n"
+         [pass] All listed. — count rows\n[open] First use: a reader has built it. — make report\nnotes: Next: the report.\n"
     );
     let mut f = led();
     run(&mut f, &delegated("s-lead"));
@@ -3112,4 +3126,175 @@ fn r25_check_design_writes_nothing_and_calls_no_store() {
     assert_eq!(check_design(&[&path]).0, Some(0));
     assert_eq!(check_design(&[&bad]).0, Some(2));
     assert_eq!(dir.listing(), before);
+}
+
+/// The statements of the criteria the store holds, in the order their applies were made.
+fn statements(f: &F) -> Vec<String> {
+    let added = f.applies().into_iter();
+    let added = added.filter(|b| b["action_type"] == "add_criterion");
+    added
+        .map(|b| b["parameters"]["statement"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+// spec: specs/ap/intent.md#R30
+#[test]
+fn r30_a_draft_without_a_first_use_gets_one_after_its_criteria() {
+    const OWN: &str =
+        "First use: An invented reader has used it once for real, and what it showed is recorded";
+    let given = json!([{"statement": "All listed.", "check": "count rows"}]);
+    let q = with(draft(), json!({"criteria": given}));
+    let mut f = F::new();
+    let v = run(&mut f, &q);
+    assert_eq!(v["criteria"], json!(["cr1", "cr2"]));
+    assert_eq!(statements(&f), ["All listed.", OWN]);
+    assert_eq!(f.applies()[2]["request_id"], "d1-criterion-2");
+    assert!(!f.o("cr2")["check"].as_str().unwrap().is_empty());
+    // The same call again writes nothing.
+    let before = f.objects.clone();
+    assert_eq!(run(&mut f, &q)["criteria"], v["criteria"]);
+    assert_eq!(f.objects, before);
+    // A draft without criteria gets it too.
+    let mut f = F::new();
+    run(&mut f, &without(draft(), "criteria"));
+    assert_eq!(statements(&f), [OWN]);
+    // The Lead's own, wherever it stands, takes its place; one that only mentions a first use does not.
+    let own = json!([{"statement": "First use: the reader finds a widget.", "check": "ask"},
+        {"statement": "All listed.", "check": "count rows"}]);
+    let mut f = F::new();
+    run(&mut f, &with(draft(), json!({"criteria": own})));
+    assert_eq!(
+        statements(&f),
+        ["First use: the reader finds a widget.", "All listed."]
+    );
+    let near = json!([{"statement": "The First use: is planned.", "check": "ask"}]);
+    let mut f = F::new();
+    run(&mut f, &with(draft(), json!({"criteria": near})));
+    assert_eq!(statements(&f), ["The First use: is planned.", OWN]);
+}
+
+// spec: specs/ap/intent.md#R30
+#[test]
+fn r30_the_statement_keeps_the_bound_of_the_store_for_a_long_first_user() {
+    // 600 bytes of three-byte characters: the longest first user the draft admits.
+    let long = with(
+        without(draft(), "criteria"),
+        json!({"first_user": "\u{3042}".repeat(200)}),
+    );
+    let mut f = F::new();
+    run(&mut f, &long);
+    let said = statements(&f).remove(0);
+    assert!((597..=600).contains(&said.len()), "{}", said.len());
+    assert!(said.starts_with("First use: \u{3042}"), "{said}");
+    assert!(
+        said.ends_with("\u{3042}... has used it once for real, and what it showed is recorded"),
+        "{said}"
+    );
+}
+
+// spec: specs/ap/intent.md#R30
+#[test]
+fn r30_an_intent_does_not_close_as_met_before_its_first_use() {
+    let mut f = F::new();
+    let q = json!({"criteria": [{"statement": "All listed.", "check": "count rows"}]});
+    run(&mut f, &with(draft(), q));
+    f.route("q-yes", "widget-report");
+    let confirm = json!({"intent": "widget-report", "by": "q-yes"});
+    run(&mut f, &with(writer("confirm", "c1"), confirm));
+    let check = |rid: &str, key: &str| {
+        with(
+            writer("criterion", rid),
+            json!({"do": "check", "criterion": key, "state": "pass", "evidence": "seen"}),
+        )
+    };
+    let close = |rid: &str| {
+        with(
+            writer("close", rid),
+            json!({"intent": "widget-report", "reason": "Met."}),
+        )
+    };
+    run(&mut f, &check("k1", "cr1"));
+    // Only the first use is open; the refusal is the store's (`ontology/rehearsal.sh` shows it on the engine).
+    let e = refusal(&mut f, &close("x1"));
+    assert_eq!(e.code, "criterion_not_passed");
+    assert_eq!(f.o("widget-report")["status"], "confirmed");
+    run(&mut f, &check("k2", "cr2"));
+    assert_eq!(run(&mut f, &close("x2"))["status"], "met");
+}
+
+/// A finding of `f` in `state`, with the references `more`.
+fn finding(f: &mut F, key: &str, state: &str, more: Value) {
+    let base = json!({"object_type": "finding", "kind": "drift", "severity": "act", "state": state,
+        "summary": "Invented."});
+    f.put(key, with(base, more));
+}
+fn retire(rid: &str) -> Value {
+    with(
+        writer("retire", rid),
+        json!({"intent": "widget-report", "reason": "No longer wanted."}),
+    )
+}
+
+// spec: specs/ap/intent.md#R31
+#[test]
+fn r31_retire_names_the_findings_left_and_applies_nothing() {
+    let here = || json!({"intent": oid("intent", "widget-report")});
+    let mut f = led();
+    finding(&mut f, "fd-b", "planned", here());
+    finding(&mut f, "fd-a", "open", here());
+    // None of these is left on the intent.
+    finding(&mut f, "fd-closed", "closed", here());
+    finding(&mut f, "fd-dismissed", "dismissed", here());
+    let elsewhere = json!({"intent": oid("intent", "other-report")});
+    finding(&mut f, "fd-elsewhere", "planned", elsewhere);
+    let about = json!({"subject": oid("intent", "widget-report")});
+    finding(&mut f, "fd-about", "open", about);
+    let e = refusal(&mut f, &retire("r1"));
+    assert_eq!(
+        (e.code.as_str(), e.field.as_str(), e.after.as_deref()),
+        ("findings_left", "intent", None)
+    );
+    assert_eq!(e.intent.as_deref(), Some("widget-report"));
+    assert_eq!(e.detail["count"], 2);
+    assert_eq!(e.detail["findings"], json!(["fd-a", "fd-b"]));
+    // Each action the hint names is one the schema has, and takes a finding.
+    let schema = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../ontology/work.schema.json"
+    );
+    let schema: Value = serde_json::from_slice(&std::fs::read(schema).unwrap()).unwrap();
+    for action in ["plan_finding_as_intent", "close_finding", "dismiss_finding"] {
+        assert!(e.detail["hint"].as_str().unwrap().contains(action));
+        assert!(schema["action_types"][action]["parameters"]["finding"].is_object());
+    }
+    assert!(f.applies().is_empty());
+    assert_eq!(f.o("widget-report")["status"], "draft");
+    // One moved, one dismissed: the intent retires, and its open criteria do not hold it.
+    f.modify("fd-b", json!({"intent": oid("intent", "other-report")}));
+    f.modify("fd-a", json!({"state": "dismissed"}));
+    assert_eq!(f.o("cr1")["state"], "open");
+    assert_eq!(run(&mut f, &retire("r1"))["status"], "retired");
+    // The same call answers as before, though a finding came back to the ended intent.
+    f.modify("fd-a", json!({"state": "open"}));
+    assert_eq!(run(&mut f, &retire("r1"))["outcome"], "already_applied");
+    assert_eq!(refusal(&mut f, &retire("r2")).code, "intent_closed");
+}
+
+// spec: specs/ap/intent.md#R31
+#[test]
+fn r31_the_keys_are_bounded_and_every_page_is_read() {
+    let mut f = led();
+    for i in 0..1_005 {
+        let here = json!({"intent": oid("intent", "widget-report")});
+        finding(&mut f, &format!("fd-{i:04}"), "planned", here);
+    }
+    let e = refusal(&mut f, &retire("r1"));
+    assert_eq!(e.detail["count"], 1_005);
+    let keys = e.detail["findings"].as_array().unwrap();
+    assert_eq!((keys.len(), &keys[19]), (20, &json!("fd-0019")));
+    // A search the store does not vouch for is no proof that nothing is left.
+    f.unqualified = true;
+    let e = refusal(&mut f, &retire("r1"));
+    assert_eq!(e.code, "store_answer_unqualified");
+    assert!(f.applies().is_empty());
 }
