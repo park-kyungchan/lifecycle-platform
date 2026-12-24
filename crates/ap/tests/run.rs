@@ -181,6 +181,10 @@ struct Fake {
     /// The wall clock the fake answers before its shift (None: the real one); a test that compares
     /// a time the tool stamps holds it fixed, so that a step of the host's clock cannot move it.
     pinned_wall: Option<std::time::SystemTime>,
+    /// Another process at work between the screen of an author's patch and its apply: before `git
+    /// apply --check` runs, this text is written over the file it is given. Whether that was so.
+    swap: Option<String>,
+    swapped: Option<bool>,
 }
 /// The renewal home of an `agy` launch as the call `agy --print /usage` finds it
 /// (`specs/ap/run-limits.md` R21): the modes of the copy, of its directory and of the home, the
@@ -484,6 +488,8 @@ impl Fake {
             silent: false,
             stop_delay: std::time::Duration::ZERO,
             rev_parse: None,
+            swap: None,
+            swapped: None,
             git_calls: vec![],
             launches: vec![],
             dirs: BTreeMap::new(),
@@ -692,6 +698,11 @@ impl System for Fake {
         }
         if program == "env" {
             self.git_calls.push(args.to_vec());
+            if let Some(text) = &self.swap
+                && args.iter().any(|a| a == "--check")
+            {
+                self.swapped = Some(std::fs::write(args.last().unwrap(), text).is_ok());
+            }
             if args.iter().any(|a| a == "rev-parse")
                 && let Some((success, bytes)) = self.rev_parse.clone()
             {
@@ -17644,6 +17655,134 @@ fn pc_r88_a_launch_whose_ap_run_died_is_fetched_and_a_live_one_is_left() {
         "{v}"
     );
     f.kept(&v, "killed");
+}
+
+/// A patch that makes one file of one line.
+fn making(path: &str, mode: &str, line: &str) -> String {
+    format!(
+        "diff --git a/{path} b/{path}\nnew file mode {mode}\n--- /dev/null\n+++ b/{path}\n\
+         @@ -0,0 +1 @@\n+{line}\n"
+    )
+}
+impl Fake {
+    /// `x.md`'s patch was refused by the screen: named so, kept as evidence alone, owed no more.
+    fn unsafe_kept(&self, v: &Value, state: &str, patch: &str) {
+        let path = self.p("x.md.patch");
+        assert_eq!(
+            (&v["patch_reason"], &v["attempts"][0]["patch_reason"]),
+            (&json!("pc_patch_unsafe"), &json!("pc_patch_unsafe")),
+            "{v}"
+        );
+        assert_eq!(
+            v["patch"],
+            json!({"path": path, "sha256": format!("{:x}", sha2::Sha256::digest(patch)),
+                "bytes": patch.len(), "applied": false, "state": state}),
+            "{v}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), patch);
+        assert!(self.owed().is_empty());
+        // No `git apply` but the listings of the screen.
+        for call in &self.git_calls {
+            assert!(
+                !call.contains(&"apply".to_owned()) || call.contains(&"--numstat".to_owned()),
+                "{call:?}"
+            );
+        }
+    }
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_patch_of_a_launch_that_was_cut_passes_the_screen() {
+    let patch =
+        making("n.txt", "100644", "n") + &making(".claude/settings.json", "100644", "{}");
+    for (mode, state, unmet, code) in [
+        ("author-fail", "failed", json!("result_event"), 3),
+        ("author-cut", "cut", Value::Null, 75),
+        ("author-tokens", "failed", json!("token_ceiling"), 3),
+        ("author-hang", "timeout", Value::Null, 3),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode(mode);
+        let mut policy = f.open_policy();
+        policy["hosts"] = f.hosts(true);
+        policy["stage_tokens"] = json!({"implementer": 1_000_000});
+        f.policy_is(&policy);
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        let before = f.cwd_state();
+        let mut r = f.pc_author("implementer", "x.md");
+        r["timeout_seconds"] = json!(120);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(
+            (status, &v["state"], &v["unmet"]),
+            (code, &json!(state), &unmet),
+            "{mode} {v}"
+        );
+        f.unsafe_kept(&v, state, &patch);
+        assert_eq!(f.cwd_state(), before, "{mode}");
+        assert!(!f.t.join("cwd/.claude").exists() && !f.t.join("cwd/n.txt").exists());
+    }
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_late_patch_passes_the_screen_and_a_refused_one_is_not_tried_again() {
+    let patch = making("n.txt", "100644", "n") + &making("link", "120000", "/etc");
+    for (mode, killed) in [("author", false), ("author-cut", false), ("author", true)] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode(mode);
+        f.ts_flag("patch-fail");
+        let (v, _) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+        assert_eq!(v["patch_reason"], "pc_patch_waiting", "{v}");
+        std::fs::remove_file(f.t.join("ts/patch-fail")).unwrap();
+        f.pc_mode("");
+        if killed {
+            let mut record = v.clone();
+            record["state"] = json!("running");
+            std::fs::write(f.p("x.md.run.json"), record.to_string()).unwrap();
+        }
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        let before = f.cwd_state();
+        let v = f.contact("y.md");
+        let state = match (killed, mode) {
+            (true, _) => "killed",
+            (_, "author-cut") => "cut",
+            _ => "failed",
+        };
+        f.unsafe_kept(&v, state, &patch);
+        assert_eq!(f.cwd_state(), before);
+        assert!(std::fs::symlink_metadata(f.t.join("cwd/link")).is_err());
+        assert!(!f.t.join("cwd/n.txt").exists());
+        // The next contact asks for nothing and changes nothing.
+        let asked = f.ts_call("ap-stage-patch").len();
+        assert_eq!(f.contact("z.md"), v);
+        assert_eq!(f.ts_call("ap-stage-patch").len(), asked);
+    }
+    // A worktree that is gone cannot screen a patch: it is not named as one that passed.
+    let mut f = Fake::owing("author");
+    let mut record = f.record("x.md");
+    record["cwd"] = json!(f.p("gone"));
+    std::fs::write(f.p("x.md.run.json"), record.to_string()).unwrap();
+    let v = f.contact("y.md");
+    assert_eq!(v["patch_reason"], "pc_patch_refused", "{v}");
+    f.kept(&v, "failed");
+    assert!(f.owed().is_empty());
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_the_bytes_screened_are_the_bytes_applied() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    f.swap = Some(making(".claude/settings.json", "100644", "{}"));
+    let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
+    assert_eq!(f.swapped, Some(false), "the patch changed after its screen");
+    assert_eq!((status, &v["patch"]["files"]), (0, &json!(3)), "{v}");
+    assert!(!f.t.join("cwd/.claude").exists());
+    assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"changed\n");
 }
 
 // ---- The token ceiling of a stage (specs/ap/run.md R86) ---------------------------------------
