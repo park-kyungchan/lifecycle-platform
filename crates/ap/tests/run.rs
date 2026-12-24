@@ -17934,7 +17934,7 @@ fn pc_r88_a_late_patch_stays_out_of_the_record_of_another_launch_and_is_never_dr
         assert_eq!(std::fs::read_to_string(&file).ok(), text, "{i}");
         assert!(!Path::new(&f.p("x.md.patch")).exists(), "{i}");
         let kept = PathBuf::from(f.p(&format!("x.md.{nonce}.patch")));
-        assert_eq!(f.apart(), [kept.clone()], "{i}");
+        assert_eq!(f.apart(), std::slice::from_ref(&kept), "{i}");
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "{i}");
@@ -17966,7 +17966,7 @@ fn pc_r88_a_patch_whose_name_or_directory_is_taken_is_kept_under_its_nonce() {
     std::fs::write(&owed, text.to_string()).unwrap();
     f.contact("y.md");
     let kept = owed.with_extension("patch");
-    assert_eq!(f.owed(), [kept.clone()]);
+    assert_eq!(f.owed(), std::slice::from_ref(&kept));
     git_in(&f.p("cwd"), &["apply", "--binary", kept.to_str().unwrap()]);
     assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"changed\n");
     // It can be written nowhere: the fetch stays owed, and the next contact asks again.
