@@ -152,6 +152,27 @@ pub(crate) fn replace_views(tx: &Connection, schema: &Schema) -> Result<(), Refu
     Ok(())
 }
 
+/// The views and expression indexes of the latest installed schema, for a file whose tables were
+/// filled from elsewhere (an export from PostgreSQL, `specs/ont/store-pg.md` R41). Without them a
+/// function of kind `sql` is refused, and no install of the same bytes makes them. A file without an
+/// install is left as it is.
+pub fn restore_views(tx: &Connection) -> Result<(), Refusal> {
+    let latest: Option<Vec<u8>> = db(tx
+        .query_row(
+            "SELECT bytes FROM schema_installs ORDER BY version DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional())?;
+    match latest {
+        Some(bytes) => {
+            let schema = Schema::parse(&bytes).map_err(|_| Refusal::store_failure())?;
+            replace_views(tx, &schema)
+        }
+        None => Ok(()),
+    }
+}
+
 /// Inside the install transaction: a no-op for the latest install's bytes,
 /// `schema_version_conflict` for a version not above it, else the row and
 /// the views. The answer is the pin the domain holds after it.

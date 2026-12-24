@@ -21,14 +21,29 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
                                 127.0.0.1:5432 alone; memory holds cgroup v2 current/anon/file/shmem/limit bytes or
                                 null when absent; socket is true when SELECT 1 answers as ont_engine through
                                 <RUNTIME_DIRECTORY>/socket/.s.PGSQL.5432 (peer), else false
-  dump                          pg_dump -Fc of every database into dumps/ap-pg-<UTC stamp>.dump; keeps the newest 3
-  dump-hot                      pg_dump -Fc -N public of every non-scratch database into dumps/ap-pg-hot-<UTC stamp>.dump;
+  private-create                the database of personal data and its role, both named by
+                                engine/crates/ont-pg/private-database.json (the engine compiles the same file in):
+                                the login role without a password, the two pg_hba.conf doors (its role enters this
+                                database alone; nobody else enters it on the socket or over TCP but postgres), the
+                                database, no privilege of PUBLIC on it, CONNECT and CREATE for its role. Answers what
+                                it changed; a second run changes nothing and answers "changed":[]
+  private-check                 reads that back and tries the doors on the socket: its role enters this database and no
+                                other one, ont_engine does not enter it; ok only when every fact holds. Changes nothing
+  dump                          pg_dump -Fc of every database but the private one and the scratch ones into
+                                dumps/ap-pg-<UTC stamp>.dump; keeps the newest 3
+  dump-hot                      pg_dump -Fc -N public of the same databases into dumps/ap-pg-hot-<UTC stamp>.dump;
                                 tiered retention: newest 8 dumps, plus newest 1 per UTC hour (24 hours), plus newest 1
                                 per UTC day (3 days)
+  dump-private                  pg_dump -Fc of the private database alone into dumps-<database>/ap-pg-<database>-<UTC
+                                stamp>.dump, read back with pg_restore --list; the retention of dump-hot
+  restore --file F --database D --into N
+                                the archive of database D in the dump file F (of dump, dump-hot or dump-private) into N,
+                                in one transaction: a scratch name that does not exist yet (made here), or D itself
+                                while it holds no table of its own. Never one database's archive into the other one
   scratch-create <name>         CREATE DATABASE <name> OWNER ont_engine, for a rehearsal on a scratch copy; a name that
                                 is not rehearse_ then 1 to 54 of [a-z0-9_] is refused (exit 2) before any statement
   scratch-drop <name>           DROP DATABASE IF EXISTS <name> WITH (FORCE), the same names only: no other database is
-                                ever created or dropped by this script
+                                ever dropped by this script
   undo [--remove-data --confirm]
                                 stop and disable ap-pg.service and the dump timer (<container>.service and
                                 <container>-dump.timer), remove the container; keep AP_PG_DIR unless
@@ -62,28 +77,60 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 
 USERS = ("postgres", "corpus_writer", "corpus_reader")
 DATABASE = "corpus"
+# The database of personal data: its name, its role and the prefix of its domains stand in one file, which the engine
+# compiles in (engine/specs/ont/store-pg.md R49). Nothing here or in the environment names it a second time.
+PRIVATE_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "engine", "crates", "ont-pg",
+                            "private-database.json")
 ENGINE_ROLE = "ont_engine"  # the engine's role: no password, admitted on the socket by peer as the host's root
 FEED_ROLE = "kcpalantir_ro"  # read-only dashboard feed role: EXECUTE on kcpalantir_feed.read_snapshot() only
 FEED_OS_USER = "kcpalantir-feed"
 FEED_UID = 972  # matches deploy/sysusers.d/agent-platform.conf; ensured inside the container by roles
+PLAIN_NAME = re.compile(r"[a-z][a-z0-9_]{0,62}")
+
+
+def load_private():
+    """(database, role) of PRIVATE_FILE. Without them no verb runs: a dump that does not know which database is private
+    would write it into the dump of the others."""
+    try:
+        with open(PRIVATE_FILE, "rb") as fh:
+            value = json.loads(fh.read())
+        names = value["database"], value["role"]
+    except (OSError, ValueError, KeyError, TypeError):
+        names = None
+    if (names is None or not all(isinstance(n, str) and PLAIN_NAME.fullmatch(n) for n in names)
+            or names[0] in (DATABASE, "postgres") or names[0].startswith("rehearse_")
+            or names[1] in (*USERS, ENGINE_ROLE, FEED_ROLE)):
+        sys.stdout.write('{"ok":false,"error":"private_database_invalid"}\n')
+        sys.exit(1)
+    return names
+
+
+PRIVATE_DB, PRIVATE_ROLE = load_private()
 SOCKET_DIR = "socket"  # under RUNTIME_DIRECTORY, mounted as the container's /var/run/postgresql
 PORT = 5432
 # The whole of pg_hba.conf and pg_ident.conf that roles writes: local peer only, TCP scram-sha-256 only.
+# The first line that matches decides, so the private database's lines stand before `local all`: its role is named for
+# that database alone, and every other login to it but postgres is rejected, whatever a grant says.
 HBA = (
     "local all postgres peer\n"
+    f"local {PRIVATE_DB} {PRIVATE_ROLE} peer map={PRIVATE_DB}\n"
+    f"local {PRIVATE_DB} all reject\n"
     f"local all {ENGINE_ROLE} peer map=ont\n"
     f"local {DATABASE} {FEED_ROLE} peer map=kcpalantir\n"
+    f"host {PRIVATE_DB} all all reject\n"
     "host all all all scram-sha-256\n"
 )
 IDENT = (
     f"ont root {ENGINE_ROLE}\n"
     f"kcpalantir {FEED_OS_USER} {FEED_ROLE}\n"
+    f"{PRIVATE_DB} root {PRIVATE_ROLE}\n"
 )
-HBA_RULES = 4
+HBA_RULES = HBA.count("\n")
 SECRETS = "secrets.json"
 BOOTSTRAP = "bootstrap-password"
 KEEP = 3
@@ -91,14 +138,17 @@ KEEP_RECENT = 8
 KEEP_HOURLY = 24
 KEEP_DAILY = 3
 MIN_FREE_BYTES = 10 * 1024**3  # refuse to write dumps when free space on dumps/ is below 10 GiB
+RELOAD_WAIT = 60  # seconds private-create waits until the server has read a new pg_hba.conf
 PG_UID = 999  # the postgres user of the Debian-based postgres and pgvector images
 SCRAM_ITERATIONS = 4096
 DUMP_NAME = re.compile(r"^ap-pg-\d{8}T\d{6}Z\.dump$")
 HOT_DUMP_NAME = re.compile(r"^ap-pg-hot-\d{8}T\d{6}Z\.dump$")
+PRIVATE_DUMP_NAME = re.compile(rf"^ap-pg-{PRIVATE_DB}-\d{{8}}T\d{{6}}Z\.dump$")
 DUMP_STAMP = re.compile(r"(\d{8}T\d{6})Z\.dump$")
 DB_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}$")
 SCRATCH_NAME = re.compile(r"^rehearse_[a-z0-9_]{1,54}$")
-USAGE = ("ap-pg prepare | roles | probe | dump | dump-hot | dump-domain --database DB --schema S [--out-dir DIR] [--lock-wait-sec N]"
+USAGE = ("ap-pg prepare | roles | probe | private-create | private-check | dump | dump-hot | dump-private"
+         " | restore --file FILE --database DB --into NAME | dump-domain --database DB --schema S [--out-dir DIR] [--lock-wait-sec N]"
          " | verify-dump --file FILE --database DB --schema S [--verify-restore] [--from-hot-tar TAR]"
          " | scratch-create <name> | scratch-drop <name>"
          " | undo [--remove-data --confirm]")
@@ -380,7 +430,9 @@ HBA_READBACK_SQL = (
     " (SELECT count(*) FROM pg_hba_file_rules),"
     " (SELECT count(*) FROM pg_ident_file_mappings WHERE error IS NOT NULL),"
     f" (SELECT count(*) FROM pg_ident_file_mappings WHERE map_name = 'ont' AND pg_username = '{ENGINE_ROLE}'),"
-    f" (SELECT count(*) FROM pg_ident_file_mappings WHERE map_name = 'kcpalantir' AND pg_username = '{FEED_ROLE}');\n"
+    f" (SELECT count(*) FROM pg_ident_file_mappings WHERE map_name = 'kcpalantir' AND pg_username = '{FEED_ROLE}'),"
+    f" (SELECT count(*) FROM pg_ident_file_mappings WHERE map_name = '{PRIVATE_DB}'"
+    f" AND pg_username = '{PRIVATE_ROLE}');\n"
 )
 
 
@@ -455,12 +507,14 @@ def check_hba():
     """pg_hba_file_rules and pg_ident_file_mappings read back: no error row, no trust row, the written rules."""
     cols = (first_line(psql(HBA_READBACK_SQL, "postgres")) or "").split("\t")
     try:
-        errors, trust, rules, ident_errors, ont_maps, feed_maps = (int(c) for c in cols)
+        errors, trust, rules, ident_errors, ont_maps, feed_maps, private_maps = (int(c) for c in cols)
     except ValueError:
         raise Fail("hba_unreadable", "pg_hba_file_rules did not answer") from None
-    if errors or trust or rules != HBA_RULES or ident_errors or ont_maps != 1 or feed_maps != 1:
+    if (errors or trust or rules != HBA_RULES or ident_errors or ont_maps != 1 or feed_maps != 1
+            or private_maps != 1):
         raise Fail("hba_unreadable", f"pg_hba_file_rules: {rules} rules, {errors} with an error, {trust} trust;"
                                      f" pg_ident_file_mappings: ont={ont_maps}, kcpalantir={feed_maps},"
+                                     f" {PRIVATE_DB}={private_maps},"
                                      f" {ident_errors} with an error")
     return rules
 
@@ -586,15 +640,16 @@ def socket_messages(sock):
             return
 
 
-def probe_socket(timeout=5.0):
-    """Whether SELECT 1 answers as ont_engine through the host's socket (peer: AuthenticationOk, no password)."""
+def probe_socket(role=ENGINE_ROLE, database=DATABASE, timeout=5.0):
+    """Whether SELECT 1 answers as `role` in `database` through the host's socket (peer: AuthenticationOk, no
+    password)."""
     path = os.path.join(run_dir(), SOCKET_DIR, f".s.PGSQL.{PORT}")
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout)
             sock.connect(path)
             params = b"".join(k + b"\0" + v + b"\0" for k, v in (
-                (b"user", ENGINE_ROLE.encode()), (b"database", DATABASE.encode()),
+                (b"user", role.encode()), (b"database", database.encode()),
                 (b"application_name", b"ap-pg-probe")))
             body = struct.pack("!i", 196608) + params + b"\0"
             sock.sendall(struct.pack("!i", len(body) + 4) + body)
@@ -781,14 +836,14 @@ def dump_daily_lock(dumps):
         yield lock_path
 
 
-def _cleanup_stale_hot_temps(dumps):
-    """Remove orphaned hot dump temp files left by a SIGTERM/OOM-killed prior run.
+def _cleanup_stale_temps(dumps, prefix):
+    """Remove orphaned temp files of the dumps named `prefix`, left by a SIGTERM/OOM-killed prior run.
 
-    Safe only while holding dump_hot_lock(dumps), when no other dump-hot runs.
+    Safe only while holding dump_hot_lock(dumps), when no other dump of that prefix runs.
     """
     for name in os.listdir(dumps):
-        if (name.startswith("ap-pg-hot-") and ".dump.partial" in name) or (
-            name.startswith(".ap-pg-hot-") and name.endswith(".part")
+        if (name.startswith(f"{prefix}-") and ".dump.partial" in name) or (
+            name.startswith(f".{prefix}-") and name.endswith(".part")
         ):
             try:
                 os.unlink(os.path.join(dumps, name))
@@ -796,7 +851,7 @@ def _cleanup_stale_hot_temps(dumps):
                 pass
 
 
-def _write_dump_archive(dumps, names, prefix, pg_dump_extra=()):
+def _write_dump_archive(dumps, names, prefix, pg_dump_extra=(), verify=False):
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     final = os.path.join(dumps, f"{prefix}-{stamp}.dump")
     for _ in range(3):
@@ -823,6 +878,13 @@ def _write_dump_archive(dumps, names, prefix, pg_dump_extra=()):
                               "pg_dump", "-Fc", *pg_dump_extra, "-U", "postgres", "-d", name], stdout=fh, timeout=3000)
                 if cp.returncode != 0:
                     raise Fail("pg_dump_failed", f"{name}: exit status {cp.returncode}")
+                if verify:
+                    with open(part, "rb") as fh:
+                        cp = subprocess.run(["docker", "exec", "-i", "--user", "postgres", container(), "pg_restore",
+                                             "--list"], stdin=fh, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                            timeout=600, check=False)
+                    if cp.returncode != 0:
+                        raise Fail("dump_unreadable", f"{name}: pg_restore --list exit status {cp.returncode}")
                 tar.add(part, arcname=f"{name}.dump", recursive=False)
                 os.unlink(part)
         os.chmod(tmp, 0o600)
@@ -840,17 +902,32 @@ def _write_dump_archive(dumps, names, prefix, pg_dump_extra=()):
     return final
 
 
+def database_names():
+    """Every database that takes connections, templates aside, in name order."""
+    names = [l for l in psql("SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"
+                             " ORDER BY datname;\n").splitlines() if l]
+    bad = [n for n in names if not DB_NAME.match(n)]
+    if bad or not names:
+        raise Fail("database_names", "a database name is not plain" if bad else "no database answered")
+    return names
+
+
+def shared_dump_names():
+    """What the two shared dumps hold: neither the private database, whose rows have a dump, a key and a place of their
+    own, nor a scratch copy, which may hold rows of either."""
+    names = [n for n in database_names() if n != PRIVATE_DB and not SCRATCH_NAME.match(n)]
+    if not names:
+        raise Fail("database_names", "no database but private and scratch ones answered")
+    return names
+
+
 def dump(_args):
     dumps = os.path.join(pg_dir(), "dumps")
     if not os.path.isdir(dumps):
         raise Fail("dir_missing", f"{dumps} is absent: run prepare")
     with dump_daily_lock(dumps):
         check_disk_free(dumps)
-        names = [l for l in psql("SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"
-                                 " ORDER BY datname;\n").splitlines() if l]
-        bad = [n for n in names if not DB_NAME.match(n)]
-        if bad or not names:
-            raise Fail("database_names", "a database name is not plain" if bad else "no database answered")
+        names = shared_dump_names()
         final = _write_dump_archive(dumps, names, "ap-pg")
         kept = sorted(n for n in os.listdir(dumps) if DUMP_NAME.match(n))
         removed = kept[:-KEEP] if len(kept) > KEEP else []
@@ -861,28 +938,244 @@ def dump(_args):
     return 0
 
 
+def _tiered_dump(verb, dumps, names, prefix, pattern, extra=(), verify=False):
+    """One archive of `names` in `dumps` under its lock, then the tiered retention over the files of `pattern`."""
+    with dump_hot_lock(dumps):
+        _cleanup_stale_temps(dumps, prefix)
+        check_disk_free(dumps)
+        names = names()
+        final = _write_dump_archive(dumps, names, prefix, pg_dump_extra=extra, verify=verify)
+        found = sorted(n for n in os.listdir(dumps) if pattern.match(n))
+        kept, removed = prune_plan(found)
+        for n in removed:
+            os.unlink(os.path.join(dumps, n))
+    emit({"ok": True, "verb": verb, "file": final, "databases": names, "bytes": os.path.getsize(final),
+          "kept": len(kept), "removed": removed})
+    return 0
+
+
 def dump_hot(_args):
     dumps = os.path.join(pg_dir(), "dumps")
     if not os.path.isdir(dumps):
         raise Fail("dir_missing", f"{dumps} is absent: run prepare")
-    with dump_hot_lock(dumps):
-        _cleanup_stale_hot_temps(dumps)
-        check_disk_free(dumps)
-        all_names = [l for l in psql("SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate"
-                                     " ORDER BY datname;\n").splitlines() if l]
-        bad = [n for n in all_names if not DB_NAME.match(n)]
-        if bad or not all_names:
-            raise Fail("database_names", "a database name is not plain" if bad else "no database answered")
-        names = [n for n in all_names if not SCRATCH_NAME.match(n)]
-        if not names:
-            raise Fail("database_names", "no non-scratch database answered")
-        final = _write_dump_archive(dumps, names, "ap-pg-hot", pg_dump_extra=("-N", "public"))
-        found = sorted(n for n in os.listdir(dumps) if HOT_DUMP_NAME.match(n))
-        kept, removed = prune_plan(found)
-        for n in removed:
-            os.unlink(os.path.join(dumps, n))
-    emit({"ok": True, "verb": "dump-hot", "file": final, "databases": names, "bytes": os.path.getsize(final),
-          "kept": len(kept), "removed": removed})
+    return _tiered_dump("dump-hot", dumps, shared_dump_names, "ap-pg-hot", HOT_DUMP_NAME, ("-N", "public"))
+
+
+def private_dumps_dir():
+    return os.path.join(pg_dir(), f"dumps-{PRIVATE_DB}")
+
+
+def dump_private(_args):
+    dumps = private_dumps_dir()
+    if not os.path.isdir(pg_dir()):
+        raise Fail("dir_missing", f"{pg_dir()} is absent: run prepare")
+    make_dir(dumps)
+
+    def names():
+        if PRIVATE_DB not in database_names():
+            raise Fail("database_missing", f"{PRIVATE_DB} is absent: run private-create")
+        return [PRIVATE_DB]
+
+    return _tiered_dump("dump-private", dumps, names, f"ap-pg-{PRIVATE_DB}", PRIVATE_DUMP_NAME, verify=True)
+
+
+# ---- the private database -------------------------------------------------------------------------------------------
+
+ROLE_FORM = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS"
+PRIVATE_FACTS_SQL = f"""SELECT
+ coalesce((SELECT CASE WHEN rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolreplication
+   AND NOT rolbypassrls AND rolpassword IS NULL THEN 'ok' ELSE 'differs' END
+   FROM pg_authid WHERE rolname = '{PRIVATE_ROLE}'), 'absent'),
+ (SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON r.oid IN (m.roleid, m.member)
+   WHERE r.rolname = '{PRIVATE_ROLE}'),
+ (SELECT count(*) FROM pg_database WHERE datname = '{PRIVATE_DB}'),
+ coalesce((SELECT string_agg(DISTINCT coalesce(r.rolname, 'PUBLIC'), ',') FROM pg_database d
+   CROSS JOIN LATERAL aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a LEFT JOIN pg_roles r ON r.oid = a.grantee
+   WHERE d.datname = '{PRIVATE_DB}' AND a.grantee <> d.datdba AND r.rolname IS DISTINCT FROM '{PRIVATE_ROLE}'), ''),
+ coalesce((SELECT string_agg(a.privilege_type, ',' ORDER BY a.privilege_type) FROM pg_database d
+   CROSS JOIN LATERAL aclexplode(d.datacl) a JOIN pg_roles r ON r.oid = a.grantee
+   WHERE d.datname = '{PRIVATE_DB}' AND r.rolname = '{PRIVATE_ROLE}'), '');
+"""
+
+
+def private_facts():
+    cols = psql(PRIVATE_FACTS_SQL).rstrip("\n").split("\t")
+    if len(cols) != 5 or not cols[1].isdigit() or not cols[2].isdigit():
+        raise Fail("private_unreadable", "the catalog did not answer the five facts")
+    return {"role": cols[0], "memberships": int(cols[1]), "exists": cols[2] == "1",
+            "other_grants": [g for g in cols[3].split(",") if g], "grants": cols[4]}
+
+
+def hba_is_written():
+    data = os.path.join(pg_dir(), "data")
+    try:
+        for name, text in (("pg_hba.conf", HBA), ("pg_ident.conf", IDENT)):
+            with open(os.path.join(data, name), "rb") as fh:
+                if fh.read() != text.encode():
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def private_check_facts():
+    """Every fact of the separation, each true or a finding: what the catalog holds, and what the doors do."""
+    facts = private_facts()
+    rules = check_hba()
+    names = database_names()
+    enters = [n for n in names if probe_socket(PRIVATE_ROLE, n)]
+    engine = [n for n in names if probe_socket(ENGINE_ROLE, n)]
+    wrong = []
+    if facts["role"] != "ok" or facts["memberships"]:
+        wrong.append("role")
+    if not facts["exists"]:
+        wrong.append("database")
+    if facts["other_grants"] or facts["grants"] != "CONNECT,CREATE":
+        wrong.append("grants")
+    if enters != [PRIVATE_DB]:
+        wrong.append("role_enters")
+    if PRIVATE_DB in engine:
+        wrong.append("engine_enters")
+    if DATABASE not in engine:
+        wrong.append("engine_shut_out")
+    return {"wrong": wrong, "role_enters": enters, "engine_enters": engine, "other_grants": facts["other_grants"],
+            "hba_rules": rules}
+
+
+def reload_and_wait():
+    """pg_reload_conf(), then until a new connection carries the new files. The postmaster reads them on a signal, some
+    time after the call returns; a new backend inherits the postmaster's load time, so a later one than before proves
+    that the rules which admitted this very connection are the new ones."""
+    loaded = "SELECT extract(epoch FROM pg_conf_load_time());\n"
+    before = psql(loaded)
+    psql("SELECT pg_reload_conf();\n")
+    deadline = time.monotonic() + RELOAD_WAIT
+    while psql(loaded) == before:
+        if time.monotonic() >= deadline:
+            raise Fail("reload_timeout", f"the server did not load pg_hba.conf within {RELOAD_WAIT} seconds")
+        time.sleep(0.2)
+
+
+def private_create(_args):
+    wait_ready()
+    changed = []
+    facts = private_facts()
+    if facts["role"] == "absent":
+        psql(f"CREATE ROLE {PRIVATE_ROLE} WITH {ROLE_FORM};\n")
+        changed.append("role")
+    elif facts["role"] != "ok":
+        psql(f"ALTER ROLE {PRIVATE_ROLE} WITH {ROLE_FORM} PASSWORD NULL;\n")
+        changed.append("role")
+    # The doors before the database: a new database admits PUBLIC until the REVOKE below.
+    if not hba_is_written():
+        write_hba()
+        reload_and_wait()
+        changed.append("pg_hba.conf")
+    if not facts["exists"]:
+        psql(f"CREATE DATABASE {PRIVATE_DB};\n", timeout=300)
+        changed.append("database")
+        facts = private_facts()
+    if facts["other_grants"]:
+        others = ", ".join("PUBLIC" if g == "PUBLIC" else f'"{g}"' for g in facts["other_grants"])
+        psql(f"REVOKE ALL ON DATABASE {PRIVATE_DB} FROM {others};\n")
+        changed.append("revoke")
+    if facts["grants"] != "CONNECT,CREATE":
+        psql(f"REVOKE ALL ON DATABASE {PRIVATE_DB} FROM {PRIVATE_ROLE};\n"
+             f"GRANT CONNECT, CREATE ON DATABASE {PRIVATE_DB} TO {PRIVATE_ROLE};\n")
+        changed.append("grant")
+    check = private_check_facts()
+    if check["wrong"]:
+        raise Fail("private_check", ",".join(check["wrong"]))
+    emit({"ok": True, "verb": "private-create", "database": PRIVATE_DB, "role": PRIVATE_ROLE, "changed": changed,
+          **check})
+    return 0
+
+
+def private_check(_args):
+    check = private_check_facts()
+    emit({"ok": not check["wrong"], "verb": "private-check", "database": PRIVATE_DB, "role": PRIVATE_ROLE, **check})
+    return 1 if check["wrong"] else 0
+
+
+# ---- restore of one archive ----------------------------------------------------------------------------------------
+
+def create_scratch(name, source):
+    """An empty scratch database for a copy of `source`. ont_engine owns a copy of anything but the private database;
+    a copy of that one stays with postgres and admits nobody else, else the role of the work would read it."""
+    if source == PRIVATE_DB:
+        psql(f'CREATE DATABASE "{name}" ALLOW_CONNECTIONS false;\n', timeout=300)
+        psql(f'REVOKE ALL ON DATABASE "{name}" FROM PUBLIC;\nALTER DATABASE "{name}" ALLOW_CONNECTIONS true;\n')
+        return "postgres"
+    psql(f'CREATE DATABASE "{name}" OWNER {ENGINE_ROLE};\n', timeout=300)
+    return ENGINE_ROLE
+
+
+# The relations and schemas of a database that are neither the server's nor an extension's.
+OWN_OBJECTS_SQL = """SELECT
+ (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema' AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')),
+ (SELECT count(*) FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema', 'public'));
+"""
+
+
+def own_objects(database):
+    cols = (first_line(psql(OWN_OBJECTS_SQL, database)) or "").split("\t")
+    if len(cols) != 2 or not all(c.isdigit() for c in cols):
+        raise Fail("restore_unreadable", f"the catalog of {database} did not answer")
+    return int(cols[0]), int(cols[1])
+
+
+def restore(args):
+    flags = _parse_kv_flags(args, ("--file", "--database", "--into"), ())
+    path, source, into = (flags.get(f) or "" for f in ("--file", "--database", "--into"))
+    if not path or not DB_NAME.fullmatch(source) or not DB_NAME.fullmatch(into):
+        raise Fail("usage", "--file, --database and --into are required")
+    scratch = bool(SCRATCH_NAME.fullmatch(into))
+    if not scratch and into != source:
+        raise Fail("target_refused", "an archive goes into a new scratch database or into its own one while that is empty")
+    try:
+        tar = tarfile.open(path, "r:")
+    except (OSError, tarfile.TarError):
+        raise Fail("file_invalid", f"{path} is not a dump file of ap-pg") from None
+    with tar:
+        try:
+            member = tar.getmember(f"{source}.dump")
+        except KeyError:
+            raise Fail("member_missing", f"{path} holds no archive of {source}") from None
+        if not member.isfile():
+            raise Fail("file_invalid", f"{source}.dump is not a regular member")
+        if scratch:
+            create_scratch(into, source)
+        try:
+            if own_objects(into) != (0, 0):
+                raise Fail("target_not_empty", f"{into} holds objects of its own; nothing was restored")
+            # One transaction: a failure leaves the target as empty as it was. The roles of the archive's grants must
+            # exist (roles, private-create, and kcpalantir_ro of deploy/kcpalantir-feed.sql for corpus).
+            argv = ["docker", "exec", "-i", "--user", "postgres", container(), "pg_restore", "-U", "postgres",
+                    "-d", into, "--exit-on-error", "--single-transaction"]
+            with tempfile.TemporaryFile() as err:
+                proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+                try:
+                    with contextlib.suppress(BrokenPipeError):
+                        shutil.copyfileobj(tar.extractfile(member), proc.stdin, 1 << 20)
+                    with contextlib.suppress(BrokenPipeError):
+                        proc.stdin.close()
+                    code = proc.wait(timeout=3000)
+                except BaseException:
+                    proc.kill()
+                    proc.wait()
+                    raise
+                if code != 0:
+                    err.seek(0)
+                    raise Fail("pg_restore_failed", first_line(err.read()) or f"exit status {code}")
+            relations, schemas = own_objects(into)
+        except BaseException:
+            if scratch:
+                psql(f'DROP DATABASE IF EXISTS "{into}" WITH (FORCE);\n', timeout=300)
+            raise
+    emit({"ok": True, "verb": "restore", "file": path, "database": source, "into": into, "relations": relations,
+          "schemas": schemas})
     return 0
 
 
@@ -1151,7 +1444,7 @@ def verify_dump(args):
             scratch_db = f"rehearse_verify_{os.getpid()}_{int(time.time())}"
             t0 = time.monotonic()
             try:
-                psql(f'CREATE DATABASE "{scratch_db}" OWNER {ENGINE_ROLE};\n', timeout=300)
+                create_scratch(scratch_db, database)
                 # Ensure required roles/schemas can be restored cleanly (owner or superuser postgres).
                 with open(dump_path, "rb") as fh:
                     cp_r = run(
@@ -1239,8 +1532,8 @@ def verify_dump(args):
 
 def scratch_create(args):
     name = args[0]
-    psql(f'CREATE DATABASE "{name}" OWNER {ENGINE_ROLE};\n', timeout=300)
-    emit({"ok": True, "verb": "scratch-create", "database": name, "owner": ENGINE_ROLE})
+    owner = create_scratch(name, None)
+    emit({"ok": True, "verb": "scratch-create", "database": name, "owner": owner})
     return 0
 
 
@@ -1292,7 +1585,8 @@ def undo(args):
 
 
 VERBS = {"prepare": prepare, "roles": roles, "probe": probe, "dump": dump, "dump-hot": dump_hot,
-         "dump-domain": dump_domain, "verify-dump": verify_dump,
+         "private-create": private_create, "private-check": private_check, "dump-private": dump_private,
+         "restore": restore, "dump-domain": dump_domain, "verify-dump": verify_dump,
          "scratch-create": scratch_create, "scratch-drop": scratch_drop, "undo": undo}
 
 
@@ -1305,7 +1599,7 @@ def main(argv):
         if sorted(args) not in ([], ["--confirm", "--remove-data"]):
             emit({"ok": False, "verb": verb, "error": "usage", "usage": USAGE})
             return 2
-    elif verb in ("dump-domain", "verify-dump"):
+    elif verb in ("dump-domain", "verify-dump", "restore"):
         pass
     elif verb.startswith("scratch-"):
         if len(args) != 1:
@@ -1327,7 +1621,7 @@ def main(argv):
         emit({"ok": False, "verb": verb, "error": e.code, "detail": e.detail})
         if verb in DUMP_SERVICES:
             emit_pass(verb, "failed", e.code)
-        return 1
+        return 2 if e.code == "usage" else 1
     except OSError as e:
         emit({"ok": False, "verb": verb, "error": "os_error", "detail": f"{e.strerror}: {e.filename}"})
         if verb in DUMP_SERVICES:

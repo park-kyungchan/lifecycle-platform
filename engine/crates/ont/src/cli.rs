@@ -58,6 +58,8 @@ struct Cli {
     door_assertion_fd: Option<String>,
     bind: Option<String>,
     tailscale_socket: Option<String>,
+    /// `--allow-host NAME:PORT`, repeatable (`specs/ont/serve.md` R18).
+    allow_hosts: Vec<String>,
     command: Vec<String>,
     render_options: std::collections::BTreeMap<String, String>,
     render_args: std::collections::BTreeMap<String, String>,
@@ -132,6 +134,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
         door_assertion_fd: None,
         bind: None,
         tailscale_socket: None,
+        allow_hosts: Vec::new(),
         command: Vec::new(),
         render_options: Default::default(),
         render_args: Default::default(),
@@ -236,6 +239,13 @@ fn parse_args(args: &[String]) -> Result<Cli, Refusal> {
                 cli.tailscale_socket = Some(
                     it.next()
                         .ok_or_else(|| invalid_argument("--tailscale-socket"))?
+                        .clone(),
+                );
+            }
+            "--allow-host" => {
+                cli.allow_hosts.push(
+                    it.next()
+                        .ok_or_else(|| invalid_argument("--allow-host"))?
                         .clone(),
                 );
             }
@@ -1365,6 +1375,17 @@ fn run_serve(cli: &Cli) -> Outcome {
             "an absolute path without NUL",
         ));
     }
+    if !cli.allow_hosts.iter().all(|host| {
+        host.bytes().all(|b| b.is_ascii_graphic())
+            && host
+                .rsplit_once(':')
+                .is_some_and(|(name, port)| !name.is_empty() && port.parse::<u16>().is_ok())
+    }) {
+        return serve_err(crate::usage::invalid(
+            "--allow-host",
+            "NAME:PORT without spaces",
+        ));
+    }
     let client = match cli.client.as_deref() {
         None => "",
         Some(client) if crate::mcp::valid_client(client) => client,
@@ -1391,6 +1412,7 @@ fn run_serve(cli: &Cli) -> Outcome {
         store: dir.to_path_buf(),
         now: cli.now,
         client: client.to_string(),
+        allowed_hosts: cli.allow_hosts.clone(),
     };
     let resolver: std::sync::Arc<dyn crate::serve::PeerIdentityResolver> =
         std::sync::Arc::new(crate::serve::TailscaleWhois::new(PathBuf::from(socket_raw)));

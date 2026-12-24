@@ -49,6 +49,9 @@ pub struct Config {
     pub now: Option<u64>,
     /// Default client name (`--client`); empty or `"cli"` maps to `"remote"`.
     pub client: String,
+    /// `Host` values answered besides the listening address (`--allow-host`),
+    /// each a whole `NAME:PORT` (`specs/ont/serve.md` R18).
+    pub allowed_hosts: Vec<String>,
 }
 
 /// Resolves an accepted TCP peer's kernel socket address into an authenticated
@@ -669,6 +672,44 @@ fn is_valid_header_value(s: &str) -> bool {
     s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
 }
 
+/// The guard against web pages (`specs/ont/serve.md` R18): no `Origin`, no
+/// cross-site `Sec-Fetch-Site`, a `Host` that is the listening address or an
+/// allowed name (against DNS rebinding), and a JSON body on `POST` (a type a
+/// page cannot send cross-origin without a preflight).
+fn browser_guard(
+    head: &RequestHead,
+    bind: SocketAddr,
+    allowed_hosts: &[String],
+) -> Result<(), Refusal> {
+    let header = |name: &str| head.headers.get(name).map(String::as_str);
+    if header("origin").is_some() {
+        return Err(Refusal::new("cross_origin_request").with("detail", json!("origin")));
+    }
+    if header("sec-fetch-site").is_some_and(|site| !matches!(site, "none" | "same-origin")) {
+        return Err(Refusal::new("cross_origin_request").with("detail", json!("sec_fetch_site")));
+    }
+    let listening = bind.to_string();
+    if !header("host").is_some_and(|host| {
+        host.eq_ignore_ascii_case(&listening)
+            || allowed_hosts
+                .iter()
+                .any(|name| host.eq_ignore_ascii_case(name))
+    }) {
+        return Err(Refusal::new("host_not_allowed"));
+    }
+    if head.method == "POST"
+        && !header("content-type").is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        })
+    {
+        return Err(Refusal::new("content_type_not_json"));
+    }
+    Ok(())
+}
+
 fn read_request_head(stream: &mut TcpStream) -> Result<Option<RequestHead>, HeadError> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -763,7 +804,13 @@ fn read_request_head(stream: &mut TcpStream) -> Result<Option<RequestHead>, Head
         }
         if matches!(
             name.as_str(),
-            "host" | "x-ont-client" | "x-ont-agent" | "x-ont-role"
+            "host"
+                | "origin"
+                | "sec-fetch-site"
+                | "content-type"
+                | "x-ont-client"
+                | "x-ont-agent"
+                | "x-ont-role"
         ) && headers.contains_key(&name)
         {
             return Err(HeadError::Malformed);
@@ -988,6 +1035,16 @@ fn process_connection(
             ));
         }
     };
+
+    // A browser on an admitted device carries that device's tailnet identity,
+    // so its requests are turned away before routing (R18).
+    let guarded = match stream.local_addr() {
+        Ok(bind) => browser_guard(&head, bind, &config.allowed_hosts),
+        Err(_) => Err(Refusal::new("host_not_allowed")),
+    };
+    if let Err(refusal) = guarded {
+        return Some(HttpResponse::refusal(403, "Forbidden", refusal, now));
+    }
 
     let Some(route) = match_route(&head.path) else {
         return Some(HttpResponse::refusal(

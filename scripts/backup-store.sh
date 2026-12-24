@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Back up the Ontology store with `ont backup` (or `ap-pg dump-hot` for PostgreSQL) and copy each new backup,
+# Back up the Ontology store with `ont backup` (for a store whose marker names PostgreSQL: `ap-pg dump-hot`, or
+# `ap-pg dump-private` when the marker's database is not `corpus`) and copy each new backup,
 # encrypted, to an rclone remote (deploy/README.md, "The store's backup"). Remote backups are append-only: this script
 # never deletes remote files. No argument except optional `--verify-restore`. Settings: the JSON file named by
 # AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json; a missing default file means the defaults and no remote;
@@ -12,7 +13,8 @@
 #             backup; no private key or passphrase is read, made or kept here
 # Legacy `keep` and `keep_daily` settings are ignored when present so existing settings files keep working.
 # The name on the remote is `<domain>-<YYYYMMDDTHHMMSSZ>-<12 hex of the plain backup's sha256>.sqlite.gpg` for
-# SQL-core multi-domain backups, `pg-hot-<YYYYMMDDTHHMMSSZ>-<12 hex>.dump.gpg` for PostgreSQL hot dumps, or
+# SQL-core multi-domain backups, `pg-hot-<YYYYMMDDTHHMMSSZ>-<12 hex>.dump.gpg` for PostgreSQL hot dumps,
+# `pg-<database>-<YYYYMMDDTHHMMSSZ>-<12 hex>.dump.gpg` for the dump of a database of its own, or
 # `<YYYYMMDDTHHMMSSZ>-<12 hex>.sqlite.gpg` for a legacy single-file backup.
 # Exit 0: backup made, remote step copied, unchanged or none (also `backup: busy`). 3: backup made, a remote step
 # failed (code recipient_missing, encrypt_failed, remote_copy_failed, remote_list_failed, remote_verify_failed).
@@ -225,7 +227,7 @@ print(store, state, remote, recipient, sep="\n")
 store=${cfgv[0]}; state=${cfgv[1]}; remote=${cfgv[2]}; recipient=${cfgv[3]}
 [ -n "$store" ] && [ -n "$state" ] || { pass_config=failed; pass_config_code=config_invalid; echo "refuse: a path setting is empty" >&2; exit 2; }
 # Parse `<store>/backend.json` using the `engine/crates/ont/src/backend.rs` R36-R37 contract.
-store_backend=$(python3 -I -c '
+mapfile -t marker < <(python3 -I -c '
 import json, os, re, stat, sys
 from pathlib import Path
 
@@ -316,8 +318,10 @@ for item in items:
         sys.exit(2)
     domains_seen.add(name)
     schemas_seen.add(pg_schema)
-print("postgresql")
-' "$store" 2> /dev/null) || { pass_config=failed; pass_config_code=backend_marker_invalid; echo "refuse: the backend marker is not valid" >&2; exit 2; }
+print("postgresql", database, sep="\n")
+' "$store" 2> /dev/null)
+store_backend=${marker[0]:-}; pg_database=${marker[1]:-}
+[ -n "$store_backend" ] || { pass_config=failed; pass_config_code=backend_marker_invalid; echo "refuse: the backend marker is not valid" >&2; exit 2; }
 pass_config=ok; pass_config_code=ok
 
 mkdir -p -- "$state" || { pass_lock=failed; pass_lock_code=state_dir_failed; exit 4; }
@@ -390,7 +394,11 @@ if [ "$store_backend" = postgresql ]; then
     [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
     code=backup_failed; remote_state=none; finish 4
   fi
-  answer=$("${ap_pg_cmd[@]}" dump-hot 2> /dev/null) || answer=""
+  # The dump of the marker's database and of no other: `corpus` is in the shared hot dump, which never holds the
+  # private database; any other database is dumped alone, and the answer must name exactly that one, so that a marker
+  # and a tool that disagree end in backup_failed and not in the other store's rows under this store's name.
+  if [ "$pg_database" = corpus ]; then pg_verb=dump-hot; else pg_verb=dump-private; fi
+  answer=$("${ap_pg_cmd[@]}" "$pg_verb" 2> /dev/null) || answer=""
   mapfile -t got < <(python3 -I -c '
 import hashlib, json, os, re, stat, sys
 def file_sha256(path):
@@ -401,15 +409,20 @@ def file_sha256(path):
     return h.hexdigest()
 try:
     a = json.loads(sys.argv[1])
-    dumps_dir = os.path.realpath(os.path.join(sys.argv[2], "dumps"))
-    assert isinstance(a, dict) and a.get("ok") is True and a.get("verb") == "dump-hot"
+    verb, database = sys.argv[3], sys.argv[4]
+    own = verb == "dump-private"
+    dumps_dir = os.path.realpath(os.path.join(sys.argv[2], f"dumps-{database}" if own else "dumps"))
+    assert isinstance(a, dict) and a.get("ok") is True and a.get("verb") == verb
+    held = a["databases"]
+    assert held == [database] if own else database in held
     path = a["file"]
     assert isinstance(path, str) and path and "\n" not in path and "\t" not in path
     st = os.lstat(path)
     assert stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
     real_path = os.path.realpath(path)
     assert os.path.dirname(real_path) == dumps_dir
-    assert re.fullmatch(r"ap-pg-hot-\d{8}T\d{6}Z\.dump", os.path.basename(real_path))
+    kind = database if own else "hot"
+    assert re.fullmatch(rf"ap-pg-{kind}-\d{{8}}T\d{{6}}Z\.dump", os.path.basename(real_path))
     size = os.path.getsize(real_path)
     reported = a.get("bytes")
     assert type(reported) is int and reported == size
@@ -417,7 +430,7 @@ try:
     print("pg", real_path, sha, size, "null", sep="\n")
 except Exception:
     pass
-' "$answer" "$ap_pg_dir")
+' "$answer" "$ap_pg_dir" "$pg_verb" "$pg_database")
   if [ "${#got[@]}" -ne 5 ] || [ "${got[0]}" != pg ]; then
     pass_backup=failed; pass_backup_code=backup_failed
     [ -z "$remote" ] || { pass_copy=skipped; pass_copy_code=backup_failed; }
@@ -727,7 +740,8 @@ elif [ "$mode" = pg ]; then
   encrypt_one "$backup" "$enc" || { pass_encrypt=failed; pass_encrypt_code=encrypt_failed; code=encrypt_failed; finish 3; }
   enc_facts "$enc" || { pass_encrypt=failed; pass_encrypt_code=encrypt_failed; code=encrypt_failed; finish 3; }
   pass_encrypt=ok; pass_encrypt_code=ok
-  name=pg-hot-${stamp}-${sha:0:12}.dump.gpg
+  if [ "$pg_verb" = dump-private ]; then kind=$pg_database; else kind=hot; fi
+  name=pg-${kind}-${stamp}-${sha:0:12}.dump.gpg
   copy_one "$enc" "$base$name"
   pass_copy=ok; pass_copy_code=ok
   list_remote
