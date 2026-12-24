@@ -711,7 +711,7 @@ The routing pass by hand (`specs/ap/routing.md` R9 to R12): it applies nothing w
 
 ## The tailnet Ontology server (ont-serve)
 
-`ont-serve.service` runs `/usr/local/bin/ont serve --bind 100.95.133.99:7432` as a long-lived `Type=simple` service (`Restart=on-failure`, `RestartSec=5`, `Nice=10`, `Environment=TZ=UTC`, all eleven R52 confinement lines, and no `Environment=ONT_ROLE=` or `ONT_AGENT=`: `ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`).
+`ont-serve.service` runs `/usr/local/bin/ont serve --bind 100.95.133.99:7432` as a long-lived `Type=simple` service (`Restart=on-failure`, `RestartSec=5`, `Nice=10`, `Environment=TZ=UTC`, all eleven R52 confinement lines, and no `Environment=ONT_ROLE=` or `ONT_AGENT=`: `ont serve` authenticates remote peers over Tailscale and never inherits server `ONT_ROLE`). It refuses a request from a web page: a client sends no `Origin`, names the server by the bound `ADDR:PORT` in `Host` (another name needs `--allow-host NAME:PORT` on `ExecStart`), and sends `POST` as `Content-Type: application/json` (`engine/specs/ont/serve.md` R18).
 
 ### First delivery of pin-srv
 
