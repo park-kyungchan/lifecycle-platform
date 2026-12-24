@@ -21,6 +21,14 @@ cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 if [ -d "$cargo_bin" ]; then
   case ":${PATH:-}:" in ":$cargo_bin:"*) ;; *) PATH="$cargo_bin${PATH:+:$PATH}"; export PATH ;; esac
 fi
+# Every process of this script keeps to the first processors of the PC, so that all checks and stages together
+# leave the rest to Windows, which the user works in (specs/ap/check.md R48): 14 of 22, never fewer than one.
+grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && command -v taskset >/dev/null 2>&1 && {
+  cpu_all=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || cpu_all=
+  case $cpu_all in '' | *[!0-9]*) ;; *)
+    [ "$cpu_all" -le 2 ] || taskset -cp "0-$((cpu_all * 14 / 22 - 1))" "$$" >/dev/null 2>&1 ;;
+  esac
+}
 now() { local u=; { read -r u _ </proc/uptime; } 2>/dev/null; printf '%s\n' "${u%.*}"; }
 set -u
 say() { printf 'check: pc: %s\n' "$1" >&2; }
@@ -412,3 +420,21 @@ else
 fi
 touch -- "$work/used/$key"
 emit_trailer "$rc"
+# The file cache of the call's own files goes back (specs/ap/check.md R49): Windows gets no memory that this
+# Linux keeps as cache. It reads and changes no byte, says nothing, and comes after the status line, so that
+# nothing that happens to it changes the call's status.
+uncache='import os, stat, sys, time
+end = time.monotonic() + 8
+for top in sys.argv[1:]:
+    for d, _, names in os.walk(top):
+        for name in names:
+            if time.monotonic() > end: sys.exit(0)
+            try: fd = os.open(os.path.join(d, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError: continue
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode): os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError: pass
+            finally: os.close(fd)
+'
+timeout -k 2 10 nice -n 19 python3 -I -c "$uncache" "$target" "$tree" "$repo" </dev/null >/dev/null 2>&1 9>&- 11>&-
+exit 0

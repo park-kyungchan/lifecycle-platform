@@ -120,8 +120,9 @@ except Exception:
 /// The program that counts the stages in flight on the PC (R77): the regular files, not links, directly
 /// in the directory `locks` beside `repos` of its argument (the key's repository), whose name is 16
 /// characters of `0-9a-f` and on which a shared `flock` attempt that does not wait fails, and how many
-/// of those are light (`reviewer`, `verifier` or `writer`, recorded beside the lock as `<pid> <role>`
-/// with a live PID and not currently holding an active `build-slot.<n>`). A lock it gets is released at
+/// of those are light (`reviewer`, `verifier` or `writer`, or an author, `implementer` or `fixer` (R89),
+/// recorded beside the lock as `<pid> <role>` with a live PID and not currently holding an active
+/// `build-slot.<n>`). A lock it gets is released at
 /// once; a file it cannot open is counted as heavy (unknown role); a vanished one is not. It prints
 /// `0 0` where `locks` is absent and nothing where `locks` cannot be listed (not a directory, a link,
 /// unreadable), so that the probe is then unreadable (`pc_unreachable`) on purpose.
@@ -146,14 +147,14 @@ for name in os.listdir(d):
             k = os.read(fd, 64).decode("ascii", "ignore").strip()
             if re.fullmatch(r"[0-9a-f]{16}", k): building.add(k)
     finally: os.close(fd)
-def is_review(key):
+def is_light(key):
     if key in building: return False
     try: rfd = os.open(os.path.join(d, key + ".role"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError: return False
     try:
         if not stat.S_ISREG(os.fstat(rfd).st_mode): return False
         parts = os.read(rfd, 64).decode("ascii", "ignore").strip().split()
-        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0 or parts[1] not in ("reviewer", "verifier", "writer"): return False
+        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0 or parts[1] not in ("reviewer", "verifier", "writer", "implementer", "fixer"): return False
         try: os.kill(int(parts[0]), 0)
         except ProcessLookupError: return False
         except PermissionError: return True
@@ -174,7 +175,7 @@ for name in os.listdir(d):
     try: fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         n += 1
-        if is_review(name): r += 1
+        if is_light(name): r += 1
     finally: os.close(fd)
 print(f"{n} {r}")
 "#;

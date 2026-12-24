@@ -9,6 +9,8 @@ ExecStart=/usr/local/bin/ap measure sessions
 TimeoutStartSec=1800
 Slice=agents.slice
 Nice=10
+# The host has two processors: a pass took 105 s of one in 400 s on 2026-12-24, so 15 % ends within TimeoutStartSec.
+CPUQuota=15%
 Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 Environment=ONT_ROLE=measure

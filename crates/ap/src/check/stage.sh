@@ -10,6 +10,14 @@ shift 7
 start=$(date +%s)
 # The stage account's own login environment (the toolchain's PATH), quietly.
 if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi
+# Every process of this script keeps to the first processors of the PC, so that all checks and stages together
+# leave the rest to Windows, which the user works in (specs/ap/check.md R48): 14 of 22, never fewer than one.
+grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null && command -v taskset >/dev/null 2>&1 && {
+  cpu_all=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || cpu_all=
+  case $cpu_all in '' | *[!0-9]*) ;; *)
+    [ "$cpu_all" -le 2 ] || taskset -cp "0-$((cpu_all * 14 / 22 - 1))" "$$" >/dev/null 2>&1 ;;
+  esac
+}
 set -u
 say() { printf 'stage: pc: %s\n' "$1" >&2; }
 bad() { say "$1"; exit 3; }

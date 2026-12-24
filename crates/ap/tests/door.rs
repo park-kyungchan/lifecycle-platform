@@ -2099,12 +2099,15 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
         err.starts_with("check: on pc (") && err.ends_with("check err\n"),
         "{err}"
     );
-    // The door closed with `here`: the line and the command here, without `AP_DOOR`.
+    // The door closed with `here` because the PC did not take it: the line, and no command (check.md R47).
     fs::write(t.join("pc/down"), "").unwrap();
     let out = check(Some(&door), &["sh", "-c", show]);
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(text(&out.stderr), "check: on this host (pc_unreachable)\n");
-    assert_eq!(text(&out.stdout), format!("door=unset in {repo}\n"));
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert_eq!(
+        text(&out.stderr),
+        "check: not run (pc_unreachable); push for hosted CI or pass --here\n"
+    );
+    assert!(out.stdout.is_empty(), "{out:?}");
     // No door at the path: `no_door`.
     let out = check(Some("/nonexistent/door"), &["sh", "-c", show]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");

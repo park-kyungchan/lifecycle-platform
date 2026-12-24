@@ -72,6 +72,17 @@ esac
 if [ "$mode" = python ] && [ "$jobs_set" -eq 0 ]; then
   jobs=4
 fi
+# On the PC (and the cloud host, which runs the PC's side) the Python steps take half of the processors, at most 8
+# (specs/ap/check.md R46); a given --jobs is taken as it is.
+if [ "$jobs_set" -eq 0 ] && [ "${AP_CHECK_HOST:-}" = pc ]; then
+  case "$mode" in
+    all|content|python)
+      pc_jobs=$(( $(nproc) / 2 ))
+      if [ "$pc_jobs" -gt 8 ]; then pc_jobs=8; fi
+      if [ "$pc_jobs" -gt "$jobs" ]; then jobs=$pc_jobs; fi
+      ;;
+  esac
+fi
 # A stage view refuses a whole-suite check (specs/ap/check.md R41) before any other step, lock or build.
 case "${ONT_ROLE:-}" in
   implementer|fixer|verifier)

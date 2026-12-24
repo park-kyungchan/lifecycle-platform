@@ -338,7 +338,7 @@ impl Cloud {
 fn invalid(member: &str, why: &str) -> Failure {
     fail("policy_invalid", "policy", json!(format!("{member} {why}")))
 }
-fn ssh_ok(s: &str) -> bool {
+pub(crate) fn ssh_ok(s: &str) -> bool {
     let Some((user, host)) = s.split_once('@') else {
         return false;
     };
@@ -736,19 +736,18 @@ pub(crate) fn whole(command: &[String]) -> bool {
     command.first().is_some_and(|w| w == "./check")
         && command.get(1).is_none_or(|w| w == "all" || w == "test")
 }
-/// Whether a command is a whole check that R44 keeps off this host: `./check` (with or without
-/// `--jobs`), `./check all`, or `./check test` without `--shard`.
-pub(crate) fn whole_check(command: &[String]) -> bool {
-    match command.first().map(String::as_str) {
-        Some("./check") => match command.get(1).map(String::as_str) {
-            None | Some("all" | "--jobs") => true,
-            Some("test") => !command[2..]
-                .iter()
-                .any(|a| a == "--shard" || a.starts_with("--shard=")),
-            _ => false,
-        },
-        _ => false,
-    }
+/// Whether a call placed here for this reason is kept off this host (R47): the PC or the cloud host did
+/// not take it. Every other reason (`here_asked`, `no_pc_in_policy`, `no_door`, ...) runs it here.
+fn kept_off(reason: &str) -> bool {
+    ["pc_", "cloud_", "budget_floor", "floor_invalid"]
+        .iter()
+        .any(|p| reason.starts_with(p))
+}
+/// The line of a call that no host ran (R44, R47).
+fn say_not_run(reason: &str) {
+    say(&format!(
+        "check: not run ({reason}); push for hosted CI or pass --here"
+    ));
 }
 fn invalid_input(field: &str) -> Failure {
     fail("invalid_input", field, Value::Null)
@@ -4881,14 +4880,8 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         )
     };
     let fallback = |reason: &'static str| {
-        if whole_check(&call.command) {
-            say(&format!(
-                "check: not run ({reason}); push for hosted CI or pass --here"
-            ));
-            ("not_run", Some(reason), 75, None, None)
-        } else {
-            local(reason)
-        }
+        say_not_run(reason);
+        ("not_run", Some(reason), 75, None, None)
     };
     let (probe, low, (host, reason, exit, lock_wait, failed)) = match &configured {
         _ if call.here => (None, None, local("here_asked")),
@@ -5061,7 +5054,18 @@ fn under_door(
         Some((door::Closing::Refused(..), id)) => ("door_refused".to_owned(), id),
         Some((door::Closing::Ended(_), _)) | None => ("no_door".to_owned(), None),
     };
-    let ran = local(&reason);
+    let ran = if kept_off(&reason) && !call.here {
+        say_not_run(&reason);
+        Ran {
+            exit: 75,
+            started: false,
+            lock_wait: None,
+            failed: None,
+            reason_override: None,
+        }
+    } else {
+        local(&reason)
+    };
     if let Some(id) = id {
         report(at, &id, &ran, seconds_of(started.elapsed()), tree);
     }
@@ -8769,33 +8773,28 @@ mod tests {
         );
     }
 
-    // spec: specs/ap/check.md#R44
+    // spec: specs/ap/check.md#R47
     #[test]
-    fn r44_whole_check_predicate() {
-        let cmd = |words: &[&str]| words.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    fn r47_only_a_reason_of_a_worker_keeps_a_call_off_this_host() {
         for yes in [
-            &["./check"][..],
-            &["./check", "--jobs", "4"][..],
-            &["./check", "all"][..],
-            &["./check", "all", "--jobs", "4"][..],
-            &["./check", "test"][..],
+            "pc_unreachable",
+            "pc_queue_timeout",
+            "pc_lost",
+            "pc_held",
+            "cloud_lost",
+            "budget_floor x 5",
         ] {
-            assert!(whole_check(&cmd(yes)), "expected whole_check true: {yes:?}");
+            assert!(kept_off(yes), "{yes}");
         }
         for no in [
-            &["./check", "test", "--shard", "tail"][..],
-            &["./check", "test", "--shard=tail"][..],
-            &["./check", "content"][..],
-            &["./check", "python", "--jobs", "4"][..],
-            &["./check", "lint"][..],
-            &["./check", "engine"][..],
-            &["cargo", "test"][..],
-            &["cargo", "test", "-p", "ap"][..],
+            "here_asked",
+            "no_pc_in_policy",
+            "no_door",
+            "door_refused",
+            "skip_rows_owed",
         ] {
-            assert!(!whole_check(&cmd(no)), "expected whole_check false: {no:?}");
+            assert!(!kept_off(no), "{no}");
         }
-        // R27 still counts `./check test --shard <name>` via `whole`.
-        assert!(whole(&cmd(&["./check", "test", "--shard", "tail"])));
     }
 
     #[test]
