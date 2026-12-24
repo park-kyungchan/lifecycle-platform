@@ -6640,8 +6640,7 @@ fn r4_r17_parked_findings_lists_non_private_and_counts_private_apart() {
     assert_eq!(body[10], "3 lessons/academy/phone counted apart");
 }
 
-// spec: specs/ap/status.md#R67
-// spec: specs/ap/status.md#R64
+// spec: specs/ap/status.md#R68
 #[test]
 fn r68_brief_names_what_left_the_form_of_the_task_directory() {
     let mut f = fixture();
@@ -6668,6 +6667,8 @@ fn r68_brief_names_what_left_the_form_of_the_task_directory() {
     );
     std::fs::remove_dir_all(&work).unwrap();
 }
+// spec: specs/ap/status.md#R67
+// spec: specs/ap/status.md#R64
 #[test]
 fn r67_brief_names_parked_findings_and_stays_under_two_kilobytes() {
     let mut f = fixture();

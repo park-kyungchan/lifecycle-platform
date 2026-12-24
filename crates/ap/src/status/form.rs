@@ -78,6 +78,7 @@ mod tests {
         at
     }
 
+    // spec: specs/ap/status.md#R68
     #[test]
     fn r68_a_directory_in_the_form_or_without_a_start_file_gives_no_line() {
         let w = work("quiet");
@@ -99,6 +100,7 @@ mod tests {
         fs::remove_dir_all(&w).unwrap();
     }
 
+    // spec: specs/ap/status.md#R68
     #[test]
     fn r68_names_outside_the_form_and_a_long_start_file_are_named_within_the_bound() {
         let w = work("loud");
