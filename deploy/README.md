@@ -434,6 +434,15 @@ nice -n 10 python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap
 docker exec --user postgres ap-pg psql -U postgres -At -c "SELECT datname FROM pg_database WHERE datname LIKE 'rehearse%'"   # none
 ```
 
+## The Academy store's rehearsal
+
+`scripts/ap-academy-rehearse [--backup <file>] [--runs 5] [--bin <dir>]` (tests `ci/test_ap_academy_rehearse.py` and, on a
+real server, `ci/test_private_database.py`) rehearses the move of `academy_memory` to the database `academy` on a copy of
+the newest backup and on a throwaway server of its own, since no `rehearse_*` database of `ap-pg` may hold that domain
+(`engine/specs/ont/store-pg.md` R49). It compares both sides and every function, exports back, compares again and leaves
+nothing. The move itself: `docs/runbooks/ap-pg.md`, "Move the Academy's store". With the marker written,
+`ont-backup-academy.service` copies `ap-pg dump-private` under the names `pg-academy-<stamp>-<12 hex>.dump.gpg`.
+
 ## Daily disk series
 
 `scripts/ap-disk-series` records a daily disk usage time series so growth rates are directly observable across `/` and the twelve default roots (`/root/workspace`, `/root/.claude`, `/var/lib/agent-platform`, `/var/lib/ontology-platform`, `/tmp`, `/root/.cache`, `/root/.local`, `/root/.agy-accounts`, `/root/.bun`, `/opt`, `/var/log`, `/var/cache`; none lies inside another, and all lie on the file system of `/`). Each run measures `/` (`size_bytes`, `used_bytes`, `free_bytes` via `df -B1`) and each existing root plus its immediate subdirectories using `du -x -B1 --max-depth=1` bounded with `nice -n 19`, `ionice -c 3` and `timeout`, appending one compact JSON line (`at`, `fs`, `top_dirs` holding the five largest immediate subdirectories across the roots, `roots` holding each root's `status`, `bytes`, and per-root `top_dirs` of its five largest immediate subdirectories, `measurement_failed`) to `/var/lib/agent-platform/measure/disk.jsonl`. The `du` of one root is bound by the smaller of `--timeout` (default 900 seconds) and what is left of `--total-timeout` (default 3000 seconds, whole seconds, rounded down); when less than one second is left, each existing root not yet measured records `status: "timeout"` without a `du`, the line is still written, and the exit is 1, so the roots never take longer than the total and the line is written before the unit's `TimeoutStartSec`. Absent roots record `status: "absent"`, total 0 and empty `top_dirs` without failing, even after the total ran out; a `df` failure or a `du` timeout/error records the cause in `measurement_failed` and exits 1 so `ap watch`'s `services` detector reports `failed ap-disk-series.service` (`/root/workspace/external/reference-docs/palantir/docs/foundry/health-checks/checks-reference.md:52-53`). `ap-disk-series.timer` starts `ap-disk-series.service` daily at `03:30:00 UTC` (`Persistent=true`); `ap deliver` installs and enables both (`specs/ap/deliver.md` R48 to R50).

@@ -40,8 +40,8 @@ pub use engine_indexes::{
 pub use engine_indexes::{probe_engine_indexes, reconcile_engine_indexes_on_conn};
 pub use store::{PgDomain, PgSnapshot, PgStore, PgStoreConfig, PgWrite};
 pub use wire::{
-    Password, PgColumn, PgConfig, PgError, PgParam, PgRow, PgRows, check_pg_connection_policy,
-    code_of,
+    Password, PgColumn, PgConfig, PgError, PgParam, PgRow, PgRows, PrivateDatabase,
+    check_pg_connection_policy, code_of, private_database,
 };
 #[cfg(feature = "test-wire")]
 pub use wire::{PgConn, PgConnectionScope};
