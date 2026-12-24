@@ -2703,7 +2703,8 @@ fn r33_antigravity_records_the_words_after_a_command() {
     let mut f = F::new();
     let line = json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-11-16T05:00:00Z",
         "content": "<USER_REQUEST>\n/plan build it\n</USER_REQUEST>"});
-    f.files.insert(agy_record(), lines(&[line.clone()]));
+    f.files
+        .insert(agy_record(), lines(std::slice::from_ref(&line)));
     let message = injected(&mut f, &agy_record(), "/plan build it");
     assert!(message.contains("(verified, unrouted)"), "{message}");
     let row = f.request("rq3").clone();
@@ -2762,7 +2763,8 @@ fn never_the_users(said: &str) {
         json!({"type": "USER_INPUT", "created_at": T, "content": said}),
     ] {
         let mut f = F::new();
-        f.files.insert(PATH.into(), lines(&[line.clone()]));
+        f.files
+            .insert(PATH.into(), lines(std::slice::from_ref(&line)));
         assert_eq!(refusal(&mut f, &from(AT)).code, "words_not_found", "{line}");
     }
 }
