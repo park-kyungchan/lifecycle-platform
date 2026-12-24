@@ -394,16 +394,17 @@ class TestClaudeGrantPreflight(unittest.TestCase):
             return []
         return [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
 
-    def args(self, dry_run: bool) -> argparse.Namespace:
+    def args(self, dry_run: bool, academy: bool = False) -> argparse.Namespace:
         return argparse.Namespace(
-            job="evals", requests=str(self.req), queue="auto", cache_system=False, out="", dry_run=dry_run
+            job="evals", requests=str(self.req), queue="auto", cache_system=False, out="", dry_run=dry_run,
+            academy=academy,
         )
 
-    def run_in_process(self, mod, dry_run: bool) -> tuple[object, dict]:
+    def run_in_process(self, mod, dry_run: bool, academy: bool = False) -> tuple[object, dict]:
         buf = io.StringIO()
         with mock.patch.dict(os.environ, self.env()), contextlib.redirect_stdout(buf):
             try:
-                mod.cmd_submit(self.args(dry_run))
+                mod.cmd_submit(self.args(dry_run, academy))
             except SystemExit as exc:
                 code: object = exc.code
             else:
@@ -506,6 +507,57 @@ class TestClaudeGrantPreflight(unittest.TestCase):
         self.write_ledger(rows + [{"reservation_id": "rsv-new", "job": "drift", "started_at": "2026-12-08T10:40:00Z", "reserved_usd": over}])
         rc, out, _ = self.submit("--dry-run")
         self.assertEqual(rc, 0, out)
+
+    # spec: specs/ap/batch-runners.md#R15
+    def test_academy_admits_pupil_data_and_never_a_secret(self) -> None:
+        def at(sub: str, *contents: str) -> Path:
+            path = self.base / sub / "req.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            params = {**self.params, "messages": [{"role": "user", "content": c} for c in contents or ("Hi",)]}
+            path.write_text(json.dumps({"custom_id": "c1", "params": params}) + "\n", encoding="utf-8")
+            return path
+
+        def submit(path: Path, *extra: str) -> tuple[int, dict]:
+            return run_cmd(
+                [str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(path), "--dry-run", *extra], env=self.env()
+            )
+
+        phone, mail = "010-" + "1234-5678", "parent" + "@" + "mail.test"
+        for sub in ("edu-x/batch", "edu-x/students", "academy-q/consultations", "edu-x/evals/lesson"):
+            path = at(sub, phone, mail)
+            rc, out = submit(path)
+            self.assertEqual((rc, out["code"]), (2, "academy_path"), sub)
+            rc, out = submit(path, "--academy", "--out", str(self.base / "edu-x" / "out"))
+            self.assertEqual(rc, 0, out)
+        rc, out = submit(at("plain", phone))
+        self.assertEqual((rc, out["code"]), (2, "input_personal_data"))
+        for form, code, text in (
+            ("model_key", "input_secret", "sk-ant-" + "a1" * 20),
+            ("rrn", "input_personal_data", "010101-" + "3000000"),
+        ):
+            for contents in ((text,), (phone, text), (f"{phone} {text}",)):
+                rc, out = submit(at("edu-x/refused", *contents), "--academy")
+                self.assertEqual((rc, out["code"], out["detail"]["form"]), (2, code, form), form)
+
+        rc, out = run_cmd(
+            [str(CLAUDE_BIN), "collect", "--batch-id", "b", "--out", str(self.base / "edu-x" / "o.jsonl")], env=self.env()
+        )
+        self.assertEqual((rc, out["code"]), (2, "academy_path"))
+        mod = load_claude()
+        done = json.dumps({"processing_status": "ended", "results_url": "u"}).encode("utf-8")
+        with mock.patch.object(mod, "api_request", side_effect=[(200, done), (200, b"")]):
+            args = mod.build_parser().parse_args(
+                ["collect", "--batch-id", "b", "--academy", "--out", str(self.base / "edu-x" / "o.jsonl")]
+            )
+            with mock.patch.dict(os.environ, self.env()), contextlib.redirect_stdout(io.StringIO()):
+                with contextlib.suppress(SystemExit):
+                    args.func(args)
+        self.assertTrue((self.base / "edu-x" / "o.jsonl").exists())
+
+        self.ledger.unlink(missing_ok=True)
+        with mock.patch.object(mod, "api_request", return_value=(200, b'{"id": "msgbatch_t2"}')):
+            self.run_in_process(mod, dry_run=False, academy=True)
+        self.assertEqual(self.ledger_rows()[0]["content"], "academy")
 
     # spec: specs/ap/batch-runners.md#R12
     def test_reservation_before_the_post_and_release_on_failure(self) -> None:
@@ -1027,6 +1079,28 @@ class TestVertexBatchRunner(unittest.TestCase):
         )
         self.assertEqual((rc, out["code"]), (2, "academy_path"))
 
+    # spec: specs/ap/batch-runners.md#R15
+    def test_vertex_academy_admits_pupil_data_and_never_a_secret(self) -> None:
+        def submit(sub: str, *texts: str, flag: bool = True) -> tuple[int, dict]:
+            lines = [{"request": {"contents": [{"role": "user", "parts": [{"text": t} for t in texts]}]}}]
+            req = self.request_file(directory=self.base / sub, lines=lines)
+            extra = ["--academy"] if flag else []
+            return self.dry_run("submit", "--model", "gemini-helium", "--requests", str(req), "--dry-run", *extra)
+
+        phone = "010-" + "1234-5678"
+        for sub in ("edu-x/batch", "education-notes", "edu-x/students", "academy-q/consultations", "edu-x/evals/lesson"):
+            rc, out = submit(sub, phone, flag=False)
+            self.assertEqual((rc, out["code"]), (2, "academy_path"), sub)
+            rc, out = submit(sub, phone)
+            self.assertEqual(rc, 0, out)
+        for form, code, text in (
+            ("model_key", "input_secret", "sk-ant-" + "a1" * 20),
+            ("rrn", "input_personal_data", "010101-" + "3000000"),
+        ):
+            for texts in ((text,), (phone, text), (f"{phone} {text}",)):
+                rc, out = submit("edu-x/refused", *texts)
+                self.assertEqual((rc, out["code"], out["detail"]["form"]), (2, code, form), form)
+
     # spec: specs/ap/batch-runners.md#R5
     # spec: specs/ap/batch-runners.md#R9
     def test_vertex_describe_offline_with_project_env_and_no_ont(self) -> None:
@@ -1245,10 +1319,10 @@ class TestVertexBatchRunner(unittest.TestCase):
         vx.adc_token = lambda: "fake-token"
         vx.http_json = fake_http
 
-        def run_live() -> tuple[int, dict]:
+        def run_live(*extra: str) -> tuple[int, dict]:
             buf = io.StringIO()
             args = vx.build_parser().parse_args(
-                ["submit", "--model", "gemini-helium", "--requests", str(req)]
+                ["submit", "--model", "gemini-helium", "--requests", str(req), *extra]
             )
             with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
                 args.func(args)
@@ -1269,6 +1343,11 @@ class TestVertexBatchRunner(unittest.TestCase):
         )
         rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([r["event"] for r in rows], ["reserve", "submitted"])
+        self.assertNotIn("content", rows[0])
+        rc, out = run_live("--academy")  # the declaration stands in the reservation (R15)
+        self.assertEqual(rc, 0, out)
+        rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual((rows[-2]["event"], rows[-2]["content"]), ("reserve", "academy"))
 
         # 2) Pre-create upload failure releases its reservation.
         mode["step"] = "upload_fail"
@@ -2855,6 +2934,7 @@ class TestBatchInputScan(unittest.TestCase):
                 cache_system=False,
                 out=None,
                 dry_run=True,
+                academy=False,
             )
             with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
                 cl.cmd_submit(args)
