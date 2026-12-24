@@ -3855,7 +3855,8 @@ fn r47_under_the_door_only_a_call_without_a_worker_to_ask_runs_here() {
     let d = w.dir();
     let call = "a".repeat(32);
     let here = |reason: &str| serde_json::json!({"here": reason, "call": call});
-    let refused = serde_json::json!({"refused": {"code": "not_admitted", "field": "role"}, "call": call});
+    let refused =
+        serde_json::json!({"refused": {"code": "not_admitted", "field": "role"}, "call": call});
     // The policy names `hosts.pc`. A closing, the reason of its line, and whether the command runs.
     let cases = [
         (here("pc_queue_timeout"), "pc_queue_timeout", false),
@@ -3884,7 +3885,10 @@ fn r47_under_the_door_only_a_call_without_a_worker_to_ask_runs_here() {
         };
         let lines = lines.lock().unwrap().clone();
         assert_eq!(lines.len(), 2, "{closing}: {lines:?}");
-        assert_eq!((&lines[1]["verb"], &lines[1]["exit"]), (&"checked".into(), &exit));
+        assert_eq!(
+            (&lines[1]["verb"], &lines[1]["exit"]),
+            (&"checked".into(), &exit)
+        );
     }
 }
 

@@ -748,12 +748,14 @@ pub(crate) fn whole(command: &[String]) -> bool {
     command.first().is_some_and(|w| w == "./check")
         && command.get(1).is_none_or(|w| w == "all" || w == "test")
 }
-/// Whether a call placed here for this reason is kept off this host (R47): the PC or the cloud host did
-/// not take it. Every other reason (`here_asked`, `no_pc_in_policy`, `no_door`, ...) runs it here.
-fn kept_off(reason: &str) -> bool {
+/// Whether a call the door left to its stage for this reason is kept off this host (R47): the PC or the
+/// cloud host did not take it, or the policy names `hosts.pc` (`pc`) and no worker was asked (`no_door`,
+/// `door_refused`, a refusal's code). `no_pc_in_policy` and `skip_rows_here` run it here.
+fn kept_off(reason: &str, pc: bool) -> bool {
     ["pc_", "cloud_", "budget_floor", "floor_invalid"]
         .iter()
         .any(|p| reason.starts_with(p))
+        || (pc && !matches!(reason, "no_pc_in_policy" | "skip_rows_here"))
 }
 /// The line of a call that no host ran (R44, R47).
 fn say_not_run(reason: &str) {
@@ -3947,7 +3949,7 @@ fn record(
     }
     append(ctx, &line);
 }
-/// What the door knows of a call it closed here or refused and the stage then ran here, and the
+/// What the door knows of a call it closed here or refused and so left to the stage, and the
 /// stage's report of it (`specs/ap/door.md` R6, R15 of this file).
 pub(crate) struct Reported<'a> {
     /// The checked request's arrival: the row's end.
@@ -3967,8 +3969,9 @@ pub(crate) struct Reported<'a> {
     /// not probed or the probe did not answer.
     pub probe: Option<&'a Probe>,
 }
-/// The row of a call the stage ran here under the door, appended by the door from the stage's
-/// report (R15): host `local`, what the door's probe read, `reported_by` `stage`.
+/// The row of a call the door left to the stage, appended by the door from the stage's report (R15):
+/// host `local`, or `not_run` when the command did not start, what the door's probe read,
+/// `reported_by` `stage`.
 pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
     let start = Duration::try_from_secs_f64(r.seconds)
         .ok()
@@ -3979,7 +3982,7 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "start": stamp(start),
         "end": stamp(r.end),
         "seconds": r.seconds,
-        "host": "local",
+        "host": if r.exit.is_some() { "local" } else { "not_run" },
         "reason": r.reason,
         "dir": r.dir,
         "repository": r.repository,
@@ -4877,7 +4880,8 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
     // the output of a command run here is the stage's, and the door's row has no names.
     if let Some(at) = std::env::var_os("AP_DOOR").filter(|v| !v.is_empty()) {
         let local = |reason: &str| local(reason, false);
-        return under_door(Path::new(&at), &call, &tree, (started, deadline), local);
+        let pc = configured.is_some();
+        return under_door(Path::new(&at), &call, &tree, pc, (started, deadline), local);
     }
     let ctx = Ctx::own();
     let key = digest(tree.dir.as_bytes())[..16].to_owned();
@@ -4997,8 +5001,9 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
 }
 /// `ap check` under `AP_DOOR` (R20): one `check` request, whatever the policy says of the PC. The
 /// door ran the command on the PC; or refused it (`whole_suite_refused` / `reason_required`), and
-/// nothing runs; or the command runs here, and when the door gave the call an id, the stage's
-/// report of it goes back in one `checked` request, from which the door appends the row. Both
+/// nothing runs; or it left the call to this process, which runs it here or, by R47 (`pc`: the policy
+/// names `hosts.pc`), does not run it, and when the door gave the call an id, the stage's report of
+/// it goes back in one `checked` request, from which the door appends the row. Both
 /// requests carry the head R2 read before the command ran. A stage view's whole-suite command
 /// runs nothing here whatever the door answers. A green whole check on the PC that left owed rows
 /// runs each row's `how` here once, in order, within the call's deadline, each reported in a
@@ -5007,6 +5012,7 @@ fn under_door(
     at: &Path,
     call: &Call,
     tree: &Tree,
+    pc: bool,
     (started, deadline): (Instant, Instant),
     local: impl Fn(&str) -> Ran,
 ) -> ExitCode {
@@ -5066,7 +5072,7 @@ fn under_door(
         Some((door::Closing::Refused(..), id)) => ("door_refused".to_owned(), id),
         Some((door::Closing::Ended(_), _)) | None => ("no_door".to_owned(), None),
     };
-    let ran = if kept_off(&reason) {
+    let ran = if kept_off(&reason, pc) {
         say_not_run(&reason);
         Ran {
             exit: 75,
@@ -5083,7 +5089,7 @@ fn under_door(
     }
     ExitCode::from(u8::try_from(ran.exit).unwrap_or(1))
 }
-/// The stage's report of a call it ran here, one `checked` request (R20): the call, the exit status
+/// The stage's report of a call the door left to it, one `checked` request (R20): the call, the exit status
 /// (null when the command did not start), the seconds, the wait of R5 and the head of R2. A report
 /// the door does not take is said and changes no exit status.
 fn report(at: &Path, id: &str, ran: &Ran, seconds: f64, tree: &Tree) {
@@ -8804,7 +8810,10 @@ mod tests {
         }
         // Without a worker in the policy these run here; with one they do not.
         for policy in ["no_door", "door_refused", "not_a_worktree"] {
-            assert!(kept_off(policy, true) && !kept_off(policy, false), "{policy}");
+            assert!(
+                kept_off(policy, true) && !kept_off(policy, false),
+                "{policy}"
+            );
         }
         for no in ["no_pc_in_policy", "skip_rows_here"] {
             assert!(!kept_off(no, true) && !kept_off(no, false), "{no}");
