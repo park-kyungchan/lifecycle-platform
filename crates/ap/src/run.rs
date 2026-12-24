@@ -2635,7 +2635,7 @@ fn stream_began(out: &str) -> bool {
 }
 /// What a later contact with the PC brought for the earlier call of `out` (R88): its record alone
 /// gains the patch, kept and never applied, or the reason there is none.
-fn late_patch(out: &str, fetched: pc::Fetched) {
+fn late_patch(s: &mut impl System, out: &str, fetched: pc::Fetched) {
     let read = std::fs::read(record_path(out)).ok();
     let record = read.and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let Some(mut record) = record.filter(Value::is_object) else {
@@ -2652,8 +2652,13 @@ fn late_patch(out: &str, fetched: pc::Fetched) {
     let reason = match fetched {
         pc::Fetched::Patch(bytes) if bytes.is_empty() => "launch",
         pc::Fetched::Patch(bytes) => {
+            // Screened against its own `cwd` as it stands now, and never applied (R88 (f)).
+            let refused = match record["cwd"].as_str() {
+                Some(cwd) => pc::screened(s, cwd, &bytes).err(),
+                None => Some("pc_patch_refused"),
+            };
             record["patch"] = json!(keep_patch(out, &bytes, patch_state(&record)));
-            "pc_patch_late"
+            refused.unwrap_or("pc_patch_late")
         }
         pc::Fetched::Gone if stream_began(out) => "pc_patch_lost",
         pc::Fetched::Gone => "launch",
@@ -3997,20 +4002,27 @@ fn attempt(
         Runtime::Agy | Runtime::Codex => Value::Null,
     };
     // The patch of an author whose launch on the PC ended `ok` is applied to `cwd`, or refused with
-    // `cwd` as it was; one that is not applied is kept apart, named with the launch's state (R84, R88).
+    // `cwd` as it was; one that is not applied is kept apart, named with the launch's state (R84,
+    // R88). Whatever ended the launch, the screen comes first (R88 (f)).
     let answered = !matches!(fetched, Some(pc::Fetched::Silent));
     if let (Some(fetched), Some(made)) = (fetched, &staged) {
         let ok = record["state"] == "ok";
         let (reason, bytes) = match fetched {
-            pc::Fetched::Patch(bytes) if ok => match pc::apply(s, q, made, &bytes) {
-                Ok(patch) => {
-                    record["patch"] = patch;
-                    (None, vec![])
+            pc::Fetched::Patch(bytes) if bytes.is_empty() && !ok => (Some("launch"), bytes),
+            pc::Fetched::Patch(bytes) => {
+                let applied = match pc::screened(s, &q.cwd, &bytes) {
+                    Ok(patch) if ok => pc::apply(s, q, made, &patch),
+                    Ok(_) => Err("not_ok"),
+                    Err(reason) => Err(reason),
+                };
+                match applied {
+                    Ok(patch) => {
+                        record["patch"] = patch;
+                        (None, vec![])
+                    }
+                    Err(reason) => (Some(reason), bytes),
                 }
-                Err(reason) => (Some(reason), bytes),
-            },
-            pc::Fetched::Patch(bytes) if bytes.is_empty() => (Some("launch"), bytes),
-            pc::Fetched::Patch(bytes) => (Some("not_ok"), bytes),
+            }
             pc::Fetched::Gone if offset > 0 => (Some("pc_patch_lost"), vec![]),
             pc::Fetched::Gone => (Some("launch"), vec![]),
             pc::Fetched::Silent => (Some("pc_patch_waiting"), vec![]),

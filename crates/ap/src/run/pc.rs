@@ -933,7 +933,7 @@ pub(super) fn collect(s: &mut impl System, q: &Request) {
         }
         match take_patch(s, &stages, key, nonce) {
             Fetched::Silent => return,
-            fetched => super::late_patch(out, fetched),
+            fetched => super::late_patch(s, out, fetched),
         }
         Owed(path, file).settle();
     }
@@ -972,6 +972,49 @@ fn plain_modes(bytes: &[u8]) -> bool {
             })
             .is_none_or(|mode| mode == b"100644" || mode == b"100755")
     })
+}
+/// A patch from the PC that passed the screen (R84, R88 (f)), the only thing `apply` takes. The file
+/// is sealed memory: what Git screened there is what it applies, whatever another process does.
+pub(super) struct Screened<'a> {
+    bytes: &'a [u8],
+    file: File,
+}
+impl Screened<'_> {
+    /// The sealed file, by a path that Git, a child of this process, opens.
+    fn path(&self) -> String {
+        use std::os::fd::AsRawFd;
+        format!("/proc/{}/fd/{}", std::process::id(), self.file.as_raw_fd())
+    }
+}
+/// The bytes in a memory file that can neither change nor be opened to change.
+fn sealed(bytes: &[u8]) -> std::io::Result<File> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+    let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+    let mut file = File::from(memfd_create("ap-patch", flags)?);
+    file.write_all(bytes)?;
+    fcntl_add_seals(
+        &file,
+        SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+    )?;
+    Ok(file)
+}
+/// Every way a patch comes back from the PC goes through here (R88 (f)), before anything of it
+/// touches `cwd` and before the record names it. An empty patch has nothing to screen.
+pub(super) fn screened<'a>(
+    s: &mut impl System,
+    cwd: &str,
+    bytes: &'a [u8],
+) -> Result<Screened<'a>, &'static str> {
+    if bytes.len() as u64 > PATCH_MAX {
+        return Err("pc_patch_too_large");
+    }
+    let file = sealed(bytes).map_err(|_| "pc_patch_refused")?;
+    let patch = Screened { bytes, file };
+    if !bytes.is_empty() {
+        let clean = super::base_env(s, &[]);
+        screen(s, &clean, cwd, &patch.path(), bytes)?;
+    }
+    Ok(patch)
 }
 /// The screen of an author's patch before anything of it is applied (R84): `pc_patch_unsafe` when
 /// it creates or changes a symlink or a submodule, holds a section whose old and new names differ,
@@ -1059,22 +1102,19 @@ fn screen(
     Ok(())
 }
 /// The apply of an author's patch to `cwd` (R84): `cwd` must still be at the commit the launch was
-/// sent and have nothing to commit, the patch must pass `screen` and apply there whole
-/// (`git apply --check`); then
-/// it is applied to the working tree alone, so `HEAD` and the index stay as they were. Returns the
-/// record's `patch` (`sha256`, `bytes`, `files`), or `pc_patch_refused` with `cwd` as it was: a
-/// patch that applied in part is undone (the files it named, back to `HEAD`, and the files it made,
-/// removed).
+/// sent and have nothing to commit, and the patch, which passed the screen, must apply there whole
+/// (`git apply --check`); then it is applied to the working tree alone, so `HEAD` and the index stay
+/// as they were. Returns the record's `patch` (`sha256`, `bytes`, `files`), or `pc_patch_refused`
+/// with `cwd` as it was: a patch that applied in part is undone (the files it named, back to `HEAD`,
+/// and the files it made, removed).
 pub(super) fn apply<I: System>(
     s: &mut I,
     q: &Request,
     staged: &Staged,
-    bytes: &[u8],
+    patch: &Screened,
 ) -> Result<Value, &'static str> {
     const REFUSED: &str = "pc_patch_refused";
-    if bytes.len() as u64 > PATCH_MAX {
-        return Err("pc_patch_too_large");
-    }
+    let bytes = patch.bytes;
     let clean = super::base_env(s, &[]);
     let git = |s: &mut I, words: &[&str]| {
         super::git(s, &clean, &q.cwd, words)
@@ -1102,19 +1142,7 @@ pub(super) fn apply<I: System>(
             Err(REFUSED)
         };
     }
-    let dir = Ctx::own().temp_dir().join(format!(
-        "ap-patch.{}",
-        new_session_id(s).map_err(|_| REFUSED)?
-    ));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .map_err(|_| REFUSED)?;
-    let guard = Stage(dir.clone());
-    let file = dir.join("patch");
-    fs::write(&file, bytes).map_err(|_| REFUSED)?;
-    let file = file.to_str().ok_or(REFUSED)?.to_owned();
-    screen(s, &clean, &q.cwd, &file, bytes)?;
+    let file = patch.path();
     let words = |check: bool| {
         let mut w = vec!["apply", "--binary", "--whitespace=nowarn"];
         if check {
@@ -1133,6 +1161,5 @@ pub(super) fn apply<I: System>(
         let _ = git(s, &["clean", "-q", "-f", "-d"]);
         return Err(REFUSED);
     }
-    drop(guard);
     Ok(member)
 }

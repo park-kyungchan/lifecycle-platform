@@ -17694,8 +17694,7 @@ impl Fake {
 // spec: specs/ap/run.md#R88
 #[test]
 fn pc_r88_a_patch_of_a_launch_that_was_cut_passes_the_screen() {
-    let patch =
-        making("n.txt", "100644", "n") + &making(".claude/settings.json", "100644", "{}");
+    let patch = making("n.txt", "100644", "n") + &making(".claude/settings.json", "100644", "{}");
     for (mode, state, unmet, code) in [
         ("author-fail", "failed", json!("result_event"), 3),
         ("author-cut", "cut", Value::Null, 75),
