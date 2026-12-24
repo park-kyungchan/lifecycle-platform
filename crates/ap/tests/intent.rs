@@ -1537,7 +1537,10 @@ fn r14_every_apply_is_read_back_and_answered_with_the_status_read() {
         run(&mut f, &confirm),
         json!({"intent": "widget-report", "outcome": "applied", "status": "confirmed"})
     );
-    assert_eq!(f.names(), ["apply confirm_intent", "get intent"]);
+    assert_eq!(
+        f.names(),
+        ["search criterion", "apply confirm_intent", "get intent"]
+    );
     let add = with(
         writer("criterion", "k1"),
         json!({"do": "add", "intent": "widget-report", "statement": "S", "check": "C"}),
@@ -1705,11 +1708,14 @@ fn r16_confirm_has_exactly_one_of_by_and_delegation() {
         );
         assert!(f.calls.is_empty());
     }
-    // `by` applies confirm_intent without `expected` and without reading the Lead.
+    // `by` reads the criteria (R32) and applies confirm_intent without `expected` and without reading the Lead.
     let mut f = led();
     f.route("q-yes", "widget-report");
     run(&mut f, &with(base.clone(), json!({"by": "q-yes"})));
-    assert_eq!(f.names(), ["apply confirm_intent", "get intent"]);
+    assert_eq!(
+        f.names(),
+        ["search criterion", "apply confirm_intent", "get intent"]
+    );
     assert!(f.applies()[0].get("expected").is_none());
     assert_eq!(f.o("widget-report")["confirmed_delegated"], false);
     // An order said before the last amendment does not confirm.
@@ -3315,7 +3321,10 @@ fn r32_one_criterion_beside_the_first_use_confirms_as_before() {
             "check": "count rows", "state": "open", "added_at": "2026-11-17T11:00:00Z"}),
     );
     f.route("q-yes", "old-one");
-    assert_eq!(run(&mut f, &by_word("c1", "old-one"))["status"], "confirmed");
+    assert_eq!(
+        run(&mut f, &by_word("c1", "old-one"))["status"],
+        "confirmed"
+    );
     // One with no criterion at all is refused by the store, in its own words.
     let mut f = F::new();
     f.put(
