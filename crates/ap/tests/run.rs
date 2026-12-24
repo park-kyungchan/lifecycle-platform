@@ -17446,7 +17446,11 @@ fn pc_r84_an_ignored_path_that_reads_as_a_pattern_of_a_tracked_one_is_not_applie
             author_no_fallback(&mut f, "pc_patch_unsafe", None);
         } else {
             let (v, status) = f.run(&f.pc_author("implementer", "x.md")).unwrap();
-            assert_eq!((status, &v["patch"]["files"]), (0, &json!(1)), "{patch} {v}");
+            assert_eq!(
+                (status, &v["patch"]["files"]),
+                (0, &json!(1)),
+                "{patch} {v}"
+            );
         }
     }
 }
@@ -17878,7 +17882,10 @@ fn pc_r88_a_late_patch_passes_the_screen_and_a_refused_one_is_not_tried_again() 
 fn pc_r88_a_late_patch_names_the_commit_its_screen_saw() {
     let mut f = Fake::owing("author-fail");
     let sent = git_in(&f.p("cwd"), &["rev-parse", "HEAD"]);
-    git_in(&f.p("cwd"), &["commit", "-q", "--allow-empty", "-m", "later"]);
+    git_in(
+        &f.p("cwd"),
+        &["commit", "-q", "--allow-empty", "-m", "later"],
+    );
     let now = git_in(&f.p("cwd"), &["rev-parse", "HEAD"]);
     assert_ne!(sent, now);
     let v = f.contact("y.md");
