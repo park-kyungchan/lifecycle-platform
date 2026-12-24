@@ -1124,6 +1124,7 @@ fn remote_attribution_roles_json_and_spoofing_resistance() {
             store: t.store(),
             now: Some(NOW),
             client: "srv-default".to_string(),
+            allowed_hosts: Vec::new(),
         },
         Arc::clone(&resolver) as Arc<dyn PeerIdentityResolver>,
     );
@@ -1811,6 +1812,7 @@ fn concurrent_http_writes_serialize_without_store_busy() {
             store: tmp.store(),
             now: Some(NOW),
             client: "remote".into(),
+            allowed_hosts: Vec::new(),
         },
         tmp.store(),
         resolver,

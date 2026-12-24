@@ -17323,7 +17323,10 @@ fn pc_r84_a_patch_of_a_link_a_submodule_a_guarded_or_an_ignored_path_is_not_appl
         new("d/.Gemini/settings.json", "100644", "{}"),
         new(".codex/config.toml", "100644", "x"),
         new(".githooks/pre-commit", "100755", "x"),
+        new(".mcp.json", "100644", "{}"),
         new("ignored.txt", "100644", "x"),
+        // Rules the patch brings would hide its own executable from `git status`.
+        new("h/.gitignore", "100644", "*") + &new("h/hid", "100755", "x"),
     ] {
         // A good file beside the refused one is not applied either.
         let patch = new("n.txt", "100644", "n") + &patch;
@@ -17337,6 +17340,37 @@ fn pc_r84_a_patch_of_a_link_a_submodule_a_guarded_or_an_ignored_path_is_not_appl
         std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
         author_no_fallback(&mut f, "pc_patch_unsafe", None);
         assert!(!f.t.join("cwd/n.txt").exists(), "{patch}");
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_a_section_of_two_names_is_not_applied_though_no_line_says_rename() {
+    let moved = |old: &str, new: &str, was: &str| {
+        format!(
+            "diff --git \"a/{old}\" \"b/{new}\"\n--- \"a/{old}\"\n+++ \"b/{new}\"\n\
+             @@ -1 +1 @@\n-{was}\n+x\n"
+        )
+    };
+    let link = "diff --git a/link b/y\n--- a/link\n+++ b/y\n@@ -1 +1 @@\n-/etc\n\
+                \\ No newline at end of file\n+/tmp\n\\ No newline at end of file\n";
+    for patch in [
+        link.to_owned(),
+        moved(".claude/s", "z", "keep"),
+        moved(".claude/s", "z\\tq", "keep"),
+        moved("a.txt", "z", "one"),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let cwd = f.p("cwd");
+        std::os::unix::fs::symlink("/etc", f.t.join("cwd/link")).unwrap();
+        std::fs::create_dir(f.t.join("cwd/.claude")).unwrap();
+        std::fs::write(f.t.join("cwd/.claude/s"), "keep\n").unwrap();
+        git_in(&cwd, &["add", "-f", "link", ".claude/s"]);
+        git_in(&cwd, &["commit", "-qm", "l"]);
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        author_no_fallback(&mut f, "pc_patch_unsafe", None);
     }
 }
 

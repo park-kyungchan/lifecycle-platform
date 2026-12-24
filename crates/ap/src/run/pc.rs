@@ -816,9 +816,18 @@ pub(super) fn take_patch(
     }
     Ok(bytes.to_vec())
 }
-/// The directories an author's patch never touches (R84): Git's own, and those where Git or an
-/// agent CLI of this host reads hooks and settings.
-const GUARDED: [&str; 5] = [".git", ".claude", ".gemini", ".codex", ".githooks"];
+/// The names an author's patch never touches (R84): Git's own, those where Git or an agent CLI of
+/// this host reads hooks and settings, and `.gitignore`, whose new rules could hide the files the
+/// same patch makes.
+const GUARDED: [&str; 7] = [
+    ".git",
+    ".claude",
+    ".gemini",
+    ".codex",
+    ".githooks",
+    ".mcp.json",
+    ".gitignore",
+];
 /// Whether every mode the patch names is a regular file's (no symlink, no submodule) and no line
 /// renames or copies: the PC's side makes its patch with `--no-renames` (R84).
 fn plain_modes(bytes: &[u8]) -> bool {
@@ -843,8 +852,8 @@ fn plain_modes(bytes: &[u8]) -> bool {
     })
 }
 /// The screen of an author's patch before anything of it is applied (R84): `pc_patch_unsafe` when
-/// it creates or changes a symlink or a submodule, touches a path under a directory of `GUARDED`, or
-/// writes a path Git ignores; `pc_patch_refused` when Git cannot say.
+/// it creates or changes a symlink or a submodule, holds a section whose old and new names differ,
+/// touches a path with a component of `GUARDED`, or writes a path Git ignores; `pc_patch_refused` when Git cannot say.
 fn screen(
     s: &mut impl System,
     env: &[(String, String)],
@@ -857,16 +866,32 @@ fn screen(
     if !plain_modes(bytes) {
         return Err(UNSAFE);
     }
-    // The paths as `git apply` itself reads them.
-    let listed = super::git(s, env, cwd, &["apply", "--numstat", "-z", file])
-        .ok()
-        .filter(|r| r.success)
-        .ok_or(REFUSED)?
-        .stdout;
+    // The paths as `git apply` itself reads them. It lists one name a section, the new one; read in
+    // reverse it lists the old one, the sections last first. A section of two names (with no
+    // `rename` line, too) deletes the first and makes the second in its mode, so it is refused.
+    let mut names = |words: &[&str]| {
+        super::git(s, env, cwd, words)
+            .ok()
+            .filter(|r| r.success)
+            .map(|r| r.stdout)
+            .ok_or(REFUSED)
+    };
+    let listed = names(&["apply", "--numstat", "-z", file])?;
+    let reversed = names(&["apply", "-R", "--numstat", "-z", file])?;
+    let path_of = |record: &[u8]| -> Option<Vec<u8>> {
+        record.splitn(3, |b| *b == b'\t').nth(2).map(<[u8]>::to_vec)
+    };
+    let new = listed.split(|b| *b == 0).filter(|r| !r.is_empty());
+    let old = reversed.split(|b| *b == 0).filter(|r| !r.is_empty());
+    let mut old: Vec<_> = old.map(path_of).collect();
+    old.reverse();
+    if new.map(path_of).collect::<Vec<_>>() != old {
+        return Err(UNSAFE);
+    }
     let mut paths = vec![];
-    for record in listed.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        let path = record.splitn(3, |b| *b == b'\t').nth(2).ok_or(REFUSED)?;
-        let path = std::str::from_utf8(path).map_err(|_| UNSAFE)?;
+    for path in old {
+        let path = path.ok_or(REFUSED)?;
+        let path = std::str::from_utf8(&path).map_err(|_| UNSAFE)?;
         if path
             .split('/')
             .any(|part| GUARDED.iter().any(|d| part.eq_ignore_ascii_case(d)))
