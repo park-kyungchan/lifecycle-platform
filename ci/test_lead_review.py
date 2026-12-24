@@ -105,4 +105,30 @@ class LeadReviewTest(unittest.TestCase):
             self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
             text = "\n".join(c["text"] for c in self._calls("prompt")); self.assertNotIn("Binary files", text, extra)
             for line in lines: self.assertIn(line, text, extra)
+    def test_18_a_nul_byte_hides_no_line(self):
+        # A file that Git takes for binary is shown as text, a NUL byte as U+2400; only a picture or a font that
+        # Git takes for binary is named and not shown.
+        g = self.task / "g.md"; g.write_text("Goal."); repo = self.root / "repo"; repo.mkdir(); real = shutil.which("git")
+        def git(*w): return subprocess.run([real, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *w], check=True, text=True, capture_output=True).stdout.strip()
+        def put(files):
+            for name, data in files.items(): (repo / name).parent.mkdir(exist_ok=True); (repo / name).write_bytes(data)
+            git("add", "-A"); git("commit", "-qm", "c"); return git("rev-parse", "HEAD")
+        png = lambda word: b"\x89PNG\r\n\x1a\n\0\0" + word + b"\n"
+        git("init", "-q"); base = put({"a.rs": b"one\n", "run.sh": b"echo a\n", "logo.png": png(b"old")}); git("update-ref", "refs/remotes/origin/main", base)
+        first = put({"a.rs": b"one\n// \0\nhidden_rs\n", "run.sh": b"echo a\n# \0\nhidden_sh\n", "blob": b"\0\0hidden_blob\n", "logo.png": png(b"pixels_one"), "Font.WOFF2": b"wOF2\0glyphs_one\n"})
+        head = put({"logo.png": png(b"pixels_two")})
+        (self.bin / "git").unlink(); (self.bin / "git").write_text(f'#!/bin/bash\nfor w; do [ "$w" != fetch ] || exit 0; done\nexec {real} "$@"\n'); (self.bin / "git").chmod(0o755)
+        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\nFix it.\n")
+        self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n", "reviews": [{"key": "rev0", "head": first, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]}); self._save()
+        differ = lambda name: f"Binary files a/{name} and b/{name} differ"
+        left_out = lambda name: f"diff --git a/{name} b/{name}\nBinary files differ (a picture or a font, not shown)"
+        for extra, shown, named in [((), ["+hidden_rs", "+hidden_sh", "hidden_blob", "// \u2400"], [left_out("logo.png"), left_out("Font.WOFF2")]), (("--since", first), [], [left_out("logo.png")])]:
+            self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
+            text = "\n".join(c["text"] for c in self._calls("prompt"))
+            for line in shown + named: self.assertIn(line, text, extra)
+            for hidden in ("pixels_", "glyphs_", "\0", differ("a.rs"), differ("run.sh"), differ("blob")): self.assertNotIn(hidden, text, extra)
+            self.assertEqual(sum("a NUL byte as \u2400" in line for line in self._calls("prompt")[0]["text"].splitlines()), 1, extra)
+        (repo / "logo.png").unlink(); inside = put({"logo.png/run.sh": b"# \0\nhidden_below\n"}); self.cfg.update({"head": inside, "adhoc_out": f"Verdict: accept\n{inside}\n\nok\n"}); self._save()
+        self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, "--since", first, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
+        text = "\n".join(c["text"] for c in self._calls("prompt")); self.assertIn("+hidden_below", text); self.assertIn(left_out("logo.png"), text); self.assertNotIn("pixels_two", text)
 if __name__ == "__main__": unittest.main()

@@ -5205,6 +5205,147 @@ mod tests {
         assert_eq!(owed_after_pc(rows(), &[], &Named::None), vec![]);
     }
 
+    /// A fixed Git call of a test's own repository.
+    fn test_git(dir: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    /// The base text of `run.sh` in [`guard_repo`].
+    const BASE_SCRIPT: &str = "echo a\n: \"$Id$\"\n";
+
+    /// A worktree whose base, which `refs/remotes/origin/main` names, holds `run.sh` and a table
+    /// with the `vps` row `a` covering `cover.rs`; `cover.rs` is then changed, so the row is met.
+    fn guard_repo(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ap-check-guard-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ci")).unwrap();
+        test_git(&dir, &["init", "-q"]);
+        let row = json!({"id": "a", "file": "tests/a.rs", "covers": ["cover.rs"], "runs_on": "vps", "how": "true"});
+        fs::write(dir.join("ci/skips.json"), json!({"rows": [row]}).to_string()).unwrap();
+        fs::write(dir.join("cover.rs"), "one\n").unwrap();
+        fs::write(dir.join("run.sh"), BASE_SCRIPT).unwrap();
+        test_git(&dir, &["add", "-A"]);
+        test_git(&dir, &["commit", "-q", "-m", "base"]);
+        test_git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        fs::write(dir.join("cover.rs"), "two\n").unwrap();
+        dir
+    }
+
+    // spec: specs/ap/check.md#R46
+    #[test]
+    fn r46_no_attribute_and_no_nul_byte_hides_a_line_from_the_guard() {
+        // (case, the files the worktree then holds, whether the guard of row `a` holds)
+        type Case = (&'static str, &'static [(&'static str, &'static [u8])], bool);
+        let cases: [Case; 6] = [
+            (
+                "a-nul-byte-and-no-name",
+                &[("run.sh", b"echo a\n: \"$Id$\"\n# \0\necho b\n")],
+                false,
+            ),
+            (
+                "attribute-no-diff",
+                &[
+                    (".gitattributes", b"run.sh -diff\n"),
+                    ("run.sh", b"echo a\n: \"$Id$\"\nCHECK_SKIPS=x\n"),
+                ],
+                true,
+            ),
+            (
+                "nul-byte-in-a-comment",
+                &[("run.sh", b"echo a\n: \"$Id$\"\n# \0\nCHECK_SKIPS=x\n")],
+                true,
+            ),
+            (
+                "nul-byte-in-the-name",
+                &[("run.sh", b"echo a\n: \"$Id$\"\nCHECK_\0SKIPS=x\n")],
+                true,
+            ),
+            (
+                "attribute-ident",
+                &[
+                    (".gitattributes", b"run.sh ident\n"),
+                    ("run.sh", b"echo a\n: \"$Id: `export CHECK_SKIPS=x` $\"\n"),
+                ],
+                true,
+            ),
+            (
+                "untracked-nul-byte-in-the-name",
+                &[("new.sh", b"CHECK_\0SKIPS=x\n")],
+                true,
+            ),
+        ];
+        let mut wrong = vec![];
+        for (name, files, want) in cases {
+            let dir = guard_repo(name);
+            for (path, bytes) in files {
+                fs::write(dir.join(path), bytes).unwrap();
+            }
+            let Skips::Owed(_, guarded) = skip_reading(&Ctx::own(), dir.to_str().unwrap()) else {
+                panic!("{name}: no owed row");
+            };
+            if guarded.contains(&"a".to_owned()) != want {
+                wrong.push(name);
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+        assert!(wrong.is_empty(), "guard wrong for {wrong:?}");
+    }
+
+    // spec: specs/ap/check.md#R46
+    #[test]
+    fn r46_a_git_that_cannot_say_fails_closed() {
+        const GIT: &str = r#"#!/bin/sh
+all=" $* "
+case "$BREAK:$all" in
+    listing:*" -G "*) ;;
+    listing:*" --name-only "*) exit 128 ;;
+    others:*" ls-files "*) exit 128 ;;
+    naming:*" -G "*) exit 128 ;;
+    grep:*" grep "*) exit 128 ;;
+esac
+exec /usr/bin/git "$@"
+"#;
+        let dir = guard_repo("cannot-say");
+        fs::write(dir.join("new.sh"), "echo new\n").unwrap();
+        let bin = dir.with_extension("bin");
+        fs::create_dir_all(&bin).unwrap();
+        // Written by a child, so that no thread of this process holds the script open to write.
+        let st = Command::new("sh")
+            .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"", "sh", GIT])
+            .arg(bin.join("git"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let read = |broken: &str| {
+            let path = format!("{}:/usr/bin:/bin", bin.display());
+            let vars = vec![("PATH".to_owned(), path), ("BREAK".to_owned(), broken.to_owned())];
+            skip_reading(&Ctx::of(Arc::new(vars), Arc::new(Own)), dir.to_str().unwrap())
+        };
+        let mut wrong = vec![];
+        for broken in ["listing", "others"] {
+            if !matches!(read(broken), Skips::Here) {
+                wrong.push(broken);
+            }
+        }
+        for broken in ["naming", "grep"] {
+            if !matches!(read(broken), Skips::Owed(_, g) if g == ["a"]) {
+                wrong.push(broken);
+            }
+        }
+        assert!(matches!(read("nothing"), Skips::Owed(_, g) if g.is_empty()));
+        assert!(wrong.is_empty(), "not closed for {wrong:?}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&bin);
+    }
+
     // spec: specs/ap/check.md#R11
     #[test]
     fn the_status_line_is_taken_out_wherever_the_stream_splits_it() {
