@@ -58,6 +58,8 @@ TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 ACADEMY_PREFIXES = ("edu-", "education-", "academy-")
 PII_PATH_PARTS = ("consultations", "students", "student-records")
+ACADEMY_FORMS = frozenset({"kr_mobile", "email"})  # admitted with --academy (rules: R15); a secret or an rrn never is
+ACADEMY_HELP = "Academy work, pupil data included: admits its directories, phone numbers and mail addresses"
 
 
 def emit(obj: dict[str, Any], exit_code: int = 0) -> None:
@@ -179,11 +181,12 @@ def _iter_strings(obj: Any) -> Iterator[str]:
             stack.extend(reversed(list(cur.values())))
 
 
-def scan_items(objects: Any) -> tuple[int, str] | None:
+def scan_items(objects: Any, academy: bool = False) -> tuple[int, str] | None:
+    # A string is asked for a secret or an rrn before a phone number or a mail address, so skipping these hides neither.
     for line_no, obj in objects:
         for text in _iter_strings(obj):
             hit = _scan_string(text)
-            if hit is not None:
+            if hit is not None and not (academy and hit in ACADEMY_FORMS):
                 return (line_no, hit)
     return None
 
@@ -199,7 +202,9 @@ def scan_requests(path: str | os.PathLike[str]) -> tuple[int, str] | None:
     return scan_items(items)
 
 
-def is_academy_or_pii_path(raw_path: str) -> bool:
+def is_academy_or_pii_path(raw_path: str, academy: bool = False) -> bool:
+    if academy:  # declared Academy work (rules: R15)
+        return False
     for candidate in (Path(raw_path), Path(raw_path).resolve()):
         parts = [p.lower() for p in candidate.parts]
         for idx, part in enumerate(parts):
@@ -691,7 +696,9 @@ def cmd_models(_args: argparse.Namespace) -> None:
 
 
 def cmd_submit(args: argparse.Namespace) -> None:
-    if is_academy_or_pii_path(args.requests) or (args.out and is_academy_or_pii_path(args.out)):
+    if is_academy_or_pii_path(args.requests, args.academy) or (
+        args.out and is_academy_or_pii_path(args.out, args.academy)
+    ):
         fail("academy_path", "refusing Academy/PII path for Anthropic Batch API")
     api = load_api_policy()
     jobs = api.get("jobs", {})
@@ -719,7 +726,7 @@ def cmd_submit(args: argparse.Namespace) -> None:
             item = json.loads(line)
         except json.JSONDecodeError as exc:
             fail("requests_invalid_json", f"line {idx}: {exc}")
-        hit = scan_items([(idx, item)])
+        hit = scan_items([(idx, item)], args.academy)
         if hit is not None:
             hit_line, hit_form = hit
             code = "input_secret" if hit_form in SECRET_FORMS else "input_personal_data"
@@ -800,19 +807,20 @@ def cmd_submit(args: argparse.Namespace) -> None:
 
     # Recheck and reserve in one lock, before the key read and the POST.
     reservation_id = "rsv-" + secrets.token_hex(8)
+    reservation = {
+        "reservation_id": reservation_id,
+        "job": args.job,
+        "queue": queue,
+        "started_at": started_at,
+        "requests": len(requests_list),
+        "reserved_usd": round(worst_case_usd, 6),
+        "requests_sha256": req_sha256,
+    }
+    if args.academy:
+        reservation["content"] = "academy"
     with locked_ledger(ledger_path()) as ledger:
         check_grant_floor(grant_left_after(grant_left, grant_read_at, ledger.rows(), worst_case_usd), grant_floor)
-        ledger.append(
-            {
-                "reservation_id": reservation_id,
-                "job": args.job,
-                "queue": queue,
-                "started_at": started_at,
-                "requests": len(requests_list),
-                "reserved_usd": round(worst_case_usd, 6),
-                "requests_sha256": req_sha256,
-            }
-        )
+        ledger.append(reservation)
     try:
         key = read_key_file(str(api.get("key_file", "")))
         _, raw = api_request("POST", f"{API_BASE}/messages/batches", key, body={"requests": requests_list})
@@ -853,7 +861,7 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 
 def cmd_collect(args: argparse.Namespace) -> None:
-    if is_academy_or_pii_path(args.out):
+    if is_academy_or_pii_path(args.out, args.academy):
         fail("academy_path", "refusing Academy/PII output path")
     api = load_api_policy()
     key = read_key_file(str(api.get("key_file", "")))
@@ -937,6 +945,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps = sub.add_parser("submit", help="Validate budget & submit Message Batches API JSONL (half-price batch)")
     ps.add_argument("--job", required=True, help="Policy job name (drift|merge-review|mining|evals)")
     ps.add_argument("--requests", required=True, help="Path to requests.jsonl")
+    ps.add_argument("--academy", action="store_true", help=ACADEMY_HELP)
     ps.add_argument("--out", default="", help="Optional output dir for batch.json")
     ps.add_argument("--queue", default="auto", choices=("auto", "standard", "soak"))
     ps.add_argument("--cache-system", action="store_true", help="Attach ephemeral cache_control to system prompt")
@@ -950,6 +959,7 @@ def build_parser() -> argparse.ArgumentParser:
     pc = sub.add_parser("collect", help="Download results.jsonl and settle exact USD spend")
     pc.add_argument("--batch-id", required=True)
     pc.add_argument("--out", required=True, help="Output results.jsonl path")
+    pc.add_argument("--academy", action="store_true", help=ACADEMY_HELP)
     pc.add_argument("--wait", action="store_true", help="Poll until ended")
     pc.add_argument("--poll-seconds", type=int, default=15)
     pc.set_defaults(func=cmd_collect)

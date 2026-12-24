@@ -74,6 +74,8 @@ SUPPORTED_MODELS = {
 
 ACADEMY_PREFIXES = ("edu-", "education-", "academy-")
 PII_PATH_PARTS = ("consultations", "students", "student-records")
+ACADEMY_FORMS = frozenset({"kr_mobile", "email"})  # admitted with --academy (rules: R15); a secret or an rrn never is
+ACADEMY_HELP = "Academy work, pupil data included: admits its directories, phone numbers and mail addresses"
 
 
 class RunnerError(Exception):
@@ -238,11 +240,12 @@ def _iter_strings(obj: Any) -> Iterator[str]:
             stack.extend(reversed(list(cur.values())))
 
 
-def scan_items(objects: Any) -> tuple[int, str] | None:
+def scan_items(objects: Any, academy: bool = False) -> tuple[int, str] | None:
+    # A string is asked for a secret or an rrn before a phone number or a mail address, so skipping these hides neither.
     for line_no, obj in objects:
         for text in _iter_strings(obj):
             hit = _scan_string(text)
-            if hit is not None:
+            if hit is not None and not (academy and hit in ACADEMY_FORMS):
                 return (line_no, hit)
     return None
 
@@ -258,7 +261,9 @@ def scan_requests(path: str | os.PathLike[str]) -> tuple[int, str] | None:
     return scan_items(items)
 
 
-def is_academy_or_pii_path(raw_path: str) -> bool:
+def is_academy_or_pii_path(raw_path: str, academy: bool = False) -> bool:
+    if academy:  # declared Academy work (rules: R15)
+        return False
     for candidate in (Path(raw_path), Path(raw_path).resolve()):
         parts = [p.lower() for p in candidate.parts]
         for idx, part in enumerate(parts):
@@ -560,7 +565,7 @@ def contains_unsupported_input(obj: Any) -> bool:
 
 
 def prepare_requests(
-    path: Path, is_embedding: bool, price_row: dict[str, Decimal]
+    path: Path, is_embedding: bool, price_row: dict[str, Decimal], academy: bool = False
 ) -> tuple[int, bytes, int, int, int]:
     """Single-read snapshot: validate JSONL, refuse fileData/inlineData, cap maxOutputTokens,
     and compute conservative half-rate batch estimate in USD micros."""
@@ -580,7 +585,7 @@ def prepare_requests(
             obj = json.loads(line)
         except json.JSONDecodeError as exc:
             fail("requests_invalid_json", f"line {idx}: {exc}")
-        hit = scan_items([(idx, obj)])
+        hit = scan_items([(idx, obj)], academy)
         if hit is not None:
             hit_line, hit_form = hit
             code = "input_secret" if hit_form in SECRET_FORMS else "input_personal_data"
@@ -1169,7 +1174,7 @@ def release_reservation(lp: Path, rid: str, reason: str) -> None:
 
 
 def cmd_submit(args: argparse.Namespace) -> None:
-    if is_academy_or_pii_path(args.requests):
+    if is_academy_or_pii_path(args.requests, args.academy):
         fail("academy_path", "refusing Academy/PII path for Vertex batch")
     check_no_project_or_bucket_override(args)
     policy_data, vertex_cfg = load_vertex_policy()
@@ -1187,7 +1192,9 @@ def cmd_submit(args: argparse.Namespace) -> None:
         fail("unpriced_model", f"no price row for {short_model}@{location}")
 
     req_path = Path(args.requests)
-    count, upload_bytes, sum_in, sum_out, worst_case_micros = prepare_requests(req_path, embedding, price_row)
+    count, upload_bytes, sum_in, sum_out, worst_case_micros = prepare_requests(
+        req_path, embedding, price_row, args.academy
+    )
 
     now = utc_now()
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
@@ -1248,6 +1255,8 @@ def cmd_submit(args: argparse.Namespace) -> None:
         }
         if basis == "observed" and samples is not None:
             reserve_row["samples"] = samples
+        if args.academy:
+            reserve_row["content"] = "academy"
         ledger.append(reserve_row)
 
     # Pre-create phase: any failure definitely prevented job creation -> release reservation.
@@ -1710,6 +1719,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps = sub.add_parser("submit", help="Upload JSONL to GCS and start half-price Vertex Batch Job")
     ps.add_argument("--model", required=True, help=" | ".join(SUPPORTED_MODELS) + " | publishers/<...>")
     ps.add_argument("--requests", required=True, help="Path to Vertex JSONL requests file")
+    ps.add_argument("--academy", action="store_true", help=ACADEMY_HELP)
     ps.add_argument("--display-name", default="")
     ps.add_argument("--dry-run", action="store_true")
     ps.set_defaults(func=cmd_submit)
