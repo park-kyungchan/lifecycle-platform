@@ -135,7 +135,7 @@ def parse(round_, text):
         raise Refused(f"answer_to_another_wording@answer: the page had {head.group(3)}, the round file is {digest_of(round_)}; read it with the file of that page")
     if "[답 끝]" not in text:
         raise Refused("answer_cut@answer: the last line of the copied text is missing")
-    text = text[:text.index("[답 끝]")]
+    text = text[:text.rindex("[답 끝]")]  # his own words may hold the marker too
     items, changed, parts, unseen, key = items_of(round_), {}, {}, [], None
     for line in text[declared.end():].splitlines():
         line = line.strip()
@@ -160,7 +160,9 @@ def parse(round_, text):
         elif key and line:  # a terminal broke a long line
             parts[key][part] += " " + line
     for key, part in parts.items():
-        value = value_of(*items[key], part["value"], key) if key != "all" and "value" in part else None
+        if key != "all" and "value" not in part:
+            raise Refused(f"answer_unreadable@{key}: the line with → is missing")
+        value = value_of(*items[key], part["value"], key) if key != "all" else None
         changed[key] = [value, part.get("note", "")]
     count = len([key for key in changed if key != "all"])
     if int(declared.group(1)) != count:

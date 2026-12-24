@@ -114,6 +114,11 @@ class Read(Case):
         self.assertEqual(status, 0)
         self.assertIn("- 1-1 **his** a question with options? → other. His words: first second", out)
 
+    def test_the_end_marker_in_his_own_words_cuts_nothing(self):
+        status, out, _ = run("read", self.round(), self.answer("#1-1 a question", "  → (2) other", "  덧붙임: I wrote [답 끝] here", "[화면에서 보지 않음] 1-2"))
+        self.assertEqual(status, 0)
+        self.assertIn("1 of them he never had on the screen", out)
+
     def test_what_cannot_be_trusted_is_refused(self):
         cases = {
             "answer_of_another_round": self.answer(count=0, round_number=2).read_text(),
@@ -123,6 +128,7 @@ class Read(Case):
             "answer_cut": self.answer("#1-1 x", "  → (2) other", count=2).read_text(),
             "answer_cut@answer: the last line": self.answer("#1-1 x", "  → (2) other", "  덧붙임: half a").read_text().replace("[답 끝]", ""),
             "answer_unreadable@1-1": self.answer("#1-1 x", "  → (3) none").read_text(),
+            "answer_unreadable@1-1: the line with → is missing": self.answer("#1-1 x", "  덧붙임: a note").read_text(),
         }
         for code, text in cases.items():
             with self.subTest(code):

@@ -41,7 +41,7 @@ Search the corpus first (`python3 -I -B /root/workspace/external/reference-docs/
 
 A round is one evolution of three to four hours (`palantir/docs/foundry/aip-evolve/overview.md:11-39`): one target, one goal, about ten past cases with a known outcome, a limit of five iterations, and a proposal with its result, confidence and limits. Measure the baseline first; end with the same reading, and let it choose the next round. Targets are decisions that recur, the road of a change through `ap`, and the way of intent, design and plan. `ap evolve` compares baseline and candidate; repair what hinders you in `ap`, not beside it. The aim is that light models decide on the Ontology nearly as well as strong ones, with fewer tokens and minutes.
 
-Who builds a thing neither writes nor judges its criterion (`palantir/docs/foundry/ontology/ontology-design-validation.md:40`). For an intent, its criteria, a design, or an act that cannot be undone, first write your own answer in one line into the intent's note. Then start a fresh strong run of the other family with the user's own words and the raw sources, without your view, and add afterwards what it changed and by which fact. If such runs never change an answer, stop paying for them; if they always do, you follow the last voice. A counsel advises and never stands in for the user.
+Who builds a thing neither writes nor judges its criterion (`palantir/docs/foundry/ontology/ontology-design-validation.md:40`). Before you settle an intent, its criteria, a design, a plan, a deployment, anything else that affects the whole host, or an act that cannot be undone, first write your own answer in one line into the intent's note. Then take the counsel of both families ([forms.md](references/forms.md)), and add what it changed and by which fact, or "nothing". One counsel may cover the design, the plan and the deployment of one work; ask again only when what was decided changes. If counsels never change an answer, or always do, show the user the numbers: only the user changes this rule. A counsel advises and never stands in for the user.
 
 ## From want to first use
 
@@ -57,7 +57,7 @@ Who builds a thing neither writes nor judges its criterion (`palantir/docs/found
 | Most orders: the way is designed, a test decides | Helium, medium or high effort | PC |
 | Very many files, or a goal without a known way; attack | Neon | PC |
 | Lessons, documents | light Claude | beside their tools |
-| Intent, criteria, design, plan | strong Claude and Neon, fresh, apart | server |
+| Intent, criteria, design, plan, and counsel on them, on a deployment or on the whole host | strong Claude and Neon, fresh, apart | server |
 
 Run one worker for each area of files; the room of the machines that run them sets the number. [forms.md](references/forms.md) has the forms of an order, a counsel, a decision and an approval.
 
