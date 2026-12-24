@@ -13,14 +13,14 @@ included: what is done is read from the host, never from a note of an earlier ru
   install   script     the host's backup script is this tree's (the older one is kept)
             database   ap-pg private-create, then private-check
             rehearsal  ap-academy-rehearse on the newest backup, on a server of its own (--until rehearsal ends here:
-                       nothing so far touches the store)
+                       nothing so far touches the store; refused once the marker is set, for then only the rest is left)
             quiet      the backup timer is stopped and no backup runs
             freeze     freeze.json, then the store's write lock once: no action is in flight any more
             backup     a backup run whose last.json is later than the freeze and has no failure; the file it names
             compare    the live file equals that backup, row by row, and no process holds the live file
             copy       ont-pg-corpus sync-and-bench of that backup into the database
             cache      academy_read, which holds no row, gets a directory without a marker
-            marker     backend.json; a read through it answers as the backup does
+            marker     backend.json; a read through it answers as the backup does, and nobody has kept the SQLite file
             lift       freeze.json goes: from here on the store writes to PostgreSQL
             indexes    ont pg reconcile-indexes
             dump       a backup run of the new kind, proven the same way, restored into a scratch database and dropped
@@ -28,7 +28,8 @@ included: what is done is read from the host, never from a note of an earlier ru
             A stop between freeze and lift puts the store back on SQLite and lifts the freeze, for nothing was
             written meanwhile. A stop after lift leaves the store on PostgreSQL; the next install does what is left.
   back      quiet, freeze, then with the marker set: export (every action since the move, one snapshot, verified),
-            swap (the export becomes the SQLite store; the older file is kept), marker (removed), lift, backup, timer.
+            swap (the export becomes the SQLite store; the older file is kept), marker (removed, and no session is left
+            in the database), lift, backup, timer.
             A stop before the marker is gone leaves the store on PostgreSQL, with every action.
             --everything: then drop the database and its role, and put the kept backup script back. A revert of this
             change needs it first: the older ap-pg would write the database's rows into the dumps of the work.
@@ -161,6 +162,13 @@ def remove(path):
     with contextlib.suppress(FileNotFoundError):
         os.unlink(path)
     fsync_dir(os.path.dirname(path))
+
+
+def started(pid):
+    """When a process began, in seconds since boot, rounded down to a tick of the kernel's clock."""
+    with open(f"/proc/{pid}/stat", "rb") as fh:
+        # The name, in parentheses, may hold spaces and parentheses of its own; the start is the 22nd field of all.
+        return int(fh.read().rpartition(b")")[2].split()[19]) / os.sysconf("SC_CLK_TCK")
 
 
 def contents(connection):
@@ -416,9 +424,16 @@ class Move:
                          f" AND datname = '{self.pg.PRIVATE_DB}' AND pid <> pg_backend_pid();\n").strip()
         return None if n == "0" else f"{n} open transactions in {self.pg.PRIVATE_DB}"
 
-    def holders(self):
+    def sessions(self):
+        """Who is still connected to the database, in a transaction or not: it would go on writing there."""
+        n = self.pg_sql("SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend'"
+                        f" AND datname = '{self.pg.PRIVATE_DB}' AND pid <> pg_backend_pid();\n").strip()
+        return None if n == "0" else f"{n} sessions in {self.pg.PRIVATE_DB}"
+
+    def holders(self, marked=None):
         """Who would go on with the store as it was: a process with a file of it open, or an engine that was started on
-        it and keeps the backend it found. Named by pid and program only."""
+        it and keeps the backend it found. Named by pid and program only. `marked` is the moment since boot at which the
+        marker stood: an engine started later has found PostgreSQL, so only an open file counts against it."""
         found, inside, name = [], os.fsencode(self.store + "/"), os.fsencode(self.store)
         for pid in filter(str.isdigit, os.listdir("/proc")):
             if int(pid) == os.getpid():
@@ -429,7 +444,7 @@ class Move:
                 held = any(os.readlink(entry).startswith(inside)
                            for entry in map(os.fsencode, (f"/proc/{pid}/fd/{n}" for n in os.listdir(f"/proc/{pid}/fd")))
                            if os.path.islink(entry))
-                if not held and comm in ENGINES:
+                if not held and comm in ENGINES and (marked is None or started(pid) <= marked):
                     for source in ("cmdline", "environ"):
                         with open(f"/proc/{pid}/{source}", "rb") as fh:
                             held = held or re.search(re.escape(name) + rb"(?=[/\0]|$)", fh.read()) is not None
@@ -546,10 +561,14 @@ class Move:
     def set_marker(self, copy):
         with self.step("marker") as facts:
             put(self.path(MARKER), json.dumps(self.marker).encode() + b"\n", 0o600)
+            marked = time.clock_gettime(time.CLOCK_BOOTTIME)
             answer = self.roster(self.store)
             facts["read"] = len(answer)
             if copy is not None and answer != self.roster(copy):
                 raise Stop("read_differs", f"{READ} answers otherwise than the backup")
+            # Who opened the store between the last look and the marker has the old backend and would write there after
+            # the lift. Here, so that no way to the lift can leave it out, the one after a kill included.
+            self.until("store_in_use", lambda: self.holders(marked))
 
     def finish(self, lifted):
         with self.step("indexes"):
@@ -574,6 +593,9 @@ class Move:
         moved, frozen = self.on_postgresql(), self.frozen_for()
         if frozen == "back":
             raise Stop("way_back_begun", "run `ap-academy-move back` to its end first")
+        if moved and until:
+            # What is left to do lies behind the rehearsal: lifting the freeze is not what was asked for.
+            raise Stop("marker_set", "the marker names PostgreSQL already: `ap-academy-move install` does what is left")
         if moved:
             # Killed between marker and lift, or stopped after it: nothing of the copy is repeated.
             try:
@@ -680,6 +702,8 @@ class Move:
                     with self.step("marker") as facts:
                         remove(self.path(MARKER))
                         facts["read"] = len(self.roster(self.store))
+                        # Who found the marker a moment ago is connected, and would write there after the lift.
+                        self.until("database_in_use", self.sessions)
                 lifted = self.lift()
             except BaseException:
                 self.return_to(postgresql=moved)

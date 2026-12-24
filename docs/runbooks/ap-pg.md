@@ -14,7 +14,7 @@ one tool of the service; each verb prints one JSON line on stdout and exits 0 do
 | `probe` | `{"ok","version","vector","listen","memory","socket"}`: `ok` only when `SELECT 1` answers, extension `vector` is available and `docker port ap-pg 5432/tcp` is `127.0.0.1:5432` alone; `memory` holds `{"current_bytes","anon_bytes","file_bytes","shmem_bytes","limit_bytes"}` read from the container's cgroup v2 `memory.current`, `memory.stat` (`anon`/`file`/`shmem`) and `memory.max` (`"max"` as `null`) under `AP_PG_CGROUP_ROOT` (default `/sys/fs/cgroup`, checking `system.slice/docker-<id>.scope` then `docker/<id>`), or `null` when the container id or cgroup directory is absent; `socket` is true when `SELECT 1` answers as `ont_engine` in the database `corpus` through `/run/ap-pg/socket/.s.PGSQL.5432` without a password, and does not enter `ok`. The deliver health gate of lifecycle-platform runs it beside its other probes (`crates/ap/src/deliver_apollo.rs`). |
 | `dump` | as the container's `postgres` (`docker exec --user postgres`, peer), one `pg_dump -Fc` per database (every connectable non-template database but `academy` and `rehearse_*`: `corpus`, `postgres`) as members `<database>.dump` of one tar file `dumps/ap-pg-<UTC stamp>.dump` (0600); keeps the newest 3; refuses with `low_disk` when free space on `dumps/` is below 10 GiB. |
 | `dump-hot` | as the container's `postgres`, one `pg_dump -Fc -N public` of the same databases as members `<database>.dump` of `dumps/ap-pg-hot-<UTC stamp>.dump` (0600); excludes immutable `public` vector tables (~1.65 MiB vs ~551 MiB full dump); tiered retention: newest 8 dumps, newest 1 per UTC hour (24h), newest 1 per UTC day (3d); refuses with `low_disk` when free space on `dumps/` is below 10 GiB. |
-| `private-create` | makes the database `academy` and its role `academy_engine`, both named by `engine/crates/ont-pg/private-database.json` (section "The database of personal data"), after a new connection has met the new `pg_hba.conf`; answers `"changed"`, which is `[]` on a second run. |
+| `private-create` | makes the database `academy` and its role `academy_engine`, both named by `engine/crates/ont-pg/private-database.json` (section "The database of personal data"), after a new connection has met the new `pg_hba.conf`; answers `"changed"`, which is `[]` on a second run. Every run makes the server read its files again, so a run that was killed before the reload is mended by the next one. |
 | `private-check` | reads the separation back and tries it on the socket; exit 1 with `"wrong"` naming each fact that does not hold. Changes nothing. |
 | `dump-private` | one `pg_dump -Fc` of `academy` alone as `dumps-academy/ap-pg-academy-<UTC stamp>.dump` (0600), read back with `pg_restore --list`; the retention and the `low_disk` limit of `dump-hot`. |
 | `restore --file <dump> --database <db> --into <name>` | one database's archive out of any of the three dump files, in one transaction, into a scratch database it makes (`rehearse_*`) or into the database itself while that holds nothing of its own; `target_refused` for any other name, `target_not_empty` otherwise. The scratch copy of `academy` belongs to `postgres`, so `ont_engine` cannot open it. |
@@ -142,7 +142,9 @@ What it proves, and why a pasted list of commands did not:
   when `last.json` has an `at` in a later second than the freeze, no `code`, and `remote` `copied` or `unchanged`. It
   takes the file that this record names, and compares it with the live store row by row.
 - **Nobody goes on with the old store.** A process with a file of the store open, or an engine that was started on it (it
-  keeps the backend it found), stops the move and is named by its pid.
+  keeps the backend it found), stops the move and is named by its pid. It looks once more between the marker and `lift`:
+  who came in between stops it with `store_in_use`, and the store is back on SQLite, unfrozen. On the way back the same
+  holds for a session that is still connected to `academy` (`database_in_use`: the store stays on PostgreSQL).
 - **The store writes from `freeze` until `lift` nowhere; reads go on.** A stop in between puts it back on SQLite,
   unfrozen, with the timer running. After `lift` a stop leaves it on PostgreSQL, and the next `install` does the rest.
 
@@ -154,7 +156,8 @@ hand:
 ```
 
 `academy_memory.sqlite` stays where it is for 30 days; with the marker set nothing opens it, and it grows old from the
-first action on: never remove `backend.json` by hand, `back` exports first. `edu-ops` keeps its cache in a SQLite file
+first action on: never remove `backend.json` by hand, `back` exports first. Nothing removes it after the 30 days
+either; the rule below holds for it too. `edu-ops` keeps its cache in a SQLite file
 that it opens itself (`/var/lib/academy-read/edu-ops-cache.sqlite`), so a marker does not concern it.
 
 The engine's domain `academy_read` is different: a marker makes the engine open no SQLite file of that directory
@@ -164,6 +167,18 @@ without a marker. No job backs that directory up, because the domain can be made
 (`docs/academy-capture.md` there), and `edu-ops` runs no index into it (`cli.ts` passes `ontRunner: null`). On
 2026-12-24 it held no row. A row found at the move stops it (`cache_holds_rows`): then somebody uses the domain, and it
 needs a backup first.
+
+### After the way back: the older store that is kept
+
+Each `back` from PostgreSQL keeps the SQLite file that the export replaced as
+`/var/lib/agent-platform/academy-move/academy_memory.before-<stamp>.sqlite` (0600, the name is in the step `swap`). It
+is the store as it stood at the move, in plain, with everything personal in it, and no backup job reads or prunes it.
+
+- When it may go: `back` has ended with `"ok":true` (its step `backup` proves a copy of the present store), 30 days
+  have passed since, and a drill of the Academy (`ap-restore-drill-academy.service`) has passed after the way back. Until
+  then it is the one file that shows what the store was before the move.
+- By whom: never by itself. No script, timer or agent removes it, because deleting data is the user's word: whoever
+  leads the work names the file and the three facts to the user, and removes that one file only after a yes to it.
 
 ### Before a revert of this change
 
@@ -180,7 +195,8 @@ and admit nobody without the database.
 
 ### After the move
 
-The monthly drill (`ap-restore-drill.service`) restores the newest copy of the Academy's remote too: before the move
+The Academy has a monthly drill of its own (`ap-restore-drill-academy.service`, apart from the drill of the work, so that
+a failure of one hides nothing of the other). It restores the newest copy of the Academy's remote: before the move
 `academy_memory-*.sqlite.gpg`, after it `pg-academy-*.dump.gpg`, into a scratch database that belongs to `postgres`.
 
 `ap deliver` refreshes the DDL of `work` and `corpus` only. After an engine change of the DDL, by hand, with a dump of

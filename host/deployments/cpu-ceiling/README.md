@@ -27,7 +27,7 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
   `agents.slice` stays at 120 % for now and will drop to 80 % when the release is no longer compiled on this host
   (pull request 970), bringing the sum back to 180 %.
 - In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-deliver.service`, `ont-backup.service`,
-  `ap-measure-sessions.service`, `ap-storage-check.service`, `ap-restore-drill.service`,
+  `ap-measure-sessions.service`, `ap-storage-check.service`, `ap-restore-drill.service`, `ap-restore-drill-academy.service`,
   `ap-disk-series.service`, and transient stage units placed under the policy's `work.slice`.
 - In `system.slice`, under its 100 %: `ap-pg` (PostgreSQL), `ap-watch.service`
   (`deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (disabled, no `Slice=`).

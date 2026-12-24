@@ -103,6 +103,11 @@ elif me == "ont":
         if flag("kill-at-read") if marker else False:
             os.kill(os.getppid(), 9)
             time.sleep(1)
+        if marker and flag("opened-late"):
+            # Somebody has opened the SQLite file after the last look before the marker.
+            late = subprocess.Popen(["sleep", "60"], stdin=open(store / "academy_memory.sqlite"),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (bed / "late.pid").write_text(str(late.pid))
         if marker and flag("read-fails"):
             say({"status": "refused", "code": "store_failure"}, 2)
         answer = ids(bed / "database.sqlite" if marker else store / "academy_memory.sqlite")
@@ -148,6 +153,8 @@ def private_dumps_dir():
 def psql(sql, db="postgres", timeout=0):
     with open(bed / "log", "a") as fh:
         fh.write("psql " + db + ": " + sql)
+    if "pg_stat_activity" in sql and "xact_start" not in sql:
+        return (bed / "connected").read_text() if (bed / "connected").exists() else "0\n"
     if "pg_stat_activity" in sql:
         return (bed / "transactions").read_text() if (bed / "transactions").exists() else "0\n"
     if "FROM pg_namespace" in sql:
@@ -269,6 +276,16 @@ class Bed(unittest.TestCase):
         self.assertEqual((code, last), (0, {"ok": True, "verb": "install", "store": "postgresql", "frozen": False}), steps)
         return steps
 
+    def loaded(self):
+        """The script as a module, for what happens between two of its lines. Its signal handlers are taken back."""
+        loader = importlib.machinery.SourceFileLoader("ap_academy_move",
+                                                      str(self.bed / "clone" / "scripts" / "ap-academy-move"))
+        script = importlib.util.module_from_spec(importlib.util.spec_from_loader("ap_academy_move", loader))
+        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            self.addCleanup(signal.signal, s, signal.getsignal(s))
+        loader.exec_module(script)
+        return script
+
     def stopped(self, args, error, store="sqlite", **env):
         """The verb stops with `error`, and leaves a store that takes writes and a timer that runs."""
         code, last, steps = self.move(*args, **env)
@@ -387,6 +404,77 @@ class Install(Bed):
             finally:
                 old.communicate(b"\n")
 
+    def late_one(self):
+        pid = int((self.bed / "late.pid").read_text())
+        os.kill(pid, signal.SIGKILL)
+        return pid
+
+    def test_who_opened_the_old_store_after_the_last_look_stops_the_move_before_the_lift(self):
+        self.flag("opened-late", "1")
+        last, steps = self.stopped(["install"], "store_in_use", AP_MOVE_WAIT="1")
+        self.assertIn(f"sleep ({self.late_one()})", last["error"]["detail"])
+        self.assertEqual((steps["marker"]["ok"], "lift" in steps, steps["return"]["store"]), (False, False, "sqlite"))
+        self.assertEqual(self.held(), ["before", "after-the-stop"])
+        # The same on the way that goes on after a kill between the marker and the lift.
+        self.flag("kill-at-read", "1")
+        self.assertEqual(self.move("install")[0], -signal.SIGKILL)
+        self.flag("opened-late", "1")
+        self.stopped(["install"], "store_in_use", AP_MOVE_WAIT="1")
+        self.late_one()
+        self.moved()
+        self.assertEqual(self.held(), ["before", "after-the-stop", "after-the-stop"], "the way back lost nothing")
+
+    def test_an_engine_started_before_the_marker_stops_the_move_and_one_started_after_it_does_not(self):
+        engine = self.bed / "engine" / "ont"
+        engine.parent.mkdir()
+        shutil.copy(shutil.which("bash"), engine)
+        for early in (True, False):
+            with self.subTest(early=early), mock.patch.dict(os.environ, {**self.env, "AP_MOVE_WAIT": "1"}, clear=True):
+                script, running = self.loaded(), []
+                put, roster = script.put, script.Move.roster
+
+                def start():
+                    running.append(subprocess.Popen([str(engine), "-c", "echo; read _"], stdin=subprocess.PIPE,
+                                                    stdout=subprocess.PIPE, env={"INVENTED_STORE": str(self.store)}))
+                    running[-1].stdout.read(1)
+
+                def before(path, *rest):
+                    if early and path == str(self.store / "backend.json"):
+                        start()
+                        time.sleep(0.05)  # the kernel counts the start of a process in hundredths of a second
+                    put(path, *rest)
+
+                def after(move, store):
+                    if not early and store == str(self.store):
+                        time.sleep(0.05)
+                        start()
+                    return roster(move, store)
+
+                with mock.patch.object(script, "put", before), mock.patch.object(script.Move, "roster", after), \
+                        mock.patch.object(script, "emit", lambda obj: None):
+                    try:
+                        if early:
+                            with self.assertRaises(script.Stop) as ctx:
+                                script.Move().install(False)
+                            self.assertEqual(ctx.exception.code, "store_in_use")
+                            self.assertIn(f"ont ({running[0].pid})", ctx.exception.detail)
+                        else:
+                            script.Move().install(False)
+                    finally:
+                        for old in running:
+                            old.communicate(b"\n")
+                self.assertEqual((len(running), self.marked(), (self.store / "freeze.json").exists()), (1, not early, False))
+
+    def test_until_rehearsal_is_refused_once_the_marker_is_set_and_changes_nothing(self):
+        self.flag("kill-at-read", "1")
+        self.assertEqual(self.move("install")[0], -signal.SIGKILL)
+        code, last, steps = self.move("install", "--until", "rehearsal")
+        self.assertEqual((code, last["error"]["code"], last["store"], last["frozen"], list(steps)),
+                         (1, "marker_set", "postgresql", True, ["preflight"]))
+        self.moved()
+        code, last, steps = self.move("install", "--until", "rehearsal")
+        self.assertEqual((code, last["error"]["code"], last["frozen"], list(steps)), (1, "marker_set", False, ["preflight"]))
+
     def test_a_copy_a_read_or_a_door_that_is_wrong_leaves_the_store_on_sqlite(self):
         for flag, error in (("copy-differs", "sync_failed"), ("read-fails", "read_failed"), ("read-differs", "read_differs")):
             with self.subTest(flag):
@@ -479,19 +567,13 @@ class Install(Bed):
     def test_a_failure_after_the_freeze_is_gone_never_moves_the_store_again(self):
         """The freeze is lifted, somebody writes, and only then the step fails (its line cannot be printed): the action
         lies where the marker points, so the marker stays, there and on the way back."""
-        name = str(self.bed / "clone" / "scripts" / "ap-academy-move")
-        loader = importlib.machinery.SourceFileLoader("ap_academy_move", name)
-        script = importlib.util.module_from_spec(importlib.util.spec_from_loader("ap_academy_move", loader))
-        for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-            self.addCleanup(signal.signal, s, signal.getsignal(s))
-
         def cut(obj):
             if obj.get("step") == "lift":
                 self.assertTrue(self.act(f"just-after-the-lift-{self.marked()}"))
                 raise BrokenPipeError
 
         with mock.patch.dict(os.environ, self.env, clear=True):
-            loader.exec_module(script)
+            script = self.loaded()
             with mock.patch.object(script, "emit", cut):
                 for verb, on_postgresql in ((lambda m: m.install(False), True), (lambda m: m.back(False), False)):
                     with self.assertRaises(BrokenPipeError):
@@ -532,6 +614,16 @@ class Back(Bed):
         self.stopped(["back"], "transaction_open", store="postgresql", AP_MOVE_WAIT="1")
         (self.bed / "transactions").unlink()
         self.assertEqual(self.held(), ["before", "on-postgresql", "after-the-stop", "after-the-stop"])
+
+    def test_who_is_still_connected_to_the_database_stops_the_way_back_before_the_lift(self):
+        self.moved()
+        self.act("on-postgresql")
+        self.flag("connected", "1\n")
+        _, steps = self.stopped(["back"], "database_in_use", store="postgresql", AP_MOVE_WAIT="1")
+        self.assertEqual(("lift" in steps, steps["return"]["store"]), (False, "postgresql"))
+        (self.bed / "connected").unlink()
+        self.assertEqual(self.move("back")[0], 0)
+        self.assertEqual(self.held(), ["before", "on-postgresql", "after-the-stop"])
 
     def test_a_kill_on_the_way_back_is_ended_by_back_and_not_by_install(self):
         self.moved()

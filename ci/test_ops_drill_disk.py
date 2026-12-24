@@ -3,7 +3,7 @@
 - scripts/restore-drill.sh (monthly backup restore drill with fake rclone, fake gcloud, fake ont,
   and a real throwaway gpg key; no network)
 - scripts/ap-disk-series (daily disk usage series with bounded du -x and df -B1)
-- deploy/ap-restore-drill.{service,timer}, deploy/ap-disk-series.{service,timer}, and deploy/README.md
+- deploy/ap-restore-drill{,-academy}.{service,timer}, deploy/ap-disk-series.{service,timer}, and deploy/README.md
 """
 import gzip
 import hashlib
@@ -1101,12 +1101,6 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         tmr = (DEPLOY_DIR / "ap-restore-drill.timer").read_text(encoding="utf-8")
         script = DRILL_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh", svc)
-        self.assertIn(
-            "ExecStart=/usr/bin/env AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json AP_DRILL_DOMAIN=academy_memory "
-            "AP_DRILL_RECORD_STORE=/var/lib/ontology-platform/ont/v2 "
-            "/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh\n",
-            svc,
-        )
         self.assertIn("ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'", svc)
         self.assertIn("Environment=ONT_ROLE=measure", svc)
         self.assertIn("UMask=0077", svc)
@@ -1115,6 +1109,41 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertRegex(tmr, r"(?m)^RandomizedDelaySec=.+$")
         self.assertIn("OnCalendar=*-*-01 04:00:00 UTC", tmr)
         self.assertIn("shm_base=${AP_DRILL_SHM_BASE-/dev/shm}", script)
+
+    def test_each_drill_has_a_unit_of_its_own_so_that_neither_hides_the_other(self) -> None:
+        run = "ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh"
+        settings = "/etc/agent-platform/backup-academy.json"
+        work, own = (
+            (DEPLOY_DIR / f"{name}.service").read_text(encoding="utf-8").splitlines()
+            for name in ("ap-restore-drill", "ap-restore-drill-academy")
+        )
+        for lines in (work, own):
+            self.assertEqual([l for l in lines if l.startswith("Exec") and "StopPost" not in l], [run])
+        self.assertFalse([l for l in work if "academy" in l.lower()])
+        # Without its settings the drill of the Academy is skipped and does not fail; a drill that ran and failed does.
+        self.assertIn(f"ConditionPathExists={settings}", own[: own.index("[Service]")])
+        self.assertFalse([l for l in own if l.startswith("SuccessExitStatus=")])
+        for line in (
+            f"Environment=AP_BACKUP_CONFIG={settings}",
+            "Environment=AP_DRILL_DOMAIN=academy_memory",
+            "Environment=AP_DRILL_RECORD_STORE=/var/lib/ontology-platform/ont/v2",
+            "UMask=0077",
+        ):
+            self.assertIn(line, own)
+        # The drill of the work sweeps /dev/shm/ap-restore-drill.* of the host, at its start and at its end.
+        self.assertTrue([l for l in own if l.startswith("TemporaryFileSystem=/dev/shm:")])
+        self.assertFalse([l for l in own if l.startswith("ExecStopPost=")])
+        tmr = (DEPLOY_DIR / "ap-restore-drill-academy.timer").read_text(encoding="utf-8")
+        self.assertIn("OnCalendar=*-*-01 06:00:00 UTC", tmr)
+        self.assertIn("Persistent=true", tmr)
+        self.assertIn("WantedBy=timers.target", tmr)
+
+    def test_the_readme_names_the_directory_and_the_files_of_each_drill(self) -> None:
+        text = DEPLOY_README.read_text(encoding="utf-8")
+        section = text.split("## Monthly restore drill", 1)[1].split("\n## ", 1)[0]
+        for name in ("`ap-pg-hot-*.dump`", "`${AP_PG_DIR:-/var/lib/agent-platform/pg}/dumps/`", "`ap-pg-academy-*.dump`",
+                     "`${AP_PG_DIR:-/var/lib/agent-platform/pg}/dumps-academy/`", "ap-restore-drill-academy.service"):
+            self.assertIn(name, section)
 
     def test_disk_series_units_contract(self) -> None:
         svc = (DEPLOY_DIR / "ap-disk-series.service").read_text(encoding="utf-8")
@@ -1291,7 +1320,7 @@ case "$1" in
     printf '{"ok":true,"verb":"scratch-drop","database":"%s"}\\n' "$2"
     ;;
   restore)
-    [ "$2 $4 $6" = "--file --database --into" ] && [ -s "$3" ] && [[ "$7" =~ ^rehearse_drill_[a-z0-9]+$ ]] || exit 2
+    [ "$2 $4 $6" = "--file --database --into" ] && [ -s "$3" ] && [[ "$7" =~ ^rehearse_drill_academy_[a-z0-9]+$ ]] || exit 2
     if [ -n "${FAKE_RESTORE_FAIL:-}" ]; then
       echo '{"ok":false,"verb":"restore","error":"pg_restore_failed"}'
       exit 1
@@ -1486,8 +1515,24 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         proc = self.run_drill({"FAKE_RESTORE_FAIL": "1"})
         summary = json.loads(proc.stdout.strip())
         self.assertEqual((proc.returncode, summary["code"]), (1, "pg_restore_failed"))
-        self.assertIn("ap-pg scratch-drop rehearse_drill_", self.calls_log.read_text(encoding="utf-8"))
+        self.assertIn("ap-pg scratch-drop rehearse_drill_academy_", self.calls_log.read_text(encoding="utf-8"))
         self.assertEqual(list(self.shm_base.glob("ap-restore-drill.*")), [])
+
+    def test_each_drill_sweeps_its_own_stale_copies_and_leaves_those_of_the_other(self) -> None:
+        of_work, of_academy = "rehearse_drill_20261201t000000z", "rehearse_drill_academy_20261201t000000z"
+        stale = {"FAKE_STALE_DBS": f"{of_work} {of_academy}"}
+        tar_path = self.make_pg_tar()
+        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        for own, other in ((of_work, of_academy), (of_academy, of_work)):
+            with self.subTest(own):
+                self.calls_log.unlink(missing_ok=True)
+                proc = self.run_drill(stale)
+                self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+                calls = self.calls_log.read_text(encoding="utf-8").splitlines()
+                self.assertIn(f"ap-pg scratch-drop {own}", calls)
+                self.assertNotIn(f"ap-pg scratch-drop {other}", calls)
+            if own == of_work:
+                self.private_remote()
 
     def test_pg_restore_failure_still_drops_scratch_db_and_cleans_shm(self) -> None:
         tar_path = self.make_pg_tar()

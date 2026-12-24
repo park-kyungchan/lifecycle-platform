@@ -1,5 +1,5 @@
 [Unit]
-Description=Monthly restore drill for encrypted Ontology store backups
+Description=Monthly restore drill for the encrypted backups of the work's store
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 Wants=network-online.target
 After=network-online.target
@@ -7,8 +7,6 @@ After=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh
-# The Academy's copies have a remote directory of their own; the record of its drill goes to the store of the work.
-ExecStart=/usr/bin/env AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json AP_DRILL_DOMAIN=academy_memory AP_DRILL_RECORD_STORE=/var/lib/ontology-platform/ont/v2 /bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh
 ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'
 Slice=agents.slice
 Nice=10

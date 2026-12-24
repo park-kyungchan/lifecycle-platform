@@ -967,6 +967,20 @@ class PrivateDatabase(Bed):
         self.assertEqual([s for s in between if "pg_conf_load_time" in s], between)
         self.assertEqual(len(between), 4, "three old answers and the first new one")
 
+    def test_a_run_after_a_kill_between_the_files_and_the_reload_reloads_before_the_database(self):
+        self.ap_pg("prepare")
+        self.server()
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(appg, "reload_and_wait", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            appg.private_create([])
+        self.assertTrue((self.pg / "data" / "pg_hba.conf").exists())
+        self.assertNotIn("SELECT pg_reload_conf();\n", [c["stdin"] for c in self.calls("docker")])
+        code, out, _ = self.ap_pg("private-create")
+        self.assertEqual((code, out["changed"]), (0, ["database", "revoke", "grant"]), out)
+        stdins = [c["stdin"] for c in self.calls("docker")]
+        self.assertIn("SELECT pg_reload_conf();\n", stdins)
+        self.assertLess(stdins.index("SELECT pg_reload_conf();\n"), stdins.index("CREATE DATABASE academy;\n"))
+
     def test_a_server_that_never_reads_the_new_rules_gets_no_private_database(self):
         self.ap_pg("prepare")
         with mock.patch.dict(os.environ, {**self.env, "FAKE_RELOAD_LAG": "1000"}), \

@@ -21,7 +21,8 @@
 # or in the one that AP_DRILL_RECORD_STORE names: the store of the Academy has no such action.
 #
 # Exits 0 only when the drill and eval_run recording both succeed; exits non-zero on any failure so
-# ap watch's `services` detector opens `failed ap-restore-drill.service`
+# ap watch's `services` detector opens `failed ap-restore-drill.service` (the store of the work) or
+# `failed ap-restore-drill-academy.service` (the Academy's, a unit of its own: neither hides the other)
 # (palantir/docs/foundry/health-checks/checks-reference.md:52-53).
 # Never prints or writes credentials or secret material outside the ephemeral 0700 /dev/shm directory.
 set -euo pipefail
@@ -174,9 +175,9 @@ store_backend=${bkv[0]}
 pg_database=${bkv[1]}
 pg_schemas_csv=${bkv[2]}
 # The kind in the name of a dump, as scripts/backup-store.sh and ap-pg write it, and the directory of the plain dumps.
-pg_kind=hot; pg_dumps=$pg_dir/dumps
+pg_kind=hot; pg_dumps=$pg_dir/dumps; drill_db=rehearse_drill_
 if [ "$store_backend" = postgresql ] && [ "$pg_database" != corpus ]; then
-  pg_kind=$pg_database; pg_dumps=$pg_dir/dumps-$pg_database
+  pg_kind=$pg_database; pg_dumps=$pg_dir/dumps-$pg_database; drill_db=rehearse_drill_${pg_database}_
 fi
 if [ "$store_backend" = postgresql ] && [ "${#ap_pg_cmd[@]}" -eq 0 ]; then
   echo "refuse: ap-pg script not found" >&2
@@ -210,7 +211,7 @@ integrity=""
 inspect_json=""
 
 # Sweep any stale ap-restore-drill.* directories under shm_base left by a prior SIGKILL or OOM run.
-# ap-restore-drill.service is Type=oneshot on /dev/shm; tests and concurrent callers isolate via AP_DRILL_SHM_BASE.
+# Each unit is Type=oneshot; the Academy's has a /dev/shm of its own, tests and concurrent callers an AP_DRILL_SHM_BASE.
 for stale_dir in "$shm_base"/ap-restore-drill.*; do
   [ -e "$stale_dir" ] || [ -L "$stale_dir" ] || continue
   if [ ! -L "$stale_dir" ] && [ -d "$stale_dir/gnupg" ]; then
@@ -220,13 +221,14 @@ for stale_dir in "$shm_base"/ap-restore-drill.*; do
   rm -rf -- "$stale_dir"
 done
 
-# Sweep any stale rehearse_drill_* databases left by a prior SIGKILL, OOM, or timeout on PostgreSQL stores.
+# Sweep the stale scratch databases that a prior SIGKILL, OOM, or timeout of this very drill left on PostgreSQL. The name
+# tells whose they are: the other drill may be running on the same server.
 if [ "$store_backend" = postgresql ]; then
   if stale_dbs=$(docker exec --user postgres -i "$pg_container" \
     psql -X -q -v ON_ERROR_STOP=1 -A -t -U postgres -d postgres \
     <<< "SELECT datname FROM pg_database WHERE datname LIKE 'rehearse_drill_%' ORDER BY datname;" 2> /dev/null); then
     while IFS= read -r stale_db; do
-      [[ "$stale_db" =~ ^rehearse_drill_[a-z0-9_]+$ ]] || continue
+      [[ "$stale_db" =~ ^${drill_db}[0-9]{8}t[0-9]{6}z$ ]] || continue
       "${ap_pg_cmd[@]}" scratch-drop "$stale_db" > /dev/null 2>&1 || true
     done <<< "$stale_dbs"
   fi
@@ -353,7 +355,7 @@ fi
 if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ] && [ "$pg_kind" != hot ]; then
   # `scratch-create` would give the copy to ont_engine, the role of the work: the restore of ap-pg does not.
   # scratch_db is set first, so cleanup() drops the database even if the answer cannot be read.
-  scratch_db="rehearse_drill_${stamp,,}"
+  scratch_db="$drill_db${stamp,,}"
   restored=$("${ap_pg_cmd[@]}" restore --file "$plain_local" --database "$pg_database" --into "$scratch_db" 2> /dev/null) || restored=""
   if ! python3 -I -c 'import json, sys; d = json.loads(sys.argv[1]); assert d.get("ok") is True and d.get("into") == sys.argv[2]' "$restored" "$scratch_db" 2> /dev/null; then
     fail_code=pg_restore_failed
@@ -392,7 +394,7 @@ PY
   rm -f -- "$plain_local"
   if [ -z "$fail_code" ]; then
     pg_stamp=${stamp,,}
-    candidate_db="rehearse_drill_${pg_stamp}"
+    candidate_db="$drill_db$pg_stamp"
     # Set scratch_db before scratch-create so cleanup() drops it even if output parsing fails.
     scratch_db=$candidate_db
     create_out=$("${ap_pg_cmd[@]}" scratch-create "$candidate_db" 2> /dev/null) || create_out=""

@@ -1,0 +1,12 @@
+[Unit]
+Description=Monthly restore drill for the encrypted backups of the Academy's store
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+OnCalendar=*-*-01 06:00:00 UTC
+RandomizedDelaySec=1h
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

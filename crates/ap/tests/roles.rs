@@ -495,6 +495,7 @@ fn every_service_names_its_role() {
         ("ap-record-triage", "watch"),
         ("ap-measure-sessions", "measure"),
         ("ap-restore-drill", "measure"),
+        ("ap-restore-drill-academy", "measure"),
         ("ap-storage-check", "verifier"),
         ("ap-merge", "train"),
     ]);
