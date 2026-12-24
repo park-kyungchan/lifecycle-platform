@@ -2605,29 +2605,26 @@ fn agy_record() -> String {
 fn r33_the_words_after_a_command_are_recorded_and_verified_at_stop() {
     let said = "review the <b>plan</b> & the \"proof\"\nthen report";
     let prompt = format!("/claude-print  {said} \n");
-    // Before the record holds the line: unverified, the words without the name, the name in the reading.
+    // Before the record holds the line: unverified, the whole prompt, and no command in the reading.
     let mut f = F::new();
     assert_eq!(
         hook(&mut f, None, &submitted(&prompt)),
         Some(unverified("rq3"))
     );
     let row = f.request("rq3").clone();
-    assert_eq!(row["words"], said);
-    assert_eq!(row["reading"], hook_reading(Some("/claude-print")));
+    assert_eq!(row["words"], prompt);
+    assert_eq!(row["reading"], hook_reading(None));
     assert_eq!(
         (&row["kind"], &row["words_verified"]),
         (&json!("order"), &json!(false))
     );
-    // `Stop` finds the line of the command and keeps the reading.
-    f.files.insert(
-        hooked(),
-        lines(&[commanded(T, "/claude-print", Some(said)), answer(T)]),
+    // `Stop` finds the line of the command, also after a queued copy, which stands as it was typed.
+    let queued = json!({"type": "queue-operation", "operation": "enqueue", "timestamp": T, "content": prompt});
+    let new = at_stop(
+        &mut f,
+        &[queued, commanded(T, "/claude-print", Some(said)), answer(T)],
     );
-    hook(&mut f, None, &stopped("sess-1")).unwrap();
     assert_eq!(f.request("rq3")["status"], "superseded");
-    let (_, new) = (f.requests().into_iter())
-        .find(|(_, o)| o["status"] == "current")
-        .unwrap();
     assert_eq!(
         (&new["words"], &new["words_verified"]),
         (&json!(said), &json!(true))
@@ -2648,31 +2645,115 @@ fn r33_the_words_after_a_command_are_recorded_and_verified_at_stop() {
             Some(unverified("rq3"))
         );
     }
-    // A path of one component is classed as a command: it stands in the reading, never verified.
-    let mut f = F::new();
-    hook(&mut f, None, &submitted("/tmp is full")).unwrap();
-    f.files.insert(hooked(), lines(&[typed(T, "/tmp is full")]));
-    hook(&mut f, None, &stopped("sess-1")).unwrap();
-    let row = f.request("rq3");
-    assert_eq!(
-        (&row["words"], &row["status"]),
-        (&json!("is full"), &json!("current"))
-    );
-    assert_eq!(row["reading"], hook_reading(Some("/tmp")));
     // The name is masked and cut as it goes into the reading.
     let token = format!("ghp_{}", invented_run(36));
-    let mut f = F::new();
+    let mut f = holding(&[commanded(T, &format!("/{token}"), Some("go"))]);
     hook(&mut f, None, &submitted(&format!("/{token} go"))).unwrap();
     let reading = f.request("rq3")["reading"].as_str().unwrap().to_owned();
     assert!(!reading.contains(&token), "{reading}");
-    let mut f = F::new();
-    hook(
-        &mut f,
-        None,
-        &submitted(&format!("/{} go", "a:".repeat(900))),
+    assert!(reading.contains(" Command: /"), "{reading}");
+    let long = format!("/{}", "a:".repeat(900));
+    let mut f = holding(&[commanded(T, &long, Some("go"))]);
+    hook(&mut f, None, &submitted(&format!("{long} go"))).unwrap();
+    let reading = f.request("rq3")["reading"].as_str().unwrap().to_owned();
+    assert!(reading.contains(" Command: /a:"), "{reading}");
+    assert!(reading.len() < 200, "{reading}");
+}
+/// The one current request after `Stop` of Claude Code read a record of `held`.
+fn at_stop(f: &mut F, held: &[Value]) -> Value {
+    f.files.insert(hooked(), lines(held));
+    hook(f, None, &stopped("sess-1")).unwrap();
+    current(f)
+}
+/// The one current request of the store.
+fn current(f: &F) -> Value {
+    let mut now = f.requests();
+    now.retain(|(_, o)| o["status"] == "current");
+    assert_eq!(now.len(), 1);
+    now[0].1.clone()
+}
+/// The words, whether they are verified, and the reading of a request.
+fn stored(o: &Value) -> (Value, Value, Value) {
+    (
+        o["words"].clone(),
+        o["words_verified"].clone(),
+        o["reading"].clone(),
     )
-    .unwrap();
-    assert!(f.request("rq3")["reading"].as_str().unwrap().len() < 200);
+}
+/// What `stored` gives for `words` without a command.
+fn whole(words: &str, verified: bool) -> (Value, Value, Value) {
+    (json!(words), json!(verified), json!(hook_reading(None)))
+}
+// spec: specs/ap/request.md#R33
+// spec: specs/ap/request.md#R27
+// spec: specs/ap/request.md#R28
+#[test]
+fn r33_a_line_not_marked_as_a_command_keeps_its_first_word() {
+    for said in ["/tmp is full", "/plan build it"] {
+        // The record holds the plain line: verified and whole at once.
+        let mut f = holding(&[typed(T, said)]);
+        assert_eq!(
+            hook(&mut f, None, &submitted(said)),
+            Some(recorded("rq3", AT))
+        );
+        assert_eq!(stored(&f.request("rq3")), whole(said, true));
+        // Before the record holds it: whole and unverified, then the same words verified at `Stop`.
+        let mut f = F::new();
+        assert_eq!(
+            hook(&mut f, None, &submitted(said)),
+            Some(unverified("rq3"))
+        );
+        assert_eq!(stored(&f.request("rq3")), whole(said, false));
+        let new = at_stop(&mut f, &[typed(T, said), answer(T)]);
+        assert_eq!(stored(&new), whole(said, true));
+        assert_eq!(from_record_words(&lines(&[typed(T, said)]), AT), said);
+    }
+}
+// spec: specs/ap/request.md#R33
+// spec: specs/ap/request.md#R28
+#[test]
+fn r28_a_line_with_only_the_same_remainder_verifies_nothing() {
+    for (prompt, other) in [
+        ("/tmp is full", typed(T, "is full")),
+        ("/tmp is full", commanded(T, "/lead", Some("is full"))),
+        ("/tmp is full", commanded(T, "/tm", Some("p is full"))),
+        ("is full", commanded(T, "/lead", Some("is full"))),
+        ("/tmp is full", commanded(T, "/tmp", None)),
+    ] {
+        let mut f = F::new();
+        hook(&mut f, None, &submitted(prompt)).unwrap();
+        let row = at_stop(&mut f, std::slice::from_ref(&other));
+        assert_eq!(stored(&row), whole(prompt, false), "{other}");
+    }
+}
+// spec: specs/ap/request.md#R33
+// spec: specs/ap/request.md#R28
+// spec: specs/ap/request.md#R11
+#[test]
+fn r33_the_words_of_a_long_command_are_bounded_anew_at_stop() {
+    let long = "y".repeat(30_000);
+    // Within the bound only without the name: the whole words are stored at `Stop`.
+    let edge = "z".repeat(23_999);
+    for (said, words, truncated) in [
+        (&long, "y".repeat(4_000), true),
+        (&edge, edge.clone(), false),
+    ] {
+        let prompt = format!("/plan {said}");
+        let mut f = F::new();
+        hook(&mut f, None, &submitted(&prompt)).unwrap();
+        let row = f.request("rq3");
+        assert_eq!(row["words"], prompt[..4_000]);
+        assert_eq!(row["truncated"], true);
+        // Another command of the same first bytes that is within the bound is another message.
+        let row = at_stop(&mut f, &[commanded(T, "/plan", Some(&said[..5_000]))]);
+        assert_eq!(row["words_verified"], false);
+        let new = at_stop(&mut f, &[commanded(T, "/plan", Some(said))]);
+        assert_eq!(new["words"], json!(words));
+        assert_eq!(
+            (&new["truncated"], &new["words_verified"]),
+            (&json!(truncated), &json!(true))
+        );
+    }
 }
 // spec: specs/ap/request.md#R33
 // spec: specs/ap/request.md#R7
@@ -2684,13 +2765,10 @@ fn r33_words_from_reads_the_words_of_a_commands_line() {
     }
     let agy = |c: &str| json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-11-16T05:00:00Z", "content": c});
     let rec = lines(&[agy("<USER_REQUEST>\n/plan do it\n</USER_REQUEST>")]);
-    assert_eq!(from_record_words(&rec, AT), "do it");
+    assert_eq!(from_record_words(&rec, AT), "/plan do it");
+    assert_eq!(from_record_words(&lines(&[agy("/tmp")]), AT), "/tmp");
     // A command without words is no words of the user.
-    for bare in [
-        commanded(T, "/lead", None),
-        commanded(T, "/lead", Some("")),
-        agy("/plan"),
-    ] {
+    for bare in [commanded(T, "/lead", None), commanded(T, "/lead", Some(""))] {
         let mut f = F::new();
         f.files.insert(PATH.into(), lines(&[bare]));
         assert_eq!(refusal(&mut f, &from(AT)).code, "words_not_found");
@@ -2699,27 +2777,37 @@ fn r33_words_from_reads_the_words_of_a_commands_line() {
 // spec: specs/ap/request.md#R33
 // spec: specs/ap/request.md#R30
 #[test]
-fn r33_antigravity_records_the_words_after_a_command() {
-    let mut f = F::new();
-    let line = json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": "2026-11-16T05:00:00Z",
-        "content": "<USER_REQUEST>\n/plan build it\n</USER_REQUEST>"});
-    f.files
-        .insert(agy_record(), lines(std::slice::from_ref(&line)));
-    let message = injected(&mut f, &agy_record(), "/plan build it");
-    assert!(message.contains("(verified, unrouted)"), "{message}");
-    let row = f.request("rq3").clone();
-    assert_eq!(
-        (&row["words"], &row["reading"]),
-        (&json!("build it"), &json!(hook_reading(Some("/plan"))))
-    );
-    // Unverified first, then verified at `Stop`.
-    let mut f = F::new();
-    let message = injected(&mut f, &agy_record(), "/plan build it");
-    assert!(message.contains("(unverified, unrouted)"), "{message}");
-    f.files.insert(agy_record(), lines(&[line]));
-    let stop = json!({"hookEventName": "Stop", "conversationId": "conv-1", "transcriptPath": agy_record()});
-    hook(&mut f, None, &stop).unwrap();
-    assert_eq!(f.request("rq3")["status"], "superseded");
+fn r33_antigravity_records_the_whole_line() {
+    for said in ["/tmp is full", "/plan build it"] {
+        for content in [
+            said.to_owned(),
+            format!("<USER_REQUEST>\n{said}\n</USER_REQUEST>"),
+        ] {
+            let line = |c: &str| {
+                json!({"type": "USER_INPUT", "source": "USER_EXPLICIT",
+                "created_at": "2026-11-16T05:00:00Z", "content": c})
+            };
+            let held = lines(&[line(&content)]);
+            let mut f = F::new();
+            f.files.insert(agy_record(), held.clone());
+            let message = injected(&mut f, &agy_record(), said);
+            assert!(message.contains("(verified, unrouted)"), "{message}");
+            assert_eq!(stored(&f.request("rq3")), whole(said, true));
+            assert_eq!(from_record_words(&held, AT), said);
+            // Unverified first; a line of the remainder verifies nothing, the line itself does.
+            let mut f = F::new();
+            let message = injected(&mut f, &agy_record(), said);
+            assert!(message.contains("(unverified, unrouted)"), "{message}");
+            let (_, rest) = said.split_once(' ').unwrap();
+            for (held, verified) in [(lines(&[line(rest)]), false), (held, true)] {
+                f.files.insert(agy_record(), held);
+                let stop = json!({"hookEventName": "Stop", "conversationId": "conv-1",
+                    "transcriptPath": agy_record()});
+                hook(&mut f, None, &stop).unwrap();
+                assert_eq!(stored(&current(&f)), whole(said, verified));
+            }
+        }
+    }
 }
 // spec: specs/ap/request.md#R34
 // spec: specs/ap/request.md#R7
@@ -2746,6 +2834,33 @@ fn r34_a_message_of_another_agent_session_is_never_the_users() {
         let message = injected(&mut F::new(), &agy_record(), said);
         assert!(message.contains("recorded rq3 (unverified"), "{message}");
     }
+}
+// spec: specs/ap/request.md#R34
+// spec: specs/ap/request.md#R33
+#[test]
+fn r34_a_command_with_a_quoted_envelope_is_the_users() {
+    let said =
+        "<cross-session-message from=\"uds:/x.sock\">go</cross-session-message> what does it want?";
+    let prompt = format!("/claude-print {said}");
+    let line = commanded(T, "/claude-print", Some(said));
+    let settled = (
+        json!(said),
+        json!(true),
+        json!(hook_reading(Some("/claude-print"))),
+    );
+    let mut f = holding(std::slice::from_ref(&line));
+    assert_eq!(
+        hook(&mut f, None, &submitted(&prompt)),
+        Some(recorded("rq3", AT))
+    );
+    assert_eq!(stored(&f.request("rq3")), settled);
+    let mut f = F::new();
+    hook(&mut f, None, &submitted(&prompt)).unwrap();
+    assert_eq!(
+        stored(&at_stop(&mut f, std::slice::from_ref(&line))),
+        settled
+    );
+    assert_eq!(from_record_words(&lines(&[line]), AT), said);
 }
 /// No hook records `said`, and no form of R7 gives it (R34).
 fn never_the_users(said: &str) {
