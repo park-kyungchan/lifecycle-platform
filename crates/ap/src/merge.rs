@@ -3378,6 +3378,7 @@ fn serve_trunk(
             return res;
         }
     };
+    let mut last_served: Option<String> = None;
     loop {
         let trunk = match store::get_of::<objects::Trunk>(s, store, trunk_key) {
             Ok(Some(t)) => t,
@@ -3421,6 +3422,9 @@ fn serve_trunk(
             }
             return res;
         };
+        if last_served.as_deref() == Some(mk.as_str()) {
+            return res;
+        }
         if guard.is_some() && !res.tried.is_empty() && !still_same() {
             res.stale = true;
             return res;
@@ -3444,11 +3448,13 @@ fn serve_trunk(
         match served {
             Ok(Some(v)) => {
                 res.tried.push(v);
+                last_served = Some(mk);
                 if guard.is_none() {
                     return res;
                 }
             }
             Ok(None) => {
+                last_served = Some(mk);
                 if guard.is_none() {
                     return res;
                 }
@@ -3768,5 +3774,46 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             let code = refusal_status(&e);
             print_json(&refusal_json(&e), false, code)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "ap-merge-{label}-{}-{}",
+                std::process::id(),
+                SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    // spec: specs/ap/merge.md#R3
+    #[test]
+    fn same_binary_tracks_rename_replacement() {
+        let dir = ScratchDir::new("same-binary");
+        let target = dir.0.join("ap");
+        let replacement = dir.0.join("ap.new");
+        std::fs::write(&target, b"old-binary").unwrap();
+        let started = read_binary_id(&target);
+        assert!(started.is_some());
+        assert!(same_binary(Some(&target), started));
+
+        std::fs::write(&replacement, b"new-binary").unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+        assert!(!same_binary(Some(&target), started));
     }
 }

@@ -254,6 +254,10 @@ struct FakeStore {
     store_busy_remaining: usize,
     force_start_refusal: VecDeque<String>,
     fail_start_merge_for: Option<String>,
+    /// When set, the first `close_merge` or `refuse_merge` for this merge returns ok without
+    /// closing it, keeping it `"queued"` or `"started"` (a second call closes it normally so a
+    /// looping worker finishes for assertions).
+    keep_open_once: Option<(String, &'static str)>,
     force_merge_unit_refusal: Option<String>,
     applied_actions: Vec<(String, String, Value)>,
 }
@@ -275,6 +279,7 @@ impl FakeStore {
             store_busy_remaining: 0,
             force_start_refusal: VecDeque::new(),
             fail_start_merge_for: None,
+            keep_open_once: None,
             force_merge_unit_refusal: None,
             applied_actions: vec![],
         }
@@ -758,6 +763,14 @@ impl FakeStore {
                 } else if p.get("merged_commit").is_some() {
                     return Self::refuse("landed_needs_commit");
                 }
+                if self
+                    .keep_open_once
+                    .as_ref()
+                    .is_some_and(|(k, st)| k == mk && *st == "started")
+                {
+                    self.keep_open_once = None;
+                    return json!({"status": "ok", "result": {"outcome": "applied", "edits": []}});
+                }
                 let m_mut = self.merges.get_mut(mk).unwrap();
                 m_mut["status"] = json!("closed");
                 m_mut["outcome"] = json!(outcome);
@@ -790,6 +803,14 @@ impl FakeStore {
                 };
                 if m["status"] != "queued" {
                     return Self::refuse("merge_not_queued");
+                }
+                if self
+                    .keep_open_once
+                    .as_ref()
+                    .is_some_and(|(k, st)| k == mk && *st == "queued")
+                {
+                    self.keep_open_once = None;
+                    return json!({"status": "ok", "result": {"outcome": "applied", "edits": []}});
                 }
                 m["status"] = json!("closed");
                 m["outcome"] = p["outcome"].clone();
@@ -2130,11 +2151,14 @@ fn r4_sync_trunk_head_moved_review_missing_and_head_in_trunk() {
     let new_main = repo.merge_branch_into("main", "feat/in", "external merge");
     bed.store.reviews.get_mut("rev-3").unwrap()["status"] = json!("revoked");
 
-    // A pass tries one merge of the trunk: three passes close the three merges, in queue order.
-    for _ in 0..3 {
-        let out = bed.run_all().unwrap();
-        assert_eq!(out.exit, 11, "{}", out.value);
-    }
+    // One pass closes all three merges, in queue order, and lands none (exit 11).
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 11, "{}", out.value);
+    let rows = out.value["merges"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{}", out.value);
+    assert_eq!(rows[0]["merge"], m1);
+    assert_eq!(rows[1]["merge"], m2);
+    assert_eq!(rows[2]["merge"], m3);
     assert_eq!(bed.store.trunks[TRUNK_KEY]["tip"], new_main);
     assert_eq!(bed.store.merges[&m1]["outcome"], "head_moved");
     assert_eq!(bed.store.merges[&m2]["outcome"], "failed");
@@ -2268,14 +2292,14 @@ fn r5_r6_conflict_does_not_block_next_merge_and_start_retries_base_moved() {
         .unwrap()
         .to_owned();
 
-    // One merge a trunk a pass: the first pass tries PR #1 only and landed none (exit 11); the
-    // conflict does not hold PR #2, which the next pass lands.
+    // One pass closes PR #1 as conflict and does not block PR #2, which lands (exit 10).
     let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 11, "{}", out.value);
+    assert_eq!(out.exit, 10, "{}", out.value);
+    let rows = out.value["merges"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{}", out.value);
+    assert_eq!(rows[0]["merge"], m1);
+    assert_eq!(rows[1]["merge"], m2);
     assert_eq!(bed.store.merges[&m1]["outcome"], "conflict");
-    assert_eq!(bed.store.merges[&m2]["status"], "queued");
-    let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
 }
 
@@ -2437,8 +2461,8 @@ fn r18_a_failed_candidate_check_is_rerun_once_and_a_pass_lands_with_the_first_fa
         "{:?}",
         bed.gh_calls
     );
-    // The rerun is waited for inside the same check window.
-    assert!(bed.clock >= Duration::from_secs(90));
+    // The rerun is waited for inside the same check window (three polls of 10 s).
+    assert_eq!(bed.clock, Duration::from_secs(30));
     // The candidate stays the checked commit: it is pushed to the train branch once (the rerun
     // does not push again).
     assert_eq!(
@@ -5132,6 +5156,84 @@ fn r3_empty_store_ends_at_once_without_pausing() {
     assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(out.value, json!({"status": "done", "merges": []}));
     assert_eq!(bed.clock, Duration::ZERO);
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_same_merge_still_open_ends_part_without_error() {
+    // Store keeps the first merge queued after refuse_merge: the pass ends without looping,
+    // without an error row, and tries that merge only once.
+    {
+        let repo = BareRepo::new("r3-stuck-queued");
+        let base = repo.tip("main");
+        let h1 = repo.commit_from("main", "feat/stuck1", "a.txt", "pr1\n", "pr 1");
+        let h2 = repo.commit_from("main", "feat/stuck2", "b.txt", "pr2\n", "pr 2");
+        let tip = repo.commit_on("main", "a.txt", "main1\n", "main 1");
+
+        let mut bed = Bed::new(&repo);
+        bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+        bed.add_pr(1, "feat/stuck1", &h1, &base);
+        bed.add_pr(2, "feat/stuck2", &h2, &tip);
+        bed.add_accept_review("rev-1", 1, &h1);
+        bed.add_accept_review("rev-2", 2, &h2);
+        bed.set_commit_check_success();
+        let m1 = bed.req(&req_body(1, &h1)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let m2 = bed.req(&req_body(2, &h2)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        bed.store.keep_open_once = Some((m1.clone(), "queued"));
+
+        let out = bed.run_all().unwrap();
+        let rows = out.value["merges"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{}", out.value);
+        assert_eq!(rows[0]["merge"], m1);
+        assert!(rows[0].get("error").is_none(), "{}", out.value);
+        assert_eq!(out.exit, 11, "{}", out.value);
+        assert_eq!(bed.store.merges[&m1]["status"], "queued");
+        assert_eq!(bed.store.merges[&m2]["status"], "queued");
+        assert_eq!(
+            bed.store
+                .applied_actions
+                .iter()
+                .filter(|(a, _, p)| a == "refuse_merge" && p["merge"]["native_key"] == m1)
+                .count(),
+            1
+        );
+    }
+
+    // Store keeps the first merge started (and active_merge set) after close_merge: the pass ends
+    // without looping, without an error row, and tries that merge only once.
+    {
+        let repo = BareRepo::new("r3-stuck-started");
+        let (mut bed, [m1, m2, _], _) = three_machine_merges(&repo);
+        bed.store.keep_open_once = Some((m1.clone(), "started"));
+
+        let out = bed.run_all().unwrap();
+        let rows = out.value["merges"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{}", out.value);
+        assert_eq!(rows[0]["merge"], m1);
+        assert_eq!(rows[0]["outcome"], "landed");
+        assert!(rows[0].get("error").is_none(), "{}", out.value);
+        assert_eq!(out.exit, 0, "{}", out.value);
+        assert_eq!(bed.store.merges[&m1]["status"], "started");
+        assert_eq!(
+            bed.store.trunks[TRUNK_KEY]["active_merge"]["native_key"],
+            m1
+        );
+        assert_eq!(bed.store.merges[&m2]["status"], "queued");
+        assert_eq!(
+            bed.store
+                .applied_actions
+                .iter()
+                .filter(|(a, _, p)| a == "close_merge" && p["merge"]["native_key"] == m1)
+                .count(),
+            1
+        );
+    }
 }
 
 // spec: specs/ap/merge.md#R3
