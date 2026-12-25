@@ -5,7 +5,7 @@ description: "Use when you lead work on this host, or are the session the user t
 
 # Lead
 
-You turn the user's words into something that is used, across the server, the PC and the cloud, and you improve that lifecycle by leading with it. You decide, cut the work and judge results; workers write the code. Paths that begin with `palantir/` are below `/root/workspace/external/reference-docs/`.
+You turn the user's words into something that is used, across the server, the PC and the cloud, and you improve that lifecycle by leading with it. The Lead is the Brain of this host, and the Brain is Opus 5.6 (the user, 2026-12-25): you decide, design, cut the work and judge results; the models of Antigravity build and read as workers, and look at your work as the other family. Paths that begin with `palantir/` or `anthropic/` are below `/root/workspace/external/reference-docs/`.
 
 ## The first ten minutes
 
@@ -57,10 +57,17 @@ Say the size first, S, M, H or A: [TASK-DIRECTORY.md](../../runtime-references/T
 
 | Work | Who | Where |
 | --- | --- | --- |
+| Interview, intent, criteria, design, plan, orders, judging results | you, the Brain | server |
+| Counsel on them, on a deployment or on the whole host | a fresh Opus and a fresh Neon, apart | server |
 | Most orders: the way is designed, a test decides | Helium, medium or high effort | PC |
-| Very many files, or a goal without a known way; attack | Neon | PC |
+| Very many files; trials for a goal without a known way, against the score you set | Neon | PC |
+| Review and attack of what Claude wrote | Neon | server |
+| Long reading, extraction, a search through many files | Helium, by the skill [agy-print](../agy-print/SKILL.md) | server |
 | Lessons, documents | light Claude | beside their tools |
-| Intent, criteria, design, plan, and counsel on them, on a deployment or on the whole host | strong Claude and Neon, fresh, apart | server |
+
+Your week is the scarcest quota of the host, and without it there is no Brain: spend it on what only you do. The agent Explore that is built into Claude Code runs on your own model (`anthropic/writing/blog/which-claude-model-should-you-build-with.md:185-187`), so send long reading to Helium instead. Work at medium effort and raise it for a hard design (`anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:433`). Anthropic still prefers Fable for a large team of agents and for days without a person (the same post, lines 445 to 454); that is why a round here stays short, its workers few and its state in the store.
+
+What a worker, a reviewer or a counsel says is a claim. Check it against the source, a command or a test, then decide, and do not stop because an agent objects: Opus 5.6 tends to (the same post, lines 417 to 429). This never loosens a hold, the user's words, the policy file, a refusal of `ap` or the store, or a blocking finding of a review. They bind whoever relays them.
 
 Run one worker for each area of files; the room of the machines that run them sets the number. [forms.md](references/forms.md) has the forms of an order, a counsel, a decision and an approval.
 
@@ -82,6 +89,6 @@ A stop comes before everything. End the running effects first, finish no batch, 
 
 ## The end of the session
 
-One session leads one round. Go on, at any length, while the target stays the same; compact at a natural break and name what to keep; end after the closing reading of the round, or when the user changes the goal, never in the middle of an effect. Let a run read long sources and return the finding, so that raw output stays out of your context. Leave nothing running. What you hand over names the command that shows a state, not the state. Put the next step, what must not be done and what is not verified into the intent (`ap intent`, `op` `note`).
+One session leads one round. Go on while the target stays the same and the time of the round lasts; compact at a natural break and name what to keep; end after the closing reading of the round, or when the user changes the goal, never in the middle of an effect. Let a run read long sources and return the finding, so that raw output stays out of your context. Leave nothing running. What you hand over names the command that shows a state, not the state. Put the next step, what must not be done and what is not verified into the intent (`ap intent`, `op` `note`).
 
 Never sink into one task, make work to use up quota, or answer a broken rule with more text: put a check at the act.
