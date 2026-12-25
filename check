@@ -13,8 +13,9 @@
 #   ./check lint     the non-Python content steps, then rustfmt and clippy (the CI job `lint`)
 #   ./check test [--shard <name>]
 #                    everything of ./check but the content steps, rustfmt and clippy (the CI job `test`), or one entry of ci/test-shards.json
-#   --jobs <N>       (modes all, content and python; N is 1 to 16) runs the Python steps as up to N processes at once,
-#                    each step's output printed whole in the steps' order; python defaults to 4, all/content to 1
+#   --jobs <N>       (modes all, content and python; N is 1 to 16) runs the Python steps (and in content, the shell
+#                    steps too) as up to N processes at once, each step's output printed whole in the steps' order;
+#                    python defaults to 4, all/content to 1
 #   ./check engine   only the engine's steps: rustfmt, clippy and the tests of the workspace engine/, its trace of
 #                    specs/ont/ and the test of its installer (the CI job `engine` when engine/ changed)
 set -euo pipefail
@@ -157,9 +158,13 @@ TESTS_EXCLUDE=(
 TESTS_EXCLUDE_REASONS=(
   "tests/test_kcpalantir_feed.py:python-pg lane — runs in GitHub CI python-pg job via ./check python-pg --ci-ephemeral-pg"
 )
+# Single-place list of divided ci/ test files: "<file>:<parts>" (each must be a file in ci/).
+CI_SPLIT_TESTS=(
+  "test_ap_academy_move.py:4"
+)
 # The Python steps, the one list of them: python_step_list prints one step per line, as the shell runs it (a line that
 # is empty or starts with `#` is no step). python_steps runs them one by one, in this order, and stops at the first
-# that fails; with `--jobs <N>` above 1 they run as up to N processes at once (python_steps_parallel).
+# that fails; with `--jobs <N>` above 1 they run as up to N processes at once (steps_parallel).
 python_step_list() {
   cat <<'STEPS'
 python3 -I -B ci/check-content.py
@@ -199,14 +204,43 @@ STEPS
     done
   fi
   # Every ci/test_*.py in sorted order, but those that build their stores with the engine: each of these has a step
-  # of its own after the build.
+  # of its own after the build. Files in CI_SPLIT_TESTS become N parts run by ci/run_part.py.
+  local split_entry split_file split_parts split_found k
+  for split_entry in "${CI_SPLIT_TESTS[@]+"${CI_SPLIT_TESTS[@]}"}"; do
+    split_file=${split_entry%%:*}
+    split_parts=${split_entry#*:}
+    if [ -z "$split_file" ] || [ "$split_file" = "$split_entry" ] || [ ! -f "ci/$split_file" ]; then
+      echo "split_test_missing@check: ci/$split_file" >&2
+      return 1
+    fi
+    case "$split_parts" in
+      ''|*[!0-9]*|0)
+        echo "split_test_invalid@check: $split_entry" >&2
+        return 1
+        ;;
+    esac
+  done
   for test in $(cd ci && printf '%s\n' test_*.py | LC_ALL=C sort); do
     case " $after_build " in *" $test "*) continue ;; esac
+    split_found=0
+    for split_entry in "${CI_SPLIT_TESTS[@]+"${CI_SPLIT_TESTS[@]}"}"; do
+      split_file=${split_entry%%:*}
+      split_parts=${split_entry#*:}
+      if [ "$test" = "$split_file" ]; then
+        for ((k = 0; k < split_parts; k++)); do
+          printf 'python3 -I -B ci/run_part.py %s %d/%d\n' "$test" "$k" "$split_parts"
+        done
+        split_found=1
+        break
+      fi
+    done
+    [ "$split_found" -eq 1 ] && continue
     printf 'python3 -I -B -m unittest discover -s ci -p %s\n' "$test"
   done
 }
 python_steps_load() {
-  local line py_tests=0
+  local raw line py_tests=0
+  raw=$(python_step_list) || return $?
   python_step_lines=()
   while IFS= read -r line; do
     case "$line" in
@@ -218,7 +252,7 @@ python_steps_load() {
         esac
         ;;
     esac
-  done < <(python_step_list)
+  done <<< "$raw"
   if [ "$py_tests" -eq 0 ]; then
     echo "discovered 0 tests/test_*.py" >&2
     return 1
@@ -228,33 +262,68 @@ python_steps() {
   local step
   python_steps_load
   if [ "$jobs" -gt 1 ]; then
-    python_steps_parallel "$jobs"
+    steps_parallel "$jobs" "${python_step_lines[@]}"
     return
   fi
   for step in "${python_step_lines[@]}"; do
     eval "$step"
   done
 }
-# The steps as up to $1 processes at once, started in their order. Each one's output (standard output and standard
-# error together) goes to a file, and is printed whole, in the steps' order, once that step and every step before it
-# have ended; the ids of the declared skips that a step appends go to a file of its own, and to the file of the check in
-# the steps' order, so that the line of the skips is as one by one. All started steps run to their end; then each failed step has one line on standard error, and the check
-# ends with exit 1.
-python_steps_parallel() {
-  local n=$1 total=${#python_step_lines[@]} dir i started=0 finished=0 printed=0 waited step_tmp
+# The single list of shell test scripts run by every mode (all, content, lint).
+SHELL_STEPS=(
+  "scripts/test-install-content.sh"
+  "scripts/test-pc-pull.sh"
+  "scripts/test-backup-store.sh"
+  # The archive tool of old session records (fakes of rclone, gpg and ont on PATH; the real zstd; no network).
+  "scripts/test-ap-archive.sh"
+  # The tests of the Git configuration and of the policy's installer (scratch directories and fakes; no network, no
+  # root, no host file).
+  "host/scripts/test-git-config.sh"
+  "host/scripts/test-install-etc.sh"
+)
+# True when a pool step should start before the shorter steps so the pool does not end with one long step alone.
+is_long_step() {
+  case "$1" in
+    "python3 -I -B ci/run_part.py "*|"bash scripts/test-ap-archive.sh") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+# The steps as up to $1 processes at once. Long steps (divided parts and scripts/test-ap-archive.sh) start first;
+# each step's output (standard output and standard error together) goes to a file, and is printed whole, in the list's
+# order, once that step and every step before it have ended; the ids of the declared skips that a step appends go to a
+# file of its own, and to the file of the check in the list's order, so that the line of the skips is as one by one.
+# All started steps run to their end; then each failed step has one line on standard error, in the list's order, and
+# the check ends with exit 1.
+steps_parallel() {
+  local n=$1
+  shift
+  local pool_lines=("$@")
+  local total=${#pool_lines[@]} dir i idx started=0 finished=0 printed=0 waited step_tmp
+  local start_order=()
   local ids_file=$CHECK_SKIPS
+  for ((i = 0; i < total; i++)); do
+    if is_long_step "${pool_lines[$i]}"; then
+      start_order+=("$i")
+    fi
+  done
+  for ((i = 0; i < total; i++)); do
+    if ! is_long_step "${pool_lines[$i]}"; then
+      start_order+=("$i")
+    fi
+  done
   dir=$(mktemp -d "${TMPDIR:-/tmp}/ap-check-python.XXXXXXXX")
   trap 'rm -rf -- "$dir" "$skips_dir"' EXIT
   while [ "$printed" -lt "$total" ]; do
     while [ "$started" -lt "$total" ] && [ $((started - finished)) -lt "$n" ]; do
-      step_tmp="$dir/tmp-$started"
+      idx=${start_order[$started]}
+      step_tmp="$dir/tmp-$idx"
       mkdir -p -- "$step_tmp"
       (
         rc=0
-        : > "$dir/$started.skips"
-        TMPDIR="$step_tmp" CHECK_SKIPS="$dir/$started.skips" bash -c "set -e; ${python_step_lines[$started]}" > "$dir/$started.out" 2>&1 || rc=$?
-        echo "$rc" > "$dir/$started.rc.tmp"
-        mv -- "$dir/$started.rc.tmp" "$dir/$started.rc"
+        : > "$dir/$idx.skips"
+        TMPDIR="$step_tmp" CHECK_SKIPS="$dir/$idx.skips" bash -c "set -e; ${pool_lines[$idx]}" > "$dir/$idx.out" 2>&1 || rc=$?
+        echo "$rc" > "$dir/$idx.rc.tmp"
+        mv -- "$dir/$idx.rc.tmp" "$dir/$idx.rc"
       ) &
       started=$((started + 1))
     done
@@ -263,12 +332,14 @@ python_steps_parallel() {
     if [ "$waited" -eq 127 ]; then
       # No process is left: a step that never wrote its status was killed.
       for ((i = 0; i < started; i++)); do
-        [ -e "$dir/$i.rc" ] || echo 1 > "$dir/$i.rc"
+        idx=${start_order[$i]}
+        [ -e "$dir/$idx.rc" ] || echo 1 > "$dir/$idx.rc"
       done
     fi
     finished=0
     for ((i = 0; i < started; i++)); do
-      if [ -e "$dir/$i.rc" ]; then finished=$((finished + 1)); fi
+      idx=${start_order[$i]}
+      if [ -e "$dir/$idx.rc" ]; then finished=$((finished + 1)); fi
     done
     while [ "$printed" -lt "$total" ] && [ -e "$dir/$printed.rc" ]; do
       cat -- "$dir/$printed.out"
@@ -279,7 +350,7 @@ python_steps_parallel() {
   local failed=0
   for ((i = 0; i < total; i++)); do
     if [ "$(cat -- "$dir/$i.rc")" != 0 ]; then
-      echo "python_step_failed@check: ${python_step_lines[$i]}" >&2
+      echo "python_step_failed@check: ${pool_lines[$i]}" >&2
       failed=1
     fi
   done
@@ -287,16 +358,20 @@ python_steps_parallel() {
   trap 'rm -rf -- "$skips_dir"' EXIT
   if [ "$failed" -ne 0 ]; then exit 1; fi
 }
+content_steps_parallel() {
+  local s pool=()
+  python_steps_load
+  pool=("${python_step_lines[@]}")
+  for s in "${SHELL_STEPS[@]}"; do
+    pool+=("bash $s")
+  done
+  steps_parallel "$jobs" "${pool[@]}"
+}
 shell_steps() {
-  bash scripts/test-install-content.sh
-  bash scripts/test-pc-pull.sh
-  bash scripts/test-backup-store.sh
-  # The archive tool of old session records (fakes of rclone, gpg and ont on PATH; the real zstd; no network).
-  bash scripts/test-ap-archive.sh
-  # The tests of the Git configuration and of the policy's installer (scratch directories and fakes; no network, no
-  # root, no host file).
-  bash host/scripts/test-git-config.sh
-  bash host/scripts/test-install-etc.sh
+  local s
+  for s in "${SHELL_STEPS[@]}"; do
+    bash "$s"
+  done
 }
 
 if [ "$mode" = python ]; then
@@ -490,8 +565,12 @@ PYEOF
   exit 0
 fi
 if [ "$mode" = all ] || [ "$mode" = content ]; then
-  python_steps
-  shell_steps
+  if [ "$mode" = content ] && [ "$jobs" -gt 1 ]; then
+    content_steps_parallel
+  else
+    python_steps
+    shell_steps
+  fi
 elif [ "$mode" = lint ]; then
   # Fast-fail on formatting before running ~90s of shell tests (skip only on own flock re-exec).
   if [ -z "${AP_CHECK_FMT_DONE:-}" ]; then

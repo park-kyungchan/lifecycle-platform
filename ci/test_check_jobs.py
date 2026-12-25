@@ -3,6 +3,7 @@
 The scratch tree holds a copy of ./check and stand-ins of the Python steps, each of which logs its start and end and
 prints two lines. Run: python3 -I -B -m unittest discover -s ci -p test_check_jobs.py
 """
+import json
 import os
 import re
 import shutil
@@ -47,11 +48,25 @@ TEST_FILES_SORTED = sorted([
     "tests/test_dashboard_sanitizer.py",
     "tests/test_fk_compact_hook.py",
 ])
+RUN_PART = REPO / "ci" / "run_part.py"
+SHELL_ORDER = [
+    "test-install-content.sh", "test-pc-pull.sh", "test-backup-store.sh", "test-ap-archive.sh",
+    "test-git-config.sh", "test-install-etc.sh",
+]
+SPLIT_PARTS = [f"ci/test_ap_academy_move.py:{k}" for k in range(4)]
 ORDER = ["check-content", "github/test_gh.py", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace",
          "check-citations", "check-schema-use", "skips",
          "scripts/test-ap-adhoc-run.py",
          *TEST_FILES_SORTED,
-         "ci/test_a.py", "ci/test_b.py"]
+         "ci/test_a.py", *SPLIT_PARTS, "ci/test_b.py"]
+ACADEMY_MOVE = RUN + (
+    "import unittest\n"
+    "class MoveT(unittest.TestCase):\n"
+    "    def test_0(self): self.assertFalse(run('ci/test_ap_academy_move.py:0'))\n"
+    "    def test_1(self): self.assertFalse(run('ci/test_ap_academy_move.py:1'))\n"
+    "    def test_2(self): self.assertFalse(run('ci/test_ap_academy_move.py:2'))\n"
+    "    def test_3(self): self.assertFalse(run('ci/test_ap_academy_move.py:3'))\n"
+)
 SCRIPTS = ["check-content", "check-host", "check-policy-model-lists", "check-map", "check-spec-trace", "check-citations",
            "check-schema-use", "skips"]
 
@@ -67,6 +82,7 @@ class CheckJobs(unittest.TestCase):
         for d in ("ci", "scripts", "tests", "github", "host/scripts"):
             (repo / d).mkdir(parents=True)
         shutil.copy2(CHECK, repo / "check")
+        shutil.copy2(RUN_PART, repo / "ci" / "run_part.py")
         for name in SCRIPTS:
             (repo / "ci" / f"{name}.py").write_text(SCRIPT % name)
         for rel in ("github/test_gh.py", "tests/test_dashboard_sanitizer.py", "tests/test_fk_compact_hook.py", "tests/test_kcpalantir_feed.py",
@@ -74,6 +90,7 @@ class CheckJobs(unittest.TestCase):
                     "tests/test_ap_storage_check.py",
                     "ci/test_a.py", "ci/test_b.py"):
             (repo / rel).write_text(UNIT % rel)
+        (repo / "ci" / "test_ap_academy_move.py").write_text(ACADEMY_MOVE)
         (repo / "scripts" / "test-ap-adhoc-run.py").write_text(SCRIPT % "scripts/test-ap-adhoc-run.py")
         # The tests that have a step of their own after the build are no step of the Python list.
         (repo / "ci" / "test_question_set.py").write_text("raise SystemExit('not a Python step')\n")
@@ -218,7 +235,10 @@ class CheckJobs(unittest.TestCase):
                     "python_step_failed@check: python3 -I -B -m unittest discover -s ci -p test_a.py",
                 ])
                 self.assertFalse(any(line.startswith("check: ") for line in out), out)
-                self.assertFalse(any(w == "shell" for w, _ in events), "no later step of the mode runs")
+                if mode == "content":
+                    self.assertEqual(sorted(n for w, n in events if w == "shell"), sorted(SHELL_ORDER))
+                else:
+                    self.assertFalse(any(w == "shell" for w, _ in events), "no later step of the mode runs")
                 # The failed-test line of unittest stays on a line of its own.
                 self.assertIn("FAIL: test_it (test_a.T.test_it)", out)
 
@@ -238,9 +258,10 @@ class CheckJobs(unittest.TestCase):
                 nproc.write_text(f"#!/bin/sh\necho {cpus}\n")
                 nproc.chmod(0o755)
                 extra = {"PATH": f"{bin_dir}:{ENV['PATH']}", "AP_CHECK_HOST": host}
-                # The first steps, as many as the bound, wait for each other on a slow host too; the rest do not wait.
+                # The first steps in start order (divided parts first), as many as the bound, wait for each other on a slow host too; the rest do not wait.
+                start_seq = [*SPLIT_PARTS, *(n for n in ORDER if n not in SPLIT_PARTS)]
                 extra["JOBS_DELAY"] = ",".join(
-                    f"{name}={3 if peak > 1 and i < peak else 0}" for i, name in enumerate(ORDER))
+                    f"{name}={3 if peak > 1 and i < peak else 0}" for i, name in enumerate(start_seq))
                 code, out, err, events = self.run_check(*args, extra=extra)
                 self.assertEqual(code, 0, (out, err))
                 self.assertEqual(self.max_running(events), peak)
@@ -357,6 +378,188 @@ class CheckJobs(unittest.TestCase):
                     self.assertIn("discovered 0 tests/test_*.py", cp.stderr)
                     self.assertNotIn("Ran ", cp.stdout + cp.stderr)
                     self.assertNotIn("check: ok", cp.stdout)
+
+    # spec: specs/ap/check.md#R42
+    def test_real_academy_move_parts_are_disjoint_and_cover_every_test(self):
+        probe = r"""
+import importlib.util, json, sys, unittest
+from pathlib import Path
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location("run_part", "ci/run_part.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+loader = unittest.TestLoader()
+suite = loader.discover("ci", pattern="test_ap_academy_move.py")
+assert not loader.errors, loader.errors
+all_ids = [t.id() for t in sorted(mod.iter_tests(suite), key=lambda t: t.id())]
+
+parts = []
+for k in range(4):
+    seen = []
+    class FakeResult:
+        def __init__(self, n): self.testsRun = n
+        def wasSuccessful(self): return True
+    class FakeRunner:
+        def run(self, s):
+            seen.extend(t.id() for t in mod.iter_tests(s))
+            return FakeResult(len(seen))
+    with mock.patch.object(unittest, "TextTestRunner", FakeRunner):
+        rc = mod.main(["ci/run_part.py", "test_ap_academy_move.py", f"{k}/4"])
+    assert rc == 0, (k, rc)
+    parts.append(seen)
+print(json.dumps({"all": all_ids, "parts": parts}))
+"""
+        cp = subprocess.run(["python3", "-I", "-B", "-c", probe], cwd=REPO, capture_output=True, text=True, timeout=30)
+        self.assertEqual(cp.returncode, 0, cp.stderr)
+        data = json.loads(cp.stdout)
+        all_ids = data["all"]
+        parts = data["parts"]
+        self.assertGreater(len(all_ids), 0)
+        self.assertEqual(len(all_ids), len(set(all_ids)))
+        combined = []
+        for p in parts:
+            self.assertGreater(len(p), 0)
+            combined.extend(p)
+        self.assertEqual(len(combined), len(set(combined)), "parts must be disjoint")
+        self.assertEqual(set(combined), set(all_ids), "parts must cover every test")
+        for k, p in enumerate(parts):
+            self.assertIn(f"run_part: test_ap_academy_move.py {k}/4 ({len(p)}/{len(all_ids)} tests)", cp.stderr)
+
+    # spec: specs/ap/check.md#R42
+    def test_run_part_includes_a_class_added_later(self):
+        with tempfile.TemporaryDirectory(prefix="run-part-added.") as td:
+            root = Path(td)
+            (root / "ci").mkdir()
+            shutil.copy2(RUN_PART, root / "ci" / "run_part.py")
+            sample = root / "ci" / "test_sample.py"
+            sample.write_text(
+                "import unittest\n"
+                "class A(unittest.TestCase):\n"
+                "    def test_1(self): pass\n"
+                "    def test_2(self): pass\n"
+                "class B(unittest.TestCase):\n"
+                "    def test_3(self): pass\n"
+                "    def test_4(self): pass\n"
+                "class AddedLater(unittest.TestCase):\n"
+                "    def test_extra(self): pass\n",
+                encoding="utf-8",
+            )
+            found = []
+            for k in range(4):
+                cp = subprocess.run(
+                    ["python3", "-I", "-B", "ci/run_part.py", "test_sample.py", f"{k}/4"],
+                    cwd=root, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(cp.returncode, 0, cp.stderr)
+                self.assertIn(f"run_part: test_sample.py {k}/4 (", cp.stderr)
+                self.assertIn("/5 tests)", cp.stderr)
+                if "test_extra" in cp.stdout or "AddedLater" in cp.stderr:
+                    found.append(k)
+            # Re-check exact membership using verbose probe on run_part.main.
+            cp = subprocess.run(
+                ["python3", "-I", "-B", "-c",
+                 "import importlib.util, json, unittest\n"
+                 "from unittest import mock\n"
+                 "spec = importlib.util.spec_from_file_location('rp', 'ci/run_part.py')\n"
+                 "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+                 "hits = []\n"
+                 "for k in range(4):\n"
+                 "    got = []\n"
+                 "    class R:\n"
+                 "        def run(self, s):\n"
+                 "            got.extend(t.id() for t in m.iter_tests(s))\n"
+                 "            return type('X', (), {'testsRun': len(got), 'wasSuccessful': lambda _: True})()\n"
+                 "    with mock.patch.object(unittest, 'TextTestRunner', R):\n"
+                 "        assert m.main(['rp', 'test_sample.py', f'{k}/4']) == 0\n"
+                 "    if 'test_sample.AddedLater.test_extra' in got: hits.append(k)\n"
+                 "print(json.dumps(hits))\n"],
+                cwd=root, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            self.assertEqual(len(json.loads(cp.stdout)), 1)
+
+    # spec: specs/ap/check.md#R42
+    def test_empty_failing_parts_and_shell_failures_fail_every_mode(self):
+        # Empty parts (only 2 tests for 4 parts) fail content --jobs 4 and name the empty parts.
+        (self.repo / "ci" / "test_ap_academy_move.py").write_text(
+            RUN + "import unittest\nclass MoveT(unittest.TestCase):\n"
+            "    def test_0(self): self.assertFalse(run('ci/test_ap_academy_move.py:0'))\n"
+            "    def test_1(self): self.assertFalse(run('ci/test_ap_academy_move.py:1'))\n",
+            encoding="utf-8",
+        )
+        code, out, err, _ = self.run_check("content", "--jobs", "4")
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("python_step_failed@check: python3 -I -B ci/run_part.py test_ap_academy_move.py 2/4", err)
+        self.assertIn("python_step_failed@check: python3 -I -B ci/run_part.py test_ap_academy_move.py 3/4", err)
+
+        # Missing file listed in CI_SPLIT_TESTS fails closed.
+        (self.repo / "ci" / "test_ap_academy_move.py").unlink()
+        for args in [("content", "--jobs", "4"), ("python", "--jobs", "1")]:
+            with self.subTest(missing_split=args):
+                code, out, err, _ = self.run_check(*args)
+                self.assertEqual(code, 1, (out, err))
+                self.assertIn("split_test_missing@check: ci/test_ap_academy_move.py", err)
+
+        # Restore 4 tests; failing part fails content --jobs 4, python, and content --jobs 1.
+        (self.repo / "ci" / "test_ap_academy_move.py").write_text(ACADEMY_MOVE, encoding="utf-8")
+        for args in [("content", "--jobs", "4"), ("python",), ("content", "--jobs", "1")]:
+            with self.subTest(failing_part=args):
+                code, out, err, _ = self.run_check(*args, extra={"JOBS_FAIL": "ci/test_ap_academy_move.py:1"})
+                self.assertEqual(code, 1, (out, err))
+                self.assertFalse(any(line.startswith("check: ok") for line in out), out)
+                if args != ("content", "--jobs", "1"):
+                    self.assertIn("python_step_failed@check: python3 -I -B ci/run_part.py test_ap_academy_move.py 1/4", err)
+
+        # Failing shell script fails content --jobs 4 (named on stderr), content --jobs 1, all, and lint.
+        (self.repo / "scripts" / "test-pc-pull.sh").write_text('echo "shell test-pc-pull.sh" >> "$JOBS_LOG"\nexit 1\n')
+        fake_bin = self.root / "fake-cargo-bin"
+        fake_bin.mkdir(exist_ok=True)
+        fake_cargo = fake_bin / "cargo"
+        fake_cargo.write_text("#!/bin/sh\nexit 0\n")
+        fake_cargo.chmod(0o755)
+        for args in [("content", "--jobs", "4"), ("content", "--jobs", "1"), ("all",), ("lint",)]:
+            with self.subTest(failing_shell=args):
+                extra = {"PATH": f"{fake_bin}:{ENV['PATH']}"} if args == ("lint",) else ({"ONT_ROLE": ""} if args == ("all",) else None)
+                code, out, err, _ = self.run_check(*args, extra=extra)
+                self.assertEqual(code, 1, (out, err))
+                self.assertFalse(any(line.startswith("check: ok") for line in out), out)
+                if args == ("content", "--jobs", "4"):
+                    self.assertIn("python_step_failed@check: bash scripts/test-pc-pull.sh", err)
+
+        # Shell script killed by a signal fails content --jobs 4 and is named on stderr.
+        (self.repo / "scripts" / "test-pc-pull.sh").write_text('echo "shell test-pc-pull.sh" >> "$JOBS_LOG"\n')
+        (self.repo / "scripts" / "test-backup-store.sh").write_text('echo "shell test-backup-store.sh" >> "$JOBS_LOG"\nkill -9 $$\n')
+        code, out, err, _ = self.run_check("content", "--jobs", "4")
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("python_step_failed@check: bash scripts/test-backup-store.sh", err)
+
+    # spec: specs/ap/check.md#R42
+    def test_one_job_keeps_order_and_content_parallel_starts_long_steps_first(self):
+        for args in [("content",), ("content", "--jobs", "1")]:
+            with self.subTest(args=args):
+                code, out, err, events = self.run_check(*args)
+                self.assertEqual(code, 0, (out, err))
+                py_idx = [i for i, (w, n) in enumerate(events) if w == "start" and not n.startswith("shell ")]
+                sh_idx = [i for i, (w, _) in enumerate(events) if w == "shell"]
+                self.assertEqual([events[i][1] for i in sh_idx], SHELL_ORDER)
+                self.assertLess(max(py_idx), min(sh_idx), "all Python steps run before shell steps with 1 job")
+
+        # In content --jobs 4, the 4 split parts and test-ap-archive.sh start before the other steps.
+        (self.repo / "scripts" / "test-ap-archive.sh").write_text(
+            'echo "start shell:test-ap-archive.sh" >> "$JOBS_LOG"\n'
+            'sleep 0.25\n'
+            'echo "end shell:test-ap-archive.sh" >> "$JOBS_LOG"\n'
+        )
+        delays = ",".join(f"{name}=0.25" for name in SPLIT_PARTS)
+        code, out, err, events = self.run_check("content", "--jobs", "4", extra={"JOBS_DELAY": delays})
+        self.assertEqual(code, 0, (out, err))
+        started = self.names(events, "start")
+        self.assertEqual(
+            sorted(started[:5]),
+            sorted([*SPLIT_PARTS, "shell:test-ap-archive.sh"]),
+            started[:8],
+        )
 
 
 if __name__ == "__main__":

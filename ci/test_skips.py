@@ -243,6 +243,7 @@ class CheckSkips(unittest.TestCase):
         for d in ("ci", "scripts", "github", "host/scripts"):
             (repo / d).mkdir(parents=True)
         shutil.copy2(REPO / "check", repo / "check")
+        shutil.copy2(REPO / "ci" / "run_part.py", repo / "ci" / "run_part.py")
         # Stand-ins of the content steps: the first appends two ids and one of them twice, as skip sites do.
         (repo / "ci" / "check-content.py").write_text(
             "import os\n"
@@ -258,6 +259,10 @@ class CheckSkips(unittest.TestCase):
         for d in ("github", "ci", "tests"):
             (repo / d).mkdir(parents=True, exist_ok=True)
             (repo / d / "test_none.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n")
+        (repo / "ci" / "test_ap_academy_move.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_0(self): pass\n    def test_1(self): pass\n"
+            "    def test_2(self): pass\n    def test_3(self): pass\n")
         for name in ("test_dashboard_sanitizer.py", "test_fk_compact_hook.py", "test_kcpalantir_feed.py",
                      "test_ap_archive_wave12.py", "test_ap_archive_wave14.py", "test_ap_pg_dump_lock.py", "test_ap_disk_archive_hook.py",
                      "test_ap_storage_check.py", "test_ap_storage_audit.py"):

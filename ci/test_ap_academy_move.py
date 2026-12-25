@@ -65,15 +65,35 @@ if me == "systemctl":
         if verb == "start" and not flag("timer-broken"):
             timer.write_text("")
     elif verb == "start":
+        holder = None
         if flag("by-hand"):
             # Another run took the lock a moment ago, with a snapshot from before the freeze, and is still encrypting.
-            lock = open(bed / "state" / "lock", "a")
-            subprocess.Popen(["flock", str(bed / "state" / "lock"), "sleep", "1"], stdout=subprocess.DEVNULL)
-            while subprocess.run(["flock", "-n", str(bed / "state" / "lock"), "true"]).returncode == 0:
-                time.sleep(0.02)
-        sys.exit(subprocess.run(["bash", str(bed / "installed" / "backup-store.sh")], env={
+            holder = subprocess.Popen(
+                [sys.executable, "-I", "-c",
+                 "import fcntl, sys, time\n"
+                 "from pathlib import Path\n"
+                 "lock, log = Path(sys.argv[1]), Path(sys.argv[2])\n"
+                 "with open(lock, 'a') as fh:\n"
+                 "    fcntl.flock(fh, fcntl.LOCK_EX)\n"
+                 "    print('locked', flush=True)\n"
+                 "    deadline = time.monotonic() + 30\n"
+                 "    while time.monotonic() < deadline:\n"
+                 "        if log.exists() and 'backup: busy' in log.read_text().splitlines():\n"
+                 "            break\n"
+                 "        time.sleep(0.02)\n",
+                 str(bed / "state" / "lock"), str(bed / "service.log")],
+                stdout=subprocess.PIPE, text=True)
+            holder.stdout.readline()
+        rc = subprocess.run(["bash", str(bed / "installed" / "backup-store.sh")], env={
             **os.environ, "AP_BACKUP_CONFIG": env("AP_MOVE_CONFIG"), "AP_PG_BIN": str(bed / "clone" / "scripts" / "ap-pg")},
-            stdout=open(bed / "service.log", "a")).returncode)
+            stdout=open(bed / "service.log", "a")).returncode
+        if holder is not None:
+            try:
+                holder.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                holder.terminate()
+                holder.wait(timeout=5)
+        sys.exit(rc)
 elif me == "ont":
     store = Path(argv[1])
     marker = json.loads((store / "backend.json").read_text()) if (store / "backend.json").exists() else None
