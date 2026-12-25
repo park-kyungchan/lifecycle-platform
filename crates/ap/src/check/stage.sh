@@ -117,6 +117,7 @@ wait=$((start + limit - $(date +%s)))
 flock -w "$wait" 9 || bad "lock"
 locked=1
 rm -f -- "$work/locks/$key.role" && printf '%s %s\n' "$$" "$role" > "$work/locks/$key.role" || bad "lock"
+say "locked $nonce"
 touch -- "$work/used/$key"
 
 # A tree no call has used for seven days goes, under its key's lock (check.md R12).
