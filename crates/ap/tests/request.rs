@@ -6288,3 +6288,271 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
         false
     );
 }
+
+fn scheduled(t: &str, words: &str) -> Value {
+    json!({"type": "user", "timestamp": t, "sessionId": "sess-1", "isMeta": true,
+        "promptSource": "system", "turnOrigin": "scheduled",
+        "message": {"role": "user", "content": words}})
+}
+
+// spec: specs/ap/request.md#R28
+#[test]
+fn r28_timer_prompt_set_aside_at_stop_and_prompt_with_five_second_window() {
+    const REASON: &str = "a timer of the session, not the user";
+
+    // 1. Timer line at said_at - 5s sets the request aside at Stop, keeps one session-first
+    // search, suppresses the unrouted advisory, and does not rewrite on a second Stop.
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("check nightly status")),
+        Some(unverified("rq3"))
+    );
+    f.files.insert(
+        hooked(),
+        lines(&[
+            scheduled("2026-11-17T11:59:55.100Z", "check nightly status"),
+            answer("2026-11-17T11:59:56.000Z"),
+        ]),
+    );
+    let calls_before = f.calls.len();
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+    assert_eq!(f.request("rq3")["route"], "aside");
+    assert_eq!(f.request("rq3")["route_reason"], REASON);
+    let searches: Vec<&Value> = f.calls[calls_before..]
+        .iter()
+        .filter(|(a, _)| a[0] == "search")
+        .map(|(_, b)| b)
+        .collect();
+    assert_eq!(searches.len(), 2);
+    assert_eq!(
+        searches[0]["where"]["all"][0],
+        json!({"eq": ["session", "sess-1"]})
+    );
+    let writes_after = f.writes();
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
+    assert_eq!(f.writes(), writes_after);
+
+    // 2. Timer line at said_at - 6s, sidechain timer, missing turnOrigin, or non-"scheduled"
+    // turnOrigin leaves the request unrouted.
+    for bad_line in [
+        scheduled("2026-11-17T11:59:54.999Z", "ignored timer"),
+        json!({"type": "user", "timestamp": "2026-11-17T12:00:00.100Z", "isMeta": true,
+            "isSidechain": true, "promptSource": "system", "turnOrigin": "scheduled",
+            "message": {"role": "user", "content": "ignored timer"}}),
+        json!({"type": "user", "timestamp": "2026-11-17T12:00:00.100Z", "isMeta": true,
+            "promptSource": "system",
+            "message": {"role": "user", "content": "ignored timer"}}),
+        json!({"type": "user", "timestamp": "2026-11-17T12:00:00.100Z", "isMeta": true,
+            "promptSource": "system", "turnOrigin": "system",
+            "message": {"role": "user", "content": "ignored timer"}}),
+        json!({"type": "user", "timestamp": "2026-11-17T12:00:00.100Z", "isMeta": true,
+            "promptSource": "system", "turnOrigin": true,
+            "message": {"role": "user", "content": "ignored timer"}}),
+    ] {
+        let mut f = F::new();
+        assert_eq!(
+            hook(&mut f, None, &submitted("ignored timer")),
+            Some(unverified("rq3"))
+        );
+        f.files.insert(hooked(), lines(&[bad_line]));
+        let writes_before = f.writes();
+        assert_eq!(
+            hook(&mut f, None, &stopped("sess-1")),
+            Some(advisory(1, &["rq3"]))
+        );
+        assert_eq!(f.writes(), writes_before);
+        assert_eq!(f.request("rq3")["route"], "unrouted");
+    }
+
+    // 3. Words cut at the R11 bound match the full timer line and set the truncated request aside.
+    let mut f = F::new();
+    let long_prompt = format!("{}가", "z".repeat(3_999)) + &"q".repeat(30_000);
+    assert_eq!(
+        hook(&mut f, None, &submitted(&long_prompt)),
+        Some(unverified("rq3"))
+    );
+    assert_eq!(f.request("rq3")["truncated"], true);
+    f.files.insert(
+        hooked(),
+        lines(&[scheduled("2026-11-17T12:00:00.100Z", &long_prompt)]),
+    );
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["truncated"], true);
+    assert_eq!(f.request("rq3")["words"], "z".repeat(3_999));
+    assert_eq!(f.request("rq3")["route"], "aside");
+    assert_eq!(f.request("rq3")["route_reason"], REASON);
+
+    // 4. An aside refused by the store leaves the request as it is (current, unverified, unrouted).
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("refused timer")),
+        Some(unverified("rq3"))
+    );
+    f.files.insert(
+        hooked(),
+        lines(&[scheduled("2026-11-17T12:00:00.100Z", "refused timer")]),
+    );
+    f.refuse = Some((
+        "set_request_aside",
+        json!({"status": "refused", "code": "request_confirms_an_intent"}),
+    ));
+    assert_eq!(
+        hook(&mut f, None, &stopped("sess-1")),
+        Some(advisory(1, &["rq3"]))
+    );
+    assert!(f.refuse.is_none());
+    assert!(f.names().iter().any(|n| n == "apply set_request_aside"));
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+    assert!(f.request("rq3").get("route_reason").is_none());
+}
+
+// spec: specs/ap/request.md#R27
+// spec: specs/ap/request.md#R28
+#[test]
+fn r27_timer_prompt_set_aside_at_next_prompt_without_settled_line() {
+    let mut f = F::new();
+    f.wall -= std::time::Duration::from_secs(2);
+    assert_eq!(
+        hook(&mut f, None, &submitted("timer ping")),
+        Some(unverified("rq3"))
+    );
+    f.wall += std::time::Duration::from_secs(2);
+    f.files.insert(
+        hooked(),
+        lines(&[scheduled("2026-11-17T11:59:58.100Z", "timer ping")]),
+    );
+    assert_eq!(
+        hook(&mut f, None, &submitted("owner follow up")),
+        Some(unverified("rq4"))
+    );
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+    assert_eq!(f.request("rq3")["route"], "aside");
+    assert_eq!(
+        f.request("rq3")["route_reason"],
+        "a timer of the session, not the user"
+    );
+    assert_eq!(f.request("rq4")["route"], "unrouted");
+}
+
+// spec: specs/ap/request.md#R28
+#[test]
+fn r28_owner_line_before_or_after_timer_wins_and_peer_or_unreadable_record_changes_nothing() {
+    // 1. Owner typed the same text BEFORE the timer line (even outside the 5s window).
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("same words")),
+        Some(unverified("rq3"))
+    );
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed("2026-11-17T11:59:40.000Z", "same words"),
+            scheduled("2026-11-17T11:59:59.000Z", "same words"),
+        ]),
+    );
+    let _ = hook(&mut f, None, &stopped("sess-1"));
+    assert_eq!(f.request("rq3")["status"], "superseded");
+    let verified = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current")
+        .unwrap();
+    assert_eq!(verified.1["words_verified"], true);
+    assert_eq!(verified.1["route"], "unrouted");
+
+    // 2. Owner typed the same text AFTER the timer line.
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("same words")),
+        Some(unverified("rq3"))
+    );
+    f.files.insert(
+        hooked(),
+        lines(&[
+            scheduled("2026-11-17T11:59:58.000Z", "same words"),
+            typed("2026-11-17T12:00:01.000Z", "same words"),
+        ]),
+    );
+    let _ = hook(&mut f, None, &stopped("sess-1"));
+    assert_eq!(f.request("rq3")["status"], "superseded");
+    let verified = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current")
+        .unwrap();
+    assert_eq!(verified.1["words_verified"], true);
+    assert_eq!(verified.1["route"], "unrouted");
+
+    // 3. A peer's line (non-scheduled origin, or peer envelope even with turnOrigin scheduled)
+    // changes nothing.
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("peer status note")),
+        Some(unverified("rq3"))
+    );
+    f.files.insert(
+        hooked(),
+        lines(&[
+            json!({"type": "user", "timestamp": "2026-11-17T12:00:00.100Z",
+            "isMeta": true, "promptSource": "peer", "turnOrigin": "peer",
+            "message": {"role": "user", "content": "peer status note"}}),
+        ]),
+    );
+    let writes_before = f.writes();
+    assert_eq!(
+        hook(&mut f, None, &stopped("sess-1")),
+        Some(advisory(1, &["rq3"]))
+    );
+    assert_eq!(f.writes(), writes_before);
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+
+    let mut f = F::new();
+    let peer_words = "<cross-session-message from=\"peer-1\">hi</cross-session-message>";
+    f.objects.insert(
+        "rq3".into(),
+        json!({"object_type": "request", "status": "current", "route": "unrouted",
+            "session": "sess-1", "topic": "walk", "kind": "order",
+            "said_at": NOW, "words": peer_words, "words_verified": false,
+            "truncated": false,
+            "reading": "Recorded by the hook of the CLI; kind and reading are not yet an agent's."}),
+    );
+    f.files.insert(
+        hooked(),
+        lines(&[scheduled("2026-11-17T12:00:00.100Z", peer_words)]),
+    );
+    let writes_before = f.writes();
+    assert_eq!(
+        hook(&mut f, None, &stopped("sess-1")),
+        Some(advisory(1, &["rq3"]))
+    );
+    assert_eq!(f.writes(), writes_before);
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+
+    // 4. An unreadable record (missing file or corrupt bytes) changes nothing.
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("unreadable check")),
+        Some(unverified("rq3"))
+    );
+    let writes_before = f.writes();
+    assert_eq!(
+        hook(&mut f, None, &stopped("sess-1")),
+        Some(advisory(1, &["rq3"]))
+    );
+    assert_eq!(f.writes(), writes_before);
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+
+    f.files.insert(hooked(), b"{not json\n".to_vec());
+    assert_eq!(
+        hook(&mut f, None, &stopped("sess-1")),
+        Some(advisory(1, &["rq3"]))
+    );
+    assert_eq!(f.writes(), writes_before);
+    assert_eq!(f.request("rq3")["route"], "unrouted");
+}
