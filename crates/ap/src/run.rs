@@ -6600,6 +6600,15 @@ mod tests {
             std::fs::write(top.join("moddir/m.txt"), b"old\n").unwrap();
             std::fs::write(top.join("gone/old.txt"), b"bye\n").unwrap();
             git_in(&top, &["init", "-q"]);
+            git_in(
+                &top,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/example/repo.git",
+                ],
+            );
             git_in(&top, &["config", "user.email", "t@example.invalid"]);
             git_in(&top, &["config", "user.name", "Test"]);
             git_in(&top, &["add", "."]);

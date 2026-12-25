@@ -1598,10 +1598,6 @@ pub(super) fn empty_files(bytes: &[u8]) -> (usize, Vec<String>) {
 /// while the `ap run` that made the launch lives.
 pub(super) struct Owed(PathBuf, #[allow(dead_code, reason = "holds the lock")] File);
 impl Owed {
-    #[cfg(test)]
-    pub(super) fn test_owed(path: PathBuf, file: File) -> Owed {
-        Owed(path, file)
-    }
     /// The PC answered, or nothing was launched: nothing is owed.
     pub(super) fn settle(self) {
         let _ = fs::remove_file(&self.0);
