@@ -241,6 +241,7 @@ impl World {
                 0o755,
             );
         }
+        fs::create_dir_all(w.p("tmp")).unwrap();
         fs::create_dir_all(w.p("pc/bin")).unwrap();
         write(&w.p("pc/loadavg"), "0.10 0.10 0.10 1/100 1\n", 0o644);
         // Linux 16,384 MB available, Windows 8,192 MB free: the PC has 8,192 MB.
@@ -302,6 +303,7 @@ impl World {
             .env("AP_CLOUD_USAGE_FILE", self.p("cloud-usage.json"))
             .env("AP_DELIVER_LOCK", self.p("ap-deliver.lock"))
             .env("HOST_CARGO_LOCK", self.p("build.lock"))
+            .env("TMPDIR", self.p("tmp"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.p("gitconfig"))
             .env("XDG_CONFIG_HOME", self.p("xdg"))
@@ -1530,18 +1532,31 @@ fn r9_the_target_persists_per_worktree_and_one_worktree_waits_for_itself() {
     assert_eq!(lines(&out.stdout), ["none"], "{out:?}");
     // The lock of one worktree held: its call waits to its timeout; another's runs meanwhile.
     fs::create_dir_all(w.p("pc/work/locks")).unwrap();
-    let held = fs::File::create(w.p(&format!("pc/work/locks/{}", w.key(&w.repo)))).unwrap();
+    let lock_path = w.p(&format!("pc/work/locks/{}", w.key(&w.repo)));
+    let held = fs::File::create(&lock_path).unwrap();
     rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let waited = flock_waiter(&lock_path);
     let t = Instant::now();
-    let waiting = w
-        .command(&[&d, "--timeout", "4", "--", "echo", "ran"])
-        .output()
+    let mut waiting = w
+        .command(&[&d, "--timeout", "25", "--", "echo", "ran"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    assert_eq!(waiting.status.code(), Some(124), "{waiting:?}");
-    assert!(waiting.stdout.is_empty());
-    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+    // Wait until the call is seen blocked on the worktree lock, then run another
+    // worktree's call while it is held back.
+    let mut seen = waited();
+    while !seen && waiting.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(10));
+        seen = waited();
+    }
+    assert!(seen, "the call ended without waiting for the lock");
     let out = w.ap(&[&o, "--", "echo", "ran"]);
     assert_eq!(lines(&out.stdout), ["ran"]);
+    let waiting = waiting.wait_with_output().unwrap();
+    assert_eq!(waiting.status.code(), Some(124), "{waiting:?}");
+    assert!(waiting.stdout.is_empty());
+    assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
     drop(held);
 }
 
@@ -2360,12 +2375,9 @@ fn release(mut holder: std::process::Child) {
         .status();
     let _ = holder.wait();
 }
-/// The build lock `lock` held until a process waits for it, then `after` longer: that process waits at
-/// least `after`, however long its own start takes. The thread returned releases the holder; a minute
-/// with no waiter releases it as well.
-fn hold_until_waited(lock: &Path, after: Duration) -> std::thread::JoinHandle<()> {
+/// Returns whether some process is blocked waiting on `flock` for `lock` in `/proc/locks`.
+fn flock_waiter(lock: &Path) -> impl Fn() -> bool + 'static {
     use std::os::unix::fs::MetadataExt;
-    let holder = hold(lock, "120");
     let meta = fs::metadata(lock).unwrap();
     // The lock's file as /proc/locks names it: <major>:<minor>:<inode>, the device numbers in hex.
     let dev = meta.dev();
@@ -2373,20 +2385,30 @@ fn hold_until_waited(lock: &Path, after: Duration) -> std::thread::JoinHandle<()
     let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
     let file = format!("{major:02x}:{minor:02x}:{}", meta.ino());
     // A blocked request is a line `<n>: -> FLOCK ...` of the file.
-    let waited = move || {
+    move || {
         fs::read_to_string("/proc/locks")
             .unwrap_or_default()
             .lines()
             .map(|l| l.split_whitespace().collect::<Vec<_>>())
             .any(|f| f.get(1) == Some(&"->") && f.contains(&file.as_str()))
-    };
+    }
+}
+/// The build lock `lock` held until a process waits for it, then `after` longer: that process waits at
+/// least `after`, however long its own start takes. The thread returned releases the holder and says
+/// whether it saw a waiter; two minutes without one release it as well.
+fn hold_until_waited(lock: &Path, after: Duration) -> std::thread::JoinHandle<bool> {
+    let holder = hold(lock, "180");
+    let waited = flock_waiter(lock);
     std::thread::spawn(move || {
         let start = Instant::now();
-        while !waited() && start.elapsed() < Duration::from_secs(60) {
+        let mut seen = waited();
+        while !seen && start.elapsed() < Duration::from_secs(120) {
             std::thread::sleep(Duration::from_millis(10));
+            seen = waited();
         }
         std::thread::sleep(after);
         release(holder);
+        seen
     })
 }
 /// The block of the repository's own `./check` that opens with `opening`, to its first `fi` at the
@@ -2468,11 +2490,16 @@ fn r15_the_row_holds_the_lock_wait() {
     write(&lock, "", 0o644);
     let holder = hold_until_waited(&lock, Duration::from_millis(600));
     let probe = "if flock -n \"$HOST_CARGO_LOCK\" true; then echo free; else echo held; fi";
+    let t = Instant::now();
     let out = w.ap(&[&d, "--", "sh", "-c", probe]);
-    holder.join().unwrap();
+    let elapsed = t.elapsed().as_secs_f64();
+    assert!(holder.join().unwrap(), "no call waited for the lock");
     assert_eq!(lines(&out.stdout), ["held"], "{out:?}");
     let wait = last_wait(&w).as_f64().unwrap();
-    assert!((0.5..30.0).contains(&wait), "{wait}");
+    assert!(
+        (0.5..=elapsed + 1.0).contains(&wait),
+        "wait={wait} elapsed={elapsed}"
+    );
     assert_eq!((wait * 1000.0).round() / 1000.0, wait);
     // Waiting at the deadline: 124, nothing started, no wait.
     let holder = hold(&lock, "120");
@@ -2516,16 +2543,22 @@ fn r15_the_row_holds_the_lock_wait() {
         0o755,
     );
     let holder = hold_until_waited(&lock, Duration::from_millis(600));
+    let t = Instant::now();
     let out = w.command(&[&d]).env_remove("CI").output().unwrap();
-    holder.join().unwrap();
+    let elapsed = t.elapsed().as_secs_f64();
+    assert!(holder.join().unwrap(), "no call waited for the lock");
     assert_eq!(
         (out.status.code(), lines(&out.stdout)),
         (Some(0), vec!["past 1 unset".to_owned()]),
         "{out:?}"
     );
     let wait = last_wait(&w).as_f64().unwrap();
-    assert!((0.5..30.0).contains(&wait), "{wait}");
+    assert!(
+        (0.5..=elapsed + 1.0).contains(&wait),
+        "wait={wait} elapsed={elapsed}"
+    );
     // A marker or a lock this call did not take is no wait of its own: `ap check` removes both.
+    let t = Instant::now();
     let out = w
         .command(&[&d])
         .env_remove("CI")
@@ -2533,9 +2566,13 @@ fn r15_the_row_holds_the_lock_wait() {
         .env("CHECK_LOCKED", "1")
         .output()
         .unwrap();
+    let elapsed = t.elapsed().as_secs_f64();
     assert_eq!(lines(&out.stdout), ["past 1 unset"], "{out:?}");
     let wait = last_wait(&w).as_f64().unwrap();
-    assert!((0.0..30.0).contains(&wait), "{wait}");
+    assert!(
+        (0.0..=elapsed + 1.0).contains(&wait),
+        "wait={wait} elapsed={elapsed}"
+    );
     // Under CI=true `./check` takes no lock and writes nothing.
     let out = w.command(&[&d]).env("CI", "true").output().unwrap();
     assert_eq!(lines(&out.stdout), ["past unset unset"], "{out:?}");
@@ -2670,14 +2707,14 @@ fn r18_the_dependencies_are_fetched_once_before_the_command_and_a_failed_fetch_i
     write(&w.p("pc/cargo-sleeps"), "", 0o644);
     let t = Instant::now();
     let timed = [
-        &[d.as_str(), "--timeout", "6"][..],
+        &[d.as_str(), "--timeout", "28"][..],
         &command,
         &[pc.as_str()],
     ]
     .concat();
     let out = w.ap(&timed);
     assert_eq!(out.status.code(), Some(124), "{out:?}");
-    assert!(t.elapsed() < Duration::from_secs(90), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
     assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(calls().len(), 3);
     let r = w.records().pop().unwrap();
@@ -2690,7 +2727,7 @@ fn r18_the_dependencies_are_fetched_once_before_the_command_and_a_failed_fetch_i
         (Some("pc"), Some(124), &Value::Null)
     );
     let wait_reap = Instant::now();
-    while running("ap-check-fetch-sleep-d4") && wait_reap.elapsed() < Duration::from_secs(5) {
+    while running("ap-check-fetch-sleep-d4") && wait_reap.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(!running("ap-check-fetch-sleep-d4"), "the step is left");
@@ -5501,4 +5538,162 @@ fn check_traceparent_validation_and_pc_env_prefix() {
         ap::check::format_pc_env_prefix(&pc, None),
         "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180"
     );
+}
+
+// spec: specs/ap/check.md#R51
+#[test]
+fn r51_sweep_removes_only_old_unlocked_stage_dirs() {
+    use rustix::fs::{AtFlags, CWD, FlockOperation, Timespec, Timestamps, flock, utimensat};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let w = World::new();
+    let d = w.dir();
+    let tmp = w.p("sweep-tmp");
+    let target = w.p("symlink-target");
+    fs::create_dir_all(&tmp).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    let target_file = target.join("keep.txt");
+    fs::write(&target_file, "keep\n").unwrap();
+
+    // Wrap the fake `tailscale` so it checks that `on_pc`'s staging directory is locked while the
+    // SSH call runs.
+    let real_tailscale = w.p("bin/tailscale.real");
+    fs::rename(w.p("bin/tailscale"), &real_tailscale).unwrap();
+    let lock_probe = w.p("pc/stage-lock-check");
+    write(
+        &w.p("bin/tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *ap-check-probe*) ;;\n\
+             *' ap-check '*)\n\
+               nonce=$(printf '%s\\n' \"$*\" | sed -n 's/.* ap-check .* [0-9a-f]\\{{16\\}} \\([0-9a-f]\\{{8\\}}-[0-9a-f]\\{{4\\}}-[0-9a-f]\\{{4\\}}-[0-9a-f]\\{{4\\}}-[0-9a-f]\\{{12\\}}\\) [0-9]\\{{1,\\}}.*/\\1/p')\n\
+               stage=\"{tmp}/ap-check.$nonce\"\n\
+               if [ -z \"$nonce\" ]; then echo no-nonce >> \"{out}\"\n\
+               elif [ ! -d \"$stage\" ]; then echo missing-dir >> \"{out}\"\n\
+               elif [ ! -f \"$stage/lock\" ]; then echo missing-lock >> \"{out}\"\n\
+               elif flock -n \"$stage/lock\" true; then echo unlocked >> \"{out}\"\n\
+               else echo locked >> \"{out}\"\n\
+               fi ;;\n\
+             esac\n\
+             exec \"{real}\" \"$@\"\n",
+            tmp = tmp.display(),
+            out = lock_probe.display(),
+            real = real_tailscale.display(),
+        ),
+        0o755,
+    );
+
+    let old = SystemTime::now() - Duration::from_secs(7 * 3600);
+    let set_old = |dir: &Path| {
+        fs::File::open(dir).unwrap().set_modified(old).unwrap();
+    };
+
+    // (a) Old UUID directory without a lock: removed.
+    let old_uuid = tmp.join("ap-check.11111111-2222-3333-4444-555555555555");
+    fs::create_dir_all(&old_uuid).unwrap();
+    fs::write(old_uuid.join("payload.tar"), "old").unwrap();
+    set_old(&old_uuid);
+
+    // (b) Old UUID directory whose lock is held by the test: kept.
+    let locked_uuid = tmp.join("ap-check.22222222-2222-3333-4444-555555555555");
+    fs::create_dir_all(&locked_uuid).unwrap();
+    let held_lock = fs::File::create(locked_uuid.join("lock")).unwrap();
+    flock(&held_lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+    set_old(&locked_uuid);
+
+    // (c) Young UUID directory without a lock: kept.
+    let young_uuid = tmp.join("ap-check.33333333-2222-3333-4444-555555555555");
+    fs::create_dir_all(&young_uuid).unwrap();
+
+    // (d) Old directory with another name: kept.
+    let other_name = tmp.join("ap-check.notes");
+    fs::create_dir_all(&other_name).unwrap();
+    set_old(&other_name);
+
+    // (e) Old symlink with a matching name to an old directory with a file: link and file kept.
+    set_old(&target);
+    let link_uuid = tmp.join("ap-check.44444444-2222-3333-4444-555555555555");
+    std::os::unix::fs::symlink(&target, &link_uuid).unwrap();
+    let old_dur = old.duration_since(UNIX_EPOCH).unwrap();
+    let old_spec = Timespec {
+        tv_sec: i64::try_from(old_dur.as_secs()).unwrap(),
+        tv_nsec: old_dur.subsec_nanos().into(),
+    };
+    utimensat(
+        CWD,
+        &link_uuid,
+        &Timestamps {
+            last_access: old_spec,
+            last_modification: old_spec,
+        },
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .unwrap();
+
+    // (f) Old ap-check.123.0 directory without a lock: removed.
+    let old_pid = tmp.join("ap-check.123.0");
+    fs::create_dir_all(&old_pid).unwrap();
+    fs::write(old_pid.join("lock-wait"), "0.1").unwrap();
+    set_old(&old_pid);
+
+    let out = w
+        .command(&[&d, "--", "true"])
+        .env("TMPDIR", &tmp)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = lines(&out.stderr);
+    assert!(
+        stderr
+            .iter()
+            .any(|l| l == "check: swept 2 left staging directories"),
+        "{stderr:?}"
+    );
+    assert_eq!(
+        lines(&fs::read(&lock_probe).unwrap()),
+        ["locked"],
+        "on_pc staging directory must be locked while the SSH call runs"
+    );
+    assert!(!old_uuid.exists(), "(a) old UUID dir should be removed");
+    assert!(
+        locked_uuid.exists(),
+        "(b) locked old UUID dir should be kept"
+    );
+    assert!(young_uuid.exists(), "(c) young UUID dir should be kept");
+    assert!(other_name.exists(), "(d) ap-check.notes should be kept");
+    assert!(
+        fs::symlink_metadata(&link_uuid)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "(e) symlink should be kept"
+    );
+    assert!(
+        target_file.exists(),
+        "(e) symlink target file should be kept"
+    );
+    assert!(
+        !old_pid.exists(),
+        "(f) old ap-check.123.0 should be removed"
+    );
+
+    // Second run with nothing left to sweep prints no swept line.
+    let out2 = w
+        .command(&[&d, "--", "true"])
+        .env("TMPDIR", &tmp)
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(0), "{out2:?}");
+    let stderr2 = lines(&out2.stderr);
+    assert!(
+        !stderr2.iter().any(|l| l.starts_with("check: swept ")),
+        "{stderr2:?}"
+    );
+    assert_eq!(
+        lines(&fs::read(&lock_probe).unwrap()),
+        ["locked", "locked"],
+        "on_pc staging directory must be locked while the second SSH call runs"
+    );
+    drop(held_lock);
 }

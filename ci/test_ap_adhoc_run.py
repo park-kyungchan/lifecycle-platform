@@ -1863,6 +1863,120 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertNotIn("refused_paths", side3)
         self.assertNotIn("read refused:", r3.stderr)
 
+    def test_agy_read_dir_prompt_note_and_size_guard(self) -> None:
+        d1 = self.t / "rd-one"
+        d2_real = self.t / "rd-two-real"
+        d2_link = self.t / "rd-two-link"
+        d1.mkdir()
+        d2_real.mkdir()
+        d2_link.symlink_to(d2_real)
+        d1_res = os.path.realpath(str(d1))
+        d2_res = os.path.realpath(str(d2_real))
+
+        prompt = self.t / "rd-note-prompt.md"
+        original_text = "Review the patch carefully.\n"
+        prompt.write_text(original_text, encoding="utf-8")
+
+        # AGY with --read-dir receives one trailing paragraph separated by an empty line,
+        # listing resolved directories one per line; sidecar prompt_bytes excludes that note.
+        r_agy_rd = self._run(
+            "--trace-id", "rd-note-agy",
+            "--runtime", "agy",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--read-dir", str(d2_link),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_agy_rd.returncode, 0, r_agy_rd.stderr)
+        captured_agy = self.capture.read_text(encoding="utf-8")
+        self.assertTrue(captured_agy.startswith(original_text + "\n"), repr(captured_agy))
+        suffix = captured_agy[len(original_text) + 1 :]
+        self.assertNotIn("\n\n", suffix.rstrip("\n"))
+        suffix_lines = suffix.splitlines()
+        self.assertIn(d1_res, suffix_lines)
+        self.assertIn(d2_res, suffix_lines)
+        self.assertNotIn(str(d2_link), suffix)
+        self.assertIn("ends this run", suffix)
+        self.assertIn("loses the answer", suffix)
+        self.assertIn("name it in your answer", suffix)
+        self.assertEqual(prompt.read_text(encoding="utf-8"), original_text)
+        side_agy_rd = json.loads((self.runs / "rd-note-agy.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side_agy_rd["prompt_bytes"], len(original_text.encode("utf-8")))
+
+        # AGY without --read-dir receives the prompt unchanged.
+        self.capture.unlink()
+        r_agy_plain = self._run(
+            "--trace-id", "rd-note-agy-plain",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_agy_plain.returncode, 0, r_agy_plain.stderr)
+        self.assertEqual(self.capture.read_text(encoding="utf-8"), original_text)
+        side_agy_plain = json.loads((self.runs / "rd-note-agy-plain.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side_agy_plain["prompt_bytes"], len(original_text.encode("utf-8")))
+
+        # Claude with --read-dir receives the prompt unchanged.
+        self.capture.unlink()
+        cl_spy = self.t / "claude-capture"
+        cl_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['CAPTURE_FILE'], 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(sys.stdin.read())\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        cl_spy.chmod(0o755)
+        (self.t / "claude-pick").write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        (self.t / "claude-pick").chmod(0o755)
+        r_cl = self._run(
+            "--trace-id", "rd-note-claude",
+            "--runtime", "claude",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--read-dir", str(d2_link),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CLAUDE_BIN=str(cl_spy),
+                AP_ADHOC_CLAUDE_PICK=str(self.t / "claude-pick"),
+            ),
+        )
+        self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
+        self.assertEqual(self.capture.read_text(encoding="utf-8"), original_text)
+        side_cl = json.loads((self.runs / "rd-note-claude.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side_cl["prompt_bytes"], len(original_text.encode("utf-8")))
+
+        # A prompt just under MAX_AGY_PROMPT_BYTES that exceeds it with the paragraph is refused.
+        self.capture.unlink()
+        big_prompt = self.t / "rd-note-big.md"
+        big_prompt.write_bytes(b"p" * (self.mod.MAX_AGY_PROMPT_BYTES - 10))
+        r_big = self._run(
+            "--trace-id", "rd-note-big",
+            "--runtime", "agy",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--read-dir", str(d2_link),
+            "--prompt-file", str(big_prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_big.returncode, 2, r_big.stdout)
+        err = json.loads(r_big.stderr)
+        expected_big_len = (self.mod.MAX_AGY_PROMPT_BYTES - 10) + 2 + len(suffix.encode("utf-8"))
+        self.assertEqual(err["code"], "context_size_exceeded")
+        self.assertIn(f"prompt is {expected_big_len} bytes", err["detail"])
+        self.assertIn(f"limit {self.mod.MAX_AGY_PROMPT_BYTES} bytes", err["detail"])
+        self.assertFalse(self.capture.exists())
+
 
     def test_pick_claude_args_accepted_by_real_claude_pick(self) -> None:
         import argparse
@@ -1931,6 +2045,185 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                         picker.parse_args(argv)
                     except SystemExit as exc:
                         self.fail(f"agy-pick parse_args rejected {argv!r} (exit={exc.code})")
+
+    def test_failed_agy_and_claude_runs_leave_out_untouched_and_log_raw_stream(self) -> None:
+        agy_spy = self.t / "spy-agy-fail-out"
+        agy_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys, time\n"
+            "mode = os.environ['FAIL_MODE']\n"
+            "init = json.dumps({'event': 'init', 'conversation_id': 'fail-conv-1'})\n"
+            "if mode == 'incomplete':\n"
+            "    sys.stdout.write(init + '\\n')\n"
+            "    sys.stdout.write(json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': 'partial'}}) + '\\n')\n"
+            "elif mode == 'empty_resp':\n"
+            "    sys.stdout.write(init + '\\n')\n"
+            "    sys.stdout.write(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': '   '}}) + '\\n')\n"
+            "elif mode == 'result_failed':\n"
+            "    sys.stdout.write(init + '\\n')\n"
+            "    sys.stdout.write(json.dumps({'event': 'result', 'result': {'status': 'FAILED', 'error': 'boom'}}) + '\\n')\n"
+            "elif mode == 'perm_after_success':\n"
+            "    sys.stdout.write(init + '\\n')\n"
+            "    sys.stdout.write(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'do not write'}}) + '\\n')\n"
+            "    sys.stderr.write('error: permission auto-denied for Read\\n')\n"
+            "elif mode == 'timeout_partial':\n"
+            "    sys.stdout.write(init + '\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(10)\n"
+            "elif mode == 'stream_ok':\n"
+            "    sys.stdout.write(init + '\\n')\n"
+            "    sys.stdout.write(json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'good answer'}}) + '\\n')\n",
+            encoding="utf-8",
+        )
+        agy_spy.chmod(0o755)
+
+        claude_spy = self.t / "spy-claude-fail-out"
+        claude_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "sys.stdin.read()\n"
+            "mode = os.environ['FAIL_MODE']\n"
+            "if mode == 'result_error':\n"
+            "    print(json.dumps({'type': 'result', 'is_error': True, 'result': 'claude boom', 'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666'}))\n"
+            "elif mode == 'nonzero':\n"
+            "    sys.stdout.write('partial claude stdout\\n')\n"
+            "    sys.exit(7)\n"
+            "elif mode == 'perm_after_success':\n"
+            "    print(json.dumps({'type': 'result', 'is_error': False, 'result': 'do not write', 'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666'}))\n"
+            "    sys.stderr.write('error: permission auto-denied for Read\\n')\n"
+            "elif mode == 'ws_result':\n"
+            "    print(json.dumps({'type': 'result', 'is_error': False, 'result': '   ', 'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666'}))\n"
+            "elif mode == 'ok':\n"
+            "    print(json.dumps({'type': 'result', 'is_error': False, 'result': 'good claude answer', 'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666', 'usage': {'input_tokens': 5, 'output_tokens': 2}}))\n",
+            encoding="utf-8",
+        )
+        claude_spy.chmod(0o755)
+        claude_pick = self.t / "claude-pick"
+        claude_pick.write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        claude_pick.chmod(0o755)
+
+        out_dir = self.t / "out-isolated"
+        out_dir.mkdir()
+        prompt = self.t / "fail-out.md"
+        prompt.write_text("Answer.\n", encoding="utf-8")
+
+        agy_cases = [
+            ("agy-inc-fresh", "incomplete", "text", False, 1, "incomplete_stream_json", "agy_incomplete_stream_json", '{"event": "init"', 10),
+            ("agy-inc-prior", "incomplete", "text", True, 1, "incomplete_stream_json", "agy_incomplete_stream_json", '{"event": "init"', 10),
+            ("agy-empty-fresh", "empty_resp", "text", False, 1, "empty_output", "agy_empty_output", '"response": "   "', 10),
+            ("agy-failed-fresh", "result_failed", "text", False, 1, "stream_json_result_failed", "agy_stream_json_result_failed", '"status": "FAILED"', 10),
+            ("agy-perm-prior", "perm_after_success", "text", True, 1, "permission_auto_denied", "agy_permission_auto_denied", '"response": "do not write"', 10),
+            ("agy-to-fresh", "timeout_partial", "text", False, None, "timeout", None, '{"event": "init"', 1),
+            ("agy-sj-inc-fresh", "incomplete", "stream-json", False, 1, "incomplete_stream_json", "agy_incomplete_stream_json", '{"event": "init"', 10),
+        ]
+        for tid, mode, fmt, had_prior, exp_rc, exp_fail, exp_fb, needle, timeout in agy_cases:
+            with self.subTest(case=tid):
+                out_file = out_dir / f"{tid}.md"
+                if had_prior:
+                    out_file.write_text("prior answer\n", encoding="utf-8")
+                elif out_file.exists():
+                    out_file.unlink()
+                r = self._run(
+                    "--trace-id", tid,
+                    "--runtime", "agy",
+                    "--task", "bounded",
+                    "--output-format", fmt,
+                    "--timeout", str(timeout),
+                    "--prompt-file", str(prompt),
+                    "--out", str(out_file),
+                    "--runs-dir", str(self.runs),
+                    env=self._env(AP_ADHOC_AGY_BIN=str(agy_spy), FAIL_MODE=mode),
+                )
+                side = json.loads(r.stdout)
+                if exp_rc is None:
+                    self.assertIn(r.returncode, (124, 137))
+                    self.assertTrue(side["timed_out"])
+                else:
+                    self.assertEqual(r.returncode, exp_rc, r.stderr)
+                    self.assertEqual(side["exit_code"], exp_rc)
+                self.assertEqual(side["failure_reason"], exp_fail)
+                self.assertEqual(side["fallback_reason"], exp_fb)
+                self.assertIsNone(side["output_sha256"])
+                if had_prior:
+                    self.assertEqual(out_file.read_text(encoding="utf-8"), "prior answer\n")
+                else:
+                    self.assertFalse(out_file.exists(), f"{out_file} must not exist after failed run")
+                log_text = Path(side["log_path"]).read_text(encoding="utf-8")
+                self.assertIn(needle, log_text)
+                self.assertEqual(list(out_dir.glob(".tmp-*.out")), [])
+
+        # Regression: explicit stream-json success still writes JSONL verbatim.
+        ok_sj = out_dir / "agy-sj-ok.md"
+        r_ok = self._run(
+            "--trace-id", "agy-sj-ok",
+            "--runtime", "agy",
+            "--task", "bounded",
+            "--output-format", "stream-json",
+            "--prompt-file", str(prompt),
+            "--out", str(ok_sj),
+            "--runs-dir", str(self.runs),
+            env=self._env(AP_ADHOC_AGY_BIN=str(agy_spy), FAIL_MODE="stream_ok"),
+        )
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn('"response": "good answer"', ok_sj.read_text(encoding="utf-8"))
+
+        claude_cases = [
+            ("cl-err-fresh", "result_error", False, 1, "claude_result_error", '"is_error": true'),
+            ("cl-err-prior", "result_error", True, 1, "claude_result_error", '"is_error": true'),
+            ("cl-nz-fresh", "nonzero", False, 7, None, "partial claude stdout"),
+            ("cl-perm-prior", "perm_after_success", True, 1, "permission_auto_denied", '"result": "do not write"'),
+            ("cl-ws-fresh", "ws_result", False, 1, "whitespace_only_output", '"result": "   "'),
+        ]
+        for tid, mode, had_prior, exp_rc, exp_fail, needle in claude_cases:
+            with self.subTest(case=tid):
+                out_file = out_dir / f"{tid}.md"
+                if had_prior:
+                    out_file.write_text("prior answer\n", encoding="utf-8")
+                elif out_file.exists():
+                    out_file.unlink()
+                r = self._run(
+                    "--trace-id", tid,
+                    "--runtime", "claude",
+                    "--task", "bounded",
+                    "--prompt-file", str(prompt),
+                    "--out", str(out_file),
+                    "--runs-dir", str(self.runs),
+                    env=self._env(
+                        AP_ADHOC_CLAUDE_BIN=str(claude_spy),
+                        AP_ADHOC_CLAUDE_PICK=str(claude_pick),
+                        FAIL_MODE=mode,
+                    ),
+                )
+                side = json.loads(r.stdout)
+                self.assertEqual(r.returncode, exp_rc, r.stderr)
+                self.assertEqual(side["exit_code"], exp_rc)
+                self.assertEqual(side["failure_reason"], exp_fail)
+                self.assertIsNone(side["output_sha256"])
+                if had_prior:
+                    self.assertEqual(out_file.read_text(encoding="utf-8"), "prior answer\n")
+                else:
+                    self.assertFalse(out_file.exists(), f"{out_file} must not exist after failed run")
+                log_text = Path(side["log_path"]).read_text(encoding="utf-8")
+                self.assertIn(needle, log_text)
+                self.assertEqual(list(out_dir.glob(".tmp-*.out")), [])
+
+        # Regression: claude success writes unwrapped result text.
+        ok_cl = out_dir / "cl-ok.md"
+        r_cl = self._run(
+            "--trace-id", "cl-ok",
+            "--runtime", "claude",
+            "--task", "bounded",
+            "--prompt-file", str(prompt),
+            "--out", str(ok_cl),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CLAUDE_BIN=str(claude_spy),
+                AP_ADHOC_CLAUDE_PICK=str(claude_pick),
+                FAIL_MODE="ok",
+            ),
+        )
+        self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
+        self.assertEqual(ok_cl.read_text(encoding="utf-8"), "good claude answer")
 
 
 if __name__ == "__main__":

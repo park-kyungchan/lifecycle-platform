@@ -12,7 +12,10 @@ open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': cmd, 'argv': a, 'extr
 if cmd == 'gh':
     if S.get('gh_rc'): sys.exit(S['gh_rc'])
     if a[:2] == ['pr', 'view']:
-        pr = a[2]; print(json.dumps({'files': [{'path': p} for p in S['files'].get(pr, [])]} if 'files' in a else S['pr'].get(pr, {'state': 'OPEN', 'headRefOid': S['head'], 'mergeable': 'MERGEABLE', 'isDraft': False, 'statusCheckRollup': [{'name': 'rust', 'conclusion': 'SUCCESS'}], 'title': 'T', 'body': 'B', 'additions': 1, 'deletions': 0, 'changedFiles': 1, 'headRefName': 'b'})))
+        pr = a[2]; n = sum(1 for ln in open(os.environ['FAKE_LOG']) if '"cmd": "gh"' in ln) - 1
+        dflt = {'state': 'OPEN', 'headRefOid': S['head'], 'mergeable': 'MERGEABLE', 'isDraft': False, 'statusCheckRollup': [{'name': 'rust', 'conclusion': 'SUCCESS'}], 'title': 'T', 'body': 'B', 'additions': 1, 'deletions': 0, 'changedFiles': 1, 'headRefName': 'b'}
+        seq = S.get('pr_seq'); row = {**dflt, **seq[min(n, len(seq) - 1)]} if seq else S['pr'].get(pr, dflt)
+        print(json.dumps({'files': [{'path': p} for p in S['files'].get(pr, [])]} if 'files' in a else row))
 elif cmd == 'ap':
     if a[:2] == ['review', 'start']: print(json.dumps({'review': {'object_type': 'review', 'native_key': 'rev-1'}}))
     elif a[:2] == ['review', 'close']: print(json.dumps({'closed': True}))
@@ -23,13 +26,15 @@ elif cmd == 'ont':
     print(json.dumps({'result': {'objects': [{'id': {'object_type': q.get('object_type'), 'native_key': r['key']}, 'head': {'fields': {k: {'value': v} for k, v in r.items()}}} for r in rows if ok(r, q.get('where'))]}}))
 elif cmd == 'git':
     if 'fetch' in a: sys.exit(S['fetch_rc'])
+    elif 'rev-parse' in a: print(S.get('origin_tip', S['head']))
     elif 'merge-base' in a and '--is-ancestor' not in a: print(S['mb_since'] if a[-1] == S['old'] else S['base'])
     elif '--raw' in a: print(''.join(f':100644 100644 {S["base"]} {S["head"]} M\\0{p}\\0' for p in S.get('listed', [ln.split(' b/')[1] for ln in S['diff'].split('\\n') if ln.startswith('diff --git ')])), end=''); sys.exit(S['diff_rc'])
     elif 'diff' in a: print(S['diff'], end=''); sys.exit(S['diff_rc'])
     elif 'show' in a: print('Review policy')
 elif cmd == 'ap-adhoc-run':
     open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': 'prompt', 'text': open(a[a.index('--prompt-file') + 1]).read()}) + '\\n')
-    open(a[a.index('--out') + 1], 'w').write(S['adhoc_out']); sys.exit(S['adhoc_rc'])
+    out = a[a.index('--out') + 1]; silent = '.p%s.' % S.get('silent_part', 0) in out or S.get('silent_always') and '.p%s-again.' % S['silent_part'] in out
+    open(out, 'w').write('Ready for the next part.' if silent else S['adhoc_out']); sys.exit(S['adhoc_rc'])
 """
 class LeadReviewTest(unittest.TestCase):
     def setUp(self):
@@ -66,6 +71,22 @@ class LeadReviewTest(unittest.TestCase):
         self.cfg["diff"] = "\n".join(lines) + "\n"; self._save(); r = self._run(REVIEW, self._rargs(g, "--part", "180"))
         self.assertEqual(r.returncode, 0, r.stderr); prompts = [c["text"] for c in self._calls("prompt")]
         self.assertGreaterEqual(len(prompts), 3); self.assertTrue(all("diff --git a/big.py b/big.py" in p for p in prompts)); self.assertTrue(all(ln in "\n".join(prompts) for ln in lines))
+    def test_23_only_the_part_without_a_verdict_is_asked_once_more(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "".join(f"diff --git a/f{n}.py b/f{n}.py\n+line_{n}_" + "x" * 90 + "\n" for n in range(3)); self.cfg["silent_part"] = 2; self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180")); self.assertEqual(r.returncode, 0, r.stderr)
+        texts = [c["text"] for c in self._calls("prompt")]; again = [t for t in texts if "ended without a verdict" in t]
+        self.assertEqual((len(texts), len(again)), (4, 1)); self.assertIn("line_1_", again[0]); self.assertNotIn("line_0_", again[0])
+        self.assertTrue(all("none follows here" in t for t in texts))
+        self.log.unlink(); self.cfg["silent_always"] = True; self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180")); self.assertEqual(r.returncode, 2); self.assertIn("no_verdict", r.stderr); self.assertEqual(len(self._calls("prompt")), 4)
+        self.log.unlink(); self.cfg.update({"silent_part": 0, "silent_always": False, "adhoc_out": f"Verdict: repair\n{HEAD}\n\nBug.\n"}); self._save()
+        self.assertEqual(self._run(REVIEW, self._rargs(g, "--part", "180")).returncode, 1); self.assertEqual(len(self._calls("prompt")), 3)  # a verdict is never asked again
+    def test_24_a_sentence_before_the_verdict_does_not_lose_it(self):
+        g = self.task / "g.md"; g.write_text("Goal."); pair = lambda v: f"Verdict: {v}\n{HEAD}\n"
+        for out, code in [("I searched first.\n" + pair("accept") + "\nFine.\n", 0), ("I searched first.\n" + pair("repair") + "\nBug.\n", 1), (pair("accept") + "\nBug.\n" + pair("repair"), 2), ("Text.\nVerdict: accept\n\n" + HEAD + "\n", 2)]:
+            self.log.unlink(missing_ok=True); self.cfg["adhoc_out"] = out; self._save(); r = self._run(REVIEW, self._rargs(g)); self.assertEqual(r.returncode, code, out)
+            if code < 2: self.assertTrue(r.stdout.startswith(pair("repair" if code else "accept"))); self.assertIn("I searched first.", r.stdout)
     def test_05_owner_word_passed_to_start(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         for extra, want in [((), None), (("--owner-word", "w-1"), "w-1")]:
@@ -100,7 +121,7 @@ class LeadReviewTest(unittest.TestCase):
         (repo / "a.rs").write_text("one\nadded_first\nadded_second\n"); git("commit", "-qam", "second"); head = git("rev-parse", "HEAD")
         # The real Git reads the author's own worktree, where the attributes stand; only the fetch is not made.
         (self.bin / "git").unlink(); (self.bin / "git").write_text(f'#!/bin/bash\nfor w; do [ "$w" != fetch ] || exit 0; done\nexec {real} "$@"\n'); (self.bin / "git").chmod(0o755)
-        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\nFix it.\n")
+        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\nFix it.\n"); git("update-ref", "refs/remotes/origin/b", head)
         self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n", "reviews": [{"key": "rev0", "head": first, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]}); self._save()
         for extra, lines in [((), ["+added_first", "+added_second"]), (("--since", first), ["+added_second"])]:
             self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
@@ -119,7 +140,7 @@ class LeadReviewTest(unittest.TestCase):
         first = put({"a.rs": b"one\n// \0\nhidden_rs\n", "run.sh": b"echo a\n# \0\nhidden_sh\n", "blob": b"\0\0hidden_blob\n", "logo.png": png(b"pixels_one"), "Font.WOFF2": b"wOF2\0\1\0\0glyphs_one\n"})
         head = put({"logo.png": png(b"pixels_two")})
         (self.bin / "git").unlink(); (self.bin / "git").write_text(f'#!/bin/bash\nfor w; do [ "$w" != fetch ] || exit 0; done\nexec {real} "$@"\n'); (self.bin / "git").chmod(0o755)
-        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\nFix it.\n")
+        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\nFix it.\n"); git("update-ref", "refs/remotes/origin/b", head)
         self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n", "reviews": [{"key": "rev0", "head": first, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]}); self._save()
         differ = lambda name: f"Binary files a/{name} and b/{name} differ"
         left_out = lambda name: f"diff --git a/{name} b/{name}\nBinary files differ (a picture or a font, not shown)"
@@ -129,7 +150,7 @@ class LeadReviewTest(unittest.TestCase):
             for line in shown + named: self.assertIn(line, text, extra)
             for hidden in ("pixels_", "glyphs_", "\0", differ("a.rs"), differ("run.sh"), differ("blob")): self.assertNotIn(hidden, text, extra)
             self.assertEqual(sum("a NUL byte as \u2400" in line for line in self._calls("prompt")[0]["text"].splitlines()), 1, extra)
-        (repo / "logo.png").unlink(); inside = put({"logo.png/run.sh": b"# \0\nhidden_below\n"}); self.cfg.update({"head": inside, "adhoc_out": f"Verdict: accept\n{inside}\n\nok\n"}); self._save()
+        (repo / "logo.png").unlink(); inside = put({"logo.png/run.sh": b"# \0\nhidden_below\n"}); git("update-ref", "refs/remotes/origin/b", inside); self.cfg.update({"head": inside, "adhoc_out": f"Verdict: accept\n{inside}\n\nok\n"}); self._save()
         self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, "--since", first, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
         text = "\n".join(c["text"] for c in self._calls("prompt")); self.assertIn("+hidden_below", text); self.assertIn(left_out("logo.png"), text); self.assertNotIn("pixels_two", text)
     def _repo(self):
@@ -146,7 +167,7 @@ class LeadReviewTest(unittest.TestCase):
         git("init", "-q"); (self.bin / "git").unlink(); (self.bin / "git").write_text(f'#!/bin/bash\nfor w; do [ "$w" != fetch ] || exit 0; done\nexec {real} "$@"\n'); (self.bin / "git").chmod(0o755)
         return repo, git, put
     def _prompt(self, repo, head, *extra):
-        g = self.task / "g.md"; g.write_text("Goal."); self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n"}); self._save(); self.log.unlink(missing_ok=True)
+        g = self.task / "g.md"; g.write_text("Goal."); subprocess.run([shutil.which("git"), "-C", str(repo), "update-ref", "refs/remotes/origin/b", head], check=True); self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n"}); self._save(); self.log.unlink(missing_ok=True)
         r = self._run(REVIEW, self._rargs(g, *extra, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
         return "\n".join(c["text"] for c in self._calls("prompt"))
     PNG = b"\x89PNG\r\n\x1a\n\0\0"
@@ -178,4 +199,20 @@ class LeadReviewTest(unittest.TestCase):
         repo, git, put = self._repo(); git("update-ref", "refs/remotes/origin/main", put({b"a.py": b"one\n"}))
         text = self._prompt(repo, put({b"a.py": b"one\n# a\r hidden_cr()\n# b\x0c hidden_ff()\n"}), "--part", "20")
         self.assertIn("+# a\u240d hidden_cr()\n", text); self.assertIn("+# b\x0c hidden_ff()\n", text); self.assertNotIn("\r", text)
+    def test_25_head_lags_retries_until_match_or_stops(self):
+        g = self.task / "g.md"; g.write_text("Goal."); sf = self.task / "status.json"
+        self.cfg.update({"origin_tip": HEAD, "pr_seq": [{"headRefOid": OLD, "title": "Old T", "body": "Old B"}, {"headRefOid": HEAD, "title": "New T", "body": "New B"}]}); self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_HEAD_WAIT": "0.05"})
+        self.assertEqual(r.returncode, 0, r.stderr); self.assertEqual(len(self._calls("gh")), 2)
+        self.assertEqual(sum("fetch" in c["argv"] for c in self._calls("git")), 2)
+        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+        text = self._calls("prompt")[0]["text"]; self.assertEqual(start["head"], HEAD)
+        self.assertIn("New T", text); self.assertIn("New B", text); self.assertNotIn("Old T", text); self.assertNotIn("Old B", text)
+        self.log.unlink(); self.cfg["pr_seq"] = [{"headRefOid": OLD, "title": "Old T", "body": "Old B"}]; self._save()
+        r = self._run(REVIEW, self._rargs(g, "--status-file", str(sf)), extra={"LEAD_HEAD_WAIT": "0.05"})
+        self.assertEqual(r.returncode, 2, r.stderr); self.assertTrue(r.stderr.startswith("head_lags: "), r.stderr)
+        self.assertIn(OLD, r.stderr); self.assertIn(HEAD, r.stderr); self.assertGreaterEqual(len(self._calls("gh")), 2)
+        self.assertEqual(sum("fetch" in c["argv"] for c in self._calls("git")), len(self._calls("gh")))
+        self.assertEqual(self._calls("ap") + self._calls("ap-adhoc-run"), [])
+        st = json.loads(sf.read_text()); self.assertEqual(st["code"], "head_lags"); self.assertIn(OLD, st["detail"]); self.assertIn(HEAD, st["detail"])
 if __name__ == "__main__": unittest.main()
