@@ -3115,6 +3115,12 @@ fn judge(
     if cut(seen, e) {
         "cut"
     } else if e["is_error"] == true {
+        if sign_in_revoked(q, record, e) {
+            record["auth_fault"] = json!("sign_in_revoked");
+            if !worked {
+                record["unmet"] = json!("launch");
+            }
+        }
         "failed"
     } else if body.is_empty() {
         record["unmet"] = json!("answer");
@@ -3178,6 +3184,16 @@ fn cut(seen: &Seen, e: &Value) -> bool {
     (limit_text(answer) && seen.rejected)
         || (e["is_error"] == true
             && (seen.rejected || e["api_error_status"] == 429 || limit_text(answer)))
+}
+/// Whether a CLI error result reports that a Claude account's sign-in was revoked
+/// (`specs/ap/run.md` R56).
+fn sign_in_revoked(q: &Request, record: &Value, e: &Value) -> bool {
+    q.runtime == Runtime::Claude
+        && record["auth"] == "account"
+        && e["is_error"] == true
+        && e["result"]
+            .as_str()
+            .is_some_and(|s| s.contains("Failed to authenticate: OAuth token revoked"))
 }
 /// The result the stage is judged by: the last one whose answer meets `expect.first_line` (a later
 /// result does not unmake it), else the last one.
