@@ -1,0 +1,37 @@
+[Unit]
+Description=Monthly restore drill for the encrypted backups of the Academy's store
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+ConditionPathExists=/etc/agent-platform/backup-academy.json
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh
+# A /dev/shm of its own, gone with each process of the unit: the drill of the work, which may run at the same time, sweeps
+# every ap-restore-drill.* of the host's. The path stays the same: gpg fails under homes of some other lengths.
+TemporaryFileSystem=/dev/shm:size=4G,mode=0700
+Slice=agents.slice
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=900
+UMask=0077
+Environment=TZ=UTC
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=ONT_ROLE=measure
+Environment=AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json
+Environment=AP_DRILL_DOMAIN=academy_memory
+# The Academy's store has no action for the record of a drill: it goes to the store of the work.
+Environment=AP_DRILL_RECORD_STORE=/var/lib/ontology-platform/ont/v2
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+ProtectSystem=full

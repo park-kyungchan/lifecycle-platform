@@ -26,7 +26,8 @@ Verbs (each prints one JSON line on stdout; exit 0 done, 1 failed, 2 usage):
                                 the login role without a password, the two pg_hba.conf doors (its role enters this
                                 database alone; nobody else enters it on the socket or over TCP but postgres), the
                                 database, no privilege of PUBLIC on it, CONNECT and CREATE for its role. Answers what
-                                it changed; a second run changes nothing and answers "changed":[]
+                                it changed; a second run changes nothing and answers "changed":[], but
+                                the server reads its files again on every run
   private-check                 reads that back and tries the doors on the socket: its role enters this database and no
                                 other one, ont_engine does not enter it; ok only when every fact holds. Changes nothing
   dump                          pg_dump -Fc of every database but the private one and the scratch ones into
@@ -1069,8 +1070,10 @@ def private_create(_args):
     # The doors before the database: a new database admits PUBLIC until the REVOKE below.
     if not hba_is_written():
         write_hba()
-        reload_and_wait()
         changed.append("pg_hba.conf")
+    # On every run: a run killed between the write and the reload leaves files that are right and a server that has not
+    # read them, and pg_hba_file_rules shows the files, not what the server holds.
+    reload_and_wait()
     if not facts["exists"]:
         psql(f"CREATE DATABASE {PRIVATE_DB};\n", timeout=300)
         changed.append("database")

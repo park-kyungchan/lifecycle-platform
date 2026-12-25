@@ -7,9 +7,11 @@ It runs only where AP_PRIVATE_DB_BIN names a directory with `ont` and `ont-pg-co
 with docker; elsewhere it is a declared skip (ci/skips.json, private-database-server). The schema of the Academy and the
 cache of edu-ops are read from the checkout AP_ACADEMY_REPO at origin/main, so the test holds for the present ones."""
 import contextlib
+import importlib.util
 import json
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -53,6 +55,14 @@ WORK_SCHEMA = {
 def academy_file(path):
     return subprocess.run(["git", "-C", str(ACADEMY), "show", f"origin/main:{path}"], capture_output=True, check=True,
                           timeout=60).stdout
+
+
+def killed():
+    """The harness of the offline tests that cuts ap-academy-move with SIGKILL beside one of its files."""
+    spec = importlib.util.spec_from_file_location("move_offline", ROOT / "ci" / "test_ap_academy_move.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.KILLED
 
 
 class World:
@@ -396,9 +406,7 @@ class PrivateDatabase(unittest.TestCase):
     # Real are the engine, the server, scripts/backup-store.sh, gpg, rclone (onto a directory) and the restore drill;
     # `systemctl` runs the backup script as the service does, and `gcloud` hands out a key made here.
     def test_g_the_move_and_its_way_back_lose_no_acknowledged_action(self):
-        self.assertEqual(W.psql("DROP DATABASE academy WITH (FORCE);\n").returncode, 0)
-        host = Host(W)
-        self.addCleanup(host.close)
+        host = self.host("there-and-back")
         with host.writer() as writer:
             # The finding of the review: a run by hand has its snapshot, holds the lock and still encrypts, while an action
             # is acknowledged. The timer's service would only answer `busy` and exit 0.
@@ -431,12 +439,18 @@ class PrivateDatabase(unittest.TestCase):
         code, last, steps = host.move("install")
         self.assertEqual((code, last["store"], "copy" in steps), (0, "postgresql", False), steps)
 
+        # A freeze that a cut verb left: the engine reads the schema version and the roster behind it, and takes a write again.
+        (host.live / "freeze.json").write_text('{"reason":"ap-academy-move","for":"back"}')
+        self.assertNotEqual(host.remind("while-frozen"), 0)
+        code, last, steps = host.move("lift")
+        self.assertEqual((code, last), (0, {"ok": True, "verb": "lift", "store": "postgresql", "frozen": False}), steps)
+        self.assertEqual(host.remind("after-the-lift"), 0)
+
         # The monthly drill, on the copy that lies on the remote.
-        cp = subprocess.run(["bash", str(ROOT / "scripts" / "restore-drill.sh")], capture_output=True, text=True, timeout=120,
-                            env={**host.env, "AP_DRILL_DOMAIN": "academy_memory", "AP_DRILL_SHM_BASE": str(host.shm),
-                                 "AP_DRILL_RECORD_STORE": "/invented/work", "ONT_BIN": str(host.bin / "record")})
-        drill = json.loads(cp.stdout)
-        self.assertEqual((cp.returncode, drill["status"], drill["local_sha_match"]), (0, "ok", True), (cp.stdout, cp.stderr))
+        ran = host.drill()
+        out, err = ran.communicate(timeout=120)
+        drill = json.loads(out)
+        self.assertEqual((ran.returncode, drill["status"], drill["local_sha_match"]), (0, "ok", True), (out, err))
         self.assertRegex(drill["remote_file"], r"^pg-academy-")
         self.assertGreaterEqual(drill["counts"]["academy_memory"]["heads"], W.objects)
         self.assertEqual(W.psql("SELECT count(*) FROM pg_database WHERE datname ~ '^rehearse_';\n").stdout.strip(), "0")
@@ -459,13 +473,107 @@ class PrivateDatabase(unittest.TestCase):
                                 " (SELECT count(*) FROM pg_roles WHERE rolname = 'academy_engine');\n").stdout.strip(), "0|0")
         self.assertEqual(host.script.read_text(), host.older)
 
+    def host(self, name):
+        """A host of its own whose store is not moved yet."""
+        self.assertEqual(W.psql("DROP DATABASE IF EXISTS academy WITH (FORCE);\n").returncode, 0)
+        host = Host(W, name)
+        self.addCleanup(host.close)
+        return host
+
+    def moved(self, name):
+        """A host whose store lies in PostgreSQL. Its hourly backup has run once before: the rehearsal takes that copy."""
+        host = self.host(name)
+        subprocess.run(["systemctl", "start", "ont-backup-academy.service"], env=host.env, check=True, capture_output=True,
+                       timeout=120)
+        code, last, steps = host.move("install")
+        self.assertEqual((code, last["store"]), (0, "postgresql"), (last, steps))
+        return host
+
+    def scratch(self):
+        return W.psql("SELECT datname FROM pg_database WHERE datname ~ '^rehearse' ORDER BY 1;\n").stdout.split()
+
+    def stays_frozen(self, host, *args):
+        """Somebody is still connected to the database that is left: the store stays frozen, and the answer says who."""
+        code, last, steps = host.move(*args, wait="2")
+        error = last["error"]
+        self.assertEqual((code, error["code"], last["store"], last["frozen"]), (1, "freeze_stays", "sqlite", True), steps)
+        self.assertRegex(error["detail"], "^database_in_use: 1 sessions in academy")
+        self.assertNotEqual(host.remind("while-frozen"), 0)
+
+    def test_h_a_way_back_that_was_cut_asks_the_server_who_is_still_connected(self):
+        host = self.moved("cut")
+        self.assertEqual(host.remind("on-postgresql"), 0)
+        for again in ("lift", "back"):
+            with self.subTest(again):
+                host.cut_back()
+                with host.session():
+                    self.stays_frozen(host, "back")
+                    self.stays_frozen(host, "back")
+                    self.stays_frozen(host, "lift")
+                code, last, steps = host.move(again)
+                self.assertEqual((code, last), (0, {"ok": True, "verb": again, "store": "sqlite", "frozen": False}), steps)
+                self.assertNotIn("export", steps)
+                self.assertEqual((host.remind(f"after-{again}"), host.holds("on-postgresql")), (0, True))
+            if again == "lift":
+                self.assertEqual(host.move("install")[0], 0)
+        # A session without a cut: `back` finds it before its lift and leaves the store where it was.
+        self.assertEqual(host.move("install")[0], 0)
+        with host.session():
+            code, last, steps = host.move("back", wait="2")
+            self.assertEqual((code, last["error"]["code"], last["store"], last["frozen"]),
+                             (1, "database_in_use", "postgresql", False), steps)
+        self.assertEqual(host.move("back")[0], 0)
+        self.assertTrue(all(map(host.holds, ("on-postgresql", "after-lift", "after-back"))))
+
+    def test_i_everything_waits_for_a_drill_and_then_drops_the_copies_before_the_role_that_owns_them(self):
+        host = self.moved("copies")
+        # A drill that has made its copy and still reads it.
+        hold = W.root / "hold-drill"
+        hold.write_text("")
+        drill = host.drill(AP_PG_BIN=str(host.slow / "ap-pg"))
+        self.addCleanup(drill.kill)
+        host.until(lambda: (host.root / "restored").exists())
+        running = self.scratch()
+        self.assertRegex(" ".join(running), r"^rehearse_drill_academy_\d{8}t\d{6}z$")
+        code, last, steps = host.move("back", "--everything", wait="2")
+        self.assertEqual((code, last["error"]["code"], last["store"], last["frozen"]), (1, "drill_runs", "sqlite", False), steps)
+        self.assertEqual((self.scratch(), W.psql("SELECT 1;\n", "academy").returncode), (running, 0))
+        hold.unlink()
+        out, err = drill.communicate(timeout=120)
+        self.assertEqual((drill.returncode, json.loads(out)["status"]), (0, "ok"), (out, err))
+        self.assertEqual(self.scratch(), [])
+
+        # What a killed drill, a killed step `dump` and a hand have left.
+        dumped = W.ap_pg("dump-private")[1]["file"]
+        left = ["rehearse_by_hand", "rehearse_drill_academy_20261101t000000z", "rehearse_first_dump"]
+        for name in left:
+            self.addCleanup(W.ap_pg, "scratch-drop", name)
+            code, out = W.ap_pg("restore", "--file", dumped, "--database", "academy", "--into", name)
+            self.assertEqual((code, out["ok"]), (0, True), out)
+        code, last, steps = host.move("back", "--everything")
+        self.assertEqual((code, last["error"]["code"], self.scratch()), (1, "role_in_use", ["rehearse_by_hand"]), steps)
+        self.assertIn("rehearse_by_hand", last["error"]["detail"])
+        cp = W.psql("DROP ROLE academy_engine;\n")
+        self.assertIn("some objects depend on it", cp.stderr, "what the fake of the offline tests says is what the server does")
+        self.assertEqual(W.ap_pg("scratch-drop", "rehearse_by_hand")[0], 0)
+
+        # The finding: with nothing but the copies of killed runs left, one call ends it.
+        self.assertEqual(W.ap_pg("private-create")[0], 0)
+        for name in left[1:]:
+            self.assertEqual(W.ap_pg("restore", "--file", dumped, "--database", "academy", "--into", name)[0], 0)
+        code, last, steps = host.move("back", "--everything")
+        self.assertEqual((code, last), (0, {"ok": True, "verb": "back", "store": "sqlite", "frozen": False}), steps)
+        self.assertEqual((steps["drop"]["copies"], steps["drop"]["database"], self.scratch()), (2, True, []))
+        self.assertEqual(W.psql("SELECT count(*) FROM pg_roles WHERE rolname = 'academy_engine';\n").stdout.strip(), "0")
+        self.assertEqual((host.script.read_text(), host.remind("home-again")), (host.older, 0))
+
 
 class Host:
     """What the installation finds on the host, made in the scratch directory of `world`."""
 
-    def __init__(self, world):
-        self.world, self.root = world, world.root / "host"
-        self.live, self.bin, self.slow = world.store("live"), self.root / "bin", self.root / "slow"
+    def __init__(self, world, name):
+        self.world, self.root = world, world.root / f"host-{name}"
+        self.live, self.bin, self.slow = world.store(f"live-{name}"), self.root / "bin", self.root / "slow"
         for d in (self.root, self.bin, self.slow, self.root / "remote"):
             d.mkdir()
         shutil.copy(world.lite / "academy_memory.sqlite", self.live)
@@ -481,8 +589,7 @@ class Host:
         for name, verb in (("public.asc", "--export"), ("secret.asc", "--export-secret-keys")):
             (self.root / name).write_bytes(subprocess.run([*gpg, "--armor", verb], check=True, capture_output=True,
                                                           timeout=60).stdout)
-        (world.root / ".config" / "rclone").mkdir(parents=True)
-        (world.root / ".config" / "rclone" / "rclone.conf").write_text(f"[r]\ntype = alias\nremote = {self.root / 'remote'}\n")
+        (self.root / "rclone.conf").write_text(f"[r]\ntype = alias\nremote = {self.root / 'remote'}\n")
         config = self.root / "backup-academy.json"
         config.write_text(json.dumps({"store": str(self.live), "state": str(self.root / "state"), "remote": "r:academy",
                                       "recipient": str(self.root / "public.asc")}))
@@ -491,18 +598,21 @@ class Host:
         self.script.write_text(self.older)
         self.env = {**world.env, "PATH": f"{self.bin}:{world.env['PATH']}", "AP_BACKUP_CONFIG": str(config),
                     "AP_MOVE_CONFIG": str(config), "AP_MOVE_DIR": str(self.root / "keep"), "AP_MOVE_SCRIPT": str(self.script),
-                    "AP_MOVE_TOOL": str(AP_PG), "AP_MOVE_WAIT": "60", "AP_PG_BIN": str(AP_PG)}
+                    "AP_MOVE_TOOL": str(AP_PG), "AP_MOVE_WAIT": "60", "AP_PG_BIN": str(AP_PG),
+                    "RCLONE_CONFIG": str(self.root / "rclone.conf")}
         (self.root / "timer").write_text("")
         for path, text in ((self.bin / "systemctl", f"""case "$1 $2" in
   "is-active ont-backup-academy.timer") [ -e {self.root}/timer ] && echo active || echo inactive ;;
-  "stop ont-backup-academy.timer") unlink {self.root}/timer ;;
+  "stop ont-backup-academy.timer") rm -f {self.root}/timer ;;
   "start ont-backup-academy.timer") touch {self.root}/timer ;;
-  "is-active ont-backup-academy.service") echo inactive ;;
+  "is-active ont-backup-academy.service" | "is-active ap-restore-drill-academy.service") echo inactive ;;
   "start ont-backup-academy.service") exec bash {self.script} ;;
   *) exit 9 ;;
 esac"""),
                            (self.bin / "gcloud", f"cat {self.root}/secret.asc"),
                            (self.bin / "record", """cat > /dev/null; echo '{"status":"ok","result":{"outcome":"applied"}}'"""),
+                           (self.slow / "ap-pg", f"""{AP_PG} "$@" || exit
+[ "$1" != restore ] || {{ touch {self.root}/restored; while [ -e {world.root}/hold-drill ]; do sleep 0.1; done; }}"""),
                            (self.slow / "gpg", f"""while [ -e {world.root}/hold ]; do sleep 0.1; done; exec {shutil.which('gpg')} "$@" """)):
             path.write_text(f"#!/usr/bin/env bash\n{text}\n")
             path.chmod(0o755)
@@ -518,6 +628,35 @@ esac"""),
         while not holds():
             assert time.monotonic() < deadline, "waited 60 seconds in vain"
             time.sleep(0.05)
+
+    def holds(self, key):
+        return self.world.ont(self.live, "get", stdin={"id": self.world.ref("reminder", key, self.world.schema)})[0] == 0
+
+    def drill(self, **env):
+        return subprocess.Popen(["bash", str(ROOT / "scripts" / "restore-drill.sh")], text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env={
+                                    **self.env, "AP_DRILL_DOMAIN": "academy_memory", "AP_DRILL_SHM_BASE": str(self.shm),
+                                    "AP_DRILL_RECORD_STORE": "/invented/work", "ONT_BIN": str(self.bin / "record"), **env})
+
+    def cut_back(self):
+        """`back`, killed just after it took the marker away: SQLite is the store, frozen, and nobody has asked yet."""
+        cp = subprocess.run([sys.executable, "-I", "-B", "-c", killed(), str(MOVE), "after", "remove", "backend.json", "back"],
+                            capture_output=True, text=True, timeout=300, env=self.env)
+        assert cp.returncode == -signal.SIGKILL, (cp.stdout, cp.stderr)
+        assert [(self.live / n).exists() for n in ("backend.json", "freeze.json")] == [False, True], cp.stdout
+
+    @contextlib.contextmanager
+    def session(self):
+        """One real session of the engine's own role in the database, idle, as an engine that has found PostgreSQL has it."""
+        one = subprocess.Popen(["docker", "exec", "-i", "--user", "root", NAME, "psql", "-X", "-At", "-U", "academy_engine", "-d",
+                                "academy"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            one.stdin.write("SELECT 'here';\n")
+            one.stdin.flush()
+            assert one.stdout.readline().strip() == "here"
+            yield
+        finally:
+            one.communicate(timeout=60)
 
     def remind(self, key):
         return self.world.ont(self.live, "action", "apply", stdin={
@@ -544,17 +683,15 @@ esac"""),
 
     def check(self, test, said, *more):
         """The store holds each acknowledged action and none of the refused ones."""
-        held = {k: self.world.ont(self.live, "get", stdin={"id": self.world.ref("reminder", k, self.world.schema)})[0] == 0
-                for k in said}
+        held = {k: self.holds(k) for k in said}
         test.assertEqual(held, said)
         test.assertEqual(set(said.values()), {True, False}, "some were written, and some met the freeze")
         for key in more:
-            test.assertEqual(self.world.ont(self.live, "get", stdin={
-                "id": self.world.ref("reminder", key, self.world.schema)})[0], 0, key)
+            test.assertTrue(self.holds(key), key)
 
-    def move(self, *args):
+    def move(self, *args, wait="60"):
         cp = subprocess.run([sys.executable, "-I", "-B", str(MOVE), *args], capture_output=True, text=True, timeout=300,
-                            env=self.env)
+                            env={**self.env, "AP_MOVE_WAIT": wait})
         lines = [json.loads(l) for l in cp.stdout.splitlines()]
         return cp.returncode, lines[-1], {l["step"]: l for l in lines[:-1]}
 

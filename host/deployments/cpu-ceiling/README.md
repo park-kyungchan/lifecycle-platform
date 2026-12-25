@@ -29,7 +29,7 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
   `system.slice` can still fill a processor, and such trials belong on the PC. At 100 % the slice was still throttled in
   2 % of its periods.
 - In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-deliver.service`, `ont-backup.service`,
-  `ap-measure-sessions.service`, `ap-storage-check.service`, `ap-restore-drill.service`,
+  `ap-measure-sessions.service`, `ap-storage-check.service`, `ap-restore-drill.service`, `ap-restore-drill-academy.service`,
   `ap-disk-series.service`, and transient stage units placed under the policy's `work.slice`.
 - In `system.slice`, under its 100 %: `ap-pg` (PostgreSQL), `ap-watch.service`
   (`deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (disabled, no `Slice=`).

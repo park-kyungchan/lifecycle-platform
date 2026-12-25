@@ -35,9 +35,9 @@ const PC_WINDOW: u64 = 3_600;
 /// The units `services` leaves to `delivery` and `records`.
 const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
 /// The timers `services` reads, each with its interval in seconds (R11); `ap-watch-settings`,
-/// `ap-quota-feed`, `ap-storage-check`, `ap-disk-series`, `ap-restore-drill` and `ap-pg-dump`
-/// only once installed.
-pub const TIMERS: [(&str, u64); 9] = [
+/// `ap-quota-feed`, `ap-storage-check`, `ap-disk-series`, `ap-restore-drill`,
+/// `ap-restore-drill-academy` and `ap-pg-dump` only once installed.
+pub const TIMERS: [(&str, u64); 10] = [
     ("ap-deliver", 600),
     ("ont-backup", 3_600),
     ("ap-watch", 300),
@@ -46,6 +46,7 @@ pub const TIMERS: [(&str, u64); 9] = [
     ("ap-storage-check", 86_400),
     ("ap-disk-series", 86_400),
     ("ap-restore-drill", 2_678_400),
+    ("ap-restore-drill-academy", 2_678_400),
     ("ap-pg-dump", 86_400),
 ];
 /// The command names of the agent CLIs `old cli` lists.
@@ -463,6 +464,7 @@ pub(crate) fn services(s: &mut impl System, now: u64) -> Reading {
                 | "ap-storage-check"
                 | "ap-disk-series"
                 | "ap-restore-drill"
+                | "ap-restore-drill-academy"
                 | "ap-pg-dump"
         ) && timer["LoadState"] == "not-found"
         {

@@ -3,8 +3,9 @@
 - scripts/restore-drill.sh (monthly backup restore drill with fake rclone, fake gcloud, fake ont,
   and a real throwaway gpg key; no network)
 - scripts/ap-disk-series (daily disk usage series with bounded du -x and df -B1)
-- deploy/ap-restore-drill.{service,timer}, deploy/ap-disk-series.{service,timer}, and deploy/README.md
+- deploy/ap-restore-drill{,-academy}.{service,timer}, deploy/ap-disk-series.{service,timer}, and deploy/README.md
 """
+import fcntl
 import gzip
 import hashlib
 import importlib.machinery
@@ -249,6 +250,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         env["TEST_SECRET_KEY_FILE"] = str(self.sec_asc)
         env["TEST_ONT_BODY_LOG"] = str(self.ont_body_log)
         env["TEST_ONT_ENV_LOG"] = str(self.ont_env_log)
+        env["AP_PG_DIR"] = str(self.tmp / "pg")  # absent: never the lock of the host's own drill
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -1101,12 +1103,6 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         tmr = (DEPLOY_DIR / "ap-restore-drill.timer").read_text(encoding="utf-8")
         script = DRILL_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh", svc)
-        self.assertIn(
-            "ExecStart=/usr/bin/env AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json AP_DRILL_DOMAIN=academy_memory "
-            "AP_DRILL_RECORD_STORE=/var/lib/ontology-platform/ont/v2 "
-            "/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh\n",
-            svc,
-        )
         self.assertIn("ExecStopPost=/bin/sh -c 'rm -rf /dev/shm/ap-restore-drill.*'", svc)
         self.assertIn("Environment=ONT_ROLE=measure", svc)
         self.assertIn("UMask=0077", svc)
@@ -1115,6 +1111,41 @@ class TestDeployUnitsAndDocs(unittest.TestCase):
         self.assertRegex(tmr, r"(?m)^RandomizedDelaySec=.+$")
         self.assertIn("OnCalendar=*-*-01 04:00:00 UTC", tmr)
         self.assertIn("shm_base=${AP_DRILL_SHM_BASE-/dev/shm}", script)
+
+    def test_each_drill_has_a_unit_of_its_own_so_that_neither_hides_the_other(self) -> None:
+        run = "ExecStart=/bin/bash /root/workspace/platforms/lifecycle-platform/scripts/restore-drill.sh"
+        settings = "/etc/agent-platform/backup-academy.json"
+        work, own = (
+            (DEPLOY_DIR / f"{name}.service").read_text(encoding="utf-8").splitlines()
+            for name in ("ap-restore-drill", "ap-restore-drill-academy")
+        )
+        for lines in (work, own):
+            self.assertEqual([l for l in lines if l.startswith("Exec") and "StopPost" not in l], [run])
+        self.assertFalse([l for l in work if "academy" in l.lower()])
+        # Without its settings the drill of the Academy is skipped and does not fail; a drill that ran and failed does.
+        self.assertIn(f"ConditionPathExists={settings}", own[: own.index("[Service]")])
+        self.assertFalse([l for l in own if l.startswith("SuccessExitStatus=")])
+        for line in (
+            f"Environment=AP_BACKUP_CONFIG={settings}",
+            "Environment=AP_DRILL_DOMAIN=academy_memory",
+            "Environment=AP_DRILL_RECORD_STORE=/var/lib/ontology-platform/ont/v2",
+            "UMask=0077",
+        ):
+            self.assertIn(line, own)
+        # The drill of the work sweeps /dev/shm/ap-restore-drill.* of the host, at its start and at its end.
+        self.assertTrue([l for l in own if l.startswith("TemporaryFileSystem=/dev/shm:")])
+        self.assertFalse([l for l in own if l.startswith("ExecStopPost=")])
+        tmr = (DEPLOY_DIR / "ap-restore-drill-academy.timer").read_text(encoding="utf-8")
+        self.assertIn("OnCalendar=*-*-01 06:00:00 UTC", tmr)
+        self.assertIn("Persistent=true", tmr)
+        self.assertIn("WantedBy=timers.target", tmr)
+
+    def test_the_readme_names_the_directory_and_the_files_of_each_drill(self) -> None:
+        text = DEPLOY_README.read_text(encoding="utf-8")
+        section = text.split("## Monthly restore drill", 1)[1].split("\n## ", 1)[0]
+        for name in ("`ap-pg-hot-*.dump`", "`${AP_PG_DIR:-/var/lib/agent-platform/pg}/dumps/`", "`ap-pg-academy-*.dump`",
+                     "`${AP_PG_DIR:-/var/lib/agent-platform/pg}/dumps-academy/`", "ap-restore-drill-academy.service"):
+            self.assertIn(name, section)
 
     def test_disk_series_units_contract(self) -> None:
         svc = (DEPLOY_DIR / "ap-disk-series.service").read_text(encoding="utf-8")
@@ -1291,10 +1322,14 @@ case "$1" in
     printf '{"ok":true,"verb":"scratch-drop","database":"%s"}\\n' "$2"
     ;;
   restore)
-    [ "$2 $4 $6" = "--file --database --into" ] && [ -s "$3" ] && [[ "$7" =~ ^rehearse_drill_[a-z0-9]+$ ]] || exit 2
+    [ "$2 $4 $6" = "--file --database --into" ] && [ -s "$3" ] && [[ "$7" =~ ^rehearse_drill_academy_[a-z0-9]+$ ]] || exit 2
     if [ -n "${FAKE_RESTORE_FAIL:-}" ]; then
       echo '{"ok":false,"verb":"restore","error":"pg_restore_failed"}'
       exit 1
+    fi
+    if [ -n "${FAKE_RESTORE_HANGS:-}" ]; then
+      echo $$ > "$FAKE_RESTORE_HANGS"
+      exec sleep 60
     fi
     printf '{"ok":true,"verb":"restore","database":"%s","into":"%s","relations":6}\\n' "$5" "$7"
     ;;
@@ -1486,8 +1521,94 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         proc = self.run_drill({"FAKE_RESTORE_FAIL": "1"})
         summary = json.loads(proc.stdout.strip())
         self.assertEqual((proc.returncode, summary["code"]), (1, "pg_restore_failed"))
-        self.assertIn("ap-pg scratch-drop rehearse_drill_", self.calls_log.read_text(encoding="utf-8"))
+        self.assertIn("ap-pg scratch-drop rehearse_drill_academy_", self.calls_log.read_text(encoding="utf-8"))
         self.assertEqual(list(self.shm_base.glob("ap-restore-drill.*")), [])
+
+    def test_each_drill_sweeps_its_own_stale_copies_and_leaves_those_of_the_other(self) -> None:
+        of_work, of_academy = "rehearse_drill_20261201t000000z", "rehearse_drill_academy_20261201t000000z"
+        stale = {"FAKE_STALE_DBS": f"{of_work} {of_academy}"}
+        tar_path = self.make_pg_tar()
+        self.encrypt_to_remote(tar_path, f"pg-hot-20261219T010000Z-{sha256_file(tar_path)[:12]}.dump.gpg")
+        for own, other in ((of_work, of_academy), (of_academy, of_work)):
+            with self.subTest(own):
+                self.calls_log.unlink(missing_ok=True)
+                proc = self.run_drill(stale)
+                self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+                calls = self.calls_log.read_text(encoding="utf-8").splitlines()
+                self.assertIn(f"ap-pg scratch-drop {own}", calls)
+                self.assertNotIn(f"ap-pg scratch-drop {other}", calls)
+            if own == of_work:
+                self.private_remote()
+
+    def test_a_private_store_that_went_back_to_sqlite_still_sweeps_the_copies_of_its_drill(self) -> None:
+        (self.store_dir / "backend.json").unlink()
+        of_work, of_academy = "rehearse_drill_20261201t000000z", "rehearse_drill_academy_20261201t000000z"
+        for domain, dropped in (("academy_memory", [f"ap-pg scratch-drop {of_academy}"]), ("work", [])):
+            with self.subTest(domain):
+                self.calls_log.unlink(missing_ok=True)
+                self.run_drill({"AP_DRILL_DOMAIN": domain, "FAKE_STALE_DBS": f"{of_work} {of_academy}"})
+                calls = self.calls_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual([c for c in calls if c.startswith("ap-pg ")], dropped)
+
+    def drill_calls(self) -> list[str]:
+        calls = self.calls_log.read_text(encoding="utf-8").splitlines() if self.calls_log.exists() else []
+        return [c for c in calls if c.startswith("ap-pg ")]
+
+    def test_a_drill_leaves_the_copies_of_another_one_that_still_runs(self) -> None:
+        of_academy = "rehearse_drill_academy_20261201t000000z"
+        academy = {"AP_DRILL_DOMAIN": "academy_memory", "FAKE_STALE_DBS": of_academy, "AP_DRILL_LOCK_WAIT": "0"}
+        self.private_remote()
+        with open(self.pg_dir / "restore-drill-academy.lock", "ab") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            proc = self.run_drill(academy)
+            summary = json.loads(proc.stdout.strip())
+            self.assertEqual((proc.returncode, summary["code"], self.drill_calls()), (1, "drill_running", []))
+            # Back on SQLite the drill needs no copy: it leaves those that are there and goes on.
+            marker = (self.store_dir / "backend.json").read_text(encoding="utf-8")
+            (self.store_dir / "backend.json").unlink()
+            proc = self.run_drill(academy)
+            self.assertEqual((json.loads(proc.stdout.strip())["code"], self.drill_calls()), ("no_remote_backup", []))
+            # The drill of the work has a lock of its own.
+            (self.store_dir / "backend.json").write_text(json.dumps(self.valid_marker), encoding="utf-8")
+            self.assertEqual(self.run_drill({"AP_DRILL_LOCK_WAIT": "0"}).returncode, 0)
+        (self.store_dir / "backend.json").write_text(marker, encoding="utf-8")
+        proc = self.run_drill(academy)
+        self.assertEqual(proc.returncode, 0, msg=f"out={proc.stdout} err={proc.stderr}")
+        self.assertIn(f"ap-pg scratch-drop {of_academy}", self.drill_calls())
+
+    def test_a_drill_whose_lock_cannot_be_opened_says_so_and_drops_nothing(self) -> None:
+        self.private_remote()
+        (self.pg_dir / "restore-drill-academy.lock").mkdir()
+        proc = self.run_drill({"FAKE_STALE_DBS": "rehearse_drill_academy_20261201t000000z"})
+        self.assertEqual((proc.returncode, json.loads(proc.stdout.strip())["code"], self.drill_calls()),
+                         (1, "lock_unavailable", []))
+
+    def test_the_lock_lasts_as_long_as_the_drill_and_no_agent_of_gpg_keeps_it(self) -> None:
+        self.private_remote()
+        hangs = self.tmp / "hangs"
+        env = {**clean_gpg_env(), "PATH": f"{self.fake_bin}:{os.environ.get('PATH', '')}", "AP_BACKUP_CONFIG": str(self.cfg_path),
+               "AP_DRILL_SHM_BASE": str(self.shm_base), "AP_PG_DIR": str(self.pg_dir), "AP_PG_BIN": str(self.fake_bin / "ap-pg"),
+               "TEST_TMP": str(self.tmp), "TEST_CALLS_LOG": str(self.calls_log), "TEST_SECRET_KEY_FILE": str(self.sec_asc),
+               "TEST_ONT_BODY_LOG": str(self.ont_body_log), "FAKE_RESTORE_HANGS": str(hangs)}
+        drill = subprocess.Popen(["bash", str(DRILL_SCRIPT)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 60
+            while not (hangs.exists() and hangs.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            lock = ["flock", "-n", str(self.pg_dir / "restore-drill-academy.lock"), "true"]
+            self.assertNotEqual(subprocess.run(lock).returncode, 0, "the copy is being made")
+            drill.kill()
+            drill.wait()
+            self.assertNotEqual(subprocess.run(lock).returncode, 0, "the restore that it started goes on")
+            os.kill(int(hangs.read_text()), signal.SIGKILL)
+            while subprocess.run(lock).returncode != 0:
+                self.assertLess(time.monotonic(), deadline, "somebody else has kept the lock")
+                time.sleep(0.05)
+        finally:
+            drill.kill()
+            drill.wait()
+            for home in self.shm_base.glob("ap-restore-drill.*/gnupg"):
+                subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "all"], capture_output=True, timeout=30)
 
     def test_pg_restore_failure_still_drops_scratch_db_and_cleans_shm(self) -> None:
         tar_path = self.make_pg_tar()
