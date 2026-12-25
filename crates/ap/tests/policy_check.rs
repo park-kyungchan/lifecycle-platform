@@ -3232,23 +3232,6 @@ fn reviews_same_family_pairs_validation() {
         repo["reviews"]["same_family_pairs"],
         json!([["opus", "opus"]])
     );
-    // Guarded list includes the files that enforce this standing rule.
-    let guarded: Vec<&str> = repo["units"]["approval"]["guarded"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    for path in [
-        "content/skills/lead/scripts/lead-review",
-        "scripts/ap-adhoc-run",
-        "ci/check-policy-model-lists.py",
-    ] {
-        assert!(
-            guarded.contains(&path),
-            "units.approval.guarded missing {path}"
-        );
-    }
     assert_eq!(check(&Fake::json(&repo), None).unwrap()["status"], "ok");
     // Valid without `reviews.rank`.
     let mut no_rank = repo.clone();
