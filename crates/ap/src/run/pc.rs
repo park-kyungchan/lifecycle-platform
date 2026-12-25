@@ -647,7 +647,7 @@ pub(super) fn stage(
         .mode(0o700)
         .create(&dir)
         .map_err(|_| "stage")?;
-    let guard = Stage(dir.clone());
+    let guard = Stage::unlocked(dir.clone());
     let tree = check::worktree(&ctx, &q.cwd).map_err(|_| "worktree")?;
     let first = check::payload(&ctx, &tree, p.head.as_deref(), &dir).map_err(|_| "payload")?;
     // What `check.md` R7 does not carry: the commit of origin/main and the history the bundle lacks,
@@ -780,7 +780,7 @@ pub(super) fn fetch(s: &mut impl System, q: &Request, p: &Placed, nonce: &str) -
     let out = call(s, &["ssh", &p.stages.ssh, &text], 30_000)?;
     let dir: PathBuf = Ctx::own().temp_dir().join(format!("ap-fetch.{nonce}"));
     fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
-    let guard = Stage(dir.clone());
+    let guard = Stage::unlocked(dir.clone());
     let file = dir.join("lines");
     fs::write(&file, out).ok()?;
     let taken = proxy::take(s, &file, nonce, &record_path(&q.out)).ok();

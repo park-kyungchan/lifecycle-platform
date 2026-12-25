@@ -5502,3 +5502,106 @@ fn check_traceparent_validation_and_pc_env_prefix() {
         "AP_MAX_SLOTS=3 AP_CARGO_JOBS=6 AP_SLOT_WAIT_SECONDS=180"
     );
 }
+
+// spec: specs/ap/check.md#R51
+#[test]
+fn r51_sweep_removes_only_old_unlocked_stage_dirs() {
+    use rustix::fs::{FlockOperation, flock};
+    use std::time::SystemTime;
+
+    let w = World::new();
+    let d = w.dir();
+    let tmp = w.p("sweep-tmp");
+    let target = w.p("symlink-target");
+    fs::create_dir_all(&tmp).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    let target_file = target.join("keep.txt");
+    fs::write(&target_file, "keep\n").unwrap();
+
+    let old = SystemTime::now() - Duration::from_secs(7 * 3600);
+    let set_old = |dir: &Path| {
+        fs::File::open(dir).unwrap().set_modified(old).unwrap();
+    };
+
+    // (a) Old UUID directory without a lock: removed.
+    let old_uuid = tmp.join("ap-check.11111111-2222-3333-4444-555555555555");
+    fs::create_dir_all(&old_uuid).unwrap();
+    fs::write(old_uuid.join("payload.tar"), "old").unwrap();
+    set_old(&old_uuid);
+
+    // (b) Old UUID directory whose lock is held by the test: kept.
+    let locked_uuid = tmp.join("ap-check.22222222-2222-3333-4444-555555555555");
+    fs::create_dir_all(&locked_uuid).unwrap();
+    let held_lock = fs::File::create(locked_uuid.join("lock")).unwrap();
+    flock(&held_lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+    set_old(&locked_uuid);
+
+    // (c) Young UUID directory without a lock: kept.
+    let young_uuid = tmp.join("ap-check.33333333-2222-3333-4444-555555555555");
+    fs::create_dir_all(&young_uuid).unwrap();
+
+    // (d) Old directory with another name: kept.
+    let other_name = tmp.join("ap-check.notes");
+    fs::create_dir_all(&other_name).unwrap();
+    set_old(&other_name);
+
+    // (e) Symlink with a matching name to a directory with a file: link and file kept.
+    let link_uuid = tmp.join("ap-check.44444444-2222-3333-4444-555555555555");
+    std::os::unix::fs::symlink(&target, &link_uuid).unwrap();
+
+    // (f) Old ap-check.123.0 directory without a lock: removed.
+    let old_pid = tmp.join("ap-check.123.0");
+    fs::create_dir_all(&old_pid).unwrap();
+    fs::write(old_pid.join("lock-wait"), "0.1").unwrap();
+    set_old(&old_pid);
+
+    let out = w
+        .command(&[&d, "--", "true"])
+        .env("TMPDIR", &tmp)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = lines(&out.stderr);
+    assert!(
+        stderr
+            .iter()
+            .any(|l| l == "check: swept 2 left staging directories"),
+        "{stderr:?}"
+    );
+    assert!(!old_uuid.exists(), "(a) old UUID dir should be removed");
+    assert!(
+        locked_uuid.exists(),
+        "(b) locked old UUID dir should be kept"
+    );
+    assert!(young_uuid.exists(), "(c) young UUID dir should be kept");
+    assert!(other_name.exists(), "(d) ap-check.notes should be kept");
+    assert!(
+        fs::symlink_metadata(&link_uuid)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "(e) symlink should be kept"
+    );
+    assert!(
+        target_file.exists(),
+        "(e) symlink target file should be kept"
+    );
+    assert!(
+        !old_pid.exists(),
+        "(f) old ap-check.123.0 should be removed"
+    );
+
+    // Second run with nothing left to sweep prints no swept line.
+    let out2 = w
+        .command(&[&d, "--", "true"])
+        .env("TMPDIR", &tmp)
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(0), "{out2:?}");
+    let stderr2 = lines(&out2.stderr);
+    assert!(
+        !stderr2.iter().any(|l| l.starts_with("check: swept ")),
+        "{stderr2:?}"
+    );
+    drop(held_lock);
+}
