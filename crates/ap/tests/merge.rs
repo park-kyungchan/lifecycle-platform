@@ -6153,8 +6153,8 @@ fn r3_run_trunk_failed_fresh_read_keeps_exit_code() {
 // spec: specs/ap/deliver.md#R52
 #[test]
 fn r3_template_unit_and_readme_stop_command() {
-    let tmpl_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../deploy/ap-merge@.service");
+    let tmpl_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/ap-merge@.service");
     let tmpl = fs::read_to_string(&tmpl_path).expect("deploy/ap-merge@.service must exist");
     let lines: Vec<&str> = tmpl.lines().collect();
     for line in [
@@ -6191,6 +6191,28 @@ fn r3_template_unit_and_readme_stop_command() {
     assert!(
         !lines.iter().any(|l| l.starts_with("TimeoutStartSec=")),
         "must omit TimeoutStartSec"
+    );
+    // Match environment, slice, niceness, output and confinement lines of ap-merge.service verbatim.
+    let base = include_str!("../../../deploy/ap-merge.service");
+    fn copied(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|l| {
+                l.starts_with("StandardOutput=")
+                    || l.starts_with("Slice=")
+                    || l.starts_with("Nice=")
+                    || l.starts_with("Environment=")
+                    || l.starts_with("NoNewPrivileges=")
+                    || l.starts_with("Protect")
+                    || l.starts_with("LockPersonality=")
+                    || l.starts_with("Restrict")
+                    || l.starts_with("SystemCallArchitectures=")
+            })
+            .collect()
+    }
+    assert_eq!(
+        copied(&tmpl),
+        copied(base),
+        "ap-merge@.service must copy slice/nice/output/env/confinement of ap-merge.service line by line"
     );
     // StartLimitIntervalSec=0 must sit in [Unit], before [Service].
     let unit_pos = lines.iter().position(|l| *l == "[Unit]").unwrap();
