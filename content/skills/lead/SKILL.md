@@ -76,7 +76,7 @@ Run one worker for each area of files; the room of the machines that run them se
 
 ## What is looked at first
 
-- **A revert undoes it:** accept the risk. The merge train still asks for one accepted review, so give it one light look: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file> --author-model <model>` (defaults to `claude`, `opus`; no reviewer below its author in `reviews.rank`, and no `gpt-*` until `gpt-6.3-sol` or later).
+- **A revert undoes it:** accept the risk. The merge train still asks for one accepted review, so give it one light look: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file> --author-model <model>` (defaults to `claude`, `opus`; work by Sonnet needs `--runtime agy`, because the default reviewer is of its family; no reviewer below its author in `reviews.rank`, and no `gpt-*` until `gpt-6.3-sol` or later).
 - **Personal data, rights, keys, a schema:** one full review by a strong model of another family.
 - **It cannot be undone, or it is a real message to a parent:** read it yourself, have an act on data attacked by a run that tries it on a copy, then wait for the user's word.
 

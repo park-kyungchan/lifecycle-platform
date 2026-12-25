@@ -3925,3 +3925,248 @@ fn r6_reviews_rank_enforces_order_unknown_author_gpt_and_r14() {
     assert_eq!(execute(&mut s, "start", &req).unwrap().1, 0);
     s.finish();
 }
+
+// spec: specs/ap/review.md#R6
+#[test]
+fn r6_reviews_rank_covers_unit_pr_and_landed_packet_and_names_unranked() {
+    let rank = json!([
+        ["opus"],
+        ["fable"],
+        ["gemini-4-neon-*"],
+        ["sonnet"],
+        ["gemini-helium-*"],
+    ]);
+    let rank_policy = |cross: bool| {
+        let mut p = admission_policy(Some(cross));
+        p["reviews"] = json!({"rank": rank});
+        p["models"]["allowed"] = json!([
+            "opus",
+            "fable",
+            "gemini-4-neon-high",
+            "sonnet",
+            "gemini-helium-high",
+            "gemini-helium-low",
+            "haiku",
+            "gemini-4-carbon-high",
+        ]);
+        p["accounts"] = json!({
+            "claude": ["/scratch/a"],
+            "agy": ["/scratch/g"],
+        });
+        p["quota_routing"]["tiers"] = json!({
+            "review_large": [
+                {"runtime": "claude", "model": "opus", "effort": "high"},
+                {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+            ],
+            "review_medium": [
+                {"runtime": "claude", "model": "sonnet", "effort": "medium"},
+                {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"},
+            ],
+        });
+        p
+    };
+    let policy = rank_policy(true);
+    let no_rank_policy = admission_policy(Some(true));
+
+    // (a) A request with `pull_request` and `unit`:
+    let unit_pr = |reviewer: &str, author_model: Option<&str>| {
+        let mut r = admission_request(reviewer, None);
+        r["unit"] = json!("u-1");
+        if let Some(a) = author_model {
+            r["author_model"] = json!(a);
+        }
+        r
+    };
+    // Lower reviewer refused before prompt and any store call.
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    let detail = refusal(
+        &mut s,
+        "start",
+        &unit_pr("sonnet", Some("opus")),
+        "review_below_author",
+        "model",
+    );
+    assert_eq!(detail["groups"], rank);
+    assert!(detail.get("unranked").is_none(), "{detail}");
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+
+    // Unranked reviewer, unranked author, and both unranked name which model(s) are unranked and the groups.
+    for (reviewer, author, want_unranked) in [
+        (
+            "gemini-4-carbon-high",
+            "gemini-helium-low",
+            json!(["model"]),
+        ),
+        ("opus", "gemini-4-carbon-high", json!(["author_model"])),
+        (
+            "gemini-4-carbon-high",
+            "haiku",
+            json!(["model", "author_model"]),
+        ),
+    ] {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let detail = refusal(
+            &mut s,
+            "start",
+            &unit_pr(reviewer, Some(author)),
+            "review_below_author",
+            "model",
+        );
+        assert_eq!(
+            detail["unranked"], want_unranked,
+            "{reviewer} vs {author}: {detail}"
+        );
+        assert_eq!(detail["groups"], rank, "{reviewer} vs {author}: {detail}");
+        assert!(s.calls.is_empty(), "{reviewer} vs {author}: {:?}", s.calls);
+    }
+
+    // Missing author_model refused invalid_input before any call.
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &unit_pr("opus", None),
+        "invalid_input",
+        "author_model",
+    );
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+
+    // Allowed pair with unit + PR succeeds without family/quota probe (even same-family with cross_family true).
+    let mut s = Script::new(vec![
+        pr(HEAD, "OPEN", "main"),
+        admission_apply(
+            "opus",
+            "anthropic",
+            json!({"unit": "u-1", "author_family": "anthropic"}),
+        ),
+    ])
+    .with_policy(&policy);
+    assert_eq!(
+        execute(&mut s, "start", &unit_pr("opus", Some("opus")))
+            .unwrap()
+            .1,
+        0
+    );
+    s.finish();
+
+    // Without reviews.rank, unit + PR starts as before without author_model or author_family.
+    let mut s = Script::new(vec![
+        pr(HEAD, "OPEN", "main"),
+        admission_apply("opus", "anthropic", json!({"unit": "u-1"})),
+    ])
+    .with_policy(&no_rank_policy);
+    assert_eq!(
+        execute(&mut s, "start", &unit_pr("opus", None)).unwrap().1,
+        0
+    );
+    s.finish();
+
+    // (b) A `packet` with a `repository` and without `pull_request` (landed head):
+    let landed = |reviewer: &str, author_model: Option<&str>| {
+        let mut r = landed_request("packet", None);
+        r["model"] = json!(reviewer);
+        if let Some(a) = author_model {
+            r["author_model"] = json!(a);
+        }
+        r
+    };
+    // Lower reviewer refused before prompt and any store call.
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    let detail = refusal(
+        &mut s,
+        "start",
+        &landed("sonnet", Some("opus")),
+        "review_below_author",
+        "model",
+    );
+    assert_eq!(detail["groups"], rank);
+    assert!(detail.get("unranked").is_none(), "{detail}");
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+
+    // Unranked reviewer, unranked author, and both unranked.
+    for (reviewer, author, want_unranked) in [
+        (
+            "gemini-4-carbon-high",
+            "gemini-helium-low",
+            json!(["model"]),
+        ),
+        ("opus", "gemini-4-carbon-high", json!(["author_model"])),
+        (
+            "gemini-4-carbon-high",
+            "haiku",
+            json!(["model", "author_model"]),
+        ),
+    ] {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let detail = refusal(
+            &mut s,
+            "start",
+            &landed(reviewer, Some(author)),
+            "review_below_author",
+            "model",
+        );
+        assert_eq!(
+            detail["unranked"], want_unranked,
+            "{reviewer} vs {author}: {detail}"
+        );
+        assert_eq!(detail["groups"], rank, "{reviewer} vs {author}: {detail}");
+        assert!(s.calls.is_empty(), "{reviewer} vs {author}: {:?}", s.calls);
+    }
+
+    // Missing author_model refused invalid_input before any call.
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &landed("opus", None),
+        "invalid_input",
+        "author_model",
+    );
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+
+    // Landed packet with a unit is also rank-checked before any call.
+    let mut landed_unit = landed("sonnet", Some("opus"));
+    landed_unit["unit"] = json!("u-1");
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    let detail = refusal(
+        &mut s,
+        "start",
+        &landed_unit,
+        "review_below_author",
+        "model",
+    );
+    assert_eq!(detail["groups"], rank);
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+
+    // Allowed pair succeeds with quota probe and derives author_family from author_model.
+    let mut s = Script::new(vec![
+        quota_search_accounts(&[("a", 0.40)]),
+        landed_apply("packet", json!({"author_family": "google"})),
+    ])
+    .with_policy(&policy);
+    assert_eq!(
+        execute(&mut s, "start", &landed("opus", Some("gemini-helium-high")))
+            .unwrap()
+            .1,
+        0
+    );
+    s.finish();
+
+    // Without reviews.rank, landed packet keeps requiring author_family as before, not author_model.
+    let mut s = Script::new(vec![
+        quota_search_accounts(&[("a", 0.40)]),
+        landed_apply("packet", json!({"author_family": "google"})),
+    ])
+    .with_policy(&no_rank_policy);
+    let mut r = landed("opus", None);
+    r["author_family"] = json!("google");
+    assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
+    s.finish();
+}

@@ -979,15 +979,9 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
 // spec: specs/ap/routing.md#R1
 #[test]
 fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
-    // gemini-4-carbon-high joins the review models for independent reads of host-wide designs and eval judging, by
-    // the owner's request act-rq-90a65ca2074f17736a84282f23c4d895 (the model-use and pool-share decisions).
     // No gpt-* model is permitted until gpt-6.3-sol or later exists (owner request act-rq-fb713b871e212b79e2103beadc0f83aa).
-    const REVIEW_MODELS: [&str; 4] = [
-        "gemini-4-neon-high",
-        "gemini-helium-high",
-        "opus",
-        "gemini-4-carbon-high",
-    ];
+    // gemini-4-carbon-high is outside reviews.rank, so it is removed from reviews.models while staying in models.allowed.
+    const REVIEW_MODELS: [&str; 3] = ["gemini-4-neon-high", "gemini-helium-high", "opus"];
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
@@ -1184,8 +1178,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     }
     assert!(
         models.contains(&json!("gemini-4-neon-high"))
-            && models.contains(&json!("opus"))
-            && models.contains(&json!("gemini-4-carbon-high")),
+            && models.contains(&json!("gemini-helium-high"))
+            && models.contains(&json!("opus")),
         "reviews.models lacks expected models: {models:?}"
     );
     let r = ap::routing::routing(&p).unwrap().unwrap();
@@ -1211,13 +1205,11 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ],
             "review_large": [
                 {"runtime": "claude", "model": "opus", "effort": "high"},
-                {"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"}
             ],
             "review_medium": [
                 {"runtime": "claude", "model": "opus", "effort": "medium"},
-                {"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"},
                 {"runtime": "claude", "model": "sonnet", "effort": "medium"}
             ]
