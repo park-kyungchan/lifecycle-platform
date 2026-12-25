@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Tests of git/: the includeIf matching, the roster check (git/hooks/pre-commit)
-# and the alias `git task-new`. Everything runs in scratch directories from
-# mktemp -d, with a synthetic roster (made-up names and ids) and Git's own
-# configuration matching; no network, no root, no host path.
+# Tests of git/: the includeIf matching, the roster checks (git/hooks/pre-commit
+# and git/hooks/pre-push) and the alias `git task-new`. Everything runs in scratch
+# directories from mktemp -d, with a synthetic roster (made-up names and ids) and
+# Git's own configuration matching; no network, no root, no host path.
 set -euo pipefail
 
 # The directory host/ of the repository: git/ and scripts/ lie in it.
@@ -36,6 +36,7 @@ equals() { [[ "$1" == "$2" ]]; }
 # --- the scratch configuration -------------------------------------------------
 mkdir -p "$scratch/lib/hooks" "$scratch/roster" "$scratch/work" "$scratch/platforms" \
   "$scratch/root-workspace/work" "$scratch/root-workspace/platforms" \
+  "$scratch/root-workspace/external/reference-docs" \
   "$scratch/other" "$scratch/elsewhere" "$scratch/home" "$scratch/xdg"
 
 rewrite() {
@@ -44,14 +45,17 @@ rewrite() {
       -e "s|/home/palantirkc/platforms/|$scratch/platforms/|g" \
       -e "s|/root/workspace/work/|$scratch/root-workspace/work/|g" \
       -e "s|/root/workspace/platforms/|$scratch/root-workspace/platforms/|g" \
-      -e "s|/root/.local/share/academy-capture-20261113/inputs/|$scratch/roster/|g" \
+      -e "s|/root/workspace/external/reference-docs/|$scratch/root-workspace/external/reference-docs/|g" \
+      -e "s|/var/lib/agent-platform/private/pupil-terms/roster\.json|$scratch/roster/students-*.json|g" \
       "$1" >"$2"
 }
 for file in work clones alias system; do
   rewrite "$repo_root/git/$file.gitconfig" "$scratch/lib/$file.gitconfig"
 done
-cp "$repo_root/git/hooks/pre-commit" "$scratch/lib/hooks/pre-commit"
-chmod 0755 "$scratch/lib/hooks/pre-commit"
+for hook in pre-commit pre-push; do
+  cp "$repo_root/git/hooks/$hook" "$scratch/lib/hooks/$hook"
+  chmod 0755 "$scratch/lib/hooks/$hook"
+done
 
 cat >"$scratch/global.gitconfig" <<CFG
 [user]
@@ -160,8 +164,25 @@ stage "$scratch/elsewhere/platform-worktree" host/note.txt 'Zelda Quillfeather'
 commit_try "$scratch/elsewhere/platform-worktree"
 refused_with "lifecycle-platform worktree holds a term under host/" '^private_term_staged@host/note.txt: 1 added lines' 1
 
-for unmatched in "$scratch/other/plain" "$scratch/platforms/lifecycle-platform-other" \
-    "$scratch/platforms/academy-platform" "$scratch/work/wsx-demo" "$scratch/work/other-demo"; do
+for matched_clone in "$scratch/platforms/lifecycle-platform-other" \
+    "$scratch/platforms/academy-platform" \
+    "$scratch/root-workspace/platforms/academy-platform" \
+    "$scratch/root-workspace/platforms/other-clone" \
+    "$scratch/root-workspace/external/reference-docs" \
+    "$scratch/root-workspace/external/reference-docs/sub-clone"; do
+  make_repo "$matched_clone"
+  pass_if "matched clone $matched_clone: hooksPath" equals "$(git -C "$matched_clone" config --get core.hooksPath)" "$scratch/lib/hooks"
+  pass_if "matched clone $matched_clone: roster" \
+    equals "$(git -C "$matched_clone" config --get agents.roster)" "$scratch/roster/students-*.json"
+  pass_if "matched clone $matched_clone: no push.default" equals "$(git -C "$matched_clone" config --get push.default || true)" ""
+  stage "$matched_clone" note.txt 'Zelda Quillfeather'
+  commit_try "$matched_clone"
+  refused_with "matched clone $matched_clone holds a term" '^private_term_staged@note.txt: 1 added lines' 1
+  git -C "$matched_clone" reset -q
+  rm -f "$matched_clone/note.txt"
+done
+
+for unmatched in "$scratch/other/plain" "$scratch/work/wsx-demo" "$scratch/work/other-demo"; do
   make_repo "$unmatched"
   pass_if "unmatched $(basename "$unmatched"): no hooksPath" equals "$(git -C "$unmatched" config --get core.hooksPath || true)" ""
   pass_if "unmatched $(basename "$unmatched"): no roster" equals "$(git -C "$unmatched" config --get agents.roster || true)" ""
@@ -191,23 +212,32 @@ refused_with "root-workspace clone holds a term" '^private_term_staged@note.txt:
 git -C "$rw_clone" reset -q
 rm -f "$rw_clone/note.txt"
 
-# The system file names no excluded repository, and the clones' lines carry no ".git".
+# The system file names the parent clone directories, and the lines carry no ".git".
 system_file="$repo_root/git/system.gitconfig"
 pass_if "system file: no excluded name" \
   not grep -qE 'education-platform|academy-platform|education-dc-gang-a|/work/edu-' "$system_file"
-pass_if "system file: lifecycle-platform's line (legacy)" \
-  grep -qx '\[includeIf "gitdir:/home/palantirkc/platforms/lifecycle-platform/"\]' "$system_file"
-pass_if "system file: lifecycle-platform's line (/root/workspace)" \
-  grep -qx '\[includeIf "gitdir:/root/workspace/platforms/lifecycle-platform/"\]' "$system_file"
+pass_if "system file: platforms line (legacy)" \
+  grep -qx '\[includeIf "gitdir:/home/palantirkc/platforms/"\]' "$system_file"
+pass_if "system file: platforms line (/root/workspace)" \
+  grep -qx '\[includeIf "gitdir:/root/workspace/platforms/"\]' "$system_file"
+pass_if "system file: reference-docs line (/root/workspace)" \
+  grep -qx '\[includeIf "gitdir:/root/workspace/external/reference-docs/"\]' "$system_file"
 pass_if "system file: no absorbed or old clone" \
   not grep -qE 'platforms/(agent-platform|ontology-platform|agent-vps-operations)/' "$system_file"
-pass_if "system file: ten gitdir lines" equals "$(grep -c '^\[includeIf "gitdir:' "$system_file")" 10
+pass_if "system file: eleven gitdir lines" equals "$(grep -c '^\[includeIf "gitdir:' "$system_file")" 11
 pass_if "system file: no .git in a gitdir line" not grep -q '^\[includeIf.*\.git' "$system_file"
-pass_if "hook is executable" test -x "$repo_root/git/hooks/pre-commit"
+pass_if "hook pre-commit is executable" test -x "$repo_root/git/hooks/pre-commit"
+pass_if "hook pre-push is executable" test -x "$repo_root/git/hooks/pre-push"
 pass_if "work file has push.default upstream" \
   equals "$(git config --file "$repo_root/git/work.gitconfig" --get push.default)" upstream
 pass_if "clones file has no push.default" \
   equals "$(git config --file "$repo_root/git/clones.gitconfig" --get push.default || true)" ""
+pass_if "work file sets roster.json" \
+  equals "$(git config --file "$repo_root/git/work.gitconfig" --get agents.roster)" \
+  "/var/lib/agent-platform/private/pupil-terms/roster.json"
+pass_if "clones file sets roster.json" \
+  equals "$(git config --file "$repo_root/git/clones.gitconfig" --get agents.roster)" \
+  "/var/lib/agent-platform/private/pupil-terms/roster.json"
 
 # --- 2. the check: refusals ----------------------------------------------------
 new_ws
@@ -522,6 +552,272 @@ pass_if "task-new with an unreadable roster: no branch" \
   not git --git-dir="$scratch/remote.git" rev-parse --verify -q refs/heads/task/ws-halfway
 alias_run "$scratch/other" task-new ws-halfway
 pass_if "task-new after that: exists" out_has '^task-new: exists$'
+
+# --- 5. pre-push ---------------------------------------------------------------
+push_try() { # repo [extra git args...]
+  local repo=$1
+  shift
+  rc=0
+  "${runner[@]}" -C "$repo" "$@" push >"$scratch/out" 2>&1 || rc=$?
+}
+new_push_pair() { # creates bare remote and work repo inside ws-* tracking origin/main
+  case_number=$((case_number + 1))
+  push_remote="$scratch/other/push-remote-$case_number.git"
+  ws="$scratch/work/ws-push-$case_number"
+  git init -q --bare -b main "$push_remote"
+  make_repo "$ws"
+  git -C "$ws" remote add origin "$push_remote"
+  git -C "$ws" push -q -u origin main
+}
+
+# 5a. Clean push passes.
+new_push_pair
+stage "$ws" clean.txt 'nothing private here'
+commit_try "$ws"
+pass_if "pre-push clean: commit passes" equals "$rc" 0
+push_try "$ws"
+pass_if "pre-push clean: push passes" equals "$rc" 0
+
+# 5b. A name brought by a merge from a branch made with --no-verify is refused.
+new_push_pair
+git -C "$ws" checkout -q -b bad-branch
+stage "$ws" secret.txt 'Zelda Quillfeather'
+git -C "$ws" commit -q --no-verify -m bypass
+git -C "$ws" checkout -q main
+git -C "$ws" merge -q --no-ff bad-branch -m merge-bad
+push_try "$ws"
+pass_if "pre-push merge --no-verify: exit status" equals "$rc" 1
+pass_if "pre-push merge --no-verify: output" out_has '^private_term_pushed@secret.txt: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push merge --no-verify: no term in output" leak_free
+
+# 5c. Evil merge adding a line that no parent has (even if removed by a later commit) is refused.
+new_push_pair
+stage "$ws" shared.txt $'line1\nline2'
+commit_try "$ws"
+git -C "$ws" push -q origin main
+git -C "$ws" checkout -q -b side
+printf '%s\n' line1 line2 from-side >"$ws/shared.txt"
+git -C "$ws" add shared.txt
+commit_try "$ws"
+git -C "$ws" checkout -q main
+printf '%s\n' from-main line1 line2 >"$ws/shared.txt"
+git -C "$ws" add shared.txt
+commit_try "$ws"
+git -C "$ws" merge -q --no-commit --no-ff side >/dev/null 2>&1 || true
+printf '%s\n' from-main line1 line2 from-side 'QX7741' >"$ws/shared.txt"
+git -C "$ws" add shared.txt
+git -C "$ws" commit -q --no-verify -m evil-merge
+printf '%s\n' from-main line1 line2 from-side >"$ws/shared.txt"
+git -C "$ws" add shared.txt
+commit_try "$ws"
+push_try "$ws"
+pass_if "pre-push evil merge then remove: exit status" equals "$rc" 1
+pass_if "pre-push evil merge then remove: output" out_has '^private_term_pushed@shared.txt: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push evil merge then remove: no term in output" leak_free
+
+# 5d. A name brought by cherry-pick is refused.
+new_push_pair
+git -C "$ws" checkout -q -b cp-src
+stage "$ws" note.txt 'Marta Vessel'
+git -C "$ws" commit -q --no-verify -m src
+cp_sha=$(git -C "$ws" rev-parse HEAD)
+git -C "$ws" checkout -q main
+git -C "$ws" cherry-pick "$cp_sha" >/dev/null 2>&1 || true
+push_try "$ws"
+pass_if "pre-push cherry-pick: exit status" equals "$rc" 1
+pass_if "pre-push cherry-pick: output" out_has '^private_term_pushed@note.txt: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push cherry-pick: no term in output" leak_free
+
+# 5e. A name in a path is refused (counted, not printed).
+new_push_pair
+stage "$ws" 'Zelda Quillfeather.txt' 'clean content'
+git -C "$ws" commit -q --no-verify -m bad-path
+push_try "$ws"
+pass_if "pre-push term in path: exit status" equals "$rc" 1
+pass_if "pre-push term in path: output" out_has '^private_term_pushed: 1 pushed paths hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push term in path: no path in output" not out_has 'txt'
+pass_if "pre-push term in path: no term in output" leak_free
+
+# 5f. A name in a rename (both path rename and rename with added term line).
+new_push_pair
+stage "$ws" old.txt 'clean content'
+commit_try "$ws"
+git -C "$ws" push -q origin main
+git -C "$ws" mv old.txt 'QX7741.txt'
+git -C "$ws" commit -q --no-verify -m bad-rename-path
+push_try "$ws"
+pass_if "pre-push rename to term path: exit status" equals "$rc" 1
+pass_if "pre-push rename to term path: output" out_has '^private_term_pushed: 1 pushed paths hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push rename to term path: no path in output" not out_has 'txt'
+pass_if "pre-push rename to term path: no term in output" leak_free
+
+new_push_pair
+printf '%s\n' one two three four five six seven eight nine ten >"$ws/old.txt"
+git -C "$ws" add old.txt
+commit_try "$ws"
+git -C "$ws" push -q origin main
+git -C "$ws" mv old.txt new.txt
+printf '%s\n' 'Ünal Bergström' >>"$ws/new.txt"
+git -C "$ws" add new.txt
+git -C "$ws" commit -q --no-verify -m bad-rename-content
+push_try "$ws"
+pass_if "pre-push rename adding term line: exit status" equals "$rc" 1
+pass_if "pre-push rename adding term line: output" out_has '^private_term_pushed@new.txt: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push rename adding term line: no term in output" leak_free
+
+# 5g. A line that is removed and held a name passes.
+new_push_pair
+printf '%s\n' 'keep' 'Zelda Quillfeather' 'also keep' >"$ws/existing.txt"
+git -C "$ws" add existing.txt
+git -C "$ws" commit -q --no-verify -m seed-legacy
+git -C "$ws" push -q --no-verify origin main
+printf '%s\n' 'keep' 'also keep' >"$ws/existing.txt"
+git -C "$ws" add existing.txt
+commit_try "$ws"
+pass_if "pre-push remove term line: commit passes" equals "$rc" 0
+push_try "$ws"
+pass_if "pre-push remove term line: push passes" equals "$rc" 0
+pass_if "pre-push remove term line: no term in output" leak_free
+
+# 5h. A commit that adds a name and a later one that removes it is refused.
+new_push_pair
+stage "$ws" temp.txt '90817'
+git -C "$ws" commit -q --no-verify -m add-term
+stage "$ws" temp.txt 'cleaned up'
+commit_try "$ws"
+push_try "$ws"
+pass_if "pre-push add then remove: exit status" equals "$rc" 1
+pass_if "pre-push add then remove: output" out_has '^private_term_pushed@temp.txt: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push add then remove: no term in output" leak_free
+
+# 5i. Deletion of a ref passes.
+new_push_pair
+git -C "$ws" checkout -q -b to-delete
+stage "$ws" ok.txt 'clean'
+commit_try "$ws"
+git -C "$ws" push -q origin to-delete
+rc=0
+git -C "$ws" push origin --delete to-delete >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push delete ref: exit status" equals "$rc" 0
+
+# Deletion also passes directly with all-zero local sha (even with unreadable roster).
+zero_sha="0000000000000000000000000000000000000000"
+head_sha=$(git -C "$ws" rev-parse HEAD)
+rc=0
+printf 'refs/heads/gone %s refs/heads/gone %s\n' "$zero_sha" "$head_sha" \
+  | (cd "$ws" && git config agents.roster "$scratch/r-none/*.json" && "$scratch/lib/hooks/pre-push" origin "$push_remote") >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push delete ref directly with unreadable roster: exit status" equals "$rc" 0
+git -C "$ws" config --unset agents.roster
+
+# 5j. A new ref (clean, with term, and unknown remote old commit).
+new_push_pair
+git -C "$ws" checkout -q -b new-clean
+stage "$ws" a.txt 'clean branch commit'
+commit_try "$ws"
+rc=0
+git -C "$ws" push -u origin new-clean >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push new ref clean: exit status" equals "$rc" 0
+
+new_push_pair
+git -C "$ws" checkout -q -b new-bad
+stage "$ws" a.txt 'clean commit'
+commit_try "$ws"
+stage "$ws" b.txt 'MV-3302'
+git -C "$ws" commit -q --no-verify -m bad-on-new
+rc=0
+git -C "$ws" push -u origin new-bad >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push new ref with term: exit status" equals "$rc" 1
+pass_if "pre-push new ref with term: output" out_has '^private_term_pushed@b.txt: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push new ref with term: no term in output" leak_free
+
+# Unknown remote old commit falls back to new ref semantics.
+unknown_sha="1111111111111111111111111111111111111111"
+new_bad_sha=$(git -C "$ws" rev-parse HEAD)
+rc=0
+printf 'refs/heads/new-bad %s refs/heads/new-bad %s\n' "$new_bad_sha" "$unknown_sha" \
+  | (cd "$ws" && "$scratch/lib/hooks/pre-push" origin "$push_remote") >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push unknown remote sha with term: exit status" equals "$rc" 1
+pass_if "pre-push unknown remote sha with term: output" out_has '^private_term_pushed@b.txt: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push unknown remote sha with term: no term in output" leak_free
+
+# 5k. Unreadable roster without and with AP_DOOR, and readable roster with AP_DOOR.
+new_push_pair
+stage "$ws" clean.txt 'clean'
+commit_try "$ws"
+push_try "$ws" -c "agents.roster=$scratch/r-none/*.json"
+pass_if "pre-push unreadable roster without AP_DOOR: exit status" equals "$rc" 1
+pass_if "pre-push unreadable roster without AP_DOOR: message" out_has '^roster_unreadable'
+pass_if "pre-push unreadable roster without AP_DOOR: no path" \
+  not bash -c 'grep -vE "^(To |error: failed to push)" "$1" | grep -aqF "$2"' _ "$scratch/out" "$scratch"
+
+rc=0
+git -C "$ws" -c "agents.roster=$scratch/r-none/*.json" push >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push unreadable roster empty AP_DOOR: still refuses" equals "$rc" 1
+rc=0
+env AP_DOOR= git -C "$ws" -c "agents.roster=$scratch/r-none/*.json" push >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push unreadable roster blank AP_DOOR: still refuses" equals "$rc" 1
+
+rc=0
+env AP_DOOR="$scratch/door.sock" git -C "$ws" -c "agents.roster=$scratch/r-none/*.json" push >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push unreadable roster with AP_DOOR: exit status" equals "$rc" 0
+pass_if "pre-push unreadable roster with AP_DOOR: one line notice" out_has 'did not run here'
+pass_if "pre-push unreadable roster with AP_DOOR: no path" \
+  not bash -c 'grep -vE "^(To |error: failed to push)" "$1" | grep -aqF "$2"' _ "$scratch/out" "$scratch"
+
+new_push_pair
+stage "$ws" bad.txt 'Zelda Quillfeather'
+git -C "$ws" commit -q --no-verify -m bad
+rc=0
+env AP_DOOR="$scratch/door.sock" git -C "$ws" push >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push readable roster with AP_DOOR: still refuses" equals "$rc" 1
+pass_if "pre-push readable roster with AP_DOOR: output" out_has '^private_term_pushed@bad.txt: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push readable roster with AP_DOOR: no term in output" leak_free
+
+# 5l. commits_unreadable on malformed input.
+new_push_pair
+rc=0
+printf 'not a valid ref line\n' \
+  | (cd "$ws" && "$scratch/lib/hooks/pre-push" origin "$push_remote") >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push malformed input: exit status" equals "$rc" 1
+pass_if "pre-push malformed input: commits_unreadable" out_has '^commits_unreadable'
+
+# 5m. xtrace inherited.
+new_push_pair
+stage "$ws" x.txt 'Zelda Quillfeather'
+git -C "$ws" commit -q --no-verify -m bad
+runner=(env SHELLOPTS=xtrace git)
+push_try "$ws"
+runner=(git)
+pass_if "pre-push xtrace inherited: refused" equals "$rc" 1
+pass_if "pre-push xtrace inherited: no term in output" leak_free
+
+# 5n. 500 clean commits take less than 5 seconds.
+new_push_pair
+base_500=$(git -C "$ws" rev-parse HEAD)
+python3 - "$base_500" <<'PY' | git -C "$ws" fast-import --quiet
+import sys
+base = sys.argv[1]
+for i in range(1, 501):
+    content = "".join(f"clean line {i} item {j}\n" for j in range(20)).encode()
+    parent = f"from {base}\n" if i == 1 else f"from :{i-1}\n"
+    sys.stdout.buffer.write(
+        (f"commit refs/heads/main\nmark :{i}\n"
+         f"committer Test Agent <test-agent@example.invalid> {1700000000+i} +0000\n"
+         f"data 12\ncommit {i:04d}\n"
+         + parent +
+         f"M 100644 inline dir/file_{i % 20}.txt\ndata {len(content)}\n").encode()
+        + content + b"\n"
+    )
+PY
+git -C "$ws" reset -q --hard main
+pass_if "pre-push 500 commits count" equals "$(git -C "$ws" rev-list --count "${base_500}..HEAD")" 500
+start_ns=$(date +%s%N)
+push_try "$ws"
+end_ns=$(date +%s%N)
+elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+pass_if "pre-push 500 clean commits: passes" equals "$rc" 0
+pass_if "pre-push 500 clean commits: under 5000ms (${elapsed_ms}ms)" test "$elapsed_ms" -lt 5000
+printf 'test-git-config: 500 clean commits push took %d ms\n' "$elapsed_ms"
 
 if (( failures > 0 )); then
   printf 'test-git-config: %d of %d checks failed\n' "$failures" "$checks" >&2
