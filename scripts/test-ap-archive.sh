@@ -516,7 +516,7 @@ pr() { run prune "$rid" --owner-word "$1" --client lead-cli --agent lead-agent -
 snap() { (cd "$1" && find . -exec stat -c '%n %F %s %Y' {} + | sort; find . -type f -exec sha256sum {} + | sort); }
 states_of() { python3 -I -c 'import json, sys; print(" ".join(json.loads(l)["state"] for l in open(sys.argv[1]) if json.loads(l)["id"] == sys.argv[2]))' "$state/log.jsonl" "$1"; }
 counts() { js "$1" '" ".join(str(r[k]) for k in ("deleted", "kept_changed", "kept_open", "kept_with_session", "already_absent", "bytes_freed"))'; }
-two_files() { mk "$P/s1.jsonl" '{"s":1}' "$old"; mk "$P/s1/sub/a.txt" 'a of s1' "$old"; mk "$P/s2.jsonl" '{"s":2}' "$old"; }
+two_files() { mk "$P/s1.jsonl" '{"s":1,"cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/s1/sub/a.txt" 'a of s1' "$old"; mk "$P/s2.jsonl" '{"s":2,"cwd":"/tmp/test-unprotected"}' "$old"; }
 
 # spec: specs/ap/archive.md#R25
 test_prune_refuses_a_record_that_is_not_restorable() {
@@ -575,11 +575,11 @@ test_prune_refuses_a_word_the_store_would_refuse() {
 # spec: specs/ap/archive.md#R37
 test_prune_keeps_a_changed_file_and_an_open_file() {
   mkone() {
-    mk "$P/sa.jsonl" '{"s":"a"}' "$old"; mk "$P/sa/sub/f1.txt" 'f1 of sa' "$old"; mk "$P/sa/sub/deeper/f2.txt" 'f2 of sa' "$old"
+    mk "$P/sa.jsonl" '{"s":"a","cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/sa/sub/f1.txt" 'f1 of sa' "$old"; mk "$P/sa/sub/deeper/f2.txt" 'f2 of sa' "$old"
     mk "$P/sa/subagents/agent-1.jsonl" '{"agent":1}' "$old"; mk "$P/sa/keep/f3.txt" 'f3 of sa' "$old"
-    mk "$P/sb.jsonl" '{"s":"b"}' "$old"; mk "$P/sb/g.txt" 'g of sb' "$old"
-    mk "$P/sc.jsonl" '{"s":"c"}' "$old"
-    mk "$P/sd.jsonl" '{"s":"d"}' "$old"; mk "$P/sd/x.txt" 'x of sd' "$old"
+    mk "$P/sb.jsonl" '{"s":"b","cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/sb/g.txt" 'g of sb' "$old"
+    mk "$P/sc.jsonl" '{"s":"c","cwd":"/tmp/test-unprotected"}' "$old"
+    mk "$P/sd.jsonl" '{"s":"d","cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/sd/x.txt" 'x of sd' "$old"
   }
   record mixed mkone
   word w-mixed granted deletion "ap-archive:session-records:$rid"
@@ -620,7 +620,7 @@ test_prune_keeps_a_changed_file_and_an_open_file() {
 
 # spec: specs/ap/archive.md#R26
 test_prune_keeps_a_session_whole_when_one_file_changed() {
-  mkwhole() { mk "$P/w.jsonl" '{"w":1}' "$old"; mk "$P/w/a.txt" 'a' "$old"; mk "$P/w/b.txt" 'b of w' "$old"; mk "$P/w/c/d.txt" 'd' "$old"; }
+  mkwhole() { mk "$P/w.jsonl" '{"w":1,"cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/w/a.txt" 'a' "$old"; mk "$P/w/b.txt" 'b of w' "$old"; mk "$P/w/c/d.txt" 'd' "$old"; }
   record whole mkwhole
   word w-whole granted deletion "ap-archive:session-records:$rid"
   printf 'more\n' >> "$P/w/b.txt"; touch -d "@$old" "$P/w/b.txt"   # the same mtime, another size
@@ -632,7 +632,7 @@ test_prune_keeps_a_session_whole_when_one_file_changed() {
 
 # spec: specs/ap/archive.md#R26
 test_a_session_changed_during_its_deletes_stops_and_counts() {
-  mkduring() { mk "$P/s.jsonl" '{"s":1}' "$old"; mk "$P/s/a.txt" 'a of s' "$old"; mk "$P/s/b.txt" 'b of s' "$old"; mk "$P/t.jsonl" '{"t":1}' "$old"; mk "$P/t/c.txt" 'c of t' "$old"; }
+  mkduring() { mk "$P/s.jsonl" '{"s":1,"cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/s/a.txt" 'a of s' "$old"; mk "$P/s/b.txt" 'b of s' "$old"; mk "$P/t.jsonl" '{"t":1,"cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/t/c.txt" 'c of t' "$old"; }
   record during mkduring
   word w-during granted deletion "ap-archive:session-records:$rid"
   # A large scratch /proc makes each open-file test slow; a watcher appends to s/b.txt as soon as s/a.txt is gone,
@@ -2027,12 +2027,124 @@ test_prove_fetches_pinned_key_and_cleans_up() {
   state=$saved; export AP_ARCHIVE_STATE=$state
 }
 
+# spec: specs/ap/archive.md#R8
+# spec: specs/ap/archive.md#R26
+# spec: specs/ap/archive.md#R40
+# spec: specs/ap/archive.md#R41
+test_protected_sessions_and_dirs_kept_whole() {
+  local pr_root=$t/p/protect pr_state=$t/state-protect pr_work=$t/work-protect pr_proc=$t/proc-protect
+  mkdir -p "$pr_root" "$pr_work" "$pr_proc"
+  mkdir -m 0700 -p "$pr_state"
+  local saved=$state
+  state=$pr_state; export AP_ARCHIVE_STATE=$pr_state
+  # Protected Claude sessions across root and home: upload still includes them (uploading does not change).
+  mk "$pr_root/projects/-root-workspace-work-edu-x/s1.jsonl" '{"s":1}' "$old"
+  mk "$pr_root/projects/-root-workspace-work-edu-x/s1/a.txt" 'edu file' "$old"
+  mk "$pr_root/projects/-root-workspace-work-phone-y/s2.jsonl" '{"s":2}' "$old"
+  mk "$pr_root/homes/h1/projects/-root-workspace-work-ws-a-wt-academy-platform/s3.jsonl" '{"s":3}' "$old"
+  mk "$pr_root/projects/-root-workspace-work-ws-a-wt-phone-harness-workspace-fix/s4.jsonl" '{"s":4}' "$old"
+  mk "$pr_root/projects/-tmp-ambig-prot/s5.jsonl" '{"type":"x"}' "$old"
+  printf '{"cwd":"/root/workspace/work/edu-secret"}\n' >> "$pr_root/projects/-tmp-ambig-prot/s5.jsonl"
+  touch -d "@$old" "$pr_root/projects/-tmp-ambig-prot/s5.jsonl"
+  mk "$pr_root/projects/-tmp-ambig-prot/s5/sub.txt" 'sub of s5' "$old"
+  mk "$pr_root/projects/-tmp-ambig-unreadable/s6.jsonl" '{"no":"cwd"}' "$old"
+  # Unprotected neighbours (deleted by prune).
+  mk "$pr_root/projects/-root-workspace-work-education-x/n1.jsonl" '{"n":1}' "$old"
+  mk "$pr_root/projects/-root-workspace-work-telephone-y/n2.jsonl" '{"n":2}' "$old"
+  mk "$pr_root/projects/-root-workspace-work-ws-edu-notes/n3.jsonl" '{"n":3}' "$old"
+  mk "$pr_root/projects/-tmp-ambig-ok/n4.jsonl" '{"cwd":"/root/workspace/work/education-x"}' "$old"
+  local roots="$pr_root:$pr_root/homes/h1"
+  reset
+  AP_ARCHIVE_ROOTS=$roots AP_ARCHIVE_NOW=2026-12-11T14:50:00Z run upload session-records
+  local pid; pid=$(js "$(out)" 'r["id"]')
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["files"]')" = 12 ]; } \
+    || bad "protect upload rc=$rc $(out) $(cat "$t/err")"
+  run check-restore "$pid" --key-file "$key"
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "protect check-restore rc=$rc"
+  word w-protect granted deletion "ap-archive:session-records:$pid"
+  reset
+  AP_ARCHIVE_ROOTS=$roots AP_ARCHIVE_PROC=$pr_proc run prune "$pid" --owner-word w-protect --client lead-cli --agent lead-agent --session sess-p
+  local pout; pout=$(out)
+  local pl; pl=$(python3 -I -c 'import json, sys; print([l for l in open(sys.argv[1]) if json.loads(l)["id"] == sys.argv[2]][-2].strip())' "$pr_state/log.jsonl" "$pid")
+  { [ "$rc" -eq 0 ] && [ "$(js "$pout" 'r["state"]')" = closed ] \
+    && [ "$(js "$pout" 'r["deleted"]')" = 4 ] && [ "$(js "$pout" 'r["kept_protected"]')" = 8 ] \
+    && [ "$(js "$pl" 'r["kept_protected"]')" = 8 ] \
+    && ! grep -q 'kept_protected' "$t/ont-bodies.log" \
+    && [ -f "$pr_root/projects/-root-workspace-work-edu-x/s1.jsonl" ] \
+    && [ -f "$pr_root/projects/-root-workspace-work-edu-x/s1/a.txt" ] \
+    && [ -f "$pr_root/projects/-root-workspace-work-phone-y/s2.jsonl" ] \
+    && [ -f "$pr_root/homes/h1/projects/-root-workspace-work-ws-a-wt-academy-platform/s3.jsonl" ] \
+    && [ -f "$pr_root/projects/-root-workspace-work-ws-a-wt-phone-harness-workspace-fix/s4.jsonl" ] \
+    && [ -f "$pr_root/projects/-tmp-ambig-prot/s5.jsonl" ] \
+    && [ -f "$pr_root/projects/-tmp-ambig-prot/s5/sub.txt" ] \
+    && [ -f "$pr_root/projects/-tmp-ambig-unreadable/s6.jsonl" ] \
+    && [ ! -e "$pr_root/projects/-root-workspace-work-education-x/n1.jsonl" ] \
+    && [ ! -e "$pr_root/projects/-root-workspace-work-telephone-y/n2.jsonl" ] \
+    && [ ! -e "$pr_root/projects/-root-workspace-work-ws-edu-notes/n3.jsonl" ] \
+    && [ ! -e "$pr_root/projects/-tmp-ambig-ok/n4.jsonl" ]; } \
+    && ok "session-records prune: uploads all 12 files; deletes 4 neighbours; keeps 8 protected files whole (kept_protected=8)" \
+    || bad "protect session prune rc=$rc $pout $(cat "$t/err")"
+
+  # task-dirs: edu-x and phone-y excluded; education-x, telephone-y, ws-edu-notes selected.
+  local old8=$(( $(ep 2026-12-11T14:00:00Z) - 8 * 86400 ))
+  mk "$pr_work/edu-x/a.txt" 'edu' "$old8"
+  mk "$pr_work/phone-y/b.txt" 'phone' "$old8"
+  mk "$pr_work/education-x/c.txt" 'education' "$old8"
+  mk "$pr_work/telephone-y/d.txt" 'telephone' "$old8"
+  mk "$pr_work/ws-edu-notes/e.txt" 'ws-edu' "$old8"
+  cp "$t/store.json" "$t/store.prot-saved"
+  python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
+  reset
+  AP_ARCHIVE_WORK=$pr_work AP_ARCHIVE_PROC=$pr_proc AP_ARCHIVE_NOW=2026-12-11T14:55:00Z run plan task-dirs
+  local td_plan; td_plan=$(out)
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["sessions"]')" = 3 ] && [ "$(js "$td_plan" 'r["files"]')" = 3 ]; } \
+    && ok "task-dirs plan: protects edu-x and phone-y; selects education-x, telephone-y, ws-edu-notes" \
+    || bad "protect task-dirs plan rc=$rc $td_plan $(cat "$t/err")"
+
+  # Pre-change task-dirs manifest with edu-x, phone-y and neighbours: prune keeps edu-x/phone-y whole with kept_protected.
+  local td_old_id="task-dirs-older-7d-20261211T145600Z-00000000"
+  python3 -I -c '
+import gzip, hashlib, json, os, sys
+state, rid, work = sys.argv[1:4]
+rows = []
+for name in ("edu-x/a.txt", "phone-y/b.txt", "education-x/c.txt", "telephone-y/d.txt", "ws-edu-notes/e.txt"):
+    p = os.path.join(work, name)
+    st = os.lstat(p)
+    rows.append({"path": p.lstrip("/"), "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                 "st_ino": st.st_ino, "ctime_ns": st.st_ctime_ns,
+                 "sha256": hashlib.sha256(open(p, "rb").read()).hexdigest()})
+rows.sort(key=lambda r: r["path"])
+data = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+sha = hashlib.sha256(data).hexdigest()
+open(os.path.join(state, rid + ".manifest.gz"), "wb").write(gzip.compress(data, mtime=0))
+rec = {"id": rid, "class": "task-dirs", "cutoff": "2026-12-04T14:56:00Z", "work_root": work,
+       "sessions": 5, "files": 5, "bytes": sum(r["size"] for r in rows), "links_skipped": 0,
+       "remote": "r:vps-task-dirs-enc/" + rid + ".tar.zst.gpg", "remote_id": "x", "md5": "0",
+       "remote_bytes": 1, "sha256": sha, "recipient_sha256": "0", "state": "restorable"}
+open(os.path.join(state, "log.jsonl"), "a").write(json.dumps(rec, separators=(",", ":")) + "\n")
+' "$pr_state" "$td_old_id" "$pr_work"
+  word w-protect-td granted deletion "ap-archive:task-dirs:$td_old_id"
+  reset
+  AP_ARCHIVE_WORK=$pr_work AP_ARCHIVE_PROC=$pr_proc run prune "$td_old_id" --owner-word w-protect-td --client lead-cli --agent lead-agent --session sess-ptd
+  local td_out; td_out=$(out)
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_out" 'r["deleted"]')" = 3 ] && [ "$(js "$td_out" 'r["kept_protected"]')" = 2 ] \
+    && [ -f "$pr_work/edu-x/a.txt" ] && [ -f "$pr_work/phone-y/b.txt" ] \
+    && [ ! -e "$pr_work/education-x/c.txt" ] && [ ! -e "$pr_work/telephone-y/d.txt" ] \
+    && [ ! -e "$pr_work/ws-edu-notes/e.txt" ]; } \
+    && ok "task-dirs pre-change manifest prune: deletes 3 neighbours; keeps edu-x and phone-y whole (kept_protected=2)" \
+    || bad "protect task-dirs prune rc=$rc $td_out $(cat "$t/err")"
+
+  cp "$t/store.prot-saved" "$t/store.json"
+  state=$saved; export AP_ARCHIVE_STATE=$state
+}
+
 test_prove_fetches_pinned_key_and_cleans_up
 test_task_dirs_plan_upload_verify_and_prune
 test_task_dirs_mid_prune_recheck_and_partial_git_retry
 test_rebuildable_plan_and_prune
 test_rebuildable_proc_scan_is_batched_and_lock_released
 test_w5_rclone_config_hook_and_cold_classes
+test_protected_sessions_and_dirs_kept_whole
 state=$t/state; export AP_ARCHIVE_STATE=$state; unset ONT_ROLE ONT_AGENT AP_ARCHIVE_PROC
 
 # The invariants across every run.

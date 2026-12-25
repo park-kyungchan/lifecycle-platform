@@ -118,7 +118,13 @@ _LIST_PROC_FDS_FN = None
 _STAT_PROC_ENTRY_FN = None
 _LIST_MAP_FILES_FN = None
 _READ_MAPS_FN = None
-PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
+# Protected paths (specs/ap/archive.md R26): defined once here for all delete/selection checks.
+PROTECTED_TASK_PREFIXES = ("edu-", "phone-")
+PROTECTED_PLATFORMS = ("academy-platform", "phone-harness-workspace")
+PROTECTED_PLATFORM_RE = re.compile(
+    r"(?:^|[-/])(?:" + "|".join(re.escape(p) for p in PROTECTED_PLATFORMS) + r")(?:[-/]|$)"
+)
+MAX_CWD_SCAN_BYTES = 16 * 1024 * 1024
 REBUILDABLE_CLASS = "rebuildable"
 REBUILDABLE_DAYS = 3
 REBUILDABLE_DIR_NAMES = frozenset({"target", "node_modules", ".venv"})
@@ -2544,11 +2550,160 @@ PRUNE_REBUILDABLE_PROC_BATCH = 2000
 PRUNE_REBUILDABLE_PROC_INTERVAL_S = 2.0
 
 
+def _encode_claude_project(abs_path):
+    return "-" + os.path.normpath(abs_path).strip("/").replace("/", "-")
+
+
+def _work_roots_for_protect():
+    return (os.path.normpath(work_root()), os.path.normpath(DEFAULT_WORK))
+
+
+def _is_protected_task_path(norm_path):
+    for wroot in _work_roots_for_protect():
+        prefix = wroot.rstrip("/") + "/"
+        if norm_path.startswith(prefix):
+            top = norm_path[len(prefix):].split("/", 1)[0]
+            if top.startswith(PROTECTED_TASK_PREFIXES):
+                return True
+    return False
+
+
+def _claude_session_parts(norm_path):
+    """Return `(proj_name, jsonl_path)` when `norm_path` is a Claude Code session row, else None."""
+    claude_bases = [os.path.normpath(DEFAULT_HOME)]
+    claude_bases.extend(os.path.normpath(r) for r in roots())
+    for base in claude_bases:
+        prefix = base.rstrip("/") + "/projects/"
+        if norm_path.startswith(prefix):
+            tail = norm_path[len(prefix):].split("/")
+            if len(tail) >= 2 and tail[0]:
+                proj_dir = prefix + tail[0]
+                if len(tail) == 2 and tail[1].endswith(".jsonl"):
+                    return tail[0], os.path.join(proj_dir, tail[1])
+                if len(tail) >= 3:
+                    return tail[0], os.path.join(proj_dir, tail[1] + ".jsonl")
+                return tail[0], None
+    # Avoid mistaking `<work_root>/<non-protected>/projects/...` task-dir files for Claude sessions.
+    for wroot in _work_roots_for_protect():
+        prefix = wroot.rstrip("/") + "/"
+        if norm_path == wroot or norm_path.startswith(prefix):
+            return None
+    parts = norm_path.split("/")
+    for i in range(1, len(parts) - 2):
+        if parts[i] == "projects" and parts[i + 1]:
+            proj_dir = "/".join(parts[: i + 2])
+            tail = parts[i + 2:]
+            if len(tail) == 1 and tail[0].endswith(".jsonl"):
+                return parts[i + 1], os.path.join(proj_dir, tail[0])
+            if len(tail) >= 2:
+                return parts[i + 1], os.path.join(proj_dir, tail[0] + ".jsonl")
+            return parts[i + 1], None
+    return None
+
+
+def _proj_name_status(proj_name):
+    """True if protected by name, False if settled non-protected by name, None if name does not settle it."""
+    if PROTECTED_PLATFORM_RE.search(proj_name):
+        return True
+    for wroot in _work_roots_for_protect():
+        enc_prefix = _encode_claude_project(wroot) + "-"
+        if proj_name.startswith(enc_prefix):
+            rest = proj_name[len(enc_prefix):]
+            if not rest:
+                return None
+            if rest.startswith(PROTECTED_TASK_PREFIXES):
+                return True
+            return False
+    return None
+
+
+def _read_first_cwd(jsonl_path):
+    """Read the first non-empty string `cwd` field from a Claude session JSONL without following symlinks."""
+    if not jsonl_path:
+        return None
+    try:
+        fd, pfd = _open_abs_nofollow(jsonl_path)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        seen = 0
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            for raw in f:
+                seen += len(raw)
+                if seen > MAX_CWD_SCAN_BYTES:
+                    return None
+                if b"cwd" not in raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    cwd = obj.get("cwd")
+                    if isinstance(cwd, str) and cwd.strip():
+                        return cwd.strip()
+        return None
+    except (OSError, ValueError):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(pfd)
+
+
+def _is_protected_cwd(cwd):
+    if not isinstance(cwd, str) or not cwd.startswith("/"):
+        return True
+    if ".." in cwd.split("/"):
+        return True
+    norm = os.path.normpath(cwd)
+    return _is_protected_task_path(norm) or bool(PROTECTED_PLATFORM_RE.search(norm))
+
+
+def is_protected_path(path):
+    """Single source of truth for paths protected from local deletion (R26, R40, R41)."""
+    if not isinstance(path, str) or not path:
+        return True
+    abs_path = path if path.startswith("/") else "/" + path
+    if ".." in abs_path.split("/"):
+        return True
+    norm = os.path.normpath(abs_path)
+    if "/.gemini/antigravity-cli/" in norm:
+        return True
+    if _is_protected_task_path(norm):
+        return True
+    claude = _claude_session_parts(norm)
+    if claude is not None:
+        proj_name, jsonl_path = claude
+        status = _proj_name_status(proj_name)
+        if status is True:
+            return True
+        cwd = _read_first_cwd(jsonl_path)
+        if cwd is not None:
+            return _is_protected_cwd(cwd)
+        if status is False:
+            return False
+        return True
+    return False
+
+
 def prune_session(key, rows, counts):
-    """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
-    deleted. Then each file is tested again directly before its delete, refreshing open_inodes() right before
-    the delete loop and at most every PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds;
-    a failed test stops the session. Returns the number of emptied directories removed."""
+    """R26: a session pruned whole or not at all. Protected rows keep the whole session (`kept_protected`).
+    Read whole first; when any file differs or is held open, none is deleted. Then each file is tested again
+    directly before its delete, refreshing open_inodes() right before the delete loop and at most every
+    PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds; a failed test stops the session.
+    Returns the number of emptied directories removed."""
+    if any(is_protected_path(r["path"]) for r in rows):
+        for r in rows:
+            if file_absent(r):
+                counts["already_absent"] += 1
+            else:
+                counts["kept_protected"] += 1
+        return 0
     held = open_inodes()
     seen = [(r, probe(r, held)) for r in rows]
     if any(s in ("changed", "open") for _, s in seen):
@@ -2568,6 +2723,10 @@ def prune_session(key, rows, counts):
     last_scan = time.monotonic()
     per_file = len(todo) <= PRUNE_SESSION_PROC_BATCH
     for n, r in enumerate(todo):
+        if is_protected_path(r["path"]):
+            counts["kept_protected"] += 1
+            counts["kept_with_session"] += len(todo) - n - 1
+            return 0
         now_m = time.monotonic()
         if n > 0 and (
             per_file
@@ -2632,6 +2791,11 @@ def _unlink_quarantined_rebuildable(dkey, all_rows, qname, todo_rows, counts):
             last_scan = now_m
         if not r["path"].startswith(prefix):
             counts["kept_changed"] += 1
+            counts["kept_with_session"] += len(todo_rows) - n - 1
+            stopped = True
+            break
+        if is_protected_path(r["path"]):
+            counts["kept_protected"] += 1
             counts["kept_with_session"] += len(todo_rows) - n - 1
             stopped = True
             break
@@ -2742,13 +2906,20 @@ def do_prune(rid, opts):
     result = ont_read(["action", "validate", "--client", opts["--client"]], val_body)
     if result.get("valid") is not True:
         raise refuse(first_failed(result))
-    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
-              "bytes_freed": 0}
+    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "kept_protected": 0,
+              "already_absent": 0, "bytes_freed": 0}
     if rec["class"] == "task-dirs":
         effect_occurred = False
         for key, rs in task_dirs_of(rows, rel(os.path.abspath(rec["work_root"]))):
             exclusions, cwds = check_task_dir_guards(rec, effect_occurred)
             abs_dir = "/" + key
+            if is_protected_path(abs_dir):
+                for r in rs:
+                    if file_absent(r):
+                        counts["already_absent"] += 1
+                    else:
+                        counts["kept_protected"] += 1
+                continue
             if os.path.lexists(abs_dir) and task_dir_protected_now(abs_dir, exclusions, cwds):
                 for r in rs:
                     if file_absent(r):
@@ -3007,7 +3178,7 @@ def select_task_dirs(cutoff_ns, fail_on_unresolved=False):
     for e in entries:
         if not e.is_dir(follow_symlinks=False):
             continue
-        if e.name in PROTECTED_TASK_DIRS:
+        if is_protected_path(e.path):
             continue
         norm = os.path.normpath(e.path)
         if dir_conflicts(norm, exclusions["excluded_dirs"]):
@@ -3029,7 +3200,7 @@ def task_dir_protected_now(abs_dir, exclusions, cwds):
     """True when `abs_dir` must not be pruned right now under R40 protections."""
     norm = os.path.normpath(abs_dir)
     name = os.path.basename(norm)
-    if name in PROTECTED_TASK_DIRS:
+    if is_protected_path(norm):
         return True
     try:
         st = os.lstat(norm)
@@ -3201,7 +3372,7 @@ def select_rebuildable(cutoff_ns):
     for top in entries:
         if not top.is_dir(follow_symlinks=False):
             continue
-        if top.name in PROTECTED_TASK_DIRS:
+        if is_protected_path(top.path):
             continue
         top_norm = os.path.normpath(top.path)
         if dir_conflicts(top_norm, exclusions["excluded_dirs"]):
@@ -3273,7 +3444,7 @@ def rebuildable_dirs_of(rec, rows, root_rel):
             raise refuse("work_root_differs")
         if dparts[-1] not in REBUILDABLE_DIR_NAMES:
             raise refuse("work_root_differs")
-        if dparts[len(rparts)] in PROTECTED_TASK_DIRS:
+        if is_protected_path("/" + d):
             raise refuse("work_root_differs")
         groups[d] = []
     # Match each row to its declared rebuildable directory.
@@ -3315,9 +3486,9 @@ def rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cut
     if rel_from_root in (".", "..") or rel_from_root.startswith("../"):
         return True
     top_name = rel_from_root.split("/", 1)[0]
-    if top_name in PROTECTED_TASK_DIRS:
-        return True
     top_abs = os.path.join(root_abs, top_name)
+    if is_protected_path(top_abs):
+        return True
     try:
         st = os.lstat(norm)
     except OSError:
@@ -3434,8 +3605,8 @@ def do_prune_rebuildable(rid, opts):
     result = ont_read(["action", "validate", "--client", opts["--client"]], val_body)
     if result.get("valid") is not True:
         raise refuse(first_failed(result))
-    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "already_absent": 0,
-              "bytes_freed": 0}
+    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "kept_protected": 0,
+              "already_absent": 0, "bytes_freed": 0}
     effect_occurred = False
     for seq, (dkey, rs) in enumerate(groups):
         qname = None
@@ -3471,6 +3642,13 @@ def do_prune_rebuildable(rid, opts):
                         counts["kept_changed"] += 1
                     continue
                 abs_dir = "/" + dkey
+                if is_protected_path(abs_dir):
+                    for r in rs:
+                        if file_absent(r):
+                            counts["already_absent"] += 1
+                        else:
+                            counts["kept_protected"] += 1
+                    continue
                 if rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
                     for r in rs:
                         if file_absent(r):
