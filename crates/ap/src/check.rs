@@ -291,11 +291,10 @@ pub struct Pc {
     /// The Windows free memory reader configuration (`hosts.pc.windows`, R16).
     pub windows: Option<Windows>,
 }
-/// The Windows memory probe login and floor (`hosts.pc.windows`, R16).
+/// The Windows memory target file path and floor (`hosts.pc.windows`, R16).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Windows {
-    pub ssh: String,
-    pub identity: String,
+    pub target: String,
     pub min_free_mb: u64,
 }
 /// The stage account of the PC: its login for `tailscale ssh` and its work directory.
@@ -581,25 +580,20 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
             let w = v
                 .as_object()
                 .filter(|w| {
-                    w.len() == 3
-                        && w.contains_key("ssh")
-                        && w.contains_key("identity")
-                        && w.contains_key("min_free_mb")
+                    w.len() == 2 && w.contains_key("target") && w.contains_key("min_free_mb")
                 })
                 .ok_or_else(|| {
                     invalid(
                         "hosts.pc.windows",
-                        "is not an object with exactly ssh, identity and min_free_mb",
+                        "is not an object with exactly target and min_free_mb",
                     )
                 })?;
-            let ssh = w["ssh"]
-                .as_str()
-                .filter(|s| ssh_ok(s))
-                .ok_or_else(|| invalid("hosts.pc.windows.ssh", "is not user@host"))?;
-            let identity = w["identity"]
-                .as_str()
-                .filter(|s| s.starts_with('/') && !s.contains('\0'))
-                .ok_or_else(|| invalid("hosts.pc.windows.identity", "is not an absolute path"))?;
+            let target = w["target"].as_str().filter(|s| work_ok(s)).ok_or_else(|| {
+                invalid(
+                    "hosts.pc.windows.target",
+                    "is not an absolute path of letters, digits and ._-/",
+                )
+            })?;
             let min_free_mb = w["min_free_mb"]
                 .as_u64()
                 .filter(|n| (MIN_WINDOWS_FREE_MB..=MAX_WINDOWS_FREE_MB).contains(n))
@@ -610,8 +604,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                     )
                 })?;
             Some(Windows {
-                ssh: ssh.to_owned(),
-                identity: identity.to_owned(),
+                target: target.to_owned(),
                 min_free_mb,
             })
         }
@@ -1145,6 +1138,7 @@ pub struct Probe {
     pub load: String,
     pub wsl_mb: u64,
     pub windows_mb: Option<u64>,
+    pub windows_unknown: Option<&'static str>,
 }
 impl Probe {
     /// The PC's Linux available memory (`MemAvailable` in MB rounded down).
@@ -1161,29 +1155,60 @@ pub(crate) struct WindowsMemory {
     pub(crate) at_secs: f64,
     pub(crate) free_mb: u64,
 }
+/// Outcome of reading `windows.json` (`scripts/ap-pc-memory`, R4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum WindowsMemoryRead {
+    Fresh(WindowsMemory),
+    Unknown(&'static str),
+}
+/// The warning line printed once when `hosts.pc.windows` is configured, the PC answered the
+/// probe, and Windows free memory is unknown (R4).
+pub(crate) fn windows_unknown_line(why: &str) -> String {
+    format!("check: the free memory of Windows is unknown ({why}); its floor was not applied")
+}
 /// Reads and validates the Windows free memory file when fresh (`at` at most 300 s old and not
-/// more than 60 s in the future). Returns `None` when absent, unreadable, malformed, null,
-/// negative, or stale.
-pub(crate) fn read_windows_memory(
+/// more than 60 s in the future). Returns `Unknown("absent" | "stale" | "null")` otherwise.
+pub(crate) fn read_windows_memory_status(
     env: &[(String, String)],
     wall: SystemTime,
-) -> Option<WindowsMemory> {
+) -> WindowsMemoryRead {
     let path = env_val(env, "AP_PC_MEMORY_FILE").unwrap_or(DEFAULT_PC_WINDOWS_MEMORY_FILE);
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 4096 {
-        return None;
+    let Ok(meta) = fs::metadata(path) else {
+        return WindowsMemoryRead::Unknown("absent");
+    };
+    if !meta.is_file() {
+        return WindowsMemoryRead::Unknown("absent");
     }
-    let bytes = fs::read(path).ok()?;
-    let v: Value = serde_json::from_slice(&bytes).ok()?;
-    let obj = v.as_object()?;
-    let at_secs = parse_rfc3339_utc_secs(obj.get("at")?.as_str()?)?;
-    let free_mb = obj.get("free_mb")?.as_u64()?;
-    let now_secs = wall.duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
-    let age = now_secs - at_secs;
+    if meta.len() > 4096 {
+        return WindowsMemoryRead::Unknown("null");
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return WindowsMemoryRead::Unknown("absent");
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return WindowsMemoryRead::Unknown("null");
+    };
+    let Some(obj) = v.as_object() else {
+        return WindowsMemoryRead::Unknown("null");
+    };
+    let Some(at_secs) = obj
+        .get("at")
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339_utc_secs)
+    else {
+        return WindowsMemoryRead::Unknown("null");
+    };
+    let Ok(now_dur) = wall.duration_since(UNIX_EPOCH) else {
+        return WindowsMemoryRead::Unknown("null");
+    };
+    let age = now_dur.as_secs_f64() - at_secs;
     if !(-WINDOWS_MAX_FUTURE_SECS..=WINDOWS_MAX_AGE_SECS).contains(&age) {
-        return None;
+        return WindowsMemoryRead::Unknown("stale");
     }
-    Some(WindowsMemory { at_secs, free_mb })
+    let Some(free_mb) = obj.get("free_mb").and_then(Value::as_u64) else {
+        return WindowsMemoryRead::Unknown("null");
+    };
+    WindowsMemoryRead::Fresh(WindowsMemory { at_secs, free_mb })
 }
 /// The probe's first line, `<cpus> <load> <MemAvailable kB>`: None when the CPUs, the load or the
 /// Linux memory cannot be parsed; any optional trailing field is ignored (`windows_mb` is read
@@ -1204,6 +1229,7 @@ pub fn probe_line(line: &str) -> Option<Probe> {
         load: load.to_owned(),
         wsl_mb: wsl_kb / 1024,
         windows_mb: None,
+        windows_unknown: None,
     })
 }
 /// One reading of the PC as the store's host object holds it (`specs/ap/run.md` R76): the probe's
@@ -1664,8 +1690,18 @@ pub fn place_hosts_noted(
     let bound = Duration::from_secs(hosts.pc.slot_wait_seconds)
         .min(p.deadline.saturating_duration_since(begun) / 2);
     let mut said = false;
+    let mut win_unknown_said = false;
     loop {
         let (place, may_change) = place_pc(s, hosts, p, note);
+        if !win_unknown_said
+            && let Some(why) = match &place {
+                Place::Pc { probe, .. } | Place::Here(_, Some(probe)) => probe.windows_unknown,
+                Place::Cloud { .. } | Place::Here(_, None) => None,
+            }
+        {
+            note(&windows_unknown_line(why));
+            win_unknown_said = true;
+        }
         let Place::Here(reason, probe) = place else {
             return place;
         };
@@ -1802,7 +1838,16 @@ fn place_pc(
         return unreachable;
     };
     if hosts.pc.windows.is_some() {
-        answer.probe.windows_mb = read_windows_memory(&env, s.wall()).map(|w| w.free_mb);
+        match read_windows_memory_status(&env, s.wall()) {
+            WindowsMemoryRead::Fresh(w) => {
+                answer.probe.windows_mb = Some(w.free_mb);
+                answer.probe.windows_unknown = None;
+            }
+            WindowsMemoryRead::Unknown(why) => {
+                answer.probe.windows_mb = None;
+                answer.probe.windows_unknown = Some(why);
+            }
+        }
     }
     // The engine before the load and the memory (R19).
     if engine_differs(p.pin, answer.engine.as_deref()) {
@@ -1818,8 +1863,16 @@ fn place_pc(
             Ok(renewed) => {
                 answer = renewed;
                 if hosts.pc.windows.is_some() {
-                    answer.probe.windows_mb =
-                        read_windows_memory(&env, s.wall()).map(|w| w.free_mb);
+                    match read_windows_memory_status(&env, s.wall()) {
+                        WindowsMemoryRead::Fresh(w) => {
+                            answer.probe.windows_mb = Some(w.free_mb);
+                            answer.probe.windows_unknown = None;
+                        }
+                        WindowsMemoryRead::Unknown(why) => {
+                            answer.probe.windows_mb = None;
+                            answer.probe.windows_unknown = Some(why);
+                        }
+                    }
                 }
             }
             Err(Unsynced::Busy) => return (differs, true),
@@ -4210,6 +4263,7 @@ fn record(
         "pc_load": probe.map(Probe::load_value),
         "pc_wsl_available_mb": probe.map(|p| p.wsl_mb),
         "pc_windows_available_mb": probe.and_then(|p| p.windows_mb),
+        "pc_windows_unknown": probe.and_then(|p| p.windows_unknown),
         "pc_available_mb": probe.map(Probe::available_mb),
         "pc_min_wsl_available_mb": min_wsl_available_mb,
         "lock_wait_seconds": lock_wait,
@@ -4272,6 +4326,7 @@ pub(crate) fn record_reported(ctx: &Ctx, r: &Reported) {
         "pc_load": r.probe.map(Probe::load_value),
         "pc_wsl_available_mb": r.probe.map(|p| p.wsl_mb),
         "pc_windows_available_mb": r.probe.and_then(|p| p.windows_mb),
+        "pc_windows_unknown": r.probe.and_then(|p| p.windows_unknown),
         "pc_available_mb": r.probe.map(Probe::available_mb),
         "pc_min_wsl_available_mb": null,
         "lock_wait_seconds": r.lock_wait,
@@ -5944,6 +5999,7 @@ exec /usr/bin/git "$@"
                 load: "1.50".into(),
                 wsl_mb: 14670,
                 windows_mb: None,
+                windows_unknown: None,
             }
         );
         assert_eq!(p.available_mb(), 14670);
@@ -5991,8 +6047,7 @@ exec /usr/bin/git "$@"
             max_authors: None,
             stages: None,
             windows: Some(Windows {
-                ssh: "owner@win".into(),
-                identity: "/k".into(),
+                target: "/etc/agent-platform/pc-memory/target.json".into(),
                 min_free_mb: 2048,
             }),
         };
@@ -6001,6 +6056,7 @@ exec /usr/bin/git "$@"
             load: load.into(),
             wsl_mb: wsl,
             windows_mb: windows,
+            windows_unknown: None,
         };
         assert_eq!(placement(&pc, &probe("2.99", 2048, None)), None);
         assert_eq!(placement(&pc, &probe("2.99", 9000, Some(2048))), None);
@@ -7050,6 +7106,7 @@ exec /usr/bin/git "$@"
                     load: "0.25".into(),
                     wsl_mb: 24576,
                     windows_mb: None,
+                    windows_unknown: None,
                 },
                 head: Some(head.into()),
                 reason: "pc_unreachable",
@@ -7195,6 +7252,7 @@ exec /usr/bin/git "$@"
                     load: "12.00".into(),
                     wsl_mb: 24576,
                     windows_mb: None,
+                    windows_unknown: None,
                 })
             )
         );
@@ -7225,6 +7283,7 @@ exec /usr/bin/git "$@"
                     load: "0.10".into(),
                     wsl_mb: 1024,
                     windows_mb: None,
+                    windows_unknown: None,
                 })
             )
         );
@@ -7285,6 +7344,7 @@ exec /usr/bin/git "$@"
                     load: "0.20".into(),
                     wsl_mb: 24576,
                     windows_mb: None,
+                    windows_unknown: None,
                 },
                 head: Some(head.into()),
                 reason: "pc_unreachable",
@@ -7326,6 +7386,7 @@ exec /usr/bin/git "$@"
                     load: "0.20".into(),
                     wsl_mb: 24576,
                     windows_mb: None,
+                    windows_unknown: None,
                 })
             )
         );

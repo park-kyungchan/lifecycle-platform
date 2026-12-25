@@ -20893,8 +20893,7 @@ fn pc_windows_memory_gates_authors_and_paces_one_per_reading() {
         hosts["pc"]["review_min_available_mb"] = json!(1000);
         if with_windows {
             hosts["pc"]["windows"] = json!({
-                "ssh": "owner@win-wsl",
-                "identity": "/etc/agent-platform/pc-memory/id_ed25519",
+                "target": f.p("pc-memory-target.json"),
                 "min_free_mb": 2048
             });
         }
@@ -20945,6 +20944,7 @@ fn pc_windows_memory_gates_authors_and_paces_one_per_reading() {
                 "{role} {mb}: {v}"
             );
             assert_eq!(v["pc_windows_available_mb"], json!(mb), "{role} {mb}: {v}");
+            assert_eq!(v["pc_windows_unknown"], Value::Null, "{role} {mb}: {v}");
             assert_eq!(v["host_reading"], "recorded", "{role} {mb}: {v}");
             // Store reading is strictly Linux MemAvailable (14500), never Windows.
             let body = &f.store().bodies("record_host_readings")[0]["parameters"];
@@ -20965,17 +20965,26 @@ fn pc_windows_memory_gates_authors_and_paces_one_per_reading() {
         .unwrap();
     assert_eq!(s_no, 0, "{v_no}");
     assert_eq!(v_no["pc_windows_available_mb"], Value::Null);
+    assert_eq!(v_no["pc_windows_unknown"], Value::Null);
     assert_eq!(s_lo, 3, "{v_lo}");
     assert_eq!(v_lo["host_reason"], "pc_memory_low");
     assert_eq!(v_lo["pc_windows_available_mb"], 500);
+    assert_eq!(v_lo["pc_windows_unknown"], Value::Null);
     assert_eq!(v_no["host_bound"], v_lo["host_bound"]);
     assert_eq!(
         f_no.store().bodies("record_host_readings")[0]["parameters"]["available_mb"],
         f_lo.store().bodies("record_host_readings")[0]["parameters"]["available_mb"],
     );
 
-    // 3. Stale, future, absent, bad JSON, null, negative -> unknown (placed, null).
-    for case in ["stale", "future", "absent", "badjson", "null", "neg"] {
+    // 3. Stale, future, absent, bad JSON, null, negative -> unknown (placed, null, pc_windows_unknown).
+    for (case, want_unknown) in [
+        ("stale", "stale"),
+        ("future", "stale"),
+        ("absent", "absent"),
+        ("badjson", "null"),
+        ("null", "null"),
+        ("neg", "null"),
+    ] {
         let (mut f, win_file, store) = setup(true);
         let t = now_secs();
         match case {
@@ -21000,6 +21009,7 @@ fn pc_windows_memory_gates_authors_and_paces_one_per_reading() {
         assert_eq!(status, 0, "{case}: {v}");
         assert_eq!(v["host"], "pc", "{case}");
         assert_eq!(v["pc_windows_available_mb"], Value::Null, "{case}");
+        assert_eq!(v["pc_windows_unknown"], want_unknown, "{case}");
     }
 
     // 4. PC off with low number -> pc_unreachable, null.
@@ -21012,6 +21022,7 @@ fn pc_windows_memory_gates_authors_and_paces_one_per_reading() {
     assert_eq!(status, 3, "{v}");
     assert_eq!(v["host_reason"], "pc_unreachable");
     assert_eq!(v["pc_windows_available_mb"], Value::Null);
+    assert_eq!(v["pc_windows_unknown"], Value::Null);
 
     // 5. Reviewer is NOT judged by a low Windows number.
     let (mut f, win_file, _store) = setup(true);
@@ -21094,8 +21105,7 @@ fn pc_windows_future_author_placed_is_ignored() {
     hosts["pc"]["min_available_mb"] = json!(3072);
     hosts["pc"]["review_min_available_mb"] = json!(1000);
     hosts["pc"]["windows"] = json!({
-        "ssh": "owner@win-wsl",
-        "identity": "/etc/agent-platform/pc-memory/id_ed25519",
+        "target": f.p("pc-memory-target.json"),
         "min_free_mb": 2048
     });
     open["hosts"] = hosts;
@@ -21118,4 +21128,108 @@ fn pc_windows_future_author_placed_is_ignored() {
     assert_eq!(status, 0, "{v}");
     assert_eq!(v["host_reason"], Value::Null, "{v}");
     assert_eq!(v["pc_windows_available_mb"], 4096, "{v}");
+    assert_eq!(v["pc_windows_unknown"], Value::Null, "{v}");
+}
+
+// spec: specs/ap/check.md#R4
+// spec: specs/ap/check.md#R15
+#[test]
+fn pc_windows_unknown_prints_one_stderr_line_for_authors() {
+    let now_secs = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    for (case, want_unknown) in [
+        ("absent", Some("absent")),
+        ("stale", Some("stale")),
+        ("null", Some("null")),
+        ("fresh", None),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        f.pc_readings(22, "0.50", 14_500 * 1024);
+        let mut open = f.open_policy();
+        let mut hosts = f.hosts(true);
+        hosts["pc"]["busy_load"] = json!(1.0);
+        hosts["pc"]["min_available_mb"] = json!(3072);
+        hosts["pc"]["review_min_available_mb"] = json!(1000);
+        hosts["pc"]["windows"] = json!({
+            "target": f.p("pc-memory-target.json"),
+            "min_free_mb": 2048
+        });
+        open["hosts"] = hosts;
+        let policy_path = f.policy_is(&open);
+        let win_file = f.t.join("windows.json");
+        let t = now_secs();
+        match case {
+            "absent" => {}
+            "stale" => std::fs::write(
+                &win_file,
+                json!({"at": ap::watch::utc(t - 301), "free_mb": 4096}).to_string(),
+            )
+            .unwrap(),
+            "null" => std::fs::write(
+                &win_file,
+                json!({"at": ap::watch::utc(t), "free_mb": Value::Null}).to_string(),
+            )
+            .unwrap(),
+            "fresh" => std::fs::write(
+                &win_file,
+                json!({"at": ap::watch::utc(t), "free_mb": 4096}).to_string(),
+            )
+            .unwrap(),
+            _ => unreachable!(),
+        }
+        let out_name = format!("win-{case}.md");
+        let mut req = f.pc_author("implementer", &out_name);
+        req["place_wait_seconds"] = json!(0);
+        let mut child = forks::forking(|| {
+            Command::new(env!("CARGO_BIN_EXE_ap"))
+                .arg("run")
+                .env_clear()
+                .env("PATH", format!("{}:/usr/bin:/bin", f.p("tsbin")))
+                .env("HOME", f.p("home"))
+                .env("USER", "tester")
+                .env("LOGNAME", "tester")
+                .env("AP_POLICY_FILE", &policy_path)
+                .env("AP_PC_MEMORY_FILE", &win_file)
+                .env("AP_EGRESS_LOG", f.p("egress.jsonl"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+        })
+        .unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), req.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{case}: {out:?}");
+        let rec: Value = serde_json::from_str(
+            &std::fs::read_to_string(f.p(&format!("{out_name}.run.json"))).unwrap(),
+        )
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        match want_unknown {
+            Some(why) => {
+                let want_line = format!(
+                    "check: the free memory of Windows is unknown ({why}); its floor was not applied"
+                );
+                let hits = stderr.lines().filter(|l| *l == want_line).count();
+                assert_eq!(hits, 1, "{case}: stderr={stderr:?}");
+                assert_eq!(rec["pc_windows_unknown"], why, "{case}: {rec}");
+                assert_eq!(rec["pc_windows_available_mb"], Value::Null, "{case}: {rec}");
+            }
+            None => {
+                assert!(
+                    !stderr.contains("the free memory of Windows is unknown"),
+                    "{case}: stderr={stderr:?}"
+                );
+                assert_eq!(rec["pc_windows_unknown"], Value::Null, "{case}: {rec}");
+                assert_eq!(rec["pc_windows_available_mb"], 4096, "{case}: {rec}");
+            }
+        }
+    }
 }

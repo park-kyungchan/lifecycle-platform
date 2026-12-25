@@ -2233,6 +2233,7 @@ const REPORTED_KEYS: [&str; 21] = [
     "pc_load",
     "pc_min_wsl_available_mb",
     "pc_windows_available_mb",
+    "pc_windows_unknown",
     "pc_wsl_available_mb",
     "reason",
     "reported_by",

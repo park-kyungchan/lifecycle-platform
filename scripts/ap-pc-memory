@@ -3,9 +3,14 @@
 
   python3 -I -B scripts/ap-pc-memory [--policy <path>] [--output <path>]
 
-Reads hosts.pc.windows ({ssh, identity, min_free_mb}) from the policy file (default AP_POLICY_FILE
-or /etc/agent-platform/policy.json). When the policy file or member is absent, exits 0 without
-calling ssh or writing the output file.
+Reads hosts.pc.windows ({target, min_free_mb}) from the policy file (default AP_POLICY_FILE or
+/etc/agent-platform/policy.json). When the policy file or member is absent, exits 0 without
+opening the target file, calling ssh, or writing the output file.
+
+Reads {ssh, identity} from the target file, opened without following a symlink, refusing it
+unless it is a regular file owned by the effective user running this reader, with no group or
+other permission bits, and at most 4 KiB. Never writes ssh, identity, or target path to stderr,
+logs, or output.
 
 Otherwise runs ssh with BatchMode=yes, StrictHostKeyChecking=yes, ConnectTimeout=12, at most 40
 seconds in all, and the fixed command:
@@ -16,16 +21,18 @@ a temporary file and rename in the output directory (default /var/lib/agent-plat
   - Unreachable (ssh exit 255 with connection refused, connection or operation timed out, no route
     to host, connection closed or reset, or could not resolve hostname; or 40s timeout): writes null,
     exits 0.
-  - Any other failure (permission denied, host key, unreadable key, answer without exactly one
-    number, malformed policy): writes null, prints one line naming the kind without raw answer or
-    stderr text, exits 1.
+  - Any other failure (target_missing, target_unsafe, target_invalid, permission denied, host key,
+    unreadable key, answer without exactly one number, malformed policy): writes null, prints one
+    line naming the kind without raw answer, target values, or stderr text, exits 1.
 """
 import argparse
 import datetime as dt
+import errno
 import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,9 +41,12 @@ DEFAULT_POLICY = "/etc/agent-platform/policy.json"
 DEFAULT_OUTPUT = "/var/lib/agent-platform/pc-memory/windows.json"
 TYPEPERF_CMD = r'/mnt/c/Windows/System32/typeperf.exe "\Memory\Available MBytes" -sc 1'
 TIMEOUT_SECONDS = 40
+MAX_TARGET_BYTES = 4096
+MAX_PATH_LEN = 1024
 AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 _SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+_TARGET_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 _TYPEPERF_LINE_RE = re.compile(r'^"[^"]+","([0-9]+(?:\.[0-9]+)?)"$')
 
 
@@ -47,8 +57,20 @@ def ssh_ok(value: object) -> bool:
     return bool(_SSH_USER_RE.match(user) and _SSH_HOST_RE.match(host))
 
 
-def read_target(policy_path: str) -> tuple[str, str] | None:
-    """Return (ssh, identity), None when file or hosts.pc.windows is absent, or raise ValueError."""
+def target_path_ok(value: object) -> bool:
+    if (
+        not isinstance(value, str)
+        or len(value) > MAX_PATH_LEN
+        or not value.startswith("/")
+        or not _TARGET_PATH_RE.fullmatch(value)
+    ):
+        return False
+    parts = value[1:].split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def read_target(policy_path: str) -> str | None:
+    """Return target file path, None when file or hosts.pc.windows is absent, or raise ValueError."""
     try:
         with open(policy_path, "r", encoding="utf-8") as handle:
             raw = handle.read()
@@ -75,21 +97,78 @@ def read_target(policy_path: str) -> tuple[str, str] | None:
     if "windows" not in pc:
         return None
     win = pc["windows"]
-    if not isinstance(win, dict) or set(win.keys()) != {"ssh", "identity", "min_free_mb"}:
+    if not isinstance(win, dict) or set(win.keys()) != {"target", "min_free_mb"}:
         raise ValueError("policy_hosts_pc_windows_invalid")
-    ssh_target = win["ssh"]
-    identity = win["identity"]
+    target_path = win["target"]
     min_free_mb = win["min_free_mb"]
-    if not ssh_ok(ssh_target):
-        raise ValueError("policy_hosts_pc_windows_ssh_invalid")
-    if not isinstance(identity, str) or not identity.startswith("/") or "\x00" in identity:
-        raise ValueError("policy_hosts_pc_windows_identity_invalid")
+    if not target_path_ok(target_path):
+        raise ValueError("policy_hosts_pc_windows_target_invalid")
     if (
         not isinstance(min_free_mb, int)
         or isinstance(min_free_mb, bool)
         or not (256 <= min_free_mb <= 16384)
     ):
         raise ValueError("policy_hosts_pc_windows_min_free_mb_invalid")
+    return target_path
+
+
+def read_target_file(target_path: str) -> tuple[str, str]:
+    """Read (ssh, identity) from the local target file without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise ValueError("target_missing") from None
+        if exc.errno in (
+            errno.ELOOP,
+            errno.EACCES,
+            errno.EPERM,
+            errno.EISDIR,
+            errno.ENOTDIR,
+        ):
+            raise ValueError("target_unsafe") from None
+        raise ValueError("target_missing") from None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("target_unsafe")
+        if st.st_uid != os.geteuid():
+            raise ValueError("target_unsafe")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise ValueError("target_unsafe")
+        if st.st_size > MAX_TARGET_BYTES:
+            raise ValueError("target_invalid")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw = handle.read(MAX_TARGET_BYTES + 1)
+    except ValueError:
+        raise
+    except OSError:
+        raise ValueError("target_missing") from None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if len(raw) > MAX_TARGET_BYTES:
+        raise ValueError("target_invalid")
+    try:
+        text = raw.decode("utf-8")
+        data = json.loads(text)
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError("target_invalid") from None
+    if not isinstance(data, dict) or set(data.keys()) != {"ssh", "identity"}:
+        raise ValueError("target_invalid")
+    ssh_target = data["ssh"]
+    identity = data["identity"]
+    if not ssh_ok(ssh_target):
+        raise ValueError("target_invalid")
+    if not isinstance(identity, str) or not identity.startswith("/") or "\x00" in identity:
+        raise ValueError("target_invalid")
     return ssh_target, identity
 
 
@@ -225,14 +304,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        target = read_target(args.policy)
+        target_path = read_target(args.policy)
+        if target_path is None:
+            return 0
+        ssh_target, identity = read_target_file(target_path)
     except ValueError as exc:
         return fail(args.output, str(exc))
 
-    if target is None:
-        return 0
-
-    ssh_target, identity = target
     try:
         returncode, stdout, stderr = run_ssh(ssh_target, identity, TIMEOUT_SECONDS)
     except OSError:

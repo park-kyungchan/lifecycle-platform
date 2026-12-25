@@ -655,6 +655,7 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
                 "pc_load",
                 "pc_wsl_available_mb",
                 "pc_windows_available_mb",
+                "pc_windows_unknown",
                 "pc_available_mb",
             ]
             .iter()
@@ -674,7 +675,10 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
         ("not_run".into(), "pc_memory_low".into())
     );
     let r = w.records().pop().unwrap();
-    assert_eq!(memory(&r), serde_json::json!([4, 0.2, 2047, null, 2047]));
+    assert_eq!(
+        memory(&r),
+        serde_json::json!([4, 0.2, 2047, null, null, 2047])
+    );
     assert_eq!(r["pc_min_wsl_available_mb"], Value::Null);
     // High load and short of memory: pc_memory_low, with what the probe read.
     write(&w.p("pc/loadavg"), "3.00 0.10 0.10 1/100 1\n", 0o644);
@@ -687,14 +691,14 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     );
     assert_eq!(
         memory(&w.records().pop().unwrap()),
-        serde_json::json!([4, 3.0, 2047, null, 2047])
+        serde_json::json!([4, 3.0, 2047, null, null, 2047])
     );
     write(&w.p("pc/loadavg"), "0.20 0.10 0.10 1/100 1\n", 0o644);
     meminfo(&w, 3_072_000);
     assert_eq!(run(&pc_("3000"), tree), ("pc".into(), Value::Null));
     assert_eq!(
         memory(&w.records().pop().unwrap()),
-        serde_json::json!([4, 0.2, 3000, null, 3000])
+        serde_json::json!([4, 0.2, 3000, null, null, 3000])
     );
     // The policy's bound is the one taken.
     policy(r#", "min_available_mb": 4096"#);
@@ -717,7 +721,7 @@ fn r4_the_pc_runs_the_call_when_it_answers_and_is_not_busy() {
     let r = w.records().pop().unwrap();
     assert_eq!(
         memory(&r),
-        serde_json::json!([null, null, null, null, null])
+        serde_json::json!([null, null, null, null, null, null])
     );
     // PROBE never runs PowerShell.
     let calls = fs::read_to_string(w.p("pc/powershell-calls")).unwrap_or_default();
@@ -2217,6 +2221,7 @@ fn r15_each_call_appends_one_record_line() {
         "pc_load",
         "pc_min_wsl_available_mb",
         "pc_windows_available_mb",
+        "pc_windows_unknown",
         "pc_wsl_available_mb",
         "reason",
         "repository",
@@ -2260,6 +2265,7 @@ fn r15_each_call_appends_one_record_line() {
         ("pc_load", Value::from(0.1)),
         ("pc_wsl_available_mb", Value::from(16384)),
         ("pc_windows_available_mb", Value::Null),
+        ("pc_windows_unknown", Value::Null),
         ("pc_available_mb", Value::from(16384)),
         ("pc_min_wsl_available_mb", Value::from(16384)),
     ] {
@@ -3463,6 +3469,7 @@ impl World {
             ("pc_load", Value::from(load)),
             ("pc_wsl_available_mb", Value::from(16384)),
             ("pc_windows_available_mb", Value::Null),
+            ("pc_windows_unknown", Value::Null),
             ("pc_available_mb", Value::from(16384)),
             ("pc_min_wsl_available_mb", Value::Null),
         ] {
@@ -6341,8 +6348,7 @@ fn r4_windows_memory_file_gates_pc_without_mixing_into_wsl() {
         });
         if with_windows {
             pc["windows"] = serde_json::json!({
-                "ssh": "owner@win-wsl",
-                "identity": "/etc/agent-platform/pc-memory/id_ed25519",
+                "target": w.s("pc-memory-target.json"),
                 "min_free_mb": 2048,
             });
         }
@@ -6377,6 +6383,11 @@ fn r4_windows_memory_file_gates_pc_without_mixing_into_wsl() {
     assert_eq!(r["reason"], "pc_memory_low");
     assert_eq!(r["pc_wsl_available_mb"], 16384);
     assert_eq!(r["pc_windows_available_mb"], 2047);
+    assert_eq!(r["pc_windows_unknown"], Value::Null);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("the free memory of Windows is unknown"),
+        "{out:?}"
+    );
     assert_eq!(r["pc_available_mb"], 16384);
 
     // At and above min_free_mb -> placed on PC, pc_available_mb stays Linux's 16384.
@@ -6389,15 +6400,27 @@ fn r4_windows_memory_file_gates_pc_without_mixing_into_wsl() {
         assert_eq!(r["reason"], Value::Null);
         assert_eq!(r["pc_wsl_available_mb"], 16384);
         assert_eq!(r["pc_windows_available_mb"], mb);
+        assert_eq!(r["pc_windows_unknown"], Value::Null);
         assert_eq!(r["pc_available_mb"], 16384);
         assert_eq!(
             lines(&out.stderr)[0],
             "check: on pc (4 CPUs, load 0.10, 16384 MB available)"
         );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("the free memory of Windows is unknown"),
+            "{mb}: {out:?}"
+        );
     }
 
-    // 301s old, >60s future, absent, bad JSON, null, negative -> unknown (pc, null).
-    for case in ["stale", "future", "absent", "badjson", "null", "neg"] {
+    // 301s old, >60s future, absent, bad JSON, null, negative -> unknown (pc, null, stderr line).
+    for (case, want_unknown) in [
+        ("stale", "stale"),
+        ("future", "stale"),
+        ("absent", "absent"),
+        ("badjson", "null"),
+        ("null", "null"),
+        ("neg", "null"),
+    ] {
         let t = now_secs();
         match case {
             "stale" => write_win(t - 301, serde_json::json!(500)),
@@ -6415,7 +6438,16 @@ fn r4_windows_memory_file_gates_pc_without_mixing_into_wsl() {
         let r = w.records().pop().unwrap();
         assert_eq!(r["host"], "pc", "{case}");
         assert_eq!(r["pc_windows_available_mb"], Value::Null, "{case}");
+        assert_eq!(r["pc_windows_unknown"], want_unknown, "{case}");
         assert_eq!(r["pc_available_mb"], 16384, "{case}");
+        let want_line = format!(
+            "check: the free memory of Windows is unknown ({want_unknown}); its floor was not applied"
+        );
+        assert!(
+            lines(&out.stderr).iter().any(|l| l == &want_line),
+            "{case}: missing {want_line:?} in {:?}",
+            lines(&out.stderr)
+        );
     }
 
     // Policy member absent: low file is ignored and not recorded.
@@ -6426,6 +6458,11 @@ fn r4_windows_memory_file_gates_pc_without_mixing_into_wsl() {
     let r = w.records().pop().unwrap();
     assert_eq!(r["host"], "pc");
     assert_eq!(r["pc_windows_available_mb"], Value::Null);
+    assert_eq!(r["pc_windows_unknown"], Value::Null);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("the free memory of Windows is unknown"),
+        "{out:?}"
+    );
 
     // PC off with low number -> pc_unreachable, null.
     set_policy(true, false);
@@ -6436,6 +6473,11 @@ fn r4_windows_memory_file_gates_pc_without_mixing_into_wsl() {
     assert_eq!(r["host"], "not_run");
     assert_eq!(r["reason"], "pc_unreachable");
     assert_eq!(r["pc_windows_available_mb"], Value::Null);
+    assert_eq!(r["pc_windows_unknown"], Value::Null);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("the free memory of Windows is unknown"),
+        "{out:?}"
+    );
     fs::remove_file(w.p("pc/down")).unwrap();
 
     // Low number + cloud host: cloud takes it and is not judged by the Windows number.
@@ -6495,4 +6537,5 @@ exit 2
     assert_eq!(r["host"], "cloud");
     assert_eq!(r["reason"], "pc_memory_low");
     assert_eq!(r["pc_windows_available_mb"], Value::Null);
+    assert_eq!(r["pc_windows_unknown"], Value::Null);
 }
