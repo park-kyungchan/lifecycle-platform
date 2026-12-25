@@ -4,11 +4,10 @@ Description=Nightly encrypted copy of live work and unpushed commits
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I -B /root/workspace/platforms/lifecycle-platform/scripts/ap-live-copy --extra-repo lifecycle-corpus=/root/workspace/external/reference-docs
-Slice=agents.slice
+Slice=night.slice
 Nice=19
 IOSchedulingClass=idle
-CPUQuota=15%
-TimeoutStartSec=1800
+TimeoutStartSec=10800
 UMask=0077
 Environment=TZ=UTC
 Environment=HOME=/root
