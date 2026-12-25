@@ -203,7 +203,29 @@ impl Fake {
                     .as_object()
                     .unwrap()
                     .iter()
-                    .map(|(n, v)| (n.clone(), json!({"kind": "value", "value": v})))
+                    .map(|(n, v)| {
+                        let entry = match v.as_object() {
+                            Some(m)
+                                if m.len() == 1
+                                    && m.get("kind").is_some_and(|k| {
+                                        matches!(
+                                            k.as_str(),
+                                            Some(
+                                                "missing"
+                                                    | "null"
+                                                    | "blank"
+                                                    | "unknown"
+                                                    | "not_performed"
+                                            )
+                                        )
+                                    }) =>
+                            {
+                                v.clone()
+                            }
+                            _ => json!({"kind": "value", "value": v}),
+                        };
+                        (n.clone(), entry)
+                    })
                     .collect();
                 (
                     key.clone(),
@@ -434,7 +456,18 @@ fn matches_filter(f: &Value, c: &Value) -> bool {
         return arr.iter().any(|sub| matches_filter(f, sub));
     }
     if let Some(prop) = c.get("unresolved").and_then(Value::as_str) {
-        return f.get(prop).is_none_or(Value::is_null);
+        return f.get(prop).is_none_or(|v| {
+            v.is_null()
+                || v.as_object().is_some_and(|m| {
+                    m.len() == 1
+                        && m.get("kind").is_some_and(|k| {
+                            matches!(
+                                k.as_str(),
+                                Some("missing" | "null" | "blank" | "unknown" | "not_performed")
+                            )
+                        })
+                })
+        });
     }
     if let Some(e) = c.get("eq") {
         return f[e[0].as_str().unwrap()] == e[1];
@@ -4497,7 +4530,7 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
     let mut base = cost_store(&bed);
     let mut f = cost_store(&bed);
     f.paging = true;
-    f.halve("run", true);
+    f.halve("run", false);
     f.halve("unit", false);
     for (name, p) in paged_asks() {
         let want = measure::answer(&mut base, name, STORE, &p).unwrap();
@@ -4508,7 +4541,7 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
             want,
             "{name} {p}"
         );
-        for (kind, filtered) in [("run", true), ("unit", false)] {
+        for (kind, filtered) in [("run", false), ("unit", false)] {
             let reads = f.reads(kind, filtered);
             if kind == "unit" && !reads_units(name, &p) {
                 assert!(reads.is_empty(), "{name} {p}");
@@ -4541,8 +4574,8 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
                     .all(|(b, ms)| b.get("where").is_some() == filtered && *ms == 5_000)
             );
         }
-        // No unfiltered full scan of `run` is issued by `cost` or `share`.
-        assert!(f.reads("run", false).is_empty(), "{name}");
+        // `cost` and `share` send no `where` filter on `run` so full pages return before SCAN_LIMIT.
+        assert!(f.reads("run", true).is_empty(), "{name}");
     }
     assert_eq!(f.applies().len(), 0, "a function applies nothing");
     // At the limit 1 the failure is returned: exit 3, the run read asked at every limit once.
@@ -4550,14 +4583,14 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
         for name in ["cost", "share"] {
             let mut g = cost_store(&bed);
             g.fail
-                .extend(HALVED.iter().map(|l| ("run", true, *l, cause)));
+                .extend(HALVED.iter().map(|l| ("run", false, *l, cause)));
             let e = measure::answer(&mut g, name, STORE, &paged_asks()[0].1).unwrap_err();
             assert_eq!(
                 (e.code, e.detail["cause"].as_str(), measure::exit_of(&e)),
                 ("process_failed", Some(cause), 3),
                 "{name}"
             );
-            let limits: Vec<u64> = (g.reads("run", true).iter())
+            let limits: Vec<u64> = (g.reads("run", false).iter())
                 .map(|(b, _)| b["limit"].as_u64().unwrap())
                 .collect();
             assert_eq!(limits, HALVED, "{name} {cause}");
@@ -4566,10 +4599,10 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
     // Another failure of the call is returned at once, as on the base.
     for name in ["cost", "share"] {
         let mut g = cost_store(&bed);
-        g.fail.push(("run", true, 1000, "spawn"));
+        g.fail.push(("run", false, 1000, "spawn"));
         let e = measure::answer(&mut g, name, STORE, &paged_asks()[0].1).unwrap_err();
         assert_eq!((e.code, measure::exit_of(&e)), ("process_failed", 3));
-        assert_eq!(g.reads("run", true).len(), 1, "{name}");
+        assert_eq!(g.reads("run", false).len(), 1, "{name}");
     }
 }
 
@@ -4581,8 +4614,8 @@ fn cost_and_share_count_an_unqualified_page() {
     let mut f = cost_store(&bed);
     // Every page of the runs and units is unqualified, one object a page.
     f.paging = true;
-    f.unqualified = vec![("run", true), ("unit", false)];
-    f.halve("run", true);
+    f.unqualified = vec![("run", false), ("unit", false)];
+    f.halve("run", false);
     f.halve("unit", false);
     for (name, p) in paged_asks() {
         let want = measure::answer(&mut base, name, STORE, &p).unwrap();
@@ -4593,7 +4626,76 @@ fn cost_and_share_count_an_unqualified_page() {
             want,
             "{name} {p}"
         );
-        assert_eq!(f.reads("run", true).len(), 9 + f.keys("run").len());
+        assert_eq!(f.reads("run", false).len(), 9 + f.keys("run").len());
+    }
+}
+
+// Fails on origin/main because cost and share send a `where` filter with `any` and no equality
+// or range leaf under `all`, so `ont search` refuses past 10,000 heads instead of paging.
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+// spec: specs/ap/measure.md#R12
+#[test]
+fn cost_and_share_filter_runs_in_program_matching_old_filter() {
+    let bed = Bed::new();
+    let mut full = Fake::new(&bed.dir);
+    let mut filtered = Fake::new(&bed.dir);
+    let day = |d: &str, micros: i64, reads: u64| {
+        json!({"day": d, "messages": 1, "usd_micros": micros, "refusals": 0, "file_reads": reads,
+            "file_writes": 0, "store_reads": reads, "store_writes": 0})
+    };
+    let floor = "2026-11-15";
+    let old_filter = json!({"any": [{"ge": ["ended_at", floor]}, {"ge": ["started_at", floor]}, {"unresolved": "ended_at"}]});
+    let runs = [
+        (
+            "r-before",
+            json!({"role": "implementer", "runtime": "claude", "model": OPUS, "status": "closed",
+                "started_at": "2026-11-10T00:00:00Z", "ended_at": "2026-11-14T23:59:59Z",
+                "measured_at": "2026-11-15T00:00:00Z", "days": [day("2026-11-16", 1_000_000, 1)]}),
+        ),
+        (
+            "r-span",
+            json!({"role": "implementer", "runtime": "claude", "model": OPUS, "status": "closed",
+                "started_at": "2026-11-14T23:00:00Z", "ended_at": "2026-11-15T00:00:01Z",
+                "measured_at": "2026-11-15T01:00:00Z", "days": [day("2026-11-16", 2_000_000, 2)]}),
+        ),
+        (
+            "r-no-end",
+            json!({"role": "verifier", "runtime": "claude", "model": OPUS, "status": "running",
+                "started_at": "2026-11-10T00:00:00Z",
+                "days": [day("2026-11-16", 3_000_000, 3)]}),
+        ),
+        (
+            "r-unresolved",
+            json!({"role": "reviewer", "runtime": "claude", "model": OPUS, "status": "closed",
+                "started_at": "2026-11-10T00:00:00Z", "ended_at": {"kind": "missing"},
+                "measured_at": "2026-11-15T02:00:00Z", "days": [day("2026-11-16", 4_000_000, 4)]}),
+        ),
+    ];
+    for (key, row) in runs {
+        full.put("run", key, row.clone());
+        if matches_filter(&row, &old_filter) {
+            filtered.put("run", key, row);
+        }
+    }
+    // Sanity: only `r-before` is excluded by the old filter.
+    assert_eq!(
+        filtered.keys("run"),
+        vec!["r-no-end", "r-span", "r-unresolved"]
+    );
+    let p = json!({"since": "2026-11-16", "until": "2026-11-18"});
+    for name in ["cost", "share"] {
+        full.calls.clear();
+        let got = measure::answer(&mut full, name, STORE, &p).unwrap();
+        let want = measure::answer(&mut filtered, name, STORE, &p).unwrap();
+        assert_eq!(got, want, "{name}");
+        assert!(full.reads("run", true).is_empty(), "{name}");
+        let reads = full.reads("run", false);
+        assert_eq!(reads.len(), 1, "{name}");
+        assert!(reads[0].0.get("where").is_none(), "{name}");
+        let sel = reads[0].0["select"].as_array().unwrap();
+        assert!(sel.contains(&json!("started_at")), "{name}: {sel:?}");
+        assert!(sel.contains(&json!("ended_at")), "{name}: {sel:?}");
     }
 }
 

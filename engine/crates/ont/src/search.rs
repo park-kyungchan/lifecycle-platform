@@ -10,7 +10,7 @@
 //! exist (`unavailable`), and hidden objects are not counted. A comparison
 //! on a property that is not in `value` state is unknown (three-valued
 //! logic): such an object is excluded and counted in `unresolved_excluded`.
-//! At most 40,000 admitted candidate heads are scanned per request, else `result_too_large`;
+//! At most 10,000 admitted candidate heads are scanned per request, else `result_too_large`;
 //! retracted heads are never scanned.
 use crate::around::AroundSource;
 use crate::get::OneObject;
@@ -26,7 +26,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Admitted candidate heads scanned per request.
-pub const SCAN_LIMIT: usize = 40_000;
+pub const SCAN_LIMIT: usize = 10_000;
 pub const DEFAULT_LIMIT: u64 = 100;
 pub const MAX_LIMIT: u64 = 1_000;
 /// Most leaf conditions in one filter, and the deepest nesting.

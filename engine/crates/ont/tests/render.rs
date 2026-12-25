@@ -2173,16 +2173,15 @@ fn document_blocks_share_the_candidate_bound() {
         {"heading":"Items","table":{"object_type":"item","order":[{"property":"$key","direction":"asc"}],
             "columns":[{"header":"Key","property":"$key"}]}}]});
     t.install(s);
-    let half = ont::search::SCAN_LIMIT / 2 + 1;
-    let mut entries: Vec<_> = (0..half)
+    let mut entries: Vec<_> = (0..5001)
         .map(|i| {
             (
                 id(&format!("i{i:05}")),
-                observation(fields("bulk", i64::try_from(i).unwrap()), 2000),
+                observation(fields("bulk", i), 2000),
             )
         })
         .collect();
-    entries.extend((0..half).map(|i| {
+    entries.extend((0..5001).map(|i| {
         (
             note_id(&format!("n{i:05}")),
             observation(BTreeMap::from([("text".into(), text("bulk"))]), 2000),
@@ -2199,6 +2198,12 @@ fn document_blocks_share_the_candidate_bound() {
     assert_eq!(
         (code, answer["code"].as_str()),
         (2, Some("result_too_large"))
+    );
+    assert!(
+        answer["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("10,000")),
+        "{answer}"
     );
     assert!(answer.get("markdown").is_none(), "{answer}");
 }

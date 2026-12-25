@@ -635,7 +635,7 @@ fn continuation_over_two_pages() {
 }
 
 #[test]
-fn scan_limit_is_enforced_at_bound() {
+fn scan_limit_is_ten_thousand_heads() {
     // spec: specs/ont/read.md#R6
     // spec: specs/ont/read.md#R30
     use ont_core::{Coverage, Knowledge, Lineage, Namespace, Observation, Scope};
@@ -679,16 +679,12 @@ fn scan_limit_is_enforced_at_bound() {
             })
             .unwrap();
     };
-    put(0, ont::search::SCAN_LIMIT, "none");
-    put(
-        ont::search::SCAN_LIMIT,
-        ont::search::SCAN_LIMIT + 1,
-        "excluded",
-    ); // A raw scan would now refuse.
+    put(0, 10_000, "none");
+    put(10_000, 10_001, "excluded"); // A raw scan would now refuse.
     let req = json!({"object_type":"note","where":{"all":[{"eq":["text","none"]},{"eq":["text","absent"]}]}});
     let (code, ans) = search(&t, 2, &req);
     assert_eq!(code, 0, "{ans}");
-    assert_eq!(ans["result"]["basis"]["scanned"], ont::search::SCAN_LIMIT);
+    assert_eq!(ans["result"]["basis"]["scanned"], 10_000);
     // One head more: the request is refused.
     store
         .write("work", |w| {
@@ -720,6 +716,10 @@ fn scan_limit_is_enforced_at_bound() {
     assert_eq!(
         (code, ans["code"].as_str()),
         (2, Some("result_too_large")),
+        "{ans}"
+    );
+    assert!(
+        ans["hint"].as_str().is_some_and(|h| h.contains("10,000")),
         "{ans}"
     );
     // A page that fills up inside the scan window is fine.

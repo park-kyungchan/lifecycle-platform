@@ -418,6 +418,10 @@ fn refs<'a>(
             "at most 10000 reference entries across all hops",
         )
         .with("max_reference_entries", json!(MAX_REFERENCE_ENTRIES))
+        .with(
+            "hint",
+            json!("Narrow the starting set or shorten the path so at most 10,000 reference entries are examined."),
+        )
         .into());
     }
     *examined += values.len();

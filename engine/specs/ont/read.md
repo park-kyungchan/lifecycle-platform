@@ -15,10 +15,10 @@ Moved from crates/ont/README.md ("search", "Linked object-set reads", "Count agg
 
 | Reader | Candidate/head allowance | Output/other allowance |
 | --- | --- | --- |
-- R6: | `search` | 40,000 admitted candidates per page | 1-1,000 rows, default 100 |
-- R7: | `around` | 40,000 unique admitted heads per type across all hops; candidates at first hop | 1-3 hops, 10,000 reference entries, 1-1,000 rows (default 100) |
+- R6: | `search` | 10,000 admitted candidates per page | 1-1,000 rows, default 100 |
+- R7: | `around` | 10,000 unique admitted heads per type across all hops; candidates at first hop | 1-3 hops, 10,000 reference entries, 1-1,000 rows (default 100) |
 - R8: | `aggregate` | 40,000 admitted candidates per operation | 2 group keys, 1 count metric, 1,000 buckets, 1,024 bytes/group value |
-- R9: | `render` | 40,000 admitted candidates across all pages | 1-1,000 displayed rows, default 200; exact omitted count |
+- R9: | `render` | 10,000 admitted candidates across all pages | 1-1,000 displayed rows, default 200; exact omitted count |
 - R10: | One observation | `ont_core::MAX_OBSERVATION_BYTES` = 65,536 canonical UTF-8 JSON bytes | `ont_core::MAX_OBSERVATION_ARRAY_ITEMS` = 1,024 items in every array, including nested arrays |
 - R11: | `get` history | `ont_store::schema_mode::MAX_HISTORY_OBSERVATIONS` = 100 observations | Newest 100 rows in append order; `basis.older_omitted` counts older rows from SQL metadata after admission; no continuation |
 
@@ -36,7 +36,7 @@ Moved from crates/ont/README.md ("search", "Linked object-set reads", "Count agg
 Candidate selection and search pagination:
 
 - R29: `limit`: 1 to 1,000 matching returned objects, default 100. Continuation means another admitted candidate exists, not necessarily another matching row.
-- R30: Scan budget: 40,000 admitted candidates evaluated per page; an additional admitted candidate refuses `result_too_large` unless the row limit was reached. A scan of 8,873 heads took 0.8 to 1.0 s on the live store on 2026-12-25, so the bound stands at about 4 s of work; a caller that comes near it names a narrower filter.
+- R30: Scan budget: 10,000 admitted candidates evaluated per page; an additional admitted candidate refuses `result_too_large` unless the row limit was reached.
 - R31: Candidates: the first `eq` or `in` leaf reachable through `all` nodes supplies a necessary property condition. `any`, `none`, other operators and no filter provide no condition and retain an unfiltered scan. Empty `in` is supported.
 - R32: A head the selected equality cannot match remains a candidate when a used property holds no value, or a value of another JSON type than its declaration gives (which is the filter value's), when its coverage is partial, or when it is stale, preserving its qualification/exclusion effects. The schema version a head was written under does not make it a candidate: every other head changes no object, order, group count or `qualified`, and `read-sql.md` R5 names the members that may differ. In aggregate a used value that does not fit its whole declaration (an enum member, a pattern, a bound, `max_bytes`) also keeps the head a candidate, because R89 excludes and counts it. `scanned` counts candidates; aggregate `oldest_observed_at` is the minimum timestamp of loadable admitted candidates, not excluded fresh/complete heads. Other basis fields keep their definitions.
 - R33: Filter bounds remain depth 8, 64 leaves, 100 `in` values; request bytes remain bounded as documented above. No payload is loaded before metadata admission.
@@ -56,7 +56,7 @@ Candidate selection and search pagination:
 - R69: One SQLite snapshot and one native admission cover the request; metadata admission precedes every payload load, including reverse scans.
 - R70: Hidden and missing targets both contribute to `dangling`, with identical answers. Each hop removes duplicate IDs. The final set is sorted by ID, capped at `limit` (default 100, maximum 1,000); `matched` counts the full final set, with no continuation token.
 - R71: The first hop uses the filter candidate condition and its unresolved basis. Reverse scans use unfiltered visible candidates; named forward targets use metadata admission.
-- R72: At most 40,000 unique admitted heads per type may be loaded across all hops; otherwise the operation refuses `result_too_large`.
+- R72: At most 10,000 unique admitted heads per type may be loaded across all hops; otherwise the operation refuses `result_too_large`.
 - R73: Basis `scanned`, `stale` and `partial` count unique admitted heads used by starting/reverse scans or forward lookups.
 - R74: Unresolved filter comparisons contribute `unresolved_excluded`; unresolved used filter/link properties also prevent qualification. `qualified` requires no stale, partial, unresolved-used/excluded or dangling input.
 - R75: Stale source entries name the `ont index --source NAME` refresh command.
@@ -75,7 +75,7 @@ Candidate selection and search pagination:
 - R82: The answer has `kind: aggregation`, `groups:[{key:{status:"open"},count:0},...]` and basis `scanned`, `unresolved_excluded`, `stale`, `partial`, `oldest_observed_at` (null for no admitted heads), `qualified`, `stale_sources`.
 - R83: Read and derive grants are required on the type and on each candidate object's scope, before loading payloads.
 - R84: Hidden objects affect no counts.
-- R85: Bounds are 40,000 admitted candidates, 2 distinct group properties, 1 metric, 1,000 buckets including enum zero buckets, and 1,024 compact JSON bytes per group value.
+- R85: Bounds are 40,000 admitted candidates (it holds one page of 256 heads at a time; a scan of 8,873 heads took 0.8 to 1.0 s on 2026-12-25), 2 distinct group properties, 1 metric, 1,000 buckets including enum zero buckets, and 1,024 compact JSON bytes per group value.
 - R86: Enum keys expand all declared combinations, including on an empty store when all keys are enums; mixed keys expand for observed non-enum combinations.
 - R87: `group_by` may be omitted for zero keys.
 - R88: `where` uses search membership, including `unresolved`, `any` and `none`; missing filter values are evaluated by that grammar.

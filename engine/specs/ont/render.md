@@ -28,7 +28,7 @@ For example, the synthetic `render-board.json` test fixture declares:
 - R6: Retracted objects are omitted; stale values have ` (stale)` appended.
 - R7: Unresolved knowledge states appear as `(missing)`, `(null)`, `(blank)`, `(unknown)`, `(not_performed)`.
 - R8: Cells escape pipes, line breaks and HTML comment delimiters.
-- R9: Rendering uses search admission and a 40,000-candidate whole-render bound, with no hidden-object totals.
+- R9: Rendering uses search admission and a 10,000-candidate whole-render bound, with no hidden-object totals.
 
 Three forms (use `--store` with a test store; omitting it selects the host store):
 
@@ -71,7 +71,7 @@ The `deterministic_order_ties_arguments_and_actions` test renders this exact blo
 
 - R27: Rendering reads schema metadata and every page in one SQLite read snapshot.
 - R28: Concurrent writes cannot change later pages, counts, ordering or values in that block; their commits may wait for the bounded render to finish.
-- R29: The remaining 40,000-candidate allowance is passed to each page before loading payloads, with no raw-head preflight.
+- R29: The remaining 10,000-candidate allowance is passed to each page before loading payloads, with no raw-head preflight.
 - R30: The `(stale)` suffix follows the trusted clock.
 
 - R31: `--write` holds an exclusive advisory lock on the persistent `<target file name>.ont-render.lock` sidecar beside the target, from before the read through rename.
@@ -106,7 +106,7 @@ A document is a view of several parts in one generated block: an ordered list of
 - R54: A list prints one line per object, in the order `order` gives with ties by key: `- `, then the cell texts of `properties` joined by `: `, a cell text being that of a table cell (R6, R7, R8, R40, the `(stale)` suffix included). With no object it prints the one line `- (none)`; with more objects than `limit` (R3) a last line `- (+N more; limit L)` with the exact omitted count.
 - R55: Every document block's object type must be one the principal may read in the schema's domain; else the whole render is refused `unavailable`, before any argument is judged and before any object is read. Each argument the document declares is required, an undeclared one is refused, and R13 holds. R14 to R19 hold over every document block: before any object is read, each supplied argument is checked against every string property it is compared with in any document block, in ascending argument name, then document block order, then the filter's written order (R20), and the refusal's `property` is the compared property of that leaf. R42 to R47 hold for each document block by itself: an argument is substituted by the kind of the property it is compared with there, and an argument that any document block compares with a reference property follows R47.
 - R56: The schema metadata and every page of every document block are read in the one read snapshot of R27, and R28 holds for the document.
-- R57: The allowance of 40,000 candidates (R9, R29) is the document's: each document block's pages get what the earlier ones left, and a document whose document blocks together need more is refused `result_too_large`; a head that makes a table view refuse makes the document refuse with the same code. No answer holds a part of a document.
+- R57: The allowance of 10,000 candidates (R9, R29) is the document's: each document block's pages get what the earlier ones left, and a document whose document blocks together need more is refused `result_too_large`; a head that makes a table view refuse makes the document refuse with the same code. No answer holds a part of a document.
 - R58: The answer of `render` for a document has the six members of a table view's: `status`, `view`, `schema`, `rows` (the object rows and list items printed over all document blocks; the lines of R25, `- (none)` and `- (+N more; limit L)` are not counted), `truncated` (true when a document block is cut by its limit) and `markdown`. `render --write`, `render --check` and `--expect-blocks` take a document as one generated block: R10 to R12, R21 to R23 and R31 to R41 hold for it, `--section` and the opening line name the document, and `rows` of the write answer is the document's.
 
 With this view in domain `board` version 1:

@@ -56,20 +56,13 @@ pub(crate) fn ensure_hint(mut refusal: Refusal) -> Refusal {
         .and_then(Value::as_str)
         .is_some_and(|s| !s.is_empty());
     if !has_hint {
-        let hint = if refusal.code == "result_too_large" {
-            format!(
-                "Narrow the query with a where filter or smaller scope so at most {} heads are scanned.",
-                thousands(crate::search::SCAN_LIMIT)
-            )
-        } else {
-            default_hint(refusal.code, &refusal.extra).to_string()
-        };
+        let hint = default_hint(refusal.code, &refusal.extra);
         refusal.extra.insert("hint".into(), json!(hint));
     }
     refusal
 }
 
-fn thousands(n: usize) -> String {
+pub(crate) fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
@@ -258,7 +251,9 @@ fn default_hint(code: &str, extra: &Map<String, Value>) -> &'static str {
         }
         "request_too_large" => "Keep the JSON request body within 65,536 bytes.",
         "response_too_large" => "Narrow the query with a smaller limit, select, or filters.",
-        // "result_too_large" is formatted from search::SCAN_LIMIT in ensure_hint.
+        "result_too_large" => {
+            "Narrow the query with a where filter or smaller scope so at most 10,000 heads are scanned."
+        }
         "revision_conflict" => {
             "Re-read current object revisions via ont get or ont action validate and retry with updated expected revisions."
         }

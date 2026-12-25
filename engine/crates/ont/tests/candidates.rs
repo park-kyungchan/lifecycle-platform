@@ -143,7 +143,7 @@ fn history_does_not_consume_candidates_or_make_a_tail_continuation() {
     for count in [201, 1000, 1001] {
         for mode in ["visible", "hidden", "stale"] {
             let f = Fixture::new();
-            let mut rows: Vec<_> = (0..=ont::search::SCAN_LIMIT)
+            let mut rows: Vec<_> = (0..10001)
                 .map(|i| {
                     row(
                         &format!("z-history-{i:05}"),
@@ -165,7 +165,7 @@ fn history_does_not_consume_candidates_or_make_a_tail_continuation() {
             }));
             if mode == "hidden" {
                 rows.extend(
-                    (0..=ont::search::SCAN_LIMIT)
+                    (0..10001)
                         .map(|i| row(&format!("b-hidden-{i:05}"), status("ready"), true, true)),
                 );
             }
@@ -215,7 +215,7 @@ fn unresolved_stale_partial_and_historical_heads_remain_candidates() {
     // spec: specs/ont/read.md#R2
     // spec: specs/ont/read.md#R32
     let f = Fixture::new();
-    let mut rows: Vec<_> = (0..=ont::search::SCAN_LIMIT)
+    let mut rows: Vec<_> = (0..10001)
         .map(|i| row(&format!("z-{i:05}"), status("superseded"), false, false))
         .collect();
     rows.extend([
@@ -260,8 +260,7 @@ fn heads_of_an_older_schema_version_do_not_defeat_a_selective_filter() {
         small.append(kept.clone());
         let large = Fixture::new();
         kept.extend(
-            (0..=ont::search::SCAN_LIMIT)
-                .map(|i| row(&format!("z-{i:05}"), status("superseded"), false, false)),
+            (0..10_001).map(|i| row(&format!("z-{i:05}"), status("superseded"), false, false)),
         );
         large.append(kept);
         for f in [&small, &large] {
@@ -554,13 +553,12 @@ fn reader_text(f: &Fixture, command: &str, filtered: bool) -> String {
 fn reader_parity(command: &str) {
     let large = {
         let f = Fixture::new();
-        let mut rows: Vec<_> = (0..=ont::search::SCAN_LIMIT)
+        let mut rows: Vec<_> = (0..10001)
             .map(|i| row(&format!("z-{i:05}"), status("superseded"), false, false))
             .collect();
         rows.extend((0..201).map(|i| row(&format!("a-{i:05}"), status("ready"), false, false)));
         rows.extend(
-            (0..=ont::search::SCAN_LIMIT)
-                .map(|i| row(&format!("hidden-{i:05}"), status("ready"), true, true)),
+            (0..10001).map(|i| row(&format!("hidden-{i:05}"), status("ready"), true, true)),
         );
         f.append(rows);
         f

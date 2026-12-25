@@ -601,16 +601,11 @@ fn render_view_filter_has_no_null_rule_and_keeps_the_bound() {
         .map(|o| o["id"]["native_key"].clone())
         .collect();
     assert_eq!(keys, [json!("a"), json!("b")]);
-    // SCAN_LIMIT + 1 heads exceed the shared bound on both cores.
+    // 10,001 heads exceed the shared bound on both cores.
     let p = Pair::new();
     p.install(&board());
-    let entries: Vec<_> = (0..=ont::search::SCAN_LIMIT)
-        .map(|i| {
-            (
-                item(&format!("k{i:05}")),
-                obs(fields("bulk", i64::try_from(i).unwrap()), 2000),
-            )
-        })
+    let entries: Vec<_> = (0..10_001)
+        .map(|i| (item(&format!("k{i:05}")), obs(fields("bulk", i), 2000)))
         .collect();
     p.put(&entries);
     let (code, answer) = p.render_at(NOW, "items", json!({}));
