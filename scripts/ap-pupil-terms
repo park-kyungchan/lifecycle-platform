@@ -10,7 +10,7 @@ existing roster would be dropped.
 
 Then scans `origin/main` as last fetched (no network) in every Git clone directly under
 `/root/workspace/platforms` and in `/root/workspace/external/reference-docs` using
-`git grep -I -F -c -z -f <0600 temp file>`, removed on every exit. Prints one JSON line of counts
+`git grep -a -F -c -z -f <0600 temp file>`, removed on every exit. Prints one JSON line of counts
 only (never a path, term, name, id or slug). Exits 1 when a repository holds a term or a refusal
 or scan error occurs, 0 otherwise; a clone of RETIRED_REPOS is counted and is no failure.
 """
@@ -87,6 +87,26 @@ def extract_roster_terms(data: object) -> set[str]:
     return found
 
 
+def refuse_moved_store(academy_db: Path) -> None:
+    """Refuse when `backend.json` beside the store names another store than this SQLite file.
+
+    The file stays where it is after a move to PostgreSQL and grows old (docs/runbooks/ap-pg.md), so
+    a list made from it would lack every later pupil without a sign.
+    """
+    try:
+        raw = (academy_db.parent / "backend.json").read_bytes()
+    except FileNotFoundError:
+        return
+    except OSError:
+        fail("store_moved")
+    try:
+        marker = json.loads(raw)
+    except ValueError:
+        marker = None
+    if marker != {"backend": "sqlite"}:
+        fail("store_moved")
+
+
 def load_store(
     academy_db: Path,
 ) -> tuple[set[str], set[tuple[str, str]], set[str], set[str], set[str]]:
@@ -98,6 +118,7 @@ def load_store(
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         fail("store_unreadable")
 
+    refuse_moved_store(academy_db)
     pupil_keys: set[str] = set()
     paired: set[tuple[str, str]] = set()
     names_only: set[str] = set()
@@ -214,7 +235,7 @@ def load_old_files(
             if not isinstance(obj, dict):
                 fail("old_file_unreadable")
             raw_names = split_term(obj.get("student_name"), 2)
-            raw_ids = split_term(obj.get("student_id"), 2)
+            raw_ids = split_term(obj.get("student_id"), 6)
             if not raw_names and not raw_ids:
                 fail("old_file_unreadable")
             clean_names = [p for p in raw_names if not is_placeholder(p)]
@@ -396,17 +417,16 @@ def discover_repos(platforms_dir: str, extra_repos: list[str]) -> list[Path]:
             repos.append(path)
 
     if platforms_dir:
-        pdir = Path(platforms_dir)
-        if pdir.is_dir() and not pdir.is_symlink():
-            try:
-                entries = sorted(os.scandir(pdir), key=lambda e: e.name)
-            except OSError:
-                entries = []
-            for entry in entries:
-                add_if_clone(Path(entry.path))
+        try:
+            entries = sorted(os.scandir(platforms_dir), key=lambda e: e.name)
+        except OSError:
+            fail("scan_failed")
+        for entry in entries:
+            add_if_clone(Path(entry.path))
     for raw in extra_repos:
-        if raw:
-            add_if_clone(Path(raw))
+        # A repository named on the command line that is no clone is an error of the scan, not a skip.
+        if raw and Path(raw) not in repos:
+            repos.append(Path(raw))
     return repos
 
 
@@ -493,7 +513,13 @@ def scan_repos(
                 )
                 hit_or_error = True
                 continue
-            if chk.returncode != 0:
+            if chk.returncode not in (0, 1):  # 1 is a missing ref; else Git cannot read the clone
+                results.append(
+                    {"name": repo.name, "status": "error", "files": 0, "lines": 0}
+                )
+                hit_or_error = True
+                continue
+            if chk.returncode == 1:
                 results.append(
                     {
                         "name": repo.name,
@@ -511,7 +537,7 @@ def scan_repos(
                         "-C",
                         str(repo),
                         "grep",
-                        "-I",
+                        "-a",
                         "-F",
                         "-c",
                         "-z",
@@ -532,8 +558,9 @@ def scan_repos(
                 continue
 
             if proc.returncode == 1:
+                status = "retired" if repo.name in RETIRED_REPOS else "ok"
                 results.append(
-                    {"name": repo.name, "status": "ok", "files": 0, "lines": 0}
+                    {"name": repo.name, "status": status, "files": 0, "lines": 0}
                 )
             elif proc.returncode == 0:
                 try:
@@ -589,6 +616,9 @@ def main() -> None:
         Path(args.academy_db)
     )
     old_paired, old_names, old_ids = load_old_files(args.old_glob)
+
+    # Once more, for a move that happened during the read.
+    refuse_moved_store(Path(args.academy_db))
 
     store_flat = (
         {n for n, _ in store_paired}

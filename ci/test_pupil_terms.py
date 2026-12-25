@@ -388,6 +388,33 @@ class PupilTermsTest(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), original)
         bad_shape.unlink()
 
+    def test_refuses_a_store_that_moved_and_keeps_the_list(self) -> None:
+        self.default_store()
+        self.assertEqual(self.run_script().returncode, 0)
+        before = self.target.read_bytes()
+        marker = self.tmp / "backend.json"
+        for body in ('{"backend":"postgresql"}', "{broken", '{"backend":"sqlite","x":1}'):
+            marker.write_text(body, encoding="utf-8")
+            res = self.run_script()
+            self.assertEqual((res.returncode, res.stderr), (1, "pupil-terms: store_moved\n"))
+            self.assertEqual(self.target.read_bytes(), before)
+        marker.write_text('{"backend":"sqlite"}', encoding="utf-8")
+        self.assertEqual(self.run_script().returncode, 0)
+
+    def test_a_scan_that_cannot_look_is_a_failure(self) -> None:
+        self.default_store()
+        res = self.run_script(platforms=str(self.tmp / "absent"))
+        self.assertEqual((res.returncode, res.stderr), (1, "pupil-terms: scan_failed\n"))
+        res = self.run_script(extra=str(self.tmp / "absent"))
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(json.loads(res.stdout)["repos"][-1]["status"], "error")
+        broken = self.platforms / "broken"
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: /nowhere\n", encoding="utf-8")
+        res = self.run_script()
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(json.loads(res.stdout)["repos"][0]["status"], "error")
+
     def test_two_concurrent_runs_serialize_under_lock(self) -> None:
         self.default_store()
         self.target.parent.mkdir(parents=True, mode=0o700)
@@ -490,7 +517,7 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *sys.argv[1:]])
         by_name = {r["name"]: r for r in summary["repos"]}
         self.assertEqual(
             by_name["repo-hit"],
-            {"name": "repo-hit", "status": "ok", "files": 2, "lines": 3},
+            {"name": "repo-hit", "status": "ok", "files": 3, "lines": 4},
         )
         self.assertEqual(
             by_name["repo-clean"],
