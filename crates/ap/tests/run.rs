@@ -16645,6 +16645,7 @@ impl Bounded {
         };
         if matches!(role, "implementer" | "fixer") {
             req["expect"] = json!({"first_line": "Verdict: *"});
+            req["place_wait_seconds"] = json!(0);
         }
         let (v, status) = f.run(&req).unwrap();
         // R84: an author the placement refuses fails; it never runs on this host.
@@ -16864,6 +16865,7 @@ fn pc_r77_bound_weighs_in_flight_roles_and_unknown_locks() {
         };
         if matches!(role, "implementer" | "fixer") {
             req["expect"] = json!({"first_line": "Verdict: *"});
+            req["place_wait_seconds"] = json!(0);
         }
         let (v, status) = f.run(&req).unwrap();
         // R84: an author the placement refuses fails; it never runs on this host.
@@ -16948,7 +16950,7 @@ fn pc_r77_bound_weighs_in_flight_roles_and_unknown_locks() {
     );
     assert!(f.ts_launches().is_empty());
 
-    // 11 reviewers (11,000 MB) admit an implementer (14,072 <= 14,500), 12 reviewers refuse (15,072 > 14,500).
+    // 11 reviewers in flight (11,000 MB) admit an implementer (14,072 <= 14,500); 12 refuse (15,072 > 14,500).
     let (f, v) = run_mix(&[Some("reviewer"); 11], &[], "implementer");
     assert_eq!(
         (&v["host"], &v["host_reason"], &v["host_bound"]),
@@ -17071,7 +17073,9 @@ fn pc_r91_the_policys_most_authors_bounds_authors_and_no_reviewer() {
         let mut req = if role == "reviewer" {
             f.look("x.md")
         } else {
-            f.pc_author(role, "x.md")
+            let mut r = f.pc_author(role, "x.md");
+            r["place_wait_seconds"] = json!(0);
+            r
         };
         req["expect"] = json!({"first_line": "Verdict: *"});
         let (v, _) = f.run(&req).unwrap();
@@ -17107,6 +17111,7 @@ fn pc_r89_an_author_is_charged_as_a_build_only_while_it_builds() {
                 .collect();
             let mut req = f.pc_author(role, "x.md");
             req["expect"] = json!({"first_line": "Verdict: *"});
+            req["place_wait_seconds"] = json!(0);
             let (v, _) = f.run(&req).unwrap();
             assert_eq!(
                 (&v["host_reason"], &v["host_bound"]),
@@ -18908,4 +18913,1087 @@ fn r17_an_implementer_that_ran_no_tool_is_not_ok() {
     let (v, _) = f.run(&r).unwrap();
     assert_eq!(v["unmet"], "first_line", "{v}");
     assert_eq!(f.calls().len(), 2, "the missed line is asked once");
+}
+
+// ---- Author place wait on the PC (specs/ap/run.md R58) ----
+
+fn pc_policy_with(
+    f: &mut Fake,
+    busy_load: f64,
+    min_available_mb: u64,
+    review_min_available_mb: u64,
+    max_authors: Option<u64>,
+) {
+    let mut open = f.open_policy();
+    let mut hosts = f.hosts(true);
+    hosts["pc"]["busy_load"] = json!(busy_load);
+    hosts["pc"]["min_available_mb"] = json!(min_available_mb);
+    hosts["pc"]["review_min_available_mb"] = json!(review_min_available_mb);
+    if let Some(m) = max_authors {
+        hosts["pc"]["max_authors"] = json!(m);
+    }
+    open["hosts"] = hosts;
+    f.policy_is(&open);
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_place_wait_seconds_validation_and_immediate_refusals() {
+    for bad in [
+        json!(-1),
+        json!(3601),
+        json!("60"),
+        json!(true),
+        Value::Null,
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        let mut req = f.pc_author("implementer", "x.md");
+        req["place_wait_seconds"] = bad.clone();
+        assert_eq!(
+            code(f.run(&req)),
+            "invalid_input@place_wait_seconds",
+            "bad={bad}"
+        );
+    }
+    // place_wait_seconds: 0 refuses at once without touching pc-place.lock.
+    {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_readings(22, "0.50", 14_500 * 1024);
+        pc_policy_with(&mut f, 1.0, 3072, 1000, Some(1));
+        let _lock = f.pc_hold_role("a700000000000001", "implementer");
+        let mut req = f.pc_author("implementer", "x.md");
+        req["place_wait_seconds"] = json!(0);
+        let (v, status) = f.run(&req).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["host_reason"], json!("pc_busy"), "{v}");
+        assert_eq!(v["host_wait_seconds"], json!(0), "{v}");
+        assert_eq!(f.ts_call("ap-stage-probe").len(), 1);
+        assert!(f.pauses.is_empty());
+        assert!(!f.t.join("pc-place.lock").exists());
+    }
+    // Non-waitable reasons refuse immediately even with place_wait_seconds: 900.
+    for (reason, setup) in [("pc_unreachable", "noping"), ("pc_held", "hold")] {
+        let mut f = Fake::new();
+        f.pc();
+        if setup == "hold" {
+            f.hold_on("h-pc", "active", object_id("host", "pc"));
+        } else {
+            f.ts_flag(setup);
+        }
+        let mut req = f.pc_author("implementer", "x.md");
+        req["place_wait_seconds"] = json!(900);
+        let (v, status) = f.run(&req).unwrap();
+        assert_eq!(status, 3, "{reason}: {v}");
+        assert_eq!(v["host_reason"], json!(reason), "{reason}: {v}");
+        assert_eq!(v["host_wait_seconds"], json!(0), "{reason}: {v}");
+        assert!(f.pauses.is_empty(), "{reason}");
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_full_pc_lets_author_wait_and_then_start() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    f.pc_readings(22, "6.00", 11_000 * 1024);
+    pc_policy_with(&mut f, 1.0, 3072, 1000, Some(6));
+    let mem_path = f.t.join("ts/mem");
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count2 = count.clone();
+    // Start with 4 fresh builds at 11,000 MB -> pc_memory_low. On the 2nd pause, free memory.
+    let names: Vec<String> = (0..4).map(|i| format!("{:016x}", 0xa800 + i)).collect();
+    let _locks: Vec<Held> = names
+        .iter()
+        .map(|n| f.pc_hold_role(n, "implementer"))
+        .collect();
+    let _slots: Vec<Held> = (0..4).map(|i| f.pc_hold_build_slot(i, &names[i])).collect();
+    let locks_dir = f.pc_locks();
+    f.at_pause = Some(Box::new(move |_| {
+        let n = count2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if n == 2 {
+            // Raise MemAvailable enough for the 4 fresh builds (12,288 MB) plus this author (4,072 MB).
+            std::fs::write(&mem_path, format!("{}\n", 18_000 * 1024)).unwrap();
+            let _ = &locks_dir;
+        }
+    }));
+    let mut req = f.pc_author("implementer", "x.md");
+    req["timeout_seconds"] = json!(30);
+    let (v, status) = f.run(&req).unwrap();
+    assert_eq!(status, 0, "author must wait and then start: {v}");
+    assert_eq!(
+        (&v["host"], &v["host_reason"]),
+        (&json!("pc"), &Value::Null)
+    );
+    assert_eq!(f.pauses.len(), 2, "{:?}", f.pauses);
+    for p in &f.pauses {
+        let s = p.as_secs();
+        assert!((20..=30).contains(&s), "poll interval {s}s outside 20..=30");
+    }
+    let waited = v["host_wait_seconds"].as_u64().unwrap();
+    assert_eq!(waited, 50, "{v}");
+    assert_eq!(f.ts_launches().len(), 1);
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_author_wait_timeout_writes_nothing_extra_and_records_wait() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_readings(22, "6.00", 11_300 * 1024);
+    pc_policy_with(&mut f, 1.0, 3072, 1000, Some(1));
+    let _lock = f.pc_hold_role("a900000000000001", "implementer");
+    let mut req = f.pc_author("implementer", "x.md");
+    req["place_wait_seconds"] = json!(50);
+    let (v, status) = f.run(&req).unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert_eq!(v["host_reason"], json!("pc_busy"), "{v}");
+    assert_eq!(v["unmet"], json!("pc_busy"), "{v}");
+    assert_eq!(v["host_wait_seconds"], json!(50), "{v}");
+    assert_eq!(v["attempts"], json!([]), "{v}");
+    assert!(f.ts_launches().is_empty());
+    assert_eq!(f.here_launches(), 0);
+    assert!(!f.t.join("pc-patches").exists());
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_author_wait_rechecks_worktree_head_and_cleanness() {
+    for mutate in ["dirty", "head"] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        f.pc_readings(22, "6.00", 11_300 * 1024);
+        pc_policy_with(&mut f, 1.0, 3072, 1000, Some(1));
+        let lock = std::sync::Arc::new(std::sync::Mutex::new(Some(
+            f.pc_hold_role("aa00000000000001", "implementer"),
+        )));
+        let lock2 = lock.clone();
+        let cwd = f.p("cwd");
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done2 = done.clone();
+        f.at_pause = Some(Box::new(move |_| {
+            if !done2.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                if mutate == "dirty" {
+                    std::fs::write(Path::new(&cwd).join("dirty.txt"), "dirty\n").unwrap();
+                } else {
+                    std::fs::write(Path::new(&cwd).join("moved.txt"), "moved\n").unwrap();
+                    let _ = git_in(&cwd, &["add", "moved.txt"]);
+                    let _ = git_in(&cwd, &["commit", "-q", "-m", "moved"]);
+                }
+                drop(lock2.lock().unwrap().take());
+            }
+        }));
+        let mut req = f.pc_author("implementer", "x.md");
+        req["place_wait_seconds"] = json!(50);
+        let res = f.run(&req);
+        assert_eq!(code(res), "worktree_dirty@cwd", "{mutate}");
+        assert!(f.ts_launches().is_empty(), "{mutate}");
+        assert!(
+            !Path::new(&f.p("x.md.run.json")).exists(),
+            "{mutate}: no record left"
+        );
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_two_waiting_authors_start_in_order_of_arrival() {
+    use std::sync::{Arc, Mutex, mpsc};
+    let mut f_a = Fake::new();
+    let mut f_b = Fake::new();
+    f_a.pc();
+    f_b.pc();
+    f_a.pc_mode("author");
+    f_b.pc_mode("author");
+    f_a.pc_readings(22, "6.00", 11_300 * 1024);
+    f_b.pc_readings(22, "6.00", 11_300 * 1024);
+    pc_policy_with(&mut f_a, 1.0, 3072, 1000, Some(2));
+    pc_policy_with(&mut f_b, 1.0, 3072, 1000, Some(2));
+
+    // Share one AP_EGRESS_LOG directory (so both share pc-place.lock) and one order file outside f_a.t
+    // (which drops when thread A finishes).
+    let shared_dir = tempfile_dir("fifo-wait");
+    let shared_log = shared_dir.join("egress.jsonl");
+    let order_file = shared_dir.join("order");
+    let slots_file = shared_dir.join("slots");
+    std::fs::write(&slots_file, "0\n").unwrap();
+    for f in [&mut f_a, &mut f_b] {
+        f.env.retain(|(k, _)| k != "AP_EGRESS_LOG");
+        f.env
+            .push(("AP_EGRESS_LOG".into(), shared_log.to_str().unwrap().into()));
+    }
+    // Wrap each fake's tailscale to gate admission on `slots_file` and record admission order.
+    let wrap = |f: &Fake, tag: &str| {
+        let bin = f.t.join("tsbin/tailscale");
+        let real = f.t.join("tsbin/tailscale.real");
+        std::fs::rename(&bin, &real).unwrap();
+        let script = format!(
+            r#"#!/bin/bash
+set -o pipefail
+case "$*" in
+  *ap-stage-probe*)
+    slots=$(cat {slots})
+    if [ "$slots" -le 0 ]; then
+      printf 'stages 2\n' > {st}/stages-line
+    else
+      rm -f {st}/stages-line
+      printf '%s\n' '{tag}' >> {order}
+      echo $((slots - 1)) > {slots}
+    fi
+    exec {real} "$@"
+    ;;
+  *)
+    exec {real} "$@"
+    ;;
+esac
+"#,
+            slots = slots_file.display(),
+            st = f.t.join("ts").display(),
+            order = order_file.display(),
+            real = real.display(),
+            tag = tag,
+        );
+        std::fs::write(&bin, script).unwrap();
+        let _ = forks::forking(|| {
+            Command::new("chmod")
+                .args(["0755", bin.to_str().unwrap()])
+                .status()
+        });
+    };
+    wrap(&f_a, "A");
+    wrap(&f_b, "B");
+    std::fs::write(f_a.t.join("ts/stages-line"), "stages 2\n").unwrap();
+    std::fs::write(f_b.t.join("ts/stages-line"), "stages 2\n").unwrap();
+
+    let (a_waiting_tx, a_waiting_rx) = mpsc::channel();
+    let slots_for_a = slots_file.clone();
+    let once = Arc::new(Mutex::new(false));
+    let once2 = once.clone();
+    f_a.at_pause = Some(Box::new(move |_| {
+        let mut first = once2.lock().unwrap();
+        if !*first {
+            *first = true;
+            drop(first);
+            let _ = a_waiting_tx.send(());
+            // Give B time to block on pc-place.lock in FIFO order.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::fs::write(&slots_for_a, "2\n").unwrap();
+        }
+    }));
+
+    let req_a = f_a.pc_author("implementer", "a.md");
+    let req_b = f_b.pc_author("implementer", "b.md");
+    let h_a = std::thread::spawn(move || f_a.run(&req_a));
+    a_waiting_rx.recv().unwrap();
+    let h_b = std::thread::spawn(move || f_b.run(&req_b));
+    let (v_a, s_a) = h_a.join().unwrap().unwrap();
+    let (v_b, s_b) = h_b.join().unwrap().unwrap();
+    assert_eq!(s_a, 0, "A: {v_a}");
+    assert_eq!(s_b, 0, "B: {v_b}");
+    let order: Vec<String> = std::fs::read_to_string(&order_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let _ = std::fs::remove_dir_all(&shared_dir);
+    assert_eq!(order, vec!["A", "B"], "waiters must start in arrival order");
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_signal_while_waiting_leaves_no_lock() {
+    let helper = "pc_r58_signal_while_waiting_child";
+    let dir = tempfile_dir("sigwait");
+    let ready = dir.join("ready");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", helper, "--nocapture"])
+        .env("AP_TEST_SIGNAL_WAIT_READY", &ready)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lock_path = None;
+    for _ in 0..200 {
+        if let Ok(text) = std::fs::read_to_string(&ready) {
+            let p = PathBuf::from(text.trim());
+            if p.exists() {
+                let locked = !Command::new("/usr/bin/flock")
+                    .args(["--shared", "--nonblock", p.to_str().unwrap(), "/bin/true"])
+                    .status()
+                    .unwrap()
+                    .success();
+                if locked {
+                    lock_path = Some(p);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let lock_path = lock_path.expect("child never held pc-place.lock while waiting");
+    let start = std::time::Instant::now();
+    let _ = Command::new("/bin/kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status();
+    let status = child.wait().unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "signal did not end waiting promptly: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        !status.success(),
+        "expected child killed by signal, got {status}"
+    );
+    let free = Command::new("/usr/bin/flock")
+        .args([
+            "--exclusive",
+            "--nonblock",
+            lock_path.to_str().unwrap(),
+            "/bin/true",
+        ])
+        .status()
+        .unwrap()
+        .success();
+    assert!(free, "pc-place.lock stayed locked after SIGTERM");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pc_r58_signal_while_waiting_child() {
+    let Ok(ready) = std::env::var("AP_TEST_SIGNAL_WAIT_READY") else {
+        return;
+    };
+    struct RealPause(Fake);
+    impl System for RealPause {
+        fn read(&self, p: &str) -> std::io::Result<Vec<u8>> {
+            self.0.read(p)
+        }
+        fn directory(&self, p: &str) -> std::io::Result<PathBuf> {
+            self.0.directory(p)
+        }
+        fn now(&self) -> std::time::Instant {
+            self.0.now()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.0.wall()
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            std::thread::sleep(d);
+        }
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Result<Reply, Failure> {
+            self.0.call(p, a, i, ms)
+        }
+        fn call_limit(
+            &mut self,
+            p: &str,
+            a: &[String],
+            i: &Value,
+            ms: u64,
+            lim: u64,
+        ) -> Result<Reply, Failure> {
+            self.0.call_limit(p, a, i, ms, lim)
+        }
+        fn launch(
+            &mut self,
+            argv: &[String],
+            env: &[(String, String)],
+            cwd: &str,
+            files: [std::fs::File; 3],
+        ) -> std::io::Result<Child> {
+            self.0.launch(argv, env, cwd, files)
+        }
+        fn units(&self) -> bool {
+            self.0.units()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.0.policy_file()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.0.environment()
+        }
+        fn examine_key(&self, p: &str) -> std::io::Result<ap::host::Examined> {
+            self.0.examine_key(p)
+        }
+        fn home(&self) -> Option<PathBuf> {
+            self.0.home()
+        }
+    }
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_readings(22, "6.00", 11_300 * 1024);
+    pc_policy_with(&mut f, 1.0, 3072, 1000, Some(1));
+    let _held = f.pc_hold_role("ab00000000000001", "implementer");
+    let mut req = f.pc_author("implementer", "x.md");
+    req["place_wait_seconds"] = json!(60);
+    std::fs::write(&ready, f.t.join("pc-place.lock").to_str().unwrap()).unwrap();
+    let mut real = RealPause(f);
+    let _ = ap::run::execute(&mut real, &req);
+}
+
+/// Wraps `Fake` so `ap-stage-probe` advances the monotonic clock by `probe_advance`.
+struct MovingClock {
+    inner: Fake,
+    extra: std::time::Duration,
+    probe_advance: std::time::Duration,
+}
+impl System for MovingClock {
+    fn read(&self, p: &str) -> std::io::Result<Vec<u8>> {
+        self.inner.read(p)
+    }
+    fn directory(&self, p: &str) -> std::io::Result<PathBuf> {
+        self.inner.directory(p)
+    }
+    fn now(&self) -> std::time::Instant {
+        self.inner.now() + self.extra
+    }
+    fn wall(&self) -> std::time::SystemTime {
+        self.inner.wall()
+    }
+    fn pause(&mut self, d: std::time::Duration) {
+        self.inner.pause(d);
+    }
+    fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Result<Reply, Failure> {
+        let out = self.inner.call(p, a, i, ms);
+        if a.iter().any(|w| w.contains("ap-stage-probe")) {
+            self.extra += self.probe_advance;
+        }
+        out
+    }
+    fn call_limit(
+        &mut self,
+        p: &str,
+        a: &[String],
+        i: &Value,
+        ms: u64,
+        lim: u64,
+    ) -> Result<Reply, Failure> {
+        self.inner.call_limit(p, a, i, ms, lim)
+    }
+    fn launch(
+        &mut self,
+        argv: &[String],
+        env: &[(String, String)],
+        cwd: &str,
+        files: [std::fs::File; 3],
+    ) -> std::io::Result<Child> {
+        self.inner.launch(argv, env, cwd, files)
+    }
+    fn units(&self) -> bool {
+        self.inner.units()
+    }
+    fn policy_file(&self) -> Option<PathBuf> {
+        self.inner.policy_file()
+    }
+    fn environment(&self) -> Vec<(String, String)> {
+        self.inner.environment()
+    }
+    fn examine_key(&self, p: &str) -> std::io::Result<ap::host::Examined> {
+        self.inner.examine_key(p)
+    }
+    fn home(&self) -> Option<PathBuf> {
+        self.inner.home()
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_clock_moving_during_first_probe_gives_zero_wait() {
+    // 1. Admitted on the first probe: clock moves 12 s during the probe, `host_wait_seconds` is 0.
+    {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        f.pc_readings(22, "0.50", 14_500 * 1024);
+        pc_policy_with(&mut f, 1.0, 3072, 1000, Some(2));
+        let req = f.pc_author("implementer", "x.md");
+        let mut mc = MovingClock {
+            inner: f,
+            extra: std::time::Duration::ZERO,
+            probe_advance: std::time::Duration::from_secs(12),
+        };
+        let (v, status) = ap::run::execute(&mut mc, &req).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["host_reason"], Value::Null, "{v}");
+        assert_eq!(v["host_wait_seconds"], json!(0), "{v}");
+    }
+    // 2. Refused on the first probe with `place_wait_seconds: 5` (never paused): `host_wait_seconds` is 0.
+    {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_readings(22, "0.50", 14_500 * 1024);
+        pc_policy_with(&mut f, 1.0, 3072, 1000, Some(1));
+        let _held = f.pc_hold_role("ac00000000000001", "implementer");
+        let mut req = f.pc_author("implementer", "x.md");
+        req["place_wait_seconds"] = json!(5);
+        let mut mc = MovingClock {
+            inner: f,
+            extra: std::time::Duration::ZERO,
+            probe_advance: std::time::Duration::from_secs(12),
+        };
+        let (v, status) = ap::run::execute(&mut mc, &req).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["host_reason"], json!("pc_busy"), "{v}");
+        assert_eq!(v["host_wait_seconds"], json!(0), "{v}");
+        assert!(mc.inner.pauses.is_empty());
+    }
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_two_waiters_respect_one_free_place_and_second_place() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let shared_dir = tempfile_dir("overlap-wait");
+    let shared_log = shared_dir.join("egress.jsonl");
+
+    // Helper: wrap tailscale so launch blocks until `gate` exists, recording start/end events.
+    let wrap_launch = |f: &Fake, tag: &str, gate: &Path, started: &Path, events: &Path| {
+        let bin = f.t.join("tsbin/tailscale");
+        let real = f.t.join("tsbin/tailscale.real");
+        std::fs::rename(&bin, &real).unwrap();
+        let script = format!(
+            r#"#!/bin/bash
+set -o pipefail
+case "$*" in
+  *ap-stage-probe*|*ap-stage-fetch*|*ap-stage-patch*)
+    exec {real} "$@"
+    ;;
+  ping*)
+    exec {real} "$@"
+    ;;
+  *)
+    printf '%s-start\n' '{tag}' >> {events}
+    touch {started}
+    while [ ! -e {gate} ]; do sleep 0.02; done
+    exec {real} "$@"
+    ;;
+esac
+"#,
+            real = real.display(),
+            tag = tag,
+            gate = gate.display(),
+            started = started.display(),
+            events = events.display(),
+        );
+        std::fs::write(&bin, script).unwrap();
+        let _ = forks::forking(|| {
+            Command::new("chmod")
+                .args(["0755", bin.to_str().unwrap()])
+                .status()
+        });
+    };
+
+    // Part A: One free place (`max_authors = 1`). Call A is admitted and blocked BEFORE taking
+    // `locks/<key>`, so the PC probe still reports `stages 0`. Call B MUST wait until Call A ends.
+    {
+        let mut f_a = Fake::new();
+        let mut f_b = Fake::new();
+        f_a.pc();
+        f_b.pc();
+        f_a.pc_mode("author");
+        f_b.pc_mode("author");
+        f_a.pc_readings(22, "0.50", 14_500 * 1024);
+        f_b.pc_readings(22, "0.50", 14_500 * 1024);
+        pc_policy_with(&mut f_a, 1.0, 3072, 1000, Some(1));
+        pc_policy_with(&mut f_b, 1.0, 3072, 1000, Some(1));
+        for f in [&mut f_a, &mut f_b] {
+            f.env.retain(|(k, _)| k != "AP_EGRESS_LOG");
+            f.env
+                .push(("AP_EGRESS_LOG".into(), shared_log.to_str().unwrap().into()));
+        }
+        let gate_a = shared_dir.join("gate-a");
+        let started_a = shared_dir.join("started-a");
+        let events_a = shared_dir.join("events-a");
+        let gate_b = shared_dir.join("gate-b");
+        let started_b = shared_dir.join("started-b");
+        wrap_launch(&f_a, "A", &gate_a, &started_a, &events_a);
+        wrap_launch(&f_b, "B", &gate_b, &started_b, &events_a);
+        std::fs::write(&gate_b, "").unwrap();
+
+        let a_done = Arc::new(AtomicBool::new(false));
+        let a_done_for_b = a_done.clone();
+        let gate_a_for_b = gate_a.clone();
+        f_b.at_pause = Some(Box::new(move |_| {
+            if !a_done_for_b.load(Ordering::SeqCst) {
+                std::fs::write(&gate_a_for_b, "").unwrap();
+                // Wait until A has finished launching and exited.
+                for _ in 0..200 {
+                    if a_done_for_b.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }));
+
+        let req_a = f_a.pc_author("implementer", "a.md");
+        let mut req_b = f_b.pc_author("implementer", "b.md");
+        req_b["place_wait_seconds"] = json!(60);
+        let h_a = std::thread::spawn(move || {
+            let res = f_a.run(&req_a);
+            a_done.store(true, Ordering::SeqCst);
+            res
+        });
+        for _ in 0..200 {
+            if started_a.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(started_a.exists(), "A never reached launch");
+
+        // While A is held BEFORE `locks/<key>`, run B with place_wait_seconds: 0 first to assert
+        // that any concurrent call sees A's reserved place immediately.
+        let mut req_b0 = f_b.pc_author("implementer", "b0.md");
+        req_b0["place_wait_seconds"] = json!(0);
+        let (v_b0, s_b0) = f_b.run(&req_b0).unwrap();
+        assert_eq!(s_b0, 3, "B0 must see A's pending place: {v_b0}");
+        assert_eq!(v_b0["host_reason"], json!("pc_busy"), "{v_b0}");
+
+        // Now run waiting B: it must pause until A ends, and only then launch.
+        let (v_b, s_b) = f_b.run(&req_b).unwrap();
+        let (v_a, s_a) = h_a.join().unwrap().unwrap();
+        assert_eq!(s_a, 0, "A: {v_a}");
+        assert_eq!(s_b, 0, "B: {v_b}");
+        assert!(
+            !f_b.pauses.is_empty(),
+            "B launched without waiting for A: pauses={:?}",
+            f_b.pauses
+        );
+    }
+
+    // Part B: A second place opens while A is running and already shown on the PC (`stage.sh`
+    // reported `locked <nonce>`). Call B starts while A is still alive, without double-counting A.
+    {
+        let mut f_a = Fake::new();
+        let mut f_b = Fake::new();
+        f_a.pc();
+        f_b.pc();
+        f_a.pc_mode("author");
+        f_b.pc_mode("author");
+        // Both share f_a's pcwork so B's probe sees A's real `locks/<key>`.
+        let shared_locks = f_a.t.join("pcwork");
+        let _ = std::fs::remove_dir_all(f_b.t.join("pcwork"));
+        std::os::unix::fs::symlink(&shared_locks, f_b.t.join("pcwork")).unwrap();
+        // Start with 3,072 MB free (`max_authors = 2`): room for 1 author, not 2.
+        let shared_mem = shared_dir.join("mem-b");
+        std::fs::write(&shared_mem, format!("{}\n", 3_072 * 1024)).unwrap();
+        let _ = std::fs::remove_file(f_a.t.join("ts/mem"));
+        let _ = std::fs::remove_file(f_b.t.join("ts/mem"));
+        std::os::unix::fs::symlink(&shared_mem, f_a.t.join("ts/mem")).unwrap();
+        std::os::unix::fs::symlink(&shared_mem, f_b.t.join("ts/mem")).unwrap();
+        pc_policy_with(&mut f_a, 1.0, 3072, 1000, Some(2));
+        pc_policy_with(&mut f_b, 1.0, 3072, 1000, Some(2));
+        let log_b = shared_dir.join("egress-b.jsonl");
+        for f in [&mut f_a, &mut f_b] {
+            f.env.retain(|(k, _)| k != "AP_EGRESS_LOG");
+            f.env
+                .push(("AP_EGRESS_LOG".into(), log_b.to_str().unwrap().into()));
+        }
+        // Hold A inside its fake CLI AFTER `stage.sh` locks `locks/<key>` and prints `locked`.
+        let release_a = shared_dir.join("release-a");
+        let locked_a = shared_dir.join("locked-a");
+        let a_bin = f_a.t.join("tsbin/tailscale");
+        let a_real = f_a.t.join("tsbin/tailscale.real");
+        std::fs::rename(&a_bin, &a_real).unwrap();
+        let a_script = format!(
+            r#"#!/bin/bash
+set -o pipefail
+case "$*" in
+  *ap-stage-probe*|*ap-stage-fetch*|*ap-stage-patch*|ping*)
+    exec {real} "$@"
+    ;;
+  *)
+    # Acquire the key lock under pcwork/locks just like stage.sh, emit the locked marker, then hold.
+    mkdir -p {work}/locks
+    exec 9>{work}/locks/{key}
+    flock -w 10 9
+    printf '%s implementer\n' "$$" > {work}/locks/{key}.role
+    nonce=$(echo "$*" | sed -n "s/.*ap-stage'* '[^']*' '[^']*' '\([^']*\)'.*/\1/p")
+    [ -n "$nonce" ] || {{ echo "failed to parse nonce from: $*" >&2; exit 3; }}
+    printf 'stage: pc: locked %s\n' "$nonce" >&2
+    touch {locked}
+    while [ ! -e {release} ]; do sleep 0.02; done
+    rm -f {work}/locks/{key}.role
+    exec 9>&-
+    exec {real} "$@"
+    ;;
+esac
+"#,
+            real = a_real.display(),
+            work = shared_locks.display(),
+            key = f_a.key(),
+            locked = locked_a.display(),
+            release = release_a.display(),
+        );
+        std::fs::write(&a_bin, a_script).unwrap();
+        let _ = forks::forking(|| {
+            Command::new("chmod")
+                .args(["0755", a_bin.to_str().unwrap()])
+                .status()
+        });
+        let b_started_while_a_locked = Arc::new(AtomicBool::new(false));
+        let b_flag = b_started_while_a_locked.clone();
+        let mem_for_b = shared_mem.clone();
+        let paused_once = Arc::new(AtomicBool::new(false));
+        let p_flag = paused_once.clone();
+        f_b.at_pause = Some(Box::new(move |_| {
+            if !p_flag.swap(true, Ordering::SeqCst) {
+                // Free memory for a second author while A is STILL alive and holding locks/<key>.
+                std::fs::write(&mem_for_b, format!("{}\n", 10_000 * 1024)).unwrap();
+                b_flag.store(true, Ordering::SeqCst);
+            }
+        }));
+        let req_a = f_a.pc_author("implementer", "a.md");
+        let mut req_b = f_b.pc_author("implementer", "b.md");
+        req_b["place_wait_seconds"] = json!(50);
+        let h_a = std::thread::spawn(move || f_a.run(&req_a));
+        for _ in 0..200 {
+            if locked_a.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(locked_a.exists(), "A never locked pcwork/locks/<key>");
+        // Give A's attempt() loop one poll tick to observe `stage: pc: locked <nonce>`.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let (v_b, s_b) = f_b.run(&req_b).unwrap();
+        assert!(
+            b_started_while_a_locked.load(Ordering::SeqCst),
+            "B did not wait while only 1 place was free: {v_b}"
+        );
+        // Release A only AFTER B has already been admitted and finished!
+        assert_eq!(
+            s_b, 0,
+            "B must start once a second place is free while A runs: {v_b}"
+        );
+        std::fs::write(&release_a, "").unwrap();
+        let (v_a, s_a) = h_a.join().unwrap().unwrap();
+        assert_eq!(s_a, 0, "A: {v_a}");
+    }
+    let _ = std::fs::remove_dir_all(&shared_dir);
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_killed_between_place_and_launch_gives_place_back() {
+    let helper = "pc_r58_killed_between_place_and_launch_child";
+    let dir = tempfile_dir("killplace");
+    let shared_log = dir.join("egress.jsonl");
+    let ready = dir.join("ready");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", helper, "--nocapture"])
+        .env("AP_TEST_KILL_PLACE_LOG", &shared_log)
+        .env("AP_TEST_KILL_PLACE_READY", &ready)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if ready.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(
+        ready.exists(),
+        "child never paused between place and launch"
+    );
+
+    // While child is alive between place and launch, a concurrent call MUST see the place taken.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    f.pc_readings(22, "0.50", 14_500 * 1024);
+    pc_policy_with(&mut f, 1.0, 3072, 1000, Some(1));
+    f.env.retain(|(k, _)| k != "AP_EGRESS_LOG");
+    f.env
+        .push(("AP_EGRESS_LOG".into(), shared_log.to_str().unwrap().into()));
+    let mut req0 = f.pc_author("implementer", "b0.md");
+    req0["place_wait_seconds"] = json!(0);
+    let (v0, s0) = f.run(&req0).unwrap();
+    assert_eq!(s0, 3, "live child's place must block another call: {v0}");
+    assert_eq!(v0["host_reason"], json!("pc_busy"), "{v0}");
+
+    // Kill the child with SIGKILL and wait for it to die.
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", &child.id().to_string()])
+        .status();
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "expected child killed, got {status}");
+
+    // Now the place must be given back immediately.
+    let mut req1 = f.pc_author("implementer", "b1.md");
+    req1["place_wait_seconds"] = json!(0);
+    let (v1, s1) = f.run(&req1).unwrap();
+    assert_eq!(s1, 0, "killed child's place must be given back: {v1}");
+    assert_eq!(v1["host_reason"], Value::Null, "{v1}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pc_r58_killed_between_place_and_launch_child() {
+    let (Ok(shared_log), Ok(ready)) = (
+        std::env::var("AP_TEST_KILL_PLACE_LOG"),
+        std::env::var("AP_TEST_KILL_PLACE_READY"),
+    ) else {
+        return;
+    };
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    f.pc_readings(22, "0.50", 14_500 * 1024);
+    pc_policy_with(&mut f, 1.0, 3072, 1000, Some(1));
+    f.env.retain(|(k, _)| k != "AP_EGRESS_LOG");
+    f.env.push(("AP_EGRESS_LOG".into(), shared_log));
+    // Block on the first `tailscale` call after `ap-stage-probe` (i.e. launch), after writing ready.
+    let bin = f.t.join("tsbin/tailscale");
+    let real = f.t.join("tsbin/tailscale.real");
+    std::fs::rename(&bin, &real).unwrap();
+    let script = format!(
+        r#"#!/bin/bash
+case "$*" in
+  *ap-stage-probe*|ping*)
+    exec {real} "$@"
+    ;;
+  *)
+    touch {ready}
+    sleep 60
+    ;;
+esac
+"#,
+        real = real.display(),
+        ready = ready,
+    );
+    std::fs::write(&bin, script).unwrap();
+    let _ = forks::forking(|| {
+        Command::new("chmod")
+            .args(["0755", bin.to_str().unwrap()])
+            .status()
+    });
+    let req = f.pc_author("implementer", "a.md");
+    let _ = f.run(&req);
+}
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_place_released_between_probe_count_and_return_does_not_overadmit() {
+    let shared_dir = tempfile_dir("probe-race");
+    let shared_log = shared_dir.join("egress.jsonl");
+    let places_dir = shared_dir.join("pc-places");
+    let b_probe_out = shared_dir.join("b-probe.out");
+    let mkfifo = |name: &str| {
+        let p = shared_dir.join(name);
+        let st = Command::new("mkfifo").arg(&p).status().unwrap();
+        assert!(st.success(), "mkfifo {}", p.display());
+        p
+    };
+    let fifo_a_started = mkfifo("a-started");
+    let fifo_a_go = mkfifo("a-go");
+    let fifo_a_locked = mkfifo("a-locked");
+    let fifo_b_return = mkfifo("b-return");
+    let fifo_b_done = mkfifo("b-done");
+
+    let live_place_count = |dir: &Path| -> usize {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let read_fifo = |p: &Path| {
+        let st = Command::new("timeout")
+            .args([
+                "15",
+                "sh",
+                "-c",
+                "read -r _ < \"$1\"",
+                "_",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "read_fifo {}", p.display());
+    };
+    let write_fifo = |p: &Path| {
+        let st = Command::new("timeout")
+            .args([
+                "15",
+                "sh",
+                "-c",
+                "printf 'go\\n' > \"$1\"",
+                "_",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "write_fifo {}", p.display());
+    };
+
+    let mut f_a = Fake::new();
+    let mut f_b = Fake::new();
+    f_a.pc();
+    f_b.pc();
+    f_a.pc_mode("author");
+    f_b.pc_mode("author");
+    let shared_locks = f_a.t.join("pcwork");
+    let _ = std::fs::remove_dir_all(f_b.t.join("pcwork"));
+    std::os::unix::fs::symlink(&shared_locks, f_b.t.join("pcwork")).unwrap();
+    f_a.pc_readings(22, "0.50", 14_500 * 1024);
+    f_b.pc_readings(22, "0.50", 14_500 * 1024);
+    pc_policy_with(&mut f_a, 1.0, 3072, 1000, Some(1));
+    pc_policy_with(&mut f_b, 1.0, 3072, 1000, Some(1));
+    for f in [&mut f_a, &mut f_b] {
+        f.env.retain(|(k, _)| k != "AP_EGRESS_LOG");
+        f.env
+            .push(("AP_EGRESS_LOG".into(), shared_log.to_str().unwrap().into()));
+    }
+
+    // A: after reserving its place and starting launch, signal started, wait for B's probe to
+    // finish counting locks, then lock locks/<key>, emit `locked <nonce>`, signal locked, and hold
+    // the lock until B has finished.
+    let a_bin = f_a.t.join("tsbin/tailscale");
+    let a_real = f_a.t.join("tsbin/tailscale.real");
+    std::fs::rename(&a_bin, &a_real).unwrap();
+    let a_script = format!(
+        r#"#!/bin/bash
+set -o pipefail
+case "$*" in
+  *ap-stage-probe*|*ap-stage-fetch*|*ap-stage-patch*|ping*)
+    exec {real} "$@"
+    ;;
+  *)
+    timeout 15 sh -c 'printf "started\n" > "$1"' _ {fifo_a_started} || exit 1
+    timeout 15 sh -c 'read -r _ < "$1"' _ {fifo_a_go} || exit 1
+    mkdir -p {work}/locks
+    exec 9>{work}/locks/{key}
+    flock -w 10 9
+    printf '%s implementer\n' "$$" > {work}/locks/{key}.role
+    nonce=$(echo "$*" | sed -n "s/.*ap-stage'* '[^']*' '[^']*' '\([^']*\)'.*/\1/p")
+    [ -n "$nonce" ] || {{ echo "failed to parse nonce from: $*" >&2; exit 3; }}
+    printf 'stage: pc: locked %s\n' "$nonce" >&2
+    timeout 15 sh -c 'printf "locked\n" > "$1"' _ {fifo_a_locked} || exit 1
+    timeout 15 sh -c 'read -r _ < "$1"' _ {fifo_b_done} || exit 1
+    rm -f {work}/locks/{key}.role
+    exec 9>&-
+    exec {real} "$@"
+    ;;
+esac
+"#,
+        real = a_real.display(),
+        work = shared_locks.display(),
+        key = f_a.key(),
+        fifo_a_started = fifo_a_started.display(),
+        fifo_a_go = fifo_a_go.display(),
+        fifo_a_locked = fifo_a_locked.display(),
+        fifo_b_done = fifo_b_done.display(),
+    );
+    std::fs::write(&a_bin, a_script).unwrap();
+    let _ = forks::forking(|| {
+        Command::new("chmod")
+            .args(["0755", a_bin.to_str().unwrap()])
+            .status()
+    });
+
+    // B: run the probe (counting `locks/` before A locks), let A lock and release its place, then
+    // return the captured probe output only after A's place file is gone.
+    let b_bin = f_b.t.join("tsbin/tailscale");
+    let b_real = f_b.t.join("tsbin/tailscale.real");
+    std::fs::rename(&b_bin, &b_real).unwrap();
+    let b_script = format!(
+        r#"#!/bin/bash
+set -o pipefail
+case "$*" in
+  *ap-stage-probe*)
+    out=$({real} "$@")
+    rc=$?
+    printf '%s\n' "$out" > {b_probe_out}
+    timeout 15 sh -c 'printf "go\n" > "$1"' _ {fifo_a_go} || exit 1
+    timeout 15 sh -c 'read -r _ < "$1"' _ {fifo_b_return} || exit 1
+    printf '%s\n' "$out"
+    exit $rc
+    ;;
+  *)
+    exec {real} "$@"
+    ;;
+esac
+"#,
+        real = b_real.display(),
+        b_probe_out = b_probe_out.display(),
+        fifo_a_go = fifo_a_go.display(),
+        fifo_b_return = fifo_b_return.display(),
+    );
+    std::fs::write(&b_bin, b_script).unwrap();
+    let _ = forks::forking(|| {
+        Command::new("chmod")
+            .args(["0755", b_bin.to_str().unwrap()])
+            .status()
+    });
+
+    let req_a = f_a.pc_author("implementer", "a.md");
+    let mut req_b = f_b.pc_author("implementer", "b.md");
+    req_b["place_wait_seconds"] = json!(0);
+
+    let h_a = std::thread::spawn(move || f_a.run(&req_a));
+    read_fifo(&fifo_a_started);
+    assert_eq!(
+        live_place_count(&places_dir),
+        1,
+        "A must hold one place file before B probes"
+    );
+
+    let h_b = std::thread::spawn(move || {
+        let res = f_b.run(&req_b);
+        (f_b, res)
+    });
+    read_fifo(&fifo_a_locked);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while live_place_count(&places_dir) != 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let remaining_places = live_place_count(&places_dir);
+    write_fifo(&fifo_b_return);
+
+    let (f_b, res_b) = h_b.join().unwrap();
+    write_fifo(&fifo_b_done);
+    let res_a = h_a.join().unwrap();
+    let probe_text = std::fs::read_to_string(&b_probe_out).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&shared_dir);
+
+    assert_eq!(remaining_places, 0, "A did not give its place back in time");
+    assert!(
+        probe_text.lines().any(|l| l == "stages 0"),
+        "B's probe must have counted 0 before A locked: {probe_text:?}"
+    );
+    let (v_a, s_a) = res_a.unwrap();
+    let (v_b, s_b) = res_b.unwrap();
+    assert_eq!(s_a, 0, "A: {v_a}");
+    assert_eq!(v_a["host_reason"], Value::Null, "A: {v_a}");
+    assert_eq!(s_b, 3, "B was admitted beyond the bound: {v_b}");
+    assert_eq!(v_b["host_reason"], json!("pc_busy"), "B: {v_b}");
+    assert_eq!(
+        v_b["host_bound"],
+        json!({"stages": 1, "bound": 1}),
+        "B: {v_b}"
+    );
+    assert!(
+        f_b.ts_launches().is_empty(),
+        "B must not launch beyond the bound: {:?}",
+        f_b.ts_launches()
+    );
+}
+
+fn tempfile_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ap-test-{prefix}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
