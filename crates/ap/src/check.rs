@@ -8229,6 +8229,62 @@ exec /usr/bin/git "$@"
 
     // spec: specs/ap/check.md#R4
     #[test]
+    fn r4_short_timeout_open_span_past_monthly_cap_returns_cloud_budget() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let new_pin = "1111111111111111111111111111111111111111";
+        let mut hosts = FakeCloudSys::hosts_with_cloud(240);
+        hosts.cloud.as_mut().unwrap().monthly_hours = 1;
+        let mut sys = FakeCloudSys::new(new_pin);
+        // Default wall is 2026-12-09T04:00:00Z; open span of 2h exceeds 1h cap with no closed spans.
+        sys.gcloud_describe =
+            Ok(r#"{"status":"RUNNING","lastStartTimestamp":"2026-12-09T02:00:00Z"}"#.into());
+        let deadline = sys.now() + Duration::from_secs(600);
+        let mut notes = vec![];
+        let p = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                repository: "example/repo",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        let gcloud_calls: Vec<_> = sys
+            .calls
+            .iter()
+            .filter(|(prog, _)| prog == "gcloud")
+            .map(|(_, a)| a.get(2).cloned().unwrap_or_default())
+            .collect();
+        let cloud_ssh_calls = sys
+            .launches
+            .iter()
+            .filter(|(a, _)| {
+                a.get(1).map(String::as_str) == Some("ssh")
+                    && a.iter().any(|w| w.ends_with("@gce-checks"))
+            })
+            .count();
+        assert_eq!(p, Place::Here("cloud_budget", None));
+        assert_eq!(gcloud_calls, vec!["describe"]);
+        assert_eq!(sys.cloud_pings_seen, 0);
+        assert_eq!(cloud_ssh_calls, 0);
+        assert!(
+            !notes.iter().any(|l| l.contains("short_timeout")),
+            "{notes:?}"
+        );
+        assert_eq!(sys.open_finding_params.len(), 1);
+        assert_eq!(
+            sys.open_finding_params[0]["finding"]["native_key"],
+            "cloud-budget-2026-12"
+        );
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
     fn cloud_is_not_used_while_the_pc_answers() {
         let scratch = std::env::temp_dir();
         let store_req = json!({});

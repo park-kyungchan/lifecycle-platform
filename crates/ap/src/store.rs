@@ -1456,6 +1456,82 @@ pub fn at<T>(r: Result<T, Failure>, step: &str) -> Result<T, Failure> {
         f
     })
 }
+const SUPERSEDE_MAX_STEPS: usize = 5;
+pub(crate) const SUPERSEDE_LOOKUP_MS: u64 = 5_000;
+
+/// Follows `supersedes` forward from `key` (at most `SUPERSEDE_MAX_STEPS` steps) using `ont search`
+/// on `{"eq": ["supersedes", id("request", cur)]}` within one 5 s total bound (no retry, ignoring
+/// `qualified` since `supersedes` is optional). Returns `Some(end)` only when at least one
+/// successor was found and `end` was read with `status` `current`; returns `None` on any read
+/// failure, timeout, cycle, ambiguity, no successor, or a chain ending in a non-current request.
+pub fn current_request(s: &mut impl System, store: Option<&str>, key: &str) -> Option<String> {
+    let deadline = s.now() + Duration::from_millis(SUPERSEDE_LOOKUP_MS);
+    current_request_until(s, store, key, deadline)
+}
+
+/// As `current_request`, bounded by `deadline` so several lookups share one 5 s total budget.
+pub(crate) fn current_request_until(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    let mut cur = key.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(cur.clone());
+    for _ in 0..SUPERSEDE_MAX_STEPS {
+        let rem = u64::try_from(deadline.saturating_duration_since(s.now()).as_millis())
+            .unwrap_or(u64::MAX);
+        if rem == 0 {
+            return None;
+        }
+        let q = json!({
+            "object_type": "request",
+            "where": {"all": [{"eq": ["supersedes", id("request", &cur)]}]},
+            "select": ["status"],
+            "limit": 2
+        });
+        let v = call_in(s, store, &["search"], &q, (0, rem)).ok()?;
+        let objs = v["result"]["objects"].as_array()?;
+        let [only] = objs.as_slice() else {
+            return None;
+        };
+        let next_key = only["id"]["native_key"].as_str()?;
+        if !seen.insert(next_key.to_owned()) {
+            return None;
+        }
+        cur = next_key.to_owned();
+        if only["head"]["fields"]["status"]["value"] == "current" {
+            return Some(cur);
+        }
+    }
+    None
+}
+/// For store refusals caused by naming a superseded request, records the current key reached by
+/// walking `supersedes` (at most five steps) in `f.detail["current"]`. A failed read or a request
+/// with no successor leaves `f` unchanged.
+pub fn note_superseded_current(
+    s: &mut impl System,
+    store: Option<&str>,
+    f: &mut Failure,
+    key: Option<&str>,
+) {
+    if f.code != REFUSED {
+        return;
+    }
+    if !matches!(
+        code(f).as_str(),
+        "request_not_current" | "origin_not_current" | "by_not_the_users_word" | "not_a_delegation"
+    ) {
+        return;
+    }
+    let Some(key) = key else { return };
+    if let Some(cur) = current_request(s, store, key)
+        && let Some(obj) = f.detail.as_object_mut()
+    {
+        obj.insert("current".to_owned(), json!(cur));
+    }
+}
 /// The code a refusal says: the store's own (the first failed criterion's for `submission_criteria`),
 /// else the failure's.
 pub fn code(f: &Failure) -> String {
