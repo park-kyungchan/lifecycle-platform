@@ -31,7 +31,8 @@ Priority: my request above > my earlier decisions > these rules > your own prefe
 - Why: my prompts are incomplete, and you see your work from inside it. Counsel is there to look at your whole work from end to end, and to find by itself the bottlenecks, errors and gaps that neither you nor I named.
 - When: once for a whole work, before its design is final or before an act that cannot be undone, and again when a long work has changed. Not for each decision, nor for carrying out what is decided.
 - How: a fresh Opus 5.6 (/claude-print) gets my words, my intent and purpose, and the raw sources, never your view. Ask it what is missing, not whether you are right.
-- If it cannot be undone, a second fresh Opus tries to break the design.- Where they disagree, take no vote: check the fact yourself. If counsel is missing, say so and do only reversible work.
+- If it cannot be undone, a second fresh Opus tries to break the design.
+- Where they disagree, take no vote: check the fact yourself. If counsel is missing, say so and do only reversible work.
 
 6. PREPARE BEFORE EXECUTION
 - Put the most care into Intent, Design and Plan. An executing agent must have nothing left to guess: give it the goal, scope, what is forbidden, what is already decided, and the acceptance test.
