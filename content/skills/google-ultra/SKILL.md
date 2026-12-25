@@ -24,7 +24,7 @@ Check live rankings via `ont fn sql_route_model <<< '{"parameters":{"risk_tier":
 3. GCS & Drive cold archival (`gcloud storage`, managed remote MCP if configured, or `rclone` with dedicated user-owned GCP OAuth `client_id`).
 4. 24/7 PC-off VPS offload (overnight batch pipelines, indexing, verification).
 5. Contextual Hybrid embeddings & search (`tools/find.py --hybrid`).
-6. Media & visual assets (and NotebookLM MCP when listed in active CLI MCP settings).
+6. NotebookLM MCP when listed in active CLI MCP settings. No picture, page or 3D asset that a person sees: these are Opus 5.6's (skill `front-end`).
 
 ## 3. Batch runners (`ap-batch-vertex`, `ap-batch-claude`)
 
