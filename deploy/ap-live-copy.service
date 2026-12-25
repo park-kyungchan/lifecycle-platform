@@ -8,7 +8,7 @@ Slice=agents.slice
 Nice=19
 IOSchedulingClass=idle
 CPUQuota=15%
-TimeoutStartSec=1800
+TimeoutStartSec=10800
 UMask=0077
 Environment=TZ=UTC
 Environment=HOME=/root
