@@ -8624,6 +8624,109 @@ fn limits_r14_a_home_that_cannot_be_made_launches_nothing() {
     assert!(!Path::new(&f.p("scratch")).exists());
 }
 
+// spec: specs/ap/run-limits.md#R24
+#[test]
+fn limits_r24_removes_plugins_and_skills_after_claude_launch_ends() {
+    let mut f = Fake::new();
+    f.limits_fake();
+    let outside = f.t.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "stay").unwrap();
+
+    // 1. Normal finished run: `plugins/a` (including a symlink to outside) and `skills/b` are
+    // removed; `projects/x/s.jsonl` and the symlink target stay.
+    let then = format!(
+        "mkdir -p \"$STAGE_HOME/plugins\" \"$STAGE_HOME/skills\" \"$STAGE_HOME/projects/x\"\n\
+         echo a > \"$STAGE_HOME/plugins/a\"\n\
+         ln -s \"{0}\" \"$STAGE_HOME/plugins/ext\"\n\
+         echo b > \"$STAGE_HOME/skills/b\"\n\
+         echo record >> \"$STAGE_HOME/projects/x/s.jsonl\"\n",
+        outside.display()
+    );
+    std::fs::write(f.t.join("bin/then"), &then).unwrap();
+    let (v, status) = f.run(&f.limited("c1.md")).unwrap();
+    assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+    let home = PathBuf::from(v["home"].as_str().unwrap());
+    assert!(std::fs::symlink_metadata(home.join("plugins")).is_err());
+    assert!(std::fs::symlink_metadata(home.join("skills")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(home.join("projects/x/s.jsonl")).unwrap(),
+        "record\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep")).unwrap(),
+        "stay"
+    );
+
+    // 2. Resumed run in the same home: recreated `plugins` and `skills` are removed again.
+    let (v2, status2) = f
+        .run(&f.resume(f.limited("c2.md"), "c2.md", "c1.md"))
+        .unwrap();
+    assert_eq!((status2, &v2["state"]), (0, &json!("ok")), "{v2}");
+    assert_eq!(v2["home"], v["home"]);
+    assert!(std::fs::symlink_metadata(home.join("plugins")).is_err());
+    assert!(std::fs::symlink_metadata(home.join("skills")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(home.join("projects/x/s.jsonl")).unwrap(),
+        "record\nrecord\n"
+    );
+
+    // 3. `plugins` as a symlink to a directory outside: link and target stay; `skills` goes.
+    let ext_plugins = f.t.join("ext-plugins");
+    std::fs::create_dir_all(&ext_plugins).unwrap();
+    std::fs::write(ext_plugins.join("keep"), "stay").unwrap();
+    let link_then = format!(
+        "mkdir -p \"$STAGE_HOME/skills\" \"$STAGE_HOME/projects/x\"\n\
+         ln -s \"{0}\" \"$STAGE_HOME/plugins\"\n\
+         echo b > \"$STAGE_HOME/skills/b\"\n\
+         echo link > \"$STAGE_HOME/projects/x/s.jsonl\"\n",
+        ext_plugins.display()
+    );
+    std::fs::write(f.t.join("bin/then"), link_then).unwrap();
+    let (v3, status3) = f.run(&f.limited("c3.md")).unwrap();
+    assert_eq!((status3, &v3["state"]), (0, &json!("ok")), "{v3}");
+    let home3 = PathBuf::from(v3["home"].as_str().unwrap());
+    let link_meta = std::fs::symlink_metadata(home3.join("plugins")).unwrap();
+    assert!(link_meta.file_type().is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(ext_plugins.join("keep")).unwrap(),
+        "stay"
+    );
+    assert!(std::fs::symlink_metadata(home3.join("skills")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(home3.join("projects/x/s.jsonl")).unwrap(),
+        "link\n"
+    );
+
+    // 4. Run cut at its bound (`timeout`): `plugins` and `skills` are removed; record stays.
+    let sleep_then = format!("{then}sleep 30\n");
+    std::fs::write(f.t.join("bin/then"), sleep_then).unwrap();
+    let mut rt = f.limited("c4.md");
+    rt["timeout_seconds"] = json!(1);
+    let (v4, status4) = f.run(&rt).unwrap();
+    assert_eq!((status4, &v4["state"]), (3, &json!("timeout")), "{v4}");
+    let home4 = PathBuf::from(v4["home"].as_str().unwrap());
+    assert!(std::fs::symlink_metadata(home4.join("plugins")).is_err());
+    assert!(std::fs::symlink_metadata(home4.join("skills")).is_err());
+    assert_eq!(
+        std::fs::read_to_string(home4.join("projects/x/s.jsonl")).unwrap(),
+        "record\n"
+    );
+
+    // 5. Scope not confirmed stopped (`stop_fails`): `plugins` and `skills` stay.
+    std::fs::write(f.t.join("bin/then"), &then).unwrap();
+    f.stop_fails = true;
+    let (v5, status5) = f.run(&f.limited("c5.md")).unwrap();
+    assert_eq!(
+        (status5, &v5["state"], &v5["unmet"]),
+        (3, &json!("failed"), &json!("stop")),
+        "{v5}"
+    );
+    let home5 = PathBuf::from(v5["home"].as_str().unwrap());
+    assert!(home5.join("plugins/a").is_file());
+    assert!(home5.join("skills/b").is_file());
+}
+
 // spec: specs/ap/run-limits.md#R15
 #[test]
 fn limits_r15_the_stage_reads_a_derived_sign_in_without_the_refresh_token() {
