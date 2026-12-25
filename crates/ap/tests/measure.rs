@@ -2222,16 +2222,13 @@ fn r10_a_long_run_without_tokens_is_unmeasured() {
     let bed = Bed::new();
     let mut f = Fake::new(&bed.dir);
     for (key, ended, duration) in [
-        ("long", None, Some(11)),
-        ("long-by-times", Some("2026-11-16T10:00:11Z"), None),
-        ("short", None, Some(10)),
+        ("long", "2026-11-16T10:00:05Z", Some(11)),
+        ("long-by-times", "2026-11-16T10:00:11Z", None),
+        ("short", "2026-11-16T10:00:10Z", Some(10)),
     ] {
         let mut r = json!({"role": "reviewer", "runtime": "codex", "model": OPUS, "status": "closed",
-            "started_at": "2026-11-16T10:00:00Z", "measured_at": "2026-11-16T11:00:00Z",
+            "started_at": "2026-11-16T10:00:00Z", "ended_at": ended, "measured_at": "2026-11-16T11:00:00Z",
             "input_tokens": 0, "output_tokens": 0, "days": []});
-        if let Some(e) = ended {
-            r["ended_at"] = json!(e);
-        }
         if let Some(d) = duration {
             r["duration_seconds"] = json!(d);
         }
@@ -2262,7 +2259,7 @@ fn cost_store(bed: &Bed) -> Fake {
                intent: Option<&str>,
                days: Value,
                measured: bool| {
-        let mut r = json!({"role": role, "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-16T10:00:00Z", "days": days});
+        let mut r = json!({"role": role, "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-16T10:00:00Z", "ended_at": "2026-11-16T10:05:00Z", "days": days});
         if let Some(u) = unit {
             r["unit"] = oid("unit", u);
         }
@@ -2323,7 +2320,7 @@ fn cost_store(bed: &Bed) -> Fake {
         "r-cold",
         run("implementer", None, None, json!([]), false),
     );
-    f.put("run", "r-batch", json!({"role": "batch", "runtime": "api", "model": OPUS, "status": "closed", "started_at": "2026-11-17T01:00:00Z", "settled_usd_micros": 1_500_000, "reserved_usd_micros": 4_000_000}));
+    f.put("run", "r-batch", json!({"role": "batch", "runtime": "api", "model": OPUS, "status": "closed", "started_at": "2026-11-17T01:00:00Z", "ended_at": "2026-11-17T01:05:00Z", "settled_usd_micros": 1_500_000, "reserved_usd_micros": 4_000_000}));
     f.put("run", "r-batch-open", json!({"role": "batch", "runtime": "api", "model": OPUS, "status": "running", "started_at": "2026-11-17T02:00:00Z", "reserved_usd_micros": 250_000}));
     for (unit, at) in [
         ("u1", "2026-11-17T10:00:00Z"),
@@ -2484,7 +2481,7 @@ fn r10_cost_separates_subagent_from_lead_share_and_stages() {
         "r-subagent",
         json!({"role": "subagent", "runtime": "agy", "model": "gemini-helium-high",
             "status": "closed", "state": "session", "session": "sub-1",
-            "started_at": "2026-11-18T10:00:00Z", "measured_at": "2026-11-18T11:00:00Z",
+            "started_at": "2026-11-18T10:00:00Z", "ended_at": "2026-11-18T10:05:00Z", "measured_at": "2026-11-18T11:00:00Z",
             "days": [{"day": "2026-11-18", "messages": 2, "usd_micros": 2_000_000}]}),
     );
     let v = cost(
@@ -2578,7 +2575,7 @@ fn cost_counts_a_token_run_without_spend_as_unmeasured() {
     };
     let run = |started: &str, tokens: u64, days: Value, measured: bool| {
         let mut r = json!({"role": "verifier", "runtime": "claude", "model": "opus", "status": "closed",
-            "started_at": started, "input_tokens": tokens, "days": days});
+            "started_at": started, "ended_at": started, "input_tokens": tokens, "days": days});
         if measured {
             r["measured_at"] = json!("2026-12-12T00:00:00Z");
         }
@@ -2806,6 +2803,7 @@ fn r10_cost_by_runtime_and_account() {
             "model": OPUS,
             "status": "closed",
             "started_at": "2026-11-16T10:00:00Z",
+            "ended_at": "2026-11-25T10:00:00Z",
             "measured_at": "2026-11-20T00:00:00Z",
             "days": [
                 day_entry("2026-11-16", 2, 2_500_000),
@@ -2824,6 +2822,7 @@ fn r10_cost_by_runtime_and_account() {
             "model": OPUS,
             "status": "closed",
             "started_at": "2026-11-17T10:00:00Z",
+            "ended_at": "2026-11-17T10:05:00Z",
             "measured_at": "2026-11-20T00:00:00Z",
             "days": [day_entry("2026-11-17", 1, 1_000_000)]
         }),
@@ -2838,6 +2837,7 @@ fn r10_cost_by_runtime_and_account() {
             "model": OPUS,
             "status": "closed",
             "started_at": "2026-11-18T10:00:00Z",
+            "ended_at": "2026-11-18T10:05:00Z",
             "measured_at": "2026-11-20T00:00:00Z",
             "days": [day_entry("2026-11-18", 4, 2_250_000)]
         }),
@@ -2851,6 +2851,7 @@ fn r10_cost_by_runtime_and_account() {
             "model": OPUS,
             "status": "closed",
             "started_at": "2026-11-19T10:00:00Z",
+            "ended_at": "2026-11-19T10:05:00Z",
             "measured_at": "2026-11-20T00:00:00Z",
             "days": [day_entry("2026-11-19", 2, 750_000)]
         }),
@@ -2864,6 +2865,7 @@ fn r10_cost_by_runtime_and_account() {
             "model": OPUS,
             "status": "closed",
             "started_at": "2026-11-19T11:00:00Z",
+            "ended_at": "2026-11-19T11:05:00Z",
             "measured_at": "2026-11-20T00:00:00Z",
             "days": [day_entry("2026-11-19", 1, 500_000)]
         }),
@@ -3083,7 +3085,7 @@ fn flow_store(f: &mut Fake) {
     }
     // The runs: the Lead (a day before the window, a day in it), the stages of u1 and u2, a page writer, a session of
     // no intent, a verifier with no step, and a run of the API credit with a day (no group counts it).
-    let run = |role: &str, days: Value| json!({"role": role, "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-15T10:00:00Z", "measured_at": "2026-11-20T00:00:00Z", "days": days});
+    let run = |role: &str, days: Value| json!({"role": role, "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-15T10:00:00Z", "ended_at": "2026-11-18T10:05:00Z", "measured_at": "2026-11-20T00:00:00Z", "days": days});
     let with = |mut r: Value, k: &str, v: Value| {
         r[k] = v;
         r
@@ -3147,7 +3149,7 @@ fn flow_store(f: &mut Fake) {
             json!([d("2026-11-18", 500_000, 0, [10, 10, 0, 0])]),
         ),
     );
-    f.put("run", "r-batch", json!({"role": "batch", "runtime": "api", "model": OPUS, "status": "closed", "started_at": "2026-11-17T01:00:00Z", "settled_usd_micros": 1_500_000, "reserved_usd_micros": 4_000_000, "days": [d("2026-11-17", 0, 0, [1, 1, 1, 1])]}));
+    f.put("run", "r-batch", json!({"role": "batch", "runtime": "api", "model": OPUS, "status": "closed", "started_at": "2026-11-17T01:00:00Z", "ended_at": "2026-11-17T01:05:00Z", "settled_usd_micros": 1_500_000, "reserved_usd_micros": 4_000_000, "days": [d("2026-11-17", 0, 0, [1, 1, 1, 1])]}));
 }
 fn flow(f: &mut Fake, p: Value) -> Value {
     measure::answer(f, "flow", "/scratch/store.sqlite", &p).unwrap()
@@ -3916,7 +3918,7 @@ fn r13_a_run_across_the_windows_edge_counts_only_its_days_inside_it() {
         (Some(1), Some(106), Some(101))
     );
     // An entry that lacks a count counts 0; the run is still counted.
-    f.put("run", "r-old", json!({"role": "lead", "runtime": "claude", "days": [{"day": "2026-11-17", "messages": 1, "usd_micros": 0, "refusals": 0}]}));
+    f.put("run", "r-old", json!({"role": "lead", "runtime": "claude", "status": "closed", "ended_at": "2026-11-17T10:00:00Z", "days": [{"day": "2026-11-17", "messages": 1, "usd_micros": 0, "refusals": 0}]}));
     let old = share(
         &mut f,
         json!({"since": "2026-11-17", "until": "2026-11-17"}),
@@ -4530,8 +4532,10 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
     let mut base = cost_store(&bed);
     let mut f = cost_store(&bed);
     f.paging = true;
-    f.halve("run", false);
+    f.halve("run", true);
     f.halve("unit", false);
+    let running_q = json!({"all": [{"eq": ["status", "running"]}]});
+    let ended_q = json!({"all": [{"ge": ["ended_at", "2026-11-15"]}]});
     for (name, p) in paged_asks() {
         let want = measure::answer(&mut base, name, STORE, &p).unwrap();
         f.calls.clear();
@@ -4541,56 +4545,87 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
             want,
             "{name} {p}"
         );
-        for (kind, filtered) in [("run", false), ("unit", false)] {
-            let reads = f.reads(kind, filtered);
-            if kind == "unit" && !reads_units(name, &p) {
-                assert!(reads.is_empty(), "{name} {p}");
-                continue;
-            }
-            // The first page asks 1,000; each failed page is asked again with half the limit, and
-            // the read goes on at the limit it reached, each next page with the continuation of the last answer.
-            let keys = f.keys(kind);
-            assert!(keys.len() > 1);
-            assert_eq!(reads[0].0["object_type"], kind);
+        // `cost` and `share` never scan all runs without a `where` filter.
+        assert!(f.reads("run", false).is_empty(), "{name}");
+        let run_reads = f.reads("run", true);
+        assert!(
+            run_reads
+                .iter()
+                .all(|(b, ms)| b.get("where").is_some() && *ms == 5_000)
+        );
+        for (query, want_keys) in [
+            (&running_q, vec!["r-batch-open"]),
+            (
+                &ended_q,
+                vec!["r-batch", "r-cold", "r-impl", "r-lead", "r-ver", "r-writer"],
+            ),
+        ] {
+            let reads: Vec<&(Value, u64)> = run_reads
+                .iter()
+                .filter(|(b, _)| b["where"] == *query)
+                .collect();
+            assert_eq!(reads[0].0["object_type"], "run");
             assert_eq!(reads[0].0["limit"], 1000);
-            assert!(reads[0].0["select"].is_array(), "{name} {kind}");
+            assert!(reads[0].0["select"].is_array(), "{name} run");
             let limits: Vec<u64> = reads
                 .iter()
                 .map(|(b, _)| b["limit"].as_u64().unwrap())
                 .collect();
             let mut want_limits = HALVED[..9].to_vec();
-            want_limits.extend(std::iter::repeat_n(1, keys.len()));
-            assert_eq!(limits, want_limits, "{name} {kind}");
+            want_limits.extend(std::iter::repeat_n(1, want_keys.len()));
+            assert_eq!(limits, want_limits, "{name} {query}");
             let continuations: Vec<Value> = reads[9..]
                 .iter()
                 .map(|(b, _)| b["continuation"].clone())
                 .collect();
             let mut want_continuations = vec![Value::Null];
+            want_continuations.extend(want_keys[..want_keys.len() - 1].iter().map(|k| json!(k)));
+            assert_eq!(continuations, want_continuations, "{name} {query}");
+        }
+        let unit_reads = f.reads("unit", false);
+        if !reads_units(name, &p) {
+            assert!(unit_reads.is_empty(), "{name} {p}");
+        } else {
+            let keys = f.keys("unit");
+            assert!(keys.len() > 1);
+            assert_eq!(unit_reads[0].0["object_type"], "unit");
+            assert_eq!(unit_reads[0].0["limit"], 1000);
+            assert!(unit_reads[0].0["select"].is_array(), "{name} unit");
+            let limits: Vec<u64> = unit_reads
+                .iter()
+                .map(|(b, _)| b["limit"].as_u64().unwrap())
+                .collect();
+            let mut want_limits = HALVED[..9].to_vec();
+            want_limits.extend(std::iter::repeat_n(1, keys.len()));
+            assert_eq!(limits, want_limits, "{name} unit");
+            let continuations: Vec<Value> = unit_reads[9..]
+                .iter()
+                .map(|(b, _)| b["continuation"].clone())
+                .collect();
+            let mut want_continuations = vec![Value::Null];
             want_continuations.extend(keys[..keys.len() - 1].iter().map(|k| json!(k)));
-            assert_eq!(continuations, want_continuations, "{name} {kind}");
+            assert_eq!(continuations, want_continuations, "{name} unit");
             assert!(
-                reads
+                unit_reads
                     .iter()
-                    .all(|(b, ms)| b.get("where").is_some() == filtered && *ms == 5_000)
+                    .all(|(b, ms)| b.get("where").is_none() && *ms == 5_000)
             );
         }
-        // `cost` and `share` send no `where` filter on `run` so full pages return before SCAN_LIMIT.
-        assert!(f.reads("run", true).is_empty(), "{name}");
     }
     assert_eq!(f.applies().len(), 0, "a function applies nothing");
-    // At the limit 1 the failure is returned: exit 3, the run read asked at every limit once.
+    // At the limit 1 the failure is returned: exit 3, the first run read asked at every limit once.
     for cause in ["output_too_large", "timeout"] {
         for name in ["cost", "share"] {
             let mut g = cost_store(&bed);
             g.fail
-                .extend(HALVED.iter().map(|l| ("run", false, *l, cause)));
+                .extend(HALVED.iter().map(|l| ("run", true, *l, cause)));
             let e = measure::answer(&mut g, name, STORE, &paged_asks()[0].1).unwrap_err();
             assert_eq!(
                 (e.code, e.detail["cause"].as_str(), measure::exit_of(&e)),
                 ("process_failed", Some(cause), 3),
                 "{name}"
             );
-            let limits: Vec<u64> = (g.reads("run", false).iter())
+            let limits: Vec<u64> = (g.reads("run", true).iter())
                 .map(|(b, _)| b["limit"].as_u64().unwrap())
                 .collect();
             assert_eq!(limits, HALVED, "{name} {cause}");
@@ -4599,10 +4634,10 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
     // Another failure of the call is returned at once, as on the base.
     for name in ["cost", "share"] {
         let mut g = cost_store(&bed);
-        g.fail.push(("run", false, 1000, "spawn"));
+        g.fail.push(("run", true, 1000, "spawn"));
         let e = measure::answer(&mut g, name, STORE, &paged_asks()[0].1).unwrap_err();
         assert_eq!((e.code, measure::exit_of(&e)), ("process_failed", 3));
-        assert_eq!(g.reads("run", false).len(), 1, "{name}");
+        assert_eq!(g.reads("run", true).len(), 1, "{name}");
     }
 }
 
@@ -4614,8 +4649,8 @@ fn cost_and_share_count_an_unqualified_page() {
     let mut f = cost_store(&bed);
     // Every page of the runs and units is unqualified, one object a page.
     f.paging = true;
-    f.unqualified = vec![("run", false), ("unit", false)];
-    f.halve("run", false);
+    f.unqualified = vec![("run", true), ("unit", false)];
+    f.halve("run", true);
     f.halve("unit", false);
     for (name, p) in paged_asks() {
         let want = measure::answer(&mut base, name, STORE, &p).unwrap();
@@ -4626,7 +4661,8 @@ fn cost_and_share_count_an_unqualified_page() {
             want,
             "{name} {p}"
         );
-        assert_eq!(f.reads("run", false).len(), 9 + f.keys("run").len());
+        // Two filtered searches (running + ended_at >= floor), each halving 9 times.
+        assert_eq!(f.reads("run", true).len(), 18 + f.keys("run").len());
     }
 }
 
@@ -4648,7 +4684,7 @@ fn cost_and_share_filter_runs_in_program_matching_old_filter() {
     let old_filter = json!({"any": [{"ge": ["ended_at", floor]}, {"ge": ["started_at", floor]}, {"unresolved": "ended_at"}]});
     let runs = [
         (
-            "r-before",
+            "r-closed-before",
             json!({"role": "implementer", "runtime": "claude", "model": OPUS, "status": "closed",
                 "started_at": "2026-11-10T00:00:00Z", "ended_at": "2026-11-14T23:59:59Z",
                 "measured_at": "2026-11-15T00:00:00Z", "days": [day("2026-11-16", 1_000_000, 1)]}),
@@ -4660,16 +4696,22 @@ fn cost_and_share_filter_runs_in_program_matching_old_filter() {
                 "measured_at": "2026-11-15T01:00:00Z", "days": [day("2026-11-16", 2_000_000, 2)]}),
         ),
         (
-            "r-no-end",
-            json!({"role": "verifier", "runtime": "claude", "model": OPUS, "status": "running",
-                "started_at": "2026-11-10T00:00:00Z",
-                "days": [day("2026-11-16", 3_000_000, 3)]}),
+            "r-after",
+            json!({"role": "reviewer", "runtime": "claude", "model": OPUS, "status": "closed",
+                "started_at": "2026-11-15T01:00:00Z", "ended_at": "2026-11-15T02:00:00Z",
+                "measured_at": "2026-11-15T02:00:00Z", "days": [day("2026-11-16", 3_000_000, 3)]}),
         ),
         (
-            "r-unresolved",
-            json!({"role": "reviewer", "runtime": "claude", "model": OPUS, "status": "closed",
-                "started_at": "2026-11-10T00:00:00Z", "ended_at": {"kind": "missing"},
-                "measured_at": "2026-11-15T02:00:00Z", "days": [day("2026-11-16", 4_000_000, 4)]}),
+            "r-running-before",
+            json!({"role": "verifier", "runtime": "claude", "model": OPUS, "status": "running",
+                "started_at": "2026-11-10T00:00:00Z",
+                "days": [day("2026-11-16", 4_000_000, 4)]}),
+        ),
+        (
+            "r-running-after",
+            json!({"role": "lead", "runtime": "claude", "model": OPUS, "status": "running",
+                "started_at": "2026-11-15T03:00:00Z",
+                "days": [day("2026-11-16", 5_000_000, 5)]}),
         ),
     ];
     for (key, row) in runs {
@@ -4678,24 +4720,40 @@ fn cost_and_share_filter_runs_in_program_matching_old_filter() {
             filtered.put("run", key, row);
         }
     }
-    // Sanity: only `r-before` is excluded by the old filter.
+    // Sanity: only `r-closed-before` is excluded by the old filter.
     assert_eq!(
         filtered.keys("run"),
-        vec!["r-no-end", "r-span", "r-unresolved"]
+        vec!["r-after", "r-running-after", "r-running-before", "r-span"]
     );
+    let running_q = json!({"all": [{"eq": ["status", "running"]}]});
+    let ended_q = json!({"all": [{"ge": ["ended_at", floor]}]});
     let p = json!({"since": "2026-11-16", "until": "2026-11-18"});
     for name in ["cost", "share"] {
         full.calls.clear();
         let got = measure::answer(&mut full, name, STORE, &p).unwrap();
         let want = measure::answer(&mut filtered, name, STORE, &p).unwrap();
         assert_eq!(got, want, "{name}");
-        assert!(full.reads("run", true).is_empty(), "{name}");
-        let reads = full.reads("run", false);
-        assert_eq!(reads.len(), 1, "{name}");
-        assert!(reads[0].0.get("where").is_none(), "{name}");
-        let sel = reads[0].0["select"].as_array().unwrap();
-        assert!(sel.contains(&json!("started_at")), "{name}: {sel:?}");
-        assert!(sel.contains(&json!("ended_at")), "{name}: {sel:?}");
+        assert!(full.reads("run", false).is_empty(), "{name}");
+        let reads = full.reads("run", true);
+        assert_eq!(reads.len(), 2, "{name}");
+        assert_eq!(
+            reads
+                .iter()
+                .filter(|(b, _)| b["where"] == running_q)
+                .count(),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            reads.iter().filter(|(b, _)| b["where"] == ended_q).count(),
+            1,
+            "{name}"
+        );
+        for (b, _) in &reads {
+            let sel = b["select"].as_array().unwrap();
+            assert!(sel.contains(&json!("started_at")), "{name}: {sel:?}");
+            assert!(sel.contains(&json!("ended_at")), "{name}: {sel:?}");
+        }
     }
 }
 
@@ -4915,12 +4973,29 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
     assert_eq!(v["merged"], 1);
     assert_eq!(v["landed"], 1);
 
-    // Verify date-filtered queries and zero full-store indicators scan.
+    // Verify date-filtered queries (running counted apart) and zero full-store indicators scan.
+    let running_q = json!({"all": [{"eq": ["status", "running"]}]});
+    let ended_q = json!({"all": [{"ge": ["ended_at", "2026-12-07"]}]});
     assert!(
         f.reads("run", false).is_empty(),
         "cost must not scan all runs"
     );
-    assert_eq!(f.reads("run", true).len(), 1);
+    let run_reads = f.reads("run", true);
+    assert_eq!(run_reads.len(), 2);
+    assert_eq!(
+        run_reads
+            .iter()
+            .filter(|(b, _)| b["where"] == running_q)
+            .count(),
+        1
+    );
+    assert_eq!(
+        run_reads
+            .iter()
+            .filter(|(b, _)| b["where"] == ended_q)
+            .count(),
+        1
+    );
     assert!(
         f.reads("merge", false).is_empty(),
         "cost must not scan all merges"
@@ -4942,7 +5017,7 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
     assert_eq!(log_calls[0]["since"], "2026-12-08T00:00:00Z");
     assert_eq!(log_calls[0]["until"], "2026-12-22T00:00:00Z");
 
-    // Verify share also uses date-filtered run queries with select projection.
+    // Verify share also uses date-filtered and running run queries with select projection.
     f.calls.clear();
     let sv = measure::answer(
         &mut f,
@@ -4956,8 +5031,23 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
         f.reads("run", false).is_empty(),
         "share must not scan all runs"
     );
-    assert_eq!(f.reads("run", true).len(), 1);
-    assert!(f.reads("run", true)[0].0["select"].is_array());
+    let share_reads = f.reads("run", true);
+    assert_eq!(share_reads.len(), 2);
+    assert_eq!(
+        share_reads
+            .iter()
+            .filter(|(b, _)| b["where"] == running_q)
+            .count(),
+        1
+    );
+    assert_eq!(
+        share_reads
+            .iter()
+            .filter(|(b, _)| b["where"] == ended_q)
+            .count(),
+        1
+    );
+    assert!(share_reads.iter().all(|(b, _)| b["select"].is_array()));
 }
 
 // spec: specs/ap/measure.md#R6

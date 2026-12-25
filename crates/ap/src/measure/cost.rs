@@ -65,8 +65,8 @@ fn bounded(
     Ok((day(from), day(to)))
 }
 
-/// The day before `since` (UTC `YYYY-MM-DD`), matching the floor `cost` and `share` apply to
-/// `run` heads read without a store `where` filter.
+/// The day before `since` (UTC `YYYY-MM-DD`), the floor `cost` and `share` pass to their
+/// date-filtered `run` search and `run_in_window`.
 fn run_window_floor(since: &str) -> String {
     day_start(since)
         .map(|t| crate::watch::utc(t.saturating_sub(DAY))[..10].to_owned())
@@ -91,9 +91,8 @@ fn run_in_window(fields: &Value, floor: &str) -> bool {
     ge("ended_at") || ge("started_at") || ended_unresolved
 }
 
-/// Read every `run` head without a store `where` filter (so each full page returns before
-/// `search::SCAN_LIMIT`) and keep only heads matching `run_in_window`, adding `started_at` and
-/// `ended_at` to `select` when missing.
+/// Read `run` heads via two `all`-wrapped searches (`status == "running"` by index and `ended_at >= floor`
+/// for the R32 second scan), join them by key, and filter the joined set with `run_in_window`.
 pub(super) fn read_runs_in_window(
     s: &mut impl System,
     st: Option<&str>,
@@ -107,8 +106,16 @@ pub(super) fn read_runs_in_window(
             sel.push(need);
         }
     }
-    let (runs, _) = store::search_every_filtered(s, st, "run", None, Some(&sel))?;
-    Ok(runs
+    let running = json!({"all": [{"eq": ["status", "running"]}]});
+    let ended = json!({"all": [{"ge": ["ended_at", floor]}]});
+    let mut joined = BTreeMap::new();
+    for filter in [running, ended] {
+        let (rows, _) = store::search_every_filtered(s, st, "run", Some(filter), Some(&sel))?;
+        for (key, fields) in rows {
+            joined.entry(key).or_insert(fields);
+        }
+    }
+    Ok(joined
         .into_iter()
         .filter(|(_, fields)| run_in_window(fields, &floor))
         .collect())

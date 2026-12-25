@@ -338,6 +338,17 @@ fn scan_limit_refusal(scan_limit: usize) -> Refusal {
     )
 }
 
+/// Test seam for exercising the SQL aggregate path with an explicit scan bound.
+#[doc(hidden)]
+pub fn aggregate_sql_with_limit(
+    ctx: &Context,
+    request: &[u8],
+    dir: &std::path::Path,
+    scan_limit: usize,
+) -> Result<Answer, Failure> {
+    crate::sql::aggregate_with_limit(ctx, request, dir, scan_limit)
+}
+
 /// The aggregation over `tx`, admitted by `principal`: `Principal::bind` on
 /// the present core, the read's binding on the second (`read-sql.md` R35).
 pub(crate) fn read_plan(
@@ -349,7 +360,7 @@ pub(crate) fn read_plan(
     read_plan_with_limit(ctx, plan, tx, principal, SCAN_LIMIT)
 }
 
-fn read_plan_with_limit(
+pub(crate) fn read_plan_with_limit(
     ctx: &Context,
     plan: &Plan<'_>,
     tx: &dyn AroundSource,
