@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     ffi::OsString,
-    io::Write,
+    io::{BufRead, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
@@ -542,15 +542,15 @@ struct CachedShown {
     refusals: Vec<(String, String, u64)>,
 }
 impl CachedShown {
-    fn from_shown(s: &Shown) -> Self {
+    fn from_shown(s: Shown) -> Self {
         Self {
-            use_id: s.use_id.clone(),
-            ts: s.ts.clone(),
-            session: s.session.clone(),
+            use_id: s.use_id,
+            ts: s.ts,
+            session: s.session,
             refusals: s
                 .refusals
-                .iter()
-                .map(|((c, f), n)| (c.clone(), f.clone(), *n))
+                .into_iter()
+                .map(|((c, f), n)| (c, f, n))
                 .collect(),
         }
     }
@@ -799,60 +799,64 @@ impl Read {
                 .or_insert_with(|| account.to_owned());
         }
     }
-    fn merge_cached(&mut self, entry: &CachedFile, include_full: bool) {
-        for (sid, ts) in &entry.starts {
-            let start = self.start.entry(sid.clone()).or_insert_with(|| ts.clone());
-            if ts.as_str() < start.as_str() {
-                *start = ts.clone();
+    fn merge_cached_owned(&mut self, entry: CachedFile, include_full: bool) {
+        for (sid, ts) in entry.starts {
+            match self.start.entry(sid) {
+                Entry::Vacant(v) => {
+                    v.insert(ts);
+                }
+                Entry::Occupied(mut o) => {
+                    if ts.as_str() < o.get().as_str() {
+                        *o.get_mut() = ts;
+                    }
+                }
             }
         }
-        for (sid, (ts, cwd)) in &entry.first_cwds {
-            let first = self.first_cwd.get(sid);
-            if first.is_none_or(|(t, c)| (ts.as_str(), cwd.as_str()) < (t.as_str(), c.as_str())) {
-                self.first_cwd
-                    .insert(sid.clone(), (ts.clone(), cwd.clone()));
+        for (sid, (ts, cwd)) in entry.first_cwds {
+            match self.first_cwd.entry(sid) {
+                Entry::Vacant(v) => {
+                    v.insert((ts, cwd));
+                }
+                Entry::Occupied(mut o) => {
+                    if (ts.as_str(), cwd.as_str()) < (o.get().0.as_str(), o.get().1.as_str()) {
+                        *o.get_mut() = (ts, cwd);
+                    }
+                }
             }
         }
-        for (sid, acc) in &entry.accounts {
-            self.account
-                .entry(sid.clone())
-                .or_insert_with(|| acc.clone());
+        for (sid, acc) in entry.accounts {
+            self.account.entry(sid).or_insert(acc);
         }
         if !include_full {
             return;
         }
         self.unreadable += entry.unreadable;
-        for (mid, m) in &entry.messages {
-            match self.messages.get_mut(mid) {
-                None => {
-                    self.messages.insert(mid.clone(), m.clone());
+        for (mid, m) in entry.messages {
+            match self.messages.entry(mid) {
+                Entry::Vacant(v) => {
+                    v.insert(m);
                 }
-                Some(rec) => {
+                Entry::Occupied(mut o) => {
+                    let rec = o.get_mut();
                     for (k, v) in m.tok.iter().enumerate() {
                         rec.tok[k] = merge_opt_max(rec.tok[k], *v);
                     }
-                    for s in &m.sessions {
-                        rec.sessions.insert(s.clone());
-                    }
+                    rec.sessions.extend(m.sessions);
                     if !m.ts.is_empty() && m.ts.as_str() < rec.ts.as_str() {
-                        rec.ts = m.ts.clone();
+                        rec.ts = m.ts;
                     }
                 }
             }
         }
-        for (use_id, call) in &entry.calls {
-            self.calls
-                .entry(use_id.clone())
-                .or_insert_with(|| call.clone());
+        for (use_id, call) in entry.calls {
+            self.calls.entry(use_id).or_insert(call);
         }
-        for (use_id, sh) in &entry.shown {
-            self.shown
-                .entry(use_id.clone())
-                .or_insert_with(|| sh.clone().into_shown());
+        for (use_id, sh) in entry.shown {
+            self.shown.entry(use_id).or_insert_with(|| sh.into_shown());
         }
     }
-    fn to_cached(
-        &self,
+    fn into_cached(
+        self,
         mtime_sec: u64,
         mtime_nsec: u32,
         size: u64,
@@ -871,23 +875,15 @@ impl Read {
                 String::new()
             },
             domain_clis_sha256: domain_clis_sha256.to_owned(),
-            starts: self.start.clone(),
-            first_cwds: self.first_cwd.clone(),
-            accounts: self.account.clone(),
-            messages: if full {
-                self.messages.clone()
-            } else {
-                BTreeMap::new()
-            },
-            calls: if full {
-                self.calls.clone()
-            } else {
-                BTreeMap::new()
-            },
+            starts: self.start,
+            first_cwds: self.first_cwd,
+            accounts: self.account,
+            messages: if full { self.messages } else { BTreeMap::new() },
+            calls: if full { self.calls } else { BTreeMap::new() },
             shown: if full {
                 self.shown
-                    .iter()
-                    .map(|(k, v)| (k.clone(), CachedShown::from_shown(v)))
+                    .into_iter()
+                    .map(|(k, v)| (k, CachedShown::from_shown(v)))
                     .collect()
             } else {
                 BTreeMap::new()
@@ -913,10 +909,11 @@ fn load_cache(path: Option<&Path>) -> SessionCache {
     let Some(path) = path else {
         return SessionCache::default();
     };
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return SessionCache::default();
     };
-    match serde_json::from_slice::<SessionCache>(&bytes) {
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    match serde_json::from_reader::<_, SessionCache>(reader) {
         Ok(c) if c.version == CACHE_VERSION => c,
         _ => SessionCache::default(),
     }
@@ -930,9 +927,6 @@ fn save_cache(path: &Path, cache: &SessionCache) {
     if dir.create(parent).is_err() {
         return;
     }
-    let Ok(bytes) = serde_json::to_vec(cache) else {
-        return;
-    };
     let tmp = parent.join(format!(".sessions-cache.{}.tmp", std::process::id()));
     let wrote = std::fs::OpenOptions::new()
         .write(true)
@@ -940,11 +934,36 @@ fn save_cache(path: &Path, cache: &SessionCache) {
         .truncate(true)
         .mode(0o600)
         .open(&tmp)
-        .and_then(|mut f| f.write_all(&bytes));
+        .and_then(|f| {
+            let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+            serde_json::to_writer(&mut w, cache).map_err(std::io::Error::other)?;
+            w.flush()
+        });
     if wrote.is_ok() {
         let _ = std::fs::rename(&tmp, path);
     } else {
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+fn read_jsonl_lines(file: std::fs::File, mut on_line: impl FnMut(&str)) -> std::io::Result<()> {
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                }
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf);
+                on_line(&line);
+            }
+        }
     }
 }
 fn read_sessions(
@@ -956,7 +975,8 @@ fn read_sessions(
     domain_clis_sha256: &str,
 ) -> Read {
     let mut r = Read::default();
-    let prev = load_cache(cache_file);
+    let mut prev = load_cache(cache_file);
+    let prev_len = prev.files.len();
     let mut next = SessionCache {
         version: CACHE_VERSION,
         files: BTreeMap::new(),
@@ -974,27 +994,28 @@ fn read_sessions(
         let (mtime_sec, mtime_nsec, size) = (dur.as_secs(), dur.subsec_nanos(), meta.len());
         let old = mtime_sec < since_epoch;
         let key = f.to_string_lossy().into_owned();
-        if let Some(hit) = prev.files.get(&key)
+        if let Some(hit) = prev.files.remove(&key)
             && hit.mtime_sec == mtime_sec
             && hit.mtime_nsec == mtime_nsec
             && hit.size == size
             && hit.domain_clis_sha256 == domain_clis_sha256
             && (old || (hit.full && hit.since == since))
         {
-            r.merge_cached(hit, !old);
             r.files += 1;
             r.cached += 1;
             if cache_file.is_some() {
-                next.files.insert(key, hit.clone());
+                next.files.insert(key, hit);
+            } else {
+                r.merge_cached_owned(hit, !old);
             }
             continue;
         }
-        let Ok(bytes) = std::fs::read(f) else {
+        let Ok(file) = std::fs::File::open(f) else {
             continue;
         };
         let mut one = Read::default();
-        if old {
-            for raw in String::from_utf8_lossy(&bytes).lines() {
+        let read_result = if old {
+            read_jsonl_lines(file, |raw| {
                 if let Ok(line) = serde_json::from_str::<OldLine<'_>>(raw) {
                     one.note_meta(
                         line.session_id.as_deref().unwrap_or_default(),
@@ -1003,27 +1024,38 @@ fn read_sessions(
                         account,
                     );
                 }
-            }
+            })
         } else {
-            for raw in String::from_utf8_lossy(&bytes).lines() {
-                match serde_json::from_str::<Value>(raw) {
-                    Ok(Value::Object(o)) => one.line(&o, account, false, since, domain_clis),
-                    _ => one.unreadable += 1,
-                }
-            }
+            read_jsonl_lines(file, |raw| match serde_json::from_str::<Value>(raw) {
+                Ok(Value::Object(o)) => one.line(&o, account, false, since, domain_clis),
+                _ => one.unreadable += 1,
+            })
+        };
+        if read_result.is_err() {
+            continue;
         }
-        let entry = one.to_cached(mtime_sec, mtime_nsec, size, !old, since, domain_clis_sha256);
-        r.merge_cached(&entry, !old);
+        let entry = one.into_cached(mtime_sec, mtime_nsec, size, !old, since, domain_clis_sha256);
         r.files += 1;
         if cache_file.is_some() {
             next.files.insert(key, entry);
             dirty = true;
+        } else {
+            r.merge_cached_owned(entry, !old);
         }
     }
-    if let Some(path) = cache_file
-        && (dirty || next.files.len() != prev.files.len())
-    {
-        save_cache(path, &next);
+    drop(prev);
+    if let Some(path) = cache_file {
+        if dirty || next.files.len() != prev_len {
+            save_cache(path, &next);
+        }
+        // Drain `next` in `files` order so first-wins merges match uncached traversal without holding both.
+        for (f, _) in files {
+            let key = f.to_string_lossy();
+            if let Some(entry) = next.files.remove(key.as_ref()) {
+                let include_full = entry.mtime_sec >= since_epoch;
+                r.merge_cached_owned(entry, include_full);
+            }
+        }
     }
     r
 }
@@ -3029,6 +3061,8 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let unreadable = read.unreadable + agy.unreadable_lines + adhoc_unreadable;
     let (agy_read, agy_missing, agy_unreadable) = (agy.read, agy.missing, agy.unreadable);
     let mut p = assemble(&o, include_academy, read, stages, now);
+    p.read = Read::default();
+    p.owner.clear();
     add_agy_leads(&mut p, agy, &leads);
     add_extra_runs(&mut p, extras);
     let stage_by_path: BTreeMap<String, usize> = p
@@ -3039,9 +3073,10 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         .collect();
     let doors = door_lines(s, &o.since);
     // The store's runs by the key of the pass: `record` first, then the session of a run of state `session`.
+    let found_keys: Vec<String> = found.iter().map(|(k, _)| k.clone()).collect();
     let mut by_key: BTreeMap<Key, (String, Value)> = BTreeMap::new();
     let mut by_legacy_session: BTreeMap<String, Key> = BTreeMap::new();
-    for (k, f) in found.iter().rev() {
+    for (k, f) in found.into_iter().rev() {
         let key = match (
             f["record"].as_str(),
             f["state"] == "session",
@@ -3061,7 +3096,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             (None, true, Some(session)) => Key::Session(session.to_owned()),
             _ => continue,
         };
-        by_key.insert(key, (k.clone(), f.clone()));
+        by_key.insert(key, (k, f));
     }
     let actor_session = format!("measure-{now}");
     let actor = Actor {
@@ -3493,7 +3528,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
             serde_json::to_string(&p.unpriced_models).unwrap_or_default()
         );
     }
-    let unchanged = found.iter().filter(|(k, _)| !changed.contains(k)).count();
+    let unchanged = found_keys.iter().filter(|k| !changed.contains(*k)).count();
     let line = json!({"at": utc(now), "since": o.since,
         "files": {"read": files, "cached": cached, "skipped_academy": skipped, "unreadable_lines": unreadable,
             "agy_read": agy_read, "agy_missing": agy_missing, "agy_unreadable": agy_unreadable},
@@ -3503,4 +3538,266 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         "failed": t.failed});
     let status = if t.failed.is_empty() { 0 } else { 3 };
     Ok((line, status))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let pid = std::process::id();
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ap-measure-cache-{tag}-{pid}-{ns}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let stamp = format!("@{secs}");
+        let st = std::process::Command::new("touch")
+            .args(["-d", &stamp])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "touch failed on {}", path.display());
+    }
+
+    #[test]
+    fn read_sessions_streams_and_moves_cache_without_format_change() {
+        let dir = tmp_dir("stream-move");
+        let cache = dir.join("sessions-cache.json");
+        let f1 = dir.join("a.jsonl");
+        let f2 = dir.join("b.jsonl");
+        let f3 = dir.join("c.jsonl");
+        let since_epoch = day_start("2026-12-20").unwrap();
+        let recent_ts = since_epoch + 3_600;
+        let old_ts = since_epoch - 3_600;
+        let assistant = |sid: &str, mid: &str, ts: &str| {
+            json!({
+                "type": "assistant",
+                "sessionId": sid,
+                "timestamp": ts,
+                "cwd": "/root/workspace/work/task",
+                "message": {
+                    "id": mid,
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 100, "output_tokens": 10},
+                    "content": [{"type": "tool_use", "id": format!("u-{mid}"), "name": "Read", "input": {}}]
+                }
+            })
+            .to_string()
+        };
+        let mut f1_bytes = assistant("s1", "m1", "2026-12-20T01:00:00Z").into_bytes();
+        f1_bytes.push(b'\n');
+        f1_bytes.extend_from_slice(b"\xff\xfe invalid utf8\n");
+        std::fs::write(&f1, &f1_bytes).unwrap();
+        set_mtime(&f1, recent_ts);
+
+        std::fs::write(
+            &f2,
+            format!("{}\n", assistant("s2", "m2", "2026-12-19T01:00:00Z")),
+        )
+        .unwrap();
+        set_mtime(&f2, old_ts);
+
+        std::fs::write(
+            &f3,
+            format!("{}\n", assistant("s3", "m3", "2026-12-20T02:00:00Z")),
+        )
+        .unwrap();
+        set_mtime(&f3, recent_ts);
+
+        let clis = DomainClis::new();
+        let files = vec![
+            (f1.clone(), "acc-a".to_owned()),
+            (f2.clone(), "acc-a".to_owned()),
+            (f3.clone(), "acc-a".to_owned()),
+        ];
+
+        // Cold pass writes version-3 cache and counts the invalid UTF-8 line.
+        let r1 = read_sessions(&files, since_epoch, "2026-12-20", Some(&cache), &clis, "d0");
+        assert_eq!(r1.files, 3);
+        assert_eq!(r1.cached, 0);
+        assert_eq!(r1.unreadable, 1);
+        assert_eq!(r1.messages.len(), 2);
+        assert!(r1.messages.contains_key("m1"));
+        assert!(r1.messages.contains_key("m3"));
+        assert!(r1.start.contains_key("s2"));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        assert_eq!(saved["version"], CACHE_VERSION);
+        assert_eq!(saved["files"].as_object().unwrap().len(), 3);
+
+        // Warm pass hits all 3 entries and produces identical aggregates.
+        let r2 = read_sessions(&files, since_epoch, "2026-12-20", Some(&cache), &clis, "d0");
+        assert_eq!(r2.files, 3);
+        assert_eq!(r2.cached, 3);
+        assert_eq!(r2.unreadable, 1);
+        assert_eq!(r2.messages.len(), 2);
+        assert_eq!(r2.calls.len(), r1.calls.len());
+        assert_eq!(r2.start, r1.start);
+
+        // Removing f3 from input drops its stale entry and rewrites the cache.
+        let remaining = vec![
+            (f1.clone(), "acc-a".to_owned()),
+            (f2.clone(), "acc-a".to_owned()),
+        ];
+        let r3 = read_sessions(
+            &remaining,
+            since_epoch,
+            "2026-12-20",
+            Some(&cache),
+            &clis,
+            "d0",
+        );
+        assert_eq!(r3.files, 2);
+        assert_eq!(r3.cached, 2);
+        assert_eq!(r3.messages.len(), 1);
+        assert!(r3.messages.contains_key("m1"));
+        let pruned: Value = serde_json::from_slice(&std::fs::read(&cache).unwrap()).unwrap();
+        assert_eq!(pruned["files"].as_object().unwrap().len(), 2);
+
+        // Cache-less mode matches cached output directly without creating a file.
+        let r4 = read_sessions(&remaining, since_epoch, "2026-12-20", None, &clis, "d0");
+        assert_eq!(r4.files, 2);
+        assert_eq!(r4.cached, 0);
+        assert_eq!(r4.unreadable, 1);
+        assert_eq!(r4.messages.len(), 1);
+        assert_eq!(r4.start, r3.start);
+
+        // Updating a file's mtime replaces the stale entry without keeping duplicate keys.
+        std::fs::write(
+            &f1,
+            format!("{}\n", assistant("s1", "m1b", "2026-12-20T03:00:00Z")),
+        )
+        .unwrap();
+        set_mtime(&f1, recent_ts + 10);
+        let r5 = read_sessions(
+            &remaining,
+            since_epoch,
+            "2026-12-20",
+            Some(&cache),
+            &clis,
+            "d0",
+        );
+        assert_eq!(r5.cached, 1);
+        assert_eq!(r5.unreadable, 0);
+        assert!(r5.messages.contains_key("m1b"));
+        assert!(!r5.messages.contains_key("m1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_sessions_merges_in_files_order() {
+        let dir = tmp_dir("merge-order");
+        let cache = dir.join("sessions-cache.json");
+        let f_z = dir.join("z.jsonl");
+        let f_a = dir.join("a.jsonl");
+        let since_epoch = day_start("2026-12-20").unwrap();
+        let recent_ts = since_epoch + 3_600;
+        let record = |mid: &str, tool_name: &str, ts: &str, result_ts: &str| {
+            let a = json!({
+                "type": "assistant",
+                "sessionId": "s1",
+                "timestamp": ts,
+                "cwd": "/root/workspace/work/task",
+                "message": {
+                    "id": mid,
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 100, "output_tokens": 10},
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "u-shared",
+                        "name": tool_name,
+                        "input": {}
+                    }]
+                }
+            });
+            let u = json!({
+                "type": "user",
+                "sessionId": "s1",
+                "timestamp": result_ts,
+                "message": {
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "u-shared",
+                        "content": ""
+                    }]
+                }
+            });
+            format!("{a}\n{u}\n")
+        };
+        std::fs::write(
+            &f_z,
+            record(
+                "m-z",
+                "Read",
+                "2026-12-20T02:00:00Z",
+                "2026-12-20T02:00:01Z",
+            ),
+        )
+        .unwrap();
+        set_mtime(&f_z, recent_ts);
+        std::fs::write(
+            &f_a,
+            record(
+                "m-a",
+                "Write",
+                "2026-12-20T01:00:00Z",
+                "2026-12-20T01:00:01Z",
+            ),
+        )
+        .unwrap();
+        set_mtime(&f_a, recent_ts);
+
+        let clis = DomainClis::new();
+        // `z.jsonl` sorts after `a.jsonl` by path name but appears first in `files`.
+        let files = vec![
+            (f_z.clone(), "acc-z".to_owned()),
+            (f_a.clone(), "acc-a".to_owned()),
+        ];
+
+        let check_first = |r: &Read| {
+            assert_eq!(r.files, 2);
+            assert_eq!(r.account.get("s1").map(String::as_str), Some("acc-z"));
+            let call = &r.calls["u-shared"];
+            assert_eq!(call.name, "Read");
+            assert_eq!(call.ts, "2026-12-20T02:00:00Z");
+            assert_eq!(call.message.as_deref(), Some("m-z"));
+            assert_eq!(call.session, "s1");
+            assert_eq!(r.shown["u-shared"].ts, "2026-12-20T02:00:01Z");
+        };
+
+        let r_none = read_sessions(&files, since_epoch, "2026-12-20", None, &clis, "d0");
+        assert_eq!(r_none.cached, 0);
+        check_first(&r_none);
+
+        let r_cold = read_sessions(&files, since_epoch, "2026-12-20", Some(&cache), &clis, "d0");
+        assert_eq!(r_cold.cached, 0);
+        check_first(&r_cold);
+        assert_eq!(r_cold.account, r_none.account);
+        assert_eq!(r_cold.start, r_none.start);
+        assert_eq!(r_cold.first_cwd, r_none.first_cwd);
+        assert_eq!(r_cold.unreadable, r_none.unreadable);
+        assert_eq!(r_cold.messages.len(), r_none.messages.len());
+        assert_eq!(r_cold.calls.len(), r_none.calls.len());
+        assert_eq!(r_cold.shown.len(), r_none.shown.len());
+
+        let r_warm = read_sessions(&files, since_epoch, "2026-12-20", Some(&cache), &clis, "d0");
+        assert_eq!(r_warm.cached, 2);
+        check_first(&r_warm);
+        assert_eq!(r_warm.account, r_none.account);
+        assert_eq!(r_warm.start, r_none.start);
+        assert_eq!(r_warm.first_cwd, r_none.first_cwd);
+        assert_eq!(r_warm.unreadable, r_none.unreadable);
+        assert_eq!(r_warm.messages.len(), r_none.messages.len());
+        assert_eq!(r_warm.calls.len(), r_none.calls.len());
+        assert_eq!(r_warm.shown.len(), r_none.shown.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

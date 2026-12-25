@@ -4456,6 +4456,7 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
         "TimeoutStartSec=1800",
         "Slice=agents.slice",
         "Nice=10",
+        "CPUQuota=60%",
         "Environment=HOME=/root",
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
         "Environment=ONT_ROLE=measure",
@@ -4479,7 +4480,7 @@ fn the_hourly_timer_runs_the_sessions_pass_alone() {
             .iter()
             .filter(|l| l.starts_with("OnCalendar="))
             .collect::<Vec<_>>(),
-        [&"OnCalendar=*-*-* *:52:10 UTC"]
+        [&"OnCalendar=*-*-* 02/4:52:10 UTC"]
     );
     assert!(timer.contains(&"WantedBy=timers.target"));
     assert!(!timer.iter().any(|l| l.starts_with("Persistent=")));
