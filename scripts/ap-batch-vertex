@@ -43,7 +43,8 @@ DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 DEFAULT_LEDGER_PATH = "/var/lib/agent-platform/api/vertex-ledger.jsonl"
 LIFECYCLE_REPO_KEY = "park-kyungchan/lifecycle-platform"
 
-MAX_OUTPUT_TOKENS_CAP = 8192
+DEFAULT_MAX_OUTPUT_TOKENS = 8192
+MAX_OUTPUT_TOKENS_CAP = 32768
 KRW_PER_USD = 1500
 MAX_POOL_AGE_SECONDS = 24 * 3600
 OBSERVED_WINDOW_DAYS = 7
@@ -567,8 +568,8 @@ def contains_unsupported_input(obj: Any) -> bool:
 def prepare_requests(
     path: Path, is_embedding: bool, price_row: dict[str, Decimal], academy: bool = False
 ) -> tuple[int, bytes, int, int, int]:
-    """Single-read snapshot: validate JSONL, refuse fileData/inlineData, cap maxOutputTokens,
-    and compute conservative half-rate batch estimate in USD micros."""
+    """Single-read snapshot: validate JSONL, refuse fileData/inlineData, refuse maxOutputTokens
+    over cap (defaulting an absent value), and compute conservative half-rate batch estimate in USD micros."""
     if not path.is_file():
         fail("requests_not_found", str(path))
     raw_bytes = path.read_bytes()
@@ -614,11 +615,16 @@ def prepare_requests(
             if given is None:
                 given = snake_max
             if given is None:
-                eff_max = MAX_OUTPUT_TOKENS_CAP
+                eff_max = DEFAULT_MAX_OUTPUT_TOKENS
             else:
                 if isinstance(given, bool) or not isinstance(given, int) or given <= 0:
                     fail("requests_invalid_shape", f"line {idx}: maxOutputTokens must be a positive integer")
-                eff_max = min(given, MAX_OUTPUT_TOKENS_CAP)
+                if given > MAX_OUTPUT_TOKENS_CAP:
+                    fail(
+                        "max_output_tokens_over_cap",
+                        {"line": idx, "given": given, "cap": MAX_OUTPUT_TOKENS_CAP},
+                    )
+                eff_max = given
             gc["maxOutputTokens"] = eff_max
             sum_out += eff_max
 
@@ -1429,6 +1435,28 @@ def extract_prediction_tokens(raw_jsonl: bytes) -> tuple[int, dict[str, int]]:
     return count, {"input": total_in, "output": total_out, "cache_read": total_cache_read}
 
 
+def extract_finish_reasons(raw_jsonl: bytes) -> dict[str, int]:
+    """Count Vertex prediction lines by the first candidate's finishReason ('none' when absent)."""
+    reasons: dict[str, int] = {}
+    for raw_line in raw_jsonl.decode("utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        resp = rec.get("response") if isinstance(rec.get("response"), dict) else rec
+        candidates = resp.get("candidates")
+        first = candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else None
+        raw_reason = first.get("finishReason") if first is not None else None
+        reason = raw_reason if isinstance(raw_reason, str) and raw_reason else "none"
+        reasons[reason] = reasons.get(reason, 0) + 1
+    return reasons
+
+
 def try_load_rates_for_collect() -> dict[str, dict[str, Decimal]]:
     policy_data: dict[str, Any] | None = None
     p = policy_path()
@@ -1627,6 +1655,10 @@ def cmd_collect(args: argparse.Namespace) -> None:
         "priced": priced,
         "already_settled": already_settled,
     }
+    if not embedding:
+        finish_reasons = extract_finish_reasons(combined)
+        answer["finish_reasons"] = finish_reasons
+        answer["cut"] = finish_reasons.get("MAX_TOKENS", 0)
     if over_reserve_info is not None:
         answer["finding"] = open_over_reservation_finding(over_reserve_info)
     emit(answer)
