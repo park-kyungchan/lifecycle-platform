@@ -206,11 +206,16 @@ const MAKE_PATCH: &str = include_str!("../check/patch.sh");
 /// CLI there, when the one the launch named (its number and its start time) still runs. Then it waits
 /// for the key's lock, as the fetch of the lines does; when the lock cannot be taken in time it
 /// prints `busy` and exits 0. Once it holds the lock it makes the patch (bounded to 30 s) when there
-/// is none and the tree that stands is this launch's, noting if the PC's boot id differs from the
-/// stage's; it prints `patch <bytes>[ after_restart]` and the patch (leaving the file until
-/// `PATCH_DROP` removes it after this host has written it whole), or `too_large <bytes>` without it
-/// when it is over the bound (the fourth argument, removing the file), `unmade` when it could not be
-/// made, or `none` where neither a patch nor the tree is there.
+/// is none and the tree that stands is this launch's, or when the PC's boot id differs from the one
+/// recorded in `<key>.tree` (an existing patch is not trusted across a restart), noting
+/// `after_restart`. A timeout (124 or 137) the first time writes `<nonce>.slow` beside the patch and
+/// prints `slow`; a second timeout, any other failure to make the patch while `<key>.tree` still
+/// names the launch, or a patch over the size bound while `<key>.tree` still names the launch
+/// renames the tree under the key's lock to `<work>/kept/<key>.<nonce>`, clears `<key>.tree`, the
+/// patch and its marks, and prints `kept <path>`. Otherwise it prints `patch <bytes>[ after_restart]`
+/// and the patch (leaving the file until `PATCH_DROP` removes it after this host has written it
+/// whole), `too_large <bytes>` without it when over the bound and no tree names this launch, or
+/// `none` where neither a patch nor the tree is there.
 const PATCH_FETCH: &str = r#"work=$1 key=$2 nonce=$3 max=$4
 case $key in ????????????????) ;; *) exit 2 ;; esac
 case $key in *[!0-9a-f]*) exit 2 ;; esac
@@ -230,39 +235,91 @@ fi
 mkdir -p -- "$work/locks" || exit 1
 exec 9>"$work/locks/$key" || exit 1
 flock -w 25 9 || { echo busy; exit 0; }
-f=$work/egress/$nonce.patch t=$work/locks/$key.tree of= head= old_boot=
-if [ ! -e "$f" ] && [ -f "$t" ] && [ ! -L "$t" ] && read -r of head old_boot < "$t" && [ "$of" = "$nonce" ]; then
-  case $head in '' | *[!0-9a-f]*) echo unmade; exit 0 ;; esac
-  case $old_boot in '' | *[!0-9a-fA-F-]*) old_boot= ;; esac
-  cur_boot=
-  read -r cur_boot 2>/dev/null < /proc/sys/kernel/random/boot_id || cur_boot=
-  case $cur_boot in '' | *[!0-9a-fA-F-]*) cur_boot= ;; esac
+f=$work/egress/$nonce.patch t=$work/locks/$key.tree slow=$work/egress/$nonce.slow
+of= head= old_boot= tree_ours=0
+if [ -f "$t" ] && [ ! -L "$t" ] && read -r of head old_boot < "$t" && [ "$of" = "$nonce" ]; then
+  tree_ours=1
+fi
+case $old_boot in '' | *[!0-9a-fA-F-]*) old_boot= ;; esac
+cur_boot=
+read -r cur_boot 2>/dev/null < /proc/sys/kernel/random/boot_id || cur_boot=
+case $cur_boot in '' | *[!0-9a-fA-F-]*) cur_boot= ;; esac
+boot_diff=0
+if [ "$tree_ours" -eq 1 ] && [ -n "$old_boot" ] && [ -n "$cur_boot" ] && [ "$old_boot" != "$cur_boot" ]; then
+  boot_diff=1
+fi
+keep_tree() {
+  local kept=$work/kept/$key.$nonce
+  if [ -d "$work/trees/$key" ] && [ ! -L "$work/trees/$key" ] && [ ! -e "$kept" ] && [ ! -L "$kept" ]; then
+    mkdir -p -m 0700 -- "$work/kept" && [ -d "$work/kept" ] && [ ! -L "$work/kept" ] || return 1
+    mv -T -- "$work/trees/$key" "$kept" || return 1
+  elif [ -d "$kept" ] && [ ! -L "$kept" ] && [ ! -e "$work/trees/$key" ] && [ ! -L "$work/trees/$key" ]; then
+    :
+  elif [ ! -e "$work/trees/$key" ] && [ ! -L "$work/trees/$key" ]; then
+    rm -f -- "$t" "$f" "$f.restarted" "$slow"
+    printf '%s\n' "$*"
+    return 0
+  else
+    return 1
+  fi
+  rm -f -- "$t" "$f" "$f.restarted" "$slow"
+  printf 'kept %s\n' "$kept"
+}
+if [ "$tree_ours" -eq 1 ] && { [ ! -e "$f" ] || [ "$boot_diff" -eq 1 ]; }; then
+  case $head in '' | *[!0-9a-f]*) keep_tree none || exit 1; exit 0 ;; esac
   made=$work/tmp/$nonce.fetch
   mp_def=$(declare -f make_patch)
-  mkdir -p -- "$work/tmp" && rm -rf -- "$made" &&
+  mp_rc=0
+  if mkdir -p -- "$work/tmp" && rm -rf -- "$made"; then
     timeout -k 5 30 bash -c "$mp_def"'; make_patch "$1" "$2" "$3" "$4" "$5"' \
-      ap-make-patch "$work/repos/$key" "$work/trees/$key" "$head" "$made" "$f" 9>&- ||
-    { rm -rf -- "$made"; echo unmade; exit 0; }
-  if [ -n "$old_boot" ] && [ -n "$cur_boot" ] && [ "$old_boot" != "$cur_boot" ]; then
+      ap-make-patch "$work/repos/$key" "$work/trees/$key" "$head" "$made" "$f" 9>&- || mp_rc=$?
+  else
+    mp_rc=1
+  fi
+  rm -rf -- "$made"
+  if [ "$mp_rc" -ne 0 ]; then
+    if [ "$mp_rc" -eq 124 ] || [ "$mp_rc" -eq 137 ]; then
+      if [ -f "$slow" ] && [ ! -L "$slow" ]; then
+        keep_tree none || exit 1
+        exit 0
+      fi
+      [ ! -L "$slow" ] && (umask 077; printf '1\n' > "$slow") 2>/dev/null || exit 1
+      echo slow
+      exit 0
+    fi
+    keep_tree none || exit 1
+    exit 0
+  fi
+  rm -f -- "$slow"
+  if [ "$boot_diff" -eq 1 ]; then
     printf '1\n' > "$f.restarted" 2>/dev/null || true
+  else
+    rm -f -- "$f.restarted"
   fi
 fi
 if [ -f "$f" ] && [ ! -L "$f" ]; then
   n=$(wc -c < "$f") || exit 1
   n=${n//[!0-9]/}
   if [ "$n" -gt "$max" ]; then
-    printf 'too_large %s\n' "$n"
-    rm -f -- "$f" "$f.restarted"
+    if [ "$tree_ours" -eq 1 ]; then
+      keep_tree too_large "$n" || exit 1
+    else
+      printf 'too_large %s\n' "$n"
+      rm -f -- "$f" "$f.restarted" "$slow"
+    fi
   else
     restarted=
     [ -f "$f.restarted" ] && [ ! -L "$f.restarted" ] && restarted=" after_restart"
     printf 'patch %s%s\n' "$n" "$restarted" && cat -- "$f" || exit 1
   fi
 else
+  rm -f -- "$f.restarted" "$slow"
+  if [ "$tree_ours" -eq 1 ]; then rm -f -- "$t"; fi
   echo none
 fi
 exit 0"#;
-/// Removes the patch file on the PC after this host has written it whole to its disk (R88 (g)).
+/// Removes the patch file, its marks, and `<key>.tree` (when it names this launch) on the PC after
+/// this host has written the patch whole to its disk (R88 (g)).
 const PATCH_DROP: &str = r#"work=$1 key=$2 nonce=$3
 case $key in ????????????????) ;; *) exit 2 ;; esac
 case $key in *[!0-9a-f]*) exit 2 ;; esac
@@ -274,6 +331,12 @@ flock -w 25 9 || exit 1
 f=$work/egress/$nonce.patch
 if [ -f "$f" ] && [ ! -L "$f" ]; then rm -f -- "$f"; fi
 if [ -f "$f.restarted" ] && [ ! -L "$f.restarted" ]; then rm -f -- "$f.restarted"; fi
+slow=$work/egress/$nonce.slow
+if [ -f "$slow" ] && [ ! -L "$slow" ]; then rm -f -- "$slow"; fi
+t=$work/locks/$key.tree of=
+if [ -f "$t" ] && [ ! -L "$t" ] && read -r of _ < "$t" && [ "$of" = "$nonce" ]; then
+  rm -f -- "$t"
+fi
 exit 0"#;
 /// Bound for `PATCH_FETCH`: above 11 s (CLI TERM wait) + 25 s (`flock -w 25`) + 35 s (`make_patch`
 /// `timeout -k 5 30`).
@@ -1093,10 +1156,14 @@ pub(super) enum Fetched {
     Gone,
     /// The key's lock is busy on the PC; skip this key and continue collecting others.
     Busy,
+    /// Making the patch timed out once (status 124 or 137); debt and tree stay.
+    Slow,
+    /// The tree was renamed aside on the PC to this path (`<work>/kept/<key>.<nonce>`).
+    Kept(String),
     /// No answer: stop collecting; a later contact may have one.
     Silent,
-    /// `pc_patch_too_large` over 8 MiB, or `pc_patch_refused` when the patch could not be made or the
-    /// answer cannot be read.
+    /// `pc_patch_too_large` over 8 MiB (with no tree naming this launch), or `pc_patch_refused`
+    /// when the patch could not be made or the answer cannot be read.
     Bad(&'static str),
 }
 /// The fetch of an author's patch (R84), once the launch on the PC has ended.
@@ -1150,6 +1217,19 @@ fn answer(out: &[u8]) -> Fetched {
     }
     if head == "busy" {
         return Fetched::Busy;
+    }
+    if head == "slow" {
+        return Fetched::Slow;
+    }
+    if let Some(path) = head.strip_prefix("kept ") {
+        return if path.starts_with('/')
+            && !path.contains('\0')
+            && !path.chars().any(char::is_control)
+        {
+            Fetched::Kept(path.to_owned())
+        } else {
+            REFUSED
+        };
     }
     if let Some(n) = head.strip_prefix("too_large ").and_then(size) {
         return if n > PATCH_MAX { TOO_LARGE } else { REFUSED };
@@ -1392,6 +1472,33 @@ pub(super) fn owe(
         }
     }
 }
+fn is_key(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+/// Best-effort key extraction for an unreadable debt file: from its parsed `"key"`, from a
+/// truncated JSON `"key": "<16-hex>"`, or from its filename stem (`<key>` or `<key>.<rest>`).
+fn key_from_debt(path: &Path, bytes: Option<&[u8]>, owed: Option<&Value>) -> Option<String> {
+    if let Some(k) = owed.and_then(|v| v["key"].as_str()).filter(|k| is_key(k)) {
+        return Some(k.to_owned());
+    }
+    if let Some(text) = bytes.and_then(|b| std::str::from_utf8(b).ok())
+        && let Some(pos) = text.find("\"key\"")
+        && let Some(rest) = text[pos + 5..].trim_start().strip_prefix(':')
+        && let Some(rest) = rest.trim_start().strip_prefix('"')
+        && let Some(end) = rest.find('"')
+        && is_key(&rest[..end])
+    {
+        return Some(rest[..end].to_owned());
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str())?;
+    if is_key(stem) {
+        return Some(stem.to_owned());
+    }
+    let first = stem.split('.').next()?;
+    is_key(first).then(|| first.to_owned())
+}
 /// The patches earlier launches of the same stage account still owe (R88 (d)), fetched now that the
 /// PC has answered: each whose `ap run` and scope have ended, up to the first that gets no answer.
 /// Returns true when any patch remains owed for `q`'s own key on the same stage account.
@@ -1409,17 +1516,30 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> bool {
     let mut owed_for_key = false;
     for path in paths {
         // Another call that held the lock may have settled the file before this one got it.
-        let Ok(file) = File::open(&path) else {
-            continue;
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                if let Some(key) = key_from_debt(&path, None, None) {
+                    owed_for_key |= key == target_key;
+                } else {
+                    eprintln!(
+                        "ap run: {}: unreadable debt file ({e}); key unknown, not blocking",
+                        path.display()
+                    );
+                }
+                continue;
+            }
         };
         let locked = file.try_lock().is_err();
         if !path.exists() {
             continue;
         }
-        let owed: Value = fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let raw = fs::read(&path).ok();
+        let parsed = raw
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok());
+        let owed = parsed.as_ref().unwrap_or(&Value::Null);
         let member = |k: &str| owed[k].as_str();
         let (Some(out), Some(unit), Some(nonce), Some(key)) = (
             member("out"),
@@ -1427,6 +1547,19 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> bool {
             member("nonce"),
             member("key"),
         ) else {
+            if member("ssh").is_some_and(|v| v != stages.ssh)
+                || member("work").is_some_and(|v| v != stages.work)
+            {
+                continue;
+            }
+            if let Some(key) = key_from_debt(&path, raw.as_deref(), parsed.as_ref()) {
+                owed_for_key |= key == target_key;
+            } else {
+                eprintln!(
+                    "ap run: {}: unreadable debt file; key unknown, not blocking",
+                    path.display()
+                );
+            }
             continue;
         };
         let same = member("ssh") == Some(&stages.ssh) && member("work") == Some(&stages.work);
@@ -1446,7 +1579,7 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> bool {
                 silent = true;
                 owed_for_key |= key == target_key;
             }
-            Fetched::Busy => {
+            Fetched::Busy | Fetched::Slow => {
                 owed_for_key |= key == target_key;
             }
             fetched => {
@@ -1556,7 +1689,7 @@ impl PatchErr {
 }
 const PATCH_DETAIL_MAX: usize = 300;
 /// Replaces control characters with `?` and truncates to at most 300 UTF-8 bytes.
-fn sanitize_detail(path: &str) -> String {
+pub(super) fn sanitize_detail(path: &str) -> String {
     let mut out = String::new();
     for ch in path.chars() {
         let c = if ch.is_control() { '?' } else { ch };

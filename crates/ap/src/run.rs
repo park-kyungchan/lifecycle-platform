@@ -2649,9 +2649,12 @@ fn keep_pc_evidence(out: &str, (output, errs): &(File, File), record: &mut Value
     }
 }
 /// A fetched patch on this host's disk under the nonce of its launch (owner-only, created anew),
-/// `<out>.<nonce>.patch`, else `aside`: the PC has removed its copy, so nothing else happens to it
-/// first (`specs/ap/run.md` R88 (g)). None, and said, when neither file could be written.
+/// `<out>.<nonce>.patch`, else `aside`: the PC keeps its copy until `PATCH_DROP` removes it after
+/// this host has written it whole (`specs/ap/run.md` R88 (g)). An existing regular file holding the
+/// exact same bytes is accepted as written. None, and said, when neither file could be written.
 fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<String> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     for path in [
         format!("{out}.{nonce}.patch"),
@@ -2662,13 +2665,42 @@ fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<Stri
             .create_new(true)
             .mode(OWNER_ONLY)
             .open(&path);
-        let written = made.and_then(|mut f| {
-            let done = f.write_all(bytes).and_then(|()| f.sync_all());
-            // Only a file this call made is removed.
-            done.inspect_err(|_| drop(std::fs::remove_file(&path)))
-        });
-        match written {
-            Ok(()) => return Some(path),
+        match made {
+            Ok(mut f) => {
+                let done = f.write_all(bytes).and_then(|()| f.sync_all());
+                match done {
+                    Ok(()) => return Some(path),
+                    Err(e) => {
+                        // Only a file this call made is removed.
+                        let _ = std::fs::remove_file(&path);
+                        eprintln!("ap run: the patch could not be written to {path}: {e}");
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let same = std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+                    && open(
+                        &path,
+                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .is_ok_and(|fd| {
+                        let mut f = std::fs::File::from(fd);
+                        let Ok(meta) = f.metadata() else {
+                            return false;
+                        };
+                        if !meta.is_file() || meta.len() != bytes.len() as u64 {
+                            return false;
+                        }
+                        let mut existing = Vec::with_capacity(bytes.len());
+                        f.read_to_end(&mut existing).is_ok() && existing == bytes
+                    });
+                if same {
+                    return Some(path);
+                }
+                eprintln!("ap run: the patch could not be written to {path}: {e}");
+            }
             Err(e) => eprintln!("ap run: the patch could not be written to {path}: {e}"),
         }
     }
@@ -2792,7 +2824,8 @@ fn late_patch(
         }
         (pc::Fetched::Gone, _) if stream_began(out) => ("pc_patch_lost", None),
         (pc::Fetched::Gone, _) => ("launch", None),
-        (pc::Fetched::Silent | pc::Fetched::Busy, _) => return false,
+        (pc::Fetched::Silent | pc::Fetched::Busy | pc::Fetched::Slow, _) => return false,
+        (pc::Fetched::Kept(path), _) => ("pc_patch_kept_on_pc", Some(pc::sanitize_detail(&path))),
         (pc::Fetched::Bad(reason), _) => (reason, None),
     };
     record["patch_reason"] = json!(reason);
@@ -4182,7 +4215,10 @@ fn attempt(
     // The patch of an author whose launch on the PC ended `ok` is applied to `cwd`, or refused with
     // `cwd` as it was; one that is not applied is kept apart, named with the launch's state (R84,
     // R88). Whatever ended the launch, the screen comes first (R88 (f)).
-    let mut answered = !matches!(fetched, Some(pc::Fetched::Silent | pc::Fetched::Busy));
+    let mut answered = !matches!(
+        fetched,
+        Some(pc::Fetched::Silent | pc::Fetched::Busy | pc::Fetched::Slow)
+    );
     let mut should_drop = false;
     if let (Some(fetched), Some(made)) = (fetched, &staged) {
         let ok = record["state"] == "ok";
@@ -4232,7 +4268,14 @@ fn attempt(
             }
             pc::Fetched::Gone if offset > 0 => (Some("pc_patch_lost"), None, vec![]),
             pc::Fetched::Gone => (Some("launch"), None, vec![]),
-            pc::Fetched::Silent | pc::Fetched::Busy => (Some("pc_patch_waiting"), None, vec![]),
+            pc::Fetched::Silent | pc::Fetched::Busy | pc::Fetched::Slow => {
+                (Some("pc_patch_waiting"), None, vec![])
+            }
+            pc::Fetched::Kept(path) => (
+                Some("pc_patch_kept_on_pc"),
+                Some(pc::sanitize_detail(&path)),
+                vec![],
+            ),
             pc::Fetched::Bad(reason) => (Some(reason), None, vec![]),
         };
         if !bytes.is_empty() {

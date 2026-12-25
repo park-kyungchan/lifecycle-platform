@@ -164,25 +164,47 @@ rm -f -- "$work/locks/$key.role" && printf '%s %s\n' "$$" "$role" > "$work/locks
 say "locked $nonce"
 touch -- "$work/used/$key"
 
-# A tree no call has used for seven days goes, under its key's lock (check.md R12).
+# A tree no call has used for seven days goes, under its key's lock (check.md R12), except a key
+# whose <key>.tree exists, which waits 30 days (run.md R88).
 stale() {
-  if [ -e "$work/used/$1" ]; then set -- "$work/used/$1"; else set -- "$work/trees/$1" "$work/repos/$1" "$work/bun-cache/$1"; fi
-  for p; do [ ! -e "$p" ] || [ -n "$(find "$p" -maxdepth 0 -mtime +6)" ] || return 1; done
+  local k=$1 age=$2
+  if [ -e "$work/used/$k" ]; then set -- "$work/used/$k"; else set -- "$work/trees/$k" "$work/repos/$k" "$work/bun-cache/$k"; fi
+  for p; do [ ! -e "$p" ] || [ -n "$(find "$p" -maxdepth 0 -mtime "+$age")" ] || return 1; done
 }
 for d in "$work"/trees/* "$work"/repos/* "$work"/bun-cache/*; do
   k=${d##*/}
   case $k in "$key" | *[!0-9a-f]*) continue ;; ????????????????) ;; *) continue ;; esac
   [ -e "$d" ] || continue
-  ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/bun-cache/$k" "$work/used/$k" "$work/locks/$k.role" "$work/locks/$k.tree" ) 8>"$work/locks/$k" 9>&-
+  (
+    flock -n 8 || exit 0
+    if [ -e "$work/locks/$k.tree" ] || [ -L "$work/locks/$k.tree" ]; then
+      stale "$k" 29 && { [ ! -e "$work/locks/$k.tree" ] || [ -n "$(find "$work/locks/$k.tree" -maxdepth 0 -mtime +29)" ]; } || exit 0
+    else
+      stale "$k" 6 || exit 0
+    fi
+    clean "$work/trees/$k" "$work/repos/$k" "$work/bun-cache/$k" "$work/used/$k" "$work/locks/$k.role" "$work/locks/$k.tree"
+  ) 8>"$work/locks/$k" 9>&-
 done
 # What a call left without its cleanup, a day later: a temporary directory, a home, a lines file no
-# fetch removed.
-for d in tmp homes egress; do
+# fetch removed. Owed patches, their marks, and kept trees wait 30 days (run.md R88).
+for d in tmp homes; do
   find "$work/$d" -mindepth 1 -maxdepth 1 -mmin +1440 -print0 | while IFS= read -r -d '' old; do
     case $old in "$tmp" | "$home") continue ;; esac
     clean "$old"
   done
 done
+find "$work/egress" -mindepth 1 -maxdepth 1 -mmin +1440 -print0 | while IFS= read -r -d '' old; do
+  case ${old##*/} in
+    *.patch | *.patch.restarted | *.slow)
+      [ -n "$(find "$old" -maxdepth 0 -mtime +29)" ] || continue ;;
+  esac
+  clean "$old"
+done
+if [ -d "$work/kept" ] && [ ! -L "$work/kept" ]; then
+  find "$work/kept" -mindepth 1 -maxdepth 1 -mtime +29 -print0 | while IFS= read -r -d '' old; do
+    clean "$old"
+  done
+fi
 
 # The repository and the tree as `ap check` keeps them (check.md R6), and the ref origin/main. The file
 # <key>.tree names the launch whose tree stands, for the fetch of its patch (run.md R88): the earlier one's
