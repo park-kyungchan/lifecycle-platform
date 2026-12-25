@@ -37,8 +37,9 @@ same: the four merge settings; the Actions policy
 `selected` with the actions GitHub owns, no other verified creator, SHA pinning, and the patterns its
 workflows use (lifecycle-platform `Swatinem/rust-cache@*`; academy-platform `Swatinem/rust-cache@*` and
 `oven-sh/setup-bun@*`; lifecycle-corpus none); Dependabot alerts and Dependabot security pull requests on;
-secret scanning and its push protection `enabled` (the form of GitHub's `security_and_analysis` answer of a
-public repository); and no Actions secret (`actions_secrets` empty), since no workflow of the three reads one.
+secret scanning and its push protection `enabled` for the two public repositories (whose GitHub
+`security_and_analysis` answer holds them; `academy-platform` is private, GitHub answers `null` for it,
+so its entry holds neither); and no Actions secret (`actions_secrets` empty), since no workflow of the three reads one.
 
 The protection of `main` is split into `ruleset-main-checks.json` (checks, deletion, non-fast-forward) and
 `ruleset-main-pull-request.json` (the pull-request rule), both with no bypass actors (`bypass_actors: []`).

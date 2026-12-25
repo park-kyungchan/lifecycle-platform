@@ -978,18 +978,23 @@ class Files(unittest.TestCase):
         rulesets, entries, visibility = module.load(str(HERE / "repositories.json"))
         settings = {"allow_merge_commit": True, "allow_squash_merge": False, "allow_rebase_merge": False, "delete_branch_on_merge": True}
 
-        def public(repository, patterns):
-            return {"repository": repository, "settings": settings,
-                    "actions": {"enabled": True, "allowed_actions": "selected", "sha_pinning_required": True,
-                                "selected_actions": {"github_owned_allowed": True, "verified_allowed": False,
-                                                     "patterns_allowed": patterns}},
-                    "vulnerability_alerts": True, "automated_security_fixes": True,
-                    "secret_scanning": "enabled", "secret_scanning_push_protection": "enabled", "actions_secrets": []}
+        def entry(repository, patterns, *, security_and_analysis=True):
+            value = {"repository": repository, "settings": settings,
+                     "actions": {"enabled": True, "allowed_actions": "selected", "sha_pinning_required": True,
+                                 "selected_actions": {"github_owned_allowed": True, "verified_allowed": False,
+                                                      "patterns_allowed": patterns}},
+                     "vulnerability_alerts": True, "automated_security_fixes": True,
+                     "actions_secrets": []}
+            if security_and_analysis:
+                value["secret_scanning"] = "enabled"
+                value["secret_scanning_push_protection"] = "enabled"
+            return value
 
         self.assertEqual(entries, [
-            public("park-kyungchan/lifecycle-platform", ["Swatinem/rust-cache@*"]),
-            public("park-kyungchan/academy-platform", ["Swatinem/rust-cache@*", "oven-sh/setup-bun@*"]),
-            public("park-kyungchan/lifecycle-corpus", []),
+            entry("park-kyungchan/lifecycle-platform", ["Swatinem/rust-cache@*"]),
+            entry("park-kyungchan/academy-platform", ["Swatinem/rust-cache@*", "oven-sh/setup-bun@*"],
+                  security_and_analysis=False),
+            entry("park-kyungchan/lifecycle-corpus", []),
         ])
         self.assertEqual(visibility, {
             "park-kyungchan/lifecycle-platform": "public",
