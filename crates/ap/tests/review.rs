@@ -5921,3 +5921,286 @@ fn r6_r14_same_family_pairs_admission() {
     );
     h.finish();
 }
+
+// spec: specs/ap/review.md#R6
+// spec: specs/ap/review.md#R14
+// spec: specs/ap/review.md#R15
+#[test]
+fn r6_r14_same_family_pairs_origin_main_and_base() {
+    struct FetchFailFake {
+        inner: GateHarness,
+        fetches: usize,
+        pauses: Vec<std::time::Duration>,
+    }
+    impl System for FetchFailFake {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if program == "git" && argv.iter().any(|a| a == "fetch") {
+                self.fetches += 1;
+                return Ok(Reply {
+                    success: false,
+                    exit: Some(128),
+                    stdout: vec![],
+                    bytes: b"network down".to_vec(),
+                });
+            }
+            self.inner.call(program, argv, body, ms)
+        }
+        fn pause(&mut self, duration: std::time::Duration) {
+            self.pauses.push(duration);
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn work_root(&self) -> PathBuf {
+            self.inner.work_root()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+            self.inner.keep_report(sha, bytes)
+        }
+    }
+
+    let setup_pair = |h: &mut GateHarness| -> String {
+        let prompt_path = h
+            .work
+            .join("example/prompt.md")
+            .to_string_lossy()
+            .into_owned();
+        h.files
+            .insert(prompt_path.clone(), b"Review prompt\n".to_vec());
+        let mut p = admission_policy(Some(true));
+        p["models"]["allowed"] =
+            json!(["opus", "sonnet", "gemini-4-neon-high", "gemini-helium-high"]);
+        p["accounts"] = json!({"claude": ["/scratch/a"], "agy": ["/scratch/g"]});
+        p["quota_routing"]["tiers"] = json!({
+            "review_large": [
+                {"runtime": "claude", "model": "opus", "effort": "high"},
+                {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+            ],
+        });
+        p["repositories"] = json!({"owner/repo": {"clone": h.clone.to_str().unwrap()}});
+        p["units"] =
+            json!({"approval": {"contract": "verifier", "guarded": ["guarded.rs"], "sample": 2}});
+        p["reviews"] = json!({
+            "rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]],
+            "same_family_pairs": [["opus", "opus"]],
+        });
+        std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
+        prompt_path
+    };
+    let pair_req = |prompt_path: &str, base: &str, head: &str| {
+        let mut r = admission_request("opus", None);
+        r["prompt"] = json!(prompt_path);
+        r["base"] = json!(base);
+        r["head"] = json!(head);
+        r["author_model"] = json!("opus");
+        r
+    };
+
+    // 1. ci/gate-files.json exists only on origin/main (added after PR branched from base).
+    {
+        let mut h = GateHarness::new("sfp-list-on-main");
+        let prompt_path = setup_pair(&mut h);
+        let wt = h.seed_work("wt");
+        std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+        std::fs::write(wt.join("guarded.rs"), b"base\n").unwrap();
+        std::fs::write(wt.join("gate-target.sh"), b"base\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt", "guarded.rs", "gate-target.sh"]);
+        let base_sha = GateHarness::commit_at(&wt, "base", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+        GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+        // PR branched from base_sha changes gate-target.sh before main gets ci/gate-files.json.
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base_sha]);
+        std::fs::write(wt.join("gate-target.sh"), b"changed\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "gate-target.sh"]);
+        let pr_head = GateHarness::commit_at(&wt, "pr change", None);
+        GateHarness::run_git(
+            &h.clone,
+            &["fetch", "--quiet", wt.to_str().unwrap(), &pr_head],
+        );
+
+        // Advance origin/main with ci/gate-files.json (do not pre-fetch into h.clone).
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "main"]);
+        gate_put_list(&wt, br#"{"paths":["gate-target.sh"]}"#);
+        GateHarness::commit_at(&wt, "add gate list", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &pair_req(&prompt_path, &base_sha, &pr_head),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(detail["family"], "anthropic");
+        assert_eq!(detail["author_family"], "anthropic");
+        assert_eq!(detail["reason"], "guarded_path");
+        assert_eq!(detail["paths"], json!(["gate-target.sh"]));
+        h.finish();
+    }
+
+    // 2. Entry exists only on origin/main (added to ci/gate-files.json after PR branched from base).
+    {
+        let mut h = GateHarness::new("sfp-entry-on-main");
+        let prompt_path = setup_pair(&mut h);
+        let wt = h.seed_work("wt");
+        std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+        std::fs::write(wt.join("old-gate.sh"), b"base\n").unwrap();
+        std::fs::write(wt.join("new-gate.sh"), b"base\n").unwrap();
+        gate_put_list(&wt, br#"{"paths":["old-gate.sh"]}"#);
+        GateHarness::run_git(&wt, &["add", "safe.txt", "old-gate.sh", "new-gate.sh"]);
+        let base_sha = GateHarness::commit_at(&wt, "base", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+        GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base_sha]);
+        std::fs::write(wt.join("new-gate.sh"), b"changed\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "new-gate.sh"]);
+        let pr_head = GateHarness::commit_at(&wt, "pr change", None);
+        GateHarness::run_git(
+            &h.clone,
+            &["fetch", "--quiet", wt.to_str().unwrap(), &pr_head],
+        );
+
+        // Advance origin/main with new-gate.sh added to ci/gate-files.json (do not pre-fetch into h.clone).
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "main"]);
+        gate_put_list(&wt, br#"{"paths":["old-gate.sh","new-gate.sh"]}"#);
+        GateHarness::commit_at(&wt, "add new gate entry", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &pair_req(&prompt_path, &base_sha, &pr_head),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(detail["family"], "anthropic");
+        assert_eq!(detail["author_family"], "anthropic");
+        assert_eq!(detail["reason"], "guarded_path");
+        assert_eq!(detail["paths"], json!(["new-gate.sh"]));
+        h.finish();
+    }
+
+    // 3. origin/main cannot be fetched (even with both commits local and no gate list): refused, never admitted.
+    {
+        let mut h = GateHarness::new("sfp-fetch-fails");
+        let prompt_path = setup_pair(&mut h);
+        let wt = h.seed_work("wt");
+        std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt"]);
+        let base_sha = GateHarness::commit_at(&wt, "base", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+        GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base_sha]);
+        std::fs::write(wt.join("safe.txt"), b"changed\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt"]);
+        let safe_head = GateHarness::commit_at(&wt, "safe change", None);
+        GateHarness::run_git(
+            &h.clone,
+            &["fetch", "--quiet", wt.to_str().unwrap(), &safe_head],
+        );
+
+        let mut ff = FetchFailFake {
+            inner: h,
+            fetches: 0,
+            pauses: vec![],
+        };
+        let err = execute(
+            &mut ff,
+            "start",
+            &pair_req(&prompt_path, &base_sha, &safe_head),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "review_same_family");
+        assert_eq!(err.field, "model");
+        assert_eq!(err.detail["family"], "anthropic");
+        assert_eq!(err.detail["author_family"], "anthropic");
+        assert_eq!(err.detail["reason"], "paths_unreadable");
+        assert_eq!(err.detail["cause"], "list_not_refreshed");
+        assert_eq!(ff.fetches, 3);
+        ff.inner.finish();
+    }
+
+    // 4. Caller names a wrong base (differs from R15's merge base with origin/main): refused base_differs.
+    {
+        let mut h = GateHarness::new("sfp-base-differs");
+        let prompt_path = setup_pair(&mut h);
+        let wt = h.seed_work("wt");
+        std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+        std::fs::write(wt.join("guarded.rs"), b"base\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt", "guarded.rs"]);
+        let base_sha = GateHarness::commit_at(&wt, "base", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+        GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+        // PR hides guarded.rs in c1 and asks the caller to pass base = c1 instead of base_sha.
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base_sha]);
+        std::fs::write(wt.join("guarded.rs"), b"hidden\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "guarded.rs"]);
+        let c1 = GateHarness::commit_at(&wt, "guarded commit", None);
+        std::fs::write(wt.join("safe.txt"), b"changed\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt"]);
+        let pr_head = GateHarness::commit_at(&wt, "safe commit", None);
+        GateHarness::run_git(
+            &h.clone,
+            &["fetch", "--quiet", wt.to_str().unwrap(), &pr_head],
+        );
+
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &pair_req(&prompt_path, &c1, &pr_head),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(detail["family"], "anthropic");
+        assert_eq!(detail["author_family"], "anthropic");
+        assert_eq!(detail["reason"], "paths_unreadable");
+        assert_eq!(detail["cause"], "base_differs");
+        h.finish();
+    }
+
+    // 5. Corrupt ci/gate-files.json on origin/main with matching base: refused gate_files_unread.
+    {
+        let mut h = GateHarness::new("sfp-corrupt-on-main");
+        let prompt_path = setup_pair(&mut h);
+        let wt = h.seed_work("wt");
+        std::fs::write(wt.join("safe.txt"), b"base\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt"]);
+        let base_sha = GateHarness::commit_at(&wt, "base", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+        GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base_sha]);
+        std::fs::write(wt.join("safe.txt"), b"changed\n").unwrap();
+        GateHarness::run_git(&wt, &["add", "safe.txt"]);
+        let pr_head = GateHarness::commit_at(&wt, "safe change", None);
+        GateHarness::run_git(
+            &h.clone,
+            &["fetch", "--quiet", wt.to_str().unwrap(), &pr_head],
+        );
+
+        GateHarness::run_git(&wt, &["checkout", "--quiet", "main"]);
+        gate_put_list(&wt, b"{not json");
+        GateHarness::commit_at(&wt, "corrupt list", None);
+        GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
+
+        let detail = gate_refusal(
+            &mut h,
+            "start",
+            &pair_req(&prompt_path, &base_sha, &pr_head),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(detail["family"], "anthropic");
+        assert_eq!(detail["author_family"], "anthropic");
+        assert_eq!(detail["reason"], "paths_unreadable");
+        assert_eq!(detail["cause"], "gate_files_unread");
+        h.finish();
+    }
+}

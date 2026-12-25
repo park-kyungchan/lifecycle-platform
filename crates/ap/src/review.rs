@@ -873,9 +873,10 @@ fn start_admission(
     };
     if model_family == author {
         // A standing `[author_model, model]` pair in `reviews.same_family_pairs` admits a
-        // pull request (never a landed packet) only when no changed path between `base` and `head`
-        // matches `units.approval.guarded` or `ci/gate-files.json`, failing closed if unreadable
-        // (`specs/ap/review.md` R6, R14).
+        // pull request (never a landed packet) only when `base` matches R15's merge base and no
+        // changed path to `head` matches `units.approval.guarded` or the R15 union of
+        // `ci/gate-files.json`, failing closed if unreadable or unrefreshed
+        // (`specs/ap/review.md` R6, R14, R15).
         let mut pair_refusal: Option<Value> = None;
         if has_pull_request
             && let Some(author_model) = r.get("author_model").and_then(Value::as_str)
