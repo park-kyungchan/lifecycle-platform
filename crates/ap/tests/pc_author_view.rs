@@ -2805,9 +2805,21 @@ fn r88_stage_ended_by_signal_makes_patch_before_releasing_lock() {
             std::env::var("PATH").unwrap_or_default()
         );
         let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
-        let mut child = Command::new("bash")
+        // Background runners leave SIGINT ignored, which bash cannot trap; restore defaults first.
+        let mut child = Command::new("env")
             .args([
-                "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
+                "--default-signal=HUP,TERM,INT",
+                "bash",
+                "-c",
+                STAGE,
+                "ap-stage",
+                &work,
+                KEY,
+                NONCE,
+                "60",
+                &cwd,
+                &scratch,
+                SESSION,
             ])
             .args([
                 "outside",

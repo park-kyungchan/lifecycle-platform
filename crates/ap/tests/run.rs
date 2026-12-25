@@ -801,10 +801,9 @@ impl System for Fake {
                             .is_ok_and(|s| s.success())
                         };
                         signal("-HUP");
-                        for _ in 0..100 {
-                            if !signal("-0") {
-                                break;
-                            }
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(10);
+                        while std::time::Instant::now() < deadline && signal("-0") {
                             std::thread::sleep(std::time::Duration::from_millis(100));
                         }
                     }
@@ -18201,12 +18200,27 @@ impl Fake {
         f.pc_mode("");
         f
     }
-    /// A later look that reaches the PC; it ends `ok` whatever it fetched. The earlier record.
+    /// A later look that reaches the PC; it ends `ok` whatever it fetched, on this host when a
+    /// patch is still owed after the call, else on the PC. The earlier record.
     fn contact(&mut self, out: &str) -> Value {
         let (v, status) = self.run(&self.look(out)).unwrap();
-        assert_eq!((status, &v["host"]), (0, &json!("pc")), "{v}");
+        let record = self.record("x.md");
+        let (host, reason) = if self
+            .owed()
+            .iter()
+            .any(|p| p.extension().is_some_and(|x| x == "json"))
+        {
+            (json!("local"), json!("pc_patch_owed"))
+        } else {
+            (json!("pc"), Value::Null)
+        };
+        assert_eq!(
+            (status, &v["host"], &v["host_reason"]),
+            (0, &host, &reason),
+            "{v}"
+        );
         assert!(v.get("patch").is_none(), "{v}");
-        self.record("x.md")
+        record
     }
     /// The commit the screen saw (R88 (f)): `HEAD` of the record's `cwd`, null when that is gone.
     fn screened_head(&self, v: &Value) -> Value {
@@ -18272,7 +18286,12 @@ fn pc_r88_a_changed_tree_gives_its_patch_at_every_end_of_the_cli_named_with_its_
         r["timeout_seconds"] = json!(120);
         let began = std::time::Instant::now();
         let (v, status) = f.run(&r).unwrap();
-        assert!(began.elapsed().as_secs() < 60, "{mode}: the side was ended");
+        let took = began.elapsed();
+        eprintln!("{mode}: {took:?}");
+        assert!(
+            took.as_secs() < 60,
+            "{mode}: the side was ended in {took:?}"
+        );
         assert_eq!(
             (status, &v["state"], &v["unmet"], &v["patch_reason"]),
             (code, &json!(state), &unmet, &json!("not_ok")),
@@ -18382,6 +18401,13 @@ fn pc_r88_a_launch_whose_ap_run_died_is_fetched_and_a_live_one_is_left() {
     let unit = record["unit"].as_str().unwrap().to_owned();
     f.alive.insert(unit.clone());
     assert_eq!(f.contact("y2.md")["patch_reason"], "pc_patch_waiting");
+    assert_eq!(f.owed().len(), 1);
+    let (a, status) = f.run(&f.pc_author("implementer", "a.md")).unwrap();
+    assert_eq!(
+        (status, &a["host_reason"], &a["attempts"]),
+        (3, &json!("pc_patch_owed"), &json!([])),
+        "{a}"
+    );
     assert_eq!(f.owed().len(), 1);
     f.alive.remove(&unit);
     let v = f.contact("y3.md");
