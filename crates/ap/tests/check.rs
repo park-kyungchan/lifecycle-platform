@@ -1536,20 +1536,19 @@ fn r9_the_target_persists_per_worktree_and_one_worktree_waits_for_itself() {
     let waited = flock_waiter(&lock_path);
     let t = Instant::now();
     let mut waiting = w
-        .command(&[&d, "--timeout", "15", "--", "echo", "ran"])
+        .command(&[&d, "--timeout", "25", "--", "echo", "ran"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    // Wait until the call is seen blocked on the worktree lock (or has ended), then run another
+    // Wait until the call is seen blocked on the worktree lock, then run another
     // worktree's call while it is held back.
-    let wait_start = Instant::now();
-    while !waited()
-        && waiting.try_wait().unwrap().is_none()
-        && wait_start.elapsed() < Duration::from_secs(60)
-    {
+    let mut seen = waited();
+    while !seen && waiting.try_wait().unwrap().is_none() {
         std::thread::sleep(Duration::from_millis(10));
+        seen = waited();
     }
+    assert!(seen, "the call ended without waiting for the lock");
     let out = w.ap(&[&o, "--", "echo", "ran"]);
     assert_eq!(lines(&out.stdout), ["ran"]);
     let waiting = waiting.wait_with_output().unwrap();
@@ -2393,18 +2392,21 @@ fn flock_waiter(lock: &Path) -> impl Fn() -> bool + 'static {
     }
 }
 /// The build lock `lock` held until a process waits for it, then `after` longer: that process waits at
-/// least `after`, however long its own start takes. The thread returned releases the holder; two minutes
-/// with no waiter releases it as well.
-fn hold_until_waited(lock: &Path, after: Duration) -> std::thread::JoinHandle<()> {
+/// least `after`, however long its own start takes. The thread returned releases the holder and says
+/// whether it saw a waiter; two minutes without one release it as well.
+fn hold_until_waited(lock: &Path, after: Duration) -> std::thread::JoinHandle<bool> {
     let holder = hold(lock, "180");
     let waited = flock_waiter(lock);
     std::thread::spawn(move || {
         let start = Instant::now();
-        while !waited() && start.elapsed() < Duration::from_secs(120) {
+        let mut seen = waited();
+        while !seen && start.elapsed() < Duration::from_secs(120) {
             std::thread::sleep(Duration::from_millis(10));
+            seen = waited();
         }
         std::thread::sleep(after);
         release(holder);
+        seen
     })
 }
 /// The block of the repository's own `./check` that opens with `opening`, to its first `fi` at the
@@ -2489,7 +2491,7 @@ fn r15_the_row_holds_the_lock_wait() {
     let t = Instant::now();
     let out = w.ap(&[&d, "--", "sh", "-c", probe]);
     let elapsed = t.elapsed().as_secs_f64();
-    holder.join().unwrap();
+    assert!(holder.join().unwrap(), "no call waited for the lock");
     assert_eq!(lines(&out.stdout), ["held"], "{out:?}");
     let wait = last_wait(&w).as_f64().unwrap();
     assert!(
@@ -2542,7 +2544,7 @@ fn r15_the_row_holds_the_lock_wait() {
     let t = Instant::now();
     let out = w.command(&[&d]).env_remove("CI").output().unwrap();
     let elapsed = t.elapsed().as_secs_f64();
-    holder.join().unwrap();
+    assert!(holder.join().unwrap(), "no call waited for the lock");
     assert_eq!(
         (out.status.code(), lines(&out.stdout)),
         (Some(0), vec!["past 1 unset".to_owned()]),
