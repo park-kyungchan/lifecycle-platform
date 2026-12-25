@@ -5249,10 +5249,19 @@ mod tests {
     // spec: specs/ap/policy.md#R22
     #[test]
     fn multi_family_agy_claude_opus_verifies_google_implementer_and_blocks_anthropic() {
-        let policy: Value = serde_json::from_slice(include_bytes!(
+        let mut policy: Value = serde_json::from_slice(include_bytes!(
             "../../../../host/etc/agent-platform/policy.json"
         ))
         .unwrap();
+        let agy_claude_opus =
+            json!({"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"});
+        for tier in ["review_large", "review_medium"] {
+            let entries = policy["quota_routing"]["tiers"][tier]
+                .as_array_mut()
+                .unwrap();
+            assert_eq!(entries[0]["model"], "opus");
+            entries.insert(1, agy_claude_opus.clone());
+        }
         let requested = SelectedRoute {
             runtime: "claude".into(),
             model: "opus".into(),

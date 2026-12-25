@@ -1676,7 +1676,7 @@ def resolve_candidates(
     if args.model:
         refuse("model_override_requires_explicit_runtime", f"--model={args.model} cannot be combined with --runtime auto", exit_code=2)
 
-    # --runtime auto: 4-tier chain evaluated uniformly through check_candidate_eligible.
+    # --runtime auto: 3-tier chain evaluated uniformly through check_candidate_eligible.
     candidates: list[tuple[str, dict]] = []
     tier_skip_for_first: list[str] = []
 
@@ -2176,11 +2176,11 @@ def build_parser() -> argparse.ArgumentParser:
         description="Run one bounded headless agy-print, claude-print, or codex read-only call with atomic sidecar.",
     )
     p.add_argument("--trace-id", required=True, help="Unique trace identifier [A-Za-z0-9._-]{1,128}.")
-    p.add_argument("--runtime", choices=("agy", "claude", "codex", "auto"), default="agy", help="Target runtime (auto runs 4-tier cross-family fallback for review).")
+    p.add_argument("--runtime", choices=("agy", "claude", "codex", "auto"), default="agy", help="Target runtime (auto runs 3-tier cross-family fallback for review).")
     p.add_argument("--task", required=True, help="Task class passed to picker (e.g. extract, bounded, debug, review, design).")
     p.add_argument("--role", default="adhoc_review", help="Role label recorded in sidecar.")
     p.add_argument("--lane", choices=VALID_LANES, default="execution_order", help="Request lane recorded in sidecar.")
-    p.add_argument("--family", choices=("helium", "neon", "carbon", "opus"), default=None, help="Optional agy family override (opus=claude-opus-5-5-high).")
+    p.add_argument("--family", choices=("helium", "neon", "carbon", "opus"), default=None, help="Optional agy family override (opus=claude-opus-5-5-high; opus and carbon stand in no group of reviews.rank and are refused for --task review).")
     p.add_argument("--model", default=None, help="Optional explicit model override (validated against policy.json).")
     p.add_argument("--effort", choices=("low", "medium", "high", "xhigh"), default=None, help="Optional effort override.")
     p.add_argument("--floor", type=float, default=None, help="Optional picker weekly floor.")

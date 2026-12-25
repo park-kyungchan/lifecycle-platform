@@ -40,7 +40,7 @@ if "rank" in reviews_cfg:
         fail("policy_invalid", "reviews.rank is invalid")
     rr, ar = rank_of(groups, model), rank_of(groups, a.author_model)
     if rr is None or ar is None or rr > ar:
-        fail("review_below_author", f"{model} (rank {rr}) cannot review author_model {a.author_model} (rank {ar})")
+        fail("review_below_author", f"{model} (rank {rr}) cannot review author_model {a.author_model} (rank {ar}); groups: {json.dumps(groups)}")
 if isinstance(pol.get("routing"), dict) and pol["routing"].get("cross_family") is True:
     if model_family is None: fail("cross_family_unavailable", f"unknown model family: {model}")
     if author_family is None: fail("invalid_input", f"author_family unknown for author_model: {a.author_model}")
