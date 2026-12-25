@@ -121,11 +121,11 @@ _READ_MAPS_FN = None
 PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})  # Upload skip of task-dirs (R40) only; delete protection is below.
 # Protected paths (specs/ap/archive.md R26): defined once here for all delete/selection checks.
 PROTECTED_TASK_PREFIXES = ("edu-", "phone-")
-PROTECTED_PLATFORMS = ("academy-platform", "phone-harness-workspace")
+PROTECTED_PLATFORMS = ("academy-platform", "education-platform", "phone-harness-workspace")
 PROTECTED_PLATFORM_RE = re.compile(
-    r"(?:^|[-/])(?:" + "|".join(re.escape(p) for p in PROTECTED_PLATFORMS) + r")(?:[-/]|$)"
+    r"(?:^|-)(?:" + "|".join(re.escape(p) for p in PROTECTED_PLATFORMS) + r")(?:-|$)"
 )
-MAX_CWD_SCAN_BYTES = 16 * 1024 * 1024
+_PROTECTION_CACHE = {}
 REBUILDABLE_CLASS = "rebuildable"
 REBUILDABLE_DAYS = 3
 REBUILDABLE_DIR_NAMES = frozenset({"target", "node_modules", ".venv"})
@@ -281,6 +281,8 @@ def session_files(jsonl_entry, dir_path, cutoff_ns):
             if stat.S_ISLNK(est.st_mode):
                 links += 1  # left out, never followed, counted (R9)
             elif stat.S_ISDIR(est.st_mode):
+                if _is_protected_component(e.name):
+                    return None
                 stack.append(e.path)
             elif stat.S_ISREG(est.st_mode):
                 if est.st_mtime_ns >= cutoff_ns:
@@ -2559,12 +2561,52 @@ def _work_roots_for_protect():
     return (os.path.normpath(work_root()), os.path.normpath(DEFAULT_WORK))
 
 
+def _is_protected_component(name):
+    return any(name == p or name.startswith(p + "-") for p in PROTECTED_PLATFORMS)
+
+
+def _stat_fp(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _stat_path_nofollow(abs_path):
+    """lstat an absolute path walking from / with O_NOFOLLOW; returns stat_result or None on error/symlink."""
+    got = walk_parent(rel(abs_path))
+    if isinstance(got, str):
+        return None
+    fd, name = got
+    try:
+        try:
+            return os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError:
+            return None
+    finally:
+        os.close(fd)
+
+
+def _fps_unchanged(fps):
+    for abs_path, old_fp in fps.items():
+        st = _stat_path_nofollow(abs_path)
+        if old_fp is None:
+            if st is not None:
+                return False
+        elif st is None or _stat_fp(st) != old_fp:
+            return False
+    return True
+
+
+def _cache_ctx():
+    return (os.path.normpath(work_root()), tuple(os.path.normpath(r) for r in roots()))
+
+
 def _is_protected_task_path(norm_path):
     for wroot in _work_roots_for_protect():
         prefix = wroot.rstrip("/") + "/"
         if norm_path.startswith(prefix):
-            top = norm_path[len(prefix):].split("/", 1)[0]
-            if top.startswith(PROTECTED_TASK_PREFIXES):
+            comps = norm_path[len(prefix):].split("/")
+            if comps and comps[0].startswith(PROTECTED_TASK_PREFIXES):
+                return True
+            if any(_is_protected_component(c) for c in comps if c):
                 return True
     return False
 
@@ -2618,38 +2660,47 @@ def _proj_name_status(proj_name):
     return None
 
 
-def _read_first_cwd(jsonl_path):
-    """Read the first non-empty string `cwd` field from a Claude session JSONL without following symlinks."""
+def _scan_cwd_file(jsonl_path):
+    """Scan every `cwd` in a Claude JSONL file to EOF without following symlinks or imposing a size limit.
+    Returns `(is_protected, file_fp)`. Lines without the bytes `b\"cwd\"` are not parsed.
+    Fails closed (protected) on no readable cwd, a line with `b\"cwd\"` that does not parse, a non-string/empty
+    `cwd` field, a protected cwd, any read error, symlink, non-regular file, or mid-read stat change."""
     if not jsonl_path:
-        return None
+        return True, None
     try:
         fd, pfd = _open_abs_nofollow(jsonl_path)
     except OSError:
-        return None
+        return True, None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return None
-        seen = 0
+            return True, None
+        fp = _stat_fp(st)
+        found_cwd = False
         with os.fdopen(fd, "rb") as f:
             fd = -1
             for raw in f:
-                seen += len(raw)
-                if seen > MAX_CWD_SCAN_BYTES:
-                    return None
                 if b"cwd" not in raw:
                     continue
                 try:
                     obj = json.loads(raw)
                 except ValueError:
-                    continue
-                if isinstance(obj, dict):
-                    cwd = obj.get("cwd")
-                    if isinstance(cwd, str) and cwd.strip():
-                        return cwd.strip()
-        return None
+                    return True, fp
+                if isinstance(obj, dict) and "cwd" in obj:
+                    cwd = obj["cwd"]
+                    if not isinstance(cwd, str) or not cwd.strip():
+                        return True, fp
+                    found_cwd = True
+                    if _is_protected_cwd(cwd.strip()):
+                        return True, fp
+            st2 = os.fstat(f.fileno())
+            if _stat_fp(st2) != fp:
+                return True, None
+        if not found_cwd:
+            return True, fp
+        return False, fp
     except (OSError, ValueError):
-        return None
+        return True, None
     finally:
         if fd >= 0:
             os.close(fd)
@@ -2662,7 +2713,251 @@ def _is_protected_cwd(cwd):
     if ".." in cwd.split("/"):
         return True
     norm = os.path.normpath(cwd)
-    return _is_protected_task_path(norm) or bool(PROTECTED_PLATFORM_RE.search(norm))
+    if _is_protected_task_path(norm):
+        return True
+    return any(_is_protected_component(c) for c in norm.split("/") if c)
+
+
+def _collect_session_jsonl_files(sess_dir, manifest_rows=None):
+    """Collect `.jsonl` files below `sess_dir` without following symlinks (max 2 open FDs at once),
+    recording `(dev, ino, size, mtime_ns, ctime_ns)` of walked directories. Also includes `.jsonl`
+    manifest rows under `sess_dir + '/'`. Returns `(jsonl_paths, dir_fps, failed)`."""
+    prefix = sess_dir.rstrip("/") + "/"
+    found = set()
+    if manifest_rows:
+        for r in manifest_rows:
+            rp = r.get("path") if isinstance(r, dict) else r
+            if isinstance(rp, str) and rp.endswith(".jsonl"):
+                norm_rp = os.path.normpath(rp if rp.startswith("/") else "/" + rp)
+                if norm_rp.startswith(prefix):
+                    found.add(norm_rp)
+    dir_fps = {}
+    got = walk_parent(rel(sess_dir))
+    if got == "absent":
+        dir_fps[sess_dir] = None
+        return sorted(found), dir_fps, False
+    if isinstance(got, str):
+        return [], {}, True
+    pfd, base = got
+    try:
+        try:
+            top_st = os.stat(base, dir_fd=pfd, follow_symlinks=False)
+        except FileNotFoundError:
+            dir_fps[sess_dir] = None
+            return sorted(found), dir_fps, False
+        except OSError:
+            return [], {}, True
+        if not stat.S_ISDIR(top_st.st_mode):
+            return [], {}, True
+    finally:
+        os.close(pfd)
+    stack = [sess_dir]
+    while stack:
+        cur_path = stack.pop()
+        cgot = walk_parent(rel(cur_path))
+        if cgot == "absent":
+            if cur_path == sess_dir:
+                dir_fps[sess_dir] = None
+                return sorted(found), dir_fps, False
+            return [], {}, True
+        if isinstance(cgot, str):
+            return [], {}, True
+        cpfd, cbase = cgot
+        cfd = -1
+        try:
+            try:
+                cst = os.stat(cbase, dir_fd=cpfd, follow_symlinks=False)
+            except FileNotFoundError:
+                if cur_path == sess_dir:
+                    dir_fps[sess_dir] = None
+                    return sorted(found), dir_fps, False
+                return [], {}, True
+            except OSError:
+                return [], {}, True
+            if not stat.S_ISDIR(cst.st_mode):
+                return [], {}, True
+            try:
+                cfd = os.open(cbase, DIR_FLAGS, dir_fd=cpfd)
+            except FileNotFoundError:
+                if cur_path == sess_dir:
+                    dir_fps[sess_dir] = None
+                    return sorted(found), dir_fps, False
+                return [], {}, True
+            except OSError:
+                return [], {}, True
+            fst = os.fstat(cfd)
+            if fst.st_dev != cst.st_dev or fst.st_ino != cst.st_ino:
+                return [], {}, True
+            dir_fps[cur_path] = _stat_fp(fst)
+            try:
+                names = os.listdir(cfd)
+            except OSError:
+                return [], {}, True
+            for name in names:
+                try:
+                    est = os.stat(name, dir_fd=cfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return [], {}, True
+                child_path = os.path.join(cur_path, name)
+                if stat.S_ISDIR(est.st_mode):
+                    stack.append(child_path)
+                elif name.endswith(".jsonl"):
+                    if not stat.S_ISREG(est.st_mode):
+                        return [], {}, True
+                    found.add(child_path)
+        finally:
+            if cfd >= 0:
+                os.close(cfd)
+            os.close(cpfd)
+    return sorted(found), dir_fps, False
+
+
+def _judge_session_protected(jsonl_path, proj_name, manifest_rows=None):
+    """Judge a Claude Code session by project name and every `cwd` of its record and subagent `.jsonl` files.
+    Cached by `(dev, ino, size, mtime_ns, ctime_ns)` of the files and directories read."""
+    if _proj_name_status(proj_name) is True:
+        return True, {}
+    if not jsonl_path:
+        return True, {}
+    norm_jsonl = os.path.normpath(jsonl_path)
+    extra_rows = tuple(sorted(
+        os.path.normpath(r["path"] if r["path"].startswith("/") else "/" + r["path"])
+        for r in (manifest_rows or ())
+        if isinstance(r, dict) and isinstance(r.get("path"), str) and r["path"].endswith(".jsonl")
+    ))
+    ckey = (_cache_ctx(), "session", norm_jsonl, extra_rows)
+    cached = _PROTECTION_CACHE.get(ckey)
+    if cached is not None:
+        c_prot, c_fps = cached
+        if c_fps and _fps_unchanged(c_fps):
+            return c_prot, c_fps
+    sess_dir = norm_jsonl[: -len(".jsonl")]
+    sub_jsonls, dir_fps, walk_failed = _collect_session_jsonl_files(sess_dir, manifest_rows)
+    if walk_failed:
+        return True, {}
+    fps = dict(dir_fps)
+    to_scan = [norm_jsonl] + [p for p in sub_jsonls if p != norm_jsonl]
+    for p in to_scan:
+        prot, ffp = _scan_cwd_file(p)
+        if ffp is not None:
+            fps[p] = ffp
+        if prot:
+            if ffp is not None:
+                _PROTECTION_CACHE[ckey] = (True, fps)
+            return True, fps
+    _PROTECTION_CACHE[ckey] = (False, fps)
+    return False, fps
+
+
+def _walk_dir_protected(norm):
+    """Walk all subdirectories below `norm` without following symlinks (max 2 open FDs at once).
+    Returns `(is_protected, dir_fps)`. Unreadable entries fail closed (protected, empty fps)."""
+    got = walk_parent(rel(norm))
+    if got == "absent":
+        return False, {norm: None}
+    if isinstance(got, str):
+        return True, {}
+    pfd, base = got
+    try:
+        try:
+            top_st = os.stat(base, dir_fd=pfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False, {norm: None}
+        except OSError:
+            return True, {}
+        if not stat.S_ISDIR(top_st.st_mode):
+            return True, {}
+    finally:
+        os.close(pfd)
+    fps = {}
+    stack = [norm]
+    while stack:
+        cur_path = stack.pop()
+        cgot = walk_parent(rel(cur_path))
+        if cgot == "absent":
+            if cur_path == norm:
+                return False, {norm: None}
+            continue
+        if isinstance(cgot, str):
+            return True, {}
+        cpfd, cbase = cgot
+        cfd = -1
+        try:
+            try:
+                cst = os.stat(cbase, dir_fd=cpfd, follow_symlinks=False)
+            except FileNotFoundError:
+                if cur_path == norm:
+                    return False, {norm: None}
+                continue
+            except OSError:
+                return True, {}
+            if not stat.S_ISDIR(cst.st_mode):
+                return True, {}
+            try:
+                cfd = os.open(cbase, DIR_FLAGS, dir_fd=cpfd)
+            except FileNotFoundError:
+                if cur_path == norm:
+                    return False, {norm: None}
+                continue
+            except OSError:
+                return True, {}
+            fst = os.fstat(cfd)
+            if fst.st_dev != cst.st_dev or fst.st_ino != cst.st_ino:
+                return True, {}
+            fps[cur_path] = _stat_fp(fst)
+            try:
+                names = os.listdir(cfd)
+            except OSError:
+                return True, {}
+            for name in names:
+                try:
+                    est = os.stat(name, dir_fd=cfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return True, {}
+                if not stat.S_ISDIR(est.st_mode):
+                    continue
+                child_path = os.path.join(cur_path, name)
+                if _is_protected_component(name):
+                    fps[child_path] = _stat_fp(est)
+                    return True, fps
+                stack.append(child_path)
+        finally:
+            if cfd >= 0:
+                os.close(cfd)
+            os.close(cpfd)
+    return False, fps
+
+
+def _judge_dir_protected(abs_dir, manifest_rows=None):
+    """Judge a task dir or rebuildable dir unit by path, manifest rows, and walking subdirectories (no link followed).
+    Cached by `(dev, ino, size, mtime_ns, ctime_ns)` of the walked directories. Returns `(is_protected, fps)`."""
+    if not isinstance(abs_dir, str) or not abs_dir:
+        return True, {}
+    norm = os.path.normpath(abs_dir if abs_dir.startswith("/") else "/" + abs_dir)
+    if is_protected_path(norm):
+        return True, {}
+    if manifest_rows:
+        for r in manifest_rows:
+            rp = r.get("path") if isinstance(r, dict) else r
+            if not isinstance(rp, str) or not rp:
+                return True, {}
+            rabs = rp if rp.startswith("/") else "/" + rp
+            if ".." in rabs.split("/") or _is_protected_task_path(os.path.normpath(rabs)):
+                return True, {}
+    ckey = (_cache_ctx(), "dir", norm)
+    cached = _PROTECTION_CACHE.get(ckey)
+    if cached is not None:
+        c_prot, c_fps = cached
+        if c_fps and _fps_unchanged(c_fps):
+            return c_prot, c_fps
+    prot, fps = _walk_dir_protected(norm)
+    if fps:
+        _PROTECTION_CACHE[ckey] = (prot, fps)
+    return prot, fps
 
 
 def is_protected_path(path):
@@ -2680,25 +2975,41 @@ def is_protected_path(path):
     claude = _claude_session_parts(norm)
     if claude is not None:
         proj_name, jsonl_path = claude
-        status = _proj_name_status(proj_name)
-        if status is True:
-            return True
-        cwd = _read_first_cwd(jsonl_path)
-        if cwd is not None:
-            return _is_protected_cwd(cwd)
-        if status is False:
-            return False
-        return True
+        prot, _ = _judge_session_protected(jsonl_path, proj_name)
+        return prot
     return False
 
 
-def prune_session(key, rows, counts):
+def prune_session(key, rows, counts, pre_judged=None):
     """R26: a session pruned whole or not at all. Protected rows keep the whole session (`kept_protected`).
     Read whole first; when any file differs or is held open, none is deleted. Then each file is tested again
     directly before its delete, refreshing open_inodes() right before the delete loop and at most every
     PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds; a failed test stops the session.
+    Judgement is made once per session/directory and kept by `(dev, ino, size, mtime_ns, ctime_ns)`; directly
+    before the first delete it is made again when any of these changed.
     Returns the number of emptied directories removed."""
-    if any(is_protected_path(r["path"]) for r in rows):
+    recheck_fn = None
+    if pre_judged is not None:
+        prot, fps = pre_judged
+        recheck_fn = lambda: _judge_dir_protected("/" + key, rows)
+    else:
+        claude = None
+        for r in rows:
+            abs_p = r["path"] if r["path"].startswith("/") else "/" + r["path"]
+            c = _claude_session_parts(os.path.normpath(abs_p))
+            if c is not None:
+                claude = c
+                break
+        if claude is not None:
+            proj_name, jsonl_path = claude
+            prot, fps = _judge_session_protected(jsonl_path, proj_name, rows)
+            recheck_fn = lambda: _judge_session_protected(jsonl_path, proj_name, rows)
+            if not prot and any("/.gemini/antigravity-cli/" in os.path.normpath("/" + r["path"]) or _is_protected_task_path(os.path.normpath("/" + r["path"])) for r in rows):
+                prot = True
+        else:
+            prot = any(is_protected_path(r["path"]) for r in rows)
+            fps = {}
+    if prot:
         for r in rows:
             if file_absent(r):
                 counts["already_absent"] += 1
@@ -2724,10 +3035,15 @@ def prune_session(key, rows, counts):
     last_scan = time.monotonic()
     per_file = len(todo) <= PRUNE_SESSION_PROC_BATCH
     for n, r in enumerate(todo):
-        if is_protected_path(r["path"]):
-            counts["kept_protected"] += 1
-            counts["kept_with_session"] += len(todo) - n - 1
-            return 0
+        if n == 0 and recheck_fn is not None and not _fps_unchanged(fps):
+            prot, fps = recheck_fn()
+            if prot:
+                for rem in todo[n:]:
+                    if file_absent(rem):
+                        counts["already_absent"] += 1
+                    else:
+                        counts["kept_protected"] += 1
+                return 0
         now_m = time.monotonic()
         if n > 0 and (
             per_file
@@ -2914,7 +3230,8 @@ def do_prune(rid, opts):
         for key, rs in task_dirs_of(rows, rel(os.path.abspath(rec["work_root"]))):
             exclusions, cwds = check_task_dir_guards(rec, effect_occurred)
             abs_dir = "/" + key
-            if is_protected_path(abs_dir):
+            prot, fps = _judge_dir_protected(abs_dir, rs)
+            if prot:
                 for r in rs:
                     if file_absent(r):
                         counts["already_absent"] += 1
@@ -2928,7 +3245,7 @@ def do_prune(rid, opts):
                     else:
                         counts["kept_with_session"] += 1
                 continue
-            dirs_removed = prune_session(key, rs, counts)
+            dirs_removed = prune_session(key, rs, counts, pre_judged=(prot, fps))
             effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     else:
         for key, rs in sessions_of(rows):
@@ -3154,6 +3471,8 @@ def task_dir_files(dir_path, root_real, cutoff_ns):
             if stat.S_ISLNK(est.st_mode):
                 links += 1
             elif stat.S_ISDIR(est.st_mode):
+                if _is_protected_component(e.name):
+                    return None
                 stack.append(e.path)
             elif stat.S_ISREG(est.st_mode):
                 if est.st_mtime_ns >= cutoff_ns:
@@ -3345,6 +3664,8 @@ def rebuildable_dir_scan(dir_path, root_real, cutoff_ns, held):
             if stat.S_ISLNK(est.st_mode):
                 links += 1
             elif stat.S_ISDIR(est.st_mode):
+                if _is_protected_component(e.name):
+                    return None
                 stack.append(e.path)
             elif stat.S_ISREG(est.st_mode):
                 if est.st_mtime_ns >= cutoff_ns:
@@ -3395,6 +3716,8 @@ def select_rebuildable(cutoff_ns):
                     continue
                 if not stat.S_ISDIR(est.st_mode):
                     continue
+                if is_protected_path(e.path):
+                    continue
                 if e.name in REBUILDABLE_DIR_NAMES:
                     norm = os.path.normpath(e.path)
                     if dir_conflicts(norm, exclusions["excluded_dirs"]):
@@ -3408,6 +3731,9 @@ def select_rebuildable(cutoff_ns):
                     got = rebuildable_dir_scan(norm, root_real, cutoff_ns, held)
                     if got is not None:
                         rows, links = got
+                        prot, _ = _judge_dir_protected(norm, rows)
+                        if prot:
+                            continue
                         selected.append({"dir": rel(norm), "rows": rows, "links_skipped": links})
                 else:
                     stack.append(e.path)
@@ -3444,8 +3770,6 @@ def rebuildable_dirs_of(rec, rows, root_rel):
         if dparts[: len(rparts)] != rparts or len(dparts) <= len(rparts) + 1:
             raise refuse("work_root_differs")
         if dparts[-1] not in REBUILDABLE_DIR_NAMES:
-            raise refuse("work_root_differs")
-        if is_protected_path("/" + d):
             raise refuse("work_root_differs")
         groups[d] = []
     # Match each row to its declared rebuildable directory.
@@ -3488,7 +3812,7 @@ def rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cut
         return True
     top_name = rel_from_root.split("/", 1)[0]
     top_abs = os.path.join(root_abs, top_name)
-    if is_protected_path(top_abs):
+    if is_protected_path(norm):
         return True
     try:
         st = os.lstat(norm)
@@ -3525,6 +3849,8 @@ def rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cut
             if stat.S_ISLNK(est.st_mode):
                 continue
             elif stat.S_ISDIR(est.st_mode):
+                if _is_protected_component(e.name):
+                    return None
                 stack.append(e.path)
             elif stat.S_ISREG(est.st_mode):
                 if est.st_mtime_ns >= cutoff_ns or (est.st_dev, est.st_ino) in held:
@@ -3643,7 +3969,8 @@ def do_prune_rebuildable(rid, opts):
                         counts["kept_changed"] += 1
                     continue
                 abs_dir = "/" + dkey
-                if is_protected_path(abs_dir):
+                prot, fps = _judge_dir_protected(abs_dir, rs)
+                if prot:
                     for r in rs:
                         if file_absent(r):
                             counts["already_absent"] += 1
@@ -3663,6 +3990,15 @@ def do_prune_rebuildable(rid, opts):
                         counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
                                 "same": "kept_with_session"}[s]] += 1
                     continue
+                if not _fps_unchanged(fps):
+                    prot, fps = _judge_dir_protected(abs_dir, rs)
+                    if prot:
+                        for r in rs:
+                            if file_absent(r):
+                                counts["already_absent"] += 1
+                            else:
+                                counts["kept_protected"] += 1
+                        continue
                 for r, s in seen:
                     if s == "absent":
                         counts["already_absent"] += 1

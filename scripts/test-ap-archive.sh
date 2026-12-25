@@ -576,7 +576,7 @@ test_prune_refuses_a_word_the_store_would_refuse() {
 test_prune_keeps_a_changed_file_and_an_open_file() {
   mkone() {
     mk "$P/sa.jsonl" '{"s":"a","cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/sa/sub/f1.txt" 'f1 of sa' "$old"; mk "$P/sa/sub/deeper/f2.txt" 'f2 of sa' "$old"
-    mk "$P/sa/subagents/agent-1.jsonl" '{"agent":1}' "$old"; mk "$P/sa/keep/f3.txt" 'f3 of sa' "$old"
+    mk "$P/sa/subagents/agent-1.jsonl" '{"agent":1,"cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/sa/keep/f3.txt" 'f3 of sa' "$old"
     mk "$P/sb.jsonl" '{"s":"b","cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/sb/g.txt" 'g of sb' "$old"
     mk "$P/sc.jsonl" '{"s":"c","cwd":"/tmp/test-unprotected"}' "$old"
     mk "$P/sd.jsonl" '{"s":"d","cwd":"/tmp/test-unprotected"}' "$old"; mk "$P/sd/x.txt" 'x of sd' "$old"
@@ -2049,9 +2049,9 @@ test_protected_sessions_and_dirs_kept_whole() {
   mk "$pr_root/projects/-tmp-ambig-prot/s5/sub.txt" 'sub of s5' "$old"
   mk "$pr_root/projects/-tmp-ambig-unreadable/s6.jsonl" '{"no":"cwd"}' "$old"
   # Unprotected neighbours (deleted by prune).
-  mk "$pr_root/projects/-root-workspace-work-education-x/n1.jsonl" '{"n":1}' "$old"
-  mk "$pr_root/projects/-root-workspace-work-telephone-y/n2.jsonl" '{"n":2}' "$old"
-  mk "$pr_root/projects/-root-workspace-work-ws-edu-notes/n3.jsonl" '{"n":3}' "$old"
+  mk "$pr_root/projects/-root-workspace-work-education-x/n1.jsonl" '{"n":1,"cwd":"/root/workspace/work/education-x"}' "$old"
+  mk "$pr_root/projects/-root-workspace-work-telephone-y/n2.jsonl" '{"n":2,"cwd":"/root/workspace/work/telephone-y"}' "$old"
+  mk "$pr_root/projects/-root-workspace-work-ws-edu-notes/n3.jsonl" '{"n":3,"cwd":"/root/workspace/work/ws-edu-notes"}' "$old"
   mk "$pr_root/projects/-tmp-ambig-ok/n4.jsonl" '{"cwd":"/root/workspace/work/education-x"}' "$old"
   local roots="$pr_root:$pr_root/homes/h1"
   reset
