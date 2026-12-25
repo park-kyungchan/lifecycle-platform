@@ -1,0 +1,14 @@
+[Unit]
+Description=Daily pupil-terms roster rebuild and origin/main scan at 05:10 UTC
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+# `ap deliver`'s `enable --now` of this new timer runs it two minutes after install, then daily at 05:10 UTC.
+OnActiveSec=2min
+OnCalendar=*-*-* 05:10:00 UTC
+RandomizedDelaySec=5m
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
