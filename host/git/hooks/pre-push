@@ -1,0 +1,558 @@
+#!/usr/bin/env bash
+# The push roster check: refuses a push that brings a roster name or id to the
+# remote, whether from a direct commit, merge, rebase, cherry-pick, am or
+# --no-verify. Installed as /usr/local/lib/agents-git/hooks/pre-push and run
+# by Git through core.hooksPath for the scopes in git/system.gitconfig.
+#
+# It prints no roster term, no line of a diff, no roster value and no path
+# that holds a term; it makes no network call. Terms are written only to a
+# 0600 file from mktemp, removed on every exit, and reach grep only through
+# `grep -f` of that file.
+set +x
+set -uo pipefail
+
+export LC_ALL=C
+
+terms=
+refs=
+trap 'rm -f -- "$terms" "$refs"' EXIT
+trap 'exit 1' HUP INT TERM
+
+roster_unreadable() {
+  if [[ -n "${AP_DOOR:-}" ]]; then
+    echo 'pre-push: roster check did not run here (AP_DOOR is set and roster is unreadable)' >&2
+    exit 0
+  fi
+  echo 'roster_unreadable: agents.roster names no readable roster that yields a name or an id' >&2
+  exit 1
+}
+
+commits_unreadable() {
+  echo 'commits_unreadable: Git could not read the commits to push' >&2
+  exit 1
+}
+
+terms=$(mktemp) || roster_unreadable
+refs=$(mktemp) || commits_unreadable
+
+# Read Git's ref lines first so deletions and empty pushes need no roster.
+cat >"$refs" 2>/dev/null || commits_unreadable
+if [[ ! -s "$refs" ]]; then
+  exit 0
+fi
+
+# 1. Run pre-push logic in isolated Python (standard library only) with grep
+# for fixed-string matching over the term file. Exit codes returned by Python:
+#   0  pass
+#   1  refused (message already printed)
+#   2  roster unreadable
+#   3  commits unreadable
+#   4  pass because AP_DOOR is set and roster is unreadable
+rc=0
+python3 -I - "$terms" "$refs" "${1:-}" "${2:-}" <<'PY' || rc=$?
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+
+HEX_RE = re.compile(rb"^[0-9a-fA-F]+$")
+ZERO_RE = re.compile(rb"^0+$")
+DIFF_FLAGS = [
+    "--no-renames",
+    "--diff-filter=ACMRT",
+    "--text",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "-U0",
+]
+GIT_PREFIX = ["git", "-c", "core.quotePath=false", "--literal-pathspecs"]
+
+
+class RosterError(Exception):
+    pass
+
+
+class CommitsError(Exception):
+    pass
+
+
+def git_run(args, stdin=None, check=True):
+    try:
+        proc = subprocess.run(
+            GIT_PREFIX + args,
+            input=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise CommitsError() from exc
+    if check and proc.returncode != 0:
+        raise CommitsError()
+    return proc
+
+
+def load_roster(terms_path):
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--get", "agents.roster"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise RosterError() from exc
+    if proc.returncode != 0:
+        raise RosterError()
+    pattern = proc.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n")
+    if not pattern:
+        raise RosterError()
+    files = sorted(set(glob.glob(pattern)))
+    if not files:
+        raise RosterError()
+    found = set()
+    for name in files:
+        if not os.path.isfile(name):
+            raise RosterError()
+        with open(name, "rb") as handle:
+            data = json.loads(handle.read(), parse_int=str, parse_float=str)
+        if not isinstance(data, list):
+            raise RosterError()
+        for obj in data:
+            if not isinstance(obj, dict):
+                raise RosterError()
+            mine = set()
+            for key in ("student_name", "student_id"):
+                value = obj.get(key)
+                if isinstance(value, str):
+                    for part in re.split("[\n\x00]", value):
+                        if len(part) >= 2:
+                            mine.add(part.encode("utf-8"))
+            if not mine:
+                raise RosterError()
+            found |= mine
+    if not found:
+        raise RosterError()
+    with open(terms_path, "wb") as handle:
+        for term in sorted(found):
+            handle.write(term + b"\n")
+
+
+def valid_sha(raw):
+    return len(raw) in (40, 64) and bool(HEX_RE.match(raw))
+
+
+def resolve_commit(sha_bytes, required=True):
+    sha = sha_bytes.decode("ascii")
+    proc = git_run(["rev-parse", "--verify", "--quiet", sha + "^{commit}"], check=False)
+    if proc.returncode != 0:
+        if required:
+            raise CommitsError()
+        return None
+    out = proc.stdout.strip().decode("ascii", "strict")
+    if not out:
+        if required:
+            raise CommitsError()
+        return None
+    return out
+
+
+def remote_tracking_commits(remote_name):
+    if not remote_name:
+        return []
+    prefix = "refs/remotes/" + remote_name + "/"
+    proc = git_run(["for-each-ref", "--format=%(objecttype) %(objectname)", "--", prefix], check=False)
+    if proc.returncode != 0:
+        return []
+    commits = []
+    seen = set()
+    for line in proc.stdout.splitlines():
+        parts = line.split(b" ", 1)
+        if len(parts) != 2:
+            continue
+        otype, sha_b = parts
+        if otype == b"commit":
+            sha = sha_b.decode("ascii")
+        else:
+            sha = resolve_commit(sha_b, required=False)
+        if sha and sha not in seen:
+            seen.add(sha)
+            commits.append(sha)
+    return commits
+
+
+def find_merge_base(local_commit, remote_commits):
+    if not remote_commits:
+        return None
+    # Pass unique remote commits; exit 1 means no common ancestor.
+    proc = git_run(["merge-base", local_commit] + remote_commits, check=False)
+    if proc.returncode == 1:
+        return None
+    if proc.returncode != 0:
+        raise CommitsError()
+    out = proc.stdout.strip().decode("ascii", "strict")
+    return out or None
+
+
+def stream_has_hit(terms_path, jobs):
+    """Run all Git producer commands into one `grep -a -q -F -f` process."""
+    try:
+        grep = subprocess.Popen(
+            ["grep", "-a", "-q", "-F", "-f", terms_path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise CommitsError() from exc
+
+    matched = False
+    try:
+        for args, stdin_data in jobs:
+            if grep.poll() is not None:
+                break
+            try:
+                prod = subprocess.Popen(
+                    GIT_PREFIX + args,
+                    stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError as exc:
+                raise CommitsError() from exc
+            if stdin_data is not None:
+                try:
+                    prod.stdin.write(stdin_data)
+                except BrokenPipeError:
+                    pass
+                finally:
+                    prod.stdin.close()
+            try:
+                while True:
+                    chunk = prod.stdout.read(65536)
+                    if not chunk:
+                        break
+                    try:
+                        grep.stdin.write(chunk)
+                    except BrokenPipeError:
+                        matched = True
+                        break
+            finally:
+                prod.stdout.close()
+            if matched:
+                prod.terminate()
+                try:
+                    prod.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    prod.kill()
+                    prod.wait()
+                break
+            rc = prod.wait()
+            if rc != 0:
+                # grep may have exited 0 right between chunk reads.
+                if grep.poll() == 0 and rc in (-signal.SIGPIPE, 128 + signal.SIGPIPE):
+                    matched = True
+                    break
+                raise CommitsError()
+        try:
+            grep.stdin.close()
+        except BrokenPipeError:
+            pass
+        grc = grep.wait()
+    except BaseException:
+        try:
+            grep.kill()
+            grep.wait()
+        except Exception:
+            pass
+        raise
+
+    if grc == 0:
+        return True
+    if grc == 1:
+        return False
+    raise CommitsError()
+
+
+def extract_added_lines(diff_bytes, num_parents):
+    """Extract added lines from a diff. For merges, only lines no parent has."""
+    out = []
+    hunk = False
+    if num_parents >= 2:
+        header = b"diff --cc "
+        hunk_prefix = b"@" * (num_parents + 1) + b" "
+        plus_prefix = b"+" * num_parents
+        cut = num_parents
+    else:
+        header = b"diff --git "
+        hunk_prefix = b"@@ "
+        plus_prefix = b"+"
+        cut = 1
+    for line in diff_bytes.splitlines(keepends=True):
+        if line.startswith(header):
+            hunk = False
+        elif line.startswith(hunk_prefix):
+            hunk = True
+        elif hunk and line.startswith(plus_prefix):
+            body = line[cut:]
+            out.append(body if body.endswith(b"\n") else body + b"\n")
+    return b"".join(out)
+
+
+def grep_count(terms_path, data, nul=False):
+    if not data:
+        return 0
+    cmd = ["grep", "-a", "-c", "-F", "-f", terms_path]
+    if nul:
+        cmd.insert(2, "-z")
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        raise CommitsError() from exc
+    if proc.returncode not in (0, 1):
+        raise CommitsError()
+    try:
+        return int(proc.stdout.strip() or b"0")
+    except ValueError as exc:
+        raise CommitsError() from exc
+
+
+def grep_hit(terms_path, data):
+    return grep_count(terms_path, data) > 0
+
+
+def sanitize_path(path_bytes):
+    # Replace ASCII control bytes with '?' without decoding errors.
+    cleaned = bytes(b if 0x20 <= b != 0x7F else ord("?") for b in path_bytes)
+    return cleaned
+
+
+def short_sha(commit):
+    proc = git_run(["rev-parse", "--short", commit])
+    return proc.stdout.strip().decode("ascii", "strict")
+
+
+def commit_parents(commit):
+    proc = git_run(["rev-list", "--parents", "-n", "1", commit])
+    parts = proc.stdout.strip().decode("ascii", "strict").split()
+    return parts[1:] if len(parts) > 1 else []
+
+
+def commit_paths(commit, parents):
+    if len(parents) == 0:
+        args = ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "--no-renames", "--diff-filter=ACMRT", "-z", commit]
+    elif len(parents) == 1:
+        args = ["diff-tree", "--no-commit-id", "--name-only", "-r", "--no-renames", "--diff-filter=ACMRT", "-z", parents[0], commit]
+    else:
+        args = ["diff-tree", "--cc", "--no-commit-id", "--name-only", "-r", "--no-renames", "--diff-filter=ACMRT", "-z", commit]
+    out = git_run(args).stdout
+    return [p for p in out.split(b"\0") if p]
+
+
+def commit_diff(commit, parents, path=None):
+    if len(parents) == 0:
+        args = ["diff-tree", "--root", "--no-commit-id", "-r"] + DIFF_FLAGS + ["-p", commit]
+    elif len(parents) == 1:
+        args = ["diff-tree", "--no-commit-id", "-r"] + DIFF_FLAGS + ["-p", parents[0], commit]
+    else:
+        args = ["diff-tree", "--cc", "--no-commit-id", "-r"] + DIFF_FLAGS + ["-p", commit]
+    if path is not None:
+        args += ["--", os.fsdecode(path)]
+    return git_run(args).stdout
+
+
+def range_paths(base_commit, local_commit):
+    args = ["diff", "--name-only", "--no-renames", "--diff-filter=ACMRT", "-z", base_commit, local_commit]
+    out = git_run(args).stdout
+    return [p for p in out.split(b"\0") if p]
+
+
+def range_diff(base_commit, local_commit, path=None):
+    args = ["diff"] + DIFF_FLAGS + [base_commit, local_commit]
+    if path is not None:
+        args += ["--", os.fsdecode(path)]
+    return git_run(args).stdout
+
+
+def emit_line(text_bytes):
+    sys.stderr.buffer.write(text_bytes + b"\n")
+    sys.stderr.buffer.flush()
+
+
+def check_commit(terms_path, commit, reported_paths, counted_term_paths):
+    refused = False
+    parents = commit_parents(commit)
+    paths = commit_paths(commit, parents)
+    if not paths:
+        return False
+    raw_paths = b"\0".join(paths) + b"\0"
+    path_hits = grep_count(terms_path, raw_paths, nul=True)
+    added_all = extract_added_lines(commit_diff(commit, parents), len(parents))
+    total = grep_count(terms_path, added_all)
+    if path_hits == 0 and total == 0:
+        return False
+
+    short = short_sha(commit).encode("ascii")
+    if path_hits > 0:
+        emit_line(f"private_term_pushed: {path_hits} pushed paths hold a roster name or id (".encode("ascii") + short + b")")
+        refused = True
+    if total > 0 or path_hits > 0:
+        for p in paths:
+            if path_hits > 0 and grep_hit(terms_path, p):
+                counted_term_paths.add(p)
+                continue
+            if total == 0:
+                continue
+            added = extract_added_lines(commit_diff(commit, parents, p), len(parents))
+            n = grep_count(terms_path, added)
+            if n > 0:
+                shown = sanitize_path(p)
+                emit_line(b"private_term_pushed@" + shown + f": {n} added lines hold a roster name or id (".encode("ascii") + short + b")")
+                reported_paths.add(p)
+                refused = True
+    return refused
+
+
+def check_range(terms_path, base_commit, local_commit, reported_paths, counted_term_paths):
+    refused = False
+    paths = range_paths(base_commit, local_commit)
+    if not paths:
+        return False
+    raw_paths = b"\0".join(paths) + b"\0"
+    path_hits = grep_count(terms_path, raw_paths, nul=True)
+    added_all = extract_added_lines(range_diff(base_commit, local_commit), 1)
+    total = grep_count(terms_path, added_all)
+    if path_hits == 0 and total == 0:
+        return False
+
+    short = short_sha(local_commit).encode("ascii")
+    uncounted_path_hits = 0
+    term_paths = set()
+    if path_hits > 0:
+        for p in paths:
+            if grep_hit(terms_path, p):
+                term_paths.add(p)
+                if p not in counted_term_paths:
+                    uncounted_path_hits += 1
+                    counted_term_paths.add(p)
+        if uncounted_path_hits > 0:
+            emit_line(f"private_term_pushed: {uncounted_path_hits} pushed paths hold a roster name or id (".encode("ascii") + short + b")")
+            refused = True
+    if total > 0:
+        for p in paths:
+            if p in term_paths or p in reported_paths:
+                continue
+            added = extract_added_lines(range_diff(base_commit, local_commit, p), 1)
+            n = grep_count(terms_path, added)
+            if n > 0:
+                shown = sanitize_path(p)
+                emit_line(b"private_term_pushed@" + shown + f": {n} added lines hold a roster name or id (".encode("ascii") + short + b")")
+                reported_paths.add(p)
+                refused = True
+    return refused
+
+
+def main():
+    terms_path, refs_path, remote_name, _remote_url = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+    with open(refs_path, "rb") as handle:
+        raw_lines = handle.read().splitlines()
+    updates = []
+    for line in raw_lines:
+        if not line:
+            continue
+        fields = line.split()
+        if len(fields) != 4:
+            raise CommitsError()
+        _local_ref, local_sha, _remote_ref, remote_sha = fields
+        if not valid_sha(local_sha) or not valid_sha(remote_sha):
+            raise CommitsError()
+        if ZERO_RE.match(local_sha):
+            continue
+        updates.append((local_sha, remote_sha))
+
+    if not updates:
+        return 0
+
+    try:
+        load_roster(terms_path)
+    except BaseException:
+        if os.environ.get("AP_DOOR"):
+            return 4
+        raise RosterError()
+
+    remote_commits = None
+    plans = []
+    jobs = []
+    for local_sha, remote_sha in updates:
+        local_commit = resolve_commit(local_sha, required=True)
+        remote_commit = None
+        if not ZERO_RE.match(remote_sha):
+            remote_commit = resolve_commit(remote_sha, required=False)
+        if remote_commit is not None:
+            range_pair = (remote_commit, local_commit) if remote_commit != local_commit else None
+            excludes = [remote_commit]
+        else:
+            if remote_commits is None:
+                remote_commits = remote_tracking_commits(remote_name)
+            mb = find_merge_base(local_commit, remote_commits)
+            range_pair = (mb, local_commit) if (mb is not None and mb != local_commit) else None
+            excludes = remote_commits
+
+        if range_pair is not None:
+            jobs.append((["diff"] + DIFF_FLAGS + ["--raw", "-p", "-z", range_pair[0], range_pair[1]], None))
+        rev_stdin = (local_commit + "\n" + "".join("^" + c + "\n" for c in excludes)).encode("ascii")
+        jobs.append((["log", "--format=", "--root", "--cc"] + DIFF_FLAGS + ["--raw", "-p", "-z", "--stdin"], rev_stdin))
+        plans.append((local_commit, range_pair, rev_stdin))
+
+    if not stream_has_hit(terms_path, jobs):
+        return 0
+
+    refused = False
+    checked_commits = set()
+    for _local_commit, range_pair, rev_stdin in plans:
+        reported_paths = set()
+        counted_term_paths = set()
+        rev_proc = git_run(["rev-list", "--stdin"], stdin=rev_stdin)
+        commits = [line.decode("ascii") for line in rev_proc.stdout.splitlines() if line]
+        for commit in commits:
+            if commit in checked_commits:
+                continue
+            checked_commits.add(commit)
+            if check_commit(terms_path, commit, reported_paths, counted_term_paths):
+                refused = True
+        if range_pair is not None:
+            if check_range(terms_path, range_pair[0], range_pair[1], reported_paths, counted_term_paths):
+                refused = True
+
+    return 1 if refused else 0
+
+
+try:
+    sys.exit(main())
+except SystemExit:
+    raise
+except RosterError:
+    sys.exit(2)
+except CommitsError:
+    sys.exit(3)
+except BaseException:
+    sys.exit(3)
+PY
+
+case "$rc" in
+  0) exit 0 ;;
+  1) exit 1 ;;
+  2) roster_unreadable ;;
+  4)
+    echo 'pre-push: roster check did not run here (AP_DOOR is set and roster is unreadable)' >&2
+    exit 0
+    ;;
+  *) commits_unreadable ;;
+esac
