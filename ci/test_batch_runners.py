@@ -72,6 +72,178 @@ class BatchRatesAndModelsTest(unittest.TestCase):
                 family, *version = model.removeprefix("claude-").split("-")
                 self.assertEqual(tuple(map(int, version)), newest[family], f"{job}: {model}")
 
+    def test_estimate_prices_cache_write_rates(self) -> None:
+        mod = load_claude()
+        model = "claude-sonnet-5-6"
+        in_rate, out_rate, _, write_rate = mod.BATCH_RATES_USD_PER_M[model]
+        long_text = "x" * 120_000
+        max_tokens = 100
+
+        def expected(params: dict, rate: float) -> float:
+            payload_bytes = len(json.dumps(params, ensure_ascii=False).encode("utf-8"))
+            est_in = max(1, payload_bytes // 3)
+            return (est_in * rate + max_tokens * out_rate) / 1_000_000.0
+
+        def msg(content: object = "ok") -> list[dict]:
+            return [{"role": "user", "content": content}]
+
+        plain = {"model": model, "max_tokens": max_tokens, "system": long_text, "messages": msg()}
+        self.assertAlmostEqual(mod.estimate_request_worst_case_usd(plain), expected(plain, in_rate), places=12)
+
+        # Text mentioning cache_control or an output_config schema property is not cache_control.
+        mention = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "system": long_text,
+            "messages": msg('{"cache_control": {"type": "ephemeral", "ttl": "1h"}}'),
+            "output_config": {
+                "format": {
+                    "type": "json_schema",
+                    "schema": {"type": "object", "properties": {"cache_control": {"type": "object"}}},
+                }
+            },
+        }
+        self.assertAlmostEqual(mod.estimate_request_worst_case_usd(mention), expected(mention, in_rate), places=12)
+
+        write_5m = max(in_rate, write_rate)
+        write_1h = max(in_rate, write_rate, 2.0 * in_rate)
+
+        cases = [
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system": [{"type": "text", "text": long_text, "cache_control": {"type": "ephemeral"}}],
+                    "messages": msg(),
+                },
+                write_5m,
+            ),
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system": [
+                        {"type": "text", "text": long_text, "cache_control": {"type": "ephemeral", "ttl": "5m"}}
+                    ],
+                    "messages": msg(),
+                },
+                write_5m,
+            ),
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system": [
+                        {"type": "text", "text": long_text, "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                    ],
+                    "messages": msg(),
+                },
+                write_1h,
+            ),
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system": [
+                        {"type": "text", "text": long_text, "cache_control": {"type": "ephemeral", "ttl": "2h"}}
+                    ],
+                    "messages": msg(),
+                },
+                write_1h,
+            ),
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "cache_control": {"type": "ephemeral"},
+                    "messages": msg(long_text),
+                },
+                write_5m,
+            ),
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                    "messages": msg(long_text),
+                },
+                write_1h,
+            ),
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "messages": msg([{"type": "text", "text": long_text, "cache_control": {"type": "ephemeral"}}]),
+                },
+                write_5m,
+            ),
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "messages": msg(
+                        [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "t1",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": long_text,
+                                        "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                                    }
+                                ],
+                            }
+                        ]
+                    ),
+                },
+                write_1h,
+            ),
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "tools": [
+                        {
+                            "name": "lookup",
+                            "input_schema": {"type": "object"},
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ],
+                    "messages": msg(long_text),
+                },
+                write_5m,
+            ),
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system": [
+                        {"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                        {"type": "text", "text": long_text, "cache_control": {"type": "ephemeral", "ttl": "5m"}},
+                    ],
+                    "messages": msg(),
+                },
+                write_1h,
+            ),
+            (
+                {
+                    "model": model,
+                    "max_tokens": max_tokens,
+                    "system": [{"type": "text", "text": long_text, "cache_control": None}],
+                    "messages": msg(),
+                },
+                in_rate,
+            ),
+        ]
+        for params, want_rate in cases:
+            self.assertAlmostEqual(
+                mod.estimate_request_worst_case_usd(params),
+                expected(params, want_rate),
+                places=12,
+                msg=f"want_rate={want_rate}",
+            )
+
 
 def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, dict]:
     merged = dict(os.environ)
@@ -217,6 +389,62 @@ class TestClaudeBatchRunner(unittest.TestCase):
         self.assertEqual(out["requests"], 1)
         self.assertGreater(out["reserved_usd"], 0.0)
         self.assertLess(out["reserved_usd"], 0.05)
+
+    def test_submit_dry_run_charges_cache_write_only_when_cached(self) -> None:
+        mod = load_claude()
+        model = "claude-haiku-5-5"
+        in_rate, out_rate, _, write_rate = mod.BATCH_RATES_USD_PER_M[model]
+        long_text = "y" * 300_000
+        max_tokens = 100
+
+        def expected(params: dict, rate: float) -> float:
+            payload_bytes = len(json.dumps(params, ensure_ascii=False).encode("utf-8"))
+            est_in = max(1, payload_bytes // 3)
+            return round((est_in * rate + max_tokens * out_rate) / 1_000_000.0, 4)
+
+        def submit_params(params: dict, *extra: str) -> dict:
+            req = self.base / "req-cache.jsonl"
+            req.write_text(json.dumps({"custom_id": "c1", "params": params}) + "\n", encoding="utf-8")
+            rc, out = run_cmd(
+                [str(CLAUDE_BIN), "submit", "--job", "evals", "--requests", str(req), "--dry-run", *extra],
+                env=self.env,
+            )
+            self.assertEqual(rc, 0, out)
+            return out
+
+        plain = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "system": long_text,
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+        out_plain = submit_params(plain)
+        out_cached = submit_params(plain, "--cache-system")
+        injected = mod.inject_system_cache_control(plain)
+        self.assertEqual(out_plain["reserved_usd"], expected(plain, in_rate))
+        self.assertEqual(out_cached["reserved_usd"], expected(injected, max(in_rate, write_rate)))
+        self.assertGreater(out_cached["reserved_usd"], out_plain["reserved_usd"])
+
+        # Whitespace-only system gets no cache_control from --cache-system.
+        blank_sys = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "system": "   ",
+            "messages": [{"role": "user", "content": long_text}],
+        }
+        out_blank = submit_params(blank_sys, "--cache-system")
+        self.assertEqual(out_blank["reserved_usd"], expected(blank_sys, in_rate))
+
+        # A request already marked ttl=1h is billed at 2x input whether or not --cache-system is passed.
+        cached_1h = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "system": [{"type": "text", "text": long_text, "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+            "messages": [{"role": "user", "content": "Hello"}],
+        }
+        want_1h = expected(cached_1h, max(in_rate, write_rate, 2.0 * in_rate))
+        self.assertEqual(submit_params(cached_1h)["reserved_usd"], want_1h)
+        self.assertEqual(submit_params(cached_1h, "--cache-system")["reserved_usd"], want_1h)
 
     def test_refuses_academy_pii_paths(self) -> None:
         edu_dir = self.base / "edu-lessons"

@@ -50,7 +50,7 @@ Job J5 of the API credit, run by hand: the routing suite and the Lead suite (`ev
 
 ## A pass by hand
 
-From a checkout at the installed commit. A pass of the routing suite, once for each model (`claude-haiku-5-5`, `claude-sonnet-5-5`):
+From a checkout at the installed commit. A pass of the routing suite, once for each model (`claude-haiku-5-5`, `claude-sonnet-5-6`; allowed models are `api.jobs.evals.models` in `host/etc/agent-platform/policy.json`, priced at half of `evals/prices.tsv`):
 
 ```
 evals/batch/evals/build --suite routing --clone <clone> --model <model> --out <dir>
@@ -62,10 +62,10 @@ ONT_ROLE=lead evals/batch/evals/score --items <dir>/items.json --results <batch 
 The Lead suite (the cases directory is a host directory the Lead names):
 
 ```
-evals/batch/evals/build --suite lead --clone <clone> --cases <cases> --model claude-sonnet-5-5 --out <dir>
+evals/batch/evals/build --suite lead --clone <clone> --cases <cases> --model claude-sonnet-5-6 --out <dir>
 scripts/ap-batch-claude submit --job evals --requests <dir>/requests.jsonl --out <batch dir>
 scripts/ap-batch-claude collect --batch-id <id1> --wait --out <batch dir>/results.jsonl
-evals/batch/evals/blind --items <dir>/items.json --results <batch dir>/results.jsonl --cases <cases> --model claude-opus-5-5 --out <blind dir>
+evals/batch/evals/blind --items <dir>/items.json --results <batch dir>/results.jsonl --cases <cases> --model claude-opus-5-6 --out <blind dir>
 scripts/ap-batch-claude submit --job evals --requests <blind dir>/requests.jsonl --out <scores dir>
 scripts/ap-batch-claude collect --batch-id <id2> --wait --out <scores dir>/results.jsonl
 ONT_ROLE=lead evals/batch/evals/score --items <dir>/items.json --results <batch dir>/results.jsonl --blind <blind dir>/blind.json --scores <scores dir>/results.jsonl --out <score dir> --record <task key>
