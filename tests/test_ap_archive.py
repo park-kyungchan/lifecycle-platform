@@ -92,42 +92,46 @@ class ArchiveProtectTest(unittest.TestCase):
         return path
 
     def test_task_dir_protection_and_neighbours(self):
-        # Protected under AP_ARCHIVE_WORK and default /root/workspace/work.
-        for p in (
-            os.path.join(self.work, "edu-x"),
-            os.path.join(self.work, "edu-x", "sub", "f.txt"),
-            os.path.join(self.work, "edu-lessons", "keep.txt"),
-            os.path.join(self.work, "phone-y"),
-            os.path.join(self.work, "phone-y", "wt", "a.txt"),
-            "/root/workspace/work/edu-x/a.txt",
-            "/root/workspace/work/phone-y/b.txt",
+        # Protected top-level names under AP_ARCHIVE_WORK and default /root/workspace/work (word rule).
+        for name in (
+            "edu-x", "edu-lessons", "phone-y", "ws-edu-notes", "acad-review",
+            "education-x", "external-phone-harness", "my-academy-platformer",
+            "EDU.x", "Phone_y", "ACAD-z", "-home-x-edu-lessons", "home-x-phone-mirror",
         ):
-            self.assertTrue(ap_archive.is_protected_path(p), p)
+            self.assertTrue(ap_archive.is_protected_path(os.path.join(self.work, name)), name)
+            self.assertTrue(ap_archive.is_protected_path(os.path.join(self.work, name, "sub", "f.txt")), name)
+            self.assertTrue(ap_archive.is_protected_path(f"/root/workspace/work/{name}/a.txt"), name)
         # Neighbours not protected (including a task dir containing projects/).
-        for p in (
-            os.path.join(self.work, "education-x"),
-            os.path.join(self.work, "education-x", "f.txt"),
-            os.path.join(self.work, "telephone-y"),
-            os.path.join(self.work, "telephone-y", "f.txt"),
-            os.path.join(self.work, "ws-edu-notes"),
-            os.path.join(self.work, "ws-edu-notes", "projects", "myapp", "notes.jsonl"),
-            os.path.join(self.work, "ws-phone-notes", "f.txt"),
-            "/root/workspace/work/education-x/a.txt",
-            "/root/workspace/work/telephone-y/b.txt",
-            "/root/workspace/work/ws-edu-notes/c.txt",
-        ):
-            self.assertFalse(ap_archive.is_protected_path(p), p)
+        for name in ("telephone-y", "academyish", "reeducate", "headphones"):
+            self.assertFalse(ap_archive.is_protected_path(os.path.join(self.work, name)), name)
+            self.assertFalse(ap_archive.is_protected_path(os.path.join(self.work, name, "f.txt")), name)
+            self.assertFalse(ap_archive.is_protected_path(f"/root/workspace/work/{name}/a.txt"), name)
+        self.assertFalse(
+            ap_archive.is_protected_path(os.path.join(self.work, "telephone-y", "projects", "myapp", "notes.jsonl"))
+        )
+        # Folders below the top of a task directory are NOT judged by the word rule (only by repo/protected repo names).
+        for sub in ("edu-sub", "phone_dir", "acad.tmp", "education", "ws-edu-notes"):
+            self.assertFalse(ap_archive.is_protected_path(os.path.join(self.work, "ws-plain", sub, "f.txt")), sub)
+        self.assertTrue(ap_archive.is_protected_path(os.path.join(self.work, "ws-plain", "wt", "academy-platform", "f.txt")))
 
     def test_claude_session_name_cwd_and_unreadable(self):
-        # Protected by project directory name across roots and homes.
+        # Protected by project directory name across roots and homes (word rule + /root/workspace/private).
         for proj in (
             "-root-workspace-work-edu-x",
             "-root-workspace-work-phone-y",
+            "-root-workspace-work-ws-edu-notes",
+            "-root-workspace-work-acad-review",
+            "-root-workspace-work-education-x",
+            "-home-x-edu-lessons",
+            "-tmp-external-phone-harness",
+            "-home-x-phone-mirror",
             "-root-workspace-platforms-academy-platform",
             "-root-workspace-platforms-phone-harness-workspace",
             "-root-workspace-work-ws-a-wt-academy-platform",
             "-root-workspace-work-ws-a-wt-academy-platform-fix",
             "-root-workspace-work-ws-a-wt-phone-harness-workspace-fix",
+            "-root-workspace-private",
+            "-root-workspace-private-notes",
         ):
             self.assertTrue(ap_archive.is_protected_path(os.path.join(self.claude, "projects", proj, "s.jsonl")), proj)
             self.assertTrue(ap_archive.is_protected_path(os.path.join(self.home_sub, "projects", proj, "s.jsonl")), proj)
@@ -136,13 +140,44 @@ class ArchiveProtectTest(unittest.TestCase):
         )
         # Neighbours not protected by name (still require readable unprotected cwd).
         for proj in (
-            "-root-workspace-work-education-x",
             "-root-workspace-work-telephone-y",
-            "-root-workspace-work-ws-edu-notes",
+            "-root-workspace-work-academyish",
+            "-root-workspace-work-reeducate",
+            "-root-workspace-work-headphones",
+            "-root-workspace-privateish",
         ):
-            p = self._write(os.path.join(self.claude, "projects", proj, "s.jsonl"), '{"cwd":"/root/workspace/work/education-x"}\n')
+            p = self._write(os.path.join(self.claude, "projects", proj, "s.jsonl"), '{"cwd":"/root/workspace/work/telephone-y"}\n')
             self.assertFalse(ap_archive.is_protected_path(p), proj)
-        # Name does not settle it; first cwd settles it (including for session subdir files).
+        # Kept and not-kept names as cwd (including /root/workspace/private).
+        for i, cwd in enumerate((
+            "/tmp/ws-edu-notes",
+            "/tmp/acad-review",
+            "/tmp/education-x",
+            "/home/x/edu-lessons",
+            "/tmp/external-phone-harness",
+            "/home/x/phone-mirror",
+            "/tmp/MY.ACAD_dir",
+            "/root/workspace/private",
+            "/root/workspace/private/notes",
+        )):
+            p = self._write(
+                os.path.join(self.claude, "projects", "-tmp-cwd-prot", f"p{i}.jsonl"),
+                json.dumps({"cwd": cwd}) + "\n",
+            )
+            self.assertTrue(ap_archive.is_protected_path(p), cwd)
+        for i, cwd in enumerate((
+            "/tmp/telephone-y",
+            "/tmp/academyish",
+            "/tmp/reeducate",
+            "/tmp/headphones",
+            "/root/workspace/privateish",
+        )):
+            p = self._write(
+                os.path.join(self.claude, "projects", "-tmp-cwd-ok", f"o{i}.jsonl"),
+                json.dumps({"cwd": cwd}) + "\n",
+            )
+            self.assertFalse(ap_archive.is_protected_path(p), cwd)
+        # Name does not settle it; cwd settles it (including for session subdir files).
         prot_cwd = self._write(
             os.path.join(self.claude, "projects", "-tmp-ambig-p", "s1.jsonl"),
             '{"type":"summary"}\n{"cwd":"/root/workspace/work/edu-x"}\n',
@@ -162,7 +197,7 @@ class ArchiveProtectTest(unittest.TestCase):
 
         ok_cwd = self._write(
             os.path.join(self.claude, "projects", "-tmp-ambig-ok", "s3.jsonl"),
-            '{"cwd":"/root/workspace/work/education-x"}\n',
+            '{"cwd":"/root/workspace/work/telephone-y"}\n',
         )
         ok_sub = self._write(
             os.path.join(self.claude, "projects", "-tmp-ambig-ok", "s3", "sub", "b.txt"),
@@ -173,8 +208,8 @@ class ArchiveProtectTest(unittest.TestCase):
 
         # Neighbour platform name settled by cwd.
         ok_plat = self._write(
-            os.path.join(self.claude, "projects", "-root-workspace-platforms-academy-platforms", "s4.jsonl"),
-            '{"cwd":"/root/workspace/platforms/academy-platforms"}\n',
+            os.path.join(self.claude, "projects", "-root-workspace-platforms-academyish-platforms", "s4.jsonl"),
+            '{"cwd":"/root/workspace/platforms/academyish-platforms"}\n',
         )
         self.assertFalse(ap_archive.is_protected_path(ok_plat))
 
@@ -245,8 +280,8 @@ class ArchiveProtectTest(unittest.TestCase):
 
     def test_prune_session_keeps_protected_whole_and_counts_kept_protected(self):
         ok_p = self._write(
-            os.path.join(self.claude, "projects", "-root-workspace-work-ws-edu-notes", "ok.jsonl"),
-            '{"cwd":"/root/workspace/work/ws-edu-notes"}\n',
+            os.path.join(self.claude, "projects", "-root-workspace-work-telephone-y", "ok.jsonl"),
+            '{"cwd":"/root/workspace/work/telephone-y"}\n',
         )
         pr_p = self._write(
             os.path.join(self.claude, "projects", "-root-workspace-work-edu-x", "pr.jsonl"),
@@ -329,17 +364,19 @@ class ArchiveProtectTest(unittest.TestCase):
             return ap_archive.do_prune(rid, {"--owner-word": "w-1", "--client": "c", "--agent": "a", "--session": "s"})
 
     def test_task_dir_nested_protected_kept_whole_and_neighbours_go(self):
-        # Kept whole: ws-acad (wt/academy-platform/x), ws-eduold (wt/education-platform-old/x), top-level academy-platform.
-        # Goes: ws-life (wt/lifecycle-platform), ws-academy-notes, my-academy-platformer.
+        # Kept whole: ws-acad (wt/academy-platform/x), ws-eduold (wt/education-platform-old/x),
+        # top-level academy-platform, ws-academy-notes, my-academy-platformer.
+        # Goes: ws-life (wt/lifecycle-platform), ws-plain (with non-repo edu-sub below top).
         p_acad_prot = self._write(os.path.join(self.work, "ws-acad", "wt", "academy-platform", "x"), "a")
         p_acad_neigh = self._write(os.path.join(self.work, "ws-acad", "other.txt"), "o")
         p_eduold_prot = self._write(os.path.join(self.work, "ws-eduold", "wt", "education-platform-old", "x"), "e")
         p_eduold_neigh = self._write(os.path.join(self.work, "ws-eduold", "other.txt"), "o")
         p_top_acad = self._write(os.path.join(self.work, "academy-platform", "f.txt"), "t")
         p_life = self._write(os.path.join(self.work, "ws-life", "wt", "lifecycle-platform", "x"), "l")
+        p_sub_word = self._write(os.path.join(self.work, "ws-plain", "edu-sub", "x"), "p")
         p_notes = self._write(os.path.join(self.work, "ws-academy-notes", "x"), "n")
         p_plat = self._write(os.path.join(self.work, "my-academy-platformer", "x"), "m")
-        all_files = [p_acad_prot, p_acad_neigh, p_eduold_prot, p_eduold_neigh, p_top_acad, p_life, p_notes, p_plat]
+        all_files = [p_acad_prot, p_acad_neigh, p_eduold_prot, p_eduold_neigh, p_top_acad, p_life, p_sub_word, p_notes, p_plat]
         # Disk-walk-only case: empty academy-platform dir not in manifest keeps ws-diskwalk whole.
         os.makedirs(os.path.join(self.work, "ws-diskwalk", "wt", "academy-platform"), exist_ok=True)
         p_diskwalk = self._write(os.path.join(self.work, "ws-diskwalk", "keep.txt"), "k")
@@ -348,11 +385,11 @@ class ArchiveProtectTest(unittest.TestCase):
         rid = "task-dirs-older-7d-20261211T000000Z-11111111"
         self._make_restorable_task_dirs(state_dir, rid, all_files)
         out = self._run_do_prune(state_dir, rid)
-        self.assertEqual(out["deleted"], 3)
-        self.assertEqual(out["kept_protected"], 6)
-        for kept in (p_acad_prot, p_acad_neigh, p_eduold_prot, p_eduold_neigh, p_top_acad, p_diskwalk):
+        self.assertEqual(out["deleted"], 2)
+        self.assertEqual(out["kept_protected"], 8)
+        for kept in (p_acad_prot, p_acad_neigh, p_eduold_prot, p_eduold_neigh, p_top_acad, p_notes, p_plat, p_diskwalk):
             self.assertTrue(os.path.exists(kept), kept)
-        for gone in (p_life, p_notes, p_plat):
+        for gone in (p_life, p_sub_word):
             self.assertFalse(os.path.exists(gone), gone)
 
     def test_rebuildable_per_candidate_plan_and_older_planned_prune(self):
@@ -365,7 +402,7 @@ class ArchiveProtectTest(unittest.TestCase):
             mock.patch.object(ap_archive, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}),
             mock.patch.object(ap_archive, "proc_cwds", return_value=set()),
             mock.patch.object(ap_archive, "open_inodes", return_value=set()),
-            mock.patch.object(ap_archive, "git_dir_ignored_or_outside", return_value=True),
+            mock.patch.object(ap_archive, "git_dir_ignored", return_value=True),
         ):
             selected, _ = ap_archive.select_rebuildable(2_000_000_000_000)
         self.assertEqual([item["dir"] for item in selected], [ap_archive.rel(os.path.join(self.work, "ws-mix", "wt", "other", "node_modules"))])
@@ -402,7 +439,7 @@ class ArchiveProtectTest(unittest.TestCase):
             mock.patch.object(ap_archive, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}),
             mock.patch.object(ap_archive, "proc_cwds", return_value=set()),
             mock.patch.object(ap_archive, "open_inodes", return_value=set()),
-            mock.patch.object(ap_archive, "git_dir_ignored_or_outside", return_value=True),
+            mock.patch.object(ap_archive, "git_dir_ignored", return_value=True),
             mock.patch.object(ap_archive, "use_word", side_effect=lambda _s, r, _sess, schema_ver=0: r),
         ):
             out = ap_archive.do_prune_rebuildable(rid, {"--owner-word": "w-rb", "--client": "c", "--agent": "a", "--session": "s"})
@@ -566,32 +603,39 @@ class ArchiveProtectTest(unittest.TestCase):
         p_sym = self._write(os.path.join(self.work, "td-sym", "wt", "s", "a.txt"), "sym")
         os.symlink(lp_git, os.path.join(self.work, "td-sym", "wt", "s", ".git"))
 
-        # Kept: malformed .git config.
-        self._make_git_dir(os.path.join(self.work, "td-badcfg", "wt", "bad", ".git"), "not valid git config\n")
-        p_badcfg = self._write(os.path.join(self.work, "td-badcfg", "wt", "bad", "a.txt"), "b")
+        # Kept: empty .git config.
+        self._make_git_dir(os.path.join(self.work, "td-emptycfg", "wt", "bad", ".git"), "")
+        p_emptycfg = self._write(os.path.join(self.work, "td-emptycfg", "wt", "bad", "a.txt"), "b")
 
-        # Goes: worktree of lifecycle-platform named wt/x (with commondir and relative gitdir).
-        self._make_worktree(os.path.join(self.work, "td-lp", "wt", "x"), lp_git, "x", use_commondir=True, relative=True)
-        p_lp = self._write(os.path.join(self.work, "td-lp", "wt", "x", "a.txt"), "lp")
-
-        # Goes: remote named my-academy-platformer.
+        # Kept: remote named my-academy-platformer (word academy).
         self._make_git_dir(
             os.path.join(self.work, "td-near", "wt", "n", ".git"),
             '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/my-academy-platformer.git\n',
         )
         p_near = self._write(os.path.join(self.work, "td-near", "wt", "n", "a.txt"), "near")
 
-        all_files = [p_light, p_light_n, p_ssh, p_https, p_local, p_dang, p_sym, p_badcfg, p_lp, p_near]
+        # Goes: worktree of lifecycle-platform named wt/x (with commondir and relative gitdir).
+        self._make_worktree(os.path.join(self.work, "td-lp", "wt", "x"), lp_git, "x", use_commondir=True, relative=True)
+        p_lp = self._write(os.path.join(self.work, "td-lp", "wt", "x", "a.txt"), "lp")
+
+        # Goes: remote named telephone-y.
+        self._make_git_dir(
+            os.path.join(self.work, "td-tel", "wt", "t", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/telephone-y.git\n',
+        )
+        p_tel = self._write(os.path.join(self.work, "td-tel", "wt", "t", "a.txt"), "tel")
+
+        all_files = [p_light, p_light_n, p_ssh, p_https, p_local, p_dang, p_sym, p_emptycfg, p_near, p_lp, p_tel]
         state_dir = os.path.join(self.tmp, "state-repo-td")
         rid = "task-dirs-older-7d-20261211T000000Z-44444444"
         self._make_restorable_task_dirs(state_dir, rid, all_files)
         with mock.patch.object(ap_archive.subprocess, "run", side_effect=AssertionError("must not start git")):
             out = self._run_do_prune(state_dir, rid)
         self.assertEqual(out["deleted"], 2)
-        self.assertEqual(out["kept_protected"], 8)
-        for kept in (p_light, p_light_n, p_ssh, p_https, p_local, p_dang, p_sym, p_badcfg):
+        self.assertEqual(out["kept_protected"], 9)
+        for kept in (p_light, p_light_n, p_ssh, p_https, p_local, p_dang, p_sym, p_emptycfg, p_near):
             self.assertTrue(os.path.exists(kept), kept)
-        for gone in (p_lp, p_near):
+        for gone in (p_lp, p_tel):
             self.assertFalse(os.path.exists(gone), gone)
 
     def test_rebuildable_and_session_cwd_repo_protection(self):
@@ -620,7 +664,7 @@ class ArchiveProtectTest(unittest.TestCase):
             mock.patch.object(ap_archive, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}),
             mock.patch.object(ap_archive, "proc_cwds", return_value=set()),
             mock.patch.object(ap_archive, "open_inodes", return_value=set()),
-            mock.patch.object(ap_archive, "git_dir_ignored_or_outside", return_value=True),
+            mock.patch.object(ap_archive, "git_dir_ignored", return_value=True),
         ):
             selected, _ = ap_archive.select_rebuildable(2_000_000_000_000)
         self.assertEqual([item["dir"] for item in selected], [ap_archive.rel(os.path.join(wt_x, "node_modules"))])
@@ -653,7 +697,7 @@ class ArchiveProtectTest(unittest.TestCase):
             mock.patch.object(ap_archive, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}),
             mock.patch.object(ap_archive, "proc_cwds", return_value=set()),
             mock.patch.object(ap_archive, "open_inodes", return_value=set()),
-            mock.patch.object(ap_archive, "git_dir_ignored_or_outside", return_value=True),
+            mock.patch.object(ap_archive, "git_dir_ignored", return_value=True),
             mock.patch.object(ap_archive, "use_word", side_effect=lambda _s, r, _sess, schema_ver=0: r),
         ):
             out = ap_archive.do_prune_rebuildable(rid, {"--owner-word": "w-rb2", "--client": "c", "--agent": "a", "--session": "s"})
@@ -721,6 +765,130 @@ class ArchiveProtectTest(unittest.TestCase):
         os.makedirs(cwd, exist_ok=True)
         with mock.patch.object(ap_archive, "DEFAULT_PLATFORMS", fake_platforms):
             self.assertTrue(ap_archive._is_protected_cwd(cwd))
+
+    def _judge_cfg(self, name, raw_bytes):
+        gdir = os.path.join(self.tmp, "cfg-cases", name, ".git")
+        os.makedirs(gdir, exist_ok=True)
+        if raw_bytes is not None:
+            with open(os.path.join(gdir, "config"), "wb") as f:
+                f.write(raw_bytes)
+        prot, _ = ap_archive._judge_common_dir(gdir)
+        return prot
+
+    def test_git_config_protection_rules(self):
+        # Unreadable (missing), empty, and non-UTF-8 configs are protected.
+        self.assertTrue(self._judge_cfg("missing", None))
+        self.assertTrue(self._judge_cfg("empty", b""))
+        self.assertTrue(self._judge_cfg("whitespace", b"  \t\n"))
+        self.assertTrue(self._judge_cfg("bad-utf8", b'[core]\n\turl = https://x/\xff\xfe\n'))
+        # include and includeIf sections are protected.
+        self.assertTrue(self._judge_cfg("include", b'[include]\n\tpath = ~/.gitconfig\n'))
+        self.assertTrue(self._judge_cfg("includeif", b'[includeIf "gitdir:~/x/"]\n\tpath = ~/.gitconfig\n'))
+        # insteadOf key is protected.
+        self.assertTrue(self._judge_cfg("insteadof", b'[url "https://example.com/"]\n\tinsteadOf = https://other/\n'))
+        # Line containing "url" (any case) with a protected word/repo part across delimiters is protected.
+        for i, line in enumerate((
+            b'\turl = https://github.com/org/edu-notes.git\n',
+            b'\tURL = "git@github.com:org/phone-harness-workspace.git"\n',
+            b'\tUrl=/srv/git/acad.git\n',
+            b'\turl = https://github.com/org/my-academy-platformer.git\n',
+            b'\turl = https://github.com/org/education-x\n',
+        )):
+            self.assertTrue(self._judge_cfg(f"url-prot-{i}", b"[core]\n" + line), line)
+        # Protected name only on another line (e.g. a branch) protects nothing.
+        self.assertFalse(self._judge_cfg(
+            "branch-only",
+            b'[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/lifecycle-platform.git\n'
+            b'[branch "edu-notes"]\n\tremote = origin\n\tmerge = refs/heads/edu-notes\n',
+        ))
+        # Non-protected URLs are not protected.
+        for i, name in enumerate(("lifecycle-platform", "telephone-y", "academyish", "reeducate", "headphones")):
+            self.assertFalse(
+                self._judge_cfg(f"url-ok-{i}", f'[remote "origin"]\n\turl = https://github.com/org/{name}.git\n'.encode()),
+                name,
+            )
+
+    def test_git_worktree_safe_clones_and_linked_worktrees(self):
+        import subprocess
+        def git(*args):
+            subprocess.run(["git", *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def make_repo(name, with_remote=True):
+            td = os.path.join(self.tmp, "gws", name)
+            repo = os.path.join(td, "repo")
+            os.makedirs(repo)
+            git("-C", repo, "init", "-q", "-b", "main")
+            git("-C", repo, "config", "user.email", "t@example.com")
+            git("-C", repo, "config", "user.name", "t")
+            self._write(os.path.join(repo, "a.txt"), "hello\n")
+            git("-C", repo, "add", "a.txt")
+            git("-C", repo, "commit", "-q", "-m", "init")
+            if with_remote:
+                remote = os.path.join(self.tmp, "gws-remotes", f"{name}.git")
+                os.makedirs(remote)
+                git("-C", remote, "init", "-q", "--bare")
+                git("-C", repo, "remote", "add", "origin", remote)
+                git("-C", repo, "push", "-q", "-u", "origin", "main")
+            return td, repo
+
+        # Clone with a second unpushed branch -> False.
+        td_br, repo_br = make_repo("second-branch")
+        git("-C", repo_br, "checkout", "-q", "-b", "extra")
+        self._write(os.path.join(repo_br, "b.txt"), "unpushed\n")
+        git("-C", repo_br, "add", "b.txt")
+        git("-C", repo_br, "commit", "-q", "-m", "extra")
+        git("-C", repo_br, "checkout", "-q", "main")
+        self.assertFalse(ap_archive.git_worktree_safe(td_br))
+
+        # Clone with a stash -> False.
+        td_st, repo_st = make_repo("stash")
+        self._write(os.path.join(repo_st, "a.txt"), "changed\n")
+        git("-C", repo_st, "stash", "-q")
+        self.assertFalse(ap_archive.git_worktree_safe(td_st))
+
+        # Clone without any remote -> False.
+        td_norem, _ = make_repo("no-remote", with_remote=False)
+        self.assertFalse(ap_archive.git_worktree_safe(td_norem))
+
+        # Clean pushed clone -> True.
+        td_ok, _ = make_repo("clean")
+        self.assertTrue(ap_archive.git_worktree_safe(td_ok))
+
+        # Linked worktree whose repository has another unpushed branch -> True.
+        _, repo_host = make_repo("host-repo")
+        git("-C", repo_host, "checkout", "-q", "-b", "other-unpushed")
+        self._write(os.path.join(repo_host, "u.txt"), "unpushed\n")
+        git("-C", repo_host, "add", "u.txt")
+        git("-C", repo_host, "commit", "-q", "-m", "unpushed")
+        git("-C", repo_host, "checkout", "-q", "main")
+        td_wt = os.path.join(self.tmp, "gws", "linked-wt-td")
+        wt_path = os.path.join(td_wt, "wt", "linked")
+        os.makedirs(os.path.dirname(wt_path), exist_ok=True)
+        git("-C", repo_host, "worktree", "add", "-q", "-b", "wt-br", wt_path, "main")
+        git("-C", wt_path, "push", "-q", "-u", "origin", "wt-br")
+        self.assertTrue(ap_archive.git_worktree_safe(td_wt))
+
+    def test_rebuildable_outside_git_rejected_ignored_selected(self):
+        import subprocess
+        # Outside of Git: target with a handwritten file is NOT in the plan.
+        p_out = self._write(os.path.join(self.work, "ws-out", "target", "notes.txt"), "handwritten")
+        os.utime(p_out, (1000, 1000))
+        # Inside Git, ignored by .gitignore: target IS in the plan.
+        repo = os.path.join(self.work, "ws-ign", "repo")
+        os.makedirs(repo)
+        subprocess.run(["git", "-C", repo, "init", "-q", "-b", "main"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", repo, "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", repo, "config", "user.name", "t"], check=True)
+        self._write(os.path.join(repo, ".gitignore"), "target/\n")
+        p_ign = self._write(os.path.join(repo, "target", "out.o"), "build")
+        os.utime(p_ign, (1000, 1000))
+        with (
+            mock.patch.object(ap_archive, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}),
+            mock.patch.object(ap_archive, "proc_cwds", return_value=set()),
+            mock.patch.object(ap_archive, "open_inodes", return_value=set()),
+        ):
+            selected, _ = ap_archive.select_rebuildable(2_000_000_000_000)
+        self.assertEqual([item["dir"] for item in selected], [ap_archive.rel(os.path.join(repo, "target"))])
 
 
 if __name__ == "__main__":

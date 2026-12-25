@@ -1281,11 +1281,30 @@ test_rebuildable_plan_and_prune() {
     || bad "rebuildable empty plan rc=$rc $(out) $(cat "$t/err")"
 
   # 2. Build fixture tree covering every R41 inclusion and exclusion.
-  # Eligible: outside-git target (with internal symlink + nested node_modules not double-counted), node_modules, .venv
+  # Helper to create a minimal git repo with a .gitignore and committed initial file.
+  mk_ign_repo() {
+    local rdir=$1 ign=$2
+    mkdir -p "$rdir"
+    git init -q -b main "$rdir"
+    git -C "$rdir" config user.email t@example.com
+    git -C "$rdir" config user.name t
+    printf '%s\n' "$ign" > "$rdir/.gitignore"
+    printf 'fn main(){}\n' > "$rdir/main.rs"
+    git -C "$rdir" add .gitignore main.rs
+    git -C "$rdir" commit -q -m init
+  }
+  # Excluded (outside of Git): target/ with handwritten file is NOT rebuildable by name alone (R41).
+  mk "$work_rb/ws-nongit/target/notes.txt" 'handwritten' "$old4"
+  find "$work_rb/ws-nongit" -exec touch -h -d "@$old4" {} +
+
+  # Eligible: git-ignored target (with internal symlink + nested node_modules not double-counted), node_modules, .venv
+  mk_ign_repo "$work_rb/ws-outside/wt/app" 'target/'
   mk "$work_rb/ws-outside/wt/app/target/debug/bin.o" 'obj' "$old4"
   mk "$work_rb/ws-outside/wt/app/target/sub/node_modules/pkg/index.js" 'js' "$old4"
   ln -s /etc/hostname "$work_rb/ws-outside/wt/app/target/ext-link"
+  mk_ign_repo "$work_rb/ws-outside/web" 'node_modules/'
   mk "$work_rb/ws-outside/web/node_modules/a/index.js" 'nm' "$old4"
+  mk_ign_repo "$work_rb/ws-outside/py" '.venv/'
   mk "$work_rb/ws-outside/py/.venv/lib/mod.py" 'py' "$old4"
   find "$work_rb/ws-outside" -exec touch -h -d "@$old4" {} +
 
@@ -1486,6 +1505,7 @@ time.sleep(10)' "$block" "$t/lock-ready" &
     && [ -L "$work_rb/ws-outside/wt/app/target/ext-link" ] \
     && [ ! -e "$work_rb/ws-outside/web/node_modules" ] \
     && [ ! -e "$work_rb/ws-outside/py/.venv" ] \
+    && [ -f "$work_rb/ws-nongit/target/notes.txt" ] \
     && [ ! -e "$work_rb/ws-git-ok/wt/repo/target" ] \
     && [ -f "$work_rb/ws-git-noign/wt/repo/target/debug/app" ] \
     && [ -f "$work_rb/ws-git-tracked/wt/repo/target/kept.txt" ] \
@@ -1506,6 +1526,8 @@ time.sleep(10)' "$block" "$t/lock-ready" &
   # Mid-prune store failure (after dir-a deleted) exits 3, leaves state=planned and word granted; retry completes and closes
   local work_rbm=$t/work-rb-mid rb_state_m=$t/state-rb-mid proc_rbm=$t/proc-rb-mid
   mkdir -p "$work_rbm" "$proc_rbm" "$t/bin-rb-mid"
+  mk_ign_repo "$work_rbm/ws-a" 'target/'
+  mk_ign_repo "$work_rbm/ws-b" 'target/'
   mk "$work_rbm/ws-a/target/a.o" 'aaa' "$old4"
   mk "$work_rbm/ws-b/target/b.o" 'bbb' "$old4"
   python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
@@ -1547,6 +1569,7 @@ WRAP
   # Nested .git added between plan-rebuildable and prune-rebuildable protects the whole dir
   local work_rbn=$t/work-rb-nested rb_state_n=$t/state-rb-nested proc_rbn=$t/proc-rb-nested
   mkdir -p "$work_rbn" "$proc_rbn"
+  mk_ign_repo "$work_rbn/ws-n/py" '.venv/'
   mk "$work_rbn/ws-n/py/.venv/src/pkg/mod.py" 'mod' "$old4"
   find "$work_rbn" -exec touch -h -d "@$old4" {} +
   python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
@@ -1559,9 +1582,9 @@ WRAP
   reset
   AP_ARCHIVE_WORK=$work_rbn AP_ARCHIVE_PROC=$proc_rbn AP_ARCHIVE_STATE=$rb_state_n AP_BUILD_LOCK=$block \
     run prune-rebuildable "$rbn_id" --owner-word w-rbn --client lead-cli --agent lead-agent --session sess-rbn
-  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" = 1 ] \
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_protected"]')" = 1 ] \
     && [ -f "$work_rbn/ws-n/py/.venv/src/pkg/mod.py" ]; } \
-    && ok "rebuildable prune: nested .git added after plan protects the whole directory (0 deleted)" \
+    && ok "rebuildable prune: nested .git added after plan protects the whole directory (0 deleted, kept_protected=1)" \
     || bad "rb nested-git recheck rc=$rc $(out) $(cat "$t/err")"
 
   # Executable behavioral tests for scripts/ap-disk-archive-hook and deploy/ap-disk-series.service
@@ -1679,6 +1702,12 @@ test_rebuildable_proc_scan_is_batched_and_lock_released() {
   : > "$block"
   local wt_dir=$t/work-rb-batch st_dir=$t/state-rb-batch pr_dir=$t/proc-rb-batch
   mkdir -p "$wt_dir/ws-big/wt/node_modules" "$pr_dir"
+  git init -q -b main "$wt_dir/ws-big/wt"
+  git -C "$wt_dir/ws-big/wt" config user.email t@example.com
+  git -C "$wt_dir/ws-big/wt" config user.name t
+  printf 'node_modules/\n' > "$wt_dir/ws-big/wt/.gitignore"
+  git -C "$wt_dir/ws-big/wt" add .gitignore
+  git -C "$wt_dir/ws-big/wt" commit -q -m init
   local i
   for i in $(seq 1 40); do
     printf 'x' > "$wt_dir/ws-big/wt/node_modules/f${i}.js"
@@ -2052,7 +2081,7 @@ test_protected_sessions_and_dirs_kept_whole() {
   mk "$pr_root/projects/-root-workspace-work-education-x/n1.jsonl" '{"n":1,"cwd":"/root/workspace/work/education-x"}' "$old"
   mk "$pr_root/projects/-root-workspace-work-telephone-y/n2.jsonl" '{"n":2,"cwd":"/root/workspace/work/telephone-y"}' "$old"
   mk "$pr_root/projects/-root-workspace-work-ws-edu-notes/n3.jsonl" '{"n":3,"cwd":"/root/workspace/work/ws-edu-notes"}' "$old"
-  mk "$pr_root/projects/-tmp-ambig-ok/n4.jsonl" '{"cwd":"/root/workspace/work/education-x"}' "$old"
+  mk "$pr_root/projects/-tmp-ambig-ok/n4.jsonl" '{"cwd":"/root/workspace/work/telephone-y"}' "$old"
   local roots="$pr_root:$pr_root/homes/h1"
   reset
   AP_ARCHIVE_ROOTS=$roots AP_ARCHIVE_NOW=2026-12-11T14:50:00Z run upload session-records
@@ -2067,8 +2096,8 @@ test_protected_sessions_and_dirs_kept_whole() {
   local pout; pout=$(out)
   local pl; pl=$(python3 -I -c 'import json, sys; print([l for l in open(sys.argv[1]) if json.loads(l)["id"] == sys.argv[2]][-2].strip())' "$pr_state/log.jsonl" "$pid")
   { [ "$rc" -eq 0 ] && [ "$(js "$pout" 'r["state"]')" = closed ] \
-    && [ "$(js "$pout" 'r["deleted"]')" = 4 ] && [ "$(js "$pout" 'r["kept_protected"]')" = 8 ] \
-    && [ "$(js "$pl" 'r["kept_protected"]')" = 8 ] \
+    && [ "$(js "$pout" 'r["deleted"]')" = 2 ] && [ "$(js "$pout" 'r["kept_protected"]')" = 10 ] \
+    && [ "$(js "$pl" 'r["kept_protected"]')" = 10 ] \
     && ! grep -q 'kept_protected' "$t/ont-bodies.log" \
     && [ -f "$pr_root/projects/-root-workspace-work-edu-x/s1.jsonl" ] \
     && [ -f "$pr_root/projects/-root-workspace-work-edu-x/s1/a.txt" ] \
@@ -2078,11 +2107,11 @@ test_protected_sessions_and_dirs_kept_whole() {
     && [ -f "$pr_root/projects/-tmp-ambig-prot/s5.jsonl" ] \
     && [ -f "$pr_root/projects/-tmp-ambig-prot/s5/sub.txt" ] \
     && [ -f "$pr_root/projects/-tmp-ambig-unreadable/s6.jsonl" ] \
-    && [ ! -e "$pr_root/projects/-root-workspace-work-education-x/n1.jsonl" ] \
+    && [ -f "$pr_root/projects/-root-workspace-work-education-x/n1.jsonl" ] \
+    && [ -f "$pr_root/projects/-root-workspace-work-ws-edu-notes/n3.jsonl" ] \
     && [ ! -e "$pr_root/projects/-root-workspace-work-telephone-y/n2.jsonl" ] \
-    && [ ! -e "$pr_root/projects/-root-workspace-work-ws-edu-notes/n3.jsonl" ] \
     && [ ! -e "$pr_root/projects/-tmp-ambig-ok/n4.jsonl" ]; } \
-    && ok "session-records prune: uploads all 12 files; deletes 4 neighbours; keeps 8 protected files whole (kept_protected=8)" \
+    && ok "session-records prune: uploads all 12 files; deletes 2 neighbours; keeps 10 protected files whole (kept_protected=10)" \
     || bad "protect session prune rc=$rc $pout $(cat "$t/err")"
 
   # task-dirs plan: uploading does not change; only edu-lessons is skipped, while edu-x and phone-y stay selected.
@@ -2116,18 +2145,16 @@ test_protected_sessions_and_dirs_kept_whole() {
   reset
   AP_ARCHIVE_WORK=$pr_work AP_ARCHIVE_PROC=$pr_proc run prune "$td_uid" --owner-word w-protect-tdup --client lead-cli --agent lead-agent --session sess-ptdu
   local td_uout; td_uout=$(out)
-  { [ "$rc" -eq 0 ] && [ "$(js "$td_uout" 'r["deleted"]')" = 3 ] && [ "$(js "$td_uout" 'r["kept_protected"]')" = 3 ] \
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_uout" 'r["deleted"]')" = 1 ] && [ "$(js "$td_uout" 'r["kept_protected"]')" = 5 ] \
     && [ -f "$pr_work/edu-x/a.txt" ] && [ -f "$pr_work/phone-y/b.txt" ] \
+    && [ -f "$pr_work/education-x/c.txt" ] && [ -f "$pr_work/ws-edu-notes/e.txt" ] \
     && [ -f "$pr_work/ws-with-ap/wt/academy-platform/f.txt" ] \
-    && [ ! -e "$pr_work/education-x/c.txt" ] && [ ! -e "$pr_work/telephone-y/d.txt" ] \
-    && [ ! -e "$pr_work/ws-edu-notes/e.txt" ]; } \
-    && ok "task-dirs uploaded manifest prune: deletes 3 neighbours; keeps edu-x, phone-y and ws-with-ap whole (kept_protected=3)" \
+    && [ ! -e "$pr_work/telephone-y/d.txt" ]; } \
+    && ok "task-dirs uploaded manifest prune: deletes telephone-y; keeps edu-x, phone-y, education-x, ws-edu-notes and ws-with-ap whole (kept_protected=5)" \
     || bad "protect task-dirs uploaded prune rc=$rc $td_uout $(cat "$t/err")"
 
-  # Pre-change task-dirs manifest with edu-x, phone-y and neighbours: prune keeps edu-x/phone-y whole with kept_protected.
-  mk "$pr_work/education-x/c.txt" 'education' "$old8"
+  # Pre-change task-dirs manifest with edu-x, phone-y, education-x, ws-edu-notes and telephone-y.
   mk "$pr_work/telephone-y/d.txt" 'telephone' "$old8"
-  mk "$pr_work/ws-edu-notes/e.txt" 'ws-edu' "$old8"
   local td_old_id="task-dirs-older-7d-20261211T145600Z-00000000"
   python3 -I -c '
 import gzip, hashlib, json, os, sys
@@ -2153,26 +2180,34 @@ open(os.path.join(state, "log.jsonl"), "a").write(json.dumps(rec, separators=(",
   reset
   AP_ARCHIVE_WORK=$pr_work AP_ARCHIVE_PROC=$pr_proc run prune "$td_old_id" --owner-word w-protect-td --client lead-cli --agent lead-agent --session sess-ptd
   local td_out; td_out=$(out)
-  { [ "$rc" -eq 0 ] && [ "$(js "$td_out" 'r["deleted"]')" = 3 ] && [ "$(js "$td_out" 'r["kept_protected"]')" = 2 ] \
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_out" 'r["deleted"]')" = 1 ] && [ "$(js "$td_out" 'r["kept_protected"]')" = 4 ] \
     && [ -f "$pr_work/edu-x/a.txt" ] && [ -f "$pr_work/phone-y/b.txt" ] \
-    && [ ! -e "$pr_work/education-x/c.txt" ] && [ ! -e "$pr_work/telephone-y/d.txt" ] \
-    && [ ! -e "$pr_work/ws-edu-notes/e.txt" ]; } \
-    && ok "task-dirs pre-change manifest prune: deletes 3 neighbours; keeps edu-x and phone-y whole (kept_protected=2)" \
+    && [ -f "$pr_work/education-x/c.txt" ] && [ -f "$pr_work/ws-edu-notes/e.txt" ] \
+    && [ ! -e "$pr_work/telephone-y/d.txt" ]; } \
+    && ok "task-dirs pre-change manifest prune: deletes telephone-y; keeps edu-x, phone-y, education-x and ws-edu-notes whole (kept_protected=4)" \
     || bad "protect task-dirs prune rc=$rc $td_out $(cat "$t/err")"
 
-  # plan-rebuildable deletes without an archive: excludes edu-x and phone-y; selects neighbours.
+  # plan-rebuildable deletes without an archive: excludes protected words; selects git-ignored neighbours.
   local rb_work=$t/work-protect-rb
-  mk "$rb_work/edu-x/target/a.o" 'edu' "$old8"
-  mk "$rb_work/phone-y/node_modules/b.js" 'phone' "$old8"
-  mk "$rb_work/education-x/target/c.o" 'education' "$old8"
-  mk "$rb_work/telephone-y/node_modules/d.js" 'telephone' "$old8"
-  mk "$rb_work/ws-edu-notes/.venv/e.py" 'ws-edu' "$old8"
+  local rbd
+  for rbd in edu-x:target phone-y:node_modules education-x:target telephone-y:node_modules ws-edu-notes:.venv academyish:target; do
+    local d=${rbd%%:*} sub=${rbd#*:}
+    mkdir -p "$rb_work/$d"
+    git init -q -b main "$rb_work/$d"
+    git -C "$rb_work/$d" config user.email t@example.com
+    git -C "$rb_work/$d" config user.name t
+    printf '%s/\n' "$sub" > "$rb_work/$d/.gitignore"
+    git -C "$rb_work/$d" add .gitignore
+    git -C "$rb_work/$d" commit -q -m init
+    mk "$rb_work/$d/$sub/f.o" "$d" "$old8"
+    find "$rb_work/$d" -exec touch -h -d "@$old8" {} +
+  done
   reset
   AP_ARCHIVE_WORK=$rb_work AP_ARCHIVE_PROC=$pr_proc AP_ARCHIVE_NOW=2026-12-11T14:57:00Z run plan-rebuildable
   local rb_plan; rb_plan=$(out)
-  { [ "$rc" -eq 0 ] && [ "$(js "$rb_plan" 'r["count"]')" = 3 ] \
-    && [ "$(js "$rb_plan" '",".join(sorted(d.split("/")[-2] for d in r["dirs"]))')" = "education-x,telephone-y,ws-edu-notes" ]; } \
-    && ok "plan-rebuildable: excludes edu-x and phone-y; selects education-x, telephone-y, ws-edu-notes" \
+  { [ "$rc" -eq 0 ] && [ "$(js "$rb_plan" 'r["count"]')" = 2 ] \
+    && [ "$(js "$rb_plan" '",".join(sorted(d.split("/")[-2] for d in r["dirs"]))')" = "academyish,telephone-y" ]; } \
+    && ok "plan-rebuildable: excludes edu-x, phone-y, education-x, ws-edu-notes; selects academyish, telephone-y" \
     || bad "protect plan-rebuildable rc=$rc $rb_plan $(cat "$t/err")"
 
   cp "$t/store.prot-saved" "$t/store.json"

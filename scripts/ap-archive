@@ -120,15 +120,17 @@ _LIST_MAP_FILES_FN = None
 _READ_MAPS_FN = None
 PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})  # Upload skip of task-dirs (R40) only; delete protection is below.
 # Protected paths (specs/ap/archive.md R26): defined once here for all delete/selection checks.
-PROTECTED_TASK_PREFIXES = ("edu-", "phone-")
+PROTECTED_WORDS = frozenset({"edu", "phone", "acad", "academy", "education"})
+PROTECTED_WORD_SPLIT_RE = re.compile(r"[-._/]+")
 PROTECTED_PLATFORMS = ("academy-platform", "education-platform", "phone-harness-workspace")
+DEFAULT_PRIVATE = "/root/workspace/private"
 DEFAULT_PLATFORMS = "/root/workspace/platforms"
 DEFAULT_PROJECTS = "/root/workspace/projects"
 MAX_GIT_META_BYTES = 65536
 MAX_GIT_CONFIG_BYTES = 1024 * 1024
-PROTECTED_PLATFORM_RE = re.compile(
-    r"(?:^|-)(?:" + "|".join(re.escape(p) for p in PROTECTED_PLATFORMS) + r")(?:-|$)"
-)
+GIT_CONFIG_PART_RE = re.compile(r'[/ :=@"\'\t\r\n]+')
+GIT_CONFIG_INCLUDE_RE = re.compile(r"\[\s*include(?:if)?(?:[\s\".\]]|$)", re.IGNORECASE)
+GIT_CONFIG_INSTEADOF_RE = re.compile(r"(?:push)?insteadof\s*=", re.IGNORECASE)
 _PROTECTION_CACHE = {}
 REBUILDABLE_CLASS = "rebuildable"
 REBUILDABLE_DAYS = 3
@@ -2563,8 +2565,17 @@ def _work_roots_for_protect():
     return (os.path.normpath(work_root()), os.path.normpath(DEFAULT_WORK))
 
 
+def _has_protected_word(name):
+    return any(part.lower() in PROTECTED_WORDS for part in PROTECTED_WORD_SPLIT_RE.split(name) if part)
+
+
 def _is_protected_component(name):
     return any(name == p or name.startswith(p + "-") for p in PROTECTED_PLATFORMS)
+
+
+def _is_private_path(norm_path):
+    priv = os.path.normpath(DEFAULT_PRIVATE)
+    return norm_path == priv or norm_path.startswith(priv + "/")
 
 
 def _stat_fp(st):
@@ -2606,9 +2617,9 @@ def _is_protected_task_path(norm_path):
         prefix = wroot.rstrip("/") + "/"
         if norm_path.startswith(prefix):
             comps = norm_path[len(prefix):].split("/")
-            if comps and comps[0].startswith(PROTECTED_TASK_PREFIXES):
+            if comps and _has_protected_word(comps[0]):
                 return True
-            if any(_is_protected_component(c) for c in comps if c):
+            if any(_is_protected_component(c) for c in comps[1:] if c):
                 return True
     return False
 
@@ -2647,18 +2658,12 @@ def _claude_session_parts(norm_path):
 
 
 def _proj_name_status(proj_name):
-    """True if protected by name, False if settled non-protected by name, None if name does not settle it."""
-    if PROTECTED_PLATFORM_RE.search(proj_name):
+    """True if protected by name, else None."""
+    if _has_protected_word(proj_name):
         return True
-    for wroot in _work_roots_for_protect():
-        enc_prefix = _encode_claude_project(wroot) + "-"
-        if proj_name.startswith(enc_prefix):
-            rest = proj_name[len(enc_prefix):]
-            if not rest:
-                return None
-            if rest.startswith(PROTECTED_TASK_PREFIXES):
-                return True
-            return False
+    priv_enc = _encode_claude_project(DEFAULT_PRIVATE)
+    if proj_name == priv_enc or proj_name.startswith(priv_enc + "-"):
+        return True
     return None
 
 
@@ -2756,202 +2761,34 @@ def _cut_worktrees(gitdir):
     return None
 
 
-def _parse_git_config_value(raw_val):
-    """Parse a single Git config option value (quotes, escapes, inline comments). Returns str or None if malformed."""
-    out = []
-    in_quote = False
-    i = 0
-    n = len(raw_val)
-    while i < n:
-        ch = raw_val[i]
-        if in_quote:
-            if ch == '"':
-                in_quote = False
-                i += 1
-            elif ch == "\\":
-                if i + 1 >= n:
-                    return None
-                nxt = raw_val[i + 1]
-                if nxt == "n":
-                    out.append("\n")
-                elif nxt == "t":
-                    out.append("\t")
-                elif nxt == "b":
-                    out.append("\b")
-                elif nxt in ('"', "\\"):
-                    out.append(nxt)
-                else:
-                    return None
-                i += 2
-            else:
-                out.append(ch)
-                i += 1
-        else:
-            if ch in ("#", ";"):
-                break
-            if ch == '"':
-                in_quote = True
-                i += 1
-            elif ch == "\\":
-                if i + 1 >= n:
-                    return None
-                nxt = raw_val[i + 1]
-                if nxt in ("n", "t", "b"):
-                    out.append({"n": "\n", "t": "\t", "b": "\b"}[nxt])
-                elif nxt in ('"', "\\"):
-                    out.append(nxt)
-                else:
-                    return None
-                i += 2
-            else:
-                out.append(ch)
-                i += 1
-    if in_quote:
-        return None
-    return "".join(out).rstrip(" \t")
-
-
-def _parse_git_section_header(line):
-    """Parse `[section]` or `[section "subsection"]` (plus inline comment). Returns `(sec_lower, has_subsec)` or None."""
-    i = 1
-    n = len(line)
-    while i < n and line[i] in " \t":
-        i += 1
-    start = i
-    while i < n and (line[i].isalnum() or line[i] in ".-"):
-        i += 1
-    sec = line[start:i]
-    if not sec:
-        return None
-    has_subsec = False
-    while i < n and line[i] in " \t":
-        i += 1
-    if i < n and line[i] == '"':
-        has_subsec = True
-        i += 1
-        while i < n and line[i] != '"':
-            if line[i] == "\\":
-                if i + 1 >= n or line[i + 1] not in ('"', "\\"):
-                    return None
-                i += 2
-            else:
-                i += 1
-        if i >= n or line[i] != '"':
-            return None
-        i += 1
-        while i < n and line[i] in " \t":
-            i += 1
-    elif "." in sec:
-        sec, _ = sec.split(".", 1)
-        has_subsec = True
-    if i >= n or line[i] != "]":
-        return None
-    rest = line[i + 1:].lstrip(" \t")
-    if rest and rest[0] not in ("#", ";"):
-        return None
-    return sec.lower(), has_subsec
-
-
-def _parse_git_config_remote_urls(data):
-    """Return list of `url` values from all `[remote "..."]` sections in `data`, or None if malformed."""
+def _git_config_protected(data):
+    """Return True when git common-dir config bytes must fail closed as protected."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        return None
+        return True
     if not text.strip():
-        return None
-    raw_lines = text.splitlines()
-    # Join unescaped trailing backslash line continuations.
-    lines = []
-    buf = None
-    for raw in raw_lines:
-        if buf is not None:
-            raw = buf + raw
-            buf = None
-        if raw.endswith("\\"):
-            bs = len(raw) - len(raw.rstrip("\\"))
-            if bs % 2 == 1:
-                buf = raw[:-1]
-                continue
-        lines.append(raw)
-    if buf is not None:
-        return None
-    in_remote = False
-    seen_section = False
-    urls = []
-    for raw in lines:
+        return True
+    for raw in text.splitlines():
         s = raw.lstrip(" \t")
         if not s or s[0] in ("#", ";"):
             continue
-        if s[0] == "[":
-            hdr = _parse_git_section_header(s)
-            if hdr is None:
-                return None
-            sec_name, has_subsec = hdr
-            seen_section = True
-            in_remote = (sec_name == "remote" and has_subsec)
-            continue
-        if not seen_section:
-            return None
-        if "=" not in s:
-            bare = s.split("#", 1)[0].split(";", 1)[0].strip(" \t")
-            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", bare):
-                return None
-            continue
-        key, val_raw = s.split("=", 1)
-        key = key.strip(" \t")
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", key):
-            return None
-        val = _parse_git_config_value(val_raw.lstrip(" \t"))
-        if val is None:
-            return None
-        if in_remote and key.lower() == "url":
-            urls.append(val)
-    return urls
-
-
-def _remote_url_repo_name(url):
-    """Extract the last path component (without trailing `.git`) from https, ssh, or local remote URL; None if invalid."""
-    if not isinstance(url, str):
-        return None
-    s = url.strip()
-    if not s or "\x00" in s:
-        return None
-    if "://" in s:
-        for sep in ("#", "?"):
-            if sep in s:
-                s = s.split(sep, 1)[0]
-        rest = s.split("://", 1)[1]
-        if "/" not in rest:
-            return None
-        path = rest.split("/", 1)[1]
-    elif ":" in s and not s.startswith(("/", "./", "../")):
-        host_part, rest = s.split(":", 1)
-        if "/" in host_part:
-            path = s
-        else:
-            path = rest
-    else:
-        path = s
-    path = path.rstrip("/")
-    if not path:
-        return None
-    parts = [p for p in path.split("/") if p]
-    if not parts:
-        return None
-    if parts[-1] == ".git":
-        parts.pop()
-        if not parts:
-            return None
-    last = parts[-1]
-    if last.endswith(".git"):
-        last = last[:-4]
-    return last or None
+        if GIT_CONFIG_INCLUDE_RE.search(s) or GIT_CONFIG_INSTEADOF_RE.search(s):
+            return True
+        if "url" in s.lower():
+            for part in GIT_CONFIG_PART_RE.split(s):
+                if not part:
+                    continue
+                if part.lower().endswith(".git"):
+                    part = part[:-4]
+                if part and (_has_protected_word(part) or _is_protected_component(part)):
+                    return True
+    return False
 
 
 def _judge_common_dir(common_dir):
-    """Judge a Git common directory by its path components and `config` remote URLs.
-    Returns `(is_protected, fps)` where `fps` is `None` when unreadable/malformed (not cached)."""
+    """Judge a Git common directory by its path components and `config` bytes.
+    Returns `(is_protected, fps)` where `fps` is `None` when unreadable (not cached)."""
     if any(_is_protected_component(c) for c in common_dir.split("/") if c):
         return True, {}
     ckey = (_cache_ctx(), "common_dir", common_dir)
@@ -2969,17 +2806,7 @@ def _judge_common_dir(common_dir):
     if data is None:
         return True, None
     fps[config_path] = cfg_fp
-    urls = _parse_git_config_remote_urls(data)
-    if urls is None:
-        return True, None
-    prot = False
-    for url in urls:
-        repo_name = _remote_url_repo_name(url)
-        if repo_name is None:
-            return True, None
-        if _is_protected_component(repo_name):
-            prot = True
-            break
+    prot = _git_config_protected(data)
     _PROTECTION_CACHE[ckey] = (prot, fps)
     return prot, dict(fps)
 
@@ -3196,9 +3023,11 @@ def _judge_cwd_protected(cwd):
     if ".." in cwd.split("/"):
         return True, {}
     norm = os.path.normpath(cwd)
-    if _is_protected_task_path(norm):
+    if _is_private_path(norm):
         return True, {}
-    if any(_is_protected_component(c) for c in norm.split("/") if c):
+    if any(_has_protected_word(c) for c in norm.split("/") if c):
+        return True, {}
+    if _is_protected_task_path(norm):
         return True, {}
     return _judge_ancestors_git(norm, _repo_stop_roots(include_platforms=True))
 
@@ -3918,7 +3747,8 @@ def proc_cwds():
 
 def git_worktree_safe(task_dir):
     """True when no git worktree inside `task_dir` is dirty, has untracked non-ignored files, is detached, or has
-    unpushed commits (not reachable from any remote ref). Fails closed (False) on any git error."""
+    unpushed commits (not reachable from any remote ref). For a clone (`.git` directory), also requires at least
+    one remote, `rev-list --count --all --not --remotes` == 0, and no `refs/stash`. Fails closed on any error."""
     stack, worktrees = [task_dir], []
     while stack:
         cur = stack.pop()
@@ -3927,7 +3757,13 @@ def git_worktree_safe(task_dir):
             return False
         for e in entries:
             if e.name == ".git":
-                worktrees.append(cur)
+                try:
+                    gst = e.stat(follow_symlinks=False)
+                except OSError:
+                    return False
+                if not (stat.S_ISDIR(gst.st_mode) or stat.S_ISREG(gst.st_mode)):
+                    return False
+                worktrees.append((cur, stat.S_ISDIR(gst.st_mode)))
                 continue
             try:
                 est = e.stat(follow_symlinks=False)
@@ -3936,7 +3772,7 @@ def git_worktree_safe(task_dir):
             if stat.S_ISDIR(est.st_mode):
                 stack.append(e.path)
     git_env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
-    for wt in worktrees:
+    for wt, is_clone in worktrees:
         try:
             st = subprocess.run(["git", "-C", wt, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -3953,6 +3789,22 @@ def git_worktree_safe(task_dir):
                                 env=git_env, timeout=30)
             if un.returncode != 0 or un.stdout.strip() != b"0":
                 return False
+            if is_clone:
+                rem = subprocess.run(["git", "-C", wt, "remote"],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     env=git_env, timeout=30)
+                if rem.returncode != 0 or not rem.stdout.strip():
+                    return False
+                un_all = subprocess.run(["git", "-C", wt, "rev-list", "--count", "--all", "--not", "--remotes"],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                        env=git_env, timeout=30)
+                if un_all.returncode != 0 or un_all.stdout.strip() != b"0":
+                    return False
+                stash = subprocess.run(["git", "-C", wt, "show-ref", "--verify", "-q", "refs/stash"],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       env=git_env, timeout=30)
+                if stash.returncode != 1:
+                    return False
         except (OSError, subprocess.SubprocessError):
             return False
     return True
@@ -4090,20 +3942,8 @@ def acquire_build_lock():
     return fd
 
 
-def has_ancestor_git(dir_path):
-    """True when any parent directory from dirname(dir_path) up to / contains a `.git` entry."""
-    cur = os.path.dirname(os.path.normpath(dir_path))
-    while True:
-        if os.path.lexists(os.path.join(cur, ".git")):
-            return True
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return False
-        cur = parent
-
-
-def git_dir_ignored_or_outside(dir_path):
-    """True when `dir_path` is outside any Git tree, or ignored by Git with zero tracked files inside.
+def git_dir_ignored(dir_path):
+    """True when `dir_path` is ignored by Git with zero tracked files inside; outside of any Git tree it is False.
     Fails closed (False) on any Git error, orphaned worktree `.git`, or if `dir_path` itself holds `.git`."""
     if os.path.lexists(os.path.join(dir_path, ".git")):
         return False
@@ -4116,10 +3956,8 @@ def git_dir_ignored_or_outside(dir_path):
             env=git_env, timeout=30,
         )
         if top.returncode != 0:
-            err = (top.stderr or b"").lower()
-            # Orphaned worktrees also emit `not a git repository: <gitdir>`; treat as outside Git only
-            # when no ancestor directory contains a `.git` entry.
-            return b"not a git repository" in err and not has_ancestor_git(dir_path)
+            # Outside of Git, build output is not rebuildable by name alone (R41).
+            return False
         toplevel = top.stdout.decode("utf-8", "replace").strip()
         if not toplevel:
             return False
@@ -4238,7 +4076,7 @@ def select_rebuildable(cutoff_ns):
                     prot, _ = _judge_dir_protected(norm)
                     if prot:
                         continue
-                    if not git_dir_ignored_or_outside(norm):
+                    if not git_dir_ignored(norm):
                         continue
                     got = rebuildable_dir_scan(norm, root_real, cutoff_ns, held)
                     if got is not None:
@@ -4345,7 +4183,7 @@ def rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cut
         return True
     if any(c == norm or c.startswith(norm + "/") for c in cwds):
         return True
-    if not git_dir_ignored_or_outside(norm):
+    if not git_dir_ignored(norm):
         return True
     # Check no file inside is newer than cutoff or held open right now, and no nested .git exists.
     stack = [norm]
@@ -4364,7 +4202,7 @@ def rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cut
                 continue
             elif stat.S_ISDIR(est.st_mode):
                 if _is_protected_component(e.name):
-                    return None
+                    return True
                 stack.append(e.path)
             elif stat.S_ISREG(est.st_mode):
                 if est.st_mtime_ns >= cutoff_ns or (est.st_dev, est.st_ino) in held:
