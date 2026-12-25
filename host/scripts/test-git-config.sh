@@ -614,6 +614,31 @@ pass_if "pre-push evil merge then remove: exit status" equals "$rc" 1
 pass_if "pre-push evil merge then remove: output" out_has '^private_term_pushed@shared.txt: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
 pass_if "pre-push evil merge then remove: no term in output" leak_free
 
+# 5c2. A lone carriage return before the name does not hide it: in a commit, a merge and a range.
+new_push_pair
+printf 'id,name\rZelda Quillfeather\n' >"$ws/a.csv"
+git -C "$ws" add a.csv
+git -C "$ws" commit -q --no-verify -m cr
+push_try "$ws"
+pass_if "pre-push name after a carriage return: exit status" equals "$rc" 1
+pass_if "pre-push name after a carriage return: output" out_has '^private_term_pushed@a.csv: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push name after a carriage return: no term in output" leak_free
+
+new_push_pair
+git -C "$ws" checkout -q -b cr-side
+stage "$ws" side.txt 'clean side'
+commit_try "$ws"
+git -C "$ws" checkout -q main
+stage "$ws" main.txt 'clean main'
+commit_try "$ws"
+git -C "$ws" merge -q --no-ff --no-commit cr-side
+printf 'ok\rdiff --cc x\rZelda Quillfeather\n' >"$ws/side.txt"
+git -C "$ws" add side.txt
+git -C "$ws" commit -q --no-verify -m evil-cr
+push_try "$ws"
+pass_if "pre-push merge with a name after a carriage return: exit status" equals "$rc" 1
+pass_if "pre-push merge with a name after a carriage return: no term in output" leak_free
+
 # 5d. A name brought by cherry-pick is refused.
 new_push_pair
 git -C "$ws" checkout -q -b cp-src

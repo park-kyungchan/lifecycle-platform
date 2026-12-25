@@ -32,7 +32,7 @@ commits_unreadable() {
   exit 1
 }
 
-terms=$(mktemp) || roster_unreadable
+terms=$(mktemp) || commits_unreadable
 refs=$(mktemp) || commits_unreadable
 
 # Read Git's ref lines first so deletions and empty pushes need no roster.
@@ -49,7 +49,7 @@ fi
 #   3  commits unreadable
 #   4  pass because AP_DOOR is set and roster is unreadable
 rc=0
-python3 -I - "$terms" "$refs" "${1:-}" "${2:-}" <<'PY' || rc=$?
+python3 -I - "$terms" "$refs" "${1:-}" <<'PY' || rc=$?
 import glob
 import json
 import os
@@ -290,14 +290,14 @@ def extract_added_lines(diff_bytes, num_parents):
         hunk_prefix = b"@@ "
         plus_prefix = b"+"
         cut = 1
-    for line in diff_bytes.splitlines(keepends=True):
+    # Git ends a line of a diff at "\n" alone; bytes.splitlines would also cut at a lone "\r".
+    for line in diff_bytes.split(b"\n"):
         if line.startswith(header):
             hunk = False
         elif line.startswith(hunk_prefix):
             hunk = True
         elif hunk and line.startswith(plus_prefix):
-            body = line[cut:]
-            out.append(body if body.endswith(b"\n") else body + b"\n")
+            out.append(line[cut:] + b"\n")
     return b"".join(out)
 
 
@@ -460,7 +460,7 @@ def check_range(terms_path, base_commit, local_commit, reported_paths, counted_t
 
 
 def main():
-    terms_path, refs_path, remote_name, _remote_url = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+    terms_path, refs_path, remote_name = sys.argv[1], sys.argv[2], sys.argv[3]
     with open(refs_path, "rb") as handle:
         raw_lines = handle.read().splitlines()
     updates = []
@@ -482,7 +482,7 @@ def main():
 
     try:
         load_roster(terms_path)
-    except BaseException:
+    except Exception:
         if os.environ.get("AP_DOOR"):
             return 4
         raise RosterError()

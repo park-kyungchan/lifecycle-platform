@@ -198,19 +198,29 @@ read it stops after `remote add`, the directory holds only `.git`, and the name
 answers `task-new: exists` until that directory is removed. `AGENTS_WORK_ROOT`
 overrides the base directory (for tests).
 
-**Install and undo** (the Lead, after a merge):
+**Install and undo** (the Lead, after a merge; each line only when the one before it
+succeeded). The list comes first: without it the checks refuse every commit and
+every push in every scope. The files that are replaced are kept, so that the way
+back leaves the checks that stood before.
 
 ```bash
+test -s /var/lib/agent-platform/private/pupil-terms/roster.json   # else: systemctl start ap-pupil-terms.service
+old=/var/lib/agent-platform/agents-git-before-$(date -u +%Y%m%dT%H%M%SZ)
+install -d -m 0700 "$old" && cp -a /etc/gitconfig /usr/local/lib/agents-git "$old"/   # a new host has neither
 install -d -m 0755 /usr/local/lib/agents-git/hooks
 install -m 0644 git/work.gitconfig git/clones.gitconfig git/alias.gitconfig /usr/local/lib/agents-git/
 install -m 0755 git/hooks/pre-commit git/hooks/pre-push /usr/local/lib/agents-git/hooks/
 install -m 0644 git/system.gitconfig /etc/gitconfig
-# undo
-rm -f /etc/gitconfig && rm -rf /usr/local/lib/agents-git
+# undo: back to the files before this install (the scopes first, then the hooks)
+install -m 0644 "$old"/gitconfig /etc/gitconfig
+rm -rf /usr/local/lib/agents-git && cp -a "$old"/agents-git /usr/local/lib/agents-git
 ```
 
-`install` of `/etc/gitconfig` assumes the file is absent; if it exists, merge the
-lines of `git/system.gitconfig` into it instead, and the undo removes those lines.
+To take every check and the alias off the host is another act: `rm -f /etc/gitconfig &&
+rm -rf /usr/local/lib/agents-git`.
+
+If `/etc/gitconfig` holds lines that are not from `git/system.gitconfig`, merge
+instead of replacing it.
 Compare each installed file with `cmp`. Read the result with
 `git config --show-scope --show-origin --get core.hooksPath` in a scope directory.
 
@@ -223,7 +233,7 @@ of `/etc/gitconfig`, after the `includeIf` lines, so it wins.
 **What the check does not see.** `git push --no-verify` (and
 `git commit --no-verify` if the push is also skipped); `-c core.hooksPath=…`;
 `-c agents.roster=…`; `GIT_CONFIG_NOSYSTEM`; `ap merge` and `ap deliver` (they
-call Git with `-c core.hooksPath=/dev/null`); commit messages; compressed content
+call Git with `-c core.hooksPath=/dev/null`); commit messages; names of branches and tags; compressed content
 (a packed archive, an image); a merge on GitHub (makes no local commit or push);
 a push from inside a stage sandbox where `AP_DOOR` is set and the roster cannot
 be read (`pre-push` does not run through the door); commits already on the remote
