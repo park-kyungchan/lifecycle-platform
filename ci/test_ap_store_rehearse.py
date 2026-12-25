@@ -18,7 +18,7 @@ SCRIPT = REPO_ROOT / "scripts" / "ap-store-rehearse"
 # Every fake notes {"prog", "argv", "stdin", "cwd", "env"} in $FAKE_LOG, env holding the variables the rehearsal must
 # set or drop.
 PRELUDE = r'''#!PYTHON
-import json, os, sys, time
+import json, os, sys
 argv = sys.argv[1:]
 prog = os.path.basename(sys.argv[0])
 def note(stdin="", **extra):
@@ -31,9 +31,35 @@ def note(stdin="", **extra):
 def opt(name):
     return argv[argv.index(name) + 1] if name in argv else None
 def pause(store, extra=0):
-    # A timed command's own time: FAKE_SQLITE_MS on the SQLite store, FAKE_PG_MS (plus extra) on the marked one.
+    # A timed command's own time: advances the fake clock (FAKE_SQLITE_MS on SQLite, FAKE_PG_MS + extra on PG).
     pg = os.path.exists(os.path.join(store, "backend.json"))
-    time.sleep((int(os.environ.get("FAKE_PG_MS" if pg else "FAKE_SQLITE_MS", "0")) + (extra if pg else 0)) / 1000)
+    ms = int(os.environ.get("FAKE_PG_MS" if pg else "FAKE_SQLITE_MS", "0")) + (extra if pg else 0)
+    clock = os.environ["FAKE_CLOCK"]
+    cur = 0
+    if os.path.exists(clock):
+        with open(clock) as fh:
+            cur = int(fh.read())
+    with open(clock, "w") as fh:
+        fh.write(str(cur + ms))
+'''
+
+# Runs scripts/ap-store-rehearse with a fake monotonic clock backed by $FAKE_CLOCK so host load cannot change
+# measured command times. Only the loaded module's `time` is replaced, leaving subprocess timeouts on the real clock.
+CLOCK_DRIVER = r'''
+import importlib.machinery, importlib.util, os, sys, types
+path, argv = sys.argv[1], sys.argv[2:]
+loader = importlib.machinery.SourceFileLoader("ap_store_rehearse", path)
+spec = importlib.util.spec_from_loader("ap_store_rehearse", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+clock = os.environ["FAKE_CLOCK"]
+def monotonic():
+    if not os.path.exists(clock):
+        return 0.0
+    with open(clock) as fh:
+        return int(fh.read()) / 1000.0
+mod.time = types.SimpleNamespace(monotonic=monotonic)
+sys.exit(mod.main(argv))
 '''
 
 # docker: psql of ap-pg's scratch verbs, pg_dump (a few bytes on stdout) and pg_restore (reads stdin);
@@ -155,9 +181,10 @@ class Bed(unittest.TestCase):
         self.env = {
             # Only the fakes: a program the rehearsal looks for and that has no fake is not found.
             "PATH": str(self.bin),
-            # Timed commands far slower than a process's start, so the noise of the host never decides the gate.
+            # Simulated durations (ms) recorded on FAKE_CLOCK, independent of host load.
             "FAKE_SQLITE_MS": "150",
             "FAKE_PG_MS": "150",
+            "FAKE_CLOCK": str(t / "clock"),
             "FAKE_LOG": str(self.log),
             "AP_REHEARSE_BACKUP_DIR": str(self.backups),
             "AP_REHEARSE_SOCKET": str(t / "socket"),
@@ -170,11 +197,12 @@ class Bed(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_script(self, *args, **env):
+    def run_script(self, *args, direct=False, **env):
         e = dict(self.env)
         e.update(env)
-        cp = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), *args], capture_output=True, text=True,
-                            env=e, timeout=300)
+        cmd = [sys.executable, "-I", "-B", str(SCRIPT), *args] if direct else [
+            sys.executable, "-I", "-B", "-c", CLOCK_DRIVER, str(SCRIPT), *args]
+        cp = subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=300)
         lines = [json.loads(line) for line in cp.stdout.splitlines() if line.strip()]
         return cp, lines
 
@@ -419,7 +447,7 @@ class Failures(Bed):
 
 class Refusals(Bed):
     def assert_refused(self, args, detail):
-        cp, lines = self.run_script(*args)
+        cp, lines = self.run_script(*args, direct=True)
         self.assertEqual(cp.returncode, 2, cp.stdout + cp.stderr)
         self.assertEqual(lines, [{"ok": False, "error": "usage", "detail": lines[0]["detail"]}])
         self.assertIn(detail, lines[0]["detail"])
