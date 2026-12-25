@@ -1,4 +1,5 @@
 //! Store-owned reviews; a derived GitHub status is posted only after local checks.
+mod gate;
 use crate::host::{
     Failure, LIMIT, System, apply_answer, args, codes, complete_id, digest, error, fail, json_cli,
     ont, parse, refused, require, text,
@@ -660,6 +661,17 @@ pub(crate) fn check_owner_word(
     word: &str,
     target: impl Fn(&str) -> bool,
 ) -> Result<(), Failure> {
+    check_owner_word_granted(s, store, word, target).map(drop)
+}
+/// Checks an owner word by the rules and order of `specs/ap/review.md` R14 and returns its
+/// `granted_at` epoch seconds so callers (R18) can compare against a commit timestamp without
+/// re-reading the word.
+pub(crate) fn check_owner_word_granted(
+    s: &mut impl System,
+    store: Option<&str>,
+    word: &str,
+    target: impl Fn(&str) -> bool,
+) -> Result<u64, Failure> {
     let refuse = |code: &'static str, detail: Value| Err(fail(code, "owner_word", detail));
     let Some((_, w, now)) = crate::store::head_now(s, store, "owner_word", word)? else {
         return refuse("word_not_granted", json!("unknown"));
@@ -684,10 +696,10 @@ pub(crate) fn check_owner_word(
     }
     let now = now.ok_or_else(|| error("store_answer_unreadable", "owner_word"))?;
     let granted = w["granted_at"].as_str().and_then(crate::run::parse_rfc3339);
-    if granted.is_none_or(|g| now > g + WORD_SECONDS) {
+    let Some(g) = granted.filter(|&g| now <= g + WORD_SECONDS) else {
         return refuse("word_expired", json!(w["granted_at"]));
-    }
-    Ok(())
+    };
+    Ok(g)
 }
 /// Whether `target` is `<repository>#<n>[,<n>...][;<repository>#<n>[,<n>...]...]:same_family_review`: groups
 /// joined by `;`, each repository `owner/name` and named once, 1 to 10 numbers in all (each without a sign or a
@@ -1163,6 +1175,7 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         kept = Some((sha, bytes));
         verdict
     };
+    let _ = gate::owner_word(r)?;
     parameters["verdict"] = json!(verdict);
     for key in ["account", "session"] {
         if let Some(v) = r.get(key) {
@@ -1170,15 +1183,25 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             parameters[key] = v.clone();
         }
     }
-    if let Some(u) = r.get("unit").filter(|u| !u.is_null()) {
+    let given_unit = r.get("unit").filter(|u| !u.is_null());
+    if let Some(u) = given_unit {
         require!(complete_id(u) && u["object_type"] == "unit" => "invalid_input", "unit");
         parameters["unit"] = u.clone();
-    } else if let Ok(f) = fields(s, r, &review, "store_review_unreadable", "review")
-        && complete_id(&f["unit"])
-        && f["unit"]["object_type"] == "unit"
-    {
-        parameters["unit"] = f["unit"].clone();
     }
+    let less = if verdict == "accept" || given_unit.is_none() {
+        let f = fields(s, r, &review, "store_review_unreadable", "review")?;
+        if given_unit.is_none() && complete_id(&f["unit"]) && f["unit"]["object_type"] == "unit" {
+            parameters["unit"] = f["unit"].clone();
+        }
+        if verdict == "accept" {
+            let bytes = kept.as_ref().map_or(&[][..], |(_, b)| b.as_slice());
+            gate::check_accept(s, r, &f, bytes)?
+        } else {
+            vec![]
+        }
+    } else {
+        vec![]
+    };
     if let Some((sha, bytes)) = kept {
         let path = s
             .keep_report(&sha, &bytes)
@@ -1193,7 +1216,11 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             [..40]
     );
     apply(s, r, "close_unit_review", request, parameters)?;
-    Ok(json!({"status":"closed","verdict":verdict,"report_sha256":report_sha256}))
+    let mut answer = json!({"status":"closed","verdict":verdict,"report_sha256":report_sha256});
+    if !less.is_empty() {
+        answer["less"] = json!(less);
+    }
+    Ok(answer)
 }
 fn reap(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let older_than = match r.get("older_than_seconds") {
@@ -1528,6 +1555,7 @@ pub fn execute(s: &mut impl System, verb: &str, r: &Value) -> Result<(Value, u8)
         "close" => close(s, r)?,
         "revoke" => revoke(s, r)?,
         "reap" => reap(s, r)?,
+        "gate" => gate::execute(s, r)?,
         _ => return Err(error("usage", "args")),
     };
     Ok((value, 0))

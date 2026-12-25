@@ -306,7 +306,7 @@ fn close_forwards_unit_and_rejects_malformed_unit() {
         ),
         json!({"review":id("review"),"unit":unit,"verdict":"accept","report":kept(&h),"report_sha256":h}),
     );
-    let mut s = Script::new(vec![a]);
+    let mut s = Script::new(vec![get("review", json!({"status": "running"})), a]);
     s.files.insert(REPORT.into(), VERDICT.to_vec());
     assert_eq!(
         execute(
@@ -671,7 +671,7 @@ fn usage_and_cli_envelope() {
     assert!(help.status.success());
     assert_eq!(
         help.stdout,
-        b"Usage: ap review <start|close|revoke|reap> < request.json\n"
+        b"Usage: ap review <start|close|revoke|reap|gate> < request.json\n"
     );
     let mut child = Command::new(env!("CARGO_BIN_EXE_ap"))
         .args(["review", "close"])
@@ -4169,4 +4169,771 @@ fn r6_reviews_rank_covers_unit_pr_and_landed_packet_and_names_unranked() {
     r["author_family"] = json!("google");
     assert_eq!(execute(&mut s, "start", &r).unwrap().1, 0);
     s.finish();
+}
+
+struct GateHarness {
+    root: PathBuf,
+    origin: PathBuf,
+    clone: PathBuf,
+    work: PathBuf,
+    policy: PathBuf,
+    steps: VecDeque<Step>,
+    files: BTreeMap<String, Vec<u8>>,
+    kept: BTreeMap<String, Vec<u8>>,
+}
+
+impl GateHarness {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ap-gate-{name}-{}-{nanos}", std::process::id()));
+        let origin = root.join("origin.git");
+        let clone = root.join("clone");
+        let work = root.join("work");
+        let policy = root.join("policy.json");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(work.join("example")).unwrap();
+        Self::run_git(
+            &root,
+            &[
+                "init",
+                "--bare",
+                "--quiet",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        Self::run_git(
+            &origin,
+            &["config", "uploadpack.allowReachableSHA1InWant", "true"],
+        );
+        Self::run_git(
+            &root,
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(
+            &policy,
+            serde_json::to_vec(&json!({
+                "repositories": {
+                    "owner/repo": { "clone": clone.to_str().unwrap() }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        Self {
+            root,
+            origin,
+            clone,
+            work,
+            policy,
+            steps: VecDeque::new(),
+            files: BTreeMap::new(),
+            kept: BTreeMap::new(),
+        }
+    }
+
+    fn run_git(dir: &std::path::Path, argv: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(argv)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {argv:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+
+    fn seed_work(&self, name: &str) -> PathBuf {
+        let wt = self.root.join(name);
+        Self::run_git(
+            &self.root,
+            &[
+                "clone",
+                "--quiet",
+                self.origin.to_str().unwrap(),
+                wt.to_str().unwrap(),
+            ],
+        );
+        wt
+    }
+
+    fn commit_at(dir: &std::path::Path, msg: &str, when: Option<&str>) -> String {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(dir)
+            .args(["commit", "--quiet", "--allow-empty", "-m", msg])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid");
+        if let Some(t) = when {
+            cmd.env("GIT_AUTHOR_DATE", t).env("GIT_COMMITTER_DATE", t);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "commit {msg}: {:?}", out.stderr);
+        Self::run_git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn report_path(&mut self, bytes: &[u8]) -> String {
+        let p = self
+            .work
+            .join("example/report.md")
+            .to_string_lossy()
+            .into_owned();
+        self.files.insert(p.clone(), bytes.to_vec());
+        p
+    }
+
+    fn finish(&self) {
+        assert!(self.steps.is_empty(), "expected call omitted");
+    }
+}
+
+impl Drop for GateHarness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl System for GateHarness {
+    fn call(&mut self, program: &str, argv: &[String], body: &Value, _ms: u64) -> Answer {
+        if program == "git" {
+            let out = std::process::Command::new("git")
+                .args(argv)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            let stdout = out.stdout;
+            let bytes = if stdout.is_empty() {
+                out.stderr
+            } else {
+                stdout.clone()
+            };
+            return Ok(Reply {
+                success: out.status.success(),
+                exit: out.status.code(),
+                stdout,
+                bytes,
+            });
+        }
+        let expected = self.steps.pop_front().expect("unexpected non-git call");
+        assert_eq!(
+            (program, argv, body),
+            (expected.program, expected.argv.as_slice(), &expected.body)
+        );
+        Ok(Reply {
+            success: expected.success,
+            exit: None,
+            stdout: expected.bytes.clone(),
+            bytes: expected.bytes,
+        })
+    }
+
+    fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        if let Some(b) = self.files.get(path) {
+            return Ok(b.clone());
+        }
+        std::fs::read(path)
+    }
+
+    fn work_root(&self) -> PathBuf {
+        self.work.clone()
+    }
+
+    fn policy_file(&self) -> Option<PathBuf> {
+        Some(self.policy.clone())
+    }
+
+    fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+        let p = kept(sha);
+        self.kept.insert(p.clone(), bytes.to_vec());
+        Ok(p)
+    }
+}
+
+fn gate_put_list(wt: &std::path::Path, content: &[u8]) {
+    let dir = wt.join("ci");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("gate-files.json"), content).unwrap();
+    GateHarness::run_git(wt, &["add", "ci/gate-files.json"]);
+}
+
+// spec: specs/ap/review.md#R15
+#[test]
+fn r15_gate_rename_delete_stale_main_landed_head_and_branch_before_list() {
+    let mut h = GateHarness::new("g2-paths");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    gate_put_list(
+        &main_wt,
+        br#"{"paths":["check","ci/gate-files.json","ci/**"]}"#,
+    );
+    GateHarness::run_git(&main_wt, &["add", "check"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    // 1. Rename out of the list is still caught (`--no-renames`).
+    let ren_wt = h.seed_work("ren-wt");
+    GateHarness::run_git(&ren_wt, &["checkout", "--quiet", "-b", "ren", &base]);
+    GateHarness::run_git(&ren_wt, &["mv", "check", "safe.txt"]);
+    let ren_head = GateHarness::commit_at(&ren_wt, "rename", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&ren_wt, &["push", "--quiet", "origin", "ren"]);
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": ren_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["check"]}), 0));
+
+    // 2. Deleted gate file is still caught.
+    let del_wt = h.seed_work("del-wt");
+    GateHarness::run_git(&del_wt, &["checkout", "--quiet", "-b", "del", &base]);
+    GateHarness::run_git(&del_wt, &["rm", "check"]);
+    let del_head = GateHarness::commit_at(&del_wt, "delete", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&del_wt, &["push", "--quiet", "origin", "del"]);
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": del_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["check"]}), 0));
+
+    // 3. A change that empties ci/gate-files.json still asks about it.
+    let empty_wt = h.seed_work("empty-wt");
+    GateHarness::run_git(&empty_wt, &["checkout", "--quiet", "-b", "empty", &base]);
+    gate_put_list(&empty_wt, br#"{"paths":[]}"#);
+    let empty_head = GateHarness::commit_at(&empty_wt, "empty-list", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&empty_wt, &["push", "--quiet", "origin", "empty"]);
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": empty_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["ci/gate-files.json"]}), 0));
+
+    // 4. Stale `origin/main` is refreshed before reading the list.
+    std::fs::write(main_wt.join("extra.sh"), b"echo ok\n").unwrap();
+    gate_put_list(
+        &main_wt,
+        br#"{"paths":["check","ci/gate-files.json","ci/**","extra.sh"]}"#,
+    );
+    GateHarness::run_git(&main_wt, &["add", "extra.sh"]);
+    let _new_main = GateHarness::commit_at(&main_wt, "add-extra", Some("2026-11-12T02:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    let stale_wt = h.seed_work("stale-wt");
+    GateHarness::run_git(&stale_wt, &["checkout", "--quiet", "-b", "stale", &base]);
+    std::fs::write(stale_wt.join("extra.sh"), b"echo changed\n").unwrap();
+    GateHarness::run_git(&stale_wt, &["add", "extra.sh"]);
+    let stale_head = GateHarness::commit_at(&stale_wt, "touch-extra", Some("2026-11-12T02:30:00Z"));
+    GateHarness::run_git(&stale_wt, &["push", "--quiet", "origin", "stale"]);
+    GateHarness::run_git(&h.clone, &["update-ref", "refs/remotes/origin/main", &base]);
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": stale_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["extra.sh"]}), 0));
+
+    // 5. Landed head (merged into origin/main) uses merge-base with the merge's first parent.
+    let landed_wt = h.seed_work("landed-wt");
+    GateHarness::run_git(&landed_wt, &["checkout", "--quiet", "-b", "feat", &base]);
+    std::fs::write(landed_wt.join("check"), b"#!/bin/sh\necho changed\n").unwrap();
+    GateHarness::run_git(&landed_wt, &["add", "check"]);
+    let feat_head = GateHarness::commit_at(&landed_wt, "feat-check", Some("2026-11-12T03:00:00Z"));
+    GateHarness::run_git(&landed_wt, &["push", "--quiet", "origin", "feat"]);
+    GateHarness::run_git(&main_wt, &["fetch", "--quiet", "origin", "main", "feat"]);
+    GateHarness::run_git(
+        &main_wt,
+        &[
+            "merge",
+            "--no-ff",
+            "--quiet",
+            "-m",
+            "merge feat",
+            &feat_head,
+        ],
+    );
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": feat_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["check"]}), 0));
+
+    // 6. Branch cut before the list landed that changes `check` is still asked.
+    let mut h2 = GateHarness::new("g2-before-list");
+    let wt0 = h2.seed_work("wt0");
+    std::fs::write(wt0.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    GateHarness::run_git(&wt0, &["add", "check"]);
+    let pre = GateHarness::commit_at(&wt0, "pre", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&wt0, &["push", "--quiet", "origin", "HEAD:main"]);
+    let add_wt = h2.seed_work("add-wt");
+    GateHarness::run_git(&add_wt, &["checkout", "--quiet", "-b", "add", &pre]);
+    gate_put_list(&add_wt, br#"{"paths":["check","ci/gate-files.json"]}"#);
+    let add_head = GateHarness::commit_at(&add_wt, "add-list", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&add_wt, &["push", "--quiet", "origin", "add"]);
+    let (v, code) = execute(
+        &mut h2,
+        "gate",
+        &json!({"repository": "owner/repo", "head": add_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": []}), 0));
+    GateHarness::run_git(&wt0, &["merge", "--ff-only", "--quiet", &add_head]);
+    GateHarness::run_git(&wt0, &["push", "--quiet", "origin", "HEAD:main"]);
+    let old_wt = h2.seed_work("old-wt");
+    GateHarness::run_git(&old_wt, &["checkout", "--quiet", "-b", "old", &pre]);
+    std::fs::write(old_wt.join("check"), b"#!/bin/sh\necho old-branch\n").unwrap();
+    GateHarness::run_git(&old_wt, &["add", "check"]);
+    let old_head = GateHarness::commit_at(&old_wt, "old-check", Some("2026-11-12T02:00:00Z"));
+    GateHarness::run_git(&old_wt, &["push", "--quiet", "origin", "old"]);
+    let (v, code) = execute(
+        &mut h2,
+        "gate",
+        &json!({"repository": "owner/repo", "head": old_head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["check"]}), 0));
+}
+
+// spec: specs/ap/review.md#R15
+#[test]
+fn r15_gate_refuses_symlink_lf_path_and_unread_or_empty_lists() {
+    let mut h = GateHarness::new("g2-bad");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check","ci/**"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    // Symbolic link replacing a gate file -> gate_path_unusable.
+    let sym_wt = h.seed_work("sym-wt");
+    GateHarness::run_git(&sym_wt, &["checkout", "--quiet", "-b", "sym", &base]);
+    std::fs::remove_file(sym_wt.join("check")).unwrap();
+    std::os::unix::fs::symlink("/bin/true", sym_wt.join("check")).unwrap();
+    GateHarness::run_git(&sym_wt, &["add", "check"]);
+    let sym_head = GateHarness::commit_at(&sym_wt, "sym", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&sym_wt, &["push", "--quiet", "origin", "sym"]);
+    let err = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": sym_head}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "gate_path_unusable");
+
+    // Line feed in a matched path -> gate_path_unusable.
+    let lf_wt = h.seed_work("lf-wt");
+    GateHarness::run_git(&lf_wt, &["checkout", "--quiet", "-b", "lf", &base]);
+    std::fs::write(lf_wt.join("ci/bad\nname.sh"), b"echo x\n").unwrap();
+    GateHarness::run_git(&lf_wt, &["add", "ci/bad\nname.sh"]);
+    let lf_head = GateHarness::commit_at(&lf_wt, "lf", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&lf_wt, &["push", "--quiet", "origin", "lf"]);
+    let err = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": lf_head}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "gate_path_unusable");
+
+    // Unreadable or empty list at origin/main -> gate_files_unread (never empty list).
+    for bad in [
+        b"not json".as_slice(),
+        br#"{"paths":[]}"#,
+        br#"{"paths":[123]}"#,
+        br#"{"paths":["../escape"]}"#,
+        br#"{"other":["check"]}"#,
+    ] {
+        gate_put_list(&main_wt, bad);
+        GateHarness::commit_at(&main_wt, "bad-list", Some("2026-11-12T02:00:00Z"));
+        GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+        let err = execute(
+            &mut h,
+            "gate",
+            &json!({"repository": "owner/repo", "head": sym_head}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            "gate_files_unread",
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+
+    // Failed fetch refuses gate_files_unread.
+    GateHarness::run_git(
+        &h.clone,
+        &["remote", "set-url", "origin", "/nonexistent/origin.git"],
+    );
+    let err = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": sym_head}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "gate_files_unread");
+}
+
+// spec: specs/ap/review.md#R16
+// spec: specs/ap/review.md#R17
+#[test]
+fn r16_r17_gate_answer_parsing_and_close_refusals() {
+    let mut h = GateHarness::new("g3-g4");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(main_wt.join("check.py"), b"print(1)\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check","check.py"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check", "check.py"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("check"), b"#!/bin/sh\necho hi\n").unwrap();
+    std::fs::write(wt.join("check.py"), b"print(2)\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "check", "check.py"]);
+    let head = GateHarness::commit_at(&wt, "pr", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+
+    // 1. Missing answer and prefix-only match (`check.py` never satisfies `check`).
+    let rep = h.report_path(b"Verdict: accept\nhead\nGate: check.py: no\n");
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep}),
+    )
+    .unwrap();
+    assert_eq!(v["missing"], json!(["check"]));
+    assert_eq!(v["weakened"], json!([]));
+    assert_eq!(v["less"], json!([]));
+
+    // 2. `no` and `less` inside a code block do not count; `yes` inside a code block DOES count.
+    let rep2 = h.report_path(
+        b"Verdict: accept\nhead\n```\nGate: check: no\nGate: check.py: yes: passes early\n```\n",
+    );
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep2}),
+    )
+    .unwrap();
+    assert_eq!(v["missing"], json!(["check"]));
+    assert_eq!(v["weakened"], json!(["check.py"]));
+
+    // 3. `no` in one part and `yes` in another -> weakened.
+    let rep3 = h.report_path(
+        b"Verdict: accept\nhead\n## Part 1\nGate: check: no\nGate: check.py: no\n## Part 2\nGate: check: yes: bypass\n",
+    );
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep3}),
+    )
+    .unwrap();
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["weakened"], json!(["check"]));
+
+    // 4. Bold, backticks and list marks are read through; `less` is reported by close.
+    let accept_bytes =
+        b"Verdict: accept\nhead\n- **Gate: `check`: no**\n1. Gate: **check.py**: less: skips one test\n";
+    let rep4 = h.report_path(accept_bytes);
+    let sha4 = hash(accept_bytes);
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{sha4}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "accept", "report": kept(&sha4), "report_sha256": sha4}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep4}),
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(ans["less"], json!(["check.py"]));
+    assert_eq!(
+        h.kept.get(&kept(&sha4)).map(Vec::as_slice),
+        Some(accept_bytes.as_slice())
+    );
+    h.finish();
+
+    // 5. close refuses gate_answer_missing and gate_weakened on accept.
+    let miss_rep = h.report_path(b"Verdict: accept\nhead\nGate: check.py: no\n");
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": miss_rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail),
+        ("gate_answer_missing", "report", json!({"files": ["check"]}))
+    );
+    h.finish();
+
+    let weak_rep =
+        h.report_path(b"Verdict: accept\nhead\nGate: check: yes: bypass\nGate: check.py: no\n");
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": weak_rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail),
+        ("gate_weakened", "report", json!({"files": ["check"]}))
+    );
+    h.finish();
+
+    // 6. Repair closes without gate answers.
+    let repair_bytes = b"Verdict: repair\nhead\ncheck.py:1\n";
+    let repair_rep = h.report_path(repair_bytes);
+    let repair_sha = hash(repair_bytes);
+    h.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{repair_sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "repair", "report": kept(&repair_sha), "report_sha256": repair_sha}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": repair_rep}),
+    )
+    .unwrap();
+    assert_eq!((ans["verdict"].clone(), code), (json!("repair"), 0));
+    h.finish();
+
+    // 7. Failed store read on accept WITH `unit` refuses `store_review_unreadable`.
+    let mut bad_get = unavailable_get("review", "review");
+    bad_get.success = false;
+    h.steps.push_back(bad_get);
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "unit": id("unit"), "report": rep4}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "store_review_unreadable");
+    h.finish();
+}
+
+// spec: specs/ap/review.md#R18
+#[test]
+fn r18_weakened_gate_owner_word_checks_target_and_commit_time() {
+    let mut h = GateHarness::new("g6-word");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("check"), b"#!/bin/sh\necho weak\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "check"]);
+    let before_head = GateHarness::commit_at(&wt, "weak-before", Some("2026-11-13T09:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+    std::fs::write(wt.join("check"), b"#!/bin/sh\necho weak2\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "check"]);
+    let after_head = GateHarness::commit_at(&wt, "weak-after", Some("2026-11-13T10:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "HEAD:pr2"]);
+
+    let weak_bytes = b"Verdict: accept\nhead\nGate: check: yes: wanted\n";
+    let weak_sha = hash(weak_bytes);
+    let rep = h.report_path(weak_bytes);
+    let rev_fields = |head: &str| json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12});
+    let gate_word = |target: &str, status: &str, act: &str| {
+        json!({
+            "status": status,
+            "act_class": act,
+            "target": target,
+            "request": id_of("request", "rq-1"),
+            "granted_at": "2026-11-13T09:30:00Z",
+        })
+    };
+
+    // Valid word, head committed before grant -> closes accept and keeps `yes`.
+    h.steps.push_back(get("review", rev_fields(&before_head)));
+    h.steps.push_back(word_get(
+        "w-g",
+        gate_word("owner/repo#12:weakened_gate", "granted", "bypass_merge"),
+        NOW,
+    ));
+    h.steps
+        .push_back(get_of("request", "rq-1", json!({"words_verified": true})));
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{weak_sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "accept", "report": kept(&weak_sha), "report_sha256": weak_sha}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep, "owner_word": "w-g"}),
+    )
+    .unwrap();
+    assert_eq!((ans["verdict"].clone(), code), (json!("accept"), 0));
+    assert_eq!(
+        h.kept.get(&kept(&weak_sha)).map(Vec::as_slice),
+        Some(weak_bytes.as_slice())
+    );
+    h.finish();
+
+    // Refusals in R14 order + commit after granted_at.
+    for (label, head, steps, want) in [
+        (
+            "not_granted",
+            before_head.as_str(),
+            vec![word_get(
+                "w-g",
+                gate_word("owner/repo#12:weakened_gate", "used", "bypass_merge"),
+                NOW,
+            )],
+            "word_not_granted",
+        ),
+        (
+            "other_act",
+            before_head.as_str(),
+            vec![word_get(
+                "w-g",
+                gate_word("owner/repo#12:weakened_gate", "granted", "lift_hold"),
+                NOW,
+            )],
+            "word_other_act",
+        ),
+        (
+            "other_pr",
+            before_head.as_str(),
+            vec![word_get(
+                "w-g",
+                gate_word("owner/repo#13:weakened_gate", "granted", "bypass_merge"),
+                NOW,
+            )],
+            "word_other_target",
+        ),
+        (
+            "same_family_target",
+            before_head.as_str(),
+            vec![word_get(
+                "w-g",
+                gate_word(
+                    "owner/repo#12:same_family_review",
+                    "granted",
+                    "bypass_merge",
+                ),
+                NOW,
+            )],
+            "word_other_target",
+        ),
+        (
+            "not_verified",
+            before_head.as_str(),
+            vec![
+                word_get(
+                    "w-g",
+                    gate_word("owner/repo#12:weakened_gate", "granted", "bypass_merge"),
+                    NOW,
+                ),
+                get_of("request", "rq-1", json!({"words_verified": false})),
+            ],
+            "word_not_verified",
+        ),
+        (
+            "expired_clock",
+            before_head.as_str(),
+            vec![
+                word_get(
+                    "w-g",
+                    gate_word("owner/repo#12:weakened_gate", "granted", "bypass_merge"),
+                    NOW + 1,
+                ),
+                get_of("request", "rq-1", json!({"words_verified": true})),
+            ],
+            "word_expired",
+        ),
+        (
+            "committed_after_grant",
+            after_head.as_str(),
+            vec![
+                word_get(
+                    "w-g",
+                    gate_word("owner/repo#12:weakened_gate", "granted", "bypass_merge"),
+                    NOW,
+                ),
+                get_of("request", "rq-1", json!({"words_verified": true})),
+            ],
+            "word_expired",
+        ),
+    ] {
+        h.steps.push_back(get("review", rev_fields(head)));
+        h.steps.extend(steps);
+        let err = execute(
+            &mut h,
+            "close",
+            &json!({"review": id("review"), "report": rep, "owner_word": "w-g"}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            (want, "owner_word"),
+            "{label}"
+        );
+        h.finish();
+    }
 }
