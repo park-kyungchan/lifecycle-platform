@@ -2704,6 +2704,59 @@ fn r11_a_timestamp_not_in_utc_makes_services_unreadable() {
     );
 }
 
+// spec: specs/ap/watch.md#R11
+#[test]
+fn r11_new_timers_are_read_once_installed() {
+    let cases = [
+        ("ap-credit-feed", 3_600),
+        ("ap-merge", 60),
+        ("ap-measure-sessions", 3_600),
+        ("ap-load-series", 60),
+        ("ap-bypass-audit", 3_600),
+        ("ap-pg-dump-hot", 900),
+        ("ap-live-copy", 86_400),
+        ("ap-record-triage", 86_400),
+    ];
+    // Absent (LoadState=not-found in F::quiet()): none of the new timers opens a finding.
+    let mut f = F::quiet();
+    assert_eq!(f.pass()["opened"], json!([]));
+
+    for (name, interval) in cases {
+        let timer = format!("{name}.timer");
+        let mut f = F::quiet();
+        f.files.insert(
+            "/proc/uptime".into(),
+            format!("{}.00 1.00\n", 3 * interval + 10).into_bytes(),
+        );
+        f.show(
+            &timer,
+            &[("LoadState", "loaded"), ("ActiveState", "active")],
+        );
+        let v = f.pass();
+        assert_eq!(
+            v["opened"],
+            json!([k("services", &format!("timer {name}"))]),
+            "{name}: expected open when installed and never fired"
+        );
+        f.trigger_age.insert(timer.clone(), 3 * interval - 10);
+        f.at(5);
+        let v = f.pass_close2();
+        assert_eq!(
+            v["closed"],
+            json!([k("services", &format!("timer {name}"))]),
+            "{name}: expected close under 3 intervals"
+        );
+        f.trigger_age.insert(timer, 3 * interval + 1);
+        f.at(10);
+        let v = f.pass();
+        assert_eq!(
+            v["reopened"],
+            json!([k("services", &format!("timer {name}"))]),
+            "{name}: expected reopen past 3 intervals"
+        );
+    }
+}
+
 // ---- host.
 
 // spec: specs/ap/watch.md#R12

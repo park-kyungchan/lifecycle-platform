@@ -26,17 +26,10 @@ RESET_SCHEDULE_KEYS = SCHEDULE_KEYS | frozenset(
     {"OnBootSec", "OnActiveSec", "OnStartupSec", "OnClockChangeSec", "OnTimezoneChangeSec"}
 )
 
+# A timer that is not in TIMERS stands here with what tells of its silence instead.
 UNWATCHED_BY_DESIGN: dict[str, str] = {
-    "ap-bypass-audit": "auxiliary hourly audit report; non-critical to control-plane liveness",
-    "ap-credit-feed": "hourly billing/credit telemetry feed; staleness surfaced by feed age",
     "ap-dashboard-feed": "dashboard projection and host heartbeat; the Worker that receives it tells the owner when it stops",
-    "ap-live-copy": "nightly encrypted copy of live work and unpushed commits; non-critical to control-plane liveness",
-    "ap-load-series": "high-frequency 1-minute load series telemetry collector",
-    "ap-measure-sessions": "hourly session measurement rollup; non-blocking telemetry",
-    "ap-merge": "1-minute fallback sweep; merge state tracked directly by ap-deliver/queue",
-    "ap-pg-dump-hot": "15-minute hot pg_dump complementing daily ap-pg-dump (watched)",
-    "ap-record-triage": "post-delivery and daily record triage helper",
-    "ont-backup-academy": "hourly isolated academy store backup; separate from main ont-backup watch",
+    "ont-backup-academy": "hourly backup of the academy store; `records` finds its missing copy (specs/ap/watch.md R13, `backup copy stale academy`)",
 }
 
 
