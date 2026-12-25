@@ -553,14 +553,48 @@ def grant_left_after(
     return after
 
 
+def _iter_cache_controls(params: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    top = params.get("cache_control")
+    if isinstance(top, dict):
+        yield top
+    stack: list[Any] = [params.get("system"), params.get("tools"), params.get("messages")]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, list):
+            stack.extend(cur)
+        elif isinstance(cur, dict):
+            cc = cur.get("cache_control")
+            if isinstance(cc, dict):
+                yield cc
+            nested = cur.get("content")
+            if isinstance(nested, list):
+                stack.extend(nested)
+
+
+def _worst_case_input_rate(
+    params: dict[str, Any], in_rate: float, cache_write_rate: float
+) -> float:
+    rate = in_rate
+    for cc in _iter_cache_controls(params):
+        ttl = cc.get("ttl")
+        if ttl is None or ttl == "5m":
+            rate = max(rate, cache_write_rate)
+        else:
+            rate = max(rate, cache_write_rate, 2.0 * in_rate)
+    return rate
+
+
 def estimate_request_worst_case_usd(params: dict[str, Any]) -> float:
     model = str(params.get("model", ""))
-    in_rate, out_rate, _, _ = BATCH_RATES_USD_PER_M.get(model, DEFAULT_FALLBACK_RATE)
+    in_rate, out_rate, _, cache_write_rate = BATCH_RATES_USD_PER_M.get(
+        model, DEFAULT_FALLBACK_RATE
+    )
+    eff_in_rate = _worst_case_input_rate(params, in_rate, cache_write_rate)
     # Conservative input estimate: 1 token ~= 3 UTF-8 bytes (handles Korean/code safely).
     payload_bytes = len(json.dumps(params, ensure_ascii=False).encode("utf-8"))
     est_in_tokens = max(1, payload_bytes // 3)
     max_tokens = int(params.get("max_tokens", 8000))
-    return (est_in_tokens * in_rate + max_tokens * out_rate) / 1_000_000.0
+    return (est_in_tokens * eff_in_rate + max_tokens * out_rate) / 1_000_000.0
 
 
 def settle_usage_usd(model: str, usage: dict[str, Any]) -> float:
