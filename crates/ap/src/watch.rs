@@ -12,6 +12,7 @@ pub mod checks;
 pub mod compliance;
 pub mod detect;
 pub mod drift;
+pub mod holds;
 pub mod login;
 pub mod quota_feed;
 pub mod record_scan;
@@ -43,8 +44,8 @@ pub const DETECTORS: [&str; 9] = [
     "delivery", "login", "services", "host", "records", "accounts", "checks", "runtimes", "drift",
 ];
 /// The detectors in the order of a pass (R4): those of `DETECTORS`, then `storage` (R52), then
-/// `transcripts` (R50), then `compliance`, then `sessions`.
-pub const PASS_ORDER: [&str; 13] = [
+/// `transcripts` (R50), then `compliance`, then `sessions`, then `holds` (R60).
+pub const PASS_ORDER: [&str; 14] = [
     DETECTORS[0],
     DETECTORS[1],
     DETECTORS[2],
@@ -58,6 +59,7 @@ pub const PASS_ORDER: [&str; 13] = [
     "transcripts",
     "compliance",
     "sessions",
+    "holds",
 ];
 /// Fixed CLI flags `ap run` invokes per runtime (R26).
 pub struct RuntimeSpec {
@@ -246,6 +248,7 @@ pub fn families(detector: &str) -> Vec<String> {
         "transcripts" => &["secret"],
         "compliance" => &compliance::FAMILIES,
         "sessions" => &sessions::FAMILIES,
+        "holds" => &holds::FAMILIES,
         _ => &[],
     };
     let mut all: Vec<String> = fixed.iter().map(|f| (*f).to_owned()).collect();
@@ -1006,6 +1009,7 @@ fn pass(s: &mut impl System, dir: &Path) -> (Value, u8) {
             "storage" => storage::detect(s, now, &policy),
             "compliance" => compliance::detect(s, now, &policy, &mut runs_cache),
             "sessions" => sessions::detect(s, now),
+            "holds" => holds::detect(s, now),
             _ => record_scan::detect(s, now, member(d)),
         };
         readings.push((d, reading));
