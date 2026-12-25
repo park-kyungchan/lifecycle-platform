@@ -3361,11 +3361,11 @@ fn r28_stop_advises_without_blocking_when_requests_of_the_session_are_unrouted()
     assert_eq!(f.names(), ["search request", "search request"]);
     assert_eq!(
         f.calls[0].1["where"]["all"],
-        json!([{"eq": ["status", "current"]}, {"eq": ["words_verified", false]}, {"eq": ["session", "sess-1"]}])
+        json!([{"eq": ["session", "sess-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
     );
     assert_eq!(
         f.calls[1].1["where"]["all"],
-        json!([{"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}, {"eq": ["session", "sess-1"]}])
+        json!([{"eq": ["session", "sess-1"]}, {"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
     );
     // Rows of this and of another session, one routed: this session's unrouted ones, oldest first.
     let mut f = F::new();
@@ -5706,13 +5706,15 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
     assert_eq!(f.names(), ["search request", "search request"]);
     assert_eq!(f.calls[0].1["limit"], 1000);
     assert_eq!(f.calls[1].1["limit"], 1000);
+    let stop_unverified = f.calls[0].1["where"]["all"].clone();
+    let stop_unrouted = f.calls[1].1["where"]["all"].clone();
     assert_eq!(
-        f.calls[0].1["where"]["all"],
-        json!([{"eq": ["status", "current"]}, {"eq": ["words_verified", false]}, {"eq": ["session", "sess-1"]}])
+        stop_unverified,
+        json!([{"eq": ["session", "sess-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
     );
     assert_eq!(
-        f.calls[1].1["where"]["all"],
-        json!([{"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}, {"eq": ["session", "sess-1"]}])
+        stop_unrouted,
+        json!([{"eq": ["session", "sess-1"]}, {"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
     );
 
     let agy_stop = json!({
@@ -5726,13 +5728,15 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
     assert_eq!(f.names(), ["search request", "search request"]);
     assert_eq!(f.calls[0].1["limit"], 1000);
     assert_eq!(f.calls[1].1["limit"], 1000);
+    let agy_unverified = f.calls[0].1["where"]["all"].clone();
+    let agy_unrouted = f.calls[1].1["where"]["all"].clone();
     assert_eq!(
-        f.calls[0].1["where"]["all"],
-        json!([{"eq": ["status", "current"]}, {"eq": ["words_verified", false]}, {"eq": ["session", "conv-1"]}])
+        agy_unverified,
+        json!([{"eq": ["session", "conv-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
     );
     assert_eq!(
-        f.calls[1].1["where"]["all"],
-        json!([{"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}, {"eq": ["session", "conv-1"]}])
+        agy_unrouted,
+        json!([{"eq": ["session", "conv-1"]}, {"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
     );
 
     f.calls.clear();
@@ -5746,9 +5750,30 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
         ["apply record_request", "search request", "search request"]
     );
     assert_eq!(f.calls[2].1["limit"], 1000);
+    let prompt_unverified = f.calls[2].1["where"]["all"].clone();
     assert_eq!(
-        f.calls[2].1["where"]["all"],
-        json!([{"eq": ["status", "current"]}, {"eq": ["words_verified", false]}, {"eq": ["session", "sess-1"]}])
+        prompt_unverified,
+        json!([{"eq": ["session", "sess-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
+    );
+    let first_leaves: Vec<_> = [
+        ("claude_stop_unverified", &stop_unverified),
+        ("claude_stop_unrouted", &stop_unrouted),
+        ("agy_stop_unverified", &agy_unverified),
+        ("agy_stop_unrouted", &agy_unrouted),
+        ("claude_prompt_unverified", &prompt_unverified),
+    ]
+    .into_iter()
+    .map(|(name, all)| (name, all[0]["eq"][0].as_str()))
+    .collect();
+    assert_eq!(
+        first_leaves,
+        vec![
+            ("claude_stop_unverified", Some("session")),
+            ("claude_stop_unrouted", Some("session")),
+            ("agy_stop_unverified", Some("session")),
+            ("agy_stop_unrouted", Some("session")),
+            ("claude_prompt_unverified", Some("session")),
+        ]
     );
 
     // 2. An unqualified answer (a request lacking optional `session`, as on the engine) still settles

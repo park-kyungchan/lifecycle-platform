@@ -1454,8 +1454,12 @@ fn agy_hook_topic(s: &impl System, r: &Value) -> String {
     "hook".to_owned()
 }
 /// Hook request search via `store::search_every_filtered` (one 5 s attempt per page, up to 1,000).
-/// Unqualified answers are accepted because `session` is optional and one request without it would
-/// otherwise stop settling for every session; a request missing from one is settled by the next call.
+/// Callers put `eq("session", ...)` first in `all` because the engine narrows candidates by the
+/// first equality leaf only (`engine/crates/ont/src/search.rs`, `candidate_condition`); putting
+/// `session` last scans every session's heads and refuses with `result_too_large` at 10,000.
+/// Unqualified answers stay accepted so an unknown value still does not stop settling across
+/// sessions (an absent optional `session` on Ontology-owned `request` is null, not unqualified,
+/// per `engine/specs/ont/read-sql.md` R11); a request missing from one waits for the next call.
 fn hook_search(
     s: &mut impl System,
     store: Option<&str>,
@@ -1493,9 +1497,9 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
     }
     let eq = |k: &str, v: &str| json!({"eq": [k, v]});
     let all = vec![
+        eq("session", session),
         eq("route", "unrouted"),
         eq("status", "current"),
-        eq("session", session),
     ];
     let Ok(mut found) = hook_search(s, store, all) else {
         return "{}".to_owned();
@@ -1937,9 +1941,9 @@ fn upgrade_unverified_hook_records(
     };
     let started = limit.map(|_| s.now());
     let all = vec![
+        json!({"eq": ["session", session]}),
         json!({"eq": ["status", "current"]}),
         json!({"eq": ["words_verified", false]}),
-        json!({"eq": ["session", session]}),
     ];
     let mut unverified = hook_search(s, store, all).map_err(|_| ())?;
     unverified.retain(|(k, f)| {
@@ -2045,9 +2049,9 @@ fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Stri
     .ok()?;
     let eq = |k: &str, v: &str| json!({"eq": [k, v]});
     let all = vec![
+        eq("session", session),
         eq("route", "unrouted"),
         eq("status", "current"),
-        eq("session", session),
     ];
     let mut found: Vec<Found> = hook_search(s, store, all).ok()?;
     found.retain(|(_, f)| f["session"] == session);
