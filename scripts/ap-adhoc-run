@@ -224,6 +224,9 @@ def sanitize_env(
         env.pop(var, None)
     # Prevent internal ad-hoc worker invocations from recording synthetic PreInvocation requests (W5-4).
     env["AP_REQUEST_SKIP"] = "1"
+    # A headless run ends within minutes: the five-minute cache holds and costs less to write than the
+    # one-hour cache that a subscription takes by default. A caller with slow calls sets it to "0".
+    env.setdefault("FORCE_PROMPT_CACHING_5M", "1")
     if traceparent:
         env["TRACEPARENT"] = traceparent
     if task:

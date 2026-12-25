@@ -1531,6 +1531,7 @@ class ApAdhocRunWave11Test(unittest.TestCase):
             "  'TRACESTATE': os.environ.get('TRACESTATE'),\n"
             "  'tracestate': os.environ.get('tracestate'),\n"
             "  'traceparent': os.environ.get('traceparent'),\n"
+            "  'cache_5m': os.environ.get('FORCE_PROMPT_CACHING_5M'),\n"
             "}))\n"
         )
         probe_agy.chmod(0o755)
@@ -1555,6 +1556,7 @@ class ApAdhocRunWave11Test(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         child_env = json.loads(self.out.read_text())
         self.assertEqual(child_env["AP_REQUEST_SKIP"], "1")
+        self.assertEqual(child_env["cache_5m"], "1")
         self.assertIsNone(child_env["TRACESTATE"])
         self.assertIsNone(child_env["tracestate"])
         self.assertIsNone(child_env["traceparent"])
