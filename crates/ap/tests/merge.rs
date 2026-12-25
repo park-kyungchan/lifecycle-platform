@@ -255,6 +255,12 @@ struct FakeStore {
     force_start_refusal: VecDeque<String>,
     force_merge_unit_refusal: Option<String>,
     applied_actions: Vec<(String, String, Value)>,
+    /// When set, a `search` for open merges returns this object instead of filtering to open ones
+    /// after `closed_once` becomes true (simulates a stale read naming the served merge first).
+    stale_first_after_close: Option<String>,
+    /// When true, a `search` for open merges refuses `store_busy` once a merge has closed.
+    fail_open_search_after_close: bool,
+    closed_once: bool,
 }
 
 impl FakeStore {
@@ -275,6 +281,9 @@ impl FakeStore {
             force_start_refusal: VecDeque::new(),
             force_merge_unit_refusal: None,
             applied_actions: vec![],
+            stale_first_after_close: None,
+            fail_open_search_after_close: false,
+            closed_once: false,
         }
     }
 
@@ -380,7 +389,16 @@ impl FakeStore {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                let objs: Vec<Value> = self
+                let is_open_merge_search = kind == "merge"
+                    && clauses.iter().any(|c| {
+                        c["in"]
+                            .as_array()
+                            .is_some_and(|a| a.first().and_then(Value::as_str) == Some("status"))
+                    });
+                if is_open_merge_search && self.closed_once && self.fail_open_search_after_close {
+                    return json!({"status": "refused", "code": "store_busy"});
+                }
+                let mut objs: Vec<Value> = self
                     .table(kind)
                     .iter()
                     .filter(|(_, f)| clauses.iter().all(|c| Self::matches_filter(f, c)))
@@ -391,6 +409,22 @@ impl FakeStore {
                         })
                     })
                     .collect();
+                if is_open_merge_search
+                    && self.closed_once
+                    && let Some(stale_key) = self.stale_first_after_close.as_deref()
+                    && let Some(sf) = self.merges.get(stale_key)
+                {
+                    let mut stale = sf.clone();
+                    stale["status"] = json!("started");
+                    objs.retain(|o| o["id"]["native_key"].as_str() != Some(stale_key));
+                    objs.insert(
+                        0,
+                        json!({
+                            "id": Self::obj_id("merge", stale_key),
+                            "head": {"fields": Self::wrap_fields(&stale)},
+                        }),
+                    );
+                }
                 json!({
                     "status": "ok",
                     "now": now_secs,
@@ -773,6 +807,7 @@ impl FakeStore {
                 if let Some(mc) = p.get("merged_commit") {
                     t_mut["tip"] = mc.clone();
                 }
+                self.closed_once = true;
                 json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
             }
             "refuse_merge" => {
@@ -794,6 +829,7 @@ impl FakeStore {
                         m[opt] = v.clone();
                     }
                 }
+                self.closed_once = true;
                 json!({"status": "ok", "result": {"outcome": "applied", "edits": []}})
             }
             "withdraw_merge" => {
@@ -941,6 +977,7 @@ struct Bed<'a> {
     /// Recorded `systemctl` calls.
     systemctl_calls: Vec<Vec<String>>,
     systemctl_ok: bool,
+    systemctl_fail_unit: Option<String>,
     /// The workflow run of the candidate's check (R18): its `run_attempt`, whether it is
     /// completed, the names of its failed jobs, whether GitHub accepts a rerun, and the paths of
     /// the `rerun-failed-jobs` calls made.
@@ -1013,6 +1050,7 @@ impl<'a> Bed<'a> {
             git_pushes: vec![],
             systemctl_calls: vec![],
             systemctl_ok: true,
+            systemctl_fail_unit: None,
             run_attempt: 1,
             run_completed: true,
             failed_jobs: vec![],
@@ -1137,6 +1175,10 @@ impl<'a> Bed<'a> {
         merge::execute(self, &os_args(&["run", "--once"]), b"")
     }
 
+    fn run_trunk(&mut self, trunk: &str) -> Result<merge::Output, Failure> {
+        merge::execute(self, &os_args(&["run", "--trunk", trunk]), b"")
+    }
+
     fn status(&mut self, text: bool) -> Result<merge::Output, Failure> {
         let argv = if text {
             os_args(&["status", "--text"])
@@ -1231,14 +1273,19 @@ impl System for Bed<'_> {
         }
         if program == "systemctl" {
             self.systemctl_calls.push(argv.to_vec());
+            let fail_this = !self.systemctl_ok
+                || self
+                    .systemctl_fail_unit
+                    .as_deref()
+                    .is_some_and(|u| argv.iter().any(|a| a == u));
             return Ok(Reply {
-                success: self.systemctl_ok,
-                exit: Some(if self.systemctl_ok { 0 } else { 5 }),
+                success: !fail_this,
+                exit: Some(if fail_this { 5 } else { 0 }),
                 stdout: vec![],
-                bytes: if self.systemctl_ok {
-                    vec![]
+                bytes: if fail_this {
+                    b"Unit start failed.".to_vec()
                 } else {
-                    b"Unit ap-merge.service not found.".to_vec()
+                    vec![]
                 },
             });
         }
@@ -1694,10 +1741,7 @@ fn r2_request_queues_and_reports_worker_not_started_and_refusals() {
         out.value["wait"],
         format!("ap status --wait --pr 10 --repo {REPO}")
     );
-    assert_eq!(
-        bed.systemctl_calls,
-        vec![vec!["start", "--no-block", "ap-merge.service"]]
-    );
+    assert!(bed.systemctl_calls.is_empty(), "{:?}", bed.systemctl_calls);
 
     // Duplicate open merge -> store refusal `merge_open`.
     let err = bed.req(&req_body(10, &head)).unwrap_err();
@@ -2028,7 +2072,7 @@ fn r3_lock_held_exits_busy_and_once_serves_single_merge() {
         .open(trunk_lock(&repo, TRUNK_KEY))
         .unwrap();
     rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
-    let busy = bed.run_all().unwrap();
+    let busy = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(busy.exit, 0);
     assert_eq!(busy.value["status"], "busy");
     assert_eq!(
@@ -2054,7 +2098,7 @@ fn r3_lock_held_exits_busy_and_once_serves_single_merge() {
     // Second run serves PR #2 (now machine_merge since main moved!).
     let tip_after_1 = repo.tip("main");
     bed.prs.get_mut(&2).unwrap().patch_syncs_to = Some(tip_after_1);
-    let rest = bed.run_all().unwrap();
+    let rest = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(rest.exit, 0, "{}", rest.value);
     assert_eq!(rest.value["merges"].as_array().unwrap().len(), 1);
     assert_eq!(rest.value["merges"][0]["outcome"], "landed");
@@ -2097,11 +2141,13 @@ fn r4_sync_trunk_head_moved_review_missing_and_head_in_trunk() {
     let new_main = repo.merge_branch_into("main", "feat/in", "external merge");
     bed.store.reviews.get_mut("rev-3").unwrap()["status"] = json!("revoked");
 
-    // A pass tries one merge of the trunk: three passes close the three merges, in queue order.
+    // Each run tries one merge of the trunk: two exit 13 while another waits, the third exits 11.
+    let mut exits = vec![];
     for _ in 0..3 {
-        let out = bed.run_all().unwrap();
-        assert_eq!(out.exit, 11, "{}", out.value);
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
+        exits.push(out.exit);
     }
+    assert_eq!(exits, vec![13, 13, 11]);
     assert_eq!(bed.store.trunks[TRUNK_KEY]["tip"], new_main);
     assert_eq!(bed.store.merges[&m1]["outcome"], "head_moved");
     assert_eq!(bed.store.merges[&m2]["outcome"], "failed");
@@ -2235,13 +2281,13 @@ fn r5_r6_conflict_does_not_block_next_merge_and_start_retries_base_moved() {
         .unwrap()
         .to_owned();
 
-    // One merge a trunk a pass: the first pass tries PR #1 only and landed none (exit 11); the
-    // conflict does not hold PR #2, which the next pass lands.
-    let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 11, "{}", out.value);
+    // One merge a run: the first tries PR #1 only (conflict, exit 13 since PR #2 waits first);
+    // the conflict does not hold PR #2, which the next run lands (exit 0).
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out.exit, 13, "{}", out.value);
     assert_eq!(bed.store.merges[&m1]["outcome"], "conflict");
     assert_eq!(bed.store.merges[&m2]["status"], "queued");
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
 }
@@ -2271,7 +2317,7 @@ fn r7_machine_merge_pushes_train_branch_and_failed_check_deletes_it() {
         .unwrap()
         .to_owned();
 
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out.exit, 11, "{}", out.value);
     assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
     assert!(
@@ -2321,7 +2367,7 @@ fn a_manual_run_never_judges_a_candidate() {
         run["id"] = json!(1);
         let (mut bed, m, tip) = rerun_bed(&repo, 7, &[vec![run]]);
         bed.manual_run = Some(manual);
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         let merge = &bed.store.merges[&m];
         assert_eq!(merge["outcome"], outcome, "{label}: {}", out.value);
         assert_eq!(merge["check_conclusion"], push, "{label}: {}", out.value);
@@ -2386,7 +2432,7 @@ fn r18_a_failed_candidate_check_is_rerun_once_and_a_pass_lands_with_the_first_fa
             ],
         ],
     );
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out.exit, 0, "{}", out.value);
     let merge = &bed.store.merges[&m];
     assert_eq!(merge["outcome"], "landed", "{}", out.value);
@@ -2404,8 +2450,8 @@ fn r18_a_failed_candidate_check_is_rerun_once_and_a_pass_lands_with_the_first_fa
         "{:?}",
         bed.gh_calls
     );
-    // The rerun is waited for inside the same check window.
-    assert!(bed.clock >= Duration::from_secs(90));
+    // The rerun is waited for inside the same check window (three 10 s polls).
+    assert!(bed.clock >= Duration::from_secs(30));
     // The candidate stays the checked commit: it is pushed to the train branch once (the rerun
     // does not push again).
     assert_eq!(
@@ -2436,7 +2482,7 @@ fn r18_a_second_failure_closes_check_failed_with_the_first_run_and_jobs() {
             ],
         ],
     );
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out.exit, 11, "{}", out.value);
     let merge = &bed.store.merges[&m];
     assert_eq!(merge["outcome"], "check_failed");
@@ -2466,7 +2512,7 @@ fn r18_a_cancelled_check_a_rerun_run_and_a_refused_rerun_are_not_rerun() {
             20,
             &[vec![rust_run(10, "completed", json!("cancelled"))]],
         );
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
         assert_eq!(bed.store.merges[&m]["check_conclusion"], "cancelled");
@@ -2486,7 +2532,7 @@ fn r18_a_cancelled_check_a_rerun_run_and_a_refused_rerun_are_not_rerun() {
             &[vec![rust_run(10, "completed", json!("failure"))]],
         );
         bed.run_attempt = 2;
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
         assert!(bed.rerun_posts.is_empty());
@@ -2500,7 +2546,7 @@ fn r18_a_cancelled_check_a_rerun_run_and_a_refused_rerun_are_not_rerun() {
             &[vec![rust_run(10, "completed", json!("failure"))]],
         );
         bed.rerun_accepted = false;
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
         assert!(
@@ -2516,7 +2562,7 @@ fn r18_a_cancelled_check_a_rerun_run_and_a_refused_rerun_are_not_rerun() {
         let mut failed = rust_run(10, "completed", json!("failure"));
         failed.as_object_mut().unwrap().remove("html_url");
         let (mut bed, m, _) = rerun_bed(&repo, 23, &[vec![failed]]);
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
         assert!(bed.rerun_posts.is_empty());
@@ -2535,7 +2581,7 @@ fn r18_no_rerun_is_asked_and_no_pass_is_judged_after_the_check_time() {
             &[vec![rust_run(10, "completed", json!("failure"))]],
         );
         bed.check_read_jumps = VecDeque::from([6_000]);
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
         assert_eq!(bed.store.merges[&m]["check_conclusion"], "failure");
@@ -2556,7 +2602,7 @@ fn r18_no_rerun_is_asked_and_no_pass_is_judged_after_the_check_time() {
             ],
         );
         bed.check_read_jumps = VecDeque::from([0, 6_000]);
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.rerun_posts.len(), 1);
         let merge = &bed.store.merges[&m];
@@ -2597,7 +2643,7 @@ fn r18_the_run_id_falls_back_to_details_url_when_html_url_names_no_run() {
             json!("https://github.com/o/r/actions/runs/777/job/10"),
         );
         let (mut bed, m, _) = rerun_bed(&repo, n, &pass(failed));
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 0, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "landed");
         assert_eq!(
@@ -2616,7 +2662,7 @@ fn r18_the_run_id_falls_back_to_details_url_when_html_url_names_no_run() {
     );
     o.insert("details_url".to_owned(), json!("https://example.com/x"));
     let (mut bed, m, _) = rerun_bed(&repo, 28, &[vec![failed]]);
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out.exit, 11, "{}", out.value);
     assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
     assert!(bed.rerun_posts.is_empty());
@@ -2641,7 +2687,7 @@ fn r18_the_printed_detail_is_the_clamped_detail_that_is_stored() {
             ],
         );
         bed.failed_jobs = long.to_vec();
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 0, "{}", out.value);
         let stored = bed.store.merges[&m]["detail"].as_str().unwrap().to_owned();
         assert_eq!(stored.len(), 100, "{stored}");
@@ -2662,7 +2708,7 @@ fn r18_the_printed_detail_is_the_clamped_detail_that_is_stored() {
             ],
         );
         bed.failed_jobs = long.to_vec();
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         let stored = bed.store.merges[&m]["detail"].as_str().unwrap().to_owned();
         assert_eq!(stored.len(), 100, "{stored}");
@@ -2692,7 +2738,7 @@ fn r8_revoked_review_and_hold_during_check_refuse_permit_without_landing() {
         .unwrap()
         .to_owned();
 
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out.exit, 11, "{}", out.value);
     assert_eq!(bed.store.merges[&m]["outcome"], "review_missing");
     assert_eq!(repo.tip("main"), tip, "nothing landed");
@@ -2723,7 +2769,7 @@ fn r8_revoked_review_and_hold_during_check_refuse_permit_without_landing() {
         .unwrap()
         .to_owned();
 
-    let out2 = bed2.run_all().unwrap();
+    let out2 = bed2.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out2.exit, 11, "{}", out2.value);
     assert_eq!(bed2.store.merges[&m2]["outcome"], "held");
     assert_eq!(repo2.tip("main"), tip2, "nothing landed");
@@ -2752,7 +2798,7 @@ fn r9_base_resync_and_gh013_refusals_and_bypass_warning() {
             .as_str()
             .unwrap()
             .to_owned();
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 0, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "landed");
         assert!(bed.gh_calls.iter().any(|c| c.contains(&"PATCH".to_owned())));
@@ -2775,7 +2821,7 @@ fn r9_base_resync_and_gh013_refusals_and_bypass_warning() {
             .as_str()
             .unwrap()
             .to_owned();
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "failed");
         assert_eq!(bed.store.merges[&m]["detail"], "base_not_synced");
@@ -2808,7 +2854,7 @@ fn r9_base_resync_and_gh013_refusals_and_bypass_warning() {
             .as_str()
             .unwrap()
             .to_owned();
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 0, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "landed");
         assert!(bed.gh_calls.iter().any(|c| c.contains(&"PATCH".to_owned())));
@@ -2832,7 +2878,7 @@ fn r9_base_resync_and_gh013_refusals_and_bypass_warning() {
             .as_str()
             .unwrap()
             .to_owned();
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "failed");
         assert_eq!(bed.store.merges[&m]["detail"], "pull_request_rule");
@@ -2863,7 +2909,7 @@ fn r9_base_resync_and_gh013_refusals_and_bypass_warning() {
             .as_str()
             .unwrap()
             .to_owned();
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "check_failed");
         assert!(!bed.gh_calls.iter().any(|c| c.contains(&"PATCH".to_owned())));
@@ -2898,7 +2944,7 @@ fn r9_base_resync_and_gh013_refusals_and_bypass_warning() {
             .as_str()
             .unwrap()
             .to_owned();
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "base_moved");
         let cand = bed.store.merges[&m]["candidate"].as_str().unwrap();
@@ -2926,7 +2972,7 @@ fn r9_base_resync_and_gh013_refusals_and_bypass_warning() {
             .as_str()
             .unwrap()
             .to_owned();
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 0, "{}", out.value);
         assert_eq!(bed.store.merges[&m]["outcome"], "landed");
         assert!(
@@ -2970,7 +3016,7 @@ fn r10_extra_commit_syncs_trunk_merge_unit_refusal_opens_finding_and_deliver_sta
     // Refuse `merge_unit` only after `permit_landing` (we trigger it via unit state change during check?
     // No, validate runs in R8 before permit, so let's make `merge_unit` succeed here first, then test
     // `merge_unit` refusal on a second test below!).
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(bed.store.merges[&m]["outcome"], "landed");
     let expected_cand = bed.store.merges[&m]["candidate"].as_str().unwrap();
@@ -3059,7 +3105,7 @@ fn r10_extra_commit_syncs_trunk_merge_unit_refusal_opens_finding_and_deliver_sta
         FakeStore::obj_id("merge", "mrg-land");
     bed2.store.force_merge_unit_refusal = Some("held".to_owned());
 
-    let out2 = bed2.run_all().unwrap();
+    let out2 = bed2.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out2.exit, 0, "{}", out2.value);
     assert_eq!(bed2.store.merges["mrg-land"]["outcome"], "landed");
     assert!(bed2.store.trunks[TRUNK_KEY]["active_merge"].is_null());
@@ -3126,7 +3172,7 @@ fn r11_crash_walk_covers_every_restart_point() {
                 "outcome": "pending",
             }),
         );
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 0, "{}", out.value);
         assert_eq!(bed.store.merges["mrg-c1"]["outcome"], "landed");
         assert!(!repo.has_branch("train/mrg-c1"));
@@ -3190,7 +3236,7 @@ fn r11_crash_walk_covers_every_restart_point() {
                 "outcome": "pending",
             }),
         );
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 0, "{}", out.value);
         assert_eq!(bed.store.merges["mrg-c2"]["outcome"], "landed");
         assert!(
@@ -3254,7 +3300,7 @@ fn r11_crash_walk_covers_every_restart_point() {
                 "outcome": "pending",
             }),
         );
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges["mrg-c3"]["outcome"], "review_missing");
         assert!(
@@ -3317,7 +3363,7 @@ fn r11_crash_walk_covers_every_restart_point() {
                 "outcome": "pending",
             }),
         );
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges["mrg-c4"]["outcome"], "base_moved");
         assert_eq!(bed.store.trunks[TRUNK_KEY]["tip"], ext_tip);
@@ -3356,7 +3402,7 @@ fn r11_crash_walk_covers_every_restart_point() {
                 "outcome": "pending",
             }),
         );
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges["mrg-c5"]["outcome"], "failed");
         assert_eq!(bed.store.merges["mrg-c5"]["detail"], "candidate_differs");
@@ -3410,7 +3456,7 @@ fn r11_crash_walk_covers_every_restart_point() {
                 "outcome": "pending",
             }),
         );
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 11, "{}", out.value);
         assert_eq!(bed.store.merges["mrg-c6"]["outcome"], "failed");
         assert_eq!(bed.store.merges["mrg-c6"]["detail"], "check_time");
@@ -3817,7 +3863,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
         .as_str()
         .unwrap()
         .to_owned();
-    let run1 = bed.run_all().unwrap();
+    let run1 = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(run1.exit, 11, "{}", run1.value);
     assert_eq!(bed.store.merges[&m_need]["outcome"], "needs_approval");
     assert_eq!(bed.store.merges[&m_need]["overlap_files"], 1);
@@ -3857,7 +3903,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
     );
     bed.prs.get_mut(&50).unwrap().patch_syncs_to = Some(tip_moved.clone());
     bed.clock += Duration::from_secs(5);
-    let run_stale = bed.run_all().unwrap();
+    let run_stale = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(run_stale.exit, 11, "{}", run_stale.value);
     assert_eq!(bed.store.merges[&m_stale]["outcome"], "needs_approval");
     assert_eq!(bed.store.merges[&m_stale]["overlap_files"], 1);
@@ -3895,7 +3941,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
         .as_str()
         .unwrap()
         .to_owned();
-    let run_plain = bed.run_all().unwrap();
+    let run_plain = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(run_plain.exit, 11, "{}", run_plain.value);
     assert_eq!(bed.store.merges[&m_plain]["outcome"], "needs_approval");
     assert_eq!(bed.store.merges[&m_plain]["detail"], tip_plain);
@@ -3938,7 +3984,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
         "main edits unguarded file after approval",
     );
     bed.prs.get_mut(&50).unwrap().patch_syncs_to = Some(tip_unguarded);
-    let run2 = bed.run_all().unwrap();
+    let run2 = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(run2.exit, 0, "{}", run2.value);
     assert_eq!(bed.store.merges[&m_ok]["outcome"], "landed");
 
@@ -3963,7 +4009,7 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
         .as_str()
         .unwrap()
         .to_owned();
-    bed.run_all().unwrap();
+    bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(bed.store.merges[&m_nointent]["outcome"], "needs_approval");
     bed.env_role = Some("dispatch".to_owned());
     assert_eq!(
@@ -4308,7 +4354,7 @@ fn r5_two_merge_bases_and_identical_guarded_file_do_not_require_approval() {
         .as_str()
         .unwrap()
         .to_owned();
-    let run1 = bed.run_all().unwrap();
+    let run1 = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(run1.exit, 0, "{}", run1.value);
     assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m1]["overlap_files"], 0);
@@ -4344,7 +4390,7 @@ fn r5_two_merge_bases_and_identical_guarded_file_do_not_require_approval() {
         .as_str()
         .unwrap()
         .to_owned();
-    let run2 = bed.run_all().unwrap();
+    let run2 = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(run2.exit, 0, "{}", run2.value);
     assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m2]["overlap_files"], 0);
@@ -4389,7 +4435,7 @@ fn r1_r5_r8_r11_cli_exit_2_relevel_count_unit_validate_and_restart_after_landing
         .as_str()
         .unwrap()
         .to_owned();
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(bed.store.merges[&m]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m]["mode"], "up_to_date");
@@ -4415,7 +4461,7 @@ fn r1_r5_r8_r11_cli_exit_2_relevel_count_unit_validate_and_restart_after_landing
         .as_str()
         .unwrap()
         .to_owned();
-    let out2 = bed2.run_all().unwrap();
+    let out2 = bed2.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out2.exit, 11, "{}", out2.value);
     assert_eq!(bed2.store.merges[&m2]["outcome"], "failed");
     assert_eq!(bed2.store.merges[&m2]["detail"], "not_approved");
@@ -4479,7 +4525,7 @@ fn r1_r5_r8_r11_cli_exit_2_relevel_count_unit_validate_and_restart_after_landing
             "outcome": "pending",
         }),
     );
-    let out3 = bed3.run_all().unwrap();
+    let out3 = bed3.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out3.exit, 0, "{}", out3.value);
     assert_eq!(bed3.store.merges["mrg-u2d"]["outcome"], "landed");
     assert_eq!(bed3.store.merges["mrg-u2d"]["merged_commit"], landed3);
@@ -4502,7 +4548,6 @@ fn r3_the_timer_and_its_service() {
     for line in [
         "Type=oneshot",
         "ExecStart=/usr/local/bin/ap merge run",
-        "SuccessExitStatus=10",
         "Environment=HOME=/root",
         "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
         "Environment=ONT_ROLE=train",
@@ -4524,6 +4569,10 @@ fn r3_the_timer_and_its_service() {
             "ap-merge.service: {line}"
         );
     }
+    assert!(
+        !lines.iter().any(|l| l.starts_with("SuccessExitStatus=")),
+        "ap-merge.service must omit SuccessExitStatus"
+    );
     assert!(
         !lines.iter().any(|l| l.starts_with("TimeoutStartSec=")),
         "ap-merge.service must omit TimeoutStartSec"
@@ -4579,7 +4628,7 @@ fn r7_up_to_date_judges_the_newest_run_of_the_required_check() {
             run("SKIPPED", "2026-12-10T14:09:38Z", 1),
             run(newest, "2026-12-10T14:14:26Z", 2),
         ])]);
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(bed.store.merges[&m]["mode"], "up_to_date", "{}", out.value);
         let outcome = &bed.store.merges[&m]["outcome"];
         assert_eq!(outcome == "landed", landed, "{newest}: {}", out.value);
@@ -4629,7 +4678,7 @@ fn r7_up_to_date_takes_no_evidence_from_a_skipped_run() {
             .to_owned();
         // Queued green; the train then reads this list.
         bed.prs.get_mut(&71).unwrap().pr_checks = VecDeque::from([json!(rollup)]);
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(bed.store.merges[&m]["mode"], "up_to_date", "{}", out.value);
         let outcome = &bed.store.merges[&m]["outcome"];
         assert_eq!(outcome == "landed", landed, "{label}: {}", out.value);
@@ -4788,7 +4837,7 @@ fn r9_up_to_date_refusal_of_gh_pr_merge_is_kept_as_the_failed_detail() {
         .as_str()
         .unwrap()
         .to_owned();
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(bed.store.merges[&m]["mode"], "up_to_date", "{}", out.value);
     assert_eq!(out.exit, 11, "{}", out.value);
     assert_eq!(bed.store.merges[&m]["outcome"], "failed", "{}", out.value);
@@ -4840,14 +4889,6 @@ fn two_trunk_bed(repo: &BareRepo) -> (Bed<'_>, String, String) {
     (bed, m1, m2)
 }
 
-fn position(bed: &Bed<'_>, pull_request: u64) -> usize {
-    let n = pull_request.to_string();
-    bed.gh_calls
-        .iter()
-        .position(|c| c.starts_with(&["pr".into(), "merge".into(), n.clone()]))
-        .unwrap_or(usize::MAX)
-}
-
 /// A trunk lock a test holds; dropping it releases the lock explicitly (`LOCK_UN`), as the train
 /// does, because another test's fork may share the descriptor until its exec.
 struct Held(std::fs::File);
@@ -4882,29 +4923,39 @@ fn hold(repo: &BareRepo, key: &str) -> Held {
 
 // spec: specs/ap/merge.md#R3
 #[test]
-fn train_per_trunk_serves_both_trunks_while_the_first_waits() {
+fn train_dispatcher_starts_both_trunks_without_waiting_or_merging() {
     let repo = BareRepo::new("per-trunk-wait");
     let (mut bed, m1, m2) = two_trunk_bed(&repo);
-    // Long enough that a serial pass would wait for a check that only the other trunk's landing
-    // ends, not for the time to run out.
-    let mut policy: Value = serde_json::from_slice(&fs::read(&repo.policy).unwrap()).unwrap();
-    policy["merge"]["check_minutes"] = json!(1440);
-    fs::write(&repo.policy, policy.to_string()).unwrap();
-    // The check of pull request 1 (trunk main) is pending until pull request 2 (trunk dev) is
-    // merged: both land in one pass only when the trunks are served at the same time.
-    bed.check_gate = Some((1, 2));
+    // Use plain instance keys so the dispatcher starts both template units.
+    let dev = bed.store.trunks.remove(DEV_KEY).unwrap();
+    let main = bed.store.trunks.remove(TRUNK_KEY).unwrap();
+    bed.store.trunks.insert("o-r-dev".to_owned(), dev);
+    bed.store.trunks.insert("o-r-main".to_owned(), main);
+    bed.store.merges.get_mut(&m1).unwrap()["trunk"] = FakeStore::obj_id("trunk", "o-r-main");
+    bed.store.merges.get_mut(&m2).unwrap()["trunk"] = FakeStore::obj_id("trunk", "o-r-dev");
+    bed.store.applied_actions.clear();
 
     let out = bed.run_all().unwrap();
     assert_eq!(out.exit, 0, "{}", out.value);
-    assert_eq!(out.value["status"], "done");
-    let rows = out.value["merges"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{}", out.value);
-    assert_eq!(rows[0]["trunk"], DEV_KEY);
-    assert_eq!(rows[1]["trunk"], TRUNK_KEY);
-    assert!(rows.iter().all(|r| r["outcome"] == "landed"), "{rows:?}");
-    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
-    assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
-    assert!(position(&bed, 2) < position(&bed, 1));
+    assert_eq!(
+        out.value,
+        json!({"status": "done", "started": ["o-r-dev", "o-r-main"], "not_started": []})
+    );
+    assert_eq!(
+        bed.systemctl_calls,
+        vec![
+            vec!["start", "--no-block", "ap-merge@o-r-dev.service"],
+            vec!["start", "--no-block", "ap-merge@o-r-main.service"],
+        ]
+    );
+    assert!(
+        bed.gh_calls
+            .iter()
+            .all(|c| !c.starts_with(&["pr".into(), "merge".into()]))
+    );
+    assert!(bed.store.applied_actions.is_empty());
+    assert_eq!(bed.store.merges[&m1]["status"], "queued");
+    assert_eq!(bed.store.merges[&m2]["status"], "queued");
 }
 
 // spec: specs/ap/merge.md#R3
@@ -4914,25 +4965,28 @@ fn train_per_trunk_a_busy_trunk_is_listed_and_the_others_are_served() {
     let (mut bed, m1, m2) = two_trunk_bed(&repo);
     let held = hold(&repo, DEV_KEY);
 
-    let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 0, "{}", out.value);
-    assert_eq!(out.value["status"], "done");
-    let rows = out.value["merges"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{}", out.value);
-    assert_eq!(rows[0], json!({"trunk": DEV_KEY, "status": "busy"}));
-    assert_eq!(rows[1]["trunk"], TRUNK_KEY);
-    assert_eq!(rows[1]["outcome"], "landed");
+    let dev_busy = bed.run_trunk(DEV_KEY).unwrap();
+    assert_eq!(dev_busy.exit, 0, "{}", dev_busy.value);
+    assert_eq!(dev_busy.value["status"], "busy");
+    assert_eq!(
+        dev_busy.value["merges"],
+        json!([{"trunk": DEV_KEY, "status": "busy"}])
+    );
+    let main_out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(main_out.exit, 0, "{}", main_out.value);
+    assert_eq!(main_out.value["merges"][0]["trunk"], TRUNK_KEY);
+    assert_eq!(main_out.value["merges"][0]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m2]["status"], "queued");
 
-    // Every trunk busy: the whole answer is busy; once the lock is released the trunk is served.
+    // Every trunk busy; once the lock is released the trunk is served.
     let held_main = hold(&repo, TRUNK_KEY);
-    let all_busy = bed.run_all().unwrap();
-    assert_eq!(all_busy.exit, 0);
-    assert_eq!(all_busy.value["status"], "busy");
+    let main_busy = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(main_busy.exit, 0);
+    assert_eq!(main_busy.value["status"], "busy");
     drop(held);
     drop(held_main);
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(DEV_KEY).unwrap();
     assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
 }
@@ -4946,51 +5000,53 @@ fn train_per_trunk_an_error_of_one_trunk_does_not_stop_the_next() {
     bed.store.trunks.get_mut(DEV_KEY).unwrap()["active_merge"] =
         FakeStore::obj_id("merge", "mrg-missing");
 
-    let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 12, "{}", out.value);
-    let rows = out.value["merges"].as_array().unwrap();
-    assert_eq!(rows.len(), 2, "{}", out.value);
-    assert_eq!(rows[0]["trunk"], DEV_KEY);
-    assert_eq!(rows[0]["error"]["code"], "store_answer_unreadable");
-    assert_eq!(rows[1]["trunk"], TRUNK_KEY);
-    assert_eq!(rows[1]["outcome"], "landed");
+    let dev_out = bed.run_trunk(DEV_KEY).unwrap();
+    assert_eq!(dev_out.exit, 12, "{}", dev_out.value);
+    assert_eq!(dev_out.value["merges"][0]["trunk"], DEV_KEY);
+    assert_eq!(
+        dev_out.value["merges"][0]["error"]["code"],
+        "store_answer_unreadable"
+    );
+    let main_out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(main_out.exit, 0, "{}", main_out.value);
+    assert_eq!(main_out.value["merges"][0]["trunk"], TRUNK_KEY);
+    assert_eq!(main_out.value["merges"][0]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m2]["status"], "queued");
 }
 
 // spec: specs/ap/merge.md#R1
 #[test]
-fn train_per_trunk_exit_10_when_some_landed_11_when_none_and_one_merge_a_trunk() {
-    // Some landed and another closed without landing: 10.
+fn train_per_trunk_exits_0_landed_11_closed_12_error_and_13_when_more_wait() {
+    // One trunk landed (0), the other closed without landing (11).
     let repo = BareRepo::new("per-trunk-exit10");
     let (mut bed, m1, m2) = two_trunk_bed(&repo);
     bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
-    let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 10, "{}", out.value);
+    assert_eq!(bed.run_trunk(TRUNK_KEY).unwrap().exit, 0);
+    assert_eq!(bed.run_trunk(DEV_KEY).unwrap().exit, 11);
     assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m2]["outcome"], "head_moved");
 
-    // None landed: 11.
+    // Neither landed: 11 each.
     let repo = BareRepo::new("per-trunk-exit11");
     let (mut bed, m1, m2) = two_trunk_bed(&repo);
     bed.prs.get_mut(&1).unwrap().head_oid = "0".repeat(40);
     bed.prs.get_mut(&2).unwrap().head_oid = "0".repeat(40);
-    let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 11, "{}", out.value);
+    assert_eq!(bed.run_trunk(TRUNK_KEY).unwrap().exit, 11);
+    assert_eq!(bed.run_trunk(DEV_KEY).unwrap().exit, 11);
     assert_eq!(bed.store.merges[&m1]["outcome"], "head_moved");
     assert_eq!(bed.store.merges[&m2]["outcome"], "head_moved");
 
-    // An error beats a landed merge and a closed one: 12.
+    // An error on dev gives 12 and leaves dev's queued merge untouched.
     let repo = BareRepo::new("per-trunk-exit12");
     let (mut bed, _, m2) = two_trunk_bed(&repo);
     bed.prs.get_mut(&1).unwrap().head_oid = "0".repeat(40);
     bed.store.trunks.get_mut(DEV_KEY).unwrap()["active_merge"] =
         FakeStore::obj_id("merge", "mrg-missing");
-    let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 12, "{}", out.value);
+    assert_eq!(bed.run_trunk(DEV_KEY).unwrap().exit, 12);
     assert_eq!(bed.store.merges[&m2]["status"], "queued");
 
-    // At most one merge a trunk a pass: a second queued merge of main waits for the next pass.
+    // At most one merge a run: a second queued merge of main waits and exits 13.
     let repo = BareRepo::new("per-trunk-one-a-pass");
     let (mut bed, m1, _) = two_trunk_bed(&repo);
     let h3 = repo.commit_from("main", "feat/3", "b.txt", "b3\n", "pr 3");
@@ -5005,9 +5061,9 @@ fn train_per_trunk_exit_10_when_some_landed_11_when_none_and_one_merge_a_trunk()
         .unwrap()
         .to_owned();
     bed.store.trunks.insert(DEV_KEY.to_owned(), dev);
-    let out = bed.run_all().unwrap();
-    assert_eq!(out.exit, 0, "{}", out.value);
-    assert_eq!(out.value["merges"].as_array().unwrap().len(), 2);
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out.exit, 13, "{}", out.value);
+    assert_eq!(out.value["merges"].as_array().unwrap().len(), 1);
     assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m3]["status"], "queued");
 }
@@ -5482,7 +5538,7 @@ fn a_failed_lead_review_post_of_the_train_opens_one_finding_a_merge() {
         .unwrap()
         .to_owned();
     bed.status_post_fails = true;
-    let _ = bed.run_all();
+    let _ = bed.run_trunk(TRUNK_KEY);
     let count = |bed: &Bed<'_>| {
         bed.store
             .findings
@@ -5502,7 +5558,7 @@ fn a_failed_lead_review_post_of_the_train_opens_one_finding_a_merge() {
     assert_eq!(role, "train");
 
     // A further pass of the same merge opens no second finding.
-    let _ = bed.run_all();
+    let _ = bed.run_trunk(TRUNK_KEY);
     assert_eq!(count(&bed), 1, "{:?}", bed.store.findings);
 }
 
@@ -5852,7 +5908,7 @@ fn a_candidate_whose_check_cannot_be_read_never_lands() {
         let (mut bed, m, tip) = rerun_bed(&repo, 53, &[passed]);
         bed.actions_say = Some(say);
         let before = bed.clock;
-        let out = bed.run_all().unwrap();
+        let out = bed.run_trunk(TRUNK_KEY).unwrap();
         assert_eq!(out.exit, 12, "{}", out.value);
         assert!(out.value.to_string().contains(detail), "{}", out.value);
         assert_eq!(bed.clock > before + Duration::from_secs(3600), waits);
@@ -5888,7 +5944,7 @@ fn r18_rerun_failed_jobs_uses_host_login_config_dir_without_home_or_stage_token(
     bed.env_home = Some("/nonexistent-empty-home".to_owned());
     bed.env_calls.clear();
 
-    let out = bed.run_all().unwrap();
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
     assert_eq!(out.exit, 0, "{}", out.value);
     assert_eq!(bed.store.merges[&m]["outcome"], "landed", "{}", out.value);
 
@@ -5926,4 +5982,455 @@ fn r18_rerun_failed_jobs_uses_host_login_config_dir_without_home_or_stage_token(
             "non-rerun gh call must keep stage_tokens GH_TOKEN: {argv:?}"
         );
     }
+}
+
+// ---- One unit a trunk: `ap merge run --trunk <key>`, exit 13, and unit file --------------------
+
+fn queue_pr(bed: &mut Bed<'_>, num: u64, branch: &str, head: &str, base: &str) -> String {
+    bed.add_pr(num, branch, head, base);
+    bed.add_accept_review(&format!("rev-{num}"), num, head);
+    bed.req(&req_body(num, head)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+// spec: specs/ap/merge.md#R1
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r1_r3_run_trunk_usage_and_undeclared_trunk() {
+    let repo = BareRepo::new("trunk-usage");
+    let mut bed = Bed::new(&repo);
+
+    for bad in [
+        &["run", "--trunk"][..],
+        &["run", "--trunk", TRUNK_KEY, "--once"][..],
+        &["run", "--once", "--trunk", TRUNK_KEY][..],
+        &["run", "--trunk", TRUNK_KEY, "extra"][..],
+    ] {
+        let err = merge::execute(&mut bed, &os_args(bad), b"").unwrap_err();
+        assert_eq!(err.code, "usage", "{bad:?}");
+    }
+
+    let err = bed.run_trunk("other/repo:main").unwrap_err();
+    assert_eq!(err.code, "invalid_input");
+    assert_eq!(err.field, "trunk");
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_run_trunk_three_queued_merges_chain_13_13_0_on_previous_candidate() {
+    let repo = BareRepo::new("trunk-chain-3");
+    let base0 = repo.tip("main");
+    let h1 = repo.commit_from("main", "feat/c1", "c1.txt", "1\n", "pr 1");
+    let h2 = repo.commit_from("main", "feat/c2", "c2.txt", "2\n", "pr 2");
+    let h3 = repo.commit_from("main", "feat/c3", "c3.txt", "3\n", "pr 3");
+    let mut bed = Bed::new(&repo);
+    bed.set_commit_check_success();
+    let m1 = queue_pr(&mut bed, 1, "feat/c1", &h1, &base0);
+    let m2 = queue_pr(&mut bed, 2, "feat/c2", &h2, &base0);
+    let m3 = queue_pr(&mut bed, 3, "feat/c3", &h3, &base0);
+
+    let o1 = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(o1.exit, 13, "{}", o1.value);
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+    let c1 = bed.store.merges[&m1]["merged_commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(bed.store.merges[&m1]["base"], base0);
+
+    bed.prs.get_mut(&2).unwrap().patch_syncs_to = Some(c1.clone());
+    let o2 = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(o2.exit, 13, "{}", o2.value);
+    assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m2]["base"], c1);
+    let c2 = bed.store.merges[&m2]["merged_commit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    bed.prs.get_mut(&3).unwrap().patch_syncs_to = Some(c2.clone());
+    let o3 = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(o3.exit, 0, "{}", o3.value);
+    assert_eq!(bed.store.merges[&m3]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m3]["base"], c2);
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_run_trunk_failed_second_gives_13_and_failed_last_gives_11() {
+    let repo = BareRepo::new("trunk-fail-chain");
+    let base0 = repo.tip("main");
+    let h1 = repo.commit_from("main", "feat/f1", "f1.txt", "1\n", "pr 1");
+    let h2 = repo.commit_from("main", "feat/f2", "f2.txt", "2\n", "pr 2");
+    let h3 = repo.commit_from("main", "feat/f3", "f3.txt", "3\n", "pr 3");
+    let mut bed = Bed::new(&repo);
+    let m1 = queue_pr(&mut bed, 1, "feat/f1", &h1, &base0);
+    let m2 = queue_pr(&mut bed, 2, "feat/f2", &h2, &base0);
+    let m3 = queue_pr(&mut bed, 3, "feat/f3", &h3, &base0);
+
+    // PR #1 lands (up_to_date), PR #2 fails its check (machine_merge) while PR #3 waits -> 13.
+    let o1 = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(o1.exit, 13, "{}", o1.value);
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+    let tip_after_1 = repo.tip("main");
+
+    // Fail candidate checks on PR #2 and PR #3 (machine_merge).
+    bed.commit_checks.clear();
+    bed.prs.get_mut(&2).unwrap().patch_syncs_to = Some(tip_after_1.clone());
+    bed.commit_checks.insert(
+        "*".to_owned(),
+        VecDeque::from([json!({
+            "check_runs": [rust_run(10, "completed", json!("failure"))]
+        })]),
+    );
+    bed.rerun_accepted = false;
+    let o2 = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(o2.exit, 13, "{}", o2.value);
+    assert_eq!(bed.store.merges[&m2]["outcome"], "check_failed");
+    assert_eq!(repo.tip("main"), tip_after_1);
+    assert_eq!(bed.store.merges[&m3]["status"], "queued");
+
+    // Last merge fails with empty queue -> 11.
+    bed.prs.get_mut(&3).unwrap().patch_syncs_to = Some(tip_after_1);
+    let o3 = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(o3.exit, 11, "{}", o3.value);
+    assert_eq!(bed.store.merges[&m3]["outcome"], "check_failed");
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_run_trunk_stale_store_naming_served_merge_first_is_not_13() {
+    let repo = BareRepo::new("trunk-stale");
+    let base0 = repo.tip("main");
+    let h1 = repo.commit_from("main", "feat/s1", "s1.txt", "1\n", "pr 1");
+    let h2 = repo.commit_from("main", "feat/s2", "s2.txt", "2\n", "pr 2");
+    let mut bed = Bed::new(&repo);
+    let m1 = queue_pr(&mut bed, 1, "feat/s1", &h1, &base0);
+    let _m2 = queue_pr(&mut bed, 2, "feat/s2", &h2, &base0);
+    bed.store.stale_first_after_close = Some(m1.clone());
+
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_run_trunk_error_gives_12_even_with_queued_merges() {
+    let repo = BareRepo::new("trunk-err");
+    let base0 = repo.tip("main");
+    let h1 = repo.commit_from("main", "feat/e1", "e1.txt", "1\n", "pr 1");
+    let mut bed = Bed::new(&repo);
+    let _m1 = queue_pr(&mut bed, 1, "feat/e1", &h1, &base0);
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["active_merge"] =
+        FakeStore::obj_id("merge", "mrg-missing");
+
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out.exit, 12, "{}", out.value);
+    assert_eq!(
+        out.value["merges"][0]["error"]["code"],
+        "store_answer_unreadable"
+    );
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_run_trunk_failed_fresh_read_keeps_exit_code() {
+    let repo = BareRepo::new("trunk-unread-after");
+    let base0 = repo.tip("main");
+    let h1 = repo.commit_from("main", "feat/u1", "u1.txt", "1\n", "pr 1");
+    let h2 = repo.commit_from("main", "feat/u2", "u2.txt", "2\n", "pr 2");
+    let mut bed = Bed::new(&repo);
+    let _m1 = queue_pr(&mut bed, 1, "feat/u1", &h1, &base0);
+    let _m2 = queue_pr(&mut bed, 2, "feat/u2", &h2, &base0);
+    bed.store.fail_open_search_after_close = true;
+
+    let out = bed.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+
+    // Non-landed close whose fresh queue read fails stays 11.
+    let repo2 = BareRepo::new("trunk-unread-after-11");
+    let base2 = repo2.tip("main");
+    let h3 = repo2.commit_from("main", "feat/u3", "u3.txt", "3\n", "pr 3");
+    let h4 = repo2.commit_from("main", "feat/u4", "u4.txt", "4\n", "pr 4");
+    let mut bed2 = Bed::new(&repo2);
+    let _m3 = queue_pr(&mut bed2, 3, "feat/u3", &h3, &base2);
+    let _m4 = queue_pr(&mut bed2, 4, "feat/u4", &h4, &base2);
+    bed2.prs.get_mut(&3).unwrap().head_oid = "0".repeat(40);
+    bed2.store.fail_open_search_after_close = true;
+
+    let out2 = bed2.run_trunk(TRUNK_KEY).unwrap();
+    assert_eq!(out2.exit, 11, "{}", out2.value);
+}
+
+// spec: specs/ap/merge.md#R3
+// spec: specs/ap/deliver.md#R52
+#[test]
+fn r3_template_unit_and_readme_stop_command() {
+    let tmpl_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/ap-merge@.service");
+    let tmpl = fs::read_to_string(&tmpl_path).expect("deploy/ap-merge@.service must exist");
+    let lines: Vec<&str> = tmpl.lines().collect();
+    for line in [
+        "StartLimitIntervalSec=0",
+        "Type=exec",
+        "ExecStart=/usr/local/bin/ap merge run --trunk %i",
+        "SuccessExitStatus=11 13",
+        "RestartForceExitStatus=13",
+        "RestartSec=1",
+        "Slice=agents.slice",
+        "Nice=10",
+        "Environment=HOME=/root",
+        "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+        "Environment=ONT_ROLE=train",
+        "NoNewPrivileges=yes",
+        "ProtectKernelModules=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectControlGroups=yes",
+        "ProtectHostname=yes",
+        "LockPersonality=yes",
+        "RestrictRealtime=yes",
+        "RestrictSUIDSGID=yes",
+        "SystemCallArchitectures=native",
+        "ProtectSystem=full",
+    ] {
+        assert_eq!(
+            lines.iter().filter(|l| **l == line).count(),
+            1,
+            "ap-merge@.service: {line}"
+        );
+    }
+    assert!(!lines.contains(&"[Install]"), "must have no [Install]");
+    assert!(
+        !lines.iter().any(|l| l.starts_with("TimeoutStartSec=")),
+        "must omit TimeoutStartSec"
+    );
+    // Match environment, slice, niceness, output and confinement lines of ap-merge.service verbatim.
+    let base = include_str!("../../../deploy/ap-merge.service");
+    fn copied(text: &str) -> Vec<&str> {
+        text.lines()
+            .filter(|l| {
+                l.starts_with("StandardOutput=")
+                    || l.starts_with("Slice=")
+                    || l.starts_with("Nice=")
+                    || l.starts_with("Environment=")
+                    || l.starts_with("NoNewPrivileges=")
+                    || l.starts_with("Protect")
+                    || l.starts_with("LockPersonality=")
+                    || l.starts_with("Restrict")
+                    || l.starts_with("SystemCallArchitectures=")
+            })
+            .collect()
+    }
+    assert_eq!(
+        copied(&tmpl),
+        copied(base),
+        "ap-merge@.service must copy slice/nice/output/env/confinement of ap-merge.service line by line"
+    );
+    // StartLimitIntervalSec=0 must sit in [Unit], before [Service].
+    let unit_pos = lines.iter().position(|l| *l == "[Unit]").unwrap();
+    let svc_pos = lines.iter().position(|l| *l == "[Service]").unwrap();
+    let limit_pos = lines
+        .iter()
+        .position(|l| *l == "StartLimitIntervalSec=0")
+        .unwrap();
+    assert!(unit_pos < limit_pos && limit_pos < svc_pos);
+
+    let readme = include_str!("../../../deploy/README.md");
+    assert!(
+        readme.contains("systemctl stop ap-merge.service 'ap-merge@*.service'"),
+        "deploy/README.md missing template stop command"
+    );
+    assert!(
+        readme.contains("systemctl is-active ap-merge.service 'ap-merge@*.service'"),
+        "deploy/README.md missing template active check"
+    );
+}
+
+// spec: specs/ap/merge.md#R1
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_dispatcher_starts_open_trunks_without_waiting_and_reports_failures() {
+    let repo = BareRepo::new("dispatch");
+    let tip = repo.tip("main");
+    let mut bed = Bed::new(&repo);
+    bed.store.trunks.remove(TRUNK_KEY);
+    for key in ["alpha-main", "beta-main", "idle-main", "o/r:bad"] {
+        bed.store.trunks.insert(
+            key.to_owned(),
+            json!({
+                "repository": REPO,
+                "branch": "main",
+                "tip": tip,
+                "active_merge": null,
+                "declared_at": "2026-12-25T00:00:00Z",
+            }),
+        );
+    }
+    let add_open = |bed: &mut Bed<'_>, key: &str, trunk: &str, status: &str| {
+        bed.store.merges.insert(
+            key.to_owned(),
+            json!({
+                "trunk": FakeStore::obj_id("trunk", trunk),
+                "repository": REPO,
+                "pull_request": 1,
+                "head": "1".repeat(40),
+                "status": status,
+                "queued_at": "2026-12-25T00:00:00Z",
+            }),
+        );
+    };
+    add_open(&mut bed, "m-a1", "alpha-main", "queued");
+    add_open(&mut bed, "m-a2", "alpha-main", "queued");
+    add_open(&mut bed, "m-b1", "beta-main", "started");
+    add_open(&mut bed, "m-c1", "idle-main", "closed");
+
+    // Only trunks with open merges are started, once each, without waiting or writing the store.
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert_eq!(
+        out.value,
+        json!({"status": "done", "started": ["alpha-main", "beta-main"], "not_started": []})
+    );
+    assert_eq!(
+        bed.systemctl_calls,
+        vec![
+            vec!["start", "--no-block", "ap-merge@alpha-main.service"],
+            vec!["start", "--no-block", "ap-merge@beta-main.service"],
+        ]
+    );
+    assert!(bed.gh_calls.is_empty());
+    assert!(bed.store.applied_actions.is_empty());
+
+    // A failed systemctl start and a key with another byte are both named in not_started (exit 12).
+    bed.systemctl_calls.clear();
+    bed.systemctl_fail_unit = Some("ap-merge@beta-main.service".to_owned());
+    add_open(&mut bed, "m-bad", "o/r:bad", "queued");
+    let out2 = bed.run_all().unwrap();
+    assert_eq!(out2.exit, 12, "{}", out2.value);
+    assert_eq!(out2.value["status"], "done");
+    assert_eq!(out2.value["started"], json!(["alpha-main"]));
+    let ns = out2.value["not_started"].as_array().unwrap();
+    assert_eq!(ns.len(), 2, "{ns:?}");
+    assert_eq!(ns[0]["trunk"], "beta-main");
+    assert!(!ns[0]["detail"].as_str().unwrap_or("").is_empty());
+    assert_eq!(ns[1]["trunk"], "o/r:bad");
+    assert!(!ns[1]["detail"].as_str().unwrap_or("").is_empty());
+    assert_eq!(
+        bed.systemctl_calls,
+        vec![
+            vec!["start", "--no-block", "ap-merge@alpha-main.service"],
+            vec!["start", "--no-block", "ap-merge@beta-main.service"],
+        ]
+    );
+    assert!(bed.gh_calls.is_empty());
+    assert!(bed.store.applied_actions.is_empty());
+}
+
+// spec: specs/ap/merge.md#R2
+// spec: specs/ap/merge.md#R13
+#[test]
+fn r2_r13_request_and_approve_start_trunk_unit_and_skip_nonplain_key() {
+    let repo = BareRepo::new("req-approve-unit");
+    let base = repo.tip("main");
+    let h1 = repo.commit_on("feat/p1", "a.txt", "p1\n", "p1");
+    let h2 = repo.commit_on("feat/p2", "b.txt", "p2\n", "p2");
+
+    // Plain key: request and approve start ap-merge@o-r-main.service.
+    let mut bed = Bed::new(&repo);
+    let main = bed.store.trunks.remove(TRUNK_KEY).unwrap();
+    bed.store.trunks.insert("o-r-main".to_owned(), main);
+    bed.add_pr(1, "feat/p1", &h1, &base);
+    bed.add_accept_review("rev-1", 1, &h1);
+    let req_out = bed.req(&req_body(1, &h1)).unwrap();
+    assert_eq!(req_out.exit, 0);
+    assert_eq!(req_out.value["worker"], "started");
+    assert_eq!(
+        bed.systemctl_calls,
+        vec![vec!["start", "--no-block", "ap-merge@o-r-main.service"]]
+    );
+
+    bed.systemctl_calls.clear();
+    bed.add_accept_review("rev-2", 2, &h2);
+    bed.store.merges.insert(
+        "mrg-need".to_owned(),
+        json!({
+            "trunk": FakeStore::obj_id("trunk", "o-r-main"),
+            "repository": REPO,
+            "pull_request": 2,
+            "head": h2,
+            "head_branch": "feat/p2",
+            "review": FakeStore::obj_id("review", "rev-2"),
+            "unit": null,
+            "intent": null,
+            "status": "closed",
+            "outcome": "needs_approval",
+            "queued_at": "2026-12-25T00:00:00Z",
+            "closed_at": "2026-12-25T00:00:00Z",
+        }),
+    );
+    let app_out = bed
+        .approve(&json!({
+            "merge": "mrg-need",
+            "agent": "lead",
+            "session": "sess-lead",
+            "reason": "approved overlap",
+        }))
+        .unwrap();
+    assert_eq!(app_out.exit, 0);
+    assert_eq!(app_out.value["worker"], "started");
+    assert_eq!(
+        bed.systemctl_calls,
+        vec![vec!["start", "--no-block", "ap-merge@o-r-main.service"]]
+    );
+
+    // Non-plain key (o/r:main): worker is not_started and systemctl is never called.
+    let mut bed2 = Bed::new(&repo);
+    bed2.add_pr(1, "feat/p1", &h1, &base);
+    bed2.add_accept_review("rev-1", 1, &h1);
+    let req_out2 = bed2.req(&req_body(1, &h1)).unwrap();
+    assert_eq!(req_out2.exit, 0);
+    assert_eq!(req_out2.value["worker"], "not_started");
+    assert!(
+        bed2.systemctl_calls.is_empty(),
+        "{:?}",
+        bed2.systemctl_calls
+    );
+
+    bed2.add_accept_review("rev-2", 2, &h2);
+    bed2.store.merges.insert(
+        "mrg-need-bad".to_owned(),
+        json!({
+            "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+            "repository": REPO,
+            "pull_request": 2,
+            "head": h2,
+            "head_branch": "feat/p2",
+            "review": FakeStore::obj_id("review", "rev-2"),
+            "unit": null,
+            "intent": null,
+            "status": "closed",
+            "outcome": "needs_approval",
+            "queued_at": "2026-12-25T00:00:00Z",
+            "closed_at": "2026-12-25T00:00:00Z",
+        }),
+    );
+    let app_out2 = bed2
+        .approve(&json!({
+            "merge": "mrg-need-bad",
+            "agent": "lead",
+            "session": "sess-lead",
+            "reason": "approved overlap",
+        }))
+        .unwrap();
+    assert_eq!(app_out2.exit, 0);
+    assert_eq!(app_out2.value["worker"], "not_started");
+    assert!(
+        bed2.systemctl_calls.is_empty(),
+        "{:?}",
+        bed2.systemctl_calls
+    );
 }
