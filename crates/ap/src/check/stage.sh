@@ -868,13 +868,13 @@ fi
 # `node_modules`), populate `$work/bun-cache/$key` with `bun install --frozen-lockfile --ignore-scripts`
 # inside a sealed fetch sandbox (tree read-only, cwd `/tmp`, only the lock copy and
 # `$work/bun-cache/$key` writable, no cargo home, cleared env with PATH/HOME/BUN_INSTALL_CACHE_DIR/TMPDIR,
-# serialized under `$work/locks/bun-fetch.lock`, at most 300 seconds across all locks of the tree),
-# after an offline `--unshare-net` check so warm caches skip the network. A lock's copy holds
-# only `bun.lock`, every `package.json` under its directory (outside `.git` and `node_modules`)
-# and each regular file a `file:` dependency names inside that directory (refusing any `.npmrc` or
-# `bunfig.toml` of any letter case, directly or through a link, and removing any such name before
-# bun starts). Any failed or impossible fetch says so on standard error and never stops the stage.
-# A tree without a `bun.lock` skips all of this.
+# covered by the key's lock `$work/locks/$key` already held for the stage, at most 300 seconds across
+# all locks of the tree), after an offline `--unshare-net` check so warm caches skip the network. A
+# lock's copy holds only `bun.lock`, every `package.json` under its directory (outside `.git` and
+# `node_modules`) and each regular file a `file:` dependency names inside that directory (refusing
+# any `.npmrc`, `bunfig.toml`, `.env` or `.env.*` of any letter case, directly or through a link, and
+# removing any such name before bun starts). Any failed or impossible fetch says so on standard error
+# and never stops the stage. A tree without a `bun.lock` skips all of this.
 bun_copy() {
   local top f spec p real rest
   top=$(readlink -f -- "$1") && mkdir -p -- "$2" && cp -- "$1/bun.lock" "$2/bun.lock" || return 1
@@ -888,13 +888,13 @@ bun_copy() {
       case $real in "$top" | "$top"/*) ;; *) return 2 ;; esac
       for rest in "$spec" "${real#"$top"}"; do
         case /$rest/ in
-          */.[nN][pP][mM][rR][cC]/* | */[bB][uU][nN][fF][iI][gG].[tT][oO][mM][lL]/*) return 2 ;;
+          */.[nN][pP][mM][rR][cC]/* | */[bB][uU][nN][fF][iI][gG].[tT][oO][mM][lL]/* | */.[eE][nN][vV]/* | */.[eE][nN][vV].*/*) return 2 ;;
         esac
       done
       [ ! -f "$real" ] || { mkdir -p -- "$2/$(dirname -- "${real#"$top"/}")" && cp -- "$real" "$2/${real#"$top"/}"; } || return 1
     done < <(grep -oE '"(file|link):[^"]*"' -- "$1/$f")
   done < <(cd -- "$1" && find . \( -name .git -o -name node_modules \) -prune -o -name package.json -type f -print0)
-  find "$2" \( -iname .npmrc -o -iname bunfig.toml \) -prune -exec rm -rf -- {} + || return 1
+  find "$2" \( -iname .npmrc -o -iname bunfig.toml -o -iname .env -o -iname '.env.*' \) -prune -exec rm -rf -- {} + || return 1
 }
 bun_cache=$work/bun-cache/$key
 bun_locks=()
@@ -913,97 +913,99 @@ if [ "${#bun_locks[@]}" -gt 0 ]; then
     bun_resolv=()
     r=$(readlink -f /etc/resolv.conf 2>/dev/null) || r=
     case $r in /etc/* | '') ;; /*) [ ! -f "$r" ] || bun_resolv=(--ro-bind "$r" "$r") ;; esac
-    if { exec 8>"$work/locks/bun-fetch.lock"; } 2>/dev/null; then
-      left=$((start + limit - $(date +%s)))
+    bun_deadline=$(($(date +%s) + 300))
+    n=0
+    for lock in "${bun_locks[@]}"; do
+      n=$((n + 1)) dir=${lock%/bun.lock} copy=$tmp/bun/$n
+      rel=${dir#"$tree"} rel=${rel#/}
+      rel=${rel:-.}
+      now_s=$(date +%s)
+      bun_left=$((bun_deadline - now_s))
+      left=$((start + limit - now_s))
+      if [ "$bun_left" -lt 1 ]; then
+        say "bun: fetch skipped for $rel: budget exceeded"
+        continue
+      fi
       if [ "$left" -lt 1 ]; then
-        say "bun: fetch lock timed out"
-      else
-        bun_wait=$((left < 180 ? left : 180))
-        if flock -w "$bun_wait" 8; then
-          bun_deadline=$(($(date +%s) + 300))
-          n=0
-          for lock in "${bun_locks[@]}"; do
-            n=$((n + 1)) dir=${lock%/bun.lock} copy=$tmp/bun/$n
-            rel=${dir#"$tree"} rel=${rel#/}
-            rel=${rel:-.}
+        say "bun: fetch timed out for $rel"
+        continue
+      fi
+      bun_copy "$dir" "$copy"
+      case $? in
+      0)
+        now_s=$(date +%s)
+        bun_left=$((bun_deadline - now_s))
+        left=$((start + limit - now_s))
+        if [ "$bun_left" -lt 1 ]; then
+          say "bun: fetch skipped for $rel: budget exceeded"
+        elif [ "$left" -lt 1 ]; then
+          say "bun: fetch timed out for $rel"
+        else
+          fetch_left=$bun_left
+          [ "$fetch_left" -le 180 ] || fetch_left=180
+          [ "$fetch_left" -le "$left" ] || fetch_left=$left
+          if timeout -k 10 "$fetch_left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
+            --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" \
+            --bind "$copy" "/tmp/bun/$n" --bind "$bun_cache" "$bun_cache" --remount-ro / \
+            --clearenv --setenv PATH "$PATH" --setenv HOME /tmp \
+            --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
+            --chdir /tmp -- "$bun" install --frozen-lockfile --ignore-scripts --offline --cwd "/tmp/bun/$n" </dev/null >/dev/null 2>&1 9>&-; then
+            bun_fetched_any=1
+          else
             now_s=$(date +%s)
             bun_left=$((bun_deadline - now_s))
             left=$((start + limit - now_s))
             if [ "$bun_left" -lt 1 ]; then
-              say "bun: fetch skipped for $rel: budget exceeded"
-              continue
-            fi
-            if [ "$left" -lt 1 ]; then
+              say "bun: fetch timed out for $rel: budget exceeded"
+            elif [ "$left" -lt 1 ]; then
               say "bun: fetch timed out for $rel"
-              continue
-            fi
-            bun_copy "$dir" "$copy"
-            case $? in
-            0)
-              now_s=$(date +%s)
-              bun_left=$((bun_deadline - now_s))
-              left=$((start + limit - now_s))
-              if [ "$bun_left" -lt 1 ]; then
-                say "bun: fetch skipped for $rel: budget exceeded"
-              elif [ "$left" -lt 1 ]; then
-                say "bun: fetch timed out for $rel"
+            else
+              fetch_left=$bun_left
+              [ "$fetch_left" -le 180 ] || fetch_left=180
+              [ "$fetch_left" -le "$left" ] || fetch_left=$left
+              step_start=$(date +%s)
+              timeout -k 10 "$fetch_left" nice -n 10 bwrap "${bun_fetch_ns[@]}" "${view[@]}" ${bun_resolv[@]+"${bun_resolv[@]}"} \
+                --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" \
+                --bind "$copy" "/tmp/bun/$n" --bind "$bun_cache" "$bun_cache" --remount-ro / \
+                --clearenv --setenv PATH "$PATH" --setenv HOME /tmp \
+                --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
+                --chdir /tmp -- "$bun" install --frozen-lockfile --ignore-scripts --cwd "/tmp/bun/$n" </dev/null >/dev/null 2>&1 9>&-
+              brc=$?
+              if [ "$brc" -eq 0 ]; then
+                bun_fetched_any=1
               else
-                fetch_left=$bun_left
-                [ "$fetch_left" -le 180 ] || fetch_left=180
-                [ "$fetch_left" -le "$left" ] || fetch_left=$left
-                if timeout -k 10 "$fetch_left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
-                  --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" \
-                  --bind "$copy" "/tmp/bun/$n" --bind "$bun_cache" "$bun_cache" --remount-ro / \
-                  --clearenv --setenv PATH "$PATH" --setenv HOME /tmp \
-                  --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
-                  --chdir /tmp -- "$bun" install --frozen-lockfile --ignore-scripts --offline --cwd "/tmp/bun/$n" </dev/null >/dev/null 2>&1 8>&- 9>&-; then
-                  bun_fetched_any=1
-                else
-                  now_s=$(date +%s)
-                  bun_left=$((bun_deadline - now_s))
-                  left=$((start + limit - now_s))
-                  if [ "$bun_left" -lt 1 ]; then
-                    say "bun: fetch timed out for $rel: budget exceeded"
-                  elif [ "$left" -lt 1 ]; then
-                    say "bun: fetch timed out for $rel"
-                  else
-                    fetch_left=$bun_left
-                    [ "$fetch_left" -le 180 ] || fetch_left=180
-                    [ "$fetch_left" -le "$left" ] || fetch_left=$left
-                    timeout -k 10 "$fetch_left" nice -n 10 bwrap "${bun_fetch_ns[@]}" "${view[@]}" ${bun_resolv[@]+"${bun_resolv[@]}"} \
-                      --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" \
-                      --bind "$copy" "/tmp/bun/$n" --bind "$bun_cache" "$bun_cache" --remount-ro / \
-                      --clearenv --setenv PATH "$PATH" --setenv HOME /tmp \
-                      --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
-                      --chdir /tmp -- "$bun" install --frozen-lockfile --ignore-scripts --cwd "/tmp/bun/$n" </dev/null >/dev/null 2>&1 8>&- 9>&-
-                    brc=$?
-                    if [ "$brc" -eq 0 ]; then
-                      bun_fetched_any=1
+                now_s=$(date +%s)
+                case $brc in
+                124 | 137)
+                  if [ $((now_s - step_start)) -ge "$fetch_left" ]; then
+                    if [ "$bun_deadline" -le "$now_s" ]; then
+                      say "bun: fetch timed out for $rel: budget exceeded"
                     else
-                      say "bun: fetch failed for $rel: exit $brc"
+                      say "bun: fetch timed out for $rel"
                     fi
+                  else
+                    say "bun: fetch failed for $rel: exit $brc"
                   fi
-                fi
+                  ;;
+                *)
+                  say "bun: fetch failed for $rel: exit $brc"
+                  ;;
+                esac
               fi
-              ;;
-            2)
-              say "bun: fetch $rel: dependency outside"
-              ;;
-            *)
-              say "bun: fetch $rel: copy failed"
-              ;;
-            esac
-            clean "$copy"
-          done
-          clean "$tmp/bun"
-        else
-          say "bun: fetch lock timed out"
+            fi
+          fi
         fi
-      fi
-      exec 8>&-
-    else
-      say "bun: fetch lock failed"
-    fi
+        ;;
+      2)
+        say "bun: fetch $rel: dependency outside"
+        ;;
+      *)
+        say "bun: fetch $rel: copy failed"
+        ;;
+      esac
+      clean "$copy"
+    done
+    clean "$tmp/bun"
     if [ "$bun_fetched_any" -eq 1 ] && readable_dir "$bun_cache"; then
       bun_binds=(--ro-bind "$bun_cache" "$bun_cache")
       bun_env=(--setenv BUN_INSTALL_CACHE_DIR "$bun_cache")

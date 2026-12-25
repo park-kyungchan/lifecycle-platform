@@ -112,7 +112,7 @@ queue_timeout() {
   clean "$in" "$tmp"; trap - EXIT TERM HUP
   exit 75
 }
-mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$bun_cache" "$work/locks" "$work/used" "$in" "$tmp" || { say "work directory"; exit 3; }
+mkdir -p -- "$work/trees" "$work/repos" "$work/targets" "$home" "$work/bun-cache" "$work/locks" "$work/used" "$in" "$tmp" || { say "work directory"; exit 3; }
 tar -x --warning=no-timestamp -C "$in" -f - || { say "payload"; exit 3; }
 cat >/dev/null
 
@@ -255,6 +255,7 @@ tar -x -p --warning=no-timestamp -C "$tree" -f "$in/tree.tar" || { say "files"; 
 g update-index -z --index-info < "$in/index-info" || { say "index"; exit 3; }
 g update-index -q --refresh >/dev/null 2>&1
 mkdir -p -- "$target" || { say "target"; exit 3; }
+mkdir -p -- "$bun_cache" || { say "bun cache"; exit 3; }
 
 # What a sandbox of this script sees of the PC (R8), and nothing else: the system's programs
 # read-only at their own paths (a link stays a link); the toolchain of the login environment
@@ -331,16 +332,17 @@ fi
 # and outside .git, imported, target and node_modules, in the byte order of its path. Its step runs
 # bun install --frozen-lockfile --ignore-scripts in a copy under the call's /tmp that holds the lock,
 # every package.json under the lock's directory (outside .git and node_modules) and each regular file
-# a file: dependency of those names inside that directory: no bunfig.toml or .npmrc (any letter case,
+# a file: dependency of those names inside that directory: no bunfig.toml, .npmrc, .env or .env.* (any letter case,
 # directly or through a link) reaches bun, so the tree chooses no registry, and --ignore-scripts, so
 # no code runs. The sandbox uses --clearenv with only PATH, HOME (/tmp/bun-home), BUN_INSTALL_CACHE_DIR
-# (the repository's $work/bun-cache/$key) and TMPDIR, with no cargo home. All locks of one tree
+# (the worktree's $work/bun-cache/$key) and TMPDIR, with no cargo home. All locks of one tree
 # together take at most 300 seconds of fetching; what is left out is said on standard error. A lock
-# with a file: or link: dependency outside its directory or naming .npmrc or bunfig.toml has no step;
+# with a file: or link: dependency outside its directory or naming .npmrc, bunfig.toml, .env or .env.* has no step;
 # a step that fails says so and the command still runs.
 # bun_step <budget left> <command>...: one bun fetch step capped by both the call limit and budget.
 bun_step() {
   local bun_cap=$1 call_left capped_by_bun=0
+  bun_step_budget=0
   shift
   resolv=()
   r=$(readlink -f /etc/resolv.conf 2>/dev/null) || r=
@@ -361,7 +363,13 @@ bun_step() {
     --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
     --chdir /tmp -- "$@" </dev/null >&2 9>&- 11>&-
   stepped=$?
-  case $stepped in 124 | 137) [ "$capped_by_bun" -eq 1 ] || [ $(($(now) - step_start)) -lt "$cmd_left" ] || out_of_time ;; esac
+  case $stepped in 124 | 137)
+    if [ $(($(now) - step_start)) -ge "$cmd_left" ]; then
+      [ "$capped_by_bun" -eq 1 ] || out_of_time
+      bun_step_budget=1
+    fi
+    ;;
+  esac
   return "$stepped"
 }
 # bun_copy <lock's directory> <copy>: 0 copied, 2 a dependency outside or config file, 1 a failure.
@@ -378,13 +386,13 @@ bun_copy() {
       case $real in "$top" | "$top"/*) ;; *) return 2 ;; esac
       for rest in "$spec" "${real#"$top"}"; do
         case /$rest/ in
-          */.[nN][pP][mM][rR][cC]/* | */[bB][uU][nN][fF][iI][gG].[tT][oO][mM][lL]/*) return 2 ;;
+          */.[nN][pP][mM][rR][cC]/* | */[bB][uU][nN][fF][iI][gG].[tT][oO][mM][lL]/* | */.[eE][nN][vV]/* | */.[eE][nN][vV].*/*) return 2 ;;
         esac
       done
       [ ! -f "$real" ] || { mkdir -p -- "$2/$(dirname -- "${real#"$top"/}")" && cp -- "$real" "$2/${real#"$top"/}"; } || return 1
     done < <(grep -oE '"(file|link):[^"]*"' -- "$1/$f")
   done < <(cd -- "$1" && find . \( -name .git -o -name node_modules \) -prune -o -name package.json -type f -print0)
-  find "$2" \( -iname .npmrc -o -iname bunfig.toml \) -prune -exec rm -rf -- {} + || return 1
+  find "$2" \( -iname .npmrc -o -iname bunfig.toml -o -iname .env -o -iname '.env.*' \) -prune -exec rm -rf -- {} + || return 1
 }
 if [ -n "$bun" ]; then
   n=0
@@ -410,10 +418,11 @@ if [ -n "$bun" ]; then
         brc=$?
         clean "$tmp/bun-home"
         if [ "$brc" -ne 0 ]; then
-          case $brc in
-          124 | 137) say "bun fetch $rel: budget exceeded" ;;
-          *) say "bun fetch $rel: exit $brc" ;;
-          esac
+          if [ "$bun_step_budget" -eq 1 ]; then
+            say "bun fetch $rel: budget exceeded"
+          else
+            say "bun fetch $rel: exit $brc"
+          fi
         fi
       fi
       ;;

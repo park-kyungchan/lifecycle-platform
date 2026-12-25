@@ -1850,10 +1850,17 @@ fn r84_bun_copy_refuses_config_files_and_symlinks() {
         "repo/c-bunfig",
         "repo/c-case-npmrc/sub",
         "repo/c-case-bunfig/sub",
+        "repo/c-env",
+        "repo/c-case-env",
+        "repo/c-env-local",
+        "repo/c-case-env-prod/sub",
         "repo/c-sym-npmrc",
         "repo/c-sym-bunfig",
         "repo/c-sym-sub/sub",
+        "repo/c-sym-env",
+        "repo/c-sym-env-local",
         "repo/c-sym-name",
+        "repo/c-sym-env-name",
         "repo/c-good",
         "payload/in",
         "payload/extra",
@@ -1903,6 +1910,14 @@ exit 0
         ("c-bunfig", "bunfig.toml", "file:bunfig.toml"),
         ("c-case-npmrc", "sub/.NPMRC", "file:sub/.NPMRC"),
         ("c-case-bunfig", "sub/Bunfig.Toml", "file:sub/Bunfig.Toml"),
+        ("c-env", ".env", "file:.env"),
+        ("c-case-env", ".ENV", "file:.ENV"),
+        ("c-env-local", ".env.local", "file:.env.local"),
+        (
+            "c-case-env-prod",
+            "sub/.Env.Production",
+            "file:sub/.Env.Production",
+        ),
     ];
     for (dir, file, spec) in cases {
         std::fs::write(format!("{repo}/{dir}/bun.lock"), "{}\n").unwrap();
@@ -1922,6 +1937,8 @@ exit 0
         ("c-sym-npmrc", ".npmrc"),
         ("c-sym-bunfig", "bunfig.toml"),
         ("c-sym-sub", "sub/.NpmRc"),
+        ("c-sym-env", ".env"),
+        ("c-sym-env-local", ".env.local"),
     ] {
         std::fs::write(format!("{repo}/{dir}/bun.lock"), "{}\n").unwrap();
         std::fs::write(
@@ -1945,6 +1962,15 @@ exit 0
         "{\"dependencies\":{\"x\":\"file:.npmrc\"}}\n",
     )
     .unwrap();
+    // Symlink named `.env` pointing to a harmless file.
+    std::fs::write(format!("{repo}/c-sym-env-name/bun.lock"), "{}\n").unwrap();
+    std::fs::write(format!("{repo}/c-sym-env-name/safe.tgz"), "safe").unwrap();
+    std::os::unix::fs::symlink("safe.tgz", format!("{repo}/c-sym-env-name/.env")).unwrap();
+    std::fs::write(
+        format!("{repo}/c-sym-env-name/package.json"),
+        "{\"dependencies\":{\"x\":\"file:.env\"}}\n",
+    )
+    .unwrap();
     // One clean lock to inspect the fetch sandbox environment.
     std::fs::write(format!("{repo}/c-good/bun.lock"), "{}\n").unwrap();
     std::fs::write(format!("{repo}/c-good/package.json"), "{}\n").unwrap();
@@ -1965,10 +1991,17 @@ exit 0
             "c-bunfig",
             "c-case-npmrc",
             "c-case-bunfig",
+            "c-env",
+            "c-case-env",
+            "c-env-local",
+            "c-case-env-prod",
             "c-sym-npmrc",
             "c-sym-bunfig",
             "c-sym-sub",
+            "c-sym-env",
+            "c-sym-env-local",
             "c-sym-name",
+            "c-sym-env-name",
             "c-good",
         ],
         &format!("{inp}/tree.tar"),
@@ -2043,10 +2076,17 @@ exit 0
         "c-bunfig",
         "c-case-npmrc",
         "c-case-bunfig",
+        "c-env",
+        "c-case-env",
+        "c-env-local",
+        "c-case-env-prod",
         "c-sym-npmrc",
         "c-sym-bunfig",
         "c-sym-sub",
+        "c-sym-env",
+        "c-sym-env-local",
         "c-sym-name",
+        "c-sym-env-name",
     ] {
         assert!(
             err.contains(&format!("bun: fetch {dir}: dependency outside")),
@@ -2372,5 +2412,295 @@ fn r84_bun_fetch_stops_at_300s_budget_and_names_skipped_locks() {
     assert!(
         err.contains("bun: fetch skipped for l3: budget exceeded"),
         "{err}"
+    );
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn r84_bun_fetch_online_timeout_vs_kill_messages() {
+    let run_case = |name: &str, jump_on_online: bool, online_exit: i32| -> String {
+        let t = T::new(name);
+        for d in [
+            "bin",
+            "home",
+            "bun-bin",
+            "repo",
+            "payload/in",
+            "payload/extra",
+        ] {
+            std::fs::create_dir_all(t.p(d)).unwrap();
+        }
+        let exe = |rel: &str, text: &str| {
+            let p = t.p(rel);
+            std::fs::write(&p, text).unwrap();
+            run(Command::new("chmod").args(["0755", &p]));
+        };
+        exe("bun-bin/bun", "#!/bin/sh\nexit 0\n");
+        exe("bin/claude", "#!/bin/sh\nexit 0\n");
+        let real_date =
+            String::from_utf8(Command::new("which").arg("date").output().unwrap().stdout).unwrap();
+        exe(
+            "bin/date",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = +%s ]; then\n  [ -e \"$AP_TEST_JUMP\" ] && echo 1305 || echo 1000\n  exit 0\nfi\nexec {} \"$@\"\n",
+                real_date.trim()
+            ),
+        );
+        let jump_line = if jump_on_online {
+            "touch \"$AP_TEST_JUMP\""
+        } else {
+            ":"
+        };
+        exe(
+            "bin/bwrap",
+            &format!(
+                r#"#!/bin/bash
+is_bun=0
+is_off=0
+for a in "$@"; do
+  [ "$a" = --frozen-lockfile ] && is_bun=1
+  [ "$a" = --offline ] && is_off=1
+done
+if [ "$is_bun" -eq 1 ]; then
+  [ "$is_off" -eq 1 ] && exit 1
+  {jump_line}
+  exit {online_exit}
+fi
+cat > /dev/null
+exit 0
+"#
+            ),
+        );
+        let repo = t.p("repo");
+        git(&repo, &["init", "-q"]);
+        std::fs::write(format!("{repo}/bun.lock"), "{}\n").unwrap();
+        std::fs::write(format!("{repo}/package.json"), "{}\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "one"]);
+        let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
+        let inp = t.p("payload/in");
+        std::fs::write(format!("{inp}/head"), head.trim()).unwrap();
+        git(
+            &repo,
+            &["bundle", "create", &format!("{inp}/head.bundle"), "HEAD"],
+        );
+        tar_of(
+            &repo,
+            &["bun.lock", "package.json"],
+            &format!("{inp}/tree.tar"),
+        );
+        for f in ["index-info", "exclude", "global-excludes"] {
+            std::fs::write(format!("{inp}/{f}"), "").unwrap();
+        }
+        let first = tar_of(
+            &inp,
+            &[
+                "head",
+                "head.bundle",
+                "tree.tar",
+                "index-info",
+                "exclude",
+                "global-excludes",
+            ],
+            &t.p("payload/first.tar"),
+        );
+        let extra = t.p("payload/extra");
+        std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
+        std::fs::write(format!("{extra}/patch.sh"), PATCH).unwrap();
+        let second = tar_of(
+            &extra,
+            &["egress.py", "patch.sh"],
+            &t.p("payload/second.tar"),
+        );
+        let mut payload = format!("tar {}\n", first.len()).into_bytes();
+        payload.extend(&first);
+        payload.extend(format!("extra {}\n", second.len()).bytes());
+        payload.extend(&second);
+        payload.extend(b"prompt\n");
+
+        let hosts = std::env::var("PATH").unwrap_or_default();
+        let hosts = hosts
+            .split(':')
+            .filter(|d| !Path::new(d).join("bun").exists())
+            .collect::<Vec<_>>()
+            .join(":");
+        let path = format!("{}:{}:{hosts}", t.p("bin"), t.p("bun-bin"));
+        let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
+        let mut side = Command::new("bash");
+        side.args([
+            "-c", STAGE, "ap-stage", &work, KEY, NONCE, "600", &cwd, &scratch, SESSION,
+        ])
+        .args([
+            "outside",
+            "/ap-egress.sock",
+            NONCE,
+            "implementer",
+            "api.anthropic.com",
+            "-",
+            "0",
+        ])
+        .args(["claude", "--print"])
+        .env_clear()
+        .env("HOME", t.p("home"))
+        .env("PATH", path)
+        .env("AP_TEST_JUMP", t.p("jump"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = side.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        err
+    };
+
+    let err_budget = run_case("bun-online-budget", true, 124);
+    assert!(
+        err_budget.contains("bun: fetch timed out for .: budget exceeded"),
+        "{err_budget}"
+    );
+    assert!(!err_budget.contains("exit 124"), "{err_budget}");
+
+    let err_kill = run_case("bun-online-kill", false, 137);
+    assert!(
+        err_kill.contains("bun: fetch failed for .: exit 137"),
+        "{err_kill}"
+    );
+    assert!(!err_kill.contains("budget exceeded"), "{err_kill}");
+    assert!(!err_kill.contains("timed out"), "{err_kill}");
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn r84_bun_fetch_does_not_wait_on_shared_bun_fetch_lock() {
+    let t = T::new("bun-no-global-lock");
+    for d in [
+        "bin",
+        "home",
+        "bun-bin",
+        "repo",
+        "work/locks",
+        "payload/in",
+        "payload/extra",
+    ] {
+        std::fs::create_dir_all(t.p(d)).unwrap();
+    }
+    let exe = |rel: &str, text: &str| {
+        let p = t.p(rel);
+        std::fs::write(&p, text).unwrap();
+        run(Command::new("chmod").args(["0755", &p]));
+    };
+    exe("bun-bin/bun", "#!/bin/sh\nexit 0\n");
+    exe("bin/claude", "#!/bin/sh\nexit 0\n");
+    exe(
+        "bin/bwrap",
+        "#!/bin/bash\nn=1\nwhile [ -e \"$AP_TEST_BWRAP_DIR/call.$n\" ]; do n=$((n + 1)); done\nprintf '%s\\n' \"$@\" > \"$AP_TEST_BWRAP_DIR/call.$n\"\ncat > /dev/null\nexit 0\n",
+    );
+    let bwrap_dir = t.p("bwrap");
+    std::fs::create_dir_all(&bwrap_dir).unwrap();
+    let repo = t.p("repo");
+    git(&repo, &["init", "-q"]);
+    std::fs::write(format!("{repo}/bun.lock"), "{}\n").unwrap();
+    std::fs::write(format!("{repo}/package.json"), "{}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
+    let inp = t.p("payload/in");
+    std::fs::write(format!("{inp}/head"), head.trim()).unwrap();
+    git(
+        &repo,
+        &["bundle", "create", &format!("{inp}/head.bundle"), "HEAD"],
+    );
+    tar_of(
+        &repo,
+        &["bun.lock", "package.json"],
+        &format!("{inp}/tree.tar"),
+    );
+    for f in ["index-info", "exclude", "global-excludes"] {
+        std::fs::write(format!("{inp}/{f}"), "").unwrap();
+    }
+    let first = tar_of(
+        &inp,
+        &[
+            "head",
+            "head.bundle",
+            "tree.tar",
+            "index-info",
+            "exclude",
+            "global-excludes",
+        ],
+        &t.p("payload/first.tar"),
+    );
+    let extra = t.p("payload/extra");
+    std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
+    std::fs::write(format!("{extra}/patch.sh"), PATCH).unwrap();
+    let second = tar_of(
+        &extra,
+        &["egress.py", "patch.sh"],
+        &t.p("payload/second.tar"),
+    );
+    let mut payload = format!("tar {}\n", first.len()).into_bytes();
+    payload.extend(&first);
+    payload.extend(format!("extra {}\n", second.len()).bytes());
+    payload.extend(&second);
+    payload.extend(b"prompt\n");
+
+    // Hold an exclusive lock on the old shared bun-fetch.lock for the duration of the call.
+    let lock_path = t.p("work/locks/bun-fetch.lock");
+    let mut holder = Command::new("flock")
+        .args(["-x", &lock_path, "sh", "-c", "sleep 15"])
+        .spawn()
+        .unwrap();
+    for _ in 0..50 {
+        if Path::new(&lock_path).exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let hosts = std::env::var("PATH").unwrap_or_default();
+    let hosts = hosts
+        .split(':')
+        .filter(|d| !Path::new(d).join("bun").exists())
+        .collect::<Vec<_>>()
+        .join(":");
+    let path = format!("{}:{}:{hosts}", t.p("bin"), t.p("bun-bin"));
+    let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
+    let mut side = Command::new("bash");
+    side.args([
+        "-c", STAGE, "ap-stage", &work, KEY, NONCE, "5", &cwd, &scratch, SESSION,
+    ])
+    .args([
+        "outside",
+        "/ap-egress.sock",
+        NONCE,
+        "implementer",
+        "api.anthropic.com",
+        "-",
+        "0",
+    ])
+    .args(["claude", "--print"])
+    .env_clear()
+    .env("HOME", t.p("home"))
+    .env("PATH", path)
+    .env("AP_TEST_BWRAP_DIR", &bwrap_dir)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = side.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&payload).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let _ = holder.kill();
+    let _ = holder.wait();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(!err.contains("fetch lock"), "{err}");
+    let stage = std::fs::read_to_string(format!("{bwrap_dir}/call.2")).unwrap();
+    let stage_words: Vec<String> = stage.lines().map(str::to_owned).collect();
+    let cache = format!("{work}/bun-cache/{KEY}");
+    assert!(
+        has(&stage_words, &["--ro-bind", &cache, &cache]),
+        "{stage_words:?}"
     );
 }

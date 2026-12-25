@@ -3112,6 +3112,14 @@ fn r18_bun_copy_refuses_config_files_and_symlinks() {
         ("c-bunfig", "bunfig.toml", "file:bunfig.toml"),
         ("c-case-npmrc", "sub/.NPMRC", "file:sub/.NPMRC"),
         ("c-case-bunfig", "sub/Bunfig.Toml", "file:sub/Bunfig.Toml"),
+        ("c-env", ".env", "file:.env"),
+        ("c-case-env", ".ENV", "file:.ENV"),
+        ("c-env-local", ".env.local", "file:.env.local"),
+        (
+            "c-case-env-prod",
+            "sub/.Env.Production",
+            "file:sub/.Env.Production",
+        ),
     ] {
         write(&w.repo.join(format!("{dir}/bun.lock")), "{}\n", 0o644);
         write(
@@ -3129,6 +3137,8 @@ fn r18_bun_copy_refuses_config_files_and_symlinks() {
         ("c-sym-npmrc", ".npmrc"),
         ("c-sym-bunfig", "bunfig.toml"),
         ("c-sym-sub", "sub/.NpmRc"),
+        ("c-sym-env", ".env"),
+        ("c-sym-env-local", ".env.local"),
     ] {
         write(&w.repo.join(format!("{dir}/bun.lock")), "{}\n", 0o644);
         write(
@@ -3151,6 +3161,14 @@ fn r18_bun_copy_refuses_config_files_and_symlinks() {
         "{\"dependencies\":{\"x\":\"file:.npmrc\"}}\n",
         0o644,
     );
+    write(&w.repo.join("c-sym-env-name/bun.lock"), "{}\n", 0o644);
+    write(&w.repo.join("c-sym-env-name/safe.tgz"), "safe", 0o644);
+    std::os::unix::fs::symlink("safe.tgz", w.repo.join("c-sym-env-name/.env")).unwrap();
+    write(
+        &w.repo.join("c-sym-env-name/package.json"),
+        "{\"dependencies\":{\"x\":\"file:.env\"}}\n",
+        0o644,
+    );
     write(&w.repo.join("c-good/bun.lock"), "{}\n", 0o644);
     write(&w.repo.join("c-good/package.json"), "{}\n", 0o644);
 
@@ -3167,10 +3185,17 @@ fn r18_bun_copy_refuses_config_files_and_symlinks() {
         "c-bunfig",
         "c-case-npmrc",
         "c-case-bunfig",
+        "c-env",
+        "c-case-env",
+        "c-env-local",
+        "c-case-env-prod",
         "c-sym-npmrc",
         "c-sym-bunfig",
         "c-sym-sub",
+        "c-sym-env",
+        "c-sym-env-local",
         "c-sym-name",
+        "c-sym-env-name",
     ] {
         let want = format!("check: pc: bun fetch {dir}: dependency outside");
         assert!(err.contains(&want), "missing {want}: {out:?}");
@@ -3201,7 +3226,14 @@ fn r18_bun_copy_refuses_config_files_and_symlinks() {
         .iter()
         .find(|l| l.contains("install --frozen-lockfile"))
         .unwrap();
-    assert!(bun_t.contains("-k 10 300 "), "{bun_t}");
+    let secs: u64 = bun_t
+        .split_whitespace()
+        .skip_while(|t| *t != "10")
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((290..=300).contains(&secs), "{bun_t}");
 }
 
 // spec: specs/ap/check.md#R8
@@ -3273,6 +3305,107 @@ fn r18_bun_cache_is_per_repository_and_hides_old_shared_cache() {
     }
     assert!(w.p("pc/work/bun-cache/old-shared").exists());
     assert!(!w.p(&format!("pc/work/bun-cache/{old_key}")).exists());
+}
+
+// spec: specs/ap/check.md#R8
+// spec: specs/ap/check.md#R12
+// spec: specs/ap/check.md#R18
+#[test]
+fn r18_bun_cache_made_after_key_lock_survives_sweep() {
+    let w = World::new();
+    let d = w.dir();
+    let key = w.key(&w.repo);
+    let work = w.s("pc/work");
+    let cache = format!("{work}/bun-cache/{key}");
+    // Stand-in bwrap that checks every --bind/--ro-bind source exists, like real bwrap.
+    write(
+        &w.p("pc/stand-in/bwrap"),
+        &BWRAP.replace("@PC@", &w.s("pc")),
+        0o755,
+    );
+    let bwrap_check = format!(
+        r#"#!/bin/sh
+prev=
+for a in "$@"; do
+  if [ "$prev" = src ]; then
+    if [ ! -e "$a" ]; then
+      echo "bwrap: missing bind source $a" >&2
+      exit 1
+    fi
+    prev=
+    continue
+  fi
+  case $a in
+    --bind|--ro-bind) prev=src ;;
+    --) break ;;
+    *) prev= ;;
+  esac
+done
+exec {} "$@"
+"#,
+        w.s("pc/stand-in/bwrap")
+    );
+    write(&w.p("pc/bin/bwrap"), &bwrap_check, 0o755);
+
+    // Fake tar: on the first call (payload extraction, between mkdir and flock),
+    // record whether bun-cache/$key already existed and sweep all per-key dirs as a stale sweep does.
+    let real_tar =
+        String::from_utf8(Command::new("which").arg("tar").output().unwrap().stdout).unwrap();
+    let marker = w.s("pc/swept");
+    let seen = w.s("pc/seen-before-lock");
+    let tar_wrapper = format!(
+        r#"#!/bin/sh
+if [ ! -e "{marker}" ]; then
+  touch "{marker}"
+  if [ -e "{cache}" ]; then echo yes > "{seen}"; else echo no > "{seen}"; fi
+  rm -rf -- "{work}/trees/{key}" "{work}/repos/{key}" "{work}/targets/{key}" "{work}/bun-cache/{key}" "{work}/used/{key}"
+fi
+exec {} "$@"
+"#,
+        real_tar.trim()
+    );
+    write(&w.p("pc/bin/tar"), &tar_wrapper, 0o755);
+
+    let out = w.ap(&[
+        &d,
+        "--",
+        "sh",
+        "-c",
+        "echo \"ok ${BUN_INSTALL_CACHE_DIR-unset}\"",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stdout), [format!("ok {cache}")], "{out:?}");
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap().trim(),
+        "no",
+        "bun-cache/$key must not exist before the key lock is taken"
+    );
+    assert!(Path::new(&cache).is_dir());
+}
+
+// spec: specs/ap/check.md#R18
+#[test]
+fn r18_bun_fetch_reports_exit_on_kill_before_budget() {
+    let w = World::new();
+    let d = w.dir();
+    write(&w.repo.join("bun.lock"), "{}\n", 0o644);
+    write(&w.repo.join("package.json"), "{}\n", 0o644);
+    write(
+        &w.p("pc/bin/bun"),
+        &format!("#!/bin/sh\nexit \"$(cat {})\"\n", w.s("pc/bun-exit")),
+        0o755,
+    );
+    for code in [137, 124] {
+        write(&w.p("pc/bun-exit"), &format!("{code}\n"), 0o644);
+        let out = w.ap(&[&d, "--timeout", "600", "--", "true"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!("check: pc: bun fetch .: exit {code}")),
+            "code={code}: {err}"
+        );
+        assert!(!err.contains("budget exceeded"), "code={code}: {err}");
+    }
 }
 
 /// A fake `ont` of the PC's account: notes its arguments, fails with `ont-fails`, else prints the
