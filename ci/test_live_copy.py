@@ -629,13 +629,23 @@ class LiveCopyTest(unittest.TestCase):
 
         bare, _, _ = self.make_repo("lifecycle-platform", False)
         repo = self.repos / "lifecycle-platform"
+        (repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
         (repo / "remove-me.txt").write_text("gone later\n", encoding="utf-8")
         special_del = "dir with space/삭제\n파일.txt"
         (repo / "dir with space").mkdir()
         (repo / special_del).write_text("delete special\n", encoding="utf-8")
         (repo / "run.sh").write_text("echo old\n", encoding="utf-8")
         os.chmod(repo / "run.sh", 0o644)
-        git(repo, "add", "remove-me.txt", special_del, "run.sh")
+        (repo / "cached-keep.txt").write_text("old-cached\n", encoding="utf-8")
+        (repo / "staged-rewrite.txt").write_text("old-staged\n", encoding="utf-8")
+        (repo / "ignored-keep.ignored").write_text("old-ignored\n", encoding="utf-8")
+        (repo / "became-dir").write_text("was-file\n", encoding="utf-8")
+        (repo / "became-file" / "sub").mkdir(parents=True)
+        (repo / "became-file" / "sub" / "leaf.txt").write_text("was-dir\n", encoding="utf-8")
+        for n in ("a*", "ab", "q?", "qb", "br[0]", "br0", ":lead", "lead"):
+            (repo / n).write_text(f"body-{n}\n", encoding="utf-8")
+        subprocess.run(["git", "--literal-pathspecs", "-C", str(repo), "add", ".gitignore", "remove-me.txt", special_del, "run.sh", "cached-keep.txt", "staged-rewrite.txt", "became-dir", "became-file/sub/leaf.txt", "a*", "ab", "q?", "qb", "br[0]", "br0", ":lead", "lead"], check=True, env={**os.environ, **GIT_ENV})
+        git(repo, "add", "-f", "ignored-keep.ignored")
         git(repo, "commit", "-m", "base files")
         git(repo, "push", "origin", "main")
 
@@ -657,6 +667,20 @@ class LiveCopyTest(unittest.TestCase):
         special_add = "한글 폴더/space name\n파일.txt"
         (wt / "한글 폴더").mkdir()
         (wt / special_add).write_text("special-content\n", encoding="utf-8")
+        # Index-deleted but on disk (including ignored), file->dir, dir->file, and literal pathspecs.
+        git(wt, "rm", "--cached", "cached-keep.txt")
+        (wt / "cached-keep.txt").write_text("new-cached\n", encoding="utf-8")
+        git(wt, "rm", "staged-rewrite.txt")
+        (wt / "staged-rewrite.txt").write_text("new-staged\n", encoding="utf-8")
+        git(wt, "rm", "--cached", "ignored-keep.ignored")
+        (wt / "ignored-keep.ignored").write_text("new-ignored\n", encoding="utf-8")
+        (wt / "became-dir").unlink()
+        (wt / "became-dir").mkdir()
+        (wt / "became-dir" / "child.txt").write_text("now-dir\n", encoding="utf-8")
+        shutil.rmtree(wt / "became-file")
+        (wt / "became-file").write_text("now-file\n", encoding="utf-8")
+        for n in ("a*", "q?", "br[0]", ":lead"):
+            (wt / n).unlink()
         # Also stash one commit to verify stash handling.
         git(repo, "checkout", "main")
         (repo / "a.txt").write_text("stashed-line\n", encoding="utf-8")
@@ -684,7 +708,7 @@ class LiveCopyTest(unittest.TestCase):
         for forbidden in ("gdrive", "rclone", "park-kyungchan", "vps-live-copy-enc", "vps-store-backup-enc"):
             self.assertNotIn(forbidden, restore_txt.lower())
         cmds = [ln.strip() for ln in restore_txt.splitlines() if re.match(r"^\s+(tar|cp|git|while)\s+", ln)]
-        self.assertEqual([c.split()[0] for c in cmds], ["tar", "cp", "git", "git", "git", "git", "cp", "while"])
+        self.assertEqual([c.split()[0] for c in cmds], ["tar", "cp", "git", "git", "git", "git", "while", "cp"])
 
         extract, dest, clone = crash / "extract", crash / "restored-ws-beta", crash / "restored-wt"
         extract.mkdir(mode=0o700)
@@ -770,5 +794,45 @@ class LiveCopyTest(unittest.TestCase):
         self.assertIn(b"Branch: br-\xff-ok\n", (cdir / "BASE.txt").read_bytes())
         found = [os.fsencode(p.relative_to(cdir / "files")) for p in (cdir / "files").rglob("*") if p.is_file()]
         self.assertIn(b"bad-\xff-file.txt", found)
+
+    def test_index_deleted_but_on_disk_wins(self) -> None:
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        (repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
+        (repo / "ci").mkdir()
+        for rel, body in (("cached.txt", "b1\n"), ("rewritten.txt", "b2\n"), ("ci/test_lesson_kept.py", "b3\n"), ("ignored.ignored", "b4\n")):
+            (repo / rel).write_text(body, encoding="utf-8")
+        git(repo, "add", ".gitignore", "cached.txt", "rewritten.txt", "ci/test_lesson_kept.py")
+        git(repo, "add", "-f", "ignored.ignored")
+        git(repo, "commit", "-m", "base tracked")
+        git(repo, "rm", "--cached", "cached.txt", "ci/test_lesson_kept.py", "ignored.ignored")
+        (repo / "cached.txt").write_text("disk1\n", encoding="utf-8")
+        git(repo, "rm", "rewritten.txt")
+        (repo / "rewritten.txt").write_text("disk2\n", encoding="utf-8")
+        (repo / "ci" / "test_lesson_kept.py").write_text("disk3\n", encoding="utf-8")
+        (repo / "ignored.ignored").write_text("disk4\n", encoding="utf-8")
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(parse_summary(res.stdout), (4, 0, 1, 0, 0, 0))
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        cdir = out / "changes" / "lifecycle-platform" / "lifecycle-platform"
+        self.assertFalse((cdir / "deleted").exists())
+        for rel, want in (("cached.txt", "disk1\n"), ("rewritten.txt", "disk2\n"), ("ci/test_lesson_kept.py", "disk3\n"), ("ignored.ignored", "disk4\n")):
+            self.assertEqual((cdir / "files" / rel).read_text(encoding="utf-8"), want)
+
+    def test_branch_name_with_pupil_term_refused(self) -> None:
+        db = make_student_db(self.tmp / "academy_memory.sqlite")
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        git(repo, "checkout", "-b", "feat-가상학생갑-note")
+        (repo / "a.txt").write_text("edited\n", encoding="utf-8")
+        res = self.run_copy(academy_db=db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(parse_summary(res.stdout), (1, 0, 1, 1, 0, 0))
+        self.assertNotIn("가상학생갑", res.stdout + res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        txt = (out / "changes" / "lifecycle-platform" / "lifecycle-platform" / "BASE.txt").read_text(encoding="utf-8")
+        self.assertIn("Branch: refused\n", txt)
+        self.assertNotIn("가상학생갑", txt)
 
 if __name__ == "__main__": unittest.main()

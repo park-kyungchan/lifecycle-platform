@@ -65,10 +65,10 @@ directories. Commands use only tar, cp, git, and the shell.
       # See a stash (if bundled): git -C <clone> show refs/backup/refs/stash
    c. Check out the base commit:
       git -C <clone> checkout --detach <commit>
-   d. If <files> (<extract>/changes/<repo>/<wt>/files) exists, copy it over:
+   d. If <deleted> (<extract>/changes/<repo>/<wt>/deleted) exists, remove those paths:
+      while IFS= read -r -d '' p; do git --literal-pathspecs -C <clone> rm -f --ignore-unmatch -- "$p"; done < <deleted>
+   e. If <files> (<extract>/changes/<repo>/<wt>/files) exists, copy it over:
       cp -rp --no-preserve=links <files>/. <clone>/
-   e. If <deleted> (<extract>/changes/<repo>/<wt>/deleted) exists, remove those paths:
-      while IFS= read -r -d '' p; do git -C <clone> rm -f --ignore-unmatch -- "$p"; done < <deleted>
 """
 
 def fail(code: str, rc: int) -> None: print(f"live-copy: {code}", file=sys.stderr); sys.exit(rc)
@@ -337,6 +337,19 @@ def resolve_and_bundle(repo_name: str, repo_path: Path, live_wts: list[tuple[Pat
         else: unread += 1
     return bundle_ok, resolved, unread
 
+def is_wt_file(wt_path: Path, rel_b: bytes) -> bool:
+    """Return True if rel_b names a regular file on disk without crossing symlinks."""
+    parts_b = rel_b.split(b"/")
+    if any(p in (b"", b".", b"..", b".git") for p in parts_b): return False
+    cur = wt_path
+    for p_b in parts_b[:-1]:
+        cur = cur / os.fsdecode(p_b)
+        try: st = os.lstat(cur)
+        except OSError: return False
+        if not stat.S_ISDIR(st.st_mode): return False
+    try: return stat.S_ISREG(os.lstat(cur / os.fsdecode(parts_b[-1])).st_mode)
+    except OSError: return False
+
 def check_wt_path(wt_path: Path, rel_b: bytes, in_base: bool, skip_dirs: set[bytes]) -> tuple[str | None, int]:
     """Validate a worktree-relative path; return (full_path_or_None, named_increment)."""
     if not rel_b or rel_b.endswith(b"/"): return None, 0
@@ -390,12 +403,14 @@ def archive_repo(tar: tarfile.TarFile, repo_name: str, repo_path: Path, tmp: Pat
         while i + 1 < len(dtoks):
             st_tok, rel_b = dtoks[i], dtoks[i + 1]; i += 2
             if not st_tok or not rel_b: continue
-            entries[rel_b] = ("D" if st_tok.startswith(b"D") else "F", not st_tok.startswith(b"A"))
+            is_del = st_tok.startswith(b"D") and not is_wt_file(wt_path, rel_b)
+            entries[rel_b] = ("D" if is_del else "F", not st_tok.startswith(b"A"))
         for rel_b in unt_out.split(b"\0"):
             if rel_b and rel_b not in entries: entries[rel_b] = ("F", False)
         if not entries: continue
         worktrees += 1
         prefix = f"changes/{repo_name}/{wt_key}"
+        if has_term(branch_b, terms): branch_b = b"refused"; skipped += 1
         add_bytes(tar, f"{prefix}/BASE.txt", b"Repository: " + repo_name.encode("utf-8") + b"\nBranch: " + branch_b + b"\nCommit: " + sha_b + b"\n")
         deleted: list[bytes] = []; skip_dirs: set[bytes] = set()
         for rel_b in sorted(entries):
