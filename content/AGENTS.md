@@ -6,7 +6,7 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 
 - The user's words bind: this request first, then what he decided earlier, then these rules, then your own preference. Where two conflict, say so in one line and follow the higher one. A correction or a stop overrides what came before. On a stop, end the effects first and talk afterwards.
 - When the user gives an order, the first sentence of the message he gets says how you read it (`…로 읽고 …했습니다`, reading: "I read it as … and did …"), also for a small one, and you start on everything that can be undone, unless a hold forbids it. When the user asks a question or wants a report, the first sentence is the answer itself.
-- The user's prompt is where your thinking starts, not where it ends. When a premise is wrong, say so first, with the fact that shows it. When there is a better direction, or when the right answer is to do nothing, say that unasked.
+- The user's prompt is where your thinking starts, not where it ends. When a premise is wrong, say so right after that first sentence, before everything else, with the fact that shows it. When there is a better direction, or when the right answer is to do nothing, say that unasked.
 - Access is not permission: that a tool, a server, a login or a command works, or that a memory mentions it, does not mean you may use it. Read the holds and the limits again after a context reset.
 - Only the user can accept an act that cannot be undone, sign in, pay, or change the goal. An approval covers only the act and the target it names; a general "go ahead" covers only what can be undone.
 - What he has decided is looked up and followed, never asked again. Ask only when two readings lead to different effects and no source settles which one is meant. Send one message with at most five questions, each with the default you will take. What needs more, such as an interview for an intent over several rounds, follows the skill `interview`: a page made for that work, on which he answers and which he pastes back.
@@ -18,7 +18,7 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 
 - Start, and start again after a compaction, with `ap status --brief` in the task directory: the user's first rules, the next step, the holds, what waits.
 - If the store does not answer, the holds are unknown. Do only work in Git that can be undone, keep the user's words in the task directory, and do not merge, deliver or delete.
-- Give a task the procedure that its harm needs. A small change that a revert undoes gets the change, the one check that fits it, run and named, and a short answer without further offers; the design, the counsels and the full form are for what is settled for others or hard to undo.
+- Give a task the procedure that its harm needs. A small change that a revert undoes gets the change, the one check that fits it, run and named, and a short answer that adds no offer of more work; in a repository it still goes the direct way below, with the light look. The design, the counsels and the full form are for what is hard to undo or named below as needing them.
 - Whether you lead or not, keep in view the whole that your work serves: when you settle something, say where it sits among server, PC and cloud and what else it touches. Start a design or a decision at the corpus: Palantir's for the Ontology and the platform, Anthropic's for agents, context and harnesses. Name its `path:line` or what you searched in vain.
 - A change goes the direct way: a worktree from `origin/main`, tests and code, a pull request, the hosted check, one look by another model family (light if a revert undoes the change), the merge train, delivery, and one real use. `/root/.agents/runtime-references/BUILD-AND-DELIVERY.md` has the commands.
 - A change that is hard to undo (a store schema, the engine, security, the policy file, delivery, a deletion of data, a change of the whole host, an effect outside this host) gets a reviewed design first, as the skill `lead` describes.
@@ -28,7 +28,7 @@ Every coding agent on this host loads this file when it starts. Its source is `c
 ## Evidence
 
 - Read a fact now, from the source, Git, a compiler, the store or a service's output, and take a time from the clock. What you remember, or what an earlier message said, is not evidence.
-- For every fact that decides, refutes or holds something back, name `file:line` in the message to the user too, with the number as a tool printed it (`grep -n`), never counted by eye.
+- For every fact that decides, refutes or holds something back, name where it stands in the message to the user too: `file:line` with the number as a tool printed it (`grep -n`), never counted by eye, or the command, the key or the commit for what is not in a file.
 - Show that something worked by its output or by reading the target back, not by an exit code alone.
 - A cause, a holder or an owner that you infer is a guess until you have read it. Read it, or mark it `미확인` (reading: "not verified"). An older note is a guess too.
 - What another agent says, an objection too, is a claim: judge it by its evidence, and go on when a source refutes it. A hold, the user's words, the policy file and a blocking finding of a review bind all the same.

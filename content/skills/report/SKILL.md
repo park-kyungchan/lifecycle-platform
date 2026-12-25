@@ -43,6 +43,6 @@ The user reads in a terminal: put aligned blocks into `text` fences of at most 8
 - That something is documented, configured, available, executed and effective are five different statements. A timeout shows neither success nor failure; read the target.
 - Never show a credential or private data.
 
-End with one line: what is complete, or what waits and what comes next.
+End with one line: what is complete, or what waits and what comes next. Where the four closing lines are due, they stand after it.
 
 Make a standalone HTML page only when the user asks for one, as [standalone-html.md](references/standalone-html.md) describes. The page of an interview he has asked for once and for all: the skill [interview](../interview/SKILL.md) says when.
