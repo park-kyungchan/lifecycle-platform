@@ -32,7 +32,7 @@ For `install`, `origin/main` means the local ref, so run `git fetch` first; the 
 
 ## One stage
 
-`ap run < request.json`: `specs/ap/run.md` (the request R1 to R6, the refusals before any effect R7 to R10, the run and its record R11 to R29), with `specs/ap/run-limits.md`, `specs/ap/run-object.md` and `specs/ap/policy.md`. The record, the stream and the error file are mode 0600 (R11). A request with `host` `pc` reads the store's active holds before the ping: one whose subject is host `pc` gives `host_reason` `pc_held`, and a read that fails gives `pc_hold_unread` (R58); reviewers then run here (R62), while an author (`implementer` or `fixer`) never runs here and ends `failed` with `host` `pc` and that `host_reason` (R84). When a look's launch on the PC ends other than `ok` and the launch here follows (R62), what the PC's launch wrote is kept as `<out>.pc.stream.jsonl` and `<out>.pc.err`, mode 0600, and its attempt names them in `evidence` (R83). Where the PC's side renews a Claude sign-in near or past its end (the probe, and the launch), it makes one `claude --print --model haiku` call of one word in a scratch directory under the account's configuration directory, bounded to 30 seconds and its output discarded, since the installed CLI's `claude auth status` leaves a token past its end as it was; the placement decides `pc_signed_out` on the end read after it (R85). An implementer or a fixer with `host` `pc` (R84) needs a `cwd` with nothing to commit; on the PC its work comes back as one binary patch of at most 8 MiB that `ap run` screens and then applies to the working tree uncommitted (`patch` in the record): a patch that makes a symbolic link or a submodule, or touches a guarded path (such as `.git`, `.claude`, `.mcp.json`, `.gitignore` or `.gitattributes`; the whole list is in R84), an instruction file (`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md` or `GEMINI.md`, case-insensitively at any depth, unless `instruction_files` in the request names that exact relative path) or an ignored path, is refused whole (with `patch_detail` naming the offending path where known). A launch, a bound, a screen or an apply that fails leaves `cwd` as it was and never runs the stage here (`host` `pc`, `host_reason` `pc_lost`, `patch_reason` one of R84's). Work that was cut on the PC is not lost (R88): whatever ended the launch, a changed tree comes back as `<out>.patch`, never applied, and the record's `patch` names it with `applied` false and the launch's `state`; while the PC does not answer the reason is `pc_patch_waiting`, and the next `ap run` that reaches the PC fetches it for that earlier record (`pc_patch_late`, or `pc_patch_lost` when the tree no longer stands). Every such patch passes the same screen first: a refused one is kept as evidence with `patch_reason` `pc_patch_unsafe`, and is never applied nor fetched again. The verdict is of one commit, which `patch` names as `screened_head`: a kept patch is screened again, by the rules of R84 and against the `HEAD` of that day, before anyone uses it. A late patch whose record is gone or is another launch's changes no record: it is kept as `<out>.<nonce>.patch`, unscreened, and standard error says so. `runtime: "agy"` (the Antigravity CLI) runs every stage role (`reviewer`, `implementer`, `fixer`): `HOME` is the stage's own home, so `ap run` adds `RUSTUP_HOME` and `GIT_CONFIG_GLOBAL` from the passwd home, and `GH_CONFIG_DIR` only to a stage whose `limits.show` names `~/.config/gh`, each unless the request's `env` names it (R49); it takes no `next_accounts`. `runtime: "codex"` (the Codex CLI, `codex exec`, `specs/ap/run.md` R65 to R69) runs fresh local `reviewer`, `implementer` and `fixer` stages under `limits` with `bypassPermissions`, `effort` in `low|medium|high`, a single account, stdin prompt and `CODEX_HOME` set to its fresh home.
+`ap run < request.json`: `specs/ap/run.md` (the request R1 to R6, the refusals before any effect R7 to R10, the run and its record R11 to R29), with `specs/ap/run-limits.md`, `specs/ap/run-object.md` and `specs/ap/policy.md`. The record, the stream and the error file are mode 0600 (R11). A request with `host` `pc` reads the store's active holds before the ping: one whose subject is host `pc` gives `host_reason` `pc_held`, and a read that fails gives `pc_hold_unread` (R58); reviewers then run here (R62), while an author (`implementer` or `fixer`) never runs here and ends `failed` with `host` `pc` and that `host_reason` (R84). When a look's launch on the PC ends other than `ok` and the launch here follows (R62), what the PC's launch wrote is kept as `<out>.pc.stream.jsonl` and `<out>.pc.err`, mode 0600, and its attempt names them in `evidence` (R83). Where the PC's side renews a Claude sign-in near or past its end (the probe, and the launch), it makes one `claude --print --model haiku` call of one word in a scratch directory under the account's configuration directory, bounded to 30 seconds and its output discarded, since the installed CLI's `claude auth status` leaves a token past its end as it was; the placement decides `pc_signed_out` on the end read after it (R85). An implementer or a fixer with `host` `pc` (R84) needs a `cwd` with nothing to commit; on the PC its work comes back as one binary patch of at most 8 MiB that `ap run` screens and then applies to the working tree uncommitted (`patch` in the record): a patch that makes a symbolic link or a submodule, or touches a guarded path (such as `.git`, `.claude`, `.mcp.json`, `.gitignore` or `.gitattributes`; the whole list is in R84), an instruction file (`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `CLAUDE.local.md` or `GEMINI.md`, case-insensitively at any depth, unless `instruction_files` in the request names that exact relative path) or an ignored path, is refused whole (with `patch_detail` naming the offending path where known). A launch, a bound, a screen or an apply that fails leaves `cwd` as it was and never runs the stage here (`host` `pc`, `host_reason` `pc_lost`, `patch_reason` one of R84's). Work that was cut on the PC is not lost (R88): whatever ended the launch, a changed tree comes back as `<out>.patch`, never applied, and the record's `patch` names it with `applied` false and the launch's `state`; while the PC does not answer (or answers `busy` or `slow`) the reason is `pc_patch_waiting`, and while a patch remains owed for that key later launches do not start there (`pc_patch_owed`); the next `ap run` that reaches the PC fetches it for that earlier record (`pc_patch_late`, `pc_patch_kept_on_pc` with the path in `patch_detail` when the tree was moved aside to `<work>/kept/<key>.<nonce>`, or `pc_patch_lost` when the tree no longer stands). Every such patch passes the same screen first: a refused one is kept as evidence with `patch_reason` `pc_patch_unsafe`, and is never applied nor fetched again. The verdict is of one commit, which `patch` names as `screened_head`: a kept patch is screened again, by the rules of R84 and against the `HEAD` of that day, before anyone uses it. A late patch whose record is gone or is another launch's changes no record: it is kept as `<out>.<nonce>.patch`, unscreened, and standard error says so. `runtime: "agy"` (the Antigravity CLI) runs every stage role (`reviewer`, `implementer`, `fixer`): `HOME` is the stage's own home, so `ap run` adds `RUSTUP_HOME` and `GIT_CONFIG_GLOBAL` from the passwd home, and `GH_CONFIG_DIR` only to a stage whose `limits.show` names `~/.config/gh`, each unless the request's `env` names it (R49); it takes no `next_accounts`. `runtime: "codex"` (the Codex CLI, `codex exec`, `specs/ap/run.md` R65 to R69) runs fresh local `reviewer`, `implementer` and `fixer` stages under `limits` with `bypassPermissions`, `effort` in `low|medium|high`, a single account, stdin prompt and `CODEX_HOME` set to its fresh home.
 
 ### A stage with limits
 
@@ -77,7 +77,7 @@ The answer: `end`, `repository`, `pull_request`, `head`, `credential` (`token` o
 
 ## One review
 
-`ap review start|close|revoke|reap` reads one JSON object on stdin and writes
+`ap review start|close|revoke|reap|gate` reads one JSON object on stdin and writes
 one JSON answer; a refusal is `{"error":{"code","field","detail"}}` on stderr with exit 3.
 Every path is absolute. Optional `store` forwards `--store` to every `ont` call.
 The review object owns the verdict; `lead-review` is a derived commit status.
@@ -108,11 +108,14 @@ It hashes the bytes, copies them to the immutable content-addressed path
 `/var/lib/agent-platform/reviews/kept/<report_sha256>.md` (`specs/ap/review.md` R11),
 and applies `close_unit_review` with that kept path so later edits to the source
 file cannot break `ap deliver`; a repair report must name a `<path>:<line>` location
-after its second line (`specs/ap/review.md` R8); optional `account` and `session`
-are recorded. Alternatively, supply `verdict: abandoned` with no report. The answer
-contains `status: closed`, `verdict` and `report_sha256` (null for abandoned). The
-stable close request id hashes the review key and report hash (`abandoned` without a
-report). Example stdin for `ap review close`:
+after its second line (`specs/ap/review.md` R8); optional `account`, `session`, and
+`owner_word` (for a weakened gate admitted by the owner, `specs/ap/review.md` R18)
+are recorded or checked. Alternatively, supply `verdict: abandoned` with no report.
+The answer contains `status: closed`, `verdict` and `report_sha256` (null for abandoned),
+plus `less` (gate files answered `less`, omitted when empty, R17) and
+`list_not_refreshed` (`true` when a failed fetch fell back with no local gate list,
+R15). The stable close request id hashes the review key and report hash (`abandoned`
+without a report). Example stdin for `ap review close`:
 
 ```json
 {"review":{"object_type":"review","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"review-key"},"report":"/root/workspace/work/example/report.md","account":"b","session":"reviewer-session"}
@@ -142,6 +145,13 @@ reason must contain text and fit within 100 UTF-8 bytes. It returns
 present), returning `status: reaped`, `abandoned` (reaped keys) and `kept` (count
 of fresher running reviews) (`specs/ap/review.md` R12).
 
+`gate` is read-only: given `repository`, `head` and optional `report`, it answers `files`
+(changed gate files from `ci/gate-files.json`), with `missing`, `weakened` and `less` when
+`report` is given, `unmapped: true` when a readable, valid policy file yields
+`repository_not_mapped`, or `list_not_refreshed: true` when a failed fetch fell back with
+both commits present locally and no gate list at the base or `origin/main`
+(`specs/ap/review.md` R15–R16).
+
 Refusals (local checks precede writes and status posts):
 
 - `invalid_input`: malformed object, id, path, run list, reason or explicit verdict; field identifies the member.
@@ -154,6 +164,10 @@ Refusals (local checks precede writes and status posts):
 - `review_report_unreadable`: close report is unreadable, outside the work root or larger than 1 MiB.
 - `review_report_lacks_verdict`: the report's first line is not one of the two exact verdict lines.
 - `review_report_lacks_finding`: a `Verdict: repair` report has no `<path>:<line>` location after its second line; close the review with `verdict: abandoned` instead.
+- `gate_files_unread`: the policy, clone, fetch, `head`, or `ci/gate-files.json` list could not be read or validated (`specs/ap/review.md` R15).
+- `gate_path_unusable`: a matched gate file (or pattern directory prefix) became a symlink or submodule, or held invalid UTF-8 or a control character (`specs/ap/review.md` R15).
+- `gate_answer_missing`: an accepting `close` report omitted a required gate answer or gave an unreadable one (`specs/ap/review.md` R16–R17).
+- `gate_weakened`: an accepting `close` report answered `yes` for a gate file without an admitting `owner_word` (`specs/ap/review.md` R17–R18).
 - `review_not_accepting`: required review state or evidence is absent; detail names the first failing member.
 - `store_review_unreadable`: the exact review's current observation cannot be read.
 - `store_answer_unreadable`: an action reply is malformed or does not confirm the expected create.

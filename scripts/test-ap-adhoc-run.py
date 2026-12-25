@@ -1520,13 +1520,15 @@ class ApAdhocRunWave11Test(unittest.TestCase):
         self.assertEqual(s["fallback_reason"], "claude_pick_malformed")
 
     def test_w5_4_request_skip_and_w3c_traceparent_propagation(self):
-        # Verify child subprocess receives AP_REQUEST_SKIP=1, validated child TRACEPARENT, and NO TRACESTATE.
+        # Verify child subprocess receives AP_REQUEST_SKIP=1, FORCE_PROMPT_CACHING_5M=1 by default (caller's 0 kept),
+        # validated child TRACEPARENT, and NO TRACESTATE.
         probe_agy = self.t / "probe-agy"
         probe_agy.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, sys\n"
             "print(json.dumps({\n"
             "  'AP_REQUEST_SKIP': os.environ.get('AP_REQUEST_SKIP'),\n"
+            "  'FORCE_PROMPT_CACHING_5M': os.environ.get('FORCE_PROMPT_CACHING_5M'),\n"
             "  'TRACEPARENT': os.environ.get('TRACEPARENT'),\n"
             "  'TRACESTATE': os.environ.get('TRACESTATE'),\n"
             "  'tracestate': os.environ.get('tracestate'),\n"
@@ -1537,24 +1539,27 @@ class ApAdhocRunWave11Test(unittest.TestCase):
         inbound_tid = "4bf92f3577b34da6a3ce929d0e0e4736"
         inbound_pid = "00f067aa0ba902b7"
         inbound_tp = f"00-{inbound_tid}-{inbound_pid}-00"
+        default_env = self._env(
+            AP_ADHOC_AGY_BIN=str(probe_agy),
+            TRACEPARENT=inbound_tp,
+            traceparent="00-invalid-lowercase-header",
+            TRACESTATE="rojo=00f067aa0ba902b7",
+            tracestate="congo=t61rcWkgMzE",
+        )
+        default_env.pop("FORCE_PROMPT_CACHING_5M", None)
         r = subprocess.run(
             [
                 "python3", "-I", str(WRAPPER),
                 "--trace-id", "tp-valid", "--runtime", "agy", "--task", "review",
                 "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
             ],
-            env=self._env(
-                AP_ADHOC_AGY_BIN=str(probe_agy),
-                TRACEPARENT=inbound_tp,
-                traceparent="00-invalid-lowercase-header",
-                TRACESTATE="rojo=00f067aa0ba902b7",
-                tracestate="congo=t61rcWkgMzE",
-            ),
+            env=default_env,
             capture_output=True, text=True,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         child_env = json.loads(self.out.read_text())
         self.assertEqual(child_env["AP_REQUEST_SKIP"], "1")
+        self.assertEqual(child_env["FORCE_PROMPT_CACHING_5M"], "1")
         self.assertIsNone(child_env["TRACESTATE"])
         self.assertIsNone(child_env["tracestate"])
         self.assertIsNone(child_env["traceparent"])
@@ -1604,6 +1609,18 @@ class ApAdhocRunWave11Test(unittest.TestCase):
                 self.assertNotEqual(p2[2], "0" * 16)
                 self.assertEqual(p2[3], "01")
                 self.assertEqual(s2["w3c_trace_id"], p2[1])
+
+        r_keep0 = subprocess.run(
+            [
+                "python3", "-I", str(WRAPPER),
+                "--trace-id", "tp-cache-0", "--runtime", "agy", "--task", "review",
+                "--prompt-file", str(self.prompt), "--out", str(self.out), "--runs-dir", str(self.runs),
+            ],
+            env=self._env(AP_ADHOC_AGY_BIN=str(probe_agy), FORCE_PROMPT_CACHING_5M="0"),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_keep0.returncode, 0, r_keep0.stderr)
+        self.assertEqual(json.loads(self.out.read_text())["FORCE_PROMPT_CACHING_5M"], "0")
 
     def test_w3_telemetry_attempts_unwrap_and_failure_precedence(self):
         agy_telemetry = self.t / "agy-telemetry"
