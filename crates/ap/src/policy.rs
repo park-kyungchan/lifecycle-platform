@@ -422,6 +422,58 @@ pub(crate) fn units(policy: &Value) -> Result<(String, Map<String, Value>), Fail
     }
     Ok((directory, timeouts))
 }
+/// Parse and validate `reviews.rank` (`specs/ap/policy.md` R12): 1 to 16 groups, highest first,
+/// each 1 to 16 model patterns with at most two `*`.
+pub(crate) fn parse_review_rank(v: &Value) -> Result<Vec<Vec<String>>, Failure> {
+    let groups = v
+        .as_array()
+        .filter(|l| (1..=16).contains(&l.len()))
+        .ok_or_else(|| invalid_member("reviews.rank", "is not an array of 1 to 16 groups"))?;
+    let mut out = Vec::with_capacity(groups.len());
+    for (i, group) in groups.iter().enumerate() {
+        let pats = group
+            .as_array()
+            .filter(|l| (1..=16).contains(&l.len()))
+            .ok_or_else(|| {
+                invalid_member(
+                    &format!("reviews.rank.{i}"),
+                    "is not an array of 1 to 16 model patterns",
+                )
+            })?;
+        let mut parsed = Vec::with_capacity(pats.len());
+        for (j, pat) in pats.iter().enumerate() {
+            let p = pat
+                .as_str()
+                .filter(|s| run::model_name(s, true))
+                .ok_or_else(|| {
+                    invalid_member(
+                        &format!("reviews.rank.{i}.{j}"),
+                        "is not a valid model pattern",
+                    )
+                })?;
+            parsed.push(p.to_owned());
+        }
+        out.push(parsed);
+    }
+    Ok(out)
+}
+/// The optional `reviews.rank` order of a policy JSON object (`specs/ap/policy.md` R12).
+pub(crate) fn review_rank(policy: &Value) -> Result<Option<Vec<Vec<String>>>, Failure> {
+    match policy
+        .get("reviews")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("rank"))
+    {
+        None => Ok(None),
+        Some(v) => parse_review_rank(v).map(Some),
+    }
+}
+/// The 0-based group index of `model` in `groups` (0 is highest), or `None` if unranked.
+pub(crate) fn rank_of(groups: &[Vec<String>], model: &str) -> Option<usize> {
+    groups
+        .iter()
+        .position(|g| g.iter().any(|pat| run::glob(pat, model)))
+}
 /// The member `reviews` of the host's policy file, each member checked (`specs/ap/policy.md` R12);
 /// empty without a file or without the member.
 pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Failure> {
@@ -471,6 +523,10 @@ pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Fail
                 (1..=64).contains(&l.len())
                     && l.iter().all(|m| m.as_str().is_some_and(|m| !m.is_empty()))
             }),
+            "rank" => {
+                parse_review_rank(v)?;
+                true
+            }
             "directory" => word.is_some_and(|d| {
                 d.starts_with('/')
                     && (2..=400).contains(&d.len())
@@ -1168,12 +1224,13 @@ pub fn train_release(policy: &Value) -> Result<bool, Failure> {
 /// The path of the host's policy file in this repository (R27, R28).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
-const OWNER_LISTS: [&str; 5] = [
+const OWNER_LISTS: [&str; 6] = [
     "models.allowed",
     "models.never",
     "routing.map",
     "quota_routing.tiers",
     "reviews.models",
+    "reviews.rank",
 ];
 /// The most bytes of a key of `--request` or `--eval-run` (R26).
 const KEY_MOST: usize = 120;
@@ -1522,9 +1579,40 @@ fn reviewable(value: &Value) -> Result<(), Failure> {
             && !patterns.any(|pattern| run::glob(pattern, model))
     };
     match routing::unreviewable(&r, admit) {
-        None => Ok(()),
-        Some(text) => Err(invalid(text)),
+        None => {}
+        Some(text) => return Err(invalid(text)),
     }
+    if let Some(rank) = review_rank(value)? {
+        for (kind, row) in &r.map {
+            for (size, lowest) in [("small", row.small), ("large", row.large)] {
+                let imp = &r.order[lowest.implementer];
+                let ver = &r.order[lowest.verifier];
+                let (Some(vr), Some(ir)) = (rank_of(&rank, &ver.1), rank_of(&rank, &imp.1)) else {
+                    return Err(invalid(format!(
+                        "routing: a {size} unit of kind {kind} verifier {}/{} cannot review {}/{} under reviews.rank",
+                        ver.0, ver.1, imp.0, imp.1
+                    )));
+                };
+                if vr > ir {
+                    return Err(invalid(format!(
+                        "routing: a {size} unit of kind {kind} verifier {}/{} stands below {}/{} in reviews.rank",
+                        ver.0, ver.1, imp.0, imp.1
+                    )));
+                }
+                if r.cross_family
+                    && let (Some(vf), Some(imf)) =
+                        (review::family_of(&ver.1), review::family_of(&imp.1))
+                    && vf == imf
+                {
+                    return Err(invalid(format!(
+                        "routing: a {size} unit of kind {kind} verifier {}/{} shares family {vf} with {}/{}",
+                        ver.0, ver.1, imp.0, imp.1
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The check (R12): the file at `file`, else the host's path, through every reader, stopping at

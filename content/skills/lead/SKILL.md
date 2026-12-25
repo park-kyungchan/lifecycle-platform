@@ -61,7 +61,8 @@ Say the size first, S, M, H or A: [TASK-DIRECTORY.md](../../runtime-references/T
 | Counsel on them, on a deployment or on the whole host | a fresh Opus and a fresh Neon, apart | server |
 | Most orders: the way is designed, a test decides | Helium, medium or high effort | PC |
 | Very many files; trials for a goal without a known way, against the score you set | Neon | PC |
-| Review and attack of what Claude wrote | Neon | server |
+| Review and attack of what Sonnet wrote | Neon | server |
+| Work written by Opus | no reviewer unless the owner names the PR (R14) | server |
 | Long reading, extraction, a search through many files | Helium, by the skill [agy-print](../agy-print/SKILL.md) | server |
 | Lessons, documents | light Claude | beside their tools |
 
@@ -75,7 +76,7 @@ Run one worker for each area of files; the room of the machines that run them se
 
 ## What is looked at first
 
-- **A revert undoes it:** accept the risk. The merge train still asks for one accepted review, so give it one light look: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file>`, with `--family neon --effort high` for what Claude wrote, or `--runtime claude --author google --effort low` for what Gemini wrote.
+- **A revert undoes it:** accept the risk. The merge train still asks for one accepted review, so give it one light look: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file> --author-model <model>` (defaults to `claude`, `opus`; no reviewer below its author in `reviews.rank`, and no `gpt-*` until `gpt-6.3-sol` or later).
 - **Personal data, rights, keys, a schema:** one full review by a strong model of another family.
 - **It cannot be undone, or it is a real message to a parent:** read it yourself, have an act on data attacked by a run that tries it on a copy, then wait for the user's word.
 

@@ -75,6 +75,7 @@ class Files(unittest.TestCase):
             ("routing.map", {"routing": {"map": {}}}),
             ("quota_routing.tiers", {"quota_routing": {"tiers": {"large": []}}}),
             ("reviews.models", {"reviews": {"models": ["opus"]}}),
+            ("reviews.rank", {"reviews": {"rank": [["opus"]]}}),
         ]
         for member, change in cases:
             with self.subTest(member=member):

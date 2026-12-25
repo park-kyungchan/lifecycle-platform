@@ -51,7 +51,7 @@ class LeadReviewTest(unittest.TestCase):
     def _run(self, script, args, extra=None):
         env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", **(extra or {})}
         return subprocess.run([sys.executable, str(script), *args], cwd=self.task, env=env, text=True, capture_output=True, timeout=30)
-    def _rargs(self, g, *extra): return ["10", "--intent", "i1", "--goal-file", str(g), "--author", "google", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
+    def _rargs(self, g, *extra): return ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
     def test_02_review_rejects_bad_inputs_and_outputs(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         for patch, started in [({"diff": ""}, False), ({"diff_rc": 1}, False), ({"fetch_rc": 1}, False), ({"adhoc_out": f"> Verdict: accept\n{HEAD}\n"}, True), ({"adhoc_out": f"Verdict: accept\n{'d'*40}\n"}, True), ({"adhoc_rc": 1}, True)]:
@@ -89,11 +89,12 @@ class LeadReviewTest(unittest.TestCase):
             if code < 2: self.assertTrue(r.stdout.startswith(pair("repair" if code else "accept"))); self.assertIn("I searched first.", r.stdout)
     def test_05_owner_word_passed_to_start(self):
         g = self.task / "g.md"; g.write_text("Goal.")
+        no_pol = {"AP_POLICY_FILE": str(self.root / "no-policy.json")}
         for extra, want in [((), None), (("--owner-word", "w-1"), "w-1")]:
-            self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra)); self.assertEqual(r.returncode, 0, r.stderr)
+            self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra), extra=no_pol); self.assertEqual(r.returncode, 0, r.stderr)
             body = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"])); self.assertEqual(body.get("owner_word"), want, extra)
-        for extra, role in [(("--author", "anthropic"), "cross_family_review"), (("--author", "anthropic", "--owner-word", "w-1"), "same_family_review"), (("--owner-word", "w-1"), "cross_family_review"), (("--author", "anthropic", "--runtime", "agy", "--owner-word", "w-1"), "cross_family_review")]:
-            self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra)); self.assertEqual(r.returncode, 0, r.stderr)
+        for extra, role in [(("--author-model", "opus"), "cross_family_review"), (("--author-model", "opus", "--owner-word", "w-1"), "same_family_review"), (("--owner-word", "w-1"), "cross_family_review"), (("--author-model", "opus", "--runtime", "agy", "--owner-word", "w-1"), "cross_family_review")]:
+            self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra), extra=no_pol); self.assertEqual(r.returncode, 0, r.stderr)
             for c in self._calls("ap-adhoc-run"):
                 self.assertEqual(c["argv"][c["argv"].index("--role") + 1], role, extra); self.assertEqual("--author-family" in c["argv"], role == "cross_family_review", extra)
             self.assertTrue(self._calls("ap-adhoc-run"))
@@ -102,7 +103,7 @@ class LeadReviewTest(unittest.TestCase):
         extra = [os.path.realpath(d) for d in ("/root/.agents", "/root/workspace/external/reference-docs") if os.path.isdir(d)]
         def rds(clone):
             self.log.unlink(missing_ok=True)
-            args = ["10", "--intent", "i1", "--goal-file", str(g), "--author", "google", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", clone, "--dir", str(self.task)]
+            args = ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "opus", "--repo", "o/r", "--clone", clone, "--dir", str(self.task)]
             r = self._run(REVIEW, args)
             self.assertEqual(r.returncode, 0, r.stderr)
             argv = self._calls("ap-adhoc-run")[0]["argv"]
@@ -234,4 +235,46 @@ class LeadReviewTest(unittest.TestCase):
         left_out = lambda n: f"diff --git a/{n.decode()} b/{n.decode()}\nBinary files differ (a picture or a font, not shown)" in text
         self.assertEqual([n for n in real if not left_out(n)], []); self.assertEqual([n for n in (*shown, *runs) if left_out(n)], [])
         for n in (*shown, *runs): self.assertIn(line(n).strip().decode(), text)
+    def test_27_author_model_required_default_opus_and_rank_refusals(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        pol = self.root / "policy.json"
+        pol.write_text(json.dumps({
+            "reviews": {"rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]]},
+            "routing": {"cross_family": True},
+        }))
+        env = {"AP_POLICY_FILE": str(pol)}
+        # Missing --author-model fails (argparse exit 2).
+        r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)], extra=env)
+        self.assertEqual(r.returncode, 2)
+        # --author flag is removed.
+        r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--author", "google", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)], extra=env)
+        self.assertEqual(r.returncode, 2)
+        # Default reviewer is claude, opus.
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)], extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+        self.assertEqual((start["model"], start["author_model"], start["author_family"]), ("opus", "gemini-helium-high", "google"))
+        adhoc = self._calls("ap-adhoc-run")[0]["argv"]
+        self.assertEqual(adhoc[adhoc.index("--runtime") + 1], "claude")
+        self.assertEqual(adhoc[adhoc.index("--model") + 1], "opus")
+        # Early refusals: lower reviewer, unknown author, gpt reviewer, R14 with lower reviewer.
+        for label, extra_args, code in [
+            ("lower", ["--author-model", "gemini-4-neon-high", "--runtime", "claude", "--model", "sonnet"], "review_below_author"),
+            ("unknown_author", ["--author-model", "gemini-4-argon-high", "--runtime", "claude", "--model", "opus"], "review_below_author"),
+            ("gpt_author", ["--author-model", "gpt-6.2-sol", "--runtime", "claude", "--model", "opus"], "review_below_author"),
+            ("gpt_reviewer", ["--author-model", "gemini-helium-high", "--runtime", "claude", "--model", "gpt-6.2-sol"], "review_below_author"),
+            ("r14_lower", ["--author-model", "opus", "--runtime", "claude", "--model", "sonnet", "--owner-word", "w-1"], "review_below_author"),
+            ("same_family_no_word", ["--author-model", "opus", "--runtime", "claude", "--model", "opus"], "review_same_family"),
+            ("bad_author_model", ["--author-model", "opus*", "--runtime", "claude", "--model", "opus"], "invalid_input"),
+        ]:
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra_args], extra=env)
+            self.assertEqual(r.returncode, 2, (label, r.stderr))
+            self.assertTrue(r.stderr.startswith(f"{code}: "), (label, r.stderr))
+            self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], (label, self._calls()))
+        # R14 with equal reviewer (opus reviewing opus) passes.
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "opus", "--runtime", "claude", "--model", "opus", "--owner-word", "w-1", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)], extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
 if __name__ == "__main__": unittest.main()

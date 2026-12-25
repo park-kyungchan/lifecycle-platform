@@ -1175,7 +1175,7 @@ fn invalid(member: &str, why: &str) -> Failure {
     fail("policy_invalid", "policy", json!(format!("{member} {why}")))
 }
 /// A model name, or with `star` a pattern of at most two `*`: what `word` takes for a model.
-fn model_name(n: &str, star: bool) -> bool {
+pub(crate) fn model_name(n: &str, star: bool) -> bool {
     let stars = n.matches('*').count();
     !n.is_empty()
         && n.len() <= 40

@@ -20,7 +20,7 @@ Wave 11 Stage 1 provenance binding & immutable canonical family gating):
    - SHA-256 establishes artifact integrity within this trusted local execution workflow.
 7. Explicit 4-tier cross-family fallback for `--runtime auto --task review`:
      Tier 1: claude (claude-pick, --restricted --strict-mcp-config --tools Read,Glob,Grep)
-     Tier 2: codex (gpt-6.2-sol, --ignore-user-config -s read-only)
+     Tier 2: codex (skipped under production policy: no gpt-* until gpt-6.3-sol or later, act-rq-fb713b871e212b79e2103beadc0f83aa)
      Tier 3: agy (claude-opus-5-5-high, account a, policy-allowed, no Anthropic API key)
      Tier 4: agy (agy-pick, evaluated strictly by resolved model family)
    Explicit `--runtime claude|codex|agy` never silently switches runtimes.
@@ -55,7 +55,7 @@ DEFAULT_AGY_BIN = "/root/.local/bin/agy"
 DEFAULT_CLAUDE_BIN = "claude"
 DEFAULT_CODEX_BIN = "codex"
 DEFAULT_CODEX_HOME = "/root/.codex"
-DEFAULT_CODEX_MODEL = "gpt-6.2-sol"
+DEFAULT_CODEX_MODEL = "gpt-6.2-sol"  # Excluded from production policy until gpt-6.3-sol or later (act-rq-fb713b871e212b79e2103beadc0f83aa).
 DEFAULT_AGY_OPUS_MODEL = "claude-opus-5-5-high"
 DEFAULT_AGY_OPUS_PREFIX = "claude-opus-"
 DEFAULT_AGY_OPUS_HOME = "/root/.agy-accounts/a"
@@ -1570,6 +1570,19 @@ def check_candidate_eligible(
     ok_pol, why_pol = check_model_policy(model, policy_path)
     if not ok_pol:
         return False, normalize_policy_reason(why_pol), 2
+    if args.task == "review":
+        try:
+            pol_data = json.loads(policy_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pol_data = {}
+        rev_cfg = pol_data.get("reviews") if isinstance(pol_data, dict) and isinstance(pol_data.get("reviews"), dict) else {}
+        rank_groups = rev_cfg.get("rank")
+        if rank_groups is not None:
+            if not isinstance(rank_groups, list) or not any(
+                isinstance(g, list) and any(isinstance(p, str) and fnmatch.fnmatchcase(model, p) for p in g)
+                for g in rank_groups
+            ):
+                return False, "review_model_unranked", 2
     fam = model_family(model, policy_families)
     if effective_author_family is not None or is_production_policy(policy_path) or fam != "unknown":
         ok_compat, why_compat = check_runtime_model_compat(runtime, model, args.task, policy_families)

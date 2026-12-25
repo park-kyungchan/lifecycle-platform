@@ -756,11 +756,12 @@ fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
 /// measured at or above `quota_routing.min_remaining_percent` on one snapshot (else `cross_family_unavailable`). With `cross_family`
 /// false a look on the author's family records `same_family_admitted: true`; an absent policy or member admits
 /// nothing. Reads `model`, optional `account`, policy and snapshot only, before the prompt file and any write.
+/// Returns `(same_family_admitted, derived_author_family)`.
 fn start_admission(
     s: &mut impl System,
     r: &Value,
     requested_account: Option<&str>,
-) -> Result<bool, Failure> {
+) -> Result<(bool, Option<&'static str>), Failure> {
     // A packet of a repository is admitted with or without its pull request: `accepting` finds the closed review
     // by kind, head and repository alone, so a look at a landed head opens the gate of `ap deliver` as well.
     let landed_packet = r.get("kind").and_then(Value::as_str) == Some("packet")
@@ -768,34 +769,77 @@ fn start_admission(
     // A unit beside a pull request starts as on the base; beside none, only such a packet is admitted.
     let has_pull_request = r.get("pull_request").is_some();
     if (has_pull_request && names_unit(r)) || (!has_pull_request && !landed_packet) {
-        return Ok(false);
+        return Ok((false, None));
     }
     let policy = policy_of(s);
+    // Review-rank enforcement (`specs/ap/review.md` R6) runs whenever `reviews.rank` is present on a
+    // pull-request review without a unit, before `owner_word` (R14) so R14 cannot lift rank.
+    let mut derived_author_family: Option<&'static str> = None;
+    if has_pull_request
+        && !names_unit(r)
+        && let Some(rank) = crate::policy::review_rank(&policy)?
+    {
+        let author_model = r
+            .get("author_model")
+            .and_then(Value::as_str)
+            .filter(|m| crate::run::model_name(m, false))
+            .ok_or_else(|| error("invalid_input", "author_model"))?;
+        derived_author_family = family_of(author_model);
+        if let Some(v) = r.get("author_family") {
+            let af = v
+                .as_str()
+                .filter(|f| matches!(*f, "anthropic" | "google" | "openai"))
+                .ok_or_else(|| error("invalid_input", "author_family"))?;
+            if derived_author_family != Some(af) {
+                return Err(error("invalid_input", "author_family"));
+            }
+        }
+        let model = text(r, "model")?;
+        let reviewer_rank = crate::policy::rank_of(&rank, model);
+        let author_rank = crate::policy::rank_of(&rank, author_model);
+        let ok = match (reviewer_rank, author_rank) {
+            (Some(rr), Some(ar)) => rr <= ar,
+            _ => false,
+        };
+        if !ok {
+            return Err(fail(
+                "review_below_author",
+                "model",
+                json!({
+                    "model": model,
+                    "author_model": author_model,
+                    "reviewer_rank": reviewer_rank,
+                    "author_rank": author_rank,
+                }),
+            ));
+        }
+    }
     let Some(cross) = policy
         .pointer("/routing/cross_family")
         .and_then(Value::as_bool)
     else {
-        return Ok(false);
+        return Ok((false, derived_author_family));
     };
     if !cross {
-        let Some(author) = r
+        let author = r
             .get("author_family")
             .and_then(Value::as_str)
             .filter(|f| matches!(*f, "anthropic" | "google" | "openai"))
-        else {
-            return Ok(false);
+            .or(derived_author_family);
+        let Some(author) = author else {
+            return Ok((false, derived_author_family));
         };
         let Some(model) = r.get("model").and_then(Value::as_str) else {
-            return Ok(false);
+            return Ok((false, derived_author_family));
         };
-        return Ok(family_of(model) == Some(author));
+        return Ok((family_of(model) == Some(author), derived_author_family));
     }
     let author = match r.get("author_family") {
         Some(v) => v
             .as_str()
             .filter(|f| matches!(*f, "anthropic" | "google" | "openai"))
             .ok_or_else(|| error("invalid_input", "author_family"))?,
-        None => return Err(error("invalid_input", "author_family")),
+        None => derived_author_family.ok_or_else(|| error("invalid_input", "author_family"))?,
     };
     let model = text(r, "model")?;
     let Some(model_family) = family_of(model) else {
@@ -818,7 +862,7 @@ fn start_admission(
             check_owner_word(s, store, word, |t| {
                 same_family_target(t, repository, number)
             })?;
-            return Ok(true);
+            return Ok((true, derived_author_family));
         }
         return Err(fail(
             "review_same_family",
@@ -865,7 +909,7 @@ fn start_admission(
             }),
         ));
     }
-    Ok(false)
+    Ok((false, derived_author_family))
 }
 /// When `ap review start` has a pull request with no `unit`, look for a unique open unit
 /// (not `dropped`, `merged`, or `done`) matching the PR's `headRefName` (and whose `repository`,
@@ -958,7 +1002,7 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         ),
     };
     owner_word(r)?;
-    let admitted = start_admission(s, r, requested_account)?;
+    let (admitted, derived_author_family) = start_admission(s, r, requested_account)?;
     let prompt = text(r, "prompt")?;
     let prompt_sha256 = digest(&file(s, prompt, "prompt", "review_prompt_unreadable")?);
     let kind = text(r, "kind")?;
@@ -973,6 +1017,8 @@ pub(crate) fn start(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             .as_str()
             .filter(|s| matches!(*s, "anthropic" | "google" | "openai"))
             .ok_or_else(|| error("invalid_input", "author_family"))?;
+        parameters["author_family"] = json!(af);
+    } else if let Some(af) = derived_author_family {
         parameters["author_family"] = json!(af);
     }
     if admitted {
