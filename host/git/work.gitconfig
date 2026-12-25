@@ -5,4 +5,4 @@
 [push]
 	default = upstream
 [agents]
-	roster = /root/.local/share/academy-capture-20261113/inputs/students-*.json
+	roster = /var/lib/agent-platform/private/pupil-terms/roster.json
