@@ -1862,8 +1862,9 @@ struct ParsedRecord {
     owner: Vec<(Option<String>, String)>,
     timers: Vec<(u64, String)>,
 }
-/// Whether a timer line (`type` `user`, not `isSidechain`, `turnOrigin` `scheduled`, not a peer
-/// envelope) at or after `said_at` less 5 seconds equals `(words, truncated)` once bounded (R11).
+/// Whether a timer line (`type` `user`, `isMeta` true, not `isSidechain`, `origin` absent, null or
+/// not `human`, `turnOrigin` `scheduled`, not a peer envelope) at or after `said_at` less 5 seconds
+/// equals `(words, truncated)` once bounded (R11).
 fn is_timer(timers: &[(u64, String)], words: &str, truncated: bool, said_at: &str) -> bool {
     let Some(req_secs) = crate::watch::epoch(said_at) else {
         return false;
@@ -1877,7 +1878,8 @@ fn is_timer(timers: &[(u64, String)], words: &str, truncated: bool, said_at: &st
     })
 }
 /// User lines of a session record (R7 (a) to (c) for Claude Code, else (d)) and, for Claude Code,
-/// timer lines (`type` `user`, not `isSidechain`, `turnOrigin` `scheduled`) with valid timestamps,
+/// timer lines (`type` `user`, `isMeta` true, not `isSidechain`, `origin` absent, null or not
+/// `human`, `turnOrigin` `scheduled`) with valid timestamps,
 /// parsed once per settling so each unverified request checks them without re-parsing the file.
 fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
     let mut owner = vec![];
@@ -1886,7 +1888,12 @@ fn parsed_record_lines(bytes: &[u8], claude: bool) -> ParsedRecord {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        if claude && v["type"] == "user" && v["turnOrigin"] == "scheduled" {
+        if claude
+            && v["type"] == "user"
+            && v["turnOrigin"] == "scheduled"
+            && v["isMeta"] == true
+            && v["origin"]["kind"] != "human"
+        {
             if v["isSidechain"] != true
                 && let Some(w) = v["message"]["content"].as_str()
                 && !peer(w)
@@ -2072,10 +2079,7 @@ fn upgrade_unverified_hook_records(
             &digest(format!("{session}\n{old_key}").as_bytes())[..32]
         );
         let Some((text, truncated, command)) = settled(&parsed.owner, words, truncated) else {
-            if claude
-                && !matches!(route, Some(Route::Aside(_)))
-                && is_timer(&parsed.timers, words, truncated, said_at)
-            {
+            if claude && route.is_none() && is_timer(&parsed.timers, words, truncated, said_at) {
                 let _ = store::set_request_aside(
                     s,
                     store,

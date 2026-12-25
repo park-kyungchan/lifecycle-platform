@@ -6556,3 +6556,86 @@ fn r28_owner_line_before_or_after_timer_wins_and_peer_or_unreadable_record_chang
     assert_eq!(f.writes(), writes_before);
     assert_eq!(f.request("rq3")["route"], "unrouted");
 }
+
+// spec: specs/ap/request.md#R7
+// spec: specs/ap/request.md#R28
+#[test]
+fn r28_owner_scheduled_and_unmarked_scheduled_settle_as_owner_and_routed_timer_keeps_route() {
+    // 1. origin.kind "human" with turnOrigin "scheduled" (no isMeta) goes the owner's way and
+    // supersedes rq3 as verified instead of setting it aside.
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("owner with scheduled origin")),
+        Some(unverified("rq3"))
+    );
+    let human_scheduled = with(
+        typed("2026-11-17T12:00:00.100Z", "owner with scheduled origin"),
+        "turnOrigin",
+        json!("scheduled"),
+    );
+    f.files.insert(hooked(), lines(&[human_scheduled]));
+    let _ = hook(&mut f, None, &stopped("sess-1"));
+    assert_eq!(f.request("rq3")["status"], "superseded");
+    let verified = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current")
+        .unwrap();
+    assert_eq!(verified.1["words_verified"], true);
+    assert_eq!(verified.1["route"], "unrouted");
+    assert!(verified.1.get("route_reason").is_none());
+
+    // 2. turnOrigin "scheduled" without isMeta and without origin follows R7(a) as before:
+    // supersedes rq3 as verified rather than setting it aside.
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("scheduled without meta or origin")),
+        Some(unverified("rq3"))
+    );
+    f.files.insert(
+        hooked(),
+        lines(&[json!({
+            "type": "user",
+            "timestamp": "2026-11-17T12:00:00.100Z",
+            "sessionId": "sess-1",
+            "turnOrigin": "scheduled",
+            "message": {"role": "user", "content": "scheduled without meta or origin"}
+        })]),
+    );
+    let _ = hook(&mut f, None, &stopped("sess-1"));
+    assert_eq!(f.request("rq3")["status"], "superseded");
+    let verified = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current")
+        .unwrap();
+    assert_eq!(verified.1["words_verified"], true);
+    assert_eq!(verified.1["route"], "unrouted");
+    assert!(verified.1.get("route_reason").is_none());
+
+    // 3. A request already routed by a Lead keeps its route even when a matching timer line exists.
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted("routed timer prompt")),
+        Some(unverified("rq3"))
+    );
+    run(
+        &mut f,
+        &json!({
+            "op": "route", "request_id": "rt-timer", "agent": "lead", "session": "sess-1",
+            "request": "rq3", "intent": "open"
+        }),
+    );
+    f.files.insert(
+        hooked(),
+        lines(&[scheduled("2026-11-17T12:00:00.100Z", "routed timer prompt")]),
+    );
+    let writes_before = f.writes();
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
+    assert_eq!(f.writes(), writes_before);
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+    assert_eq!(f.request("rq3")["route"], "subject");
+    assert_eq!(f.request("rq3")["subject"], oid("intent", "open"));
+    assert!(f.request("rq3").get("route_reason").is_none());
+}
