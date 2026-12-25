@@ -2469,6 +2469,10 @@ fn place_cloud<S: System>(
             .saturating_add(CLOUD_RUN_RESERVE_SECONDS),
     );
     let remaining = p.deadline.saturating_duration_since(s.now());
+    if remaining.as_millis() == 0 {
+        note("check: cloud not used (short_timeout)");
+        return Place::Here(pc_reason, None);
+    }
     let short_timeout = remaining < min_needed;
     // The floors of the GCP credit pools before any wake (R35): at or under one, the call stays here.
     if !short_timeout && let Some(reason) = budget_floor_hold(s, p.store_req) {
@@ -2506,6 +2510,10 @@ fn place_cloud<S: System>(
             _ => None,
         }
     };
+    if rem_ms(s, 30_000) == 0 {
+        note("check: cloud not used (short_timeout)");
+        return Place::Here(pc_reason, None);
+    }
     let Some(mut desc) = describe(s) else {
         return Place::Here("cloud_start_failed", None);
     };
@@ -2700,6 +2708,10 @@ fn place_cloud<S: System>(
     // that is up, the host is looked at again until the end of the wait.
     let mut said = false;
     while engine_differs(p.pin, ans.engine.as_deref()) {
+        if short_timeout {
+            note("check: cloud not used (short_timeout)");
+            return Place::Here(pc_reason, None);
+        }
         let why = match sync_engine(s, env, p, "cloud", &cloud_pc, DEFAULT_CLOUD_ONT) {
             Ok(renewed) => {
                 ans = renewed;
@@ -7942,6 +7954,218 @@ exec /usr/bin/git "$@"
             ),
             "left {left:?}"
         );
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn r4_short_timeout_running_ping_fails_without_retry() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let new_pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
+        sys.cloud_ping_fail_count = usize::MAX;
+        let deadline = sys.now() + Duration::from_secs(600);
+        let mut notes = vec![];
+        let p = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                repository: "example/repo",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        let gcloud_calls: Vec<_> = sys
+            .calls
+            .iter()
+            .filter(|(prog, _)| prog == "gcloud")
+            .map(|(_, a)| a.get(2).cloned().unwrap_or_default())
+            .collect();
+        let cloud_ssh_calls = sys
+            .launches
+            .iter()
+            .filter(|(a, _)| {
+                a.get(1).map(String::as_str) == Some("ssh")
+                    && a.iter().any(|w| w.ends_with("@gce-checks"))
+            })
+            .count();
+        assert_eq!(p, Place::Here("cloud_unreachable", None));
+        assert_eq!(
+            notes,
+            vec!["check: cloud unreachable (stage ping, 0s since wake)"]
+        );
+        assert_eq!(gcloud_calls, vec!["describe"]);
+        assert_eq!(sys.cloud_pings_seen, 1);
+        assert_eq!(cloud_ssh_calls, 0);
+        assert!(sys.start_install_hosts.is_empty());
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn r4_short_timeout_running_probe_fails_without_retry() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let new_pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        let mut sys = FakeCloudSys::new(new_pin);
+        sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
+        let deadline = sys.now() + Duration::from_secs(600);
+        let mut notes = vec![];
+        let p = place_hosts_noted(
+            &mut sys,
+            &hosts,
+            &Placement {
+                key: "0123456789abcdef",
+                pin: Some(new_pin),
+                repository: "example/repo",
+                store_req: &store_req,
+                deadline,
+                scratch: &scratch,
+            },
+            &mut |line| notes.push(line.to_owned()),
+        );
+        let gcloud_calls: Vec<_> = sys
+            .calls
+            .iter()
+            .filter(|(prog, _)| prog == "gcloud")
+            .map(|(_, a)| a.get(2).cloned().unwrap_or_default())
+            .collect();
+        let cloud_ssh_calls = sys
+            .launches
+            .iter()
+            .filter(|(a, _)| {
+                a.get(1).map(String::as_str) == Some("ssh")
+                    && a.iter().any(|w| w.ends_with("@gce-checks"))
+            })
+            .count();
+        assert_eq!(p, Place::Here("cloud_unreachable", None));
+        assert_eq!(
+            notes,
+            vec!["check: cloud unreachable (stage probe, 0s since wake)"]
+        );
+        assert_eq!(gcloud_calls, vec!["describe"]);
+        assert_eq!(sys.cloud_pings_seen, 1);
+        assert_eq!(cloud_ssh_calls, 1);
+        assert!(sys.start_install_hosts.is_empty());
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn r4_short_timeout_running_engine_differs_skips_push() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let old_pin = "0000000000000000000000000000000000000001";
+        let new_pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        for (held, pc_reason) in [(false, "pc_unreachable"), (true, "pc_held")] {
+            let mut sys = FakeCloudSys::new(new_pin);
+            if held {
+                sys.held_hosts.insert("pc".into());
+            }
+            sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
+            sys.ssh_replies
+                .push_back((0, format!("8 0.10 12582912 \nont 0.1.0 {old_pin}\n")));
+            let deadline = sys.now() + Duration::from_secs(600);
+            let mut notes = vec![];
+            let p = place_hosts_noted(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(new_pin),
+                    repository: "example/repo",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+                &mut |line| notes.push(line.to_owned()),
+            );
+            let gcloud_calls: Vec<_> = sys
+                .calls
+                .iter()
+                .filter(|(prog, _)| prog == "gcloud")
+                .map(|(_, a)| a.get(2).cloned().unwrap_or_default())
+                .collect();
+            let cloud_ssh_calls = sys
+                .launches
+                .iter()
+                .filter(|(a, _)| {
+                    a.get(1).map(String::as_str) == Some("ssh")
+                        && a.iter().any(|w| w.ends_with("@gce-checks"))
+                })
+                .count();
+            assert_eq!(p, Place::Here(pc_reason, None), "held={held}");
+            assert_eq!(
+                notes,
+                vec!["check: cloud not used (short_timeout)"],
+                "held={held}"
+            );
+            assert_eq!(gcloud_calls, vec!["describe"], "held={held}");
+            assert_eq!(sys.cloud_pings_seen, 1, "held={held}");
+            assert_eq!(cloud_ssh_calls, 1, "held={held}");
+            assert!(sys.start_install_hosts.is_empty(), "held={held}");
+        }
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn r4_short_timeout_passed_deadline_skips_describe() {
+        let scratch = std::env::temp_dir();
+        let store_req = json!({});
+        let new_pin = "1111111111111111111111111111111111111111";
+        let hosts = FakeCloudSys::hosts_with_cloud(240);
+        for (held, pc_reason) in [(false, "pc_unreachable"), (true, "pc_held")] {
+            let mut sys = FakeCloudSys::new(new_pin);
+            if held {
+                sys.held_hosts.insert("pc".into());
+            }
+            sys.gcloud_describe = Ok(describe_json("RUNNING", None, None));
+            let deadline = sys.now();
+            let mut notes = vec![];
+            let p = place_hosts_noted(
+                &mut sys,
+                &hosts,
+                &Placement {
+                    key: "0123456789abcdef",
+                    pin: Some(new_pin),
+                    repository: "example/repo",
+                    store_req: &store_req,
+                    deadline,
+                    scratch: &scratch,
+                },
+                &mut |line| notes.push(line.to_owned()),
+            );
+            let gcloud_calls: Vec<_> = sys
+                .calls
+                .iter()
+                .filter(|(prog, _)| prog == "gcloud")
+                .map(|(_, a)| a.get(2).cloned().unwrap_or_default())
+                .collect();
+            let cloud_ssh_calls = sys
+                .launches
+                .iter()
+                .filter(|(a, _)| {
+                    a.get(1).map(String::as_str) == Some("ssh")
+                        && a.iter().any(|w| w.ends_with("@gce-checks"))
+                })
+                .count();
+            assert_eq!(p, Place::Here(pc_reason, None), "held={held}");
+            assert_eq!(
+                notes,
+                vec!["check: cloud not used (short_timeout)"],
+                "held={held}"
+            );
+            assert!(gcloud_calls.is_empty(), "held={held}");
+            assert_eq!(sys.cloud_pings_seen, 0, "held={held}");
+            assert_eq!(cloud_ssh_calls, 0, "held={held}");
+            assert!(sys.start_install_hosts.is_empty(), "held={held}");
+        }
     }
 
     // spec: specs/ap/check.md#R4
