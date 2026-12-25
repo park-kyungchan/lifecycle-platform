@@ -2139,6 +2139,10 @@ fn r26_a_guarded_list_changes_only_with_its_citations() {
         ("quota_routing.tiers", ["quota_routing", "tiers"]),
         ("reviews.models", ["reviews", "models"]),
         ("reviews.rank", ["reviews", "rank"]),
+        (
+            "reviews.same_family_pairs",
+            ["reviews", "same_family_pairs"],
+        ),
     ] {
         let mut head = base.clone();
         head[path[0]][path[1]] = json!(["changed"]);
@@ -3216,6 +3220,93 @@ fn reviews_member_parser_forms() {
         "directory": "/var/lib/agent-platform/reviews",
     });
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+}
+
+// spec: specs/ap/policy.md#R12
+#[test]
+fn reviews_same_family_pairs_validation() {
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let repo: Value = serde_json::from_slice(bytes).unwrap();
+    // Repository policy holds `[["opus", "opus"]]`.
+    assert_eq!(
+        repo["reviews"]["same_family_pairs"],
+        json!([["opus", "opus"]])
+    );
+    assert_eq!(check(&Fake::json(&repo), None).unwrap()["status"], "ok");
+    // Valid without `reviews.rank`.
+    let mut no_rank = repo.clone();
+    no_rank["reviews"].as_object_mut().unwrap().remove("rank");
+    assert_eq!(check(&Fake::json(&no_rank), None).unwrap()["status"], "ok");
+    // Absent member passes.
+    let mut absent = repo.clone();
+    absent["reviews"]
+        .as_object_mut()
+        .unwrap()
+        .remove("same_family_pairs");
+    assert_eq!(check(&Fake::json(&absent), None).unwrap()["status"], "ok");
+    // Malformed, wildcard, cross-family, unknown-family, unranked, and below-author pairs refused.
+    let too_many: Vec<Value> = (0..17).map(|_| json!(["opus", "opus"])).collect();
+    for (bad, prefix) in [
+        (json!("opus"), "reviews.same_family_pairs"),
+        (json!([]), "reviews.same_family_pairs"),
+        (Value::Array(too_many), "reviews.same_family_pairs"),
+        (json!([["opus"]]), "reviews.same_family_pairs.0"),
+        (
+            json!([["opus", "opus", "opus"]]),
+            "reviews.same_family_pairs.0",
+        ),
+        (json!([["opus", 42]]), "reviews.same_family_pairs.0"),
+        (json!([["opus*", "opus"]]), "reviews.same_family_pairs.0.0"),
+        (
+            json!([["opus", "claude-*"]]),
+            "reviews.same_family_pairs.0.1",
+        ),
+        (
+            json!([["opus", "gemini-4-neon-high"]]),
+            "reviews.same_family_pairs.0",
+        ),
+        (
+            json!([["mystery-model", "mystery-model"]]),
+            "reviews.same_family_pairs.0",
+        ),
+        (json!([["haiku", "haiku"]]), "reviews.same_family_pairs.0"),
+        (
+            json!([["opus", "gemini-4-carbon-high"]]),
+            "reviews.same_family_pairs.0",
+        ),
+        (json!([["opus", "sonnet"]]), "reviews.same_family_pairs.0"),
+    ] {
+        let mut p = repo.clone();
+        p["reviews"]["same_family_pairs"] = bad.clone();
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code),
+            (Some("reviews"), "policy_invalid"),
+            "{bad:?}"
+        );
+        assert!(
+            failure
+                .detail
+                .as_str()
+                .is_some_and(|d| d.starts_with(prefix)),
+            "{bad:?}: {}",
+            failure.detail
+        );
+    }
+    // Cross-family and unknown-family are still refused even when `reviews.rank` is absent.
+    for bad in [
+        json!([["opus", "gemini-4-neon-high"]]),
+        json!([["mystery-model", "mystery-model"]]),
+    ] {
+        let mut p = no_rank.clone();
+        p["reviews"]["same_family_pairs"] = bad.clone();
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code),
+            (Some("reviews"), "policy_invalid"),
+            "{bad:?}"
+        );
+    }
 }
 
 // spec: specs/ap/policy.md#R30

@@ -34,17 +34,36 @@ model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if 
 author_family, model_family = family_of(a.author_model), family_of(model)
 pol = read_policy()
 reviews_cfg = pol.get("reviews") if isinstance(pol.get("reviews"), dict) else {}
-if "rank" in reviews_cfg:
-    groups = reviews_cfg["rank"]
+def parse_same_family_pairs(reviews_cfg, rank_groups):
+    if "same_family_pairs" not in reviews_cfg: return []
+    pairs = reviews_cfg["same_family_pairs"]
+    if not isinstance(pairs, list) or not (1 <= len(pairs) <= 16):
+        fail("policy_invalid", "reviews.same_family_pairs is invalid")
+    out = []
+    for item in pairs:
+        if not isinstance(item, list) or len(item) != 2 or not all(isinstance(x, str) and valid_model_name(x, False) for x in item):
+            fail("policy_invalid", "reviews.same_family_pairs is invalid")
+        af, rf = family_of(item[0]), family_of(item[1])
+        if af is None or rf is None or af != rf:
+            fail("policy_invalid", "reviews.same_family_pairs is invalid")
+        if rank_groups is not None:
+            ar, rr = rank_of(rank_groups, item[0]), rank_of(rank_groups, item[1])
+            if ar is None or rr is None or rr > ar:
+                fail("policy_invalid", "reviews.same_family_pairs is invalid")
+        out.append((item[0], item[1]))
+    return out
+groups = reviews_cfg["rank"] if "rank" in reviews_cfg else None
+if groups is not None:
     if not isinstance(groups, list) or not (1 <= len(groups) <= 16) or any(not isinstance(g, list) or not (1 <= len(g) <= 16) or any(not isinstance(x, str) or not valid_model_name(x, True) for x in g) for g in groups):
         fail("policy_invalid", "reviews.rank is invalid")
     rr, ar = rank_of(groups, model), rank_of(groups, a.author_model)
     if rr is None or ar is None or rr > ar:
         fail("review_below_author", f"{model} (rank {rr}) cannot review author_model {a.author_model} (rank {ar}); groups: {json.dumps(groups)}")
+standing_pair = (a.author_model, model) in parse_same_family_pairs(reviews_cfg, groups)
 if isinstance(pol.get("routing"), dict) and pol["routing"].get("cross_family") is True:
     if model_family is None: fail("cross_family_unavailable", f"unknown model family: {model}")
     if author_family is None: fail("invalid_input", f"author_family unknown for author_model: {a.author_model}")
-    if model_family == author_family and not a.owner_word:
+    if model_family == author_family and not a.owner_word and not standing_pair:
         fail("review_same_family", f"{model} ({model_family}) matches author_model {a.author_model} ({author_family})")
 def ap(verb, body):
     r = run(["ap", "review", verb], input=json.dumps(body), timeout=180 if verb in ("gate", "close") else 60); text = r.stdout.strip() or r.stderr.strip()
@@ -193,8 +212,8 @@ def read_dir_args(raw_dirs):
         if rp.is_dir() and any(rp == root or root in rp.parents for root in ALLOWED_READ_ROOTS) and str(rp) not in seen:
             seen.add(str(rp)); out += ["--read-dir", str(rp)]
     return out
-# ap review start has checked the owner's word by now; only such a look may run on the author's own family.
-own = bool(a.owner_word and model_family and author_family and model_family == author_family)
+# ap review start has checked the policy pair or owner's word by now; only such a look may run on the author's own family.
+own = bool((a.owner_word or standing_pair) and model_family and author_family and model_family == author_family)
 role, guard = ("same_family_review", []) if own else ("cross_family_review", ["--author-family", author_family] if author_family else [])
 read_dirs = read_dir_args([a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
 def run_adhoc(tag, src, out):

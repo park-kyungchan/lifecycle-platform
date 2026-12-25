@@ -136,6 +136,12 @@
         "gemini-helium-*"
       ]
     ],
+    "same_family_pairs": [
+      [
+        "opus",
+        "opus"
+      ]
+    ],
     "directory": "/var/lib/agent-platform/reviews",
     "task": "workspace-strategy-reassessment-20261109"
   },

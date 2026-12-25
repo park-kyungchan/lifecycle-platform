@@ -1324,6 +1324,48 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             ["--restricted", "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--output-format", "json"],
         )
 
+    # spec: specs/ap/review.md#R14
+    def test_claude_same_family_review_uses_no_resume_or_continue(self) -> None:
+        argv_log = self.t / "claude-fresh-argv.json"
+        spy = self.t / "claude"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['ARGV_LOG'], 'w', encoding='utf-8') as fh:\n"
+            "    json.dump(sys.argv[1:], fh)\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        (self.t / "claude-pick").write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        (self.t / "claude-pick").chmod(0o755)
+        prompt = self.t / "cl-fresh.md"
+        prompt.write_text("Review freshly.\n", encoding="utf-8")
+
+        r = self._run(
+            "--trace-id", "cl-fresh-review",
+            "--runtime", "claude",
+            "--task", "review",
+            "--role", "same_family_review",
+            "--session", "sess-author",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CLAUDE_BIN=str(spy),
+                AP_ADHOC_CLAUDE_PICK=str(self.t / "claude-pick"),
+                ARGV_LOG=str(argv_log),
+            ),
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = json.loads(argv_log.read_text(encoding="utf-8"))
+        for flag in ("--resume", "-r", "--continue", "-c", "--session-id", "--fork-session"):
+            self.assertFalse(any(t == flag or t.startswith(flag + "=") for t in argv), (flag, argv))
+        self.assertNotIn("sess-author", argv)
+
     def test_read_dir_passed_to_agy_and_claude_and_refused_for_codex(self) -> None:
         d1 = self.t / "extra-one"
         d2 = self.t / "extra-two"

@@ -757,7 +757,7 @@ fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
 /// request (with or without a unit); a pull request with a unit skips them after the rank check. With
 /// `routing.cross_family` true (for those starts), both `author_family` and `family_of(model)` must be known and unequal (else `invalid_input`,
 /// `cross_family_unavailable`, or `review_same_family`; never admitted via `others_short`; equal families are admitted
-/// only by the owner's word of R14, without the quota probe), eligible runtimes
+/// only by a standing pair in `reviews.same_family_pairs` (with `author_model`) or by the owner's word of R14, without the quota probe), eligible runtimes
 /// for `model` are resolved strictly from reviewer-applicable tiers of `quota_routing.tiers` (`review_large`
 /// else `large`, `review_medium` else `medium`) and mapped to configured accounts via `policy.accounts` R6
 /// precedence (filtered to exact `requested_account` when supplied), and at least one resolved pair must be
@@ -872,6 +872,15 @@ fn start_admission(
         ));
     };
     if model_family == author {
+        // A standing `[author_model, model]` pair in `reviews.same_family_pairs` admits it before R14 (`specs/ap/review.md` R6, R14).
+        if let Some(author_model) = r.get("author_model").and_then(Value::as_str)
+            && let Some(pairs) = crate::policy::same_family_pairs(&policy)?
+            && pairs
+                .iter()
+                .any(|(a, rev)| a == author_model && rev == model)
+        {
+            return Ok((true, derived_author_family));
+        }
         // The owner's word for this pull request admits it (R14); without it nothing opens.
         if let Some(word) = owner_word(r)? {
             let repository = text(r, "repository")?;

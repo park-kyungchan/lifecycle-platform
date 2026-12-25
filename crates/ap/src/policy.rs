@@ -468,6 +468,90 @@ pub(crate) fn review_rank(policy: &Value) -> Result<Option<Vec<Vec<String>>>, Fa
         Some(v) => parse_review_rank(v).map(Some),
     }
 }
+/// Parse and validate `reviews.same_family_pairs` (`specs/ap/policy.md` R12): 1 to 16 pairs
+/// `[author, reviewer]` of exact model names (no `*`), same known family, and when `rank` is
+/// present both ranked with the reviewer at or above the author.
+pub(crate) fn parse_same_family_pairs(
+    v: &Value,
+    rank: Option<&[Vec<String>]>,
+) -> Result<Vec<(String, String)>, Failure> {
+    let pairs = v
+        .as_array()
+        .filter(|l| (1..=16).contains(&l.len()))
+        .ok_or_else(|| {
+            invalid_member(
+                "reviews.same_family_pairs",
+                "is not an array of 1 to 16 pairs",
+            )
+        })?;
+    let mut out = Vec::with_capacity(pairs.len());
+    for (i, item) in pairs.iter().enumerate() {
+        let pair = item.as_array().filter(|l| l.len() == 2).ok_or_else(|| {
+            invalid_member(
+                &format!("reviews.same_family_pairs.{i}"),
+                "is not a pair of [author, reviewer] model names",
+            )
+        })?;
+        let author = pair[0]
+            .as_str()
+            .filter(|s| run::model_name(s, false))
+            .ok_or_else(|| {
+                invalid_member(
+                    &format!("reviews.same_family_pairs.{i}.0"),
+                    "is not a valid exact model name",
+                )
+            })?;
+        let reviewer = pair[1]
+            .as_str()
+            .filter(|s| run::model_name(s, false))
+            .ok_or_else(|| {
+                invalid_member(
+                    &format!("reviews.same_family_pairs.{i}.1"),
+                    "is not a valid exact model name",
+                )
+            })?;
+        let (Some(af), Some(rf)) = (review::family_of(author), review::family_of(reviewer)) else {
+            return Err(invalid_member(
+                &format!("reviews.same_family_pairs.{i}"),
+                "holds a model of an unknown family",
+            ));
+        };
+        if af != rf {
+            return Err(invalid_member(
+                &format!("reviews.same_family_pairs.{i}"),
+                "pairs models of different families",
+            ));
+        }
+        if let Some(groups) = rank {
+            let (Some(ar), Some(rr)) = (rank_of(groups, author), rank_of(groups, reviewer)) else {
+                return Err(invalid_member(
+                    &format!("reviews.same_family_pairs.{i}"),
+                    "holds an unranked model",
+                ));
+            };
+            if rr > ar {
+                return Err(invalid_member(
+                    &format!("reviews.same_family_pairs.{i}"),
+                    "reviewer stands below author in reviews.rank",
+                ));
+            }
+        }
+        out.push((author.to_owned(), reviewer.to_owned()));
+    }
+    Ok(out)
+}
+/// The optional `reviews.same_family_pairs` list of a policy JSON object (`specs/ap/policy.md` R12).
+pub(crate) fn same_family_pairs(policy: &Value) -> Result<Option<Vec<(String, String)>>, Failure> {
+    let Some(v) = policy
+        .get("reviews")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("same_family_pairs"))
+    else {
+        return Ok(None);
+    };
+    let rank = review_rank(policy)?;
+    parse_same_family_pairs(v, rank.as_deref()).map(Some)
+}
 /// The 0-based group index of `model` in `groups` (0 is highest), or `None` if unranked.
 pub(crate) fn rank_of(groups: &[Vec<String>], model: &str) -> Option<usize> {
     groups
@@ -525,6 +609,11 @@ pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Fail
             }),
             "rank" => {
                 parse_review_rank(v)?;
+                true
+            }
+            "same_family_pairs" => {
+                let rank = reviews.get("rank").map(parse_review_rank).transpose()?;
+                parse_same_family_pairs(v, rank.as_deref())?;
                 true
             }
             "directory" => word.is_some_and(|d| {
@@ -1224,13 +1313,14 @@ pub fn train_release(policy: &Value) -> Result<bool, Failure> {
 /// The path of the host's policy file in this repository (R27, R28).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
-const OWNER_LISTS: [&str; 6] = [
+const OWNER_LISTS: [&str; 7] = [
     "models.allowed",
     "models.never",
     "routing.map",
     "quota_routing.tiers",
     "reviews.models",
     "reviews.rank",
+    "reviews.same_family_pairs",
 ];
 /// The most bytes of a key of `--request` or `--eval-run` (R26).
 const KEY_MOST: usize = 120;

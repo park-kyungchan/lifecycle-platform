@@ -5397,3 +5397,181 @@ fn r16_longest_gate_path_wins_over_colon_prefix() {
     assert_eq!(v["missing"], json!(["ci/x"]));
     assert_eq!(v["weakened"], json!([]));
 }
+
+// spec: specs/ap/review.md#R6
+// spec: specs/ap/review.md#R14
+#[test]
+fn r6_r14_same_family_pairs_admission() {
+    let rank = json!([
+        ["opus"],
+        ["fable"],
+        ["gemini-4-neon-*"],
+        ["sonnet"],
+        ["gemini-helium-*"],
+    ]);
+    let base_policy = |pairs: Option<Value>, with_rank: bool| {
+        let mut p = admission_policy(Some(true));
+        p["models"]["allowed"] =
+            json!(["opus", "sonnet", "gemini-4-neon-high", "gemini-helium-high",]);
+        p["accounts"] = json!({
+            "claude": ["/scratch/a"],
+            "agy": ["/scratch/g"],
+        });
+        p["quota_routing"]["tiers"] = json!({
+            "review_large": [
+                {"runtime": "claude", "model": "opus", "effort": "high"},
+                {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
+            ],
+            "review_medium": [
+                {"runtime": "claude", "model": "sonnet", "effort": "medium"},
+                {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"},
+            ],
+        });
+        let mut rev = json!({});
+        if with_rank {
+            rev["rank"] = rank.clone();
+        }
+        if let Some(sp) = pairs {
+            rev["same_family_pairs"] = sp;
+        }
+        if !rev.as_object().unwrap().is_empty() {
+            p["reviews"] = rev;
+        }
+        p
+    };
+    let req_with = |author_model: Option<&str>, reviewer: &str, author_family: Option<&str>| {
+        let mut r = admission_request(reviewer, author_family);
+        if let Some(am) = author_model {
+            r["author_model"] = json!(am);
+        }
+        r
+    };
+    let policy = base_policy(Some(json!([["opus", "opus"]])), true);
+
+    // Author opus, reviewer opus: admitted with same_family_admitted, no owner_word, no quota read.
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply(
+            "opus",
+            "anthropic",
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ])
+    .with_policy(&policy);
+    assert_eq!(
+        execute(&mut s, "start", &req_with(Some("opus"), "opus", None))
+            .unwrap()
+            .1,
+        0
+    );
+    s.finish();
+
+    // Author opus, reviewer opus with owner_word: admitted by the standing pair without reading the word.
+    let mut req_word = req_with(Some("opus"), "opus", None);
+    req_word["owner_word"] = json!("w-unused");
+    let mut s = Script::new(vec![
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply(
+            "opus",
+            "anthropic",
+            json!({"author_family": "anthropic", "same_family_admitted": true}),
+        ),
+    ])
+    .with_policy(&policy);
+    assert_eq!(execute(&mut s, "start", &req_word).unwrap().1, 0);
+    s.finish();
+
+    // Author opus, lower reviewers (sonnet, gemini-4-neon-high, gemini-helium-high): refused review_below_author.
+    for reviewer in ["sonnet", "gemini-4-neon-high", "gemini-helium-high"] {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let detail = refusal(
+            &mut s,
+            "start",
+            &req_with(Some("opus"), reviewer, None),
+            "review_below_author",
+            "model",
+        );
+        assert_eq!(detail["groups"], rank, "{reviewer}");
+        assert!(s.calls.is_empty(), "{reviewer}: {:?}", s.calls);
+    }
+
+    // Author sonnet, reviewer opus or sonnet: refused review_same_family without an owner word.
+    for reviewer in ["opus", "sonnet"] {
+        let mut s = Script::new(vec![]).with_policy(&policy);
+        s.files.remove(PROMPT);
+        let detail = refusal(
+            &mut s,
+            "start",
+            &req_with(Some("sonnet"), reviewer, None),
+            "review_same_family",
+            "model",
+        );
+        assert_eq!(
+            detail,
+            json!({"family": "anthropic", "author_family": "anthropic"}),
+            "{reviewer}"
+        );
+        assert!(s.calls.is_empty(), "{reviewer}: {:?}", s.calls);
+    }
+
+    // Author gemini-helium-high, reviewer opus: admitted cross-family as today (no same_family_admitted).
+    let mut s = Script::new(vec![
+        quota_search_accounts(&[("a", 0.40)]),
+        search_reviews(vec![]),
+        pr(HEAD, "OPEN", "main"),
+        admission_apply("opus", "anthropic", json!({"author_family": "google"})),
+    ])
+    .with_policy(&policy);
+    assert_eq!(
+        execute(
+            &mut s,
+            "start",
+            &req_with(Some("gemini-helium-high"), "opus", None),
+        )
+        .unwrap()
+        .1,
+        0
+    );
+    s.finish();
+
+    // No author_model with reviews.rank present: invalid_input as today.
+    let mut s = Script::new(vec![]).with_policy(&policy);
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &req_with(None, "opus", Some("anthropic")),
+        "invalid_input",
+        "author_model",
+    );
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+
+    // No author_model without reviews.rank: never admitted via same_family_pairs.
+    let no_rank_with_pairs = base_policy(Some(json!([["opus", "opus"]])), false);
+    let mut s = Script::new(vec![]).with_policy(&no_rank_with_pairs);
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &req_with(None, "opus", Some("anthropic")),
+        "review_same_family",
+        "model",
+    );
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+
+    // Policy without same_family_pairs: opus by opus refused review_same_family as today.
+    let without_pairs = base_policy(None, true);
+    let mut s = Script::new(vec![]).with_policy(&without_pairs);
+    s.files.remove(PROMPT);
+    refusal(
+        &mut s,
+        "start",
+        &req_with(Some("opus"), "opus", None),
+        "review_same_family",
+        "model",
+    );
+    assert!(s.calls.is_empty(), "{:?}", s.calls);
+}
