@@ -19413,6 +19413,216 @@ esac
     let _ = f.run(&req);
 }
 
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_r58_place_released_between_probe_count_and_return_does_not_overadmit() {
+    let shared_dir = tempfile_dir("probe-race");
+    let shared_log = shared_dir.join("egress.jsonl");
+    let places_dir = shared_dir.join("pc-places");
+    let b_probe_out = shared_dir.join("b-probe.out");
+    let mkfifo = |name: &str| {
+        let p = shared_dir.join(name);
+        let st = Command::new("mkfifo").arg(&p).status().unwrap();
+        assert!(st.success(), "mkfifo {}", p.display());
+        p
+    };
+    let fifo_a_started = mkfifo("a-started");
+    let fifo_a_go = mkfifo("a-go");
+    let fifo_a_locked = mkfifo("a-locked");
+    let fifo_b_return = mkfifo("b-return");
+    let fifo_b_done = mkfifo("b-done");
+
+    let live_place_count = |dir: &Path| -> usize {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let read_fifo = |p: &Path| {
+        let st = Command::new("timeout")
+            .args([
+                "15",
+                "sh",
+                "-c",
+                "read -r _ < \"$1\"",
+                "_",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "read_fifo {}", p.display());
+    };
+    let write_fifo = |p: &Path| {
+        let st = Command::new("timeout")
+            .args([
+                "15",
+                "sh",
+                "-c",
+                "printf 'go\\n' > \"$1\"",
+                "_",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "write_fifo {}", p.display());
+    };
+
+    let mut f_a = Fake::new();
+    let mut f_b = Fake::new();
+    f_a.pc();
+    f_b.pc();
+    f_a.pc_mode("author");
+    f_b.pc_mode("author");
+    let shared_locks = f_a.t.join("pcwork");
+    let _ = std::fs::remove_dir_all(f_b.t.join("pcwork"));
+    std::os::unix::fs::symlink(&shared_locks, f_b.t.join("pcwork")).unwrap();
+    f_a.pc_readings(22, "0.50", 14_500 * 1024);
+    f_b.pc_readings(22, "0.50", 14_500 * 1024);
+    pc_policy_with(&mut f_a, 1.0, 3072, 1000, Some(1));
+    pc_policy_with(&mut f_b, 1.0, 3072, 1000, Some(1));
+    for f in [&mut f_a, &mut f_b] {
+        f.env.retain(|(k, _)| k != "AP_EGRESS_LOG");
+        f.env
+            .push(("AP_EGRESS_LOG".into(), shared_log.to_str().unwrap().into()));
+    }
+
+    // A: after reserving its place and starting launch, signal started, wait for B's probe to
+    // finish counting locks, then lock locks/<key>, emit `locked <nonce>`, signal locked, and hold
+    // the lock until B has finished.
+    let a_bin = f_a.t.join("tsbin/tailscale");
+    let a_real = f_a.t.join("tsbin/tailscale.real");
+    std::fs::rename(&a_bin, &a_real).unwrap();
+    let a_script = format!(
+        r#"#!/bin/bash
+set -o pipefail
+case "$*" in
+  *ap-stage-probe*|*ap-stage-fetch*|*ap-stage-patch*|ping*)
+    exec {real} "$@"
+    ;;
+  *)
+    timeout 15 sh -c 'printf "started\n" > "$1"' _ {fifo_a_started} || exit 1
+    timeout 15 sh -c 'read -r _ < "$1"' _ {fifo_a_go} || exit 1
+    mkdir -p {work}/locks
+    exec 9>{work}/locks/{key}
+    flock -w 10 9
+    printf '%s implementer\n' "$$" > {work}/locks/{key}.role
+    nonce=$(echo "$*" | sed -n "s/.*ap-stage'* '[^']*' '[^']*' '\([^']*\)'.*/\1/p")
+    [ -n "$nonce" ] || {{ echo "failed to parse nonce from: $*" >&2; exit 3; }}
+    printf 'stage: pc: locked %s\n' "$nonce" >&2
+    timeout 15 sh -c 'printf "locked\n" > "$1"' _ {fifo_a_locked} || exit 1
+    timeout 15 sh -c 'read -r _ < "$1"' _ {fifo_b_done} || exit 1
+    rm -f {work}/locks/{key}.role
+    exec 9>&-
+    exec {real} "$@"
+    ;;
+esac
+"#,
+        real = a_real.display(),
+        work = shared_locks.display(),
+        key = f_a.key(),
+        fifo_a_started = fifo_a_started.display(),
+        fifo_a_go = fifo_a_go.display(),
+        fifo_a_locked = fifo_a_locked.display(),
+        fifo_b_done = fifo_b_done.display(),
+    );
+    std::fs::write(&a_bin, a_script).unwrap();
+    let _ = forks::forking(|| {
+        Command::new("chmod")
+            .args(["0755", a_bin.to_str().unwrap()])
+            .status()
+    });
+
+    // B: run the probe (counting `locks/` before A locks), let A lock and release its place, then
+    // return the captured probe output only after A's place file is gone.
+    let b_bin = f_b.t.join("tsbin/tailscale");
+    let b_real = f_b.t.join("tsbin/tailscale.real");
+    std::fs::rename(&b_bin, &b_real).unwrap();
+    let b_script = format!(
+        r#"#!/bin/bash
+set -o pipefail
+case "$*" in
+  *ap-stage-probe*)
+    out=$({real} "$@")
+    rc=$?
+    printf '%s\n' "$out" > {b_probe_out}
+    timeout 15 sh -c 'printf "go\n" > "$1"' _ {fifo_a_go} || exit 1
+    timeout 15 sh -c 'read -r _ < "$1"' _ {fifo_b_return} || exit 1
+    printf '%s\n' "$out"
+    exit $rc
+    ;;
+  *)
+    exec {real} "$@"
+    ;;
+esac
+"#,
+        real = b_real.display(),
+        b_probe_out = b_probe_out.display(),
+        fifo_a_go = fifo_a_go.display(),
+        fifo_b_return = fifo_b_return.display(),
+    );
+    std::fs::write(&b_bin, b_script).unwrap();
+    let _ = forks::forking(|| {
+        Command::new("chmod")
+            .args(["0755", b_bin.to_str().unwrap()])
+            .status()
+    });
+
+    let req_a = f_a.pc_author("implementer", "a.md");
+    let mut req_b = f_b.pc_author("implementer", "b.md");
+    req_b["place_wait_seconds"] = json!(0);
+
+    let h_a = std::thread::spawn(move || f_a.run(&req_a));
+    read_fifo(&fifo_a_started);
+    assert_eq!(
+        live_place_count(&places_dir),
+        1,
+        "A must hold one place file before B probes"
+    );
+
+    let h_b = std::thread::spawn(move || {
+        let res = f_b.run(&req_b);
+        (f_b, res)
+    });
+    read_fifo(&fifo_a_locked);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while live_place_count(&places_dir) != 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    let remaining_places = live_place_count(&places_dir);
+    write_fifo(&fifo_b_return);
+
+    let (f_b, res_b) = h_b.join().unwrap();
+    write_fifo(&fifo_b_done);
+    let res_a = h_a.join().unwrap();
+    let probe_text = std::fs::read_to_string(&b_probe_out).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&shared_dir);
+
+    assert_eq!(remaining_places, 0, "A did not give its place back in time");
+    assert!(
+        probe_text.lines().any(|l| l == "stages 0"),
+        "B's probe must have counted 0 before A locked: {probe_text:?}"
+    );
+    let (v_a, s_a) = res_a.unwrap();
+    let (v_b, s_b) = res_b.unwrap();
+    assert_eq!(s_a, 0, "A: {v_a}");
+    assert_eq!(v_a["host_reason"], Value::Null, "A: {v_a}");
+    assert_eq!(s_b, 3, "B was admitted beyond the bound: {v_b}");
+    assert_eq!(v_b["host_reason"], json!("pc_busy"), "B: {v_b}");
+    assert_eq!(
+        v_b["host_bound"],
+        json!({"stages": 1, "bound": 1}),
+        "B: {v_b}"
+    );
+    assert!(
+        f_b.ts_launches().is_empty(),
+        "B must not launch beyond the bound: {:?}",
+        f_b.ts_launches()
+    );
+}
+
 fn tempfile_dir(prefix: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ap-test-{prefix}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

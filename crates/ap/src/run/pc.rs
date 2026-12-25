@@ -782,6 +782,9 @@ fn decide(
         quote(q.runtime.word()),
         quote(STAGES)
     );
+    // Count unshown local places before sending the probe so a stage that takes its lock and
+    // removes its place file while the probe is in flight cannot be missed by both (R58, R77).
+    let (pending_total, pending_review) = pending_places(s);
     let Some(out) = call(s, &["ssh", &stages.ssh, &text], PROBE_MS) else {
         return Place::Here("pc_unreachable");
     };
@@ -793,7 +796,6 @@ fn decide(
     let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
     let at = crate::watch::utc(wall.as_secs());
     let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
-    let (pending_total, pending_review) = pending_places(s);
     let total_stages = found.stages.saturating_add(pending_total);
     let total_review = found.stages_review.saturating_add(pending_review);
     let (bound, memory) = bound_of(&r, pc, &q.role, total_stages, total_review);
