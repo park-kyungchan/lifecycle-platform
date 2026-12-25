@@ -3682,6 +3682,7 @@ fn attempt(
         f.try_clone()
     };
     // A launch on the PC reads one payload on its standard input (R59).
+    let _release_place = ReleasePlace(pc);
     let mut staged = None;
     let prompt = match pc {
         Some(p) => {
@@ -3993,10 +3994,25 @@ fn attempt(
         ..Seen::default()
     };
     let (mut offset, mut partial, mut kept) = (0, vec![], true);
+    let (mut err_offset, mut err_partial, mut err_skip) = (0u64, vec![], false);
+    let mut place_locked = pc.is_none();
     // The launch's CPU is read every 30 seconds from its start, for every launch (R64).
     let mut cpu_last = started;
     let end = loop {
         let exited = !matches!(child.try_wait(), Ok(None));
+        if !place_locked
+            && let (Some(p), Some(made)) = (pc, &staged)
+            && saw_pc_locked(
+                errs,
+                &mut err_offset,
+                &mut err_partial,
+                &mut err_skip,
+                &made.nonce,
+            )
+        {
+            p.release_hold();
+            place_locked = true;
+        }
         follow(reader, &mut offset, &mut partial, &mut seen);
         kept &= named(&q.out, &mut record, &seen);
         if seen.over() {
@@ -4033,7 +4049,10 @@ fn attempt(
     // A last reading before the stop, after which the scope is collected (R64).
     read_cpu(&*s, &unit, &mut record, earlier.len());
     let stopped = stop(s, &unit, &mut child);
-    // The launch has ended: its derived sign-in goes (R15, R67).
+    // The launch has ended: its pending-place hold and derived sign-in go (R15, R58, R67).
+    if let Some(p) = pc {
+        p.release_hold();
+    }
     drop(sign);
     drop(agy_sign);
     drop(codex_sign);
@@ -4516,6 +4535,57 @@ fn agy_resume_reason_text(text: &str) -> Option<&'static str> {
         Some("token_expired")
     } else {
         None
+    }
+}
+/// Reads newly appended bytes of `errs` (without moving the file offset) looking for
+/// `stage: pc: locked <nonce>` (R58). Caps incomplete line buffering so a noisy stderr cannot grow.
+fn saw_pc_locked(
+    errs: &File,
+    offset: &mut u64,
+    partial: &mut Vec<u8>,
+    skip: &mut bool,
+    nonce: &str,
+) -> bool {
+    const MAX_LINE: usize = 4096;
+    let marker = format!("stage: pc: locked {nonce}");
+    let mut buf = [0u8; 4096];
+    loop {
+        let Ok(n) = errs.read_at(&mut buf, *offset) else {
+            return false;
+        };
+        if n == 0 {
+            return false;
+        }
+        *offset += n as u64;
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                if !*skip {
+                    let line = partial.strip_suffix(b"\r").unwrap_or(partial);
+                    if line == marker.as_bytes() {
+                        partial.clear();
+                        return true;
+                    }
+                }
+                partial.clear();
+                *skip = false;
+            } else if !*skip {
+                if partial.len() < MAX_LINE {
+                    partial.push(b);
+                } else {
+                    partial.clear();
+                    *skip = true;
+                }
+            }
+        }
+    }
+}
+/// Releases a PC placement's local hold when an attempt exits (or fails before launching).
+struct ReleasePlace<'a>(Option<&'a pc::Placed>);
+impl Drop for ReleasePlace<'_> {
+    fn drop(&mut self) {
+        if let Some(p) = self.0 {
+            p.release_hold();
+        }
     }
 }
 /// Reads up to 4 MiB of the tail of `errs` (leaving the handle's offset unchanged) and reports

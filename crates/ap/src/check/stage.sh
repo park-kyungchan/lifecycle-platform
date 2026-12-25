@@ -117,6 +117,7 @@ wait=$((start + limit - $(date +%s)))
 flock -w "$wait" 9 || bad "lock"
 locked=1
 rm -f -- "$work/locks/$key.role" && printf '%s %s\n' "$$" "$role" > "$work/locks/$key.role" || bad "lock"
+say "locked $nonce"
 touch -- "$work/used/$key"
 
 # A tree no call has used for seven days goes, under its key's lock (check.md R12).
@@ -673,23 +674,16 @@ def handle(c):
                 time.sleep(min(0.05, max(0.01, qd - now)))
         while True:
             if gone(c): return
-            wall_now = time.time()
-            held, unshown, free_fd = 0, 0, None
+            held, free_fd = 0, None
             for i in range(max_slots):
                 fd = os.open(os.path.join(locks_dir, f"build-slot.{i}"), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
                 try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    held += 1
-                    try:
-                        if (wall_now - os.fstat(fd).st_mtime) < 120: unshown += 1
-                    except OSError: unshown += 1
-                    os.close(fd); continue
+                except OSError: os.close(fd); held += 1; continue
                 if free_fd is None: free_fd = fd
                 else: os.close(fd)
             avail = mem_avail()
-            need_mb = (unshown + 1) * min_avail_mb
-            mem_ok = True if min_avail_mb == 0 else (avail is not None and avail - unshown * min_avail_mb >= min_avail_mb)
-            if free_fd is not None and held < max_slots and mem_ok:
+            mem_ok = True if min_avail_mb == 0 else (avail is not None and held < min(max_slots, avail // min_avail_mb))
+            if free_fd is not None and mem_ok:
                 sfd = free_fd; os.lseek(sfd, 0, os.SEEK_SET); os.ftruncate(sfd, 0)
                 os.write(sfd, (stage_key + "\n").encode("ascii")); os.close(qfd); qfd = None
                 c.sendall(f"ok {cargo_jobs}\n".encode("ascii"))
@@ -699,7 +693,7 @@ def handle(c):
             now = time.monotonic()
             if now >= td: c.sendall(b"timeout\n"); return
             if now >= qd:
-                c.sendall((f"memory_low {0 if avail is None else avail} {need_mb}\n" if not mem_ok else "queue_timeout\n").encode("ascii")); return
+                c.sendall((f"memory_low {0 if avail is None else avail} {min_avail_mb}\n" if not mem_ok else "queue_timeout\n").encode("ascii")); return
             time.sleep(min(0.25, max(0.01, qd - now)))
     except OSError: pass
     finally:
