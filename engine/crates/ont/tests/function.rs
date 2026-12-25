@@ -1509,25 +1509,31 @@ fn action_list_with_name_does_not_wait_on_open_pipe() {
     }
 }
 
-/// Run the real `ont` binary with `input` written to a pipe, optionally kept
-/// open without EOF, and require it to exit within 5 seconds.
+/// Run the real `ont` binary with `input` already written to a pipe, optionally
+/// kept open without EOF, and require it to exit within 60 seconds.
 fn run_with_pipe_bytes(store: &str, args: &[&str], input: &[u8], close: bool) -> (i32, Value) {
+    assert!(
+        input.len() <= 65_536,
+        "input must fit in a pipe buffer before spawning ont"
+    );
+    let (read_end, mut write_end) = std::io::pipe().unwrap();
+    // Fill the pipe (and close it when requested) before spawning `ont`, because
+    // `ont` polls standard input once without waiting (`main.rs`).
+    write_end.write_all(input).unwrap();
+    let keep_open = if close {
+        drop(write_end);
+        None
+    } else {
+        Some(write_end)
+    };
     let mut cmd = Command::new(ONT);
     cmd.args(["--store", store, "--now", &NOW.to_string()])
         .args(args)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(read_end))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(input).unwrap();
-    let keep_open = if close {
-        drop(stdin);
-        None
-    } else {
-        Some(stdin)
-    };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;

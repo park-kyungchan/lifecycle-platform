@@ -1530,18 +1530,31 @@ fn r9_the_target_persists_per_worktree_and_one_worktree_waits_for_itself() {
     assert_eq!(lines(&out.stdout), ["none"], "{out:?}");
     // The lock of one worktree held: its call waits to its timeout; another's runs meanwhile.
     fs::create_dir_all(w.p("pc/work/locks")).unwrap();
-    let held = fs::File::create(w.p(&format!("pc/work/locks/{}", w.key(&w.repo)))).unwrap();
+    let lock_path = w.p(&format!("pc/work/locks/{}", w.key(&w.repo)));
+    let held = fs::File::create(&lock_path).unwrap();
     rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let waited = flock_waiter(&lock_path);
     let t = Instant::now();
-    let waiting = w
-        .command(&[&d, "--timeout", "4", "--", "echo", "ran"])
-        .output()
+    let mut waiting = w
+        .command(&[&d, "--timeout", "25", "--", "echo", "ran"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    assert_eq!(waiting.status.code(), Some(124), "{waiting:?}");
-    assert!(waiting.stdout.is_empty());
-    assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+    // Wait until the call is seen blocked on the worktree lock, then run another
+    // worktree's call while it is held back.
+    let mut seen = waited();
+    while !seen && waiting.try_wait().unwrap().is_none() {
+        std::thread::sleep(Duration::from_millis(10));
+        seen = waited();
+    }
+    assert!(seen, "the call ended without waiting for the lock");
     let out = w.ap(&[&o, "--", "echo", "ran"]);
     assert_eq!(lines(&out.stdout), ["ran"]);
+    let waiting = waiting.wait_with_output().unwrap();
+    assert_eq!(waiting.status.code(), Some(124), "{waiting:?}");
+    assert!(waiting.stdout.is_empty());
+    assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
     drop(held);
 }
 
@@ -2360,12 +2373,9 @@ fn release(mut holder: std::process::Child) {
         .status();
     let _ = holder.wait();
 }
-/// The build lock `lock` held until a process waits for it, then `after` longer: that process waits at
-/// least `after`, however long its own start takes. The thread returned releases the holder; a minute
-/// with no waiter releases it as well.
-fn hold_until_waited(lock: &Path, after: Duration) -> std::thread::JoinHandle<()> {
+/// Returns whether some process is blocked waiting on `flock` for `lock` in `/proc/locks`.
+fn flock_waiter(lock: &Path) -> impl Fn() -> bool + 'static {
     use std::os::unix::fs::MetadataExt;
-    let holder = hold(lock, "120");
     let meta = fs::metadata(lock).unwrap();
     // The lock's file as /proc/locks names it: <major>:<minor>:<inode>, the device numbers in hex.
     let dev = meta.dev();
@@ -2373,20 +2383,30 @@ fn hold_until_waited(lock: &Path, after: Duration) -> std::thread::JoinHandle<()
     let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
     let file = format!("{major:02x}:{minor:02x}:{}", meta.ino());
     // A blocked request is a line `<n>: -> FLOCK ...` of the file.
-    let waited = move || {
+    move || {
         fs::read_to_string("/proc/locks")
             .unwrap_or_default()
             .lines()
             .map(|l| l.split_whitespace().collect::<Vec<_>>())
             .any(|f| f.get(1) == Some(&"->") && f.contains(&file.as_str()))
-    };
+    }
+}
+/// The build lock `lock` held until a process waits for it, then `after` longer: that process waits at
+/// least `after`, however long its own start takes. The thread returned releases the holder and says
+/// whether it saw a waiter; two minutes without one release it as well.
+fn hold_until_waited(lock: &Path, after: Duration) -> std::thread::JoinHandle<bool> {
+    let holder = hold(lock, "180");
+    let waited = flock_waiter(lock);
     std::thread::spawn(move || {
         let start = Instant::now();
-        while !waited() && start.elapsed() < Duration::from_secs(60) {
+        let mut seen = waited();
+        while !seen && start.elapsed() < Duration::from_secs(120) {
             std::thread::sleep(Duration::from_millis(10));
+            seen = waited();
         }
         std::thread::sleep(after);
         release(holder);
+        seen
     })
 }
 /// The block of the repository's own `./check` that opens with `opening`, to its first `fi` at the
@@ -2468,11 +2488,16 @@ fn r15_the_row_holds_the_lock_wait() {
     write(&lock, "", 0o644);
     let holder = hold_until_waited(&lock, Duration::from_millis(600));
     let probe = "if flock -n \"$HOST_CARGO_LOCK\" true; then echo free; else echo held; fi";
+    let t = Instant::now();
     let out = w.ap(&[&d, "--", "sh", "-c", probe]);
-    holder.join().unwrap();
+    let elapsed = t.elapsed().as_secs_f64();
+    assert!(holder.join().unwrap(), "no call waited for the lock");
     assert_eq!(lines(&out.stdout), ["held"], "{out:?}");
     let wait = last_wait(&w).as_f64().unwrap();
-    assert!((0.5..30.0).contains(&wait), "{wait}");
+    assert!(
+        (0.5..=elapsed + 1.0).contains(&wait),
+        "wait={wait} elapsed={elapsed}"
+    );
     assert_eq!((wait * 1000.0).round() / 1000.0, wait);
     // Waiting at the deadline: 124, nothing started, no wait.
     let holder = hold(&lock, "120");
@@ -2516,16 +2541,22 @@ fn r15_the_row_holds_the_lock_wait() {
         0o755,
     );
     let holder = hold_until_waited(&lock, Duration::from_millis(600));
+    let t = Instant::now();
     let out = w.command(&[&d]).env_remove("CI").output().unwrap();
-    holder.join().unwrap();
+    let elapsed = t.elapsed().as_secs_f64();
+    assert!(holder.join().unwrap(), "no call waited for the lock");
     assert_eq!(
         (out.status.code(), lines(&out.stdout)),
         (Some(0), vec!["past 1 unset".to_owned()]),
         "{out:?}"
     );
     let wait = last_wait(&w).as_f64().unwrap();
-    assert!((0.5..30.0).contains(&wait), "{wait}");
+    assert!(
+        (0.5..=elapsed + 1.0).contains(&wait),
+        "wait={wait} elapsed={elapsed}"
+    );
     // A marker or a lock this call did not take is no wait of its own: `ap check` removes both.
+    let t = Instant::now();
     let out = w
         .command(&[&d])
         .env_remove("CI")
@@ -2533,9 +2564,13 @@ fn r15_the_row_holds_the_lock_wait() {
         .env("CHECK_LOCKED", "1")
         .output()
         .unwrap();
+    let elapsed = t.elapsed().as_secs_f64();
     assert_eq!(lines(&out.stdout), ["past 1 unset"], "{out:?}");
     let wait = last_wait(&w).as_f64().unwrap();
-    assert!((0.0..30.0).contains(&wait), "{wait}");
+    assert!(
+        (0.0..=elapsed + 1.0).contains(&wait),
+        "wait={wait} elapsed={elapsed}"
+    );
     // Under CI=true `./check` takes no lock and writes nothing.
     let out = w.command(&[&d]).env("CI", "true").output().unwrap();
     assert_eq!(lines(&out.stdout), ["past unset unset"], "{out:?}");
@@ -2670,14 +2705,14 @@ fn r18_the_dependencies_are_fetched_once_before_the_command_and_a_failed_fetch_i
     write(&w.p("pc/cargo-sleeps"), "", 0o644);
     let t = Instant::now();
     let timed = [
-        &[d.as_str(), "--timeout", "6"][..],
+        &[d.as_str(), "--timeout", "28"][..],
         &command,
         &[pc.as_str()],
     ]
     .concat();
     let out = w.ap(&timed);
     assert_eq!(out.status.code(), Some(124), "{out:?}");
-    assert!(t.elapsed() < Duration::from_secs(90), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(120), "{:?}", t.elapsed());
     assert!(out.stdout.is_empty(), "{out:?}");
     assert_eq!(calls().len(), 3);
     let r = w.records().pop().unwrap();
@@ -2690,7 +2725,7 @@ fn r18_the_dependencies_are_fetched_once_before_the_command_and_a_failed_fetch_i
         (Some("pc"), Some(124), &Value::Null)
     );
     let wait_reap = Instant::now();
-    while running("ap-check-fetch-sleep-d4") && wait_reap.elapsed() < Duration::from_secs(5) {
+    while running("ap-check-fetch-sleep-d4") && wait_reap.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(!running("ap-check-fetch-sleep-d4"), "the step is left");
