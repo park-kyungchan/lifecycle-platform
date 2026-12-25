@@ -577,9 +577,7 @@ fn parse_verdict(raw: &str) -> Option<AnswerKind> {
         .or_else(|| strip_wrapped_pair(trimmed, "`"))
         .unwrap_or(trimmed)
         .trim();
-    let w_start = unwrapped
-        .trim_start_matches(|c| matches!(c, '*' | '`' | '_'))
-        .trim_start();
+    let w_start = unwrapped.trim_start_matches(['*', '`', '_']).trim_start();
     let w_end = w_start
         .find(|c: char| !c.is_alphabetic())
         .unwrap_or(w_start.len());
