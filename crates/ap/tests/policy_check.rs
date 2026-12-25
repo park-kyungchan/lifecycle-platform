@@ -1014,12 +1014,12 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     let p: Value = serde_json::from_slice(bytes).unwrap();
     // The host installs what the train's run built (`specs/ap/deliver.md` R87).
     assert!(ap::policy::train_release(&p).unwrap());
-    // The Lead's preference: agy gemini-helium-high first (AI Ultra x20), then claude opus.
+    // The Lead's preference: claude opus first, the Brain (the user's word, 2026-12-25), then agy gemini-helium-high.
     let lead = ap::policy::scheduling(&p).unwrap().unwrap();
     let pair = |c: &str, m: &str| (c.to_owned(), m.to_owned());
     assert_eq!(
         lead,
-        [pair("agy", "gemini-helium-high"), pair("claude", "opus")]
+        [pair("claude", "opus"), pair("agy", "gemini-helium-high")]
     );
     // Multi-provider allowed models (codex, agy, claude opus, sonnet and haiku), no *-xhigh, no fable.
     // sonnet is allowed as an author (owner request act-rq-fcf665dd20cfd524336728041aff2f8b).
