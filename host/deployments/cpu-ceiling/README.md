@@ -12,6 +12,7 @@ of its row's `sha256` in one pull request, installed again from its merge.
 | `lanes.slice.d/10-ceiling.conf` | `/etc/systemd/system/lanes.slice.d/10-ceiling.conf` | `CPUQuota=55%`, `CPUWeight=20` |
 | `user-0.slice.d/10-ceiling.conf` | `/etc/systemd/system/user-0.slice.d/10-ceiling.conf` | `CPUQuota=80%` |
 | `system.slice.d/10-ceiling.conf` | `/etc/systemd/system/system.slice.d/10-ceiling.conf` | `CPUQuota=100%` |
+| `night.slice.d/10-ceiling.conf` | `/etc/systemd/system/night.slice.d/10-ceiling.conf` | `CPUQuota=50%`, `CPUWeight=idle`, `MemoryHigh=2G`, `MemoryMax=3G` |
 
 Each file is the line `[Slice]` and its setting lines, nothing else: a changed byte is a new digest.
 
@@ -28,9 +29,14 @@ Systemd counts `CPUQuota` in per cent of one CPU; the host's two vCPUs are 200 %
   The three ceilings and that one add to 260 %, so the sum is a budget and not a bound: a database trial in
   `system.slice` can still fill a processor, and such trials belong on the PC. At 100 % the slice was still throttled in
   2 % of its periods.
+- `night.slice` keeps `CPUQuota=50%`, `CPUWeight=idle`, `MemoryHigh=2G`, `MemoryMax=3G`: it holds the four nightly
+  heavy jobs (`ap-disk-series.service`, `ap-pg-dump.service`, `ap-storage-check.service`, `ap-live-copy.service`) and
+  runs from 15Z to 21Z, midnight to six in Korea. Its weight gives way to every other slice. `user-0.slice`,
+  `lanes.slice`, `agents.slice` and the usual use of `system.slice` stay at 180 per cent; the sum with `night.slice`
+  (310 % with `system.slice` at 100 %) is over that and is kept down by the hour, not by the numbers.
 - In `agents.slice` (`Slice=agents.slice` in `deploy/`): `ap-deliver.service`, `ont-backup.service`,
-  `ap-measure-sessions.service`, `ap-storage-check.service`, `ap-restore-drill.service`, `ap-restore-drill-academy.service`,
-  `ap-disk-series.service`, and transient stage units placed under the policy's `work.slice`.
+  `ap-measure-sessions.service`, `ap-restore-drill.service`, `ap-restore-drill-academy.service`,
+  `ap-load-series.service`, `ap-pg-dump-hot.service`, and transient stage units placed under the policy's `work.slice`.
 - In `system.slice`, under its 100 %: `ap-pg` (PostgreSQL), `ap-watch.service`
   (`deploy/ap-watch.service:11`: no `Slice=`) and `ont-serve.service` (disabled, no `Slice=`).
 - `quota.ceiling` 25 equals the `agents.slice` drop-in. No running code sets the slice's quota at runtime: the
@@ -43,7 +49,7 @@ The Lead, as root, from the merged commit `<merge>` (in delivery's clone or any 
 
 1. The policy (`busy_limit` 90, `ceiling` 25) arrives by delivery, or by
    `host/scripts/install-etc.sh install <merge>`.
-2. Each drop-in, for `<s>` of `agents`, `lanes`, `user-0` and `system`:
+2. Each drop-in, for `<s>` of `agents`, `lanes`, `user-0`, `system` and `night`:
 
    ```sh
    git show <merge>:host/deployments/cpu-ceiling/<s>.slice.d/10-ceiling.conf > <temporary file>
@@ -56,6 +62,7 @@ The Lead, as root, from the merged commit `<merge>` (in delivery's clone or any 
    ```sh
    systemctl show -p CPUQuotaPerSecUSec agents.slice lanes.slice user-0.slice     # 250ms, 550ms, 800ms
    systemctl show -p CPUQuotaPerSecUSec system.slice     # CPUQuotaPerSecUSec=1s
+   systemctl show -p CPUQuotaPerSecUSec,CPUWeight,MemoryHigh,MemoryMax night.slice     # 500ms, idle (1), 2147483648, 3221225472
    ```
 
 The ceilings set by hand on 2026-12-24 (`systemctl set-property --runtime`) lie in `/run/systemd/system.control/` and win
@@ -83,6 +90,6 @@ This record removes none of them.
 Revert the pull request and deliver the revert, so that `ap`, the policy, the recorded files and their rows return to the
 previous commit together: an `ap` from before `hosts.pc.max_authors` refuses a policy that holds it (`policy_invalid`), and a
 rollback of `ap` alone leaves the policy as it is (`specs/ap/check.md` R16). For `agents` and
-`system`, install the earlier file from the reverting merge as above. `lanes` and `user-0` have no earlier file: remove
-`/etc/systemd/system/<s>.slice.d/10-ceiling.conf` for both. Then `systemctl daemon-reload` and read the quotas back. Do
+`system`, install the earlier file from the reverting merge as above. `lanes`, `user-0` and `night` have no earlier file: remove
+`/etc/systemd/system/<s>.slice.d/10-ceiling.conf` for them. Then `systemctl daemon-reload` and read the quotas back. Do
 not remove a file that `host-artifacts.json` still names, because the watch opens `drift ... absent` for it.

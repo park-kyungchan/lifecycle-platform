@@ -66,6 +66,12 @@
     "sanitization": "none; the repository's copy is the source, installed from the merged commit"
   },
   {
+    "source": "/etc/systemd/system/night.slice.d/10-ceiling.conf",
+    "destination": "deployments/cpu-ceiling/night.slice.d/10-ceiling.conf",
+    "sha256": "da313e51808b149dbca0f063fc946fd6a227b21bf81655d13a3032cba6e33e26",
+    "sanitization": "none; the repository's copy is the source, installed from the merged commit"
+  },
+  {
     "source": "/usr/local/lib/agent-platform/pc-stage-install-tools.sh",
     "destination": "deployments/pc-stage-account/install-tools.sh",
     "sha256": "05e890f14733ea62382d95208305c0b88ec360ed1b1ecd38465bb78baa4d3f78",
