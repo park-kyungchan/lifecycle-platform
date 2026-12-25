@@ -517,6 +517,7 @@ fn every_service_names_its_role() {
                 | "ont-serve"
                 | "ap-disk-series"
                 | "ap-live-copy"
+                | "ap-pupil-terms"
                 | "ap-load-series"
                 | "ap-pg"
                 | "ap-pg-dump"

@@ -1,11 +1,11 @@
 [Unit]
-Description=ap watch --triage-records once after delivery and daily
+Description=ap watch --triage-records once after delivery and hourly
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 
 [Timer]
-# `ap deliver`'s `enable --now` of this new timer runs the triage two minutes after it, then daily (R54).
+# `ap deliver`'s `enable --now` of this new timer runs the triage two minutes after it, then hourly (R54).
 OnActiveSec=2min
-OnUnitActiveSec=1d
+OnUnitActiveSec=1h
 RandomizedDelaySec=5s
 AccuracySec=1s
 Unit=ap-record-triage.service
