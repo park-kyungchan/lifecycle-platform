@@ -1324,6 +1324,71 @@ class ApAdhocRunUnitTest(unittest.TestCase):
             ["--restricted", "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--output-format", "json"],
         )
 
+    # spec: specs/ap/review.md#R14
+    def test_claude_same_family_review_uses_no_resume_or_continue(self) -> None:
+        log_path = self.t / "claude-fresh-invoc.json"
+        caller_dir = self.t / "caller-cwd"
+        caller_dir.mkdir()
+        (caller_dir / "author-secret.txt").write_text("do not see\n", encoding="utf-8")
+        allowed_dir = self.t / "allowed-read"
+        allowed_dir.mkdir()
+        spy = self.t / "claude"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['INVOC_LOG'], 'w', encoding='utf-8') as fh:\n"
+            "    json.dump({'argv': sys.argv[1:], 'cwd': os.getcwd(), 'entries': os.listdir(os.getcwd())}, fh)\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        (self.t / "claude-pick").write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        (self.t / "claude-pick").chmod(0o755)
+        prompt = self.t / "cl-fresh.md"
+        prompt.write_text("Review freshly.\n", encoding="utf-8")
+
+        r = self._run(
+            "--trace-id", "cl-fresh-review",
+            "--runtime", "claude",
+            "--task", "review",
+            "--role", "same_family_review",
+            "--session", "sess-author",
+            "--read-dir", str(allowed_dir),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CLAUDE_BIN=str(spy),
+                AP_ADHOC_CLAUDE_PICK=str(self.t / "claude-pick"),
+                INVOC_LOG=str(log_path),
+            ),
+            cwd=caller_dir,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rec = json.loads(log_path.read_text(encoding="utf-8"))
+        argv = rec["argv"]
+        for flag in ("--resume", "--continue", "-r", "-c", "--session-id", "--fork-session"):
+            self.assertFalse(
+                any(
+                    t == flag
+                    or t.startswith(flag + "=")
+                    or (len(flag) == 2 and flag.startswith("-") and t.startswith(flag))
+                    for t in argv
+                ),
+                (flag, argv),
+            )
+        self.assertNotIn("sess-author", argv)
+        add_dirs = [argv[i + 1] for i, tok in enumerate(argv) if tok == "--add-dir"]
+        self.assertEqual(add_dirs, [os.path.realpath(str(allowed_dir))])
+        seen_cwd = os.path.realpath(rec["cwd"])
+        self.assertNotEqual(seen_cwd, os.path.realpath(str(caller_dir)))
+        self.assertEqual(rec["entries"], [])
+        self.assertTrue(self.mod._is_allowed_read_dir(Path(seen_cwd)), seen_cwd)
+        self.assertFalse(Path(seen_cwd).exists())
+
     def test_read_dir_passed_to_agy_and_claude_and_refused_for_codex(self) -> None:
         d1 = self.t / "extra-one"
         d2 = self.t / "extra-two"
@@ -1745,13 +1810,20 @@ class ApAdhocRunUnitTest(unittest.TestCase):
                 self.assertEqual(records[0]["entries"], [])
                 self.assertFalse(Path(seen).exists())
 
-            # Caller below /tmp keeps its directory.
+            # Caller below /tmp: agy keeps its directory; claude review always gets a new empty directory.
             with self.subTest(runtime=runtime, caller=str(tmp_caller)):
                 r = run_case(runtime, str(tmp_caller), "tmp")
                 self.assertEqual(r.returncode, 0, r.stderr)
                 records = [json.loads(line) for line in cwd_log.read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(len(records), 1)
-                self.assertEqual(os.path.realpath(records[0]["cwd"]), os.path.realpath(str(tmp_caller)))
+                seen = os.path.realpath(records[0]["cwd"])
+                if runtime == "claude":
+                    self.assertTrue(self.mod._is_allowed_read_dir(Path(seen)), seen)
+                    self.assertNotEqual(seen, os.path.realpath(str(tmp_caller)))
+                    self.assertEqual(records[0]["entries"], [])
+                    self.assertFalse(Path(seen).exists())
+                else:
+                    self.assertEqual(seen, os.path.realpath(str(tmp_caller)))
 
             # Disallowed system temp directory refuses before running the child.
             with self.subTest(runtime=runtime, caller="/", tmpdir="/var/tmp"):

@@ -716,6 +716,96 @@ class LeadReviewTest(unittest.TestCase):
         closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
         self.assertEqual(len(closes), 2)
         self.assertTrue(all("report" in c for c in closes))
+    # spec: specs/ap/review.md#R6
+    # spec: specs/ap/review.md#R14
+    def test_45_same_family_pairs_and_fresh_run(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        pol = self.root / "policy-pairs.json"
+        pol.write_text(json.dumps({
+            "models": {
+                "allowed": ["opus", "sonnet", "gemini-4-neon-high", "gemini-helium-high"],
+                "never": ["*-xhigh"],
+            },
+            "reviews": {
+                "rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]],
+                "same_family_pairs": [["opus", "opus"]],
+            },
+            "routing": {"cross_family": True},
+        }))
+        env = {"AP_POLICY_FILE": str(pol)}
+        base_args = ["10", "--intent", "i1", "--goal-file", str(g), "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)]
+        # Author opus, default reviewer (claude, opus): admitted without --owner-word, passes base to ap review start, runs with same_family_review.
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, [*base_args, "--author-model", "opus"], extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        starts = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]]
+        self.assertEqual(len(starts), 1)
+        base_val = starts[0].get("base", "")
+        self.assertTrue(len(base_val) == 40 and all(c in "0123456789abcdef" for c in base_val), starts[0])
+        adhoc = self._calls("ap-adhoc-run")[0]["argv"]
+        self.assertEqual(adhoc[adhoc.index("--role") + 1], "same_family_review")
+        self.assertNotIn("--author-family", adhoc)
+        for flag in ("--resume", "-r", "--continue", "-c", "--session-id", "--fork-session"):
+            self.assertFalse(any(t == flag or t.startswith(flag + "=") for t in adhoc), (flag, adhoc))
+        # Standing pair together with --unit is refused early with one clear sentence before any call.
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, [*base_args, "--author-model", "opus", "--unit", "u1"], extra=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("review_same_family: "), r.stderr)
+        self.assertIn("--unit", r.stderr)
+        self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [])
+        # Author opus, lower reviewers (sonnet, neon, helium): refused review_below_author.
+        for label, extra_args in [
+            ("sonnet", ["--runtime", "claude", "--model", "sonnet"]),
+            ("neon", ["--runtime", "agy", "--family", "neon", "--effort", "high"]),
+            ("helium", ["--runtime", "agy", "--family", "helium", "--effort", "high"]),
+        ]:
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, [*base_args, "--author-model", "opus", *extra_args], extra=env)
+            self.assertEqual(r.returncode, 2, (label, r.stderr))
+            self.assertTrue(r.stderr.startswith("review_below_author: "), (label, r.stderr))
+            self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], label)
+        # Author sonnet, reviewer opus or sonnet: refused review_same_family without --owner-word.
+        for reviewer in ("opus", "sonnet"):
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, [*base_args, "--author-model", "sonnet", "--runtime", "claude", "--model", reviewer], extra=env)
+            self.assertEqual(r.returncode, 2, (reviewer, r.stderr))
+            self.assertTrue(r.stderr.startswith("review_same_family: "), (reviewer, r.stderr))
+            self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], reviewer)
+        # Author gemini-helium-high, default reviewer (claude, opus): cross_family_review as today.
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, [*base_args, "--author-model", "gemini-helium-high"], extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        adhoc = self._calls("ap-adhoc-run")[0]["argv"]
+        self.assertEqual(adhoc[adhoc.index("--role") + 1], "cross_family_review")
+        self.assertEqual(adhoc[adhoc.index("--author-family") + 1], "google")
+        # Malformed, duplicate, disallowed, or never same_family_pairs is refused policy_invalid before any call.
+        for bad in (
+            [],
+            [["opus", "opus*"]],
+            [["opus", "gemini-4-neon-high"]],
+            [["opus", "sonnet"]],
+            [["opus", "opus"], ["opus", "opus"]],
+            [["fable", "fable"]],
+            [["opus-xhigh", "opus-xhigh"]],
+        ):
+            bad_pol = self.root / "policy-bad.json"
+            bad_pol.write_text(json.dumps({
+                "models": {
+                    "allowed": ["opus", "sonnet", "gemini-4-neon-high", "opus-xhigh"],
+                    "never": ["*-xhigh"],
+                },
+                "reviews": {
+                    "rank": [["opus", "opus-xhigh"], ["fable"], ["gemini-4-neon-*"], ["sonnet"]],
+                    "same_family_pairs": bad,
+                },
+                "routing": {"cross_family": True},
+            }))
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, [*base_args, "--author-model", "opus"], extra={"AP_POLICY_FILE": str(bad_pol)})
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertTrue(r.stderr.startswith("policy_invalid: "), (bad, r.stderr))
+            self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], bad)
     def test_44_default_effort_claude_and_agy(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         pol = self.root / "policy.json"

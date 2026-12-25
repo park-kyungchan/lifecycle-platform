@@ -259,16 +259,22 @@ def _is_allowed_read_dir(resolved: Path) -> bool:
     return False
 
 
-def _prepare_child_cwd(runtime: str) -> tuple[str | None, str | None]:
-    """Return (child_cwd, tmp_dir_to_remove) for read-only agy/claude child runs."""
+def _prepare_child_cwd(runtime: str, task: str | None = None) -> tuple[str | None, str | None]:
+    """Return (child_cwd, tmp_dir_to_remove) for read-only agy/claude child runs.
+
+    Claude review runs always start in a new empty directory of their own so only --read-dir
+    is readable (`specs/ap/review.md` R14).
+    """
     if runtime not in ("agy", "claude"):
         return None, None
-    try:
-        caller_cwd = Path(os.path.realpath(os.getcwd()))
-    except OSError:
-        caller_cwd = None
-    if caller_cwd is not None and _is_allowed_read_dir(caller_cwd):
-        return None, None
+    always_fresh = runtime == "claude" and task == "review"
+    if not always_fresh:
+        try:
+            caller_cwd = Path(os.path.realpath(os.getcwd()))
+        except OSError:
+            caller_cwd = None
+        if caller_cwd is not None and _is_allowed_read_dir(caller_cwd):
+            return None, None
     tmp_root = Path(os.path.realpath(tempfile.gettempdir()))
     allowed_desc = ", ".join(str(r) for r in READ_DIR_ALLOWED_ROOTS)
     if not _is_allowed_read_dir(tmp_root):
@@ -1807,7 +1813,7 @@ def run_attempt(
     model = str(route["model"]).strip()
     effort = str(route.get("effort") or "").strip()
     home = str(route["home"]).strip()
-    child_cwd, tmp_cwd = _prepare_child_cwd(runtime)
+    child_cwd, tmp_cwd = _prepare_child_cwd(runtime, args.task)
     tmp_out: Path | None = None
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
