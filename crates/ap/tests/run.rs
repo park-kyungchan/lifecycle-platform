@@ -665,6 +665,116 @@ fn kill_group(pgid: u32) {
             .status()
     });
 }
+/// Duplicates `ap::host::run_command` because `run_command` is private and `Host::call` couples
+/// `spawn()` with waiting for exit; holding `forks::forking` across `Host::call` would keep the
+/// fork gate read-locked until the child exits and deadlock with `forks::settled()`.
+fn host_call(program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+    const LIMIT: u64 = 1_048_576;
+    let out_limit = if Path::new(program).file_name() == Some(std::ffi::OsStr::new("ont")) {
+        ap::host::ANSWER_LIMIT
+    } else {
+        LIMIT
+    };
+    let start = Instant::now();
+    let failed = |cause: &str, stream: Option<&str>| {
+        let mut detail = json!({
+            "cause": cause,
+            "ms": u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "bound_ms": ms,
+        });
+        if let Some(stream) = stream {
+            detail["stream"] = json!(stream);
+        }
+        if program == "ont" && cause == "timeout" {
+            detail["store"] = json!(ap::host::STORE_DOWN);
+        }
+        Failure {
+            code: "process_failed",
+            field: program.to_owned(),
+            detail,
+        }
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = forks::forking(|| cmd.spawn()).map_err(|_| failed("spawn", None))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| failed("spawn", None))?;
+    let body = if input.is_null() {
+        vec![]
+    } else {
+        serde_json::to_vec(input).map_err(|_| failed("stdin", None))?
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(stdin.write_all(&body));
+    });
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().ok_or_else(|| failed("spawn", None))?;
+    let stderr = child.stderr.take().ok_or_else(|| failed("spawn", None))?;
+    for (which, pipe, limit) in [
+        (true, Box::new(stdout) as Box<dyn Read + Send>, out_limit),
+        (false, Box::new(stderr) as Box<dyn Read + Send>, LIMIT),
+    ] {
+        let tx = out_tx.clone();
+        std::thread::spawn(move || {
+            let mut bytes = vec![];
+            let result = pipe
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| (which, bytes, limit));
+            let _ = tx.send(result);
+        });
+    }
+    let deadline = start + Duration::from_millis(ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill().and_then(|()| child.wait());
+                return Err(failed("timeout", None));
+            }
+        }
+    };
+    let written = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| failed("stdin", None))?;
+    if written.is_err() && status.success() {
+        return Err(failed("stdin", None));
+    }
+    let mut out = vec![];
+    let mut err = vec![];
+    for _ in 0..2 {
+        let (which, bytes, limit) = out_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| failed("output_read", None))?
+            .map_err(|_| failed("output_read", None))?;
+        if bytes.len() as u64 > limit {
+            return Err(failed(
+                "output_too_large",
+                Some(if which { "stdout" } else { "stderr" }),
+            ));
+        }
+        if which {
+            out = bytes;
+        } else {
+            err = bytes;
+        }
+    }
+    let exit = status.code().or_else(|| status.signal().map(|n| 128 + n));
+    Ok(Reply {
+        success: status.success(),
+        exit,
+        bytes: if out.is_empty() { err } else { out.clone() },
+        stdout: out,
+    })
+}
 impl System for Fake {
     fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         // The sign-in's renewal (`specs/ap/run-limits.md` R15): answered here, never by the CLI.
@@ -752,7 +862,7 @@ impl System for Fake {
             let ont = self.ont.as_mut().unwrap();
             if let Some(engine) = ont.engine.clone() {
                 let engine = engine.to_str().unwrap().to_owned();
-                return forks::forking(|| Host.call(&engine, args, input, ms));
+                return host_call(&engine, args, input, ms);
             }
             return match ont.answer(args, input) {
                 Ok((success, v)) => {
@@ -782,7 +892,7 @@ impl System for Fake {
             });
         }
         if program != "systemctl" {
-            return forks::forking(|| Host.call(program, args, input, ms));
+            return host_call(program, args, input, ms);
         }
         let unit = args.last().unwrap();
         let (success, stdout) = match args[0].as_str() {
@@ -19543,6 +19653,217 @@ fn pc_r88_hold_patch_accepts_equal_bytes_and_unreadable_debt_rule() {
     std::fs::remove_file(&unknown_debt).unwrap();
 }
 
+// spec: specs/ap/run.md#R88
+// Fails on the code before: `pc::owe` logged the debt-write error and returned `None`, so the
+// author still launched on the PC with no debt file (`status == 0`).
+#[test]
+fn pc_r88_unwritable_debt_file_refuses_author_and_leaves_reviewer_alone() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    // Replace `pc-patches` with a regular file so creating/writing the debt file fails.
+    let blocker = f.t.join("pc-patches");
+    std::fs::write(&blocker, b"not a dir").unwrap();
+    let (a, status) = f.run(&f.pc_author("implementer", "a1.md")).unwrap();
+    assert_eq!(
+        (
+            status,
+            &a["host"],
+            &a["host_reason"],
+            &a["unmet"],
+            &a["patch_reason"],
+            &a["attempts"],
+            &a["unit"],
+        ),
+        (
+            3,
+            &json!("pc"),
+            &json!("pc_patch_owed"),
+            &json!("pc_patch_owed"),
+            &Value::Null,
+            &json!([]),
+            &Value::Null,
+        ),
+        "{a}"
+    );
+    let detail = a["patch_detail"].as_str().expect("patch_detail");
+    assert!(
+        detail.contains("pc-patches") && detail.contains(".json") && detail.contains(": "),
+        "expected file path and error in patch_detail, got {detail:?}"
+    );
+    assert!(
+        f.ts_launches().is_empty(),
+        "author must not launch when debt file cannot be written: {:?}",
+        f.ts_launches()
+    );
+    // A reviewer (look) is not touched by an unwritable debt directory.
+    // Clear `pcbin/mode` so the fake CLI answers as a reviewer instead of returning `done`.
+    std::fs::remove_file(f.t.join("pcbin/mode")).unwrap();
+    let (r, rstatus) = f.run(&f.look("r1.md")).unwrap();
+    assert_eq!(
+        (rstatus, &r["host"], &r["host_reason"]),
+        (0, &json!("pc"), &Value::Null),
+        "{r}"
+    );
+    assert_eq!(f.ts_launches().len(), 1);
+}
+
+// spec: specs/ap/run.md#R88
+// Fails on the code before: `PATCH_FETCH` ended the `.restarted` mark write with `|| true`, so a
+// symlink blocking `.restarted` did not stop it; it ran `make_patch`, created `<nonce>.patch`
+// without `after_restart`, and settled the debt.
+#[test]
+fn pc_r88_restarted_mark_unwritable_keeps_debt_and_makes_no_patch() {
+    let mut f = Fake::owing("author-fail");
+    let owed_path = f.owed().remove(0);
+    let owed: Value = serde_json::from_slice(&std::fs::read(&owed_path).unwrap()).unwrap();
+    let key = owed["key"].as_str().unwrap().to_owned();
+    let nonce = owed["nonce"].as_str().unwrap().to_owned();
+    let pc_patch = f.t.join("pcwork/egress").join(format!("{nonce}.patch"));
+    let restarted =
+        f.t.join("pcwork/egress")
+            .join(format!("{nonce}.patch.restarted"));
+    let tree_lock = f.t.join("pcwork/locks").join(format!("{key}.tree"));
+    std::fs::remove_file(&pc_patch).unwrap();
+    let head = git_in(&f.p("cwd"), &["rev-parse", "HEAD"]);
+    std::fs::write(
+        &tree_lock,
+        format!(
+            "{nonce} {} 00000000-0000-0000-0000-000000000000\n",
+            head.trim()
+        ),
+    )
+    .unwrap();
+    // Block `.restarted` with a symlink so `[ ! -L "$f.restarted" ]` fails even under root.
+    std::os::unix::fs::symlink("/nonexistent", &restarted).unwrap();
+
+    let cwd2 = f.p("cwd2");
+    std::fs::create_dir_all(&cwd2).unwrap();
+    git_in(&cwd2, &["init", "-q"]);
+    std::fs::write(format!("{cwd2}/z.txt"), "z\n").unwrap();
+    git_in(&cwd2, &["add", "z.txt"]);
+    git_in(&cwd2, &["commit", "-q", "-m", "z"]);
+    git_in(
+        &cwd2,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let mut look = f.look("y.md");
+    look["cwd"] = json!(cwd2);
+    let _ = f.run(&look).unwrap();
+    assert!(
+        !pc_patch.exists(),
+        "no patch may be made without .restarted"
+    );
+    assert!(owed_path.exists(), "debt must stay when .restarted fails");
+    assert!(tree_lock.exists(), "tree lock must stay for retry");
+    assert_eq!(f.record("x.md")["patch_reason"], json!("pc_patch_waiting"));
+
+    // Once `.restarted` can be written, the next contact makes the patch with `after_restart`.
+    std::fs::remove_file(&restarted).unwrap();
+    let mut look2 = f.look("z.md");
+    look2["cwd"] = json!(cwd2);
+    let (lv, lstatus) = f.run(&look2).unwrap();
+    assert_eq!((lstatus, &lv["host"]), (0, &json!("pc")), "{lv}");
+    let v = f.record("x.md");
+    assert_eq!(v["patch_reason"], json!("pc_patch_late"), "{v}");
+    assert_eq!(v["patch_after_restart"], json!(true), "{v}");
+    assert!(!owed_path.exists());
+}
+
+// spec: specs/ap/run.md#R88
+// Fails on the code before: `PATCH_FETCH` exited 1 when `.restarted` could not be written, which
+// `take_patch` read as `Silent`, so `collect` stopped before fetching the second key's debt.
+#[test]
+fn pc_r88_restarted_mark_unwritable_skips_only_that_key_and_collects_later_debt() {
+    let mut f = Fake::owing("author-fail");
+    let owed1_path = f.owed().remove(0);
+    let owed1: Value = serde_json::from_slice(&std::fs::read(&owed1_path).unwrap()).unwrap();
+    let key1 = owed1["key"].as_str().unwrap().to_owned();
+    let nonce1 = owed1["nonce"].as_str().unwrap().to_owned();
+    // Ensure owed1 sorts BEFORE owed2.
+    let owed1_sorted = owed1_path
+        .parent()
+        .unwrap()
+        .join("00000000-0000-0000-0000-000000000001.json");
+    std::fs::rename(&owed1_path, &owed1_sorted).unwrap();
+    let pc_patch1 = f.t.join("pcwork/egress").join(format!("{nonce1}.patch"));
+    let restarted1 =
+        f.t.join("pcwork/egress")
+            .join(format!("{nonce1}.patch.restarted"));
+    let tree_lock1 = f.t.join("pcwork/locks").join(format!("{key1}.tree"));
+    std::fs::remove_file(&pc_patch1).unwrap();
+    let head = git_in(&f.p("cwd"), &["rev-parse", "HEAD"]);
+    std::fs::write(
+        &tree_lock1,
+        format!(
+            "{nonce1} {} 00000000-0000-0000-0000-000000000000\n",
+            head.trim()
+        ),
+    )
+    .unwrap();
+    // Block `.restarted` for key1 with a symlink so `[ ! -L "$f.restarted" ]` fails even as root.
+    std::os::unix::fs::symlink("/nonexistent", &restarted1).unwrap();
+
+    // Second debt on a different key that sorts later and has a ready patch.
+    let key2 = "fedcba9876543210";
+    let nonce2 = "00000000-0000-0000-0000-000000000002";
+    let out2 = f.p("x2.md");
+    let unit2 = "ap-run-owed-2.scope";
+    let rec2 = json!({
+        "role": "implementer", "runtime": "claude", "model": "m", "effort": "low",
+        "account": "pc-u", "session": "s2", "cwd": f.p("cwd"), "unit": unit2,
+        "state": "failed", "patch": null, "patch_reason": "pc_patch_waiting",
+        "patch_detail": null, "attempts": [{"patch_reason": "pc_patch_waiting", "patch_detail": null}]
+    });
+    std::fs::write(format!("{out2}.run.json"), rec2.to_string()).unwrap();
+    let owed2_path = owed1_path.parent().unwrap().join(format!("{nonce2}.json"));
+    std::fs::write(
+        &owed2_path,
+        json!({
+            "out": out2, "unit": unit2, "nonce": nonce2, "key": key2,
+            "ssh": owed1["ssh"], "work": owed1["work"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let patch2 = making("later.txt", "100644", "ok");
+    std::fs::write(
+        f.t.join("pcwork/egress").join(format!("{nonce2}.patch")),
+        &patch2,
+    )
+    .unwrap();
+
+    let cwd3 = f.p("cwd3");
+    std::fs::create_dir_all(&cwd3).unwrap();
+    git_in(&cwd3, &["init", "-q"]);
+    std::fs::write(format!("{cwd3}/z.txt"), "z\n").unwrap();
+    git_in(&cwd3, &["add", "z.txt"]);
+    git_in(&cwd3, &["commit", "-q", "-m", "z"]);
+    git_in(
+        &cwd3,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let mut look = f.look("y.md");
+    look["cwd"] = json!(cwd3);
+    let (v, status) = f.run(&look).unwrap();
+    assert_eq!(
+        (status, &v["host"]),
+        (0, &json!("pc")),
+        "pc_err={:?} v={v}",
+        f.text("y.md.pc.err")
+    );
+    assert!(
+        !pc_patch1.exists(),
+        "no patch may be made without .restarted"
+    );
+    assert!(owed1_sorted.exists(), "key1 debt must stay");
+    assert!(tree_lock1.exists(), "key1 tree lock must stay");
+    assert_eq!(f.record("x.md")["patch_reason"], json!("pc_patch_waiting"));
+    assert!(!owed2_path.exists(), "key2 debt must be collected");
+    let v2 = f.record("x2.md");
+    assert_eq!(v2["patch_reason"], json!("pc_patch_late"), "{v2}");
+}
+
 // ---- The token ceiling of a stage (specs/ap/run.md R86) ---------------------------------------
 
 /// A fake `claude` whose stream carries usage: one message of 600030 tokens (500000 of them cache
@@ -20354,12 +20675,8 @@ esac
             started = started.display(),
             events = events.display(),
         );
-        std::fs::write(&bin, script).unwrap();
-        let _ = forks::forking(|| {
-            Command::new("chmod")
-                .args(["0755", bin.to_str().unwrap()])
-                .status()
-        });
+        executable(&bin, &script);
+        forks::settled();
     };
 
     // Part A: One free place (`max_authors = 1`). Call A is admitted and blocked BEFORE taking
@@ -20505,12 +20822,8 @@ esac
             locked = locked_a.display(),
             release = release_a.display(),
         );
-        std::fs::write(&a_bin, a_script).unwrap();
-        let _ = forks::forking(|| {
-            Command::new("chmod")
-                .args(["0755", a_bin.to_str().unwrap()])
-                .status()
-        });
+        executable(&a_bin, &a_script);
+        forks::settled();
         let b_started_while_a_locked = Arc::new(AtomicBool::new(false));
         let b_flag = b_started_while_a_locked.clone();
         let mem_for_b = shared_mem.clone();

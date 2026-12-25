@@ -1,7 +1,7 @@
 //! The function `share` (`specs/ap/measure.md` R12, R13): the share of the write steps done as store actions and of
 //! the fact reads done as store queries, by role and for the groups of stages and of sessions, summed from the `days`
 //! the pass `sessions` stored. It reads the store only.
-use super::cost::run_window_filter;
+use super::cost::read_runs_in_window;
 use super::flow::parameters;
 use crate::host::{Failure, System, error};
 use crate::store;
@@ -49,9 +49,8 @@ pub(super) fn share(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<
     {
         return Err(error("unknown_intent", "intent"));
     }
-    let f = Some(run_window_filter(&since));
-    let sel = ["role", "intent", "unit", "days"];
-    let (runs, _) = store::search_every_filtered(s, st, "run", f, Some(&sel))?;
+    let sel = ["role", "intent", "unit", "days", "started_at", "ended_at"];
+    let runs = read_runs_in_window(s, st, &since, &sel)?;
     let units: BTreeMap<String, Value> = if intent.is_some() {
         let u = store::search_every_filtered(s, st, "unit", None, Some(&["intent"]))?.0;
         u.into_iter().collect()

@@ -716,4 +716,64 @@ class LeadReviewTest(unittest.TestCase):
         closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
         self.assertEqual(len(closes), 2)
         self.assertTrue(all("report" in c for c in closes))
+    def test_44_default_effort_claude_and_agy(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        pol = self.root / "policy.json"
+        pol.write_text(json.dumps({
+            "reviews": {"rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]]},
+            "routing": {"cross_family": True},
+            "units": {"approval": {"contract": "verifier", "guarded": ["AGENTS.md", "engine/**"], "sample": 5}},
+        }))
+        env = {"AP_POLICY_FILE": str(pol)}
+        def run_default(author, runtime, extra=()):
+            self.log.unlink(missing_ok=True)
+            args = ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", author, "--runtime", runtime, "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
+            r = self._run(REVIEW, args, extra=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+            adhoc = self._calls("ap-adhoc-run")[0]["argv"]
+            return start["effort"], adhoc[adhoc.index("--effort") + 1], start["model"]
+        # Unguarded path: claude defaults to medium; agy keeps high.
+        self.cfg["diff"] = "diff --git a/x.py b/x.py\n+ok\n"; self._save()
+        self.assertEqual(run_default("gemini-helium-high", "claude"), ("medium", "medium", "opus"))
+        self.assertEqual(run_default("sonnet", "agy"), ("high", "high", "gemini-4-neon-high"))
+        # Prefix lookalikes do not match `engine/**`.
+        self.cfg["diff"] = "diff --git a/engine-foo/x.py b/engine-foo/x.py\n+ok\n"; self._save()
+        self.assertEqual(run_default("gemini-helium-high", "claude"), ("medium", "medium", "opus"))
+        # Explicit --effort wins on unguarded path.
+        self.assertEqual(run_default("gemini-helium-high", "claude", ("--effort", "high")), ("high", "high", "opus"))
+        self.assertEqual(run_default("sonnet", "agy", ("--effort", "medium")), ("medium", "medium", "gemini-4-neon-medium"))
+        # Exact guarded path and directory-glob guarded path: claude defaults to high.
+        for path in ("AGENTS.md", "engine/src/lib.rs"):
+            self.cfg["diff"] = f"diff --git a/{path} b/{path}\n+ok\n"; self._save()
+            self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"), path)
+            # Explicit --effort wins on guarded path too.
+            self.assertEqual(run_default("gemini-helium-high", "claude", ("--effort", "low")), ("low", "low", "opus"), path)
+        # Missing policy file and malformed "guarded" value default to high on an unguarded path.
+        self.cfg["diff"] = "diff --git a/x.py b/x.py\n+ok\n"; self._save()
+        good = pol.read_text(); env["AP_POLICY_FILE"] = str(self.root / "missing-policy.json")
+        self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"))
+        pol.write_text(json.dumps({
+            "reviews": {"rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]]},
+            "routing": {"cross_family": True},
+            "units": {"approval": {"contract": "verifier", "guarded": "engine/**", "sample": 5}},
+        }))
+        env["AP_POLICY_FILE"] = str(pol)
+        self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"))
+        pol.write_text(good)
+        # With --since narrowing away an earlier guarded change, base..head still raises claude default to high.
+        repo, git, put = self._repo()
+        base = put({b"x.py": b"one\n", b"engine/a.rs": b"one\n"})
+        git("update-ref", "refs/remotes/origin/main", base)
+        first = put({b"engine/a.rs": b"two\n"})
+        head = put({b"x.py": b"two\n"})
+        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\nFix x.py.\n")
+        subprocess.run([shutil.which("git"), "-C", str(repo), "update-ref", "refs/remotes/origin/b", head], check=True)
+        self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n", "reviews": [{"key": "rev0", "head": first, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]}); self._save()
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--runtime", "claude", "--since", first, "--repo", "o/r", "--clone", str(repo), "--dir", str(self.task)], extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+        adhoc = self._calls("ap-adhoc-run")[0]["argv"]
+        self.assertEqual((start["effort"], adhoc[adhoc.index("--effort") + 1]), ("high", "high"))
 if __name__ == "__main__": unittest.main()

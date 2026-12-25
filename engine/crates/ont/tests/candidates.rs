@@ -171,19 +171,37 @@ fn history_does_not_consume_candidates_or_make_a_tail_continuation() {
             }
             f.append(rows);
             if count == 201 && mode == "visible" {
+                assert_eq!(ont::aggregate::SCAN_LIMIT, 40_000);
+                assert_eq!(ont::search::SCAN_LIMIT, 10_000);
+                let req = br#"{"object_type":"record","group_by":["status"],"metrics":["count"]}"#;
                 let out = ont::run(
                     &[
                         "--store".into(),
                         f.path().display().to_string(),
                         "aggregate".into(),
                     ],
-                    &br#"{"object_type":"record","group_by":["status"],"metrics":["count"]}"#[..],
+                    &req[..],
                     0,
                     0,
                 );
-                assert_eq!(
-                    serde_json::from_str::<Value>(&out.stdout).unwrap()["code"],
-                    "result_too_large"
+                let answered: Value = serde_json::from_str(&out.stdout).unwrap();
+                assert_eq!(answered["status"], "ok", "{answered}");
+                assert_eq!(answered["result"]["basis"]["scanned"], 10_203);
+                let ctx = ont::Context::new(f.path(), 10);
+                let Err(ont::Failure::Refused(r)) = ont::aggregate::aggregate_sql_with_limit(
+                    &ctx,
+                    req,
+                    &f.path(),
+                    ont::search::SCAN_LIMIT,
+                ) else {
+                    panic!("expected result_too_large at search::SCAN_LIMIT");
+                };
+                assert_eq!(r.code, "result_too_large");
+                assert!(
+                    r.extra["hint"]
+                        .as_str()
+                        .is_some_and(|h| h.contains("10,000")),
+                    "{r:?}"
                 );
             }
             let first = f.search(current(), Value::Null);
@@ -574,7 +592,25 @@ fn reader_parity(command: &str) {
     assert_eq!(answer["status"], "ok", "{answer}");
     assert_eq!(reader_text(&large, command, true), expected);
     let raw: Value = serde_json::from_str(&reader_text(&large, command, false)).unwrap();
-    assert_eq!(raw["code"], "result_too_large", "{raw}");
+    if command == "aggregate" {
+        assert_eq!(ont::aggregate::SCAN_LIMIT, 40_000);
+        assert_eq!(raw["status"], "ok", "{raw}");
+        assert_eq!(raw["result"]["basis"]["scanned"], 10_202);
+        let ctx = ont::Context::new(large.path(), 10);
+        let req = reader_request(command, false).to_string();
+        let Err(ont::Failure::Refused(r)) = ont::aggregate::aggregate_sql_with_limit(
+            &ctx,
+            req.as_bytes(),
+            &large.path(),
+            ont::search::SCAN_LIMIT,
+        ) else {
+            panic!("expected result_too_large at search::SCAN_LIMIT");
+        };
+        assert_eq!(r.code, "result_too_large");
+    } else {
+        assert_eq!(ont::search::SCAN_LIMIT, 10_000);
+        assert_eq!(raw["code"], "result_too_large", "{raw}");
+    }
     if command == "render" {
         assert_eq!(answer["rows"], 201);
     } else {
