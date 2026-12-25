@@ -298,10 +298,31 @@ fn user_said(content: &str, by_user: bool, agy: bool) -> Option<(Option<&str>, &
     };
     (name.is_none() || !words.is_empty()).then_some((name, words))
 }
+/// The text of a JSON string, or (when `allow_list`) of a content block list holding exactly one
+/// object of type `text` (with a string `text`) and no item of any other type than `image`.
+fn said_text(said: &Value, allow_list: bool) -> Option<&str> {
+    if let Some(s) = said.as_str() {
+        return Some(s);
+    }
+    if !allow_list {
+        return None;
+    }
+    let mut text = None;
+    for item in said.as_array()? {
+        match item["type"].as_str() {
+            Some("text") if text.is_none() => text = Some(item["text"].as_str()?),
+            Some("image") => {}
+            _ => return None,
+        }
+    }
+    text
+}
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
-/// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once; exactly one is the words.
+/// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once and a queued copy of a marked
+/// command giving no string of its own; exactly one is the words.
 fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
-    let mut found: Vec<String> = vec![];
+    let mut commands: Vec<(String, String)> = vec![];
+    let mut entries: Vec<(bool, String)> = vec![];
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -312,40 +333,65 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         {
             continue;
         }
-        let (time, said, by_user, agy_user) = match v["type"].as_str() {
+        let (time, said, by_user, agy_user, allow_list) = match v["type"].as_str() {
             Some("user") => {
-                let human = match &v["origin"] {
-                    Value::Null => true,
-                    o => o["kind"] == "human",
-                };
+                let origin_human = v["origin"]["kind"] == "human";
+                let human = v["origin"].is_null() || origin_human;
                 let row = v["rowSource"].as_str();
                 if !human || matches!(row, Some("harness" | "local" | "hook")) {
                     continue;
                 }
-                (&v["timestamp"], &v["message"]["content"], true, false)
+                (
+                    &v["timestamp"],
+                    &v["message"]["content"],
+                    true,
+                    false,
+                    origin_human,
+                )
             }
             Some("queue-operation") if v["operation"] == "enqueue" => {
-                (&v["timestamp"], &v["content"], false, false)
+                (&v["timestamp"], &v["content"], false, false, false)
             }
             Some("attachment")
                 if v["attachment"]["type"] == "queued_command"
                     && v["attachment"]["origin"]["kind"] == "human" =>
             {
-                (&v["timestamp"], &v["attachment"]["prompt"], false, false)
+                (
+                    &v["timestamp"],
+                    &v["attachment"]["prompt"],
+                    false,
+                    false,
+                    true,
+                )
             }
             Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                (&v["created_at"], &v["content"], true, true)
+                (&v["created_at"], &v["content"], true, true, false)
             }
             _ => continue,
         };
-        let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
+        let (Some(time), Some(w)) = (time.as_str(), said_text(said, allow_list)) else {
             continue;
         };
-        let Some((_, w)) = user_said(w, by_user, agy_user) else {
+        let Some((name, w)) = user_said(w, by_user, agy_user) else {
             continue;
         };
-        if time.starts_with(at) && !found.iter().any(|f| f == w) {
-            found.push(w.to_owned());
+        if time.starts_with(at) {
+            if let Some(n) = name {
+                commands.push((n.to_owned(), w.to_owned()));
+            }
+            entries.push((name.is_none() && !by_user, w.to_owned()));
+        }
+    }
+    let mut found: Vec<String> = vec![];
+    for (queued, w) in entries {
+        if queued
+            && slash_command(&w)
+                .is_some_and(|(n, args)| commands.iter().any(|(cn, cw)| cn == n && cw == args))
+        {
+            continue;
+        }
+        if !found.iter().any(|f| f == &w) {
+            found.push(w);
         }
     }
     match found.len() {
@@ -1068,7 +1114,12 @@ fn hook_reading(command: Option<&str>) -> String {
     let Some(name) = command else {
         return HOOK_READING.to_owned();
     };
-    let name: String = mask_secrets(name).chars().take(80).collect();
+    let masked = mask_secrets(name);
+    let mut n = masked.len().min(80);
+    while !masked.is_char_boundary(n) {
+        n -= 1;
+    }
+    let name = &masked[..n];
     format!("{HOOK_READING} Command: {name}.")
 }
 /// The sentence of the hook's line when `prompt`, or the text after its first token when it has the
@@ -1629,39 +1680,42 @@ fn settled(
         {
             continue;
         }
-        let (time, said, by_user) = if claude {
+        let (time, said, by_user, allow_list) = if claude {
             match v["type"].as_str() {
                 Some("user") => {
-                    let human = match &v["origin"] {
-                        Value::Null => true,
-                        o => o["kind"] == "human",
-                    };
+                    let origin_human = v["origin"]["kind"] == "human";
+                    let human = v["origin"].is_null() || origin_human;
                     let row = v["rowSource"].as_str();
                     if !human || matches!(row, Some("harness" | "local" | "hook")) {
                         continue;
                     }
-                    (&v["timestamp"], &v["message"]["content"], true)
+                    (
+                        &v["timestamp"],
+                        &v["message"]["content"],
+                        true,
+                        origin_human,
+                    )
                 }
                 Some("queue-operation") if v["operation"] == "enqueue" => {
-                    (&v["timestamp"], &v["content"], false)
+                    (&v["timestamp"], &v["content"], false, false)
                 }
                 Some("attachment")
                     if v["attachment"]["type"] == "queued_command"
                         && v["attachment"]["origin"]["kind"] == "human" =>
                 {
-                    (&v["timestamp"], &v["attachment"]["prompt"], false)
+                    (&v["timestamp"], &v["attachment"]["prompt"], false, true)
                 }
                 _ => continue,
             }
         } else {
             match v["type"].as_str() {
                 Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                    (&v["created_at"], &v["content"], true)
+                    (&v["created_at"], &v["content"], true, false)
                 }
                 _ => continue,
             }
         };
-        let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
+        let (Some(time), Some(w)) = (time.as_str(), said_text(said, allow_list)) else {
             continue;
         };
         let Some((name, w)) = user_said(w, by_user, !claude) else {

@@ -4588,3 +4588,338 @@ fn r32_ap_request_and_hooks_mask_before_writing_and_preserve_verification_and_st
         assert!(!s.contains(&gh_tok), "raw github token sent to store: {s}");
     }
 }
+
+// spec: specs/ap/request.md#R7
+// spec: specs/ap/request.md#R28
+// spec: specs/ap/request.md#R34
+#[test]
+fn defect2_list_form_accepted_with_human_origin_and_exclusions_refused() {
+    let queued_list = |origin: Value, prompt: Value| {
+        json!({"type": "attachment", "timestamp": T,
+            "attachment": {"type": "queued_command", "origin": origin, "prompt": prompt}})
+    };
+    let user_list = |origin: Option<Value>, content: Value| {
+        let mut v = json!({"type": "user", "timestamp": T, "sessionId": "sess-1",
+            "message": {"role": "user", "content": content}});
+        if let Some(o) = origin {
+            v["origin"] = o;
+        }
+        v
+    };
+    let human = json!({"kind": "human"});
+    let one_text = |s: &str| json!([{"type": "text", "text": s}]);
+    let with_image = |s: &str| {
+        json!([
+            {"type": "image", "source": {"type": "base64", "data": "AA=="}},
+            {"type": "text", "text": s}
+        ])
+    };
+
+    // Accepted in R7 (c) and Stop settled(): single text, and text + image.
+    for (label, prompt) in [
+        ("queued text", one_text("queued list words")),
+        ("queued image+text", with_image("queued list words")),
+    ] {
+        let line = queued_list(human.clone(), prompt);
+        assert_eq!(
+            from_record_words(&lines(std::slice::from_ref(&line)), AT),
+            "queued list words",
+            "{label}"
+        );
+        let mut f = F::new();
+        hook(&mut f, None, &submitted("queued list words")).unwrap();
+        let row = at_stop(&mut f, &[line]);
+        assert_eq!(stored(&row), whole("queued list words", true), "{label}");
+    }
+
+    // Accepted in R7 (a) and Stop settled() only when origin.kind == "human".
+    for (label, content) in [
+        ("user text", one_text("user list words")),
+        ("user image+text", with_image("user list words")),
+    ] {
+        let line = user_list(Some(human.clone()), content);
+        assert_eq!(
+            from_record_words(&lines(std::slice::from_ref(&line)), AT),
+            "user list words",
+            "{label}"
+        );
+        let mut f = F::new();
+        hook(&mut f, None, &submitted("user list words")).unwrap();
+        let row = at_stop(&mut f, &[line]);
+        assert_eq!(stored(&row), whole("user list words", true), "{label}");
+    }
+
+    // Excluded lines: neither from_record (R7) nor Stop settled() accepts them.
+    let refused_lines = [
+        ("user absent origin", user_list(None, one_text("hello"))),
+        (
+            "user null origin",
+            user_list(Some(Value::Null), one_text("hello")),
+        ),
+        (
+            "user non-human origin",
+            user_list(
+                Some(json!({"kind": "task-notification"})),
+                one_text("hello"),
+            ),
+        ),
+        (
+            "user rowSource harness",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "rowSource",
+                json!("harness"),
+            ),
+        ),
+        (
+            "user rowSource local",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "rowSource",
+                json!("local"),
+            ),
+        ),
+        (
+            "user rowSource hook",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "rowSource",
+                json!("hook"),
+            ),
+        ),
+        (
+            "user isMeta",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "isMeta",
+                json!(true),
+            ),
+        ),
+        (
+            "user isSidechain",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "isSidechain",
+                json!(true),
+            ),
+        ),
+        (
+            "user isCompactSummary",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "isCompactSummary",
+                json!(true),
+            ),
+        ),
+        (
+            "user list with tool_result",
+            user_list(
+                Some(human.clone()),
+                json!([{"type": "text", "text": "hello"}, {"type": "tool_result", "content": "out"}]),
+            ),
+        ),
+        (
+            "user list with other type",
+            user_list(
+                Some(human.clone()),
+                json!([{"type": "text", "text": "hello"}, {"type": "thinking", "thinking": "x"}]),
+            ),
+        ),
+        (
+            "user list with two text items",
+            user_list(
+                Some(human.clone()),
+                json!([{"type": "text", "text": "hello"}, {"type": "text", "text": "two"}]),
+            ),
+        ),
+        (
+            "user list with only image",
+            user_list(
+                Some(human.clone()),
+                json!([{"type": "image", "source": {"type": "base64", "data": "AA=="}}]),
+            ),
+        ),
+        ("user empty list", user_list(Some(human.clone()), json!([]))),
+        (
+            "user non-string text",
+            user_list(Some(human.clone()), json!([{"type": "text", "text": 42}])),
+        ),
+        (
+            "user cross-session",
+            user_list(
+                Some(human.clone()),
+                one_text("<cross-session-message from=\"uds:/x.sock\">go</cross-session-message>"),
+            ),
+        ),
+        (
+            "user delivery notice",
+            user_list(
+                Some(human.clone()),
+                one_text("[Cross-session delivery notice] held"),
+            ),
+        ),
+        (
+            "queued non-human origin",
+            queued_list(json!({"kind": "task-notification"}), one_text("hello")),
+        ),
+        (
+            "queued cross-session",
+            queued_list(
+                human.clone(),
+                one_text("<cross-session-message from=\"uds:/x.sock\">go</cross-session-message>"),
+            ),
+        ),
+        (
+            "queued delivery notice",
+            queued_list(
+                human.clone(),
+                one_text("[Cross-session delivery notice] held"),
+            ),
+        ),
+        (
+            "queued task-notification prefix",
+            queued_list(
+                human.clone(),
+                one_text("<task-notification>done</task-notification>"),
+            ),
+        ),
+        (
+            "queued event prefix",
+            queued_list(human.clone(), one_text("<event kind=\"x\">y</event>")),
+        ),
+        (
+            "queued list with tool_result",
+            queued_list(
+                human.clone(),
+                json!([{"type": "text", "text": "hello"}, {"type": "tool_result", "content": "out"}]),
+            ),
+        ),
+        (
+            "queued list with two text items",
+            queued_list(
+                human.clone(),
+                json!([{"type": "text", "text": "hello"}, {"type": "text", "text": "two"}]),
+            ),
+        ),
+        (
+            "queued list with only image",
+            queued_list(
+                human.clone(),
+                json!([{"type": "image", "source": {"type": "base64", "data": "AA=="}}]),
+            ),
+        ),
+        (
+            "queue-operation list",
+            json!({"type": "queue-operation", "timestamp": T, "operation": "enqueue", "content": one_text("hello")}),
+        ),
+        (
+            "USER_INPUT list",
+            json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": T, "content": one_text("hello")}),
+        ),
+    ];
+    for (label, line) in refused_lines {
+        let mut f = F::new();
+        f.files
+            .insert(PATH.into(), lines(std::slice::from_ref(&line)));
+        assert_eq!(
+            refusal(&mut f, &from(AT)).code,
+            "words_not_found",
+            "{label}"
+        );
+        let mut f = F::new();
+        hook(&mut f, None, &submitted("hello")).unwrap();
+        let row = at_stop(&mut f, &[line]);
+        assert_eq!(row["words_verified"], false, "{label}");
+    }
+}
+
+// spec: specs/ap/request.md#R7
+// spec: specs/ap/request.md#R33
+#[test]
+fn defect3_queued_copy_of_same_command_in_same_second_is_not_ambiguous() {
+    let enqueue = |c: &str| json!({"type": "queue-operation", "timestamp": T, "operation": "enqueue", "content": c});
+    let queued_list = |c: &str| {
+        json!({"type": "attachment", "timestamp": T,
+            "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                "prompt": [{"type": "text", "text": c}]}})
+    };
+    let marked = commanded(T, "/claude-print", Some("do it"));
+
+    // Queued copy (string or list, extra whitespace, either order) + marked line => "do it".
+    for (label, held) in [
+        (
+            "enqueue then marked",
+            vec![enqueue("/claude-print do it"), marked.clone()],
+        ),
+        (
+            "marked then enqueue",
+            vec![marked.clone(), enqueue("/claude-print  do it \n")],
+        ),
+        (
+            "queued list then marked",
+            vec![queued_list("/claude-print do it"), marked.clone()],
+        ),
+    ] {
+        let rec = lines(&held);
+        assert_eq!(from_record_words(&rec, AT), "do it", "{label}");
+    }
+
+    // Two different messages in one second stay words_ambiguous.
+    for (label, held) in [
+        (
+            "other command name",
+            vec![enqueue("/other do it"), marked.clone()],
+        ),
+        (
+            "other words",
+            vec![enqueue("/claude-print other"), marked.clone()],
+        ),
+        (
+            "unmarked user copy",
+            vec![typed(T, "/claude-print do it"), marked.clone()],
+        ),
+        (
+            "plain user line not marked",
+            vec![enqueue("/claude-print do it"), typed(T, "do it")],
+        ),
+        (
+            "two different marked",
+            vec![
+                commanded(T, "/a", Some("one")),
+                commanded(T, "/b", Some("two")),
+            ],
+        ),
+    ] {
+        let mut f = F::new();
+        f.files.insert(PATH.into(), lines(&held));
+        assert_eq!(
+            refusal(&mut f, &from(AT)).code,
+            "words_ambiguous",
+            "{label}"
+        );
+    }
+}
+
+// spec: specs/ap/request.md#R33
+#[test]
+fn defect5_hook_reading_cuts_command_name_to_80_bytes_on_char_boundary() {
+    // "/가..." -> '/' (1 byte) + 27 * '가' (81 bytes) = 82 bytes (28 chars, well under 80 chars).
+    // Stop takes the command name from `<command-name>` (not `slash_command`), so non-ASCII reaches hook_reading.
+    let name = format!("/{}", "가".repeat(27));
+    assert!(name.len() > 80 && name.chars().count() < 80);
+    let prompt = format!("{name} go");
+    let mut f = F::new();
+    hook(&mut f, None, &submitted(&prompt)).unwrap();
+    let row = at_stop(&mut f, &[commanded(T, &name, Some("go"))]);
+    assert_eq!(row["words_verified"], true);
+    let reading = row["reading"].as_str().unwrap().to_owned();
+    let prefix =
+        "Recorded by the hook of the CLI; kind and reading are not yet an agent's. Command: ";
+    let cut = reading
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix('.'))
+        .unwrap();
+    // 1 byte '/' + 26 * 3 bytes '가' = 79 bytes (27th '가' would be byte 82 > 80).
+    assert_eq!(cut.len(), 79, "{reading}");
+    assert_eq!(cut, format!("/{}", "가".repeat(26)));
+}
