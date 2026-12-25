@@ -10,7 +10,7 @@ encrypts with gpg, uploads to its own remote folder, verifies size and MD5, and 
 seven copies. Exits 0 ok/busy, 2 config error, 3 copy error, 4 partial copy (uploaded, some file,
 directory or repository unreadable).
 """
-import argparse, datetime, errno, fcntl, fnmatch, hashlib, io, json, os, re, resource, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
+import argparse, datetime, errno, fcntl, fnmatch, hashlib, io, json, os, re, resource, shutil, signal, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 
 DEFAULT_ROSTER_DIR = "/var/lib/agent-platform/private/pupil-terms"
@@ -32,15 +32,16 @@ CRED_RE = re.compile(r"(^|[._-])(credentials?|secrets?|service[-_]account)([._-]
 SCRATCH_SKIP_DIRS = frozenset({"wt", "target", "node_modules", ".git", "dist", "build", ".next", "fixtures", "tests", "__pycache__"})
 STUDENT_JSON_RE = re.compile(r'"(?:studentName|student_name)"\s*:\s*("[^"\r\n]{2,128}")')
 PLACEHOLDER_TERMS = frozenset({"test", "student", "example", "demo", "sample", "unknown", "none", "null"})
+BLOB_MAX_BYTES = 4 * 1024 * 1024
 RESTORE_TXT = """Live copy archive - restore instructions
 
-Holds: RESTORE.txt; work/<dir>/... (allowlisted task dirs); bundles/<repo>.bundle (unpushed commits: branches, detached HEADs).
+Holds: RESTORE.txt; work/<dir>/... (allowlisted task dirs); bundles/<repo>.bundle (unpushed commits: branches, detached HEADs); EQUAL.txt (when present: regular files up to 4 MiB equal to a blob on refs/remotes/origin/main, one line "<blob id> <mode> <repository> <JSON path>").
 Does not hold: uncommitted changes, stashes and ignored files of worktrees (work in progress is saved by a commit on its branch, pushed or not); symbolic links; credential/env/archive files; excluded names (edu, acad, academy, student, lesson, roster, dailytest, alimtalk, phone, private, wt, target, node_modules, .git, .ssh, .gnupg, __pycache__, store, data, evidence, batch, proof, checkpoint/export/backup/dump dirs); term-filter matches.
-Unpack whole into an empty mode-0700 directory: equal files are hard links across directories. A file that changed during both reads may mix two states; when present, CHANGED.txt lists those paths. Commands use only tar, cp, and git.
+Unpack whole into an empty mode-0700 directory: equal files are hard links across directories. A file that changed during both reads may mix two states; when present, CHANGED.txt lists those paths. Commands use only tar, cp, git, chmod, and mkdir.
 
 1. Unpack into an empty mode-0700 directory <extract>:
    tar -xzf <archive> -C <extract>
-2. Copy one task directory out as separate files (breaks hard links):
+2. Copy one task directory out as separate files (breaks hard links; lacks the files listed in EQUAL.txt, see step 4):
    cp -rp --no-preserve=links <extract>/work/<dir> <dest>
 3. Restore unpushed commits from <bundle> (<extract>/bundles/<repo>.bundle):
    git clone <repo-url> <clone>
@@ -48,23 +49,91 @@ Unpack whole into an empty mode-0700 directory: equal files are hard links acros
    git -C <clone> fetch <bundle> '+*:refs/backup/*'
    git -C <clone> show-ref
    git -C <clone> checkout --detach <ref>
+4. Restore all files listed in EQUAL.txt below <dest> (from clones at <clones>/<repo> with origin/main; decode JSON escapes if a path has backslashes):
+   while read -r id mode repo p; do
+     p="${p#\\"}"; p="${p%\\"}"
+     mkdir -p -- "<dest>/${p%/*}"
+     git -C "<clones>/$repo" cat-file blob "$id" > "<dest>/$p"
+     chmod "$mode" "<dest>/$p"
+   done < "<extract>/EQUAL.txt"
 """
+
+class Interrupted(BaseException):
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+_ACTIVE_PROCS: set[subprocess.Popen] = set()
+
+def _handle_stop(signum: int, _frame: object) -> None:
+    raise Interrupted(signum)
+
+def _popen(cmd: list[str], **kw: object) -> subprocess.Popen:
+    proc = subprocess.Popen(cmd, start_new_session=True, **kw)  # type: ignore[call-overload]
+    _ACTIVE_PROCS.add(proc)
+    return proc
+
+def _kill_group(proc: subprocess.Popen, sig: int) -> None:
+    try: os.killpg(proc.pid, sig)
+    except ProcessLookupError: pass
+    except OSError:
+        try: proc.send_signal(sig)
+        except OSError: pass
+
+def _reap_proc(proc: subprocess.Popen, grace: float = 1.0) -> None:
+    try:
+        if proc.poll() is None:
+            _kill_group(proc, signal.SIGTERM)
+            try: proc.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                _kill_group(proc, signal.SIGKILL)
+                try: proc.wait(timeout=grace)
+                except subprocess.TimeoutExpired: pass
+    finally:
+        _ACTIVE_PROCS.discard(proc)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try: stream.close()
+                except OSError: pass
+
+def kill_active_procs() -> None:
+    procs = list(_ACTIVE_PROCS)
+    for p in procs:
+        if p.poll() is None: _kill_group(p, signal.SIGTERM)
+    deadline = time.monotonic() + 2.0
+    for p in procs:
+        if p.poll() is None:
+            try: p.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                _kill_group(p, signal.SIGKILL)
+                try: p.wait(timeout=0.5)
+                except subprocess.TimeoutExpired: pass
+        _ACTIVE_PROCS.discard(p)
+        for stream in (p.stdin, p.stdout, p.stderr):
+            if stream is not None:
+                try: stream.close()
+                except OSError: pass
+
+def _run_proc(cmd: list[str], capture: bool = False, env: dict[str, str] | None = None) -> tuple[int, bytes]:
+    proc = None
+    try:
+        proc = _popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+        out, _ = proc.communicate()
+        return proc.returncode, (out if capture and out is not None else b"")
+    except OSError: return 127, b""
+    finally:
+        if proc is not None: _reap_proc(proc)
 
 def fail(code: str, rc: int) -> None: print(f"live-copy: {code}", file=sys.stderr); sys.exit(rc)
 
 def run_quiet(cmd: list[str], capture: bool = False) -> tuple[int, str]:
-    try:
-        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return r.returncode, (r.stdout.decode("utf-8", "surrogateescape") if capture else "")
-    except OSError: return 127, ""
+    rc, out = _run_proc(cmd, capture=capture)
+    return rc, (out.decode("utf-8", "surrogateescape") if capture else "")
 
 def run_git(cwd: Path, args: list[str | bytes], capture: bool = False) -> tuple[int, bytes]:
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     cmd = ["git", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-C", os.fsdecode(cwd), *(os.fsdecode(a) for a in args)]
-    try:
-        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-        return r.returncode, (r.stdout if capture else b"")
-    except OSError: return 127, b""
+    return _run_proc(cmd, capture=capture, env=env)
 
 def excluded(name: str, is_dir: bool) -> bool:
     low = name.lower()
@@ -213,8 +282,39 @@ def store_spool(tar: tarfile.TarFile, spool, arcname: str, size: int, mtime: int
     seen[digest_hex][exec_bits] = arcname  # type: ignore[index]
     return "stored"
 
-def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, terms: Terms = ((), (), 0), seen: Seen | None = None) -> str:
-    """Snapshot one regular file (retrying once if size or mtime changes), dedup by SHA-256, and filter student terms."""
+def collect_remote_blobs(repo_path: Path, repo_name: str, out: dict[bytes, str]) -> bool:
+    """Add SHA-1 blob digests (<= 4 MiB) reachable from refs/remotes/origin/main to out; return True on success."""
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    base = ["git", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-C", os.fsdecode(repo_path)]
+    p_rev = p_cat = None
+    found: list[bytes] = []
+    try:
+        p_rev = _popen([*base, "rev-list", "--objects", "--no-object-names", "refs/remotes/origin/main"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+        p_cat = _popen([*base, "cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)"],
+                       stdin=p_rev.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+        assert p_rev.stdout is not None and p_cat.stdout is not None
+        p_rev.stdout.close()
+        for raw in p_cat.stdout:
+            parts = raw.split()
+            if len(parts) == 3 and parts[0] == b"blob":
+                try:
+                    if int(parts[1]) <= BLOB_MAX_BYTES and len(parts[2]) == 40:
+                        found.append(bytes.fromhex(parts[2].decode("ascii")))
+                except ValueError:
+                    continue
+        rc_cat = p_cat.wait()
+        rc_rev = p_rev.wait()
+        if rc_rev != 0 or rc_cat != 0: return False
+        for d in found: out.setdefault(d, repo_name)
+        return True
+    except OSError: return False
+    finally:
+        for p in (p_rev, p_cat):
+            if p is not None: _reap_proc(p)
+
+def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, terms: Terms = ((), (), 0), seen: Seen | None = None, remote_blobs: dict[bytes, str] | None = None, equal_fh=None) -> str:
+    """Snapshot one regular file (retrying once if size or mtime changes), list equal origin blobs, dedup by SHA-256, and filter student terms."""
     if has_term(os.fsencode(arcname), terms): return "skipped"
     if seen is None: seen = {}
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -226,25 +326,53 @@ def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, te
             except OSError as exc: return "gone" if exc.errno in (errno.ENOENT, errno.ENOTDIR) else "unread"
             if not stat.S_ISREG(st.st_mode): return "named"
             limit = st.st_size if attempt == 1 else None
-            h = hashlib.sha256(); size = 0
-            with os.fdopen(fd, "rb") as src:
-                fd = -1
-                with spool.open("w+b") as dst:
+            use_buf = st.st_size <= BLOB_MAX_BYTES
+            buf: bytearray | None = bytearray() if use_buf else None
+            dst = None
+            h = hashlib.sha256() if not use_buf else None
+            size = 0
+            try:
+                with os.fdopen(fd, "rb") as src:
+                    fd = -1
+                    if not use_buf: dst = spool.open("w+b")
                     while True:
                         want = 65536 if limit is None else min(65536, limit - size)
                         if want <= 0: break
                         try: chunk = src.read(want)
                         except OSError as exc: return "gone" if exc.errno in (errno.ENOENT, errno.ENOTDIR) else "unread"
                         if not chunk: break
-                        size += len(chunk); h.update(chunk); dst.write(chunk)
+                        size += len(chunk)
+                        if buf is not None:
+                            if size <= BLOB_MAX_BYTES:
+                                buf.extend(chunk)
+                            else:
+                                dst = spool.open("w+b"); dst.write(buf); dst.write(chunk)
+                                h = hashlib.sha256(); h.update(buf); h.update(chunk); buf = None
+                        else:
+                            assert dst is not None and h is not None
+                            h.update(chunk); dst.write(chunk)
                     try: st2 = os.fstat(src.fileno())
                     except (OSError, AttributeError): st2 = None
                     was_changed = st2 is not None and (st2.st_size != st.st_size or st2.st_mtime_ns != st.st_mtime_ns or size != st.st_size)
                     if attempt == 0 and was_changed:
                         continue
                     final_st = st2 if st2 is not None else st
-                    res = store_spool(tar, dst, arcname, size, int(final_st.st_mtime), stat.S_IMODE(final_st.st_mode), h.hexdigest(), seen, terms)
+                    mode = stat.S_IMODE(final_st.st_mode)
+                    if buf is not None and not was_changed and remote_blobs:
+                        bh = hashlib.sha1(b"blob %d\0" % size); bh.update(buf); bd = bh.digest()
+                        repo = remote_blobs.get(bd)
+                        if repo is not None:
+                            if equal_fh is not None:
+                                equal_fh.write(f"{bd.hex()} {mode:04o} {repo} {json.dumps(arcname)}\n")
+                            return "equal"
+                    if buf is not None:
+                        res = store_spool(tar, io.BytesIO(buf), arcname, size, int(final_st.st_mtime), mode, hashlib.sha256(buf).hexdigest(), seen, terms)
+                    else:
+                        assert dst is not None and h is not None
+                        res = store_spool(tar, dst, arcname, size, int(final_st.st_mtime), mode, h.hexdigest(), seen, terms)
                     return "changed" if (attempt == 1 and was_changed and res != "skipped") else res
+            finally:
+                if dst is not None: dst.close()
         finally:
             if fd >= 0: os.close(fd)
     return "gone"
@@ -305,14 +433,28 @@ def cpu_seconds() -> float:
     s, c = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
     return (s.ru_utime + s.ru_stime) + (c.ru_utime + c.ru_stime)
 
-def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: Terms = ((), (), 0), extra_repos: list[tuple[str, Path]] = ()) -> tuple[str, int, int, int, int, int, int]:
+def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: Terms = ((), (), 0), extra_repos: list[tuple[str, Path]] = (), stats: dict[str, object] | None = None) -> tuple[str, int, int, int, int, int, int]:
     """Archive allowlisted task dirs and unpushed commit bundles; return (sha256, files, links, changed, skipped, named, unread)."""
-    spool = tmp / ".spool"; seen: Seen = {}; changed_paths: list[str] = []
-    files = links = changed = skipped = named = unread = 0
+    spool, equal_path = tmp / ".spool", tmp / ".equal.txt"
+    seen: Seen = {}; changed_paths: list[str] = []; dir_stats: list[tuple[str, int, int, int, float]] = []
+    files = links = equal = changed = skipped = named = unread = 0
+    repo_targets: list[tuple[str, Path]] = []; seen_repos: set[str] = set()
+    for entry in sorted(os.scandir(repos_dir), key=lambda e: e.name) if repos_dir.is_dir() else ():
+        if not entry.is_symlink() and entry.is_dir() and allowed_repo(entry.name) and (Path(entry.path) / ".git").exists():
+            repo_targets.append((entry.name, Path(entry.path))); seen_repos.add(entry.name)
+    for name, rpath in extra_repos:
+        if name in seen_repos: continue
+        try: ok = not rpath.is_symlink() and rpath.is_dir() and (rpath / ".git").exists()
+        except OSError: ok = False
+        if ok: repo_targets.append((name, rpath)); seen_repos.add(name)
+        else: unread += 1
+    remote_blobs: dict[bytes, str] = {}; blob_failed: set[str] = set()
+    for name, rpath in repo_targets:
+        if not collect_remote_blobs(rpath, name, remote_blobs): blob_failed.add(name)
     def on_walk_error(exc: OSError) -> None:
         nonlocal unread
         if exc.errno not in (errno.ENOENT, errno.ENOTDIR): unread += 1
-    with tarfile.open(tar_path, "w:gz", compresslevel=6) as tar:
+    with tarfile.open(tar_path, "w:gz", compresslevel=6) as tar, equal_path.open("w", encoding="utf-8") as equal_fh:
         add_bytes(tar, "RESTORE.txt", RESTORE_TXT.encode("utf-8"))
         if work_dir.is_dir():
             for top in sorted(os.scandir(work_dir), key=lambda e: e.name):
@@ -321,6 +463,7 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
                 except OSError as exc:
                     if exc.errno not in (errno.ENOENT, errno.ENOTDIR): unread += 1
                     continue
+                t_dir = time.monotonic(); d_files = d_links = d_equal = 0
                 for root, dirs, names in os.walk(top.path, topdown=True, followlinks=False, onerror=on_walk_error):
                     keep_dirs: list[str] = []
                     for d in sorted(dirs):
@@ -331,29 +474,27 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
                         if excluded(name, False): named += 1; continue
                         full = os.path.join(root, name)
                         arcname = f"work/{os.path.relpath(full, work_dir)}"
-                        res = add_live_file(tar, full, arcname, spool, terms, seen)
-                        if res == "stored": files += 1
-                        elif res == "linked": links += 1
+                        res = add_live_file(tar, full, arcname, spool, terms, seen, remote_blobs, equal_fh)
+                        if res == "stored": files += 1; d_files += 1
+                        elif res == "linked": links += 1; d_links += 1
+                        elif res == "equal": equal += 1; d_equal += 1
                         elif res == "changed": changed += 1; changed_paths.append(arcname)
                         elif res == "skipped": skipped += 1
                         elif res == "named": named += 1
                         elif res == "unread": unread += 1
-        repo_targets: list[tuple[str, Path]] = []; seen_repos: set[str] = set()
-        for entry in sorted(os.scandir(repos_dir), key=lambda e: e.name) if repos_dir.is_dir() else ():
-            if not entry.is_symlink() and entry.is_dir() and allowed_repo(entry.name) and (Path(entry.path) / ".git").exists():
-                repo_targets.append((entry.name, Path(entry.path))); seen_repos.add(entry.name)
-        for name, rpath in extra_repos:
-            if name in seen_repos: continue
-            try: ok = not rpath.is_symlink() and rpath.is_dir() and (rpath / ".git").exists()
-            except OSError: ok = False
-            if ok:
-                repo_targets.append((name, rpath)); seen_repos.add(name)
-            else:
-                unread += 1
+                dir_stats.append((top.name, d_files, d_links, d_equal, time.monotonic() - t_dir))
         for name, rpath in repo_targets:
-            unread += bundle_repo(tar, name, rpath, tmp)
+            unread += max(1 if name in blob_failed else 0, bundle_repo(tar, name, rpath, tmp))
+        if equal > 0:
+            equal_fh.flush()
+            with equal_path.open("rb") as efh:
+                est = os.fstat(efh.fileno())
+                einfo = tarfile.TarInfo("EQUAL.txt"); einfo.size, einfo.mtime, einfo.mode = est.st_size, int(time.time()), 0o600
+                tar.addfile(einfo, efh)
         if changed_paths:
             add_bytes(tar, "CHANGED.txt", "\n".join(changed_paths).encode("utf-8", "surrogateescape") + b"\n")
+    if stats is not None:
+        stats["equal"] = equal; stats["dirs"] = dir_stats
     return digest(tar_path, "sha256"), files, links, changed, skipped, named, unread
 
 def main() -> None:
@@ -372,10 +513,14 @@ def main() -> None:
         except BlockingIOError: print("live-copy: busy"); return
         terms = load_student_terms(Path(args.academy_db), work_dir, Path(args.roster_dir))
         for stale in state.glob(".work.*"): shutil.rmtree(stale, ignore_errors=True)
+        signal.signal(signal.SIGTERM, _handle_stop)
+        signal.signal(signal.SIGINT, _handle_stop)
         tmp = Path(tempfile.mkdtemp(prefix=".work.", dir=state)); gnupg = tmp / "gnupg"
+        stop_rc = 0
         try:
             gnupg.mkdir(mode=0o700); tar_path, enc_path = tmp / "live-copy.tar.gz", tmp / "live-copy.tar.gz.gpg"
-            try: plain_sha, files, links, changed, skipped, named, unread = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos)
+            stats: dict[str, object] = {}
+            try: plain_sha, files, links, changed, skipped, named, unread = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos, stats=stats)
             except (OSError, tarfile.TarError): fail("archive_failed", 3)
             rc, _ = run_quiet(["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--quiet", "--encrypt", "--recipient-file", recipient, "--output", str(enc_path), "--", str(tar_path)])
             head = enc_path.open("rb").read(2) if enc_path.is_file() else b""
@@ -392,11 +537,23 @@ def main() -> None:
             stay = set(([n for n in listed if n != name] + [name])[-args.keep:]) | {name}
             for old in listed:
                 if old not in stay and run_quiet(["rclone", "deletefile", f"{target}/{old}"])[0] != 0: fail("remote_prune_failed", 3)
+            equal = int(stats.get("equal", 0))  # type: ignore[arg-type]
+            dirs: list[tuple[str, int, int, int, float]] = stats.get("dirs", [])  # type: ignore[assignment]
+            for dname, df, dl, de, ds in sorted(dirs, key=lambda r: r[4], reverse=True)[:10]:
+                shown = "(name left out)" if has_term(os.fsencode(dname), terms) else dname
+                print(f"live-copy: dir {shown} files={df} links={dl} equal={de} seconds={ds:.1f}")
             status = "partial" if unread else "ok"
-            print(f"live-copy: {status} {name} files={files} links={links} changed={changed} skipped={skipped} named={named} unread={unread} cpu={cpu_seconds():.1f}s")
+            print(f"live-copy: {status} {name} files={files} links={links} equal={equal} changed={changed} skipped={skipped} named={named} unread={unread} cpu={cpu_seconds():.1f}s")
             if unread: sys.exit(4)
+        except Interrupted as exc:
+            stop_rc = 128 + exc.signum
         finally:
-            run_quiet(["gpgconf", "--homedir", str(gnupg), "--kill", "gpg-agent"]); shutil.rmtree(tmp, ignore_errors=True)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            kill_active_procs()
+            if gnupg.is_dir(): run_quiet(["gpgconf", "--homedir", str(gnupg), "--kill", "gpg-agent"])
+            shutil.rmtree(tmp, ignore_errors=True)
+        if stop_rc: sys.exit(stop_rc)
 
 if __name__ == "__main__":
     main()

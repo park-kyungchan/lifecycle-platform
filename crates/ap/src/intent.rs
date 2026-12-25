@@ -1150,7 +1150,21 @@ fn step<S: System>(
         (Act::Role(f), Some(lead)) => f(s, store, actor, id_, p, lead),
         (Act::Role(_), None) => return Err(error("not_the_lead", "session")),
     };
-    let applied = at(applied, &name)?;
+    let applied = at(applied, &name).map_err(|mut f| {
+        let req_key = match store::code(&f).as_str() {
+            "origin_not_current" => plan.p["origin"]["native_key"].as_str(),
+            "request_not_current" => plan.p["request"]["native_key"].as_str(),
+            "not_a_delegation" => plan.p["delegation"]["native_key"]
+                .as_str()
+                .or_else(|| plan.p["request"]["native_key"].as_str()),
+            "by_not_the_users_word" => plan.p["stopped_by"]["native_key"]
+                .as_str()
+                .or_else(|| plan.p["by"]["native_key"].as_str()),
+            _ => None,
+        };
+        store::note_superseded_current(s, store, &mut f, req_key);
+        f
+    })?;
     let made = applied
         .made(plan.kind)
         .and_then(|i| i["native_key"].as_str());

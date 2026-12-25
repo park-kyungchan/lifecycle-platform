@@ -1018,7 +1018,11 @@ fn record(
             at(
                 store::supersede_request(s, store, &actor, format!("{rid}-supersede"), p),
                 "supersede",
-            )?
+            )
+            .map_err(|mut f| {
+                store::note_superseded_current(s, store, &mut f, Some(old));
+                f
+            })?
         }
         None => at(
             store::record_request(s, store, &actor, format!("{rid}-record"), p),
@@ -1068,7 +1072,10 @@ fn route(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Value, F
     let key = sized(&r["request"], "request", 512)?;
     let route = route_of(r, "")?;
     check(s, store, &route, "intent")?;
-    let applied = apply_route(s, store, &actor, rid, key, &route)?;
+    let applied = apply_route(s, store, &actor, rid, key, &route).map_err(|mut f| {
+        store::note_superseded_current(s, store, &mut f, Some(key));
+        f
+    })?;
     Ok(json!({"request": key, "route": applied.outcome}))
 }
 /// `aside`: set 1 to 200 current requests aside with one reason, continuing on per-key refusals.
@@ -1535,8 +1542,8 @@ fn prompt_hook(
     let stop = stop_hint(prompt);
     match prompt_recorded(s, store, r, path) {
         Ok(None) => (None, None),
-        Ok(Some((key, at))) => {
-            let line = match at {
+        Ok(Some((key, at, settled))) => {
+            let mut line = match at {
                 Some(at) => {
                     let path = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
                     format!(
@@ -1550,6 +1557,19 @@ fn prompt_hook(
                      route it (op route, request {key}), or supersede it with your kind and reading.{stop}"
                 ),
             };
+            if !settled.is_empty() {
+                let pairs: Vec<String> = settled
+                    .into_iter()
+                    .map(|s| {
+                        if s.route_lost {
+                            format!("{} -> {} (route lost: route it again)", s.old, s.new)
+                        } else {
+                            format!("{} -> {}", s.old, s.new)
+                        }
+                    })
+                    .collect();
+                line.push_str(&format!("\nap request: settled {}.", pairs.join(", ")));
+            }
             match standing_rules_for(s, prompt) {
                 (Some(rules), warn) => (Some(format!("{line}\n{rules}")), warn),
                 (None, warn) => (Some(line), warn),
@@ -1584,14 +1604,18 @@ fn slash_command(prompt: &str) -> Option<(&str, &str)> {
             .all(|b| b.is_ascii_alphanumeric() || b"_:-".contains(b)))
     .then(|| (name, words.trim()))
 }
-/// `Ok(None)` for a silent envelope skip, `Ok(Some((key, verified_at)))` when recorded (None:
+/// `Ok(None)` for a silent envelope skip, `Ok(Some((key, verified_at, settled)))` when recorded (None:
 /// unverified at the port's wall second), or `Err(code)` for `not recorded`.
+#[allow(
+    clippy::type_complexity,
+    reason = "internal return carries (key, optional verified timestamp, settled replacements)"
+)]
 fn prompt_recorded(
     s: &mut impl System,
     store: Option<&str>,
     r: &Value,
     path: Option<&str>,
-) -> Result<Option<(String, Option<String>)>, String> {
+) -> Result<Option<(String, Option<String>, Vec<Settled>)>, String> {
     let invalid = || "invalid_input".to_owned();
     let session = shaped(r, "session_id", 64, "._:-").map_err(|_| invalid())?;
     let path = path.ok_or_else(invalid)?;
@@ -1671,7 +1695,7 @@ fn prompt_recorded(
     if back["words"].as_str() != Some(w.text.as_str()) {
         return Err("readback_differs".to_owned());
     }
-    let _ = upgrade_unverified_hook_records(
+    let settled = upgrade_unverified_hook_records(
         s,
         store,
         Settle {
@@ -1682,8 +1706,9 @@ fn prompt_recorded(
             limit: Some(PROMPT_SETTLE_BUDGET),
             preloaded: bytes.as_deref(),
         },
-    );
-    Ok(Some((key, verified.then_some(at))))
+    )
+    .unwrap_or_default();
+    Ok(Some((key, verified.then_some(at), settled)))
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the prompt's line: the last line of a typed prompt (`origin.kind`
 /// `human`) that is `prompt` whole or is marked as a command with its name and words (R33; then `true`),
@@ -1803,18 +1828,20 @@ fn route_from_fields(old: &Value) -> Result<Option<Route>, ()> {
 /// `words`: its name, whitespace and the words (R28, R33).
 fn is_command(stored: &str, truncated: bool, name: &str, words: &str) -> bool {
     let (name, words) = (mask_secrets(name), mask_secrets(words));
-    let rest = stored
+    let Some(after) = stored
         .strip_prefix(&name)
         .filter(|r| r.starts_with(|c: char| c.is_ascii_whitespace()))
-        .map(str::trim_start);
-    let same = rest.is_some_and(|r| {
-        if truncated {
-            !r.is_empty() && words.starts_with(r)
-        } else {
-            r.trim_end() == words
-        }
-    });
-    same && bound(format!("{name} {words}")).1 == truncated
+    else {
+        return false;
+    };
+    let rest = after.trim_start();
+    let ws = &after[..after.len() - rest.len()];
+    let same = if truncated {
+        !rest.is_empty() && words.starts_with(rest)
+    } else {
+        rest.trim_end() == words
+    };
+    same && bound(format!("{name}{ws}{words}")).1 == truncated
 }
 /// User lines of a session record (R7 (a) to (c) for Claude Code, else (d)) with valid timestamps,
 /// parsed once per settling so each unverified request checks them without re-parsing the file.
@@ -1893,7 +1920,7 @@ fn settled(
     words: &str,
     truncated: bool,
 ) -> Option<(String, bool, Option<String>)> {
-    let mut whole = None;
+    let mut whole: Option<(String, bool, &str)> = None;
     for (name, w) in lines {
         if let Some(name) = name {
             if is_command(words, truncated, name, w) {
@@ -1903,11 +1930,29 @@ fn settled(
         } else if whole.is_none() {
             let (text, cut) = bound(w.clone());
             if text == words && cut == truncated {
-                whole = Some((text, cut, None));
+                whole = Some((text, cut, w));
             }
         }
     }
-    whole
+    if let Some((_, _, raw)) = whole {
+        // When a prompt was cut only by trailing whitespace, the unmarked copy still holds it.
+        for (name, w) in lines {
+            if let Some(name) = name
+                && let Some(after) = raw.strip_prefix(name.as_str())
+                && after.starts_with(|c: char| c.is_ascii_whitespace())
+                && after.trim() == w
+            {
+                let (text, cut) = bound(w.clone());
+                return Some((text, cut, Some(name.clone())));
+            }
+        }
+    }
+    whole.map(|(text, cut, _)| (text, cut, None))
+}
+struct Settled {
+    old: String,
+    new: String,
+    route_lost: bool,
 }
 struct Settle<'a> {
     session: &'a str,
@@ -1927,7 +1972,7 @@ fn upgrade_unverified_hook_records(
     s: &mut impl System,
     store: Option<&str>,
     cfg: Settle<'_>,
-) -> Result<(), ()> {
+) -> Result<Vec<Settled>, ()> {
     let Settle {
         session,
         path,
@@ -1937,7 +1982,7 @@ fn upgrade_unverified_hook_records(
         preloaded,
     } = cfg;
     let Some(path) = path.filter(|p| admitted(s, p)) else {
-        return Ok(());
+        return Ok(vec![]);
     };
     let started = limit.map(|_| s.now());
     let all = vec![
@@ -1950,13 +1995,13 @@ fn upgrade_unverified_hook_records(
         f["session"] == session && f["reading"] == HOOK_READING && Some(k.as_str()) != skip
     });
     if unverified.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
     let lines = match preloaded {
         Some(bytes) => parsed_record_lines(bytes, claude),
         None => {
             let Ok(bytes) = s.read(path) else {
-                return Ok(());
+                return Ok(vec![]);
             };
             parsed_record_lines(&bytes, claude)
         }
@@ -1968,6 +2013,7 @@ fn upgrade_unverified_hook_records(
         )
     });
     let actor = hook_actor(session);
+    let mut replaced = vec![];
     for (old_key, f) in unverified {
         if let (Some(started), Some(limit)) = (started, limit)
             && s.now().saturating_duration_since(started) >= limit
@@ -2015,17 +2061,24 @@ fn upgrade_unverified_hook_records(
         else {
             continue;
         };
-        let Ok(back) = read_back(s, store, (topic, said_at), &new_key) else {
-            continue;
-        };
-        if back["words"].as_str() != Some(w.text.as_str()) {
-            continue;
+        let mut route_lost = route.is_some();
+        if let Ok(back) = read_back(s, store, (topic, said_at), &new_key)
+            && back["words"].as_str() == Some(w.text.as_str())
+        {
+            route_lost = match route {
+                Some(route) => apply_route(s, store, &actor, &rid_base, &new_key, &route).is_err(),
+                None => false,
+            };
         }
-        if let Some(route) = route {
-            let _ = apply_route(s, store, &actor, &rid_base, &new_key, &route);
+        if applied.outcome == "applied" {
+            replaced.push(Settled {
+                old: old_key,
+                new: new_key,
+                route_lost,
+            });
         }
     }
-    Ok(())
+    Ok(replaced)
 }
 /// `Stop` (R28): upgrades current unverified hook records of the session when their line is now in
 /// `transcript_path`, then advises without blocking on any current unrouted requests; nothing on failure.
