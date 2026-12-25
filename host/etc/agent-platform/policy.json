@@ -260,6 +260,10 @@
       "max_slots": 3,
       "cargo_jobs": 4,
       "max_authors": 3,
+      "windows": {
+        "target": "/var/lib/agent-platform/private/pc-memory-target.json",
+        "min_free_mb": 3200
+      },
       "stages": {
         "ssh": "apstage@ap-stages",
         "work": "/home/apstage/work/ap-stages"

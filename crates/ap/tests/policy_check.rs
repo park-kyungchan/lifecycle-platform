@@ -3428,9 +3428,9 @@ fn r30_an_old_name_reads_as_its_new_one() {
 #[test]
 fn hosts_pc_windows_of_each_form() {
     let mut p = host();
+    // Valid path that does not exist: ap policy check validates only its form and does not open it.
     p["hosts"]["pc"]["windows"] = json!({
-        "ssh": "owner@win-wsl",
-        "identity": "/etc/agent-platform/pc-memory/id_ed25519",
+        "target": "/nonexistent/agent-platform/pc-memory-target.json",
         "min_free_mb": 256
     });
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
@@ -3451,23 +3451,38 @@ fn hosts_pc_windows_of_each_form() {
         );
     };
     check_refused(json!("bad"), "hosts.pc.windows");
-    check_refused(json!({"ssh": "u@h", "identity": "/k"}), "hosts.pc.windows");
+    check_refused(json!({"min_free_mb": 512}), "hosts.pc.windows");
+    check_refused(json!({"target": "/t.json"}), "hosts.pc.windows");
     check_refused(
-        json!({"ssh": "u@h", "identity": "/k", "min_free_mb": 512, "extra": 1}),
+        json!({"ssh": "u@h", "identity": "/k", "min_free_mb": 512}),
         "hosts.pc.windows",
     );
     check_refused(
-        json!({"ssh": "nobody", "identity": "/k", "min_free_mb": 512}),
-        "hosts.pc.windows.ssh",
+        json!({"target": "/t.json", "ssh": "u@h", "min_free_mb": 512}),
+        "hosts.pc.windows",
     );
     check_refused(
-        json!({"ssh": "u@h", "identity": "relative", "min_free_mb": 512}),
-        "hosts.pc.windows.identity",
+        json!({"target": "/t.json", "identity": "/k", "min_free_mb": 512}),
+        "hosts.pc.windows",
     );
     check_refused(
-        json!({"ssh": "u@h", "identity": "/k\0x", "min_free_mb": 512}),
-        "hosts.pc.windows.identity",
+        json!({"target": "/t.json", "min_free_mb": 512, "extra": 1}),
+        "hosts.pc.windows",
     );
+    for bad_target in [
+        json!("relative/target.json"),
+        json!("/etc/../tmp/target.json"),
+        json!("/etc/./target.json"),
+        json!("/etc//target.json"),
+        json!("/etc/target/"),
+        json!("/t\0x"),
+        json!(""),
+    ] {
+        check_refused(
+            json!({"target": bad_target, "min_free_mb": 512}),
+            "hosts.pc.windows.target",
+        );
+    }
     for bad in [
         json!(255),
         json!(16385),
@@ -3477,7 +3492,7 @@ fn hosts_pc_windows_of_each_form() {
         json!(true),
     ] {
         check_refused(
-            json!({"ssh": "u@h", "identity": "/k", "min_free_mb": bad}),
+            json!({"target": "/t.json", "min_free_mb": bad}),
             "hosts.pc.windows.min_free_mb",
         );
     }

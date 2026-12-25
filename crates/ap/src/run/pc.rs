@@ -210,7 +210,9 @@ const MAKE_PATCH: &str = include_str!("../check/patch.sh");
 /// boot id differs from the one recorded in `<key>.tree`; a non-empty patch was synced before its
 /// rename and is sent as it is, whatever the boot id, while an empty patch under the same boot id
 /// means unchanged. When the patch is made under a different boot id, `<nonce>.patch.restarted` is
-/// written and synced before `make_patch` runs, and the answer says `after_restart` only when that
+/// written and synced before `make_patch` runs (answering `busy` with no patch so this key's debt
+/// stays and `collect` goes on with the other debts if the mark cannot be written or synced), and
+/// the answer says `after_restart` only when that
 /// mark stands. A timeout (124 or 137) the first time writes `<nonce>.slow` beside the patch and
 /// prints `slow`; a second timeout, any other failure to make the patch while `<key>.tree` still
 /// names the launch, or a patch over the size bound while `<key>.tree` still names the launch
@@ -320,7 +322,7 @@ fi
 if [ "$need_make" -eq 1 ]; then
   case $head in '' | *[!0-9a-f]*) keep_tree none || exit 1; exit 0 ;; esac
   if [ "$boot_diff" -eq 1 ]; then
-    [ ! -L "$f.restarted" ] && (umask 077; printf '1\n' > "$f.restarted" && sync -- "$f.restarted") 2>/dev/null || true
+    [ ! -L "$f.restarted" ] && (umask 077; printf '1\n' > "$f.restarted" && sync -- "$f.restarted") 2>/dev/null || { echo busy; exit 0; }
   else
     rm -f -- "$f.restarted"
   fi
@@ -451,6 +453,21 @@ impl Placed {
     /// Releases the local pending-place hold once the PC shows the stage or the launch ends.
     pub(super) fn release_hold(&self) {
         drop(self.hold.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+    #[cfg(test)]
+    pub(super) fn test_placed(stages: Stages, key: String, head: Option<String>) -> Placed {
+        Placed {
+            account: "pc-u".to_owned(),
+            config: format!("{}:/pc/.claude", stages.ssh),
+            stages,
+            head,
+            key,
+            max_slots: 1,
+            cargo_jobs: 1,
+            min_available_mb: 0,
+            slot_wait_seconds: 1,
+            hold: Mutex::new(None),
+        }
     }
 }
 /// One place given on the PC, held by an exclusive `flock` beside `pc-place.lock` (R58).
@@ -595,6 +612,7 @@ pub(super) struct Outcome {
     pub(super) reading: Option<bool>,
     pub(super) counted: Option<(u64, u64)>,
     pub(super) windows_mb: Option<u64>,
+    pub(super) windows_unknown: Option<&'static str>,
     pub(super) waited_seconds: u64,
     pub(super) waited: bool,
 }
@@ -606,15 +624,23 @@ pub(super) struct Outcome {
 /// decision and is the second member (None when nothing was parsed or the request has no `intent`).
 /// The third is the count of stages the probe found and the bound R77 computed from it, once the
 /// probe was parsed, whatever was decided (R63). The fourth is the fresh Windows free memory
-/// reading when `hosts.pc.windows` is configured.
+/// reading when `hosts.pc.windows` is configured, and the fifth is why it was unknown otherwise.
 pub(super) fn place(s: &mut impl System, q: &Request) -> Outcome {
-    let (mut reading, mut counted, mut windows_mb) = (None, None, None);
-    let place = decide(s, q, &mut reading, &mut counted, &mut windows_mb);
+    let (mut reading, mut counted, mut windows_mb, mut windows_unknown) = (None, None, None, None);
+    let place = decide(
+        s,
+        q,
+        &mut reading,
+        &mut counted,
+        &mut windows_mb,
+        &mut windows_unknown,
+    );
     Outcome {
         place,
         reading,
         counted,
         windows_mb,
+        windows_unknown,
         waited_seconds: 0,
         waited: false,
     }
@@ -858,6 +884,7 @@ pub(super) fn place_or_wait(s: &mut impl System, q: &Request) -> Outcome {
                 reading: None,
                 counted: None,
                 windows_mb: None,
+                windows_unknown: None,
                 waited_seconds: secs,
                 waited: true,
             };
@@ -973,6 +1000,7 @@ fn decide(
     reading: &mut Option<bool>,
     counted: &mut Option<(u64, u64)>,
     windows_mb: &mut Option<u64>,
+    windows_unknown: &mut Option<&'static str>,
 ) -> Place {
     let Some(
         pc @ Pc {
@@ -1028,11 +1056,22 @@ fn decide(
     let wall_time = s.wall();
     let wall = wall_time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let at = crate::watch::utc(wall.as_secs());
-    let win_reading = pc
-        .windows
-        .as_ref()
-        .and_then(|_| check::read_windows_memory(&s.environment(), wall_time));
-    *windows_mb = win_reading.map(|w| w.free_mb);
+    let win_reading = if pc.windows.is_some() {
+        match check::read_windows_memory_status(&s.environment(), wall_time) {
+            check::WindowsMemoryRead::Fresh(w) => {
+                *windows_mb = Some(w.free_mb);
+                *windows_unknown = None;
+                Some(w)
+            }
+            check::WindowsMemoryRead::Unknown(why) => {
+                *windows_mb = None;
+                *windows_unknown = Some(why);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
     let total_stages = found.stages.saturating_add(pending_total);
     let total_review = found.stages_review.saturating_add(pending_review);
@@ -1595,7 +1634,8 @@ pub(super) fn aside(s: &impl System, nonce: &str) -> PathBuf {
 fn owed_dir(s: &impl System) -> PathBuf {
     Path::new(&proxy::log_path(s)).with_file_name("pc-patches")
 }
-/// Creates, locks, writes and syncs one debt file; removes the file it created if any step fails.
+/// Creates, locks, writes and syncs one debt file and its directory; removes the file it created
+/// if any step fails.
 fn write_debt(
     path: &Path,
     text: &[u8],
@@ -1611,21 +1651,23 @@ fn write_debt(
         .lock()
         .and_then(|()| write(&mut f, text))
         .and_then(|()| f.sync_all())
+        .and_then(|()| super::sync_parent(path))
     {
         let _ = fs::remove_file(path);
         return Err(e);
     }
     Ok(f)
 }
-/// Writes the file for a launch about to start. Without it the launch goes on: a fetch with no
-/// answer is then not made again, which is said.
+/// Writes the debt file for an author's launch about to start (R88 (d)). On failure, returns a
+/// sanitized detail naming the file and error so the caller refuses the launch as `pc_patch_owed`
+/// without starting it.
 pub(super) fn owe(
     s: &impl System,
     q: &Request,
     p: &Placed,
     nonce: &str,
     unit: &str,
-) -> Option<Owed> {
+) -> Result<Owed, String> {
     let dir = owed_dir(s);
     let path = dir.join(format!("{nonce}.json"));
     let text = json!({"out": q.out, "unit": unit, "nonce": nonce, "key": p.key,
@@ -1642,13 +1684,11 @@ pub(super) fn owe(
             )
         });
     match made {
-        Ok(f) => Some(Owed(path, f)),
+        Ok(f) => Ok(Owed(path, f)),
         Err(e) => {
-            eprintln!(
-                "ap run: {}: {e}; a patch the PC still owes is not asked for again",
-                path.display()
-            );
-            None
+            let detail = sanitize_detail(&format!("{}: {e}", path.display()));
+            eprintln!("ap run: {detail}; author launch refused (pc_patch_owed)");
+            Err(detail)
         }
     }
 }
@@ -1691,6 +1731,9 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> Collected {
         };
     };
     let target_key = key_of(&q.cwd);
+    collect_for(s, &stages, &target_key)
+}
+pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str) -> Collected {
     let mut paths: Vec<PathBuf> = fs::read_dir(owed_dir(s))
         .map(|d| d.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
@@ -1760,7 +1803,7 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> Collected {
             owed_for_key |= key == target_key;
             continue;
         }
-        match take_patch(s, &stages, key, nonce) {
+        match take_patch(s, stages, key, nonce) {
             Fetched::Silent => {
                 silent = true;
                 owed_for_key |= key == target_key;
@@ -1769,11 +1812,11 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> Collected {
                 owed_for_key |= key == target_key;
             }
             fetched => {
-                let is_patch = matches!(fetched, Fetched::Patch { .. });
-                if super::late_patch(s, out, unit, nonce, fetched) {
-                    if is_patch {
-                        drop_patch(s, &stages, key, nonce);
-                    }
+                let disp = super::late_patch(s, out, unit, nonce, fetched);
+                if disp.drop_pc {
+                    drop_patch(s, stages, key, nonce);
+                }
+                if disp.settle {
                     Owed(path, file).settle();
                 } else {
                     owed_for_key |= key == target_key;
@@ -1924,11 +1967,28 @@ fn bad_mode_section(bytes: &[u8]) -> Option<Option<usize>> {
     }
     None
 }
+/// What one section of a screened patch did to its path (R88 (g)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PatchKind {
+    Modified,
+    Created,
+    Deleted,
+    Renamed,
+}
+/// One screened patch path and its change kind, used to sync applied files and directories
+/// without reading the tree anew (R88 (g)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PatchPath {
+    pub(super) path: String,
+    pub(super) kind: PatchKind,
+}
 /// A patch from the PC that passed the screen (R84, R88 (f)), the only thing `apply` takes. The file
 /// is sealed memory: what Git screened there is what it applies, whatever another process does.
 pub(super) struct Screened<'a> {
     bytes: &'a [u8],
     file: File,
+    pub(super) top: PathBuf,
+    pub(super) entries: Vec<PatchPath>,
 }
 impl Screened<'_> {
     /// The sealed file, by a path that Git, a child of this process, opens.
@@ -1971,6 +2031,127 @@ fn sections(bytes: &[u8]) -> usize {
         .filter(|l| l.starts_with(b"diff --git "))
         .count()
 }
+/// Classifies each `diff --git` section of a patch from its header lines alone.
+pub(super) fn patch_kinds(bytes: &[u8]) -> Vec<PatchKind> {
+    let mut kinds = Vec::new();
+    let mut in_section = false;
+    let mut in_header = false;
+    let mut is_new = false;
+    let mut is_deleted = false;
+    let mut is_renamed = false;
+    let kind_of = |is_new: bool, is_deleted: bool, is_renamed: bool| {
+        if is_renamed {
+            PatchKind::Renamed
+        } else if is_new {
+            PatchKind::Created
+        } else if is_deleted {
+            PatchKind::Deleted
+        } else {
+            PatchKind::Modified
+        }
+    };
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            if in_section {
+                kinds.push(kind_of(is_new, is_deleted, is_renamed));
+            }
+            in_section = true;
+            in_header = true;
+            is_new = false;
+            is_deleted = false;
+            is_renamed = false;
+        } else if in_header {
+            if line.starts_with(b"@@ ") || line.starts_with(b"GIT binary patch") {
+                in_header = false;
+            } else if line.starts_with(b"new file mode ") || line == b"--- /dev/null" {
+                is_new = true;
+            } else if line.starts_with(b"deleted file mode ") || line == b"+++ /dev/null" {
+                is_deleted = true;
+            } else if line.starts_with(b"rename from ") || line.starts_with(b"rename to ") {
+                is_renamed = true;
+            }
+        }
+    }
+    if in_section {
+        kinds.push(kind_of(is_new, is_deleted, is_renamed));
+    }
+    kinds
+}
+/// Syncs every file an applied patch wrote or created and the directory of every modified,
+/// created, renamed or deleted path (walking up through all parent directories to `top`,
+/// inclusive, skipping `NotFound` only on pruned parents of deleted paths), using the paths
+/// already screened rather than reading the tree anew (R88 (g)). Files are synced before their
+/// directories.
+pub(super) fn sync_applied(
+    top: &Path,
+    entries: &[PatchPath],
+    mut sync_file: impl FnMut(&Path, &File) -> std::io::Result<()>,
+    mut sync_dir: impl FnMut(&Path, &File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::collections::BTreeSet;
+    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for entry in entries {
+        if entry.kind == PatchKind::Deleted {
+            continue;
+        }
+        let full = top.join(&entry.path);
+        let fd = open(&full, file_flags, Mode::empty()).map_err(std::io::Error::from)?;
+        let file = File::from(fd);
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other(format!(
+                "{}: not a regular file",
+                full.display()
+            )));
+        }
+        sync_file(&full, &file)?;
+    }
+    let mut synced_dirs = BTreeSet::new();
+    // Strict dirs (modified/created/renamed) first so a missing dir required by a write or create
+    // is never skipped when another entry deleted a sibling under the same parent.
+    for strict in [true, false] {
+        for entry in entries {
+            let matches = if strict {
+                matches!(
+                    entry.kind,
+                    PatchKind::Modified | PatchKind::Created | PatchKind::Renamed
+                )
+            } else {
+                entry.kind == PatchKind::Deleted
+            };
+            if !matches {
+                continue;
+            }
+            let full = top.join(&entry.path);
+            let mut cur = full.parent().unwrap_or(top);
+            while cur.starts_with(top) {
+                if synced_dirs.insert(cur.to_path_buf()) {
+                    match open(cur, dir_flags, Mode::empty()) {
+                        Ok(fd) => {
+                            let dir = File::from(fd);
+                            sync_dir(cur, &dir)?;
+                        }
+                        Err(e) if !strict && e == rustix::io::Errno::NOENT && cur != top => {
+                            // `git apply` removes empty parent directories after deleting their
+                            // last file; keep walking up to sync the surviving ancestor.
+                            synced_dirs.remove(cur);
+                        }
+                        Err(e) => return Err(std::io::Error::from(e)),
+                    }
+                }
+                if cur == top {
+                    break;
+                }
+                match cur.parent() {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
 /// Every way a patch comes back from the PC goes through here (R88 (f)), before anything of it
 /// touches `cwd` and before the record names it. An empty patch has nothing to screen.
 pub(super) fn screened<'a>(
@@ -1983,10 +2164,17 @@ pub(super) fn screened<'a>(
         return Err(PatchErr::of("pc_patch_too_large"));
     }
     let file = sealed(bytes).map_err(|_| PatchErr::of("pc_patch_refused"))?;
-    let patch = Screened { bytes, file };
+    let mut patch = Screened {
+        bytes,
+        file,
+        top: PathBuf::new(),
+        entries: Vec::new(),
+    };
     if !bytes.is_empty() {
         let clean = super::base_env(s, &[]);
-        screen(s, &clean, cwd, &patch.path(), bytes, instruction_files)?;
+        let (top, entries) = screen(s, &clean, cwd, &patch.path(), bytes, instruction_files)?;
+        patch.top = top;
+        patch.entries = entries;
     }
     Ok(patch)
 }
@@ -2002,7 +2190,7 @@ fn screen(
     file: &str,
     bytes: &[u8],
     instruction_files: &[String],
-) -> Result<(), PatchErr> {
+) -> Result<(PathBuf, Vec<PatchPath>), PatchErr> {
     const REFUSED: &str = "pc_patch_refused";
     const UNSAFE: &str = "pc_patch_unsafe";
     let bad_mode = bad_mode_section(bytes);
@@ -2049,6 +2237,7 @@ fn screen(
         return Err(PatchErr::of(UNSAFE));
     }
     let mut paths = vec![];
+    let mut raw_paths = vec![];
     for path in old {
         let path = path.ok_or_else(|| PatchErr::of(REFUSED))?;
         let path = std::str::from_utf8(&path).map_err(|_| PatchErr::of(UNSAFE))?;
@@ -2068,6 +2257,7 @@ fn screen(
         }
         // `./`: a name that starts with `:` is a path, not pathspec magic.
         paths.push(format!("./{path}"));
+        raw_paths.push(path.to_owned());
     }
     if paths.is_empty() {
         return Err(PatchErr::of(REFUSED));
@@ -2160,7 +2350,16 @@ fn screen(
             }
         }
     }
-    Ok(())
+    let kinds = patch_kinds(bytes);
+    if kinds.len() != raw_paths.len() {
+        return Err(PatchErr::of(UNSAFE));
+    }
+    let entries = raw_paths
+        .into_iter()
+        .zip(kinds)
+        .map(|(path, kind)| PatchPath { path, kind })
+        .collect();
+    Ok((PathBuf::from(top), entries))
 }
 /// The apply of an author's patch to `cwd` (R84): `cwd` must still be at the commit the launch was
 /// sent and have nothing to commit, and the patch, which passed the screen, must apply there whole

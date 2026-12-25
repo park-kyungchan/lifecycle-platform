@@ -74,11 +74,17 @@ def _parse_sec(raw: str) -> int:
 
 def _expand_day_starts(on_calendar: str) -> list[int]:
     """Return all trigger offsets in seconds within a 24h UTC day [0, 86400)."""
-    m = re.fullmatch(r"\*-\*-\*\s+(\*|\d{2}):([0-9/,*]+):(\d{2})\s+UTC", on_calendar.strip())
+    m = re.fullmatch(r"\*-\*-\*\s+([0-9/,*]+):([0-9/,*]+):(\d{2})\s+UTC", on_calendar.strip())
     if not m:
         raise AssertionError(f"unexpected OnCalendar format: {on_calendar!r}")
     hour_spec, min_spec, sec_spec = m.groups()
-    hours = list(range(24)) if hour_spec == "*" else [int(hour_spec)]
+    if hour_spec == "*":
+        hours = list(range(24))
+    elif "/" in hour_spec:
+        start_s, step_s = hour_spec.split("/", 1)
+        hours = list(range(int(start_s), 24, int(step_s)))
+    else:
+        hours = [int(x) for x in hour_spec.split(",")]
     if min_spec == "*":
         minutes = list(range(60))
     elif "/" in min_spec:

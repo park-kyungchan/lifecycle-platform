@@ -1,16 +1,16 @@
 [Unit]
-Description=ap measure: the sessions pass alone, every hour
+Description=ap measure: the sessions pass alone, every four hours
 Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/ap measure sessions
-# The pass takes its default --since (specs/ap/measure.md R2); a run that ended after the last pass waits at most an hour.
+# The pass takes its default --since (specs/ap/measure.md R2); a run that ended after the last pass waits at most four hours.
 TimeoutStartSec=1800
 Slice=agents.slice
 Nice=10
-# The host has two processors: a pass took 105 s of one in 400 s on 2026-12-24, so 15 % ends within TimeoutStartSec.
-CPUQuota=15%
+# The host has two processors: a pass uses 66 to 122 s of one, so 60 % finishes in a few minutes within TimeoutStartSec.
+CPUQuota=60%
 Environment=HOME=/root
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 Environment=ONT_ROLE=measure
