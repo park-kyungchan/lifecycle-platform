@@ -241,6 +241,7 @@ impl World {
                 0o755,
             );
         }
+        fs::create_dir_all(w.p("tmp")).unwrap();
         fs::create_dir_all(w.p("pc/bin")).unwrap();
         write(&w.p("pc/loadavg"), "0.10 0.10 0.10 1/100 1\n", 0o644);
         // Linux 16,384 MB available, Windows 8,192 MB free: the PC has 8,192 MB.
@@ -302,6 +303,7 @@ impl World {
             .env("AP_CLOUD_USAGE_FILE", self.p("cloud-usage.json"))
             .env("AP_DELIVER_LOCK", self.p("ap-deliver.lock"))
             .env("HOST_CARGO_LOCK", self.p("build.lock"))
+            .env("TMPDIR", self.p("tmp"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.p("gitconfig"))
             .env("XDG_CONFIG_HOME", self.p("xdg"))
@@ -5506,8 +5508,8 @@ fn check_traceparent_validation_and_pc_env_prefix() {
 // spec: specs/ap/check.md#R51
 #[test]
 fn r51_sweep_removes_only_old_unlocked_stage_dirs() {
-    use rustix::fs::{FlockOperation, flock};
-    use std::time::SystemTime;
+    use rustix::fs::{AtFlags, CWD, FlockOperation, Timespec, Timestamps, flock, utimensat};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     let w = World::new();
     let d = w.dir();
@@ -5517,6 +5519,35 @@ fn r51_sweep_removes_only_old_unlocked_stage_dirs() {
     fs::create_dir_all(&target).unwrap();
     let target_file = target.join("keep.txt");
     fs::write(&target_file, "keep\n").unwrap();
+
+    // Wrap the fake `tailscale` so it checks that `on_pc`'s staging directory is locked while the
+    // SSH call runs.
+    let real_tailscale = w.p("bin/tailscale.real");
+    fs::rename(w.p("bin/tailscale"), &real_tailscale).unwrap();
+    let lock_probe = w.p("pc/stage-lock-check");
+    write(
+        &w.p("bin/tailscale"),
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+             *ap-check-probe*) ;;\n\
+             *' ap-check '*)\n\
+               nonce=$(printf '%s\\n' \"$*\" | sed -n 's/.* ap-check .* [0-9a-f]\\{{16\\}} \\([0-9a-f]\\{{8\\}}-[0-9a-f]\\{{4\\}}-[0-9a-f]\\{{4\\}}-[0-9a-f]\\{{4\\}}-[0-9a-f]\\{{12\\}}\\) [0-9]\\{{1,\\}}.*/\\1/p')\n\
+               stage=\"{tmp}/ap-check.$nonce\"\n\
+               if [ -z \"$nonce\" ]; then echo no-nonce >> \"{out}\"\n\
+               elif [ ! -d \"$stage\" ]; then echo missing-dir >> \"{out}\"\n\
+               elif [ ! -f \"$stage/lock\" ]; then echo missing-lock >> \"{out}\"\n\
+               elif flock -n \"$stage/lock\" true; then echo unlocked >> \"{out}\"\n\
+               else echo locked >> \"{out}\"\n\
+               fi ;;\n\
+             esac\n\
+             exec \"{real}\" \"$@\"\n",
+            tmp = tmp.display(),
+            out = lock_probe.display(),
+            real = real_tailscale.display(),
+        ),
+        0o755,
+    );
 
     let old = SystemTime::now() - Duration::from_secs(7 * 3600);
     let set_old = |dir: &Path| {
@@ -5545,9 +5576,25 @@ fn r51_sweep_removes_only_old_unlocked_stage_dirs() {
     fs::create_dir_all(&other_name).unwrap();
     set_old(&other_name);
 
-    // (e) Symlink with a matching name to a directory with a file: link and file kept.
+    // (e) Old symlink with a matching name to an old directory with a file: link and file kept.
+    set_old(&target);
     let link_uuid = tmp.join("ap-check.44444444-2222-3333-4444-555555555555");
     std::os::unix::fs::symlink(&target, &link_uuid).unwrap();
+    let old_dur = old.duration_since(UNIX_EPOCH).unwrap();
+    let old_spec = Timespec {
+        tv_sec: i64::try_from(old_dur.as_secs()).unwrap(),
+        tv_nsec: old_dur.subsec_nanos().into(),
+    };
+    utimensat(
+        CWD,
+        &link_uuid,
+        &Timestamps {
+            last_access: old_spec,
+            last_modification: old_spec,
+        },
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .unwrap();
 
     // (f) Old ap-check.123.0 directory without a lock: removed.
     let old_pid = tmp.join("ap-check.123.0");
@@ -5567,6 +5614,11 @@ fn r51_sweep_removes_only_old_unlocked_stage_dirs() {
             .iter()
             .any(|l| l == "check: swept 2 left staging directories"),
         "{stderr:?}"
+    );
+    assert_eq!(
+        lines(&fs::read(&lock_probe).unwrap()),
+        ["locked"],
+        "on_pc staging directory must be locked while the SSH call runs"
     );
     assert!(!old_uuid.exists(), "(a) old UUID dir should be removed");
     assert!(
@@ -5602,6 +5654,11 @@ fn r51_sweep_removes_only_old_unlocked_stage_dirs() {
     assert!(
         !stderr2.iter().any(|l| l.starts_with("check: swept ")),
         "{stderr2:?}"
+    );
+    assert_eq!(
+        lines(&fs::read(&lock_probe).unwrap()),
+        ["locked", "locked"],
+        "on_pc staging directory must be locked while the second SSH call runs"
     );
     drop(held_lock);
 }
