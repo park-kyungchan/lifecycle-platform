@@ -4892,7 +4892,7 @@ fn r25_checks_settings_exit_1_refused_failed_and_gh_failures() {
     assert_eq!(f.finding(&kd)["severity"], "act");
     assert_eq!(f.finding(&ku)["severity"], "info");
 
-    // A repository answered `failed` -> checks unreadable.
+    // A repository answered `failed` -> checks stays ok and opens a finding naming that repository.
     f.settings = Some(json!({
         "read_at": null,
         "exit": 1,
@@ -4904,7 +4904,15 @@ fn r25_checks_settings_exit_1_refused_failed_and_gh_failures() {
     }));
     let _ = std::fs::remove_file(f.dir.join("settings.json"));
     f.at(5);
-    assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "ok");
+    let kf = k("checks", &format!("settings {repo} unreadable"));
+    assert_eq!(f.finding(&kf)["severity"], "act");
+    assert!(
+        f.finding(&kf)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("read_failed")
+    );
 
     // `gh` timeout, spawn failure, and exit code keep their causes in unreadable evidence.
     f.settings = Some(json!({
@@ -4943,6 +4951,229 @@ fn r25_checks_settings_exit_1_refused_failed_and_gh_failures() {
             .unwrap()
             .contains("exit 4")
     );
+}
+
+// spec: specs/ap/watch.md#R25
+#[test]
+fn r25_visibility_opens_closes_stays_when_unreadable_and_reads_others() {
+    let mut f = F::quiet();
+    let repo_a = "example-owner/alpha";
+    let repo_b = "example-owner/beta";
+    let repo_c = "example-owner/gamma";
+    set_policy(&mut f, json!({"repositories": {repo_a: {}}}));
+
+    let k_sa = k(
+        "checks",
+        &format!("settings {repo_a} settings.delete_branch_on_merge"),
+    );
+    let k_ua = k("checks", &format!("settings {repo_a} unreadable"));
+    let k_vb = k("checks", &format!("settings {repo_b} visibility"));
+    let k_vc = k("checks", &format!("settings {repo_c} visibility"));
+    let k_sr = k("checks", "settings read failed");
+
+    let diff_entry = |repo: &str, setting: &str, present: Value, wanted: Value| {
+        json!({
+            "repository": repo,
+            "result": "differs",
+            "code": null,
+            "differences": [{"setting": setting, "present": present, "wanted": wanted}],
+            "undo": null
+        })
+    };
+    let same_entry = |repo: &str| {
+        json!({
+            "repository": repo,
+            "result": "same",
+            "code": null,
+            "differences": [],
+            "undo": null
+        })
+    };
+    let failed_entry = |repo: &str| {
+        json!({
+            "repository": repo,
+            "result": "failed",
+            "code": "read_failed",
+            "differences": [],
+            "undo": null
+        })
+    };
+
+    // t=0: alpha differs on delete_branch_on_merge, beta is equal, gamma differs on visibility.
+    f.at(0);
+    f.apply_check = json_reply(
+        false,
+        &json!({
+            "mode": "check",
+            "repositories": [
+                diff_entry(repo_a, "settings.delete_branch_on_merge", json!(false), json!(true)),
+                same_entry(repo_b),
+                diff_entry(repo_c, "visibility", json!("public"), json!("private")),
+            ]
+        }),
+    );
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE));
+    assert_eq!(written["last_good_repos"][repo_a]["read_at"], utc(BASE));
+    assert_eq!(written["last_good_repos"][repo_b]["read_at"], utc(BASE));
+    assert_eq!(written["last_good_repos"][repo_c]["read_at"], utc(BASE));
+
+    f.at(5);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(f.finding(&k_sa)["state"], "open");
+    assert_eq!(f.finding(&k_vc)["state"], "open");
+    assert!(!f.findings.contains_key(&k_vb));
+    assert!(!f.findings.contains_key(&k_ua));
+
+    // (a), (c), (d): t=60: one transient failure for alpha while beta turns public and gamma drops
+    // from the declared files. beta's visibility opens, gamma closes, nothing opens for alpha's
+    // failure (no `settings read failed`, no `settings alpha unreadable`), and alpha's open finding
+    // stays open from its own last good entry at t=0.
+    f.at(60);
+    f.apply_check = json_reply(
+        false,
+        &json!({
+            "mode": "check",
+            "repositories": [
+                failed_entry(repo_a),
+                diff_entry(repo_b, "visibility", json!("public"), json!("private")),
+            ]
+        }),
+    );
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["last_good"]["read_at"], utc(BASE));
+    assert_eq!(written["last_good_repos"][repo_a]["read_at"], utc(BASE));
+    assert_eq!(
+        written["last_good_repos"][repo_b]["read_at"],
+        utc(BASE + 60 * 60)
+    );
+    assert!(written["last_good_repos"].get(repo_c).is_none());
+
+    f.at(65);
+    let v = f.pass_close2();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(f.finding(&k_vb)["state"], "open");
+    assert_eq!(f.finding(&k_vb)["severity"], "act");
+    assert_eq!(f.finding(&k_sa)["state"], "open");
+    assert_eq!(f.finding(&k_vc)["state"], "closed");
+    assert!(!f.findings.contains_key(&k_ua));
+    assert!(!f.findings.contains_key(&k_sr));
+
+    // (b): t=120: alpha fails again (its last good entry at t=0 is now >2h old at t=125) while
+    // beta stays public. `settings alpha unreadable` opens [act] with `read_failed`, alpha's open
+    // finding stays frozen, and beta's visibility finding stays open.
+    f.at(120);
+    f.apply_check = json_reply(
+        false,
+        &json!({
+            "mode": "check",
+            "repositories": [
+                failed_entry(repo_a),
+                diff_entry(repo_b, "visibility", json!("public"), json!("private")),
+            ]
+        }),
+    );
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(written["last_good_repos"][repo_a]["read_at"], utc(BASE));
+
+    f.at(125);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(f.state()["unreadable"].get("checks"), None);
+    assert_eq!(f.finding(&k_ua)["state"], "open");
+    assert_eq!(f.finding(&k_ua)["severity"], "act");
+    assert!(
+        f.finding(&k_ua)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("read_failed")
+    );
+    assert_eq!(f.finding(&k_sa)["state"], "open");
+    assert_eq!(f.finding(&k_vb)["state"], "open");
+
+    // (b) cont.: t=180: beta is repaired while alpha stays unreadable -> beta's visibility closes,
+    // alpha's unreadable and frozen findings stay open.
+    f.at(180);
+    f.apply_check = json_reply(
+        false,
+        &json!({
+            "mode": "check",
+            "repositories": [failed_entry(repo_a), same_entry(repo_b)]
+        }),
+    );
+    let (_, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0);
+
+    f.at(185);
+    let v = f.pass_close2();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(f.finding(&k_vb)["state"], "closed");
+    assert_eq!(f.finding(&k_ua)["state"], "open");
+    assert_eq!(f.finding(&k_sa)["state"], "open");
+
+    // (d) cont.: t=240: alpha's first good read shows it equal -> both alpha findings close.
+    f.at(240);
+    f.apply_check = json_reply(
+        true,
+        &json!({
+            "mode": "check",
+            "repositories": [same_entry(repo_a), same_entry(repo_b)]
+        }),
+    );
+    let (written, exit) = f.run(&["--read-settings"]);
+    assert_eq!(exit, 0, "{written}");
+    assert_eq!(written["cause"], Value::Null);
+    assert_eq!(
+        written["last_good_repos"][repo_a]["read_at"],
+        utc(BASE + 240 * 60)
+    );
+
+    f.at(245);
+    let v = f.pass_close2();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(f.finding(&k_ua)["state"], "closed");
+    assert_eq!(f.finding(&k_sa)["state"], "closed");
+
+    // Legacy `settings.json` (no `last_good_repos`, `cause: "failed"` with full `answer`) is still
+    // read repository by repository: beta's fresh visibility opens while alpha uses `last_good`.
+    let settings_path = f.dir.join("settings.json").to_string_lossy().into_owned();
+    f.files.insert(
+        settings_path,
+        json!({
+            "read_at": utc(BASE + 300 * 60),
+            "exit": 1,
+            "cause": "failed",
+            "answer": {
+                "mode": "check",
+                "repositories": [
+                    failed_entry(repo_a),
+                    diff_entry(repo_b, "visibility", json!("public"), json!("private")),
+                ]
+            },
+            "last_good": {
+                "read_at": utc(BASE + 240 * 60),
+                "answer": {
+                    "mode": "check",
+                    "repositories": [same_entry(repo_a), same_entry(repo_b)]
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    f.at(305);
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(f.finding(&k_vb)["state"], "open");
+    assert_eq!(f.finding(&k_ua)["state"], "closed");
+    assert!(!f.findings.contains_key(&k_sr));
 }
 
 // spec: specs/ap/watch.md#R25
@@ -7975,9 +8206,10 @@ fn r25_r38_gh_read_failure_in_apply_uses_last_good_and_does_not_escalate() {
         &format!("settings {repo} settings.delete_branch_on_merge"),
     );
     let ku = k("checks", "unreadable");
+    let krepo_u = k("checks", &format!("settings {repo} unreadable"));
     let ksr = k("checks", "settings read failed");
 
-    // 1. t=0 min: hourly --read-settings succeeds; settings.json stores `last_good`.
+    // 1. t=0 min: hourly --read-settings succeeds; settings.json stores `last_good` and `last_good_repos`.
     f.at(0);
     f.apply_check = json_reply(false, &drift_answer);
     let (written, exit) = f.run(&["--read-settings"]);
@@ -7985,6 +8217,7 @@ fn r25_r38_gh_read_failure_in_apply_uses_last_good_and_does_not_escalate() {
     assert_eq!(written["cause"], Value::Null);
     assert_eq!(written["last_good"]["read_at"], utc(BASE));
     assert_eq!(written["last_good"]["answer"], drift_answer);
+    assert_eq!(written["last_good_repos"][repo]["read_at"], utc(BASE));
 
     for m in (5..=55).step_by(5) {
         f.at(m);
@@ -7994,67 +8227,89 @@ fn r25_r38_gh_read_failure_in_apply_uses_last_good_and_does_not_escalate() {
     assert_eq!(f.finding(&kd)["state"], "open");
 
     // 2. t=60 min: transient gh failure inside github/apply --check -> exit 1 with result "failed".
-    // Must be recorded as cause "failed" and carry forward `last_good` from t=0.
+    // Recorded with cause "null", carrying forward both `last_good` and `last_good_repos[repo]` from t=0.
     f.at(60);
     f.apply_check = json_reply(false, &gh_failed_answer);
     let (written, exit) = f.run(&["--read-settings"]);
     assert_eq!(exit, 0, "{written}");
     assert_eq!(written["exit"], 1);
-    assert_eq!(written["cause"], "failed");
+    assert_eq!(written["cause"], Value::Null);
     assert_eq!(written["answer"], gh_failed_answer);
     assert_eq!(written["last_good"]["read_at"], utc(BASE));
     assert_eq!(written["last_good"]["answer"], drift_answer);
+    assert_eq!(written["last_good_repos"][repo]["read_at"], utc(BASE));
 
-    // All 12 five-minute passes across the hour (t=65..120) stay `ok` with `settings read failed`
-    // at `act` (never incrementing `unreadable.checks` or escalating to `urgent`).
+    // All 12 five-minute passes across the hour (t=65..120) stay `ok` with no failure finding,
+    // keeping the open drift finding from `last_good_repos[repo]`.
     for m in (65..=120).step_by(5) {
         f.at(m);
         let v = f.pass();
         assert_eq!(v["detectors"]["checks"]["state"], "ok", "at {m} min: {v}");
         assert_eq!(f.state()["unreadable"].get("checks"), None);
-        assert_eq!(f.finding(&ksr)["state"], "open");
-        assert_eq!(f.finding(&ksr)["severity"], "act");
+        assert!(!f.findings.contains_key(&ksr));
+        assert!(!f.findings.contains_key(&krepo_u));
         assert_eq!(f.finding(&kd)["state"], "open");
         assert!(!f.findings.contains_key(&ku));
     }
 
-    // 3. t=120 min: next hourly read succeeds -> t=125 closes `settings read failed` and drift.
+    // 3. t=120 min: next hourly read succeeds -> t=125 closes drift.
     f.at(120);
-    f.apply_check = json_reply(true, &json!({"mode": "check", "repositories": []}));
+    f.apply_check = json_reply(
+        true,
+        &json!({
+            "mode": "check",
+            "repositories": [{
+                "repository": repo,
+                "result": "same",
+                "code": null,
+                "differences": [],
+                "undo": null
+            }]
+        }),
+    );
     let (written, exit) = f.run(&["--read-settings"]);
     assert_eq!(exit, 0, "{written}");
     assert_eq!(written["cause"], Value::Null);
     assert_eq!(written["last_good"]["read_at"], utc(BASE + 120 * 60));
+    assert_eq!(
+        written["last_good_repos"][repo]["read_at"],
+        utc(BASE + 120 * 60)
+    );
 
     f.at(125);
     let v = f.pass_close2();
     assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
-    assert_eq!(f.finding(&ksr)["state"], "closed");
     assert_eq!(f.finding(&kd)["state"], "closed");
 
-    // 4. Two consecutive hourly `result: "failed"` reads age `last_good` past 2h -> unreadable.
+    // 4. Two consecutive hourly `result: "failed"` reads age `repo`'s last good entry past 2h ->
+    // `checks` stays `ok` and `settings <repo> unreadable` [act] opens with `read_failed`.
     f.at(180);
     f.apply_check = json_reply(false, &gh_failed_answer);
     let (written, exit) = f.run(&["--read-settings"]);
     assert_eq!(exit, 0, "{written}");
-    assert_eq!(written["cause"], "failed");
+    assert_eq!(written["cause"], Value::Null);
     f.at(185);
     assert_eq!(f.pass()["detectors"]["checks"]["state"], "ok");
+    assert!(!f.findings.contains_key(&krepo_u));
 
     f.at(240);
     f.apply_check = json_reply(false, &gh_failed_answer);
     let (written, exit) = f.run(&["--read-settings"]);
     assert_eq!(exit, 0, "{written}");
-    assert_eq!(written["cause"], "failed");
+    assert_eq!(written["cause"], Value::Null);
     f.at(245);
     let v = f.pass();
-    assert_eq!(v["detectors"]["checks"]["state"], "unreadable", "{v}");
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_eq!(f.state()["unreadable"].get("checks"), None);
+    assert_eq!(f.finding(&krepo_u)["state"], "open");
+    assert_eq!(f.finding(&krepo_u)["severity"], "act");
     assert!(
-        f.finding(&ku)["evidence"]
+        f.finding(&krepo_u)["evidence"]
             .as_str()
             .unwrap()
-            .contains("settings read failed")
+            .contains("read_failed")
     );
+    assert!(!f.findings.contains_key(&ku));
 }
 
 // spec: specs/ap/watch.md#R39

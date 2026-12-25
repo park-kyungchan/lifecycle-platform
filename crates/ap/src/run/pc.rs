@@ -1223,28 +1223,125 @@ const GUARDED: [&str; 10] = [
     ".gitattributes",
     ".gitmodules",
 ];
+/// The instruction file names an author's patch may touch only when the request's
+/// `instruction_files` names that exact relative path byte for byte (R84).
+const INSTRUCTION_FILES: [&str; 5] = [
+    "AGENTS.md",
+    "AGENTS.override.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "GEMINI.md",
+];
+/// Validates `instruction_files` (R84): 1 to 20 distinct relative paths separated by `/` whose last
+/// component is one of `INSTRUCTION_FILES` in exact spelling, with no leading `/`, no empty, `.` or
+/// `..` component, and no control character.
+pub(super) fn parse_instruction_files(v: &Value) -> Result<Vec<String>, ()> {
+    let list = v
+        .as_array()
+        .filter(|a| (1..=20).contains(&a.len()))
+        .ok_or(())?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list {
+        let path = item.as_str().ok_or(())?;
+        if path.starts_with('/') || path.chars().any(char::is_control) {
+            return Err(());
+        }
+        let mut last = "";
+        for part in path.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(());
+            }
+            last = part;
+        }
+        if !INSTRUCTION_FILES.contains(&last) || out.iter().any(|p| p == path) {
+            return Err(());
+        }
+        out.push(path.to_owned());
+    }
+    Ok(out)
+}
+/// The record's `instruction_files` member: null when empty (absent).
+pub(super) fn instruction_files_member(list: &[String]) -> Value {
+    if list.is_empty() {
+        Value::Null
+    } else {
+        json!(list)
+    }
+}
+/// The allowed instruction files read from an earlier run's record (R88): empty when absent or
+/// null, `None` when malformed.
+pub(super) fn instruction_files_from_record(record: &Value) -> Option<Vec<String>> {
+    match record.get("instruction_files") {
+        None | Some(Value::Null) => Some(vec![]),
+        Some(v) => parse_instruction_files(v).ok(),
+    }
+}
+/// Why a patch from the PC was refused, with the offending path when one path caused it (R84).
+#[derive(Debug)]
+pub(super) struct PatchErr {
+    pub(super) reason: &'static str,
+    pub(super) detail: Option<String>,
+}
+impl PatchErr {
+    pub(super) fn of(reason: &'static str) -> Self {
+        Self {
+            reason,
+            detail: None,
+        }
+    }
+    fn path(reason: &'static str, path: &str) -> Self {
+        Self {
+            reason,
+            detail: Some(sanitize_detail(path)),
+        }
+    }
+}
+const PATCH_DETAIL_MAX: usize = 300;
+/// Replaces control characters with `?` and truncates to at most 300 UTF-8 bytes.
+fn sanitize_detail(path: &str) -> String {
+    let mut out = String::new();
+    for ch in path.chars() {
+        let c = if ch.is_control() { '?' } else { ch };
+        if out.len() + c.len_utf8() > PATCH_DETAIL_MAX {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
 /// Whether every mode the patch names is a regular file's (no symlink, no submodule) and no line
-/// renames or copies: the PC's side makes its patch with `--no-renames` (R84).
-fn plain_modes(bytes: &[u8]) -> bool {
+/// renames or copies: the PC's side makes its patch with `--no-renames` (R84). Returns `None` when
+/// all modes are plain; else `Some(section)` with the 0-based `diff --git` section index of the
+/// bad mode line (`None` for rename/copy lines or before any `diff --git`).
+fn bad_mode_section(bytes: &[u8]) -> Option<Option<usize>> {
     const MODES: [&[u8]; 4] = [
         b"new file mode ",
         b"deleted file mode ",
         b"old mode ",
         b"new mode ",
     ];
-    bytes.split(|b| *b == b'\n').all(|line| {
-        if line.starts_with(b"rename ") || line.starts_with(b"copy ") {
-            return false;
+    let mut section: Option<usize> = None;
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            section = Some(section.map_or(0, |n| n + 1));
+            continue;
         }
-        MODES
+        if line.starts_with(b"rename ") || line.starts_with(b"copy ") {
+            return Some(None);
+        }
+        let bad = MODES
             .iter()
             .find_map(|p| line.strip_prefix(*p))
             .or_else(|| {
                 line.strip_prefix(b"index ")
                     .and_then(|rest| rest.splitn(2, |b| *b == b' ').nth(1))
             })
-            .is_none_or(|mode| mode == b"100644" || mode == b"100755")
-    })
+            .is_some_and(|mode| mode != b"100644" && mode != b"100755");
+        if bad {
+            return Some(section);
+        }
+    }
+    None
 }
 /// A patch from the PC that passed the screen (R84, R88 (f)), the only thing `apply` takes. The file
 /// is sealed memory: what Git screened there is what it applies, whatever another process does.
@@ -1299,34 +1396,35 @@ pub(super) fn screened<'a>(
     s: &mut impl System,
     cwd: &str,
     bytes: &'a [u8],
-) -> Result<Screened<'a>, &'static str> {
+    instruction_files: &[String],
+) -> Result<Screened<'a>, PatchErr> {
     if bytes.len() as u64 > PATCH_MAX {
-        return Err("pc_patch_too_large");
+        return Err(PatchErr::of("pc_patch_too_large"));
     }
-    let file = sealed(bytes).map_err(|_| "pc_patch_refused")?;
+    let file = sealed(bytes).map_err(|_| PatchErr::of("pc_patch_refused"))?;
     let patch = Screened { bytes, file };
     if !bytes.is_empty() {
         let clean = super::base_env(s, &[]);
-        screen(s, &clean, cwd, &patch.path(), bytes)?;
+        screen(s, &clean, cwd, &patch.path(), bytes, instruction_files)?;
     }
     Ok(patch)
 }
 /// The screen of an author's patch before anything of it is applied (R84): `pc_patch_unsafe` when
 /// it creates or changes a symlink or a submodule, holds a section whose old and new names differ
-/// or one without its `diff --git` line, touches a path with a component of `GUARDED`, or writes a
-/// path Git ignores; `pc_patch_refused` when Git cannot say.
+/// or one without its `diff --git` line, touches a path with a component of `GUARDED`, touches a
+/// path with a component of `INSTRUCTION_FILES` unless `instruction_files` holds that exact
+/// relative path byte for byte, or writes a path Git ignores; `pc_patch_refused` when Git cannot say.
 fn screen(
     s: &mut impl System,
     env: &[(String, String)],
     cwd: &str,
     file: &str,
     bytes: &[u8],
-) -> Result<(), &'static str> {
+    instruction_files: &[String],
+) -> Result<(), PatchErr> {
     const REFUSED: &str = "pc_patch_refused";
     const UNSAFE: &str = "pc_patch_unsafe";
-    if !plain_modes(bytes) {
-        return Err(UNSAFE);
-    }
+    let bad_mode = bad_mode_section(bytes);
     // The paths as `git apply` itself reads them. It lists one name a section, the new one; read in
     // reverse it lists the old one, the sections last first. A section of two names (with no
     // `rename` line, too) deletes the first and makes the second in its mode, so it is refused.
@@ -1335,10 +1433,16 @@ fn screen(
             .ok()
             .filter(|r| r.success)
             .map(|r| r.stdout)
-            .ok_or(REFUSED)
+            .ok_or_else(|| PatchErr::of(REFUSED))
     };
-    let listed = names(&["apply", "--numstat", "-z", file])?;
-    let reversed = names(&["apply", "-R", "--numstat", "-z", file])?;
+    let (listed, reversed) = match (
+        names(&["apply", "--numstat", "-z", file]),
+        names(&["apply", "-R", "--numstat", "-z", file]),
+    ) {
+        (Ok(l), Ok(r)) => (l, r),
+        _ if bad_mode.is_some() => return Err(PatchErr::of(UNSAFE)),
+        (Err(e), _) | (_, Err(e)) => return Err(e),
+    };
     let path_of = |record: &[u8]| -> Option<Vec<u8>> {
         record.splitn(3, |b| *b == b'\t').nth(2).map(<[u8]>::to_vec)
     };
@@ -1347,49 +1451,74 @@ fn screen(
     let mut old: Vec<_> = old.map(path_of).collect();
     old.reverse();
     if new.map(path_of).collect::<Vec<_>>() != old {
-        return Err(UNSAFE);
+        return Err(PatchErr::of(UNSAFE));
     }
     // Git also applies a section of `---` and `+++` alone; the PC's side makes none.
     if old.len() != sections(bytes) {
-        return Err(UNSAFE);
+        return Err(PatchErr::of(UNSAFE));
+    }
+    if let Some(bad) = bad_mode {
+        if let Some(path) = bad
+            .and_then(|idx| old.get(idx))
+            .and_then(|p| p.as_deref())
+            .and_then(|p| std::str::from_utf8(p).ok())
+        {
+            return Err(PatchErr::path(UNSAFE, path));
+        }
+        return Err(PatchErr::of(UNSAFE));
     }
     let mut paths = vec![];
     for path in old {
-        let path = path.ok_or(REFUSED)?;
-        let path = std::str::from_utf8(&path).map_err(|_| UNSAFE)?;
+        let path = path.ok_or_else(|| PatchErr::of(REFUSED))?;
+        let path = std::str::from_utf8(&path).map_err(|_| PatchErr::of(UNSAFE))?;
         if path
             .split('/')
             .any(|part| GUARDED.iter().any(|d| part.eq_ignore_ascii_case(d)))
         {
-            return Err(UNSAFE);
+            return Err(PatchErr::path(UNSAFE, path));
+        }
+        if path.split('/').any(|part| {
+            INSTRUCTION_FILES
+                .iter()
+                .any(|d| part.eq_ignore_ascii_case(d))
+        }) && !instruction_files.iter().any(|allowed| allowed == path)
+        {
+            return Err(PatchErr::path(UNSAFE, path));
         }
         // `./`: a name that starts with `:` is a path, not pathspec magic.
         paths.push(format!("./{path}"));
     }
     if paths.is_empty() {
-        return Err(REFUSED);
+        return Err(PatchErr::of(REFUSED));
     }
     let top = super::git(s, env, cwd, &["rev-parse", "--show-toplevel"])
         .ok()
         .filter(|r| r.success)
         .and_then(|r| check::line(r.stdout))
-        .ok_or(REFUSED)?;
+        .ok_or_else(|| PatchErr::of(REFUSED))?;
     for chunk in paths.chunks(100) {
-        let chunk = chunk.iter().map(String::as_str);
+        let chunk_vec: Vec<&str> = chunk.iter().map(String::as_str).collect();
         // What the index holds there now, so that a section without a mode line is seen too.
         let mut words = vec!["--literal-pathspecs", "ls-files", "-s", "-z", "--"];
-        words.extend(chunk.clone());
+        words.extend(&chunk_vec);
         let held = super::git(s, env, &top, &words)
             .ok()
             .filter(|r| r.success)
-            .ok_or(REFUSED)?
+            .ok_or_else(|| PatchErr::of(REFUSED))?
             .stdout;
         let held: Vec<&[u8]> = held.split(|b| *b == 0).collect();
-        if held
+        if let Some(entry) = held
             .iter()
-            .any(|e| e.starts_with(b"120000 ") || e.starts_with(b"160000 "))
+            .find(|e| e.starts_with(b"120000 ") || e.starts_with(b"160000 "))
         {
-            return Err(UNSAFE);
+            let path = entry
+                .splitn(2, |b| *b == b'\t')
+                .nth(1)
+                .map(|p| String::from_utf8_lossy(p));
+            return Err(match path {
+                Some(p) => PatchErr::path(UNSAFE, &p),
+                None => PatchErr::of(UNSAFE),
+            });
         }
         // `check-ignore` takes a path as a pattern: a new `*.env` beside a tracked `keep.env` is "not
         // ignored". So the paths the index does not hold by their literal name are asked again with
@@ -1398,20 +1527,55 @@ fn screen(
             .iter()
             .filter_map(|e| e.splitn(2, |b| *b == b'\t').nth(1))
             .collect();
-        let new = chunk
-            .clone()
-            .filter(|p| !tracked.contains(&&p.as_bytes()[2..]));
-        let new: Vec<&str> = new.collect();
-        let mut asks = vec![[&["check-ignore", "--"][..], &chunk.collect::<Vec<_>>()].concat()];
+        let new: Vec<&str> = chunk_vec
+            .iter()
+            .copied()
+            .filter(|p| !tracked.contains(&&p.as_bytes()[2..]))
+            .collect();
+        let mut asks = vec![
+            [
+                &["-c", "core.quotepath=false", "check-ignore", "--"][..],
+                &chunk_vec,
+            ]
+            .concat(),
+        ];
         if !new.is_empty() {
-            asks.push([&["check-ignore", "--no-index", "--"][..], &new].concat());
+            asks.push(
+                [
+                    &[
+                        "-c",
+                        "core.quotepath=false",
+                        "check-ignore",
+                        "--no-index",
+                        "--",
+                    ][..],
+                    &new,
+                ]
+                .concat(),
+            );
         }
         for words in asks {
             // Exit 1: none of them is ignored; 0: one is.
-            match super::git(s, env, &top, &words).map_err(|_| REFUSED)?.exit {
+            let reply = super::git(s, env, &top, &words).map_err(|_| PatchErr::of(REFUSED))?;
+            match reply.exit {
                 Some(1) => {}
-                Some(0) => return Err(UNSAFE),
-                _ => return Err(REFUSED),
+                Some(0) => {
+                    let path = reply
+                        .stdout
+                        .split(|b| *b == b'\n')
+                        .find(|l| !l.is_empty())
+                        .map(|l| {
+                            let s = String::from_utf8_lossy(l);
+                            s.strip_prefix("./")
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| s.into_owned())
+                        });
+                    return Err(match path {
+                        Some(p) => PatchErr::path(UNSAFE, &p),
+                        None => PatchErr::of(UNSAFE),
+                    });
+                }
+                _ => return Err(PatchErr::of(REFUSED)),
             }
         }
     }
