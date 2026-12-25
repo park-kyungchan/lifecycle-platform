@@ -209,7 +209,7 @@ const MAKE_PATCH: &str = include_str!("../check/patch.sh");
 /// there is none and the tree that stands is this launch's, or when the patch is empty and the PC's
 /// boot id differs from the one recorded in `<key>.tree`; a non-empty patch was synced before its
 /// rename and is sent as it is, whatever the boot id, while an empty patch under the same boot id
-/// When the patch is made under a different boot id, `<nonce>.patch.restarted` is
+/// means unchanged. When the patch is made under a different boot id, `<nonce>.patch.restarted` is
 /// written and synced before `make_patch` runs (answering `busy` with no patch so this key's debt
 /// stays and `collect` goes on with the other debts if the mark cannot be written or synced), and
 /// the answer says `after_restart` only when that
@@ -453,6 +453,21 @@ impl Placed {
     /// Releases the local pending-place hold once the PC shows the stage or the launch ends.
     pub(super) fn release_hold(&self) {
         drop(self.hold.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+    #[cfg(test)]
+    pub(super) fn test_placed(stages: Stages, key: String, head: Option<String>) -> Placed {
+        Placed {
+            account: "pc-u".to_owned(),
+            config: format!("{}:/pc/.claude", stages.ssh),
+            stages,
+            head,
+            key,
+            max_slots: 1,
+            cargo_jobs: 1,
+            min_available_mb: 0,
+            slot_wait_seconds: 1,
+            hold: Mutex::new(None),
+        }
     }
 }
 /// One place given on the PC, held by an exclusive `flock` beside `pc-place.lock` (R58).
@@ -1672,11 +1687,11 @@ pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str
                 owed_for_key |= key == target_key;
             }
             fetched => {
-                let is_patch = matches!(fetched, Fetched::Patch { .. });
-                if super::late_patch(s, out, unit, nonce, fetched) {
-                    if is_patch {
-                        drop_patch(s, stages, key, nonce);
-                    }
+                let disp = super::late_patch(s, out, unit, nonce, fetched);
+                if disp.drop_pc {
+                    drop_patch(s, stages, key, nonce);
+                }
+                if disp.settle {
                     Owed(path, file).settle();
                 } else {
                     owed_for_key |= key == target_key;
@@ -1937,10 +1952,11 @@ pub(super) fn patch_kinds(bytes: &[u8]) -> Vec<PatchKind> {
     }
     kinds
 }
-/// Syncs every file an applied patch wrote or created and the directory of every created, renamed
-/// or deleted path (walking up to `top`, inclusive, skipping `NotFound` only on pruned parents of
-/// deleted paths), using the paths already screened rather than reading the tree anew (R88 (g)).
-/// Files are synced before their directories.
+/// Syncs every file an applied patch wrote or created and the directory of every modified,
+/// created, renamed or deleted path (walking up through all parent directories to `top`,
+/// inclusive, skipping `NotFound` only on pruned parents of deleted paths), using the paths
+/// already screened rather than reading the tree anew (R88 (g)). Files are synced before their
+/// directories.
 pub(super) fn sync_applied(
     top: &Path,
     entries: &[PatchPath],
@@ -1967,12 +1983,15 @@ pub(super) fn sync_applied(
         sync_file(&full, &file)?;
     }
     let mut synced_dirs = BTreeSet::new();
-    // Strict dirs (created/renamed) first so a missing dir required by a create is never skipped
-    // when another entry deleted a sibling under the same parent.
+    // Strict dirs (modified/created/renamed) first so a missing dir required by a write or create
+    // is never skipped when another entry deleted a sibling under the same parent.
     for strict in [true, false] {
         for entry in entries {
             let matches = if strict {
-                matches!(entry.kind, PatchKind::Created | PatchKind::Renamed)
+                matches!(
+                    entry.kind,
+                    PatchKind::Modified | PatchKind::Created | PatchKind::Renamed
+                )
             } else {
                 entry.kind == PatchKind::Deleted
             };

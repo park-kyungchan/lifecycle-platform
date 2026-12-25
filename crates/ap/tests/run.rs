@@ -665,8 +665,9 @@ fn kill_group(pgid: u32) {
             .status()
     });
 }
-/// Runs `program` like `Host.call`, holding `forks::forking` only across `spawn()` so
-/// `forks::settled()` waits for `fork..exec`, never for a child process to exit.
+/// Duplicates `ap::host::run_command` because `run_command` is private and `Host::call` couples
+/// `spawn()` with waiting for exit; holding `forks::forking` across `Host::call` would keep the
+/// fork gate read-locked until the child exits and deadlock with `forks::settled()`.
 fn host_call(program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
     use std::io::Read;
     use std::os::unix::process::ExitStatusExt;
