@@ -47,6 +47,156 @@ import tempfile
 import time
 
 DEFAULT_RUNS_DIR = "/var/lib/agent-platform/runs/adhoc"
+FRONT_END_LIST_PATH = "ci/front-end.json"
+FRONT_END_REFUSAL_LINE = "Only Opus 5.6 makes what a person sees. Cut the order: this part to Opus, the rest stays."
+
+
+def _front_end_glob_ok(pat: object) -> bool:
+    if not isinstance(pat, str) or not (1 <= len(pat.encode("utf-8")) <= 200):
+        return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in pat):
+        return False
+    if pat.startswith("/") or pat.endswith("/"):
+        return False
+    for seg in pat.split("/"):
+        if not seg or seg in (".", ".."):
+            return False
+        if seg != "**" and "**" in seg:
+            return False
+    return True
+
+
+def _seg_matches(pat: str, text: str) -> bool:
+    pi = ti = 0
+    star: int | None = None
+    mark = 0
+    while ti < len(text):
+        if pi < len(pat) and pat[pi] == "*":
+            star = pi
+            pi += 1
+            mark = ti
+        elif pi < len(pat) and pat[pi] == text[ti]:
+            pi += 1
+            ti += 1
+        elif star is not None:
+            pi = star + 1
+            mark += 1
+            ti = mark
+        else:
+            return False
+    while pi < len(pat) and pat[pi] == "*":
+        pi += 1
+    return pi == len(pat)
+
+
+def _front_end_matches(pattern: str, path: str) -> bool:
+    if not path or path.startswith("/"):
+        return False
+    ps, ts = pattern.split("/"), path.split("/")
+    n, m = len(ps), len(ts)
+    dp = [[False] * (m + 1) for _ in range(n + 1)]
+    dp[n][m] = True
+    for i in range(n - 1, -1, -1):
+        if ps[i] == "**":
+            for j in range(m, -1, -1):
+                dp[i][j] = (j < m) if i == n - 1 else (dp[i + 1][j] or (j < m and dp[i][j + 1]))
+        else:
+            for j in range(m - 1, -1, -1):
+                if _seg_matches(ps[i], ts[j]) and dp[i + 1][j + 1]:
+                    dp[i][j] = True
+    return dp[0][0]
+
+
+def _check_front_end_inputs(
+    model: str,
+    task: str,
+    policy_path: Path,
+    context_files: list[str],
+    target_artifact: str | None,
+) -> None:
+    if task not in ("design", "arch"):
+        return
+    pol = _load_policy_dict(policy_path)
+    fe = pol.get("front_end")
+    if fe is None:
+        return
+    if not isinstance(fe, dict) or set(fe.keys()) != {"writers", "paths"}:
+        refuse("policy_invalid", "front_end is invalid", exit_code=2)
+    writers, paths = fe["writers"], fe["paths"]
+    if not isinstance(writers, list) or not (1 <= len(writers) <= 8) or not all(isinstance(w, str) and w for w in writers):
+        refuse("policy_invalid", "front_end.writers is invalid", exit_code=2)
+    if not isinstance(paths, list) or not (1 <= len(paths) <= 64) or not all(_front_end_glob_ok(x) for x in paths):
+        refuse("policy_invalid", "front_end.paths is invalid", exit_code=2)
+    if model in writers:
+        return
+    targets = list(context_files) + ([target_artifact] if target_artifact else [])
+    if not targets:
+        return
+    hits: list[str] = []
+    for raw in targets:
+        p = Path(raw)
+        rel = raw.lstrip("/") if os.path.isabs(raw) else raw
+        fe_paths, fe_not = list(paths) + [FRONT_END_LIST_PATH], []
+        parent = p.parent if p.parent.is_dir() else Path.cwd()
+        try:
+            top_cp = subprocess.run(
+                ["git", "-C", str(parent), "rev-parse", "--show-toplevel"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if top_cp.returncode == 0 and top_cp.stdout.strip():
+                top = Path(top_cp.stdout.strip()).resolve()
+                try:
+                    rel = p.resolve().relative_to(top).as_posix()
+                except ValueError:
+                    pass
+                found: list[tuple[list[str], set[str]]] = []
+                for rev in ("HEAD", "refs/remotes/origin/main"):
+                    ls_cp = subprocess.run(
+                        ["git", "-C", str(top), "ls-tree", "-z", rev, "--", FRONT_END_LIST_PATH],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    if ls_cp.returncode == 0 and ls_cp.stdout:
+                        entry = ls_cp.stdout.rstrip("\0")
+                        if "\0" not in entry and "\t" in entry:
+                            meta, entry_path = entry.split("\t", 1)
+                            parts = meta.split(" ")
+                            if entry_path == FRONT_END_LIST_PATH and len(parts) == 3 and parts[0] in ("100644", "100755") and parts[1] == "blob":
+                                cat_cp = subprocess.run(
+                                    ["git", "-C", str(top), "cat-file", "blob", parts[2]],
+                                    capture_output=True, text=True, timeout=5,
+                                )
+                                if cat_cp.returncode != 0:
+                                    refuse("front_end_list_unread", f"{FRONT_END_LIST_PATH} unreadable at {rev}", exit_code=2)
+                                try:
+                                    obj = json.loads(cat_cp.stdout)
+                                except ValueError:
+                                    refuse("front_end_list_unread", f"{FRONT_END_LIST_PATH} invalid JSON at {rev}", exit_code=2)
+                                if not isinstance(obj, dict) or "paths" not in obj or not (set(obj.keys()) <= {"paths", "not"}):
+                                    refuse("front_end_list_unread", f"{FRONT_END_LIST_PATH} invalid shape at {rev}", exit_code=2)
+                                lp = obj["paths"]
+                                ln = obj.get("not", [])
+                                if not isinstance(lp, list) or not (1 <= len(lp) <= 64) or not all(_front_end_glob_ok(x) for x in lp):
+                                    refuse("front_end_list_unread", f"{FRONT_END_LIST_PATH}.paths invalid at {rev}", exit_code=2)
+                                if not isinstance(ln, list) or len(ln) > 64 or not all(_front_end_glob_ok(x) for x in ln):
+                                    refuse("front_end_list_unread", f"{FRONT_END_LIST_PATH}.not invalid at {rev}", exit_code=2)
+                                found.append((lp, set(ln)))
+                if found:
+                    fe_paths = sorted({x for lp, _ in found for x in lp} | {FRONT_END_LIST_PATH})
+                    fe_not = sorted(set.intersection(*(ln for _, ln in found)))
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        is_match = rel == FRONT_END_LIST_PATH or (
+            not any(_front_end_matches(np, rel) for np in fe_not)
+            and any(_front_end_matches(pp, rel) for pp in fe_paths)
+        )
+        if is_match and rel not in hits:
+            hits.append(rel)
+    if hits:
+        refuse(
+            "front_end_not_yours",
+            f"{model}: {', '.join(hits[:20])}. {FRONT_END_REFUSAL_LINE}",
+            exit_code=2,
+        )
 FORBIDDEN_WORK_PREFIX = Path("/root/workspace/work")
 DEFAULT_AGY_PICK = "/root/.agents/skills/agy-print/scripts/agy-pick"
 DEFAULT_CLAUDE_PICK = "/root/.agents/skills/claude-print/scripts/claude-pick"
@@ -2389,6 +2539,7 @@ def main(argv: list[str] | None = None) -> int:
         home = str(route.get("home") or "").strip()
         if not model or not home:
             refuse("picker_incomplete", f"runtime={runtime} model={model!r} home_set={bool(home)}", exit_code=2)
+        _check_front_end_inputs(model, args.task, policy_path, args.context_file, args.target_artifact)
 
         started_at = utc_now()
         t0 = time.monotonic()

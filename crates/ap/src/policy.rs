@@ -1084,6 +1084,137 @@ pub fn stage_tokens(policy: &Value) -> Result<Vec<(String, u64)>, Failure> {
         .collect()
 }
 
+/// The path of a repository's own front-end list (`specs/ap/policy.md` R31, `specs/ap/run.md` R92).
+pub const FRONT_END_LIST_PATH: &str = "ci/front-end.json";
+/// The line shown when a non-writer touches a front-end file (`specs/ap/run.md` R92).
+pub const FRONT_END_REFUSAL_LINE: &str =
+    "Only Opus 5.6 makes what a person sees. Cut the order: this part to Opus, the rest stays.";
+/// The top-level member `front_end` (`specs/ap/policy.md` R31).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontEnd {
+    pub writers: Vec<String>,
+    pub paths: Vec<String>,
+}
+/// Whether `pat` is a valid front-end glob (`specs/ap/policy.md` R31).
+pub fn front_end_glob_ok(pat: &str) -> bool {
+    if pat.is_empty() || pat.len() > 200 {
+        return false;
+    }
+    if pat.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    if pat.starts_with('/') || pat.ends_with('/') {
+        return false;
+    }
+    pat.split('/').all(|seg| {
+        !seg.is_empty() && seg != "." && seg != ".." && (seg == "**" || !seg.contains("**"))
+    })
+}
+fn seg_matches(pat: &str, text: &str) -> bool {
+    let (pb, tb) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, None, 0usize);
+    while ti < tb.len() {
+        if pi < pb.len() && pb[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ti;
+        } else if pi < pb.len() && pb[pi] == tb[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+/// Front-end glob matcher (`specs/ap/policy.md` R31): `**` crosses folders, a leading `**/` may be
+/// empty, `*` stays in its segment.
+pub fn front_end_matches(pattern: &str, path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') {
+        return false;
+    }
+    let ps: Vec<&str> = pattern.split('/').collect();
+    let ts: Vec<&str> = path.split('/').collect();
+    let (n, m) = (ps.len(), ts.len());
+    let mut dp = vec![vec![false; m + 1]; n + 1];
+    dp[n][m] = true;
+    for i in (0..n).rev() {
+        if ps[i] == "**" {
+            for j in (0..=m).rev() {
+                dp[i][j] = if i == n - 1 {
+                    j < m
+                } else {
+                    dp[i + 1][j] || (j < m && dp[i][j + 1])
+                };
+            }
+        } else {
+            for j in (0..m).rev() {
+                if seg_matches(ps[i], ts[j]) && dp[i + 1][j + 1] {
+                    dp[i][j] = true;
+                }
+            }
+        }
+    }
+    dp[0][0]
+}
+/// The optional top-level member `front_end` (`specs/ap/policy.md` R31). Absent: `Ok(None)`. Any
+/// other form is `policy_invalid`, detail beginning with `front_end`.
+pub fn front_end(policy: &Value) -> Result<Option<FrontEnd>, Failure> {
+    let Some(obj) = member_object(policy, "front_end", &["writers", "paths"])? else {
+        return Ok(None);
+    };
+    let writers = obj
+        .get("writers")
+        .and_then(Value::as_array)
+        .filter(|a| (1..=8).contains(&a.len()))
+        .ok_or_else(|| invalid("front_end.writers is not an array of 1 to 8 model names".into()))?;
+    let allowed = policy["models"]["allowed"].as_array();
+    let never = policy["models"]["never"].as_array();
+    let mut out_writers = Vec::with_capacity(writers.len());
+    for (i, v) in writers.iter().enumerate() {
+        let Some(name) = v.as_str().filter(|n| run::model_name(n, false)) else {
+            return Err(invalid(format!(
+                "front_end.writers.{i} is not a model name"
+            )));
+        };
+        if !allowed.is_some_and(|a| a.iter().any(|m| m == name)) {
+            return Err(invalid(format!(
+                "front_end.writers.{i} is not in models.allowed"
+            )));
+        }
+        let mut pats = never.into_iter().flatten().filter_map(Value::as_str);
+        if pats.any(|pat| run::glob(pat, name)) {
+            return Err(invalid(format!(
+                "front_end.writers.{i} matches models.never"
+            )));
+        }
+        out_writers.push(name.to_owned());
+    }
+    let paths = obj
+        .get("paths")
+        .and_then(Value::as_array)
+        .filter(|a| (1..=64).contains(&a.len()))
+        .ok_or_else(|| invalid("front_end.paths is not an array of 1 to 64 globs".into()))?;
+    let mut out_paths = Vec::with_capacity(paths.len());
+    for (i, v) in paths.iter().enumerate() {
+        let Some(pat) = v.as_str().filter(|p| front_end_glob_ok(p)) else {
+            return Err(invalid(format!("front_end.paths.{i} is not a valid glob")));
+        };
+        out_paths.push(pat.to_owned());
+    }
+    Ok(Some(FrontEnd {
+        writers: out_writers,
+        paths: out_paths,
+    }))
+}
+
 /// The optional top-level member `roles` (R25): each lead role's entry, in the order of the keys.
 pub fn roles(policy: &Value) -> Result<Vec<(String, RolePolicy)>, Failure> {
     let Some(all) = member_object(policy, "roles", &ROLE_NAMES)? else {
@@ -1349,7 +1480,7 @@ pub fn train_release(policy: &Value) -> Result<bool, Failure> {
 /// The path of the host's policy file in this repository (R27, R28).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
-const OWNER_LISTS: [&str; 7] = [
+const OWNER_LISTS: [&str; 8] = [
     "models.allowed",
     "models.never",
     "routing.map",
@@ -1357,6 +1488,7 @@ const OWNER_LISTS: [&str; 7] = [
     "reviews.models",
     "reviews.rank",
     "reviews.same_family_pairs",
+    "front_end",
 ];
 /// The most bytes of a key of `--request` or `--eval-run` (R26).
 const KEY_MOST: usize = 120;

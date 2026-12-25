@@ -11077,6 +11077,7 @@ case $(cat "$here/mode" 2>/dev/null) in
     case $(cat "$here/mode") in
       author-big) head -c 9000000 /dev/urandom > "$tree/big.bin" ;;
       author-moved) echo moved > "$dir/moved.txt" ;;
+      author-fe) printf 'ok\n' > "$tree/n.txt"; mkdir -p -- "$tree/web"; printf 'body{}\n' > "$tree/web/a.css" ;;
       author-fail) exit 1 ;;
       author-cut) result 'You have hit your 5-hour limit · resets 6:30pm (UTC)' true error_during_execution; exit 1 ;;
       author-tokens)
@@ -11106,6 +11107,12 @@ n=$(( $(cat "$here/agy.count" 2>/dev/null || echo 0) + 1 )); echo $n > "$here/ag
 env | sort > "$here/agy.env.$n"; printf '%s\0' "$@" > "$here/agy.args.$n"
 cat > "$here/agy.stdin.$n"
 w=(); m=$(cat @T@/ts/bwrap.count); mapfile -t w < @T@/ts/bwrap.$m
+if [ "$(cat "$here/mode" 2>/dev/null)" = author-fe ]; then
+  dir= tree=
+  for ((i = 1; i < ${#w[@]}; i++)); do [ "${w[i-1]}" = --chdir ] && dir=${w[i]}; done
+  for ((i = 2; i < ${#w[@]}; i++)); do [ "${w[i-2]}" = --bind ] && [ "${w[i]}" = "$dir" ] && tree=${w[i-1]}; done
+  printf 'ok\n' > "$tree/n.txt"; mkdir -p -- "$tree/web"; printf 'body{}\n' > "$tree/web/a.css"
+fi
 for ((i = 2; i < ${#w[@]}; i++)); do
   if [ "${w[i]}" = "$tok" ] && [ "${w[i-2]}" = --ro-bind ]; then
     cat -- "${w[i-1]}" > "$here/agy.token.$n"; stat -c %a "${w[i-1]}" > "$here/agy.token.mode.$n"
@@ -21515,5 +21522,337 @@ fn pc_windows_unknown_stands_in_the_record_of_an_author() {
                 assert_eq!(rec["pc_windows_available_mb"], 4096, "{case}: {rec}");
             }
         }
+    }
+}
+
+fn fe_policy(f: &Fake) -> Value {
+    json!({
+        "models": {"allowed": ["opus", "sonnet", "gemini-helium-high", CODEX_MODEL], "never": []},
+        "accounts": {
+            "claude": [f.p("a1"), f.p("a2")],
+            "agy": [f.p("g1")],
+            "codex": [f.p("c1")]
+        },
+        "front_end": {
+            "writers": ["opus"],
+            "paths": [
+                "**/*.css",
+                "**/*.html",
+                "**/*.svg",
+                "**/*.glb",
+                "**/*.gltf",
+                "**/res/layout*/**",
+                "**/res/drawable*/**",
+                "**/res/values*/**",
+                "**/res/mipmap*/**"
+            ]
+        }
+    })
+}
+
+fn init_local_git(dir: &Path) -> String {
+    let p = dir.to_str().unwrap();
+    git_in(p, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git_in(p, &["add", "a.txt"]);
+    git_in(p, &["commit", "-q", "-m", "one"]);
+    let head = git_in(p, &["rev-parse", "HEAD"]);
+    git_in(p, &["update-ref", "refs/remotes/origin/main", &head]);
+    head
+}
+
+// spec: specs/ap/run.md#R92
+#[test]
+fn front_end_pc_patch_refused_for_helium_and_applied_for_opus() {
+    // Helium (agy) patch with n.txt and web/a.css leaves cwd unchanged and <out>.patch present.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author-fe");
+    let mut pol = fe_policy(&f);
+    pol["hosts"] = f.hosts(true);
+    let agy_acc = f.agy_home("g1");
+    f.pc_agy(&agy_token("a", &agy_stamp(7_200)));
+    pol["accounts"]["agy"] = json!([agy_acc]);
+    f.policy_is(&pol);
+    let before = f.cwd_state();
+    let mut req = f.pc_author("implementer", "fe-helium.md");
+    req["runtime"] = json!("agy");
+    req["account"] = json!(agy_acc);
+    req["model"] = json!("gemini-helium-high");
+    req["effort"] = json!("high");
+    let (v, status) = f.run(&req).unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert_eq!(v["state"], "failed", "{v}");
+    assert_eq!(v["unmet"], "front_end_not_yours", "{v}");
+    assert_eq!(v["patch_reason"], "front_end_not_yours", "{v}");
+    assert_eq!(v["patch"]["applied"], false, "{v}");
+    let patch_path = f.p("fe-helium.md.patch");
+    assert!(Path::new(&patch_path).is_file(), "{v}");
+    let patch_text = std::fs::read_to_string(&patch_path).unwrap();
+    assert!(
+        patch_text.contains("n.txt") && patch_text.contains("web/a.css"),
+        "{patch_text}"
+    );
+    assert_eq!(f.cwd_state(), before, "cwd must stay unchanged");
+    assert!(!f.t.join("cwd/n.txt").exists());
+    assert!(!f.t.join("cwd/web/a.css").exists());
+    let fe = &v["front_end_not_yours"];
+    assert_eq!(fe["model"], "gemini-helium-high", "{v}");
+    assert_eq!(fe["paths"], json!(["web/a.css"]), "{v}");
+    assert_eq!(
+        fe["message"],
+        "Only Opus 5.6 makes what a person sees. Cut the order: this part to Opus, the rest stays.",
+        "{v}"
+    );
+    let cmd = fe["apply_rest"].as_str().unwrap_or_default();
+    assert!(cmd.contains("git apply --exclude=web/a.css"), "{v}");
+    assert!(cmd.contains(&patch_path), "{v}");
+
+    // Opus patch with the same n.txt and web/a.css applies cleanly.
+    let mut f2 = Fake::new();
+    f2.pc();
+    f2.pc_mode("author-fe");
+    let mut pol2 = fe_policy(&f2);
+    pol2["hosts"] = f2.hosts(true);
+    f2.policy_is(&pol2);
+    let mut req2 = f2.pc_author("implementer", "fe-opus.md");
+    req2["model"] = json!("opus");
+    let (v2, status2) = f2.run(&req2).unwrap();
+    assert_eq!(status2, 0, "{v2}");
+    assert_eq!(v2["state"], "ok", "{v2}");
+    assert_eq!(v2["patch_reason"], Value::Null, "{v2}");
+    assert_eq!(
+        std::fs::read_to_string(f2.t.join("cwd/n.txt")).unwrap(),
+        "ok\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f2.t.join("cwd/web/a.css")).unwrap(),
+        "body{}\n"
+    );
+}
+
+// spec: specs/ap/run.md#R92
+#[test]
+fn front_end_local_catches_new_folder_committed_reviewer_and_second_tree() {
+    // 1. A new folder containing a matching untracked file.
+    {
+        let mut f = Fake::new();
+        init_local_git(&f.t.join("cwd"));
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "mkdir -p web/sub && echo 'body{}' > web/sub/page.css && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("new-folder.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["unmet"], "front_end_not_yours", "{v}");
+        assert!(
+            v["front_end_not_yours"]["paths"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("web/sub/page.css")),
+            "{v}"
+        );
+        assert!(
+            f.t.join("cwd/web/sub/page.css").is_file(),
+            "nothing deleted"
+        );
+    }
+    // 2. A committed matching file.
+    {
+        let mut f = Fake::new();
+        init_local_git(&f.t.join("cwd"));
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "echo '<p>hi</p>' > index.html && git add index.html && git -c user.name=t -c user.email=t@e commit -qm fe && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("committed.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["unmet"], "front_end_not_yours", "{v}");
+        assert!(
+            v["front_end_not_yours"]["paths"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("index.html")),
+            "{v}"
+        );
+        assert!(f.t.join("cwd/index.html").is_file(), "nothing put back");
+    }
+    // 3. A reviewer with write.
+    {
+        let mut f = Fake::new();
+        init_local_git(&f.t.join("cwd"));
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "echo '<svg/>' > icon.svg && echo 'Verdict: accept'\n",
+        )
+        .unwrap();
+        let mut r = f.request("reviewer-write.md");
+        r["role"] = json!("reviewer");
+        r["limits"] = json!({"scratch": f.p("scratch"), "write": [f.p("cwd")]});
+        let (v, status) = f.run_exact(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["unmet"], "front_end_not_yours", "{v}");
+        assert!(
+            v["front_end_not_yours"]["paths"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("icon.svg")),
+            "{v}"
+        );
+    }
+    // 4. A second writable tree.
+    {
+        let mut f = Fake::new();
+        init_local_git(&f.t.join("cwd"));
+        let other = f.t.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        init_local_git(&other);
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            format!(
+                "echo 'a{{}}' > {}/style.css && echo done\n",
+                other.display()
+            ),
+        )
+        .unwrap();
+        let mut r = f.request("second-tree.md");
+        r["role"] = json!("implementer");
+        r["limits"] =
+            json!({"scratch": f.p("scratch"), "write": [f.p("cwd"), other.to_str().unwrap()]});
+        let (v, status) = f.run_exact(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(v["unmet"], "front_end_not_yours", "{v}");
+        assert!(
+            v["front_end_not_yours"]["paths"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("style.css")),
+            "{v}"
+        );
+        assert!(other.join("style.css").is_file(), "nothing deleted");
+    }
+}
+
+// spec: specs/ap/run.md#R92
+#[test]
+fn front_end_local_passes_unchanged_fixer_file_and_not_excluded_fixture() {
+    // Fixer whose tree already held an Opus front-end change and leaves it untouched passes.
+    {
+        let mut f = Fake::new();
+        let cwd = f.t.join("cwd");
+        init_local_git(&cwd);
+        std::fs::create_dir_all(cwd.join("web")).unwrap();
+        std::fs::write(cwd.join("web/opus.css"), "body{color:black}\n").unwrap();
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "echo fix > a.txt && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("fixer-keep.md");
+        r["role"] = json!("fixer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["state"], "ok", "{v}");
+        assert!(v.get("front_end_not_yours").is_none(), "{v}");
+    }
+    // Parser fixture named under "not" in both start and origin/main passes.
+    {
+        let mut f = Fake::new();
+        let cwd = f.t.join("cwd");
+        let p = cwd.to_str().unwrap();
+        init_local_git(&cwd);
+        std::fs::create_dir_all(cwd.join("ci")).unwrap();
+        let list = json!({"paths": ["**/*.html"], "not": ["tests/fixtures/parser.html"]});
+        std::fs::write(cwd.join("ci/front-end.json"), list.to_string()).unwrap();
+        git_in(p, &["add", "ci/front-end.json"]);
+        git_in(p, &["commit", "-q", "-m", "front-end list"]);
+        let head = git_in(p, &["rev-parse", "HEAD"]);
+        git_in(p, &["update-ref", "refs/remotes/origin/main", &head]);
+        f.policy_is(&fe_policy(&f));
+        f.mode("a1", "script");
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            "mkdir -p tests/fixtures && echo '<div>test</div>' > tests/fixtures/parser.html && echo done\n",
+        )
+        .unwrap();
+        let mut r = f.request("not-fixture.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert_eq!(v["state"], "ok", "{v}");
+    }
+}
+
+// spec: specs/ap/run.md#R92
+#[test]
+fn front_end_all_three_runtimes_receive_the_line() {
+    let mut f = Fake::new();
+    init_local_git(&f.t.join("cwd"));
+    let mut pol = fe_policy(&f);
+    let agy_acc = f.agy_home("g1");
+    let codex_acc = f.codex_account("c1");
+    pol["accounts"]["agy"] = json!([agy_acc]);
+    pol["accounts"]["codex"] = json!([codex_acc]);
+    f.policy_is(&pol);
+    let expected = "Not yours: ";
+    let expected_end = ". If the work needs one of them, stop and say so.";
+    // Claude (sonnet)
+    {
+        let mut r = f.request("line-claude.md");
+        r["role"] = json!("implementer");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        let n = f.count();
+        let got = std::fs::read_to_string(f.t.join(format!("bin/prompt.{n}"))).unwrap();
+        assert!(
+            got.contains(expected) && got.contains(expected_end) && got.contains("**/*.css"),
+            "claude: {got}"
+        );
+    }
+    // AGY (gemini-helium-high)
+    {
+        let mut r = f.agy("line-agy.md");
+        r["role"] = json!("implementer");
+        r["account"] = json!(agy_acc);
+        r["model"] = json!("gemini-helium-high");
+        r["effort"] = json!("high");
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        let n = f.count();
+        let got = std::fs::read_to_string(f.t.join(format!("bin/prompt.{n}"))).unwrap();
+        assert!(
+            got.contains(expected) && got.contains(expected_end) && got.contains("**/*.css"),
+            "agy: {got}"
+        );
+    }
+    // Codex
+    {
+        let mut r = f.codex("line-codex.md");
+        r["role"] = json!("implementer");
+        r["account"] = json!(codex_acc);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 0, "{v}");
+        let n = f.count();
+        let got = std::fs::read_to_string(f.t.join(format!("bin/prompt.{n}"))).unwrap();
+        assert!(
+            got.contains(expected) && got.contains(expected_end) && got.contains("**/*.css"),
+            "codex: {got}"
+        );
     }
 }

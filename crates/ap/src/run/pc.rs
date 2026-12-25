@@ -1174,7 +1174,14 @@ fn cli_input(q: &Request, lead: Option<&str>, ask: bool) -> std::io::Result<Vec<
     if q.runtime == Runtime::Agy {
         return Ok(q.argument.as_bytes().to_vec());
     }
-    let mut bytes = lead.map(|l| l.as_bytes().to_vec()).unwrap_or_default();
+    let mut bytes = Vec::new();
+    if !ask && let Some(note) = &q.front_end_note {
+        bytes.extend_from_slice(note.as_bytes());
+        bytes.extend_from_slice(b"\n\n");
+    }
+    if let Some(l) = lead {
+        bytes.extend_from_slice(l.as_bytes());
+    }
     if !ask {
         bytes.extend(fs::read(&q.prompt)?);
     }

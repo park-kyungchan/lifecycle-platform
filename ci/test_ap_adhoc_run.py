@@ -2297,6 +2297,66 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
         self.assertEqual(ok_cl.read_text(encoding="utf-8"), "good claude answer")
 
+    # spec: specs/ap/run.md#R92
+    def test_front_end_refuses_design_and_arch_for_non_writer_only(self) -> None:
+        fe_pol = self.t / "fe-policy.json"
+        fe_pol.write_text(json.dumps({
+            **POLICY_JSON,
+            "front_end": {
+                "writers": ["opus"],
+                "paths": ["**/*.css", "**/*.html", "content/skills/interview/assets/**"],
+            },
+        }), encoding="utf-8")
+        web = self.t / "web"
+        web.mkdir()
+        css = web / "style.css"
+        css.write_text("body{}\n", encoding="utf-8")
+        prompt = self.t / "fe-prompt.md"
+        prompt.write_text("Look at web/style.css.\n", encoding="utf-8")
+
+        # design with a listed context file refused for agy.
+        r_des = self._run(
+            "--trace-id", "fe-design-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(css), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_des.returncode, 2, r_des.stdout)
+        self.assertEqual(json.loads(r_des.stderr)["code"], "front_end_not_yours")
+
+        # arch with a listed target artifact refused for agy.
+        r_arch = self._run(
+            "--trace-id", "fe-arch-agy", "--runtime", "agy", "--task", "arch",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--target-artifact", str(css), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_arch.returncode, 2, r_arch.stdout)
+        self.assertEqual(json.loads(r_arch.stderr)["code"], "front_end_not_yours")
+
+        # extract with the same context file is NOT refused.
+        r_ext = self._run(
+            "--trace-id", "fe-extract-agy", "--runtime", "agy", "--task", "extract",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(css), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_ext.returncode, 0, r_ext.stderr)
+
+        # --read-dir and prompt words are NOT searched.
+        r_rd = self._run(
+            "--trace-id", "fe-readdir-agy", "--runtime", "agy", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--read-dir", str(web), "--out", str(self.out), "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_rd.returncode, 0, r_rd.stderr)
+
+        # opus (in writers) is NOT refused for design.
+        r_opus = self._run(
+            "--trace-id", "fe-design-opus", "--runtime", "claude", "--task", "design",
+            "--policy", str(fe_pol), "--prompt-file", str(prompt),
+            "--context-file", str(css), "--out", str(self.out), "--runs-dir", str(self.runs),
+            env=self._claude_env(),
+        )
+        self.assertEqual(r_opus.returncode, 0, r_opus.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

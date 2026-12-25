@@ -1,0 +1,14 @@
+{
+  "paths": [
+    "content/skills/interview/assets/**",
+    "**/*.css",
+    "**/*.html",
+    "**/*.svg",
+    "**/*.glb",
+    "**/*.gltf",
+    "**/res/layout*/**",
+    "**/res/drawable*/**",
+    "**/res/values*/**",
+    "**/res/mipmap*/**"
+  ]
+}
