@@ -2259,7 +2259,7 @@ fn cost_store(bed: &Bed) -> Fake {
                intent: Option<&str>,
                days: Value,
                measured: bool| {
-        let mut r = json!({"role": role, "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-16T10:00:00Z", "ended_at": "2026-11-16T10:05:00Z", "days": days});
+        let mut r = json!({"role": role, "runtime": "claude", "model": OPUS, "status": "closed", "started_at": "2026-11-16T10:00:00Z", "ended_at": "2026-11-16T10:00:05Z", "days": days});
         if let Some(u) = unit {
             r["unit"] = oid("unit", u);
         }
