@@ -749,6 +749,18 @@ class LeadReviewTest(unittest.TestCase):
             self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"), path)
             # Explicit --effort wins on guarded path too.
             self.assertEqual(run_default("gemini-helium-high", "claude", ("--effort", "low")), ("low", "low", "opus"), path)
+        # Missing policy file and malformed "guarded" value default to high on an unguarded path.
+        self.cfg["diff"] = "diff --git a/x.py b/x.py\n+ok\n"; self._save()
+        good = pol.read_text(); env["AP_POLICY_FILE"] = str(self.root / "missing-policy.json")
+        self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"))
+        pol.write_text(json.dumps({
+            "reviews": {"rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]]},
+            "routing": {"cross_family": True},
+            "units": {"approval": {"contract": "verifier", "guarded": "engine/**", "sample": 5}},
+        }))
+        env["AP_POLICY_FILE"] = str(pol)
+        self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"))
+        pol.write_text(good)
         # With --since narrowing away an earlier guarded change, base..head still raises claude default to high.
         repo, git, put = self._repo()
         base = put({b"x.py": b"one\n", b"engine/a.rs": b"one\n"})
@@ -764,15 +776,4 @@ class LeadReviewTest(unittest.TestCase):
         start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
         adhoc = self._calls("ap-adhoc-run")[0]["argv"]
         self.assertEqual((start["effort"], adhoc[adhoc.index("--effort") + 1]), ("high", "high"))
-        # Missing policy file and malformed "guarded" value default to high on an unguarded path.
-        self.cfg["diff"] = "diff --git a/x.py b/x.py\n+ok\n"; self._save()
-        env["AP_POLICY_FILE"] = str(self.root / "missing-policy.json")
-        self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"))
-        pol.write_text(json.dumps({
-            "reviews": {"rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]]},
-            "routing": {"cross_family": True},
-            "units": {"approval": {"contract": "verifier", "guarded": "engine/**", "sample": 5}},
-        }))
-        env["AP_POLICY_FILE"] = str(pol)
-        self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"))
 if __name__ == "__main__": unittest.main()
