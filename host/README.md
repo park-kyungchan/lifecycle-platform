@@ -133,14 +133,14 @@ only when the user orders it, by the user's procedure and by no timer:
 | File | What it is |
 | --- | --- |
 | `git/system.gitconfig` | The lines of `/etc/gitconfig`: the alias file for every repository, and the `includeIf "gitdir:…"` lines for the scopes below |
-| `git/work.gitconfig` | For a task directory: `core.hooksPath` (the hook directory), `push.default = upstream`, `agents.roster` (a glob of the Academy's roster files) |
+| `git/work.gitconfig` | For a task directory: `core.hooksPath` (the hook directory), `push.default = upstream`, `agents.roster` (a glob of the pupil roster files, `roster*.json`) |
 | `git/clones.gitconfig` | For every clone under `/root/workspace/platforms/` and `/home/palantirkc/platforms/`: `core.hooksPath` and `agents.roster`, no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
 | `git/alias.gitconfig` | The alias `git task-new <name>` |
 | `git/hooks/pre-commit` | The commit roster check |
 | `git/hooks/pre-push` | The push roster check |
 
-**Scopes.** The task directories `work/ws-*`, `work/ap-*`, `work/ont-*` and
-`work/mem-*` (under `/root/workspace/work/` and `/home/palantirkc/work/`), and
+**Scopes.** The task directories `work/ws-*`, `work/ap-*`, `work/ont-*`,
+`work/mem-*` and `work/studio-*` (under `/root/workspace/work/` and `/home/palantirkc/work/`), and
 every clone under `/root/workspace/platforms/` and `/home/palantirkc/platforms/`
 with its linked worktrees (the patterns end in a slash and carry no `.git`, so
 Git matches the main checkout's `.git` and every `.git/worktrees/<n>`). A clone
@@ -164,7 +164,8 @@ directory lies in its clone and matches only the clone's line.
 
 **The checks** (`git/hooks/pre-commit` and `git/hooks/pre-push`) read the roster
 files named by `agents.roster`
-(`/var/lib/agent-platform/private/pupil-terms/roster.json`), each a JSON array
+(`/var/lib/agent-platform/private/pupil-terms/roster*.json`, holding `roster.json`
+and `roster-studio.json` when present), each a JSON array
 of objects. The terms are the values of `student_name` and `student_id` of at
 least 2 characters (a number counts as its decimal text). They refuse with
 `roster_unreadable` when the key is absent, the glob names no file, a file is
@@ -206,10 +207,11 @@ read it stops after `remote add`, the directory holds only `.git`, and the name
 answers `task-new: exists` until that directory is removed. `AGENTS_WORK_ROOT`
 overrides the base directory (for tests).
 
-**Install and undo** (the Lead, after a merge). Check that the roster file
-`/var/lib/agent-platform/private/pupil-terms/roster.json` is present and not
-empty first: without it every commit and push in every scope is refused
-(`roster_unreadable`). `ap-pupil-terms.service` creates and updates that file.
+**Install and undo** (the Lead, after a merge). Check that at least one roster
+file matching `/var/lib/agent-platform/private/pupil-terms/roster*.json` (for
+example `roster.json`) is present and not empty first: without it every commit
+and push in every scope is refused (`roster_unreadable`). `ap-pupil-terms.service`
+creates and updates those files.
 
 ```bash
 test -s /var/lib/agent-platform/private/pupil-terms/roster.json

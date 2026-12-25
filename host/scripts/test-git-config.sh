@@ -46,7 +46,7 @@ rewrite() {
       -e "s|/root/workspace/work/|$scratch/root-workspace/work/|g" \
       -e "s|/root/workspace/platforms/|$scratch/root-workspace/platforms/|g" \
       -e "s|/root/workspace/external/reference-docs/|$scratch/root-workspace/external/reference-docs/|g" \
-      -e "s|/var/lib/agent-platform/private/pupil-terms/roster\.json|$scratch/roster/students-*.json|g" \
+      -e "s|/var/lib/agent-platform/private/pupil-terms/roster\*\.json|$scratch/roster/students-*.json|g" \
       "$1" >"$2"
 }
 for file in work clones alias system; do
@@ -223,7 +223,7 @@ pass_if "system file: no reference-docs line" \
   not grep -q 'reference-docs' "$system_file"
 pass_if "system file: no absorbed or old clone" \
   not grep -qE 'platforms/(agent-platform|ontology-platform|agent-vps-operations)/' "$system_file"
-pass_if "system file: ten gitdir lines" equals "$(grep -c '^\[includeIf "gitdir:' "$system_file")" 10
+pass_if "system file: twelve gitdir lines" equals "$(grep -c '^\[includeIf "gitdir:' "$system_file")" 12
 pass_if "system file: no .git in a gitdir line" not grep -q '^\[includeIf.*\.git' "$system_file"
 pass_if "hook pre-commit is executable" test -x "$repo_root/git/hooks/pre-commit"
 pass_if "hook pre-push is executable" test -x "$repo_root/git/hooks/pre-push"
@@ -231,12 +231,12 @@ pass_if "work file has push.default upstream" \
   equals "$(git config --file "$repo_root/git/work.gitconfig" --get push.default)" upstream
 pass_if "clones file has no push.default" \
   equals "$(git config --file "$repo_root/git/clones.gitconfig" --get push.default || true)" ""
-pass_if "work file sets roster.json" \
+pass_if "work file sets roster*.json" \
   equals "$(git config --file "$repo_root/git/work.gitconfig" --get agents.roster)" \
-  "/var/lib/agent-platform/private/pupil-terms/roster.json"
-pass_if "clones file sets roster.json" \
+  "/var/lib/agent-platform/private/pupil-terms/roster*.json"
+pass_if "clones file sets roster*.json" \
   equals "$(git config --file "$repo_root/git/clones.gitconfig" --get agents.roster)" \
-  "/var/lib/agent-platform/private/pupil-terms/roster.json"
+  "/var/lib/agent-platform/private/pupil-terms/roster*.json"
 
 # --- 2. the check: refusals ----------------------------------------------------
 new_ws
@@ -976,6 +976,75 @@ pass_if "pre-push remote url not passed to python3: argv excludes secret" \
   not grep -qF 'FAKE_CREDENTIAL_998877' "$scratch/py-argv"
 pass_if "pre-push remote url not passed to python3: argv excludes url" \
   not grep -qF "$fake_secret_url" "$scratch/py-argv"
+
+# --- 6. work/studio-* scope and two roster files (roster.json + roster-studio.json) ---
+mkdir -p "$scratch/two-rosters" "$scratch/only-first" "$scratch/only-second"
+cp "$scratch/roster/students-a.json" "$scratch/two-rosters/roster.json"
+cat >"$scratch/two-rosters/roster-studio.json" <<'JSON'
+[
+  {"student_name": "Qexel Vorn"},
+  {"student_id": "999-0000-0123"},
+  {"student_id": "99900000123"}
+]
+JSON
+cp "$scratch/two-rosters/roster.json" "$scratch/only-first/roster.json"
+cp "$scratch/two-rosters/roster-studio.json" "$scratch/only-second/roster-studio.json"
+printf '%s\n' 'Qexel Vorn' '999-0000-0123' '99900000123' >>"$scratch/leakterms"
+
+for studio_repo in "$scratch/work/studio-x" "$scratch/root-workspace/work/studio-x"; do
+  make_repo "$studio_repo"
+  pass_if "studio scope $studio_repo: hooksPath" \
+    equals "$(git -C "$studio_repo" config --get core.hooksPath || true)" "$scratch/lib/hooks"
+  pass_if "studio scope $studio_repo: push.default" \
+    equals "$(git -C "$studio_repo" config --get push.default || true)" upstream
+  pass_if "studio scope $studio_repo: scope is work.gitconfig" \
+    equals "$(git -C "$studio_repo" config --show-origin --get core.hooksPath | cut -f1)" "file:$scratch/lib/work.gitconfig"
+done
+
+studio_ws="$scratch/work/studio-x"
+stage "$studio_ws" s2.txt 'line with Qexel Vorn'
+commit_try "$studio_ws" -c "agents.roster=$scratch/two-rosters/roster*.json"
+refused_with "studio-x commit with second roster term" '^private_term_staged@s2.txt: 1 added lines' 1
+git -C "$studio_ws" reset -q && rm -f "$studio_ws/s2.txt"
+
+stage "$studio_ws" s1.txt 'line with Zelda Quillfeather'
+commit_try "$studio_ws" -c "agents.roster=$scratch/two-rosters/roster*.json"
+refused_with "studio-x commit with first roster term" '^private_term_staged@s1.txt: 1 added lines' 1
+git -C "$studio_ws" reset -q && rm -f "$studio_ws/s1.txt"
+
+stage "$studio_ws" clean.txt 'ordinary studio line'
+commit_try "$studio_ws" -c "agents.roster=$scratch/two-rosters/roster*.json"
+pass_if "studio-x clean commit passes" equals "$rc" 0
+
+# With only roster.json present, both commit and push hooks still work.
+studio_only1="$scratch/work/studio-only1"
+push_remote1="$scratch/other/studio-only1.git"
+git init -q --bare -b main "$push_remote1"
+make_repo "$studio_only1"
+git -C "$studio_only1" remote add origin "$push_remote1"
+git -C "$studio_only1" push -q -u origin main
+stage "$studio_only1" a.txt 'Zelda Quillfeather'
+commit_try "$studio_only1" -c "agents.roster=$scratch/only-first/roster*.json"
+refused_with "only roster.json: commit refuses first term" '^private_term_staged@a.txt: 1 added lines' 1
+git -C "$studio_only1" commit -q --no-verify -m bypass1
+push_try "$studio_only1" -c "agents.roster=$scratch/only-first/roster*.json"
+pass_if "only roster.json: push refuses first term" equals "$rc" 1
+pass_if "only roster.json: push no term leaked" leak_free
+
+# With only roster-studio.json present, both commit and push hooks still work.
+studio_only2="$scratch/work/studio-only2"
+push_remote2="$scratch/other/studio-only2.git"
+git init -q --bare -b main "$push_remote2"
+make_repo "$studio_only2"
+git -C "$studio_only2" remote add origin "$push_remote2"
+git -C "$studio_only2" push -q -u origin main
+stage "$studio_only2" b.txt '99900000123'
+commit_try "$studio_only2" -c "agents.roster=$scratch/only-second/roster*.json"
+refused_with "only roster-studio.json: commit refuses second term" '^private_term_staged@b.txt: 1 added lines' 1
+git -C "$studio_only2" commit -q --no-verify -m bypass2
+push_try "$studio_only2" -c "agents.roster=$scratch/only-second/roster*.json"
+pass_if "only roster-studio.json: push refuses second term" equals "$rc" 1
+pass_if "only roster-studio.json: push no term leaked" leak_free
 
 if (( failures > 0 )); then
   printf 'test-git-config: %d of %d checks failed\n' "$failures" "$checks" >&2
