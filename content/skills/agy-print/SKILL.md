@@ -15,4 +15,6 @@ One prompt, one Antigravity run that is not interactive, one file as the answer.
 
 `ap-adhoc-run --runtime agy --task <class> --trace-id <id> --prompt-file <file> --out <file>` picks, runs and keeps a record. For a review add `--author-family <family>`. `ap-adhoc-run --help` has the rest.
 
+Three things lose an answer, all measured. A headless run ends without an answer when one read or command is refused: give every source with `--read-dir <directory>`, say in the prompt that it runs no command, and put the output of a command it needs into a file it may read. The default time is 300 seconds: give a review or a counsel `--timeout 1800`. A prompt over 120 KiB is refused: split it by files.
+
 A bare `agy -p` leaves no record, so its tokens are lost to every measure; do not use it. A review or a design run is never started with an option that skips permission prompts. The run makes no commit, pull request, message, store action or write to the learning system. Put no credential, token, cookie or student name into the prompt.

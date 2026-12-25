@@ -215,4 +215,23 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(sum("fetch" in c["argv"] for c in self._calls("git")), len(self._calls("gh")))
         self.assertEqual(self._calls("ap") + self._calls("ap-adhoc-run"), [])
         st = json.loads(sf.read_text()); self.assertEqual(st["code"], "head_lags"); self.assertIn(OLD, st["detail"]); self.assertIn(HEAD, st["detail"])
+    def test_26_only_a_plain_file_of_the_format_its_suffix_names_is_left_out(self):
+        repo, git, put = self._repo()
+        jpg, gif = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00", b"GIF89a\x01\x00\x01\x00\x80\x00\x00"
+        real = {b"ok.png": self.PNG + b"x\n", b"ok.PNG": self.PNG + b"y\n", b"ok.jpg": jpg, b"ok.jpeg": jpg, b"ok.webp": b"RIFF\x10\x00\x00\x00WEBPVP8 ", b"ok.ico": b"\x00\x00\x01\x00\x01\x00",
+                b"ok.ttf": b"\x00\x01\x00\x00\x00\x0c", b"ok.otf": b"OTTO\x00\x0c", b"ok.woff": b"wOFF\x00\x01\x00\x00", b"ok.woff2": b"wOF2OTTO\x00"}
+        line = lambda name: b"\necho in_" + name.replace(b".", b"_") + b"\n"
+        # The bytes of another format than the suffix names, and the formats that are always shown.
+        shown = {n: first + line(n) for n, first in {b"cross.png": jpg, b"cross.jpg": self.PNG, b"cross.woff": b"wOF2\x00\x01\x00\x00", b"cross.woff2": b"wOFF\x00\x01\x00\x00", b"cross.ttf": b"OTTO\x00", b"a.gif": gif,
+                 b"a.avif": b"\x00\x00\x00\x18ftypavif\x00", b"a.eot": b"echo 1;#\x00\x00\x01\x00" + b"x" * 22 + b"LP\x00", b"a.bmp": b"BM=1;#\x00\x00\x00\x00", b"a.tif": b"II*\x00"}.items()}
+        runs = {n: self.PNG + line(n) for n in (b"to_x.png", b"from_x.png", b"stay_x.png", b"gone_x.png", b"new_x.png")}
+        put({n: self.PNG + b"old_" + n + b"\n" for n in runs if n != b"new_x.png"} | {b"gone_x.png": runs[b"gone_x.png"]})
+        for n in ("from_x.png", "stay_x.png", "gone_x.png"): git("update-index", "--chmod=+x", n); os.chmod(repo / n, 0o755)
+        git("commit", "-qm", "modes"); git("update-ref", "refs/remotes/origin/main", "HEAD"); (repo / "gone_x.png").unlink()
+        put({**real, **shown, **{n: v for n, v in runs.items() if n != b"gone_x.png"}})
+        for n, mode in (("to_x.png", 0o755), ("new_x.png", 0o755), ("from_x.png", 0o644)): os.chmod(repo / n, mode)
+        git("add", "-A"); git("commit", "-qm", "head"); text = self._prompt(repo, git("rev-parse", "HEAD"))
+        left_out = lambda n: f"diff --git a/{n.decode()} b/{n.decode()}\nBinary files differ (a picture or a font, not shown)" in text
+        self.assertEqual([n for n in real if not left_out(n)], []); self.assertEqual([n for n in (*shown, *runs) if left_out(n)], [])
+        for n in (*shown, *runs): self.assertIn(line(n).strip().decode(), text)
 if __name__ == "__main__": unittest.main()

@@ -10465,6 +10465,195 @@ fn a_policy_without_api_key_accounts_launches_as_the_base() {
     }
 }
 
+// spec: specs/ap/run.md#R56
+#[test]
+fn sign_in_revoked_sets_auth_fault_without_moving() {
+    let mut f = Fake::new();
+    let revoked_err = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"result":"Failed to authenticate: OAuth token revoked","session_id":"s","usage":{"input_tokens":0,"output_tokens":0},"permission_denials":[],"api_error_status":null}"#;
+    let tool = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"true"}}]},"session_id":"s"}"#;
+    let quoted_text = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Failed to authenticate: OAuth token revoked"}]},"session_id":"s"}"#;
+    let quoted_ok = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1,"result":"Verdict: accept\nSaw: Failed to authenticate: OAuth token revoked","session_id":"s","usage":{"input_tokens":1,"output_tokens":1},"permission_denials":[]}"#;
+    let other_err = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"result":"Something else went wrong","session_id":"s","usage":{"input_tokens":0,"output_tokens":0},"permission_denials":[],"api_error_status":null}"#;
+    let revoked_429 = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1,"result":"Failed to authenticate: OAuth token revoked","session_id":"s","usage":{"input_tokens":0,"output_tokens":0},"permission_denials":[],"api_error_status":429}"#;
+    let secret = "example-access-secret-revoked";
+    f.signed_in("a1", &sign_in(secret, a_day_ahead()));
+
+    // 1. Account sign-in, no tool ran, next_accounts given: failed (exit 3), unmet launch,
+    // auth_fault sign_in_revoked, no move to a2, no answer written, no token in record.
+    std::fs::write(f.t.join("bin/raw-a1"), format!("{revoked_err}\n")).unwrap();
+    f.mode("a1", "raw");
+    let mut r = f.request("revoked_no_work.md");
+    r["next_accounts"] = json!([f.p("a2")]);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(
+        (
+            status,
+            &v["state"],
+            &v["unmet"],
+            &v["auth"],
+            &v["auth_fault"]
+        ),
+        (
+            3,
+            &json!("failed"),
+            &json!("launch"),
+            &json!("account"),
+            &json!("sign_in_revoked")
+        ),
+        "{v}"
+    );
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1, "{v}");
+    assert_eq!(attempts[0]["auth"], "account", "{v}");
+    assert_eq!(attempts[0]["auth_fault"], "sign_in_revoked", "{v}");
+    assert_eq!(attempts[0]["state"], "failed", "{v}");
+    assert_eq!(attempts[0]["worked"], false, "{v}");
+    assert_eq!(f.record("revoked_no_work.md"), v);
+    assert_eq!(f.count_now(), 1, "must not move to next_accounts: {v}");
+    assert!(!Path::new(&f.p("revoked_no_work.md")).exists());
+    assert!(!v.to_string().contains(secret));
+
+    // 2. Account sign-in, a tool ran before the error result: failed (exit 3), unmet stays null.
+    std::fs::write(f.t.join("bin/raw-a1"), format!("{tool}\n{revoked_err}\n")).unwrap();
+    let (v, status) = f.run(&f.request("revoked_after_work.md")).unwrap();
+    assert_eq!(
+        (
+            status,
+            &v["state"],
+            &v["unmet"],
+            &v["auth"],
+            &v["auth_fault"]
+        ),
+        (
+            3,
+            &json!("failed"),
+            &Value::Null,
+            &json!("account"),
+            &json!("sign_in_revoked")
+        ),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["worked"], true, "{v}");
+    assert_eq!(v["attempts"][0]["auth_fault"], "sign_in_revoked", "{v}");
+
+    // 3. Model text quoting the sentence (assistant text and is_error: false result): not a fault.
+    std::fs::write(
+        f.t.join("bin/raw-a1"),
+        format!("{quoted_text}\n{quoted_ok}\n"),
+    )
+    .unwrap();
+    let (v, status) = f.run(&f.request("quoted.md")).unwrap();
+    assert_eq!(
+        (
+            status,
+            &v["state"],
+            &v["unmet"],
+            &v["auth"],
+            &v["auth_fault"]
+        ),
+        (
+            0,
+            &json!("ok"),
+            &Value::Null,
+            &json!("account"),
+            &Value::Null
+        ),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["auth_fault"], Value::Null, "{v}");
+
+    // 4. Cut keeps precedence over sign_in_revoked.
+    std::fs::write(f.t.join("bin/raw-a1"), format!("{revoked_429}\n")).unwrap();
+    let (v, status) = f.run(&f.request("revoked_cut.md")).unwrap();
+    assert_eq!(
+        (status, &v["state"], &v["auth_fault"]),
+        (75, &json!("cut"), &Value::Null),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["auth_fault"], Value::Null, "{v}");
+
+    // 5. Unrelated CLI error stays auth_fault null and unmet null.
+    std::fs::write(f.t.join("bin/raw-a1"), format!("{other_err}\n")).unwrap();
+    let (v, status) = f.run(&f.request("other_err.md")).unwrap();
+    assert_eq!(
+        (
+            status,
+            &v["state"],
+            &v["unmet"],
+            &v["auth"],
+            &v["auth_fault"]
+        ),
+        (
+            3,
+            &json!("failed"),
+            &Value::Null,
+            &json!("account"),
+            &Value::Null
+        ),
+        "{v}"
+    );
+
+    // 6. Earlier attempt did work then cut; second account revoked before doing work in its own
+    // launch: unmet stays null because a turn of the call did work before it.
+    let cut_after_work = format!(
+        "{tool}\n{}\n{revoked_429}\n",
+        r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"},"session_id":"s"}"#
+    );
+    std::fs::write(f.t.join("bin/raw-a1"), cut_after_work).unwrap();
+    std::fs::write(f.t.join("bin/raw-a2"), format!("{revoked_err}\n")).unwrap();
+    f.mode("a2", "raw");
+    let mut r = f.request("cut_then_revoked.md");
+    r["next_accounts"] = json!([f.p("a2")]);
+    let (v, status) = f.run(&r).unwrap();
+    let attempts = v["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{v}");
+    assert_eq!(
+        (
+            status,
+            &v["state"],
+            &v["unmet"],
+            &v["auth"],
+            &v["auth_fault"]
+        ),
+        (
+            3,
+            &json!("failed"),
+            &Value::Null,
+            &json!("account"),
+            &json!("sign_in_revoked")
+        ),
+        "{v}"
+    );
+    assert_eq!(attempts[0]["auth_fault"], Value::Null, "{v}");
+    assert_eq!(attempts[0]["worked"], true, "{v}");
+    assert_eq!(attempts[1]["auth_fault"], "sign_in_revoked", "{v}");
+    assert_eq!(attempts[1]["worked"], false, "{v}");
+
+    // 7. Key launch (auth: api_key) returning the same error text is not classed sign_in_revoked.
+    let _ = std::fs::remove_file(f.p("a1/.credentials.json"));
+    f.key_policy(None);
+    std::fs::write(f.t.join("bin/raw-a1"), format!("{revoked_err}\n")).unwrap();
+    let (v, status) = f.run(&f.request("key_err.md")).unwrap();
+    assert_eq!(
+        (
+            status,
+            &v["state"],
+            &v["unmet"],
+            &v["auth"],
+            &v["auth_fault"]
+        ),
+        (
+            3,
+            &json!("failed"),
+            &Value::Null,
+            &json!("api_key"),
+            &Value::Null
+        ),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["auth_fault"], Value::Null, "{v}");
+}
+
 // ---- A look on the PC (specs/ap/run.md R57 to R63) --------------------------------------------
 //
 // The PC is a set of stand-ins under `<t>`: `tsbin/tailscale` (ping, and `ssh`, which runs its text

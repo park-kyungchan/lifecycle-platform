@@ -8,7 +8,9 @@
 )]
 use ap::{
     host::{Answer, Failure, Reply, System},
-    request::{HELP, Refusal, execute, execute_status, hook, is_hook, refusal_json, text},
+    request::{
+        HELP, Refusal, execute, execute_status, hook, hook_with_notice, is_hook, refusal_json, text,
+    },
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -113,7 +115,7 @@ impl F {
             reads: std::cell::Cell::new(0),
             wall: std::time::UNIX_EPOCH
                 + std::time::Duration::from_secs(ap::watch::epoch(NOW).unwrap()),
-            env: vec![],
+            env: vec![("AP_STANDING_RULES_FILE".into(), String::new())],
         };
         f.files.insert(PATH.into(), RECORD.to_vec());
         for (key, status) in [("open", "draft"), ("met", "met"), ("gone", "retired")] {
@@ -2082,7 +2084,10 @@ fn r27_a_typed_prompt_is_recorded_verified_and_unrouted() {
     ]);
     let line = hook(&mut f, None, &submitted("do \"this\"\n가나다"));
     assert_eq!(line, Some(recorded("rq3", AT)));
-    assert_eq!(f.names(), ["apply record_request", "search request"]);
+    assert_eq!(
+        f.names(),
+        ["apply record_request", "search request", "search request"]
+    );
     let action = &f.calls[0].1;
     assert_eq!(
         (&action["request_id"], &action["agent"], &action["session"]),
@@ -2324,7 +2329,7 @@ fn r27_pre_flush_human_prompt_records_at_wall_and_non_human_inputs_skip() {
         );
         assert_eq!(
             f.names(),
-            ["apply record_request", "search request"],
+            ["apply record_request", "search request", "search request"],
             "{name}"
         );
         // A second identical prompt in that second is not recorded again.
@@ -2954,6 +2959,329 @@ fn r27_a_message_sent_while_a_turn_runs_is_recorded_and_verified_at_stop() {
     );
     hook(&mut f, None, &stopped("sess-1")).unwrap();
     assert_eq!(f.request("rq3")["status"], "superseded");
+}
+// spec: specs/ap/request.md#R27
+// spec: specs/ap/request.md#R28
+#[test]
+fn r27_prompt_hook_settles_earlier_unverified_requests_without_touching_new_or_other_session() {
+    let other_line = json!({"type": "queue-operation", "operation": "enqueue",
+        "timestamp": "2026-11-17T11:59:56.100Z", "content": "other session msg"});
+    let first_line = json!({"type": "queue-operation", "operation": "enqueue",
+        "timestamp": "2026-11-17T11:59:58.100Z", "content": "first queued msg"});
+    let second_line = json!({"type": "attachment", "timestamp": "2026-11-17T12:00:00.100Z",
+        "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+            "prompt": [{"type": "text", "text": "second queued msg"}]}});
+    let seed = || {
+        let mut f = F::new();
+        // Another session's unverified hook request at NOW - 4s.
+        f.wall -= std::time::Duration::from_secs(4);
+        let mut other_q = submitted("other session msg");
+        other_q["session_id"] = json!("sess-2");
+        assert_eq!(hook(&mut f, None, &other_q), Some(unverified("rq3")));
+        // First message of sess-1 at NOW - 2s, routed to intent `open`.
+        f.wall += std::time::Duration::from_secs(2);
+        assert_eq!(
+            hook(&mut f, None, &submitted("first queued msg")),
+            Some(unverified("rq4"))
+        );
+        let first_said_at = f.request("rq4")["said_at"].as_str().unwrap().to_owned();
+        let first_topic = f.request("rq4")["topic"].as_str().unwrap().to_owned();
+        run(
+            &mut f,
+            &json!({"op": "route", "request_id": "rt-1", "agent": "lead", "session": "sess-1",
+                "request": "rq4", "intent": "open"}),
+        );
+        // Back to NOW; record now holds both queued lines (plus sess-2's line).
+        f.wall += std::time::Duration::from_secs(2);
+        f.files.insert(
+            hooked(),
+            lines(&[
+                typed("2026-11-17T11:59:55.000Z", "start"),
+                answer("2026-11-17T11:59:55.500Z"),
+                other_line.clone(),
+                first_line.clone(),
+                second_line.clone(),
+            ]),
+        );
+        (f, first_said_at, first_topic)
+    };
+
+    // Main case: second prompt hook supersedes first with verified copy (same said_at, topic, route),
+    // leaves second as recorded (current, unverified), and does not touch sess-2's request.
+    let (mut f, first_said_at, first_topic) = seed();
+    assert_eq!(
+        hook(&mut f, None, &submitted("second queued msg")),
+        Some(unverified("rq5"))
+    );
+    assert_eq!(f.request("rq4")["status"], "superseded");
+    let upgraded = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "first queued msg")
+        .expect("verified copy of first message");
+    assert_eq!(upgraded.1["words_verified"], true);
+    assert_eq!(upgraded.1["record"], hooked());
+    assert_eq!(upgraded.1["said_at"], first_said_at);
+    assert_eq!(upgraded.1["topic"], first_topic);
+    assert_eq!(upgraded.1["route"], "subject");
+    assert_eq!(upgraded.1["subject"]["object_type"], "intent");
+    assert_eq!(upgraded.1["subject"]["native_key"], "open");
+    assert_eq!(upgraded.1["supersedes"]["native_key"], "rq4");
+    assert_eq!(f.request("rq5")["status"], "current");
+    assert_eq!(f.request("rq5")["words_verified"], false);
+    assert_eq!(f.request("rq5")["words"], "second queued msg");
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+
+    // Refused supersede leaves printed line and both requests' status unchanged.
+    let (mut f, _, _) = seed();
+    f.refuse = Some((
+        "supersede_request",
+        json!({"status": "refused", "code": "request_not_current"}),
+    ));
+    assert_eq!(
+        hook(&mut f, None, &submitted("second queued msg")),
+        Some(unverified("rq5"))
+    );
+    assert_eq!(f.request("rq4")["status"], "current");
+    assert_eq!(f.request("rq4")["words_verified"], false);
+    assert_eq!(f.request("rq5")["status"], "current");
+    assert_eq!(f.request("rq5")["words_verified"], false);
+    assert_eq!(f.request("rq3")["status"], "current");
+    assert_eq!(f.request("rq3")["words_verified"], false);
+
+    // Failed unverified-search (2nd search; 1st is read_back) leaves printed line unchanged.
+    struct FailSearch {
+        inner: F,
+        searches: usize,
+        fail_on: usize,
+    }
+    impl System for FailSearch {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            if args.first().map(String::as_str) == Some("search") {
+                self.searches += 1;
+                if self.searches == self.fail_on {
+                    return Err(Failure {
+                        code: "process_failed",
+                        field: "ont".into(),
+                        detail: Value::Null,
+                    });
+                }
+            }
+            self.inner.call(program, args, input, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn home(&self) -> Option<std::path::PathBuf> {
+            self.inner.home()
+        }
+        fn work_root(&self) -> std::path::PathBuf {
+            self.inner.work_root()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let (f, _, _) = seed();
+    let mut wrapped = FailSearch {
+        inner: f,
+        searches: 0,
+        fail_on: 2,
+    };
+    assert_eq!(
+        hook(&mut wrapped, None, &submitted("second queued msg")),
+        Some(unverified("rq5"))
+    );
+    assert_eq!(wrapped.searches, 2);
+    assert_eq!(wrapped.inner.request("rq4")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq4")["words_verified"], false);
+    assert_eq!(wrapped.inner.request("rq5")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq5")["words_verified"], false);
+    assert_eq!(wrapped.inner.request("rq3")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq3")["words_verified"], false);
+}
+// spec: specs/ap/request.md#R27
+// spec: specs/ap/request.md#R28
+#[test]
+fn r27_prompt_hook_settles_oldest_within_five_seconds_and_leaves_rest_for_next_prompt() {
+    struct TickingClock {
+        inner: F,
+        clock: std::time::Instant,
+        step: std::time::Duration,
+    }
+    impl System for TickingClock {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            if args.first().map(String::as_str) == Some("action")
+                && input["action_type"] == "supersede_request"
+            {
+                self.clock += self.step;
+            }
+            self.inner.call(program, args, input, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn home(&self) -> Option<std::path::PathBuf> {
+            self.inner.home()
+        }
+        fn work_root(&self) -> std::path::PathBuf {
+            self.inner.work_root()
+        }
+        fn now(&self) -> std::time::Instant {
+            self.clock
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    let seed = || {
+        let mut f = F::new();
+        f.wall -= std::time::Duration::from_secs(8);
+        assert_eq!(
+            hook(&mut f, None, &submitted("alpha early note")),
+            Some(unverified("rq3"))
+        );
+        run(
+            &mut f,
+            &json!({"op": "route", "request_id": "rt-a", "agent": "lead", "session": "sess-1",
+                "request": "rq3", "intent": "open"}),
+        );
+        f.wall += std::time::Duration::from_secs(2);
+        assert_eq!(
+            hook(&mut f, None, &submitted("beta early note")),
+            Some(unverified("rq4"))
+        );
+        run(
+            &mut f,
+            &json!({"op": "route", "request_id": "rt-b", "agent": "lead", "session": "sess-1",
+                "request": "rq4", "aside": "hold note"}),
+        );
+        f.wall += std::time::Duration::from_secs(2);
+        assert_eq!(
+            hook(&mut f, None, &submitted("gamma early note")),
+            Some(unverified("rq5"))
+        );
+        run(
+            &mut f,
+            &json!({"op": "route", "request_id": "rt-c", "agent": "lead", "session": "sess-1",
+                "request": "rq5", "unit": "u1"}),
+        );
+        let gamma_said_at = f.request("rq5")["said_at"].as_str().unwrap().to_owned();
+        let gamma_topic = f.request("rq5")["topic"].as_str().unwrap().to_owned();
+        f.wall += std::time::Duration::from_secs(2);
+        f.files.insert(
+            hooked(),
+            lines(&[
+                typed("2026-11-17T11:59:51.000Z", "start"),
+                answer("2026-11-17T11:59:51.500Z"),
+                json!({"type": "queue-operation", "operation": "enqueue",
+                    "timestamp": "2026-11-17T11:59:52.100Z", "content": "alpha early note"}),
+                json!({"type": "queue-operation", "operation": "enqueue",
+                    "timestamp": "2026-11-17T11:59:54.100Z", "content": "beta early note"}),
+                json!({"type": "queue-operation", "operation": "enqueue",
+                    "timestamp": "2026-11-17T11:59:56.100Z", "content": "gamma early note"}),
+            ]),
+        );
+        (f, gamma_said_at, gamma_topic)
+    };
+
+    // UserPromptSubmit: clock advances 3s per supersede; rq3 and rq4 settle whole with routes,
+    // rq5 is not begun (6s >= 5s), printed line and rq6 stay unchanged; next prompt settles rq5.
+    let (f, gamma_said_at, gamma_topic) = seed();
+    let mut wrapped = TickingClock {
+        inner: f,
+        clock: std::time::Instant::now(),
+        step: std::time::Duration::from_secs(3),
+    };
+    let reads_before = wrapped.inner.reads.get();
+    assert_eq!(
+        hook(&mut wrapped, None, &submitted("fourth prompt note")),
+        Some(unverified("rq6"))
+    );
+    assert_eq!(wrapped.inner.request("rq3")["status"], "superseded");
+    assert_eq!(wrapped.inner.request("rq4")["status"], "superseded");
+    assert_eq!(wrapped.inner.request("rq5")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq5")["words_verified"], false);
+    assert_eq!(wrapped.inner.request("rq5")["route"], "subject");
+    assert_eq!(wrapped.inner.request("rq5")["subject"]["native_key"], "u1");
+    let alpha = wrapped
+        .inner
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "alpha early note")
+        .expect("verified copy of alpha");
+    assert_eq!(alpha.1["words_verified"], true);
+    assert_eq!(alpha.1["route"], "subject");
+    assert_eq!(alpha.1["subject"]["object_type"], "intent");
+    assert_eq!(alpha.1["subject"]["native_key"], "open");
+    assert_eq!(alpha.1["supersedes"]["native_key"], "rq3");
+    let beta = wrapped
+        .inner
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "beta early note")
+        .expect("verified copy of beta");
+    assert_eq!(beta.1["words_verified"], true);
+    assert_eq!(beta.1["route"], "aside");
+    assert_eq!(beta.1["route_reason"], "hold note");
+    assert_eq!(beta.1["supersedes"]["native_key"], "rq4");
+    assert_eq!(wrapped.inner.request("rq6")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq6")["words_verified"], false);
+    assert_eq!(wrapped.inner.reads.get(), reads_before + 1);
+
+    // Next prompt settles rq5 with its unit route.
+    wrapped.inner.wall += std::time::Duration::from_secs(2);
+    assert_eq!(
+        hook(&mut wrapped, None, &submitted("fifth prompt note")),
+        Some(unverified("rq9"))
+    );
+    assert_eq!(wrapped.inner.request("rq5")["status"], "superseded");
+    let gamma = wrapped
+        .inner
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "gamma early note")
+        .expect("verified copy of gamma");
+    assert_eq!(gamma.1["words_verified"], true);
+    assert_eq!(gamma.1["record"], hooked());
+    assert_eq!(gamma.1["said_at"], gamma_said_at);
+    assert_eq!(gamma.1["topic"], gamma_topic);
+    assert_eq!(gamma.1["route"], "subject");
+    assert_eq!(gamma.1["subject"]["object_type"], "unit");
+    assert_eq!(gamma.1["subject"]["native_key"], "u1");
+    assert_eq!(gamma.1["supersedes"]["native_key"], "rq5");
+    assert_eq!(wrapped.inner.request("rq6")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq6")["words_verified"], false);
+    assert_eq!(wrapped.inner.request("rq9")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq9")["words_verified"], false);
+
+    // Stop keeps no such bound: all three settle with the same ticking clock.
+    let (f, _, _) = seed();
+    let mut wrapped = TickingClock {
+        inner: f,
+        clock: std::time::Instant::now(),
+        step: std::time::Duration::from_secs(3),
+    };
+    let reads_before = wrapped.inner.reads.get();
+    hook(&mut wrapped, None, &stopped("sess-1"));
+    assert_eq!(wrapped.inner.request("rq3")["status"], "superseded");
+    assert_eq!(wrapped.inner.request("rq4")["status"], "superseded");
+    assert_eq!(wrapped.inner.request("rq5")["status"], "superseded");
+    assert_eq!(wrapped.inner.reads.get(), reads_before + 1);
 }
 /// A change of the fake before a call.
 type Setup = Box<dyn Fn(&mut F)>;
@@ -4587,4 +4915,755 @@ fn r32_ap_request_and_hooks_mask_before_writing_and_preserve_verification_and_st
         assert!(!s.contains("Rq8Fake"), "raw google code sent to store: {s}");
         assert!(!s.contains(&gh_tok), "raw github token sent to store: {s}");
     }
+}
+
+// spec: specs/ap/request.md#R7
+// spec: specs/ap/request.md#R28
+// spec: specs/ap/request.md#R34
+#[test]
+fn r7_list_form_accepted_with_human_origin_and_exclusions_refused() {
+    let queued_list = |origin: Value, prompt: Value| {
+        json!({"type": "attachment", "timestamp": T,
+            "attachment": {"type": "queued_command", "origin": origin, "prompt": prompt}})
+    };
+    let user_list = |origin: Option<Value>, content: Value| {
+        let mut v = json!({"type": "user", "timestamp": T, "sessionId": "sess-1",
+            "message": {"role": "user", "content": content}});
+        if let Some(o) = origin {
+            v["origin"] = o;
+        }
+        v
+    };
+    let human = json!({"kind": "human"});
+    let one_text = |s: &str| json!([{"type": "text", "text": s}]);
+    let with_image = |s: &str| {
+        json!([
+            {"type": "image", "source": {"type": "base64", "data": "AA=="}},
+            {"type": "text", "text": s}
+        ])
+    };
+
+    // Accepted in R7 (c) and Stop settled(): single text, and text + image.
+    for (label, prompt) in [
+        ("queued text", one_text("queued list words")),
+        ("queued image+text", with_image("queued list words")),
+    ] {
+        let line = queued_list(human.clone(), prompt);
+        assert_eq!(
+            from_record_words(&lines(std::slice::from_ref(&line)), AT),
+            "queued list words",
+            "{label}"
+        );
+        let mut f = F::new();
+        hook(&mut f, None, &submitted("queued list words")).unwrap();
+        let row = at_stop(&mut f, &[line]);
+        assert_eq!(stored(&row), whole("queued list words", true), "{label}");
+    }
+
+    // Accepted in R7 (a) and Stop settled() only when origin.kind == "human".
+    for (label, content) in [
+        ("user text", one_text("user list words")),
+        ("user image+text", with_image("user list words")),
+    ] {
+        let line = user_list(Some(human.clone()), content);
+        assert_eq!(
+            from_record_words(&lines(std::slice::from_ref(&line)), AT),
+            "user list words",
+            "{label}"
+        );
+        let mut f = F::new();
+        hook(&mut f, None, &submitted("user list words")).unwrap();
+        let row = at_stop(&mut f, &[line]);
+        assert_eq!(stored(&row), whole("user list words", true), "{label}");
+    }
+
+    // Excluded lines: neither from_record (R7) nor Stop settled() accepts them.
+    let refused_lines = [
+        ("user absent origin", user_list(None, one_text("hello"))),
+        (
+            "user null origin",
+            user_list(Some(Value::Null), one_text("hello")),
+        ),
+        (
+            "user non-human origin",
+            user_list(
+                Some(json!({"kind": "task-notification"})),
+                one_text("hello"),
+            ),
+        ),
+        (
+            "user rowSource harness",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "rowSource",
+                json!("harness"),
+            ),
+        ),
+        (
+            "user rowSource local",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "rowSource",
+                json!("local"),
+            ),
+        ),
+        (
+            "user rowSource hook",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "rowSource",
+                json!("hook"),
+            ),
+        ),
+        (
+            "user isMeta",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "isMeta",
+                json!(true),
+            ),
+        ),
+        (
+            "user isSidechain",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "isSidechain",
+                json!(true),
+            ),
+        ),
+        (
+            "user isCompactSummary",
+            with(
+                user_list(Some(human.clone()), one_text("hello")),
+                "isCompactSummary",
+                json!(true),
+            ),
+        ),
+        (
+            "user list with tool_result",
+            user_list(
+                Some(human.clone()),
+                json!([{"type": "text", "text": "hello"}, {"type": "tool_result", "content": "out"}]),
+            ),
+        ),
+        (
+            "user list with other type",
+            user_list(
+                Some(human.clone()),
+                json!([{"type": "text", "text": "hello"}, {"type": "thinking", "thinking": "x"}]),
+            ),
+        ),
+        (
+            "user list with two text items",
+            user_list(
+                Some(human.clone()),
+                json!([{"type": "text", "text": "hello"}, {"type": "text", "text": "two"}]),
+            ),
+        ),
+        (
+            "user list with only image",
+            user_list(
+                Some(human.clone()),
+                json!([{"type": "image", "source": {"type": "base64", "data": "AA=="}}]),
+            ),
+        ),
+        ("user empty list", user_list(Some(human.clone()), json!([]))),
+        (
+            "user non-string text",
+            user_list(Some(human.clone()), json!([{"type": "text", "text": 42}])),
+        ),
+        (
+            "user cross-session",
+            user_list(
+                Some(human.clone()),
+                one_text("<cross-session-message from=\"uds:/x.sock\">go</cross-session-message>"),
+            ),
+        ),
+        (
+            "user delivery notice",
+            user_list(
+                Some(human.clone()),
+                one_text("[Cross-session delivery notice] held"),
+            ),
+        ),
+        (
+            "queued non-human origin",
+            queued_list(json!({"kind": "task-notification"}), one_text("hello")),
+        ),
+        (
+            "queued cross-session",
+            queued_list(
+                human.clone(),
+                one_text("<cross-session-message from=\"uds:/x.sock\">go</cross-session-message>"),
+            ),
+        ),
+        (
+            "queued delivery notice",
+            queued_list(
+                human.clone(),
+                one_text("[Cross-session delivery notice] held"),
+            ),
+        ),
+        (
+            "queued task-notification prefix",
+            queued_list(
+                human.clone(),
+                one_text("<task-notification>done</task-notification>"),
+            ),
+        ),
+        (
+            "queued event prefix",
+            queued_list(human.clone(), one_text("<event kind=\"x\">y</event>")),
+        ),
+        (
+            "queued list with tool_result",
+            queued_list(
+                human.clone(),
+                json!([{"type": "text", "text": "hello"}, {"type": "tool_result", "content": "out"}]),
+            ),
+        ),
+        (
+            "queued list with two text items",
+            queued_list(
+                human.clone(),
+                json!([{"type": "text", "text": "hello"}, {"type": "text", "text": "two"}]),
+            ),
+        ),
+        (
+            "queued list with only image",
+            queued_list(
+                human.clone(),
+                json!([{"type": "image", "source": {"type": "base64", "data": "AA=="}}]),
+            ),
+        ),
+        (
+            "queue-operation list",
+            json!({"type": "queue-operation", "timestamp": T, "operation": "enqueue", "content": one_text("hello")}),
+        ),
+        (
+            "USER_INPUT list",
+            json!({"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": T, "content": one_text("hello")}),
+        ),
+    ];
+    for (label, line) in refused_lines {
+        let mut f = F::new();
+        f.files
+            .insert(PATH.into(), lines(std::slice::from_ref(&line)));
+        assert_eq!(
+            refusal(&mut f, &from(AT)).code,
+            "words_not_found",
+            "{label}"
+        );
+        let mut f = F::new();
+        hook(&mut f, None, &submitted("hello")).unwrap();
+        let row = at_stop(&mut f, &[line]);
+        assert_eq!(row["words_verified"], false, "{label}");
+    }
+}
+
+// spec: specs/ap/request.md#R7
+// spec: specs/ap/request.md#R33
+#[test]
+fn r7_queued_copy_of_same_command_in_same_second_is_not_ambiguous() {
+    let enqueue = |c: &str| json!({"type": "queue-operation", "timestamp": T, "operation": "enqueue", "content": c});
+    let queued_list = |c: &str| {
+        json!({"type": "attachment", "timestamp": T,
+            "attachment": {"type": "queued_command", "origin": {"kind": "human"},
+                "prompt": [{"type": "text", "text": c}]}})
+    };
+    let marked = commanded(T, "/claude-print", Some("do it"));
+
+    // Queued copy (string or list, extra whitespace, either order) + marked line => "do it".
+    for (label, held) in [
+        (
+            "enqueue then marked",
+            vec![enqueue("/claude-print do it"), marked.clone()],
+        ),
+        (
+            "marked then enqueue",
+            vec![marked.clone(), enqueue("/claude-print  do it \n")],
+        ),
+        (
+            "queued list then marked",
+            vec![queued_list("/claude-print do it"), marked.clone()],
+        ),
+    ] {
+        let rec = lines(&held);
+        assert_eq!(from_record_words(&rec, AT), "do it", "{label}");
+    }
+
+    // Two different messages in one second stay words_ambiguous.
+    for (label, held) in [
+        (
+            "other command name",
+            vec![enqueue("/other do it"), marked.clone()],
+        ),
+        (
+            "other words",
+            vec![enqueue("/claude-print other"), marked.clone()],
+        ),
+        (
+            "unmarked user copy",
+            vec![typed(T, "/claude-print do it"), marked.clone()],
+        ),
+        (
+            "plain user line not marked",
+            vec![enqueue("/claude-print do it"), typed(T, "do it")],
+        ),
+        (
+            "two different marked",
+            vec![
+                commanded(T, "/a", Some("one")),
+                commanded(T, "/b", Some("two")),
+            ],
+        ),
+    ] {
+        let mut f = F::new();
+        f.files.insert(PATH.into(), lines(&held));
+        assert_eq!(
+            refusal(&mut f, &from(AT)).code,
+            "words_ambiguous",
+            "{label}"
+        );
+    }
+}
+
+// spec: specs/ap/request.md#R33
+#[test]
+fn r33_hook_reading_cuts_command_name_to_80_bytes_on_char_boundary() {
+    // "/가..." -> '/' (1 byte) + 27 * '가' (81 bytes) = 82 bytes (28 chars, well under 80 chars).
+    // Stop takes the command name from `<command-name>` (not `slash_command`), so non-ASCII reaches hook_reading.
+    let name = format!("/{}", "가".repeat(27));
+    assert!(name.len() > 80 && name.chars().count() < 80);
+    let prompt = format!("{name} go");
+    let mut f = F::new();
+    hook(&mut f, None, &submitted(&prompt)).unwrap();
+    let row = at_stop(&mut f, &[commanded(T, &name, Some("go"))]);
+    assert_eq!(row["words_verified"], true);
+    let reading = row["reading"].as_str().unwrap().to_owned();
+    let prefix =
+        "Recorded by the hook of the CLI; kind and reading are not yet an agent's. Command: ";
+    let cut = reading
+        .strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix('.'))
+        .unwrap();
+    // 1 byte '/' + 26 * 3 bytes '가' = 79 bytes (27th '가' would be byte 82 > 80).
+    assert_eq!(cut.len(), 79, "{reading}");
+    assert_eq!(cut, format!("/{}", "가".repeat(26)));
+}
+
+fn temp_rules_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ap-standing-rules-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A text in the shape of `content/STANDING-RULES.md`; the delivered file is no input of the Rust tests.
+const STANDING_RULES: &str = "---\n[STANDING RULES: apply to the request above]\n\n1. UNDERSTAND\n- First sentence: how you read my request.\n\n근거: path:line\n";
+
+// spec: specs/ap/request.md#R36
+#[test]
+fn r36_standing_rules_appended_after_recorded_line_and_never_stored() {
+    let rules_text = STANDING_RULES;
+    let rules_body = rules_text.strip_suffix('\n').unwrap_or(rules_text);
+    let dir = temp_rules_dir("append");
+    let rules_file = dir.join("STANDING-RULES.md");
+    std::fs::write(&rules_file, rules_text).unwrap();
+
+    // 1. Verified UserPromptSubmit appends the rules word for word after the hook's line,
+    //    and stores only the owner's prompt.
+    let mut f = holding(&[typed(T, "check this please")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        rules_file.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("check this please"));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}\n{rules_body}", recorded("rq3", AT)).as_str())
+    );
+    assert_eq!(f.request("rq3")["words"], "check this please");
+
+    // 2. Unverified UserPromptSubmit also appends the rules after the hook's line.
+    let mut f = F::new();
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        rules_file.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("first prompt"));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}\n{rules_body}", unverified("rq3")).as_str())
+    );
+    assert_eq!(f.request("rq3")["words"], "first prompt");
+
+    // 3. Stop hint (R35) stays on the hook's own line, with the rules right after it.
+    let hint = " Its words begin with a stop: if it is one, end the effects first and supersede it with kind stop.";
+    let mut f = holding(&[typed(T, "멈춰")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        rules_file.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("멈춰"));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}{hint}\n{rules_body}", recorded("rq3", AT)).as_str())
+    );
+    assert_eq!(f.request("rq3")["words"], "멈춰");
+
+    // 4. A prompt containing a bare Markdown `---` divider is NOT mistaken for the rules.
+    let divider_prompt = "part one\n---\npart two";
+    let mut f = holding(&[typed(T, divider_prompt)]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        rules_file.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted(divider_prompt));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}\n{rules_body}", recorded("rq3", AT)).as_str())
+    );
+
+    // 5. A rules file without a trailing newline is appended verbatim.
+    let no_nl = dir.join("NO-NL.md");
+    std::fs::write(&no_nl, "[RULE]\nkeep exact").unwrap();
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env
+        .push(("AP_STANDING_RULES_FILE".into(), no_nl.display().to_string()));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}\n[RULE]\nkeep exact", recorded("rq3", AT)).as_str())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: specs/ap/request.md#R36
+#[test]
+fn r36_standing_rules_skipped_when_already_pasted_or_not_recorded() {
+    let rules_text = STANDING_RULES;
+    let dir = temp_rules_dir("skip");
+    let rules_file = dir.join("STANDING-RULES.md");
+    let missing_file = dir.join("does-not-exist.md");
+    std::fs::write(&rules_file, rules_text).unwrap();
+
+    // 1. Prompt already holding the pasted rules header (with or without leading `---`): no duplicate, no warning.
+    for pasted in [
+        format!("my task\n\n{rules_text}"),
+        "my task\n\n[STANDING RULES: apply to the request above]\nextra".to_owned(),
+    ] {
+        let mut f = holding(&[typed(T, &pasted)]);
+        f.env.push((
+            "AP_STANDING_RULES_FILE".into(),
+            rules_file.display().to_string(),
+        ));
+        let (out, warn) = hook_with_notice(&mut f, None, &submitted(&pasted));
+        assert_eq!((out, warn), (Some(recorded("rq3", AT)), None), "{pasted}");
+    }
+
+    // 2. Non-recorded / skipped cases do not append rules AND do not warn even when the file is missing.
+    let mut f = holding(&[typed(T, "<task-notification>done</task-notification>")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    assert_eq!(
+        hook_with_notice(
+            &mut f,
+            None,
+            &submitted("<task-notification>done</task-notification>")
+        ),
+        (None, None)
+    );
+
+    let mut f = holding(&[typed(T, "<cross-session-message from=\"a\">hi")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    assert_eq!(
+        hook_with_notice(
+            &mut f,
+            None,
+            &submitted("<cross-session-message from=\"a\">hi")
+        ),
+        (None, None)
+    );
+
+    let mut f = holding(&[typed(T, "ORCH 14:43Z: start")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    assert_eq!(
+        hook_with_notice(&mut f, None, &submitted("ORCH 14:43Z: start")),
+        (None, None)
+    );
+
+    // AP_REQUEST_SKIP=1: nothing printed, no warning, no store calls, no reads.
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    f.env.push(("AP_REQUEST_SKIP".into(), "1".into()));
+    assert_eq!(
+        hook_with_notice(&mut f, None, &submitted("hello")),
+        (None, None)
+    );
+    assert_eq!((f.reads.get(), f.calls.len()), (0, 0));
+
+    // Subagent (`agent_id`) and bare slash command: not recorded, no rules, no warning.
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    let mut sub = submitted("hello");
+    sub["agent_id"] = json!("agent-1");
+    assert_eq!(
+        hook_with_notice(&mut f, None, &sub),
+        (Some(not_recorded("words_not_found", Some(&hooked()))), None)
+    );
+
+    let mut f = holding(&[typed(T, "/compact")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    assert_eq!(
+        hook_with_notice(&mut f, None, &submitted("/compact")),
+        (Some(not_recorded("words_not_found", Some(&hooked()))), None)
+    );
+
+    // Duplicate (`already_applied` -> `words_not_found`): not recorded, no rules, no warning.
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        rules_file.display().to_string(),
+    ));
+    let _ = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(
+        hook_with_notice(&mut f, None, &submitted("hello")),
+        (Some(not_recorded("words_not_found", Some(&hooked()))), None)
+    );
+
+    // Store failure: not recorded, no rules, no warning.
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    f.cut = Some("record_request");
+    assert_eq!(
+        hook_with_notice(&mut f, None, &submitted("hello")),
+        (Some(not_recorded("process_failed", Some(&hooked()))), None)
+    );
+
+    // Stop hook: no rules, no warning even when rules file is missing.
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    assert_eq!(
+        hook_with_notice(&mut f, None, &stopped("sess-1")),
+        (None, None)
+    );
+
+    // Antigravity PreInvocation: stays unchanged, no rules, no warning even when rules file is missing.
+    let mut f = F::new();
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    let pre = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-1",
+        "lastUserInput": "hello",
+        "transcriptPath": agy_record(),
+        "cwd": "/w/work/walk-topic"
+    });
+    let (out, warn) = hook_with_notice(&mut f, None, &pre);
+    assert_eq!(warn, None);
+    let msg = serde_json::from_str::<Value>(&out.unwrap()).unwrap()["injectSteps"][0]
+        ["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!msg.contains("[STANDING RULES"), "{msg}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: specs/ap/request.md#R36
+#[test]
+fn r36_standing_rules_bad_file_warns_on_stderr_and_records_as_today() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_rules_dir("bad");
+    let valid = dir.join("valid.md");
+    std::fs::write(&valid, "[RULE]\nbody\n").unwrap();
+
+    // Missing file
+    let missing = dir.join("missing.md");
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(out, Some(recorded("rq3", AT)));
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("missing") && !w.contains('\n')),
+        "{warn:?}"
+    );
+    assert_eq!(f.request("rq3")["words"], "hello");
+
+    // Empty and whitespace-only files
+    for (name, content) in [("empty.md", ""), ("spaces.md", "  \n\t\n")] {
+        let p = dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        let mut f = holding(&[typed(T, "hello")]);
+        f.env
+            .push(("AP_STANDING_RULES_FILE".into(), p.display().to_string()));
+        let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+        assert_eq!(out, Some(recorded("rq3", AT)), "{name}");
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("empty") && !w.contains('\n')),
+            "{name}: {warn:?}"
+        );
+    }
+
+    // Symlink to valid file and dangling symlink
+    let link_valid = dir.join("link-valid.md");
+    symlink(&valid, &link_valid).unwrap();
+    let link_dangling = dir.join("link-dangling.md");
+    symlink(dir.join("nope.md"), &link_dangling).unwrap();
+    for p in [&link_valid, &link_dangling] {
+        let mut f = holding(&[typed(T, "hello")]);
+        f.env
+            .push(("AP_STANDING_RULES_FILE".into(), p.display().to_string()));
+        let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+        assert_eq!(out, Some(recorded("rq3", AT)), "{p:?}");
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("symlink") && !w.contains('\n')),
+            "{p:?}: {warn:?}"
+        );
+    }
+
+    // Directory (not a regular file)
+    let subdir = dir.join("a-dir");
+    std::fs::create_dir(&subdir).unwrap();
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        subdir.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(out, Some(recorded("rq3", AT)));
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("not_regular_file") && !w.contains('\n')),
+        "{warn:?}"
+    );
+
+    // FIFO (must not block)
+    let fifo = dir.join("a-fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env
+        .push(("AP_STANDING_RULES_FILE".into(), fifo.display().to_string()));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(out, Some(recorded("rq3", AT)));
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("not_regular_file") && !w.contains('\n')),
+        "{warn:?}"
+    );
+
+    // Over 16 KiB -> too_large; exactly 16 KiB -> accepted and appended verbatim
+    let too_big = dir.join("big.md");
+    std::fs::write(&too_big, vec![b'a'; 16 * 1024 + 1]).unwrap();
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        too_big.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(out, Some(recorded("rq3", AT)));
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("too_large") && !w.contains('\n')),
+        "{warn:?}"
+    );
+
+    let exact_16k = dir.join("exact.md");
+    let exact_body = "b".repeat(16 * 1024);
+    std::fs::write(&exact_16k, &exact_body).unwrap();
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        exact_16k.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}\n{exact_body}", recorded("rq3", AT)).as_str())
+    );
+
+    // Invalid UTF-8 -> not_utf8
+    let bad_utf8 = dir.join("bad-utf8.md");
+    std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0x00]).unwrap();
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        bad_utf8.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(out, Some(recorded("rq3", AT)));
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("not_utf8") && !w.contains('\n')),
+        "{warn:?}"
+    );
+
+    // Unreadable file (skip permission assertion when running as root since CAP_DAC_OVERRIDE reads 0o000).
+    let unreadable = dir.join("unreadable.md");
+    std::fs::write(&unreadable, "secret rules").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let can_read_000 = std::fs::File::open(&unreadable).is_ok();
+    if !can_read_000 {
+        let mut f = holding(&[typed(T, "hello")]);
+        f.env.push((
+            "AP_STANDING_RULES_FILE".into(),
+            unreadable.display().to_string(),
+        ));
+        let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+        assert_eq!(out, Some(recorded("rq3", AT)));
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("unreadable") && !w.contains('\n')),
+            "{warn:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
