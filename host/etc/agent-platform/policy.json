@@ -282,8 +282,8 @@
         "cap_usd": 30,
         "models": [
           "claude-haiku-5-5",
-          "claude-sonnet-5-5",
-          "claude-opus-5-5"
+          "claude-sonnet-5-6",
+          "claude-opus-5-6"
         ],
         "max_tokens": 8000,
         "max_requests": 200
@@ -291,7 +291,7 @@
       "merge-review": {
         "cap_usd": 20,
         "models": [
-          "claude-opus-5-5",
+          "claude-opus-5-6",
           "claude-fable-5-2"
         ],
         "max_tokens": 8000,
@@ -301,7 +301,7 @@
         "cap_usd": 15,
         "models": [
           "claude-haiku-5-5",
-          "claude-sonnet-5-5",
+          "claude-sonnet-5-6",
           "claude-fable-5-2"
         ],
         "max_tokens": 8000,
@@ -311,8 +311,8 @@
         "cap_usd": 60,
         "models": [
           "claude-haiku-5-5",
-          "claude-sonnet-5-5",
-          "claude-opus-5-5",
+          "claude-sonnet-5-6",
+          "claude-opus-5-6",
           "claude-fable-5-2"
         ],
         "max_tokens": 8000,

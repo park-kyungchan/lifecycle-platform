@@ -38,6 +38,41 @@ def load_claude():
     return mod
 
 
+class BatchRatesAndModelsTest(unittest.TestCase):
+    """The rates and the models of the Claude jobs follow evals/prices.tsv, so a new model is not forgotten."""
+
+    def setUp(self) -> None:
+        self.prices: dict[str, dict[str, float]] = {}
+        for line in (ROOT / "evals" / "prices.tsv").read_text().splitlines():
+            if line.startswith("claude-") and line.count("\t") == 2:
+                model, kind, usd = line.split("\t")
+                self.prices.setdefault(model, {})[kind] = float(usd)
+
+    def test_rates_are_half_of_the_list_prices(self) -> None:
+        rates = load_claude().BATCH_RATES_USD_PER_M
+        shared = sorted(set(rates) & set(self.prices))
+        self.assertIn("claude-sonnet-5-6", shared)
+        for model in shared:
+            row = self.prices.get(model + "+long", self.prices[model])
+            want = [row[k] / 2 for k in ("input", "output", "cache_read", "cache_write_5m")]
+            for got, half in zip(rates[model], want, strict=True):
+                self.assertAlmostEqual(got, half, places=6, msg=model)
+
+    def test_jobs_name_the_newest_priced_model_of_a_family(self) -> None:
+        newest: dict[str, tuple[int, ...]] = {}
+        for model in self.prices:
+            family, *version = model.removeprefix("claude-").split("-")
+            if version and all(v.isdigit() for v in version):
+                newest[family] = max(newest.get(family, (0,)), tuple(map(int, version)))
+        rates = load_claude().BATCH_RATES_USD_PER_M
+        jobs = json.loads((ROOT / "host/etc/agent-platform/policy.json").read_text())["api"]["jobs"]
+        for job, rule in jobs.items():
+            for model in rule["models"]:
+                self.assertIn(model, rates, job)
+                family, *version = model.removeprefix("claude-").split("-")
+                self.assertEqual(tuple(map(int, version)), newest[family], f"{job}: {model}")
+
+
 def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, dict]:
     merged = dict(os.environ)
     if env:
