@@ -5,7 +5,7 @@ description: "The form of messages to the user: Korean prose keeping English ter
 
 # Report
 
-Use the full form below for a status report, a request for a decision, and a report on a design. A short question gets a short answer without headings. When the user asks for a form, that form comes first.
+Use the full form below for a status report, a request for a decision, and a report on a design. A short question gets a short answer without headings, and the four closing lines. When the user asks for a form, that form comes first.
 
 ## Language
 
@@ -23,14 +23,7 @@ The first sentence is the answer: the overall state, the result or the recommend
 4. **Decisions**: what the user has to decide, your recommendation with its reason, and the alternative.
 5. **Footnotes** for the terms marked in the text.
 
-A report that settles an intent, a design, a plan, a deployment or a matter of the whole host, or that ends a larger order, closes with four lines, one each, because he cannot see that a rule was followed unless you show it:
-
-- `근거` (reading: "basis"): the `path:line` that decided it, opened in this task, or what was searched in vain.
-- `자문` (reading: "counsel"): which families answered and what each changed, or why none was needed.
-- `반론` (reading: "objection"): the one strongest argument against the result.
-- `미확인` (reading: "not verified"): what you could not check, or "nothing".
-
-An answer to a question and a small task have no such lines; what is not verified is still said, in its own sentence.
+The four closing lines (`근거`, `자문`, `반론`, `미확인`) that `/root/.agents/AGENTS.md` describes stand at the end of every final answer, a short one too. What stands there is not said again above, unless he must know it first.
 
 A report on progress also says what is not done or not verified, and what you decided yourself and why. [board-sample.md](references/board-sample.md) shows the whole form and the form of an explanation; read it before your first full report in a session.
 
@@ -43,6 +36,6 @@ The user reads in a terminal: put aligned blocks into `text` fences of at most 8
 - That something is documented, configured, available, executed and effective are five different statements. A timeout shows neither success nor failure; read the target.
 - Never show a credential or private data.
 
-End with one line: what is complete, or what waits and what comes next. Where the four closing lines are due, they stand after it.
+Before the four closing lines stands one line: what is complete, or what waits and what comes next.
 
 Make a standalone HTML page only when the user asks for one, as [standalone-html.md](references/standalone-html.md) describes. The page of an interview he has asked for once and for all: the skill [interview](../interview/SKILL.md) says when.
