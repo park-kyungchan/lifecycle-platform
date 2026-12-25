@@ -6418,33 +6418,39 @@ mod tests {
     #[test]
     fn pc_r88_patch_disposition_table() {
         use super::{PatchDisposition, PatchOutcome, patch_disposition};
-        for empty in [false, true] {
-            for applied in [false, true] {
-                for applied_synced in [false, true] {
-                    for held_synced in [false, true] {
-                        let expected = match (empty, applied, applied_synced, held_synced) {
-                            (true, _, _, _) => true,
-                            (false, true, true, _) => true,
-                            (false, true, false, true) => true,
-                            (false, false, _, true) => true,
-                            _ => false,
-                        };
-                        assert_eq!(
-                            patch_disposition(PatchOutcome {
-                                empty,
-                                applied,
-                                applied_synced,
-                                held_synced,
-                            }),
-                            PatchDisposition {
-                                drop_pc: expected,
-                                settle: expected,
-                            },
-                            "empty={empty} applied={applied} applied_synced={applied_synced} held_synced={held_synced}"
-                        );
-                    }
-                }
-            }
+        // (empty, applied, applied_synced, held_synced, expected)
+        const CASES: [(bool, bool, bool, bool, bool); 16] = [
+            (false, false, false, false, false),
+            (false, false, false, true, true),
+            (false, false, true, false, false),
+            (false, false, true, true, true),
+            (false, true, false, false, false),
+            (false, true, false, true, true),
+            (false, true, true, false, true),
+            (false, true, true, true, true),
+            (true, false, false, false, true),
+            (true, false, false, true, true),
+            (true, false, true, false, true),
+            (true, false, true, true, true),
+            (true, true, false, false, true),
+            (true, true, false, true, true),
+            (true, true, true, false, true),
+            (true, true, true, true, true),
+        ];
+        for (empty, applied, applied_synced, held_synced, expected) in CASES {
+            assert_eq!(
+                patch_disposition(PatchOutcome {
+                    empty,
+                    applied,
+                    applied_synced,
+                    held_synced,
+                }),
+                PatchDisposition {
+                    drop_pc: expected,
+                    settle: expected,
+                },
+                "empty={empty} applied={applied} applied_synced={applied_synced} held_synced={held_synced}"
+            );
         }
     }
 
