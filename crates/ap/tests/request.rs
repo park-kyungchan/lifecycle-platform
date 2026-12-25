@@ -4598,18 +4598,17 @@ fn temp_rules_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// A text in the shape of `content/STANDING-RULES.md`; the delivered file is no input of the Rust tests.
+const STANDING_RULES: &str = "---\n[STANDING RULES: apply to the request above]\n\n1. UNDERSTAND\n- First sentence: how you read my request.\n\n근거: path:line\n";
+
 // spec: specs/ap/request.md#R36
 #[test]
 fn r36_standing_rules_appended_after_recorded_line_and_never_stored() {
-    let rules_bytes = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/STANDING-RULES.md"),
-    )
-    .unwrap();
-    let rules_text = std::str::from_utf8(&rules_bytes).unwrap();
+    let rules_text = STANDING_RULES;
     let rules_body = rules_text.strip_suffix('\n').unwrap_or(rules_text);
     let dir = temp_rules_dir("append");
     let rules_file = dir.join("STANDING-RULES.md");
-    std::fs::write(&rules_file, &rules_bytes).unwrap();
+    std::fs::write(&rules_file, rules_text).unwrap();
 
     // 1. Verified UserPromptSubmit appends the rules word for word after the hook's line,
     //    and stores only the owner's prompt.
@@ -4688,15 +4687,11 @@ fn r36_standing_rules_appended_after_recorded_line_and_never_stored() {
 // spec: specs/ap/request.md#R36
 #[test]
 fn r36_standing_rules_skipped_when_already_pasted_or_not_recorded() {
-    let rules_bytes = std::fs::read(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/STANDING-RULES.md"),
-    )
-    .unwrap();
-    let rules_text = std::str::from_utf8(&rules_bytes).unwrap();
+    let rules_text = STANDING_RULES;
     let dir = temp_rules_dir("skip");
     let rules_file = dir.join("STANDING-RULES.md");
     let missing_file = dir.join("does-not-exist.md");
-    std::fs::write(&rules_file, &rules_bytes).unwrap();
+    std::fs::write(&rules_file, rules_text).unwrap();
 
     // 1. Prompt already holding the pasted rules header (with or without leading `---`): no duplicate, no warning.
     for pasted in [
