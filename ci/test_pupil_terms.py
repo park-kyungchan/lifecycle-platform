@@ -180,6 +180,7 @@ class PupilTermsTest(unittest.TestCase):
         target: Path | None = None,
         platforms: str | None = None,
         extra: str | None = "",
+        second_names: Path | None = None,
         env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [
@@ -197,6 +198,10 @@ class PupilTermsTest(unittest.TestCase):
             str(self.platforms) if platforms is None else platforms,
             "--extra-repo",
             "" if extra is None else extra,
+            "--second-names",
+            str(self.tmp / "absent-second-names.json")
+            if second_names is None
+            else str(second_names),
         ]
         return subprocess.run(
             cmd,
@@ -939,6 +944,210 @@ mod.main()
         self.assertNotIn("12345", terms)
         self.assertNotIn("98765", terms)
         self.assertIn({"student_name": "Orin Dale", "student_id": "OD6789"}, data)
+
+    def test_second_names_builds_replaces_and_handles_absent_source(self) -> None:
+        self.default_store()
+        second_src = self.tmp / "names.json"
+        second_roster = self.target.parent / "roster-studio.json"
+
+        # 1. Absent without an existing roster-studio.json.
+        r_absent = self.run_script(second_names=second_src)
+        self.assertEqual(r_absent.returncode, 0, r_absent.stderr)
+        s_absent = json.loads(r_absent.stdout)
+        self.assertEqual(s_absent["second_terms"], 0)
+        self.assertFalse(second_roster.exists())
+
+        # 2. Present: names as student_name, digits/spaces/hyphens as student_id (with and without hyphens).
+        second_src.write_text(
+            json.dumps(
+                [
+                    "  가상둘째  ",
+                    "Qexel Vorn",
+                    "999-0000-0123",
+                    "000 0000 0456",
+                    "가상떠남",
+                    "  x ",
+                    "test",
+                    "example",
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        r_present = self.run_script(second_names=second_src)
+        self.assertEqual(r_present.returncode, 0, r_present.stderr)
+        self.assertEqual(len(r_present.stdout.splitlines()), 1)
+        s_present = json.loads(r_present.stdout)
+        self.assertTrue(second_roster.is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(second_roster).st_mode), 0o600)
+
+        data = json.loads(second_roster.read_text(encoding="utf-8"))
+        self.assertIn({"student_name": "가상둘째"}, data)
+        self.assertIn({"student_name": "Qexel Vorn"}, data)
+        self.assertIn({"student_name": "가상떠남"}, data)
+        self.assertIn({"student_id": "999-0000-0123"}, data)
+        self.assertIn({"student_id": "99900000123"}, data)
+        self.assertIn({"student_id": "000 0000 0456"}, data)
+
+        terms2 = roster_terms(second_roster)
+        for excluded in ("x", "test", "example"):
+            self.assertNotIn(excluded, terms2)
+        self.assertEqual(s_present["second_terms"], len(terms2))
+        self.assertEqual(s_present["terms"], len(roster_terms(self.target)))
+
+        for leak in (
+            "가상둘째",
+            "Qexel Vorn",
+            "999-0000-0123",
+            "99900000123",
+            "000 0000 0456",
+            "가상떠남",
+            "roster-studio.json",
+            str(self.tmp),
+        ):
+            self.assertNotIn(leak, r_present.stdout + r_present.stderr)
+
+        # Unchanged second source leaves roster-studio.json untouched.
+        before = os.stat(second_roster)
+        time.sleep(0.02)
+        r_same = self.run_script(second_names=second_src)
+        self.assertEqual(r_same.returncode, 0, r_same.stderr)
+        after = os.stat(second_roster)
+        self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
+
+        # 3. Term that left is removed when the source is written whole.
+        second_src.write_text(
+            json.dumps(["가상둘째", "Qexel Vorn", "999-0000-0123"], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        r_left = self.run_script(second_names=second_src)
+        self.assertEqual(r_left.returncode, 0, r_left.stderr)
+        terms2_after = roster_terms(second_roster)
+        self.assertNotIn("가상떠남", terms2_after)
+        self.assertNotIn("000 0000 0456", terms2_after)
+        self.assertIn("가상둘째", terms2_after)
+        self.assertEqual(json.loads(r_left.stdout)["second_terms"], len(terms2_after))
+
+        # 4. Absent with an old roster-studio.json: keeps existing file and still uses it.
+        second_src.unlink()
+        kept_bytes = second_roster.read_bytes()
+        kept_stat = os.stat(second_roster)
+        make_clone(self.platforms, "repo-kept", {"hit.txt": b"Qexel Vorn\n"})
+        r_kept = self.run_script(second_names=second_src)
+        self.assertEqual(r_kept.returncode, 1)
+        self.assertEqual(second_roster.read_bytes(), kept_bytes)
+        kept_after = os.stat(second_roster)
+        self.assertEqual((kept_stat.st_ino, kept_stat.st_mtime_ns), (kept_after.st_ino, kept_after.st_mtime_ns))
+        s_kept = json.loads(r_kept.stdout)
+        self.assertEqual(s_kept["second_terms"], len(terms2_after))
+        by_name = {r["name"]: r for r in s_kept["repos"]}
+        self.assertEqual(by_name["repo-kept"]["files"], 1)
+        self.assertEqual(by_name["repo-kept"]["lines"], 1)
+
+    def test_second_names_refusals_keep_existing_roster_studio(self) -> None:
+        self.default_store()
+        second_src = self.tmp / "names.json"
+        second_roster = self.target.parent / "roster-studio.json"
+        second_src.write_text(json.dumps(["Qexel Vorn"], ensure_ascii=False), encoding="utf-8")
+        self.assertEqual(self.run_script(second_names=second_src).returncode, 0)
+        original = second_roster.read_bytes()
+        second_src.unlink()
+
+        # Symlink
+        real_src = self.tmp / "real-names.json"
+        real_src.write_text(json.dumps(["가상둘째"], ensure_ascii=False), encoding="utf-8")
+        second_src.symlink_to(real_src)
+        r = self.run_script(second_names=second_src)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("second_names_unreadable", r.stderr)
+        self.assertEqual(second_roster.read_bytes(), original)
+        second_src.unlink()
+
+        # Wrong forms, empty, only placeholders/short strings, oversized (> 1 MiB)
+        bad_cases: list[tuple[str, bytes]] = [
+            ("not_json", b"{bad"),
+            ("object", b'{"student_name": "Qexel Vorn"}'),
+            ("non_string", b'["Qexel Vorn", 123]'),
+            ("empty_list", b"[]"),
+            ("only_placeholders", b'["test", "example", "a"]'),
+            ("oversized", b'["' + b"A" * (1024 * 1024) + b'"]'),
+            ("invalid_utf8", b"\xff\xfe"),
+        ]
+        for label, payload in bad_cases:
+            with self.subTest(case=label):
+                second_src.write_bytes(payload)
+                r = self.run_script(second_names=second_src)
+                self.assertEqual(r.returncode, 1, label)
+                self.assertIn("second_names_unreadable", r.stderr, label)
+                self.assertEqual(second_roster.read_bytes(), original, label)
+                for leak in ("Qexel Vorn", "가상둘째"):
+                    self.assertNotIn(leak, r.stdout + r.stderr)
+
+    def test_second_names_scan_hangul_prefix_boundary_and_no_leaks(self) -> None:
+        self.default_store()
+        second_src = self.tmp / "names.json"
+        second_src.write_text(
+            json.dumps(["가상둘째", "Qexel Vorn", "999-0000-0123"], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        # Inside a longer Hangul word: must NOT hit.
+        make_clone(
+            self.platforms,
+            "repo-inside-word",
+            {"old.txt": "머가상둘째의 기록\n한가상둘째\n".encode("utf-8")},
+        )
+        # Start of line / start of word / after space / punctuation / both on same line: MUST hit.
+        make_clone(
+            self.platforms,
+            "repo-word-start",
+            {
+                "a.txt": "가상둘째\n안녕 가상둘째\n머가상둘째와 가상둘째\n머가상둘째만\n".encode("utf-8"),
+                "b.txt": b"call 99900000123 today\n",
+            },
+        )
+        # First list term still counts even when preceded by a Hangul syllable.
+        make_clone(
+            self.platforms,
+            "repo-first-hangul",
+            {"c.txt": "머Zelda Quillfeather\n".encode("utf-8")},
+        )
+        # Overlap on same line counts once.
+        make_clone(
+            self.platforms,
+            "repo-overlap",
+            {"d.txt": "Zelda Quillfeather and Qexel Vorn\n".encode("utf-8")},
+        )
+
+        res = self.run_script(second_names=second_src)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(len(res.stdout.splitlines()), 1)
+        summary = json.loads(res.stdout)
+        by_name = {r["name"]: r for r in summary["repos"]}
+        self.assertEqual(
+            by_name["repo-inside-word"],
+            {"name": "repo-inside-word", "status": "ok", "files": 0, "lines": 0},
+        )
+        self.assertEqual(
+            by_name["repo-word-start"],
+            {"name": "repo-word-start", "status": "ok", "files": 2, "lines": 4},
+        )
+        self.assertEqual(
+            by_name["repo-first-hangul"],
+            {"name": "repo-first-hangul", "status": "ok", "files": 1, "lines": 1},
+        )
+        self.assertEqual(
+            by_name["repo-overlap"],
+            {"name": "repo-overlap", "status": "ok", "files": 1, "lines": 1},
+        )
+        combined = res.stdout + res.stderr
+        for leak in ("가상둘째", "머가상둘째", "Qexel Vorn", "999-0000-0123", "99900000123", "Zelda Quillfeather"):
+            self.assertNotIn(leak, combined)
+
+        # Removing the hit repos leaves only repo-inside-word -> exit 0.
+        for name in ("repo-word-start", "repo-first-hangul", "repo-overlap"):
+            shutil.rmtree(self.platforms / name)
+        res_ok = self.run_script(second_names=second_src)
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
 
 
 if __name__ == "__main__":

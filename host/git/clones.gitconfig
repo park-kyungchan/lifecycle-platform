@@ -5,4 +5,4 @@
 [core]
 	hooksPath = /usr/local/lib/agents-git/hooks
 [agents]
-	roster = /var/lib/agent-platform/private/pupil-terms/roster.json
+	roster = /var/lib/agent-platform/private/pupil-terms/roster*.json

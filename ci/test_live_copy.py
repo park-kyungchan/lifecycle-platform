@@ -69,11 +69,12 @@ class LiveCopyTest(unittest.TestCase):
         (self.bin_dir / "rclone").write_text(FAKE_RCLONE, encoding="utf-8"); (self.bin_dir / "rclone").chmod(0o755)
         self.cfg = self.tmp / "backup.json"; self.cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:vps-store-backup-enc", "recipient": str(self.recipient)}), encoding="utf-8")
 
-    def run_copy(self, extra=None, args=(), cwd=None, state=None, academy_db=None):
+    def run_copy(self, extra=None, args=(), cwd=None, state=None, academy_db=None, roster_dir=None):
         env = {**os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "AP_BACKUP_CONFIG": str(self.cfg), **(extra or {})}
         adb = str(self.tmp / "absent-academy.sqlite") if academy_db is None else str(academy_db)
         st = str(self.state) if state is None else str(state)
-        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", st, "--academy-db", adb, *args], capture_output=True, text=True, env=env, cwd=cwd)
+        rdir = str(self.tmp / "absent-roster") if roster_dir is None else str(roster_dir)
+        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", st, "--academy-db", adb, "--roster-dir", rdir, *args], capture_output=True, text=True, env=env, cwd=cwd)
 
     def restore(self, enc: Path) -> Path:
         self.assertFalse(enc.read_bytes().startswith(b"\x1f\x8b"))
@@ -411,7 +412,11 @@ class LiveCopyTest(unittest.TestCase):
         main_txt, eq_txt = restore_txt.split("\n4. ", 1)
         cmds = [ln.strip() for ln in main_txt.splitlines() if re.match(r"^\s+(tar|cp|git)\s+", ln)]
         self.assertEqual([c.split()[0] for c in cmds], ["tar", "cp", "git", "git", "git", "git", "git"])
-        self.assertIn("git -C <clone> cat-file blob <id>", eq_txt)
+        self.assertIn("mkdir -p", eq_txt)
+        self.assertIn('git -C "<clones>/$repo" cat-file blob "$id"', eq_txt)
+        self.assertIn('chmod "$mode"', eq_txt)
+        self.assertIn("chmod", main_txt)
+        self.assertIn("mkdir", main_txt)
 
         extract, dest, clone = crash / "extract", crash / "restored-ws-beta", crash / "restored-wt"
         extract.mkdir(mode=0o700)
@@ -755,16 +760,24 @@ class LiveCopyTest(unittest.TestCase):
         bid, mode_s, rname = entries["work/ws-task-a/same_pushed.txt"]
         self.assertEqual((mode_s, rname), ("0755", "lifecycle-platform"))
 
-        step4 = restore_txt.split("\n4. ", 1)[1].splitlines()[1:3]
-        self.assertEqual(len(step4), 2)
-        clone = self.tmp / "eq-clone"
-        git(self.tmp, "clone", str(bare), str(clone))
-        restored = self.tmp / "restored-pushed.txt"
-        for raw in step4:
-            cmd = raw.strip().replace("<clone>", str(clone)).replace("<id>", bid).replace("<mode>", mode_s).replace("<dest>", str(restored))
-            subprocess.run(["bash", "-c", cmd], check=True, capture_output=True, text=True)
+        self.assertIn("lacks the files listed in EQUAL.txt", restore_txt)
+        self.assertIn("chmod", restore_txt.split("\n1. ", 1)[0])
+        self.assertIn("mkdir", restore_txt.split("\n1. ", 1)[0])
+        extract = self.tmp / "eq-extract"; extract.mkdir(mode=0o700)
+        with tarfile.open(plain, "r:gz") as tf:
+            tf.extractall(extract, filter="data")
+        clones = self.tmp / "eq-clones"; clones.mkdir()
+        git(clones, "clone", str(bare), "lifecycle-platform")
+        dest = self.tmp / "eq-dest"; dest.mkdir()
+        step4_loop = "\n".join(restore_txt.split("\n4. ", 1)[1].splitlines()[1:])
+        self.assertIn("while read -r ", step4_loop)
+        self.assertIn("mkdir -p", step4_loop)
+        loop_cmd = step4_loop.replace("<clones>", str(clones)).replace("<extract>", str(extract)).replace("<dest>", str(dest))
+        subprocess.run(["bash", "-euo", "pipefail", "-c", loop_cmd], check=True, capture_output=True, text=True)
+        restored = dest / "work" / "ws-task-a" / "same_pushed.txt"
         self.assertEqual(restored.read_bytes(), pushed_bytes)
         self.assertEqual(stat.S_IMODE(restored.stat().st_mode), 0o755)
+        self.assertEqual((dest / "work" / "ws-task-a" / "clean_path_term_body.txt").read_bytes(), term_bytes)
 
     def test_equal_unreadable_repo_empty_set_stores_files_and_counts_unread(self) -> None:
         self.make_repo("lifecycle-platform", False)
@@ -863,5 +876,101 @@ class LiveCopyTest(unittest.TestCase):
         rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
         print(f"\nAFTER: seconds={dt:.3f} files={res[1]} links={res[2]} equal={stats.get('equal')} unread={res[-1]} rss_mb={rss_mb:.1f}")
         self.assertEqual((res[1], res[2], stats.get("equal"), res[-1]), (0, 0, 3000, 0))
+
+    def test_skips_terms_from_second_roster_and_fails_on_unreadable_roster(self) -> None:
+        roster_dir = self.tmp / "pupil-terms"
+        roster_dir.mkdir()
+        (roster_dir / "roster-studio.json").write_text(
+            json.dumps(
+                [
+                    {"student_name": "가상둘째"},
+                    {"student_name": "Qexel Vorn"},
+                    {"student_id": "999-0000-0123"},
+                    {"student_id": "99900000123"},
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        # Non-roster file in the same directory is ignored.
+        (roster_dir / "notes.json").write_text("not json", encoding="utf-8")
+
+        self.write_work("ws-task-a/clean.md", "plain engineering doc\n")
+        self.write_work("ws-task-a/hit-ko.txt", "memo for 가상둘째\n")
+        self.write_work("ws-task-a/hit-en.txt", "memo for qexel vorn\n")
+        self.write_work("ws-task-a/hit-id.txt", "phone 99900000123 here\n")
+        self.write_work("ws-task-a/가상둘째-note.md", "clean body\n")
+
+        res = self.run_copy(roster_dir=roster_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("skipped=4", res.stdout)
+        for leak in ("가상둘째", "Qexel Vorn", "999-0000-0123", "99900000123", "hit-ko", "hit-en", "hit-id"):
+            self.assertNotIn(leak, res.stdout + res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
+        self.assertEqual(restored, {"ws-task-a/clean.md"})
+
+        # Unreadable roster file fails with exit 3 student_terms_failed.
+        bad_dir = self.tmp / "bad-roster"
+        bad_dir.mkdir()
+        (bad_dir / "roster-studio.json").write_text("{not json", encoding="utf-8")
+        fail_res = self.run_copy(roster_dir=bad_dir)
+        self.assertEqual(fail_res.returncode, 3)
+        self.assertIn("student_terms_failed", fail_res.stderr)
+
+        # Symlink roster file fails with exit 3 student_terms_failed.
+        link_dir = self.tmp / "link-roster"
+        link_dir.mkdir()
+        (link_dir / "roster-studio.json").symlink_to(roster_dir / "roster-studio.json")
+        link_res = self.run_copy(roster_dir=link_dir)
+        self.assertEqual(link_res.returncode, 3)
+        self.assertIn("student_terms_failed", link_res.stderr)
+
+        # Non-list roster file fails with exit 3 student_terms_failed.
+        obj_dir = self.tmp / "obj-roster"
+        obj_dir.mkdir()
+        (obj_dir / "roster-studio.json").write_text('{"student_name":"Qexel Vorn"}', encoding="utf-8")
+        obj_res = self.run_copy(roster_dir=obj_dir)
+        self.assertEqual(obj_res.returncode, 3)
+        self.assertIn("student_terms_failed", obj_res.stderr)
+
+    def test_equal_skips_path_named_only_by_second_roster(self) -> None:
+        roster_dir = self.tmp / "pupil-terms-eq"
+        roster_dir.mkdir()
+        (roster_dir / "roster-studio.json").write_text(
+            json.dumps([{"student_name": "가상둘째"}], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        pushed_bytes = b"shared origin blob\n" * 5
+        (repo / "pushed.txt").write_bytes(pushed_bytes)
+        git(repo, "add", "pushed.txt")
+        git(repo, "commit", "-m", "pushed")
+        git(repo, "push", "origin", "main")
+
+        self.write_work("ws-task-a/same_clean.txt", "").write_bytes(pushed_bytes)
+        self.write_work("ws-task-a/가상둘째-eq.txt", "").write_bytes(pushed_bytes)
+        self.write_work("ws-가상둘째-dir/same.txt", "").write_bytes(pushed_bytes)
+
+        res = self.run_copy(roster_dir=roster_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        m = SUMMARY_RE.fullmatch(res.stdout.splitlines()[-1])
+        self.assertIsNotNone(m, res.stdout)
+        self.assertEqual(tuple(int(x) for x in m.groups()[1:8]), (0, 0, 1, 0, 2, 0, 0))
+        self.assertNotIn("가상둘째", res.stdout + res.stderr)
+        self.assertIn("live-copy: dir (name left out) files=0 links=0 equal=0", res.stdout)
+
+        enc = next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())
+        plain = self.tmp / "equal-roster2.tar.gz"
+        subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--no-tty", "--quiet", "--pinentry-mode", "loopback", "--passphrase", "", "--decrypt", "--output", str(plain), "--", str(enc)], check=True, capture_output=True)
+        with tarfile.open(plain, "r:gz") as tf:
+            names = tf.getnames()
+            self.assertNotIn("work/ws-task-a/가상둘째-eq.txt", names)
+            self.assertNotIn("work/ws-가상둘째-dir/same.txt", names)
+            equal_txt = tf.extractfile("EQUAL.txt").read().decode("utf-8")
+        self.assertNotIn("가상둘째", equal_txt)
+        eq_paths = {json.loads(ln.split(" ", 3)[3]) for ln in equal_txt.splitlines()}
+        self.assertEqual(eq_paths, {"work/ws-task-a/same_clean.txt"})
 
 if __name__ == "__main__": unittest.main()
