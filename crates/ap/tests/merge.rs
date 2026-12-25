@@ -923,8 +923,9 @@ struct Bed<'a> {
     head_checks: BTreeMap<String, Value>,
     /// Entries of the list of a branch's pull requests beside those of `prs`.
     other_pulls: Vec<Value>,
-    /// The jobs of the runs listed last, by run id.
+    /// The jobs of the runs listed, by unique run id.
     run_jobs: BTreeMap<u64, Value>,
+    next_run_id: u64,
     /// What GitHub says to every read of the runs in place of them: its stdout and stderr.
     actions_say: Option<(&'static str, &'static str)>,
     /// Recorded `lead-review` status posts: `(commit, state, description)`.
@@ -1003,6 +1004,7 @@ impl<'a> Bed<'a> {
             head_checks: BTreeMap::new(),
             other_pulls: vec![],
             run_jobs: BTreeMap::new(),
+            next_run_id: 700,
             actions_say: None,
             status_posts: vec![],
             status_post_fails: false,
@@ -1062,7 +1064,9 @@ impl<'a> Bed<'a> {
         let mut listed = vec![];
         let branch = self.prs.values().find(|p| p.head_oid == commit);
         let branch = branch.map(|p| p.head_ref.clone());
-        for (id, (event, made, mut job)) in (700_u64..).zip(runs) {
+        for (event, made, mut job) in runs {
+            let id = self.next_run_id;
+            self.next_run_id += 1;
             job["run_attempt"] = json!(1);
             let url = job.get("run_url").cloned();
             let url = url.unwrap_or_else(|| json!("https://github.com/o/r/actions/runs/777"));
