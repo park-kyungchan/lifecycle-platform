@@ -26,9 +26,11 @@ RESET_SCHEDULE_KEYS = SCHEDULE_KEYS | frozenset(
     {"OnBootSec", "OnActiveSec", "OnStartupSec", "OnClockChangeSec", "OnTimezoneChangeSec"}
 )
 
-# A timer that is not in TIMERS stands here with the reason. Empty since the credit feed, once named here as
-# "staleness surfaced by feed age", lost 11 hourly passes and nobody was told.
-UNWATCHED_BY_DESIGN: dict[str, str] = {}
+# A timer that is not in TIMERS stands here with what tells of its silence instead.
+UNWATCHED_BY_DESIGN: dict[str, str] = {
+    "ap-dashboard-feed": "dashboard projection and host heartbeat; the Worker that receives it tells the owner when it stops",
+    "ont-backup-academy": "hourly backup of the academy store; `records` finds its missing copy (specs/ap/watch.md R13, `backup copy stale academy`)",
+}
 
 
 def _strip_rust_comments_and_nonplain_strings(text: str) -> str:

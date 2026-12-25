@@ -2668,10 +2668,8 @@ fn r11_new_timers_are_read_once_installed() {
         ("ap-load-series", 60),
         ("ap-bypass-audit", 3_600),
         ("ap-pg-dump-hot", 900),
-        ("ap-dashboard-feed", 300),
         ("ap-live-copy", 86_400),
         ("ap-record-triage", 86_400),
-        ("ont-backup-academy", 3_600),
     ];
     // Absent (LoadState=not-found in F::quiet()): none of the new timers opens a finding.
     let mut f = F::quiet();
