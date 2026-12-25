@@ -2647,6 +2647,10 @@ fn r17_every_author_the_map_admits_has_a_verifier_of_another_family() {
     let author = json!(["agy", "gemini-helium-high"]);
     let last = json!(["claude", "opus"]);
     let mut behind = repo.clone();
+    behind["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("gpt-6.2-sol"));
     behind["routing"]["order"] = json!([author, ["codex", "gpt-6.2-sol"], last]);
     let lowest = json!({"implementer": author, "verifier": last});
     behind["routing"]["map"]["default"] = json!({"small": lowest, "large": lowest});
@@ -2673,6 +2677,100 @@ fn r17_every_author_the_map_admits_has_a_verifier_of_another_family() {
     // Without `cross_family` the test does not apply.
     alone["routing"]["cross_family"] = json!(false);
     assert_eq!(check(&Fake::json(&alone), None).unwrap()["status"], "ok");
+}
+
+// spec: specs/ap/policy.md#R12
+#[test]
+fn reviews_rank_parser_and_routing_map_checks() {
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let repo: Value = serde_json::from_slice(bytes).unwrap();
+    // Invalid reviews.rank shapes are refused by the `reviews` reader.
+    let too_many: Vec<Value> = (0..17).map(|i| json!([format!("m{i}")])).collect();
+    for bad in [
+        json!("opus"),
+        json!([]),
+        json!([[]]),
+        json!([[42]]),
+        json!([["bad*p*a*t"]]),
+        Value::Array(too_many),
+    ] {
+        let mut p = repo.clone();
+        p["reviews"]["rank"] = bad.clone();
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code),
+            (Some("reviews"), "policy_invalid"),
+            "{bad:?}"
+        );
+    }
+    // routing.map verifier below implementer in reviews.rank is refused by `routing`.
+    let mut lower = repo.clone();
+    lower["routing"]["map"]["default"]["small"] = json!({
+        "implementer": ["agy", "gemini-4-neon-high"],
+        "verifier": ["claude", "sonnet"],
+    });
+    let Refusal { reader, failure } = check(&Fake::json(&lower), None).unwrap_err();
+    assert_eq!((reader, failure.code), (Some("routing"), "policy_invalid"));
+    assert!(
+        failure.detail.as_str().unwrap().contains("stands below"),
+        "{}",
+        failure.detail
+    );
+    // routing.map verifier unranked in reviews.rank is refused by `routing`.
+    let mut unranked = repo.clone();
+    unranked["routing"]["order"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!(["agy", "gemini-4-carbon-high"]));
+    unranked["routing"]["map"]["default"]["small"] = json!({
+        "implementer": ["claude", "sonnet"],
+        "verifier": ["agy", "gemini-4-carbon-high"],
+    });
+    let Refusal { reader, failure } = check(&Fake::json(&unranked), None).unwrap_err();
+    assert_eq!((reader, failure.code), (Some("routing"), "policy_invalid"));
+    assert!(
+        failure.detail.as_str().unwrap().contains("cannot review"),
+        "{}",
+        failure.detail
+    );
+    // routing.map verifier sharing family with implementer is refused by `routing`.
+    let mut same_fam = repo.clone();
+    same_fam["routing"]["map"]["default"]["small"] = json!({
+        "implementer": ["agy", "gemini-helium-medium"],
+        "verifier": ["agy", "gemini-4-neon-high"],
+    });
+    let Refusal { reader, failure } = check(&Fake::json(&same_fam), None).unwrap_err();
+    assert_eq!((reader, failure.code), (Some("routing"), "policy_invalid"));
+    assert!(
+        failure.detail.as_str().unwrap().contains("across families"),
+        "{}",
+        failure.detail
+    );
+    // routing.map verifier with unknown family under cross_family is refused by `routing`.
+    let mut unknown_fam = repo.clone();
+    unknown_fam["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("mystery-model"));
+    unknown_fam["reviews"]["rank"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!(["mystery-model"]));
+    unknown_fam["routing"]["order"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!(["custom", "mystery-model"]));
+    unknown_fam["routing"]["map"]["default"]["small"] = json!({
+        "implementer": ["agy", "gemini-helium-medium"],
+        "verifier": ["custom", "mystery-model"],
+    });
+    let Refusal { reader, failure } = check(&Fake::json(&unknown_fam), None).unwrap_err();
+    assert_eq!((reader, failure.code), (Some("routing"), "policy_invalid"));
+    assert!(
+        failure.detail.as_str().unwrap().contains("across families"),
+        "{}",
+        failure.detail
+    );
 }
 
 // spec: specs/ap/policy.md#R12

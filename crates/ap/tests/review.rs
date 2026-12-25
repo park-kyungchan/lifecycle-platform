@@ -3894,7 +3894,11 @@ fn r6_reviews_rank_enforces_order_unknown_author_gpt_and_r14() {
     equal_with_word["author_model"] = json!("opus");
     equal_with_word["owner_word"] = json!("w-1");
     let mut s = Script::new(vec![
-        word_get("w-1", same_family_word("owner/repo#12:same_family_review"), NOW),
+        word_get(
+            "w-1",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW,
+        ),
         get_of("request", "rq-1", json!({"words_verified": true})),
         search_reviews(vec![]),
         pr(HEAD, "OPEN", "main"),

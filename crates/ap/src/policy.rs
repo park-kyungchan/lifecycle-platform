@@ -1599,15 +1599,16 @@ fn reviewable(value: &Value) -> Result<(), Failure> {
                         ver.0, ver.1, imp.0, imp.1
                     )));
                 }
-                if r.cross_family
-                    && let (Some(vf), Some(imf)) =
-                        (review::family_of(&ver.1), review::family_of(&imp.1))
-                    && vf == imf
-                {
-                    return Err(invalid(format!(
-                        "routing: a {size} unit of kind {kind} verifier {}/{} shares family {vf} with {}/{}",
-                        ver.0, ver.1, imp.0, imp.1
-                    )));
+                if r.cross_family {
+                    match (review::family_of(&ver.1), review::family_of(&imp.1)) {
+                        (Some(vf), Some(imf)) if vf != imf => {}
+                        _ => {
+                            return Err(invalid(format!(
+                                "routing: a {size} unit of kind {kind} verifier {}/{} cannot review {}/{} across families",
+                                ver.0, ver.1, imp.0, imp.1
+                            )));
+                        }
+                    }
                 }
             }
         }
