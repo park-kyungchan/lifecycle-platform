@@ -400,26 +400,22 @@ Undo: `systemctl disable --now ap-restore-drill.timer ap-restore-drill-academy.t
 
 ## Restore from the live copy
 
-The encrypted archives live in `vps-live-copy-enc` on the configured `rclone` remote as `live-copy-<UTC stamp>-<12 hex SHA-256 prefix>.tar.gz.gpg`. The decryption key is the same one described in section "The store's backup" (read it into an ephemeral `0700` `GNUPGHOME` removed on exit; repeat no key material on disk).
+The encrypted archives live in `vps-live-copy-enc` on the configured `rclone` remote as `live-copy-<UTC stamp>-<12 hex SHA-256 prefix>.tar.gz.gpg`. The decryption key is the same one described in section "The store's backup".
 
-Decrypt into an ephemeral `0700` directory, check that the decrypted `.tar.gz` SHA-256 starts with the 12 hex characters in the filename, and unpack the **whole** archive into an empty `0700` staging directory because hard link entries (`tarfile.LNKTYPE`) may point to a file in another directory:
+Keep only the key and `GNUPGHOME` in `/dev/shm`. Decrypt and unpack in an ephemeral `0700` directory on disk, not `/dev/shm`, because the archive is about 1.8 GB unpacked on a host with little memory:
 
 ```sh
 umask 077
-stage=$(mktemp -d /dev/shm/live-copy-restore.XXXXXX)
-mkdir -m 0700 "$stage/extract"
-gpg --homedir "$stage/gnupg" --batch --no-tty --quiet --decrypt --output "$stage/live-copy.tar.gz" -- "$enc_file"
-sha256sum "$stage/live-copy.tar.gz"   # prefix must match the 12 hex chars in the filename
-tar -xzf "$stage/live-copy.tar.gz" -C "$stage/extract"
-cp -r --no-preserve=links "$stage/extract/work/<dir>" "<dest>"
+keytmp=$(mktemp -d /dev/shm/live-copy-key.XXXXXX)
+mkdir -m 0700 "$keytmp/gnupg"
+stage=$(mktemp -d /var/tmp/live-copy-restore.XXXXXX)
+# load the key into "$keytmp/gnupg" (see section "The store's backup")
+gpg --homedir "$keytmp/gnupg" --batch --no-tty --quiet --decrypt --output "$stage/live-copy.tar.gz" -- "$enc_file"
+sha256sum "$stage/live-copy.tar.gz"   # first 12 hex digits must match the filename
+tar -xOzf "$stage/live-copy.tar.gz" RESTORE.txt
 ```
 
-Take any single directory out with `cp -r --no-preserve=links` so that two restored files are separate copies and not hard links to one inode. Kill `gpg-agent` (`gpgconf --homedir "$stage/gnupg" --kill gpg-agent`) and remove `$stage` when done.
-
-- **Bundle (`bundles/<repo>.bundle`)**: in a clone of `<repo>` (or a fresh clone of its origin), run `git bundle verify <bundle>`, then `git fetch <bundle> 'refs/heads/*:refs/heads/*'` (or a detached worktree head with `git fetch <bundle> 'worktrees/<name>/HEAD:refs/heads/<branch>'`).
-- **Patch (`patches/<repo>/<worktree>.patch`)**: on a clean checkout of that worktree's `HEAD`, run `git apply --binary <patch>`, and copy back `patches/<repo>/<worktree>/untracked/` if present.
-
-What the copy does **not** hold: `academy`, `edu` and `phone` directories (pupils' data; the reason stands in pull request 1007), and `wt/` apart from unpushed commits (bundles) and uncommitted work (patches and untracked files); it also omits `target`, `node_modules`, `.git`, store/data/evidence/batch/proof/checkpoint/export dumps, nested archives/databases, symlinks, credentials/env files, patches over 20 MB, untracked files over 5 MB, and any file or patch matching the host's student-term filter.
+Follow `RESTORE.txt` (the first member of every archive) for what the archive holds and omits and for all restore steps and commands. When done, run `gpgconf --homedir "$keytmp/gnupg" --kill gpg-agent` and remove both `$keytmp` and `$stage`.
 
 ## PostgreSQL (ap-pg)
 

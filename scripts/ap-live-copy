@@ -10,7 +10,7 @@ whose content matches student names or keys held on the host, encrypts with gpg,
 remote folder, verifies size and MD5, and keeps the newest seven copies. Exits 0 ok/busy, 2 config
 error, 3 copy error.
 """
-import argparse, datetime, fcntl, hashlib, json, os, re, resource, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
+import argparse, datetime, fcntl, hashlib, io, json, os, re, resource, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 
 REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*$")
@@ -31,6 +31,45 @@ CRED_RE = re.compile(r"(^|[._-])(credentials?|secrets?|service[-_]account)([._-]
 SCRATCH_SKIP_DIRS = frozenset({"wt", "target", "node_modules", ".git", "dist", "build", ".next", "fixtures", "tests", "__pycache__"})
 STUDENT_JSON_RE = re.compile(r'"(?:studentName|student_name)"\s*:\s*("[^"\r\n]{2,128}")')
 PLACEHOLDER_TERMS = frozenset({"test", "student", "example", "demo", "sample", "unknown", "none", "null"})
+RESTORE_TXT = """Live copy archive - restore instructions
+
+Holds:
+  RESTORE.txt                         This file.
+  work/<dir>/...                      Allowlisted task directories.
+  bundles/<repo>.bundle               Unpushed commits (branches and detached HEADs).
+  patches/<repo>/<wt>.patch           Commit header plus diff, or header only (untracked).
+  patches/<repo>/<wt>/untracked/...   Untracked files for that worktree.
+
+Does not hold:
+  academy, edu, acad, student, lesson, roster, dailytest, alimtalk, phone, private;
+  wt, target, node_modules, .git, .ssh, .gnupg, __pycache__, store, data, evidence,
+  batch, proof, checkpoint, export, backup, dump dirs; nested archives/DBs; symlinks;
+  credential/env files; patches >20 MB; untracked >5 MB; term-filter matches.
+
+Unpack whole into an empty mode-0700 directory: equal files are hard links across
+directories. Commands use only tar, cp, and git.
+
+1. Unpack into an empty mode-0700 directory <extract>:
+   tar -xzf <archive> -C <extract>
+2. Copy one task directory out as separate files (breaks hard links):
+   cp -r --no-preserve=links <extract>/work/<dir> <dest>
+3. Restore a worktree in order (HEAD may exist only in the bundle).
+   Read the header before any diff in <patch> (<extract>/patches/<repo>/<wt>.patch):
+     Repository: <repo>
+     Branch: <branch or "detached">
+     HEAD: <commit>
+   a. Clone the repository:
+      git clone <repo-url> <clone>
+   b. If <bundle> (<extract>/bundles/<repo>.bundle) exists, verify and fetch it:
+      git -C <clone> bundle verify <bundle>
+      git -C <clone> fetch <bundle> '+*:refs/backup/*'
+   c. Check out the commit from the HEAD line:
+      git -C <clone> checkout --detach <commit>
+   d. If <patch> has a "diff --git" line, apply it (header lines are skipped):
+      git -C <clone> apply --binary <patch>
+   e. If <untracked> (<extract>/patches/<repo>/<wt>/untracked) exists, copy it in:
+      cp -r --no-preserve=links <untracked>/. <clone>/
+"""
 
 def fail(code: str, rc: int) -> None: print(f"live-copy: {code}", file=sys.stderr); sys.exit(rc)
 
@@ -275,35 +314,58 @@ def safe_untracked_path(wt_path: Path, rel: str) -> str | None:
         except OSError: return None
     return str(cur / parts[-1])
 
-def add_worktree_patch(tar: tarfile.TarFile, wt_path: Path, arcname: str, spool: Path, terms: Terms, seen: dict[str, str | None]) -> str:
-    """Stream `git diff --binary HEAD` into spool with a 20 MB cap; store, link, skip, or ignore."""
+def worktree_patch_header(repo_name: str, wt_path: Path) -> bytes:
+    """Build the git-apply-skipped header naming repo, branch (or detached), and HEAD commit."""
+    rc_h, head_out = run_git(wt_path, ["rev-parse", "HEAD"], capture=True)
+    head = head_out.strip() if rc_h == 0 and isinstance(head_out, str) and head_out.strip() else "unborn"
+    rc_b, br_out = run_git(wt_path, ["symbolic-ref", "--short", "-q", "HEAD"], capture=True)
+    branch = br_out.strip() if rc_b == 0 and isinstance(br_out, str) and br_out.strip() else "detached"
+    return f"Repository: {repo_name}\nBranch: {branch}\nHEAD: {head}\n".encode("utf-8")
+
+def add_worktree_patch(tar: tarfile.TarFile, repo_name: str, wt_path: Path, arcname: str, spool: Path, terms: Terms, seen: dict[str, str | None], write_header_only: bool = False) -> str:
+    """Stream `git diff --binary HEAD` after its commit header (20 MB diff cap); store, link, skip, or ignore."""
     if has_term(arcname.encode("utf-8", errors="ignore"), terms):
         return "skipped"
+    header = worktree_patch_header(repo_name, wt_path)
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     cmd = ["git", "-c", "core.fsmonitor=false", "-C", str(wt_path), "diff", "--binary", "HEAD"]
     try: proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     except OSError: return "gone"
     h = hashlib.sha256()
-    size = 0
+    diff_size = 0
+    total_size = 0
     too_big = False
     try:
         assert proc.stdout is not None
         with spool.open("w+b") as dst:
-            while True:
-                chunk = proc.stdout.read(65536)
-                if not chunk: break
-                size += len(chunk)
-                if size > MAX_PATCH_BYTES:
+            first = proc.stdout.read(65536)
+            if not first:
+                proc.stdout.close()
+                rc = proc.wait()
+                if rc != 0 or not write_header_only: return "gone"
+                h.update(header)
+                dst.write(header)
+                return store_spool(tar, dst, arcname, len(header), int(time.time()), 0o600, h.hexdigest(), seen, terms)
+            prefix = header + b"\n"
+            h.update(prefix)
+            dst.write(prefix)
+            total_size = len(prefix)
+            chunk = first
+            while chunk:
+                diff_size += len(chunk)
+                if diff_size > MAX_PATCH_BYTES:
                     too_big = True
                     proc.terminate()
                     break
                 h.update(chunk)
                 dst.write(chunk)
+                total_size += len(chunk)
+                chunk = proc.stdout.read(65536)
             proc.stdout.close()
             rc = proc.wait()
             if too_big: return "skipped"
-            if rc != 0 or size == 0: return "gone"
-            return store_spool(tar, dst, arcname, size, int(time.time()), 0o600, h.hexdigest(), seen, terms)
+            if rc != 0: return "gone"
+            return store_spool(tar, dst, arcname, total_size, int(time.time()), 0o600, h.hexdigest(), seen, terms)
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -331,17 +393,18 @@ def archive_worktree_changes(tar: tarfile.TarFile, repo_name: str, repo_path: Pa
             if xy[0:1] in (b"R", b"C") or xy[1:2] in (b"R", b"C"): i += 1
             if xy == b"??": untracked.append(os.fsdecode(rel_b))
         wt_key = worktree_key(wt_path, used_names)
-        p_res = add_worktree_patch(tar, wt_path, f"patches/{repo_name}/{wt_key}.patch", spool, terms, seen)
-        if p_res == "stored": patches += 1
-        elif p_res == "linked": patches += 1; links += 1
-        elif p_res == "skipped": skipped += 1
+        wt_untracked = 0
         for rel in sorted(untracked):
             full = safe_untracked_path(wt_path, rel)
             if full is None: continue
             u_res = add_live_file(tar, full, f"patches/{repo_name}/{wt_key}/untracked/{rel}", spool, terms, seen, max_bytes=MAX_UNTRACKED_BYTES)
-            if u_res == "stored": files += 1
-            elif u_res == "linked": links += 1
+            if u_res == "stored": files += 1; wt_untracked += 1
+            elif u_res == "linked": links += 1; wt_untracked += 1
             elif u_res == "skipped": skipped += 1
+        p_res = add_worktree_patch(tar, repo_name, wt_path, f"patches/{repo_name}/{wt_key}.patch", spool, terms, seen, write_header_only=(wt_untracked > 0))
+        if p_res == "stored": patches += 1
+        elif p_res == "linked": patches += 1; links += 1
+        elif p_res == "skipped": skipped += 1
     return files, links, patches, skipped
 
 def cpu_seconds() -> float:
@@ -355,6 +418,10 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
     seen: dict[str, str | None] = {}
     files = links = patches = skipped = 0
     with tarfile.open(tar_path, "w:gz", compresslevel=6) as tar:
+        restore_bytes = RESTORE_TXT.encode("utf-8")
+        rinfo = tarfile.TarInfo("RESTORE.txt")
+        rinfo.size, rinfo.mtime, rinfo.mode = len(restore_bytes), int(time.time()), 0o600
+        tar.addfile(rinfo, io.BytesIO(restore_bytes))
         if work_dir.is_dir():
             for top in sorted(os.scandir(work_dir), key=lambda e: e.name):
                 try:
@@ -384,7 +451,11 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
             if isinstance(rev, str) and rev.strip():
                 bundle = (tmp / f"{name}.bundle").resolve()
                 if run_git(rpath, ["bundle", "create", str(bundle), *refs, "--not", "--remotes"])[0] != 0: fail("bundle_failed", 3)
-                tar.add(bundle, arcname=f"bundles/{name}.bundle", recursive=False)
+                bst = bundle.stat()
+                with bundle.open("rb") as bfh:
+                    binfo = tarfile.TarInfo(f"bundles/{name}.bundle")
+                    binfo.size, binfo.mtime, binfo.mode = bst.st_size, int(bst.st_mtime), 0o600
+                    tar.addfile(binfo, bfh)
             wf, wl, wp, ws = archive_worktree_changes(tar, name, rpath, spool, terms, seen)
             files += wf; links += wl; patches += wp; skipped += ws
     return digest(tar_path, "sha256"), files, links, patches, skipped

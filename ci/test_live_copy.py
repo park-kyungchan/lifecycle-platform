@@ -443,4 +443,133 @@ class LiveCopyTest(unittest.TestCase):
         self.assertTrue(patch.is_file())
         self.assertGreater(patch.stat().st_size, 0)
 
+    def test_crash_replay_from_restore_txt(self) -> None:
+        shared = "shared-synth-payload\n" * 20
+        self.write_work("ws-alpha/shared.txt", shared)
+        orig_dir = self.work / "ws-beta"
+        self.write_work("ws-beta/shared.txt", shared)
+        self.write_work("ws-beta/sub/plan.txt", "beta-plan\n")
+        bare, _, _ = self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        wt = self.tmp / "wt-invented"
+        git(repo, "worktree", "add", "-b", "synth-topic", str(wt))
+        (wt / "committed.txt").write_text("unpushed-commit-body\n", encoding="utf-8")
+        git(wt, "add", "committed.txt")
+        git(wt, "commit", "-m", "unpushed synth")
+        wt_head = git(wt, "rev-parse", "HEAD")
+        (wt / "a.txt").write_text("edited-in-wt\n", encoding="utf-8")
+        (wt / "extra").mkdir()
+        (wt / "extra" / "note.txt").write_text("untracked-in-wt\n", encoding="utf-8")
+
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        enc = next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())
+        crash = self.tmp / "crash"
+        crash.mkdir(mode=0o700)
+        plain = crash / "archive.tar.gz"
+        subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--no-tty", "--quiet", "--pinentry-mode", "loopback", "--passphrase", "", "--decrypt", "--output", str(plain), "--", str(enc)], check=True, capture_output=True)
+        m = re.fullmatch(r"live-copy-[0-9]{8}T[0-9]{6}Z-([0-9a-f]{12})\.tar\.gz\.gpg", enc.name)
+        self.assertIsNotNone(m)
+        self.assertTrue(sha256(plain).startswith(m.group(1)))
+
+        with tarfile.open(plain, "r:gz") as tf:
+            members = tf.getmembers()
+            self.assertGreater(len(members), 0)
+            first = members[0]
+            self.assertEqual(first.name, "RESTORE.txt")
+            self.assertEqual(first.type, tarfile.REGTYPE)
+            self.assertEqual(first.mode, 0o600)
+            for ti in members:
+                self.assertEqual((ti.uid, ti.gid, ti.uname, ti.gname), (0, 0, "", ""), ti.name)
+            restore_txt = tf.extractfile(first).read().decode("utf-8")
+
+        self.assertLessEqual(len(restore_txt.splitlines()), 42)
+        for forbidden in ("gdrive", "rclone", "park-kyungchan", "vps-live-copy-enc", "vps-store-backup-enc"):
+            self.assertNotIn(forbidden, restore_txt.lower())
+        cmds = [ln.strip() for ln in restore_txt.splitlines() if re.match(r"^\s+(tar|cp|git)\s+", ln)]
+        self.assertEqual([c.split()[0] for c in cmds], ["tar", "cp", "git", "git", "git", "git", "git", "cp"])
+
+        extract = crash / "extract"
+        extract.mkdir(mode=0o700)
+        dest = crash / "restored-ws-beta"
+        clone = crash / "restored-wt"
+        patch = extract / "patches" / "lifecycle-platform" / "wt-invented.patch"
+        bundle = extract / "bundles" / "lifecycle-platform.bundle"
+        untracked = extract / "patches" / "lifecycle-platform" / "wt-invented" / "untracked"
+
+        def run_cmd(raw: str, mapping: dict[str, str]) -> None:
+            cmd = raw
+            for k, v in mapping.items():
+                cmd = cmd.replace(k, v)
+            subprocess.run(cmd, shell=True, check=True, cwd=crash, capture_output=True, text=True)
+
+        base_map = {
+            "<archive>": str(plain),
+            "<extract>": str(extract),
+            "<dir>": "ws-beta",
+            "<dest>": str(dest),
+            "<repo-url>": str(bare),
+            "<clone>": str(clone),
+            "<bundle>": str(bundle),
+            "<patch>": str(patch),
+            "<untracked>": str(untracked),
+        }
+        run_cmd(cmds[0], base_map)
+        run_cmd(cmds[1], base_map)
+        hdr = {}
+        for ln in patch.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                break
+            k, v = ln.split(":", 1)
+            hdr[k.strip()] = v.strip()
+        self.assertEqual(hdr["Repository"], "lifecycle-platform")
+        self.assertEqual(hdr["Branch"], "synth-topic")
+        self.assertEqual(hdr["HEAD"], wt_head)
+        base_map["<commit>"] = hdr["HEAD"]
+        for raw in cmds[2:]:
+            run_cmd(raw, base_map)
+
+        def tree_bytes(root: Path) -> dict[str, bytes]:
+            return {
+                str(p.relative_to(root)): p.read_bytes()
+                for p in sorted(root.rglob("*"))
+                if p.is_file() and ".git" not in p.relative_to(root).parts
+            }
+
+        self.assertEqual(tree_bytes(dest), tree_bytes(orig_dir))
+        self.assertEqual((dest / "shared.txt").stat().st_nlink, 1)
+        self.assertEqual(tree_bytes(clone), tree_bytes(wt))
+
+    def test_untracked_only_detached_header_and_readme_split(self) -> None:
+        bare, _, _ = self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        wt_u = self.tmp / "wt-untracked-only"
+        git(repo, "worktree", "add", "--detach", str(wt_u))
+        det_head = git(wt_u, "rev-parse", "HEAD")
+        (wt_u / "only-new.txt").write_text("fresh\n", encoding="utf-8")
+
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        patch = out / "patches" / "lifecycle-platform" / "wt-untracked-only.patch"
+        self.assertTrue(patch.is_file())
+        txt = patch.read_text(encoding="utf-8")
+        self.assertNotIn("diff --git", txt)
+        self.assertIn("Repository: lifecycle-platform", txt)
+        self.assertIn("Branch: detached", txt)
+        self.assertIn(f"HEAD: {det_head}", txt)
+        self.assertEqual((out / "patches" / "lifecycle-platform" / "wt-untracked-only" / "untracked" / "only-new.txt").read_text(encoding="utf-8"), "fresh\n")
+
+        readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
+        sec = readme.split("## Restore from the live copy", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("RESTORE.txt", sec)
+        self.assertIn("1.8 GB", sec)
+        self.assertIn("vps-live-copy-enc", sec)
+        self.assertIn("12 hex", sec)
+        self.assertIn("/dev/shm/live-copy-key.", sec)
+        self.assertNotIn("mktemp -d /dev/shm/live-copy-restore.", sec)
+        self.assertNotIn("cp -r --no-preserve=links", sec)
+        self.assertNotIn("git bundle verify", sec)
+        self.assertNotIn("git apply --binary", sec)
+
 if __name__ == "__main__": unittest.main()
