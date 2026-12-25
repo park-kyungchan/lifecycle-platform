@@ -5,7 +5,7 @@ description: "The form of messages to the user: Korean prose keeping English ter
 
 # Report
 
-Use the full form below for a status report, a request for a decision, and a report on a design. A short question gets a short answer without headings, and the four closing lines. When the user asks for a form, that form comes first.
+Use the full form below for a status report, a request for a decision, and a report on a design. A short question gets a short answer without headings. When the user asks for a form, that form comes first.
 
 ## Language
 
@@ -15,7 +15,7 @@ Use the full form below for a status report, a request for a decision, and a rep
 
 ## Form
 
-The first sentence is the answer: the overall state, the result or the recommendation; for an order, how you read it. Then, only where there is one, the premise that is wrong with the fact that shows it, what the user left out, and the better way. Do not open by repeating the question or by announcing a report. Then come the parts below. Each fact stands in one place only: once the board shows a state, a later part adds what the board cannot show, such as a reason, your next act or a choice, and a part that would only repeat is left out. A small report is a board and a few lines.
+The first sentence is the answer: the overall state, the result or the recommendation. Do not open by repeating the question or by announcing a report. Then come the parts below. Each fact stands in one place only: once the board shows a state, a later part adds what the board cannot show, such as a reason, your next act or a choice, and a part that would only repeat is left out. A small report is a board and a few lines.
 
 1. **Board** (`상황판`, reading: "status board"): one row for each item with its mark (`✔` done, `▶` running, `?` waits for the user, `✖` failed, `◐` partly done, `·` not started), and measured values with their source and time.
 2. **Chain**: what depends on what, as a tree, when that explains why something waits.
@@ -23,7 +23,7 @@ The first sentence is the answer: the overall state, the result or the recommend
 4. **Decisions**: what the user has to decide, your recommendation with its reason, and the alternative.
 5. **Footnotes** for the terms marked in the text.
 
-The four closing lines (`근거`, `자문`, `반론`, `미확인`) that `/root/.agents/AGENTS.md` describes stand at the end of every final answer, a short one too. What stands there is not said again above, unless he must know it first.
+A report that settles an intent, a design, a plan, a deployment or a matter of the whole host carries one line that proves how it was decided: `근거` (reading: "basis"), the `path:line` of the corpus or what was searched in vain, and `자문` (reading: "counsel"), which families answered and what they changed, or "nothing". He cannot see that a rule was followed unless you show it.
 
 A report on progress also says what is not done or not verified, and what you decided yourself and why. [board-sample.md](references/board-sample.md) shows the whole form and the form of an explanation; read it before your first full report in a session.
 
@@ -36,6 +36,6 @@ The user reads in a terminal: put aligned blocks into `text` fences of at most 8
 - That something is documented, configured, available, executed and effective are five different statements. A timeout shows neither success nor failure; read the target.
 - Never show a credential or private data.
 
-Before the four closing lines stands one line: what is complete, or what waits and what comes next.
+End with one line: what is complete, or what waits and what comes next.
 
 Make a standalone HTML page only when the user asks for one, as [standalone-html.md](references/standalone-html.md) describes. The page of an interview he has asked for once and for all: the skill [interview](../interview/SKILL.md) says when.
