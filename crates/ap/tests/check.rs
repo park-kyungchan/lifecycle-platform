@@ -3740,7 +3740,7 @@ fn r20_a_verifiers_bare_whole_check_runs_nothing_when_the_door_does_not_answer()
     assert_eq!(partial.status.code(), Some(75), "{partial:?}");
     assert_eq!(
         String::from_utf8_lossy(&partial.stderr),
-        "check: not run (no_door); push for hosted CI or pass --here\n"
+        "check: not run (no_door); no check host took it: say in your answer that this check did not run\n"
     );
     assert!(!marker.exists());
     assert!(!w.p("checks.jsonl").exists());
@@ -3915,7 +3915,9 @@ fn r47_under_the_door_only_a_call_without_a_worker_to_ask_runs_here() {
             assert_eq!(out.status.code(), Some(0), "{closing}: {out:?}");
             Value::from(0)
         } else {
-            let line = format!("check: not run ({reason}); push for hosted CI or pass --here\n");
+            let line = format!(
+                "check: not run ({reason}); no check host took it: say in your answer that this check did not run\n"
+            );
             assert_eq!(err, line);
             assert!(out.stdout.is_empty(), "{closing}: {out:?}");
             assert_eq!(out.status.code(), Some(75), "{closing}: {out:?}");
@@ -3957,7 +3959,7 @@ fn r27_an_owed_closing_of_another_form_is_no_door() {
         assert_eq!(out.status.code(), Some(75), "{closing}: {out:?}");
         assert_eq!(
             String::from_utf8_lossy(&out.stderr),
-            "check: not run (no_door); push for hosted CI or pass --here\n",
+            "check: not run (no_door); no check host took it: say in your answer that this check did not run\n",
             "{closing}"
         );
         assert!(!ran.exists(), "{closing}");
@@ -5696,4 +5698,315 @@ fn r51_sweep_removes_only_old_unlocked_stage_dirs() {
         "on_pc staging directory must be locked while the second SSH call runs"
     );
     drop(held_lock);
+}
+
+/// A synthetic dual-host world (`fake-pc` and `fake-cloud`) for short-timeout cloud tests.
+fn dual_cloud_world(wait_seconds: u64, monthly_hours: u64) -> World {
+    let w = World::new();
+    let ts = format!(
+        r#"#!/bin/sh
+pc={pc}
+cloud={cloud}
+run_host() {{
+  h=$1; shift
+  env -i HOME="$h/home" PATH="$h/bin:/usr/bin:/bin" sh -c "$cmd"
+}}
+case $1 in
+ping)
+  host=$7
+  echo "ping $host" >> "$pc/calls"
+  if [ "$host" = "fake-pc" ]; then [ -e "$pc/down" ] && exit 1; exit 0; fi
+  if [ "$host" = "fake-cloud" ]; then [ -e "$cloud/running" ] && exit 0; exit 1; fi
+  exit 1 ;;
+ssh)
+  shift; dest=$1; shift; cmd=$*
+  echo "ssh $dest" >> "$pc/calls"
+  case $dest in *@fake-cloud) h=$cloud ;; *) h=$pc ;; esac
+  case $cmd in
+  *ap-check-probe*)
+    cmd=$(printf '%s' "$cmd" | sed "s#/proc/loadavg#$h/loadavg#; s#/proc/meminfo#$h/meminfo#; s#/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe#$h/no-ps#; s#(nproc)#(echo 8)#")
+    run_host "$h" < /dev/null; exit ;;
+  esac
+  cmd=$(printf '%s' "$cmd" | sed "s#/proc/meminfo#$h/meminfo#g")
+  cat > "$h/payload.tar"
+  run_host "$h" < "$h/payload.tar"; exit ;;
+esac
+exit 2
+"#,
+        pc = w.s("pc"),
+        cloud = w.s("cloud"),
+    );
+    write(&w.p("bin/tailscale"), &ts, 0o755);
+    write(
+        &w.p("cloud/bin/bwrap"),
+        &BWRAP.replace("@PC@", &w.s("cloud")),
+        0o755,
+    );
+    write(&w.p("cloud/loadavg"), "0.10 0.10 0.10 1/100 1\n", 0o644);
+    write(
+        &w.p("cloud/meminfo"),
+        "MemTotal:       16000000 kB\nMemAvailable:   12582912 kB\n",
+        0o644,
+    );
+    fs::create_dir_all(w.p("cloud/home")).unwrap();
+    let gcloud = format!(
+        r#"#!/bin/sh
+cloud={cloud}
+echo "$*" >> "$cloud/gcloud-calls"
+case $3 in
+describe)
+  if [ -e "$cloud/status" ]; then
+    printf '{{"status":"%s"}}\n' "$(cat "$cloud/status")"
+  elif [ -e "$cloud/running" ]; then
+    echo '{{"status":"RUNNING"}}'
+  else
+    echo '{{"status":"TERMINATED"}}'
+  fi
+  exit 0 ;;
+start|resume)
+  : > "$cloud/running"
+  echo RUNNING > "$cloud/status"
+  exit 0 ;;
+esac
+exit 2
+"#,
+        cloud = w.s("cloud"),
+    );
+    write(&w.p("bin/gcloud"), &gcloud, 0o755);
+    let ont = format!(
+        r#"#!/bin/sh
+body=$(cat)
+if [ "$1" = fn ] && [ "$2" = sql_check_host ]; then
+  case $body in
+  *'"host":"cloud"'*)
+    h=cloud; n=0; [ ! -e "{cloud}/held" ] || n=1 ;;
+  *)
+    h=pc; n=0; [ ! -e "{pc}/held" ] || n=1 ;;
+  esac
+  printf '{{"function":"sql_check_host","answer":{{"host":"%s","declared":true,"answers":true,"free":true,"active_holds":%s,"admitted":true}}}}\n' "$h" "$n"
+  exit 0
+fi
+if [ "$1" = get ]; then
+  case $body in
+  *'"native_key":"gcp-gdp-monthly"'*)
+    if [ -e "{cloud}/pool.json" ]; then cat "{cloud}/pool.json"; exit 0; fi ;;
+  esac
+fi
+echo '{{"status":"refused","code":"unavailable"}}'
+exit 2
+"#,
+        pc = w.s("pc"),
+        cloud = w.s("cloud"),
+    );
+    write(&w.p("bin/ont"), &ont, 0o755);
+    w.policy(&format!(
+        r#"{{
+  "hosts": {{
+    "pc": {{"ssh": "tester@fake-pc", "work": "{}", "busy_load": 1.0, "slot_wait_seconds": 0}},
+    "cloud": {{
+      "ssh": "apcheck@fake-cloud",
+      "work": "{}",
+      "busy_load": 1.0,
+      "min_available_mb": 2048,
+      "start": {{"project": "proj-a", "zone": "zone-a", "instance": "vm-a"}},
+      "wait_seconds": {wait_seconds},
+      "monthly_hours": {monthly_hours}
+    }}
+  }}
+}}"#,
+        w.s("pc/work"),
+        w.s("cloud/work"),
+    ));
+    w
+}
+
+// spec: specs/ap/check.md#R4
+#[test]
+fn r4_short_timeout_uses_running_cloud_host() {
+    let w = dual_cloud_world(240, 100);
+    write(&w.p("pc/down"), "", 0o644);
+    write(&w.p("cloud/running"), "", 0o644);
+    write(&w.p("cloud/status"), "RUNNING", 0o644);
+    let d = w.dir();
+    let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo short-ok"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stdout), ["short-ok"]);
+    let err = lines(&out.stderr);
+    assert!(
+        err[0].starts_with("check: on cloud (8 CPUs, load 0.10, 12288 MB available)"),
+        "{err:?}"
+    );
+    let gcalls = fs::read_to_string(w.p("cloud/gcloud-calls")).unwrap_or_default();
+    assert_eq!(
+        gcalls
+            .lines()
+            .filter(|l| l.contains("instances describe vm-a"))
+            .count(),
+        1,
+        "{gcalls}"
+    );
+    assert!(
+        !gcalls.contains(" start ") && !gcalls.contains(" resume "),
+        "{gcalls}"
+    );
+    let rec = w.records().pop().unwrap();
+    assert_eq!(
+        (&rec["host"], &rec["reason"]),
+        (&Value::from("cloud"), &Value::from("pc_unreachable"))
+    );
+}
+
+// spec: specs/ap/check.md#R4
+#[test]
+fn r4_short_timeout_skips_stopped_cloud_host_and_says_so() {
+    let w = dual_cloud_world(240, 100);
+    let d = w.dir();
+    for (pc_flag, pc_reason) in [("pc/down", "pc_unreachable"), ("pc/held", "pc_held")] {
+        let _ = fs::remove_file(w.p("pc/down"));
+        let _ = fs::remove_file(w.p("pc/held"));
+        write(&w.p(pc_flag), "", 0o644);
+        for status in ["TERMINATED", "SUSPENDED", "STOPPING", "PROVISIONING"] {
+            let _ = fs::remove_file(w.p("cloud/gcloud-calls"));
+            let _ = fs::remove_file(w.p("cloud/running"));
+            write(&w.p("cloud/status"), status, 0o644);
+            let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo never"]);
+            assert_eq!(out.status.code(), Some(75), "{pc_flag} {status}: {out:?}");
+            assert!(out.stdout.is_empty(), "{pc_flag} {status}: {out:?}");
+            let err = lines(&out.stderr);
+            assert_eq!(
+                err,
+                [
+                    "check: cloud not used (short_timeout)".to_owned(),
+                    format!("check: not run ({pc_reason}); push for hosted CI or pass --here"),
+                ],
+                "{pc_flag} {status}"
+            );
+            let gcalls = fs::read_to_string(w.p("cloud/gcloud-calls")).unwrap_or_default();
+            assert_eq!(
+                gcalls.lines().count(),
+                1,
+                "{pc_flag} {status}: expected exactly one describe: {gcalls}"
+            );
+            assert!(
+                gcalls.contains("instances describe vm-a"),
+                "{pc_flag} {status}: {gcalls}"
+            );
+            assert!(
+                !gcalls.contains(" start ") && !gcalls.contains(" resume "),
+                "{pc_flag} {status}: {gcalls}"
+            );
+            let rec = w.records().pop().unwrap();
+            assert_eq!(
+                (&rec["host"], &rec["reason"], &rec["exit"]),
+                (
+                    &Value::from("not_run"),
+                    &Value::from(pc_reason),
+                    &Value::from(75)
+                ),
+                "{pc_flag} {status}"
+            );
+        }
+    }
+}
+
+// spec: specs/ap/check.md#R4
+#[test]
+fn r4_short_timeout_respects_monthly_cap_and_cloud_hold() {
+    let w = dual_cloud_world(240, 1);
+    let d = w.dir();
+    write(&w.p("pc/down"), "", 0o644);
+    write(&w.p("cloud/running"), "", 0o644);
+    write(&w.p("cloud/status"), "RUNNING", 0o644);
+
+    // 1. Active hold on cloud blocks even describing the RUNNING VM.
+    write(&w.p("cloud/held"), "", 0o644);
+    let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo never"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert!(!w.p("cloud/gcloud-calls").exists());
+    let rec = w.records().pop().unwrap();
+    assert_eq!(
+        (&rec["host"], &rec["reason"]),
+        (&Value::from("not_run"), &Value::from("cloud_held"))
+    );
+    fs::remove_file(w.p("cloud/held")).unwrap();
+
+    // 2. Closed monthly usage at the 1-hour cap blocks even describing the RUNNING VM.
+    let ym = String::from_utf8(
+        Command::new("date")
+            .args(["-u", "+%Y-%m"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let ym = ym.trim();
+    let usage = serde_json::json!({
+        "spans": {
+            format!("{ym}-01T00:00:00Z"): format!("{ym}-01T01:00:00Z")
+        }
+    });
+    write(&w.p("cloud-usage.json"), &usage.to_string(), 0o600);
+    let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo never"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert!(!w.p("cloud/gcloud-calls").exists());
+    let rec = w.records().pop().unwrap();
+    assert_eq!(
+        (&rec["host"], &rec["reason"]),
+        (&Value::from("not_run"), &Value::from("cloud_budget"))
+    );
+    fs::remove_file(w.p("cloud-usage.json")).unwrap();
+
+    // 3. Reached credit floor prevents using the RUNNING VM even on a short timeout.
+    let pool = serde_json::json!({"status": "ok", "result": {"objects": [{
+        "id": {"object_type": "credit_pool", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "gcp-gdp-monthly"},
+        "head": "r1",
+        "observations": [{"revision": "r1", "fields": {
+            "remaining_units": {"kind": "value", "value": "KRW-7500 of 300000"},
+            "budget_floor_usd_micros": {"kind": "value", "value": 5_000_000}
+        }}]
+    }]}});
+    write(&w.p("cloud/pool.json"), &pool.to_string(), 0o644);
+    let _ = fs::remove_file(w.p("pc/calls"));
+    let out = w.ap(&[&d, "--timeout", "600", "--", "sh", "-c", "echo never"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    let rec = w.records().pop().unwrap();
+    assert_eq!(
+        (&rec["host"], &rec["reason"]),
+        (
+            &Value::from("not_run"),
+            &Value::from("budget_floor gcp-gdp-monthly 5")
+        )
+    );
+    let calls = fs::read_to_string(w.p("pc/calls")).unwrap_or_default();
+    assert!(
+        !calls.contains("fake-cloud"),
+        "cloud should not be pinged or probed under budget_floor: {calls}"
+    );
+}
+
+// spec: specs/ap/check.md#R47
+#[test]
+fn r47_not_run_line_differs_under_door_and_outside() {
+    let w = World::new();
+    let d = w.dir();
+    write(&w.p("pc/down"), "", 0o644);
+
+    // Outside a door: keeps the existing message.
+    let out = w.ap(&[&d, "--", "echo", "ran"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "check: not run (pc_unreachable); push for hosted CI or pass --here\n"
+    );
+
+    // Under AP_DOOR: names no action the stage cannot take.
+    let call = "a".repeat(32);
+    let closing = serde_json::json!({"here": "pc_unreachable", "call": call});
+    let (door, _lines) = fake_door(&w, "door-msg", &closing);
+    let out = door_client(&w, &door, &[&d, "--", "echo", "ran"]);
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "check: not run (pc_unreachable); no check host took it: say in your answer that this check did not run\n"
+    );
 }

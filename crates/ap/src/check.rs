@@ -760,10 +760,13 @@ fn kept_off(reason: &str, pc: bool) -> bool {
         || (pc && !matches!(reason, "no_pc_in_policy" | "skip_rows_here"))
 }
 /// The line of a call that no host ran (R44, R47).
-fn say_not_run(reason: &str) {
-    say(&format!(
-        "check: not run ({reason}); push for hosted CI or pass --here"
-    ));
+fn say_not_run(reason: &str, under_door: bool) {
+    let tail = if under_door {
+        "no check host took it: say in your answer that this check did not run"
+    } else {
+        "push for hosted CI or pass --here"
+    };
+    say(&format!("check: not run ({reason}); {tail}"));
 }
 fn invalid_input(field: &str) -> Failure {
     fail("invalid_input", field, Value::Null)
@@ -2456,24 +2459,27 @@ fn place_cloud<S: System>(
             cloud.monthly_hours,
         );
     }
-    // Wake only when the timeout leaves at least `wait_seconds + 150 + 600` s so probe, gated
-    // engine push and re-probe (when store calls answer promptly) still leave >= 600 s for the run
-    // or local fallback (R4).
+    // Waking a stopped VM requires `wait_seconds + 150 + 600` s so probe, gated engine push and
+    // re-probe (when store calls answer promptly) still leave >= 600 s for the run (R4). With less
+    // time left, describe the instance once and use it only when it is already RUNNING.
     let min_needed = Duration::from_secs(
         cloud
             .wait_seconds
             .saturating_add(CLOUD_POST_WAKE_RESERVE_SECONDS)
             .saturating_add(CLOUD_RUN_RESERVE_SECONDS),
     );
-    if p.deadline.saturating_duration_since(s.now()) < min_needed {
-        return Place::Here(pc_reason, None);
-    }
+    let remaining = p.deadline.saturating_duration_since(s.now());
+    let short_timeout = remaining < min_needed;
     // The floors of the GCP credit pools before any wake (R35): at or under one, the call stays here.
-    if let Some(reason) = budget_floor_hold(s, p.store_req) {
+    if !short_timeout && let Some(reason) = budget_floor_hold(s, p.store_req) {
         return Place::Here(reason, None);
     }
     let wake_start = s.now();
-    let wait_end = wake_start + Duration::from_secs(cloud.wait_seconds);
+    let wait_end = if short_timeout {
+        wake_start + Duration::from_secs(cloud.wait_seconds).min(remaining)
+    } else {
+        wake_start + Duration::from_secs(cloud.wait_seconds)
+    };
     let rem_ms = |sys: &S, cap: u64| -> u64 {
         u64::try_from(wait_end.saturating_duration_since(sys.now()).as_millis())
             .unwrap_or(cap)
@@ -2514,6 +2520,16 @@ fn place_cloud<S: System>(
             &snap,
             cloud.monthly_hours,
         );
+    }
+    if short_timeout {
+        if desc.status != "RUNNING" {
+            note("check: cloud not used (short_timeout)");
+            return Place::Here(pc_reason, None);
+        }
+        // Check credit pool floors before any use of the already-RUNNING instance (R4, R35).
+        if let Some(reason) = budget_floor_hold(s, p.store_req) {
+            return Place::Here(reason, None);
+        }
     }
     let already_up = |st: &str| matches!(st, "RUNNING" | "PROVISIONING" | "STAGING");
     // Do not wake a stopped/stopping VM when timer limits over all `cloud` host attempts suppress
@@ -2617,6 +2633,9 @@ fn place_cloud<S: System>(
         if ping_sys(s, env, cloud.host(), ping_ms, p.scratch) {
             break;
         }
+        if short_timeout {
+            return note_cloud_unreachable(note, wake_start, s.now(), "ping");
+        }
         let after = s.now();
         if after >= wait_end {
             return note_cloud_unreachable(note, wake_start, after, "ping");
@@ -2636,7 +2655,18 @@ fn place_cloud<S: System>(
         let now = s.now();
         let probe_ms = if first_probe {
             first_probe = false;
-            30_000
+            if short_timeout {
+                u64::try_from(
+                    p.deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_secs(30))
+                        .as_millis(),
+                )
+                .unwrap_or(30_000)
+                .max(1)
+            } else {
+                30_000
+            }
         } else {
             if now >= wait_end {
                 return note_cloud_unreachable(note, wake_start, now, "probe");
@@ -2652,6 +2682,9 @@ fn place_cloud<S: System>(
         };
         if let Some(a) = probe_sys(s, env, &cloud_pc, p.key, probe_ms, p.scratch) {
             break a;
+        }
+        if short_timeout {
+            return note_cloud_unreachable(note, wake_start, s.now(), "probe");
         }
         let after = s.now();
         if after >= wait_end {
@@ -2675,7 +2708,7 @@ fn place_cloud<S: System>(
             Err(Unsynced::Unreachable(stage)) => {
                 return note_cloud_unreachable(note, wake_start, s.now(), stage);
             }
-            Err(Unsynced::Busy) if s.now() < wait_end => {
+            Err(Unsynced::Busy) if !short_timeout && s.now() < wait_end => {
                 let left = wait_end.saturating_duration_since(s.now());
                 if !said {
                     let secs = left.as_secs();
@@ -5043,7 +5076,7 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
         )
     };
     let fallback = |reason: &'static str| {
-        say_not_run(reason);
+        say_not_run(reason, false);
         ("not_run", Some(reason), 75, None, None)
     };
     let (probe, low, (host, reason, exit, lock_wait, failed)) = match &configured {
@@ -5220,7 +5253,7 @@ fn under_door(
         Some((door::Closing::Ended(_), _)) | None => ("no_door".to_owned(), None),
     };
     let ran = if kept_off(&reason, pc) {
-        say_not_run(&reason);
+        say_not_run(&reason, true);
         Ran {
             exit: 75,
             started: false,
@@ -6625,13 +6658,22 @@ exec /usr/bin/git "$@"
             assert_eq!(gets(&sys), 2);
         }
 
-        // The refusals before it keep their order: a short timeout reads no pool.
+        // The refusals before it keep their order: a short timeout on a stopped VM reads no pool
+        // and only describes the instance once (no start or resume).
         let mut sys = with(&[(
             "gcp-gdp-monthly",
             pool("KRW-0 of 300000", json!(5_000_000), None),
         )]);
         assert_eq!(place(&mut sys, 600), Place::Here("pc_unreachable", None));
-        assert_eq!((gcloud(&sys), gets(&sys)), (0, 0));
+        assert_eq!((gcloud(&sys), gets(&sys)), (1, 0));
+        assert!(
+            sys.calls
+                .iter()
+                .filter(|(p, _)| p == "gcloud")
+                .all(|(_, a)| a.iter().any(|w| w == "describe")),
+            "{:?}",
+            sys.calls
+        );
     }
 
     // spec: specs/ap/check.md#R35
@@ -7823,7 +7865,8 @@ exec /usr/bin/git "$@"
         let pin = "1111111111111111111111111111111111111111";
         let hosts = FakeCloudSys::hosts_with_cloud(240);
 
-        // Timeout < wait_seconds + 150 + 600 (= 990 s) -> does not wake VM, runs here with pc_unreachable.
+        // Timeout < wait_seconds + 150 + 600 (= 990 s) -> describes once, does not wake a stopped
+        // VM, and returns pc_unreachable.
         for secs in [200_u64, 840, 989] {
             let mut sys = FakeCloudSys::new(pin);
             let deadline = sys.now() + Duration::from_secs(secs);
@@ -7840,9 +7883,15 @@ exec /usr/bin/git "$@"
                 },
             );
             assert_eq!(p, Place::Here("pc_unreachable", None), "timeout={secs}");
+            let gcalls: Vec<_> = sys
+                .calls
+                .iter()
+                .filter(|(prog, _)| prog == "gcloud")
+                .collect();
+            assert_eq!(gcalls.len(), 1, "short timeout {secs}: {gcalls:?}");
             assert!(
-                sys.calls.iter().all(|(prog, _)| prog != "gcloud"),
-                "short timeout {secs} must not call gcloud"
+                gcalls[0].1.iter().any(|w| w == "describe"),
+                "short timeout {secs} must only describe: {gcalls:?}"
             );
         }
 
