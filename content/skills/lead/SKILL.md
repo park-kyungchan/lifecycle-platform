@@ -65,7 +65,7 @@ Say the size first, S, M, H or A: [TASK-DIRECTORY.md](../../runtime-references/T
 | Review of what Sonnet wrote, while Sonnet writes code | Neon: its last standing work, and it gets less | server |
 | Work written by Opus | a fresh Opus for a pull request that touches no guarded path; personal data, rights, keys, schema, deletion and the gate itself need an author of another family or the owner's word for that pull request (R14) | server |
 | Long reading, extraction, a search through many files | Helium, by the skill [agy-print](../agy-print/SKILL.md) | server |
-| Lessons, documents (their text; the page a person looks at is front end) | light Claude | beside their tools |
+| Lessons, documents: collecting and checking their facts (the words and pages that he or a pupil reads are Opus 5.6's) | light Claude | beside their tools |
 
 When Opus 5.6 has no quota left, requests, intent, criteria, design, plan and front-end work wait; workers go on with orders already decided.
 
@@ -80,7 +80,7 @@ One worker per file area, within machine room. [forms.md](references/forms.md) h
 ## What is looked at first
 
 - **A revert undoes it:** accept the risk. The merge train still asks for one accepted review, so give it one light look: [lead-review](scripts/lead-review) `<n> --intent <key> --goal-file <file> --author-model <model>` (defaults to `claude`, `opus`, effort `medium`, or `high` when a guarded path is touched; `--effort` wins; work by Sonnet needs `--runtime agy`, because the default reviewer is of its family; no reviewer below its author in `reviews.rank`, and no `gpt-*` until `gpt-6.3-sol` or later).
-- **Personal data, rights, keys, a schema:** one full review by a strong model that did not write it: of another family, or a fresh Opus for what Opus wrote.
+- **Personal data, rights, keys, a schema:** one full review by a strong model that did not write it: of another family, or, for what Opus wrote, a fresh Opus after the owner's word for that pull request (R14).
 - **It cannot be undone, or it is a real message to a parent:** read it yourself, have an act on data attacked by a run that tries it on a copy, then wait for the user's word.
 
 After one repair, only the repaired findings are read again. If one still blocks, remove that part or close the change.

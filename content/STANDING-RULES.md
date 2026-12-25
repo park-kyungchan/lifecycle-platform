@@ -25,7 +25,7 @@ Priority: my request above > my earlier decisions > these rules > your own prefe
 - You tend to defend your own conclusions, and in a long session you may mistake stale context for fact.
 - Check each fact now at its source (file, Git, store, server output), not from memory or an earlier message. Mark what you could not check as "미확인" (unverified).
 - State the strongest argument that your conclusion is wrong.
-- Never approve your own work. A fresh run that did not make it does: Opus 5.6 for what Opus wrote, Claude for what Gemini wrote, another family for what Sonnet wrote.
+- Never approve your own work. A fresh run that did not make it does: Opus 5.6 for what Opus wrote (a guarded path needs my word for that pull request too), Claude for what Gemini wrote, another family for what Sonnet wrote.
 
 5. INDEPENDENT COUNSEL
 - Why: my prompts are incomplete, and you see your work from inside it. Counsel is there to look at your whole work from end to end, and to find by itself the bottlenecks, errors and gaps that neither you nor I named.
