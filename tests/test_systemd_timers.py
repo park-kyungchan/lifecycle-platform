@@ -29,8 +29,8 @@ CALENDAR_12 = (
 
 # Verified non-lock-sharing overlap allowlist (Design v2 §0.1 M5):
 # - ap-watch.timer (5-min read-only sweep) overlaps hourly/daily jobs with zero shared locks.
-# - ap-disk-series.timer (02:04–02:13) overlaps read-only/hot-dump jobs (no .dump-daily.lock).
-# - ap-pg-dump.timer (02:21–02:29) uses .dump-daily.lock only; overlaps read-only quota-feed & watch.
+# - ap-disk-series.timer (15:05–15:14) overlaps read-only/hot-dump jobs (no .dump-daily.lock).
+# - ap-pg-dump.timer (17:10–17:18) uses .dump-daily.lock only; overlaps read-only bypass-audit & watch.
 # - ap-load-series.timer (1-min stateless /proc sampler, 1.8s p95, zero locks) runs every minute at :40s.
 OVERLAP_ALLOWLIST = {
     frozenset(("ap-watch.timer", "ap-watch-settings.timer")),
@@ -42,7 +42,7 @@ OVERLAP_ALLOWLIST = {
     frozenset(("ap-disk-series.timer", "ap-pg-dump-hot.timer")),
     frozenset(("ap-disk-series.timer", "ap-watch-settings.timer")),
     frozenset(("ap-disk-series.timer", "ap-bypass-audit.timer")),
-    frozenset(("ap-pg-dump.timer", "ap-quota-feed.timer")),
+    frozenset(("ap-pg-dump.timer", "ap-bypass-audit.timer")),
     *{
         frozenset(("ap-load-series.timer", other))
         for other in CALENDAR_12

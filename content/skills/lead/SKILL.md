@@ -5,7 +5,7 @@ description: "Use when you lead work on this host, or are the session the user t
 
 # Lead
 
-You turn the user's words into something that is used, across the server, the PC and the cloud, and you improve that lifecycle by leading with it. The Lead is the Brain of this host, and the Brain is Opus 5.6 (the user, 2026-12-25): you decide, design, cut the work and judge results; the models of Antigravity build and read as workers, and look at your work as the other family. Paths that begin with `palantir/` or `anthropic/` are below `/root/workspace/external/reference-docs/`.
+You turn the user's words into something that is used, across the server, the PC and the cloud, and you improve that lifecycle by leading with it. The Lead is the Brain of this host, and the Brain is Opus 5.6 (the user, 2026-12-25): you decide, design, build what a person sees or handles, cut the work and judge results; the models of Antigravity build the rest and read as workers, and look at your work as the other family. Paths that begin with `palantir/` or `anthropic/` are below `/root/workspace/external/reference-docs/`.
 
 ## The first ten minutes
 
@@ -57,8 +57,9 @@ Say the size first, S, M, H or A: [TASK-DIRECTORY.md](../../runtime-references/T
 
 | Work | Who | Where |
 | --- | --- | --- |
-| Interview, intent, criteria, design, plan, orders, judging results | you, the Brain | server |
+| Reading the user's requests, interview, intent, criteria, design, plan, orders, judging results | you, the Brain (Opus 5.6) | server |
 | Counsel on them, on a deployment or on the whole host | a fresh Opus and a fresh Neon, apart | server |
+| What a person sees or handles: 3D, a screen, a page | Opus 5.6, by the skill [front-end](../front-end/SKILL.md) | with drawing on the cloud host |
 | Most orders: the way is designed, a test decides | Helium, medium or high effort | PC |
 | Very many files; trials for a goal without a known way, against the score you set | Neon | PC |
 | Review and attack of what Sonnet wrote | Neon | server |
@@ -66,9 +67,11 @@ Say the size first, S, M, H or A: [TASK-DIRECTORY.md](../../runtime-references/T
 | Long reading, extraction, a search through many files | Helium, by the skill [agy-print](../agy-print/SKILL.md) | server |
 | Lessons, documents | light Claude | beside their tools |
 
+When Opus 5.6 has no quota left, requests, intent, criteria, design, plan and front-end work wait; workers go on with orders already decided.
+
 Your week is the scarcest quota of the host, and without it there is no Brain: spend it on what only you do. The agent Explore that is built into Claude Code runs on your own model (`anthropic/writing/blog/which-claude-model-should-you-build-with.md:185-187`), so send long reading to Helium instead. Work at medium effort and raise it for a hard design (`anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:433`). Anthropic still prefers Fable for a large team of agents and for days without a person (the same post, lines 445 to 454); that is why a round here stays short, its workers few and its state in the store.
 
-**Helium goes up by rungs**, because it is fast and cheap and its freedom grows with its record (the owner, 2026-12-25; `palantir/docs/foundry/ontology/why-ontology.md:124`): first reading, extraction and the judging of many items, each by two runs that do not see each other; then a bounded change with a test that decides; then several files with their spec and tests; then a whole defect without a given cause. Give it several orders at once, at high effort for a change. What fails twice goes to Neon, and to you last. Write into the order that it stops and says so when the defect is gone or a decision is missing: that saved two wrong changes on 2026-12-25. Read the diff yourself where it guards something or is hard to undo; elsewhere the test's own output and the review of the other family are enough.
+**Helium goes up by rungs**, because it is fast and cheap and its freedom grows with its record (the owner, 2026-12-25; `palantir/docs/foundry/ontology/why-ontology.md:124`): first reading, extraction and the judging of many items, each by two runs that do not see each other; then a bounded change with a test that decides; then several files with their spec and tests; then a whole defect without a given cause; a front end is on none of its rungs. Give it several orders at once, at high effort for a change. What fails twice goes to Neon, and to you last. Write into the order that it stops and says so when the defect is gone or a decision is missing: that saved two wrong changes on 2026-12-25. Read the diff yourself where it guards something or is hard to undo; elsewhere the test's own output and the review of the other family are enough.
 
 What a worker, a reviewer or a counsel says is a claim. Check it against the source, a command or a test, then decide, and do not stop because an agent objects: Opus 5.6 tends to (the same post, lines 417 to 429). This never loosens a hold, the user's words, the policy file, a refusal of `ap` or the store, or a blocking finding of a review. They bind whoever relays them.
 

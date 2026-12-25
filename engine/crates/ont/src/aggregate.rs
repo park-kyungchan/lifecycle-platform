@@ -6,7 +6,7 @@ use crate::around::AroundSource;
 use crate::get::OneObject;
 use crate::principal::Principal;
 use crate::refusal::st;
-use crate::search::{self, Filter, SCAN_LIMIT, Tri};
+use crate::search::{self, Filter, Tri};
 use crate::store_types::CandidateCondition;
 use crate::{Answer, Context, Failure, Refusal, internal};
 use ont_core::schema::{Owner, PropertyDef, PropertyType, ScalarType, Schema};
@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
+/// Admitted candidate heads scanned per request: holds one page of 256 heads at a time; a scan of 8,873 heads took 0.8 to 1.0 s on 2026-12-25.
+pub const SCAN_LIMIT: usize = 40_000;
 pub const MAX_GROUP_KEYS: usize = 2;
 pub const MAX_BUCKETS: usize = 1_000;
 pub const MAX_METRICS: usize = 1;
@@ -153,6 +155,10 @@ fn bucket(groups: &mut BTreeMap<String, Value>, key: Value, count: u64) -> Resul
                 "/group_by",
                 "at most 1000 buckets, including enum zero buckets",
             )
+            .with(
+                "hint",
+                json!("Use fewer group values or narrow the query so at most 1,000 buckets are formed."),
+            )
             .into());
         }
         groups.insert(encoded, json!({"key":key,"count":count}));
@@ -169,6 +175,15 @@ fn read_aggregate(
     req: &AggregateRequest,
     tx: &dyn AroundSource,
 ) -> Result<Answer, Failure> {
+    read_aggregate_with_limit(ctx, req, tx, SCAN_LIMIT)
+}
+#[cfg(test)]
+fn read_aggregate_with_limit(
+    ctx: &Context,
+    req: &AggregateRequest,
+    tx: &dyn AroundSource,
+    scan_limit: usize,
+) -> Result<Answer, Failure> {
     req.check()?;
     let plan = Plan {
         object_type: &req.object_type,
@@ -182,7 +197,13 @@ fn read_aggregate(
         metrics: vec![Metric::Count],
         sql: false,
     };
-    read_plan(ctx, &plan, tx, &Principal::bind(tx.schema_set())?)
+    read_plan_with_limit(
+        ctx,
+        &plan,
+        tx,
+        &Principal::bind(tx.schema_set())?,
+        scan_limit,
+    )
 }
 
 /// The calendar unit of a date bucket (`specs/ont/read-sql.md` R15).
@@ -307,6 +328,27 @@ pub(crate) fn fits(schema: &Schema, def: &PropertyDef, v: &Value) -> bool {
             .is_none_or(|n| v.as_str().is_none_or(|s| s.len() as u64 <= n))
 }
 
+fn scan_limit_refusal(scan_limit: usize) -> Refusal {
+    Refusal::new("result_too_large").with(
+        "hint",
+        json!(format!(
+            "Narrow the query with a where filter or smaller scope so at most {} heads are scanned.",
+            crate::refusal::thousands(scan_limit)
+        )),
+    )
+}
+
+/// Test seam for exercising the SQL aggregate path with an explicit scan bound.
+#[doc(hidden)]
+pub fn aggregate_sql_with_limit(
+    ctx: &Context,
+    request: &[u8],
+    dir: &std::path::Path,
+    scan_limit: usize,
+) -> Result<Answer, Failure> {
+    crate::sql::aggregate_with_limit(ctx, request, dir, scan_limit)
+}
+
 /// The aggregation over `tx`, admitted by `principal`: `Principal::bind` on
 /// the present core, the read's binding on the second (`read-sql.md` R35).
 pub(crate) fn read_plan(
@@ -314,6 +356,16 @@ pub(crate) fn read_plan(
     plan: &Plan<'_>,
     tx: &dyn AroundSource,
     principal: &Principal,
+) -> Result<Answer, Failure> {
+    read_plan_with_limit(ctx, plan, tx, principal, SCAN_LIMIT)
+}
+
+pub(crate) fn read_plan_with_limit(
+    ctx: &Context,
+    plan: &Plan<'_>,
+    tx: &dyn AroundSource,
+    principal: &Principal,
+    scan_limit: usize,
 ) -> Result<Answer, Failure> {
     let set = tx.schema_set();
     let schema = set
@@ -402,6 +454,10 @@ pub(crate) fn read_plan(
                     "result_too_large",
                     "/group_by",
                     "at most 1000 buckets, including enum zero buckets",
+                )
+                .with(
+                    "hint",
+                    json!("Use fewer group values or narrow the query so at most 1,000 buckets are formed."),
                 )
                 .into());
             }
@@ -537,7 +593,7 @@ pub(crate) fn read_plan(
         });
         let wanted: Vec<usize> = (0..admitted.len())
             .filter(|&i| admitted[i])
-            .take(SCAN_LIMIT.saturating_sub(scanned))
+            .take(scan_limit.saturating_sub(scanned))
             .collect();
         let mut fetched = crate::around::prefetch(&page, &wanted, |w| tx.heads_after_access(w));
         for (i, access) in page.into_iter().enumerate() {
@@ -551,8 +607,8 @@ pub(crate) fn read_plan(
             if !admit {
                 continue;
             }
-            if scanned == SCAN_LIMIT {
-                return Err(Refusal::new("result_too_large").into());
+            if scanned == scan_limit {
+                return Err(scan_limit_refusal(scan_limit).into());
             }
             let fetched = fetched.get_mut(i).and_then(Option::take);
             let head = match fetched.unwrap_or_else(|| tx.head_after_access(&access)) {

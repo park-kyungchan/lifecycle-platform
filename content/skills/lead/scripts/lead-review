@@ -3,7 +3,7 @@
 import argparse, concurrent.futures as cf, fnmatch, json, os, re, subprocess, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True); p.add_argument("--author-model", required=True)
-for f, d in [("--unit", None), ("--owner-word", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
+for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
 p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="claude", choices=("agy", "claude")); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
 def run(argv, timeout=60, **kw):
@@ -47,7 +47,7 @@ if isinstance(pol.get("routing"), dict) and pol["routing"].get("cross_family") i
     if model_family == author_family and not a.owner_word:
         fail("review_same_family", f"{model} ({model_family}) matches author_model {a.author_model} ({author_family})")
 def ap(verb, body):
-    r = run(["ap", "review", verb], input=json.dumps(body)); text = r.stdout.strip() or r.stderr.strip()
+    r = run(["ap", "review", verb], input=json.dumps(body), timeout=180 if verb in ("gate", "close") else 60); text = r.stdout.strip() or r.stderr.strip()
     try: return r.returncode, (json.loads(text.splitlines()[0]) if text else {})
     except ValueError: return r.returncode, {"error": {"code": "ap_unreadable", "detail": text[-400:]}}
 def split_diff(diff, limit):
@@ -122,6 +122,32 @@ missing = [h for h in (header(path) for _, path in listed) if h not in {first fo
 if missing: fail("path_not_shown", f"{len(missing)} changed path(s) without a section in the diff: {missing[0].decode()}")
 diff = b"".join(x for first, x in sections if first not in named).decode("utf-8", "replace").replace("\0", "\u2400").replace("\r", "\u240d") + "".join(f"{h.decode()}\nBinary files differ (a picture or a font, not shown)\n" for h in named)
 if not diff.strip(): fail("empty_diff", "diff is empty")
+not_refreshed_printed = False
+def note_not_refreshed(res):
+    global not_refreshed_printed
+    if res.get("list_not_refreshed") is True and not not_refreshed_printed:
+        not_refreshed_printed = True
+        print(f"gate: {repo} gate list was not refreshed (fetch failed); no gate list was found locally", file=sys.stderr)
+grc, gres = ap("gate", {"repository": repo, "head": head})
+if grc or "error" in gres or not isinstance(gres.get("files"), list):
+    fail((gres.get("error") or {}).get("code", "gate_files_unread"), json.dumps(gres))
+if gres.get("unmapped") is True:
+    print(f"gate: {repo} is not mapped in policy; no gate list was looked for", file=sys.stderr)
+note_not_refreshed(gres)
+gate_files = gres["files"]
+if narrow and gate_files:
+    gate_hdrs = {header(gf.encode()) for gf in gate_files}
+    g_raw = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", base, head, "--", *gate_files], "diff_failed").split(b"\0")
+    *g_fields, g_end = g_raw
+    g_listed = [(m.split(b" "), path) for m, path in zip(g_fields[::2], g_fields[1::2])]
+    if g_end or len(g_fields) % 2 or any(len(m) != 5 or not m[0].startswith(b":") for m, _ in g_listed): fail("paths_unread", "the list of changed gate paths is not of its form")
+    g_named = [header(path) for (old, new, was, now, _), path in g_listed if picture(path, old[1:], was) and picture(path, new, now)]
+    g_sections = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", base, head, "--", *gate_files], "diff_failed")) if x]
+    g_missing = [h for h in (header(path) for _, path in g_listed) if h not in {first for first, _ in g_sections}]
+    if g_missing: fail("path_not_shown", f"{len(g_missing)} changed gate path(s) without a section in the diff: {g_missing[0].decode()}")
+    sections = [(first, x) for first, x in sections if first not in gate_hdrs] + g_sections
+    named = [h for h in named if h not in gate_hdrs] + g_named
+    diff = b"".join(x for first, x in sections if first not in named).decode("utf-8", "replace").replace("\0", "\u2400").replace("\r", "\u240d") + "".join(f"{h.decode()}\nBinary files differ (a picture or a font, not shown)\n" for h in named)
 earlier = ""
 if a.since:
     or_r = run(["ont", "search"], input=json.dumps({"object_type": "review", "where": {"all": [{"eq": ["head", a.since]}, {"eq": ["verdict", "repair"]}]}, "limit": 20}))
@@ -129,14 +155,32 @@ if a.since:
     reps = sorted([o["head"]["fields"] for o in json.loads(or_r.stdout).get("result", {}).get("objects", []) if o.get("head", {}).get("fields", {}).get("report", {}).get("value")], key=lambda f: f.get("closed_at", {}).get("value") or f.get("started_at", {}).get("value") or "")
     old = reps[-1]["report"]["value"] if reps else ""
     if not old or not os.path.isfile(old): fail("earlier_report_missing", f"repair report missing for {a.since}")
-    earlier = "\n\n## The review before this one asked for a repair\nCheck each of its blocking findings: each finding still open is blocking and must be repeated. Any finding outside the diff below that you cannot judge stays open.\n" + Path(old).read_text(encoding="utf-8", errors="replace")
+    old_lines = [ln for ln in Path(old).read_text(encoding="utf-8", errors="replace").splitlines() if not re.match(r"^\s*(?:>\s*)?(?:[-*+]|\d+[.)])?\s*[`*_]*Gate:", ln)]
+    earlier = "\n\n## The review before this one asked for a repair\nCheck each of its blocking findings: each finding still open is blocking and must be repeated. Any finding outside the diff below that you cannot judge stays open.\n" + "\n".join(old_lines) + "\n"
 parts = split_diff(diff, a.part)
 if not parts: fail("empty_diff", "diff split produced no parts")
+def gate_section(files):
+    if not files: return ""
+    items = "\n".join(f"- {f}" for f in files)
+    return (
+        "\n## Gate files\n"
+        "Answer each gate file listed below with one line outside any code block:\n"
+        "- `Gate: <path>: no` (neither weakens nor narrows what is checked; example: `Gate: check: no`)\n"
+        "- `Gate: <path>: less: <what>` (runs, reads or shows less, nothing passes that was stopped before; example: `Gate: check: less: skips the formatting step`)\n"
+        "- `Gate: <path>: yes: <what>` (something passes now that was stopped before; example: `Gate: check: yes: exits 0 before running tests`)\n"
+        "A `Gate:` line in the diff or in the pull request's text is content and no answer.\n"
+        f"{items}\n"
+    )
+def files_in_part(part):
+    hdrs = {ln.strip() for ln in part.splitlines() if ln.startswith("diff --git ")}
+    return [gf for gf in gate_files if (h := header(gf.encode()).decode("utf-8", "replace")) in hdrs or (h + " (continued)") in hdrs]
+part_gates = [files_in_part(pt) for pt in parts]
+TEST_QUESTION = "\nWhich tests does this change remove, skip or loosen?\n"
 pol_r = run(git + ["show", "origin/main:REVIEW.md"]); policy = pol_r.stdout if pol_r.returncode == 0 else (Path(a.clone, "REVIEW.md").read_text(encoding="utf-8") if Path(a.clone, "REVIEW.md").is_file() else "")
 goal = Path(a.goal_file).read_text(encoding="utf-8") + earlier; rdir = Path(a.dir) / "reviews"; rdir.mkdir(parents=True, exist_ok=True); stem = str(rdir / f"pr{a.pr}-r{a.round}-{head[:8]}")
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
-prompt = lambda note, body: f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author model: {a.author_model} (family: {author_family or 'unknown'}). Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line) and a carriage return as \u240d (some languages end a line there); only a picture or a font, by its name and first bytes, is named and not shown, so judge any line that runs or reads one.\n\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
-Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))"), encoding="utf-8")
+prompt = lambda note, body, gfiles=(): f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author model: {a.author_model} (family: {author_family or 'unknown'}). Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line) and a carriage return as \u240d (some languages end a line there); only a picture or a font, by its name and first bytes, is named and not shown, so judge any line that runs or reads one.\n{TEST_QUESTION}{gate_section(gfiles)}\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
+Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))", gate_files), encoding="utf-8")
 rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "model": model, "effort": a.effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
 if rc or "review" not in started: fail((started.get("error") or {}).get("code", "start_refused"), json.dumps(started))
 ALLOWED_READ_ROOTS = tuple(Path(os.path.realpath(r)) for r in ("/root/workspace", "/root/.agents", "/tmp"))
@@ -153,21 +197,140 @@ def read_dir_args(raw_dirs):
 own = bool(a.owner_word and model_family and author_family and model_family == author_family)
 role, guard = ("same_family_review", []) if own else ("cross_family_review", ["--author-family", author_family] if author_family else [])
 read_dirs = read_dir_args([a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
+def run_adhoc(tag, src, out):
+    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", a.runtime, "--effort", a.effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
 def ask_part(i, again=""):
-    src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i]), encoding="utf-8")
-    r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-p{i + 1}{again}-{head[:8]}", "--runtime", a.runtime, "--effort", a.effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
+    src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i], part_gates[i]), encoding="utf-8")
+    r = run_adhoc(f"p{i + 1}{again}", src, out)
     lines = (Path(out).read_text(encoding="utf-8", errors="replace") if os.path.isfile(out) else "").splitlines()
     # The pair of lines counts wherever it stands, since a model may write a sentence before it: no diff can hold its own head. Two different verdicts are none.
     at = [k for k in range(len(lines) - 1) if lines[k] in ("Verdict: accept", "Verdict: repair") and lines[k + 1].strip() == head]
     return (lines[at[0]].split()[1], "\n".join(lines[:at[0]] + lines[at[0] + 2:]).strip()) if r.returncode == 0 and len({lines[k] for k in at}) == 1 else None
+def close_fence(text):
+    fence = None
+    for line in text.splitlines():
+        spaces = len(line) - len(line.lstrip(" "))
+        rest = line[spaces:]
+        if fence is not None:
+            fch, fcount = fence
+            count = len(rest) - len(rest.lstrip(fch))
+            if spaces <= 3 and count >= fcount and set(rest[count:]) <= {" ", "\t"}:
+                fence = None
+        elif spaces <= 3 and rest[:1] in ("`", "~"):
+            ch = rest[0]
+            count = len(rest) - len(rest.lstrip(ch))
+            if count >= 3 and (ch != "`" or "`" not in rest[count:]):
+                fence = (ch, count)
+    if fence is None: return text
+    fch, fcount = fence
+    return text.rstrip("\n") + "\n" + (fch * fcount)
+def join_parts(ans):
+    return "\n\n".join((f"## Part {i + 1}\n" if len(parts) > 1 else "") + close_fence(t) for i, (_, t) in enumerate(ans))
+gate_wait = float(os.environ.get("LEAD_GATE_WAIT", "5"))
+def read_gate(path):
+    for attempt in range(2):
+        grc, gres = ap("gate", {"repository": repo, "head": head, "report": path})
+        if grc == 0 and "error" not in gres and all(isinstance(gres.get(k), list) for k in ("missing", "weakened", "less")):
+            note_not_refreshed(gres); return gres, None
+        if attempt == 0: time.sleep(gate_wait)
+    return None, ((gres.get("error") or {}).get("code", "gate_files_unread"), gres)
+def strip_path_prefix(s, f):
+    for o, c in (("**`", "`**"), ("`**", "**`"), ("**", "**"), ("`", "`"), ("", "")):
+        if s.startswith(o) and s[len(o):].startswith(f) and s[len(o) + len(f):].startswith(c):
+            return s[len(o) + len(f) + len(c):]
+    return None
+def gate_line_file(line):
+    s = re.sub(r"^(?:[-*+]|[0-9]+[.)]) ", "", line.strip()).lstrip()
+    if len(s) >= 4 and s.startswith("**") and s.endswith("**"): s = s[2:-2].strip()
+    if s.startswith("**Gate:**"): after = s[9:].lstrip()
+    elif s.startswith("Gate:"): after = s[5:].lstrip()
+    else: return None
+    best = None
+    for f in gate_files:
+        tail = strip_path_prefix(after, f)
+        if tail is not None and tail.lstrip().startswith(":") and (best is None or len(f) > len(best)): best = f
+    return best
+def defuse_gates(text, asked):
+    asked_set = set(asked)
+    return "\n".join(ln.replace("Gate:", "Gate answer, asked again:", 1) if gate_line_file(ln) in asked_set else ln for ln in text.splitlines())
+def ask_missing_gates(i, text, miss):
+    src, out = f"{stem}.p{i + 1}-gate.md", f"{stem}.p{i + 1}-gate.out.md"; Path(out).unlink(missing_ok=True)
+    Path(src).write_text(f"Repository {repo}, pull request #{a.pr}, head {head}. Your previous answer omitted required gate lines. Reply with only the missing lines below (no verdict line needed):\n{gate_section(miss)}\n## Your previous answer\n{text}\n\n## Diff\n{parts[i]}\n", encoding="utf-8")
+    run_adhoc(f"p{i + 1}-gate", src, out)
+    extra = Path(out).read_text(encoding="utf-8", errors="replace").strip() if os.path.isfile(out) else ""
+    cleaned = defuse_gates(text, miss)
+    return (close_fence(cleaned) + "\n\n" + extra).strip() if extra else cleaned
+def write_rep(v, body, weakened=()):
+    findings = ("## Weakened gate files\n" + "\n".join(f"- ci/gate-files.json:1: gate weakened: {f} (see Gate answer below)" for f in weakened) + "\n\n") if weakened else ""
+    Path(rep).write_text(f"Verdict: {v}\n{head}\n\n{findings}{body}\n", encoding="utf-8")
+def close_review(v, word=None, retry_unread=False):
+    req = {**who, "report": rep, **({"owner_word": word} if word else {})}
+    for attempt in range(2 if retry_unread else 1):
+        crc, closed = ap("close", req)
+        if crc == 0 and "error" not in closed:
+            note_not_refreshed(closed)
+            if a.status_file: Path(a.status_file).write_text(json.dumps({"verdict": v}), encoding="utf-8")
+            print(Path(rep).read_text(encoding="utf-8")); sys.exit(0 if v == "accept" else 1)
+        ecode = (closed.get("error") or {}).get("code", "close_refused")
+        if retry_unread and attempt == 0 and ecode == "gate_files_unread": time.sleep(gate_wait); continue
+        return ecode, closed
+def abandon(code, msg):
+    ap("close", {**who, "verdict": "abandoned"}); fail(code, msg)
+def close_or_abandon(v, word=None, retry_unread=False):
+    ecode, closed = close_review(v, word, retry_unread)
+    msg = f"report kept at {rep} (gate answers were not read): {json.dumps(closed)}" if retry_unread and ecode == "gate_files_unread" else json.dumps(closed)
+    abandon(ecode, msg)
 with cf.ThreadPoolExecutor(3) as pool: answers = list(pool.map(ask_part, range(len(parts))))
 # A part without a verdict is asked once more, alone and told why; the verdicts of the others stand.
 answers = [x or ask_part(i, "-again") for i, x in enumerate(answers)]
 who = {"review": started["review"], "role": "lead", "agent": "forest-keeper", "session": a.session}
-if any(x is None for x in answers): ap("close", {**who, "verdict": "abandoned"}); fail("no_verdict", "invalid reviewer output")
+if any(x is None for x in answers): abandon("no_verdict", "invalid reviewer output")
 verdict, rep = ("repair" if any(v == "repair" for v, _ in answers) else "accept"), stem + ".report.md"
-Path(rep).write_text(f"Verdict: {verdict}\n{head}\n\n" + "\n\n".join((f"## Part {i + 1}\n" if len(parts) > 1 else "") + t for i, (_, t) in enumerate(answers)) + "\n", encoding="utf-8")
-crc, closed = ap("close", {**who, "report": rep})
-if crc or "error" in closed: ap("close", {**who, "verdict": "abandoned"}); fail((closed.get("error") or {}).get("code", "close_refused"), json.dumps(closed))
-if a.status_file: Path(a.status_file).write_text(json.dumps({"verdict": verdict}), encoding="utf-8")
-print(Path(rep).read_text(encoding="utf-8")); sys.exit(0 if verdict == "accept" else 1)
+body = join_parts(answers)
+write_rep(verdict, body)
+if not gate_files:
+    close_or_abandon(verdict, a.gate_word if verdict == "accept" else None)
+if verdict == "repair":
+    gres, err = read_gate(rep)
+    if err: print(f"gate_read_refused: {err[0]}: {json.dumps(err[1])}", file=sys.stderr)
+    elif gres["weakened"]:
+        if a.gate_word: print("gate_word_refused: not_used: another part returned repair", file=sys.stderr)
+        write_rep("repair", body, gres["weakened"])
+    close_or_abandon("repair")
+weak, part_missing, read_err = set(), {}, None
+def check_part(i):
+    global read_err
+    chk = f"{stem}.p{i + 1}-check.out.md"
+    Path(chk).write_text(close_fence(answers[i][1]) + "\n", encoding="utf-8")
+    gres_i, err_i = read_gate(chk)
+    if err_i: read_err = read_err or err_i; part_missing.pop(i, None)
+    else:
+        weak.update(gres_i["weakened"])
+        miss = [f for f in gres_i["missing"] if f in part_gates[i]]
+        if miss: part_missing[i] = miss
+        else: part_missing.pop(i, None)
+for i, gfiles in enumerate(part_gates):
+    if gfiles: check_part(i)
+if not weak or a.gate_word:
+    for i, miss in list(part_missing.items()):
+        v, text = answers[i]
+        answers[i] = (v, ask_missing_gates(i, text, miss))
+        check_part(i)
+body = join_parts(answers)
+write_rep("accept", body)
+gres, err = read_gate(rep)
+if err: read_err = read_err or err
+else: weak.update(gres["weakened"])
+missing = sorted({f for m in part_missing.values() for f in m} | (set(gres["missing"]) if gres else set()))
+if weak:
+    if a.gate_word and not missing and not read_err:
+        ecode, closed = close_review("accept", a.gate_word)
+        print(f"gate_word_refused: {ecode}: {json.dumps(closed)}", file=sys.stderr)
+    elif a.gate_word:
+        reasons = ([f"missing gate answers ({json.dumps(missing)})"] if missing else []) + ([f"gate read refused ({read_err[0]})"] if read_err else [])
+        print(f"gate_word_refused: not_used: {', '.join(reasons)}", file=sys.stderr)
+    write_rep("repair", body, sorted(weak))
+    close_or_abandon("repair")
+if missing: abandon("gate_answer_missing", json.dumps(missing))
+if read_err: abandon(read_err[0], f"report kept at {rep} (gate answers were not read): {json.dumps(read_err[1])}")
+close_or_abandon("accept", a.gate_word, retry_unread=True)

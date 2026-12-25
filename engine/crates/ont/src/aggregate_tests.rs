@@ -171,8 +171,8 @@ fn search_page_loads_in_one_batch() {
                 .stdout
             };
             for (limit, scan_limit, pages) in [
-                (1000, SCAN_LIMIT, vec![256, 44]),
-                (10, SCAN_LIMIT, vec![10]),
+                (1000, crate::search::SCAN_LIMIT, vec![256, 44]),
+                (10, crate::search::SCAN_LIMIT, vec![10]),
                 (1000, 20, vec![20]),
             ] {
                 let batches = Batches {
@@ -430,19 +430,21 @@ fn admitted_scan_and_dynamic_bucket_limits_before_payload_or_growth() {
     // spec: specs/ont/read.md#R8
     // spec: specs/ont/read.md#R85
     let mut store = memory(&schema());
+    let over_search = crate::search::SCAN_LIMIT + 1;
     store
         .write("test", 10, |tx| {
-            for i in 0..SCAN_LIMIT {
+            for i in 0..over_search {
                 tx.append(&row(&format!("{i:05}"), false))?;
             }
             Ok(())
         })
         .unwrap();
+    // Aggregate's own 40,000 bound answers past search's 10,000 bound.
     assert_eq!(
         answer(&mut store, &request(&[]))["result"]["basis"]["scanned"],
-        SCAN_LIMIT
+        over_search
     );
-    store.append_schema(&[row("extra", false)], 10).unwrap();
+    // Handing a lower limit exercises refusal before loading the extra payload and formats that limit.
     store
         .read_schema(|tx| {
             let probe = Probe {
@@ -451,16 +453,46 @@ fn admitted_scan_and_dynamic_bucket_limits_before_payload_or_growth() {
                 payload: Cell::new(0),
                 poison: false,
             };
-            let a = read(&request(&[]), &probe);
-            assert!(a.stdout.contains("result_too_large"));
-            assert_eq!(probe.payload.get(), SCAN_LIMIT);
+            let ctx = Context::new("unused".into(), 10);
+            let out = crate::cli::render(
+                read_aggregate_with_limit(&ctx, &request(&[]), &probe, crate::search::SCAN_LIMIT),
+                10,
+            );
+            let a: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(a["code"], "result_too_large", "{a}");
+            assert!(
+                a["hint"].as_str().is_some_and(|h| h.contains("10,000")),
+                "{a}"
+            );
+            assert_eq!(probe.payload.get(), crate::search::SCAN_LIMIT);
         })
         .unwrap();
+    // At aggregate::SCAN_LIMIT (40,000), the refusal hint names 40,000.
+    let at_bound = crate::refusal::ensure_hint(scan_limit_refusal(SCAN_LIMIT));
+    assert_eq!(at_bound.code, "result_too_large");
+    assert!(
+        at_bound.extra["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("40,000")),
+        "{at_bound:?}"
+    );
     let mut groups = BTreeMap::new();
     for i in 0..MAX_BUCKETS {
         bucket(&mut groups, json!({"name":i}), 1).unwrap();
     }
-    assert!(bucket(&mut groups, json!({"name":"above"}), 1).is_err());
+    let Err(Failure::Refused(r)) = bucket(&mut groups, json!({"name":"above"}), 1) else {
+        panic!("expected bucket refusal");
+    };
+    let r = crate::refusal::ensure_hint(r);
+    assert_eq!(r.code, "result_too_large");
+    assert!(
+        r.extra["hint"]
+            .as_str()
+            .is_some_and(|h| !h.contains("heads")
+                && !h.contains("10,000")
+                && !h.contains("40,000")),
+        "{r:?}"
+    );
     assert_eq!(groups.len(), MAX_BUCKETS);
 }
 
@@ -606,9 +638,13 @@ fn enum_product_precedes_expansion_order_and_key_identity_are_stable() {
     s["value_types"]["status"]["enum"] = json!(values);
     s["object_types"]["node"]["properties"]["name"]["type"] = json!({"value_type":"status"});
     EXPANSIONS.set(0);
-    assert_eq!(
-        answer(&mut memory(&s), &request(&["status", "name"]))["code"],
-        "result_too_large"
+    let over = answer(&mut memory(&s), &request(&["status", "name"]));
+    assert_eq!(over["code"], "result_too_large", "{over}");
+    assert!(
+        over["hint"].as_str().is_some_and(|h| !h.contains("heads")
+            && !h.contains("10,000")
+            && !h.contains("40,000")),
+        "{over}"
     );
     assert_eq!(EXPANSIONS.get(), 0);
     s["value_types"]["status"]["enum"] = json!(["resolved", "open"]);

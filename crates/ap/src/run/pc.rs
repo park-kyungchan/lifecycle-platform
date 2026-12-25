@@ -606,6 +606,15 @@ pub(crate) fn author_admitted(runtime: super::Runtime, role: &str, plain: bool) 
 pub(super) fn author(role: &str) -> bool {
     matches!(role, "implementer" | "fixer")
 }
+/// Outcome of `place_or_wait` (R58, R63).
+pub(super) struct Outcome {
+    pub(super) place: Place,
+    pub(super) reading: Option<bool>,
+    pub(super) counted: Option<(u64, u64)>,
+    pub(super) windows_mb: Option<u64>,
+    pub(super) waited_seconds: u64,
+    pub(super) waited: bool,
+}
 /// The placement of a look (R58): once per call, after the claim of `out`. Before the ping the
 /// active holds are read once: one on host `pc` keeps the look here (`pc_held`), and so does a read
 /// that fails (`pc_hold_unread`), with nothing sent to the PC (R82). For a request with an
@@ -613,15 +622,81 @@ pub(super) fn author(role: &str) -> bool {
 /// before the decisions (R76), once and without a retry; whether the store took it changes no
 /// decision and is the second member (None when nothing was parsed or the request has no `intent`).
 /// The third is the count of stages the probe found and the bound R77 computed from it, once the
-/// probe was parsed, whatever was decided (R63).
-pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>, Option<(u64, u64)>) {
-    let (mut reading, mut counted) = (None, None);
-    let place = decide(s, q, &mut reading, &mut counted);
-    (place, reading, counted)
+/// probe was parsed, whatever was decided (R63). The fourth is the fresh Windows free memory
+/// reading when `hosts.pc.windows` is configured.
+pub(super) fn place(s: &mut impl System, q: &Request) -> Outcome {
+    let (mut reading, mut counted, mut windows_mb) = (None, None, None);
+    let place = decide(s, q, &mut reading, &mut counted, &mut windows_mb);
+    Outcome {
+        place,
+        reading,
+        counted,
+        windows_mb,
+        waited_seconds: 0,
+        waited: false,
+    }
 }
 /// The FIFO queue lock serializing waiting authors on this host (R58).
 fn place_lock_path(s: &impl System) -> PathBuf {
     Path::new(&proxy::log_path(s)).with_file_name("pc-place.lock")
+}
+/// File recording the UTC Unix timestamp of the newest author place given on the PC (R58).
+fn author_placed_path(s: &impl System) -> PathBuf {
+    Path::new(&proxy::log_path(s)).with_file_name("pc-author-placed")
+}
+/// Reads the timestamp of the newest author place given on the PC, if present, valid, and not
+/// more than 60 seconds in the future.
+fn last_author_placed(s: &impl System, now_secs: f64) -> Option<f64> {
+    let bytes = fs::read(author_placed_path(s)).ok()?;
+    std::str::from_utf8(&bytes)
+        .ok()?
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= now_secs + 60.0)
+}
+/// Atomically records the UTC Unix timestamp when this host gives an author a place on the PC.
+fn record_author_placed(s: &impl System, at_secs: f64) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = author_placed_path(s);
+    if let Some(parent) = path.parent()
+        && let Err(e) = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+    {
+        eprintln!(
+            "ap run: {}: {e}; author place time not recorded",
+            path.display()
+        );
+        return;
+    }
+    let nanos = s
+        .wall()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = path.with_file_name(format!(
+        ".tmp.pc-author-placed.{}-{nanos}-{}",
+        std::process::id(),
+        PLACE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(format!("{at_secs:.6}\n").as_bytes())?;
+            fs::rename(&tmp, &path)
+        });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        eprintln!(
+            "ap run: {}: {e}; author place time not recorded",
+            path.display()
+        );
+    }
 }
 /// Directory holding one `flock`-ed file per place given and not yet shown on the PC (R58).
 fn places_dir(s: &impl System) -> PathBuf {
@@ -773,15 +848,10 @@ fn take_place_lock(path: &Path, limit: Duration) -> std::io::Result<Option<(File
     }
 }
 /// Places a stage on the PC, waiting for an author refused `pc_busy` or `pc_memory_low` up to
-/// `q.place_wait_seconds` in FIFO arrival order (R58). Returns `(place, reading, counted,
-/// waited_seconds, waited)`.
-pub(super) fn place_or_wait(
-    s: &mut impl System,
-    q: &Request,
-) -> (Place, Option<bool>, Option<(u64, u64)>, u64, bool) {
+/// `q.place_wait_seconds` in FIFO arrival order (R58).
+pub(super) fn place_or_wait(s: &mut impl System, q: &Request) -> Outcome {
     if !author(&q.role) || q.place_wait_seconds == 0 {
-        let (placed, reading, counted) = place(s, q);
-        return (placed, reading, counted, 0, false);
+        return place(s, q);
     }
     let started = s.now();
     let limit = Duration::from_secs(q.place_wait_seconds);
@@ -800,20 +870,26 @@ pub(super) fn place_or_wait(
                 .max(paused)
                 .as_secs()
                 .min(q.place_wait_seconds);
-            return (Place::Here("pc_busy"), None, None, secs, true);
+            return Outcome {
+                place: Place::Here("pc_busy"),
+                reading: None,
+                counted: None,
+                windows_mb: None,
+                waited_seconds: secs,
+                waited: true,
+            };
         }
         Err(e) => {
             eprintln!(
                 "ap run: {}: {e}; probing pc without waiting",
                 lock_path.display()
             );
-            let (placed, reading, counted) = place(s, q);
-            return (placed, reading, counted, 0, false);
+            return place(s, q);
         }
     };
     loop {
-        let (placed, reading, counted) = place(s, q);
-        if !matches!(placed, Place::Here("pc_busy" | "pc_memory_low")) {
+        let mut out = place(s, q);
+        if !matches!(out.place, Place::Here("pc_busy" | "pc_memory_low")) {
             let secs = if waited {
                 s.now()
                     .saturating_duration_since(started)
@@ -823,13 +899,17 @@ pub(super) fn place_or_wait(
                 0
             };
             drop(lock);
-            return (placed, reading, counted, secs, waited);
+            out.waited_seconds = secs;
+            out.waited = waited;
+            return out;
         }
         let used = s.now().saturating_duration_since(started).max(paused);
         if used >= limit {
             let secs = if waited { used.as_secs() } else { 0 };
             drop(lock);
-            return (placed, reading, counted, secs, waited);
+            out.waited_seconds = secs;
+            out.waited = waited;
+            return out;
         }
         waited = true;
         let step = (limit - used).min(Duration::from_secs(PLACE_POLL_SECONDS));
@@ -909,6 +989,7 @@ fn decide(
     q: &Request,
     reading: &mut Option<bool>,
     counted: &mut Option<(u64, u64)>,
+    windows_mb: &mut Option<u64>,
 ) -> Place {
     let Some(
         pc @ Pc {
@@ -961,8 +1042,14 @@ fn decide(
     };
     // One reading of this host's clock: the reading's time and the sign-in test's now, taken
     // before the write so that a slow write moves neither.
-    let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let wall_time = s.wall();
+    let wall = wall_time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let at = crate::watch::utc(wall.as_secs());
+    let win_reading = pc
+        .windows
+        .as_ref()
+        .and_then(|_| check::read_windows_memory(&s.environment(), wall_time));
+    *windows_mb = win_reading.map(|w| w.free_mb);
     let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
     let total_stages = found.stages.saturating_add(pending_total);
     let total_review = found.stages_review.saturating_add(pending_review);
@@ -996,11 +1083,31 @@ fn decide(
     if found.probe.available_mb() < stage_min_mb(pc, &q.role) {
         return Place::Here("pc_memory_low");
     }
+    // Windows free memory floor applies to authors only, separately from Linux MemAvailable (R58).
+    if author(&q.role)
+        && let (Some(win), Some(w)) = (&pc.windows, win_reading)
+        && w.free_mb < win.min_free_mb
+    {
+        return Place::Here("pc_memory_low");
+    }
     // R77: the PC's own count of stages in flight plus local pending holds, at or over the bound.
     if total_stages >= bound {
         return Place::Here(if memory { "pc_memory_low" } else { "pc_busy" });
     }
+    // One fresh Windows reading starts one author: wait for a reading at least 60 s after the
+    // newest author place given on the PC (R58).
+    if author(&q.role)
+        && pc.windows.is_some()
+        && let Some(w) = win_reading
+        && let Some(last_at) = last_author_placed(s, wall.as_secs_f64())
+        && w.at_secs < last_at + 60.0
+    {
+        return Place::Here("pc_busy");
+    }
     let hold = Mutex::new(reserve_place(s, &q.role));
+    if author(&q.role) {
+        record_author_placed(s, wall.as_secs_f64());
+    }
     let user = stages.ssh.split_once('@').map_or("", |(u, _)| u);
     Place::Pc(Box::new(Placed {
         account: format!("pc-{user}"),

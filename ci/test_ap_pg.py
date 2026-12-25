@@ -1269,7 +1269,7 @@ class UnitFiles(unittest.TestCase):
                           "ap-pg dump"])
         self.assertIn("Type=oneshot", svc)
         self.assertNotIn("[Install]", svc)
-        self.assertIn("OnCalendar=*-*-* 02:21:15 UTC", tmr)
+        self.assertIn("OnCalendar=*-*-* 17:10:15 UTC", tmr)
         self.assertIn("Persistent=true", tmr)
         self.assertIn("WantedBy=timers.target", tmr)
 
@@ -1365,9 +1365,9 @@ class RunbooksTest(unittest.TestCase):
         # ont-serve.service must only be started if it was active beforehand.
         self.assertIn("systemctl is-active --quiet ont-serve.service", block)
         self.assertNotIn("systemctl start ont-serve.service", block)
-        # Daily dump schedule in docs/runbooks/ap-pg.md must match deploy/ap-pg-dump.timer (02:21:15 UTC).
+        # Daily dump schedule in docs/runbooks/ap-pg.md must match deploy/ap-pg-dump.timer (17:10:15 UTC).
         self.assertNotIn("03:40", text)
-        self.assertIn("02:21:15 UTC", text)
+        self.assertIn("17:10:15 UTC", text)
 
     def test_recover_host_runbook_contract_and_guards(self):
         import hashlib
