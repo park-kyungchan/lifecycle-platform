@@ -4508,6 +4508,7 @@ fn r15_gate_rename_delete_stale_main_landed_head_and_branch_before_list() {
     )
     .unwrap();
     assert_eq!((v, code), (json!({"files": []}), 0));
+    GateHarness::run_git(&wt0, &["fetch", "--quiet", "origin", "add"]);
     GateHarness::run_git(&wt0, &["merge", "--ff-only", "--quiet", &add_head]);
     GateHarness::run_git(&wt0, &["push", "--quiet", "origin", "HEAD:main"]);
     let old_wt = h2.seed_work("old-wt");
@@ -4757,13 +4758,14 @@ fn r16_r17_gate_answer_parsing_and_close_refusals() {
     h.finish();
 
     // 7. Failed store read on accept WITH `unit` refuses `store_review_unreadable`.
+    let accept_rep = h.report_path(accept_bytes);
     let mut bad_get = unavailable_get("review", "review");
     bad_get.success = false;
     h.steps.push_back(bad_get);
     let err = execute(
         &mut h,
         "close",
-        &json!({"review": id("review"), "unit": id("unit"), "report": rep4}),
+        &json!({"review": id("review"), "unit": id("unit"), "report": accept_rep}),
     )
     .unwrap_err();
     assert_eq!(err.code, "store_review_unreadable");
@@ -4936,4 +4938,112 @@ fn r18_weakened_gate_owner_word_checks_target_and_commit_time() {
         );
         h.finish();
     }
+}
+
+// spec: specs/ap/review.md#R15
+#[test]
+fn r15_gate_unmapped_repo_and_missing_or_invalid_policy() {
+    let mut h = GateHarness::new("g2-unmapped");
+    let accept_bytes = b"Verdict: accept\nhead\n\nLooks fine.\n";
+    let accept_sha = hash(accept_bytes);
+    let rep = h.report_path(accept_bytes);
+    let rev_fields = json!({
+        "status": "running",
+        "kind": "packet",
+        "repository": "other/repo",
+        "head": HEAD,
+        "pull_request": 12,
+    });
+
+    // 1. Readable, valid policy file without `other/repo`: unmapped, no gate refusal.
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "other/repo", "head": HEAD}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": [], "unmapped": true}), 0));
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "other/repo", "head": HEAD, "report": rep}),
+    )
+    .unwrap();
+    assert_eq!(
+        (v, code),
+        (
+            json!({"files": [], "missing": [], "weakened": [], "less": [], "unmapped": true}),
+            0
+        )
+    );
+    h.steps.push_back(get("review", rev_fields.clone()));
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{accept_sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "accept", "report": kept(&accept_sha), "report_sha256": accept_sha}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep}),
+    )
+    .unwrap();
+    assert_eq!((ans["verdict"].clone(), code), (json!("accept"), 0));
+    assert!(ans.get("less").is_none());
+    h.finish();
+
+    // 2. Absent policy file still refuses `gate_files_unread`.
+    std::fs::remove_file(&h.policy).unwrap();
+    let err = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "other/repo", "head": HEAD}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("gate_files_unread", "repository")
+    );
+    assert_eq!(err.detail["reason"], json!("repository_not_mapped"));
+    h.steps.push_back(get("review", rev_fields.clone()));
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("gate_files_unread", "repository")
+    );
+    h.finish();
+
+    // 3. Invalid JSON policy file still refuses `gate_files_unread`.
+    std::fs::write(&h.policy, b"{not json").unwrap();
+    let err = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "other/repo", "head": HEAD}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("gate_files_unread", "repository")
+    );
+    assert_eq!(err.detail["reason"], json!("policy_invalid"));
+    h.steps.push_back(get("review", rev_fields));
+    let err = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": rep}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str()),
+        ("gate_files_unread", "repository")
+    );
+    h.finish();
 }

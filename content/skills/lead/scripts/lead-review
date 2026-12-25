@@ -125,6 +125,8 @@ if not diff.strip(): fail("empty_diff", "diff is empty")
 grc, gres = ap("gate", {"repository": repo, "head": head})
 if grc or "error" in gres or not isinstance(gres.get("files"), list):
     fail((gres.get("error") or {}).get("code", "gate_files_unread"), json.dumps(gres))
+if gres.get("unmapped") is True:
+    print(f"gate: {repo} is not mapped in policy; no gate list was looked for", file=sys.stderr)
 gate_files = gres["files"]
 if narrow and gate_files:
     gate_hdrs = {header(gf.encode()) for gf in gate_files}

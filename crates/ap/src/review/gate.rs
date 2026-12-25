@@ -77,9 +77,23 @@ fn git_commit_oid(
     Ok(oid.to_owned())
 }
 
-fn resolve_clone(s: &impl System, repository: &str) -> Result<String, Failure> {
-    crate::policy::clone_of(s, repository)
-        .map_err(|f| fail("gate_files_unread", "repository", json!({"reason": f.code})))
+fn resolve_clone(s: &impl System, repository: &str) -> Result<Option<String>, Failure> {
+    match crate::policy::clone_of(s, repository) {
+        Ok(clone) => Ok(Some(clone)),
+        Err(f)
+            if f.code == "repository_not_mapped"
+                && s.policy_file()
+                    .and_then(|p| p.to_str().map(str::to_owned))
+                    .is_some_and(|p| s.read(&p).is_ok()) =>
+        {
+            Ok(None)
+        }
+        Err(f) => Err(fail(
+            "gate_files_unread",
+            "repository",
+            json!({"reason": f.code}),
+        )),
+    }
 }
 
 /// Fetches `origin` `main` (always, so a stale `origin/main` cannot hide a gate file) and fetches
@@ -350,12 +364,12 @@ fn changed_gate_files(
         .strip_suffix(b"\0")
         .ok_or_else(|| unread("gate_files", "diff_unreadable", None))?;
     let fields: Vec<&[u8]> = body.split(|b| *b == b'\0').collect();
-    if fields.len() % 2 != 0 {
+    if !fields.len().is_multiple_of(2) {
         return Err(unread("gate_files", "diff_unreadable", None));
     }
     let mut matched = BTreeSet::new();
     let mut unusable = BTreeSet::new();
-    for pair in fields.chunks_exact(2) {
+    for pair in fields.as_chunks::<2>().0 {
         let meta = pair[0];
         let path = pair[1];
         if !meta.starts_with(b":") {
@@ -610,16 +624,24 @@ pub(super) fn execute(s: &mut impl System, r: &Value) -> Result<Value, Failure> 
         None | Some(Value::Null) => None,
         Some(_) => Some(read_gate_report(s, text(r, "report")?)?),
     };
-    let clone = resolve_clone(s, repository)?;
-    let files = changed_gate_files(s, &clone, head)?;
+    let (files, unmapped) = match resolve_clone(s, repository)? {
+        Some(clone) => (changed_gate_files(s, &clone, head)?, false),
+        None => (vec![], true),
+    };
     if let Some(bytes) = report {
         let answers = parse_answers(&files, &bytes);
-        Ok(json!({
+        let mut out = json!({
             "files": files,
             "missing": answers.missing,
             "weakened": answers.weakened,
             "less": answers.less,
-        }))
+        });
+        if unmapped {
+            out["unmapped"] = json!(true);
+        }
+        Ok(out)
+    } else if unmapped {
+        Ok(json!({"files": files, "unmapped": true}))
     } else {
         Ok(json!({"files": files}))
     }
@@ -645,7 +667,9 @@ pub(super) fn check_accept(
         .as_str()
         .filter(|h| hex40(h))
         .ok_or_else(|| unread("head", "review_head_unreadable", None))?;
-    let clone = resolve_clone(s, repository)?;
+    let Some(clone) = resolve_clone(s, repository)? else {
+        return Ok(vec![]);
+    };
     let files = changed_gate_files(s, &clone, head)?;
     if files.is_empty() {
         return Ok(vec![]);

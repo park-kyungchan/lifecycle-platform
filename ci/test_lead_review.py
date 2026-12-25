@@ -22,6 +22,7 @@ elif cmd == 'ap':
     elif a[:2] == ['review', 'gate']:
         if S.get('gate_rc'): print(json.dumps({'error': {'code': S.get('gate_error', 'gate_files_unread')}})); sys.exit(S['gate_rc'])
         req = json.loads(body or '{}'); files = S.get('gate_files', []); res = {'files': files}
+        if S.get('gate_unmapped'): res['unmapped'] = True
         if 'report' in req:
             import re
             txt = open(req['report'], errors='replace').read(); fence = None; seen = {}
@@ -404,4 +405,13 @@ class LeadReviewTest(unittest.TestCase):
         self.assertIn("a.py:2: fix me", text)
         self.assertNotIn("old_secret_answer", text)
         self.assertNotIn("Gate: `check`: no", text)
+    # spec: specs/ap/review.md#R15
+    def test_33_unmapped_repo_prints_stderr_note_and_proceeds(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["gate_unmapped"] = True; self.cfg["gate_files"] = []; self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [ln for ln in r.stderr.splitlines() if "no gate list was looked for" in ln]
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertNotIn("## Gate files", self._calls("prompt")[0]["text"])
 if __name__ == "__main__": unittest.main()

@@ -77,7 +77,7 @@ The answer: `end`, `repository`, `pull_request`, `head`, `credential` (`token` o
 
 ## One review
 
-`ap review start|close|revoke|reap` reads one JSON object on stdin and writes
+`ap review start|close|revoke|reap|gate` reads one JSON object on stdin and writes
 one JSON answer; a refusal is `{"error":{"code","field","detail"}}` on stderr with exit 3.
 Every path is absolute. Optional `store` forwards `--store` to every `ont` call.
 The review object owns the verdict; `lead-review` is a derived commit status.
@@ -141,6 +141,11 @@ reason must contain text and fit within 100 UTF-8 bytes. It returns
 `7200`) before the wall clock with `verdict: abandoned` (carrying its `unit` when
 present), returning `status: reaped`, `abandoned` (reaped keys) and `kept` (count
 of fresher running reviews) (`specs/ap/review.md` R12).
+
+`gate` is read-only: given `repository`, `head` and optional `report`, it answers `files`
+(changed gate files from `ci/gate-files.json`), with `missing`, `weakened` and `less` when
+`report` is given, or `files: []` and `unmapped: true` when a readable, valid policy file
+does not name the repository (`specs/ap/review.md` R15–R16).
 
 Refusals (local checks precede writes and status posts):
 
