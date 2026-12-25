@@ -6411,16 +6411,21 @@ fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
         ]),
     );
     let third_key = format!("rq{}", f.requests().len() + 3);
-    assert_eq!(
-        hook(&mut f, None, &submitted("third sess-1 msg")),
-        Some(unverified(&third_key))
-    );
+    let third_out = hook(&mut f, None, &submitted("third sess-1 msg"));
     assert_eq!(f.request(&early_key)["status"], "superseded");
     let upgraded = f
         .requests()
         .into_iter()
         .find(|(_, o)| o["status"] == "current" && o["words"] == "early sess-1 msg")
         .expect("verified copy of early sess-1 msg");
+    assert_eq!(
+        third_out,
+        Some(format!(
+            "{}\nap request: settled {early_key} -> {}.",
+            unverified(&third_key),
+            upgraded.0
+        ))
+    );
     assert_eq!(upgraded.1["words_verified"], true);
     assert_eq!(f.request(&second_key)["status"], "current");
     assert_eq!(f.request(&second_key)["words_verified"], false);
