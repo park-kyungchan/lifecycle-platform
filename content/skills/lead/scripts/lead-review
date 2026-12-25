@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Run one cross-family review of a pull request head and record its verdict in the store."""
-import argparse, concurrent.futures as cf, json, os, re, subprocess, sys
+import argparse, concurrent.futures as cf, json, os, re, subprocess, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True)
 for f, d in [("--unit", None), ("--owner-word", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--author", "anthropic"), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
@@ -34,10 +34,18 @@ git, repo = ["git", "-C", a.clone], a.repo
 if not repo:
     m = re.search(r"[:/]([^/:]+/[^/.]+?)(?:\.git)?$", run(git + ["config", "--get", "remote.origin.url"]).stdout.strip())
     repo = m.group(1) if m else fail("repo_missing", "cannot determine repository name")
-pr_r = run(["gh", "pr", "view", str(a.pr), "-R", repo, "--json", "headRefOid,title,body,additions,deletions,changedFiles,headRefName"])
-if pr_r.returncode: fail("gh_failed", pr_r.stderr.strip())
-info = json.loads(pr_r.stdout); head = info["headRefOid"]
-if run(git + ["fetch", "-q", "origin", "main", info["headRefName"]], timeout=120).returncode: fail("fetch_failed", "git fetch failed")
+# Seconds between head checks while gh pr view lags origin; limit is 12 waits (60s at default).
+wait = float(os.environ.get("LEAD_HEAD_WAIT", "5")); end = time.monotonic() + 12 * wait
+while True:
+    pr_r = run(["gh", "pr", "view", str(a.pr), "-R", repo, "--json", "headRefOid,title,body,additions,deletions,changedFiles,headRefName"])
+    if pr_r.returncode: fail("gh_failed", pr_r.stderr.strip())
+    info = json.loads(pr_r.stdout); head, br = info["headRefOid"], info["headRefName"]
+    if run(git + ["fetch", "-q", "origin", "main", f"+refs/heads/{br}:refs/remotes/origin/{br}"], timeout=120).returncode: fail("fetch_failed", "git fetch failed")
+    tip_r = run(git + ["rev-parse", "--verify", f"refs/remotes/origin/{br}"]); tip = tip_r.stdout.strip()
+    if tip_r.returncode or not tip: fail("fetch_failed", tip_r.stderr.strip() or f"cannot resolve origin/{br}")
+    if head == tip: break
+    if time.monotonic() >= end: fail("head_lags", f"pr head {head} != origin tip {tip} ({br})")
+    time.sleep(min(wait, max(0, end - time.monotonic())))
 mb_r = run(git + ["merge-base", "origin/main", head]); base = mb_r.stdout.strip()
 if mb_r.returncode or not base: fail("merge_base_failed", mb_r.stderr.strip())
 # Narrow the diff to what came after --since only when main was not merged in between.
