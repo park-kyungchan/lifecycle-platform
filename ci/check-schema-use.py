@@ -32,7 +32,10 @@ in one of these forms, never as a bare word:
 A kind is checked against the keys of the schema's action_types, object_types or functions, and not at all when the
 schema has no such member. For each use whose name the schema lacks it prints one line
 `missing <kind> <path>:<line> <name>`, once for a kind, path, line and name, in the order of the places, the lines and
-the column of the name, unless ci/schema-use-allow.txt lists the kind and the name.
+the column of the name, unless ci/schema-use-allow.txt lists the kind and the name or the line is in the text of a
+draft rule of a Markdown specification under specs/ (matching `rules_of` of ci/check-spec-trace.py: the
+`- R<n> [draft]:` item with its continuation lines, up to the next `- ` item or `#` heading or to a line that is not
+indented after an empty one). Such a use still counts as used for `stale_allow`.
 
 ci/schema-use-allow.txt, read when it exists, keeps the names that a file still uses for a part that left: an empty
 line or one beginning `#` is skipped, any other line is `<kind> <name> <reason>` (split on the first two spaces, a
@@ -141,6 +144,32 @@ SPEC_AFTER = re.compile(
     r'(' + TICKED + r'(?:(?:, (?:and |or )?| and | or )' + TICKED + r')*)')
 SPEC_BEFORE = re.compile(r'`([a-z][a-z0-9_]{0,63})` (actions?|functions?|types?|object types?)(?![\w-])')
 TICKED_NAME = re.compile(r'`([a-z][a-z0-9_]{0,63})`')
+RULE_RE = re.compile(r'^- R([0-9]+)( \[draft\])?:(.*)$')
+
+
+def draft_lines(text):
+    """The 1-based line numbers in the text of a draft rule, matching rules_of of ci/check-spec-trace.py."""
+    drafts = set()
+    in_rule = False
+    is_draft = False
+    blank = False
+    for number, line in enumerate(text.split('\n'), 1):
+        m = RULE_RE.match(line)
+        if m:
+            in_rule = True
+            is_draft = bool(m.group(2))
+        elif not in_rule:
+            continue
+        elif not line.strip():
+            blank = True
+            continue
+        elif line.startswith(('- ', '#')) or (blank and not line[0].isspace()):
+            in_rule = False
+            is_draft = False
+        blank = False
+        if is_draft:
+            drafts.add(number)
+    return drafts
 
 
 def consumer_texts(root):
@@ -186,15 +215,17 @@ def uses_of_line(line, in_specs):
 
 
 def uses(root):
-    """Every use (kind, path, line, name) once, in the order of the places, the lines and the columns."""
+    """Every use (kind, path, line, name, draft) once, in the order of the places, the lines and the columns."""
     for path, text in consumer_texts(root):
         in_specs = path.startswith('specs/')
+        drafts = draft_lines(text) if in_specs and path.endswith('.md') else set()
         for number, line in enumerate(text.split('\n'), 1):
             seen = set()
+            draft = number in drafts
             for _, kind, name in uses_of_line(line, in_specs):
                 if (kind, name) not in seen:
                     seen.add((kind, name))
-                    yield kind, path, number, name
+                    yield kind, path, number, name, draft
 
 
 def allowed(root):
@@ -223,9 +254,9 @@ def missing(root, schema):
     kept = {(kind, name) for _, kind, name in entries}
     held = {kind: set(schema[member]) for kind, member in KINDS.items() if isinstance(schema.get(member), dict)}
     used, lines = set(), []
-    for kind, path, number, name in uses(root):
+    for kind, path, number, name, draft in uses(root):
         used.add((kind, name))
-        if kind in held and name not in held[kind] and (kind, name) not in kept:
+        if not draft and kind in held and name not in held[kind] and (kind, name) not in kept:
             lines.append('missing %s %s:%d %s' % (kind, path, number, name))
     stale = ['stale_allow %s %s' % (kind, name) for _, kind, name in entries
              if name in held.get(kind, ()) or (kind, name) not in used]
