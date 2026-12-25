@@ -8,6 +8,9 @@
 work=$1 key=$2 nonce=$3 limit=$4 cwd=$5 scratch=$6 session=$7
 shift 7
 start=$(date +%s)
+boot_id=
+read -r boot_id 2>/dev/null < /proc/sys/kernel/random/boot_id || boot_id=
+case $boot_id in '' | *[!0-9a-fA-F-]*) boot_id= ;; esac
 # The stage account's own login environment (the toolchain's PATH), quietly.
 if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi
 # Every process of this script keeps to the first processors of the PC, so that all checks and stages together
@@ -56,15 +59,56 @@ fi
 account_home=$HOME
 tree=$work/trees/$key repo=$work/repos/$key home=$work/homes/$session
 tmp=$work/tmp/$nonce in=$work/tmp/$nonce/in lines=$work/egress/$nonce.lines
-run= outside_pid= build_gate_pid= signin_pid= renew= locked=0
+run= outside_pid= build_gate_pid= signin_pid= renew= cli_wait_pid= locked=0 patched=0 tree_placed=0
 # Removes paths; a link is removed, never followed (find does not follow one, even as an argument).
 clean() { find "$@" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$@"; }
-# At the end: the keeping of the derived sign-in ends, the build gate and proxy outside parts end
-# (removing their sockets), the role file beside the key lock goes, then the call's directories go,
-# the derived sign-in with them; the lines file stays for the fetch of the caller, which removes it.
+# Makes an author's patch at most once, bounded in time, while the key lock is still held (R88 (a)).
+save_patch() {
+  [ "$locked" -eq 1 ] && [ "$patched" -eq 0 ] && [ "$tree_placed" -eq 1 ] || return 0
+  [ "$role" = implementer ] || [ "$role" = fixer ] || return 0
+  patched=1
+  [ ! -e "$work/egress/$nonce.patch" ] || return 0
+  timeout -k 5 30 bash -c '. "$1" && make_patch "$2" "$3" "$4" "$5" "$6"' \
+    ap-make-patch "$in/extra/patch.sh" "$repo" "$tree" "$head" "$tmp/patch" "$work/egress/$nonce.patch" 9>&- ||
+    say "patch"
+}
+# At the end: the CLI (if still running after a signal) stops, an author's patch is made before the
+# key lock is released, the keeping of the derived sign-in ends, the build gate and proxy outside parts
+# end (removing their sockets), the role file beside the key lock goes, then the call's directories
+# go, the derived sign-in with them; the lines file stays for the fetch of the caller, which removes it.
+pid_alive() {
+  local s rest
+  { IFS= read -r s < "/proc/$1/stat"; } 2>/dev/null || return 1
+  rest=${s##*) }
+  [ "${rest%% *}" != Z ]
+}
 finish() {
   # A hang-up or a stop during the cleanup does not cut it short.
   trap '' HUP TERM INT
+  if [ -n "$cli_wait_pid" ]; then
+    if [ -f "$tmp/cli" ] && [ ! -L "$tmp/cli" ] && read -r cli_pid cli_began < "$tmp/cli"; then
+      case $cli_pid:$cli_began in :* | *: | *[!0-9:]*) ;; *)
+        cli_running() {
+          local s rest
+          { IFS= read -r s < "/proc/$cli_pid/stat"; } 2>/dev/null || return 1
+          rest=${s##*) }
+          local -a st
+          IFS=' ' read -r -a st <<< "$rest"
+          [ "${st[0]-}" != Z ] && [ "${st[19]-}" = "$cli_began" ]
+        }
+        if cli_running && kill -TERM "$cli_pid" 2>/dev/null; then
+          for _ in $(seq 1 50); do cli_running || break; sleep 0.1; done
+          cli_running && kill -KILL "$cli_pid" 2>/dev/null
+        fi ;;
+      esac
+    elif pid_alive "$cli_wait_pid"; then
+      kill -TERM "$cli_wait_pid" 2>/dev/null
+      for _ in $(seq 1 20); do pid_alive "$cli_wait_pid" || break; sleep 0.1; done
+      pid_alive "$cli_wait_pid" && kill -KILL "$cli_wait_pid" 2>/dev/null
+    fi
+    wait "$cli_wait_pid" 2>/dev/null
+  fi
+  save_patch
   if [ -n "$signin_pid" ]; then
     kill -TERM "$signin_pid" 2>/dev/null
     wait "$signin_pid" 2>/dev/null
@@ -120,25 +164,47 @@ rm -f -- "$work/locks/$key.role" && printf '%s %s\n' "$$" "$role" > "$work/locks
 say "locked $nonce"
 touch -- "$work/used/$key"
 
-# A tree no call has used for seven days goes, under its key's lock (check.md R12).
+# A tree no call has used for seven days goes, under its key's lock (check.md R12), except a key
+# whose <key>.tree exists, which waits 30 days (run.md R88).
 stale() {
-  if [ -e "$work/used/$1" ]; then set -- "$work/used/$1"; else set -- "$work/trees/$1" "$work/repos/$1" "$work/bun-cache/$1"; fi
-  for p; do [ ! -e "$p" ] || [ -n "$(find "$p" -maxdepth 0 -mtime +6)" ] || return 1; done
+  local k=$1 age=$2
+  if [ -e "$work/used/$k" ]; then set -- "$work/used/$k"; else set -- "$work/trees/$k" "$work/repos/$k" "$work/bun-cache/$k"; fi
+  for p; do [ ! -e "$p" ] || [ -n "$(find "$p" -maxdepth 0 -mtime "+$age")" ] || return 1; done
 }
 for d in "$work"/trees/* "$work"/repos/* "$work"/bun-cache/*; do
   k=${d##*/}
   case $k in "$key" | *[!0-9a-f]*) continue ;; ????????????????) ;; *) continue ;; esac
   [ -e "$d" ] || continue
-  ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/bun-cache/$k" "$work/used/$k" "$work/locks/$k.role" "$work/locks/$k.tree" ) 8>"$work/locks/$k"
+  (
+    flock -n 8 || exit 0
+    if [ -e "$work/locks/$k.tree" ] || [ -L "$work/locks/$k.tree" ]; then
+      stale "$k" 29 && { [ ! -e "$work/locks/$k.tree" ] || [ -n "$(find "$work/locks/$k.tree" -maxdepth 0 -mtime +29)" ]; } || exit 0
+    else
+      stale "$k" 6 || exit 0
+    fi
+    clean "$work/trees/$k" "$work/repos/$k" "$work/bun-cache/$k" "$work/used/$k" "$work/locks/$k.role" "$work/locks/$k.tree"
+  ) 8>"$work/locks/$k" 9>&-
 done
 # What a call left without its cleanup, a day later: a temporary directory, a home, a lines file no
-# fetch removed.
-for d in tmp homes egress; do
+# fetch removed. Owed patches, their marks, and kept trees and their patches wait 30 days (run.md R88).
+for d in tmp homes; do
   find "$work/$d" -mindepth 1 -maxdepth 1 -mmin +1440 -print0 | while IFS= read -r -d '' old; do
     case $old in "$tmp" | "$home") continue ;; esac
     clean "$old"
   done
 done
+find "$work/egress" -mindepth 1 -maxdepth 1 -mmin +1440 -print0 | while IFS= read -r -d '' old; do
+  case ${old##*/} in
+    *.patch | *.patch.restarted | *.slow)
+      [ -n "$(find "$old" -maxdepth 0 -mtime +29)" ] || continue ;;
+  esac
+  clean "$old"
+done
+if [ -d "$work/kept" ] && [ ! -L "$work/kept" ]; then
+  find "$work/kept" -mindepth 1 -maxdepth 1 -mtime +29 -print0 | while IFS= read -r -d '' old; do
+    clean "$old"
+  done
+fi
 
 # The repository and the tree as `ap check` keeps them (check.md R6), and the ref origin/main. The file
 # <key>.tree names the launch whose tree stands, for the fetch of its patch (run.md R88): the earlier one's
@@ -174,7 +240,8 @@ tar -x -p -C "$tree" -f "$in/tree.tar" || bad "files"
 g update-index -z --index-info < "$in/index-info" || bad "index"
 g update-index -q --refresh >/dev/null 2>&1
 if [ "$role" = implementer ] || [ "$role" = fixer ]; then
-  printf '%s %s\n' "$nonce" "$head" > "$work/locks/$key.tree" || bad "lock"
+  printf '%s %s %s\n' "$nonce" "$head" "$boot_id" > "$work/locks/$key.tree" || bad "lock"
+  tree_placed=1
 fi
 
 # The look's home, where the CLI keeps its session (so an ask resumes in it), and what it may read of
@@ -728,7 +795,7 @@ for _ in $(seq 1 100); do [ -S "$build_sock" ] && break; kill -0 "$build_gate_pi
 sockfile=$run/sock/ap-egress.sock
 prog=$(cat -- "$in/extra/egress.py") || bad "proxy"
 ( umask 077; : >> "$lines" ) || bad "proxy"
-( exec python3 -I -c "$prog" outside "$sockfile" "$nonce" "$role" "$names" "$ranges" </dev/null >/dev/null 2>>"$lines" ) &
+( exec python3 -I -c "$prog" outside "$sockfile" "$nonce" "$role" "$names" "$ranges" </dev/null >/dev/null 2>>"$lines" 9>&- ) &
 outside_pid=$!
 for _ in $(seq 1 100); do [ -S "$sockfile" ] && break; kill -0 "$outside_pid" 2>/dev/null || break; sleep 0.1; done
 [ -S "$sockfile" ] || bad "proxy"
@@ -1330,7 +1397,8 @@ esac
 setenv+=(--setenv PATH "/ap-bin:$PATH"
   --setenv TMPDIR "$scratch/tmp" --setenv CARGO_TARGET_DIR "$scratch/target"
   --setenv CARGO_BUILD_JOBS "$build_cargo_jobs"
-  --setenv HTTPS_PROXY "$proxy" --setenv https_proxy "$proxy" --setenv HTTP_PROXY "$proxy" --setenv http_proxy "$proxy")
+  --setenv HTTPS_PROXY "$proxy" --setenv https_proxy "$proxy" --setenv HTTP_PROXY "$proxy" --setenv http_proxy "$proxy"
+  --setenv NO_PROXY "127.0.0.1,localhost,::1" --setenv no_proxy "127.0.0.1,localhost,::1")
 # An author's own CARGO_HOME and offline cargo, when its registry was bound, after the request's
 # `CARGO_HOME`, so that they win; likewise BUN_INSTALL_CACHE_DIR when the tree's bun cache was bound.
 setenv+=(${cargo_env[@]+"${cargo_env[@]}"} ${bun_env[@]+"${bun_env[@]}"})
@@ -1353,7 +1421,7 @@ if [ "$kind" = agy ]; then
 fi
 # A link that ends sends no signal here: the fetch of the patch ends the CLI by `timeout`'s number and start
 # time (the 22nd field of its `stat`), which the exec keeps (run.md R88).
-cat -- "$stdin" | { read -r -a st < "/proc/$BASHPID/stat" && printf '%s %s\n' "$BASHPID" "${st[21]}" > "$tmp/cli"
+cat -- "$stdin" 9>&- | { read -r -a st < "/proc/$BASHPID/stat" && printf '%s %s\n' "$BASHPID" "${st[21]}" > "$tmp/cli"
 exec timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
   "$treebind" "$tree" "$cwd" --ro-bind "$repo" "$cwd/.git" \
   ${readonly_binds[@]+"${readonly_binds[@]}"} \
@@ -1361,13 +1429,15 @@ exec timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
   --bind "$home" "$home" ${credentials[@]+"${credentials[@]}"} \
   --ro-bind "$run/sock" /ap-egress --ro-bind "$run/bin" /ap-bin \
   --remount-ro / "${setenv[@]}" --chdir "$cwd" -- \
-  bash -c "$inner" ap-inner "$prog" /ap-egress/ap-egress.sock "$port" "${cli[@]}" 9>&-; }
-rc=${PIPESTATUS[1]}
+  bash -c "$inner" ap-inner "$prog" /ap-egress/ap-egress.sock "$port" "${cli[@]}" 9>&-; } &
+cli_wait_pid=$!
+wait "$cli_wait_pid"
+rc=$?
+cli_wait_pid=
+rm -f -- "$tmp/cli"
 touch -- "$work/used/$key"
 
 # An author's work comes back as one patch (specs/ap/run.md R84), whatever ended the CLI (R88), as
 # <work>/egress/<nonce>.patch (mode 0600), which the caller's fetch reads and removes under the key's lock.
-if [ "$role" = implementer ] || [ "$role" = fixer ]; then
-  make_patch "$repo" "$tree" "$head" "$tmp/patch" "$work/egress/$nonce.patch" || say "patch"
-fi
+save_patch
 exit "$rc"
