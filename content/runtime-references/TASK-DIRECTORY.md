@@ -30,7 +30,7 @@ The size decides the rest:
 | 2 Size | S, M, H or A | the first answer to him | never |
 | 3 Interview | questions, answers, decisions | `interview/` | his words settle it |
 | 4 Intent | the outcome, criteria with a case that passes and one that fails, one of them the first use | store | S, A: a standing intent holds them |
-| 5 Design | the way, what it will not do | **DESIGN.md** | S, M, A |
+| 5 Design | the way, what it will not do | **DESIGN.md** | S, A; M unless three or more orders share a frame or contract |
 | 6 Spec | numbered rules, each named by a test | `specs/` of the repository | no behaviour changes |
 | 7 Plan | the pull requests in order, test and way back of each | **PLAN.md** | one pull request; A |
 | 8 Order | what one worker does, may change, must prove | `orders/` | the Lead builds it alone; A |

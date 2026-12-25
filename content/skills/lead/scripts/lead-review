@@ -129,8 +129,8 @@ elif a.runtime == "agy": effort = "high"
 else:
     approval = (pol.get("units") if isinstance(pol.get("units"), dict) else {}).get("approval")
     guarded = approval.get("guarded") if isinstance(approval, dict) else None
-    if isinstance(approval, dict) and "guarded" in approval and not isinstance(guarded, list): effort = "high"
-    elif isinstance(guarded, list) and guarded:
+    if not isinstance(guarded, list): effort = "high"
+    elif guarded:
         if narrow:
             *all_fields, all_end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", base, head], "diff_failed").split(b"\0")
             if all_end or len(all_fields) % 2: fail("paths_unread", "the list of changed paths is not of its form")
