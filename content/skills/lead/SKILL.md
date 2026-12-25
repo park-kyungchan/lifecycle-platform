@@ -63,7 +63,7 @@ Say the size first, S, M, H or A: [TASK-DIRECTORY.md](../../runtime-references/T
 | Most orders, also over many files: the way is designed, a test decides | Helium, medium or high effort, several orders at once | PC |
 | A goal without a known way that a design rests on | one fresh Opus run first (goal, score, time, what must stay the same); Helium then runs the variants (`anthropic/writing/blog/getting-the-most-out-of-opus-5-6.md:87-115, 445-454`) | server, then PC |
 | Review of what Sonnet wrote, while Sonnet writes code | Neon: its last standing work, and it gets less | server |
-| Work written by Opus | no reviewer unless the owner names the PR (R14) | server |
+| Work written by Opus | a fresh Opus for a pull request that touches no guarded path; personal data, rights, keys, schema, deletion and the gate itself need an author of another family or the owner's word for that pull request (R14) | server |
 | Long reading, extraction, a search through many files | Helium, by the skill [agy-print](../agy-print/SKILL.md) | server |
 | Lessons, documents (their text; the page a person looks at is front end) | light Claude | beside their tools |
 

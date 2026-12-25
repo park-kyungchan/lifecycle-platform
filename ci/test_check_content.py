@@ -245,6 +245,7 @@ class OwnerRules(Scratch, unittest.TestCase):
             ("skills/ontology-engineering/SKILL.md", " in a typed message", "", "the user accepts a schema version in a typed message"),
             ("skills/lead/SKILL.md", "the policy file, ", "", "policy and whole-host designs are reviewed"),
             ("skills/lead/SKILL.md", "a change of the whole host, ", "", "policy and whole-host designs are reviewed"),
+            ("AGENTS.md", "on a pull request with no guarded path", "on any pull request", "the reviewer is of another model family"),
         )
         for name, old, new, rule in cases:
             with self.subTest(name=name, old=old):
