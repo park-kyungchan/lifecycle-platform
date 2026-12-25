@@ -468,12 +468,14 @@ pub(crate) fn review_rank(policy: &Value) -> Result<Option<Vec<Vec<String>>>, Fa
         Some(v) => parse_review_rank(v).map(Some),
     }
 }
-/// Parse and validate `reviews.same_family_pairs` (`specs/ap/policy.md` R12): 1 to 16 pairs
-/// `[author, reviewer]` of exact model names (no `*`), same known family, and when `rank` is
-/// present both ranked with the reviewer at or above the author.
+/// Parse and validate `reviews.same_family_pairs` (`specs/ap/policy.md` R12): 1 to 16 distinct pairs
+/// `[author, reviewer]` of exact model names (no `*`), both admitted by `models.allowed` and matching
+/// no pattern of `models.never`, same known family, and when `rank` is present both ranked with the
+/// reviewer at or above the author.
 pub(crate) fn parse_same_family_pairs(
     v: &Value,
     rank: Option<&[Vec<String>]>,
+    models: Option<&Value>,
 ) -> Result<Vec<(String, String)>, Failure> {
     let pairs = v
         .as_array()
@@ -484,6 +486,12 @@ pub(crate) fn parse_same_family_pairs(
                 "is not an array of 1 to 16 pairs",
             )
         })?;
+    let allowed = models
+        .and_then(|m| m.get("allowed"))
+        .and_then(Value::as_array);
+    let never = models
+        .and_then(|m| m.get("never"))
+        .and_then(Value::as_array);
     let mut out = Vec::with_capacity(pairs.len());
     for (i, item) in pairs.iter().enumerate() {
         let pair = item.as_array().filter(|l| l.len() == 2).ok_or_else(|| {
@@ -510,6 +518,25 @@ pub(crate) fn parse_same_family_pairs(
                     "is not a valid exact model name",
                 )
             })?;
+        for (j, model) in [(0, author), (1, reviewer)] {
+            if !allowed.is_some_and(|a| a.iter().any(|m| m == model)) {
+                return Err(invalid_member(
+                    &format!("reviews.same_family_pairs.{i}.{j}"),
+                    "names a model that is not in models.allowed",
+                ));
+            }
+            if never
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|pattern| run::glob(pattern, model))
+            {
+                return Err(invalid_member(
+                    &format!("reviews.same_family_pairs.{i}.{j}"),
+                    "names a model that matches models.never",
+                ));
+            }
+        }
         let (Some(af), Some(rf)) = (review::family_of(author), review::family_of(reviewer)) else {
             return Err(invalid_member(
                 &format!("reviews.same_family_pairs.{i}"),
@@ -536,6 +563,12 @@ pub(crate) fn parse_same_family_pairs(
                 ));
             }
         }
+        if out.iter().any(|(a, rev): &(String, String)| a == author && rev == reviewer) {
+            return Err(invalid_member(
+                &format!("reviews.same_family_pairs.{i}"),
+                "names a pair given twice",
+            ));
+        }
         out.push((author.to_owned(), reviewer.to_owned()));
     }
     Ok(out)
@@ -550,7 +583,7 @@ pub(crate) fn same_family_pairs(policy: &Value) -> Result<Option<Vec<(String, St
         return Ok(None);
     };
     let rank = review_rank(policy)?;
-    parse_same_family_pairs(v, rank.as_deref()).map(Some)
+    parse_same_family_pairs(v, rank.as_deref(), policy.get("models")).map(Some)
 }
 /// The 0-based group index of `model` in `groups` (0 is highest), or `None` if unranked.
 pub(crate) fn rank_of(groups: &[Vec<String>], model: &str) -> Option<usize> {
@@ -580,8 +613,8 @@ pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Fail
     let v: Value =
         serde_json::from_slice(&bytes).map_err(|_| invalid_member("file", "is not JSON"))?;
     let v = v.as_object();
-    let v = v.ok_or_else(|| invalid_member("file", "is not one JSON object"))?;
-    let reviews = match v.get("reviews") {
+    let policy_obj = v.ok_or_else(|| invalid_member("file", "is not one JSON object"))?;
+    let reviews = match policy_obj.get("reviews") {
         None => return Ok(Map::new()),
         Some(r) => r
             .as_object()
@@ -613,7 +646,7 @@ pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Fail
             }
             "same_family_pairs" => {
                 let rank = reviews.get("rank").map(parse_review_rank).transpose()?;
-                parse_same_family_pairs(v, rank.as_deref())?;
+                parse_same_family_pairs(v, rank.as_deref(), policy_obj.get("models"))?;
                 true
             }
             "directory" => word.is_some_and(|d| {

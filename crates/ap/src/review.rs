@@ -872,14 +872,50 @@ fn start_admission(
         ));
     };
     if model_family == author {
-        // A standing `[author_model, model]` pair in `reviews.same_family_pairs` admits it before R14 (`specs/ap/review.md` R6, R14).
-        if let Some(author_model) = r.get("author_model").and_then(Value::as_str)
+        // A standing `[author_model, model]` pair in `reviews.same_family_pairs` admits a
+        // pull request (never a landed packet) only when no changed path between `base` and `head`
+        // matches `units.approval.guarded` or `ci/gate-files.json`, failing closed if unreadable
+        // (`specs/ap/review.md` R6, R14).
+        let mut pair_refusal: Option<Value> = None;
+        if has_pull_request
+            && let Some(author_model) = r.get("author_model").and_then(Value::as_str)
             && let Some(pairs) = crate::policy::same_family_pairs(&policy)?
             && pairs
                 .iter()
                 .any(|(a, rev)| a == author_model && rev == model)
         {
-            return Ok((true, derived_author_family));
+            let check = match (
+                crate::policy::approval(&policy),
+                r.get("repository").and_then(Value::as_str),
+                r.get("base").and_then(Value::as_str),
+                r.get("head").and_then(Value::as_str),
+            ) {
+                (Ok(Some(approval)), Some(repository), Some(base), Some(head)) => {
+                    gate::matched_guarded_paths(s, repository, base, head, &approval.guarded)
+                }
+                _ => Err("missing_inputs_or_approval".to_owned()),
+            };
+            match check {
+                Ok(matched) if matched.is_empty() => {
+                    return Ok((true, derived_author_family));
+                }
+                Ok(matched) => {
+                    pair_refusal = Some(json!({
+                        "family": model_family,
+                        "author_family": author,
+                        "reason": "guarded_path",
+                        "paths": matched,
+                    }));
+                }
+                Err(cause) => {
+                    pair_refusal = Some(json!({
+                        "family": model_family,
+                        "author_family": author,
+                        "reason": "paths_unreadable",
+                        "cause": cause,
+                    }));
+                }
+            }
         }
         // The owner's word for this pull request admits it (R14); without it nothing opens.
         if let Some(word) = owner_word(r)? {
@@ -894,7 +930,9 @@ fn start_admission(
         return Err(fail(
             "review_same_family",
             "model",
-            json!({"family": model_family, "author_family": author}),
+            pair_refusal.unwrap_or_else(|| {
+                json!({"family": model_family, "author_family": author})
+            }),
         ));
     }
     let Some(cfg) = crate::status::quota::config(&policy)? else {

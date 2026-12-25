@@ -1,6 +1,6 @@
 # Review policy of lifecycle-platform
 
-For the one reviewer session of a pull request (and for the automatic reviewer). Review the head whose required check `rust` passed. The reviewer must belong to another model family (or match a standing pair in `reviews.same_family_pairs`, run fresh) and stand at or above the author's model in `reviews.rank` (no `gpt-*` until `gpt-6.3-sol` or later).
+For the one reviewer session of a pull request (and for the automatic reviewer). Review the head whose required check `rust` passed. The reviewer must belong to another model family (or match a standing pair in `reviews.same_family_pairs`, run fresh, for a pull request with no guarded path and no gate file) and stand at or above the author's model in `reviews.rank` (no `gpt-*` until `gpt-6.3-sol` or later).
 
 ## A finding blocks only when it is one of these, shown by a command, a test or two quoted sentences
 

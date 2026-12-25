@@ -34,15 +34,22 @@ model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if 
 author_family, model_family = family_of(a.author_model), family_of(model)
 pol = read_policy()
 reviews_cfg = pol.get("reviews") if isinstance(pol.get("reviews"), dict) else {}
-def parse_same_family_pairs(reviews_cfg, rank_groups):
+def parse_same_family_pairs(reviews_cfg, rank_groups, models_cfg):
     if "same_family_pairs" not in reviews_cfg: return []
     pairs = reviews_cfg["same_family_pairs"]
     if not isinstance(pairs, list) or not (1 <= len(pairs) <= 16):
         fail("policy_invalid", "reviews.same_family_pairs is invalid")
+    allowed = models_cfg.get("allowed") if isinstance(models_cfg, dict) and isinstance(models_cfg.get("allowed"), list) else None
+    never = models_cfg.get("never") if isinstance(models_cfg, dict) and isinstance(models_cfg.get("never"), list) else []
     out = []
     for item in pairs:
         if not isinstance(item, list) or len(item) != 2 or not all(isinstance(x, str) and valid_model_name(x, False) for x in item):
             fail("policy_invalid", "reviews.same_family_pairs is invalid")
+        for m in item:
+            if allowed is None or m not in allowed:
+                fail("policy_invalid", "reviews.same_family_pairs is invalid")
+            if any(isinstance(pat, str) and fnmatch.fnmatchcase(m, pat) for pat in never):
+                fail("policy_invalid", "reviews.same_family_pairs is invalid")
         af, rf = family_of(item[0]), family_of(item[1])
         if af is None or rf is None or af != rf:
             fail("policy_invalid", "reviews.same_family_pairs is invalid")
@@ -50,6 +57,8 @@ def parse_same_family_pairs(reviews_cfg, rank_groups):
             ar, rr = rank_of(rank_groups, item[0]), rank_of(rank_groups, item[1])
             if ar is None or rr is None or rr > ar:
                 fail("policy_invalid", "reviews.same_family_pairs is invalid")
+        if (item[0], item[1]) in out:
+            fail("policy_invalid", "reviews.same_family_pairs is invalid")
         out.append((item[0], item[1]))
     return out
 groups = reviews_cfg["rank"] if "rank" in reviews_cfg else None
@@ -59,7 +68,9 @@ if groups is not None:
     rr, ar = rank_of(groups, model), rank_of(groups, a.author_model)
     if rr is None or ar is None or rr > ar:
         fail("review_below_author", f"{model} (rank {rr}) cannot review author_model {a.author_model} (rank {ar}); groups: {json.dumps(groups)}")
-standing_pair = (a.author_model, model) in parse_same_family_pairs(reviews_cfg, groups)
+standing_pair = (a.author_model, model) in parse_same_family_pairs(reviews_cfg, groups, pol.get("models"))
+if standing_pair and a.unit:
+    fail("review_same_family", "a standing same_family_pairs review cannot be used with --unit because the store refuses the merge later")
 if isinstance(pol.get("routing"), dict) and pol["routing"].get("cross_family") is True:
     if model_family is None: fail("cross_family_unavailable", f"unknown model family: {model}")
     if author_family is None: fail("invalid_input", f"author_family unknown for author_model: {a.author_model}")
@@ -200,7 +211,7 @@ goal = Path(a.goal_file).read_text(encoding="utf-8") + earlier; rdir = Path(a.di
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
 prompt = lambda note, body, gfiles=(): f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author model: {a.author_model} (family: {author_family or 'unknown'}). Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line) and a carriage return as \u240d (some languages end a line there); only a picture or a font, by its name and first bytes, is named and not shown, so judge any line that runs or reads one.\n{TEST_QUESTION}{gate_section(gfiles)}\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
 Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))", gate_files), encoding="utf-8")
-rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "model": model, "effort": a.effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
+rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "base": base, "model": model, "effort": a.effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
 if rc or "review" not in started: fail((started.get("error") or {}).get("code", "start_refused"), json.dumps(started))
 ALLOWED_READ_ROOTS = tuple(Path(os.path.realpath(r)) for r in ("/root/workspace", "/root/.agents", "/tmp"))
 def read_dir_args(raw_dirs):

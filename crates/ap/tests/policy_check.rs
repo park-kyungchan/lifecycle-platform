@@ -3232,6 +3232,23 @@ fn reviews_same_family_pairs_validation() {
         repo["reviews"]["same_family_pairs"],
         json!([["opus", "opus"]])
     );
+    // Guarded list includes the files that enforce this standing rule.
+    let guarded: Vec<&str> = repo["units"]["approval"]["guarded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for path in [
+        "content/skills/lead/scripts/lead-review",
+        "scripts/ap-adhoc-run",
+        "ci/check-policy-model-lists.py",
+    ] {
+        assert!(
+            guarded.contains(&path),
+            "units.approval.guarded missing {path}"
+        );
+    }
     assert_eq!(check(&Fake::json(&repo), None).unwrap()["status"], "ok");
     // Valid without `reviews.rank`.
     let mut no_rank = repo.clone();
@@ -3244,7 +3261,7 @@ fn reviews_same_family_pairs_validation() {
         .unwrap()
         .remove("same_family_pairs");
     assert_eq!(check(&Fake::json(&absent), None).unwrap()["status"], "ok");
-    // Malformed, wildcard, cross-family, unknown-family, unranked, and below-author pairs refused.
+    // Malformed, wildcard, duplicate, disallowed, never, cross-family, unknown-family, unranked, and below-author pairs refused.
     let too_many: Vec<Value> = (0..17).map(|_| json!(["opus", "opus"])).collect();
     for (bad, prefix) in [
         (json!("opus"), "reviews.same_family_pairs"),
@@ -3275,6 +3292,11 @@ fn reviews_same_family_pairs_validation() {
             "reviews.same_family_pairs.0",
         ),
         (json!([["opus", "sonnet"]]), "reviews.same_family_pairs.0"),
+        (
+            json!([["opus", "opus"], ["opus", "opus"]]),
+            "reviews.same_family_pairs.1",
+        ),
+        (json!([["fable", "fable"]]), "reviews.same_family_pairs.0"),
     ] {
         let mut p = repo.clone();
         p["reviews"]["same_family_pairs"] = bad.clone();
@@ -3293,10 +3315,50 @@ fn reviews_same_family_pairs_validation() {
             failure.detail
         );
     }
+    // Model matching `models.never` is refused even when listed in `models.allowed` and ranked.
+    {
+        let mut p = repo.clone();
+        p["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("opus-xhigh"));
+        p["reviews"]["rank"][0]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("opus-xhigh"));
+        p["reviews"]["same_family_pairs"] = json!([["opus-xhigh", "opus-xhigh"]]);
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!((reader, failure.code), (Some("reviews"), "policy_invalid"));
+        assert!(
+            failure
+                .detail
+                .as_str()
+                .is_some_and(|d| d.starts_with("reviews.same_family_pairs.0")),
+            "{}",
+            failure.detail
+        );
+    }
+    // Model matching `models.never` as `opus` directly is also refused.
+    {
+        let mut p = repo.clone();
+        p["models"]["never"].as_array_mut().unwrap().push(json!("opus"));
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!((reader, failure.code), (Some("reviews"), "policy_invalid"));
+        assert!(
+            failure
+                .detail
+                .as_str()
+                .is_some_and(|d| d.starts_with("reviews.same_family_pairs.0")),
+            "{}",
+            failure.detail
+        );
+    }
     // Cross-family and unknown-family are still refused even when `reviews.rank` is absent.
     for bad in [
         json!([["opus", "gemini-4-neon-high"]]),
         json!([["mystery-model", "mystery-model"]]),
+        json!([["opus", "opus"], ["opus", "opus"]]),
+        json!([["fable", "fable"]]),
     ] {
         let mut p = no_rank.clone();
         p["reviews"]["same_family_pairs"] = bad.clone();

@@ -24,7 +24,7 @@ pub(crate) struct GateAnswers {
     pub less: Vec<String>,
 }
 
-fn hex40(s: &str) -> bool {
+pub(super) fn hex40(s: &str) -> bool {
     s.len() == 40
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -419,6 +419,111 @@ fn is_pattern_dir_prefix(pattern: &str, path: &[u8]) -> bool {
         .is_some_and(|tail| tail.starts_with(b"/"))
 }
 
+struct DiffEntry<'a> {
+    new_mode: &'a [u8],
+    path: &'a [u8],
+}
+
+fn parse_raw_diff(raw: &[u8]) -> Result<Vec<DiffEntry<'_>>, Failure> {
+    if raw.is_empty() {
+        return Ok(vec![]);
+    }
+    let body = raw
+        .strip_suffix(b"\0")
+        .ok_or_else(|| unread("gate_files", "diff_unreadable", None))?;
+    let fields: Vec<&[u8]> = body.split(|b| *b == b'\0').collect();
+    if !fields.len().is_multiple_of(2) {
+        return Err(unread("gate_files", "diff_unreadable", None));
+    }
+    let mut out = Vec::with_capacity(fields.len() / 2);
+    for pair in fields.as_chunks::<2>().0 {
+        let meta = pair[0];
+        let path = pair[1];
+        if !meta.starts_with(b":") {
+            return Err(unread("gate_files", "diff_unreadable", None));
+        }
+        let parts: Vec<&[u8]> = meta[1..].split(|b| *b == b' ').collect();
+        if parts.len() != 5 {
+            return Err(unread("gate_files", "diff_unreadable", None));
+        }
+        out.push(DiffEntry {
+            new_mode: parts[1],
+            path,
+        });
+    }
+    Ok(out)
+}
+
+/// Returns changed paths between `base` and `head` matching `guarded` or `ci/gate-files.json`
+/// (reusing `read_list_at`, `parse_raw_diff`, and `review::outside`), or a short error reason so
+/// standing same-family admission fails closed whenever paths cannot be read (`specs/ap/review.md` R6).
+pub(super) fn matched_guarded_paths(
+    s: &mut impl System,
+    repository: &str,
+    base: &str,
+    head: &str,
+    guarded: &[String],
+) -> Result<Vec<String>, String> {
+    if !hex40(base) || !hex40(head) || base == head {
+        return Err("base_or_head_invalid".to_owned());
+    }
+    let clone = crate::policy::clone_of(s, repository).map_err(|f| f.code.to_owned())?;
+    let mut patterns: BTreeSet<String> = guarded.iter().cloned().collect();
+    patterns.insert(GATE_LIST_PATH.to_owned());
+    if let Some(list) = read_list_at(s, &clone, base).map_err(|_| "gate_files_unread".to_owned())? {
+        patterns.extend(list);
+    }
+    let raw = git_ok(
+        s,
+        &clone,
+        &[
+            "diff",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--no-relative",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            base,
+            head,
+        ],
+        30_000,
+        "gate_files",
+        "diff_failed",
+    )
+    .map_err(|_| "diff_failed".to_owned())?;
+    let entries = parse_raw_diff(&raw).map_err(|_| "diff_unreadable".to_owned())?;
+    let pattern_vec: Vec<String> = patterns.into_iter().collect();
+    let mut paths: Vec<String> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let hits = pattern_vec
+            .iter()
+            .any(|p| raw_matches_pattern(p, entry.path));
+        let dir_hit = pattern_vec
+            .iter()
+            .any(|p| is_pattern_dir_prefix(p, entry.path));
+        if (hits || dir_hit) && matches!(entry.new_mode, b"120000" | b"160000") {
+            return Err("path_unusable".to_owned());
+        }
+        let path = std::str::from_utf8(entry.path)
+            .ok()
+            .filter(|p| !p.chars().any(char::is_control))
+            .ok_or_else(|| "path_unusable".to_owned())?;
+        paths.push(path.to_owned());
+    }
+    let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let outside_set: BTreeSet<&str> = super::outside(&pattern_vec, &path_refs)
+        .into_iter()
+        .collect();
+    let mut matched: BTreeSet<String> = BTreeSet::new();
+    for p in paths {
+        if !outside_set.contains(p.as_str()) {
+            matched.insert(p);
+        }
+    }
+    Ok(matched.into_iter().collect())
+}
+
 fn changed_gate_files(
     s: &mut impl System,
     clone: &str,
@@ -470,26 +575,12 @@ fn changed_gate_files(
             list_not_refreshed: false,
         });
     }
-    let body = raw
-        .strip_suffix(b"\0")
-        .ok_or_else(|| unread("gate_files", "diff_unreadable", None))?;
-    let fields: Vec<&[u8]> = body.split(|b| *b == b'\0').collect();
-    if !fields.len().is_multiple_of(2) {
-        return Err(unread("gate_files", "diff_unreadable", None));
-    }
+    let entries = parse_raw_diff(&raw)?;
     let mut matched = BTreeSet::new();
     let mut unusable = BTreeSet::new();
-    for pair in fields.as_chunks::<2>().0 {
-        let meta = pair[0];
-        let path = pair[1];
-        if !meta.starts_with(b":") {
-            return Err(unread("gate_files", "diff_unreadable", None));
-        }
-        let parts: Vec<&[u8]> = meta[1..].split(|b| *b == b' ').collect();
-        if parts.len() != 5 {
-            return Err(unread("gate_files", "diff_unreadable", None));
-        }
-        let new_mode = parts[1];
+    for entry in entries {
+        let new_mode = entry.new_mode;
+        let path = entry.path;
         let hits = patterns.iter().any(|p| raw_matches_pattern(p, path));
         let dir_hit = patterns.iter().any(|p| is_pattern_dir_prefix(p, path));
         if (hits || dir_hit) && matches!(new_mode, b"120000" | b"160000") {
