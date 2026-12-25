@@ -665,6 +665,115 @@ fn kill_group(pgid: u32) {
             .status()
     });
 }
+/// Runs `program` like `Host.call`, holding `forks::forking` only across `spawn()` so
+/// `forks::settled()` waits for `fork..exec`, never for a child process to exit.
+fn host_call(program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+    use std::io::Read;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+    use std::time::Duration;
+    const LIMIT: u64 = 1_048_576;
+    let out_limit = if Path::new(program).file_name() == Some(std::ffi::OsStr::new("ont")) {
+        ap::host::ANSWER_LIMIT
+    } else {
+        LIMIT
+    };
+    let start = Instant::now();
+    let failed = |cause: &str, stream: Option<&str>| {
+        let mut detail = json!({
+            "cause": cause,
+            "ms": u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "bound_ms": ms,
+        });
+        if let Some(stream) = stream {
+            detail["stream"] = json!(stream);
+        }
+        if program == "ont" && cause == "timeout" {
+            detail["store"] = json!(ap::host::STORE_DOWN);
+        }
+        Failure {
+            code: "process_failed",
+            field: program.to_owned(),
+            detail,
+        }
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = forks::forking(|| cmd.spawn()).map_err(|_| failed("spawn", None))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| failed("spawn", None))?;
+    let body = if input.is_null() {
+        vec![]
+    } else {
+        serde_json::to_vec(input).map_err(|_| failed("stdin", None))?
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(stdin.write_all(&body));
+    });
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().ok_or_else(|| failed("spawn", None))?;
+    let stderr = child.stderr.take().ok_or_else(|| failed("spawn", None))?;
+    for (which, pipe, limit) in [
+        (true, Box::new(stdout) as Box<dyn Read + Send>, out_limit),
+        (false, Box::new(stderr) as Box<dyn Read + Send>, LIMIT),
+    ] {
+        let tx = out_tx.clone();
+        std::thread::spawn(move || {
+            let mut bytes = vec![];
+            let result = pipe
+                .take(limit + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| (which, bytes, limit));
+            let _ = tx.send(result);
+        });
+    }
+    let deadline = start + Duration::from_millis(ms);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill().and_then(|()| child.wait());
+                return Err(failed("timeout", None));
+            }
+        }
+    };
+    let written = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| failed("stdin", None))?;
+    if written.is_err() && status.success() {
+        return Err(failed("stdin", None));
+    }
+    let mut out = vec![];
+    let mut err = vec![];
+    for _ in 0..2 {
+        let (which, bytes, limit) = out_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| failed("output_read", None))?
+            .map_err(|_| failed("output_read", None))?;
+        if bytes.len() as u64 > limit {
+            return Err(failed(
+                "output_too_large",
+                Some(if which { "stdout" } else { "stderr" }),
+            ));
+        }
+        if which {
+            out = bytes;
+        } else {
+            err = bytes;
+        }
+    }
+    let exit = status.code().or_else(|| status.signal().map(|n| 128 + n));
+    Ok(Reply {
+        success: status.success(),
+        exit,
+        bytes: if out.is_empty() { err } else { out.clone() },
+        stdout: out,
+    })
+}
 impl System for Fake {
     fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
         // The sign-in's renewal (`specs/ap/run-limits.md` R15): answered here, never by the CLI.
@@ -752,7 +861,7 @@ impl System for Fake {
             let ont = self.ont.as_mut().unwrap();
             if let Some(engine) = ont.engine.clone() {
                 let engine = engine.to_str().unwrap().to_owned();
-                return forks::forking(|| Host.call(&engine, args, input, ms));
+                return host_call(&engine, args, input, ms);
             }
             return match ont.answer(args, input) {
                 Ok((success, v)) => {
@@ -782,7 +891,7 @@ impl System for Fake {
             });
         }
         if program != "systemctl" {
-            return forks::forking(|| Host.call(program, args, input, ms));
+            return host_call(program, args, input, ms);
         }
         let unit = args.last().unwrap();
         let (success, stdout) = match args[0].as_str() {
