@@ -3281,10 +3281,47 @@ fn trunk_error_row(trunk_key: &str, e: &Failure) -> Value {
     })
 }
 
+fn execute_run_trunk(
+    s: &mut impl System,
+    store: Option<&str>,
+    lpath: &str,
+    trunk_key: &str,
+    cfg: &WorkerConfig,
+) -> Result<(Value, u8), Failure> {
+    let trunks = store::search_bulk(s, store, "trunk", vec![])?;
+    if !trunks.iter().any(|(k, _)| k == trunk_key) {
+        return Err(error("invalid_input", "trunk"));
+    }
+    let pass = serve_trunk(s, store, lpath, trunk_key, cfg);
+    let (status, rows, exit) = match pass {
+        TrunkPass::Idle => ("done", vec![], 0),
+        TrunkPass::Busy => (
+            "busy",
+            vec![json!({"trunk": trunk_key, "status": "busy"})],
+            0,
+        ),
+        TrunkPass::Tried(v) => {
+            let base = if v["outcome"] == "landed" { 0 } else { 11 };
+            let served = v["merge"].as_str();
+            let more = match open_merges_of_trunk(s, store, trunk_key) {
+                Ok(open) => open
+                    .first()
+                    .is_some_and(|(k, _)| Some(k.as_str()) != served),
+                Err(_) => false,
+            };
+            let exit = if more { 13 } else { base };
+            ("done", vec![v], exit)
+        }
+        TrunkPass::Failed { error, .. } => ("done", vec![trunk_error_row(trunk_key, &error)], 12),
+    };
+    Ok((json!({"status": status, "merges": rows}), exit))
+}
+
 fn execute_run(
     s: &mut (impl System + Send),
     store: Option<&str>,
     once: bool,
+    trunk: Option<&str>,
 ) -> Result<(Value, u8), Failure> {
     let policy_val = crate::policy::policy(s)?.unwrap_or_else(|| json!({}));
     let merge_policy = policy::merge(&policy_val)?;
@@ -3297,6 +3334,9 @@ fn execute_run(
     };
 
     let lpath = lock_path(s);
+    if let Some(trunk_key) = trunk {
+        return execute_run_trunk(s, store, &lpath, trunk_key, &cfg);
+    }
     let mut trunks = store::search_bulk(s, store, "trunk", vec![])?;
     trunks.sort_by(|(a, _), (b, _)| a.cmp(b));
     let keys: Vec<&str> = trunks.iter().map(|(k, _)| k.as_str()).collect();
@@ -3388,7 +3428,7 @@ fn execute_run(
 /// Parsed CLI command of `ap merge` (`specs/ap/merge.md` R1).
 enum Command {
     Request,
-    Run { once: bool },
+    Run { once: bool, trunk: Option<String> },
     Status { text: bool },
     Withdraw,
     Approve,
@@ -3399,8 +3439,18 @@ fn parse_args(argv: &[OsString]) -> Result<Command, Failure> {
     let words: Option<Vec<&str>> = argv.iter().map(|a| a.to_str()).collect();
     match words.as_deref() {
         Some(["request"]) => Ok(Command::Request),
-        Some(["run"]) => Ok(Command::Run { once: false }),
-        Some(["run", "--once"]) => Ok(Command::Run { once: true }),
+        Some(["run"]) => Ok(Command::Run {
+            once: false,
+            trunk: None,
+        }),
+        Some(["run", "--once"]) => Ok(Command::Run {
+            once: true,
+            trunk: None,
+        }),
+        Some(["run", "--trunk", key]) if !key.is_empty() => Ok(Command::Run {
+            once: false,
+            trunk: Some((*key).to_owned()),
+        }),
         Some(["status"]) => Ok(Command::Status { text: false }),
         Some(["status", "--text"]) => Ok(Command::Status { text: true }),
         Some(["withdraw"]) => Ok(Command::Withdraw),
@@ -3441,8 +3491,8 @@ pub fn execute_in(
                 exit,
             })
         }
-        Command::Run { once } => {
-            let (value, exit) = execute_run(s, store, once)?;
+        Command::Run { once, trunk } => {
+            let (value, exit) = execute_run(s, store, once, trunk.as_deref())?;
             Ok(Output {
                 value,
                 text: None,

@@ -33,6 +33,7 @@ The files of this directory make `ap deliver` run with no session in the path. T
 | `ap-restore-drill-academy.service` | The same drill for the Academy's store, a unit of its own so that neither drill hides the other: `AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json`, `AP_DRILL_DOMAIN=academy_memory`, the record in the store of the work (`AP_DRILL_RECORD_STORE`), skipped without its settings (`ConditionPathExists=/etc/agent-platform/backup-academy.json`), a `/dev/shm` of its own (`TemporaryFileSystem=`) that the sweep of the other drill does not reach; `Environment=ONT_ROLE=measure`, limits and R52 confinement lines as `ap-restore-drill.service`; `ap watch` opens `failed ap-restore-drill-academy.service` | `/etc/systemd/system/ap-restore-drill-academy.service` |
 | `ap-restore-drill-academy.timer` | Starts `ap-restore-drill-academy.service` monthly on day 1 at 06:00 UTC (`OnCalendar=*-*-01 06:00:00 UTC`, `RandomizedDelaySec=1h`, `Persistent=true`) | `/etc/systemd/system/ap-restore-drill-academy.timer` |
 | `ap-merge.service` | One run of `/usr/local/bin/ap merge run` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `Environment=ONT_ROLE=train`, `Environment=HOME=/root`, `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`, R52 confinement lines, `SuccessExitStatus=10`, no `TimeoutStartSec` so a run can wait `merge.check_minutes` per merge) | `/etc/systemd/system/ap-merge.service` |
+| `ap-merge@.service` | Template unit running one merge on one trunk (`/usr/local/bin/ap merge run --trunk %i`, `Type=exec`, `SuccessExitStatus=13`, `RestartForceExitStatus=13`, `RestartSec=1`, `StartLimitIntervalSec=0` in `[Unit]`, no `[Install]`, no `TimeoutStartSec`, same `Slice`, `Nice`, `Environment` and R52 confinement lines as `ap-merge.service`) | `/etc/systemd/system/ap-merge@.service` |
 | `deploy/hooks/` | Hook entries for Antigravity (`agy.json`) and Claude Code (`claude.json`), merged at each target's hook key by `scripts/install-content.sh` (section "The CLI hooks") | `/root/.gemini/config/hooks.json`, `/root/.agy-accounts/<account>/.gemini/config/hooks.json`, `/root/.claude/settings.json` (and every Claude Code account's `settings.json`) |
 | `ap-merge.timer` | Fallback sweep starting `ap-merge.service` one minute after boot and one minute after each run ended | `/etc/systemd/system/ap-merge.timer` |
 | `ap-record-triage.timer` | Starts `ap-record-triage.service` (`ap watch --triage-records`, `specs/ap/watch.md` R54) two minutes after it is enabled (`OnActiveSec=2min`, so that `ap deliver`'s `enable --now` of this new timer runs the triage once after its delivery) and one day after each run began (`OnUnitActiveSec=1d`); read the run with `journalctl -u ap-record-triage.service -n 3 -o cat` (one JSON line of counts) | `/etc/systemd/system/ap-record-triage.timer` |
@@ -606,8 +607,8 @@ cat <<'JSON' | ont action apply --client ap-merge
 }
 JSON
 systemctl disable --now ap-merge.timer
-systemctl stop ap-merge.service
-systemctl is-active ap-merge.service                   # until it answers inactive or failed, not activating
+systemctl stop ap-merge.service 'ap-merge@*.service'
+systemctl is-active ap-merge.service 'ap-merge@*.service'   # until none answers active or activating
 ```
 
 ## Routes
