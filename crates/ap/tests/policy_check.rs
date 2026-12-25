@@ -3313,6 +3313,7 @@ fn hosts_pc_windows_of_each_form() {
     };
     check_refused(json!("bad"), "hosts.pc.windows");
     check_refused(json!({"min_free_mb": 512}), "hosts.pc.windows");
+    check_refused(json!({"target": "/t.json"}), "hosts.pc.windows");
     check_refused(
         json!({"ssh": "u@h", "identity": "/k", "min_free_mb": 512}),
         "hosts.pc.windows",

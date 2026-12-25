@@ -4979,7 +4979,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             true => {
                 let out = pc::place_or_wait(s, &q);
                 if author_pc_only && let Some(why) = out.windows_unknown {
-                    eprintln!("{}", check::windows_unknown_line(why));
+                    eprintln!("{}", crate::check::windows_unknown_line(why));
                 }
                 match out.place {
                     pc::Place::Pc(placed) => (

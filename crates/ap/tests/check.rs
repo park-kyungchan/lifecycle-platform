@@ -6538,4 +6538,22 @@ exit 2
     assert_eq!(r["reason"], "pc_memory_low");
     assert_eq!(r["pc_windows_available_mb"], Value::Null);
     assert_eq!(r["pc_windows_unknown"], Value::Null);
+
+    // PC answers with null Windows reading and low Linux memory -> cloud takes it, keeping pc_windows_unknown.
+    meminfo(&w, 1_048_576);
+    write_win(now_secs(), Value::Null);
+    let out = run();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let r = w.records().pop().unwrap();
+    assert_eq!(r["host"], "cloud");
+    assert_eq!(r["reason"], "pc_memory_low");
+    assert_eq!(r["pc_windows_available_mb"], Value::Null);
+    assert_eq!(r["pc_windows_unknown"], "null");
+    assert!(
+        lines(&out.stderr).iter().any(|l| {
+            l == "check: the free memory of Windows is unknown (null); its floor was not applied"
+        }),
+        "{:?}",
+        lines(&out.stderr)
+    );
 }

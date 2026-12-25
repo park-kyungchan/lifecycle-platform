@@ -390,6 +390,12 @@ class TestApPcMemory(unittest.TestCase):
             json.dumps({"ssh": "bad", "identity": PLANTED_IDENTITY}),
             json.dumps({"ssh": PLANTED_SSH, "identity": "relative/key"}),
             json.dumps({"ssh": PLANTED_SSH, "identity": f"{PLANTED_IDENTITY}\x00x"}),
+            json.dumps({"ssh": PLANTED_SSH, "identity": f"{PLANTED_IDENTITY}\nx"}),
+            json.dumps({"ssh": PLANTED_SSH, "identity": f"{PLANTED_IDENTITY}\x1bx"}),
+            json.dumps({"ssh": f"{PLANTED_SSH}\n", "identity": PLANTED_IDENTITY}),
+            json.dumps({"ssh": f"{PLANTED_SSH}\x00", "identity": PLANTED_IDENTITY}),
+            f'{{"ssh":"{PLANTED_SSH}","identity":"{PLANTED_IDENTITY}\\ud800"}}',
+            f'{{"ssh":"{PLANTED_SSH}\\ud800","identity":"{PLANTED_IDENTITY}"}}',
             json.dumps({"ssh": PLANTED_SSH, "identity": PLANTED_IDENTITY, "pad": "x" * 4096}),
         ]
         for raw in bad_targets:

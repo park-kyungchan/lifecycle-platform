@@ -1734,6 +1734,7 @@ fn place_after_pc(
     let Some(cloud) = &hosts.cloud else {
         return Place::Here(pc_reason, probe);
     };
+    let pc_windows_unknown = probe.as_ref().and_then(|pr| pr.windows_unknown);
     let env = s.environment();
     match place_cloud(s, &env, cloud, p, pc_reason, note) {
         Place::Here(why, _) if pc_reason != "pc_unreachable" => {
@@ -1741,6 +1742,18 @@ fn place_after_pc(
                 note(&format!("check: cloud not used ({why})"));
             }
             Place::Here(pc_reason, probe)
+        }
+        Place::Cloud {
+            probe: mut cloud_probe,
+            head,
+            reason,
+        } => {
+            cloud_probe.windows_unknown = pc_windows_unknown;
+            Place::Cloud {
+                probe: cloud_probe,
+                head,
+                reason,
+            }
         }
         place => place,
     }

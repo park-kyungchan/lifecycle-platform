@@ -36,6 +36,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 DEFAULT_POLICY = "/etc/agent-platform/policy.json"
 DEFAULT_OUTPUT = "/var/lib/agent-platform/pc-memory/windows.json"
@@ -48,6 +49,14 @@ _SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
 _TARGET_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 _TYPEPERF_LINE_RE = re.compile(r'^"[^"]+","([0-9]+(?:\.[0-9]+)?)"$')
+
+
+def _has_bad_str(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return any(unicodedata.category(ch) == "Cc" for ch in value)
 
 
 def ssh_ok(value: object) -> bool:
@@ -165,9 +174,9 @@ def read_target_file(target_path: str) -> tuple[str, str]:
         raise ValueError("target_invalid")
     ssh_target = data["ssh"]
     identity = data["identity"]
-    if not ssh_ok(ssh_target):
+    if not isinstance(ssh_target, str) or _has_bad_str(ssh_target) or not ssh_ok(ssh_target):
         raise ValueError("target_invalid")
-    if not isinstance(identity, str) or not identity.startswith("/") or "\x00" in identity:
+    if not isinstance(identity, str) or not identity.startswith("/") or _has_bad_str(identity):
         raise ValueError("target_invalid")
     return ssh_target, identity
 

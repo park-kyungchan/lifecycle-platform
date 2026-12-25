@@ -2218,7 +2218,7 @@ fn r20_without_hosts_pc_the_door_is_asked_and_answers_here() {
 }
 
 /// The keys of a row the door appends from a stage's report (`specs/ap/check.md` R15).
-const REPORTED_KEYS: [&str; 21] = [
+const REPORTED_KEYS: [&str; 22] = [
     "command",
     "dir",
     "end",
