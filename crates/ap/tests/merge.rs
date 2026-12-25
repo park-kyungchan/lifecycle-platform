@@ -253,6 +253,7 @@ struct FakeStore {
     next_seq: u64,
     store_busy_remaining: usize,
     force_start_refusal: VecDeque<String>,
+    fail_start_merge_for: Option<String>,
     force_merge_unit_refusal: Option<String>,
     applied_actions: Vec<(String, String, Value)>,
 }
@@ -273,6 +274,7 @@ impl FakeStore {
             next_seq: 1,
             store_busy_remaining: 0,
             force_start_refusal: VecDeque::new(),
+            fail_start_merge_for: None,
             force_merge_unit_refusal: None,
             applied_actions: vec![],
         }
@@ -617,6 +619,9 @@ impl FakeStore {
                     return Self::refuse(&forced);
                 }
                 let mk = p["merge"]["native_key"].as_str().unwrap();
+                if self.fail_start_merge_for.as_deref() == Some(mk) {
+                    return json!({"status": "refused", "code": "unavailable"});
+                }
                 let tk = p["trunk"]["native_key"].as_str().unwrap();
                 let rk = p["review"]["native_key"].as_str().unwrap();
                 let Some(m) = self.merges.get(mk).cloned() else {
@@ -960,6 +965,10 @@ struct Bed<'a> {
     /// `(gated, gate)`: until pull request `gate` is merged, the required check of pull request
     /// `gated` reads as pending.
     check_gate: Option<(u64, u64)>,
+    /// When set, the candidate check of this merge key concludes `failure`.
+    fail_check_for_merge: Option<String>,
+    /// When true, `PATCH repos/<r>/pulls/<n>` syncs `.base.sha` to the bare origin's current tip.
+    patch_follows_origin: bool,
     env_role: Option<String>,
     env_home: Option<String>,
     base_instant: Instant,
@@ -1023,6 +1032,8 @@ impl<'a> Bed<'a> {
             on_check_poll: None,
             land_extra_after_push: None,
             check_gate: None,
+            fail_check_for_merge: None,
+            patch_follows_origin: false,
             env_role: None,
             env_home: None,
             base_instant: Instant::now(),
@@ -1426,8 +1437,10 @@ impl System for Bed<'_> {
                     && argv[3].contains("/pulls/")
                 {
                     let num: u64 = argv[3].rsplit('/').next().unwrap().parse().unwrap();
+                    let base_ref = self.prs[&num].base_ref.clone();
+                    let origin_tip = self.patch_follows_origin.then(|| self.repo.tip(&base_ref));
                     let pr = self.prs.get_mut(&num).unwrap();
-                    if let Some(target) = pr.patch_syncs_to.clone() {
+                    if let Some(target) = origin_tip.or_else(|| pr.patch_syncs_to.clone()) {
                         pr.base_shas.clear();
                         pr.base_shas.push_back(target);
                     }
@@ -1553,13 +1566,33 @@ impl System for Bed<'_> {
                     } else {
                         "*".to_owned()
                     };
-                    let v = match self.commit_checks.get_mut(&lookup_key) {
-                        Some(q) if q.len() > 1 => q.pop_front().unwrap(),
-                        Some(q) => q
-                            .front()
-                            .cloned()
-                            .unwrap_or_else(|| json!({"check_runs": []})),
-                        None => json!({"check_runs": []}),
+                    let fail_this = self.fail_check_for_merge.as_deref().is_some_and(|mk| {
+                        self.store
+                            .merges
+                            .get(mk)
+                            .and_then(|m| m["candidate"].as_str())
+                            == Some(commit.as_str())
+                    });
+                    let v = if fail_this {
+                        json!({
+                            "check_runs": [{
+                                "id": 100,
+                                "name": "rust",
+                                "status": "completed",
+                                "conclusion": "failure",
+                                "completed_at": "2026-12-10T00:05:00Z",
+                                "app": {"id": 15368, "slug": "github-actions"},
+                            }]
+                        })
+                    } else {
+                        match self.commit_checks.get_mut(&lookup_key) {
+                            Some(q) if q.len() > 1 => q.pop_front().unwrap(),
+                            Some(q) => q
+                                .front()
+                                .cloned()
+                                .unwrap_or_else(|| json!({"check_runs": []})),
+                            None => json!({"check_runs": []}),
+                        }
                     };
                     // One workflow run, whose latest attempt holds the newest of these checks.
                     let latest = v["check_runs"].as_array().unwrap().iter();
@@ -4715,8 +4748,9 @@ fn train_per_trunk_an_error_of_one_trunk_does_not_stop_the_next() {
 }
 
 // spec: specs/ap/merge.md#R1
+// spec: specs/ap/merge.md#R3
 #[test]
-fn train_per_trunk_exit_10_when_some_landed_11_when_none_and_one_merge_a_trunk() {
+fn train_per_trunk_exit_10_when_some_landed_11_when_none_and_drains_trunk() {
     // Some landed and another closed without landing: 10.
     let repo = BareRepo::new("per-trunk-exit10");
     let (mut bed, m1, m2) = two_trunk_bed(&repo);
@@ -4746,13 +4780,15 @@ fn train_per_trunk_exit_10_when_some_landed_11_when_none_and_one_merge_a_trunk()
     assert_eq!(out.exit, 12, "{}", out.value);
     assert_eq!(bed.store.merges[&m2]["status"], "queued");
 
-    // At most one merge a trunk a pass: a second queued merge of main waits for the next pass.
-    let repo = BareRepo::new("per-trunk-one-a-pass");
+    // Drains the trunk in one pass: a second queued merge of main lands after the first.
+    let repo = BareRepo::new("per-trunk-drains");
     let (mut bed, m1, _) = two_trunk_bed(&repo);
     let h3 = repo.commit_from("main", "feat/3", "b.txt", "b3\n", "pr 3");
     let tip = repo.tip("main");
+    bed.patch_follows_origin = true;
     bed.add_pr(3, "feat/3", &h3, &tip);
     bed.add_accept_review("rev-3", 3, &h3);
+    bed.set_commit_check_success();
     bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
     // A request finds the repository's first trunk: show it the main trunk alone.
     let dev = bed.store.trunks.remove(DEV_KEY).unwrap();
@@ -4763,9 +4799,339 @@ fn train_per_trunk_exit_10_when_some_landed_11_when_none_and_one_merge_a_trunk()
     bed.store.trunks.insert(DEV_KEY.to_owned(), dev);
     let out = bed.run_all().unwrap();
     assert_eq!(out.exit, 0, "{}", out.value);
-    assert_eq!(out.value["merges"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        out.value["merges"].as_array().unwrap().len(),
+        3,
+        "{}",
+        out.value
+    );
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m3]["outcome"], "landed");
+}
+
+/// Builds a trunk with three diverging commits (`feat/1`, `feat/2`, `feat/3`) queued as
+/// `machine_merge`s after a commit on `main`.
+fn three_machine_merges(repo: &BareRepo) -> (Bed<'_>, [String; 3], [String; 3]) {
+    let base = repo.tip("main");
+    let h1 = repo.commit_from("main", "feat/1", "f1.txt", "one\n", "pr 1");
+    let h2 = repo.commit_from("main", "feat/2", "f2.txt", "two\n", "pr 2");
+    let h3 = repo.commit_from("main", "feat/3", "f3.txt", "three\n", "pr 3");
+    let tip = repo.commit_on("main", "main.txt", "moved\n", "main moves");
+    let mut bed = Bed::new(repo);
+    bed.patch_follows_origin = true;
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+    bed.set_commit_check_success();
+    let mut merges = Vec::with_capacity(3);
+    for (n, branch, h) in [(1, "feat/1", &h1), (2, "feat/2", &h2), (3, "feat/3", &h3)] {
+        bed.add_pr(n, branch, h, &base);
+        bed.add_accept_review(&format!("rev-{n}"), n, h);
+        let mk = bed.req(&req_body(n, h)).unwrap().value["merge"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Distinct queued_at keeps queue order unambiguous.
+        bed.clock += Duration::from_secs(1);
+        merges.push(mk);
+    }
+    (
+        bed,
+        [merges[0].clone(), merges[1].clone(), merges[2].clone()],
+        [h1, h2, h3],
+    )
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_three_queued_merges_land_in_one_pass() {
+    let repo = BareRepo::new("r3-three-drain");
+    let (mut bed, [m1, m2, m3], _) = three_machine_merges(&repo);
+
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    let rows = out.value["merges"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{}", out.value);
+    assert_eq!(rows[0]["merge"], m1);
+    assert_eq!(rows[1]["merge"], m2);
+    assert_eq!(rows[2]["merge"], m3);
+    assert!(rows.iter().all(|r| r["outcome"] == "landed"), "{rows:?}");
+
+    let c1 = bed.store.merges[&m1]["candidate"].as_str().unwrap();
+    let c2 = bed.store.merges[&m2]["candidate"].as_str().unwrap();
+    let c3 = bed.store.merges[&m3]["candidate"].as_str().unwrap();
+    assert_eq!(bed.store.merges[&m2]["base"], c1);
+    assert_eq!(bed.store.merges[&m3]["base"], c2);
+    assert_eq!(repo.tip("main"), c3);
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_second_check_fails_third_lands_on_first() {
+    let repo = BareRepo::new("r3-second-fails");
+    let (mut bed, [m1, m2, m3], [_, h2, _]) = three_machine_merges(&repo);
+    bed.fail_check_for_merge = Some(m2.clone());
+
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 10, "{}", out.value);
+    let rows = out.value["merges"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{}", out.value);
+    assert_eq!(rows[0]["merge"], m1);
+    assert_eq!(rows[0]["outcome"], "landed");
+    assert_eq!(rows[1]["merge"], m2);
+    assert_eq!(rows[1]["outcome"], "check_failed");
+    assert_eq!(rows[2]["merge"], m3);
+    assert_eq!(rows[2]["outcome"], "landed");
+
+    let c1 = bed.store.merges[&m1]["candidate"].as_str().unwrap();
+    let c3 = bed.store.merges[&m3]["candidate"].as_str().unwrap();
+    assert_eq!(bed.store.merges[&m3]["base"], c1);
+    assert_eq!(repo.tip("main"), c3);
+    let ancestor = Command::new("git")
+        .args([
+            "-C",
+            repo.bare.to_str().unwrap(),
+            "merge-base",
+            "--is-ancestor",
+            &h2,
+            c3,
+        ])
+        .status()
+        .unwrap();
+    assert!(!ancestor.success(), "failed PR #2 must not be in trunk");
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_second_withdrawn_while_first_checked_is_not_served() {
+    let repo = BareRepo::new("r3-second-withdrawn");
+    let (mut bed, [m1, m2, m3], _) = three_machine_merges(&repo);
+    let m2_hook = m2.clone();
+    bed.on_check_poll = Some(Box::new(move |st| {
+        let m = st.merges.get_mut(&m2_hook).unwrap();
+        m["status"] = json!("closed");
+        m["outcome"] = json!("withdrawn");
+    }));
+
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    let rows = out.value["merges"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{}", out.value);
+    assert_eq!(rows[0]["merge"], m1);
+    assert_eq!(rows[1]["merge"], m3);
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m2]["outcome"], "withdrawn");
+    assert_eq!(bed.store.merges[&m3]["outcome"], "landed");
+    assert!(
+        !bed.store
+            .applied_actions
+            .iter()
+            .any(|(a, _, p)| a == "start_merge" && p["merge"]["native_key"] == m2)
+    );
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_policy_guarded_paths_change_between_merges() {
+    let repo = BareRepo::new("r3-policy-reload");
+    let base = repo.commit_on("main", "shared.txt", "1\n2\n3\n4\n5\n", "seed shared");
+    let h1 = repo.commit_from("main", "feat/1", "f1.txt", "one\n", "pr 1");
+    let h2 = repo.commit_from("main", "feat/2", "shared.txt", "1-pr\n2\n3\n4\n5\n", "pr 2");
+    let tip = repo.commit_on("main", "shared.txt", "1\n2\n3\n4\n5-main\n", "main shared");
+    let mut bed = Bed::new(&repo);
+    bed.patch_follows_origin = true;
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+    bed.set_commit_check_success();
+    // Guarded initially does not match shared.txt; rewrite policy while m1 is checked.
+    bed.add_pr(1, "feat/1", &h1, &base);
+    bed.add_accept_review("rev-1", 1, &h1);
+    let m1 = bed.req(&req_body(1, &h1)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bed.clock += Duration::from_secs(1);
+    bed.add_pr(2, "feat/2", &h2, &base);
+    bed.add_accept_review("rev-2", 2, &h2);
+    let m2 = bed.req(&req_body(2, &h2)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let policy_path = repo.policy.clone();
+    bed.on_check_poll = Some(Box::new(move |_| {
+        let mut policy: Value = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+        policy["units"]["approval"]["guarded"] = json!(["shared.txt"]);
+        fs::write(&policy_path, policy.to_string()).unwrap();
+    }));
+
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 10, "{}", out.value);
+    let rows = out.value["merges"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{}", out.value);
+    assert_eq!(rows[0]["merge"], m1);
+    assert_eq!(rows[0]["outcome"], "landed");
+    assert_eq!(rows[1]["merge"], m2);
+    assert_eq!(rows[1]["outcome"], "needs_approval");
+    assert_eq!(bed.store.merges[&m2]["outcome"], "needs_approval");
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_store_error_on_second_ends_part_exit_12_no_loop() {
+    let repo = BareRepo::new("r3-store-error-second");
+    let (mut bed, [m1, m2, _], _) = three_machine_merges(&repo);
+    bed.store.fail_start_merge_for = Some(m2.clone());
+
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 12, "{}", out.value);
+    let rows = out.value["merges"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{}", out.value);
+    assert_eq!(rows[0]["merge"], m1);
+    assert_eq!(rows[0]["outcome"], "landed");
+    assert_eq!(rows[1]["trunk"], TRUNK_KEY);
+    assert!(rows[1]["error"].is_object(), "{rows:?}");
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m2]["status"], "queued");
+    assert_eq!(
+        bed.store
+            .applied_actions
+            .iter()
+            .filter(|(a, _, p)| a == "start_merge" && p["merge"]["native_key"] == m2)
+            .count(),
+        1
+    );
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_binary_change_stops_drain_and_requests_exec() {
+    // Changed after first landing: second stays queued, pass asks for exec.
+    let repo = BareRepo::new("r3-bin-changed");
+    let (mut bed, [m1, m2, _], _) = three_machine_merges(&repo);
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let (out, should_exec) = merge::execute_run_with(&mut bed, None, false, &|| {
+        checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        false
+    })
+    .unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert!(should_exec, "expected exec request when binary changed");
+    assert_eq!(
+        out.value["merges"].as_array().unwrap().len(),
+        1,
+        "{}",
+        out.value
+    );
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m2]["status"], "queued");
+    assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Unchanged: drains all and does not ask for exec.
+    let repo = BareRepo::new("r3-bin-same");
+    let (mut bed, [m1, m2, m3], _) = three_machine_merges(&repo);
+    let (out, should_exec) = merge::execute_run_with(&mut bed, None, false, &|| true).unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert!(!should_exec);
+    assert_eq!(
+        out.value["merges"].as_array().unwrap().len(),
+        3,
+        "{}",
+        out.value
+    );
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m3]["outcome"], "landed");
+
+    // Error on another trunk: does not ask for exec even if one trunk saw a change.
+    let repo = BareRepo::new("r3-bin-changed-error");
+    let (mut bed, m1, _) = two_trunk_bed(&repo);
+    let h3 = repo.commit_from("main", "feat/3", "b.txt", "b3\n", "pr 3");
+    let tip = repo.tip("main");
+    bed.patch_follows_origin = true;
+    bed.add_pr(3, "feat/3", &h3, &tip);
+    bed.add_accept_review("rev-3", 3, &h3);
+    bed.set_commit_check_success();
+    bed.store.trunks.get_mut(TRUNK_KEY).unwrap()["tip"] = json!(tip);
+    let dev = bed.store.trunks.remove(DEV_KEY).unwrap();
+    let m3 = bed.req(&req_body(3, &h3)).unwrap().value["merge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bed.store.trunks.insert(DEV_KEY.to_owned(), dev);
+    bed.store.trunks.get_mut(DEV_KEY).unwrap()["active_merge"] =
+        FakeStore::obj_id("merge", "mrg-missing");
+    let (out, should_exec) = merge::execute_run_with(&mut bed, None, false, &|| false).unwrap();
+    assert_eq!(out.exit, 12, "{}", out.value);
+    assert!(!should_exec, "must not exec when a trunk ended in error");
     assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
     assert_eq!(bed.store.merges[&m3]["status"], "queued");
+
+    // --once: never asks still_same and never asks for exec.
+    let repo = BareRepo::new("r3-bin-once");
+    let (mut bed, [m1, m2, _], _) = three_machine_merges(&repo);
+    let called = std::sync::atomic::AtomicBool::new(false);
+    let (out, should_exec) = merge::execute_run_with(&mut bed, None, true, &|| {
+        called.store(true, std::sync::atomic::Ordering::SeqCst);
+        false
+    })
+    .unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert!(!should_exec);
+    assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m2]["status"], "queued");
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_two_trunks_merge_queued_on_second_while_first_checked_lands() {
+    let repo = BareRepo::new("r3-two-trunks-late-queue");
+    let (mut bed, m1, m2) = two_trunk_bed(&repo);
+    let mut policy: Value = serde_json::from_slice(&fs::read(&repo.policy).unwrap()).unwrap();
+    policy["merge"]["check_minutes"] = json!(1440);
+    fs::write(&repo.policy, policy.to_string()).unwrap();
+    // Remove m2 before the pass starts, then queue it on dev when main's check is polled.
+    let m2_obj = bed.store.merges.remove(&m2).unwrap();
+    let m2_key = m2.clone();
+    bed.check_gate = Some((1, 2));
+    bed.on_check_poll = Some(Box::new(move |st| {
+        st.merges.insert(m2_key.clone(), m2_obj.clone());
+    }));
+
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    let rows = out.value["merges"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{}", out.value);
+    assert_eq!(bed.store.merges[&m1]["outcome"], "landed");
+    assert_eq!(bed.store.merges[&m2]["outcome"], "landed");
+}
+
+// spec: specs/ap/merge.md#R3
+#[test]
+fn r3_empty_store_ends_at_once_without_pausing() {
+    let repo = BareRepo::new("r3-empty-store");
+    let mut bed = Bed::new(&repo);
+    bed.store.trunks.clear();
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert_eq!(out.value, json!({"status": "done", "merges": []}));
+    assert_eq!(bed.clock, Duration::ZERO);
+
+    // Also two trunks with empty queues: ends at once without pausing.
+    let repo = BareRepo::new("r3-empty-queues");
+    let mut bed = Bed::new(&repo);
+    let dev_tip = repo.commit_from("main", "dev", "dev.txt", "dev\n", "dev base");
+    bed.store.trunks.insert(
+        DEV_KEY.to_owned(),
+        json!({
+            "repository": REPO,
+            "branch": "dev",
+            "tip": dev_tip,
+            "active_merge": null,
+            "declared_at": "2026-12-10T00:00:00Z",
+        }),
+    );
+    let out = bed.run_all().unwrap();
+    assert_eq!(out.exit, 0, "{}", out.value);
+    assert_eq!(out.value, json!({"status": "done", "merges": []}));
+    assert_eq!(bed.clock, Duration::ZERO);
 }
 
 // spec: specs/ap/merge.md#R3

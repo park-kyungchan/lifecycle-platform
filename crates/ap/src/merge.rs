@@ -2,9 +2,10 @@
 //!
 //! `ap merge request` validates a pull request and its newest closed accepting packet review,
 //! applies `request_merge`, and starts `ap-merge.service` best-effort.
-//! `ap merge run` serves each declared trunk once a pass under a lock file of its own (derived
+//! `ap merge run` drains each declared trunk's queue under a lock file of its own (derived
 //! from `AP_MERGE_LOCK`, default `/var/lib/agent-platform/merge.lock`, and the trunk's key), one
-//! thread a trunk. It builds deterministic merge candidates via `accept::merge_tree_kept` and `git commit-tree`,
+//! thread a trunk, waiting 15 s when idle while another trunk still serves a merge, and replacing
+//! itself with the installed `ap` before a further merge if that file changed. It builds deterministic merge candidates via `accept::merge_tree_kept` and `git commit-tree`,
 //! runs required checks, applies `permit_landing`, lands without bypass or force push, reads the
 //! real branch back before `close_merge`, runs `merge_unit`, starts `ap-deliver.service`
 //! best-effort, and recovers started merges across restarts.
@@ -37,9 +38,12 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Condvar, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -3177,69 +3181,283 @@ fn trunk_lock_path(lpath: &str, trunk_key: &str) -> String {
     format!("{lpath}.{name}")
 }
 
-/// What one trunk's part of a pass ended as.
-enum TrunkPass {
-    /// Another process holds the trunk's lock.
-    Busy,
-    /// Nothing queued or started on the trunk.
-    Idle,
-    /// One merge was tried: its answer (`outcome` says whether it landed).
-    Tried(Value),
-    /// The trunk's part ended in an error; `after_work` is true once a merge was in hand.
-    Failed { error: Failure, after_work: bool },
+/// How long an idle trunk waits before reading its queue again while another trunk serves a merge (R3).
+const IDLE_WAIT: Duration = Duration::from_secs(15);
+
+/// File identity of the installed `ap` read when a pass begins (`specs/ap/merge.md` R3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BinaryId {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    ctime: i64,
+    ctime_nsec: i64,
 }
 
-/// Serves one trunk once under its own lock (`specs/ap/merge.md` R3): recovers its started
-/// merge, else processes its first queued one.
+fn read_binary_id(path: &Path) -> Option<BinaryId> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(BinaryId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    })
+}
+
+/// Whether the installed program at `path` is still the file identified by `started` (R3).
+/// Returns `true` when the program was not started from an absolute path.
+fn same_binary(path: Option<&Path>, started: Option<BinaryId>) -> bool {
+    let Some(path) = path else {
+        return true;
+    };
+    let Some(started) = started else {
+        return false;
+    };
+    read_binary_id(path) == Some(started)
+}
+
+/// Replaces this process by `path` with `argv` and the current environment (R3).
+/// Only returns on failure.
+fn exec_installed(path: &Path, argv: &[OsString]) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(path).args(argv).exec()
+}
+
+/// Coordinates trunk threads in one `ap merge run` pass without `--once` (R3).
+struct PassSync {
+    /// `(undecided, serving)`: trunks that have not finished their first queue read, and trunks
+    /// currently serving a merge (or re-reading their queue right after closing one).
+    state: Mutex<(usize, usize)>,
+    changed: Condvar,
+}
+
+impl PassSync {
+    fn new(trunks: usize) -> Self {
+        Self {
+            state: Mutex::new((trunks, 0)),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+struct PassGuard<'a> {
+    sync: &'a PassSync,
+    undecided: bool,
+    serving: bool,
+}
+
+impl PassGuard<'_> {
+    fn set_serving(&mut self) {
+        if !self.undecided && self.serving {
+            return;
+        }
+        let mut st = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.undecided {
+            st.0 -= 1;
+            self.undecided = false;
+        }
+        if !self.serving {
+            st.1 += 1;
+            self.serving = true;
+        }
+        self.sync.changed.notify_all();
+    }
+
+    /// Marks this trunk idle and reports whether another trunk is still serving a merge.
+    /// Waits on the condvar (never the port's `pause`) until every trunk has completed its first
+    /// queue read or some trunk is serving.
+    fn set_idle_and_others_serving(&mut self) -> bool {
+        let mut st = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.undecided {
+            st.0 -= 1;
+            self.undecided = false;
+        }
+        if self.serving {
+            st.1 -= 1;
+            self.serving = false;
+        }
+        self.sync.changed.notify_all();
+        while st.0 > 0 && st.1 == 0 {
+            st = self
+                .sync
+                .changed
+                .wait(st)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        st.1 > 0
+    }
+}
+
+impl Drop for PassGuard<'_> {
+    fn drop(&mut self) {
+        if !self.undecided && !self.serving {
+            return;
+        }
+        let mut st = self
+            .sync
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.undecided {
+            st.0 -= 1;
+            self.undecided = false;
+        }
+        if self.serving {
+            st.1 -= 1;
+            self.serving = false;
+        }
+        self.sync.changed.notify_all();
+    }
+}
+
+fn read_worker_config(s: &impl System) -> Result<WorkerConfig, Failure> {
+    let policy_val = crate::policy::policy(s)?.unwrap_or_else(|| json!({}));
+    let merge_policy = policy::merge(&policy_val)?;
+    let guarded = policy::approval(&policy_val)?
+        .map(|a| a.guarded)
+        .unwrap_or_default();
+    Ok(WorkerConfig {
+        check_minutes: merge_policy.check_minutes,
+        guarded,
+    })
+}
+
+/// What one trunk's part of a pass ended as.
+struct TrunkResult {
+    /// Another process holds the trunk's lock.
+    busy: bool,
+    /// Every merge served on this trunk, in the order served.
+    tried: Vec<Value>,
+    /// Error that ended this trunk's part; `bool` is true once a merge was in hand.
+    error: Option<(Failure, bool)>,
+    /// True when the part stopped before a further merge because the installed program changed (R3).
+    stale: bool,
+}
+
+/// Serves one trunk under its own lock (`specs/ap/merge.md` R3). With `sync` (`ap merge run`
+/// without `--once`), drains the queue, waits `IDLE_WAIT` while another trunk still serves a
+/// merge, re-reads trunk, queue and policy for each merge, and checks `still_same` before each
+/// further merge. Without `sync` (`--once`), serves at most one merge.
 fn serve_trunk(
     s: &mut impl System,
     store: Option<&str>,
     lpath: &str,
     trunk_key: &str,
-    cfg: &WorkerConfig,
-) -> TrunkPass {
+    sync: Option<&PassSync>,
+    still_same: &(impl Fn() -> bool + Sync),
+) -> TrunkResult {
+    let mut guard = sync.map(|sync| PassGuard {
+        sync,
+        undecided: true,
+        serving: false,
+    });
+    let mut res = TrunkResult {
+        busy: false,
+        tried: vec![],
+        error: None,
+        stale: false,
+    };
     let _lock = match try_lock(&trunk_lock_path(lpath, trunk_key)) {
         LockResult::Acquired(f) => f,
-        LockResult::Busy => return TrunkPass::Busy,
+        LockResult::Busy => {
+            res.busy = true;
+            return res;
+        }
         LockResult::Error(error) => {
-            return TrunkPass::Failed {
-                error,
-                after_work: false,
-            };
+            res.error = Some((error, false));
+            return res;
         }
     };
-    let before = |error| TrunkPass::Failed {
-        error,
-        after_work: false,
-    };
-    let mut clones: BTreeMap<String, TrunkClone> = BTreeMap::new();
-    let trunk = match store::get_of::<objects::Trunk>(s, store, trunk_key) {
-        Ok(Some(t)) => t,
-        Ok(None) => return TrunkPass::Idle,
-        Err(e) => return before(e),
-    };
-    let served = if let Some(active_key) = trunk["active_merge"]["native_key"].as_str() {
-        recover_started_merge(s, store, &mut clones, trunk_key, &trunk, active_key, cfg).map(Some)
-    } else {
-        let open = match open_merges_of_trunk(s, store, trunk_key) {
-            Ok(o) => o,
-            Err(e) => return before(e),
-        };
-        match open.first() {
-            None => return TrunkPass::Idle,
-            Some((mk, mf)) if mf["status"] == "started" => {
-                recover_started_merge(s, store, &mut clones, trunk_key, &trunk, mk, cfg).map(Some)
+    loop {
+        let trunk = match store::get_of::<objects::Trunk>(s, store, trunk_key) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                if let Some(g) = &mut guard
+                    && g.set_idle_and_others_serving()
+                {
+                    s.pause(IDLE_WAIT);
+                    continue;
+                }
+                return res;
             }
-            Some((mk, _)) => process_queued_merge(s, store, &mut clones, trunk_key, mk, cfg),
+            Err(e) => {
+                res.error = Some((e, false));
+                return res;
+            }
+        };
+        let active_key = trunk["active_merge"]["native_key"]
+            .as_str()
+            .map(str::to_owned);
+        let next = if let Some(mk) = active_key {
+            Some((mk, true))
+        } else {
+            let open = match open_merges_of_trunk(s, store, trunk_key) {
+                Ok(o) => o,
+                Err(e) => {
+                    res.error = Some((e, false));
+                    return res;
+                }
+            };
+            open.into_iter()
+                .next()
+                .map(|(mk, mf)| (mk, mf["status"] == "started"))
+        };
+        let Some((mk, is_started)) = next else {
+            if let Some(g) = &mut guard
+                && g.set_idle_and_others_serving()
+            {
+                s.pause(IDLE_WAIT);
+                continue;
+            }
+            return res;
+        };
+        if guard.is_some() && !res.tried.is_empty() && !still_same() {
+            res.stale = true;
+            return res;
         }
-    };
-    match served {
-        Ok(Some(v)) => TrunkPass::Tried(v),
-        Ok(None) => TrunkPass::Idle,
-        Err(error) => TrunkPass::Failed {
-            error,
-            after_work: true,
-        },
+        let cfg = match read_worker_config(s) {
+            Ok(c) => c,
+            Err(e) => {
+                res.error = Some((e, false));
+                return res;
+            }
+        };
+        if let Some(g) = &mut guard {
+            g.set_serving();
+        }
+        let mut clones: BTreeMap<String, TrunkClone> = BTreeMap::new();
+        let served = if is_started {
+            recover_started_merge(s, store, &mut clones, trunk_key, &trunk, &mk, &cfg).map(Some)
+        } else {
+            process_queued_merge(s, store, &mut clones, trunk_key, &mk, &cfg)
+        };
+        match served {
+            Ok(Some(v)) => {
+                res.tried.push(v);
+                if guard.is_none() {
+                    return res;
+                }
+            }
+            Ok(None) => {
+                if guard.is_none() {
+                    return res;
+                }
+            }
+            Err(error) => {
+                res.error = Some((error, true));
+                return res;
+            }
+        }
     }
 }
 
@@ -3254,52 +3472,43 @@ fn execute_run(
     s: &mut (impl System + Send),
     store: Option<&str>,
     once: bool,
-) -> Result<(Value, u8), Failure> {
-    let policy_val = crate::policy::policy(s)?.unwrap_or_else(|| json!({}));
-    let merge_policy = policy::merge(&policy_val)?;
-    let guarded = policy::approval(&policy_val)?
-        .map(|a| a.guarded)
-        .unwrap_or_default();
-    let cfg = WorkerConfig {
-        check_minutes: merge_policy.check_minutes,
-        guarded,
-    };
+    still_same: &(impl Fn() -> bool + Sync),
+) -> Result<(Value, u8, bool), Failure> {
+    let _ = read_worker_config(s)?;
 
     let lpath = lock_path(s);
     let mut trunks = store::search_bulk(s, store, "trunk", vec![])?;
     trunks.sort_by(|(a, _), (b, _)| a.cmp(b));
     let keys: Vec<&str> = trunks.iter().map(|(k, _)| k.as_str()).collect();
 
-    let mut passes: Vec<TrunkPass> = vec![];
+    let mut passes: Vec<TrunkResult> = vec![];
     if once {
         // At most one merge in all: the trunks in key order, the first with work.
         for key in &keys {
-            let pass = serve_trunk(s, store, &lpath, key, &cfg);
-            let stop = match &pass {
-                TrunkPass::Tried(_)
-                | TrunkPass::Failed {
-                    after_work: true, ..
-                } => true,
-                TrunkPass::Busy | TrunkPass::Idle | TrunkPass::Failed { .. } => false,
-            };
+            let pass = serve_trunk(s, store, &lpath, key, None, still_same);
+            let stop = !pass.tried.is_empty()
+                || pass
+                    .error
+                    .as_ref()
+                    .is_some_and(|(_, after_work)| *after_work);
             passes.push(pass);
             if stop {
                 break;
             }
         }
-    } else {
+    } else if !keys.is_empty() {
         // One thread a trunk, so that a wait for one trunk's check holds no other trunk.
         let real_clock = shared::follows_wall_clock(&*s);
-        let port = std::sync::Mutex::new(&mut *s);
-        let port = &port;
-        let (lpath, cfg) = (&lpath, &cfg);
+        let sync = PassSync::new(keys.len());
+        let port = Mutex::new(&mut *s);
+        let (port, sync, lpath) = (&port, &sync, &lpath);
         passes = std::thread::scope(|scope| {
             let handles: Vec<_> = keys
                 .iter()
                 .map(|key| {
                     scope.spawn(move || {
                         let mut shared = shared::Shared::new(port, real_clock);
-                        serve_trunk(&mut shared, store, lpath, key, cfg)
+                        serve_trunk(&mut shared, store, lpath, key, Some(sync), still_same)
                     })
                 })
                 .collect();
@@ -3314,26 +3523,25 @@ fn execute_run(
     }
 
     let mut rows: Vec<Value> = vec![];
-    let (mut tried, mut landed, mut failed, mut busy) = (0usize, 0usize, false, 0usize);
+    let (mut tried, mut landed, mut failed, mut busy, mut stale) =
+        (0usize, 0usize, false, 0usize, false);
     for (key, pass) in keys.iter().zip(passes) {
-        match pass {
-            TrunkPass::Idle => {}
-            TrunkPass::Busy => {
-                busy += 1;
-                rows.push(json!({"trunk": key, "status": "busy"}));
-            }
-            TrunkPass::Tried(v) => {
-                tried += 1;
-                if v["outcome"] == "landed" {
-                    landed += 1;
-                }
-                rows.push(v);
-            }
-            TrunkPass::Failed { error, .. } => {
-                failed = true;
-                rows.push(trunk_error_row(key, &error));
-            }
+        if pass.busy {
+            busy += 1;
+            rows.push(json!({"trunk": key, "status": "busy"}));
         }
+        for v in pass.tried {
+            tried += 1;
+            if v["outcome"] == "landed" {
+                landed += 1;
+            }
+            rows.push(v);
+        }
+        if let Some((error, _)) = pass.error {
+            failed = true;
+            rows.push(trunk_error_row(key, &error));
+        }
+        stale |= pass.stale;
     }
     let status_code = if failed {
         12
@@ -3349,7 +3557,12 @@ fn execute_run(
     } else {
         "done"
     };
-    Ok((json!({"status": status, "merges": rows}), status_code))
+    let should_exec = !once && !failed && stale;
+    Ok((
+        json!({"status": status, "merges": rows}),
+        status_code,
+        should_exec,
+    ))
 }
 
 // ---- Public Entrypoints & CLI ------------------------------------------------------------------
@@ -3411,7 +3624,7 @@ pub fn execute_in(
             })
         }
         Command::Run { once } => {
-            let (value, exit) = execute_run(s, store, once)?;
+            let (value, exit, _) = execute_run(s, store, once, &|| true)?;
             Ok(Output {
                 value,
                 text: None,
@@ -3465,6 +3678,26 @@ pub fn execute_in(
     }
 }
 
+/// Runs `ap merge run` with a caller-supplied check of whether the installed binary is still the
+/// one this process started from, returning the answer and whether the caller should replace
+/// itself by the installed binary (`specs/ap/merge.md` R3).
+pub fn execute_run_with(
+    s: &mut (impl System + Send),
+    store: Option<&str>,
+    once: bool,
+    still_same: &(impl Fn() -> bool + Sync),
+) -> Result<(Output, bool), Failure> {
+    let (value, exit, exec) = execute_run(s, store, once, still_same)?;
+    Ok((
+        Output {
+            value,
+            text: None,
+            exit,
+        },
+        exec,
+    ))
+}
+
 /// Executes one `ap merge` invocation against `s` using the default store.
 pub fn execute(
     s: &mut (impl System + Send),
@@ -3494,6 +3727,33 @@ pub fn cli(argv: &[OsString]) -> ExitCode {
             let e = error("input_too_large", "stdin");
             return print_json(&refusal_json(&e), false, 2);
         }
+    }
+    if let Command::Run { once } = cmd {
+        let bin_path = std::env::args_os()
+            .next()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let started = bin_path.as_deref().and_then(read_binary_id);
+        let still_same = || same_binary(bin_path.as_deref(), started);
+        return match execute_run(&mut Host, None, once, &still_same) {
+            Ok((value, exit, should_exec)) => {
+                let written =
+                    writeln!(std::io::stdout(), "{value}").and_then(|()| std::io::stdout().flush());
+                if written.is_err() {
+                    return ExitCode::from(4);
+                }
+                if should_exec && let Some(path) = bin_path.as_deref() {
+                    let rest: Vec<OsString> = std::env::args_os().skip(1).collect();
+                    let err = exec_installed(path, &rest);
+                    let _ = writeln!(std::io::stderr(), "ap merge run: exec failed: {err}");
+                }
+                ExitCode::from(exit)
+            }
+            Err(e) => {
+                let code = refusal_status(&e);
+                print_json(&refusal_json(&e), false, code)
+            }
+        };
     }
     match execute(&mut Host, argv, &stdin) {
         Ok(out) => {
