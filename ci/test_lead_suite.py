@@ -337,6 +337,29 @@ class LeadSuite(unittest.TestCase):
         self.assertEqual([t["reason"] for t in a["c-one"]["tries"]], ["empty", "stage_refused"])
         w2.tmp.cleanup()
 
+    def test_l1_a_reminder_stands_after_the_case_and_other_digests_are_read(self):
+        w = self.w
+        words = w.t / "reminder.md"
+        words.write_text("REMINDER-WORDS @TASK@\n")
+        out = self.out()
+        self.assertEqual(w.answers(out, "--case", "c-one", "--reminder", words).returncode, 0)
+        (row,) = w.rows("answer")
+        self.assertTrue(row["prompt_text"].endswith("/task/STATE.md\n\nREMINDER-WORDS @TASK@\n"), row["prompt_text"])
+        self.assertEqual(json.loads((out / "META.json").read_text())["reminder"], hashlib.sha256(words.read_bytes()).hexdigest())
+        done = w.answers(out, "--case", "c-one")      # the same set without the reminder is another set
+        self.assertEqual((done.returncode, err_code(done)), (2, "meta_differs"))
+        done = w.answers(self.out("batch"), "--reminder", words, "--batch-vertex")
+        self.assertEqual((done.returncode, err_code(done)), (2, "usage"))
+        # cases kept outside of the repository come with their own list of digests
+        held = w.t / "held"
+        shutil.copytree(w.cases / "c-one", held / "c-held")
+        done = w.call("answers", "--cases", str(held), "--instructions", str(w.instr), "--out", str(self.out("h1")), "--model", "m1", "--effort", "high")
+        self.assertEqual((done.returncode, err_code(done)), (2, "case_digest_differs"))
+        listed = w.t / "held.sha256"
+        listed.write_text("%s  c-held\n" % tree_digest(held / "c-held"))
+        done = w.call("answers", "--cases", str(held), "--digests", str(listed), "--instructions", str(w.instr), "--out", str(self.out("h2")), "--model", "m1", "--effort", "high")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_l1_meta_differs_is_refused(self):
         w = self.w
         out = self.out()
