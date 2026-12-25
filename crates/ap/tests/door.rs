@@ -2105,7 +2105,7 @@ fn r20_ap_check_under_the_door_for_each_of_its_outcomes() {
     assert_eq!(out.status.code(), Some(75), "{out:?}");
     assert_eq!(
         text(&out.stderr),
-        "check: not run (pc_unreachable); push for hosted CI or pass --here\n"
+        "check: not run (pc_unreachable); no check host took it: say in your answer that this check did not run\n"
     );
     assert!(out.stdout.is_empty(), "{out:?}");
     // No door at the path: `no_door`, which runs nothing here either (check.md R47).
@@ -2471,9 +2471,11 @@ fn fake_readings() -> [Value; 6] {
     ]
 }
 
-/// The line of a call that neither the PC nor this host ran (`specs/ap/check.md` R47).
+/// The line of a call under `AP_DOOR` that neither the PC nor this host ran (`specs/ap/check.md` R47).
 fn not_run(reason: &str) -> String {
-    format!("check: not run ({reason}); push for hosted CI or pass --here\n")
+    format!(
+        "check: not run ({reason}); no check host took it: say in your answer that this check did not run\n"
+    )
 }
 
 // spec: specs/ap/check.md#R47

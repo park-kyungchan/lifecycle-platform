@@ -331,6 +331,7 @@ A rehearsal that was killed (SIGKILL) leaves its databases: drop each name the l
 | `scripts/ap-pg` | Split full + hot | `dump` keeps flat `KEEP = 3` for full backups; `dump-hot` keeps tiered `8/24/3` for hot (`-N public`) backups. Both refuse with `low_disk` when free space on `dumps/` is below 10 GiB. |
 | `scripts/backup-store.sh` | PG-aware | Copies the dump of the marker's database: `dump-hot` for `corpus` (remote name `pg-hot-…`), else `dump-private` (`pg-<database>-…`), and refuses an answer that names another database. Key file and remote directory are those of the job's own configuration. |
 | `scripts/restore-drill.sh` | PG-aware | Restores the newest `pg-hot-*.dump.gpg` for a marker on `corpus`, `pg-<database>-*.dump.gpg` for one on another database (by `ap-pg restore`, into a copy closed to `ont_engine`), `<AP_DRILL_DOMAIN>-*.sqlite.gpg` without a marker. |
+| `scripts/ap-pupil-terms` | SQLite-only (refuses on PG) | Refuses with `store_moved` (exit 1, old list unchanged) until it learns to read PostgreSQL. |
 
 Hot restore procedure (`ap-pg-hot-*.dump` contains only non-`public` schemas; **do not** run `pg_restore --clean --if-exists` against the live `corpus` database because `pg_dump -Fc -N public` can omit/conflict with `public` objects and `DROP EXTENSION vector` fails):
 
