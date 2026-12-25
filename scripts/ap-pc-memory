@@ -139,6 +139,7 @@ def classify_ssh_failure(returncode: int, stderr_bytes: bytes) -> tuple[str, boo
         "connection refused" in text
         or "connection timed out" in text
         or "operation timed out" in text
+        or "no route to host" in text
     ):
         return "unreachable", True
     if "permission denied" in text:
@@ -148,7 +149,7 @@ def classify_ssh_failure(returncode: int, stderr_bytes: bytes) -> tuple[str, boo
         or "remote host identification has changed" in text
     ):
         return "host_key", False
-    if (
+    if returncode != 127 and (
         "load key" in text
         or "bad permissions" in text
         or "no such file or directory" in text

@@ -220,6 +220,7 @@ class TestApPcMemory(unittest.TestCase):
         for msg in (
             "ssh: connect to host win-wsl port 22: Connection refused",
             "ssh: connect to host win-wsl port 22: Connection timed out",
+            "ssh: connect to host win-wsl port 22: No route to host",
         ):
             self.out_dir.mkdir(parents=True, exist_ok=True)
             self.out.write_text('{"at":"2026-12-25T00:00:00Z","free_mb":512}\n', encoding="utf-8")
@@ -249,6 +250,20 @@ class TestApPcMemory(unittest.TestCase):
             data, mode = self.read_out()
             self.assertIsNone(data["free_mb"], msg)
             self.assertEqual(mode, 0o644)
+
+    # spec: specs/ap/check.md#R4
+    def test_exit_127_no_such_file_is_ssh_exit_127(self) -> None:
+        self.write_policy(self.valid_policy())
+        msg = "bash: /mnt/c/Windows/System32/typeperf.exe: No such file or directory"
+        self.make_fake_ssh(f"printf '%s\\n' {msg!r} >&2; exit 127")
+        res = self.run_script()
+        self.assertEqual(res.returncode, 1, msg)
+        self.assertEqual(len(res.stderr.strip().splitlines()), 1, res.stderr)
+        self.assertIn("ssh_exit_127", res.stderr, res.stderr)
+        self.assertNotIn("unreadable_key", res.stderr, res.stderr)
+        data, mode = self.read_out()
+        self.assertIsNone(data["free_mb"], msg)
+        self.assertEqual(mode, 0o644)
 
     # spec: specs/ap/check.md#R16
     def test_malformed_policy_writes_null_and_exits_1(self) -> None:

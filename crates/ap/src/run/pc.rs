@@ -476,15 +476,16 @@ fn place_lock_path(s: &impl System) -> PathBuf {
 fn author_placed_path(s: &impl System) -> PathBuf {
     Path::new(&proxy::log_path(s)).with_file_name("pc-author-placed")
 }
-/// Reads the timestamp of the newest author place given on the PC, if present and valid.
-fn last_author_placed(s: &impl System) -> Option<f64> {
+/// Reads the timestamp of the newest author place given on the PC, if present, valid, and not
+/// more than 60 seconds in the future.
+fn last_author_placed(s: &impl System, now_secs: f64) -> Option<f64> {
     let bytes = fs::read(author_placed_path(s)).ok()?;
     std::str::from_utf8(&bytes)
         .ok()?
         .trim()
         .parse::<f64>()
         .ok()
-        .filter(|v| v.is_finite() && *v >= 0.0)
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= now_secs + 60.0)
 }
 /// Atomically records the UTC Unix timestamp when this host gives an author a place on the PC.
 fn record_author_placed(s: &impl System, at_secs: f64) {
@@ -930,7 +931,7 @@ fn decide(
     if author(&q.role)
         && pc.windows.is_some()
         && let Some(w) = win_reading
-        && let Some(last_at) = last_author_placed(s)
+        && let Some(last_at) = last_author_placed(s, wall.as_secs_f64())
         && w.at_secs < last_at + 60.0
     {
         return Place::Here("pc_busy");

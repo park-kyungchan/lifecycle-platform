@@ -244,8 +244,8 @@ AP_CHECKS_LOG=$run/4.jsonl ap check <worktree> -- ont --version; echo "exit $?";
 
 Expected:
 
-1. **The repository's check.** `ap check <worktree>` exits 0, its first line on standard error begins `check: on pc (`, and the record line prints `pc None 0 None`: `host` `pc`, `reason` null, `exit` 0 and `pc_windows_available_mb` null.
-2. **The Windows file and program.** The read of `/mnt/c/Windows/win.ini` and the start of `cmd.exe` each exit non-zero, with `host` `pc` in the line. Both would fail on the VPS too, and the command's view shows no path under `/mnt` on any distribution (lifecycle-platform `specs/ap/check.md` R8). So `host` shows the place, and the distribution's own state shows elsewhere: in `pc_windows_available_mb` null (the probe runs outside the sandbox, R4) and in "The distribution".
+1. **The repository's check.** `ap check <worktree>` exits 0, its first line on standard error begins `check: on pc (`, and the record line prints `host` `pc`, `reason` null and `exit` 0 (`pc_windows_available_mb` is null when `hosts.pc.windows` is absent or unknown, or the fresh reading in MB).
+2. **The Windows file and program.** The read of `/mnt/c/Windows/win.ini` and the start of `cmd.exe` each exit non-zero, with `host` `pc` in the line. Both would fail on the VPS too, and the command's view shows no path under `/mnt` on any distribution (lifecycle-platform `specs/ap/check.md` R8). So `host` shows the place, and the distribution's own state shows in "The distribution".
 3. **E3.** The command of E3 is refused: non-zero, 124 included.
 4. **The engine.** `ap check <worktree> -- ont --version` prints `ont 0.1.0 <id>`, `<id>` the Git tree id of `engine/` at main, with `host` `pc`, because the command sees the account's Cargo `bin` (R8). This is also the readback of L5.
 

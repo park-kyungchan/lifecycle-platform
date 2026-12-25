@@ -20203,3 +20203,46 @@ fn pc_windows_memory_gates_authors_and_paces_one_per_reading() {
     assert_eq!(v["pc_windows_available_mb"], 4096, "{v}");
     assert_eq!(f.pauses.len(), 1, "{:?}", f.pauses);
 }
+
+// spec: specs/ap/run.md#R58
+#[test]
+fn pc_windows_future_author_placed_is_ignored() {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    f.pc_readings(22, "0.50", 14_500 * 1024);
+    let mut open = f.open_policy();
+    let mut hosts = f.hosts(true);
+    hosts["pc"]["busy_load"] = json!(1.0);
+    hosts["pc"]["min_available_mb"] = json!(3072);
+    hosts["pc"]["review_min_available_mb"] = json!(1000);
+    hosts["pc"]["windows"] = json!({
+        "ssh": "owner@win-wsl",
+        "identity": "/etc/agent-platform/pc-memory/id_ed25519",
+        "min_free_mb": 2048
+    });
+    open["hosts"] = hosts;
+    f.policy_is(&open);
+    let win_file = f.t.join("windows.json");
+    f.env.push((
+        "AP_PC_MEMORY_FILE".into(),
+        win_file.to_str().unwrap().into(),
+    ));
+    std::fs::write(
+        &win_file,
+        json!({"at": ap::watch::utc(t), "free_mb": 4096}).to_string(),
+    )
+    .unwrap();
+    // A clock that ran more than 60s ahead must not hold authors back with pc_busy.
+    std::fs::write(f.t.join("pc-author-placed"), format!("{}\n", t + 120)).unwrap();
+    let mut req = f.pc_author("implementer", "future-placed.md");
+    req["place_wait_seconds"] = json!(0);
+    let (v, status) = f.run(&req).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host_reason"], Value::Null, "{v}");
+    assert_eq!(v["pc_windows_available_mb"], 4096, "{v}");
+}
