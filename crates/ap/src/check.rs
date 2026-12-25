@@ -5282,7 +5282,7 @@ mod tests {
 
     // spec: specs/ap/check.md#R50
     #[test]
-    fn r46_no_attribute_and_no_nul_byte_hides_a_line_from_the_guard() {
+    fn r50_no_attribute_and_no_nul_byte_hides_a_line_from_the_guard() {
         // (case, the files the worktree then holds, whether the guard of row `a` holds)
         type Case = (&'static str, &'static [(&'static str, &'static [u8])], bool);
         let cases: [Case; 6] = [
@@ -5342,7 +5342,7 @@ mod tests {
 
     // spec: specs/ap/check.md#R50
     #[test]
-    fn r46_a_git_that_cannot_say_fails_closed() {
+    fn r50_a_git_that_cannot_say_fails_closed() {
         const GIT: &str = r#"#!/bin/sh
 all=" $* "
 case "$BREAK:$all" in
@@ -5383,7 +5383,7 @@ exec /usr/bin/git "$@"
         };
         let mut wrong = vec![];
         for broken in ["listing", "others"] {
-            if !matches!(read(broken), Skips::Here) {
+            if !matches!(read(broken), Skips::Unread) {
                 wrong.push(broken);
             }
         }
@@ -8976,6 +8976,7 @@ exec /usr/bin/git "$@"
             "pc_held",
             "cloud_lost",
             "budget_floor x 5",
+            "skip_paths_unread",
         ] {
             assert!(kept_off(yes, true) && kept_off(yes, false), "{yes}");
         }

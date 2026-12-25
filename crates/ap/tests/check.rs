@@ -3862,6 +3862,7 @@ fn r47_under_the_door_only_a_call_without_a_worker_to_ask_runs_here() {
         (here("pc_queue_timeout"), "pc_queue_timeout", false),
         (here("budget_floor pool 5"), "budget_floor pool 5", false),
         (here("not_a_worktree"), "not_a_worktree", false),
+        (here("skip_paths_unread"), "skip_paths_unread", false),
         (refused, "door_refused", false),
         (here("no_pc_in_policy"), "no_pc_in_policy", true),
         (here("skip_rows_here"), "skip_rows_here", true),
