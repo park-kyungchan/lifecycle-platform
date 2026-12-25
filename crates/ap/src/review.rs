@@ -1,4 +1,5 @@
 //! Store-owned reviews; a derived GitHub status is posted only after local checks.
+mod gate;
 use crate::host::{
     Failure, LIMIT, System, apply_answer, args, codes, complete_id, digest, error, fail, json_cli,
     ont, parse, refused, require, text,
@@ -649,11 +650,14 @@ fn names_unit(r: &Value) -> bool {
 pub(crate) const WORD_SECONDS: u64 = 86_400;
 /// The longest key of an owner word.
 pub(crate) const WORD_KEY_MAX: usize = 120;
-/// The owner word `word` is granted, of the class `bypass_merge`, for a target `target` accepts, of a request
-/// with `words_verified` true, and at most `WORD_SECONDS` old by the store's clock; else the refusal
-/// `word_not_granted`, `word_other_act`, `word_other_target`, `word_not_verified` or `word_expired` (field
-/// `owner_word`), checked in that order. It reads the word and uses nothing: `ap merge break-glass` (`specs/ap/merge.md`
-/// R22) and the same-family admission of `ap review start` (`specs/ap/review.md` R14) share it.
+/// Checks an owner word by the rules and order of `specs/ap/review.md` R14: `word` is granted,
+/// of the class `bypass_merge`, for a target `target` accepts, of a request with `words_verified`
+/// true, and at most `WORD_SECONDS` old by the store's clock; else the refusal
+/// `word_not_granted`, `word_other_act`, `word_other_target`, `word_not_verified` or `word_expired`
+/// (field `owner_word`), checked in that order. It reads the word and uses nothing:
+/// `ap merge break-glass` (`specs/ap/merge.md` R22), the same-family admission of `ap review start`
+/// (`specs/ap/review.md` R14) and the weakened-gate admission of `ap review close`
+/// (`specs/ap/review.md` R18) share it.
 pub(crate) fn check_owner_word(
     s: &mut impl System,
     store: Option<&str>,
@@ -1163,6 +1167,7 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         kept = Some((sha, bytes));
         verdict
     };
+    let _ = gate::owner_word(r)?;
     parameters["verdict"] = json!(verdict);
     for key in ["account", "session"] {
         if let Some(v) = r.get(key) {
@@ -1170,15 +1175,28 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             parameters[key] = v.clone();
         }
     }
-    if let Some(u) = r.get("unit").filter(|u| !u.is_null()) {
+    let given_unit = r.get("unit").filter(|u| !u.is_null());
+    if let Some(u) = given_unit {
         require!(complete_id(u) && u["object_type"] == "unit" => "invalid_input", "unit");
         parameters["unit"] = u.clone();
-    } else if let Ok(f) = fields(s, r, &review, "store_review_unreadable", "review")
-        && complete_id(&f["unit"])
-        && f["unit"]["object_type"] == "unit"
-    {
-        parameters["unit"] = f["unit"].clone();
     }
+    let (less, list_not_refreshed) = if verdict == "accept" {
+        let f = fields(s, r, &review, "store_review_unreadable", "review")?;
+        if given_unit.is_none() && complete_id(&f["unit"]) && f["unit"]["object_type"] == "unit" {
+            parameters["unit"] = f["unit"].clone();
+        }
+        let bytes = kept.as_ref().map_or(&[][..], |(_, b)| b.as_slice());
+        gate::check_accept(s, r, &f, bytes)?
+    } else {
+        if given_unit.is_none()
+            && let Ok(f) = fields(s, r, &review, "store_review_unreadable", "review")
+            && complete_id(&f["unit"])
+            && f["unit"]["object_type"] == "unit"
+        {
+            parameters["unit"] = f["unit"].clone();
+        }
+        (vec![], false)
+    };
     if let Some((sha, bytes)) = kept {
         let path = s
             .keep_report(&sha, &bytes)
@@ -1193,7 +1211,14 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
             [..40]
     );
     apply(s, r, "close_unit_review", request, parameters)?;
-    Ok(json!({"status":"closed","verdict":verdict,"report_sha256":report_sha256}))
+    let mut answer = json!({"status":"closed","verdict":verdict,"report_sha256":report_sha256});
+    if !less.is_empty() {
+        answer["less"] = json!(less);
+    }
+    if list_not_refreshed {
+        answer["list_not_refreshed"] = json!(true);
+    }
+    Ok(answer)
 }
 fn reap(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let older_than = match r.get("older_than_seconds") {
@@ -1528,6 +1553,7 @@ pub fn execute(s: &mut impl System, verb: &str, r: &Value) -> Result<(Value, u8)
         "close" => close(s, r)?,
         "revoke" => revoke(s, r)?,
         "reap" => reap(s, r)?,
+        "gate" => gate::execute(s, r)?,
         _ => return Err(error("usage", "args")),
     };
     Ok((value, 0))
@@ -1637,8 +1663,14 @@ mod r14_target_tests {
             "owner/repo#12;other/x#7 :same_family_review",
             "owner/repo#12;other/x#7@abc:same_family_review",
             "owner/repo#12@abc;other/x#7",
+            "owner/repo#12@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:weakened_gate",
         ] {
             assert!(!same_family_target(bad, "other/x", 7), "{bad}");
         }
+        assert!(!same_family_target(
+            "owner/repo#12@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:weakened_gate",
+            "owner/repo",
+            12
+        ));
     }
 }

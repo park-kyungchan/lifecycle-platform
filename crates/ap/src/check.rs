@@ -24,15 +24,13 @@ use std::{
 
 /// The PC's side, run as `bash -c` (R6 to R12).
 const PC_SCRIPT: &str = include_str!("check/pc.sh");
-/// The PC's CPUs, its one-minute load, the `MemAvailable` of its Linux in kB, Windows'
-/// `FreePhysicalMemory` in kB as PowerShell answers it (its whitespace made spaces; empty when the
-/// call fails); on the second line the first line of the account's `ont --version` (R19), run once
-/// in the login environment (the PC user's `~/.profile`, read in a subshell of its own as the PC's
-/// script reads it), outside any sandbox, bounded, its input empty and its errors discarded; and the
-/// HEAD of the worktree's repository there, if any (R4): the file read as text, no git run on what a
-/// command might have left. One bounded PowerShell call, which only reads; its text holds no `"`,
-/// since interop rebuilds a Windows command line from the arguments.
-const PROBE: &str = r#"w=$(timeout 10 /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -Command '(Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory' </dev/null 2>/dev/null) || w=; e=$(if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi; cb=${CARGO_HOME:-$HOME/.cargo}/bin; [ -d "$cb" ] && case ":${PATH:-}:" in ":$cb:"*) ;; *) PATH="$cb${PATH:+:$PATH}"; export PATH ;; esac; timeout 10 ont --version </dev/null 2>/dev/null) || e=; printf '%s %s %s %s\n%s\n' "$(nproc)" "$(cut -d ' ' -f 1 /proc/loadavg)" "$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)" "${w//[[:space:]]/ }" "${e%%$'\n'*}"; [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null; exit 0"#;
+/// The PC's CPUs, its one-minute load, and the `MemAvailable` of its Linux in kB; on the second
+/// line the first line of the account's `ont --version` (R19), run once in the login environment
+/// (the PC user's `~/.profile`, read in a subshell of its own as the PC's script reads it), outside
+/// any sandbox, bounded, its input empty and its errors discarded; and the HEAD of the worktree's
+/// repository there, if any (R4): the file read as text, no git run on what a command might have
+/// left.
+const PROBE: &str = r#"e=$(if [ -r "$HOME/.profile" ]; then . "$HOME/.profile" >/dev/null 2>&1 </dev/null; fi; cb=${CARGO_HOME:-$HOME/.cargo}/bin; [ -d "$cb" ] && case ":${PATH:-}:" in ":$cb:"*) ;; *) PATH="$cb${PATH:+:$PATH}"; export PATH ;; esac; timeout 10 ont --version </dev/null 2>/dev/null) || e=; printf '%s %s %s\n%s\n' "$(nproc)" "$(cut -d ' ' -f 1 /proc/loadavg)" "$(sed -n 's/^MemAvailable: *\([0-9][0-9]*\) kB$/\1/p' /proc/meminfo 2>/dev/null)" "${e%%$'\n'*}"; [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null; exit 0"#;
 /// The only variables of this process that a `tailscale` child gets (R7): not `LANG` or `LC_*`, which
 /// the ssh client's default `SendEnv` would send to the PC, nor an agent socket.
 pub(crate) const TAILSCALE_ENV: [&str; 4] = ["PATH", "HOME", "USER", "LOGNAME"];
@@ -46,6 +44,14 @@ const DEFAULT_LOCK: &str = "/var/lib/agent-platform/build.lock";
 const DEFAULT_LOG: &str = "/var/lib/agent-platform/checks.jsonl";
 /// Monthly VM-hour state file for `hosts.cloud` (R4).
 const DEFAULT_CLOUD_USAGE_FILE: &str = "/var/lib/agent-platform/cloud-usage.json";
+/// Windows free physical memory reading written by `scripts/ap-pc-memory` (R4).
+const DEFAULT_PC_WINDOWS_MEMORY_FILE: &str = "/var/lib/agent-platform/pc-memory/windows.json";
+/// Bounds of `hosts.pc.windows.min_free_mb` (R16).
+const MIN_WINDOWS_FREE_MB: u64 = 256;
+const MAX_WINDOWS_FREE_MB: u64 = 16_384;
+/// Freshness window of `windows.json` (R4): at most 300 s old and not more than 60 s in the future.
+const WINDOWS_MAX_AGE_SECS: f64 = 300.0;
+const WINDOWS_MAX_FUTURE_SECS: f64 = 60.0;
 /// `hosts.pc.min_available_mb` and `hosts.cloud.min_available_mb` when omitted (R16).
 const DEFAULT_MIN_AVAILABLE_MB: u64 = 2_048;
 /// `hosts.pc.review_min_available_mb` when omitted (`specs/ap/check.md` R16, `specs/ap/run.md` R77).
@@ -282,6 +288,15 @@ pub struct Pc {
     /// The stage account of `hosts.pc.stages` (R16): where a look of `ap run` runs; `ap check`
     /// reads it and ignores it.
     pub stages: Option<Stages>,
+    /// The Windows free memory reader configuration (`hosts.pc.windows`, R16).
+    pub windows: Option<Windows>,
+}
+/// The Windows memory probe login and floor (`hosts.pc.windows`, R16).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Windows {
+    pub ssh: String,
+    pub identity: String,
+    pub min_free_mb: u64,
 }
 /// The stage account of the PC: its login for `tailscale ssh` and its work directory.
 #[derive(Debug, Clone, PartialEq)]
@@ -334,6 +349,7 @@ impl Cloud {
             slot_wait_seconds: DEFAULT_PC_SLOT_WAIT_SECONDS,
             max_authors: None,
             stages: None,
+            windows: None,
         }
     }
 }
@@ -446,6 +462,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
                         "min_available_mb",
                         "review_min_available_mb",
                         "stages",
+                        "windows",
                         "max_slots",
                         "cargo_jobs",
                         "max_authors",
@@ -459,7 +476,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
         .ok_or_else(|| {
             invalid(
                 "hosts.pc",
-                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, review_min_available_mb, stages, max_slots, cargo_jobs, max_authors, slot_wait_seconds, availability_class and staleness_slo_hours besides",
+                "is not an object with exactly ssh, work and busy_load, and at most min_available_mb, review_min_available_mb, stages, windows, max_slots, cargo_jobs, max_authors, slot_wait_seconds, availability_class and staleness_slo_hours besides",
             )
         })?;
     let ssh = (m["ssh"].as_str())
@@ -558,6 +575,47 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
             })
         }
     };
+    let windows = match m.get("windows") {
+        None => None,
+        Some(v) => {
+            let w = v
+                .as_object()
+                .filter(|w| {
+                    w.len() == 3
+                        && w.contains_key("ssh")
+                        && w.contains_key("identity")
+                        && w.contains_key("min_free_mb")
+                })
+                .ok_or_else(|| {
+                    invalid(
+                        "hosts.pc.windows",
+                        "is not an object with exactly ssh, identity and min_free_mb",
+                    )
+                })?;
+            let ssh = w["ssh"]
+                .as_str()
+                .filter(|s| ssh_ok(s))
+                .ok_or_else(|| invalid("hosts.pc.windows.ssh", "is not user@host"))?;
+            let identity = w["identity"]
+                .as_str()
+                .filter(|s| s.starts_with('/') && !s.contains('\0'))
+                .ok_or_else(|| invalid("hosts.pc.windows.identity", "is not an absolute path"))?;
+            let min_free_mb = w["min_free_mb"]
+                .as_u64()
+                .filter(|n| (MIN_WINDOWS_FREE_MB..=MAX_WINDOWS_FREE_MB).contains(n))
+                .ok_or_else(|| {
+                    invalid(
+                        "hosts.pc.windows.min_free_mb",
+                        "is not a whole number from 256 to 16384",
+                    )
+                })?;
+            Some(Windows {
+                ssh: ssh.to_owned(),
+                identity: identity.to_owned(),
+                min_free_mb,
+            })
+        }
+    };
     let _ = parse_availability(m, "hosts.pc", AvailabilityClass::Intermittent)?;
     let pc = Pc {
         ssh: ssh.to_owned(),
@@ -570,6 +628,7 @@ pub fn all_hosts(policy: &Value) -> Result<Option<Hosts>, Failure> {
         cargo_jobs,
         slot_wait_seconds,
         stages,
+        windows,
     };
     let cloud = match obj.get("cloud") {
         None => None,
@@ -1078,7 +1137,8 @@ fn wait_unless(
 }
 
 /// What the probe of R4 read on the PC: its CPUs, its one-minute load (as the PC wrote it), the
-/// `MemAvailable` of its Linux and Windows' free physical memory, both in MB rounded down.
+/// `MemAvailable` of its Linux, and (populated in `place_pc` from `windows.json` when configured)
+/// Windows' free physical memory, both in MB rounded down.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Probe {
     pub cpus: u64,
@@ -1087,17 +1147,47 @@ pub struct Probe {
     pub windows_mb: Option<u64>,
 }
 impl Probe {
-    /// The PC's available memory: the smaller of the two, or the Linux reading alone.
+    /// The PC's Linux available memory (`MemAvailable` in MB rounded down).
     pub fn available_mb(&self) -> u64 {
-        self.windows_mb.map_or(self.wsl_mb, |w| w.min(self.wsl_mb))
+        self.wsl_mb
     }
     fn load_value(&self) -> f64 {
         self.load.parse().unwrap_or(f64::MAX)
     }
 }
-/// The probe's first line, `<cpus> <load> <MemAvailable kB> <Windows' answer>`: None when the CPUs,
-/// the load or the Linux memory cannot be parsed; Windows' answer, trimmed of whitespace, is None
-/// unless it is then a whole number of kB.
+/// A fresh reading from `windows.json` (`scripts/ap-pc-memory`, R4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WindowsMemory {
+    pub(crate) at_secs: f64,
+    pub(crate) free_mb: u64,
+}
+/// Reads and validates the Windows free memory file when fresh (`at` at most 300 s old and not
+/// more than 60 s in the future). Returns `None` when absent, unreadable, malformed, null,
+/// negative, or stale.
+pub(crate) fn read_windows_memory(
+    env: &[(String, String)],
+    wall: SystemTime,
+) -> Option<WindowsMemory> {
+    let path = env_val(env, "AP_PC_MEMORY_FILE").unwrap_or(DEFAULT_PC_WINDOWS_MEMORY_FILE);
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let obj = v.as_object()?;
+    let at_secs = parse_rfc3339_utc_secs(obj.get("at")?.as_str()?)?;
+    let free_mb = obj.get("free_mb")?.as_u64()?;
+    let now_secs = wall.duration_since(UNIX_EPOCH).ok()?.as_secs_f64();
+    let age = now_secs - at_secs;
+    if !(-WINDOWS_MAX_FUTURE_SECS..=WINDOWS_MAX_AGE_SECS).contains(&age) {
+        return None;
+    }
+    Some(WindowsMemory { at_secs, free_mb })
+}
+/// The probe's first line, `<cpus> <load> <MemAvailable kB>`: None when the CPUs, the load or the
+/// Linux memory cannot be parsed; any optional trailing field is ignored (`windows_mb` is read
+/// separately from `windows.json` in `place_pc`).
 pub fn probe_line(line: &str) -> Option<Probe> {
     let mut f = line.splitn(4, ' ');
     let cpus = f.next()?.parse::<u64>().ok().filter(|c| *c >= 1)?;
@@ -1109,16 +1199,11 @@ pub fn probe_line(line: &str) -> Option<Probe> {
         .filter(|k| !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()))?
         .parse::<u64>()
         .ok()?;
-    let windows_kb = f.next().map(str::trim).and_then(|w| {
-        (!w.is_empty() && w.bytes().all(|c| c.is_ascii_digit()))
-            .then(|| w.parse::<u64>().ok())
-            .flatten()
-    });
     Some(Probe {
         cpus,
         load: load.to_owned(),
         wsl_mb: wsl_kb / 1024,
-        windows_mb: windows_kb.map(|k| k / 1024),
+        windows_mb: None,
     })
 }
 /// One reading of the PC as the store's host object holds it (`specs/ap/run.md` R76): the probe's
@@ -1716,6 +1801,9 @@ fn place_pc(
     let Some(mut answer) = probe_sys(s, &env, &hosts.pc, p.key, 30_000, p.scratch) else {
         return unreachable;
     };
+    if hosts.pc.windows.is_some() {
+        answer.probe.windows_mb = read_windows_memory(&env, s.wall()).map(|w| w.free_mb);
+    }
     // The engine before the load and the memory (R19).
     if engine_differs(p.pin, answer.engine.as_deref()) {
         // Delivery pushes to a checks account alone (`specs/ap/deliver.md` R60).
@@ -1727,7 +1815,13 @@ fn place_pc(
         };
         let differs = Place::Here("pc_engine_differs", Some(answer.probe.clone()));
         match synced {
-            Ok(renewed) => answer = renewed,
+            Ok(renewed) => {
+                answer = renewed;
+                if hosts.pc.windows.is_some() {
+                    answer.probe.windows_mb =
+                        read_windows_memory(&env, s.wall()).map(|w| w.free_mb);
+                }
+            }
             Err(Unsynced::Busy) => return (differs, true),
             Err(Unsynced::Unreachable(_)) => return unreachable,
             Err(Unsynced::Refused(why)) => {
@@ -2757,14 +2851,20 @@ fn place_cloud<S: System>(
         }
     }
 }
-/// None when the PC takes the call: its available memory is at least `min_available_mb`.
-/// High instantaneous load routes into the PC slot queue instead of spilling here (R4, R9).
+/// None when the PC takes the call: its Linux available memory is at least `min_available_mb`,
+/// and when `hosts.pc.windows` is set and a fresh Windows reading is present, that reading is at
+/// least `min_free_mb`. High instantaneous load routes into the PC slot queue instead of spilling
+/// here (R4, R9).
 pub fn placement(pc: &Pc, probe: &Probe) -> Option<&'static str> {
     if probe.available_mb() < pc.min_available_mb {
-        Some("pc_memory_low")
-    } else {
-        None
+        return Some("pc_memory_low");
     }
+    if let (Some(win), Some(free)) = (&pc.windows, probe.windows_mb)
+        && free < win.min_free_mb
+    {
+        return Some("pc_memory_low");
+    }
+    None
 }
 
 /// What a command run on this host left (R5, R14, R15): `ap check`'s exit status, whether the command
@@ -5667,6 +5767,7 @@ exec /usr/bin/git "$@"
                 slot_wait_seconds: 180,
                 max_authors: None,
                 stages: None,
+                windows: None,
             })
         );
         let refused = |v: Value| hosts(&json!({"hosts": v})).unwrap_err().detail;
@@ -5834,7 +5935,7 @@ exec /usr/bin/git "$@"
 
     // spec: specs/ap/check.md#R4
     #[test]
-    fn the_probe_reads_cpus_load_and_both_memories_in_mb_rounded_down() {
+    fn the_probe_reads_cpus_load_and_linux_memory_in_mb_rounded_down() {
         let p = probe_line("22 1.50 15022080 3761152\r ").unwrap();
         assert_eq!(
             p,
@@ -5842,14 +5943,14 @@ exec /usr/bin/git "$@"
                 cpus: 22,
                 load: "1.50".into(),
                 wsl_mb: 14670,
-                windows_mb: Some(3673)
+                windows_mb: None,
             }
         );
-        assert_eq!(p.available_mb(), 3673);
+        assert_eq!(p.available_mb(), 14670);
         // 2,047 MB and 1,023 kB is 2,047 MB.
         assert_eq!(probe_line("4 0.1 2097151 ").unwrap().wsl_mb, 2047);
-        // Windows answers nothing, a failure or no number: the Linux reading alone.
-        for windows in ["", " ", "x", "12 34", "-5", "1.5"] {
+        // Any fourth field is ignored; windows_mb is read from windows.json in place_pc.
+        for windows in ["", " ", "x", "12 34", "-5", "1.5", "3761152"] {
             let p = probe_line(&format!("4 0.1 2097152 {windows}")).unwrap();
             assert_eq!(
                 (p.windows_mb, p.available_mb()),
@@ -5889,6 +5990,11 @@ exec /usr/bin/git "$@"
             slot_wait_seconds: 180,
             max_authors: None,
             stages: None,
+            windows: Some(Windows {
+                ssh: "owner@win".into(),
+                identity: "/k".into(),
+                min_free_mb: 2048,
+            }),
         };
         let probe = |load: &str, wsl: u64, windows: Option<u64>| Probe {
             cpus: 4,
@@ -5914,8 +6020,15 @@ exec /usr/bin/git "$@"
             placement(&pc, &probe("0.1", 9000, Some(2047))),
             Some("pc_memory_low")
         );
+        // Windows floor is separate: without hosts.pc.windows it is not judged.
+        let no_win = Pc {
+            windows: None,
+            ..pc.clone()
+        };
+        assert_eq!(placement(&no_win, &probe("0.1", 9000, Some(500))), None);
         let none = Pc {
             min_available_mb: 0,
+            windows: None,
             ..pc
         };
         assert_eq!(placement(&none, &probe("0.1", 0, Some(0))), None);
@@ -6231,6 +6344,7 @@ exec /usr/bin/git "$@"
                     slot_wait_seconds: 180,
                     max_authors: None,
                     stages: None,
+                    windows: None,
                 },
                 cloud: Some(Cloud {
                     ssh: "apcheck@gce-checks".into(),
@@ -9650,5 +9764,14 @@ exec /usr/bin/git "$@"
         assert!(err_buf.lock().unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/check.md#R4
+    #[test]
+    fn probe_holds_no_word_of_powershell() {
+        assert!(
+            !PROBE.to_ascii_lowercase().contains("powershell"),
+            "PROBE still mentions powershell: {PROBE}"
+        );
     }
 }

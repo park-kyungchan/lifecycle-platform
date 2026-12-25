@@ -77,7 +77,7 @@ The answer: `end`, `repository`, `pull_request`, `head`, `credential` (`token` o
 
 ## One review
 
-`ap review start|close|revoke|reap` reads one JSON object on stdin and writes
+`ap review start|close|revoke|reap|gate` reads one JSON object on stdin and writes
 one JSON answer; a refusal is `{"error":{"code","field","detail"}}` on stderr with exit 3.
 Every path is absolute. Optional `store` forwards `--store` to every `ont` call.
 The review object owns the verdict; `lead-review` is a derived commit status.
@@ -108,11 +108,14 @@ It hashes the bytes, copies them to the immutable content-addressed path
 `/var/lib/agent-platform/reviews/kept/<report_sha256>.md` (`specs/ap/review.md` R11),
 and applies `close_unit_review` with that kept path so later edits to the source
 file cannot break `ap deliver`; a repair report must name a `<path>:<line>` location
-after its second line (`specs/ap/review.md` R8); optional `account` and `session`
-are recorded. Alternatively, supply `verdict: abandoned` with no report. The answer
-contains `status: closed`, `verdict` and `report_sha256` (null for abandoned). The
-stable close request id hashes the review key and report hash (`abandoned` without a
-report). Example stdin for `ap review close`:
+after its second line (`specs/ap/review.md` R8); optional `account`, `session`, and
+`owner_word` (for a weakened gate admitted by the owner, `specs/ap/review.md` R18)
+are recorded or checked. Alternatively, supply `verdict: abandoned` with no report.
+The answer contains `status: closed`, `verdict` and `report_sha256` (null for abandoned),
+plus `less` (gate files answered `less`, omitted when empty, R17) and
+`list_not_refreshed` (`true` when a failed fetch fell back with no local gate list,
+R15). The stable close request id hashes the review key and report hash (`abandoned`
+without a report). Example stdin for `ap review close`:
 
 ```json
 {"review":{"object_type":"review","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"review-key"},"report":"/root/workspace/work/example/report.md","account":"b","session":"reviewer-session"}
@@ -142,6 +145,13 @@ reason must contain text and fit within 100 UTF-8 bytes. It returns
 present), returning `status: reaped`, `abandoned` (reaped keys) and `kept` (count
 of fresher running reviews) (`specs/ap/review.md` R12).
 
+`gate` is read-only: given `repository`, `head` and optional `report`, it answers `files`
+(changed gate files from `ci/gate-files.json`), with `missing`, `weakened` and `less` when
+`report` is given, `unmapped: true` when a readable, valid policy file yields
+`repository_not_mapped`, or `list_not_refreshed: true` when a failed fetch fell back with
+both commits present locally and no gate list at the base or `origin/main`
+(`specs/ap/review.md` R15–R16).
+
 Refusals (local checks precede writes and status posts):
 
 - `invalid_input`: malformed object, id, path, run list, reason or explicit verdict; field identifies the member.
@@ -154,6 +164,10 @@ Refusals (local checks precede writes and status posts):
 - `review_report_unreadable`: close report is unreadable, outside the work root or larger than 1 MiB.
 - `review_report_lacks_verdict`: the report's first line is not one of the two exact verdict lines.
 - `review_report_lacks_finding`: a `Verdict: repair` report has no `<path>:<line>` location after its second line; close the review with `verdict: abandoned` instead.
+- `gate_files_unread`: the policy, clone, fetch, `head`, or `ci/gate-files.json` list could not be read or validated (`specs/ap/review.md` R15).
+- `gate_path_unusable`: a matched gate file (or pattern directory prefix) became a symlink or submodule, or held invalid UTF-8 or a control character (`specs/ap/review.md` R15).
+- `gate_answer_missing`: an accepting `close` report omitted a required gate answer or gave an unreadable one (`specs/ap/review.md` R16–R17).
+- `gate_weakened`: an accepting `close` report answered `yes` for a gate file without an admitting `owner_word` (`specs/ap/review.md` R17–R18).
 - `review_not_accepting`: required review state or evidence is absent; detail names the first failing member.
 - `store_review_unreadable`: the exact review's current observation cannot be read.
 - `store_answer_unreadable`: an action reply is malformed or does not confirm the expected create.
@@ -202,7 +216,7 @@ After `merge` come the readers `roles`, `ontology` and `scheduling` (`specs/ap/p
 
 ## One check
 
-`ap check <dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [-- <command> [<arg>...]]`: `specs/ap/check.md`. It runs `./check`, or the given command without a shell, for the worktree `<dir>`: on the local PC when the policy file names it in `hosts.pc` and the PC answers, is not busy and has at least `min_available_mb` (default 2,048) MB available, the smaller of its Linux's `MemAvailable` and Windows' free memory. A PC that answers and cannot take the call yet is waited for within a bound; then the cloud host is asked (respecting active holds on both `pc` and `cloud`). When no worker takes the call under a policy with `hosts.pc` and without `--here`, it does not run here, whatever its command is, and ends with `host` `not_run` and exit 75 (`specs/ap/check.md` R44, R47). `--here` and a host whose policy names no `hosts.pc` run it in `<dir>` here at once (a command other than `./check` under the host's build lock), at the lowest CPU priority and giving way to a delivery (R5). The output streams back, the exit status is the command's (124 at the timeout; 75 when not run because no worker took the call or `--no-wait` met a busy lock, R14), and one record line goes to `AP_CHECKS_LOG` (default `/var/lib/agent-platform/checks.jsonl`), with what the probe read of the PC and the lowest `MemAvailable` of its Linux while the command ran there. The command's environment, on either host, holds the cargo settings `./check` exports (`CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`), so that every cargo command shares `./check`'s artifacts; on the PC it also holds the marker `AP_CHECK_HOST=pc`, which `ap check` removes from a command it runs here (`specs/ap/check.md` R17). Every row holds `lock_wait_seconds`, the time a command run here waited for the host's build lock: `ap check` measures it for a command it locks itself and gives `./check` the file `AP_CHECK_LOCK_WAIT_FILE`, into which `./check`'s own lock block writes it (`specs/ap/check.md` R5, R15). Every row also holds `failed_tests`, the distinct names, in the order the output first reports them (at most 100, each at most 300 bytes), of the failed tests of the command's output as the unit driver reads a failed-test line (a Cargo line `test <name> ... FAILED`, a unittest line `FAIL: <id>` or `ERROR: <id>`, a script line `FAIL <name>`), read from the relayed output without changing it: `[]` when the command exited 0 or named none, null when the output was not read whole, the command did not start, or the row is a stage's report (`specs/ap/check.md` R15). Inside a stage with `limits` every call asks the stage's door, also under a policy without `hosts.pc` (`specs/ap/check.md` R20): the door refuses a stage's whole check (`./check`, `./check all`, `./check test`) without `--reason <text>` (`reason_required`, exit 2, nothing runs); a command the stage runs here after the door's `here` or refusal is reported back to the door (`checked`), which appends its row with `reported_by` `stage` (`specs/ap/door.md` R3). On the PC the tests of `crates/ap/tests/door.rs` that start the door return at their start with `door: skipped (pc)` on standard error, since no systemd is reachable there (`specs/ap/door.md`); this host and CI run them.
+`ap check <dir> [--timeout <seconds>] [--reason <text>] [--no-wait] [--here] [-- <command> [<arg>...]]`: `specs/ap/check.md`. It runs `./check`, or the given command without a shell, for the worktree `<dir>`: on the local PC when the policy file names it in `hosts.pc` and the PC answers, is not busy and has Linux's `MemAvailable` of at least `min_available_mb` (default 2,048) MB (with Windows' free memory judged against a floor of its own, `hosts.pc.windows.min_free_mb`, only when the policy names it and the number of `ap-pc-memory` is fresh). A PC that answers and cannot take the call yet is waited for within a bound; then the cloud host is asked (respecting active holds on both `pc` and `cloud`). When no worker takes the call under a policy with `hosts.pc` and without `--here`, it does not run here, whatever its command is, and ends with `host` `not_run` and exit 75 (`specs/ap/check.md` R44, R47). `--here` and a host whose policy names no `hosts.pc` run it in `<dir>` here at once (a command other than `./check` under the host's build lock), at the lowest CPU priority and giving way to a delivery (R5). The output streams back, the exit status is the command's (124 at the timeout; 75 when not run because no worker took the call or `--no-wait` met a busy lock, R14), and one record line goes to `AP_CHECKS_LOG` (default `/var/lib/agent-platform/checks.jsonl`), with what the probe read of the PC and the lowest `MemAvailable` of its Linux while the command ran there. The command's environment, on either host, holds the cargo settings `./check` exports (`CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`), so that every cargo command shares `./check`'s artifacts; on the PC it also holds the marker `AP_CHECK_HOST=pc`, which `ap check` removes from a command it runs here (`specs/ap/check.md` R17). Every row holds `lock_wait_seconds`, the time a command run here waited for the host's build lock: `ap check` measures it for a command it locks itself and gives `./check` the file `AP_CHECK_LOCK_WAIT_FILE`, into which `./check`'s own lock block writes it (`specs/ap/check.md` R5, R15). Every row also holds `failed_tests`, the distinct names, in the order the output first reports them (at most 100, each at most 300 bytes), of the failed tests of the command's output as the unit driver reads a failed-test line (a Cargo line `test <name> ... FAILED`, a unittest line `FAIL: <id>` or `ERROR: <id>`, a script line `FAIL <name>`), read from the relayed output without changing it: `[]` when the command exited 0 or named none, null when the output was not read whole, the command did not start, or the row is a stage's report (`specs/ap/check.md` R15). Inside a stage with `limits` every call asks the stage's door, also under a policy without `hosts.pc` (`specs/ap/check.md` R20): the door refuses a stage's whole check (`./check`, `./check all`, `./check test`) without `--reason <text>` (`reason_required`, exit 2, nothing runs); a command the stage runs here after the door's `here` or refusal is reported back to the door (`checked`), which appends its row with `reported_by` `stage` (`specs/ap/door.md` R3). On the PC the tests of `crates/ap/tests/door.rs` that start the door return at their start with `door: skipped (pc)` on standard error, since no systemd is reachable there (`specs/ap/door.md`); this host and CI run them.
 
 ## The door
 

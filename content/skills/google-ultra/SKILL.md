@@ -11,7 +11,7 @@ Route workloads across Google Ultra subscription pools, GCP/GenAI cloud credits,
 
 Check live rankings via `ont fn sql_route_model <<< '{"parameters":{"risk_tier":"high"}}'` and daily pool share via `ont fn sql_pool_daily_share <<< '{}'`:
 
-1. **Rolling-window pools first**: route building, extraction, long reading and attacks to `agy` before weekly caps or metered API credits; intent, design, plan and judgement stay with Opus, whose week is kept for them (models and accounts are those the policy file admits); read windows with `ap status --quota --text`.
+1. **Rolling-window pools first**: route non-front-end building, extraction, long reading and attacks to `agy` before weekly caps or metered API credits; requests, intent, criteria, design, plan, judgement and what a person sees or handles stay with Opus 5.6 and wait when Opus has no quota left (models and accounts are those the policy file admits); read windows with `ap status --quota --text`.
 2. **Monthly expiring GCP/GenAI credits**: spend earliest-expiring pools first across the six axes below.
 3. **Colab GPU units**: use only when `ont render <<< '{"view":"credit_pools"}'` lists a Colab row.
 4. **Cloud storage offload (GCS / Drive)**: move cold archives off VPS root to stay above the 10,240 MiB below which `./check` stops. Check archive ledger via `ont fn sql_archives_pending_prune <<< '{}'` and `ont search <<< '{"object_type":"offload_archive","limit":20}'`.

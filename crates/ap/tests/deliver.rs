@@ -7521,14 +7521,25 @@ fn u6_every_service_of_deploy_is_confined() {
             assert_eq!(count(line), 1, "{name}: {line}");
             assert!(service.contains(&line), "{name}: {line} outside [Service]");
         }
-        let full = usize::from(name != "ap-deliver.service");
-        assert_eq!(count("ProtectSystem=full"), full, "{name}");
-        assert_eq!(full == 1, service.contains(&"ProtectSystem=full"), "{name}");
-        assert!(
-            !text
-                .lines()
-                .any(|l| l.starts_with("ProtectSystem=") && l != "ProtectSystem=full")
-        );
+        if name == "ap-deliver.service" {
+            assert_eq!(count("ProtectSystem=full"), 0, "{name}");
+            assert_eq!(count("ProtectSystem=strict"), 0, "{name}");
+            assert!(!text.lines().any(|l| l.starts_with("ProtectSystem=")));
+        } else {
+            let full = count("ProtectSystem=full");
+            let strict = count("ProtectSystem=strict");
+            assert_eq!(full + strict, 1, "{name}");
+            if full == 1 {
+                assert!(service.contains(&"ProtectSystem=full"), "{name}");
+            } else {
+                assert!(service.contains(&"ProtectSystem=strict"), "{name}");
+            }
+            assert!(!text.lines().any(|l| {
+                l.starts_with("ProtectSystem=")
+                    && l != "ProtectSystem=full"
+                    && l != "ProtectSystem=strict"
+            }));
+        }
     }
     assert!(seen >= 5);
 }

@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Read Windows free physical memory from the PC (scripts/ap-pc-memory, specs/ap/check.md R4, R16).
+
+  python3 -I -B scripts/ap-pc-memory [--policy <path>] [--output <path>]
+
+Reads hosts.pc.windows ({ssh, identity, min_free_mb}) from the policy file (default AP_POLICY_FILE
+or /etc/agent-platform/policy.json). When the policy file or member is absent, exits 0 without
+calling ssh or writing the output file.
+
+Otherwise runs ssh with BatchMode=yes, StrictHostKeyChecking=yes, ConnectTimeout=12, at most 40
+seconds in all, and the fixed command:
+  /mnt/c/Windows/System32/typeperf.exe "\\Memory\\Available MBytes" -sc 1
+
+Writes {"at": <UTC RFC 3339 to the second>, "free_mb": <whole number or null>} with mode 0644 via
+a temporary file and rename in the output directory (default /var/lib/agent-platform/pc-memory/windows.json).
+  - Unreachable (ssh exit 255 with connection refused, connection or operation timed out, no route
+    to host, connection closed or reset, or could not resolve hostname; or 40s timeout): writes null,
+    exits 0.
+  - Any other failure (permission denied, host key, unreadable key, answer without exactly one
+    number, malformed policy): writes null, prints one line naming the kind without raw answer or
+    stderr text, exits 1.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+
+DEFAULT_POLICY = "/etc/agent-platform/policy.json"
+DEFAULT_OUTPUT = "/var/lib/agent-platform/pc-memory/windows.json"
+TYPEPERF_CMD = r'/mnt/c/Windows/System32/typeperf.exe "\Memory\Available MBytes" -sc 1'
+TIMEOUT_SECONDS = 40
+AT_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
+_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+_TYPEPERF_LINE_RE = re.compile(r'^"[^"]+","([0-9]+(?:\.[0-9]+)?)"$')
+
+
+def ssh_ok(value: object) -> bool:
+    if not isinstance(value, str) or "@" not in value:
+        return False
+    user, host = value.split("@", 1)
+    return bool(_SSH_USER_RE.match(user) and _SSH_HOST_RE.match(host))
+
+
+def read_target(policy_path: str) -> tuple[str, str] | None:
+    """Return (ssh, identity), None when file or hosts.pc.windows is absent, or raise ValueError."""
+    try:
+        with open(policy_path, "r", encoding="utf-8") as handle:
+            raw = handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise ValueError("policy_unreadable") from None
+    try:
+        policy = json.loads(raw)
+    except ValueError:
+        raise ValueError("policy_invalid_json") from None
+    if not isinstance(policy, dict):
+        raise ValueError("policy_not_object")
+    if "hosts" not in policy:
+        return None
+    hosts = policy["hosts"]
+    if not isinstance(hosts, dict):
+        raise ValueError("policy_hosts_invalid")
+    if "pc" not in hosts:
+        return None
+    pc = hosts["pc"]
+    if not isinstance(pc, dict):
+        raise ValueError("policy_hosts_pc_invalid")
+    if "windows" not in pc:
+        return None
+    win = pc["windows"]
+    if not isinstance(win, dict) or set(win.keys()) != {"ssh", "identity", "min_free_mb"}:
+        raise ValueError("policy_hosts_pc_windows_invalid")
+    ssh_target = win["ssh"]
+    identity = win["identity"]
+    min_free_mb = win["min_free_mb"]
+    if not ssh_ok(ssh_target):
+        raise ValueError("policy_hosts_pc_windows_ssh_invalid")
+    if not isinstance(identity, str) or not identity.startswith("/") or "\x00" in identity:
+        raise ValueError("policy_hosts_pc_windows_identity_invalid")
+    if (
+        not isinstance(min_free_mb, int)
+        or isinstance(min_free_mb, bool)
+        or not (256 <= min_free_mb <= 16384)
+    ):
+        raise ValueError("policy_hosts_pc_windows_min_free_mb_invalid")
+    return ssh_target, identity
+
+
+def write_reading(output_path: str, free_mb: int | None) -> None:
+    parent = os.path.dirname(os.path.abspath(output_path))
+    os.makedirs(parent, mode=0o755, exist_ok=True)
+    at = dt.datetime.now(dt.timezone.utc).strftime(AT_FORMAT)
+    payload = json.dumps({"at": at, "free_mb": free_mb}, separators=(",", ":")) + "\n"
+    fd, tmp_path = tempfile.mkstemp(prefix=".windows.json.", dir=parent)
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, output_path)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def parse_free_mb(stdout_bytes: bytes) -> int | None:
+    text = stdout_bytes.decode("utf-8", errors="replace")
+    values: list[int] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        match = _TYPEPERF_LINE_RE.match(line)
+        if match:
+            values.append(int(match.group(1).split(".", 1)[0]))
+    if len(values) != 1:
+        return None
+    return values[0]
+
+
+def classify_ssh_failure(returncode: int, stderr_bytes: bytes) -> tuple[str, bool]:
+    """Return (kind, is_unreachable). Never includes raw stderr text."""
+    text = stderr_bytes.decode("utf-8", errors="replace").lower()
+    if "permission denied" in text:
+        return "permission_denied", False
+    if (
+        "host key verification failed" in text
+        or "remote host identification has changed" in text
+    ):
+        return "host_key", False
+    if returncode == 255 and (
+        "connection refused" in text
+        or "connection timed out" in text
+        or "operation timed out" in text
+        or "no route to host" in text
+        or "connection closed" in text
+        or "connection reset" in text
+        or "could not resolve hostname" in text
+    ):
+        return "unreachable", True
+    if returncode != 127 and (
+        "load key" in text
+        or "bad permissions" in text
+        or "no such file or directory" in text
+        or "invalid format" in text
+    ):
+        return "unreadable_key", False
+    return f"ssh_exit_{returncode}", False
+
+
+def fail(output_path: str, kind: str) -> int:
+    try:
+        write_reading(output_path, None)
+    except OSError as exc:
+        print(f"error: write_failed ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    print(f"error: {kind}", file=sys.stderr)
+    return 1
+
+
+def run_ssh(ssh_target: str, identity: str, timeout: int) -> tuple[int | None, bytes, bytes]:
+    cmd = [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=12",
+        "-i",
+        identity,
+        "--",
+        ssh_target,
+        TYPEPERF_CMD,
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout, stderr
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        return None, b"", b""
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Read Windows free memory from the PC.")
+    parser.add_argument(
+        "--policy",
+        default=os.environ.get("AP_POLICY_FILE") or DEFAULT_POLICY,
+        help="Path to policy.json",
+    )
+    parser.add_argument(
+        "--output",
+        default=DEFAULT_OUTPUT,
+        help="Path to windows.json",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        target = read_target(args.policy)
+    except ValueError as exc:
+        return fail(args.output, str(exc))
+
+    if target is None:
+        return 0
+
+    ssh_target, identity = target
+    try:
+        returncode, stdout, stderr = run_ssh(ssh_target, identity, TIMEOUT_SECONDS)
+    except OSError:
+        return fail(args.output, "ssh_exec_failed")
+
+    if returncode is None:
+        try:
+            write_reading(args.output, None)
+        except OSError as exc:
+            print(f"error: write_failed ({type(exc).__name__})", file=sys.stderr)
+            return 1
+        return 0
+
+    if returncode != 0:
+        kind, unreachable = classify_ssh_failure(returncode, stderr)
+        if unreachable:
+            try:
+                write_reading(args.output, None)
+            except OSError as exc:
+                print(f"error: write_failed ({type(exc).__name__})", file=sys.stderr)
+                return 1
+            return 0
+        return fail(args.output, kind)
+
+    free_mb = parse_free_mb(stdout)
+    if free_mb is None:
+        return fail(args.output, "bad_answer")
+
+    try:
+        write_reading(args.output, free_mb)
+    except OSError as exc:
+        print(f"error: write_failed ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
