@@ -2733,7 +2733,7 @@ fn hold_patch_with(
                         .ok()
                     })
                     .flatten()
-                    .map(|fd| {
+                    .map(|fd| -> std::io::Result<bool> {
                         let mut f = File::from(fd);
                         let meta = f.metadata()?;
                         if !meta.is_file() || meta.len() != bytes.len() as u64 {
