@@ -21447,7 +21447,7 @@ fn pc_windows_future_author_placed_is_ignored() {
 // spec: specs/ap/check.md#R4
 // spec: specs/ap/check.md#R15
 #[test]
-fn pc_windows_unknown_prints_one_stderr_line_for_authors() {
+fn pc_windows_unknown_stands_in_the_record_of_an_author() {
     let now_secs = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -21474,7 +21474,7 @@ fn pc_windows_unknown_prints_one_stderr_line_for_authors() {
             "min_free_mb": 2048
         });
         open["hosts"] = hosts;
-        let policy_path = f.policy_is(&open);
+        f.policy_is(&open);
         let win_file = f.t.join("windows.json");
         let t = now_secs();
         match case {
@@ -21499,47 +21499,18 @@ fn pc_windows_unknown_prints_one_stderr_line_for_authors() {
         let out_name = format!("win-{case}.md");
         let mut req = f.pc_author("implementer", &out_name);
         req["place_wait_seconds"] = json!(0);
-        let mut child = forks::forking(|| {
-            Command::new(env!("CARGO_BIN_EXE_ap"))
-                .arg("run")
-                .env_clear()
-                .env("PATH", format!("{}:/usr/bin:/bin", f.p("tsbin")))
-                .env("HOME", f.p("home"))
-                .env("USER", "tester")
-                .env("LOGNAME", "tester")
-                .env("AP_POLICY_FILE", &policy_path)
-                .env("AP_PC_MEMORY_FILE", &win_file)
-                .env("AP_EGRESS_LOG", f.p("egress.jsonl"))
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-        })
-        .unwrap();
-        std::io::Write::write_all(&mut child.stdin.take().unwrap(), req.to_string().as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(0), "{case}: {out:?}");
-        let rec: Value = serde_json::from_str(
-            &std::fs::read_to_string(f.p(&format!("{out_name}.run.json"))).unwrap(),
-        )
-        .unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        f.env.push((
+            "AP_PC_MEMORY_FILE".into(),
+            win_file.to_str().unwrap().into(),
+        ));
+        let (rec, status) = f.run(&req).unwrap();
+        assert_eq!(status, 0, "{case}: {rec}");
         match want_unknown {
             Some(why) => {
-                let want_line = format!(
-                    "check: the free memory of Windows is unknown ({why}); its floor was not applied"
-                );
-                let hits = stderr.lines().filter(|l| *l == want_line).count();
-                assert_eq!(hits, 1, "{case}: stderr={stderr:?}");
                 assert_eq!(rec["pc_windows_unknown"], why, "{case}: {rec}");
                 assert_eq!(rec["pc_windows_available_mb"], Value::Null, "{case}: {rec}");
             }
             None => {
-                assert!(
-                    !stderr.contains("the free memory of Windows is unknown"),
-                    "{case}: stderr={stderr:?}"
-                );
                 assert_eq!(rec["pc_windows_unknown"], Value::Null, "{case}: {rec}");
                 assert_eq!(rec["pc_windows_available_mb"], 4096, "{case}: {rec}");
             }

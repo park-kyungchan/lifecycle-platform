@@ -6782,6 +6782,7 @@ mod tests {
                     host_bound: None,
                     host_wait_seconds: 0,
                     pc_windows_available_mb: None,
+                    pc_windows_unknown: None,
                 };
                 let open_rw = |p: &Path| {
                     std::fs::OpenOptions::new()
