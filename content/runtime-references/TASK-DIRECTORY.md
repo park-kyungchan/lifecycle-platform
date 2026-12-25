@@ -6,8 +6,8 @@ One work, one directory `/root/workspace/work/<scope>-<topic>/`. A repair of an 
 | --- | --- | --- | --- |
 | **CLAUDE.md** | `@START.md`, no more | 1 line | with the work |
 | **START.md** | the purpose, the key of the intent, a map of what lies where with the paths of the specs, what must not be done. No state, no copied words | 40 lines | with the work |
-| **DESIGN.md** | only for work that is hard to undo | 150 lines | fixed at the first use |
-| **PLAN.md** | only with several pull requests: their order, the test of each, the way back. No state | 80 lines | at the last landing |
+| **DESIGN.md** | only for work that is hard to undo, or a frame or contract shared by three or more orders | decision in first 30 lines; rest as needed | fixed at the first use |
+| **PLAN.md** | only with several pull requests: their order, the test of each, the way back. No state | decision in first 30 lines; rest as needed | at the last landing |
 | `interview/` | the files of the rounds (skill `interview`) | | kept |
 | `research/` | dated facts, counsels, trials, earlier material | | kept |
 | `orders/` | one file for each worker; what holds for all in **COMMON.md** | | at landing |
