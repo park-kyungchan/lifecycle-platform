@@ -498,6 +498,7 @@ fn every_service_names_its_role() {
         ("ap-restore-drill-academy", "measure"),
         ("ap-storage-check", "verifier"),
         ("ap-merge", "train"),
+        ("ap-merge@", "train"),
     ]);
     let mut seen = BTreeSet::new();
     for entry in fs::read_dir(repo("deploy")).unwrap() {
