@@ -238,6 +238,19 @@ class ArchiveProtectTest(unittest.TestCase):
         self.assertEqual(counts["deleted"], 1)
         self.assertEqual(counts["kept_protected"], 2)
 
+    def test_select_task_dirs_keeps_edu_and_phone_skips_edu_lessons(self):
+        for name in ("edu-lessons", "edu-x", "phone-y", "education-x", "telephone-y", "ws-edu-notes"):
+            p = self._write(os.path.join(self.work, name, "a.txt"), "data")
+            os.utime(p, (1000, 1000))
+        with (
+            mock.patch.object(ap_archive, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}),
+            mock.patch.object(ap_archive, "proc_cwds", return_value=[]),
+            mock.patch.object(ap_archive, "git_worktree_safe", return_value=True),
+        ):
+            selected, _ = ap_archive.select_task_dirs(2_000_000_000_000)
+        names = sorted(os.path.basename(os.path.dirname(files[0][0])) for files, _ in selected)
+        self.assertEqual(names, ["edu-x", "education-x", "phone-y", "telephone-y", "ws-edu-notes"])
+
 
 if __name__ == "__main__":
     unittest.main()

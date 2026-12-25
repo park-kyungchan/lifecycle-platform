@@ -2085,8 +2085,9 @@ test_protected_sessions_and_dirs_kept_whole() {
     && ok "session-records prune: uploads all 12 files; deletes 4 neighbours; keeps 8 protected files whole (kept_protected=8)" \
     || bad "protect session prune rc=$rc $pout $(cat "$t/err")"
 
-  # task-dirs: edu-x and phone-y excluded; education-x, telephone-y, ws-edu-notes selected.
+  # task-dirs plan: uploading does not change; only edu-lessons is skipped, while edu-x and phone-y stay selected.
   local old8=$(( $(ep 2026-12-11T14:00:00Z) - 8 * 86400 ))
+  mk "$pr_work/edu-lessons/l.txt" 'lesson' "$old8"
   mk "$pr_work/edu-x/a.txt" 'edu' "$old8"
   mk "$pr_work/phone-y/b.txt" 'phone' "$old8"
   mk "$pr_work/education-x/c.txt" 'education' "$old8"
@@ -2097,8 +2098,8 @@ test_protected_sessions_and_dirs_kept_whole() {
   reset
   AP_ARCHIVE_WORK=$pr_work AP_ARCHIVE_PROC=$pr_proc AP_ARCHIVE_NOW=2026-12-11T14:55:00Z run plan task-dirs
   local td_plan; td_plan=$(out)
-  { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["sessions"]')" = 3 ] && [ "$(js "$td_plan" 'r["files"]')" = 3 ]; } \
-    && ok "task-dirs plan: protects edu-x and phone-y; selects education-x, telephone-y, ws-edu-notes" \
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["sessions"]')" = 5 ] && [ "$(js "$td_plan" 'r["files"]')" = 5 ]; } \
+    && ok "task-dirs plan: skips only edu-lessons; still selects edu-x, phone-y, education-x, telephone-y, ws-edu-notes" \
     || bad "protect task-dirs plan rc=$rc $td_plan $(cat "$t/err")"
 
   # Pre-change task-dirs manifest with edu-x, phone-y and neighbours: prune keeps edu-x/phone-y whole with kept_protected.
@@ -2133,6 +2134,21 @@ open(os.path.join(state, "log.jsonl"), "a").write(json.dumps(rec, separators=(",
     && [ ! -e "$pr_work/ws-edu-notes/e.txt" ]; } \
     && ok "task-dirs pre-change manifest prune: deletes 3 neighbours; keeps edu-x and phone-y whole (kept_protected=2)" \
     || bad "protect task-dirs prune rc=$rc $td_out $(cat "$t/err")"
+
+  # plan-rebuildable deletes without an archive: excludes edu-x and phone-y; selects neighbours.
+  local rb_work=$t/work-protect-rb
+  mk "$rb_work/edu-x/target/a.o" 'edu' "$old8"
+  mk "$rb_work/phone-y/node_modules/b.js" 'phone' "$old8"
+  mk "$rb_work/education-x/target/c.o" 'education' "$old8"
+  mk "$rb_work/telephone-y/node_modules/d.js" 'telephone' "$old8"
+  mk "$rb_work/ws-edu-notes/.venv/e.py" 'ws-edu' "$old8"
+  reset
+  AP_ARCHIVE_WORK=$rb_work AP_ARCHIVE_PROC=$pr_proc AP_ARCHIVE_NOW=2026-12-11T14:57:00Z run plan-rebuildable
+  local rb_plan; rb_plan=$(out)
+  { [ "$rc" -eq 0 ] && [ "$(js "$rb_plan" 'r["count"]')" = 3 ] \
+    && [ "$(js "$rb_plan" '",".join(sorted(d.split("/")[-2] for d in r["dirs"]))')" = "education-x,telephone-y,ws-edu-notes" ]; } \
+    && ok "plan-rebuildable: excludes edu-x and phone-y; selects education-x, telephone-y, ws-edu-notes" \
+    || bad "protect plan-rebuildable rc=$rc $rb_plan $(cat "$t/err")"
 
   cp "$t/store.prot-saved" "$t/store.json"
   state=$saved; export AP_ARCHIVE_STATE=$state

@@ -118,6 +118,7 @@ _LIST_PROC_FDS_FN = None
 _STAT_PROC_ENTRY_FN = None
 _LIST_MAP_FILES_FN = None
 _READ_MAPS_FN = None
+PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})  # Upload skip of task-dirs (R40) only; delete protection is below.
 # Protected paths (specs/ap/archive.md R26): defined once here for all delete/selection checks.
 PROTECTED_TASK_PREFIXES = ("edu-", "phone-")
 PROTECTED_PLATFORMS = ("academy-platform", "phone-harness-workspace")
@@ -3178,7 +3179,7 @@ def select_task_dirs(cutoff_ns, fail_on_unresolved=False):
     for e in entries:
         if not e.is_dir(follow_symlinks=False):
             continue
-        if is_protected_path(e.path):
+        if e.name in PROTECTED_TASK_DIRS:
             continue
         norm = os.path.normpath(e.path)
         if dir_conflicts(norm, exclusions["excluded_dirs"]):
