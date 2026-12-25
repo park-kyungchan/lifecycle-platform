@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
-"""Make one nightly encrypted copy of live engineering work and unpushed Git commits.
+"""Make one nightly encrypted copy of live engineering work, unpushed Git commits and uncommitted work.
 
 Reads recipient and remote from AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json), packs
-allowlisted engineering task directories (ws-*, ap-*, ont-*, mem-*) and bundles of unpushed commits
-for allowlisted repositories (lifecycle-platform, lifecycle-corpus, kcpalantir-dashboard), excludes
-store dumps, nested archives and any file whose content matches student names or keys held on the
-host, encrypts with gpg, uploads to its own remote folder, verifies size and MD5, and keeps the
-newest seven copies. Exits 0 ok/busy, 2 config error, 3 copy error.
+allowlisted engineering task directories (ws-*, ap-*, ont-*, mem-*, lifecycle-*, studio-*), bundles
+of unpushed commits and uncommitted worktree patches/untracked files for allowlisted repositories
+(lifecycle-platform, lifecycle-corpus, kcpalantir-dashboard), deduplicates identical content with
+hard links, compresses with gzip level 6, excludes store dumps, nested archives and any file or patch
+whose content matches student names or keys held on the host, encrypts with gpg, uploads to its own
+remote folder, verifies size and MD5, and keeps the newest seven copies. Exits 0 ok/busy, 2 config
+error, 3 copy error.
 """
-import argparse, datetime, fcntl, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile
+import argparse, datetime, fcntl, hashlib, json, os, re, resource, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 
 REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*$")
 FOLDER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 COPY_RE = re.compile(r"^live-copy-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\.tar\.gz\.gpg$")
-ALLOWED_WORK_PREFIXES = ("ws-", "ap-", "ont-", "mem-")
+ALLOWED_WORK_PREFIXES = ("ws-", "ap-", "ont-", "mem-", "lifecycle-", "studio-")
+MAX_UNTRACKED_BYTES = 5_000_000
+MAX_PATCH_BYTES = 20_000_000
+Terms = tuple[tuple[bytes, ...], tuple[bytes, ...], int]
 ALLOWED_REPOS = frozenset({"lifecycle-platform", "lifecycle-corpus", "kcpalantir-dashboard"})
 EXCLUDED_DIRS = frozenset({"wt", "target", "node_modules", ".git", ".ssh", ".gnupg", "private", "phone", "data", "evidence", "batch", "proof", "store", "__pycache__"})
 DUMP_DIR_RE = re.compile(r"^(checkpoints?|backups?|dumps?|exports?)($|[._-])")
@@ -124,38 +129,87 @@ def load_student_terms(academy_db: Path, work_dir: Path) -> tuple[tuple[bytes, .
     ascii_low = tuple(sorted({t.lower().encode("utf-8") for t in clean if t.isascii()} | {t.encode("unicode_escape").lower() for t in clean if not t.isascii()}))
     return exact, ascii_low, max((len(b) for b in (*exact, *ascii_low)), default=0)
 
-def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, terms: tuple[tuple[bytes, ...], tuple[bytes, ...], int] = ((), (), 0)) -> bool:
-    """Snapshot one regular file into spool, skipping vanished files or student-term matches."""
-    exact, ascii_low, max_len = terms
-    if exact or ascii_low:
-        arc_b = arcname.encode("utf-8", errors="ignore")
-        if any(t in arc_b for t in exact) or (ascii_low and any(t in arc_b.lower() for t in ascii_low)):
-            return True
+def run_git(cwd: Path, args: list[str], capture: bool = False, binary: bool = False) -> tuple[int, str | bytes]:
+    """Run git without taking optional locks or launching fsmonitor, hiding stdin and stderr."""
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    cmd = ["git", "-c", "core.fsmonitor=false", "-C", str(cwd), *args]
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env, text=capture and not binary)
+        return r.returncode, (r.stdout if capture else (b"" if binary else ""))
+    except OSError:
+        return 127, (b"" if binary else "")
+
+def has_term(data: bytes, terms: Terms) -> bool:
+    """Return True when bytes contain any exact or case-folded student term."""
+    exact, ascii_low, _ = terms
+    if not (exact or ascii_low): return False
+    if any(t in data for t in exact): return True
+    return bool(ascii_low) and any(t in data.lower() for t in ascii_low)
+
+def spool_has_term(spool, terms: Terms) -> bool:
+    """Scan a rewound spool snapshot for student terms across chunk boundaries."""
+    _, _, max_len = terms
+    if not max_len: return False
+    spool.seek(0)
+    tail = b""
+    while True:
+        chunk = spool.read(65536)
+        if not chunk: return False
+        win = tail + chunk
+        if has_term(win, terms): return True
+        tail = win[-(max_len - 1):] if max_len > 1 else b""
+
+def store_spool(tar: tarfile.TarFile, spool, arcname: str, size: int, mtime: int, mode: int, digest_hex: str, seen: dict[str, str | None], terms: Terms) -> str:
+    """Store, hard-link, or skip one snapshotted file using SHA-256 dedup and cached term judgement."""
+    if size == 0:
+        spool.seek(0)
+        info = tarfile.TarInfo(arcname)
+        info.size, info.mtime, info.mode = 0, mtime, mode
+        tar.addfile(info, spool)
+        return "stored"
+    if digest_hex in seen:
+        target = seen[digest_hex]
+        if target is None: return "skipped"
+        info = tarfile.TarInfo(arcname)
+        info.type, info.linkname, info.size, info.mtime, info.mode = tarfile.LNKTYPE, target, 0, mtime, mode
+        tar.addfile(info)
+        return "linked"
+    if spool_has_term(spool, terms):
+        seen[digest_hex] = None
+        return "skipped"
+    spool.seek(0)
+    info = tarfile.TarInfo(arcname)
+    info.size, info.mtime, info.mode = size, mtime, mode
+    tar.addfile(info, spool)
+    seen[digest_hex] = arcname
+    return "stored"
+
+def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, terms: Terms = ((), (), 0), seen: dict[str, str | None] | None = None, max_bytes: int | None = None) -> str:
+    """Snapshot one regular file into spool, deduping by SHA-256 and skipping vanished, oversized, or student-term matches."""
+    if has_term(arcname.encode("utf-8", errors="ignore"), terms):
+        return "skipped"
+    if seen is None: seen = {}
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
     try: fd = os.open(full, flags)
-    except OSError: return False
-    tail = b""
+    except OSError: return "gone"
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode): return False
+        if not stat.S_ISREG(st.st_mode): return "gone"
+        if max_bytes is not None and st.st_size > max_bytes: return "skipped"
+        h = hashlib.sha256()
+        size = 0
         with os.fdopen(fd, "rb") as src:
             fd = -1
             with spool.open("w+b") as dst:
                 while True:
                     try: chunk = src.read(65536)
-                    except OSError: return False
+                    except OSError: return "gone"
                     if not chunk: break
-                    if exact or ascii_low:
-                        win = tail + chunk
-                        if any(t in win for t in exact) or (ascii_low and any(t in win.lower() for t in ascii_low)):
-                            return True
-                        tail = win[-(max_len - 1):] if max_len > 1 else b""
+                    size += len(chunk)
+                    if max_bytes is not None and size > max_bytes: return "skipped"
+                    h.update(chunk)
                     dst.write(chunk)
-                size = dst.tell(); dst.seek(0)
-                info = tarfile.TarInfo(arcname)
-                info.size, info.mtime, info.mode = size, int(st.st_mtime), stat.S_IMODE(st.st_mode)
-                tar.addfile(info, dst)
-        return False
+                return store_spool(tar, dst, arcname, size, int(st.st_mtime), stat.S_IMODE(st.st_mode), h.hexdigest(), seen, terms)
     finally:
         if fd >= 0: os.close(fd)
 
@@ -163,7 +217,7 @@ def repo_refs(repo_path: Path) -> list[str]:
     """Return branch and detached worktree refs to scan for unpushed commits."""
     refs = ["--branches"]
     def add_if_detached(ref: str) -> None:
-        if run_quiet(["git", "-C", str(repo_path), "symbolic-ref", "-q", ref])[0] != 0 and run_quiet(["git", "-C", str(repo_path), "rev-parse", "--verify", "-q", ref])[0] == 0:
+        if run_git(repo_path, ["symbolic-ref", "-q", ref])[0] != 0 and run_git(repo_path, ["rev-parse", "--verify", "-q", ref])[0] == 0:
             refs.append(ref)
     add_if_detached("HEAD")
     wt_root = repo_path / ".git" / "worktrees"
@@ -172,22 +226,149 @@ def repo_refs(repo_path: Path) -> list[str]:
             if not wt.is_symlink() and wt.is_dir() and not wt.name.startswith("."): add_if_detached(f"worktrees/{wt.name}/HEAD")
     return refs
 
-def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: tuple[tuple[bytes, ...], tuple[bytes, ...], int] = ((), (), 0), extra_repos: list[tuple[str, Path]] = ()) -> tuple[str, int]:
-    """Archive allowlisted task directories and bundles of unpushed commits; return (plain SHA-256, skipped)."""
-    spool, skipped = tmp / ".spool", 0
-    with tarfile.open(tar_path, "w:gz") as tar:
+def list_worktrees(repo_path: Path) -> list[Path]:
+    """Return non-bare worktree paths reported by git for one repository."""
+    rc, out = run_git(repo_path, ["worktree", "list", "--porcelain", "-z"], capture=True, binary=True)
+    if rc != 0 or not isinstance(out, bytes): return []
+    paths: list[Path] = []
+    cur: Path | None = None
+    is_bare = False
+    for token in out.split(b"\0"):
+        if not token:
+            if cur is not None and not is_bare: paths.append(cur)
+            cur, is_bare = None, False
+        elif token.startswith(b"worktree "):
+            try: cur = Path(os.fsdecode(token[9:]))
+            except (ValueError, UnicodeError): cur = None
+        elif token == b"bare":
+            is_bare = True
+    if cur is not None and not is_bare: paths.append(cur)
+    return paths
+
+def worktree_key(wt_path: Path, used: set[str]) -> str:
+    """Return a collision-free archive name for a worktree path."""
+    base = wt_path.name
+    if not base or base in (".", "..") or "/" in base or "\x00" in base:
+        base = hashlib.sha256(str(wt_path).encode("utf-8", errors="surrogateescape")).hexdigest()[:12]
+    key = base
+    if key in used:
+        h = hashlib.sha256(str(wt_path).encode("utf-8", errors="surrogateescape")).hexdigest()[:8]
+        key = f"{base}-{h}"
+        n = 2
+        while key in used:
+            key = f"{base}-{h}-{n}"; n += 1
+    used.add(key)
+    return key
+
+def safe_untracked_path(wt_path: Path, rel: str) -> str | None:
+    """Validate an untracked worktree-relative path against exclusions and symlinks."""
+    if not rel or rel.endswith("/"): return None
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts): return None
+    if any(excluded(p, True) for p in parts[:-1]) or excluded(parts[-1], False): return None
+    cur = wt_path
+    for p in parts[:-1]:
+        cur = cur / p
+        try:
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode): return None
+        except OSError: return None
+    return str(cur / parts[-1])
+
+def add_worktree_patch(tar: tarfile.TarFile, wt_path: Path, arcname: str, spool: Path, terms: Terms, seen: dict[str, str | None]) -> str:
+    """Stream `git diff --binary HEAD` into spool with a 20 MB cap; store, link, skip, or ignore."""
+    if has_term(arcname.encode("utf-8", errors="ignore"), terms):
+        return "skipped"
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    cmd = ["git", "-c", "core.fsmonitor=false", "-C", str(wt_path), "diff", "--binary", "HEAD"]
+    try: proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
+    except OSError: return "gone"
+    h = hashlib.sha256()
+    size = 0
+    too_big = False
+    try:
+        assert proc.stdout is not None
+        with spool.open("w+b") as dst:
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk: break
+                size += len(chunk)
+                if size > MAX_PATCH_BYTES:
+                    too_big = True
+                    proc.terminate()
+                    break
+                h.update(chunk)
+                dst.write(chunk)
+            proc.stdout.close()
+            rc = proc.wait()
+            if too_big: return "skipped"
+            if rc != 0 or size == 0: return "gone"
+            return store_spool(tar, dst, arcname, size, int(time.time()), 0o600, h.hexdigest(), seen, terms)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try: proc.wait(timeout=5)
+            except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+
+def archive_worktree_changes(tar: tarfile.TarFile, repo_name: str, repo_path: Path, spool: Path, terms: Terms, seen: dict[str, str | None]) -> tuple[int, int, int, int]:
+    """Archive uncommitted diffs and untracked files for every worktree of one repo."""
+    files = links = patches = skipped = 0
+    used_names: set[str] = set()
+    for wt_path in list_worktrees(repo_path):
+        try:
+            wst = os.lstat(wt_path)
+            if stat.S_ISLNK(wst.st_mode) or not stat.S_ISDIR(wst.st_mode): continue
+        except OSError: continue
+        rc, status_out = run_git(wt_path, ["status", "--porcelain=v1", "-z", "-uall"], capture=True, binary=True)
+        if rc != 0 or not isinstance(status_out, bytes) or not status_out: continue
+        untracked: list[str] = []
+        tokens = status_out.split(b"\0")
+        i = 0
+        while i < len(tokens):
+            rec = tokens[i]; i += 1
+            if len(rec) < 4 or rec[2:3] != b" ": continue
+            xy, rel_b = rec[:2], rec[3:]
+            if xy[0:1] in (b"R", b"C") or xy[1:2] in (b"R", b"C"): i += 1
+            if xy == b"??": untracked.append(os.fsdecode(rel_b))
+        wt_key = worktree_key(wt_path, used_names)
+        p_res = add_worktree_patch(tar, wt_path, f"patches/{repo_name}/{wt_key}.patch", spool, terms, seen)
+        if p_res == "stored": patches += 1
+        elif p_res == "linked": patches += 1; links += 1
+        elif p_res == "skipped": skipped += 1
+        for rel in sorted(untracked):
+            full = safe_untracked_path(wt_path, rel)
+            if full is None: continue
+            u_res = add_live_file(tar, full, f"patches/{repo_name}/{wt_key}/untracked/{rel}", spool, terms, seen, max_bytes=MAX_UNTRACKED_BYTES)
+            if u_res == "stored": files += 1
+            elif u_res == "linked": links += 1
+            elif u_res == "skipped": skipped += 1
+    return files, links, patches, skipped
+
+def cpu_seconds() -> float:
+    """Return total CPU seconds consumed by this process and its children."""
+    s, c = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (s.ru_utime + s.ru_stime) + (c.ru_utime + c.ru_stime)
+
+def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, terms: Terms = ((), (), 0), extra_repos: list[tuple[str, Path]] = ()) -> tuple[str, int, int, int, int]:
+    """Archive allowlisted task directories, unpushed bundles, and uncommitted work; return (plain SHA-256, files, links, patches, skipped)."""
+    spool = tmp / ".spool"
+    seen: dict[str, str | None] = {}
+    files = links = patches = skipped = 0
+    with tarfile.open(tar_path, "w:gz", compresslevel=6) as tar:
         if work_dir.is_dir():
             for top in sorted(os.scandir(work_dir), key=lambda e: e.name):
                 try:
                     if top.is_symlink() or not top.is_dir() or not allowed_work_root(top.name): continue
                 except OSError: continue
-                for root, dirs, files in os.walk(top.path, topdown=True, followlinks=False):
+                for root, dirs, names in os.walk(top.path, topdown=True, followlinks=False):
                     dirs[:] = sorted(d for d in dirs if not excluded(d, True) and not os.path.islink(os.path.join(root, d)))
-                    for name in sorted(files):
+                    for name in sorted(names):
                         if not excluded(name, False):
                             full = os.path.join(root, name)
-                            if add_live_file(tar, full, f"work/{os.path.relpath(full, work_dir)}", spool, terms):
-                                skipped += 1
+                            res = add_live_file(tar, full, f"work/{os.path.relpath(full, work_dir)}", spool, terms, seen)
+                            if res == "stored": files += 1
+                            elif res == "linked": links += 1
+                            elif res == "skipped": skipped += 1
         repo_targets: list[tuple[str, Path]] = []
         seen_repos: set[str] = set()
         for entry in sorted(os.scandir(repos_dir), key=lambda e: e.name) if repos_dir.is_dir() else ():
@@ -198,13 +379,15 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
                 repo_targets.append((name, rpath)); seen_repos.add(name)
         for name, rpath in repo_targets:
             refs = repo_refs(rpath)
-            rc, rev = run_quiet(["git", "-C", str(rpath), "rev-list", *refs, "--not", "--remotes"], capture=True)
+            rc, rev = run_git(rpath, ["rev-list", *refs, "--not", "--remotes"], capture=True)
             if rc != 0: fail("bundle_failed", 3)
-            if rev.strip():
+            if isinstance(rev, str) and rev.strip():
                 bundle = (tmp / f"{name}.bundle").resolve()
-                if run_quiet(["git", "-C", str(rpath), "bundle", "create", str(bundle), *refs, "--not", "--remotes"])[0] != 0: fail("bundle_failed", 3)
+                if run_git(rpath, ["bundle", "create", str(bundle), *refs, "--not", "--remotes"])[0] != 0: fail("bundle_failed", 3)
                 tar.add(bundle, arcname=f"bundles/{name}.bundle", recursive=False)
-    return digest(tar_path, "sha256"), skipped
+            wf, wl, wp, ws = archive_worktree_changes(tar, name, rpath, spool, terms, seen)
+            files += wf; links += wl; patches += wp; skipped += ws
+    return digest(tar_path, "sha256"), files, links, patches, skipped
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Nightly encrypted copy of live engineering work and unpushed commits.")
@@ -225,7 +408,7 @@ def main() -> None:
         tmp = Path(tempfile.mkdtemp(prefix=".work.", dir=state)); gnupg = tmp / "gnupg"
         try:
             gnupg.mkdir(mode=0o700); tar_path, enc_path = tmp / "live-copy.tar.gz", tmp / "live-copy.tar.gz.gpg"
-            try: plain_sha, skipped = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos)
+            try: plain_sha, files, links, patches, skipped = build_archive(work_dir, repos_dir, tar_path, tmp, terms, extra_repos)
             except (OSError, tarfile.TarError): fail("archive_failed", 3)
             rc, _ = run_quiet(["gpg", "--homedir", str(gnupg), "--batch", "--no-tty", "--quiet", "--encrypt", "--recipient-file", recipient, "--output", str(enc_path), "--", str(tar_path)])
             head = enc_path.open("rb").read(2) if enc_path.is_file() else b""
@@ -242,7 +425,7 @@ def main() -> None:
             stay = set(([n for n in listed if n != name] + [name])[-args.keep:]) | {name}
             for old in listed:
                 if old not in stay and run_quiet(["rclone", "deletefile", f"{target}/{old}"])[0] != 0: fail("remote_prune_failed", 3)
-            print(f"live-copy: ok {name} skipped={skipped}")
+            print(f"live-copy: ok {name} files={files} links={links} patches={patches} skipped={skipped} cpu={cpu_seconds():.1f}s")
         finally:
             run_quiet(["gpgconf", "--homedir", str(gnupg), "--kill", "gpg-agent"]); shutil.rmtree(tmp, ignore_errors=True)
 

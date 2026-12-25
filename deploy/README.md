@@ -18,7 +18,7 @@ The files of this directory make `ap deliver` run with no session in the path. T
 | `ap-pg-dump-hot.timer` | Starts `ap-pg-dump-hot.service` every 15 minutes (`OnCalendar=*-*-* *:00,15,30,45:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-pg-dump-hot.timer` |
 | `ap-disk-series.service` | Daily run of `scripts/ap-disk-series --output /var/lib/agent-platform/measure/disk.jsonl` (`Type=oneshot`, `Slice=agents.slice`, `Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=15%`, `TimeoutStartSec=3600`, R52 confinement lines; appends `/` size/used/free bytes plus overall and per-root top five subdirectories under the twelve default roots via bounded `du -x`; exits 1 on measurement failure so `ap watch` opens `failed ap-disk-series.service`; non-destructive `ExecStartPost=-` runs `scripts/ap-disk-archive-hook` (`upload --verify`, `plan`, and ciphertext `upload` to `gdrive-lifecycle:` only when `/` free `<30 GiB` or reclaimable `>=1 GiB`, skipping classes with an `uploaded`, `verified` or `restorable` record, never `prune`)) | `/etc/systemd/system/ap-disk-series.service` |
 | `ap-disk-series.timer` | Starts `ap-disk-series.service` daily at 03:30 UTC (`OnCalendar=*-*-* 03:30:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-disk-series.timer` |
-| `ap-live-copy.service` | Nightly `scripts/ap-live-copy`: encrypted copy of allowlisted engineering task directories (`ws-*`, `ap-*`, `ont-*`, `mem-*`) and bundles of unpushed commits for allowlisted engineering repositories (`lifecycle-platform`, `kcpalantir-dashboard`, plus `lifecycle-corpus` at `/root/workspace/external/reference-docs`), excluding `wt`, `target`, `node_modules`, `.git`, store/evidence/batch/proof/checkpoint dumps, nested archives/databases, academy/edu/student/lesson/phone/private paths, symlinks, credential and env files, and any file matching student names or keys held on the host (reporting only the skipped count), to `vps-live-copy-enc`, keeping seven (`Type=oneshot`, `Slice=agents.slice`, `Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=15%`, no `ONT_ROLE`, R52 confinement lines) | `/etc/systemd/system/ap-live-copy.service` |
+| `ap-live-copy.service` | Nightly `scripts/ap-live-copy`: encrypted gzip-6 copy (identical content stored once, later copies as `tarfile.LNKTYPE` hard links) of allowlisted engineering task directories (`ws-*`, `ap-*`, `ont-*`, `mem-*`, `lifecycle-*`, `studio-*`), bundles of unpushed commits and uncommitted worktree patches (`patches/<repo>/<worktree>.patch`, 20 MB cap) and untracked files (`patches/<repo>/<worktree>/untracked/`, 5 MB cap) for allowlisted engineering repositories (`lifecycle-platform`, `kcpalantir-dashboard`, plus `lifecycle-corpus` at `/root/workspace/external/reference-docs`), excluding `wt`, `target`, `node_modules`, `.git`, store/evidence/batch/proof/checkpoint dumps, nested archives/databases, academy/edu/student/lesson/phone/private paths, symlinks, credential and env files, and any file or patch matching student names or keys held on the host (reporting only counts: `files`, `links`, `patches`, `skipped`, `cpu`), to `vps-live-copy-enc`, keeping seven (`Type=oneshot`, `Slice=agents.slice`, `Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=15%`, no `ONT_ROLE`, R52 confinement lines) | `/etc/systemd/system/ap-live-copy.service` |
 | `ap-live-copy.timer` | Starts `ap-live-copy.service` nightly at 03:50 UTC (`OnCalendar=*-*-* 03:50:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-live-copy.timer` |
 | `ap-load-series.service` | One run a minute of `scripts/ap-load-series --output /var/lib/agent-platform/measure/load.jsonl` (`Type=oneshot`, `Slice=agents.slice` and `Nice=19` as `ap-disk-series.service`, `IOSchedulingClass=idle`, `CPUQuota=15%`, `TimeoutStartSec=50`, no `ONT_ROLE`, R52 confinement lines; appends `{at, load1, cpus, agents_slice}` and keeps 30 days, section "Minute load series") | `/etc/systemd/system/ap-load-series.service` |
 | `ap-load-series.timer` | Starts `ap-load-series.service` at second 0 of every minute (`OnCalendar=*-*-* *:*:00 UTC`, `AccuracySec=1s`, `Persistent=false`) | `/etc/systemd/system/ap-load-series.timer` |
@@ -397,6 +397,29 @@ printf '{"view":"eval_runs","args":{}}' | ont render
 ```
 
 Undo: `systemctl disable --now ap-restore-drill.timer ap-restore-drill-academy.timer`; the unit files stay.
+
+## Restore from the live copy
+
+The encrypted archives live in `vps-live-copy-enc` on the configured `rclone` remote as `live-copy-<UTC stamp>-<12 hex SHA-256 prefix>.tar.gz.gpg`. The decryption key is the same one described in section "The store's backup" (read it into an ephemeral `0700` `GNUPGHOME` removed on exit; repeat no key material on disk).
+
+Decrypt into an ephemeral `0700` directory, check that the decrypted `.tar.gz` SHA-256 starts with the 12 hex characters in the filename, and unpack the **whole** archive into an empty `0700` staging directory because hard link entries (`tarfile.LNKTYPE`) may point to a file in another directory:
+
+```sh
+umask 077
+stage=$(mktemp -d /dev/shm/live-copy-restore.XXXXXX)
+mkdir -m 0700 "$stage/extract"
+gpg --homedir "$stage/gnupg" --batch --no-tty --quiet --decrypt --output "$stage/live-copy.tar.gz" -- "$enc_file"
+sha256sum "$stage/live-copy.tar.gz"   # prefix must match the 12 hex chars in the filename
+tar -xzf "$stage/live-copy.tar.gz" -C "$stage/extract"
+cp -r --no-preserve=links "$stage/extract/work/<dir>" "<dest>"
+```
+
+Take any single directory out with `cp -r --no-preserve=links` so that two restored files are separate copies and not hard links to one inode. Kill `gpg-agent` (`gpgconf --homedir "$stage/gnupg" --kill gpg-agent`) and remove `$stage` when done.
+
+- **Bundle (`bundles/<repo>.bundle`)**: in a clone of `<repo>` (or a fresh clone of its origin), run `git bundle verify <bundle>`, then `git fetch <bundle> 'refs/heads/*:refs/heads/*'` (or a detached worktree head with `git fetch <bundle> 'worktrees/<name>/HEAD:refs/heads/<branch>'`).
+- **Patch (`patches/<repo>/<worktree>.patch`)**: on a clean checkout of that worktree's `HEAD`, run `git apply --binary <patch>`, and copy back `patches/<repo>/<worktree>/untracked/` if present.
+
+What the copy does **not** hold: `academy`, `edu` and `phone` directories (pupils' data; the reason stands in pull request 1007), and `wt/` apart from unpushed commits (bundles) and uncommitted work (patches and untracked files); it also omits `target`, `node_modules`, `.git`, store/data/evidence/batch/proof/checkpoint/export dumps, nested archives/databases, symlinks, credentials/env files, patches over 20 MB, untracked files over 5 MB, and any file or patch matching the host's student-term filter.
 
 ## PostgreSQL (ap-pg)
 
