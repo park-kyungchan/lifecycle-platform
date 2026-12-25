@@ -210,7 +210,8 @@ const MAKE_PATCH: &str = include_str!("../check/patch.sh");
 /// boot id differs from the one recorded in `<key>.tree`; a non-empty patch was synced before its
 /// rename and is sent as it is, whatever the boot id, while an empty patch under the same boot id
 /// means unchanged. When the patch is made under a different boot id, `<nonce>.patch.restarted` is
-/// written and synced before `make_patch` runs, and the answer says `after_restart` only when that
+/// written and synced before `make_patch` runs (exiting 1 with no patch so the debt stays if the
+/// mark cannot be written or synced), and the answer says `after_restart` only when that
 /// mark stands. A timeout (124 or 137) the first time writes `<nonce>.slow` beside the patch and
 /// prints `slow`; a second timeout, any other failure to make the patch while `<key>.tree` still
 /// names the launch, or a patch over the size bound while `<key>.tree` still names the launch
@@ -320,7 +321,7 @@ fi
 if [ "$need_make" -eq 1 ]; then
   case $head in '' | *[!0-9a-f]*) keep_tree none || exit 1; exit 0 ;; esac
   if [ "$boot_diff" -eq 1 ]; then
-    [ ! -L "$f.restarted" ] && (umask 077; printf '1\n' > "$f.restarted" && sync -- "$f.restarted") 2>/dev/null || true
+    [ ! -L "$f.restarted" ] && (umask 077; printf '1\n' > "$f.restarted" && sync -- "$f.restarted") 2>/dev/null || exit 1
   else
     rm -f -- "$f.restarted"
   fi
@@ -1510,15 +1511,16 @@ fn write_debt(
     }
     Ok(f)
 }
-/// Writes the file for a launch about to start. Without it the launch goes on: a fetch with no
-/// answer is then not made again, which is said.
+/// Writes the debt file for an author's launch about to start (R88 (d)). On failure, returns a
+/// sanitized detail naming the file and error so the caller refuses the launch as `pc_patch_owed`
+/// without starting it.
 pub(super) fn owe(
     s: &impl System,
     q: &Request,
     p: &Placed,
     nonce: &str,
     unit: &str,
-) -> Option<Owed> {
+) -> Result<Owed, String> {
     let dir = owed_dir(s);
     let path = dir.join(format!("{nonce}.json"));
     let text = json!({"out": q.out, "unit": unit, "nonce": nonce, "key": p.key,
@@ -1535,13 +1537,11 @@ pub(super) fn owe(
             )
         });
     match made {
-        Ok(f) => Some(Owed(path, f)),
+        Ok(f) => Ok(Owed(path, f)),
         Err(e) => {
-            eprintln!(
-                "ap run: {}: {e}; a patch the PC still owes is not asked for again",
-                path.display()
-            );
-            None
+            let detail = sanitize_detail(&format!("{}: {e}", path.display()));
+            eprintln!("ap run: {detail}; author launch refused (pc_patch_owed)");
+            Err(detail)
         }
     }
 }
@@ -1584,6 +1584,9 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> Collected {
         };
     };
     let target_key = key_of(&q.cwd);
+    collect_for(s, &stages, &target_key)
+}
+pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str) -> Collected {
     let mut paths: Vec<PathBuf> = fs::read_dir(owed_dir(s))
         .map(|d| d.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
@@ -1653,7 +1656,7 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> Collected {
             owed_for_key |= key == target_key;
             continue;
         }
-        match take_patch(s, &stages, key, nonce) {
+        match take_patch(s, stages, key, nonce) {
             Fetched::Silent => {
                 silent = true;
                 owed_for_key |= key == target_key;
@@ -1665,7 +1668,7 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> Collected {
                 let is_patch = matches!(fetched, Fetched::Patch { .. });
                 if super::late_patch(s, out, unit, nonce, fetched) {
                     if is_patch {
-                        drop_patch(s, &stages, key, nonce);
+                        drop_patch(s, stages, key, nonce);
                     }
                     Owed(path, file).settle();
                 } else {

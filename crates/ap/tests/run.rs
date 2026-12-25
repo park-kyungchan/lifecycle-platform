@@ -19440,6 +19440,121 @@ fn pc_r88_hold_patch_accepts_equal_bytes_and_unreadable_debt_rule() {
     std::fs::remove_file(&unknown_debt).unwrap();
 }
 
+// spec: specs/ap/run.md#R88
+// Fails on the code before: `pc::owe` logged the debt-write error and returned `None`, so the
+// author still launched on the PC with no debt file (`status == 0`).
+#[test]
+fn pc_r88_unwritable_debt_file_refuses_author_and_leaves_reviewer_alone() {
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author");
+    // Replace `pc-patches` with a regular file so creating/writing the debt file fails.
+    let blocker = f.t.join("pc-patches");
+    std::fs::write(&blocker, b"not a dir").unwrap();
+    let (a, status) = f.run(&f.pc_author("implementer", "a1.md")).unwrap();
+    assert_eq!(
+        (
+            status,
+            &a["host"],
+            &a["host_reason"],
+            &a["unmet"],
+            &a["patch_reason"],
+            &a["attempts"],
+            &a["unit"],
+        ),
+        (
+            3,
+            &json!("pc"),
+            &json!("pc_patch_owed"),
+            &json!("pc_patch_owed"),
+            &Value::Null,
+            &json!([]),
+            &Value::Null,
+        ),
+        "{a}"
+    );
+    let detail = a["patch_detail"].as_str().expect("patch_detail");
+    assert!(
+        detail.contains("pc-patches") && detail.contains(".json") && detail.contains(": "),
+        "expected file path and error in patch_detail, got {detail:?}"
+    );
+    assert!(
+        f.ts_launches().is_empty(),
+        "author must not launch when debt file cannot be written: {:?}",
+        f.ts_launches()
+    );
+    // A reviewer (look) is not touched by an unwritable debt directory.
+    let (r, rstatus) = f.run(&f.look("r1.md")).unwrap();
+    assert_eq!(
+        (rstatus, &r["host"], &r["host_reason"]),
+        (0, &json!("pc"), &Value::Null),
+        "{r}"
+    );
+    assert_eq!(f.ts_launches().len(), 1);
+}
+
+// spec: specs/ap/run.md#R88
+// Fails on the code before: `PATCH_FETCH` ended the `.restarted` mark write with `|| true`, so a
+// symlink blocking `.restarted` did not stop it; it ran `make_patch`, created `<nonce>.patch`
+// without `after_restart`, and settled the debt.
+#[test]
+fn pc_r88_restarted_mark_unwritable_keeps_debt_and_makes_no_patch() {
+    let mut f = Fake::owing("author-fail");
+    let owed_path = f.owed().remove(0);
+    let owed: Value = serde_json::from_slice(&std::fs::read(&owed_path).unwrap()).unwrap();
+    let key = owed["key"].as_str().unwrap().to_owned();
+    let nonce = owed["nonce"].as_str().unwrap().to_owned();
+    let pc_patch = f.t.join("pcwork/egress").join(format!("{nonce}.patch"));
+    let restarted =
+        f.t.join("pcwork/egress")
+            .join(format!("{nonce}.patch.restarted"));
+    let tree_lock = f.t.join("pcwork/locks").join(format!("{key}.tree"));
+    std::fs::remove_file(&pc_patch).unwrap();
+    let head = git_in(&f.p("cwd"), &["rev-parse", "HEAD"]);
+    std::fs::write(
+        &tree_lock,
+        format!(
+            "{nonce} {} 00000000-0000-0000-0000-000000000000\n",
+            head.trim()
+        ),
+    )
+    .unwrap();
+    // Block `.restarted` with a symlink so `[ ! -L "$f.restarted" ]` fails even under root.
+    std::os::unix::fs::symlink("/nonexistent", &restarted).unwrap();
+
+    let cwd2 = f.p("cwd2");
+    std::fs::create_dir_all(&cwd2).unwrap();
+    git_in(&cwd2, &["init", "-q"]);
+    std::fs::write(format!("{cwd2}/z.txt"), "z\n").unwrap();
+    git_in(&cwd2, &["add", "z.txt"]);
+    git_in(&cwd2, &["commit", "-q", "-m", "z"]);
+    git_in(
+        &cwd2,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let mut look = f.look("y.md");
+    look["cwd"] = json!(cwd2);
+    let _ = f.run(&look).unwrap();
+    assert!(
+        !pc_patch.exists(),
+        "no patch may be made without .restarted"
+    );
+    assert!(owed_path.exists(), "debt must stay when .restarted fails");
+    assert!(tree_lock.exists(), "tree lock must stay for retry");
+    assert_eq!(f.record("x.md")["patch_reason"], json!("pc_patch_waiting"));
+
+    // Once `.restarted` can be written, the next contact makes the patch with `after_restart`.
+    std::fs::remove_file(&restarted).unwrap();
+    let mut look2 = f.look("z.md");
+    look2["cwd"] = json!(cwd2);
+    let (lv, lstatus) = f.run(&look2).unwrap();
+    assert_eq!((lstatus, &lv["host"]), (0, &json!("pc")), "{lv}");
+    let v = f.record("x.md");
+    assert_eq!(v["patch_reason"], json!("pc_patch_late"), "{v}");
+    assert_eq!(v["patch_after_restart"], json!(true), "{v}");
+    assert!(!owed_path.exists());
+}
+
 // ---- The token ceiling of a stage (specs/ap/run.md R86) ---------------------------------------
 
 /// A fake `claude` whose stream carries usage: one message of 600030 tokens (500000 of them cache
