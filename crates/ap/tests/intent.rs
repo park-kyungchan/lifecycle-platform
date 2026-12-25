@@ -3414,3 +3414,154 @@ fn r31_the_keys_are_bounded_and_every_page_is_read() {
     assert_eq!(e.code, "store_answer_unqualified");
     assert!(f.applies().is_empty());
 }
+
+// spec: specs/ap/intent.md#R7
+#[test]
+fn r7_refusal_of_superseded_request_reports_current_key() {
+    struct FailSearch(F);
+    impl System for FailSearch {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            if args.first().map(String::as_str) == Some("search") {
+                return Err(Failure {
+                    code: "process_failed",
+                    field: "ont".into(),
+                    detail: Value::Null,
+                });
+            }
+            self.0.call(program, args, input, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.0.read(path)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.0.pause(d);
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.0.environment()
+        }
+    }
+
+    let mut f = led();
+    f.put(
+        "rq-1",
+        json!({"object_type": "request", "status": "superseded", "kind": "order", "route": "subject",
+            "subject": oid("intent", "widget-report"), "said_at": "2026-11-16T01:00:00Z"}),
+    );
+    f.put(
+        "rq-2",
+        json!({"object_type": "request", "status": "superseded", "kind": "order", "supersedes": oid("request", "rq-1"),
+            "route": "subject", "subject": oid("intent", "widget-report"), "said_at": "2026-11-16T01:00:00Z"}),
+    );
+    f.put(
+        "rq-3",
+        json!({"object_type": "request", "status": "current", "kind": "order", "supersedes": oid("request", "rq-2"),
+            "route": "subject", "subject": oid("intent", "widget-report"), "said_at": "2026-11-16T01:00:00Z"}),
+    );
+    // Current request of wrong kind (not superseded) must not get detail.current.
+    f.put(
+        "rq-pref",
+        json!({"object_type": "request", "status": "current", "kind": "preference",
+            "route": "subject", "subject": oid("intent", "widget-report"), "said_at": "2026-11-16T01:00:00Z"}),
+    );
+
+    // 1. op lead with superseded `by` -> by_not_the_users_word with detail.current = rq-3.
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("lead", "ld-old"),
+            json!({"intent": "widget-report", "lead_session": "s-new", "by": "rq-1"}),
+        ),
+    );
+    assert_eq!(e.code, "by_not_the_users_word");
+    assert_eq!(e.detail["current"], "rq-3");
+
+    // 2. op draft with superseded `origin` -> origin_not_current with detail.current = rq-3.
+    let e = refusal(
+        &mut f,
+        &with(
+            draft(),
+            json!({"request_id": "dr-old", "intent": "other-report", "origin": "rq-1"}),
+        ),
+    );
+    assert_eq!(e.code, "origin_not_current");
+    assert_eq!(e.detail["current"], "rq-3");
+
+    // 3. op end_delegation with superseded `request` -> not_a_delegation with detail.current = rq-del-2.
+    f.put(
+        "rq-del-1",
+        json!({"object_type": "request", "status": "superseded", "kind": "delegation",
+            "route": "unrouted", "said_at": "2026-11-16T01:00:00Z"}),
+    );
+    f.put(
+        "rq-del-2",
+        json!({"object_type": "request", "status": "current", "kind": "delegation", "supersedes": oid("request", "rq-del-1"),
+            "route": "unrouted", "said_at": "2026-11-16T01:00:00Z"}),
+    );
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("end_delegation", "ed-old"),
+            json!({"request": "rq-del-1", "stopped_by": "rq-3"}),
+        ),
+    );
+    assert_eq!(e.code, "not_a_delegation");
+    assert_eq!(e.detail["current"], "rq-del-2");
+
+    // 3b. op confirm with superseded `delegation` -> not_a_delegation with detail.current = rq-del-2.
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("confirm", "cf-old-del"),
+            json!({"intent": "widget-report", "delegation": "rq-del-1", "reason": "standing delegation"}),
+        ),
+    );
+    assert_eq!(e.code, "not_a_delegation");
+    assert_eq!(e.detail["current"], "rq-del-2");
+
+    // 3c. op end_delegation with superseded `stopped_by` -> by_not_the_users_word with detail.current = rq-3.
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("end_delegation", "ed-old-stop"),
+            json!({"request": "rq-del-2", "stopped_by": "rq-1"}),
+        ),
+    );
+    assert_eq!(e.code, "by_not_the_users_word");
+    assert_eq!(e.detail["current"], "rq-3");
+
+    // 4. end_delegation where stopped_by is wrong kind must NOT attach request's successor.
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("end_delegation", "ed-bad-stop"),
+            json!({"request": "rq-del-2", "stopped_by": "rq-pref"}),
+        ),
+    );
+    assert_eq!(e.code, "by_not_the_users_word");
+    assert!(e.detail.get("current").is_none(), "{:?}", e.detail);
+
+    // 5. Non-superseded wrong-kind `by` leaves detail without current.
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("lead", "ld-pref"),
+            json!({"intent": "widget-report", "lead_session": "s-new", "by": "rq-pref"}),
+        ),
+    );
+    assert_eq!(e.code, "by_not_the_users_word");
+    assert!(e.detail.get("current").is_none(), "{:?}", e.detail);
+
+    // 6. Failed store read leaves refusal detail unchanged.
+    let mut failing = FailSearch(f);
+    let e = ap::intent::execute(
+        &mut failing,
+        None,
+        &with(
+            writer("lead", "ld-fail"),
+            json!({"intent": "widget-report", "lead_session": "s-new", "by": "rq-1"}),
+        ),
+    )
+    .expect_err("refused");
+    assert_eq!(e.code, "by_not_the_users_word");
+    assert!(e.detail.get("current").is_none(), "{:?}", e.detail);
+}

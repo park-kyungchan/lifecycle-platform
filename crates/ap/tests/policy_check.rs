@@ -2051,6 +2051,32 @@ struct Store {
 }
 impl System for Store {
     fn call(&mut self, program: &str, args: &[String], input: &Value, _: u64) -> Answer {
+        if program == "ont" && args.first().map(String::as_str) == Some("search") {
+            let target = input["where"]["all"][0]["eq"][1]["native_key"]
+                .as_str()
+                .unwrap_or_default();
+            let objects: Vec<Value> = self
+                .objects
+                .iter()
+                .filter(|(k, _, o)| {
+                    *k == "request" && o["supersedes"]["native_key"].as_str() == Some(target)
+                })
+                .map(|(k, n, o)| {
+                    json!({
+                        "id": {"object_type": k, "native_key": n},
+                        "head": {"fields": {"status": {"kind": "value", "value": o["status"]}}}
+                    })
+                })
+                .collect();
+            let v = json!({"status": "ok", "now": 1, "result": {"objects": objects}});
+            let bytes = serde_json::to_vec(&v).unwrap();
+            return Ok(ap::host::Reply {
+                success: true,
+                exit: None,
+                bytes: bytes.clone(),
+                stdout: bytes,
+            });
+        }
         assert_eq!((program, args[0].as_str()), ("ont", "get"), "{args:?}");
         let id = &input["id"];
         let (kind, key) = (
@@ -2405,6 +2431,118 @@ fn r26_the_store_holds_the_owner_request_and_the_eval_run() {
         s_match.gets.contains(&"eval_run act-evolve-1-2".to_owned()),
         "{:?}",
         s_match.gets
+    );
+}
+
+// spec: specs/ap/policy.md#R26
+#[test]
+fn r26_superseded_citation_reports_current_without_accepting() {
+    use ap::policy::{Citations, guard};
+    struct FailSecondSearch {
+        inner: Store,
+        searches: usize,
+    }
+    impl System for FailSecondSearch {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            if args.first().map(String::as_str) == Some("search") {
+                self.searches += 1;
+                if self.searches == 2 {
+                    return Err(ap::host::Failure {
+                        code: "process_failed",
+                        field: "ont".into(),
+                        detail: Value::Null,
+                    });
+                }
+            }
+            self.inner.call(program, args, input, ms)
+        }
+    }
+
+    let base = with_leads();
+    let mut head = base.clone();
+    head["models"]["allowed"] = json!(["changed"]);
+    let rq = |status: &str, supersedes: Option<&str>| {
+        let mut o = json!({
+            "status": status,
+            "words_verified": true,
+            "kind": "order",
+            "words": "w"
+        });
+        if let Some(prev) = supersedes {
+            o["supersedes"] = json!({"object_type": "request", "native_key": prev});
+        }
+        o
+    };
+    let cited = |keys: &[&str]| Citations {
+        requests: keys.iter().map(|k| (*k).to_owned()).collect(),
+        eval_runs: vec![],
+    };
+    let mut s = Store {
+        objects: vec![
+            ("request", "act-rq-old", rq("superseded", None)),
+            (
+                "request",
+                "act-rq-mid",
+                rq("superseded", Some("act-rq-old")),
+            ),
+            ("request", "act-rq-cur", rq("current", Some("act-rq-mid"))),
+            ("request", "act-rq-dead-1", rq("superseded", None)),
+            (
+                "request",
+                "act-rq-dead-2",
+                rq("superseded", Some("act-rq-dead-1")),
+            ),
+        ],
+        gets: vec![],
+    };
+
+    // 1. A superseded citation still refuses, and names its current key beside the cited one.
+    let e = guard(&mut s, None, &base, &head, &cited(&["act-rq-old"]), true).unwrap_err();
+    assert_eq!(e.code, "model_list_requires_owner_request");
+    assert_eq!(e.field, "request");
+    assert_eq!(
+        e.detail,
+        json!({
+            "changed": ["models.allowed"],
+            "requests": ["act-rq-old"],
+            "superseded": [{"request": "act-rq-old", "current": "act-rq-cur"}]
+        })
+    );
+
+    // 2. A chain ending in a non-current request names none (exact refusal of today).
+    let e = guard(&mut s, None, &base, &head, &cited(&["act-rq-dead-1"]), true).unwrap_err();
+    assert_eq!(e.code, "model_list_requires_owner_request");
+    assert_eq!(
+        e.detail,
+        json!({
+            "changed": ["models.allowed"],
+            "requests": ["act-rq-dead-1"]
+        })
+    );
+
+    // 3. A store that fails in the middle of the chain changes nothing (byte-for-byte refusal).
+    let mut failing = FailSecondSearch {
+        inner: s,
+        searches: 0,
+    };
+    let e = guard(
+        &mut failing,
+        None,
+        &base,
+        &head,
+        &cited(&["act-rq-old"]),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(failing.searches, 2);
+    assert_eq!(e.code, "model_list_requires_owner_request");
+    assert_eq!(
+        serde_json::to_string(&e.detail).unwrap(),
+        serde_json::to_string(&json!({
+            "changed": ["models.allowed"],
+            "requests": ["act-rq-old"]
+        }))
+        .unwrap()
     );
 }
 

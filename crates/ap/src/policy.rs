@@ -1376,15 +1376,6 @@ pub fn citations(text: &str) -> Citations {
 fn key_form(key: &str) -> bool {
     key.len() > 4 && key.len() <= KEY_MOST && key.starts_with("act-") && key.bytes().all(key_char)
 }
-/// Whether the store holds the request `key` current, verified and of the owner's word (R26).
-fn owner_request(s: &mut impl System, store: Option<&str>, key: &str) -> Result<bool, Failure> {
-    let q = store::get_of::<objects::Request>(s, store, key)?;
-    Ok(q.is_some_and(|q| {
-        q["status"] == "current"
-            && q["words_verified"] == true
-            && matches!(q["kind"].as_str(), Some("order" | "decision" | "answer"))
-    }))
-}
 /// The guard of R26 on two policies: the answer, or the refusal. With `verify` every key is read
 /// from the store; the store is read only when a guarded member changed.
 pub fn guard(
@@ -1400,13 +1391,35 @@ pub fn guard(
         return Ok(json!({"status": "ok", "changed": [], "requests": [], "eval_runs": []}));
     }
     let mut requests = vec![];
+    let mut superseded = vec![];
     for key in &cited.requests {
-        if !verify || owner_request(s, store, key)? {
+        if !verify {
             requests.push(key.clone());
+            continue;
+        }
+        let q = store::get_of::<objects::Request>(s, store, key)?;
+        if q.as_ref().is_some_and(|q| {
+            q["status"] == "current"
+                && q["words_verified"] == true
+                && matches!(q["kind"].as_str(), Some("order" | "decision" | "answer"))
+        }) {
+            requests.push(key.clone());
+        } else if q.is_some_and(|q| q["status"] == "superseded") {
+            superseded.push(key.as_str());
         }
     }
     if requests.is_empty() {
-        let detail = json!({"changed": c.all(), "requests": cited.requests});
+        let mut detail = json!({"changed": c.all(), "requests": cited.requests});
+        let found: Vec<Value> = superseded
+            .into_iter()
+            .filter_map(|key| {
+                store::current_request(s, store, key)
+                    .map(|cur| json!({"request": key, "current": cur}))
+            })
+            .collect();
+        if !found.is_empty() {
+            detail["superseded"] = Value::Array(found);
+        }
         return Err(fail("model_list_requires_owner_request", "request", detail));
     }
     let mut eval_runs = vec![];
