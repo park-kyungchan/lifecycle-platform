@@ -4891,7 +4891,7 @@ fn r25_checks_settings_exit_1_refused_failed_and_gh_failures() {
     assert_eq!(f.finding(&kd)["severity"], "act");
     assert_eq!(f.finding(&ku)["severity"], "info");
 
-    // A repository answered `failed` -> checks unreadable.
+    // A repository answered `failed` -> checks stays ok and opens a finding naming that repository.
     f.settings = Some(json!({
         "read_at": null,
         "exit": 1,
@@ -4903,7 +4903,15 @@ fn r25_checks_settings_exit_1_refused_failed_and_gh_failures() {
     }));
     let _ = std::fs::remove_file(f.dir.join("settings.json"));
     f.at(5);
-    assert_eq!(f.pass()["detectors"]["checks"]["state"], "unreadable");
+    assert_eq!(f.pass()["detectors"]["checks"]["state"], "ok");
+    let kf = k("checks", &format!("settings {repo} unreadable"));
+    assert_eq!(f.finding(&kf)["severity"], "act");
+    assert!(
+        f.finding(&kf)["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("read_failed")
+    );
 
     // `gh` timeout, spawn failure, and exit code keep their causes in unreadable evidence.
     f.settings = Some(json!({
@@ -4942,6 +4950,130 @@ fn r25_checks_settings_exit_1_refused_failed_and_gh_failures() {
             .unwrap()
             .contains("exit 4")
     );
+}
+
+// spec: specs/ap/watch.md#R25
+#[test]
+fn r25_visibility_opens_closes_stays_when_unreadable_and_reads_others() {
+    let mut f = F::quiet();
+    let repo_a = "example-owner/alpha";
+    let repo_b = "example-owner/beta";
+    let repo_c = "example-owner/gamma";
+    set_policy(&mut f, json!({"repositories": {repo_a: {}}}));
+
+    let k_va = k("checks", &format!("settings {repo_a} visibility"));
+    let k_vb = k("checks", &format!("settings {repo_b} visibility"));
+    let k_vc = k("checks", &format!("settings {repo_c} visibility"));
+    let k_sa = k(
+        "checks",
+        &format!("settings {repo_a} settings.delete_branch_on_merge"),
+    );
+    let k_ua = k("checks", &format!("settings {repo_a} unreadable"));
+
+    // Pass 1: alpha differs on visibility and another setting; beta differs on visibility.
+    f.settings = Some(json!({
+        "read_at": null,
+        "exit": 1,
+        "cause": null,
+        "answer": {
+            "mode": "check",
+            "repositories": [
+                {
+                    "repository": repo_a,
+                    "result": "differs",
+                    "code": null,
+                    "differences": [
+                        {"setting": "visibility", "present": "public", "wanted": "private"},
+                        {"setting": "settings.delete_branch_on_merge", "present": false, "wanted": true}
+                    ],
+                    "undo": null
+                },
+                {
+                    "repository": repo_b,
+                    "result": "differs",
+                    "code": null,
+                    "differences": [
+                        {"setting": "visibility", "present": "private", "wanted": "public"}
+                    ],
+                    "undo": null
+                }
+            ]
+        }
+    }));
+    let v = f.pass();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    assert_ne!(k_va, k_sa);
+    assert_eq!(f.finding(&k_va)["state"], "open");
+    assert_eq!(f.finding(&k_va)["severity"], "act");
+    let ev_a = f.finding(&k_va)["evidence"].as_str().unwrap();
+    assert!(
+        ev_a.contains("public") && ev_a.contains("private"),
+        "{ev_a}"
+    );
+    assert_eq!(f.finding(&k_sa)["state"], "open");
+    assert_eq!(f.finding(&k_vb)["state"], "open");
+    assert_eq!(f.finding(&k_vb)["severity"], "act");
+
+    // Pass 2 & 3: alpha is unreadable (`failed`), beta is `same`, gamma differs on visibility.
+    // alpha's unreadable finding opens, gamma's visibility opens, alpha's visibility stays open.
+    f.settings = Some(json!({
+        "read_at": null,
+        "exit": 1,
+        "cause": null,
+        "answer": {
+            "mode": "check",
+            "repositories": [
+                {"repository": repo_a, "result": "failed", "code": "read_failed", "differences": [], "undo": null},
+                {"repository": repo_b, "result": "same", "code": null, "differences": [], "undo": null},
+                {
+                    "repository": repo_c,
+                    "result": "differs",
+                    "code": null,
+                    "differences": [
+                        {"setting": "visibility", "present": "public", "wanted": "private"}
+                    ],
+                    "undo": null
+                }
+            ]
+        }
+    }));
+    for step in [5, 10] {
+        f.at(step);
+        let v = f.pass();
+        assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+        assert_eq!(f.finding(&k_ua)["state"], "open");
+        assert_eq!(f.finding(&k_ua)["severity"], "act");
+        assert!(
+            f.finding(&k_ua)["evidence"]
+                .as_str()
+                .unwrap()
+                .contains("read_failed")
+        );
+        assert_eq!(f.finding(&k_vc)["state"], "open");
+        assert_eq!(f.finding(&k_vc)["severity"], "act");
+        assert_eq!(f.finding(&k_va)["state"], "open");
+    }
+
+    // Pass 4 & 5: all equal again (old settings.json shape without visibility differences).
+    f.settings = Some(json!({
+        "read_at": null,
+        "exit": 0,
+        "cause": null,
+        "answer": {
+            "mode": "check",
+            "repositories": [
+                {"repository": repo_a, "result": "same", "code": null, "differences": [], "undo": null},
+                {"repository": repo_b, "result": "same", "code": null, "differences": [], "undo": null},
+                {"repository": repo_c, "result": "same", "code": null, "differences": [], "undo": null}
+            ]
+        }
+    }));
+    f.at(15);
+    let v = f.pass_close2();
+    assert_eq!(v["detectors"]["checks"]["state"], "ok", "{v}");
+    for key in [&k_va, &k_vb, &k_vc, &k_sa, &k_ua] {
+        assert_eq!(f.finding(key)["state"], "closed", "{key} should close");
+    }
 }
 
 // spec: specs/ap/watch.md#R25

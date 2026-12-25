@@ -89,6 +89,7 @@ def projection(name, repo):
     allowed = repo["actions"]["allowed_actions"]
     return {
         "repository": name,
+        "visibility": "private" if repo["private"] else "public",
         "settings": repo["settings"],
         "actions": dict(repo["actions"], selected_actions=repo["selected_actions"] if allowed == "selected" else None),
         "vulnerability_alerts": repo["vulnerability_alerts"],
@@ -675,6 +676,17 @@ class Refusals(Base):
         entry = copy.deepcopy(good); entry["repositories"].append(copy.deepcopy(entry["repositories"][0])); broken.append(entry)
         entry = copy.deepcopy(good); entry["rulesets"].append("missing.json"); broken.append(entry)
         entry = copy.deepcopy(good); entry["rulesets"] = ["../ruleset-main.json"]; broken.append(entry)
+        no_vis = copy.deepcopy(good); del no_vis["visibility"]; broken.append(no_vis)
+        for bad_vis in (["public"], None, "public", dict(good["visibility"], **{ALPHA: "internal"}),
+                        dict(good["visibility"], **{ALPHA: True}), dict(good["visibility"], **{ALPHA: None}),
+                        dict(good["visibility"], **{ALPHA: 1}), dict(good["visibility"], **{ALPHA: "PUBLIC"}),
+                        dict(good["visibility"], **{"no-slash": "private"}),
+                        dict(good["visibility"], **{"-owner/repo": "private"}),
+                        dict(good["visibility"], **{"owner/": "private"}),
+                        dict(good["visibility"], **{"/repo": "private"}),
+                        dict(good["visibility"], **{"owner/repo\n": "private"}),
+                        {k: v for k, v in good["visibility"].items() if k != BETA}):
+            vis = copy.deepcopy(good); vis["visibility"] = bad_vis; broken.append(vis)
         for body in broken:
             with self.subTest(body=body):
                 self.settings.write_text(body if isinstance(body, str) else json.dumps(body))
@@ -838,12 +850,132 @@ class Secrets(Base):
         self.assertEqual(self.calls(), [])
 
 
+class Visibility(Base):
+    """Top-level visibility map: compared for all listed repos, never written by apply."""
+
+    DELTA = "example-owner/delta"
+
+    def assert_calls_allowed(self, repos=REPOS + ("example-owner/delta",)):
+        return super().assert_calls_allowed(repos=repos)
+
+    def with_delta(self, delta_wanted="private", delta_private=False):
+        settings = json.loads(self.settings.read_text())
+        settings["visibility"][self.DELTA] = delta_wanted
+        self.settings.write_text(json.dumps(settings))
+        state = wanted_state(self.initial)
+        state["repositories"][self.DELTA] = {
+            "private": delta_private,
+            "settings": {"allow_merge_commit": True, "allow_squash_merge": False, "allow_rebase_merge": False, "delete_branch_on_merge": True},
+            "security_and_analysis": None,
+            "actions": {"enabled": True, "allowed_actions": "all", "sha_pinning_required": True},
+            "selected_actions": None,
+            "vulnerability_alerts": False,
+            "automated_security_fixes": False,
+            "classic_protection": False,
+            "rulesets": [],
+        }
+        self.set_state(state)
+        return state
+
+    def test_check_reports_visibility_difference_and_drift_exit_code(self):
+        state = wanted_state(self.initial)
+        state["repositories"][ALPHA]["private"] = True
+        self.set_state(state)
+        proc, output = self.check()
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        results = self.results(output)
+        self.assertEqual(results[ALPHA], {
+            "repository": ALPHA, "result": "differs", "code": None, "undo": None,
+            "differences": [{"setting": "visibility", "present": "private", "wanted": "public"}],
+        })
+        self.assertEqual((results[BETA]["result"], results[GAMMA]["result"]), ("same", "same"))
+        self.assert_only_gets(self.calls())
+
+    def test_visibility_only_repo_check_select_and_unreadable(self):
+        state = self.with_delta(delta_wanted="private", delta_private=False)
+        proc, output = self.run_apply("--check")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual([r["repository"] for r in output["repositories"]], list(REPOS) + [self.DELTA])
+        results = self.results(output)
+        self.assertEqual(results[self.DELTA], {
+            "repository": self.DELTA, "result": "differs", "code": None, "undo": None,
+            "differences": [{"setting": "visibility", "present": "public", "wanted": "private"}],
+        })
+        self.assertEqual([(self.method(c), self.endpoint(c)) for c in self.calls() if self.DELTA in self.endpoint(c)],
+                         [("GET", f"repos/{self.DELTA}")])
+        self.assert_only_gets(self.calls())
+
+        # Equal state is exit 0.
+        state["repositories"][self.DELTA]["private"] = True
+        self.set_state(state)
+        self.log.write_text("")
+        proc, output = self.run_apply("--check", "--repo", self.DELTA)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(output["repositories"], [
+            {"repository": self.DELTA, "result": "same", "code": None, "differences": [], "undo": None},
+        ])
+        self.assertEqual([(self.method(c), self.endpoint(c)) for c in self.calls()], [("GET", f"repos/{self.DELTA}")])
+
+        # Unreadable visibility-only repo is reported as failed while the others are still compared.
+        state["repositories"][ALPHA]["private"] = True
+        state["faults"] = {"fail_get": {self.DELTA: 403}}
+        self.set_state(state)
+        self.log.write_text("")
+        proc, output = self.run_apply("--check")
+        self.assertEqual(proc.returncode, 1)
+        results = self.results(output)
+        self.assertEqual((results[self.DELTA]["result"], results[self.DELTA]["code"], results[self.DELTA]["differences"]),
+                         ("failed", "read_failed", []))
+        self.assertIn(f"read_failed@github/apply: {self.DELTA}", proc.stderr)
+        self.assertEqual(results[ALPHA]["differences"],
+                         [{"setting": "visibility", "present": "private", "wanted": "public"}])
+        self.assertEqual((results[BETA]["result"], results[GAMMA]["result"]), ("same", "same"))
+        self.assert_only_gets(self.calls())
+
+    def test_apply_never_sends_visibility_or_writes_visibility_only_repo(self):
+        state = self.with_delta(delta_wanted="private", delta_private=False)
+        state["repositories"][ALPHA]["private"] = True
+        state["repositories"][ALPHA]["settings"]["allow_squash_merge"] = True
+        state["repositories"][BETA]["private"] = True
+        self.set_state(state)
+        directory = self.tmp / "undo-vis"
+        proc, output = self.run_apply("--undo-dir", str(directory))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = self.results(output)
+        self.assertEqual(results[ALPHA]["result"], "applied")
+        self.assertEqual(results[ALPHA]["differences"], [
+            {"setting": "visibility", "present": "private", "wanted": "public"},
+            {"setting": "settings.allow_squash_merge", "present": True, "wanted": False},
+        ])
+        self.assertEqual((results[BETA]["result"], results[BETA]["undo"]), ("same", None))
+        self.assertEqual(results[BETA]["differences"],
+                         [{"setting": "visibility", "present": "private", "wanted": "public"}])
+        self.assertEqual((results[self.DELTA]["result"], results[self.DELTA]["undo"]), ("same", None))
+        self.assertEqual(results[self.DELTA]["differences"],
+                         [{"setting": "visibility", "present": "public", "wanted": "private"}])
+        writes = self.writes()
+        self.assertEqual([(self.method(c), self.endpoint(c)) for c in writes], [("PATCH", f"repos/{ALPHA}")])
+        self.assertEqual(writes[0]["body"], {"allow_squash_merge": False})
+        for call in self.calls():
+            self.assertNotIn("visibility", self.endpoint(call))
+            if isinstance(call["body"], dict):
+                self.assertNotIn("private", call["body"])
+                self.assertNotIn("visibility", call["body"])
+        self.assertEqual([(self.method(c), self.endpoint(c)) for c in self.calls() if self.DELTA in self.endpoint(c)],
+                         [("GET", f"repos/{self.DELTA}")])
+        self.assertFalse((directory / "example-owner__beta.undo.sh").exists())
+        self.assertFalse((directory / "example-owner__delta.undo.sh").exists())
+        self.assertTrue(self.repos_state()[ALPHA]["private"])
+        self.assertTrue(self.repos_state()[BETA]["private"])
+        self.assertFalse(self.repos_state()[self.DELTA]["private"])
+
+
 class Files(unittest.TestCase):
     """The files of the repository hold exactly point 2's values; they are read in this process, never run."""
 
     def test_repositories_json_holds_the_wanted_values(self):
         module = load_module()
-        rulesets, entries = module.load(str(HERE / "repositories.json"))
+        rulesets, entries, visibility = module.load(str(HERE / "repositories.json"))
         settings = {"allow_merge_commit": True, "allow_squash_merge": False, "allow_rebase_merge": False, "delete_branch_on_merge": True}
 
         def public(repository, patterns):
@@ -859,6 +991,15 @@ class Files(unittest.TestCase):
             public("park-kyungchan/academy-platform", ["Swatinem/rust-cache@*", "oven-sh/setup-bun@*"]),
             public("park-kyungchan/lifecycle-corpus", []),
         ])
+        self.assertEqual(visibility, {
+            "park-kyungchan/lifecycle-platform": "public",
+            "park-kyungchan/lifecycle-corpus": "public",
+            "park-kyungchan/bible-commentary-station": "public",
+            "park-kyungchan/academy-platform": "private",
+            "park-kyungchan/phone-harness-workspace": "private",
+            "park-kyungchan/studio": "private",
+            "park-kyungchan/kcpalantir-dashboard": "private",
+        })
         # The archived repositories have no entry, and the two regrouped ones are named by their new names only.
         text = (HERE / "repositories.json").read_text()
         for old in ("agent-platform", "education-platform", "ontology-platform", "agent-vps-operations",

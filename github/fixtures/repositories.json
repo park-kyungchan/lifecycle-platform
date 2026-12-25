@@ -34,5 +34,10 @@
       "settings": {"allow_merge_commit": true, "allow_squash_merge": false, "allow_rebase_merge": false, "delete_branch_on_merge": true},
       "actions": {"enabled": true, "allowed_actions": "all", "sha_pinning_required": true}
     }
-  ]
+  ],
+  "visibility": {
+    "example-owner/alpha": "public",
+    "example-owner/beta": "public",
+    "example-owner/gamma": "private"
+  }
 }

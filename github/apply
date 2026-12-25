@@ -26,11 +26,13 @@ STATUSES = ("secret_scanning", "secret_scanning_push_protection")
 STATUS_VALUES = ("enabled", "disabled")
 RULESET = ("name", "target", "enforcement", "conditions", "rules", "bypass_actors")
 SECRETS = "actions_secrets"
+VISIBILITY = "visibility"
+VISIBILITY_VALUES = ("private", "public")
 ENTRY = ("repository", "settings", "actions") + FEATURES + STATUSES + (SECRETS,)
 # GitHub keeps a secret's name in upper case; a name starting with GITHUB_ is refused by GitHub.
 SECRET_NAME = re.compile(r"^(?!GITHUB_)[A-Z_][A-Z0-9_]*$")
 OWNER_ONLY = "a deleted value can only be re-added by the owner"
-REPOSITORY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
+REPOSITORY_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+\Z")
 TIMEOUT_SECONDS = 60
 
 
@@ -161,10 +163,23 @@ def check_entry(entry):
             raise invalid(f"{name}: {SECRETS} is a list of distinct secret names in upper case")
 
 
+def check_visibility(path, visibility, listed):
+    if not isinstance(visibility, dict):
+        raise invalid(f"{path}: {VISIBILITY} is an object from OWNER/NAME to private or public")
+    for name, value in visibility.items():
+        if not isinstance(name, str) or not REPOSITORY_NAME.match(name):
+            raise invalid(f"{path}: {VISIBILITY} repository {name!r} is not OWNER/NAME")
+        if value not in VISIBILITY_VALUES:
+            raise invalid(f"{path}: {VISIBILITY} of {name} is private or public")
+    missing = [r for r in listed if r not in visibility]
+    if missing:
+        raise invalid(f"{path}: {VISIBILITY} lacks {', '.join(missing)}")
+
+
 def load(path):
     top = read_json(path)
-    if not isinstance(top, dict) or set(top) != {"rulesets", "repositories"}:
-        raise invalid(f"{path}: the file holds exactly rulesets and repositories")
+    if not isinstance(top, dict) or set(top) != {"rulesets", "repositories", VISIBILITY}:
+        raise invalid(f"{path}: the file holds exactly rulesets, repositories and {VISIBILITY}")
     names = top["rulesets"]
     if not isinstance(names, list) or not all(isinstance(n, str) and n and "/" not in n and not n.startswith(".") for n in names):
         raise invalid(f"{path}: rulesets is a list of file names beside the file")
@@ -186,7 +201,8 @@ def load(path):
     listed = [e["repository"] for e in entries]
     if len(set(listed)) != len(listed):
         raise invalid(f"{path}: a repository is listed twice")
-    return rulesets, entries
+    check_visibility(path, top[VISIBILITY], listed)
+    return rulesets, entries, top[VISIBILITY]
 
 
 # ---------------------------------------------------------------- gh api
@@ -273,11 +289,19 @@ def read_secret_names(gh, base):
     return names
 
 
+def visibility_of(answer, what):
+    private = answer.get("private") if isinstance(answer, dict) else None
+    if not is_bool(private):
+        raise ReadFailed(f"{what}: the answer lacks private")
+    return "private" if private else "public"
+
+
 def read_state(gh, repo, entry):
     """The values the comparison uses, and nothing else of GitHub's answers. The Actions secrets' names are read
     only for an entry that holds actions_secrets."""
     base = f"repos/{repo}"
     answer = get_json(gh, base)
+    visibility = visibility_of(answer, base)
     settings = members(answer, SETTINGS, base)
     analysis = answer.get("security_and_analysis") if isinstance(answer, dict) else None
     statuses = {}
@@ -308,7 +332,7 @@ def read_state(gh, repo, entry):
         if not isinstance(full, dict):
             raise ReadFailed(f"{base}/rulesets/{item['id']}: the answer is not an object")
         rulesets.append(dict(id=item["id"], **ruleset_members(full)))
-    state = {"repository": repo, "settings": settings, "actions": actions,
+    state = {"repository": repo, "visibility": visibility, "settings": settings, "actions": actions,
              "vulnerability_alerts": vulnerability_alerts, "automated_security_fixes": automated_security_fixes,
              "classic_protection": classic_protection, "rulesets": rulesets}
     state.update(statuses)
@@ -320,13 +344,15 @@ def read_state(gh, repo, entry):
 # ---------------------------------------------------------------- comparison and writes
 
 
-def differences(entry, rulesets, state):
+def differences(entry, rulesets, state, wanted_visibility):
     """Each difference: setting, present, wanted, and for the writes the kind and the live ruleset id."""
     found = []
 
     def add(setting, present, wanted, **extra):
         found.append(dict(setting=setting, present=present, wanted=wanted, **extra))
 
+    if state["visibility"] != wanted_visibility:
+        add(VISIBILITY, state["visibility"], wanted_visibility, owner_only=True)
     for key in SETTINGS:
         if key in entry.get("settings", {}) and not same(state["settings"][key], entry["settings"][key]):
             add(f"settings.{key}", state["settings"][key], entry["settings"][key])
@@ -490,20 +516,42 @@ def say(code, repo, cause):
     print(f"{code}@github/apply: {repo}: {cause}", file=sys.stderr)
 
 
-def check_one(gh, entry, rulesets):
+def check_one(gh, entry, rulesets, wanted_visibility):
     repo = entry["repository"]
     try:
         state = read_state(gh, repo, entry)
     except ReadFailed as error:
         say("read_failed", repo, error)
         return result(repo, "failed", "read_failed")
-    found = differences(entry, rulesets, state)
+    found = differences(entry, rulesets, state, wanted_visibility)
     if state["classic_protection"]:
         return result(repo, "refused", "classic_protection_present", found)
     return result(repo, "differs" if found else "same", None, found)
 
 
-def apply_one(gh, entry, rulesets, directory):
+def check_visibility_only(gh, repo, wanted_visibility):
+    base = f"repos/{repo}"
+    try:
+        present = visibility_of(get_json(gh, base), base)
+    except ReadFailed as error:
+        say("read_failed", repo, error)
+        return result(repo, "failed", "read_failed")
+    found = [] if present == wanted_visibility else [{"setting": VISIBILITY, "present": present, "wanted": wanted_visibility}]
+    return result(repo, "differs" if found else "same", None, found)
+
+
+def apply_visibility_only(gh, repo, wanted_visibility):
+    base = f"repos/{repo}"
+    try:
+        present = visibility_of(get_json(gh, base), base)
+    except ReadFailed as error:
+        say("read_failed", repo, error)
+        return result(repo, "failed", "read_failed"), True
+    found = [] if present == wanted_visibility else [{"setting": VISIBILITY, "present": present, "wanted": wanted_visibility}]
+    return result(repo, "same", None, found), False
+
+
+def apply_one(gh, entry, rulesets, wanted_visibility, directory):
     """The result of one repository and whether every later write stops."""
     repo = entry["repository"]
     try:
@@ -511,7 +559,7 @@ def apply_one(gh, entry, rulesets, directory):
     except ReadFailed as error:
         say("read_failed", repo, error)
         return result(repo, "failed", "read_failed"), True
-    found = differences(entry, rulesets, state)
+    found = differences(entry, rulesets, state, wanted_visibility)
     if state["classic_protection"]:
         say("classic_protection_present", repo, "classic protection of main is present; nothing written")
         return result(repo, "refused", "classic_protection_present", found), False
@@ -548,7 +596,7 @@ def apply_one(gh, entry, rulesets, directory):
     except ReadFailed as error:
         say("read_failed", repo, f"read-back: {error}")
         return result(repo, "failed", "read_failed", found, undo.script), True
-    left = [d["setting"] for d in written(differences(entry, rulesets, after))]
+    left = [d["setting"] for d in written(differences(entry, rulesets, after, wanted_visibility))]
     if left:
         say("read_back_differs", repo, f"still different after the writes: {', '.join(left)}")
         return result(repo, "failed", "read_back_differs", found, undo.script), True
@@ -558,13 +606,14 @@ def apply_one(gh, entry, rulesets, directory):
 def main(argv):
     try:
         check, directory, path, repos = parse_args(argv)
-        rulesets, entries = load(path)
-        listed = [e["repository"] for e in entries]
-        unknown = [r for r in repos if r not in listed]
+        rulesets, entries, visibility = load(path)
+        by_repo = {e["repository"]: e for e in entries}
+        all_repos = [e["repository"] for e in entries] + [r for r in visibility if r not in by_repo]
+        unknown = [r for r in repos if r not in all_repos]
         if unknown:
             raise Refusal("repository_not_listed", f"{', '.join(unknown)} is not in {path}")
         if repos:
-            entries = [e for e in entries if e["repository"] in repos]
+            all_repos = [r for r in all_repos if r in repos]
         if not check:
             directory = os.path.abspath(directory)
             if os.path.lexists(directory):
@@ -581,16 +630,24 @@ def main(argv):
     gh = Gh(writes_allowed=not check)
     results = []
     if check:
-        for entry in entries:
-            results.append(check_one(gh, entry, rulesets))
+        for repo in all_repos:
+            entry = by_repo.get(repo)
+            if entry is None:
+                results.append(check_visibility_only(gh, repo, visibility[repo]))
+            else:
+                results.append(check_one(gh, entry, rulesets, visibility[repo]))
         good = all(r["result"] == "same" for r in results)
     else:
         stopped = False
-        for entry in entries:
+        for repo in all_repos:
             if stopped:
-                results.append(result(entry["repository"], "not_run"))
+                results.append(result(repo, "not_run"))
                 continue
-            outcome, stopped = apply_one(gh, entry, rulesets, directory)
+            entry = by_repo.get(repo)
+            if entry is None:
+                outcome, stopped = apply_visibility_only(gh, repo, visibility[repo])
+            else:
+                outcome, stopped = apply_one(gh, entry, rulesets, visibility[repo], directory)
             results.append(outcome)
         good = all(r["result"] in ("same", "applied") for r in results)
     print(json.dumps({"mode": "check" if check else "apply", "repositories": results}, indent=2))

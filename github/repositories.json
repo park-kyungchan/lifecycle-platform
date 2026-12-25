@@ -46,5 +46,14 @@
       "secret_scanning_push_protection": "enabled",
       "actions_secrets": []
     }
-  ]
+  ],
+  "visibility": {
+    "park-kyungchan/lifecycle-platform": "public",
+    "park-kyungchan/lifecycle-corpus": "public",
+    "park-kyungchan/bible-commentary-station": "public",
+    "park-kyungchan/academy-platform": "private",
+    "park-kyungchan/phone-harness-workspace": "private",
+    "park-kyungchan/studio": "private",
+    "park-kyungchan/kcpalantir-dashboard": "private"
+  }
 }

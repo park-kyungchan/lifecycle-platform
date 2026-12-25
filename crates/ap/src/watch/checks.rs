@@ -372,7 +372,11 @@ fn read_settings(
     Ok((answer.clone(), None))
 }
 
-fn collect_settings(v: &Value, out: &mut Vec<Signal>) -> Result<(), String> {
+fn collect_settings(
+    v: &Value,
+    out: &mut Vec<Signal>,
+    unknown: &mut Vec<String>,
+) -> Result<(), String> {
     let repos = v["repositories"]
         .as_array()
         .filter(|_| v["mode"] == "check")
@@ -388,7 +392,18 @@ fn collect_settings(v: &Value, out: &mut Vec<Signal>) -> Result<(), String> {
             .as_array()
             .ok_or_else(|| format!("github/apply entry for {repo} lacks differences"))?;
         match result {
-            "failed" => return Err(format!("github/apply failed for {repo}")),
+            "failed" => {
+                let code = entry["code"].as_str().unwrap_or("-");
+                out.push(Signal::new(
+                    format!("settings {repo} unreadable"),
+                    Severity::Act,
+                    &format!("{repo} could not be read by github/apply"),
+                    format!("repository {repo}, result failed, code {code}"),
+                ));
+                if !unknown.iter().any(|u| u == "settings") {
+                    unknown.push("settings".to_owned());
+                }
+            }
             "same" | "differs" | "refused" => {
                 if result == "refused" {
                     let code = entry["code"].as_str().unwrap_or("-");
@@ -756,7 +771,7 @@ pub(crate) fn detect(
                 ),
             ));
         }
-        collect_settings(&answer, &mut r.signals)?;
+        collect_settings(&answer, &mut r.signals, &mut r.unknown)?;
         collect_trunk_missing(s, repos_map.keys(), &mut r.signals)?;
     } else {
         r.unknown.extend([

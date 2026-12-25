@@ -10,7 +10,7 @@ script. The files are the wanted state; GitHub is compared with them and changed
 | `ruleset-main-checks.json` | Ruleset A of the branch `main`: keeps the live name `Protected main with exact native review`, no deletion, no force-push, the required checks `rust` (GitHub Actions, 15368) and `lead-review` (the Lead's App, 5863852) with the strict policy, and no bypass actor (`bypass_actors: []`). Updated in place by `github/apply` so no repository loses its required checks between writes. |
 | `ruleset-main-pull-request.json` | Ruleset B of the branch `main`: `Require pull request on main`, requiring a pull request merged by merge commit only (and no bypass actor, as `cml-drill` established for checked merge candidates with a synced base). |
 | `ruleset-tags.json` | The ruleset of every tag: no deletion, no force-push. |
-| `repositories.json` | The list of the ruleset files every listed repository gets (`rulesets`) and one entry per repository (`repositories`): the merge buttons (`settings`), the Actions policy (`actions`), Dependabot alerts (`vulnerability_alerts`), Dependabot security pull requests (`automated_security_fixes`) secret scanning and its push protection (`secret_scanning`, `secret_scanning_push_protection`) and the names of the wanted Actions secrets (`actions_secrets`, "Actions secrets" below). An entry holds `secret_scanning` and `secret_scanning_push_protection` only for a repository whose `repos/<r>` answer holds `security_and_analysis`. An entry may hold `repository` alone, which gets the rulesets and nothing else. |
+| `repositories.json` | The list of the ruleset files every listed repository gets (`rulesets`), one entry per repository (`repositories`: the merge buttons (`settings`), the Actions policy (`actions`), Dependabot alerts (`vulnerability_alerts`), Dependabot security pull requests (`automated_security_fixes`), secret scanning and its push protection (`secret_scanning`, `secret_scanning_push_protection`) and the names of the wanted Actions secrets (`actions_secrets`, "Actions secrets" below)), and the declared `visibility` map (`OWNER/NAME` to `"private"` or `"public"`, covering every repository under `repositories` and any visibility-only repositories). An entry holds `secret_scanning` and `secret_scanning_push_protection` only for a repository whose `repos/<r>` answer holds `security_and_analysis`. An entry may hold `repository` alone, which gets the rulesets and nothing else. |
 | `apply` | The script that compares and applies, through `gh api` with the caller's own login. |
 | `test_apply.py`, `fixtures/` | Its tests, against a fake `gh` (`fixtures/fake_gh.py`) that answers from invented repositories. No test reaches GitHub. |
 
@@ -26,7 +26,13 @@ The file names three repositories. Two are the repositories of the host, by the 
 `education-platform`); GitHub renamed both and redirects the old names. The third, `park-kyungchan/lifecycle-corpus`,
 is the repository of the corpus of design sources, whose clone is under /root/workspace/external.
 
-lifecycle-platform and lifecycle-corpus are public, academy-platform is private. Each entry wants the
+The top-level `visibility` map declares the expected visibility of seven repositories:
+`park-kyungchan/lifecycle-platform`, `park-kyungchan/lifecycle-corpus` and
+`park-kyungchan/bible-commentary-station` are `public`; `park-kyungchan/academy-platform`,
+`park-kyungchan/phone-harness-workspace`, `park-kyungchan/studio` and
+`park-kyungchan/kcpalantir-dashboard` are `private`. Every repository under `repositories` must stand in
+`visibility`. The four repositories that stand in `visibility` alone are read with one `GET repos/<r>`
+for their `visibility` comparison and never written. Each entry under `repositories` wants the
 same: the four merge settings; the Actions policy
 `selected` with the actions GitHub owns, no other verified creator, SHA pinning, and the patterns its
 workflows use (lifecycle-platform `Swatinem/rust-cache@*`; academy-platform `Swatinem/rust-cache@*` and
@@ -60,21 +66,28 @@ github/apply --undo-dir DIR [--repo OWNER/NAME]...
 ```
 
 `--check` only reads (every call is a `GET`) and prints, per repository, each setting whose live value
-differs from the files: exit 0 when every repository is `same`, 1 otherwise. It is the read that a drift
-finding uses.
+differs from the files: exit 0 when every repository is `same`, 1 otherwise. For a repository that stands
+in `visibility` alone it makes one `GET repos/<r>` and compares only `visibility` (`present` and
+`wanted`); for an entry under `repositories` it reuses the `repos/<r>` read it already makes. A
+repository that cannot be read is answered `failed` with its cause while the others are still compared.
+It is the read that a drift finding uses.
 
 `--undo-dir DIR` applies. Per repository, in the file's order: it reads; a repository with classic
 branch protection on `main` is `refused` and gets no write; a repository equal to the files is `same` and
 gets no write and no undo file; otherwise it writes the undo first, then only the differing settings,
 then reads again and reports `applied`, or `failed` with `read_back_differs`. A failed write or read, or
-a read-back that differs, stops every later write: the repositories after it are `not_run`.
+a read-back that differs, stops every later write: the repositories after it are `not_run`. Visibility is
+never sent (not even in a `PATCH`), is not counted in read-back, and is still shown in `differences` so
+that nobody takes the run for a repair; a repository that stands in `visibility` alone gets no write at
+all.
 
-A difference that only the owner can resolve (a secret the file lists and GitHub does not hold, "Actions
-secrets" below) is never written and is left out of the read-back: it alone makes a repository `same`
-in an apply, as a live ruleset that no file names does, and it stops no later repository.
+A difference that only the owner can resolve (a visibility difference, or a secret the file lists and
+GitHub does not hold, "Actions secrets" below) is never written and is left out of the read-back: it alone
+makes a repository `same` in an apply, as a live ruleset that no file names does, and it stops no later
+repository.
 
 `--file PATH` names another settings file (the ruleset files are read beside it). `--repo` limits the run
-to the named entries. Exit 2 means nothing was called: `invalid_usage`, `invalid_file`,
+to the named entries (including visibility-only repositories). Exit 2 means nothing was called: `invalid_usage`, `invalid_file`,
 `repository_not_listed` or `undo_dir_exists`.
 
 The output is one JSON object on standard output:
