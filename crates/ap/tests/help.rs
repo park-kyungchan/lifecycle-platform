@@ -322,7 +322,7 @@ fn merge_r1_the_help_names_merge_and_its_forms() {
     let merge = String::from_utf8(ap(&["merge", "--help"]).stdout).unwrap();
     for form in [
         "ap merge request < request.json",
-        "ap merge run [--once]",
+        "ap merge run [--once | --trunk <key>]",
         "ap merge status [--text]",
         "ap merge withdraw < request.json",
         "ap merge approve < request.json",

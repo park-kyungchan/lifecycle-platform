@@ -4923,7 +4923,7 @@ fn hold(repo: &BareRepo, key: &str) -> Held {
 
 // spec: specs/ap/merge.md#R3
 #[test]
-fn train_per_trunk_serves_both_trunks_while_the_first_waits() {
+fn train_dispatcher_starts_both_trunks_without_waiting_or_merging() {
     let repo = BareRepo::new("per-trunk-wait");
     let (mut bed, m1, m2) = two_trunk_bed(&repo);
     // Use plain instance keys so the dispatcher starts both template units.
@@ -4933,9 +4933,6 @@ fn train_per_trunk_serves_both_trunks_while_the_first_waits() {
     bed.store.trunks.insert("o-r-main".to_owned(), main);
     bed.store.merges.get_mut(&m1).unwrap()["trunk"] = FakeStore::obj_id("trunk", "o-r-main");
     bed.store.merges.get_mut(&m2).unwrap()["trunk"] = FakeStore::obj_id("trunk", "o-r-dev");
-    // The check of pull request 1 is pending until pull request 2 merges; the dispatcher does not
-    // wait on either and starts both units immediately.
-    bed.check_gate = Some((1, 2));
     bed.store.applied_actions.clear();
 
     let out = bed.run_all().unwrap();
@@ -5020,7 +5017,7 @@ fn train_per_trunk_an_error_of_one_trunk_does_not_stop_the_next() {
 
 // spec: specs/ap/merge.md#R1
 #[test]
-fn train_per_trunk_exit_10_when_some_landed_11_when_none_and_one_merge_a_trunk() {
+fn train_per_trunk_exits_0_landed_11_closed_12_error_and_13_when_more_wait() {
     // One trunk landed (0), the other closed without landing (11).
     let repo = BareRepo::new("per-trunk-exit10");
     let (mut bed, m1, m2) = two_trunk_bed(&repo);
@@ -6180,7 +6177,7 @@ fn r3_template_unit_and_readme_stop_command() {
         "StartLimitIntervalSec=0",
         "Type=exec",
         "ExecStart=/usr/local/bin/ap merge run --trunk %i",
-        "SuccessExitStatus=13",
+        "SuccessExitStatus=11 13",
         "RestartForceExitStatus=13",
         "RestartSec=1",
         "Slice=agents.slice",

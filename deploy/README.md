@@ -33,7 +33,7 @@ The files of this directory make `ap deliver` run with no session in the path. T
 | `ap-restore-drill-academy.service` | The same drill for the Academy's store, a unit of its own so that neither drill hides the other: `AP_BACKUP_CONFIG=/etc/agent-platform/backup-academy.json`, `AP_DRILL_DOMAIN=academy_memory`, the record in the store of the work (`AP_DRILL_RECORD_STORE`), skipped without its settings (`ConditionPathExists=/etc/agent-platform/backup-academy.json`), a `/dev/shm` of its own (`TemporaryFileSystem=`) that the sweep of the other drill does not reach; `Environment=ONT_ROLE=measure`, limits and R52 confinement lines as `ap-restore-drill.service`; `ap watch` opens `failed ap-restore-drill-academy.service` | `/etc/systemd/system/ap-restore-drill-academy.service` |
 | `ap-restore-drill-academy.timer` | Starts `ap-restore-drill-academy.service` monthly on day 1 at 06:00 UTC (`OnCalendar=*-*-01 06:00:00 UTC`, `RandomizedDelaySec=1h`, `Persistent=true`) | `/etc/systemd/system/ap-restore-drill-academy.timer` |
 | `ap-merge.service` | One run of the dispatcher `/usr/local/bin/ap merge run` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `Environment=ONT_ROLE=train`, `Environment=HOME=/root`, `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin`, R52 confinement lines, no `TimeoutStartSec`; exits 0 or 12) | `/etc/systemd/system/ap-merge.service` |
-| `ap-merge@.service` | Template unit running one merge on one trunk (`/usr/local/bin/ap merge run --trunk %i`, `Type=exec`, `SuccessExitStatus=13`, `RestartForceExitStatus=13`, `RestartSec=1`, `StartLimitIntervalSec=0` in `[Unit]`, no `[Install]`, no `TimeoutStartSec`, same `Slice`, `Nice`, `Environment` and R52 confinement lines as `ap-merge.service`) | `/etc/systemd/system/ap-merge@.service` |
+| `ap-merge@.service` | Template unit running one merge on one trunk (`/usr/local/bin/ap merge run --trunk %i`, `Type=exec`, `SuccessExitStatus=11 13`, `RestartForceExitStatus=13`, `RestartSec=1`, `StartLimitIntervalSec=0` in `[Unit]`, no `[Install]`, no `TimeoutStartSec`, same `Slice`, `Nice`, `Environment` and R52 confinement lines as `ap-merge.service`; exit 11 is a close without landing, read from `ap merge status` or `ap status --wait --pr`, so only exit 12 fails the unit) | `/etc/systemd/system/ap-merge@.service` |
 | `deploy/hooks/` | Hook entries for Antigravity (`agy.json`) and Claude Code (`claude.json`), merged at each target's hook key by `scripts/install-content.sh` (section "The CLI hooks") | `/root/.gemini/config/hooks.json`, `/root/.agy-accounts/<account>/.gemini/config/hooks.json`, `/root/.claude/settings.json` (and every Claude Code account's `settings.json`) |
 | `ap-merge.timer` | Fallback sweep starting `ap-merge.service` (the dispatcher) one minute after boot and one minute after each run ended | `/etc/systemd/system/ap-merge.timer` |
 | `ap-record-triage.timer` | Starts `ap-record-triage.service` (`ap watch --triage-records`, `specs/ap/watch.md` R54) two minutes after it is enabled (`OnActiveSec=2min`, so that `ap deliver`'s `enable --now` of this new timer runs the triage once after its delivery) and one hour after each run began (`OnUnitActiveSec=1h`); read the run with `journalctl -u ap-record-triage.service -n 3 -o cat` (one JSON line of counts) | `/etc/systemd/system/ap-record-triage.timer` |
@@ -549,9 +549,9 @@ systemctl show -p CPUQuotaPerSecUSec agents.slice lanes.slice user-0.slice syste
 
 ## The merge train
 
-`ap merge run` (`specs/ap/merge.md`) without a flag is the dispatcher: one read of the open merges, then `systemctl start --no-block ap-merge@<key>.service` without waiting for each trunk that has one, exiting 0 or 12 (when a start failed or a trunk key holds a byte outside letters, digits, `_`, `.` and `-`). Each trunk runs in its own template instance `ap-merge@.service` (`Type=exec`, `ExecStart=/usr/local/bin/ap merge run --trunk %i`, `SuccessExitStatus=13`, `RestartForceExitStatus=13`, `RestartSec=1`, `StartLimitIntervalSec=0` in `[Unit]`, no `[Install]`, no `TimeoutStartSec`), one merge a process under its lock file (`/var/lib/agent-platform/merge.lock.<trunk key>`, without blocking), so nothing that happens on one trunk delays another. It builds deterministic candidates, waits for required checks (`merge.check_minutes`, default 90), lands without bypass or force push (on `park-kyungchan/lifecycle-platform` the rulesets of `main` list no bypass actor, as `github/apply --check` reads them; a landing that would need one stops, `specs/ap/merge.md` R14), reads the real branch back before closing, starts `ap-deliver.service` after a landing, and exits 0 (landed, idle or busy), 11 (tried, did not land), 12 (error) or 13 (closed and another merge waits first in that trunk's queue, restarting the instance after 1 second). `ap merge request` and `ap merge approve` start `ap-merge@<key>.service` best-effort (`worker: "started"`, or `"not_started"` without calling `systemctl` if the key has another byte). `ap-merge.service` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `Environment=ONT_ROLE=train`, `Environment=HOME=/root`, `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin` so `git`, `gh` and `openssl` are on the path and `gh` reads `/root/.config/gh`, the R52 confinement lines, and no `TimeoutStartSec`) runs the dispatcher and holds no credential of its own: it uses the host's `gh` login and the Lead's App (`specs/ap/merge.md` R9); exit 12 fails the unit. `ap-merge.timer` (`OnBootSec=1min`, `OnUnitInactiveSec=1min`) runs the dispatcher every minute as the retry after an error; `ap deliver` installs the unit files and enables the timer (`specs/ap/deliver.md` R48 to R50). After a rollback to a commit without `ap-merge@.service`, its file may stay with the row `failed` (`specs/ap/deliver.md` R49 to R51); then stop the instances and remove the file by hand.
+`ap merge run` (`specs/ap/merge.md`) without a flag is the dispatcher: one read of the open merges, then `systemctl start --no-block ap-merge@<key>.service` without waiting for each trunk that has one, exiting 0 or 12 (when a start failed or a trunk key holds a byte outside letters, digits, `_`, `.` and `-`). Each trunk runs in its own template instance `ap-merge@.service` (`Type=exec`, `ExecStart=/usr/local/bin/ap merge run --trunk %i`, `SuccessExitStatus=11 13`, `RestartForceExitStatus=13`, `RestartSec=1`, `StartLimitIntervalSec=0` in `[Unit]`, no `[Install]`, no `TimeoutStartSec`), one merge a process under its lock file (`/var/lib/agent-platform/merge.lock.<trunk key>`, without blocking), so nothing that happens on one trunk delays another. It builds deterministic candidates, waits for required checks (`merge.check_minutes`, default 90), lands without bypass or force push (on `park-kyungchan/lifecycle-platform` the rulesets of `main` list no bypass actor, as `github/apply --check` reads them; a landing that would need one stops, `specs/ap/merge.md` R14), reads the real branch back before closing, starts `ap-deliver.service` after a landing, and exits 0 (landed, idle or busy), 11 (tried, did not land; treated as success so only 12 fails the unit, read from `ap merge status` or `ap status --wait --pr`), 12 (error) or 13 (closed and another merge waits first in that trunk's queue, restarting the instance after 1 second). `ap merge request` and `ap merge approve` start `ap-merge@<key>.service` best-effort (`worker: "started"`, or `"not_started"` without calling `systemctl` if the key has another byte). `ap-merge.service` (`Type=oneshot`, `Slice=agents.slice`, `Nice=10`, `Environment=ONT_ROLE=train`, `Environment=HOME=/root`, `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin` so `git`, `gh` and `openssl` are on the path and `gh` reads `/root/.config/gh`, the R52 confinement lines, and no `TimeoutStartSec`) runs the dispatcher and holds no credential of its own: it uses the host's `gh` login and the Lead's App (`specs/ap/merge.md` R9); exit 12 fails the unit. `ap-merge.timer` (`OnBootSec=1min`, `OnUnitInactiveSec=1min`) runs the dispatcher every minute as the retry after an error; `ap deliver` installs the unit files and enables the timer (`specs/ap/deliver.md` R48 to R50). After a rollback to a commit without `ap-merge@.service`, its file may stay with the row `failed` (`specs/ap/deliver.md` R49 to R51); then stop the instances and remove the file by hand.
 
-Declare each repository's trunk once with `declare_trunk` (read `ap merge status` or `ont search` for `object_type: "trunk"` first, since `declare_trunk` refuses `trunk_exists`):
+Declare each repository's trunk once with `declare_trunk` (read `ap merge status` or `ont search` for `object_type: "trunk"` first, since `declare_trunk` refuses `trunk_exists`): the key holds only letters, digits, `_`, `.` and `-` (for example `lifecycle-platform-main`), because it is the instance of the unit (`specs/ap/merge.md` R3).
 
 ```sh
 printf '{"object_type":"trunk","limit":50}\n' | ont search
@@ -567,7 +567,7 @@ cat <<JSON | ont action apply --client ap-merge
     "trunk": {
       "object_type": "trunk",
       "namespace": {"instance": "vps://palantirkc", "account": "root"},
-      "native_key": "<owner>/<name>:main"
+      "native_key": "<name>-main"
     },
     "repository": "<owner>/<name>",
     "branch": "main",
@@ -581,8 +581,8 @@ Read the state:
 
 ```sh
 systemctl list-timers ap-merge.timer
-systemctl is-failed ap-merge.service
-journalctl -u ap-merge.service -n 10 -o cat
+systemctl is-failed ap-merge.service 'ap-merge@*.service'
+journalctl -u ap-merge.service -u 'ap-merge@*.service' -n 10 -o cat
 ap merge status
 printf '{"object_type":"merge","limit":20}\n' | ont search
 ```
@@ -601,9 +601,9 @@ cat <<'JSON' | ont action apply --client ap-merge
     "subject": {
       "object_type": "trunk",
       "namespace": {"instance": "vps://palantirkc", "account": "root"},
-      "native_key": "<owner>/<name>:main"
+      "native_key": "<name>-main"
     },
-    "effect": "merges on <owner>/<name>:main",
+    "effect": "merges on <name>-main",
     "until": "<condition to lift the hold>"
   }
 }

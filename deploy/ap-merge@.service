@@ -12,8 +12,9 @@ ExecStart=/usr/local/bin/ap merge run --trunk %i
 StandardOutput=journal
 Slice=agents.slice
 Nice=10
+# Exit 11 means the merge closed without landing (not a unit failure; read from the store).
 # Exit 13 means a merge closed and another waits on this trunk: restart after 1 second.
-SuccessExitStatus=13
+SuccessExitStatus=11 13
 RestartForceExitStatus=13
 RestartSec=1
 # Unlimited start time: a merge may wait merge.check_minutes.
