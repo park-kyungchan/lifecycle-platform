@@ -226,74 +226,111 @@ def close_fence(text):
     return text.rstrip("\n") + "\n" + (fch * fcount)
 def join_parts(ans):
     return "\n\n".join((f"## Part {i + 1}\n" if len(parts) > 1 else "") + close_fence(t) for i, (_, t) in enumerate(ans))
-def gate_check(path):
-    grc, gres = ap("gate", {"repository": repo, "head": head, "report": path})
-    if grc or "error" in gres or not all(isinstance(gres.get(k), list) for k in ("missing", "weakened", "less")):
-        ap("close", {**who, "verdict": "abandoned"}); fail((gres.get("error") or {}).get("code", "gate_files_unread"), json.dumps(gres))
-    note_not_refreshed(gres)
-    return gres
+gate_wait = float(os.environ.get("LEAD_GATE_WAIT", "5"))
+def read_gate(path):
+    for attempt in range(2):
+        grc, gres = ap("gate", {"repository": repo, "head": head, "report": path})
+        if grc == 0 and "error" not in gres and all(isinstance(gres.get(k), list) for k in ("missing", "weakened", "less")):
+            note_not_refreshed(gres); return gres, None
+        if attempt == 0: time.sleep(gate_wait)
+    return None, ((gres.get("error") or {}).get("code", "gate_files_unread"), gres)
+def strip_path_prefix(s, f):
+    for o, c in (("**`", "`**"), ("`**", "**`"), ("**", "**"), ("`", "`"), ("", "")):
+        if s.startswith(o) and s[len(o):].startswith(f) and s[len(o) + len(f):].startswith(c):
+            return s[len(o) + len(f) + len(c):]
+    return None
+def gate_line_file(line):
+    s = re.sub(r"^(?:[-*+]|[0-9]+[.)]) ", "", line.strip()).lstrip()
+    if len(s) >= 4 and s.startswith("**") and s.endswith("**"): s = s[2:-2].strip()
+    if s.startswith("**Gate:**"): after = s[9:].lstrip()
+    elif s.startswith("Gate:"): after = s[5:].lstrip()
+    else: return None
+    best = None
+    for f in gate_files:
+        tail = strip_path_prefix(after, f)
+        if tail is not None and tail.lstrip().startswith(":") and (best is None or len(f) > len(best)): best = f
+    return best
+def defuse_gates(text, asked):
+    asked_set = set(asked)
+    return "\n".join(ln.replace("Gate:", "Gate answer, asked again:", 1) if gate_line_file(ln) in asked_set else ln for ln in text.splitlines())
 def ask_missing_gates(i, text, miss):
     src, out = f"{stem}.p{i + 1}-gate.md", f"{stem}.p{i + 1}-gate.out.md"; Path(out).unlink(missing_ok=True)
     Path(src).write_text(f"Repository {repo}, pull request #{a.pr}, head {head}. Your previous answer omitted required gate lines. Reply with only the missing lines below (no verdict line needed):\n{gate_section(miss)}\n## Your previous answer\n{text}\n\n## Diff\n{parts[i]}\n", encoding="utf-8")
     run_adhoc(f"p{i + 1}-gate", src, out)
     extra = Path(out).read_text(encoding="utf-8", errors="replace").strip() if os.path.isfile(out) else ""
-    return (close_fence(text) + "\n\n" + extra).strip() if extra else text
-WORD_REFUSALS = {"word_not_granted", "word_other_act", "word_other_target", "word_not_verified", "word_expired"}
+    cleaned = defuse_gates(text, miss)
+    return (close_fence(cleaned) + "\n\n" + extra).strip() if extra else cleaned
 def write_rep(v, body, weakened=()):
     findings = ("## Weakened gate files\n" + "\n".join(f"- ci/gate-files.json:1: gate weakened: {f} (see Gate answer below)" for f in weakened) + "\n\n") if weakened else ""
     Path(rep).write_text(f"Verdict: {v}\n{head}\n\n{findings}{body}\n", encoding="utf-8")
+def close_review(v, word=None, retry_unread=False):
+    req = {**who, "report": rep, **({"owner_word": word} if word else {})}
+    for attempt in range(2 if retry_unread else 1):
+        crc, closed = ap("close", req)
+        if crc == 0 and "error" not in closed:
+            note_not_refreshed(closed)
+            if a.status_file: Path(a.status_file).write_text(json.dumps({"verdict": v}), encoding="utf-8")
+            print(Path(rep).read_text(encoding="utf-8")); sys.exit(0 if v == "accept" else 1)
+        ecode = (closed.get("error") or {}).get("code", "close_refused")
+        if retry_unread and attempt == 0 and ecode == "gate_files_unread": time.sleep(gate_wait); continue
+        return ecode, closed
+def abandon(code, msg):
+    ap("close", {**who, "verdict": "abandoned"}); fail(code, msg)
+def close_or_abandon(v, word=None, retry_unread=False):
+    ecode, closed = close_review(v, word, retry_unread)
+    msg = f"report kept at {rep} (gate answers were not read): {json.dumps(closed)}" if retry_unread and ecode == "gate_files_unread" else json.dumps(closed)
+    abandon(ecode, msg)
 with cf.ThreadPoolExecutor(3) as pool: answers = list(pool.map(ask_part, range(len(parts))))
 # A part without a verdict is asked once more, alone and told why; the verdicts of the others stand.
 answers = [x or ask_part(i, "-again") for i, x in enumerate(answers)]
 who = {"review": started["review"], "role": "lead", "agent": "forest-keeper", "session": a.session}
-if any(x is None for x in answers): ap("close", {**who, "verdict": "abandoned"}); fail("no_verdict", "invalid reviewer output")
+if any(x is None for x in answers): abandon("no_verdict", "invalid reviewer output")
 verdict, rep = ("repair" if any(v == "repair" for v, _ in answers) else "accept"), stem + ".report.md"
 body = join_parts(answers)
 write_rep(verdict, body)
-if gate_files:
-    gres = gate_check(rep)
-    if verdict == "accept" and not gres["weakened"] and gres["missing"]:
-        for i, gfiles in enumerate(part_gates):
-            if not gfiles: continue
-            v, text = answers[i]
-            chk_path = f"{stem}.p{i + 1}-check.out.md"; Path(chk_path).write_text(close_fence(text) + "\n", encoding="utf-8")
-            gres_i = gate_check(chk_path)
-            if gres_i["weakened"]:
-                break
-            miss = [f for f in gres_i["missing"] if f in gfiles]
-            if miss:
-                text = ask_missing_gates(i, text, miss)
-                Path(chk_path).write_text(close_fence(text) + "\n", encoding="utf-8")
-                gres_i = gate_check(chk_path)
-                answers[i] = (v, text)
-                if gres_i["weakened"]:
-                    break
-                still = [f for f in gres_i["missing"] if f in gfiles]
-                if still: ap("close", {**who, "verdict": "abandoned"}); fail("gate_answer_missing", json.dumps(still))
-        body = join_parts(answers)
-        write_rep(verdict, body)
-        gres = gate_check(rep)
-    if gres["weakened"]:
-        if a.gate_word and verdict == "accept" and not gres["missing"]:
-            crc, closed = ap("close", {**who, "report": rep, "owner_word": a.gate_word})
-            if crc == 0 and "error" not in closed:
-                note_not_refreshed(closed)
-                if a.status_file: Path(a.status_file).write_text(json.dumps({"verdict": verdict}), encoding="utf-8")
-                print(Path(rep).read_text(encoding="utf-8")); sys.exit(0)
-            err = closed.get("error") or {}; ecode = err.get("code", "close_refused")
-            if ecode in WORD_REFUSALS or (ecode == "invalid_input" and err.get("field") == "owner_word"):
-                print(f"gate_word_refused: {ecode}: {json.dumps(closed)}", file=sys.stderr)
-            else:
-                ap("close", {**who, "verdict": "abandoned"}); fail(ecode, json.dumps(closed))
-        elif a.gate_word:
-            why = "missing gate answers" if gres["missing"] else "another part returned repair"
-            print(f"gate_word_refused: not_used: {why}", file=sys.stderr)
-        verdict = "repair"
-        write_rep(verdict, body, gres["weakened"])
-    elif verdict == "accept" and gres["missing"]:
-        ap("close", {**who, "verdict": "abandoned"}); fail("gate_answer_missing", json.dumps(gres["missing"]))
-crc, closed = ap("close", {**who, "report": rep, **({"owner_word": a.gate_word} if a.gate_word and verdict == "accept" else {})})
-if crc or "error" in closed: ap("close", {**who, "verdict": "abandoned"}); fail((closed.get("error") or {}).get("code", "close_refused"), json.dumps(closed))
-note_not_refreshed(closed)
-if a.status_file: Path(a.status_file).write_text(json.dumps({"verdict": verdict}), encoding="utf-8")
-print(Path(rep).read_text(encoding="utf-8")); sys.exit(0 if verdict == "accept" else 1)
+if not gate_files:
+    close_or_abandon(verdict, a.gate_word if verdict == "accept" else None)
+if verdict == "repair":
+    gres, err = read_gate(rep)
+    if err: print(f"gate_read_refused: {err[0]}: {json.dumps(err[1])}", file=sys.stderr)
+    elif gres["weakened"]:
+        if a.gate_word: print("gate_word_refused: not_used: another part returned repair", file=sys.stderr)
+        write_rep("repair", body, gres["weakened"])
+    close_or_abandon("repair")
+weak, part_missing, read_err = set(), {}, None
+def check_part(i):
+    global read_err
+    chk = f"{stem}.p{i + 1}-check.out.md"
+    Path(chk).write_text(close_fence(answers[i][1]) + "\n", encoding="utf-8")
+    gres_i, err_i = read_gate(chk)
+    if err_i: read_err = read_err or err_i; part_missing.pop(i, None)
+    else:
+        weak.update(gres_i["weakened"])
+        miss = [f for f in gres_i["missing"] if f in part_gates[i]]
+        if miss: part_missing[i] = miss
+        else: part_missing.pop(i, None)
+for i, gfiles in enumerate(part_gates):
+    if gfiles: check_part(i)
+if not weak or a.gate_word:
+    for i, miss in list(part_missing.items()):
+        v, text = answers[i]
+        answers[i] = (v, ask_missing_gates(i, text, miss))
+        check_part(i)
+body = join_parts(answers)
+write_rep("accept", body)
+gres, err = read_gate(rep)
+if err: read_err = read_err or err
+else: weak.update(gres["weakened"])
+missing = sorted({f for m in part_missing.values() for f in m} | (set(gres["missing"]) if gres else set()))
+if weak:
+    if a.gate_word and not missing and not read_err:
+        ecode, closed = close_review("accept", a.gate_word)
+        print(f"gate_word_refused: {ecode}: {json.dumps(closed)}", file=sys.stderr)
+    elif a.gate_word:
+        reasons = ([f"missing gate answers ({json.dumps(missing)})"] if missing else []) + ([f"gate read refused ({read_err[0]})"] if read_err else [])
+        print(f"gate_word_refused: not_used: {', '.join(reasons)}", file=sys.stderr)
+    write_rep("repair", body, sorted(weak))
+    close_or_abandon("repair")
+if missing: abandon("gate_answer_missing", json.dumps(missing))
+if read_err: abandon(read_err[0], f"report kept at {rep} (gate answers were not read): {json.dumps(read_err[1])}")
+close_or_abandon("accept", a.gate_word, retry_unread=True)

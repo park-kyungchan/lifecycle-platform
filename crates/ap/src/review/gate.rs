@@ -609,17 +609,15 @@ fn parse_gate_line<'a>(files: &'a [String], line: &str) -> Option<(&'a str, Answ
         .strip_prefix("**Gate:**")
         .or_else(|| s.strip_prefix("Gate:"))?
         .trim_start();
-    for file in files {
-        let Some(after_path) = strip_path_prefix(after_gate, file) else {
-            continue;
-        };
-        let Some(after_colon) = after_path.trim_start().strip_prefix(':') else {
-            continue;
-        };
-        let kind = parse_verdict(after_colon).unwrap_or(AnswerKind::Unreadable);
-        return Some((file.as_str(), kind));
-    }
-    None
+    files
+        .iter()
+        .filter_map(|file| {
+            let after_path = strip_path_prefix(after_gate, file)?;
+            let after_colon = after_path.trim_start().strip_prefix(':')?;
+            let kind = parse_verdict(after_colon).unwrap_or(AnswerKind::Unreadable);
+            Some((file.as_str(), kind))
+        })
+        .max_by_key(|(file, _)| file.len())
 }
 
 fn fence_marker(line: &str) -> Option<(u8, usize)> {

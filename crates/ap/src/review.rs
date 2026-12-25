@@ -650,13 +650,14 @@ fn names_unit(r: &Value) -> bool {
 pub(crate) const WORD_SECONDS: u64 = 86_400;
 /// The longest key of an owner word.
 pub(crate) const WORD_KEY_MAX: usize = 120;
-/// The owner word `word` is granted, of the class `bypass_merge`, for a target `target` accepts, of a request
-/// with `words_verified` true, and at most `WORD_SECONDS` old by the store's clock; else the refusal
-/// Checks an owner word by the rules and order of `specs/ap/review.md` R14:
-/// `word_not_granted`, `word_other_act`, `word_other_target`, `word_not_verified` or `word_expired` (field
-/// `owner_word`), checked in that order. It reads the word and uses nothing: `ap merge break-glass` (`specs/ap/merge.md`
-/// R22), the same-family admission of `ap review start` (`specs/ap/review.md` R14) and the weakened-gate admission of
-/// `ap review close` (`specs/ap/review.md` R18) share it.
+/// Checks an owner word by the rules and order of `specs/ap/review.md` R14: `word` is granted,
+/// of the class `bypass_merge`, for a target `target` accepts, of a request with `words_verified`
+/// true, and at most `WORD_SECONDS` old by the store's clock; else the refusal
+/// `word_not_granted`, `word_other_act`, `word_other_target`, `word_not_verified` or `word_expired`
+/// (field `owner_word`), checked in that order. It reads the word and uses nothing:
+/// `ap merge break-glass` (`specs/ap/merge.md` R22), the same-family admission of `ap review start`
+/// (`specs/ap/review.md` R14) and the weakened-gate admission of `ap review close`
+/// (`specs/ap/review.md` R18) share it.
 pub(crate) fn check_owner_word(
     s: &mut impl System,
     store: Option<&str>,

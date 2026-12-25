@@ -5338,3 +5338,62 @@ fn r15_failed_fetch_retries_three_times_and_falls_back_only_without_list() {
     assert_eq!(err.code, "gate_files_unread");
     assert_eq!(rf.fetches, 3);
 }
+
+// spec: specs/ap/review.md#R16
+#[test]
+fn r16_longest_gate_path_wins_over_colon_prefix() {
+    let mut h = GateHarness::new("g8-longest-path");
+    let main_wt = h.seed_work("main-wt");
+    gate_put_list(&main_wt, br#"{"paths":["ci/x","ci/x:y"]}"#);
+    std::fs::write(main_wt.join("ci/x"), b"echo x\n").unwrap();
+    std::fs::write(main_wt.join("ci/x:y"), b"echo xy\n").unwrap();
+    GateHarness::run_git(&main_wt, &["add", "ci/x", "ci/x:y"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("ci/x"), b"echo x2\n").unwrap();
+    std::fs::write(wt.join("ci/x:y"), b"echo xy2\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "ci/x", "ci/x:y"]);
+    let head = GateHarness::commit_at(&wt, "pr", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+
+    // `ci/x:y` must match before its prefix `ci/x`, so `yes` is not misread as unreadable `ci/x`.
+    let rep_yes =
+        h.report_path(b"Verdict: accept\nhead\nGate: ci/x:y: yes: bypass\nGate: ci/x: no\n");
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep_yes}),
+    )
+    .unwrap();
+    assert_eq!(v["files"], json!(["ci/x", "ci/x:y"]));
+    assert_eq!(v["weakened"], json!(["ci/x:y"]));
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["less"], json!([]));
+
+    let rep_less = h
+        .report_path(b"Verdict: accept\nhead\nGate: ci/x:y: less: narrows check\nGate: ci/x: no\n");
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep_less}),
+    )
+    .unwrap();
+    assert_eq!(v["less"], json!(["ci/x:y"]));
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["weakened"], json!([]));
+
+    // `no, only a comment` remains unreadable and therefore missing.
+    let rep_comment =
+        h.report_path(b"Verdict: accept\nhead\nGate: ci/x: no, only a comment\nGate: ci/x:y: no\n");
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep_comment}),
+    )
+    .unwrap();
+    assert_eq!(v["missing"], json!(["ci/x"]));
+    assert_eq!(v["weakened"], json!([]));
+}
