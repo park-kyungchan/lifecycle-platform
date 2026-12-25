@@ -153,7 +153,8 @@ What it proves, and why a pasted list of commands did not:
   the timer running. After `lift` a stop of `install` leaves it on PostgreSQL, and the next `install` does the rest.
 - **A stop asks the same before it unfreezes.** Whoever opened the store meanwhile has the one that the stop leaves. Then
   `install` or `back` ends with `freeze_stays` and `"frozen":true`: the detail says who it is, `"after"` what had stopped
-  the verb. When that process has ended, `$M lift`, or the same verb again.
+  the verb. When that process has ended, `$M lift`, or the same verb again. When the backup timer does not start either,
+  the code is `timer_stopped`, `"after":"freeze_stays"`, and who it is stands in `"after_detail"`.
 
 **When a verb was cut and nobody can end it now**, `lift` lets the store take writes again. A stop or a signal undoes the
 freeze by itself unless it says `freeze_stays`; a kill or a power loss leaves it, and the terminal then reads but takes no
@@ -216,10 +217,20 @@ that move is the store at the move, each later one is only the export of the run
 ### Before a revert of this change
 
 ```sh
-$M back --everything             # the way back, a proven backup of the SQLite store, then DROP DATABASE academy, its role,
-                                 # the scratch copies of it that a killed drill or `install` left, and the backup script
-                                 # that was installed before
+$M back --everything             # the way back, a proven backup of the SQLite store, then DROP DATABASE academy, the
+                                 # scratch copies of it that a killed drill or `install` left, its role, and the backup
+                                 # script that was installed before
 ```
+
+By then the store is on SQLite and takes writes, whatever stops the last step, `drop`; after each stop, a kill included,
+the same command does the rest.
+
+- `drill_runs`: a restore drill of the Academy runs (its unit, or a drill by hand, which holds
+  `/var/lib/agent-platform/pg/restore-drill-academy.lock`). Its copy is one of those to drop, so the step waits 15 minutes
+  and then stops with nothing dropped. When the drill has ended, again.
+- `drill_unknown`: that lock cannot be opened, so nobody can say whether a drill runs; nothing is dropped.
+- `role_in_use`: the role owns what lies in a copy of another name, which somebody restored by hand; it is named. When
+  nobody needs it, `ap-pg scratch-drop <name>`, then again.
 
 Then revert. In the other order the older `ap-pg` does not know the private database: `dump` and `dump-hot` would write
 its rows into the dumps of the work, and those to the remote of the work. The dumps already made
@@ -233,7 +244,8 @@ The Academy has a monthly drill of its own (`ap-restore-drill-academy.service`, 
 a failure of one hides nothing of the other). It restores the newest copy of the Academy's remote: before the move
 `academy_memory-*.sqlite.gpg`, after it `pg-academy-*.dump.gpg`, into a scratch database that belongs to `postgres`. A
 scratch database that a killed drill left is a full copy of the store: the next drill of the Academy drops it, also when
-the store has gone back to SQLite meanwhile.
+the store has gone back to SQLite meanwhile. One drill of a database runs at a time: a second one waits 5 minutes for the
+first, then fails with `drill_running`, which says nothing about the backup.
 
 `ap deliver` refreshes the DDL of `work` and `corpus` only. After an engine change of the DDL, by hand, with a dump of
 the schema that has been restored once (the engine asks for its manifest):

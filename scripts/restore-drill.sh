@@ -25,6 +25,10 @@
 # `failed ap-restore-drill-academy.service` (the Academy's, a unit of its own: neither hides the other)
 # (palantir/docs/foundry/health-checks/checks-reference.md:52-53).
 # Never prints or writes credentials or secret material outside the ephemeral 0700 /dev/shm directory.
+#
+# A drill whose copies lie on PostgreSQL holds $AP_PG_DIR/restore-drill-<database>.lock from before its sweep to its end, so
+# neither a second drill of that database nor `ap-academy-move back --everything` drops the copy it is reading. It waits
+# AP_DRILL_LOCK_WAIT seconds for it (default 300), then fails with drill_running; lock_unavailable when it cannot be opened.
 set -euo pipefail
 umask 077
 
@@ -234,6 +238,20 @@ if sys.argv[2].startswith(d["domain_prefix"]): print("rehearse_drill_" + d["data
     "$(dirname -- "${BASH_SOURCE[0]}")/../engine/crates/ont-pg/private-database.json" "$domain" 2> /dev/null) || sweep=""
 fi
 if [ -n "$sweep" ]; then
+  lock_name=${sweep#rehearse_drill_}; lock_name=${lock_name%_}
+  lock_code=""
+  if ! { exec {lock_fd}>> "$pg_dir/restore-drill-${lock_name:-corpus}.lock"; } 2> /dev/null; then
+    lock_code=lock_unavailable
+  elif ! flock -w "${AP_DRILL_LOCK_WAIT:-300}" "$lock_fd"; then
+    lock_code=drill_running
+  fi
+  if [ -n "$lock_code" ]; then
+    # Somebody else may be reading those copies. A drill of a SQLite file makes none itself, so it goes on without a sweep.
+    sweep=""
+    [ "$store_backend" != postgresql ] || fail_code=$lock_code
+  fi
+fi
+if [ -n "$sweep" ]; then
   if stale_dbs=$(docker exec --user postgres -i "$pg_container" \
     psql -X -q -v ON_ERROR_STOP=1 -A -t -U postgres -d postgres \
     <<< "SELECT datname FROM pg_database WHERE datname LIKE 'rehearse_drill_%' ORDER BY datname;" 2> /dev/null); then
@@ -246,7 +264,7 @@ fi
 
 # Ephemeral 0700 directory strictly under shm_base (default /dev/shm); never touches root's ~/.gnupg or persistent disk.
 if ! work_dir=$(mktemp -d "$shm_base/ap-restore-drill.XXXXXX" 2> /dev/null); then
-  fail_code=shm_unavailable
+  fail_code=${fail_code:-shm_unavailable}
 else
   chmod 0700 -- "$work_dir"
   mkdir -m 0700 -- "$work_dir/gnupg"

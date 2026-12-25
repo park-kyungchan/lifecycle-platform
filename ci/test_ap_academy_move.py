@@ -55,6 +55,8 @@ if me == "systemctl":
     if verb == "is-active":
         if unit.endswith(".timer"):
             print("active" if timer.exists() else "inactive")
+        elif unit == "ap-restore-drill-academy.service":
+            print("activating" if flag("drill-runs") else "inactive")
         else:
             print("activating" if flag("service-runs") else "inactive")
     elif unit.endswith(".timer"):
@@ -145,7 +147,12 @@ from pathlib import Path
 SOCKET_DIR, PORT, PRIVATE_DB, PRIVATE_ROLE = "socket", 5432, "academy", "academy_engine"
 PRIVATE_DUMP_NAME = re.compile(r"^ap-pg-academy-\d{8}T\d{6}Z\.dump$")
 bed = Path(os.environ["BED"])
-base, made = bed / "database.sqlite", bed / "database-made"
+base, made, role = bed / "database.sqlite", bed / "database-made", bed / "role-made"
+
+def copies(owner=""):
+    """The scratch databases: a line each, with the role that owns what lies in it."""
+    lines = (bed / "copies").read_text().splitlines() if (bed / "copies").exists() else []
+    return [l.split()[0] for l in lines if l.endswith(owner)]
 
 class Fail(Exception):
     def __init__(self, code, detail=None):
@@ -154,6 +161,9 @@ class Fail(Exception):
 
 def run_dir():
     return str(bed / "run")
+
+def pg_dir():
+    return str(bed / "pg")
 
 def private_dumps_dir():
     return str(bed / "pg" / "dumps-academy")
@@ -172,7 +182,9 @@ def psql(sql, db="postgres", timeout=0):
     if "action_id FROM" in sql:
         return "".join(r[0] + "\n" for r in sqlite3.connect(base).execute("SELECT action_id FROM action_log"))
     if "LIKE 'rehearse" in sql:
-        return (bed / "copies").read_text() if (bed / "copies").exists() else ""
+        return "".join(n + "\n" for n in copies())
+    if "FROM pg_shdepend" in sql:
+        return "".join(n + "\n" for n in sorted([PRIVATE_DB] * made.exists() + copies(PRIVATE_ROLE)))
     if "FROM pg_database" in sql:
         return "%d\n" % made.exists()
     if sql.startswith("DROP SCHEMA"):
@@ -182,6 +194,11 @@ def psql(sql, db="postgres", timeout=0):
             raise Fail("psql_failed", "database is being accessed by other users")
         made.unlink()
         base.unlink(missing_ok=True)
+    if sql.startswith("DROP ROLE"):
+        # As the server: a role that owns something in any database stays.
+        if made.exists() or copies(PRIVATE_ROLE):
+            raise Fail("psql_failed", "ERROR:  role cannot be dropped because some objects depend on it")
+        role.unlink(missing_ok=True)
     return ""
 
 if __name__ == "__main__":
@@ -192,6 +209,10 @@ if __name__ == "__main__":
     if verb == "private-create":
         out["changed"] = [] if made.exists() else ["database"]
         made.write_text("")
+        role.write_text("")
+    if verb == "scratch-drop" and (bed / "copies").exists():
+        left = [l for l in (bed / "copies").read_text().splitlines(True) if l.split()[0] != sys.argv[2]]
+        (bed / "copies").write_text("".join(left))
     if verb == "private-check":
         out.update(role_enters=["academy"], wrong=[])
         if (bed / "door-open").exists():
@@ -227,6 +248,33 @@ def cut(path, *rest):
         os.kill(os.getpid(), signal.SIGKILL)
 setattr(move, function, cut)
 sys.exit(move.main(argv))
+'''
+
+# The part of `back --everything` behind the backup, killed just before the effect of a number, counted from 0.
+KILLED_DROP = r'''
+import importlib.machinery, importlib.util, os, signal, sys
+script, at, backup = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+loader = importlib.machinery.SourceFileLoader("ap_academy_move", script)
+move = importlib.util.module_from_spec(importlib.util.spec_from_loader("ap_academy_move", loader))
+loader.exec_module(move)
+done = 0
+def counted(holder, function, is_effect):
+    real = getattr(holder, function)
+    def effect(*args, **kw):
+        global done
+        if is_effect(args):
+            if done == at:
+                os.kill(os.getpid(), signal.SIGKILL)
+            done += 1
+        return real(*args, **kw)
+    setattr(holder, function, effect)
+counted(move.Move, "pg_sql", lambda a: a[1].startswith("DROP"))
+counted(move.Move, "ap_pg", lambda a: a[1] == "scratch-drop")
+counted(move, "put", lambda a: True)
+counted(move, "remove", lambda a: True)
+move.emit = lambda obj: None
+move.Move().remove_the_rest(backup)
+print(done)
 '''
 
 
@@ -938,6 +986,17 @@ class Lift(Bed):
         self.assertEqual((code, last["error"]["code"], last["frozen"], steps["lift"]["ok"]), (1, "timer_stopped", False, True))
         self.assertTrue(self.act("written"))
 
+    def test_a_timer_that_does_not_start_either_does_not_hide_who_keeps_the_store_frozen(self):
+        self.moved()
+        self.cut("after", "remove", "backend.json", "back")
+        self.flag("connected", "1\n")
+        self.flag("timer-broken")
+        code, last, _ = self.move("back", AP_MOVE_WAIT="1")
+        error = last["error"]
+        self.assertEqual((code, error["code"], error["after"], last["frozen"]), (1, "timer_stopped", "freeze_stays", True))
+        self.assertIn("database_in_use: 1 sessions in academy", error["after_detail"])
+        self.assertIn("ap-academy-move lift", error["after_detail"])
+
     def test_it_never_runs_beside_another_verb(self):
         self.cut("before", "remove", "freeze.json", "install")
         with open(self.bed / "keep" / "lock", "ab") as fh:
@@ -1032,14 +1091,80 @@ class Asked(Bed):
 class Copies(Bed):
     """A scratch database with the Academy's rows does not outlive what made it."""
 
+    LEFT = ("rehearse_drill_academy_20261201t000000z academy_engine\nrehearse_first_dump academy_engine\n"
+            "rehearse_drill_20261201t000000z ont_engine\nrehearse_other ont_engine\n")
+
+    def left(self):
+        """What `back --everything` takes away: the database, its role, the script kept from before, the copies."""
+        return [n for n in ("database-made", "role-made", "keep/backup-store.sh.before") if (self.bed / n).exists()] + [
+            l.split()[0] for l in (self.bed / "copies").read_text().splitlines() if l.endswith("academy_engine")]
+
+    def nothing_dropped(self, code, *args, **env):
+        before = self.left()
+        self.assertEqual(len(before), 5)
+        last, _ = self.stopped(["back", "--everything"], code, **env)
+        self.assertEqual(self.left(), before)
+        return last["error"]["detail"]
+
+    # The finding: the role owns what lies in a restored copy, so the server keeps it while one stands.
+    def test_everything_killed_between_any_two_of_its_effects_is_ended_by_the_next_run(self):
+        self.moved()
+        self.assertEqual(self.move("back")[0], 0)
+        backup = sorted((self.store / "backup").glob("academy_memory-*.sqlite"))[-1]
+        self.flag("copies", self.LEFT)
+        names = ("database-made", "role-made", "database.sqlite", "copies", "installed/backup-store.sh",
+                 "keep/backup-store.sh.before")
+        kept = {n: (self.bed / n).read_bytes() for n in names}
+        left = []
+        for at in range(1, 7):  # the database, two copies, the role, the script put back, the kept one removed
+            for name, data in kept.items():
+                (self.bed / name).write_bytes(data)
+            cp = subprocess.run([sys.executable, "-I", "-B", "-c", KILLED_DROP,
+                                 str(self.bed / "clone" / "scripts" / "ap-academy-move"), str(at), str(backup)],
+                                capture_output=True, text=True, timeout=120, env=self.env)
+            self.assertEqual((cp.returncode, cp.stdout), (-signal.SIGKILL, "") if at < 6 else (0, "6\n"), cp.stderr)
+            left.append(len(self.left()))
+            code, last, steps = self.move("back", "--everything")
+            self.assertEqual((at, code, last["store"], last["frozen"]), (at, 0, "sqlite", False), steps)
+            self.assertEqual(self.left(), [])
+            self.assertEqual((self.bed / "installed" / "backup-store.sh").read_bytes(), self.older)
+        self.assertEqual(left, [4, 3, 2, 1, 1, 0], "each kill came one effect later")
+        self.assertEqual(self.held(), ["before"])
+
+    def test_a_copy_that_somebody_made_by_hand_is_named_and_stays(self):
+        self.moved()
+        self.flag("copies", "rehearse_by_hand academy_engine\n")
+        last, _ = self.stopped(["back", "--everything"], "role_in_use")
+        self.assertIn("rehearse_by_hand", last["error"]["detail"])
+        self.assertEqual(self.left(), ["role-made", "keep/backup-store.sh.before", "rehearse_by_hand"])
+        self.flag("copies")
+        self.assertEqual((self.move("back", "--everything")[0], self.left()), (0, []))
+
+    def test_a_drill_that_runs_keeps_its_copy_and_so_does_one_that_cannot_be_asked(self):
+        self.moved()
+        self.flag("copies", self.LEFT)
+        self.flag("drill-runs")
+        self.assertIn("ap-restore-drill-academy.service is activating", self.nothing_dropped("drill_runs", AP_MOVE_WAIT="1"))
+        (self.bed / "drill-runs").unlink()
+        lock = self.bed / "pg" / "restore-drill-academy.lock"
+        with open(lock, "ab") as fh:  # a drill by hand, of which systemd knows nothing
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            self.assertIn(str(lock), self.nothing_dropped("drill_runs", AP_MOVE_WAIT="1"))
+        lock.unlink()
+        lock.mkdir()
+        self.assertIn("cannot be read", self.nothing_dropped("drill_unknown"))
+        lock.rmdir()
+        self.flag("drill-runs", "2")  # it ends while the verb waits
+        self.assertEqual((self.move("back", "--everything")[0], self.left()), (0, []))
+
     def test_everything_drops_the_copies_that_killed_runs_left_and_no_other(self):
         self.moved()
-        self.flag("copies", "rehearse_drill_academy_20261201t000000z\nrehearse_first_4711\n"
-                            "rehearse_drill_20261201t000000z\nrehearse_other\n")
+        self.flag("copies", self.LEFT)
         code, _, steps = self.move("back", "--everything")
-        self.assertEqual((code, steps["drop"]["copies"]), (0, 2), steps)
+        self.assertEqual((code, steps["drop"].get("copies")), (0, 2), steps)
+        self.assertFalse((self.bed / "role-made").exists())
         dropped = [l.split()[-1] for l in self.log() if l.startswith("ap-pg scratch-drop")]
-        self.assertEqual(dropped[-2:], ["rehearse_drill_academy_20261201t000000z", "rehearse_first_4711"])
+        self.assertEqual(dropped[-2:], ["rehearse_drill_academy_20261201t000000z", "rehearse_first_dump"])
         self.assertFalse({"rehearse_drill_20261201t000000z", "rehearse_other"} & set(dropped))
 
     def test_the_proof_of_the_first_dump_drops_what_a_killed_one_left(self):
