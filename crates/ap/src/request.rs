@@ -1463,7 +1463,7 @@ fn agy_hook_topic(s: &impl System, r: &Value) -> String {
 /// Hook request search via `store::search_every_filtered` (one 5 s attempt per page, up to 1,000).
 /// Callers put `eq("session", ...)` first in `all` because the engine narrows candidates by the
 /// first equality leaf only (`engine/crates/ont/src/search.rs`, `candidate_condition`); putting
-/// `session` last scans every session's heads and refuses with `result_too_large` at 10,000.
+/// `session` last scans every session's heads and refuses with `result_too_large` at 40,000.
 /// Unqualified answers stay accepted so an unknown value still does not stop settling across
 /// sessions (an absent optional `session` on Ontology-owned `request` is null, not unqualified,
 /// per `engine/specs/ont/read-sql.md` R11); a request missing from one waits for the next call.

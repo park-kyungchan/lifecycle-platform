@@ -1126,7 +1126,7 @@ fn sql_store_option_and_open_refusals() {
 }
 
 /// The heads of the range searches: one more than the scan budget.
-const RANGE_HEADS: usize = 10_001;
+const RANGE_HEADS: usize = ont::search::SCAN_LIMIT + 1;
 
 impl Pair {
     /// Append `items` (type, key, tenant, observation) to both stores in
@@ -1153,7 +1153,7 @@ impl Pair {
     }
 }
 
-/// RANGE_HEADS heads of `item`, `i00000` to `i10000`, each with code "c",
+/// RANGE_HEADS heads of `item`, `i00000` to `i40000`, each with code "c",
 /// name `n<n>` and count n; `i00000` stale at NOW, `i00001` of partial
 /// coverage, `i00002`'s count missing, `i00003` without a count (R11).
 fn range_pair() -> Pair {
@@ -1202,48 +1202,59 @@ fn range_search_past_the_scan_budget_on_both_cores() {
         })
     };
 
+    let ge_from = RANGE_HEADS - 3;
+    let k0 = format!("i{ge_from:05}");
+    let k1 = format!("i{:05}", ge_from + 1);
+    let k2 = format!("i{:05}", RANGE_HEADS - 1);
+    let k1_token = format!(
+        "c1:{}",
+        k1.bytes().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    let above = RANGE_HEADS + 10_000;
+
     // a. A range no head matches: every fresh, complete, resolved head is
     // left out (i00003 by R11), the stale, partial and missing ones stay.
-    let a = item(json!({"gt":["count",20000]}));
+    let a = item(json!({"gt":["count",above]}));
     let answer = sql(&a);
     assert_eq!(answer["result"]["objects"], json!([]), "{answer}");
     assert_eq!(answer["result"]["continuation"], Value::Null, "{answer}");
     assert_eq!(answer["result"]["basis"], basis(3, 0, 1, 1, 1), "{answer}");
 
     // b. A range three heads match.
-    let b = item(json!({"ge":["count",9998]}));
+    let b = item(json!({"ge":["count",ge_from]}));
     let answer = sql(&b);
-    assert_eq!(keys(&answer), ["i09998", "i09999", "i10000"], "{answer}");
+    assert_eq!(
+        keys(&answer),
+        [k0.as_str(), k1.as_str(), k2.as_str()],
+        "{answer}"
+    );
     assert_eq!(answer["result"]["continuation"], Value::Null, "{answer}");
     assert_eq!(answer["result"]["basis"], basis(6, 3, 1, 1, 1), "{answer}");
 
     // c. The leaf under nested `all` nodes beside an equality condition.
-    let c = item(json!({"all":[{"eq":["code","c"]},{"all":[{"ge":["count",9998]}]}]}));
+    let c = item(json!({"all":[{"eq":["code","c"]},{"all":[{"ge":["count",ge_from]}]}]}));
     assert_eq!(sql(&c), answer);
 
     // d. A second scan that ends at the row limit has no continuation.
-    let d = json!({"op":"search","object_type":"item","where":{"ge":["count",9998]},"limit":3});
+    let d = json!({"op":"search","object_type":"item","where":{"ge":["count",ge_from]},"limit":3});
     assert_eq!(sql(&d), answer);
 
     // e. A scan that reaches the row limit answers identically on --store and --sql-store.
-    let e = json!({"op":"search","object_type":"item","where":{"ge":["count",9998]},"limit":2});
+    let e = json!({"op":"search","object_type":"item","where":{"ge":["count",ge_from]},"limit":2});
     let answer = sql(&e);
-    assert_eq!(keys(&answer), ["i09998", "i09999"], "{answer}");
-    assert_eq!(
-        answer["result"]["continuation"], "c1:693039393939",
-        "{answer}"
-    );
+    assert_eq!(keys(&answer), [k0.as_str(), k1.as_str()], "{answer}");
+    assert_eq!(answer["result"]["continuation"], k1_token, "{answer}");
     assert_eq!(
         answer["result"]["basis"],
-        basis(10_000, 2, 1, 1, 1),
+        basis(ont::search::SCAN_LIMIT as u64, 2, 1, 1, 1),
         "{answer}"
     );
     let next = p.same(
         "search",
-        &json!({"op":"search","object_type":"item","where":{"ge":["count",9998]},
-            "limit":2,"continuation":"c1:693039393939"}),
+        &json!({"op":"search","object_type":"item","where":{"ge":["count",ge_from]},
+            "limit":2,"continuation":k1_token}),
     );
-    assert_eq!(keys(&next), ["i10000"], "{next}");
+    assert_eq!(keys(&next), [k2.as_str()], "{next}");
     assert_eq!(next["result"]["continuation"], Value::Null, "{next}");
     assert_eq!(next["result"]["basis"], basis(1, 1, 0, 0, 0), "{next}");
 
@@ -1256,7 +1267,7 @@ fn range_search_past_the_scan_budget_on_both_cores() {
     assert_eq!(answer["result"]["basis"], basis(2, 0, 0, 1, 1), "{answer}");
 
     // g. A range under `any` is no range leaf: no second scan.
-    let g = p.same("search", &item(json!({"any":[{"gt":["count",20000]}]})));
+    let g = p.same("search", &item(json!({"any":[{"gt":["count",above]}]})));
     assert_eq!(g["status"], "refused", "{g}");
     assert_eq!(g["code"], "result_too_large", "{g}");
 
@@ -1286,7 +1297,11 @@ fn range_search_past_the_scan_budget_on_both_cores() {
     );
     assert_eq!(keys(&i), ["i05000", "i05001", "i05002"], "{i}");
     assert_eq!(i["result"]["continuation"], Value::Null, "{i}");
-    assert_eq!(i["result"]["basis"], basis(9997, 3, 0, 0, 0), "{i}");
+    assert_eq!(
+        i["result"]["basis"],
+        basis((RANGE_HEADS - 4) as u64, 3, 0, 0, 0),
+        "{i}"
+    );
 
     // j. After version 2 every head holds an older version, and the second
     // scan still leaves out what the range excludes; i00003 has no value of
@@ -1296,7 +1311,11 @@ fn range_search_past_the_scan_budget_on_both_cores() {
     assert_eq!(answer["result"]["objects"], json!([]), "{answer}");
     assert_eq!(answer["result"]["basis"], basis(4, 0, 2, 1, 1), "{answer}");
     let answer = sql(&b);
-    assert_eq!(keys(&answer), ["i09998", "i09999", "i10000"], "{answer}");
+    assert_eq!(
+        keys(&answer),
+        [k0.as_str(), k1.as_str(), k2.as_str()],
+        "{answer}"
+    );
     assert_eq!(answer["result"]["basis"], basis(7, 3, 2, 1, 1), "{answer}");
 }
 

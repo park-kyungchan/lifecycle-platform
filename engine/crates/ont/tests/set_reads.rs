@@ -338,7 +338,7 @@ fn around_result_default_maximum_and_admitted_scan_bound() {
         assert_eq!(keys(&a).len(), expected);
         assert_eq!(a["result"]["basis"]["matched"], 1001);
     }
-    let mut rows: Vec<_> = (1001..9997)
+    let mut rows: Vec<_> = (1001..ont::search::SCAN_LIMIT - 3)
         .map(|n| row(&format!("n{n:05}"), &[], false))
         .collect();
     rows.push(row("hidden", &[], true));
@@ -348,7 +348,7 @@ fn around_result_default_maximum_and_admitted_scan_bound() {
     // An unfiltered first hop still consumes the whole admitted-head allowance.
     r["from"]["where"] = Value::Null;
     let a = t.both(r.clone());
-    assert_eq!(a["result"]["basis"]["scanned"], 10000);
+    assert_eq!(a["result"]["basis"]["scanned"], ont::search::SCAN_LIMIT);
     t.put("one_above", &[], false);
     let a = t.both(r);
     assert_eq!(a["code"], "result_too_large");

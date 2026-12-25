@@ -2173,7 +2173,8 @@ fn document_blocks_share_the_candidate_bound() {
         {"heading":"Items","table":{"object_type":"item","order":[{"property":"$key","direction":"asc"}],
             "columns":[{"header":"Key","property":"$key"}]}}]});
     t.install(s);
-    let mut entries: Vec<_> = (0..5001)
+    let half = ont::search::SCAN_LIMIT / 2 + 1;
+    let mut entries: Vec<_> = (0..half)
         .map(|i| {
             (
                 id(&format!("i{i:05}")),
@@ -2181,7 +2182,7 @@ fn document_blocks_share_the_candidate_bound() {
             )
         })
         .collect();
-    entries.extend((0..5001).map(|i| {
+    entries.extend((0..half).map(|i| {
         (
             note_id(&format!("n{i:05}")),
             observation(BTreeMap::from([("text".into(), text("bulk"))]), 2000),
