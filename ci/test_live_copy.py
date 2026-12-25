@@ -1,10 +1,11 @@
 """Tests of scripts/ap-live-copy and deploy/ap-live-copy.{service,timer}."""
-import hashlib, importlib.machinery, importlib.util, json, os, re, shutil, sqlite3, subprocess, tarfile, tempfile, unittest
+import hashlib, importlib.machinery, importlib.util, json, os, re, shutil, sqlite3, stat, subprocess, tarfile, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT, DEPLOY = REPO / "scripts" / "ap-live-copy", REPO / "deploy"
+SUMMARY_RE = re.compile(r"live-copy: (ok|partial) \S+ files=(\d+) links=(\d+) worktrees=(\d+) skipped=(\d+) named=(\d+) unread=(\d+) cpu=([0-9.]+)s\n?")
 FAKE_RCLONE = """#!/usr/bin/env python3
 import hashlib, os, shutil, sys
 root, cmd = os.environ["FAKE_REMOTE_ROOT"], sys.argv[1]
@@ -16,12 +17,15 @@ elif cmd == "lsf":
     for n in sorted(os.listdir(d)) if os.path.isdir(d) else ():
         p = os.path.join(d, n)
         if os.path.isfile(p): print(f"{'0'*32 if os.environ.get('FAKE_RCLONE_BAD_MD5') else hashlib.md5(open(p,'rb').read()).hexdigest()};{os.path.getsize(p)};{n}")
+    if os.environ.get("FAKE_RCLONE_NONUTF8"):
+        sys.stdout.buffer.write(b"0"*32 + b";1;bad-\\xff-name.txt\\n")
 elif cmd == "deletefile": os.remove(path(sys.argv[2]))
 else: sys.exit(2)
 """
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e.invalid", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e.invalid"}
 sha256 = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 git = lambda cwd, *a: subprocess.run(["git", "-C", str(cwd), *a], check=True, capture_output=True, text=True, env={**os.environ, **GIT_ENV}).stdout.strip()
+git_b = lambda cwd, *a: subprocess.run(["git", "-C", str(cwd), *a], check=True, capture_output=True, env={**os.environ, **GIT_ENV}).stdout
 
 def load_script():
     loader = importlib.machinery.SourceFileLoader("ap_live_copy", str(SCRIPT))
@@ -29,6 +33,20 @@ def load_script():
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
+
+def parse_summary(out: str, state: str = "ok") -> tuple[int, int, int, int, int, int]:
+    m = SUMMARY_RE.fullmatch(out)
+    assert m is not None, f"unexpected summary line: {out!r}"
+    assert m.group(1) == state, f"expected {state}, got: {out!r}"
+    return tuple(int(x) for x in m.groups()[1:7])
+
+def make_student_db(path: Path, name: str = "가상학생갑", slug: str = "synth-alpha-01", sid: str = "9001234") -> Path:
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE heads (type TEXT, key TEXT, fields TEXT)")
+    con.execute("CREATE TABLE history (type TEXT, key TEXT, fields TEXT)")
+    con.execute("INSERT INTO heads VALUES (?, ?, ?)", ("student", slug, json.dumps({"name": {"kind": "text", "value": name}, "slug": {"kind": "text", "value": slug}, "student_id": {"kind": "text", "value": sid}})))
+    con.commit(); con.close()
+    return path
 
 class LiveCopyTest(unittest.TestCase):
     @classmethod
@@ -61,6 +79,7 @@ class LiveCopyTest(unittest.TestCase):
         subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--no-tty", "--quiet", "--pinentry-mode", "loopback", "--passphrase", "", "--decrypt", "--output", str(plain), "--", str(enc)], check=True, capture_output=True)
         m = re.fullmatch(r"live-copy-[0-9]{8}T[0-9]{6}Z-([0-9a-f]{12})\.tar\.gz\.gpg", enc.name)
         self.assertIsNotNone(m); self.assertTrue(sha256(plain).startswith(m.group(1)))
+        if out.exists(): shutil.rmtree(out)
         with tarfile.open(plain, "r:gz") as tf: tf.extractall(out, filter="data")
         return out
 
@@ -122,7 +141,10 @@ class LiveCopyTest(unittest.TestCase):
         for blocked_repo in ("academy-platform", "education-dc-gang-a", "phone-harness-workspace", "edu-private", "unlisted-repo"):
             self.make_repo(blocked_repo, True)
         (self.repos / "education-platform").symlink_to(self.repos / "academy-platform")
-        self.assertEqual(self.run_copy().returncode, 0)
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        counts = parse_summary(res.stdout)
+        self.assertGreater(counts[4], 0)
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
         restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
         for kind, paths in cases.items():
@@ -131,11 +153,8 @@ class LiveCopyTest(unittest.TestCase):
         self.assertEqual(restored, {"ws-task-a/keep.txt"})
 
     def test_skips_student_content_from_academy_db_and_scratch_and_reports_count_only(self) -> None:
-        db = self.tmp / "academy_memory.sqlite"
+        db = make_student_db(self.tmp / "academy_memory.sqlite")
         con = sqlite3.connect(db)
-        con.execute("CREATE TABLE heads (type TEXT, key TEXT, fields TEXT)")
-        con.execute("CREATE TABLE history (type TEXT, key TEXT, fields TEXT)")
-        con.execute("INSERT INTO heads VALUES (?, ?, ?)", ("student", "synth-alpha-01", json.dumps({"name": {"kind": "text", "value": "가상학생갑"}, "slug": {"kind": "text", "value": "synth-alpha-01"}, "student_id": {"kind": "text", "value": "9001234"}})))
         con.execute("INSERT INTO history VALUES (?, ?, ?)", ("student", "synth-beta-02", json.dumps({"name": {"kind": "text", "value": "가상학생을"}, "slug": {"kind": "text", "value": "synth-beta-02"}})))
         con.commit(); con.close()
         self.write_work("academy-backlog/scratch/roster.jsonl", json.dumps({"studentName": "가상학생병"}) + "\n")
@@ -163,24 +182,33 @@ class LiveCopyTest(unittest.TestCase):
         link_res = self.run_copy(academy_db=link_db)
         self.assertEqual(link_res.returncode, 3); self.assertIn("student_terms_failed", link_res.stderr)
 
-    def test_vanished_and_shrunk_live_files_do_not_abort(self) -> None:
+    def test_vanished_shrunk_and_changed_live_files_do_not_abort(self) -> None:
         keep = self.write_work("ws-task-a/keep.txt", "steady\n")
         shrunk = self.write_work("ws-task-a/shrunk.txt", "short\n")
+        growing = self.write_work("ws-task-a/growing.log", "line1\n")
         mod = load_script()
         tar_path = self.tmp / "live.tar.gz"
         real_walk, real_fstat = os.walk, os.fstat
         def walk_with_vanished(top, *a, **kw):
             for root, dirs, files in real_walk(top, *a, **kw):
                 yield root, dirs, [*files, "vanished.txt"]
-        def inflated_fstat(fd):
+        fstat_calls = 0
+        def changing_fstat(fd):
+            nonlocal fstat_calls
             st = real_fstat(fd)
+            if os.path.samefile(fd, growing):
+                fstat_calls += 1
+                if fstat_calls == 2:
+                    growing.write_text("line1\nline2\n", encoding="utf-8")
+                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size + 6, st.st_atime, st.st_mtime + 1, st.st_ctime))
             return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size + 512, st.st_atime, st.st_mtime, st.st_ctime))
-        with mock.patch("os.walk", side_effect=walk_with_vanished), mock.patch("os.fstat", side_effect=inflated_fstat):
+        with mock.patch("os.walk", side_effect=walk_with_vanished), mock.patch("os.fstat", side_effect=changing_fstat):
             mod.build_archive(self.work, self.repos, tar_path, self.tmp)
         out = self.tmp / "live-out"
         with tarfile.open(tar_path, "r:gz") as tf: tf.extractall(out, filter="data")
         self.assertEqual(sha256(out / "work" / "ws-task-a" / "keep.txt"), sha256(keep))
         self.assertEqual(sha256(out / "work" / "ws-task-a" / "shrunk.txt"), sha256(shrunk))
+        self.assertEqual((out / "work" / "ws-task-a" / "growing.log").read_text(encoding="utf-8"), "line1\nline2\n")
         self.assertFalse((out / "work" / "ws-task-a" / "vanished.txt").exists())
 
     def test_keeps_seven_failed_upload_and_units(self) -> None:
@@ -209,9 +237,7 @@ class LiveCopyTest(unittest.TestCase):
         self.write_work("ws-dir-b/empty.txt", "")
         res = self.run_copy()
         self.assertEqual(res.returncode, 0, res.stderr)
-        m = re.fullmatch(r"live-copy: ok \S+ files=(\d+) links=(\d+) patches=(\d+) skipped=(\d+) cpu=([0-9.]+)s\n?", res.stdout)
-        self.assertIsNotNone(m, f"unexpected summary line: {res.stdout!r}")
-        self.assertEqual(tuple(int(x) for x in m.groups()[:4]), (4, 1, 0, 0))
+        self.assertEqual(parse_summary(res.stdout), (4, 1, 0, 0, 0, 0))
         enc = next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())
         plain = self.tmp / "dedup.tar.gz"
         subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--no-tty", "--quiet", "--pinentry-mode", "loopback", "--passphrase", "", "--decrypt", "--output", str(plain), "--", str(enc)], check=True, capture_output=True)
@@ -236,13 +262,12 @@ class LiveCopyTest(unittest.TestCase):
         self.assertEqual(sha256(out / "work/ws-dir-b/diff.txt"), sha256(b_diff))
         self.assertEqual((out / "work/ws-dir-a/same.txt").stat().st_ino, (out / "work/ws-dir-b/same.txt").stat().st_ino)
         copied = self.tmp / "dedup-copied"
-        subprocess.run(["cp", "-r", "--no-preserve=links", str(out / "work"), str(copied)], check=True)
+        subprocess.run(["cp", "-rp", "--no-preserve=links", str(out / "work"), str(copied)], check=True)
         sa, sb = (copied / "ws-dir-a/same.txt").stat(), (copied / "ws-dir-b/same.txt").stat()
         self.assertNotEqual(sa.st_ino, sb.st_ino)
         self.assertEqual((sa.st_nlink, sb.st_nlink), (1, 1))
         self.assertEqual(sha256(copied / "ws-dir-a/same.txt"), sha256(a_same))
         self.assertEqual(sha256(copied / "ws-dir-b/same.txt"), sha256(b_same))
-        # Verify gzip compresslevel=6 and snapshot-based dedup under mid-read change.
         mod = load_script()
         tar_path = self.tmp / "lvl6.tar.gz"
         seen_levels: list[object] = []
@@ -272,12 +297,7 @@ class LiveCopyTest(unittest.TestCase):
             self.assertEqual(tf.extractfile(ti).read(), b"changed-during-read\n")
 
     def test_term_dedup_twin_and_path_hit(self) -> None:
-        db = self.tmp / "academy_memory.sqlite"
-        con = sqlite3.connect(db)
-        con.execute("CREATE TABLE heads (type TEXT, key TEXT, fields TEXT)")
-        con.execute("CREATE TABLE history (type TEXT, key TEXT, fields TEXT)")
-        con.execute("INSERT INTO heads VALUES (?, ?, ?)", ("student", "synth-alpha-01", json.dumps({"name": "가상학생갑"})))
-        con.commit(); con.close()
+        db = make_student_db(self.tmp / "academy_memory.sqlite")
         self.write_work("ws-task-a/00-가상학생갑-path-only.txt", "shared-clean-0\n")
         self.write_work("ws-task-a/01-clean-shared.txt", "shared-clean-0\n")
         self.write_work("ws-task-a/02-twin-first.txt", "note for 가상학생갑\n")
@@ -286,9 +306,7 @@ class LiveCopyTest(unittest.TestCase):
         self.write_work("ws-task-a/가상학생갑-path-of-stored.txt", "shared-clean-1\n")
         res = self.run_copy(academy_db=db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        m = re.fullmatch(r"live-copy: ok \S+ files=(\d+) links=(\d+) patches=(\d+) skipped=(\d+) cpu=([0-9.]+)s\n?", res.stdout)
-        self.assertIsNotNone(m, f"unexpected summary line: {res.stdout!r}")
-        self.assertEqual(tuple(int(x) for x in m.groups()[:4]), (2, 0, 0, 4))
+        self.assertEqual(parse_summary(res.stdout), (2, 0, 0, 4, 0, 0))
         for leak in ("가상학생갑", "synth-alpha-01", "twin-first", "twin-second", "path-only", "path-of-stored"):
             self.assertNotIn(leak, res.stdout + res.stderr)
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
@@ -298,18 +316,11 @@ class LiveCopyTest(unittest.TestCase):
     def test_lifecycle_and_studio_prefixes_keep_inner_exclusions(self) -> None:
         keep = ("lifecycle-platform-notes/plan.md", "studio-music-art/design.md")
         drop = (
-            "edu-lessons/a.md",
-            "acad-notes/b.md",
-            "academy-ops/c.md",
-            "phone-ops/d.md",
-            "lifecycle-platform-notes/edu-sub/e.md",
-            "lifecycle-platform-notes/acad-sub/f.md",
-            "lifecycle-platform-notes/academy-sub/g.md",
-            "lifecycle-platform-notes/phone-sub/h.md",
-            "lifecycle-platform-notes/lessons/i.md",
-            "lifecycle-edu-bad/j.md",
-            "studio-music-art/wt/k.rs",
-            "studio-music-art/api.key",
+            "edu-lessons/a.md", "acad-notes/b.md", "academy-ops/c.md", "phone-ops/d.md",
+            "lifecycle-platform-notes/edu-sub/e.md", "lifecycle-platform-notes/acad-sub/f.md",
+            "lifecycle-platform-notes/academy-sub/g.md", "lifecycle-platform-notes/phone-sub/h.md",
+            "lifecycle-platform-notes/lessons/i.md", "lifecycle-edu-bad/j.md",
+            "studio-music-art/wt/k.rs", "studio-music-art/api.key",
         )
         for rel in (*keep, *drop): self.write_work(rel, f"body:{rel}\n")
         res = self.run_copy()
@@ -318,20 +329,203 @@ class LiveCopyTest(unittest.TestCase):
         restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
         self.assertEqual(restored, set(keep))
 
-    def test_worktree_patches_untracked_limits_index_and_collisions(self) -> None:
-        db = self.tmp / "academy_memory.sqlite"
-        con = sqlite3.connect(db)
-        con.execute("CREATE TABLE heads (type TEXT, key TEXT, fields TEXT)")
-        con.execute("CREATE TABLE history (type TEXT, key TEXT, fields TEXT)")
-        con.execute("INSERT INTO heads VALUES (?, ?, ?)", ("student", "synth-beta-02", json.dumps({"name": "가상학생갑"})))
-        con.commit(); con.close()
+    def test_finding1_staged_env_and_private_roster_excluded(self) -> None:
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        (repo / ".env").write_text("SYNTH_SECRET=fake\n", encoding="utf-8")
+        (repo / "private").mkdir()
+        (repo / "private" / "roster.csv").write_text("id,name\n1,synth\n", encoding="utf-8")
+        git(repo, "add", ".env", "private/roster.csv")
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        files, links, worktrees, skipped, named, unread = parse_summary(res.stdout)
+        self.assertEqual((files, links, worktrees, skipped, named, unread), (0, 0, 1, 0, 2, 0))
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        cdir = out / "changes" / "lifecycle-platform" / "lifecycle-platform"
+        self.assertTrue((cdir / "BASE.txt").is_file())
+        self.assertFalse((cdir / "files").exists())
+        for bad in (".env", "roster.csv"):
+            self.assertEqual(list(out.rglob(bad)), [])
+
+    def test_finding2_staged_korean_term_path_excluded(self) -> None:
+        db = make_student_db(self.tmp / "academy_memory.sqlite")
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        bad_rel = "메모/가상학생갑-노트.txt"
+        (repo / "메모").mkdir()
+        (repo / bad_rel).write_text("plain harmless text\n", encoding="utf-8")
+        git(repo, "add", bad_rel)
+        res = self.run_copy(academy_db=db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        files, links, worktrees, skipped, named, unread = parse_summary(res.stdout)
+        self.assertEqual((files, worktrees, skipped, unread), (0, 1, 1, 0))
+        self.assertNotIn("가상학생갑", res.stdout + res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        self.assertFalse((out / "patches").exists())
+        cdir = out / "changes" / "lifecycle-platform" / "lifecycle-platform"
+        self.assertTrue((cdir / "BASE.txt").is_file())
+        self.assertFalse((cdir / "files").exists())
+
+    def test_finding3_binary_with_nul_and_term_excluded(self) -> None:
+        db = make_student_db(self.tmp / "academy_memory.sqlite")
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        (repo / "blob.bin").write_bytes(b"\x00\x01base\x00")
+        git(repo, "add", "blob.bin"); git(repo, "commit", "-m", "bin base")
+        (repo / "blob.bin").write_bytes(b"\x00\x02" + "가상학생갑".encode("utf-8") + b"\x00\xff")
+        res = self.run_copy(academy_db=db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        files, links, worktrees, skipped, named, unread = parse_summary(res.stdout)
+        self.assertEqual((files, worktrees, skipped, unread), (0, 1, 1, 0))
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        self.assertFalse((out / "patches").exists())
+        cdir = out / "changes" / "lifecycle-platform" / "lifecycle-platform"
+        self.assertTrue((cdir / "BASE.txt").is_file())
+        self.assertFalse((cdir / "files" / "blob.bin").exists())
+
+    def test_finding4_commit_and_amend_between_bundle_and_walk(self) -> None:
+        for mode in ("commit", "amend"):
+            with self.subTest(mode=mode):
+                shutil.rmtree(self.repos); self.repos.mkdir()
+                shutil.rmtree(self.remote); self.remote.mkdir()
+                shutil.rmtree(self.tmp / "origin-lifecycle-platform.git", ignore_errors=True)
+                bare, _, _ = self.make_repo("lifecycle-platform", False)
+                repo = self.repos / "lifecycle-platform"
+                (repo / "base-unpushed.txt").write_text("u\n", encoding="utf-8")
+                git(repo, "add", "base-unpushed.txt"); git(repo, "commit", "-m", "unpushed base")
+                c1 = git(repo, "rev-parse", "HEAD")
+                mod = load_script()
+                tar_path = self.tmp / f"f4-{mode}.tar.gz"
+                real_run_git = mod.run_git
+                fired = False
+                def hook_run_git(cwd, args, *a, **kw):
+                    nonlocal fired
+                    res = real_run_git(cwd, args, *a, **kw)
+                    if not fired and args[:2] == ["bundle", "create"]:
+                        fired = True
+                        (repo / "race.txt").write_text(f"{mode}-payload\n", encoding="utf-8")
+                        git(repo, "add", "race.txt")
+                        if mode == "commit":
+                            git(repo, "commit", "-m", "race commit")
+                        else:
+                            git(repo, "commit", "--amend", "-m", "race amend")
+                    return res
+                with mock.patch.object(mod, "run_git", side_effect=hook_run_git):
+                    _, files, links, worktrees, skipped, named, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+                self.assertTrue(fired)
+                self.assertEqual(unread, 0)
+                self.assertEqual(worktrees, 1)
+                out = self.tmp / f"f4-out-{mode}"
+                if out.exists(): shutil.rmtree(out)
+                with tarfile.open(tar_path, "r:gz") as tf: tf.extractall(out, filter="data")
+                cdir = out / "changes" / "lifecycle-platform" / "lifecycle-platform"
+                self.assertIn(f"Commit: {c1}", (cdir / "BASE.txt").read_text(encoding="utf-8"))
+                self.assertEqual((cdir / "files" / "race.txt").read_text(encoding="utf-8"), f"{mode}-payload\n")
+                rclone = self.tmp / f"f4-clone-{mode}"
+                git(self.tmp, "clone", str(bare), str(rclone))
+                git(rclone, "fetch", str(out / "bundles" / "lifecycle-platform.bundle"), "+*:refs/backup/*")
+                git(rclone, "checkout", "--detach", c1)
+                self.assertEqual((rclone / "base-unpushed.txt").read_text(encoding="utf-8"), "u\n")
+
+        # Also test amend between commit-resolve and bundle create: retry resolves new commit.
+        shutil.rmtree(self.repos); self.repos.mkdir()
+        shutil.rmtree(self.tmp / "origin-lifecycle-platform.git", ignore_errors=True)
+        bare, _, _ = self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        (repo / "unpushed.txt").write_text("v1\n", encoding="utf-8")
+        git(repo, "add", "unpushed.txt"); git(repo, "commit", "-m", "v1")
+        mod = load_script()
+        tar_path = self.tmp / "f4-retry.tar.gz"
+        real_run_git = mod.run_git
+        fired = False
+        new_sha = ""
+        def amend_before_bundle(cwd, args, *a, **kw):
+            nonlocal fired, new_sha
+            if not fired and args[:2] == ["bundle", "create"]:
+                fired = True
+                (repo / "unpushed.txt").write_text("v2\n", encoding="utf-8")
+                git(repo, "add", "unpushed.txt"); git(repo, "commit", "--amend", "-m", "v2")
+                new_sha = git(repo, "rev-parse", "HEAD")
+            return real_run_git(cwd, args, *a, **kw)
+        with mock.patch.object(mod, "run_git", side_effect=amend_before_bundle):
+            _, _, _, _, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+        self.assertTrue(fired)
+        self.assertEqual(unread, 0)
+        out = self.tmp / "f4-retry-out"
+        with tarfile.open(tar_path, "r:gz") as tf: tf.extractall(out, filter="data")
+        clone = self.tmp / "f4-retry-clone"
+        git(self.tmp, "clone", str(bare), str(clone))
+        git(clone, "fetch", str(out / "bundles" / "lifecycle-platform.bundle"), "+*:refs/backup/*")
+        git(clone, "checkout", "--detach", new_sha)
+        self.assertEqual((clone / "unpushed.txt").read_text(encoding="utf-8"), "v2\n")
+
+    def test_finding5_broken_index_exits_4_partial_unread(self) -> None:
+        self.write_work("ws-task-a/keep.txt", "still-copied\n")
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        idx = repo / ".git" / "index"
+        idx.write_bytes(b"corrupt-index-bytes")
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 4, res.stderr)
+        files, links, worktrees, skipped, named, unread = parse_summary(res.stdout, state="partial")
+        self.assertEqual(unread, 1)
+        self.assertEqual(files, 1)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        self.assertEqual((out / "work" / "ws-task-a" / "keep.txt").read_text(encoding="utf-8"), "still-copied\n")
+
+    def test_deleted_remote_branch_still_bundled(self) -> None:
+        bare, _, _ = self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        git(repo, "checkout", "-b", "temp-remote")
+        (repo / "temp.txt").write_text("only-on-temp\n", encoding="utf-8")
+        git(repo, "add", "temp.txt"); git(repo, "commit", "-m", "temp")
+        temp_sha = git(repo, "rev-parse", "HEAD")
+        git(repo, "push", "-u", "origin", "temp-remote")
+        other = self.tmp / "other-clone"
+        git(self.tmp, "clone", str(bare), str(other))
+        git(other, "push", "origin", "--delete", "temp-remote")
+        # Local repo still has stale refs/remotes/origin/temp-remote!
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        bundle = out / "bundles" / "lifecycle-platform.bundle"
+        self.assertTrue(bundle.is_file())
+        fresh = self.tmp / "fresh-clone"
+        git(self.tmp, "clone", str(bare), str(fresh))
+        git(fresh, "bundle", "verify", str(bundle))
+        git(fresh, "fetch", str(bundle), "+*:refs/backup/*")
+        git(fresh, "checkout", "--detach", temp_sha)
+        self.assertEqual((fresh / "temp.txt").read_text(encoding="utf-8"), "only-on-temp\n")
+
+    def test_base_tracked_exclusion_word_kept_new_excluded(self) -> None:
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        (repo / "ci").mkdir()
+        (repo / "ci" / "test_lesson_replay.py").write_text("def test_a(): pass\n", encoding="utf-8")
+        git(repo, "add", "ci/test_lesson_replay.py"); git(repo, "commit", "-m", "base tracked")
+        git(repo, "push", "origin", "main")
+        (repo / "ci" / "test_lesson_replay.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+        (repo / "ci" / "test_lesson_new.py").write_text("def test_b(): pass\n", encoding="utf-8")
+        (repo / "ci" / "test_lesson_staged.py").write_text("def test_c(): pass\n", encoding="utf-8")
+        git(repo, "add", "ci/test_lesson_staged.py")
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        files, links, worktrees, skipped, named, unread = parse_summary(res.stdout)
+        self.assertEqual((files, worktrees, skipped, named, unread), (1, 1, 0, 2, 0))
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        fdir = out / "changes" / "lifecycle-platform" / "lifecycle-platform" / "files"
+        self.assertEqual((fdir / "ci" / "test_lesson_replay.py").read_text(encoding="utf-8"), "def test_a(): assert True\n")
+        self.assertFalse((fdir / "ci" / "test_lesson_new.py").exists())
+        self.assertFalse((fdir / "ci" / "test_lesson_staged.py").exists())
+
+    def test_worktree_changes_limits_index_and_collisions(self) -> None:
+        db = make_student_db(self.tmp / "academy_memory.sqlite")
         bare, _, _ = self.make_repo("lifecycle-platform", False)
         repo = self.repos / "lifecycle-platform"
         (repo / ".gitignore").write_text("*.ignored\n", encoding="utf-8")
         (repo / "del.txt").write_text("remove me\n", encoding="utf-8")
         (repo / "bin.dat").write_bytes(b"\x00\x01\x02\xff\xfe")
-        (repo / "big.txt").write_text("line\n", encoding="utf-8")
-        git(repo, "add", ".gitignore", "del.txt", "bin.dat", "big.txt")
+        git(repo, "add", ".gitignore", "del.txt", "bin.dat")
         git(repo, "commit", "-m", "fixture base"); git(repo, "push", "origin", "main")
         head_sha = git(repo, "rev-parse", "HEAD")
 
@@ -342,7 +536,8 @@ class LiveCopyTest(unittest.TestCase):
         (wt_dirty / "bin.dat").write_bytes(b"\x00\xff\x80\x7f\x01")
         (wt_dirty / "sub").mkdir(); (wt_dirty / "sub/new.txt").write_text("untracked clean\n", encoding="utf-8")
         (wt_dirty / "skip.ignored").write_text("ignored\n", encoding="utf-8")
-        (wt_dirty / "wt").mkdir(); (wt_dirty / "wt/bad.txt").write_text("excluded dir\n", encoding="utf-8")
+        (wt_dirty / "wt").mkdir(); (wt_dirty / "wt/bad1.txt").write_text("excluded dir\n", encoding="utf-8")
+        (wt_dirty / "wt/bad2.txt").write_text("excluded dir\n", encoding="utf-8")
         (wt_dirty / "api.key").write_text("fake\n", encoding="utf-8")
         (wt_dirty / "huge.bin").write_bytes(b"h" * 5_100_000)
         (wt_dirty / "term.txt").write_text("memo 가상학생갑\n", encoding="utf-8")
@@ -357,17 +552,12 @@ class LiveCopyTest(unittest.TestCase):
         (wt_same_1 / "a.txt").write_text("one\n", encoding="utf-8")
         (wt_same_2 / "a.txt").write_text("two\n", encoding="utf-8")
 
-        wt_term = self.tmp / "wt-term-patch"
+        wt_term = self.tmp / "wt-term-file"
         git(repo, "worktree", "add", "-b", "tp", str(wt_term), head_sha)
-        (wt_term / "a.txt").write_text("patch for 가상학생갑\n", encoding="utf-8")
+        (wt_term / "a.txt").write_text("content for 가상학생갑\n", encoding="utf-8")
 
-        wt_big = self.tmp / "wt-big-patch"
-        git(repo, "worktree", "add", "-b", "bp", str(wt_big), head_sha)
-        (wt_big / "big.txt").write_text("x" * 100 + "\n" + ("y" * 99 + "\n") * 210_000, encoding="utf-8")
-
-        main_idx = Path(git(repo, "rev-parse", "--git-path", "index"))
+        main_idx = repo / ".git" / "index"
         dirty_idx = Path(git(wt_dirty, "rev-parse", "--git-path", "index"))
-        if not main_idx.is_absolute(): main_idx = repo / main_idx
         if not dirty_idx.is_absolute(): dirty_idx = wt_dirty / dirty_idx
         before_main = (main_idx.read_bytes(), main_idx.stat().st_mtime_ns)
         before_dirty = (dirty_idx.read_bytes(), dirty_idx.stat().st_mtime_ns)
@@ -376,44 +566,28 @@ class LiveCopyTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual((main_idx.read_bytes(), main_idx.stat().st_mtime_ns), before_main)
         self.assertEqual((dirty_idx.read_bytes(), dirty_idx.stat().st_mtime_ns), before_dirty)
-        m = re.fullmatch(r"live-copy: ok \S+ files=(\d+) links=(\d+) patches=(\d+) skipped=(\d+) cpu=([0-9.]+)s\n?", res.stdout)
-        self.assertIsNotNone(m, f"unexpected summary line: {res.stdout!r}")
-        self.assertEqual(tuple(int(x) for x in m.groups()[:4]), (1, 0, 3, 4))
-        for leak in ("가상학생갑", "synth-beta-02", "wt-term-patch", "term.txt"):
+        # Stored: wt-dirty (a.txt, bin.dat, sub/new.txt) + same_1/a.txt + same_2/a.txt = 5
+        # Worktrees: wt-dirty, same_1, same_2, wt-term-file = 4
+        # Skipped (pupil terms): wt-dirty/term.txt, wt-term-file/a.txt = 2
+        # Named (exclusions/kind/size): wt/ (dir counted once), api.key, huge.bin, ext-link = 4
+        self.assertEqual(parse_summary(res.stdout), (5, 0, 4, 2, 4, 0))
+        for leak in ("가상학생갑", "synth-alpha-01", "term.txt"):
             self.assertNotIn(leak, res.stdout + res.stderr)
 
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
-        pdir = out / "patches" / "lifecycle-platform"
-        all_patches = sorted(p.name for p in pdir.glob("*.patch"))
-        self.assertEqual(len(all_patches), 3, all_patches)
-        self.assertIn("wt-dirty.patch", all_patches)
-        self.assertNotIn("wt-term-patch.patch", all_patches)
-        self.assertNotIn("wt-big-patch.patch", all_patches)
-        same_patches = [p for p in all_patches if p != "wt-dirty.patch"]
-        self.assertEqual(len(same_patches), 2)
-        self.assertNotEqual(same_patches[0], same_patches[1])
-
-        untracked_files = {str(p.relative_to(pdir / "wt-dirty" / "untracked")) for p in (pdir / "wt-dirty" / "untracked").rglob("*") if p.is_file()}
-        self.assertEqual(untracked_files, {"sub/new.txt"})
-
-        clean = self.tmp / "clean-dirty"
-        git(self.tmp, "clone", str(bare), str(clean))
-        git(clean, "checkout", "--detach", head_sha)
-        git(clean, "apply", "--binary", str(pdir / "wt-dirty.patch"))
-        shutil.copytree(pdir / "wt-dirty" / "untracked", clean, dirs_exist_ok=True)
-        self.assertEqual((clean / "a.txt").read_text(encoding="utf-8"), "changed\n")
-        self.assertFalse((clean / "del.txt").exists())
-        self.assertEqual((clean / "bin.dat").read_bytes(), b"\x00\xff\x80\x7f\x01")
-        self.assertEqual((clean / "sub/new.txt").read_text(encoding="utf-8"), "untracked clean\n")
-
-        seen_texts = set()
-        for i, sp in enumerate(same_patches):
-            c = self.tmp / f"clean-same-{i}"
-            git(self.tmp, "clone", str(bare), str(c))
-            git(c, "checkout", "--detach", head_sha)
-            git(c, "apply", "--binary", str(pdir / sp))
-            seen_texts.add((c / "a.txt").read_text(encoding="utf-8"))
-        self.assertEqual(seen_texts, {"one\n", "two\n"})
+        croot = out / "changes" / "lifecycle-platform"
+        wt_dirs = sorted(p.name for p in croot.iterdir() if p.is_dir())
+        self.assertEqual(len(wt_dirs), 4, wt_dirs)
+        self.assertIn("wt-dirty", wt_dirs)
+        self.assertIn("wt-term-file", wt_dirs)
+        self.assertTrue((croot / "wt-term-file" / "BASE.txt").is_file())
+        self.assertFalse((croot / "wt-term-file" / "files").exists())
+        same_dirs = [d for d in wt_dirs if d not in ("wt-dirty", "wt-term-file")]
+        self.assertEqual(len(same_dirs), 2)
+        self.assertEqual({(croot / d / "files" / "a.txt").read_text(encoding="utf-8") for d in same_dirs}, {"one\n", "two\n"})
+        dirty_files = {str(p.relative_to(croot / "wt-dirty" / "files")) for p in (croot / "wt-dirty" / "files").rglob("*") if p.is_file()}
+        self.assertEqual(dirty_files, {"a.txt", "bin.dat", "sub/new.txt"})
+        self.assertEqual((croot / "wt-dirty" / "deleted").read_bytes(), b"del.txt\0")
 
     def test_vanished_worktree_and_merge_in_progress(self) -> None:
         self.make_repo("lifecycle-platform", False)
@@ -435,13 +609,12 @@ class LiveCopyTest(unittest.TestCase):
 
         res = self.run_copy()
         self.assertEqual(res.returncode, 0, res.stderr)
-        m = re.fullmatch(r"live-copy: ok \S+ files=(\d+) links=(\d+) patches=(\d+) skipped=(\d+) cpu=([0-9.]+)s\n?", res.stdout)
-        self.assertIsNotNone(m, f"unexpected summary line: {res.stdout!r}")
-        self.assertEqual(int(m.group(3)), 1)
+        _, _, worktrees, _, _, unread = parse_summary(res.stdout)
+        self.assertEqual((worktrees, unread), (1, 0))
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
-        patch = out / "patches" / "kcpalantir-dashboard" / "kcpalantir-dashboard.patch"
-        self.assertTrue(patch.is_file())
-        self.assertGreater(patch.stat().st_size, 0)
+        cdir = out / "changes" / "kcpalantir-dashboard" / "kcpalantir-dashboard"
+        self.assertTrue((cdir / "BASE.txt").is_file())
+        self.assertIn("<<<<<<<", (cdir / "files" / "a.txt").read_text(encoding="utf-8"))
 
     def test_crash_replay_from_restore_txt(self) -> None:
         shared = "shared-synth-payload\n" * 20
@@ -449,36 +622,60 @@ class LiveCopyTest(unittest.TestCase):
         orig_dir = self.work / "ws-beta"
         self.write_work("ws-beta/shared.txt", shared)
         self.write_work("ws-beta/sub/plan.txt", "beta-plan\n")
+        # Identical content in work/ (0644) as executable file in worktree (0755)!
+        exec_body = "#!/bin/sh\necho synth\n"
+        self.write_work("ws-alpha/script.txt", exec_body)
+        os.chmod(self.work / "ws-alpha" / "script.txt", 0o644)
+
         bare, _, _ = self.make_repo("lifecycle-platform", False)
         repo = self.repos / "lifecycle-platform"
+        (repo / "remove-me.txt").write_text("gone later\n", encoding="utf-8")
+        special_del = "dir with space/삭제\n파일.txt"
+        (repo / "dir with space").mkdir()
+        (repo / special_del).write_text("delete special\n", encoding="utf-8")
+        (repo / "run.sh").write_text("echo old\n", encoding="utf-8")
+        os.chmod(repo / "run.sh", 0o644)
+        git(repo, "add", "remove-me.txt", special_del, "run.sh")
+        git(repo, "commit", "-m", "base files")
+        git(repo, "push", "origin", "main")
+
         wt = self.tmp / "wt-invented"
         git(repo, "worktree", "add", "-b", "synth-topic", str(wt))
         (wt / "committed.txt").write_text("unpushed-commit-body\n", encoding="utf-8")
-        git(wt, "add", "committed.txt")
-        git(wt, "commit", "-m", "unpushed synth")
+        git(wt, "add", "committed.txt"); git(wt, "commit", "-m", "unpushed synth")
         wt_head = git(wt, "rev-parse", "HEAD")
+
+        # Changed, deleted, added, binary, executable, and space+newline+Korean path (not a term).
         (wt / "a.txt").write_text("edited-in-wt\n", encoding="utf-8")
-        (wt / "extra").mkdir()
-        (wt / "extra" / "note.txt").write_text("untracked-in-wt\n", encoding="utf-8")
+        (wt / "remove-me.txt").unlink()
+        (wt / special_del).unlink()
+        (wt / "added.txt").write_text("added-staged\n", encoding="utf-8")
+        git(wt, "add", "added.txt")
+        (wt / "blob.bin").write_bytes(b"\x00\xff\x10\x20\xfe")
+        (wt / "run.sh").write_text(exec_body, encoding="utf-8")
+        os.chmod(wt / "run.sh", 0o755)
+        special_add = "한글 폴더/space name\n파일.txt"
+        (wt / "한글 폴더").mkdir()
+        (wt / special_add).write_text("special-content\n", encoding="utf-8")
+        # Also stash one commit to verify stash handling.
+        git(repo, "checkout", "main")
+        (repo / "a.txt").write_text("stashed-line\n", encoding="utf-8")
+        git(repo, "stash", "push", "-m", "synth stash")
 
         res = self.run_copy()
         self.assertEqual(res.returncode, 0, res.stderr)
         enc = next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())
-        crash = self.tmp / "crash"
-        crash.mkdir(mode=0o700)
+        crash = self.tmp / "crash"; crash.mkdir(mode=0o700)
         plain = crash / "archive.tar.gz"
         subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--no-tty", "--quiet", "--pinentry-mode", "loopback", "--passphrase", "", "--decrypt", "--output", str(plain), "--", str(enc)], check=True, capture_output=True)
         m = re.fullmatch(r"live-copy-[0-9]{8}T[0-9]{6}Z-([0-9a-f]{12})\.tar\.gz\.gpg", enc.name)
-        self.assertIsNotNone(m)
-        self.assertTrue(sha256(plain).startswith(m.group(1)))
+        self.assertIsNotNone(m); self.assertTrue(sha256(plain).startswith(m.group(1)))
 
         with tarfile.open(plain, "r:gz") as tf:
             members = tf.getmembers()
             self.assertGreater(len(members), 0)
             first = members[0]
-            self.assertEqual(first.name, "RESTORE.txt")
-            self.assertEqual(first.type, tarfile.REGTYPE)
-            self.assertEqual(first.mode, 0o600)
+            self.assertEqual((first.name, first.type, first.mode), ("RESTORE.txt", tarfile.REGTYPE, 0o600))
             for ti in members:
                 self.assertEqual((ti.uid, ti.gid, ti.uname, ti.gname), (0, 0, "", ""), ti.name)
             restore_txt = tf.extractfile(first).read().decode("utf-8")
@@ -486,62 +683,48 @@ class LiveCopyTest(unittest.TestCase):
         self.assertLessEqual(len(restore_txt.splitlines()), 42)
         for forbidden in ("gdrive", "rclone", "park-kyungchan", "vps-live-copy-enc", "vps-store-backup-enc"):
             self.assertNotIn(forbidden, restore_txt.lower())
-        cmds = [ln.strip() for ln in restore_txt.splitlines() if re.match(r"^\s+(tar|cp|git)\s+", ln)]
-        self.assertEqual([c.split()[0] for c in cmds], ["tar", "cp", "git", "git", "git", "git", "git", "cp"])
+        cmds = [ln.strip() for ln in restore_txt.splitlines() if re.match(r"^\s+(tar|cp|git|while)\s+", ln)]
+        self.assertEqual([c.split()[0] for c in cmds], ["tar", "cp", "git", "git", "git", "git", "cp", "while"])
 
-        extract = crash / "extract"
+        extract, dest, clone = crash / "extract", crash / "restored-ws-beta", crash / "restored-wt"
         extract.mkdir(mode=0o700)
-        dest = crash / "restored-ws-beta"
-        clone = crash / "restored-wt"
-        patch = extract / "patches" / "lifecycle-platform" / "wt-invented.patch"
-        bundle = extract / "bundles" / "lifecycle-platform.bundle"
-        untracked = extract / "patches" / "lifecycle-platform" / "wt-invented" / "untracked"
-
-        def run_cmd(raw: str, mapping: dict[str, str]) -> None:
-            cmd = raw
-            for k, v in mapping.items():
-                cmd = cmd.replace(k, v)
-            subprocess.run(cmd, shell=True, check=True, cwd=crash, capture_output=True, text=True)
-
+        cdir = extract / "changes" / "lifecycle-platform" / "wt-invented"
         base_map = {
-            "<archive>": str(plain),
-            "<extract>": str(extract),
-            "<dir>": "ws-beta",
-            "<dest>": str(dest),
-            "<repo-url>": str(bare),
-            "<clone>": str(clone),
-            "<bundle>": str(bundle),
-            "<patch>": str(patch),
-            "<untracked>": str(untracked),
+            "<archive>": str(plain), "<extract>": str(extract), "<dir>": "ws-beta", "<dest>": str(dest),
+            "<repo-url>": str(bare), "<clone>": str(clone),
+            "<bundle>": str(extract / "bundles" / "lifecycle-platform.bundle"),
+            "<files>": str(cdir / "files"), "<deleted>": str(cdir / "deleted"),
         }
-        run_cmd(cmds[0], base_map)
-        run_cmd(cmds[1], base_map)
-        hdr = {}
-        for ln in patch.read_text(encoding="utf-8").splitlines():
-            if not ln.strip():
-                break
-            k, v = ln.split(":", 1)
-            hdr[k.strip()] = v.strip()
-        self.assertEqual(hdr["Repository"], "lifecycle-platform")
-        self.assertEqual(hdr["Branch"], "synth-topic")
-        self.assertEqual(hdr["HEAD"], wt_head)
-        base_map["<commit>"] = hdr["HEAD"]
-        for raw in cmds[2:]:
-            run_cmd(raw, base_map)
+        def run_cmd(raw: str) -> None:
+            cmd = raw
+            for k, v in base_map.items(): cmd = cmd.replace(k, v)
+            subprocess.run(["bash", "-c", cmd], check=True, cwd=crash, capture_output=True, text=True)
 
-        def tree_bytes(root: Path) -> dict[str, bytes]:
+        run_cmd(cmds[0])
+        run_cmd(cmds[1])
+        hdr = dict(ln.split(":", 1) for ln in (cdir / "BASE.txt").read_text(encoding="utf-8").splitlines() if ":" in ln)
+        hdr = {k.strip(): v.strip() for k, v in hdr.items()}
+        self.assertEqual((hdr["Repository"], hdr["Branch"], hdr["Commit"]), ("lifecycle-platform", "synth-topic", wt_head))
+        base_map["<commit>"] = hdr["Commit"]
+        for raw in cmds[2:]:
+            run_cmd(raw)
+
+        def tree_snapshot(root: Path) -> dict[str, tuple[bytes, bool]]:
             return {
-                str(p.relative_to(root)): p.read_bytes()
+                str(p.relative_to(root)): (p.read_bytes(), bool(p.stat().st_mode & stat.S_IXUSR))
                 for p in sorted(root.rglob("*"))
                 if p.is_file() and ".git" not in p.relative_to(root).parts
             }
 
-        self.assertEqual(tree_bytes(dest), tree_bytes(orig_dir))
+        self.assertEqual(tree_snapshot(dest), tree_snapshot(orig_dir))
         self.assertEqual((dest / "shared.txt").stat().st_nlink, 1)
-        self.assertEqual(tree_bytes(clone), tree_bytes(wt))
+        self.assertEqual(tree_snapshot(clone), tree_snapshot(wt))
+        self.assertTrue(bool((clone / "run.sh").stat().st_mode & stat.S_IXUSR))
+        stash_show = git(clone, "show", "refs/backup/refs/stash")
+        self.assertIn("stashed-line", stash_show)
 
     def test_untracked_only_detached_header_and_readme_split(self) -> None:
-        bare, _, _ = self.make_repo("lifecycle-platform", False)
+        self.make_repo("lifecycle-platform", False)
         repo = self.repos / "lifecycle-platform"
         wt_u = self.tmp / "wt-untracked-only"
         git(repo, "worktree", "add", "--detach", str(wt_u))
@@ -551,25 +734,41 @@ class LiveCopyTest(unittest.TestCase):
         res = self.run_copy()
         self.assertEqual(res.returncode, 0, res.stderr)
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
-        patch = out / "patches" / "lifecycle-platform" / "wt-untracked-only.patch"
-        self.assertTrue(patch.is_file())
-        txt = patch.read_text(encoding="utf-8")
-        self.assertNotIn("diff --git", txt)
+        cdir = out / "changes" / "lifecycle-platform" / "wt-untracked-only"
+        txt = (cdir / "BASE.txt").read_text(encoding="utf-8")
         self.assertIn("Repository: lifecycle-platform", txt)
         self.assertIn("Branch: detached", txt)
-        self.assertIn(f"HEAD: {det_head}", txt)
-        self.assertEqual((out / "patches" / "lifecycle-platform" / "wt-untracked-only" / "untracked" / "only-new.txt").read_text(encoding="utf-8"), "fresh\n")
+        self.assertIn(f"Commit: {det_head}", txt)
+        self.assertEqual((cdir / "files" / "only-new.txt").read_text(encoding="utf-8"), "fresh\n")
+        self.assertFalse((cdir / "deleted").exists())
 
         readme = (DEPLOY / "README.md").read_text(encoding="utf-8")
         sec = readme.split("## Restore from the live copy", 1)[1].split("\n## ", 1)[0]
         self.assertIn("RESTORE.txt", sec)
-        self.assertIn("1.8 GB", sec)
         self.assertIn("vps-live-copy-enc", sec)
         self.assertIn("12 hex", sec)
         self.assertIn("/dev/shm/live-copy-key.", sec)
+        self.assertIn("exit 4", readme)
         self.assertNotIn("mktemp -d /dev/shm/live-copy-restore.", sec)
-        self.assertNotIn("cp -r --no-preserve=links", sec)
-        self.assertNotIn("git bundle verify", sec)
         self.assertNotIn("git apply --binary", sec)
+
+    def test_non_utf8_branch_path_and_remote_name(self) -> None:
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        bad_branch = b"refs/heads/br-\xff-ok"
+        head = git_b(repo, "rev-parse", "HEAD").strip()
+        subprocess.run(["git", "-C", str(repo), "update-ref", bad_branch, head], check=True)
+        subprocess.run(["git", "-C", str(repo), "symbolic-ref", b"HEAD", bad_branch], check=True)
+        bad_file = os.path.join(os.fsencode(repo), b"bad-\xff-file.txt")
+        with open(bad_file, "wb") as bf: bf.write(b"raw-bytes\n")
+        res = self.run_copy(extra={"FAKE_RCLONE_NONUTF8": "1"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        _, _, worktrees, _, _, unread = parse_summary(res.stdout)
+        self.assertEqual((worktrees, unread), (1, 0))
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        cdir = out / "changes" / "lifecycle-platform" / "lifecycle-platform"
+        self.assertIn(b"Branch: br-\xff-ok\n", (cdir / "BASE.txt").read_bytes())
+        found = [os.fsencode(p.relative_to(cdir / "files")) for p in (cdir / "files").rglob("*") if p.is_file()]
+        self.assertIn(b"bad-\xff-file.txt", found)
 
 if __name__ == "__main__": unittest.main()
