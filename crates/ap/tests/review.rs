@@ -4372,6 +4372,10 @@ impl System for GateHarness {
         self.kept.insert(p.clone(), bytes.to_vec());
         Ok(p)
     }
+
+    fn wall(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(NOW)
+    }
 }
 
 fn gate_refusal(h: &mut GateHarness, verb: &str, r: &Value, code: &str, field: &str) -> Value {
@@ -5482,8 +5486,13 @@ fn r6_r14_same_family_pairs_admission() {
         &["fetch", "--quiet", wt.to_str().unwrap(), &corrupt_head],
     );
 
+    let prompt_path = h
+        .work
+        .join("example/prompt.md")
+        .to_string_lossy()
+        .into_owned();
     h.files
-        .insert(PROMPT.to_owned(), b"Review prompt\n".to_vec());
+        .insert(prompt_path.clone(), b"Review prompt\n".to_vec());
 
     let clone_path = h.clone.to_str().unwrap().to_owned();
     let set_policy = |h: &mut GateHarness,
@@ -5533,6 +5542,7 @@ fn r6_r14_same_family_pairs_admission() {
                     head: &str,
                     with_pr: bool| {
         let mut r = admission_request(reviewer, author_family);
+        r["prompt"] = json!(prompt_path);
         r["head"] = json!(head);
         if let Some(b) = base {
             r["base"] = json!(b);
@@ -5554,7 +5564,7 @@ fn r6_r14_same_family_pairs_admission() {
             "head": head,
             "model": model,
             "effort": "high",
-            "prompt": PROMPT,
+            "prompt": prompt_path,
             "prompt_sha256": prompt_hash,
             "family": family,
             "repository": "owner/repo",
@@ -5645,6 +5655,7 @@ fn r6_r14_same_family_pairs_admission() {
             same_family_word("owner/repo#12:same_family_review"),
             NOW,
         ),
+        get_of("request", "rq-1", json!({"words_verified": true})),
         search_reviews(vec![]),
         pr(&guarded_head, "OPEN", "main"),
         start_step(
@@ -5692,6 +5703,7 @@ fn r6_r14_same_family_pairs_admission() {
             same_family_word("owner/repo#12:same_family_review"),
             NOW,
         ),
+        get_of("request", "rq-1", json!({"words_verified": true})),
         search_reviews(vec![]),
         pr(&gate_head, "OPEN", "main"),
         start_step(
