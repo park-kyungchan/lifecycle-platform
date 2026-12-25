@@ -32,7 +32,7 @@ commits_unreadable() {
   exit 1
 }
 
-terms=$(mktemp) || roster_unreadable
+terms=$(mktemp) || commits_unreadable
 refs=$(mktemp) || commits_unreadable
 
 # Read Git's ref lines first so deletions and empty pushes need no roster.
@@ -49,7 +49,8 @@ fi
 #   3  commits unreadable
 #   4  pass because AP_DOOR is set and roster is unreadable
 rc=0
-python3 -I - "$terms" "$refs" "${1:-}" "${2:-}" <<'PY' || rc=$?
+python3 -I - "$terms" "$refs" "${1:-}" <<'PY' || rc=$?
+from collections import Counter
 import glob
 import json
 import os
@@ -276,6 +277,14 @@ def stream_has_hit(terms_path, jobs):
     raise CommitsError()
 
 
+def split_lines(data):
+    """Split bytes on LF only, matching Git line boundaries."""
+    lines = data.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    return lines
+
+
 def extract_added_lines(diff_bytes, num_parents):
     """Extract added lines from a diff. For merges, only lines no parent has."""
     out = []
@@ -290,15 +299,41 @@ def extract_added_lines(diff_bytes, num_parents):
         hunk_prefix = b"@@ "
         plus_prefix = b"+"
         cut = 1
-    for line in diff_bytes.splitlines(keepends=True):
+    for line in split_lines(diff_bytes):
         if line.startswith(header):
             hunk = False
         elif line.startswith(hunk_prefix):
             hunk = True
         elif hunk and line.startswith(plus_prefix):
-            body = line[cut:]
-            out.append(body if body.endswith(b"\n") else body + b"\n")
+            out.append(line[cut:] + b"\n")
     return b"".join(out)
+
+
+def has_binary_cc(diff_bytes, num_parents):
+    """Return True when a combined diff hides a file behind 'Binary files differ'."""
+    hunk = False
+    hunk_prefix = b"@" * (num_parents + 1) + b" "
+    for line in split_lines(diff_bytes):
+        if line.startswith(b"diff --cc "):
+            hunk = False
+        elif line.startswith(hunk_prefix):
+            hunk = True
+        elif not hunk and line == b"Binary files differ":
+            return True
+    return False
+
+
+def merge_parent_added_lines(commit, parents, path):
+    """For a binary merge path, return added lines absent from every parent."""
+    counts = None
+    for parent in parents:
+        args = ["diff-tree", "--no-commit-id", "-r"] + DIFF_FLAGS + ["-p", parent, commit, "--", os.fsdecode(path)]
+        added = extract_added_lines(git_run(args).stdout, 1)
+        cur = Counter(split_lines(added))
+        counts = cur if counts is None else counts & cur
+        if not counts:
+            return b""
+    return b"".join((line + b"\n") * n for line, n in counts.items())
 
 
 def grep_count(terms_path, data, nul=False):
@@ -394,23 +429,29 @@ def check_commit(terms_path, commit, reported_paths, counted_term_paths):
         return False
     raw_paths = b"\0".join(paths) + b"\0"
     path_hits = grep_count(terms_path, raw_paths, nul=True)
-    added_all = extract_added_lines(commit_diff(commit, parents), len(parents))
+    cc_diff = commit_diff(commit, parents)
+    added_all = extract_added_lines(cc_diff, len(parents))
     total = grep_count(terms_path, added_all)
-    if path_hits == 0 and total == 0:
+    has_bin = len(parents) >= 2 and has_binary_cc(cc_diff, len(parents))
+    if path_hits == 0 and total == 0 and not has_bin:
         return False
 
     short = short_sha(commit).encode("ascii")
     if path_hits > 0:
         emit_line(f"private_term_pushed: {path_hits} pushed paths hold a roster name or id (".encode("ascii") + short + b")")
         refused = True
-    if total > 0 or path_hits > 0:
+    if total > 0 or path_hits > 0 or has_bin:
         for p in paths:
             if path_hits > 0 and grep_hit(terms_path, p):
                 counted_term_paths.add(p)
                 continue
-            if total == 0:
+            if total == 0 and not has_bin:
                 continue
-            added = extract_added_lines(commit_diff(commit, parents, p), len(parents))
+            p_diff = commit_diff(commit, parents, p)
+            if has_bin and has_binary_cc(p_diff, len(parents)):
+                added = merge_parent_added_lines(commit, parents, p)
+            else:
+                added = extract_added_lines(p_diff, len(parents))
             n = grep_count(terms_path, added)
             if n > 0:
                 shown = sanitize_path(p)
@@ -460,7 +501,7 @@ def check_range(terms_path, base_commit, local_commit, reported_paths, counted_t
 
 
 def main():
-    terms_path, refs_path, remote_name, _remote_url = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+    terms_path, refs_path, remote_name = sys.argv[1], sys.argv[2], sys.argv[3]
     with open(refs_path, "rb") as handle:
         raw_lines = handle.read().splitlines()
     updates = []
@@ -482,7 +523,7 @@ def main():
 
     try:
         load_roster(terms_path)
-    except BaseException:
+    except Exception:
         if os.environ.get("AP_DOOR"):
             return 4
         raise RosterError()
@@ -508,7 +549,7 @@ def main():
         if range_pair is not None:
             jobs.append((["diff"] + DIFF_FLAGS + ["--raw", "-p", "-z", range_pair[0], range_pair[1]], None))
         rev_stdin = (local_commit + "\n" + "".join("^" + c + "\n" for c in excludes)).encode("ascii")
-        jobs.append((["log", "--format=", "--root", "--cc"] + DIFF_FLAGS + ["--raw", "-p", "-z", "--stdin"], rev_stdin))
+        jobs.append((["log", "--format=", "--root", "-m"] + DIFF_FLAGS + ["--raw", "-p", "-z", "--stdin"], rev_stdin))
         plans.append((local_commit, range_pair, rev_stdin))
 
     if not stream_has_hit(terms_path, jobs):

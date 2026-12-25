@@ -1,9 +1,9 @@
 # The lines of /etc/gitconfig. The gitdir patterns end in a slash and carry no
 # `.git`: Git matches the main checkout's `.git` directory and every linked
 # worktree's `.git/worktrees/<n>` directory against them. A repository outside
-# these lines gets the alias only. Every clone under /root/workspace/platforms/,
-# /root/workspace/external/reference-docs/ and /home/palantirkc/platforms/ runs
-# the roster checks (pre-commit and pre-push).
+# these lines gets the alias only. Every clone under /root/workspace/platforms/
+# and /home/palantirkc/platforms/ runs the roster checks (pre-commit and
+# pre-push).
 [include]
 	path = /usr/local/lib/agents-git/alias.gitconfig
 [includeIf "gitdir:/home/palantirkc/work/ws-*/"]
@@ -25,6 +25,4 @@
 [includeIf "gitdir:/root/workspace/work/mem-*/"]
 	path = /usr/local/lib/agents-git/work.gitconfig
 [includeIf "gitdir:/root/workspace/platforms/"]
-	path = /usr/local/lib/agents-git/clones.gitconfig
-[includeIf "gitdir:/root/workspace/external/reference-docs/"]
 	path = /usr/local/lib/agents-git/clones.gitconfig

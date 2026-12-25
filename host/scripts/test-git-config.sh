@@ -167,9 +167,7 @@ refused_with "lifecycle-platform worktree holds a term under host/" '^private_te
 for matched_clone in "$scratch/platforms/lifecycle-platform-other" \
     "$scratch/platforms/academy-platform" \
     "$scratch/root-workspace/platforms/academy-platform" \
-    "$scratch/root-workspace/platforms/other-clone" \
-    "$scratch/root-workspace/external/reference-docs" \
-    "$scratch/root-workspace/external/reference-docs/sub-clone"; do
+    "$scratch/root-workspace/platforms/other-clone"; do
   make_repo "$matched_clone"
   pass_if "matched clone $matched_clone: hooksPath" equals "$(git -C "$matched_clone" config --get core.hooksPath)" "$scratch/lib/hooks"
   pass_if "matched clone $matched_clone: roster" \
@@ -182,7 +180,8 @@ for matched_clone in "$scratch/platforms/lifecycle-platform-other" \
   rm -f "$matched_clone/note.txt"
 done
 
-for unmatched in "$scratch/other/plain" "$scratch/work/wsx-demo" "$scratch/work/other-demo"; do
+for unmatched in "$scratch/other/plain" "$scratch/work/wsx-demo" "$scratch/work/other-demo" \
+    "$scratch/root-workspace/external/reference-docs"; do
   make_repo "$unmatched"
   pass_if "unmatched $(basename "$unmatched"): no hooksPath" equals "$(git -C "$unmatched" config --get core.hooksPath || true)" ""
   pass_if "unmatched $(basename "$unmatched"): no roster" equals "$(git -C "$unmatched" config --get agents.roster || true)" ""
@@ -220,11 +219,11 @@ pass_if "system file: platforms line (legacy)" \
   grep -qx '\[includeIf "gitdir:/home/palantirkc/platforms/"\]' "$system_file"
 pass_if "system file: platforms line (/root/workspace)" \
   grep -qx '\[includeIf "gitdir:/root/workspace/platforms/"\]' "$system_file"
-pass_if "system file: reference-docs line (/root/workspace)" \
-  grep -qx '\[includeIf "gitdir:/root/workspace/external/reference-docs/"\]' "$system_file"
+pass_if "system file: no reference-docs line" \
+  not grep -q 'reference-docs' "$system_file"
 pass_if "system file: no absorbed or old clone" \
   not grep -qE 'platforms/(agent-platform|ontology-platform|agent-vps-operations)/' "$system_file"
-pass_if "system file: eleven gitdir lines" equals "$(grep -c '^\[includeIf "gitdir:' "$system_file")" 11
+pass_if "system file: ten gitdir lines" equals "$(grep -c '^\[includeIf "gitdir:' "$system_file")" 10
 pass_if "system file: no .git in a gitdir line" not grep -q '^\[includeIf.*\.git' "$system_file"
 pass_if "hook pre-commit is executable" test -x "$repo_root/git/hooks/pre-commit"
 pass_if "hook pre-push is executable" test -x "$repo_root/git/hooks/pre-push"
@@ -818,6 +817,165 @@ elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
 pass_if "pre-push 500 clean commits: passes" equals "$rc" 0
 pass_if "pre-push 500 clean commits: under 5000ms (${elapsed_ms}ms)" test "$elapsed_ms" -lt 5000
 printf 'test-git-config: 500 clean commits push took %d ms\n' "$elapsed_ms"
+
+# 5o. Lone carriage return before a name: single commit, evil merge with fake header, and range diff.
+new_push_pair
+printf '1,clean\rZelda Quillfeather\n' >"$ws/cr.csv"
+git -C "$ws" add cr.csv
+git -C "$ws" commit -q --no-verify -m cr-single
+push_try "$ws"
+pass_if "pre-push lone CR single commit: exit status" equals "$rc" 1
+pass_if "pre-push lone CR single commit: output" out_has '^private_term_pushed@cr\.csv: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push lone CR single commit: no term in output" leak_free
+
+new_push_pair
+printf 'a,b\nbase,line\n' >"$ws/cr-merge.csv"
+git -C "$ws" add cr-merge.csv
+commit_try "$ws"
+git -C "$ws" push -q origin main
+git -C "$ws" checkout -q -b cr-side
+printf 'a,b\nbase,line\nfrom,side\n' >"$ws/cr-merge.csv"
+git -C "$ws" add cr-merge.csv
+commit_try "$ws"
+git -C "$ws" checkout -q main
+printf 'a,b\nfrom,main\nbase,line\n' >"$ws/cr-merge.csv"
+git -C "$ws" add cr-merge.csv
+commit_try "$ws"
+git -C "$ws" merge -q --no-commit --no-ff cr-side >/dev/null 2>&1 || true
+printf 'a,b\nfrom,main\nbase,line\nfrom,side\n1\rdiff --cc fake\rQX7741\n' >"$ws/cr-merge.csv"
+git -C "$ws" add cr-merge.csv
+git -C "$ws" commit -q --no-verify -m cr-evil-merge
+printf 'a,b\nfrom,main\nbase,line\nfrom,side\n' >"$ws/cr-merge.csv"
+git -C "$ws" add cr-merge.csv
+commit_try "$ws"
+push_try "$ws"
+pass_if "pre-push lone CR evil merge: exit status" equals "$rc" 1
+pass_if "pre-push lone CR evil merge: output" out_has '^private_term_pushed@cr-merge\.csv: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push lone CR evil merge: no term in output" leak_free
+
+# Force-push back to a commit before a cleanup: 0 commits in rev-list, only range diff runs.
+new_push_pair
+printf '1,clean\rMarta Vessel\n' >"$ws/cr-range.csv"
+git -C "$ws" add cr-range.csv
+git -C "$ws" commit -q --no-verify -m cr-range-add
+cr_range_add=$(git -C "$ws" rev-parse HEAD)
+git -C "$ws" push -q --no-verify origin main
+printf '1,clean\n' >"$ws/cr-range.csv"
+git -C "$ws" add cr-range.csv
+commit_try "$ws"
+git -C "$ws" push -q origin main
+rc=0
+git -C "$ws" push --force origin "${cr_range_add}:refs/heads/main" >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push lone CR range diff: exit status" equals "$rc" 1
+pass_if "pre-push lone CR range diff: output" out_has '^private_term_pushed@cr-range\.csv: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push lone CR range diff: no term in output" leak_free
+
+# 5p. Evil merge adding a term into a file with NUL bytes, removed by a later commit.
+new_push_pair
+printf 'line1\0a\nline2\0b\n' >"$ws/bin.dat"
+git -C "$ws" add bin.dat
+commit_try "$ws"
+git -C "$ws" push -q origin main
+git -C "$ws" checkout -q -b bin-side
+printf 'line1\0a\nline2\0b\nfrom-side\0s\n' >"$ws/bin.dat"
+git -C "$ws" add bin.dat
+commit_try "$ws"
+git -C "$ws" checkout -q main
+printf 'from-main\0m\nline1\0a\nline2\0b\n' >"$ws/bin.dat"
+git -C "$ws" add bin.dat
+commit_try "$ws"
+git -C "$ws" merge -q --no-commit --no-ff bin-side >/dev/null 2>&1 || true
+printf 'from-main\0m\nline1\0a\nline2\0b\nfrom-side\0s\nevil\0Zelda Quillfeather\n' >"$ws/bin.dat"
+git -C "$ws" add bin.dat
+git -C "$ws" commit -q --no-verify -m evil-bin-merge
+printf 'from-main\0m\nline1\0a\nline2\0b\nfrom-side\0s\n' >"$ws/bin.dat"
+git -C "$ws" add bin.dat
+commit_try "$ws"
+push_try "$ws"
+pass_if "pre-push binary evil merge then remove: exit status" equals "$rc" 1
+pass_if "pre-push binary evil merge then remove: output" out_has '^private_term_pushed@bin\.dat: 1 added lines hold a roster name or id \([0-9a-f]+\)$'
+pass_if "pre-push binary evil merge then remove: no term in output" leak_free
+
+# Control: a clean merge carrying a pre-existing term in a binary file from the remote parent passes.
+new_push_pair
+printf 'old\0MV-3302\n' >"$ws/pre.dat"
+git -C "$ws" add pre.dat
+git -C "$ws" commit -q --no-verify -m pre-bin-seed
+git -C "$ws" push -q --no-verify origin main
+git -C "$ws" checkout -q -b pre-bin-side
+stage "$ws" s.txt 'clean side'
+commit_try "$ws"
+git -C "$ws" checkout -q main
+stage "$ws" m.txt 'clean main'
+commit_try "$ws"
+git -C "$ws" merge -q --no-ff pre-bin-side -m clean-bin-merge
+push_try "$ws"
+pass_if "pre-push clean merge with remote binary term: passes" equals "$rc" 0
+pass_if "pre-push clean merge with remote binary term: no term in output" leak_free
+
+# 5q. mktemp failure is commits_unreadable even with AP_DOOR set.
+new_push_pair
+stage "$ws" clean.txt 'clean'
+commit_try "$ws"
+mkdir -p "$scratch/fakebin"
+printf '#!/bin/sh\nexit 1\n' >"$scratch/fakebin/mktemp"
+chmod 0755 "$scratch/fakebin/mktemp"
+head_sha=$(git -C "$ws" rev-parse HEAD)
+zero_sha="0000000000000000000000000000000000000000"
+rc=0
+printf 'refs/heads/main %s refs/heads/main %s\n' "$head_sha" "$zero_sha" \
+  | (cd "$ws" && PATH="$scratch/fakebin:$PATH" AP_DOOR="$scratch/door.sock" "$scratch/lib/hooks/pre-push" origin "$push_remote") >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push mktemp fails with AP_DOOR: exit status" equals "$rc" 1
+pass_if "pre-push mktemp fails with AP_DOOR: commits_unreadable" out_has '^commits_unreadable'
+
+# 5r. KeyboardInterrupt during load_roster is not swallowed as an AP_DOOR pass.
+py_body="$scratch/pre-push-body.py"
+sed -n "/^python3 -I - .*<<'PY'/,/^PY$/p" "$repo_root/git/hooks/pre-push" | sed '1d;$d' >"$py_body"
+pass_if "pre-push load_roster catches Exception not BaseException" \
+  python3 - "$py_body" "$scratch/terms-int" "$scratch/refs-int" <<'PY'
+import sys
+body_path, terms_path, refs_path = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(refs_path, "wb") as f:
+    f.write(b"refs/heads/main " + b"a" * 40 + b" refs/heads/main " + b"0" * 40 + b"\n")
+src = open(body_path, "r").read()
+# Replace load_roster with one raising KeyboardInterrupt; verify AP_DOOR=1 does not return 4 (pass).
+import os
+os.environ["AP_DOOR"] = "1"
+sys.argv = [body_path, terms_path, refs_path, "origin"]
+ns = {}
+try:
+    exec(compile(src.replace("def load_roster(terms_path):", "def load_roster(terms_path):\n    raise KeyboardInterrupt()\n\ndef _orig_load_roster(terms_path):"), body_path, "exec"), ns)
+except SystemExit as e:
+    code = e.code
+else:
+    code = 0
+sys.exit(0 if code == 3 else 1)
+PY
+
+# 5s. Remote URL (which may carry a credential) is not passed to python3.
+new_push_pair
+stage "$ws" clean.txt 'clean'
+commit_try "$ws"
+mkdir -p "$scratch/fakebin-py"
+real_python3=$(command -v python3)
+cat >"$scratch/fakebin-py/python3" <<SH
+#!/bin/sh
+printf '%s\n' "\$@" >"$scratch/py-argv"
+exec "$real_python3" "\$@"
+SH
+chmod 0755 "$scratch/fakebin-py/python3"
+head_sha=$(git -C "$ws" rev-parse HEAD)
+zero_sha="0000000000000000000000000000000000000000"
+fake_secret_url="https://user:FAKE_CREDENTIAL_998877@example.invalid/repo.git"
+rc=0
+printf 'refs/heads/main %s refs/heads/main %s\n' "$head_sha" "$zero_sha" \
+  | (cd "$ws" && PATH="$scratch/fakebin-py:$PATH" "$scratch/lib/hooks/pre-push" origin "$fake_secret_url") >"$scratch/out" 2>&1 || rc=$?
+pass_if "pre-push remote url not passed to python3: exit status" equals "$rc" 0
+pass_if "pre-push remote url not passed to python3: wrapper recorded argv" test -s "$scratch/py-argv"
+pass_if "pre-push remote url not passed to python3: argv excludes secret" \
+  not grep -qF 'FAKE_CREDENTIAL_998877' "$scratch/py-argv"
+pass_if "pre-push remote url not passed to python3: argv excludes url" \
+  not grep -qF "$fake_secret_url" "$scratch/py-argv"
 
 if (( failures > 0 )); then
   printf 'test-git-config: %d of %d checks failed\n' "$failures" "$checks" >&2
