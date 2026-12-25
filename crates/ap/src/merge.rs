@@ -545,7 +545,7 @@ pub(crate) fn request(
     };
 
     // Only a head whose required check stands passed takes a turn of the train.
-    github::require_head_check(s, &repository, pull_request, head)?;
+    let credential = github::require_head_check(s, &repository, pull_request, head)?;
 
     // Find newest closed packet review of (repository, pull_request, head).
     let Some((review_key, review_fields)) =
@@ -639,6 +639,7 @@ pub(crate) fn request(
             "position": position,
             "intent": intent,
             "worker": worker,
+            "credential": credential,
         }),
         0,
     ))
