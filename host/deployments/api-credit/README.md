@@ -19,19 +19,19 @@ Amounts are whole USD, as JSON integers.
 | `stops_usd.soak` | 90 | The month's stop during the last 6 UTC days of the month; safely below the $100 monthly credit |
 | `day_cap_usd` | 25 | The most a day may spend, all jobs together |
 | `jobs.drift.cap_usd` | 30 | The month's spend of job `drift` |
-| `jobs.drift.models` | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5` | The Claude API models the job may use |
+| `jobs.drift.models` | See `api.jobs.drift.models` in `host/etc/agent-platform/policy.json` | The Claude API models the job may use |
 | `jobs.drift.max_tokens` | 8000 | The output cap of one request |
 | `jobs.drift.max_requests` | 200 | The most requests of one batch |
 | `jobs.merge-review.cap_usd` | 20 | The month's spend of job `merge-review` |
-| `jobs.merge-review.models` | `claude-opus-5-5`, `claude-fable-5-2` | The models the job may use |
+| `jobs.merge-review.models` | See `api.jobs.merge-review.models` in `host/etc/agent-platform/policy.json` | The models the job may use |
 | `jobs.merge-review.max_tokens` | 8000 | The output cap of one request |
 | `jobs.merge-review.max_requests` | 100 | The most requests of one batch |
 | `jobs.mining.cap_usd` | 15 | The month's spend of job `mining` |
-| `jobs.mining.models` | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2` | The models the job may use |
+| `jobs.mining.models` | See `api.jobs.mining.models` in `host/etc/agent-platform/policy.json` | The models the job may use |
 | `jobs.mining.max_tokens` | 8000 | The output cap of one request |
 | `jobs.mining.max_requests` | 400 | The most requests of one batch |
 | `jobs.evals.cap_usd` | 60 | The month's spend of job `evals` |
-| `jobs.evals.models` | `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2` | The models the job may use |
+| `jobs.evals.models` | See `api.jobs.evals.models` in `host/etc/agent-platform/policy.json` | The models the job may use |
 | `jobs.evals.max_tokens` | 8000 | The output cap of one request |
 | `jobs.evals.max_requests` | 300 | The most requests of one batch |
 
@@ -44,7 +44,7 @@ What each job reads:
 
 The models are Claude API identifiers, not the CLI's names: `fable`, `opus`, `sonnet` and `haiku` stay in `models.allowed` alone.
 
-The pairs that can never send a full batch. At the batch output rate in `scripts/ap-batch-claude` (`claude-fable-5-2` 50, `claude-opus-5-5` 37.50, `claude-sonnet-5-5` 7.50, `claude-haiku-5-5` 2 USD a million tokens), `max_requests` × `max_tokens` of output alone is 160 USD for `mining` and 120 USD for `evals` on `claude-fable-5-2`. Both are above their caps (15 and 60) and above the day's cap (25). `scripts/ap-batch-claude` therefore refuses such a full batch before any call. A batch of either job on that model is smaller: mining's one synthesis request, evals' spec reading.
+The pairs that can never send a full batch. Batch rates in `scripts/ap-batch-claude` (`BATCH_RATES_USD_PER_M`) are half of the list rates in `evals/prices.tsv` (with `claude-haiku-5-5` at its `+long` row). For the current `max_requests`, `max_tokens`, and caps in `host/etc/agent-platform/policy.json`, output alone (`max_requests` × `max_tokens` × batch output rate) exceeds the job cap or day cap for `mining` on `claude-fable-5-2` and `claude-sonnet-5-6` and for `evals` on `claude-fable-5-2` (recompute from `evals/prices.tsv` and the policy when either changes). `scripts/ap-batch-claude` therefore refuses such a full batch before any call. A batch of either job on those models is smaller: mining's one synthesis request, evals' spec reading.
 
 ## The hand steps
 
