@@ -750,11 +750,13 @@ pub(crate) fn whole(command: &[String]) -> bool {
 }
 /// Whether a call the door left to its stage for this reason is kept off this host (R47): the PC or the
 /// cloud host did not take it, or the policy names `hosts.pc` (`pc`) and no worker was asked (`no_door`,
-/// `door_refused`, a refusal's code). `no_pc_in_policy` and `skip_rows_here` run it here.
+/// `door_refused`, a refusal's code), or Git could not list its paths (`skip_paths_unread`, R50).
+/// `no_pc_in_policy` and `skip_rows_here` run it here.
 fn kept_off(reason: &str, pc: bool) -> bool {
     ["pc_", "cloud_", "budget_floor", "floor_invalid"]
         .iter()
         .any(|p| reason.starts_with(p))
+        || reason == "skip_paths_unread"
         || (pc && !matches!(reason, "no_pc_in_policy" | "skip_rows_here"))
 }
 /// The line of a call that no host ran (R44, R47).
@@ -4198,10 +4200,11 @@ pub(crate) enum Ended {
     Here(&'static str),
 }
 /// What the reading of R27 found: nothing to owe (no reading, or no met `vps` row), a table not of
-/// its form (the whole check runs here), or the met rows.
+/// its form (the whole check runs here), paths Git cannot list (R50: it is not run), or the met rows.
 enum Skips {
     No,
     Here,
+    Unread,
     /// The met rows, and the ids among them whose guard holds (the changed paths meet `check`,
     /// `ci/skips.json`, `ci/skips.py` or the id's file in either table, or a changed line names
     /// `CHECK_SKIPS`).
@@ -4213,6 +4216,11 @@ struct Meta {
     how: String,
     file: String,
 }
+/// A line that names `CHECK_SKIPS`, as a pattern of `git diff -G` and `git grep -E`: its letters
+/// with nothing but bytes that do not print between them, because bash drops a NUL byte from a
+/// script (`specs/ap/check.md` R50).
+const NAMES_SKIPS: &str = "C[^[:print:]]*H[^[:print:]]*E[^[:print:]]*C[^[:print:]]*K[^[:print:]]*_\
+                           [^[:print:]]*S[^[:print:]]*K[^[:print:]]*I[^[:print:]]*P[^[:print:]]*S";
 /// Whether an untracked file (the NUL-separated paths of `git ls-files -z --others`) holds a line
 /// that names `CHECK_SKIPS`, read by `git grep` of those paths only (it opens regular files alone).
 /// True too when the paths cannot be given to Git or the call fails, so that the guard errs toward
@@ -4242,9 +4250,9 @@ fn untracked_names_skips(ctx: &Ctx, dir: &str, untracked: &[u8]) -> bool {
                 "--untracked",
                 "--exclude-standard",
                 "-l",
-                "-F",
+                "-E",
                 "-e",
-                "CHECK_SKIPS",
+                NAMES_SKIPS,
                 "--",
             ])
             .args(&pathspecs)
@@ -4291,8 +4299,9 @@ pub(crate) struct Owed {
 /// from `arrival`. Nothing of the worktree runs on this host. `served` says, once the PC answered,
 /// whether the request is still served: a request the door ended appends no row. The row carries
 /// the stage's run record and the head the stage sent (`door`). A whole check is read
-/// against the `vps` rows of `ci/skips.json` (R27): a table not of its form makes it the stage's to
-/// run here; met rows, after an exit 0 on the PC, are owed, their `how` lines the stage's to run here.
+/// against the `vps` rows of `ci/skips.json` (R27): a table not of its form makes it the
+/// stage's to run here, paths Git cannot list leave it not run (R50); met rows, after an exit 0 on the
+/// PC, are owed, their `how` lines the stage's to run here.
 /// Beside the end it returns what the probe of R4 read for this request, which the row of a call the
 /// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer.
 pub(crate) fn for_door(
@@ -4321,8 +4330,10 @@ pub(crate) fn for_door(
     } else {
         Skips::No
     };
-    if let Skips::Here = owed {
-        return (Ended::Here("skip_rows_here"), None);
+    match owed {
+        Skips::Here => return (Ended::Here("skip_rows_here"), None),
+        Skips::Unread => return (Ended::Here("skip_paths_unread"), None),
+        Skips::No | Skips::Owed(..) => {}
     }
     let deadline = arrival + Duration::from_secs(call.timeout);
     let key = digest(tree.dir.as_bytes())[..16].to_owned();
@@ -4489,7 +4500,8 @@ pub(crate) fn for_door(
 /// worktree taken together. The base is the merge base of `refs/remotes/origin/main` and `HEAD`; the
 /// paths are those of the worktree's files (through the index, which is not written) against it and
 /// the untracked ones. `No` when there is no reading or no met row; `Here` when either table is not
-/// of its form. Nothing of the worktree runs; no link at `ci` or `ci/skips.json` is followed.
+/// of its form; `Unread` when Git cannot list the paths (R50). Nothing of the worktree runs; no link at
+/// `ci` or `ci/skips.json` is followed.
 fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     let rev = |words: &[&str]| git(ctx, dir, words).and_then(line).filter(|h| is_hex(h));
     let Some(origin) = rev(&[
@@ -4503,10 +4515,13 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     let Some(base) = rev(&["merge-base", &origin, "HEAD"]) else {
         return Skips::No;
     };
+    // No attribute of the change converts or hides a file of these two readings (R50).
+    let attributes = format!("--attr-source={base}");
     let changed = git(
         ctx,
         dir,
         &[
+            &attributes,
             "--no-optional-locks",
             "diff",
             "--name-only",
@@ -4521,8 +4536,9 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
         dir,
         &["ls-files", "-z", "--others", "--exclude-standard"],
     );
+    // Git cannot say which rows are met: the check is not run (R50).
     let (Some(changed), Some(untracked)) = (changed, untracked) else {
-        return Skips::No;
+        return Skips::Unread;
     };
     let new_file_names_skips = untracked_names_skips(ctx, dir, &untracked);
     let text = [
@@ -4562,13 +4578,17 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
         ctx,
         dir,
         &[
+            &attributes,
             "--no-optional-locks",
             "diff",
+            "--text",
+            "--no-textconv",
+            "--no-ext-diff",
             "--name-only",
             "-z",
             "--no-renames",
             "-G",
-            "CHECK_SKIPS",
+            NAMES_SKIPS,
             &base,
             "--",
         ],
@@ -5225,6 +5245,162 @@ mod tests {
             }]
         );
         assert_eq!(owed_after_pc(rows(), &[], &Named::None), vec![]);
+    }
+
+    /// A fixed Git call of a test's own repository.
+    fn test_git(dir: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    }
+
+    /// The base text of `run.sh` in [`guard_repo`].
+    const BASE_SCRIPT: &str = "echo a\n: \"$Id$\"\n";
+
+    /// A worktree whose base, which `refs/remotes/origin/main` names, holds `run.sh` and a table
+    /// with the `vps` row `a` covering `cover.rs`; `cover.rs` is then changed, so the row is met.
+    fn guard_repo(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ap-check-guard-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ci")).unwrap();
+        test_git(&dir, &["init", "-q"]);
+        let row = json!({"id": "a", "file": "tests/a.rs", "covers": ["cover.rs"], "runs_on": "vps", "how": "true"});
+        fs::write(
+            dir.join("ci/skips.json"),
+            json!({"rows": [row]}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join("cover.rs"), "one\n").unwrap();
+        fs::write(dir.join("run.sh"), BASE_SCRIPT).unwrap();
+        test_git(&dir, &["add", "-A"]);
+        test_git(&dir, &["commit", "-q", "-m", "base"]);
+        test_git(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        fs::write(dir.join("cover.rs"), "two\n").unwrap();
+        dir
+    }
+
+    // spec: specs/ap/check.md#R50
+    #[test]
+    fn r50_no_attribute_and_no_nul_byte_hides_a_line_from_the_guard() {
+        // (case, the files the worktree then holds, whether the guard of row `a` holds)
+        type Case = (&'static str, &'static [(&'static str, &'static [u8])], bool);
+        let cases: [Case; 6] = [
+            (
+                "a-nul-byte-and-no-name",
+                &[("run.sh", b"echo a\n: \"$Id$\"\n# \0\necho b\n")],
+                false,
+            ),
+            (
+                "attribute-no-diff",
+                &[
+                    (".gitattributes", b"run.sh -diff\n"),
+                    ("run.sh", b"echo a\n: \"$Id$\"\nCHECK_SKIPS=x\n"),
+                ],
+                true,
+            ),
+            (
+                "nul-byte-in-a-comment",
+                &[("run.sh", b"echo a\n: \"$Id$\"\n# \0\nCHECK_SKIPS=x\n")],
+                true,
+            ),
+            (
+                "nul-byte-in-the-name",
+                &[("run.sh", b"echo a\n: \"$Id$\"\nCHECK_\0SKIPS=x\n")],
+                true,
+            ),
+            (
+                "attribute-ident",
+                &[
+                    (".gitattributes", b"run.sh ident\n"),
+                    ("run.sh", b"echo a\n: \"$Id: `export CHECK_SKIPS=x` $\"\n"),
+                ],
+                true,
+            ),
+            (
+                "untracked-nul-byte-in-the-name",
+                &[("new.sh", b"CHECK_\0SKIPS=x\n")],
+                true,
+            ),
+        ];
+        let mut wrong = vec![];
+        for (name, files, want) in cases {
+            let dir = guard_repo(name);
+            for (path, bytes) in files {
+                fs::write(dir.join(path), bytes).unwrap();
+            }
+            let Skips::Owed(_, guarded) = skip_reading(&Ctx::own(), dir.to_str().unwrap()) else {
+                panic!("{name}: no owed row");
+            };
+            if guarded.contains(&"a".to_owned()) != want {
+                wrong.push(name);
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+        assert!(wrong.is_empty(), "guard wrong for {wrong:?}");
+    }
+
+    // spec: specs/ap/check.md#R50
+    #[test]
+    fn r50_a_git_that_cannot_say_fails_closed() {
+        const GIT: &str = r#"#!/bin/sh
+all=" $* "
+case "$BREAK:$all" in
+    listing:*" -G "*) ;;
+    listing:*" --name-only "*) exit 128 ;;
+    others:*" ls-files "*) exit 128 ;;
+    naming:*" -G "*) exit 128 ;;
+    grep:*" grep "*) exit 128 ;;
+esac
+exec /usr/bin/git "$@"
+"#;
+        let dir = guard_repo("cannot-say");
+        fs::write(dir.join("new.sh"), "echo new\n").unwrap();
+        let bin = dir.with_extension("bin");
+        fs::create_dir_all(&bin).unwrap();
+        // Written by a child, so that no thread of this process holds the script open to write.
+        let st = Command::new("sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+                GIT,
+            ])
+            .arg(bin.join("git"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let read = |broken: &str| {
+            let path = format!("{}:/usr/bin:/bin", bin.display());
+            let vars = vec![
+                ("PATH".to_owned(), path),
+                ("BREAK".to_owned(), broken.to_owned()),
+            ];
+            skip_reading(
+                &Ctx::of(Arc::new(vars), Arc::new(Own)),
+                dir.to_str().unwrap(),
+            )
+        };
+        let mut wrong = vec![];
+        for broken in ["listing", "others"] {
+            if !matches!(read(broken), Skips::Unread) {
+                wrong.push(broken);
+            }
+        }
+        for broken in ["naming", "grep"] {
+            if !matches!(read(broken), Skips::Owed(_, g) if g == ["a"]) {
+                wrong.push(broken);
+            }
+        }
+        assert!(matches!(read("nothing"), Skips::Owed(_, g) if g.is_empty()));
+        assert!(wrong.is_empty(), "not closed for {wrong:?}");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&bin);
     }
 
     // spec: specs/ap/check.md#R11
@@ -8805,6 +8981,7 @@ mod tests {
             "pc_held",
             "cloud_lost",
             "budget_floor x 5",
+            "skip_paths_unread",
         ] {
             assert!(kept_off(yes, true) && kept_off(yes, false), "{yes}");
         }

@@ -3813,6 +3813,53 @@ fn r27_a_red_lost_or_busy_pc_check_owes_nothing() {
     assert!(!f.t.join("owed").exists());
 }
 
+// spec: specs/ap/check.md#R50
+// spec: specs/ap/door.md#R4
+#[test]
+fn r50_paths_git_cannot_list_are_not_run_and_ask_no_worker() {
+    if on_pc() {
+        return;
+    }
+    let f = Fake::new().with_policy();
+    skip_rows_at_base(&f);
+    commit_changes(&f, &["crates/ap/src/door.rs"]);
+    let (door, repo) = (f.door(), f.s("repo"));
+    let t = f.t.clone();
+    let r = f.request("implementer");
+    let running = f.start(r, true);
+    // The base's tree is gone: its commit is still read, and no diff against it.
+    in_repo(
+        &t,
+        "o=$(git rev-parse 'refs/remotes/origin/main^{tree}') && rm -f \".git/objects/${o%\"${o#??}\"}/${o#??}\" && ! git cat-file -e \"$o\"",
+    );
+    let before = pings(&t);
+    let (_, _, closing) = ask(&door, &check_request(&repo, PLACED));
+    let (closing, call) = split(closing);
+    assert_eq!(closing, Some(json!({"here": "skip_paths_unread"})));
+    assert!(call.is_some());
+    let ran = check_client(
+        &t,
+        &door,
+        &[&repo, "--", "./check", "test", "--shard", "one"],
+    );
+    assert_eq!(ran.status.code(), Some(75), "{ran:?}");
+    assert!(ran.stdout.is_empty(), "{ran:?}");
+    let err = text(&ran.stderr);
+    assert!(err.ends_with(&not_run("skip_paths_unread")), "{err}");
+    assert_eq!(pings(&t), before);
+    let last = rows_of(&t).pop().unwrap();
+    assert_eq!(
+        (&last["host"], &last["reason"], &last["command"]),
+        (
+            &json!("not_run"),
+            &json!("skip_paths_unread"),
+            &json!(PLACED)
+        )
+    );
+    let (_, result) = running.finish();
+    assert_eq!(result.unwrap().1, 0);
+}
+
 // spec: specs/ap/check.md#R27
 #[test]
 fn r27_a_check_outside_every_vps_skip_row_or_not_whole_goes_to_the_pc() {

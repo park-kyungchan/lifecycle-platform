@@ -24,6 +24,7 @@ elif cmd == 'ont':
 elif cmd == 'git':
     if 'fetch' in a: sys.exit(S['fetch_rc'])
     elif 'merge-base' in a and '--is-ancestor' not in a: print(S['mb_since'] if a[-1] == S['old'] else S['base'])
+    elif '--raw' in a: print(''.join(f':100644 100644 {S["base"]} {S["head"]} M\\0{p}\\0' for p in S.get('listed', [ln.split(' b/')[1] for ln in S['diff'].split('\\n') if ln.startswith('diff --git ')])), end=''); sys.exit(S['diff_rc'])
     elif 'diff' in a: print(S['diff'], end=''); sys.exit(S['diff_rc'])
     elif 'show' in a: print('Review policy')
 elif cmd == 'ap-adhoc-run':
@@ -105,4 +106,76 @@ class LeadReviewTest(unittest.TestCase):
             self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
             text = "\n".join(c["text"] for c in self._calls("prompt")); self.assertNotIn("Binary files", text, extra)
             for line in lines: self.assertIn(line, text, extra)
+    def test_18_a_nul_byte_hides_no_line(self):
+        # A file that Git takes for binary is shown as text, a NUL byte as U+2400; only a true picture or
+        # font is named and not shown.
+        g = self.task / "g.md"; g.write_text("Goal."); repo = self.root / "repo"; repo.mkdir(); real = shutil.which("git")
+        def git(*w): return subprocess.run([real, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *w], check=True, text=True, capture_output=True).stdout.strip()
+        def put(files):
+            for name, data in files.items(): (repo / name).parent.mkdir(exist_ok=True); (repo / name).write_bytes(data)
+            git("add", "-A"); git("commit", "-qm", "c"); return git("rev-parse", "HEAD")
+        png = lambda word: b"\x89PNG\r\n\x1a\n\0\0" + word + b"\n"
+        git("init", "-q"); base = put({"a.rs": b"one\n", "run.sh": b"echo a\n", "logo.png": png(b"old")}); git("update-ref", "refs/remotes/origin/main", base)
+        first = put({"a.rs": b"one\n// \0\nhidden_rs\n", "run.sh": b"echo a\n# \0\nhidden_sh\n", "blob": b"\0\0hidden_blob\n", "logo.png": png(b"pixels_one"), "Font.WOFF2": b"wOF2\0\1\0\0glyphs_one\n"})
+        head = put({"logo.png": png(b"pixels_two")})
+        (self.bin / "git").unlink(); (self.bin / "git").write_text(f'#!/bin/bash\nfor w; do [ "$w" != fetch ] || exit 0; done\nexec {real} "$@"\n'); (self.bin / "git").chmod(0o755)
+        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\nFix it.\n")
+        self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n", "reviews": [{"key": "rev0", "head": first, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]}); self._save()
+        differ = lambda name: f"Binary files a/{name} and b/{name} differ"
+        left_out = lambda name: f"diff --git a/{name} b/{name}\nBinary files differ (a picture or a font, not shown)"
+        for extra, shown, named in [((), ["+hidden_rs", "+hidden_sh", "hidden_blob", "// \u2400"], [left_out("logo.png"), left_out("Font.WOFF2")]), (("--since", first), [], [left_out("logo.png")])]:
+            self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, *extra, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
+            text = "\n".join(c["text"] for c in self._calls("prompt"))
+            for line in shown + named: self.assertIn(line, text, extra)
+            for hidden in ("pixels_", "glyphs_", "\0", differ("a.rs"), differ("run.sh"), differ("blob")): self.assertNotIn(hidden, text, extra)
+            self.assertEqual(sum("a NUL byte as \u2400" in line for line in self._calls("prompt")[0]["text"].splitlines()), 1, extra)
+        (repo / "logo.png").unlink(); inside = put({"logo.png/run.sh": b"# \0\nhidden_below\n"}); self.cfg.update({"head": inside, "adhoc_out": f"Verdict: accept\n{inside}\n\nok\n"}); self._save()
+        self.log.unlink(missing_ok=True); r = self._run(REVIEW, self._rargs(g, "--since", first, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
+        text = "\n".join(c["text"] for c in self._calls("prompt")); self.assertIn("+hidden_below", text); self.assertIn(left_out("logo.png"), text); self.assertNotIn("pixels_two", text)
+    def _repo(self):
+        """A real repository behind the script's `git` (only the fetch is not made), and `put`, which commits files."""
+        repo, real = self.root / "repo", shutil.which("git"); repo.mkdir()
+        def git(*w): return subprocess.run([real, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *w], check=True, text=True, capture_output=True).stdout.strip()
+        def put(files):
+            for name, data in files.items():
+                path = os.path.join(os.fsencode(repo), name); os.makedirs(os.path.dirname(path), exist_ok=True)
+                if os.path.lexists(path): os.unlink(path)
+                if isinstance(data, str): os.symlink(data, path)
+                else: Path(os.fsdecode(path)).write_bytes(data)
+            git("add", "-A"); git("commit", "-qm", "c"); return git("rev-parse", "HEAD")
+        git("init", "-q"); (self.bin / "git").unlink(); (self.bin / "git").write_text(f'#!/bin/bash\nfor w; do [ "$w" != fetch ] || exit 0; done\nexec {real} "$@"\n'); (self.bin / "git").chmod(0o755)
+        return repo, git, put
+    def _prompt(self, repo, head, *extra):
+        g = self.task / "g.md"; g.write_text("Goal."); self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n"}); self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g, *extra, "--clone", str(repo))); self.assertEqual(r.returncode, 0, r.stderr)
+        return "\n".join(c["text"] for c in self._calls("prompt"))
+    PNG = b"\x89PNG\r\n\x1a\n\0\0"
+    def test_19_no_path_hides_a_file(self):
+        repo, git, put = self._repo(); git("update-ref", "refs/remotes/origin/main", put({b"logo.png": self.PNG + b"old\n"}))
+        odd = {b"a\rb.sh": "cr", b"a\tb.sh": "tab", b"a\nb.sh": "newline", b"a\xffb.sh": "not_utf8", b'a"\\b.sh': "quote", "\ud55c.sh".encode(): "hangul", b"x b/x": "space"}
+        text = self._prompt(repo, put({b"logo.png": self.PNG + b"new\n", b"n\r\xff.png": self.PNG + b"pixels\n", **{p: f"echo hidden_{w}\n".encode() for p, w in odd.items()}}))
+        for word in odd.values(): self.assertIn(f"+echo hidden_{word}\n", text)
+        for name in ('a/logo.png b/logo.png', '"a/n\\r\\377.png" "b/n\\r\\377.png"'): self.assertIn(f"diff --git {name}\nBinary files differ (a picture or a font, not shown)", text)
+        self.assertNotIn("pixels", text)
+        # The change cannot leave out its own submodule either.
+        (repo / ".gitmodules").write_text('[submodule "s"]\n\tpath = s\n\turl = ./s\n\tignore = all\n'); git("add", "-A")
+        for commit in ("1" * 40, "2" * 40): git("update-index", "--add", "--cacheinfo", f"160000,{commit},s"); git("commit", "-qm", "s"); git("update-ref", "refs/remotes/origin/main", "HEAD~1")
+        self.assertIn("+Subproject commit " + "2" * 40, self._prompt(repo, git("rev-parse", "HEAD")))
+    def test_20_a_listed_path_without_a_section_ends_without_a_review(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        for listed in (["x.py", "gone.sh"], ["x.py", "gone.sh\0odd"]):
+            self.log.unlink(missing_ok=True); self.cfg["listed"] = listed; self._save(); r = self._run(REVIEW, self._rargs(g)); self.assertEqual(r.returncode, 2, listed)
+            self.assertRegex(r.stderr, "^(path_not_shown: .*gone|paths_unread: )"); self.assertEqual(self._calls("ap") + self._calls("ap-adhoc-run"), [], listed)
+    def test_21_only_a_true_picture_is_left_out(self):
+        repo, git, put = self._repo(); pic = self.PNG + b"pixels_old\n"
+        git("update-ref", "refs/remotes/origin/main", put({b"text.png": pic, b"nul.png": pic, b"gif.gif": b"GIF89a\0pixels_old\n", b"link.png": pic, b"was.png": b"echo was_script\n", b"gone.png": pic, b"dir": b"echo was_file\n"}))
+        (repo / "gone.png").unlink(); (repo / "dir").unlink()
+        text = self._prompt(repo, put({b"text.png": b"echo new_text\n", b"nul.png": b"# \0\necho new_nul\n", b"gif.gif": b"GIF89a=1\necho new_gif\n", b"link.png": "GIF89a/new_link", b"was.png": self.PNG + b"new\n", b"dir/in.png": self.PNG + b"pixels_in\n"}))
+        for line in ("+echo new_text", "+echo new_nul", "+echo new_gif", "+GIF89a/new_link", "-echo was_script", "-echo was_file"): self.assertIn(line, text)
+        for name in ("gone.png", "dir/in.png"): self.assertIn(f"diff --git a/{name} b/{name}\nBinary files differ (a picture or a font, not shown)", text)
+        self.assertNotIn("pixels_in", text)
+    def test_22_a_carriage_return_or_a_form_feed_makes_no_line_look_unchanged(self):
+        repo, git, put = self._repo(); git("update-ref", "refs/remotes/origin/main", put({b"a.py": b"one\n"}))
+        text = self._prompt(repo, put({b"a.py": b"one\n# a\r hidden_cr()\n# b\x0c hidden_ff()\n"}), "--part", "20")
+        self.assertIn("+# a\u240d hidden_cr()\n", text); self.assertIn("+# b\x0c hidden_ff()\n", text); self.assertNotIn("\r", text)
 if __name__ == "__main__": unittest.main()
