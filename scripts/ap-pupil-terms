@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the daily pupil-terms roster from the academy store and scan origin/main.
+"""Build the daily pupil-terms rosters from the academy store and second list, and scan origin/main.
 
 Reads names, slugs and ids read-only from the academy SQLite store (tables `history` and `heads`,
 so pupils who left stay in the list) and from the legacy capture roster files when present.
@@ -9,10 +9,21 @@ exclusive lock by atomic rename, leaving unchanged content untouched. Refuses wi
 `{"backend":"sqlite"}` (`store_moved`), the store cannot be read, yields no pupil, an existing
 legacy file cannot be read, or a term in the existing roster would be dropped.
 
+Also reads an optional second source (`--second-names`, default `/var/lib/studio/export/names.json`,
+a regular non-symlink JSON list of strings, at most 1 MiB). When present, writes `roster-studio.json`
+beside `roster.json` (0600, using the same writer; names as `student_name`, values of digits, spaces
+and hyphens only as `student_id` with and without hyphens, at least 2 characters after trimming,
+placeholders excluded). Terms may leave this second list. Refuses with `second_names_unreadable`
+when the source is unreadable, a symlink, oversized, empty, or of another form, leaving any existing
+`roster-studio.json` untouched; when the source is absent, an existing `roster-studio.json` stays
+and is used.
+
 Then scans `origin/main` as last fetched (no network) in every Git clone directly under
 `/root/workspace/platforms` and in `/root/workspace/external/reference-docs` using
-`git grep -a -F -c -z -f <0600 temp file>`, removed on every exit. Prints one JSON line of counts
-only (never a path, term, name, id or slug). Exits 1 when an active repository holds a term or a
+`git grep -a -F -c -z -f <0600 temp file>`, removed on every exit. The first list is searched as
+today; a term of the second list counts only where the character before it is not a Hangul syllable
+(U+AC00..U+D7A3). Prints one JSON line of counts only (`pupils`, `terms`, `second_terms`, `written`,
+`repos`; never a path, term, name, id or slug). Exits 1 when an active repository holds a term or a
 refusal or scan error occurs, 0 otherwise. Clones in `RETIRED_REPOS` are counted with status
 `"retired"` and do not fail the run on hits.
 """
@@ -35,6 +46,9 @@ from pathlib import Path
 DEFAULT_ACADEMY_DB = "/var/lib/ontology-platform/academy/academy_memory.sqlite"
 DEFAULT_OLD_GLOB = "/root/.local/share/academy-capture-20261113/inputs/students-*.json"
 DEFAULT_TARGET = "/var/lib/agent-platform/private/pupil-terms/roster.json"
+DEFAULT_SECOND_NAMES = "/var/lib/studio/export/names.json"
+SECOND_ROSTER_NAME = "roster-studio.json"
+SECOND_NAMES_MAX = 1024 * 1024
 DEFAULT_PLATFORMS_DIR = "/root/workspace/platforms"
 DEFAULT_EXTRA_REPO = "/root/workspace/external/reference-docs"
 PLACEHOLDER_TERMS = frozenset(
@@ -44,6 +58,8 @@ PLACEHOLDER_TERMS = frozenset(
 RETIRED_REPOS = frozenset({"education-dc-gang-a"})
 MARKER_MAX = 4096
 TERM_SPLIT_RE = re.compile(r"[\r\n\x00]+")
+PHONE_RE = re.compile(r"^[0-9 -]+$")
+REF_PREFIX = b"refs/remotes/origin/main:"
 
 
 def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -293,6 +309,68 @@ def load_old_files(
     return paired, names_only, ids_only
 
 
+def load_second_names(path: Path) -> tuple[set[str], set[str]] | None:
+    """Load the optional second source (JSON list of strings, regular file, <= 1 MiB)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        fail("second_names_unreadable")
+    if (
+        stat.S_ISLNK(st.st_mode)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_size > SECOND_NAMES_MAX
+    ):
+        fail("second_names_unreadable")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > SECOND_NAMES_MAX:
+            fail("second_names_unreadable")
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(SECOND_NAMES_MAX + 1)
+    except OSError:
+        fail("second_names_unreadable")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > SECOND_NAMES_MAX:
+        fail("second_names_unreadable")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, TypeError):
+        fail("second_names_unreadable")
+    if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+        fail("second_names_unreadable")
+
+    names_only: set[str] = set()
+    ids_only: set[str] = set()
+    for item in data:
+        for part in split_term(item, 2):
+            if is_placeholder(part):
+                continue
+            if PHONE_RE.fullmatch(part):
+                if any(ch.isdigit() for ch in part):
+                    ids_only.add(part)
+                    compact = part.replace("-", "")
+                    if len(compact) >= 2 and not is_placeholder(compact):
+                        ids_only.add(compact)
+            else:
+                names_only.add(part)
+    if not (names_only or ids_only):
+        fail("second_names_unreadable")
+    return names_only, ids_only
+
+
 def build_records(
     paired: set[tuple[str, str]],
     names_only: set[str],
@@ -444,6 +522,24 @@ def write_roster_atomic(target: Path, payload: bytes) -> None:
         fail("write_failed")
 
 
+def sync_roster(
+    target: Path, payload: bytes, new_terms: set[str], *, allow_drop: bool
+) -> bool:
+    """Write roster atomically if changed (checking mode 0600 and optionally terms_dropped)."""
+    existing_bytes, existing_mode, existing_terms = read_existing_target(target)
+    if not allow_drop and existing_terms - new_terms:
+        fail("terms_dropped")
+    if existing_bytes == payload:
+        if existing_mode != 0o600:
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                fail("write_failed")
+        return False
+    write_roster_atomic(target, payload)
+    return True
+
+
 def discover_repos(
     platforms_dir: str, extra_repos: list[str]
 ) -> tuple[list[Path], list[str]]:
@@ -493,9 +589,8 @@ def discover_repos(
     return repos, missing_extra
 
 
-def parse_grep_counts(output: bytes) -> tuple[int, int]:
-    files = 0
-    lines = 0
+def parse_grep_file_counts(output: bytes, prefix: bytes) -> dict[bytes, int]:
+    counts: dict[bytes, int] = {}
     pos = 0
     length = len(output)
     while pos < length:
@@ -505,12 +600,86 @@ def parse_grep_counts(output: bytes) -> tuple[int, int]:
         nl = output.find(b"\n", nul + 1)
         if nl == -1:
             nl = length
-        count_bytes = output[nul + 1 : nl]
-        count = int(count_bytes)
-        files += 1
-        lines += count
+        path = output[pos:nul]
+        if path.startswith(prefix):
+            path = path[len(prefix) :]
+        counts[path] = int(output[nul + 1 : nl])
         pos = nl + 1
-    return files, lines
+    return counts
+
+
+def parse_grep_counts(output: bytes) -> tuple[int, int]:
+    counts = parse_grep_file_counts(output, REF_PREFIX)
+    return len(counts), sum(counts.values())
+
+
+def preceded_by_hangul(line: bytes, idx: int) -> bool:
+    """Return True when the UTF-8 character directly before byte offset idx is a Hangul syllable."""
+    if idx < 3:
+        return False
+    try:
+        ch = line[idx - 3 : idx].decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return len(ch) == 1 and "\uac00" <= ch <= "\ud7a3"
+
+
+def line_has_second_term(line: bytes, terms: tuple[bytes, ...]) -> bool:
+    for term in terms:
+        start = 0
+        while True:
+            idx = line.find(term, start)
+            if idx == -1:
+                break
+            if not preceded_by_hangul(line, idx):
+                return True
+            start = idx + 1
+    return False
+
+
+def scan_second_file(
+    repo: Path,
+    path: bytes,
+    terms2: tuple[bytes, ...],
+    terms1: tuple[bytes, ...] | None,
+    git_env: dict[str, str],
+) -> tuple[bool, int] | None:
+    """Stream blob at origin/main:<path>; return (has_second_hit, total_lines) or None on error."""
+    try:
+        proc = subprocess.Popen(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "cat-file",
+                "blob",
+                os.fsdecode(REF_PREFIX + path),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=git_env,
+        )
+    except OSError:
+        return None
+    has_hit2 = False
+    total = 0
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            hit2 = line_has_second_term(raw_line, terms2)
+            if hit2:
+                has_hit2 = True
+                total += 1
+            elif terms1 is not None and any(t in raw_line for t in terms1):
+                total += 1
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+        rc = proc.wait()
+    if rc != 0:
+        return None
+    return has_hit2, total
 
 
 def scan_repos(
@@ -518,24 +687,38 @@ def scan_repos(
     terms: set[str],
     scratch_dir: Path,
     missing_extra: list[str] = (),
+    second_terms: set[str] = (),
 ) -> tuple[list[dict[str, object]], bool]:
     results: list[dict[str, object]] = [
         {"name": name, "status": "error", "files": 0, "lines": 0}
         for name in missing_extra
     ]
     hit_or_error = bool(missing_extra)
-    terms_path: str | None = None
+    temp_paths: list[str] = []
     prev_handlers: dict[int, object] = {}
 
     def cleanup_terms() -> None:
-        nonlocal terms_path
-        if terms_path is not None:
-            path = terms_path
-            terms_path = None
+        while temp_paths:
+            path = temp_paths.pop()
             try:
                 os.unlink(path)
             except OSError:
                 pass
+
+    def write_terms_file(values: set[str]) -> str:
+        fd, path = tempfile.mkstemp(prefix=".terms.", dir=str(scratch_dir))
+        temp_paths.append(path)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fd = -1
+                for term in sorted(values):
+                    if term and "\n" not in term and "\x00" not in term:
+                        fh.write(term.encode("utf-8") + b"\n")
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return path
 
     def handle_signal(signum: int, _frame: object) -> None:
         cleanup_terms()
@@ -546,17 +729,21 @@ def scan_repos(
         signal.signal(sig, handle_signal)
 
     try:
-        fd, terms_path = tempfile.mkstemp(prefix=".terms.", dir=str(scratch_dir))
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fd = -1
-                for term in sorted(terms):
-                    if term and "\n" not in term and "\x00" not in term:
-                        fh.write(term.encode("utf-8") + b"\n")
-        finally:
-            if fd >= 0:
-                os.close(fd)
+        terms1_path = write_terms_file(terms)
+        terms1_bytes = tuple(
+            t.encode("utf-8")
+            for t in sorted(terms)
+            if t and "\n" not in t and "\x00" not in t
+        )
+        terms2_path: str | None = None
+        terms2_bytes: tuple[bytes, ...] = ()
+        if second_terms:
+            terms2_path = write_terms_file(second_terms)
+            terms2_bytes = tuple(
+                t.encode("utf-8")
+                for t in sorted(second_terms)
+                if t and "\n" not in t and "\x00" not in t
+            )
 
         git_env = {**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
         for repo in repos:
@@ -612,7 +799,7 @@ def scan_repos(
                         "-c",
                         "-z",
                         "-f",
-                        terms_path,
+                        terms1_path,
                         "refs/remotes/origin/main",
                     ],
                     stdin=subprocess.DEVNULL,
@@ -627,38 +814,81 @@ def scan_repos(
                 hit_or_error = True
                 continue
 
+            hits: dict[bytes, int] = {}
+            repo_error = False
             if proc.returncode == 1:
-                results.append(
-                    {
-                        "name": repo.name,
-                        "status": "retired" if is_retired else "ok",
-                        "files": 0,
-                        "lines": 0,
-                    }
-                )
+                hits = {}
             elif proc.returncode == 0:
                 try:
-                    files, lines = parse_grep_counts(proc.stdout)
+                    hits = parse_grep_file_counts(proc.stdout, REF_PREFIX)
                 except ValueError:
-                    results.append(
-                        {"name": repo.name, "status": "error", "files": 0, "lines": 0}
-                    )
-                    hit_or_error = True
-                    continue
-                results.append(
-                    {
-                        "name": repo.name,
-                        "status": "retired" if is_retired else "ok",
-                        "files": files,
-                        "lines": lines,
-                    }
-                )
-                if not is_retired and (files > 0 or lines > 0):
-                    hit_or_error = True
+                    repo_error = True
             else:
+                repo_error = True
+
+            if not repo_error and terms2_path is not None:
+                try:
+                    proc2 = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(repo),
+                            "grep",
+                            "-a",
+                            "-F",
+                            "-l",
+                            "-z",
+                            "-f",
+                            terms2_path,
+                            "refs/remotes/origin/main",
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        env=git_env,
+                    )
+                except OSError:
+                    repo_error = True
+                else:
+                    if proc2.returncode == 0:
+                        for raw_entry in proc2.stdout.split(b"\x00"):
+                            if not raw_entry:
+                                continue
+                            path = (
+                                raw_entry[len(REF_PREFIX) :]
+                                if raw_entry.startswith(REF_PREFIX)
+                                else raw_entry
+                            )
+                            t1 = terms1_bytes if path in hits else None
+                            res2 = scan_second_file(
+                                repo, path, terms2_bytes, t1, git_env
+                            )
+                            if res2 is None:
+                                repo_error = True
+                                break
+                            has_hit2, total = res2
+                            if has_hit2:
+                                hits[path] = total
+                    elif proc2.returncode != 1:
+                        repo_error = True
+
+            if repo_error:
                 results.append(
                     {"name": repo.name, "status": "error", "files": 0, "lines": 0}
                 )
+                hit_or_error = True
+                continue
+
+            files, lines = len(hits), sum(hits.values())
+            results.append(
+                {
+                    "name": repo.name,
+                    "status": "retired" if is_retired else "ok",
+                    "files": files,
+                    "lines": lines,
+                }
+            )
+            if not is_retired and (files > 0 or lines > 0):
                 hit_or_error = True
     except OSError:
         cleanup_terms()
@@ -673,10 +903,11 @@ def scan_repos(
 
 def main() -> None:
     ap = argparse.ArgumentParser(
-        description="Build the pupil-terms roster from the academy store and scan origin/main."
+        description="Build the pupil-terms rosters from the academy store and second list, and scan origin/main."
     )
     ap.add_argument("--academy-db", default=DEFAULT_ACADEMY_DB)
     ap.add_argument("--old-glob", default=DEFAULT_OLD_GLOB)
+    ap.add_argument("--second-names", default=DEFAULT_SECOND_NAMES)
     ap.add_argument("--target", default=DEFAULT_TARGET)
     ap.add_argument("--platforms-dir", default=DEFAULT_PLATFORMS_DIR)
     ap.add_argument("--extra-repo", action="append", default=None)
@@ -690,6 +921,9 @@ def main() -> None:
         academy_db
     )
     old_paired, old_names, old_ids = load_old_files(args.old_glob)
+    second_input = (
+        load_second_names(Path(args.second_names)) if args.second_names else None
+    )
 
     store_flat = (
         {n for n, _ in store_paired}
@@ -720,27 +954,31 @@ def main() -> None:
 
     payload = (json.dumps(records, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
+    second_payload: bytes | None = None
+    second_terms: set[str] = set()
+    if second_input is not None:
+        s_names, s_ids = second_input
+        second_records, second_terms = build_records(set(), s_names, s_ids, set())
+        if not second_terms:
+            fail("second_names_unreadable")
+        second_payload = (
+            json.dumps(second_records, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+
     ensure_private_dirs(target)
     lock_fd = open_lock(target.parent / ".lock")
     try:
         check_store_not_moved(academy_db)
-        existing_bytes, existing_mode, existing_terms = read_existing_target(target)
-        if existing_terms - new_terms:
-            fail("terms_dropped")
-        if existing_bytes == payload:
-            written = False
-            if existing_mode != 0o600:
-                try:
-                    os.chmod(target, 0o600)
-                except OSError:
-                    fail("write_failed")
+        written = sync_roster(target, payload, new_terms, allow_drop=False)
+        second_target = target.parent / SECOND_ROSTER_NAME
+        if second_payload is not None:
+            sync_roster(second_target, second_payload, second_terms, allow_drop=True)
         else:
-            write_roster_atomic(target, payload)
-            written = True
+            _, _, second_terms = read_existing_target(second_target)
 
         repos, missing_extra = discover_repos(args.platforms_dir, extra_repos)
         repo_results, hit_or_error = scan_repos(
-            repos, new_terms, target.parent, missing_extra
+            repos, new_terms, target.parent, missing_extra, second_terms
         )
     finally:
         os.close(lock_fd)
@@ -748,6 +986,7 @@ def main() -> None:
     summary = {
         "pupils": len(store_pupils) + extra_old_pupils,
         "terms": len(new_terms),
+        "second_terms": len(second_terms),
         "written": written,
         "repos": repo_results,
     }
