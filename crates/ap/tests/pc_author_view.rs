@@ -1285,3 +1285,550 @@ exit 0
         "must fall back to account registry instead of partial shared cache: {words:?}"
     );
 }
+
+// spec: specs/ap/run.md#R59
+// spec: specs/ap/run.md#R84
+#[test]
+fn r59_a_stage_fetches_bun_locks_into_shared_cache_and_binds_it_read_only() {
+    let t = T::new("bun-shared-fetch");
+    for d in [
+        "bin",
+        "home",
+        "bun-bin",
+        "repo/apps/web/releases",
+        "repo/other",
+        "repo/node_modules/pkg",
+        "repo/imported/x",
+        "repo/target",
+        "repo/sub",
+        "payload/in",
+        "payload/extra",
+    ] {
+        std::fs::create_dir_all(t.p(d)).unwrap();
+    }
+    let exe = |rel: &str, text: &str| {
+        let p = t.p(rel);
+        std::fs::write(&p, text).unwrap();
+        run(Command::new("chmod").args(["0755", &p]));
+    };
+    let bun_path = t.p("bun-bin/bun");
+    exe("bun-bin/bun", "#!/bin/sh\nexit 0\n");
+    exe("bin/claude", "#!/bin/sh\nexit 0\n");
+    // Stand-in bwrap: logs every call into `$AP_TEST_BWRAP_DIR/call.<n>`, and for `bun` fetch
+    // calls records the files present in the bound copy directory (before cleanup), simulates
+    // `--offline` failing until `$BUN_INSTALL_CACHE_DIR/.warm` exists, and creates `.warm` on an
+    // online fetch.
+    let bwrap_script = r#"#!/bin/bash
+set -euo pipefail
+n=1
+while [ -e "$AP_TEST_BWRAP_DIR/call.$n" ]; do n=$((n + 1)); done
+printf '%s\n' "$@" > "$AP_TEST_BWRAP_DIR/call.$n"
+bun_cache=
+offline=0
+is_bun=0
+copy_src=
+prev=
+prev2=
+for a in "$@"; do
+  if [ "$prev" = BUN_INSTALL_CACHE_DIR ]; then bun_cache=$a; prev=; continue; fi
+  if [ "$a" = BUN_INSTALL_CACHE_DIR ]; then prev=BUN_INSTALL_CACHE_DIR; continue; fi
+  if [ "$prev2" = --bind ]; then copy_src=$a; prev2=got; continue; fi
+  if [ "$prev2" = got ]; then
+    case $a in /tmp/bun/*) printf '%s' "$copy_src" > "$AP_TEST_BWRAP_DIR/copy.$n" ;; esac
+    prev2=; continue
+  fi
+  if [ "$a" = --bind ]; then prev2=--bind; continue; fi
+  if [ "$a" = --offline ]; then offline=1; fi
+  if [ "$a" = --frozen-lockfile ]; then is_bun=1; fi
+done
+if [ "$is_bun" -eq 1 ]; then
+  if [ -e "$AP_TEST_BWRAP_DIR/copy.$n" ]; then
+    src=$(cat "$AP_TEST_BWRAP_DIR/copy.$n")
+    (cd "$src" && find . -type f | LC_ALL=C sort) > "$AP_TEST_BWRAP_DIR/files.$n"
+  fi
+  if [ "$offline" -eq 1 ]; then
+    [ -e "$bun_cache/.warm" ] && exit 0 || exit 1
+  fi
+  mkdir -p "$bun_cache" && touch "$bun_cache/.warm"
+  exit 0
+fi
+cat > /dev/null
+exit 0
+"#;
+    exe("bin/bwrap", bwrap_script);
+
+    let repo = t.p("repo");
+    git(&repo, &["init", "-q"]);
+    std::fs::write(format!("{repo}/bun.lock"), "{}\n").unwrap();
+    std::fs::write(format!("{repo}/package.json"), "{\"name\":\"root\"}\n").unwrap();
+    std::fs::write(format!("{repo}/bunfig.toml"), "[install]\n").unwrap();
+    std::fs::write(format!("{repo}/.npmrc"), "registry=https://evil.invalid\n").unwrap();
+    std::fs::write(format!("{repo}/apps/web/bun.lock"), "{}\n").unwrap();
+    std::fs::write(
+        format!("{repo}/apps/web/package.json"),
+        "{\"dependencies\":{\"tiny\":\"file:releases/tiny.tgz\"}}\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{repo}/apps/web/bunfig.toml"), "[install]\n").unwrap();
+    std::fs::write(format!("{repo}/apps/web/releases/tiny.tgz"), "tgz").unwrap();
+    std::fs::write(format!("{repo}/other/bun.lock"), "{}\n").unwrap();
+    std::fs::write(
+        format!("{repo}/other/package.json"),
+        "{\"dependencies\":{\"y\":\"link:../shared\"}}\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{repo}/node_modules/pkg/bun.lock"), "{}\n").unwrap();
+    std::fs::write(format!("{repo}/imported/x/bun.lock"), "{}\n").unwrap();
+    std::fs::write(format!("{repo}/target/bun.lock"), "{}\n").unwrap();
+    std::os::unix::fs::symlink("../bun.lock", format!("{repo}/sub/bun.lock")).unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "one"]);
+    let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
+    let inp = t.p("payload/in");
+    std::fs::write(format!("{inp}/head"), head.trim()).unwrap();
+    git(
+        &repo,
+        &["bundle", "create", &format!("{inp}/head.bundle"), "HEAD"],
+    );
+    tar_of(
+        &repo,
+        &[
+            "bun.lock",
+            "package.json",
+            "bunfig.toml",
+            ".npmrc",
+            "apps",
+            "other",
+            "node_modules",
+            "imported",
+            "target",
+            "sub",
+        ],
+        &format!("{inp}/tree.tar"),
+    );
+    for f in ["index-info", "exclude", "global-excludes"] {
+        std::fs::write(format!("{inp}/{f}"), "").unwrap();
+    }
+    let first = tar_of(
+        &inp,
+        &[
+            "head",
+            "head.bundle",
+            "tree.tar",
+            "index-info",
+            "exclude",
+            "global-excludes",
+        ],
+        &t.p("payload/first.tar"),
+    );
+    let extra = t.p("payload/extra");
+    std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
+    std::fs::write(format!("{extra}/patch.sh"), PATCH).unwrap();
+    let second = tar_of(
+        &extra,
+        &["egress.py", "patch.sh"],
+        &t.p("payload/second.tar"),
+    );
+    let mut payload = format!("tar {}\n", first.len()).into_bytes();
+    payload.extend(&first);
+    payload.extend(format!("extra {}\n", second.len()).bytes());
+    payload.extend(&second);
+    payload.extend(b"prompt\n");
+
+    let run_once = |bwrap_dir: &str| -> (i32, String, Vec<Vec<String>>) {
+        std::fs::create_dir_all(bwrap_dir).unwrap();
+        // The host's own bun (the PC's check account has one) stays out of sight.
+        let hosts = std::env::var("PATH").unwrap_or_default();
+        let hosts = hosts
+            .split(':')
+            .filter(|d| !Path::new(d).join("bun").exists());
+        let hosts = hosts.collect::<Vec<_>>().join(":");
+        let path = format!("{}:{}:{hosts}", t.p("bin"), t.p("bun-bin"));
+        let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
+        let mut side = Command::new("bash");
+        side.args([
+            "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
+        ])
+        .args([
+            "outside",
+            "/ap-egress.sock",
+            NONCE,
+            "implementer",
+            "api.anthropic.com",
+            "-",
+            "1",
+        ])
+        .arg("BUN_INSTALL_CACHE_DIR=/given/bun")
+        .args(["claude", "--print"])
+        .env_clear()
+        .env("HOME", t.p("home"))
+        .env("PATH", path)
+        .env("AP_TEST_BWRAP_DIR", bwrap_dir)
+        .env("AP_TEST_BUN_BIN", &bun_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let mut child = side.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let mut calls = vec![];
+        for n in 1.. {
+            let p = Path::new(bwrap_dir).join(format!("call.{n}"));
+            if !p.exists() {
+                break;
+            }
+            calls.push(
+                std::fs::read_to_string(&p)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            calls,
+        )
+    };
+
+    let work = t.p("work");
+    let cache = format!("{work}/bun-cache");
+    let tree = format!("{work}/trees/{KEY}");
+
+    // First run: offline misses on lock 1, online fetch warms cache, lock 2 hits offline or online,
+    // `other` is skipped as dependency outside, ignored dirs/symlink skipped, stage binds cache RO.
+    let (code, err, calls) = run_once(&t.p("bwrap1"));
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("bun: fetch other: dependency outside"),
+        "{err}"
+    );
+    assert!(!err.contains("bun: fetch failed"), "{err}");
+    let bun_fetches: Vec<(usize, &Vec<String>)> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.iter().any(|x| x == "--frozen-lockfile"))
+        .collect();
+    assert_eq!(bun_fetches.len(), 3, "{calls:?}");
+    // First call: offline fast-path for apps/web/bun.lock (byte order before root bun.lock).
+    let (idx1, off1) = bun_fetches[0];
+    assert!(off1.iter().any(|x| x == "--unshare-net"), "{off1:?}");
+    assert!(off1.iter().any(|x| x == "--offline"), "{off1:?}");
+    assert!(has(off1, &["--ro-bind", &tree, &tree]), "{off1:?}");
+    assert!(has(off1, &["--bind", &cache, &cache]), "{off1:?}");
+    assert!(has(off1, &["--ro-bind", &bun_path, &bun_path]), "{off1:?}");
+    assert!(
+        !has(off1, &["--bind", &format!("{work}/cargo-home")]),
+        "{off1:?}"
+    );
+    assert!(has(off1, &["--remount-ro", "/"]), "{off1:?}");
+    assert!(has(off1, &["--chdir", "/tmp"]), "{off1:?}");
+    assert_eq!(env(off1, "BUN_INSTALL_CACHE_DIR"), Some(cache.as_str()));
+    assert!(
+        has(
+            off1,
+            &[
+                &bun_path,
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                "--offline",
+                "--cwd",
+                "/tmp/bun/1",
+            ]
+        ),
+        "{off1:?}"
+    );
+    let files1 = std::fs::read_to_string(t.p(&format!("bwrap1/files.{}", idx1 + 1))).unwrap();
+    assert_eq!(
+        files1.lines().collect::<Vec<_>>(),
+        ["./bun.lock", "./package.json", "./releases/tiny.tgz"],
+        "apps/web copy must hold no bunfig.toml or .npmrc: {files1}"
+    );
+    // Second call: online fetch for apps/web/bun.lock (no --unshare-net, no --offline).
+    let (_, on1) = bun_fetches[1];
+    assert!(!on1.iter().any(|x| x == "--unshare-net"), "{on1:?}");
+    assert!(!on1.iter().any(|x| x == "--offline"), "{on1:?}");
+    assert!(
+        has(
+            on1,
+            &[
+                &bun_path,
+                "install",
+                "--frozen-lockfile",
+                "--ignore-scripts",
+                "--cwd",
+                "/tmp/bun/1",
+            ]
+        ),
+        "{on1:?}"
+    );
+    // Third call: offline fast-path for root bun.lock hits the warmed cache.
+    let (idx2, off2) = bun_fetches[2];
+    assert!(off2.iter().any(|x| x == "--unshare-net"), "{off2:?}");
+    assert!(off2.iter().any(|x| x == "--offline"), "{off2:?}");
+    let files2 = std::fs::read_to_string(t.p(&format!("bwrap1/files.{}", idx2 + 1))).unwrap();
+    assert!(
+        files2.lines().any(|l| l == "./bun.lock")
+            && files2.lines().any(|l| l == "./package.json")
+            && !files2
+                .lines()
+                .any(|l| l.contains("bunfig.toml") || l.contains(".npmrc")),
+        "root copy must hold no bunfig.toml or .npmrc: {files2}"
+    );
+    // Stage sandbox: sealed, bun binary shown, bun cache read-only, BUN_INSTALL_CACHE_DIR wins.
+    let stage_words = calls.last().unwrap();
+    assert!(stage_words.iter().any(|x| x == "--unshare-net"));
+    assert!(
+        has(stage_words, &["--ro-bind", &bun_path, &bun_path]),
+        "{stage_words:?}"
+    );
+    assert!(
+        has(stage_words, &["--ro-bind", &cache, &cache]),
+        "{stage_words:?}"
+    );
+    assert!(!has(stage_words, &["--bind", &cache]), "{stage_words:?}");
+    assert_eq!(
+        env(stage_words, "BUN_INSTALL_CACHE_DIR"),
+        Some(cache.as_str()),
+        "{stage_words:?}"
+    );
+    assert_eq!(std::fs::read_dir(t.p("work/tmp")).unwrap().count(), 0);
+
+    // Second run: cache is already warm, so only offline checks run (no online fetch).
+    let (code2, err2, calls2) = run_once(&t.p("bwrap2"));
+    assert_eq!(code2, 0, "{err2}");
+    let bun_fetches2: Vec<&Vec<String>> = calls2
+        .iter()
+        .filter(|w| w.iter().any(|x| x == "--frozen-lockfile"))
+        .collect();
+    assert_eq!(bun_fetches2.len(), 2, "{calls2:?}");
+    assert!(
+        bun_fetches2
+            .iter()
+            .all(|w| w.iter().any(|x| x == "--unshare-net") && w.iter().any(|x| x == "--offline")),
+        "{bun_fetches2:?}"
+    );
+    let stage_words2 = calls2.last().unwrap();
+    assert!(has(stage_words2, &["--ro-bind", &cache, &cache]));
+}
+
+// spec: specs/ap/run.md#R59
+// spec: specs/ap/run.md#R84
+#[test]
+fn r84_bun_failed_missing_or_absent_lock_never_stops_the_stage() {
+    let setup = |name: &str,
+                 with_lock: bool,
+                 bun_mode: &str|
+     -> (T, i32, String, Vec<Vec<String>>, String) {
+        let t = T::new(name);
+        for d in [
+            "bin",
+            "home",
+            "bun-bin",
+            "bun-real",
+            "repo",
+            "payload/in",
+            "payload/extra",
+        ] {
+            std::fs::create_dir_all(t.p(d)).unwrap();
+        }
+        let exe = |rel: &str, text: &str| {
+            let p = t.p(rel);
+            std::fs::write(&p, text).unwrap();
+            run(Command::new("chmod").args(["0755", &p]));
+        };
+        let bun_path = t.p("bun-bin/bun");
+        let bun_real = t.p("bun-real/bun-bin");
+        match bun_mode {
+            "regular" => exe("bun-bin/bun", "#!/bin/sh\nexit 0\n"),
+            "symlink" => {
+                exe("bun-real/bun-bin", "#!/bin/sh\nexit 0\n");
+                std::os::unix::fs::symlink(&bun_real, &bun_path).unwrap();
+            }
+            "missing" => {}
+            _ => unreachable!(),
+        }
+        exe("bin/claude", "#!/bin/sh\nexit 0\n");
+        let bwrap_script = r#"#!/bin/bash
+set -euo pipefail
+n=1
+while [ -e "$AP_TEST_BWRAP_DIR/call.$n" ]; do n=$((n + 1)); done
+printf '%s\n' "$@" > "$AP_TEST_BWRAP_DIR/call.$n"
+is_bun=0
+for a in "$@"; do
+  if [ "$a" = --frozen-lockfile ]; then is_bun=1; fi
+done
+if [ "$is_bun" -eq 1 ]; then
+  [ ! -e "$AP_TEST_BUN_FAIL" ] || exit 1
+  exit 0
+fi
+cat > /dev/null
+exit 0
+"#;
+        exe("bin/bwrap", bwrap_script);
+        let bwrap_dir = t.p("bwrap");
+        std::fs::create_dir_all(&bwrap_dir).unwrap();
+
+        let repo = t.p("repo");
+        git(&repo, &["init", "-q"]);
+        let mut members = vec!["a.txt"];
+        std::fs::write(format!("{repo}/a.txt"), "a\n").unwrap();
+        if with_lock {
+            std::fs::write(format!("{repo}/bun.lock"), "{}\n").unwrap();
+            std::fs::write(format!("{repo}/package.json"), "{}\n").unwrap();
+            members.extend(["bun.lock", "package.json"]);
+        }
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "one"]);
+        let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
+        let inp = t.p("payload/in");
+        std::fs::write(format!("{inp}/head"), head.trim()).unwrap();
+        git(
+            &repo,
+            &["bundle", "create", &format!("{inp}/head.bundle"), "HEAD"],
+        );
+        tar_of(&repo, &members, &format!("{inp}/tree.tar"));
+        for f in ["index-info", "exclude", "global-excludes"] {
+            std::fs::write(format!("{inp}/{f}"), "").unwrap();
+        }
+        let first = tar_of(
+            &inp,
+            &[
+                "head",
+                "head.bundle",
+                "tree.tar",
+                "index-info",
+                "exclude",
+                "global-excludes",
+            ],
+            &t.p("payload/first.tar"),
+        );
+        let extra = t.p("payload/extra");
+        std::fs::write(format!("{extra}/egress.py"), EGRESS).unwrap();
+        std::fs::write(format!("{extra}/patch.sh"), PATCH).unwrap();
+        let second = tar_of(
+            &extra,
+            &["egress.py", "patch.sh"],
+            &t.p("payload/second.tar"),
+        );
+        let mut payload = format!("tar {}\n", first.len()).into_bytes();
+        payload.extend(&first);
+        payload.extend(format!("extra {}\n", second.len()).bytes());
+        payload.extend(&second);
+        payload.extend(b"prompt\n");
+
+        // The host's own bun (the PC's check account has one) stays out of sight.
+        let hosts = std::env::var("PATH").unwrap_or_default();
+        let hosts = hosts
+            .split(':')
+            .filter(|d| !Path::new(d).join("bun").exists());
+        let hosts = hosts.collect::<Vec<_>>().join(":");
+        let path = format!("{}:{}:{hosts}", t.p("bin"), t.p("bun-bin"));
+        let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
+        let mut side = Command::new("bash");
+        side.args([
+            "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
+        ])
+        .args([
+            "outside",
+            "/ap-egress.sock",
+            NONCE,
+            "implementer",
+            "api.anthropic.com",
+            "-",
+            "0",
+        ])
+        .args(["claude", "--print"])
+        .env_clear()
+        .env("HOME", t.p("home"))
+        .env("PATH", path)
+        .env("AP_TEST_BWRAP_DIR", &bwrap_dir)
+        .env("AP_TEST_BUN_BIN", &bun_path)
+        .env("AP_TEST_BUN_FAIL", t.p("bun-fail"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        if name == "bun-fail" {
+            std::fs::write(t.p("bun-fail"), "").unwrap();
+        }
+        let mut child = side.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let mut calls = vec![];
+        for n in 1.. {
+            let p = Path::new(&bwrap_dir).join(format!("call.{n}"));
+            if !p.exists() {
+                break;
+            }
+            calls.push(
+                std::fs::read_to_string(&p)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+        (
+            t,
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+            calls,
+            bun_path,
+        )
+    };
+
+    // Failed fetch on cold cache: stage runs, stderr says it failed, empty cache is not bound.
+    let (t, code, err, calls, bun_path) = setup("bun-fail", true, "regular");
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("bun: fetch failed for .: exit 1"), "{err}");
+    let stage_words = calls.last().unwrap();
+    assert!(
+        has(stage_words, &["--ro-bind", &bun_path, &bun_path]),
+        "{stage_words:?}"
+    );
+    assert!(
+        !has(stage_words, &["--ro-bind", &t.p("work/bun-cache")]),
+        "{stage_words:?}"
+    );
+    assert_eq!(env(stage_words, "BUN_INSTALL_CACHE_DIR"), None);
+
+    // Missing bun with bun.lock: stage runs, stderr says bun not found, no cache created or bound.
+    let (t, code, err, calls, _) = setup("bun-missing", true, "missing");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("bun: not found here; the stage goes on without it"),
+        "{err}"
+    );
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(!Path::new(&t.p("work/bun-cache")).exists());
+    assert_eq!(env(calls.last().unwrap(), "BUN_INSTALL_CACHE_DIR"), None);
+
+    // No bun.lock with bun present: no fetch, no cache dir, no cache bind, no env, bun still shown.
+    let (t, code, err, calls, bun_path) = setup("bun-no-lock", false, "regular");
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("bun:"), "{err}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(!Path::new(&t.p("work/bun-cache")).exists());
+    let stage_words = calls.last().unwrap();
+    assert!(
+        has(stage_words, &["--ro-bind", &bun_path, &bun_path]),
+        "{stage_words:?}"
+    );
+    assert_eq!(env(stage_words, "BUN_INSTALL_CACHE_DIR"), None);
+
+    // Symlinked bun: both symlink and resolved target are bound read-only.
+    let (t, code, err, calls, bun_path) = setup("bun-symlink", false, "symlink");
+    assert_eq!(code, 0, "{err}");
+    let stage_words = calls.last().unwrap();
+    let bun_real = t.p("bun-real/bun-bin");
+    assert!(
+        has(stage_words, &["--ro-bind", &bun_path, &bun_path]),
+        "{stage_words:?}"
+    );
+    assert!(
+        has(stage_words, &["--ro-bind", &bun_real, &bun_real]),
+        "{stage_words:?}"
+    );
+}

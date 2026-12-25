@@ -738,6 +738,7 @@ for _ in $(seq 1 100); do [ -S "$sockfile" ] && break; kill -0 "$outside_pid" 2>
 rustup_home=${RUSTUP_HOME:-$HOME/.rustup}
 cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 ont=$(found ont) || ont=
+bun=$(found bun) || bun=
 claude=$(found "$kind") || bad "$kind"
 system() { case $1 in /usr/* | /etc/* | /bin/* | /sbin/* | /lib/* | /lib32/* | /lib64/* | /libx32/* | "$rustup_home"/* | "$cargo_bin"/*) return 0 ;; esac; return 1; }
 view=(--tmpfs /tmp --ro-bind /usr /usr --ro-bind /etc /etc)
@@ -752,6 +753,11 @@ for p in "$rustup_home" "$cargo_bin"; do
   case $p in /*) [ ! -d "$p" ] || view+=(--ro-bind "$p" "$p") ;; esac
 done
 [ -z "$ont" ] || system "$ont" || view+=(--ro-bind "$ont" "$ont")
+if [ -n "$bun" ]; then
+  system "$bun" || view+=(--ro-bind "$bun" "$bun")
+  bun_resolved=$(readlink -f -- "$bun") || bun_resolved=$bun
+  [ "$bun_resolved" = "$bun" ] || system "$bun_resolved" || view+=(--ro-bind "$bun_resolved" "$bun_resolved")
+fi
 resolved=$(readlink -f -- "$claude") || resolved=$claude
 system "$claude" || view+=(--ro-bind "$claude" "$claude")
 [ "$resolved" = "$claude" ] || system "$resolved" || view+=(--ro-bind "$resolved" "$resolved")
@@ -855,6 +861,122 @@ if [ -n "$cargo_src" ]; then
   done
 elif [ "$role" = implementer ] || [ "$role" = fixer ]; then
   say "cargo: this account's registry cannot be read here; cargo stays online through the proxy"
+fi
+
+# Every stage's bun (specs/ap/run.md R59, R84, matching specs/ap/check.md R18): when the tree
+# holds regular non-symlink `bun.lock` files (outside `.git`, `imported`, `target` and
+# `node_modules`), populate `$work/bun-cache` with `bun install --frozen-lockfile --ignore-scripts`
+# inside a sealed fetch sandbox (tree read-only, cwd `/tmp`, only the lock copy and
+# `$work/bun-cache` writable, no cargo home, serialized under `$work/locks/bun-fetch.lock`),
+# after an offline `--unshare-net` check so warm caches skip the network. A lock's copy holds
+# only `bun.lock`, every `package.json` under its directory (outside `.git` and `node_modules`)
+# and each regular file a `file:` dependency names inside that directory (no `bunfig.toml` or
+# `.npmrc`). Any failed or impossible fetch says so on standard error and never stops the stage.
+# A tree without a `bun.lock` skips all of this.
+bun_copy() {
+  local top f spec p real
+  top=$(readlink -f -- "$1") && mkdir -p -- "$2" && cp -- "$1/bun.lock" "$2/bun.lock" || return 1
+  while IFS= read -r -d '' f; do
+    mkdir -p -- "$2/${f%/*}" && cp -- "$1/$f" "$2/$f" || return 1
+    while IFS= read -r spec; do
+      spec=${spec#\"} spec=${spec%\"}
+      spec=${spec#*:}
+      case $spec in /*) p=$spec ;; *) p=$1/${f%/*}/$spec ;; esac
+      real=$(readlink -m -- "$p") || return 1
+      case $real in "$top" | "$top"/*) ;; *) return 2 ;; esac
+      [ ! -f "$real" ] || { mkdir -p -- "$2/$(dirname -- "${real#"$top"/}")" && cp -- "$real" "$2/${real#"$top"/}"; } || return 1
+    done < <(grep -oE '"(file|link):[^"]*"' -- "$1/$f")
+  done < <(cd -- "$1" && find . \( -name .git -o -name node_modules \) -prune -o -name package.json -type f -print0)
+}
+bun_cache=$work/bun-cache
+bun_locks=()
+while IFS= read -r -d '' lock; do
+  bun_locks+=("$lock")
+done < <(find "$tree" \( -name .git -o -name imported -o -name target -o -name node_modules \) -prune -o -name bun.lock -type f -print0 | LC_ALL=C sort -z)
+bun_binds=() bun_env=()
+if [ "${#bun_locks[@]}" -gt 0 ]; then
+  if [ -z "$bun" ]; then
+    say "bun: not found here; the stage goes on without it"
+  elif ! mkdir -p -- "$bun_cache" 2>/dev/null; then
+    say "bun: cache directory unavailable"
+  else
+    bun_fetched_any=0
+    bun_fetch_ns=(--unshare-user --uid 0 --gid 0 --unshare-pid --die-with-parent --new-session)
+    bun_resolv=()
+    r=$(readlink -f /etc/resolv.conf 2>/dev/null) || r=
+    case $r in /etc/* | '') ;; /*) [ ! -f "$r" ] || bun_resolv=(--ro-bind "$r" "$r") ;; esac
+    if { exec 8>"$work/locks/bun-fetch.lock"; } 2>/dev/null; then
+      left=$((start + limit - $(date +%s)))
+      if [ "$left" -lt 1 ]; then
+        say "bun: fetch lock timed out"
+      else
+        bun_wait=$((left < 180 ? left : 180))
+        if flock -w "$bun_wait" 8; then
+          n=0
+          for lock in "${bun_locks[@]}"; do
+            n=$((n + 1)) dir=${lock%/bun.lock} copy=$tmp/bun/$n
+            rel=${dir#"$tree"} rel=${rel#/}
+            rel=${rel:-.}
+            bun_copy "$dir" "$copy"
+            case $? in
+            0)
+              left=$((start + limit - $(date +%s)))
+              if [ "$left" -lt 1 ]; then
+                say "bun: fetch timed out for $rel"
+              else
+                fetch_left=$((left < 180 ? left : 180))
+                if timeout -k 10 "$fetch_left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
+                  --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" \
+                  --bind "$copy" "/tmp/bun/$n" --bind "$bun_cache" "$bun_cache" --remount-ro / \
+                  --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
+                  --unsetenv CARGO_HOME --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
+                  --chdir /tmp -- "$bun" install --frozen-lockfile --ignore-scripts --offline --cwd "/tmp/bun/$n" </dev/null >/dev/null 2>&1 8>&- 9>&-; then
+                  bun_fetched_any=1
+                else
+                  left=$((start + limit - $(date +%s)))
+                  if [ "$left" -lt 1 ]; then
+                    say "bun: fetch timed out for $rel"
+                  else
+                    fetch_left=$((left < 180 ? left : 180))
+                    timeout -k 10 "$fetch_left" nice -n 10 bwrap "${bun_fetch_ns[@]}" "${view[@]}" ${bun_resolv[@]+"${bun_resolv[@]}"} \
+                      --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" \
+                      --bind "$copy" "/tmp/bun/$n" --bind "$bun_cache" "$bun_cache" --remount-ro / \
+                      --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
+                      --unsetenv CARGO_HOME --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
+                      --chdir /tmp -- "$bun" install --frozen-lockfile --ignore-scripts --cwd "/tmp/bun/$n" </dev/null >/dev/null 2>&1 8>&- 9>&-
+                    brc=$?
+                    if [ "$brc" -eq 0 ]; then
+                      bun_fetched_any=1
+                    else
+                      say "bun: fetch failed for $rel: exit $brc"
+                    fi
+                  fi
+                fi
+              fi
+              ;;
+            2)
+              say "bun: fetch $rel: dependency outside"
+              ;;
+            *)
+              say "bun: fetch $rel: copy failed"
+              ;;
+            esac
+            clean "$copy"
+          done
+          clean "$tmp/bun"
+        else
+          say "bun: fetch lock timed out"
+        fi
+      fi
+      exec 8>&-
+    else
+      say "bun: fetch lock failed"
+    fi
+    if [ "$bun_fetched_any" -eq 1 ] && readable_dir "$bun_cache"; then
+      bun_binds=(--ro-bind "$bun_cache" "$bun_cache")
+      bun_env=(--setenv BUN_INSTALL_CACHE_DIR "$bun_cache")
+    fi
+  fi
 fi
 
 # The look's sign-in (specs/ap/run.md R59, as specs/ap/run-limits.md R15 makes its own): never the
@@ -1174,8 +1296,8 @@ setenv+=(--setenv PATH "/ap-bin:$PATH"
   --setenv CARGO_BUILD_JOBS "$build_cargo_jobs"
   --setenv HTTPS_PROXY "$proxy" --setenv https_proxy "$proxy" --setenv HTTP_PROXY "$proxy" --setenv http_proxy "$proxy")
 # An author's own CARGO_HOME and offline cargo, when its registry was bound, after the request's
-# `CARGO_HOME`, so that they win.
-setenv+=(${cargo_env[@]+"${cargo_env[@]}"})
+# `CARGO_HOME`, so that they win; likewise BUN_INSTALL_CACHE_DIR when the tree's bun cache was bound.
+setenv+=(${cargo_env[@]+"${cargo_env[@]}"} ${bun_env[@]+"${bun_env[@]}"})
 # Before the CLI the proxy's inside part must say `ready` on the loopback of the look's namespace.
 inner='exec 3< <(exec python3 -I -c "$1" inside "$2" "$3" 2>/dev/null); IFS= read -r line <&3 || exit 97; [ "$line" = ready ] || exit 97; exec 3<&-; shift 3; exec "$@"'
 
@@ -1199,7 +1321,7 @@ cat -- "$stdin" | { read -r -a st < "/proc/$BASHPID/stat" && printf '%s %s\n' "$
 exec timeout -k 10 "$left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
   "$treebind" "$tree" "$cwd" --ro-bind "$repo" "$cwd/.git" \
   ${readonly_binds[@]+"${readonly_binds[@]}"} \
-  --bind "$run/scratch" "$scratch" ${cargo_binds[@]+"${cargo_binds[@]}"} \
+  --bind "$run/scratch" "$scratch" ${cargo_binds[@]+"${cargo_binds[@]}"} ${bun_binds[@]+"${bun_binds[@]}"} \
   --bind "$home" "$home" ${credentials[@]+"${credentials[@]}"} \
   --ro-bind "$run/sock" /ap-egress --ro-bind "$run/bin" /ap-bin \
   --remount-ro / "${setenv[@]}" --chdir "$cwd" -- \
