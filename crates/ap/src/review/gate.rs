@@ -1,13 +1,21 @@
 //! Gate file detection from Git and the single answer reader (`specs/ap/review.md` R15–R18).
-use super::{GIT_SAFE, Reading, WORD_KEY_MAX, check_owner_word_granted, write_set_pattern};
+use super::{GIT_SAFE, Reading, WORD_KEY_MAX, check_owner_word, write_set_pattern};
 use crate::host::{Failure, LIMIT, Reply, System, args, error, fail, redact, require, text};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     path::{Component, Path},
+    time::Duration,
 };
 
 const GATE_LIST_PATH: &str = "ci/gate-files.json";
+const FETCH_ATTEMPTS: usize = 3;
+const FETCH_BUDGET: Duration = Duration::from_secs(45);
+
+struct ChangedGates {
+    files: Vec<String>,
+    list_not_refreshed: bool,
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct GateAnswers {
@@ -96,65 +104,79 @@ fn resolve_clone(s: &impl System, repository: &str) -> Result<Option<String>, Fa
     }
 }
 
-/// Fetches `origin` `main` (always, so a stale `origin/main` cannot hide a gate file) and fetches
-/// `head` when absent locally, then computes `(origin_main, base)` per `specs/ap/review.md` R15.
-fn fetch_and_base(
+fn try_commit_oid(s: &mut impl System, clone: &str, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let reply = git_raw(
+        s,
+        clone,
+        &["rev-parse", "--verify", "--quiet", &spec],
+        30_000,
+    )
+    .ok()?;
+    if !reply.success {
+        return None;
+    }
+    std::str::from_utf8(&reply.stdout)
+        .map(str::trim)
+        .ok()
+        .filter(|o| hex40(o))
+        .map(str::to_owned)
+}
+
+fn fetch_with_retry(
     s: &mut impl System,
     clone: &str,
-    head: &str,
-) -> Result<(String, String), Failure> {
-    git_ok(
-        s,
-        clone,
-        &[
-            "fetch",
-            "--quiet",
-            "origin",
-            "+refs/heads/main:refs/remotes/origin/main",
-        ],
-        120_000,
-        "repository",
-        "fetch_main",
-    )?;
-    let origin_main = git_commit_oid(
-        s,
-        clone,
-        "refs/remotes/origin/main",
-        "repository",
-        "origin_main_unreadable",
-    )?;
-    let head_spec = format!("{head}^{{commit}}");
-    let present = git_raw(s, clone, &["cat-file", "-e", &head_spec], 30_000)?;
-    if !present.success {
-        git_ok(
-            s,
-            clone,
-            &["fetch", "--quiet", "origin", head],
-            120_000,
-            "head",
-            "fetch_head",
-        )?;
+    command: &[&str],
+    field: &str,
+    reason: &str,
+) -> Result<(), Failure> {
+    let deadline = s.now() + FETCH_BUDGET;
+    let mut last_err = None;
+    for attempt in 0..FETCH_ATTEMPTS {
+        let now = s.now();
+        if now >= deadline {
+            break;
+        }
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, u64::MAX as u128) as u64;
+        match git_raw(s, clone, command, remaining_ms) {
+            Ok(reply) if reply.success => return Ok(()),
+            Ok(reply) => last_err = Some(unread(field, reason, Some(&reply.bytes))),
+            Err(err) => last_err = Some(err),
+        }
+        if attempt + 1 < FETCH_ATTEMPTS {
+            let now = s.now();
+            if now >= deadline {
+                break;
+            }
+            let wait =
+                Duration::from_secs(1 << attempt).min(deadline.saturating_duration_since(now));
+            s.pause(wait);
+        }
     }
-    git_ok(
-        s,
-        clone,
-        &["cat-file", "-e", &head_spec],
-        30_000,
-        "head",
-        "head_missing",
-    )?;
+    Err(last_err.unwrap_or_else(|| unread(field, reason, None)))
+}
+
+fn compute_base(
+    s: &mut impl System,
+    clone: &str,
+    origin_main: &str,
+    head: &str,
+) -> Result<String, Failure> {
     let anc = git_raw(
         s,
         clone,
-        &["merge-base", "--is-ancestor", head, &origin_main],
+        &["merge-base", "--is-ancestor", head, origin_main],
         30_000,
     )?;
-    let base = match anc.exit {
+    match anc.exit {
         Some(1) => {
             let out = git_ok(
                 s,
                 clone,
-                &["merge-base", &origin_main, head],
+                &["merge-base", origin_main, head],
                 30_000,
                 "head",
                 "merge_base_failed",
@@ -163,14 +185,14 @@ fn fetch_and_base(
                 .map(str::trim)
                 .ok()
                 .filter(|o| hex40(o))
-                .ok_or_else(|| unread("head", "merge_base_failed", None))?
-                .to_owned()
+                .ok_or_else(|| unread("head", "merge_base_failed", None))
+                .map(str::to_owned)
         }
         Some(0) => {
             let fp = git_ok(
                 s,
                 clone,
-                &["rev-list", "--first-parent", &origin_main],
+                &["rev-list", "--first-parent", origin_main],
                 30_000,
                 "head",
                 "first_parent_failed",
@@ -180,7 +202,7 @@ fn fetch_and_base(
                 .lines()
                 .any(|l| l == head);
             if on_first_parent {
-                git_commit_oid(s, clone, &format!("{head}^1"), "head", "head_has_no_parent")?
+                git_commit_oid(s, clone, &format!("{head}^1"), "head", "head_has_no_parent")
             } else {
                 let range = format!("{head}..{origin_main}");
                 let out = git_ok(
@@ -221,13 +243,86 @@ fn fetch_and_base(
                     .map(str::trim)
                     .ok()
                     .filter(|o| hex40(o))
-                    .ok_or_else(|| unread("head", "merge_base_failed", None))?
-                    .to_owned()
+                    .ok_or_else(|| unread("head", "merge_base_failed", None))
+                    .map(str::to_owned)
             }
         }
-        _ => return Err(unread("head", "is_ancestor_failed", Some(&anc.bytes))),
-    };
-    Ok((origin_main, base))
+        _ => Err(unread("head", "is_ancestor_failed", Some(&anc.bytes))),
+    }
+}
+
+fn has_list_at(s: &mut impl System, clone: &str, commit: &str) -> Result<bool, Failure> {
+    let out = git_ok(
+        s,
+        clone,
+        &["ls-tree", "-z", commit, "--", GATE_LIST_PATH],
+        30_000,
+        "gate_files",
+        "ls_tree_failed",
+    )?;
+    Ok(!out.is_empty())
+}
+
+/// Fetches `origin` `main` (retrying up to three times within 45 seconds) and fetches `head` when
+/// absent locally, then computes `(origin_main, base, list_not_refreshed)` per `specs/ap/review.md` R15.
+fn fetch_and_base(
+    s: &mut impl System,
+    clone: &str,
+    head: &str,
+) -> Result<(String, String, bool), Failure> {
+    let fetch_res = fetch_with_retry(
+        s,
+        clone,
+        &[
+            "fetch",
+            "--quiet",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
+        "repository",
+        "fetch_main",
+    );
+    if let Err(fetch_err) = fetch_res {
+        let Some(origin_main) = try_commit_oid(s, clone, "refs/remotes/origin/main") else {
+            return Err(fetch_err);
+        };
+        if try_commit_oid(s, clone, head).is_none() {
+            return Err(fetch_err);
+        }
+        let base = compute_base(s, clone, &origin_main, head)?;
+        if has_list_at(s, clone, &base)? || has_list_at(s, clone, &origin_main)? {
+            return Err(fetch_err);
+        }
+        return Ok((origin_main, base, true));
+    }
+    let origin_main = git_commit_oid(
+        s,
+        clone,
+        "refs/remotes/origin/main",
+        "repository",
+        "origin_main_unreadable",
+    )?;
+    let head_spec = format!("{head}^{{commit}}");
+    let present = git_raw(s, clone, &["cat-file", "-e", &head_spec], 30_000)?;
+    if !present.success {
+        fetch_with_retry(
+            s,
+            clone,
+            &["fetch", "--quiet", "origin", head],
+            "head",
+            "fetch_head",
+        )?;
+    }
+    git_ok(
+        s,
+        clone,
+        &["cat-file", "-e", &head_spec],
+        30_000,
+        "head",
+        "head_missing",
+    )?;
+    let base = compute_base(s, clone, &origin_main, head)?;
+    Ok((origin_main, base, false))
 }
 
 fn parse_gate_list(bytes: &[u8]) -> Result<Vec<String>, Failure> {
@@ -328,17 +423,29 @@ fn changed_gate_files(
     s: &mut impl System,
     clone: &str,
     head: &str,
-) -> Result<Vec<String>, Failure> {
-    let (origin_main, base) = fetch_and_base(s, clone, head)?;
+) -> Result<ChangedGates, Failure> {
+    let (origin_main, base, list_not_refreshed) = fetch_and_base(s, clone, head)?;
+    if list_not_refreshed {
+        return Ok(ChangedGates {
+            files: vec![],
+            list_not_refreshed: true,
+        });
+    }
     let mut patterns = BTreeSet::new();
+    let mut has_list = false;
     for commit in [&base, &origin_main] {
         if let Some(list) = read_list_at(s, clone, commit)? {
+            has_list = true;
             patterns.extend(list);
         }
     }
-    if patterns.is_empty() {
-        return Ok(vec![]);
+    if !has_list {
+        return Ok(ChangedGates {
+            files: vec![],
+            list_not_refreshed: false,
+        });
     }
+    patterns.insert(GATE_LIST_PATH.to_owned());
     let raw = git_ok(
         s,
         clone,
@@ -358,7 +465,10 @@ fn changed_gate_files(
         "diff_failed",
     )?;
     if raw.is_empty() {
-        return Ok(vec![]);
+        return Ok(ChangedGates {
+            files: vec![],
+            list_not_refreshed: false,
+        });
     }
     let body = raw
         .strip_suffix(b"\0")
@@ -406,14 +516,18 @@ fn changed_gate_files(
             json!({"paths": list}),
         ));
     }
-    Ok(matched.into_iter().collect())
+    Ok(ChangedGates {
+        files: matched.into_iter().collect(),
+        list_not_refreshed: false,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum AnswerKind {
     No = 1,
     Less = 2,
-    Yes = 3,
+    Unreadable = 3,
+    Yes = 4,
 }
 
 fn strip_list_mark(s: &str) -> &str {
@@ -463,11 +577,17 @@ fn parse_verdict(raw: &str) -> Option<AnswerKind> {
         .or_else(|| strip_wrapped_pair(trimmed, "`"))
         .unwrap_or(trimmed)
         .trim();
-    if unwrapped == "no" {
-        return Some(AnswerKind::No);
-    }
-    if unwrapped == "yes" {
+    let w_start = unwrapped
+        .trim_start_matches(|c| matches!(c, '*' | '`' | '_'))
+        .trim_start();
+    let w_end = w_start
+        .find(|c: char| !c.is_alphabetic())
+        .unwrap_or(w_start.len());
+    if w_start[..w_end].eq_ignore_ascii_case("yes") {
         return Some(AnswerKind::Yes);
+    }
+    if unwrapped.eq_ignore_ascii_case("no") {
+        return Some(AnswerKind::No);
     }
     if let Some((word, rest)) = unwrapped.split_once(':') {
         let w = word.trim();
@@ -475,12 +595,9 @@ fn parse_verdict(raw: &str) -> Option<AnswerKind> {
             .or_else(|| strip_wrapped_pair(w, "`"))
             .unwrap_or(w)
             .trim();
-        let what = rest.trim();
-        return match w {
-            "yes" => Some(AnswerKind::Yes),
-            "less" if !what.is_empty() => Some(AnswerKind::Less),
-            _ => None,
-        };
+        if w.eq_ignore_ascii_case("less") && !rest.trim().is_empty() {
+            return Some(AnswerKind::Less);
+        }
     }
     None
 }
@@ -501,9 +618,8 @@ fn parse_gate_line<'a>(files: &'a [String], line: &str) -> Option<(&'a str, Answ
         let Some(after_colon) = after_path.trim_start().strip_prefix(':') else {
             continue;
         };
-        if let Some(kind) = parse_verdict(after_colon) {
-            return Some((file.as_str(), kind));
-        }
+        let kind = parse_verdict(after_colon).unwrap_or(AnswerKind::Unreadable);
+        return Some((file.as_str(), kind));
     }
     None
 }
@@ -551,7 +667,7 @@ pub(crate) fn parse_answers(files: &[String], report: &[u8]) -> GateAnswers {
             continue;
         }
         if let Some((matched, kind)) = parse_gate_line(files, line)
-            && (kind == AnswerKind::Yes || fence.is_none())
+            && (matches!(kind, AnswerKind::Yes | AnswerKind::Unreadable) || fence.is_none())
             && let Some(idx) = files.iter().position(|f| f == matched)
         {
             best[idx] = best[idx].max(kind as u8);
@@ -560,18 +676,25 @@ pub(crate) fn parse_answers(files: &[String], report: &[u8]) -> GateAnswers {
     let mut out = GateAnswers::default();
     for (file, rank) in files.iter().zip(best) {
         match rank {
-            0 => out.missing.push(file.clone()),
+            0 | 3 => out.missing.push(file.clone()),
             2 => out.less.push(file.clone()),
-            3 => out.weakened.push(file.clone()),
+            4 => out.weakened.push(file.clone()),
             _ => {}
         }
     }
     out
 }
 
-/// Whether `target` is `<repository>#<pull_request>:weakened_gate` (`specs/ap/review.md` R18).
-pub(crate) fn weakened_target(target: &str, repository: &str, pull_request: u64) -> bool {
-    pull_request > 0 && target == format!("{repository}#{pull_request}:weakened_gate")
+/// Whether `target` is `<repository>#<pull_request>@<head>:weakened_gate` (`specs/ap/review.md` R18).
+pub(crate) fn weakened_target(
+    target: &str,
+    repository: &str,
+    pull_request: u64,
+    head: &str,
+) -> bool {
+    pull_request > 0
+        && hex40(head)
+        && target == format!("{repository}#{pull_request}@{head}:weakened_gate")
 }
 
 /// Validates optional `owner_word` on `ap review close` (`specs/ap/review.md` R18).
@@ -585,21 +708,6 @@ pub(crate) fn owner_word(r: &Value) -> Result<Option<&str>, Failure> {
             .map(Some)
             .ok_or_else(|| error("invalid_input", "owner_word")),
     }
-}
-
-fn commit_time(s: &mut impl System, clone: &str, head: &str) -> Result<u64, Failure> {
-    let out = git_ok(
-        s,
-        clone,
-        &["show", "-s", "--format=%ct", head],
-        30_000,
-        "head",
-        "commit_time_unreadable",
-    )?;
-    std::str::from_utf8(&out)
-        .ok()
-        .and_then(|t| t.trim().parse::<u64>().ok())
-        .ok_or_else(|| unread("head", "commit_time_unreadable", None))
 }
 
 fn read_gate_report(s: &impl System, path: &str) -> Result<Vec<u8>, Failure> {
@@ -624,57 +732,64 @@ pub(super) fn execute(s: &mut impl System, r: &Value) -> Result<Value, Failure> 
         None | Some(Value::Null) => None,
         Some(_) => Some(read_gate_report(s, text(r, "report")?)?),
     };
-    let (files, unmapped) = match resolve_clone(s, repository)? {
+    let (gates, unmapped) = match resolve_clone(s, repository)? {
         Some(clone) => (changed_gate_files(s, &clone, head)?, false),
-        None => (vec![], true),
+        None => (
+            ChangedGates {
+                files: vec![],
+                list_not_refreshed: false,
+            },
+            true,
+        ),
     };
-    if let Some(bytes) = report {
-        let answers = parse_answers(&files, &bytes);
-        let mut out = json!({
-            "files": files,
+    let mut out = if let Some(bytes) = report {
+        let answers = parse_answers(&gates.files, &bytes);
+        json!({
+            "files": gates.files,
             "missing": answers.missing,
             "weakened": answers.weakened,
             "less": answers.less,
-        });
-        if unmapped {
-            out["unmapped"] = json!(true);
-        }
-        Ok(out)
-    } else if unmapped {
-        Ok(json!({"files": files, "unmapped": true}))
+        })
     } else {
-        Ok(json!({"files": files}))
+        json!({"files": gates.files})
+    };
+    if unmapped {
+        out["unmapped"] = json!(true);
     }
+    if gates.list_not_refreshed {
+        out["list_not_refreshed"] = json!(true);
+    }
+    Ok(out)
 }
 
-/// Enforces R17 and R18 on `ap review close` with `Verdict: accept`; returns files answered `less`.
+/// Enforces R17 and R18 on `ap review close` with `Verdict: accept`; returns `(less, list_not_refreshed)`.
 pub(super) fn check_accept(
     s: &mut impl System,
     r: &Value,
     review_fields: &Value,
     report_bytes: &[u8],
-) -> Result<Vec<String>, Failure> {
+) -> Result<(Vec<String>, bool), Failure> {
     if review_fields["kind"] != "packet" {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     }
     let Some(repository) = review_fields["repository"]
         .as_str()
         .filter(|t| !t.is_empty())
     else {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     };
     let head = review_fields["head"]
         .as_str()
         .filter(|h| hex40(h))
         .ok_or_else(|| unread("head", "review_head_unreadable", None))?;
     let Some(clone) = resolve_clone(s, repository)? else {
-        return Ok(vec![]);
+        return Ok((vec![], false));
     };
-    let files = changed_gate_files(s, &clone, head)?;
-    if files.is_empty() {
-        return Ok(vec![]);
+    let gates = changed_gate_files(s, &clone, head)?;
+    if gates.files.is_empty() {
+        return Ok((vec![], gates.list_not_refreshed));
     }
-    let answers = parse_answers(&files, report_bytes);
+    let answers = parse_answers(&gates.files, report_bytes);
     if !answers.missing.is_empty() {
         return Err(fail(
             "gate_answer_missing",
@@ -692,16 +807,7 @@ pub(super) fn check_accept(
         };
         let pr = review_fields["pull_request"].as_u64().unwrap_or(0);
         let store = r.get("store").and_then(Value::as_str);
-        let granted_at =
-            check_owner_word_granted(s, store, word, |t| weakened_target(t, repository, pr))?;
-        let committed_at = commit_time(s, &clone, head)?;
-        if committed_at > granted_at {
-            return Err(fail(
-                "word_expired",
-                "owner_word",
-                json!({"committed_at": committed_at, "granted_at": granted_at}),
-            ));
-        }
+        check_owner_word(s, store, word, |t| weakened_target(t, repository, pr, head))?;
     }
-    Ok(answers.less)
+    Ok((answers.less, gates.list_not_refreshed))
 }

@@ -652,26 +652,17 @@ pub(crate) const WORD_SECONDS: u64 = 86_400;
 pub(crate) const WORD_KEY_MAX: usize = 120;
 /// The owner word `word` is granted, of the class `bypass_merge`, for a target `target` accepts, of a request
 /// with `words_verified` true, and at most `WORD_SECONDS` old by the store's clock; else the refusal
+/// Checks an owner word by the rules and order of `specs/ap/review.md` R14:
 /// `word_not_granted`, `word_other_act`, `word_other_target`, `word_not_verified` or `word_expired` (field
 /// `owner_word`), checked in that order. It reads the word and uses nothing: `ap merge break-glass` (`specs/ap/merge.md`
-/// R22) and the same-family admission of `ap review start` (`specs/ap/review.md` R14) share it.
+/// R22), the same-family admission of `ap review start` (`specs/ap/review.md` R14) and the weakened-gate admission of
+/// `ap review close` (`specs/ap/review.md` R18) share it.
 pub(crate) fn check_owner_word(
     s: &mut impl System,
     store: Option<&str>,
     word: &str,
     target: impl Fn(&str) -> bool,
 ) -> Result<(), Failure> {
-    check_owner_word_granted(s, store, word, target).map(drop)
-}
-/// Checks an owner word by the rules and order of `specs/ap/review.md` R14 and returns its
-/// `granted_at` epoch seconds so callers (R18) can compare against a commit timestamp without
-/// re-reading the word.
-pub(crate) fn check_owner_word_granted(
-    s: &mut impl System,
-    store: Option<&str>,
-    word: &str,
-    target: impl Fn(&str) -> bool,
-) -> Result<u64, Failure> {
     let refuse = |code: &'static str, detail: Value| Err(fail(code, "owner_word", detail));
     let Some((_, w, now)) = crate::store::head_now(s, store, "owner_word", word)? else {
         return refuse("word_not_granted", json!("unknown"));
@@ -696,10 +687,10 @@ pub(crate) fn check_owner_word_granted(
     }
     let now = now.ok_or_else(|| error("store_answer_unreadable", "owner_word"))?;
     let granted = w["granted_at"].as_str().and_then(crate::run::parse_rfc3339);
-    let Some(g) = granted.filter(|&g| now <= g + WORD_SECONDS) else {
+    if granted.is_none_or(|g| now > g + WORD_SECONDS) {
         return refuse("word_expired", json!(w["granted_at"]));
-    };
-    Ok(g)
+    }
+    Ok(())
 }
 /// Whether `target` is `<repository>#<n>[,<n>...][;<repository>#<n>[,<n>...]...]:same_family_review`: groups
 /// joined by `;`, each repository `owner/name` and named once, 1 to 10 numbers in all (each without a sign or a
@@ -1188,19 +1179,22 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
         require!(complete_id(u) && u["object_type"] == "unit" => "invalid_input", "unit");
         parameters["unit"] = u.clone();
     }
-    let less = if verdict == "accept" || given_unit.is_none() {
+    let (less, list_not_refreshed) = if verdict == "accept" {
         let f = fields(s, r, &review, "store_review_unreadable", "review")?;
         if given_unit.is_none() && complete_id(&f["unit"]) && f["unit"]["object_type"] == "unit" {
             parameters["unit"] = f["unit"].clone();
         }
-        if verdict == "accept" {
-            let bytes = kept.as_ref().map_or(&[][..], |(_, b)| b.as_slice());
-            gate::check_accept(s, r, &f, bytes)?
-        } else {
-            vec![]
-        }
+        let bytes = kept.as_ref().map_or(&[][..], |(_, b)| b.as_slice());
+        gate::check_accept(s, r, &f, bytes)?
     } else {
-        vec![]
+        if given_unit.is_none()
+            && let Ok(f) = fields(s, r, &review, "store_review_unreadable", "review")
+            && complete_id(&f["unit"])
+            && f["unit"]["object_type"] == "unit"
+        {
+            parameters["unit"] = f["unit"].clone();
+        }
+        (vec![], false)
     };
     if let Some((sha, bytes)) = kept {
         let path = s
@@ -1219,6 +1213,9 @@ pub(crate) fn close(s: &mut impl System, r: &Value) -> Result<Value, Failure> {
     let mut answer = json!({"status":"closed","verdict":verdict,"report_sha256":report_sha256});
     if !less.is_empty() {
         answer["less"] = json!(less);
+    }
+    if list_not_refreshed {
+        answer["list_not_refreshed"] = json!(true);
     }
     Ok(answer)
 }
@@ -1665,8 +1662,14 @@ mod r14_target_tests {
             "owner/repo#12;other/x#7 :same_family_review",
             "owner/repo#12;other/x#7@abc:same_family_review",
             "owner/repo#12@abc;other/x#7",
+            "owner/repo#12@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:weakened_gate",
         ] {
             assert!(!same_family_target(bad, "other/x", 7), "{bad}");
         }
+        assert!(!same_family_target(
+            "owner/repo#12@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:weakened_gate",
+            "owner/repo",
+            12
+        ));
     }
 }

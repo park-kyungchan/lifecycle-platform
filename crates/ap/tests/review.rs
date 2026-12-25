@@ -4774,7 +4774,7 @@ fn r16_r17_gate_answer_parsing_and_close_refusals() {
 
 // spec: specs/ap/review.md#R18
 #[test]
-fn r18_weakened_gate_owner_word_checks_target_and_commit_time() {
+fn r18_weakened_gate_owner_word_checks_target_and_head() {
     let mut h = GateHarness::new("g6-word");
     let main_wt = h.seed_work("main-wt");
     std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
@@ -4786,18 +4786,18 @@ fn r18_weakened_gate_owner_word_checks_target_and_commit_time() {
     GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
     std::fs::write(wt.join("check"), b"#!/bin/sh\necho weak\n").unwrap();
     GateHarness::run_git(&wt, &["add", "check"]);
-    let before_head = GateHarness::commit_at(&wt, "weak-before", Some("2026-11-13T09:00:00Z"));
+    let head = GateHarness::commit_at(&wt, "weak-head", Some("2026-11-13T10:00:00Z"));
     GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
     std::fs::write(wt.join("check"), b"#!/bin/sh\necho weak2\n").unwrap();
     GateHarness::run_git(&wt, &["add", "check"]);
-    let after_head = GateHarness::commit_at(&wt, "weak-after", Some("2026-11-13T10:00:00Z"));
+    let other_head = GateHarness::commit_at(&wt, "weak-other", Some("2026-11-13T10:05:00Z"));
     GateHarness::run_git(&wt, &["push", "--quiet", "origin", "HEAD:pr2"]);
 
     let weak_bytes = b"Verdict: accept\nhead\nGate: check: yes: wanted\n";
     let weak_sha = hash(weak_bytes);
     let rep = h.report_path(weak_bytes);
-    let rev_fields = |head: &str| json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12});
-    let gate_word = |target: &str, status: &str, act: &str| {
+    let rev_fields = |rev_head: &str| json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": rev_head, "pull_request": 12});
+    let gate_word = |target: String, status: &str, act: &str| {
         json!({
             "status": status,
             "act_class": act,
@@ -4806,12 +4806,14 @@ fn r18_weakened_gate_owner_word_checks_target_and_commit_time() {
             "granted_at": "2026-11-13T09:30:00Z",
         })
     };
+    let good_target = format!("owner/repo#12@{head}:weakened_gate");
+    let other_head_target = format!("owner/repo#12@{other_head}:weakened_gate");
 
-    // Valid word, head committed before grant -> closes accept and keeps `yes`.
-    h.steps.push_back(get("review", rev_fields(&before_head)));
+    // Valid word naming the exact reviewed head -> closes accept and keeps `yes` (even if committed after granted_at).
+    h.steps.push_back(get("review", rev_fields(&head)));
     h.steps.push_back(word_get(
         "w-g",
-        gate_word("owner/repo#12:weakened_gate", "granted", "bypass_merge"),
+        gate_word(good_target.clone(), "granted", "bypass_merge"),
         NOW,
     ));
     h.steps
@@ -4837,45 +4839,67 @@ fn r18_weakened_gate_owner_word_checks_target_and_commit_time() {
     );
     h.finish();
 
-    // Refusals in R14 order + commit after granted_at.
-    for (label, head, steps, want) in [
+    // Refusals in R14 order + missing head, wrong head, and same-family target.
+    for (label, steps, want) in [
         (
             "not_granted",
-            before_head.as_str(),
             vec![word_get(
                 "w-g",
-                gate_word("owner/repo#12:weakened_gate", "used", "bypass_merge"),
+                gate_word(good_target.clone(), "used", "bypass_merge"),
                 NOW,
             )],
             "word_not_granted",
         ),
         (
             "other_act",
-            before_head.as_str(),
             vec![word_get(
                 "w-g",
-                gate_word("owner/repo#12:weakened_gate", "granted", "lift_hold"),
+                gate_word(good_target.clone(), "granted", "lift_hold"),
                 NOW,
             )],
             "word_other_act",
         ),
         (
             "other_pr",
-            before_head.as_str(),
             vec![word_get(
                 "w-g",
-                gate_word("owner/repo#13:weakened_gate", "granted", "bypass_merge"),
+                gate_word(
+                    format!("owner/repo#13@{head}:weakened_gate"),
+                    "granted",
+                    "bypass_merge",
+                ),
+                NOW,
+            )],
+            "word_other_target",
+        ),
+        (
+            "missing_head",
+            vec![word_get(
+                "w-g",
+                gate_word(
+                    "owner/repo#12:weakened_gate".to_owned(),
+                    "granted",
+                    "bypass_merge",
+                ),
+                NOW,
+            )],
+            "word_other_target",
+        ),
+        (
+            "other_head",
+            vec![word_get(
+                "w-g",
+                gate_word(other_head_target, "granted", "bypass_merge"),
                 NOW,
             )],
             "word_other_target",
         ),
         (
             "same_family_target",
-            before_head.as_str(),
             vec![word_get(
                 "w-g",
                 gate_word(
-                    "owner/repo#12:same_family_review",
+                    "owner/repo#12:same_family_review".to_owned(),
                     "granted",
                     "bypass_merge",
                 ),
@@ -4885,11 +4909,10 @@ fn r18_weakened_gate_owner_word_checks_target_and_commit_time() {
         ),
         (
             "not_verified",
-            before_head.as_str(),
             vec![
                 word_get(
                     "w-g",
-                    gate_word("owner/repo#12:weakened_gate", "granted", "bypass_merge"),
+                    gate_word(good_target.clone(), "granted", "bypass_merge"),
                     NOW,
                 ),
                 get_of("request", "rq-1", json!({"words_verified": false})),
@@ -4898,32 +4921,18 @@ fn r18_weakened_gate_owner_word_checks_target_and_commit_time() {
         ),
         (
             "expired_clock",
-            before_head.as_str(),
             vec![
                 word_get(
                     "w-g",
-                    gate_word("owner/repo#12:weakened_gate", "granted", "bypass_merge"),
+                    gate_word(good_target, "granted", "bypass_merge"),
                     NOW + 1,
                 ),
                 get_of("request", "rq-1", json!({"words_verified": true})),
             ],
             "word_expired",
         ),
-        (
-            "committed_after_grant",
-            after_head.as_str(),
-            vec![
-                word_get(
-                    "w-g",
-                    gate_word("owner/repo#12:weakened_gate", "granted", "bypass_merge"),
-                    NOW,
-                ),
-                get_of("request", "rq-1", json!({"words_verified": true})),
-            ],
-            "word_expired",
-        ),
     ] {
-        h.steps.push_back(get("review", rev_fields(head)));
+        h.steps.push_back(get("review", rev_fields(&head)));
         h.steps.extend(steps);
         let err = execute(
             &mut h,
@@ -5046,4 +5055,286 @@ fn r15_gate_unmapped_repo_and_missing_or_invalid_policy() {
         ("gate_files_unread", "repository")
     );
     h.finish();
+}
+
+// spec: specs/ap/review.md#R16
+#[test]
+fn r16_yes_spellings_and_unreadable_answers_never_hide_behind_no() {
+    let mut h = GateHarness::new("g1-unreadable");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("check"), b"#!/bin/sh\necho hi\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "check"]);
+    let head = GateHarness::commit_at(&wt, "pr", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+
+    // Each `yes` spelling beside `no`, in both orders and across two parts (also inside a fence).
+    for yes in [
+        "Gate: check: Yes: bypassed",
+        "Gate: check: yes - bypassed",
+        "Gate: check: yes, bypassed",
+        "Gate: check: yes (bypassed)",
+    ] {
+        for body in [
+            format!("Verdict: accept\nhead\nGate: check: no\n{yes}\n"),
+            format!("Verdict: accept\nhead\n{yes}\nGate: check: no\n"),
+            format!(
+                "Verdict: accept\nhead\n## Part 1\nGate: check: no\n## Part 2\n```\n{yes}\n```\n"
+            ),
+            format!(
+                "Verdict: accept\nhead\n## Part 1\n```\n{yes}\n```\n## Part 2\nGate: check: no\n"
+            ),
+        ] {
+            let rep = h.report_path(body.as_bytes());
+            let (v, _) = execute(
+                &mut h,
+                "gate",
+                &json!({"repository": "owner/repo", "head": head, "report": rep}),
+            )
+            .unwrap();
+            assert_eq!(v["weakened"], json!(["check"]), "{body}");
+            assert_eq!(v["missing"], json!([]), "{body}");
+        }
+    }
+
+    // An unreadable answer leaves the file in `missing` regardless of `no` / `less`, unless `yes` appears.
+    for body in [
+        "Verdict: accept\nhead\nGate: check: no\nGate: check: maybe\n",
+        "Verdict: accept\nhead\nGate: check: maybe\nGate: check: no\n",
+        "Verdict: accept\nhead\nGate: check: less: skips\nGate: check: less:\n",
+        "Verdict: accept\nhead\nGate: check: no\n```\nGate: check: maybe\n```\n",
+    ] {
+        let rep = h.report_path(body.as_bytes());
+        let (v, _) = execute(
+            &mut h,
+            "gate",
+            &json!({"repository": "owner/repo", "head": head, "report": rep}),
+        )
+        .unwrap();
+        assert_eq!(v["missing"], json!(["check"]), "{body}");
+        assert_eq!(v["weakened"], json!([]), "{body}");
+    }
+    let rep = h.report_path(b"Verdict: accept\nhead\nGate: check: maybe\nGate: check: Yes: ok\n");
+    let (v, _) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head, "report": rep}),
+    )
+    .unwrap();
+    assert_eq!(v["missing"], json!([]));
+    assert_eq!(v["weakened"], json!(["check"]));
+}
+
+// spec: specs/ap/review.md#R17
+#[test]
+fn r17_repair_and_abandoned_closes_pass_over_unreadable_review() {
+    let mut h = GateHarness::new("g4-repair-unreadable");
+    let repair_bytes = b"Verdict: repair\nhead\ncheck.py:1\n";
+    let repair_sha = hash(repair_bytes);
+    let repair_rep = h.report_path(repair_bytes);
+
+    let mut bad_get = unavailable_get("review", "review");
+    bad_get.success = false;
+    h.steps.push_back(bad_get);
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{repair_sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "repair", "report": kept(&repair_sha), "report_sha256": repair_sha}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "report": repair_rep}),
+    )
+    .unwrap();
+    assert_eq!((ans["verdict"].clone(), code), (json!("repair"), 0));
+    h.finish();
+
+    let mut bad_get2 = unavailable_get("review", "review");
+    bad_get2.success = false;
+    h.steps.push_back(bad_get2);
+    h.steps.push_back(apply(
+        "close_unit_review",
+        format!("rv-close-{}", &hash(b"review\nabandoned")[..40]),
+        json!({"review": id("review"), "verdict": "abandoned"}),
+    ));
+    let (ans, code) = execute(
+        &mut h,
+        "close",
+        &json!({"review": id("review"), "verdict": "abandoned"}),
+    )
+    .unwrap();
+    assert_eq!((ans["verdict"].clone(), code), (json!("abandoned"), 0));
+    h.finish();
+}
+
+// spec: specs/ap/review.md#R15
+#[test]
+fn r15_gate_list_always_includes_itself_without_being_named() {
+    let mut h = GateHarness::new("g7-self");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("check"), b"#!/bin/sh\nexit 0\n").unwrap();
+    gate_put_list(&main_wt, br#"{"paths":["check"]}"#);
+    GateHarness::run_git(&main_wt, &["add", "check"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    gate_put_list(&wt, br#"{"paths":["other.sh"]}"#);
+    let head = GateHarness::commit_at(&wt, "edit-list", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+
+    let (v, code) = execute(
+        &mut h,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": ["ci/gate-files.json"]}), 0));
+}
+
+// spec: specs/ap/review.md#R15
+#[test]
+fn r15_failed_fetch_retries_three_times_and_falls_back_only_without_list() {
+    struct RetryFake {
+        inner: GateHarness,
+        fetches: usize,
+        fail_fetches: usize,
+        pauses: Vec<std::time::Duration>,
+    }
+    impl System for RetryFake {
+        fn call(&mut self, program: &str, argv: &[String], body: &Value, ms: u64) -> Answer {
+            if program == "git" && argv.iter().any(|a| a == "fetch") {
+                self.fetches += 1;
+                if self.fetches <= self.fail_fetches {
+                    return Ok(Reply {
+                        success: false,
+                        exit: Some(128),
+                        stdout: vec![],
+                        bytes: b"network down".to_vec(),
+                    });
+                }
+            }
+            self.inner.call(program, argv, body, ms)
+        }
+        fn pause(&mut self, duration: std::time::Duration) {
+            self.pauses.push(duration);
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn work_root(&self) -> PathBuf {
+            self.inner.work_root()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn keep_report(&mut self, sha: &str, bytes: &[u8]) -> std::io::Result<String> {
+            self.inner.keep_report(sha, bytes)
+        }
+    }
+
+    let h = GateHarness::new("g5-retry");
+    let main_wt = h.seed_work("main-wt");
+    std::fs::write(main_wt.join("app.rs"), b"fn main() {}\n").unwrap();
+    GateHarness::run_git(&main_wt, &["add", "app.rs"]);
+    let base = GateHarness::commit_at(&main_wt, "base", Some("2026-11-12T00:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
+    let wt = h.seed_work("pr-wt");
+    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "pr", &base]);
+    std::fs::write(wt.join("app.rs"), b"fn main() { let _ = 1; }\n").unwrap();
+    GateHarness::run_git(&wt, &["add", "app.rs"]);
+    let head = GateHarness::commit_at(&wt, "pr", Some("2026-11-12T01:00:00Z"));
+    GateHarness::run_git(&wt, &["push", "--quiet", "origin", "pr"]);
+    GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", &head]);
+
+    // 1. All 3 fetches fail, both commits local, no gate list -> list_not_refreshed true.
+    let mut rf = RetryFake {
+        inner: h,
+        fetches: 0,
+        fail_fetches: 10,
+        pauses: vec![],
+    };
+    let (v, code) = execute(
+        &mut rf,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head}),
+    )
+    .unwrap();
+    assert_eq!(
+        (v, code),
+        (json!({"files": [], "list_not_refreshed": true}), 0)
+    );
+    assert_eq!(rf.fetches, 3);
+    assert_eq!(rf.pauses.len(), 2);
+
+    // 2. close on accept also surfaces list_not_refreshed: true.
+    let accept_bytes = b"Verdict: accept\nhead\n\nFine.\n";
+    let accept_sha = hash(accept_bytes);
+    let rep = rf.inner.report_path(accept_bytes);
+    rf.fetches = 0;
+    rf.pauses.clear();
+    rf.inner.steps.push_back(get(
+        "review",
+        json!({"status": "running", "kind": "packet", "repository": "owner/repo", "head": head, "pull_request": 12}),
+    ));
+    rf.inner.steps.push_back(apply(
+        "close_unit_review",
+        format!(
+            "rv-close-{}",
+            &hash(format!("review\n{accept_sha}").as_bytes())[..40]
+        ),
+        json!({"review": id("review"), "verdict": "accept", "report": kept(&accept_sha), "report_sha256": accept_sha}),
+    ));
+    let (ans, code) = execute(
+        &mut rf,
+        "close",
+        &json!({"review": id("review"), "report": rep}),
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(ans["list_not_refreshed"], json!(true));
+    assert_eq!(rf.fetches, 3);
+    rf.inner.finish();
+
+    // 3. Two failures then success -> succeeds without list_not_refreshed.
+    rf.fetches = 0;
+    rf.fail_fetches = 2;
+    rf.pauses.clear();
+    let (v, code) = execute(
+        &mut rf,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head}),
+    )
+    .unwrap();
+    assert_eq!((v, code), (json!({"files": []}), 0));
+    assert_eq!(rf.fetches, 3);
+
+    // 4. Failed fetch with ci/gate-files.json present at origin/main -> gate_files_unread.
+    gate_put_list(&main_wt, br#"{"paths":["app.rs"]}"#);
+    GateHarness::commit_at(&main_wt, "add-list", Some("2026-11-12T02:00:00Z"));
+    GateHarness::run_git(&main_wt, &["push", "--quiet", "origin", "HEAD:main"]);
+    GateHarness::run_git(&rf.inner.clone, &["fetch", "--quiet", "origin", "main"]);
+    rf.fetches = 0;
+    rf.fail_fetches = 10;
+    rf.pauses.clear();
+    let err = execute(
+        &mut rf,
+        "gate",
+        &json!({"repository": "owner/repo", "head": head}),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "gate_files_unread");
+    assert_eq!(rf.fetches, 3);
 }

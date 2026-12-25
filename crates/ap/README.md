@@ -108,11 +108,14 @@ It hashes the bytes, copies them to the immutable content-addressed path
 `/var/lib/agent-platform/reviews/kept/<report_sha256>.md` (`specs/ap/review.md` R11),
 and applies `close_unit_review` with that kept path so later edits to the source
 file cannot break `ap deliver`; a repair report must name a `<path>:<line>` location
-after its second line (`specs/ap/review.md` R8); optional `account` and `session`
-are recorded. Alternatively, supply `verdict: abandoned` with no report. The answer
-contains `status: closed`, `verdict` and `report_sha256` (null for abandoned). The
-stable close request id hashes the review key and report hash (`abandoned` without a
-report). Example stdin for `ap review close`:
+after its second line (`specs/ap/review.md` R8); optional `account`, `session`, and
+`owner_word` (for a weakened gate admitted by the owner, `specs/ap/review.md` R18)
+are recorded or checked. Alternatively, supply `verdict: abandoned` with no report.
+The answer contains `status: closed`, `verdict` and `report_sha256` (null for abandoned),
+plus `less` (gate files answered `less`, omitted when empty, R17) and
+`list_not_refreshed` (`true` when a failed fetch fell back with no local gate list,
+R15). The stable close request id hashes the review key and report hash (`abandoned`
+without a report). Example stdin for `ap review close`:
 
 ```json
 {"review":{"object_type":"review","namespace":{"instance":"vps://palantirkc","account":"root"},"native_key":"review-key"},"report":"/root/workspace/work/example/report.md","account":"b","session":"reviewer-session"}
@@ -144,8 +147,10 @@ of fresher running reviews) (`specs/ap/review.md` R12).
 
 `gate` is read-only: given `repository`, `head` and optional `report`, it answers `files`
 (changed gate files from `ci/gate-files.json`), with `missing`, `weakened` and `less` when
-`report` is given, or `files: []` and `unmapped: true` when a readable, valid policy file
-does not name the repository (`specs/ap/review.md` R15–R16).
+`report` is given, `unmapped: true` when a readable, valid policy file yields
+`repository_not_mapped`, or `list_not_refreshed: true` when a failed fetch fell back with
+both commits present locally and no gate list at the base or `origin/main`
+(`specs/ap/review.md` R15–R16).
 
 Refusals (local checks precede writes and status posts):
 
@@ -159,6 +164,10 @@ Refusals (local checks precede writes and status posts):
 - `review_report_unreadable`: close report is unreadable, outside the work root or larger than 1 MiB.
 - `review_report_lacks_verdict`: the report's first line is not one of the two exact verdict lines.
 - `review_report_lacks_finding`: a `Verdict: repair` report has no `<path>:<line>` location after its second line; close the review with `verdict: abandoned` instead.
+- `gate_files_unread`: the policy, clone, fetch, `head`, or `ci/gate-files.json` list could not be read or validated (`specs/ap/review.md` R15).
+- `gate_path_unusable`: a matched gate file (or pattern directory prefix) became a symlink or submodule, or held invalid UTF-8 or a control character (`specs/ap/review.md` R15).
+- `gate_answer_missing`: an accepting `close` report omitted a required gate answer or gave an unreadable one (`specs/ap/review.md` R16–R17).
+- `gate_weakened`: an accepting `close` report answered `yes` for a gate file without an admitting `owner_word` (`specs/ap/review.md` R17–R18).
 - `review_not_accepting`: required review state or evidence is absent; detail names the first failing member.
 - `store_review_unreadable`: the exact review's current observation cannot be read.
 - `store_answer_unreadable`: an action reply is malformed or does not confirm the expected create.
