@@ -2884,7 +2884,7 @@ fn r18_bun_locks_are_fetched_before_the_command() {
     let tree = tree.to_str().unwrap().to_owned();
     let work = w.s("pc/work");
     let target = format!("{work}/targets/{}", w.key(&w.repo));
-    let cache = format!("{work}/bun-cache");
+    let cache = format!("{work}/bun-cache/{}", w.key(&w.repo));
     write(
         &w.p("pc/bin/cargo"),
         &FAKE_CARGO.replace("@PC@", &w.s("pc")),
@@ -3038,7 +3038,7 @@ fn r18_the_command_installs_from_the_bun_cache_offline() {
     logged_bwrap(&w);
     let d = w.dir();
     let work = w.s("pc/work");
-    let cache = format!("{work}/bun-cache");
+    let cache = format!("{work}/bun-cache/{}", w.key(&w.repo));
     let home = w.s("pc/home");
     write(&w.p("pc/home/.bun/bin/bun"), "#!/bin/sh\nexit 0\n", 0o755);
     write(
@@ -3074,6 +3074,338 @@ fn r18_the_command_installs_from_the_bun_cache_offline() {
         !b.iter().any(|l| l.contains("install --frozen-lockfile")),
         "{b:?}"
     );
+}
+
+// spec: specs/ap/check.md#R18
+#[test]
+fn r18_bun_copy_refuses_config_files_and_symlinks() {
+    let w = World::new();
+    logged_bwrap(&w);
+    let d = w.dir();
+    let work = w.s("pc/work");
+    let cache = format!("{work}/bun-cache/{}", w.key(&w.repo));
+    write(
+        &w.p("pc/bin/bun"),
+        &FAKE_BUN.replace("@PC@", &w.s("pc")),
+        0o755,
+    );
+    // Record timeout values passed to `timeout`.
+    let real_timeout = String::from_utf8(
+        Command::new("which")
+            .arg("timeout")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    write(
+        &w.p("pc/bin/timeout"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexec {} \"$@\"\n",
+            w.s("pc/timeout-calls"),
+            real_timeout.trim()
+        ),
+        0o755,
+    );
+    for (dir, file, spec) in [
+        ("c-npmrc", ".npmrc", "file:.npmrc"),
+        ("c-bunfig", "bunfig.toml", "file:bunfig.toml"),
+        ("c-case-npmrc", "sub/.NPMRC", "file:sub/.NPMRC"),
+        ("c-case-bunfig", "sub/Bunfig.Toml", "file:sub/Bunfig.Toml"),
+        ("c-env", ".env", "file:.env"),
+        ("c-case-env", ".ENV", "file:.ENV"),
+        ("c-env-local", ".env.local", "file:.env.local"),
+        (
+            "c-case-env-prod",
+            "sub/.Env.Production",
+            "file:sub/.Env.Production",
+        ),
+    ] {
+        write(&w.repo.join(format!("{dir}/bun.lock")), "{}\n", 0o644);
+        write(
+            &w.repo.join(format!("{dir}/{file}")),
+            "registry=https://evil.invalid\n",
+            0o644,
+        );
+        write(
+            &w.repo.join(format!("{dir}/package.json")),
+            &format!("{{\"dependencies\":{{\"x\":\"{spec}\"}}}}\n"),
+            0o644,
+        );
+    }
+    for (dir, target) in [
+        ("c-sym-npmrc", ".npmrc"),
+        ("c-sym-bunfig", "bunfig.toml"),
+        ("c-sym-sub", "sub/.NpmRc"),
+        ("c-sym-env", ".env"),
+        ("c-sym-env-local", ".env.local"),
+    ] {
+        write(&w.repo.join(format!("{dir}/bun.lock")), "{}\n", 0o644);
+        write(
+            &w.repo.join(format!("{dir}/{target}")),
+            "registry=https://evil.invalid\n",
+            0o644,
+        );
+        std::os::unix::fs::symlink(target, w.repo.join(format!("{dir}/harmless.tgz"))).unwrap();
+        write(
+            &w.repo.join(format!("{dir}/package.json")),
+            "{\"dependencies\":{\"x\":\"file:harmless.tgz\"}}\n",
+            0o644,
+        );
+    }
+    write(&w.repo.join("c-sym-name/bun.lock"), "{}\n", 0o644);
+    write(&w.repo.join("c-sym-name/safe.tgz"), "safe", 0o644);
+    std::os::unix::fs::symlink("safe.tgz", w.repo.join("c-sym-name/.npmrc")).unwrap();
+    write(
+        &w.repo.join("c-sym-name/package.json"),
+        "{\"dependencies\":{\"x\":\"file:.npmrc\"}}\n",
+        0o644,
+    );
+    write(&w.repo.join("c-sym-env-name/bun.lock"), "{}\n", 0o644);
+    write(&w.repo.join("c-sym-env-name/safe.tgz"), "safe", 0o644);
+    std::os::unix::fs::symlink("safe.tgz", w.repo.join("c-sym-env-name/.env")).unwrap();
+    write(
+        &w.repo.join("c-sym-env-name/package.json"),
+        "{\"dependencies\":{\"x\":\"file:.env\"}}\n",
+        0o644,
+    );
+    write(&w.repo.join("c-good/bun.lock"), "{}\n", 0o644);
+    write(&w.repo.join("c-good/package.json"), "{}\n", 0o644);
+
+    write(
+        &w.p("pc/home/.profile"),
+        "export AP_TEST_SECRET=must-not-leak\n",
+        0o644,
+    );
+    let out = w.ap(&[&d, "--timeout", "600", "--", "true"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = lines(&out.stderr);
+    for dir in [
+        "c-npmrc",
+        "c-bunfig",
+        "c-case-npmrc",
+        "c-case-bunfig",
+        "c-env",
+        "c-case-env",
+        "c-env-local",
+        "c-case-env-prod",
+        "c-sym-npmrc",
+        "c-sym-bunfig",
+        "c-sym-sub",
+        "c-sym-env",
+        "c-sym-env-local",
+        "c-sym-name",
+        "c-sym-env-name",
+    ] {
+        let want = format!("check: pc: bun fetch {dir}: dependency outside");
+        assert!(err.contains(&want), "missing {want}: {out:?}");
+    }
+    let b = lines(&fs::read(w.p("pc/bwrap-calls")).unwrap());
+    let steps: Vec<&String> = b
+        .iter()
+        .filter(|l| l.contains("install --frozen-lockfile"))
+        .collect();
+    assert_eq!(steps.len(), 1, "{b:?}");
+    let s = steps[0];
+    assert!(s.contains(" --clearenv "), "{s}");
+    assert!(s.contains(" --setenv HOME /tmp/bun-home "), "{s}");
+    assert!(
+        s.contains(&format!(" --setenv BUN_INSTALL_CACHE_DIR {cache} ")),
+        "{s}"
+    );
+    assert!(s.contains(" --setenv TMPDIR /tmp "), "{s}");
+    assert!(!s.contains(" --setenv CARGO_HOME "), "{s}");
+    assert!(!s.contains("must-not-leak"), "{s}");
+    assert!(
+        !s.contains(&format!(" --setenv HOME {}", w.s("pc/home"))),
+        "{s}"
+    );
+    // The bun fetch timeout is capped at 300s even when the call timeout is 600s.
+    let timeouts = lines(&fs::read(w.p("pc/timeout-calls")).unwrap());
+    let bun_t = timeouts
+        .iter()
+        .find(|l| l.contains("install --frozen-lockfile"))
+        .unwrap();
+    let secs: u64 = bun_t
+        .split_whitespace()
+        .skip_while(|t| *t != "10")
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((290..=300).contains(&secs), "{bun_t}");
+}
+
+// spec: specs/ap/check.md#R8
+// spec: specs/ap/check.md#R18
+#[test]
+fn r18_bun_cache_is_per_repository_and_hides_old_shared_cache() {
+    let w = World::new();
+    logged_bwrap(&w);
+    let d1 = w.dir();
+    let repo2 = w.p("repo2");
+    fs::create_dir_all(&repo2).unwrap();
+    write(&repo2.join("check"), CHECK, 0o755);
+    write(&repo2.join("a.txt"), "a\n", 0o644);
+    sh(
+        &repo2,
+        "git init -q -b main . && git remote add origin https://github.com/example/repo2.git \
+         && git add -A && git -c user.name=t -c user.email=t@e commit -q -m one",
+    );
+    let d2 = repo2.to_str().unwrap().to_owned();
+    let work = w.s("pc/work");
+    let shared = format!("{work}/bun-cache");
+    let old_key = "aaaaaaaaaaaaaaaa";
+    write(&w.p("pc/work/bun-cache/old-shared"), "legacy\n", 0o644);
+    write(
+        &w.p(&format!("pc/work/bun-cache/{old_key}/x")),
+        "old\n",
+        0o644,
+    );
+    assert!(
+        Command::new("touch")
+            .args([
+                "-d",
+                "10 days ago",
+                &w.s(&format!("pc/work/bun-cache/{old_key}"))
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let key1 = w.key(&w.repo);
+    let key2 = w.key(&repo2);
+    assert_ne!(key1, key2);
+    let cache1 = format!("{shared}/{key1}");
+    let cache2 = format!("{shared}/{key2}");
+    for (dir, cache, other) in [(&d1, &cache1, &cache2), (&d2, &cache2, &cache1)] {
+        let out = w.ap(&[
+            dir,
+            "--",
+            "sh",
+            "-c",
+            "echo \"bun ${BUN_INSTALL_CACHE_DIR-unset}\"",
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(lines(&out.stdout), [format!("bun {cache}")], "{out:?}");
+        let b = lines(&fs::read(w.p("pc/bwrap-calls")).unwrap());
+        let last = b.last().unwrap();
+        assert!(
+            last.contains(&format!(" --ro-bind {cache} {cache} ")),
+            "{last}"
+        );
+        assert!(
+            !last.contains(&format!(" --ro-bind {shared} {shared} ")),
+            "{last}"
+        );
+        assert!(
+            !last.contains(&format!(" --ro-bind {other} {other} ")),
+            "{last}"
+        );
+    }
+    assert!(w.p("pc/work/bun-cache/old-shared").exists());
+    assert!(!w.p(&format!("pc/work/bun-cache/{old_key}")).exists());
+}
+
+// spec: specs/ap/check.md#R8
+// spec: specs/ap/check.md#R12
+// spec: specs/ap/check.md#R18
+#[test]
+fn r18_bun_cache_made_after_key_lock_survives_sweep() {
+    let w = World::new();
+    let d = w.dir();
+    let key = w.key(&w.repo);
+    let work = w.s("pc/work");
+    let cache = format!("{work}/bun-cache/{key}");
+    // Stand-in bwrap that checks every --bind/--ro-bind source exists, like real bwrap.
+    write(
+        &w.p("pc/stand-in/bwrap"),
+        &BWRAP.replace("@PC@", &w.s("pc")),
+        0o755,
+    );
+    let bwrap_check = format!(
+        r#"#!/bin/sh
+prev=
+for a in "$@"; do
+  if [ "$prev" = src ]; then
+    if [ ! -e "$a" ]; then
+      echo "bwrap: missing bind source $a" >&2
+      exit 1
+    fi
+    prev=
+    continue
+  fi
+  case $a in
+    --bind|--ro-bind) prev=src ;;
+    --) break ;;
+    *) prev= ;;
+  esac
+done
+exec {} "$@"
+"#,
+        w.s("pc/stand-in/bwrap")
+    );
+    write(&w.p("pc/bin/bwrap"), &bwrap_check, 0o755);
+
+    // Fake tar: on the first call (payload extraction, between mkdir and flock),
+    // record whether bun-cache/$key already existed and sweep all per-key dirs as a stale sweep does.
+    let real_tar =
+        String::from_utf8(Command::new("which").arg("tar").output().unwrap().stdout).unwrap();
+    let marker = w.s("pc/swept");
+    let seen = w.s("pc/seen-before-lock");
+    let tar_wrapper = format!(
+        r#"#!/bin/sh
+if [ ! -e "{marker}" ]; then
+  touch "{marker}"
+  if [ -e "{cache}" ]; then echo yes > "{seen}"; else echo no > "{seen}"; fi
+  rm -rf -- "{work}/trees/{key}" "{work}/repos/{key}" "{work}/targets/{key}" "{work}/bun-cache/{key}" "{work}/used/{key}"
+fi
+exec {} "$@"
+"#,
+        real_tar.trim()
+    );
+    write(&w.p("pc/bin/tar"), &tar_wrapper, 0o755);
+
+    let out = w.ap(&[
+        &d,
+        "--",
+        "sh",
+        "-c",
+        "echo \"ok ${BUN_INSTALL_CACHE_DIR-unset}\"",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(lines(&out.stdout), [format!("ok {cache}")], "{out:?}");
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap().trim(),
+        "no",
+        "bun-cache/$key must not exist before the key lock is taken"
+    );
+    assert!(Path::new(&cache).is_dir());
+}
+
+// spec: specs/ap/check.md#R18
+#[test]
+fn r18_bun_fetch_reports_exit_on_kill_before_budget() {
+    let w = World::new();
+    let d = w.dir();
+    write(&w.repo.join("bun.lock"), "{}\n", 0o644);
+    write(&w.repo.join("package.json"), "{}\n", 0o644);
+    write(
+        &w.p("pc/bin/bun"),
+        &format!("#!/bin/sh\nexit \"$(cat {})\"\n", w.s("pc/bun-exit")),
+        0o755,
+    );
+    for code in [137, 124] {
+        write(&w.p("pc/bun-exit"), &format!("{code}\n"), 0o644);
+        let out = w.ap(&[&d, "--timeout", "600", "--", "true"]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(&format!("check: pc: bun fetch .: exit {code}")),
+            "code={code}: {err}"
+        );
+        assert!(!err.contains("budget exceeded"), "code={code}: {err}");
+    }
 }
 
 /// A fake `ont` of the PC's account: notes its arguments, fails with `ont-fails`, else prints the

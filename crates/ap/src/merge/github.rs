@@ -7,7 +7,7 @@ use crate::host::{Answer, Failure, System, args, fail};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
-const POLL: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_secs(10);
 const BASE_SYNC_PAUSE: Duration = Duration::from_secs(5);
 const BASE_SYNC_TRIES: usize = 3;
 

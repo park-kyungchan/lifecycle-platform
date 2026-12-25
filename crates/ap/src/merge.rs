@@ -1,16 +1,18 @@
 //! The merge train (`specs/ap/merge.md`): `ap merge request|run|status|withdraw|approve|break-glass`.
 //!
 //! `ap merge request` validates a pull request and its newest closed accepting packet review,
-//! applies `request_merge`, and starts `ap-merge.service` best-effort.
-//! `ap merge run` serves each declared trunk once a pass under a lock file of its own (derived
-//! from `AP_MERGE_LOCK`, default `/var/lib/agent-platform/merge.lock`, and the trunk's key), one
-//! thread a trunk. It builds deterministic merge candidates via `accept::merge_tree_kept` and `git commit-tree`,
-//! runs required checks, applies `permit_landing`, lands without bypass or force push, reads the
-//! real branch back before `close_merge`, runs `merge_unit`, starts `ap-deliver.service`
-//! best-effort, and recovers started merges across restarts.
+//! applies `request_merge`, and starts `ap-merge@<key>.service` best-effort for a plain trunk key.
+//! `ap merge run` without a flag is the dispatcher: it reads the open merges once and starts
+//! `ap-merge@<key>.service` without waiting for each trunk that has one. `ap merge run --trunk <key>`
+//! serves one merge of that trunk under a lock file of its own (derived from `AP_MERGE_LOCK`,
+//! default `/var/lib/agent-platform/merge.lock`, and the trunk's key) and exits 13 when another
+//! merge waits first after it closed so systemd restarts it. It builds deterministic merge
+//! candidates via `accept::merge_tree_kept` and `git commit-tree`, runs required checks, applies
+//! `permit_landing`, lands without bypass or force push, reads the real branch back before
+//! `close_merge`, runs `merge_unit`, starts `ap-deliver.service` best-effort, and recovers started
+//! merges across restarts.
 mod break_glass;
 mod github;
-mod shared;
 
 use crate::accept::{self, MergeTree, Tree};
 use crate::host::{
@@ -69,8 +71,9 @@ const APPROVE_MEMBERS: [&str; 4] = ["merge", "agent", "session", "reason"];
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 static RID_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Exit codes of `ap merge` (`specs/ap/merge.md` R1, R2):
-/// 0 done/busy/queued, 2 usage/invalid_input, 10 refusal or non-landed close, 12 external failure.
+/// Exit codes of `ap merge` (`specs/ap/merge.md` R1, R2, R3):
+/// 0 done/busy/queued, 2 usage/invalid_input, 10 refusal, 11 run tried and none landed,
+/// 12 external/dispatch failure, 13 run --trunk closed with another merge waiting.
 fn refusal_status(f: &Failure) -> u8 {
     match f.code {
         "usage" | "invalid_input" | "policy_invalid" | "input_too_large" | "io_error" => 2,
@@ -254,6 +257,19 @@ fn clamp_detail(s: &str) -> String {
     out
 }
 
+/// Whether a trunk key may be used verbatim as the instance of `ap-merge@<key>.service`
+/// (only ASCII letters, digits, `_`, `.` and `-`).
+fn valid_instance_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn trunk_unit(key: &str) -> String {
+    format!("ap-merge@{key}.service")
+}
+
 fn start_service_best_effort(s: &mut impl System, service: &str) -> &'static str {
     match s.call(
         "systemctl",
@@ -264,6 +280,13 @@ fn start_service_best_effort(s: &mut impl System, service: &str) -> &'static str
         Ok(r) if r.success => "started",
         _ => "not_started",
     }
+}
+
+fn start_trunk_best_effort(s: &mut impl System, trunk_key: &str) -> &'static str {
+    if !valid_instance_key(trunk_key) {
+        return "not_started";
+    }
+    start_service_best_effort(s, &trunk_unit(trunk_key))
 }
 
 /// Checks that `repository` is listed in the host policy's `repositories` object (`specs/ap/merge.md` R2).
@@ -631,7 +654,7 @@ pub(crate) fn request(
         .to_owned();
 
     let position = queue_position(s, store, &trunk_key, &merge_key)?;
-    let worker = start_service_best_effort(s, "ap-merge.service");
+    let worker = start_trunk_best_effort(s, &trunk_key);
     Ok((
         json!({
             "merge": merge_key,
@@ -885,7 +908,7 @@ fn execute_approve(
         .ok_or_else(|| error("store_answer_unreadable", "request_merge"))?
         .to_owned();
     let position = queue_position(s, store, trunk_key, &new_merge_key)?;
-    let worker = start_service_best_effort(s, "ap-merge.service");
+    let worker = start_trunk_best_effort(s, trunk_key);
     Ok((
         json!({
             "merge": new_merge_key,
@@ -3155,10 +3178,8 @@ fn process_queued_merge(
 
 // ---- Subcommand: run (R3) ----------------------------------------------------------------------
 
-/// A trunk's lock file, held for one pass. Dropping it releases the lock explicitly (`LOCK_UN`):
-/// `flock` belongs to the open file description, which a child forked by another thread shares
-/// until its exec closes the copy, so closing this descriptor alone could leave the lock held for
-/// that moment and make the next pass of the same process read the trunk as busy.
+/// A trunk's lock file, held for one run. Dropping it releases the lock explicitly (`LOCK_UN`)
+/// so the descriptor does not stay locked until any forked child closes its copy.
 struct TrunkLock(File);
 
 impl Drop for TrunkLock {
@@ -3281,11 +3302,111 @@ fn trunk_error_row(trunk_key: &str, e: &Failure) -> Value {
     })
 }
 
+fn execute_run_trunk(
+    s: &mut impl System,
+    store: Option<&str>,
+    lpath: &str,
+    trunk_key: &str,
+    cfg: &WorkerConfig,
+) -> Result<(Value, u8), Failure> {
+    let trunks = store::search_bulk(s, store, "trunk", vec![])?;
+    if !trunks.iter().any(|(k, _)| k == trunk_key) {
+        return Err(error("invalid_input", "trunk"));
+    }
+    let pass = serve_trunk(s, store, lpath, trunk_key, cfg);
+    let (status, rows, exit) = match pass {
+        TrunkPass::Idle => ("done", vec![], 0),
+        TrunkPass::Busy => (
+            "busy",
+            vec![json!({"trunk": trunk_key, "status": "busy"})],
+            0,
+        ),
+        TrunkPass::Tried(v) => {
+            let base = if v["outcome"] == "landed" { 0 } else { 11 };
+            let served = v["merge"].as_str();
+            let more = match open_merges_of_trunk(s, store, trunk_key) {
+                Ok(open) => open
+                    .first()
+                    .is_some_and(|(k, _)| Some(k.as_str()) != served),
+                Err(_) => false,
+            };
+            let exit = if more { 13 } else { base };
+            ("done", vec![v], exit)
+        }
+        TrunkPass::Failed { error, .. } => ("done", vec![trunk_error_row(trunk_key, &error)], 12),
+    };
+    Ok((json!({"status": status, "merges": rows}), exit))
+}
+
+fn execute_dispatch(s: &mut impl System, store: Option<&str>) -> Result<(Value, u8), Failure> {
+    let open = store::search_bulk(
+        s,
+        store,
+        "merge",
+        vec![json!({"in": ["status", ["queued", "started"]]})],
+    )?;
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for (_, mf) in open {
+        if let Some(tk) = mf["trunk"]["native_key"].as_str() {
+            keys.insert(tk.to_owned());
+        }
+    }
+    let mut started: Vec<String> = vec![];
+    let mut not_started: Vec<Value> = vec![];
+    for key in keys {
+        if !valid_instance_key(&key) {
+            not_started.push(json!({
+                "trunk": key,
+                "detail": "invalid_instance_key",
+            }));
+            continue;
+        }
+        let unit = trunk_unit(&key);
+        match s.call(
+            "systemctl",
+            &args(&["start", "--no-block", &unit]),
+            &Value::Null,
+            15_000,
+        ) {
+            Ok(r) if r.success => started.push(key),
+            Ok(r) => {
+                let raw = crate::host::redact(&r.bytes);
+                let detail = if raw.is_empty() {
+                    "systemctl_failed".to_owned()
+                } else {
+                    clamp_detail(&raw)
+                };
+                not_started.push(json!({
+                    "trunk": key,
+                    "detail": detail,
+                }));
+            }
+            Err(f) => not_started.push(json!({
+                "trunk": key,
+                "detail": clamp_detail(f.code),
+            })),
+        }
+    }
+    let exit = if not_started.is_empty() { 0 } else { 12 };
+    Ok((
+        json!({
+            "status": "done",
+            "started": started,
+            "not_started": not_started,
+        }),
+        exit,
+    ))
+}
+
 fn execute_run(
     s: &mut (impl System + Send),
     store: Option<&str>,
     once: bool,
+    trunk: Option<&str>,
 ) -> Result<(Value, u8), Failure> {
+    if !once && trunk.is_none() {
+        return execute_dispatch(s, store);
+    }
     let policy_val = crate::policy::policy(s)?.unwrap_or_else(|| json!({}));
     let merge_policy = policy::merge(&policy_val)?;
     let guarded = policy::approval(&policy_val)?
@@ -3297,51 +3418,28 @@ fn execute_run(
     };
 
     let lpath = lock_path(s);
+    if let Some(trunk_key) = trunk {
+        return execute_run_trunk(s, store, &lpath, trunk_key, &cfg);
+    }
     let mut trunks = store::search_bulk(s, store, "trunk", vec![])?;
     trunks.sort_by(|(a, _), (b, _)| a.cmp(b));
     let keys: Vec<&str> = trunks.iter().map(|(k, _)| k.as_str()).collect();
 
+    // `--once`: at most one merge in all, the trunks in key order, the first with work.
     let mut passes: Vec<TrunkPass> = vec![];
-    if once {
-        // At most one merge in all: the trunks in key order, the first with work.
-        for key in &keys {
-            let pass = serve_trunk(s, store, &lpath, key, &cfg);
-            let stop = match &pass {
-                TrunkPass::Tried(_)
-                | TrunkPass::Failed {
-                    after_work: true, ..
-                } => true,
-                TrunkPass::Busy | TrunkPass::Idle | TrunkPass::Failed { .. } => false,
-            };
-            passes.push(pass);
-            if stop {
-                break;
-            }
+    for key in &keys {
+        let pass = serve_trunk(s, store, &lpath, key, &cfg);
+        let stop = match &pass {
+            TrunkPass::Tried(_)
+            | TrunkPass::Failed {
+                after_work: true, ..
+            } => true,
+            TrunkPass::Busy | TrunkPass::Idle | TrunkPass::Failed { .. } => false,
+        };
+        passes.push(pass);
+        if stop {
+            break;
         }
-    } else {
-        // One thread a trunk, so that a wait for one trunk's check holds no other trunk.
-        let real_clock = shared::follows_wall_clock(&*s);
-        let port = std::sync::Mutex::new(&mut *s);
-        let port = &port;
-        let (lpath, cfg) = (&lpath, &cfg);
-        passes = std::thread::scope(|scope| {
-            let handles: Vec<_> = keys
-                .iter()
-                .map(|key| {
-                    scope.spawn(move || {
-                        let mut shared = shared::Shared::new(port, real_clock);
-                        serve_trunk(&mut shared, store, lpath, key, cfg)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| match h.join() {
-                    Ok(pass) => pass,
-                    Err(panic) => std::panic::resume_unwind(panic),
-                })
-                .collect()
-        });
     }
 
     let mut rows: Vec<Value> = vec![];
@@ -3370,8 +3468,6 @@ fn execute_run(
         12
     } else if tried > 0 && landed == 0 {
         11
-    } else if landed < tried {
-        10
     } else {
         0
     };
@@ -3388,7 +3484,7 @@ fn execute_run(
 /// Parsed CLI command of `ap merge` (`specs/ap/merge.md` R1).
 enum Command {
     Request,
-    Run { once: bool },
+    Run { once: bool, trunk: Option<String> },
     Status { text: bool },
     Withdraw,
     Approve,
@@ -3399,8 +3495,18 @@ fn parse_args(argv: &[OsString]) -> Result<Command, Failure> {
     let words: Option<Vec<&str>> = argv.iter().map(|a| a.to_str()).collect();
     match words.as_deref() {
         Some(["request"]) => Ok(Command::Request),
-        Some(["run"]) => Ok(Command::Run { once: false }),
-        Some(["run", "--once"]) => Ok(Command::Run { once: true }),
+        Some(["run"]) => Ok(Command::Run {
+            once: false,
+            trunk: None,
+        }),
+        Some(["run", "--once"]) => Ok(Command::Run {
+            once: true,
+            trunk: None,
+        }),
+        Some(["run", "--trunk", key]) if !key.is_empty() => Ok(Command::Run {
+            once: false,
+            trunk: Some((*key).to_owned()),
+        }),
         Some(["status"]) => Ok(Command::Status { text: false }),
         Some(["status", "--text"]) => Ok(Command::Status { text: true }),
         Some(["withdraw"]) => Ok(Command::Withdraw),
@@ -3441,8 +3547,8 @@ pub fn execute_in(
                 exit,
             })
         }
-        Command::Run { once } => {
-            let (value, exit) = execute_run(s, store, once)?;
+        Command::Run { once, trunk } => {
+            let (value, exit) = execute_run(s, store, once, trunk.as_deref())?;
             Ok(Output {
                 value,
                 text: None,
