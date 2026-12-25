@@ -48,7 +48,7 @@ case $work in /*) ;; *) say "bad work"; exit 3 ;; esac
 case $start in '' | *[!0-9]*) say "clock"; exit 3 ;; esac
 tree=$work/trees/$key repo=$work/repos/$key target=$work/targets/$key home=$work/cargo-home
 in=$work/tmp/$nonce.in tmp=$work/tmp/$nonce
-bun_cache=$work/bun-cache
+bun_cache=$work/bun-cache/$key
 # Removes paths; a link is removed, never followed (find does not follow one, even as an argument).
 clean() { find "$@" -type d ! -perm -u=rwx -exec chmod u+rwx {} + 2>/dev/null; rm -rf -- "$@"; }
 # The sampler of the memory (R11), its own process group and session once its setsid ran: ended
@@ -202,14 +202,14 @@ sweep_stamp=$work/used/.last-sweep
   fi
   touch -- "$sweep_stamp"
   stale() {
-    if [ -e "$work/used/$1" ]; then set -- "$work/used/$1"; else set -- "$work/trees/$1" "$work/repos/$1" "$work/targets/$1"; fi
+    if [ -e "$work/used/$1" ]; then set -- "$work/used/$1"; else set -- "$work/trees/$1" "$work/repos/$1" "$work/targets/$1" "$work/bun-cache/$1"; fi
     for p; do [ ! -e "$p" ] || [ -n "$(find "$p" -maxdepth 0 -mtime +2)" ] || return 1; done
   }
-  for d in "$work"/trees/* "$work"/repos/* "$work"/targets/*; do
+  for d in "$work"/trees/* "$work"/repos/* "$work"/targets/* "$work"/bun-cache/*; do
     k=${d##*/}
     case $k in "$key" | *[!0-9a-f]*) continue ;; ????????????????) ;; *) continue ;; esac
     [ -e "$d" ] || continue
-    ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/targets/$k" "$work/used/$k" ) 8>"$work/locks/$k"
+    ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/targets/$k" "$work/bun-cache/$k" "$work/used/$k" ) 8>"$work/locks/$k"
   done
   max_keys=64
   used_list=$(
@@ -223,7 +223,7 @@ sweep_stamp=$work/used/.last-sweep
     printf '%s\n' "$used_list" | sed '/^$/d' | while IFS= read -r k; do
       [ "$excess" -gt 0 ] || break
       [ "$k" != "$key" ] || continue
-      if ( flock -n 8 || exit 1; clean "$work/trees/$k" "$work/repos/$k" "$work/targets/$k" "$work/used/$k" ) 8>"$work/locks/$k"; then
+      if ( flock -n 8 || exit 1; clean "$work/trees/$k" "$work/repos/$k" "$work/targets/$k" "$work/bun-cache/$k" "$work/used/$k" ) 8>"$work/locks/$k"; then
         excess=$((excess - 1))
       fi
     done
@@ -331,12 +331,42 @@ fi
 # and outside .git, imported, target and node_modules, in the byte order of its path. Its step runs
 # bun install --frozen-lockfile --ignore-scripts in a copy under the call's /tmp that holds the lock,
 # every package.json under the lock's directory (outside .git and node_modules) and each regular file
-# a file: dependency of those names inside that directory: no bunfig.toml or .npmrc reaches bun, so
-# the tree chooses no registry, and --ignore-scripts, so no code runs. The sandbox is the one of the
-# cargo steps with the bun cache, not the cargo home, writable. A lock with a file: or link:
-# dependency outside its directory has no step; a step that fails says so and the command still runs.
-# bun_copy <lock's directory> <copy>: 0 copied, 2 a dependency outside, 1 a failure.
+# a file: dependency of those names inside that directory: no bunfig.toml or .npmrc (any letter case,
+# directly or through a link) reaches bun, so the tree chooses no registry, and --ignore-scripts, so
+# no code runs. The sandbox uses --clearenv with only PATH, HOME (/tmp/bun-home), BUN_INSTALL_CACHE_DIR
+# (the repository's $work/bun-cache/$key) and TMPDIR, with no cargo home. All locks of one tree
+# together take at most 300 seconds of fetching; what is left out is said on standard error. A lock
+# with a file: or link: dependency outside its directory or naming .npmrc or bunfig.toml has no step;
+# a step that fails says so and the command still runs.
+# bun_step <budget left> <command>...: one bun fetch step capped by both the call limit and budget.
+bun_step() {
+  local bun_cap=$1 call_left capped_by_bun=0
+  shift
+  resolv=()
+  r=$(readlink -f /etc/resolv.conf 2>/dev/null) || r=
+  case $r in /etc/* | '') ;; /*) [ ! -f "$r" ] || resolv=(--ro-bind "$r" "$r") ;; esac
+  left=$((start + limit - $(now)))
+  [ "$left" -ge 1 ] || out_of_time
+  call_left=$(( left > 25 ? left - 20 : 1 ))
+  if [ "$bun_cap" -lt "$call_left" ]; then
+    cmd_left=$bun_cap
+    capped_by_bun=1
+  else
+    cmd_left=$call_left
+  fi
+  step_start=$(now)
+  timeout -k 10 "$cmd_left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" ${resolv[@]+"${resolv[@]}"} \
+    --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" --bind "$bun_cache" "$bun_cache" --remount-ro / \
+    --clearenv --setenv PATH "$PATH" --setenv HOME /tmp/bun-home \
+    --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
+    --chdir /tmp -- "$@" </dev/null >&2 9>&- 11>&-
+  stepped=$?
+  case $stepped in 124 | 137) [ "$capped_by_bun" -eq 1 ] || [ $(($(now) - step_start)) -lt "$cmd_left" ] || out_of_time ;; esac
+  return "$stepped"
+}
+# bun_copy <lock's directory> <copy>: 0 copied, 2 a dependency outside or config file, 1 a failure.
 bun_copy() {
+  local top f spec p real rest
   top=$(readlink -f -- "$1") && mkdir -p -- "$2" && cp -- "$1/bun.lock" "$2/bun.lock" || return 1
   while IFS= read -r -d '' f; do
     mkdir -p -- "$2/${f%/*}" && cp -- "$1/$f" "$2/$f" || return 1
@@ -346,19 +376,47 @@ bun_copy() {
       case $spec in /*) p=$spec ;; *) p=$1/${f%/*}/$spec ;; esac
       real=$(readlink -m -- "$p") || return 1
       case $real in "$top" | "$top"/*) ;; *) return 2 ;; esac
+      for rest in "$spec" "${real#"$top"}"; do
+        case /$rest/ in
+          */.[nN][pP][mM][rR][cC]/* | */[bB][uU][nN][fF][iI][gG].[tT][oO][mM][lL]/*) return 2 ;;
+        esac
+      done
       [ ! -f "$real" ] || { mkdir -p -- "$2/$(dirname -- "${real#"$top"/}")" && cp -- "$real" "$2/${real#"$top"/}"; } || return 1
     done < <(grep -oE '"(file|link):[^"]*"' -- "$1/$f")
   done < <(cd -- "$1" && find . \( -name .git -o -name node_modules \) -prune -o -name package.json -type f -print0)
+  find "$2" \( -iname .npmrc -o -iname bunfig.toml \) -prune -exec rm -rf -- {} + || return 1
 }
 if [ -n "$bun" ]; then
   n=0
+  bun_deadline=$(($(now) + 300))
   while IFS= read -r -d '' lock; do
     n=$((n + 1)) dir=${lock%/bun.lock} copy=$tmp/bun/$n
     rel=${dir#"$tree"} rel=${rel#/}
     rel=${rel:-.}
+    bun_left=$((bun_deadline - $(now)))
+    if [ "$bun_left" -lt 1 ]; then
+      say "bun fetch $rel: budget exceeded"
+      continue
+    fi
     bun_copy "$dir" "$copy"
     case $? in
-    0) step "$bun_cache" "$bun" install --frozen-lockfile --ignore-scripts --cwd "/tmp/bun/$n" || say "bun fetch $rel: exit $?" ;;
+    0)
+      bun_left=$((bun_deadline - $(now)))
+      if [ "$bun_left" -lt 1 ]; then
+        say "bun fetch $rel: budget exceeded"
+      else
+        clean "$tmp/bun-home" && mkdir -p -- "$tmp/bun-home" || { say "fetch"; exit 3; }
+        bun_step "$bun_left" "$bun" install --frozen-lockfile --ignore-scripts --cwd "/tmp/bun/$n"
+        brc=$?
+        clean "$tmp/bun-home"
+        if [ "$brc" -ne 0 ]; then
+          case $brc in
+          124 | 137) say "bun fetch $rel: budget exceeded" ;;
+          *) say "bun fetch $rel: exit $brc" ;;
+          esac
+        fi
+      fi
+      ;;
     2) say "bun fetch $rel: dependency outside" ;;
     *) say "fetch"; exit 3 ;;
     esac

@@ -121,14 +121,14 @@ touch -- "$work/used/$key"
 
 # A tree no call has used for seven days goes, under its key's lock (check.md R12).
 stale() {
-  if [ -e "$work/used/$1" ]; then set -- "$work/used/$1"; else set -- "$work/trees/$1" "$work/repos/$1"; fi
+  if [ -e "$work/used/$1" ]; then set -- "$work/used/$1"; else set -- "$work/trees/$1" "$work/repos/$1" "$work/bun-cache/$1"; fi
   for p; do [ ! -e "$p" ] || [ -n "$(find "$p" -maxdepth 0 -mtime +6)" ] || return 1; done
 }
-for d in "$work"/trees/* "$work"/repos/*; do
+for d in "$work"/trees/* "$work"/repos/* "$work"/bun-cache/*; do
   k=${d##*/}
   case $k in "$key" | *[!0-9a-f]*) continue ;; ????????????????) ;; *) continue ;; esac
   [ -e "$d" ] || continue
-  ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/used/$k" "$work/locks/$k.role" "$work/locks/$k.tree" ) 8>"$work/locks/$k"
+  ( flock -n 8 || exit 0; stale "$k" || exit 0; clean "$work/trees/$k" "$work/repos/$k" "$work/bun-cache/$k" "$work/used/$k" "$work/locks/$k.role" "$work/locks/$k.tree" ) 8>"$work/locks/$k"
 done
 # What a call left without its cleanup, a day later: a temporary directory, a home, a lines file no
 # fetch removed.
@@ -865,16 +865,18 @@ fi
 
 # Every stage's bun (specs/ap/run.md R59, R84, matching specs/ap/check.md R18): when the tree
 # holds regular non-symlink `bun.lock` files (outside `.git`, `imported`, `target` and
-# `node_modules`), populate `$work/bun-cache` with `bun install --frozen-lockfile --ignore-scripts`
+# `node_modules`), populate `$work/bun-cache/$key` with `bun install --frozen-lockfile --ignore-scripts`
 # inside a sealed fetch sandbox (tree read-only, cwd `/tmp`, only the lock copy and
-# `$work/bun-cache` writable, no cargo home, serialized under `$work/locks/bun-fetch.lock`),
+# `$work/bun-cache/$key` writable, no cargo home, cleared env with PATH/HOME/BUN_INSTALL_CACHE_DIR/TMPDIR,
+# serialized under `$work/locks/bun-fetch.lock`, at most 300 seconds across all locks of the tree),
 # after an offline `--unshare-net` check so warm caches skip the network. A lock's copy holds
 # only `bun.lock`, every `package.json` under its directory (outside `.git` and `node_modules`)
-# and each regular file a `file:` dependency names inside that directory (no `bunfig.toml` or
-# `.npmrc`). Any failed or impossible fetch says so on standard error and never stops the stage.
+# and each regular file a `file:` dependency names inside that directory (refusing any `.npmrc` or
+# `bunfig.toml` of any letter case, directly or through a link, and removing any such name before
+# bun starts). Any failed or impossible fetch says so on standard error and never stops the stage.
 # A tree without a `bun.lock` skips all of this.
 bun_copy() {
-  local top f spec p real
+  local top f spec p real rest
   top=$(readlink -f -- "$1") && mkdir -p -- "$2" && cp -- "$1/bun.lock" "$2/bun.lock" || return 1
   while IFS= read -r -d '' f; do
     mkdir -p -- "$2/${f%/*}" && cp -- "$1/$f" "$2/$f" || return 1
@@ -884,11 +886,17 @@ bun_copy() {
       case $spec in /*) p=$spec ;; *) p=$1/${f%/*}/$spec ;; esac
       real=$(readlink -m -- "$p") || return 1
       case $real in "$top" | "$top"/*) ;; *) return 2 ;; esac
+      for rest in "$spec" "${real#"$top"}"; do
+        case /$rest/ in
+          */.[nN][pP][mM][rR][cC]/* | */[bB][uU][nN][fF][iI][gG].[tT][oO][mM][lL]/*) return 2 ;;
+        esac
+      done
       [ ! -f "$real" ] || { mkdir -p -- "$2/$(dirname -- "${real#"$top"/}")" && cp -- "$real" "$2/${real#"$top"/}"; } || return 1
     done < <(grep -oE '"(file|link):[^"]*"' -- "$1/$f")
   done < <(cd -- "$1" && find . \( -name .git -o -name node_modules \) -prune -o -name package.json -type f -print0)
+  find "$2" \( -iname .npmrc -o -iname bunfig.toml \) -prune -exec rm -rf -- {} + || return 1
 }
-bun_cache=$work/bun-cache
+bun_cache=$work/bun-cache/$key
 bun_locks=()
 while IFS= read -r -d '' lock; do
   bun_locks+=("$lock")
@@ -912,37 +920,61 @@ if [ "${#bun_locks[@]}" -gt 0 ]; then
       else
         bun_wait=$((left < 180 ? left : 180))
         if flock -w "$bun_wait" 8; then
+          bun_deadline=$(($(date +%s) + 300))
           n=0
           for lock in "${bun_locks[@]}"; do
             n=$((n + 1)) dir=${lock%/bun.lock} copy=$tmp/bun/$n
             rel=${dir#"$tree"} rel=${rel#/}
             rel=${rel:-.}
+            now_s=$(date +%s)
+            bun_left=$((bun_deadline - now_s))
+            left=$((start + limit - now_s))
+            if [ "$bun_left" -lt 1 ]; then
+              say "bun: fetch skipped for $rel: budget exceeded"
+              continue
+            fi
+            if [ "$left" -lt 1 ]; then
+              say "bun: fetch timed out for $rel"
+              continue
+            fi
             bun_copy "$dir" "$copy"
             case $? in
             0)
-              left=$((start + limit - $(date +%s)))
-              if [ "$left" -lt 1 ]; then
+              now_s=$(date +%s)
+              bun_left=$((bun_deadline - now_s))
+              left=$((start + limit - now_s))
+              if [ "$bun_left" -lt 1 ]; then
+                say "bun: fetch skipped for $rel: budget exceeded"
+              elif [ "$left" -lt 1 ]; then
                 say "bun: fetch timed out for $rel"
               else
-                fetch_left=$((left < 180 ? left : 180))
+                fetch_left=$bun_left
+                [ "$fetch_left" -le 180 ] || fetch_left=180
+                [ "$fetch_left" -le "$left" ] || fetch_left=$left
                 if timeout -k 10 "$fetch_left" nice -n 10 bwrap "${ns[@]}" "${view[@]}" \
                   --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" \
                   --bind "$copy" "/tmp/bun/$n" --bind "$bun_cache" "$bun_cache" --remount-ro / \
+                  --clearenv --setenv PATH "$PATH" --setenv HOME /tmp \
                   --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
-                  --unsetenv CARGO_HOME --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
                   --chdir /tmp -- "$bun" install --frozen-lockfile --ignore-scripts --offline --cwd "/tmp/bun/$n" </dev/null >/dev/null 2>&1 8>&- 9>&-; then
                   bun_fetched_any=1
                 else
-                  left=$((start + limit - $(date +%s)))
-                  if [ "$left" -lt 1 ]; then
+                  now_s=$(date +%s)
+                  bun_left=$((bun_deadline - now_s))
+                  left=$((start + limit - now_s))
+                  if [ "$bun_left" -lt 1 ]; then
+                    say "bun: fetch timed out for $rel: budget exceeded"
+                  elif [ "$left" -lt 1 ]; then
                     say "bun: fetch timed out for $rel"
                   else
-                    fetch_left=$((left < 180 ? left : 180))
+                    fetch_left=$bun_left
+                    [ "$fetch_left" -le 180 ] || fetch_left=180
+                    [ "$fetch_left" -le "$left" ] || fetch_left=$left
                     timeout -k 10 "$fetch_left" nice -n 10 bwrap "${bun_fetch_ns[@]}" "${view[@]}" ${bun_resolv[@]+"${bun_resolv[@]}"} \
                       --ro-bind "$tree" "$tree" --ro-bind "$repo" "$tree/.git" \
                       --bind "$copy" "/tmp/bun/$n" --bind "$bun_cache" "$bun_cache" --remount-ro / \
+                      --clearenv --setenv PATH "$PATH" --setenv HOME /tmp \
                       --setenv BUN_INSTALL_CACHE_DIR "$bun_cache" --setenv TMPDIR /tmp \
-                      --unsetenv CARGO_HOME --unsetenv CARGO_NET_OFFLINE --unsetenv CARGO_TARGET_DIR \
                       --chdir /tmp -- "$bun" install --frozen-lockfile --ignore-scripts --cwd "/tmp/bun/$n" </dev/null >/dev/null 2>&1 8>&- 9>&-
                     brc=$?
                     if [ "$brc" -eq 0 ]; then
