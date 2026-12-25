@@ -8,7 +8,9 @@
 )]
 use ap::{
     host::{Answer, Failure, Reply, System},
-    request::{HELP, Refusal, execute, execute_status, hook, is_hook, refusal_json, text},
+    request::{
+        HELP, Refusal, execute, execute_status, hook, hook_with_notice, is_hook, refusal_json, text,
+    },
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -113,7 +115,7 @@ impl F {
             reads: std::cell::Cell::new(0),
             wall: std::time::UNIX_EPOCH
                 + std::time::Duration::from_secs(ap::watch::epoch(NOW).unwrap()),
-            env: vec![],
+            env: vec![("AP_STANDING_RULES_FILE".into(), String::new())],
         };
         f.files.insert(PATH.into(), RECORD.to_vec());
         for (key, status) in [("open", "draft"), ("met", "met"), ("gone", "retired")] {
@@ -4587,4 +4589,425 @@ fn r32_ap_request_and_hooks_mask_before_writing_and_preserve_verification_and_st
         assert!(!s.contains("Rq8Fake"), "raw google code sent to store: {s}");
         assert!(!s.contains(&gh_tok), "raw github token sent to store: {s}");
     }
+}
+
+fn temp_rules_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ap-standing-rules-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+// spec: specs/ap/request.md#R36
+#[test]
+fn r36_standing_rules_appended_after_recorded_line_and_never_stored() {
+    let rules_bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/STANDING-RULES.md"),
+    )
+    .unwrap();
+    let rules_text = std::str::from_utf8(&rules_bytes).unwrap();
+    let rules_body = rules_text.strip_suffix('\n').unwrap_or(rules_text);
+    let dir = temp_rules_dir("append");
+    let rules_file = dir.join("STANDING-RULES.md");
+    std::fs::write(&rules_file, &rules_bytes).unwrap();
+
+    // 1. Verified UserPromptSubmit appends the rules word for word after the hook's line,
+    //    and stores only the owner's prompt.
+    let mut f = holding(&[typed(T, "check this please")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        rules_file.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("check this please"));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}\n{rules_body}", recorded("rq3", AT)).as_str())
+    );
+    assert_eq!(f.request("rq3")["words"], "check this please");
+
+    // 2. Unverified UserPromptSubmit also appends the rules after the hook's line.
+    let mut f = F::new();
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        rules_file.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("first prompt"));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}\n{rules_body}", unverified("rq3")).as_str())
+    );
+    assert_eq!(f.request("rq3")["words"], "first prompt");
+
+    // 3. Stop hint (R35) stays on the hook's own line, with the rules right after it.
+    let hint = " Its words begin with a stop: if it is one, end the effects first and supersede it with kind stop.";
+    let mut f = holding(&[typed(T, "멈춰")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        rules_file.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("멈춰"));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}{hint}\n{rules_body}", recorded("rq3", AT)).as_str())
+    );
+    assert_eq!(f.request("rq3")["words"], "멈춰");
+
+    // 4. A prompt containing a bare Markdown `---` divider is NOT mistaken for the rules.
+    let divider_prompt = "part one\n---\npart two";
+    let mut f = holding(&[typed(T, divider_prompt)]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        rules_file.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted(divider_prompt));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}\n{rules_body}", recorded("rq3", AT)).as_str())
+    );
+
+    // 5. A rules file without a trailing newline is appended verbatim.
+    let no_nl = dir.join("NO-NL.md");
+    std::fs::write(&no_nl, "[RULE]\nkeep exact").unwrap();
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env
+        .push(("AP_STANDING_RULES_FILE".into(), no_nl.display().to_string()));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}\n[RULE]\nkeep exact", recorded("rq3", AT)).as_str())
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: specs/ap/request.md#R36
+#[test]
+fn r36_standing_rules_skipped_when_already_pasted_or_not_recorded() {
+    let rules_bytes = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../content/STANDING-RULES.md"),
+    )
+    .unwrap();
+    let rules_text = std::str::from_utf8(&rules_bytes).unwrap();
+    let dir = temp_rules_dir("skip");
+    let rules_file = dir.join("STANDING-RULES.md");
+    let missing_file = dir.join("does-not-exist.md");
+    std::fs::write(&rules_file, &rules_bytes).unwrap();
+
+    // 1. Prompt already holding the pasted rules header (with or without leading `---`): no duplicate, no warning.
+    for pasted in [
+        format!("my task\n\n{rules_text}"),
+        "my task\n\n[STANDING RULES: apply to the request above]\nextra".to_owned(),
+    ] {
+        let mut f = holding(&[typed(T, &pasted)]);
+        f.env.push((
+            "AP_STANDING_RULES_FILE".into(),
+            rules_file.display().to_string(),
+        ));
+        let (out, warn) = hook_with_notice(&mut f, None, &submitted(&pasted));
+        assert_eq!((out, warn), (Some(recorded("rq3", AT)), None), "{pasted}");
+    }
+
+    // 2. Non-recorded / skipped cases do not append rules AND do not warn even when the file is missing.
+    let mut f = holding(&[typed(T, "<task-notification>done</task-notification>")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    assert_eq!(
+        hook_with_notice(
+            &mut f,
+            None,
+            &submitted("<task-notification>done</task-notification>")
+        ),
+        (None, None)
+    );
+
+    let mut f = holding(&[typed(T, "<cross-session-message from=\"a\">hi")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    assert_eq!(
+        hook_with_notice(
+            &mut f,
+            None,
+            &submitted("<cross-session-message from=\"a\">hi")
+        ),
+        (None, None)
+    );
+
+    let mut f = holding(&[typed(T, "ORCH 14:43Z: start")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    assert_eq!(
+        hook_with_notice(&mut f, None, &submitted("ORCH 14:43Z: start")),
+        (None, None)
+    );
+
+    // AP_REQUEST_SKIP=1: nothing printed, no warning, no store calls, no reads.
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    f.env.push(("AP_REQUEST_SKIP".into(), "1".into()));
+    assert_eq!(
+        hook_with_notice(&mut f, None, &submitted("hello")),
+        (None, None)
+    );
+    assert_eq!((f.reads.get(), f.calls.len()), (0, 0));
+
+    // Subagent (`agent_id`) and bare slash command: not recorded, no rules, no warning.
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    let mut sub = submitted("hello");
+    sub["agent_id"] = json!("agent-1");
+    assert_eq!(
+        hook_with_notice(&mut f, None, &sub),
+        (Some(not_recorded("words_not_found", Some(&hooked()))), None)
+    );
+
+    let mut f = holding(&[typed(T, "/compact")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    assert_eq!(
+        hook_with_notice(&mut f, None, &submitted("/compact")),
+        (Some(not_recorded("words_not_found", Some(&hooked()))), None)
+    );
+
+    // Duplicate (`already_applied` -> `words_not_found`): not recorded, no rules, no warning.
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        rules_file.display().to_string(),
+    ));
+    let _ = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(
+        hook_with_notice(&mut f, None, &submitted("hello")),
+        (Some(not_recorded("words_not_found", Some(&hooked()))), None)
+    );
+
+    // Store failure: not recorded, no rules, no warning.
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    f.cut = Some("record_request");
+    assert_eq!(
+        hook_with_notice(&mut f, None, &submitted("hello")),
+        (Some(not_recorded("process_failed", Some(&hooked()))), None)
+    );
+
+    // Stop hook: no rules, no warning even when rules file is missing.
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    assert_eq!(
+        hook_with_notice(&mut f, None, &stopped("sess-1")),
+        (None, None)
+    );
+
+    // Antigravity PreInvocation: stays unchanged, no rules, no warning even when rules file is missing.
+    let mut f = F::new();
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing_file.display().to_string(),
+    ));
+    let pre = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-1",
+        "lastUserInput": "hello",
+        "transcriptPath": agy_record(),
+        "cwd": "/w/work/walk-topic"
+    });
+    let (out, warn) = hook_with_notice(&mut f, None, &pre);
+    assert_eq!(warn, None);
+    let msg = serde_json::from_str::<Value>(&out.unwrap()).unwrap()["injectSteps"][0]
+        ["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!msg.contains("[STANDING RULES"), "{msg}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: specs/ap/request.md#R36
+#[test]
+fn r36_standing_rules_bad_file_warns_on_stderr_and_records_as_today() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_rules_dir("bad");
+    let valid = dir.join("valid.md");
+    std::fs::write(&valid, "[RULE]\nbody\n").unwrap();
+
+    // Missing file
+    let missing = dir.join("missing.md");
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        missing.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(out, Some(recorded("rq3", AT)));
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("missing") && !w.contains('\n')),
+        "{warn:?}"
+    );
+    assert_eq!(f.request("rq3")["words"], "hello");
+
+    // Empty and whitespace-only files
+    for (name, content) in [("empty.md", ""), ("spaces.md", "  \n\t\n")] {
+        let p = dir.join(name);
+        std::fs::write(&p, content).unwrap();
+        let mut f = holding(&[typed(T, "hello")]);
+        f.env
+            .push(("AP_STANDING_RULES_FILE".into(), p.display().to_string()));
+        let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+        assert_eq!(out, Some(recorded("rq3", AT)), "{name}");
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("empty") && !w.contains('\n')),
+            "{name}: {warn:?}"
+        );
+    }
+
+    // Symlink to valid file and dangling symlink
+    let link_valid = dir.join("link-valid.md");
+    symlink(&valid, &link_valid).unwrap();
+    let link_dangling = dir.join("link-dangling.md");
+    symlink(dir.join("nope.md"), &link_dangling).unwrap();
+    for p in [&link_valid, &link_dangling] {
+        let mut f = holding(&[typed(T, "hello")]);
+        f.env
+            .push(("AP_STANDING_RULES_FILE".into(), p.display().to_string()));
+        let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+        assert_eq!(out, Some(recorded("rq3", AT)), "{p:?}");
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("symlink") && !w.contains('\n')),
+            "{p:?}: {warn:?}"
+        );
+    }
+
+    // Directory (not a regular file)
+    let subdir = dir.join("a-dir");
+    std::fs::create_dir(&subdir).unwrap();
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        subdir.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(out, Some(recorded("rq3", AT)));
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("not_regular_file") && !w.contains('\n')),
+        "{warn:?}"
+    );
+
+    // FIFO (must not block)
+    let fifo = dir.join("a-fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env
+        .push(("AP_STANDING_RULES_FILE".into(), fifo.display().to_string()));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(out, Some(recorded("rq3", AT)));
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("not_regular_file") && !w.contains('\n')),
+        "{warn:?}"
+    );
+
+    // Over 16 KiB -> too_large; exactly 16 KiB -> accepted and appended verbatim
+    let too_big = dir.join("big.md");
+    std::fs::write(&too_big, vec![b'a'; 16 * 1024 + 1]).unwrap();
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        too_big.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(out, Some(recorded("rq3", AT)));
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("too_large") && !w.contains('\n')),
+        "{warn:?}"
+    );
+
+    let exact_16k = dir.join("exact.md");
+    let exact_body = "b".repeat(16 * 1024);
+    std::fs::write(&exact_16k, &exact_body).unwrap();
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        exact_16k.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(warn, None);
+    assert_eq!(
+        out.as_deref(),
+        Some(format!("{}\n{exact_body}", recorded("rq3", AT)).as_str())
+    );
+
+    // Invalid UTF-8 -> not_utf8
+    let bad_utf8 = dir.join("bad-utf8.md");
+    std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0x00]).unwrap();
+    let mut f = holding(&[typed(T, "hello")]);
+    f.env.push((
+        "AP_STANDING_RULES_FILE".into(),
+        bad_utf8.display().to_string(),
+    ));
+    let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+    assert_eq!(out, Some(recorded("rq3", AT)));
+    assert!(
+        warn.as_deref()
+            .is_some_and(|w| w.contains("not_utf8") && !w.contains('\n')),
+        "{warn:?}"
+    );
+
+    // Unreadable file (skip permission assertion when running as root since CAP_DAC_OVERRIDE reads 0o000).
+    let unreadable = dir.join("unreadable.md");
+    std::fs::write(&unreadable, "secret rules").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let can_read_000 = std::fs::File::open(&unreadable).is_ok();
+    if !can_read_000 {
+        let mut f = holding(&[typed(T, "hello")]);
+        f.env.push((
+            "AP_STANDING_RULES_FILE".into(),
+            unreadable.display().to_string(),
+        ));
+        let (out, warn) = hook_with_notice(&mut f, None, &submitted("hello"));
+        assert_eq!(out, Some(recorded("rq3", AT)));
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("unreadable") && !w.contains('\n')),
+            "{warn:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
