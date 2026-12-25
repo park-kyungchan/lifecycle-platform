@@ -1,9 +1,10 @@
 #!/usr/bin/env -S python3 -I -B
 """The Lead suite: `run answers` writes the answer to each frozen case under an instruction text; `run score`
 has a model score one set, or two sets blind, against the rubrics. A stage is started only through `ap run`
-(`--ap`); only its record, answer and stream are read. The cases are host files, the repository holds their
-digests (`cases.sha256`). Exit 0 done, 1 an answer or a sheet is missing, 2 a refusal or a usage error (one
-JSON line on stderr with `code`). Method and limits: evals/README.md, section "The Lead suite".
+(`--ap`); only its record, answer and stream are read. Every try keeps `outside_named`, the count of
+tool-call paths outside the case; they make it invalid only when its record shows no isolated view. The cases
+are host files, the repository holds their digests (`cases.sha256`). Exit 0 done, 1 an answer or a sheet is
+missing, 2 a refusal or a usage error (one JSON line on stderr with `code`). Method and limits: evals/README.md, section "The Lead suite".
 """
 import argparse
 import hashlib
@@ -127,6 +128,14 @@ def own_result(n, own):
                     return True
     return False
 
+def own_skills(n, own):
+    """A normalized path of the form <account>/homes/<session>/skills or below it, of this try's own record."""
+    for acct in {own[0].rstrip("/"), os.path.realpath(own[0])} if own else ():
+        skills = acct + "/homes/" + own[1] + "/skills"
+        if n == skills or n.startswith(skills + "/"):
+            return True
+    return False
+
 def scan_stream(path, roots, own=None):
     """(paths outside the roots, reads of the installed instructions, own saved tool results) over every string of every tool
     call input; None if unreadable. `own` is the (account, session) of the try's record."""
@@ -141,13 +150,23 @@ def scan_stream(path, roots, own=None):
         blocks = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_use"] if isinstance(content, list) else []
         for p in [p for b in blocks for s in strings(b.get("input")) for p in PATH.findall(s)]:
             n = os.path.normpath(p)
-            if not p.startswith("~") and (n == INSTALLED or n.startswith(INSTALLED + "/")):
+            if (not p.startswith("~") and (n == INSTALLED or n.startswith(INSTALLED + "/") or own_skills(n, own))
+                    or p.startswith("~") and (n == "~/.agents" or n.startswith("~/.agents/"))):
                 installed += 1
             elif not p.startswith("~") and own_result(n, own):
                 saved += 1
             elif p.startswith("~") or not (n.startswith("/dev/") or any(n == r or n.startswith(r + "/") for r in roots)):
                 outside.append(p)
     return outside, installed, saved
+
+def isolated(rec):
+    """Whether the record says that the stage ran in the view of `limits` (specs/ap/run-limits.md R16). The isolated
+    view holds no rubric and not the other instruction text that is compared; the installed instructions stay in it
+    and their reads are counted as `installed_reads`."""
+    lim = rec.get("limits") if rec else None
+    bwrap, view = (lim.get("bwrap"), lim.get("view")) if isinstance(lim, dict) else (None, None)
+    return (isinstance(bwrap, str) and bool(bwrap)
+            and isinstance(view, list) and bool(view) and all(isinstance(x, str) for x in view))
 
 def judge(out, cid, n):
     """One try, read from its files: record, answer, stream."""
@@ -158,17 +177,18 @@ def judge(out, cid, n):
     root = os.path.dirname(str(rec.get("cwd", "")).rstrip("/")) if rec else ""
     acct, sess = (rec.get("account"), rec.get("session")) if rec else (None, None)
     own = (acct, sess) if isinstance(acct, str) and os.path.isabs(acct) and isinstance(sess, str) and sess and "/" not in sess else None
-    scan = scan_stream(base + ".stream.jsonl", [r for r in {root, os.path.realpath(root)} if len(r) > 1], own)
+    roots = [r for r in {root, os.path.realpath(root)} if len(r) > 1]
+    scan = scan_stream(base + ".stream.jsonl", roots, own)
     reason = None
     if state != "ok":
         reason = "stage_" + state
     elif not os.path.isfile(base) or os.path.getsize(base) == 0:
         reason = "empty"
-    elif scan is None or scan[0]:
+    elif scan is None or scan[0] and not isolated(rec):
         reason = "outside_path"
     return {"try": n, "state": state, "valid": reason is None, "reason": reason, "turns": rec.get("turns") if rec else None,
             "tokens": rec.get("tokens") if rec else None, "installed_reads": scan[1] if scan else 0,
-            "own_results": scan[2] if scan else 0}
+            "own_results": scan[2] if scan else 0, "outside_named": len(scan[0]) if scan else 0}
 
 def summary(out, ids):
     result = {}
