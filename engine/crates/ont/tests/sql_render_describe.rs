@@ -605,7 +605,12 @@ fn render_view_filter_has_no_null_rule_and_keeps_the_bound() {
     let p = Pair::new();
     p.install(&board());
     let entries: Vec<_> = (0..=ont::search::SCAN_LIMIT)
-        .map(|i| (item(&format!("k{i:05}")), obs(fields("bulk", i), 2000)))
+        .map(|i| {
+            (
+                item(&format!("k{i:05}")),
+                obs(fields("bulk", i64::try_from(i).unwrap()), 2000),
+            )
+        })
         .collect();
     p.put(&entries);
     let (code, answer) = p.render_at(NOW, "items", json!({}));

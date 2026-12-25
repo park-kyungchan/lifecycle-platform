@@ -2178,7 +2178,7 @@ fn document_blocks_share_the_candidate_bound() {
         .map(|i| {
             (
                 id(&format!("i{i:05}")),
-                observation(fields("bulk", i), 2000),
+                observation(fields("bulk", i64::try_from(i).unwrap()), 2000),
             )
         })
         .collect();
