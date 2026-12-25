@@ -204,11 +204,13 @@ const MAKE_PATCH: &str = include_str!("../check/patch.sh");
 /// The fetch of an author's patch (R84, R88), after the launch has ended here, `MAKE_PATCH` before
 /// it. A link that ends sends the PC's side no signal, so it first ends the process that bounds the
 /// CLI there, when the one the launch named (its number and its start time) still runs. Then it waits
-/// for the key's lock, as the fetch of the lines does, and once it holds it makes the patch when there
-/// is none and the tree that stands is this launch's; it prints `patch <bytes>` and the patch, or
-/// `too_large <bytes>` without it when it is over the bound (the fourth argument), `unmade` when it
-/// could not be made, or `none` where neither a patch nor the tree is there; it removes the patch.
-/// Without the lock in time it prints nothing, leaves all and fails.
+/// for the key's lock, as the fetch of the lines does; when the lock cannot be taken in time it
+/// prints `busy` and exits 0. Once it holds the lock it makes the patch (bounded to 30 s) when there
+/// is none and the tree that stands is this launch's, noting if the PC's boot id differs from the
+/// stage's; it prints `patch <bytes>[ after_restart]` and the patch (leaving the file until
+/// `PATCH_DROP` removes it after this host has written it whole), or `too_large <bytes>` without it
+/// when it is over the bound (the fourth argument, removing the file), `unmade` when it could not be
+/// made, or `none` where neither a patch nor the tree is there.
 const PATCH_FETCH: &str = r#"work=$1 key=$2 nonce=$3 max=$4
 case $key in ????????????????) ;; *) exit 2 ;; esac
 case $key in *[!0-9a-f]*) exit 2 ;; esac
@@ -227,27 +229,59 @@ if [ -f "$c" ] && [ ! -L "$c" ] && read -r pid began < "$c"; then
 fi
 mkdir -p -- "$work/locks" || exit 1
 exec 9>"$work/locks/$key" || exit 1
-flock -w 25 9 || exit 1
-f=$work/egress/$nonce.patch t=$work/locks/$key.tree of= head=
-if [ ! -e "$f" ] && [ -f "$t" ] && [ ! -L "$t" ] && read -r of head < "$t" && [ "$of" = "$nonce" ]; then
+flock -w 25 9 || { echo busy; exit 0; }
+f=$work/egress/$nonce.patch t=$work/locks/$key.tree of= head= old_boot=
+if [ ! -e "$f" ] && [ -f "$t" ] && [ ! -L "$t" ] && read -r of head old_boot < "$t" && [ "$of" = "$nonce" ]; then
   case $head in '' | *[!0-9a-f]*) echo unmade; exit 0 ;; esac
+  case $old_boot in '' | *[!0-9a-fA-F-]*) old_boot= ;; esac
+  cur_boot=
+  read -r cur_boot 2>/dev/null < /proc/sys/kernel/random/boot_id || cur_boot=
+  case $cur_boot in '' | *[!0-9a-fA-F-]*) cur_boot= ;; esac
   made=$work/tmp/$nonce.fetch
+  mp_def=$(declare -f make_patch)
   mkdir -p -- "$work/tmp" && rm -rf -- "$made" &&
-    make_patch "$work/repos/$key" "$work/trees/$key" "$head" "$made" "$f" || { echo unmade; exit 0; }
+    timeout -k 5 30 bash -c "$mp_def"'; make_patch "$1" "$2" "$3" "$4" "$5"' \
+      ap-make-patch "$work/repos/$key" "$work/trees/$key" "$head" "$made" "$f" 9>&- ||
+    { rm -rf -- "$made"; echo unmade; exit 0; }
+  if [ -n "$old_boot" ] && [ -n "$cur_boot" ] && [ "$old_boot" != "$cur_boot" ]; then
+    printf '1\n' > "$f.restarted" 2>/dev/null || true
+  fi
 fi
 if [ -f "$f" ] && [ ! -L "$f" ]; then
   n=$(wc -c < "$f") || exit 1
   n=${n//[!0-9]/}
   if [ "$n" -gt "$max" ]; then
     printf 'too_large %s\n' "$n"
+    rm -f -- "$f" "$f.restarted"
   else
-    printf 'patch %s\n' "$n" && cat -- "$f" || exit 1
+    restarted=
+    [ -f "$f.restarted" ] && [ ! -L "$f.restarted" ] && restarted=" after_restart"
+    printf 'patch %s%s\n' "$n" "$restarted" && cat -- "$f" || exit 1
   fi
-  rm -f -- "$f"
 else
   echo none
 fi
 exit 0"#;
+/// Removes the patch file on the PC after this host has written it whole to its disk (R88 (g)).
+const PATCH_DROP: &str = r#"work=$1 key=$2 nonce=$3
+case $key in ????????????????) ;; *) exit 2 ;; esac
+case $key in *[!0-9a-f]*) exit 2 ;; esac
+case $nonce in '' | *[!0-9a-f-]*) exit 2 ;; esac
+case $work in /*) ;; *) exit 2 ;; esac
+mkdir -p -- "$work/locks" || exit 1
+exec 9>"$work/locks/$key" || exit 1
+flock -w 25 9 || exit 1
+f=$work/egress/$nonce.patch
+if [ -f "$f" ] && [ ! -L "$f" ]; then rm -f -- "$f"; fi
+if [ -f "$f.restarted" ] && [ ! -L "$f.restarted" ]; then rm -f -- "$f.restarted"; fi
+exit 0"#;
+/// Bound for `PATCH_FETCH`: above 11 s (CLI TERM wait) + 25 s (`flock -w 25`) + 35 s (`make_patch`
+/// `timeout -k 5 30`).
+const PATCH_FETCH_MS: u64 = 90_000;
+/// Bound for `PATCH_DROP`: above 25 s (`flock -w 25`).
+const PATCH_DROP_MS: u64 = 35_000;
+/// Maximum number of 0-byte file paths recorded after a PC restart.
+const EMPTY_FILES_MAX: usize = 20;
 /// The bound of an author's patch (R84): 8 MiB.
 pub(super) const PATCH_MAX: u64 = 8 << 20;
 /// Default and maximum wait for an author's place on the PC (R58).
@@ -1052,11 +1086,14 @@ pub(super) fn limits_member(q: &Request) -> Value {
 }
 /// What the PC answered to the fetch of an author's patch (R84, R88).
 pub(super) enum Fetched {
-    /// The patch; empty when the tree is as it was sent.
-    Patch(Vec<u8>),
+    /// The patch; empty when the tree is as it was sent. `after_restart` is true when made under a
+    /// different PC boot id than the stage recorded.
+    Patch { bytes: Vec<u8>, after_restart: bool },
     /// Neither a patch nor the launch's tree is there.
     Gone,
-    /// No answer, or no lock in time: a later contact may have one.
+    /// The key's lock is busy on the PC; skip this key and continue collecting others.
+    Busy,
+    /// No answer: stop collecting; a later contact may have one.
     Silent,
     /// `pc_patch_too_large` over 8 MiB, or `pc_patch_refused` when the patch could not be made or the
     /// answer cannot be read.
@@ -1073,10 +1110,27 @@ pub(super) fn take_patch(s: &mut impl System, stages: &Stages, key: &str, nonce:
         quote(&PATCH_MAX.to_string())
     );
     let (program, args) = through_env(s, &["ssh", &stages.ssh, &text]);
-    match s.call_limit(&program, &args, &Value::Null, 30_000, PATCH_MAX + 64) {
+    match s.call_limit(
+        &program,
+        &args,
+        &Value::Null,
+        PATCH_FETCH_MS,
+        PATCH_MAX + 96,
+    ) {
         Ok(reply) if reply.success => answer(&reply.stdout),
         _ => Fetched::Silent,
     }
+}
+/// Removes a fetched patch on the PC after this host has written it whole to its disk.
+pub(super) fn drop_patch(s: &mut impl System, stages: &Stages, key: &str, nonce: &str) -> bool {
+    let text = format!(
+        "bash -c {} ap-stage-drop {} {} {}",
+        quote(PATCH_DROP),
+        quote(&stages.work),
+        quote(key),
+        quote(nonce),
+    );
+    call(s, &["ssh", &stages.ssh, &text], PATCH_DROP_MS).is_some()
 }
 /// The answer of `PATCH_FETCH`.
 fn answer(out: &[u8]) -> Fetched {
@@ -1094,15 +1148,193 @@ fn answer(out: &[u8]) -> Fetched {
     if head == "none" {
         return Fetched::Gone;
     }
+    if head == "busy" {
+        return Fetched::Busy;
+    }
     if let Some(n) = head.strip_prefix("too_large ").and_then(size) {
         return if n > PATCH_MAX { TOO_LARGE } else { REFUSED };
     }
     let bytes = &out[at + 1..];
-    match head.strip_prefix("patch ").and_then(size) {
-        Some(n) if n > PATCH_MAX => TOO_LARGE,
-        Some(n) if bytes.len() as u64 == n => Fetched::Patch(bytes.to_vec()),
-        _ => REFUSED,
+    if let Some(rest) = head.strip_prefix("patch ") {
+        let (num, after_restart) = match rest.strip_suffix(" after_restart") {
+            Some(n) => (n, true),
+            None => (rest, false),
+        };
+        return match size(num) {
+            Some(n) if n > PATCH_MAX => TOO_LARGE,
+            Some(n) if bytes.len() as u64 == n => Fetched::Patch {
+                bytes: bytes.to_vec(),
+                after_restart,
+            },
+            _ => REFUSED,
+        };
     }
+    REFUSED
+}
+/// Decodes one Git path token (optionally C-quoted) and strips the leading `a/` or `b/` prefix.
+fn decode_git_path(raw: &[u8], prefix: &[u8]) -> Option<String> {
+    let bytes = if raw.starts_with(b"\"") && raw.ends_with(b"\"") && raw.len() >= 2 {
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = Vec::with_capacity(inner.len());
+        let mut i = 0;
+        while i < inner.len() {
+            if inner[i] == b'\\' && i + 1 < inner.len() {
+                i += 1;
+                match inner[i] {
+                    b'\\' => out.push(b'\\'),
+                    b'"' => out.push(b'"'),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'a' => out.push(0x07),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'v' => out.push(0x0b),
+                    d @ b'0'..=b'3' if i + 2 < inner.len() => {
+                        let (d2, d3) = (inner[i + 1], inner[i + 2]);
+                        if (b'0'..=b'7').contains(&d2) && (b'0'..=b'7').contains(&d3) {
+                            let val = (d - b'0') * 64 + (d2 - b'0') * 8 + (d3 - b'0');
+                            out.push(val);
+                            i += 2;
+                        } else {
+                            out.push(d);
+                        }
+                    }
+                    other => out.push(other),
+                }
+            } else {
+                out.push(inner[i]);
+            }
+            i += 1;
+        }
+        out
+    } else {
+        raw.to_vec()
+    };
+    let stripped = bytes.strip_prefix(prefix).unwrap_or(&bytes);
+    Some(String::from_utf8_lossy(stripped).into_owned())
+}
+/// Extracts the `b/` path from a `diff --git <a_path> <b_path>` line.
+fn diff_git_b_path(line: &[u8]) -> Option<String> {
+    let rest = line.strip_prefix(b"diff --git ")?;
+    if rest.starts_with(b"\"") {
+        // Scan past the first quoted token.
+        let mut i = 1;
+        while i < rest.len() {
+            if rest[i] == b'\\' {
+                i += 2;
+            } else if rest[i] == b'"' {
+                i += 1;
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        let b = rest.get(i..)?.strip_prefix(b" ")?;
+        return decode_git_path(b, b"b/");
+    }
+    let idx = rest.find_b_prefix()?;
+    decode_git_path(&rest[idx..], b"b/")
+}
+trait FindBPrefix {
+    fn find_b_prefix(&self) -> Option<usize>;
+}
+impl FindBPrefix for [u8] {
+    fn find_b_prefix(&self) -> Option<usize> {
+        let mid = self.len() / 2;
+        if self.get(mid).copied() == Some(b' ') && self.get(mid + 1..mid + 3) == Some(b"b/") {
+            return Some(mid + 1);
+        }
+        self.windows(3).position(|w| w == b" b/").map(|p| p + 1)
+    }
+}
+/// Returns `(count, paths)` for files in `bytes` that are new or changed and have 0 bytes, with
+/// `paths` capped at `EMPTY_FILES_MAX` (20) and `count` always the full number. Deleted files are
+/// excluded.
+pub(super) fn empty_files(bytes: &[u8]) -> (usize, Vec<String>) {
+    const EMPTY_SHA1: &[u8] = b"e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    const EMPTY_SHA256: &[u8] = b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let is_empty_oid = |oid: &[u8]| oid == EMPTY_SHA1 || oid == EMPTY_SHA256;
+    let mut total = 0usize;
+    let mut paths = Vec::new();
+    let mut cur_path: Option<String> = None;
+    let mut is_new = false;
+    let mut is_deleted = false;
+    let mut saw_index = false;
+    let mut new_is_empty = false;
+    let mut saw_content = false;
+    let flush = |total: &mut usize,
+                 paths: &mut Vec<String>,
+                 cur_path: &mut Option<String>,
+                 is_new: bool,
+                 is_deleted: bool,
+                 saw_index: bool,
+                 new_is_empty: bool,
+                 saw_content: bool| {
+        if let Some(p) = cur_path.take()
+            && !is_deleted
+            && (new_is_empty || (is_new && !saw_index && !saw_content))
+        {
+            *total += 1;
+            if paths.len() < EMPTY_FILES_MAX {
+                paths.push(p);
+            }
+        }
+    };
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.starts_with(b"diff --git ") {
+            flush(
+                &mut total,
+                &mut paths,
+                &mut cur_path,
+                is_new,
+                is_deleted,
+                saw_index,
+                new_is_empty,
+                saw_content,
+            );
+            cur_path = diff_git_b_path(line);
+            is_new = false;
+            is_deleted = false;
+            saw_index = false;
+            new_is_empty = false;
+            saw_content = false;
+        } else if cur_path.is_some() {
+            if line.starts_with(b"new file mode ") {
+                is_new = true;
+            } else if line.starts_with(b"deleted file mode ") {
+                is_deleted = true;
+            } else if let Some(rest) = line.strip_prefix(b"index ") {
+                saw_index = true;
+                let range = rest.split(|b| *b == b' ').next().unwrap_or(rest);
+                if let Some(pos) = range.windows(2).position(|w| w == b"..") {
+                    let old_oid = &range[..pos];
+                    let new_oid = &range[pos + 2..];
+                    new_is_empty = is_empty_oid(new_oid) && old_oid != new_oid;
+                }
+            } else if line.starts_with(b"+++ ") && line != b"+++ /dev/null" {
+                if let Some(p) = decode_git_path(&line[4..], b"b/") {
+                    cur_path = Some(p);
+                }
+            } else if line.starts_with(b"@@ ")
+                || line.starts_with(b"GIT binary patch")
+                || line.starts_with(b"literal ")
+            {
+                saw_content = true;
+            }
+        }
+    }
+    flush(
+        &mut total,
+        &mut paths,
+        &mut cur_path,
+        is_new,
+        is_deleted,
+        saw_index,
+        new_is_empty,
+        saw_content,
+    );
+    (total, paths)
 }
 /// The file that says that an author's launch on the PC may still owe its patch (R88 (d)), locked
 /// while the `ap run` that made the launch lives.
@@ -1162,21 +1394,26 @@ pub(super) fn owe(
 }
 /// The patches earlier launches of the same stage account still owe (R88 (d)), fetched now that the
 /// PC has answered: each whose `ap run` and scope have ended, up to the first that gets no answer.
-pub(super) fn collect(s: &mut impl System, q: &Request) {
+/// Returns true when any patch remains owed for `q`'s own key on the same stage account.
+pub(super) fn collect(s: &mut impl System, q: &Request) -> bool {
     let Some(stages) = q.pc.as_ref().and_then(|p| p.stages.clone()) else {
-        return;
+        return false;
     };
+    let target_key = key_of(&q.cwd);
     let mut paths: Vec<PathBuf> = fs::read_dir(owed_dir(s))
         .map(|d| d.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
     paths.retain(|p| p.extension().is_some_and(|x| x == "json"));
     paths.sort();
+    let mut silent = false;
+    let mut owed_for_key = false;
     for path in paths {
         // Another call that held the lock may have settled the file before this one got it.
         let Ok(file) = File::open(&path) else {
             continue;
         };
-        if file.try_lock().is_err() || !path.exists() {
+        let locked = file.try_lock().is_err();
+        if !path.exists() {
             continue;
         }
         let owed: Value = fs::read(&path)
@@ -1193,18 +1430,39 @@ pub(super) fn collect(s: &mut impl System, q: &Request) {
             continue;
         };
         let same = member("ssh") == Some(&stages.ssh) && member("work") == Some(&stages.work);
-        if !same || !super::ended(s, unit) {
+        if !same {
+            continue;
+        }
+        if locked || !super::ended(s, unit) {
+            owed_for_key |= key == target_key;
+            continue;
+        }
+        if silent {
+            owed_for_key |= key == target_key;
             continue;
         }
         match take_patch(s, &stages, key, nonce) {
-            Fetched::Silent => return,
+            Fetched::Silent => {
+                silent = true;
+                owed_for_key |= key == target_key;
+            }
+            Fetched::Busy => {
+                owed_for_key |= key == target_key;
+            }
             fetched => {
+                let is_patch = matches!(fetched, Fetched::Patch { .. });
                 if super::late_patch(s, out, unit, nonce, fetched) {
+                    if is_patch {
+                        drop_patch(s, &stages, key, nonce);
+                    }
                     Owed(path, file).settle();
+                } else {
+                    owed_for_key |= key == target_key;
                 }
             }
         }
     }
+    owed_for_key
 }
 /// The names an author's patch never touches (R84): Git's own, those where Git or an agent CLI of
 /// this host reads hooks and settings, `.agents`, where agent CLIs read skills and instructions,

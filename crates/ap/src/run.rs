@@ -2726,7 +2726,7 @@ fn late_patch(
 ) -> bool {
     // On the disk before anything is read or judged (R88 (g)).
     let held = match &fetched {
-        pc::Fetched::Patch(bytes) if !bytes.is_empty() => {
+        pc::Fetched::Patch { bytes, .. } if !bytes.is_empty() => {
             match hold_patch(out, nonce, &pc::aside(s, nonce), bytes) {
                 Some(path) => Some(path),
                 None => return false,
@@ -2750,7 +2750,19 @@ fn late_patch(
         return true;
     };
     let (reason, detail) = match (fetched, held) {
-        (pc::Fetched::Patch(bytes), Some(held)) => {
+        (
+            pc::Fetched::Patch {
+                bytes,
+                after_restart,
+            },
+            Some(held),
+        ) => {
+            if after_restart {
+                let (count, paths) = pc::empty_files(&bytes);
+                record["patch_after_restart"] = json!(true);
+                record["patch_empty_file_count"] = json!(count);
+                record["patch_empty_files"] = json!(paths);
+            }
             // Screened against its own `cwd` as it stands now, using its own record's
             // `instruction_files` (never a later request's), and never applied (R88 (f)).
             let (head, refused) = match (
@@ -2770,10 +2782,17 @@ fn late_patch(
                 None => ("pc_patch_late", None),
             }
         }
-        (pc::Fetched::Patch(_), None) => ("launch", None),
+        (pc::Fetched::Patch { after_restart, .. }, None) => {
+            if after_restart {
+                record["patch_after_restart"] = json!(true);
+                record["patch_empty_file_count"] = json!(0);
+                record["patch_empty_files"] = json!([]);
+            }
+            ("launch", None)
+        }
         (pc::Fetched::Gone, _) if stream_began(out) => ("pc_patch_lost", None),
         (pc::Fetched::Gone, _) => ("launch", None),
-        (pc::Fetched::Silent, _) => return false,
+        (pc::Fetched::Silent | pc::Fetched::Busy, _) => return false,
         (pc::Fetched::Bad(reason), _) => (reason, None),
     };
     record["patch_reason"] = json!(reason);
@@ -4163,13 +4182,34 @@ fn attempt(
     // The patch of an author whose launch on the PC ended `ok` is applied to `cwd`, or refused with
     // `cwd` as it was; one that is not applied is kept apart, named with the launch's state (R84,
     // R88). Whatever ended the launch, the screen comes first (R88 (f)).
-    let mut answered = !matches!(fetched, Some(pc::Fetched::Silent));
+    let mut answered = !matches!(fetched, Some(pc::Fetched::Silent | pc::Fetched::Busy));
+    let mut should_drop = false;
     if let (Some(fetched), Some(made)) = (fetched, &staged) {
         let ok = record["state"] == "ok";
         let mut head = None;
+        let is_patch = matches!(fetched, pc::Fetched::Patch { .. });
         let (reason, detail, bytes) = match fetched {
-            pc::Fetched::Patch(bytes) if bytes.is_empty() && !ok => (Some("launch"), None, bytes),
-            pc::Fetched::Patch(bytes) => {
+            pc::Fetched::Patch {
+                bytes,
+                after_restart,
+            } if bytes.is_empty() && !ok => {
+                if after_restart {
+                    record["patch_after_restart"] = json!(true);
+                    record["patch_empty_file_count"] = json!(0);
+                    record["patch_empty_files"] = json!([]);
+                }
+                (Some("launch"), None, bytes)
+            }
+            pc::Fetched::Patch {
+                bytes,
+                after_restart,
+            } => {
+                if after_restart {
+                    let (count, paths) = pc::empty_files(&bytes);
+                    record["patch_after_restart"] = json!(true);
+                    record["patch_empty_file_count"] = json!(count);
+                    record["patch_empty_files"] = json!(paths);
+                }
                 if !bytes.is_empty() {
                     head = pc::head(s, &q.cwd);
                 }
@@ -4184,6 +4224,7 @@ fn attempt(
                             patch["screened_head"] = json!(head);
                         }
                         record["patch"] = patch;
+                        should_drop = true;
                         (None, None, vec![])
                     }
                     Err(err) => (Some(err.reason), err.detail, bytes),
@@ -4191,7 +4232,7 @@ fn attempt(
             }
             pc::Fetched::Gone if offset > 0 => (Some("pc_patch_lost"), None, vec![]),
             pc::Fetched::Gone => (Some("launch"), None, vec![]),
-            pc::Fetched::Silent => (Some("pc_patch_waiting"), None, vec![]),
+            pc::Fetched::Silent | pc::Fetched::Busy => (Some("pc_patch_waiting"), None, vec![]),
             pc::Fetched::Bad(reason) => (Some(reason), None, vec![]),
         };
         if !bytes.is_empty() {
@@ -4200,10 +4241,13 @@ fn attempt(
                 Some(held) => {
                     let state = patch_state(&record);
                     record["patch"] = keep_patch(&q.out, held, &bytes, state, head.as_deref());
+                    should_drop = true;
                 }
                 // Written nowhere: a later contact asks the PC again (R88 (g)).
                 None => answered = false,
             }
+        } else if is_patch {
+            should_drop = true;
         }
         record["patch_reason"] = json!(reason);
         record["patch_detail"] = json!(detail);
@@ -4216,6 +4260,9 @@ fn attempt(
                 reason.unwrap_or("")
             );
         }
+    }
+    if should_drop && let (Some(p), Some(made)) = (pc, &staged) {
+        pc::drop_patch(s, &p.stages, &p.key, &made.nonce);
     }
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
@@ -4754,17 +4801,18 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // start of the run object and the first launch. Authors refused `pc_busy` or `pc_memory_low`
         // wait in FIFO order up to `place_wait_seconds`.
         let author_pc_only = q.host && pc::author(&q.role);
-        let (placed, reason, host_reading, host_bound, host_wait_seconds, waited) = match q.host {
-            false => (None, None, None, None, 0, false),
-            true => match pc::place_or_wait(s, &q) {
-                (pc::Place::Pc(placed), read, counted, secs, waited) => {
-                    (Some(placed), None, read, counted, secs, waited)
-                }
-                (pc::Place::Here(reason), read, counted, secs, waited) => {
-                    (None, Some(reason), read, counted, secs, waited)
-                }
-            },
-        };
+        let (mut placed, mut reason, host_reading, host_bound, host_wait_seconds, waited) =
+            match q.host {
+                false => (None, None, None, None, 0, false),
+                true => match pc::place_or_wait(s, &q) {
+                    (pc::Place::Pc(placed), read, counted, secs, waited) => {
+                        (Some(placed), None, read, counted, secs, waited)
+                    }
+                    (pc::Place::Here(reason), read, counted, secs, waited) => {
+                        (None, Some(reason), read, counted, secs, waited)
+                    }
+                },
+            };
         if author_pc_only
             && placed.is_some()
             && waited
@@ -4776,8 +4824,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             return Err(failure);
         }
         // The probe was answered: what earlier launches there still owe is fetched first (R88).
-        if host_bound.is_some() {
-            pc::collect(s, &q);
+        // While a patch remains owed for this key, no launch starts on the PC for it.
+        if host_bound.is_some() && pc::collect(s, &q) && placed.is_some() {
+            placed = None;
+            reason = Some("pc_patch_owed");
         }
         if q.intent.is_some() && !(author_pc_only && placed.is_none()) {
             let first = placed.as_ref().map_or(&accounts[0], |p| &p.account);

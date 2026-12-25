@@ -2726,3 +2726,411 @@ fn r84_bun_fetch_does_not_wait_on_shared_bun_fetch_lock() {
         "{stage_words:?}"
     );
 }
+
+const REAL_EGRESS: &str = include_str!("../src/check/egress.py");
+
+fn make_stage_payload(t: &T, egress: &str) -> Vec<u8> {
+    for d in ["bin", "home", "repo", "payload/in", "payload/extra"] {
+        std::fs::create_dir_all(t.p(d)).unwrap();
+    }
+    let repo = t.p("repo");
+    if !Path::new(&format!("{repo}/.git")).exists() {
+        git(&repo, &["init", "-q"]);
+        std::fs::write(format!("{repo}/a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-q", "-m", "one"]);
+    }
+    let head = String::from_utf8(git(&repo, &["rev-parse", "HEAD"])).unwrap();
+    let inp = t.p("payload/in");
+    std::fs::write(format!("{inp}/head"), head.trim()).unwrap();
+    git(
+        &repo,
+        &["bundle", "create", &format!("{inp}/head.bundle"), "HEAD"],
+    );
+    tar_of(&repo, &["a.txt"], &format!("{inp}/tree.tar"));
+    for f in ["index-info", "exclude", "global-excludes"] {
+        std::fs::write(format!("{inp}/{f}"), "").unwrap();
+    }
+    let first = tar_of(
+        &inp,
+        &[
+            "head",
+            "head.bundle",
+            "tree.tar",
+            "index-info",
+            "exclude",
+            "global-excludes",
+        ],
+        &t.p("payload/first.tar"),
+    );
+    let extra = t.p("payload/extra");
+    std::fs::write(format!("{extra}/egress.py"), egress).unwrap();
+    std::fs::write(format!("{extra}/patch.sh"), PATCH).unwrap();
+    let second = tar_of(
+        &extra,
+        &["egress.py", "patch.sh"],
+        &t.p("payload/second.tar"),
+    );
+    let mut payload = format!("tar {}\n", first.len()).into_bytes();
+    payload.extend(&first);
+    payload.extend(format!("extra {}\n", second.len()).bytes());
+    payload.extend(&second);
+    payload.extend(b"the prompt\n");
+    payload
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn r88_stage_ended_by_signal_makes_patch_before_releasing_lock() {
+    for (sig, code) in [("HUP", 129), ("TERM", 143), ("INT", 130)] {
+        let t = T::new(&format!("sig-{sig}"));
+        let payload = make_stage_payload(&t, EGRESS);
+        let exe = |name: &str, text: &str| {
+            let p = t.p(&format!("bin/{name}"));
+            std::fs::write(&p, text).unwrap();
+            run(Command::new("chmod").args(["0755", &p]));
+        };
+        let ready = t.p("ready");
+        let tree_path = t.p(&format!("work/trees/{KEY}"));
+        exe(
+            "bwrap",
+            &format!(
+                "#!/bin/sh\nprintf 'changed\\n' > '{tree_path}/a.txt'\nprintf 'new\\n' > '{tree_path}/new.txt'\n: > '{ready}'\ntrap 'exit 143' TERM HUP INT\nsleep 30 &\nwait $!\n"
+            ),
+        );
+        exe("claude", "#!/bin/sh\nexit 0\n");
+        let path = format!(
+            "{}:{}",
+            t.p("bin"),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
+        let mut child = Command::new("bash")
+            .args([
+                "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
+            ])
+            .args([
+                "outside",
+                "/ap-egress.sock",
+                NONCE,
+                "implementer",
+                "api.anthropic.com",
+                "",
+                "0",
+            ])
+            .args(["claude", "--print"])
+            .env_clear()
+            .env("HOME", t.p("home"))
+            .env("PATH", path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&payload).unwrap();
+        for _ in 0..200 {
+            if Path::new(&ready).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(Path::new(&ready).exists(), "{sig}: bwrap did not start");
+        let pid = child.id().to_string();
+        let sent = std::time::Instant::now();
+        let _ = Command::new("kill").args([format!("-{sig}"), pid]).status();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            sent.elapsed().as_secs() < 15,
+            "{sig}: stage.sh took {:?} to exit (should not wait for sleep 30)",
+            sent.elapsed()
+        );
+        let patch_path = PathBuf::from(format!("{work}/egress/{NONCE}.patch"));
+        let patch = std::fs::read_to_string(&patch_path).unwrap_or_default();
+        assert!(
+            patch.contains("changed") && patch.contains("new.txt"),
+            "{sig} (exit {:?}, expected {code}): patch missing or incomplete: {patch:?}, stderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn r88_no_helper_holds_key_lock_and_egress_exits_with_parent() {
+    let t = T::new("helper-fd9");
+    let payload = make_stage_payload(&t, REAL_EGRESS);
+    let exe = |name: &str, text: &str| {
+        let p = t.p(&format!("bin/{name}"));
+        std::fs::write(&p, text).unwrap();
+        run(Command::new("chmod").args(["0755", &p]));
+    };
+    let ready = t.p("ready");
+    exe("bwrap", &format!("#!/bin/sh\n: > '{ready}'\nsleep 60\n"));
+    exe("claude", "#!/bin/sh\nexit 0\n");
+    let path = format!(
+        "{}:{}",
+        t.p("bin"),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
+    let mut child = Command::new("bash")
+        .args([
+            "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
+        ])
+        .args([
+            "outside",
+            "/ap-egress.sock",
+            NONCE,
+            "implementer",
+            "api.anthropic.com",
+            "",
+            "0",
+        ])
+        .args(["claude", "--print"])
+        .env_clear()
+        .env("HOME", t.p("home"))
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&payload).unwrap();
+    for _ in 0..200 {
+        if Path::new(&ready).exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert!(Path::new(&ready).exists(), "bwrap did not start");
+    let lock = format!("{work}/locks/{KEY}");
+    // Find egress.py outside PID (child of stage.sh).
+    let stage_pid = child.id().to_string();
+    let egress_pid: u32 = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            let pid = e.file_name().to_string_lossy().parse::<u32>().ok()?;
+            let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+            let rest = stat.rsplit_once(')')?.1;
+            let ppid = rest.split_whitespace().nth(1)?;
+            let cmdline = std::fs::read_to_string(e.path().join("cmdline")).ok()?;
+            (ppid == stage_pid && cmdline.contains("ap-egress.sock")).then_some(pid)
+        })
+        .next()
+        .expect("egress outside process");
+    let holds_lock = std::fs::read_dir(format!("/proc/{egress_pid}/fd"))
+        .unwrap()
+        .flatten()
+        .any(|e| std::fs::read_link(e.path()).ok().as_deref() == Some(Path::new(&lock)));
+    assert!(!holds_lock, "egress.py outside must not hold key lock fd");
+    // SIGKILL stage.sh: key lock must be free at once, and egress.py must exit on its own.
+    let _ = child.kill();
+    let _ = child.wait();
+    let unlocked = Command::new("flock")
+        .args(["-n", &lock, "true"])
+        .status()
+        .unwrap()
+        .success();
+    assert!(unlocked, "key lock still held after SIGKILL of stage.sh");
+    let mut gone = false;
+    for _ in 0..50 {
+        if !Path::new(&format!("/proc/{egress_pid}")).exists() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !gone {
+        let _ = Command::new("kill")
+            .args(["-9", &egress_pid.to_string()])
+            .status();
+    }
+    assert!(gone, "egress.py outside stayed alive after parent SIGKILL");
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn r84_pc_stage_sets_no_proxy_and_isolates_loopback() {
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let t = T::new("no-proxy");
+    let payload = make_stage_payload(&t, REAL_EGRESS);
+    let host_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host_port = host_listener.local_addr().unwrap().port();
+    host_listener.set_nonblocking(true).unwrap();
+    let host_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&host_hits);
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_clone = Arc::clone(&done);
+    let server = std::thread::spawn(move || {
+        while !done_clone.load(Ordering::Relaxed) {
+            if let Ok((_s, _)) = host_listener.accept() {
+                hits_clone.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    let exe = |name: &str, text: &str| {
+        let p = t.p(&format!("bin/{name}"));
+        std::fs::write(&p, text).unwrap();
+        run(Command::new("chmod").args(["0755", &p]));
+    };
+    let bwrap_log = t.p("bwrap.words");
+    let has_nested_bwrap = Command::new("bwrap")
+        .args([
+            "--unshare-user",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--unshare-net",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--ro-bind",
+            "/etc",
+            "/etc",
+            "--",
+            "true",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_nested_bwrap {
+        // Stand-in bwrap that logs args (proving `--unshare-net` and `NO_PROXY`/`no_proxy`) and
+        // runs the inner command with the real `egress.py` proxy when nested userns is blocked.
+        exe(
+            "bwrap",
+            &format!(
+                r#"#!/bin/bash
+printf '%s\n' "$@" > '{bwrap_log}'
+declare -A map
+setenvs=() chdir=/
+while [ $# -gt 0 ]; do
+  case $1 in
+    --) shift; break ;;
+    --ro-bind | --bind) map["$3"]=$2; shift 3 ;;
+    --symlink) shift 3 ;;
+    --setenv) setenvs+=("$2=$3"); shift 3 ;;
+    --chdir) chdir=$2; shift 2 ;;
+    --tmpfs | --dev | --proc | --uid | --gid | --remount-ro) shift 2 ;;
+    *) shift ;;
+  esac
+done
+for i in "${{!setenvs[@]}}"; do
+  case ${{setenvs[$i]}} in PATH=/ap-bin:*) setenvs[$i]="PATH=${{map[/ap-bin]}}:${{setenvs[$i]#PATH=/ap-bin:}}" ;; esac
+done
+args=()
+for a in "$@"; do
+  case $a in /ap-egress/*) args+=("${{map[/ap-egress]}}/${{a#/ap-egress/}}") ;; *) args+=("$a") ;; esac
+done
+cd -- "${{map[$chdir]:-$chdir}}" && exec env -i "${{setenvs[@]}}" "${{args[@]}}"
+"#
+            ),
+        );
+    }
+    // CLI running inside real bwrap --unshare-net (or stand-in when nested userns is unavailable)
+    // with real egress.py!
+    let check_host = if has_nested_bwrap { "True" } else { "False" };
+    let cli_script = format!(
+        r#"#!/usr/bin/env python3
+import http.server, json, os, socket, sys, threading, urllib.error, urllib.request
+res = {{"NO_PROXY": os.environ.get("NO_PROXY"), "no_proxy": os.environ.get("no_proxy")}}
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(b"stage-ok")
+    def log_message(self, *a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+try:
+    with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/ok", timeout=5) as r:
+        res["local"] = r.read().decode()
+except Exception as e:
+    res["local_err"] = str(e)
+try:
+    urllib.request.urlopen("https://blocked.invalid/", timeout=5)
+    res["blocked"] = "allowed"
+except Exception as e:
+    res["blocked"] = str(e)
+if {check_host}:
+    try:
+        s = socket.create_connection(("127.0.0.1", {host_port}), timeout=2)
+        s.close()
+        res["host_reach"] = True
+    except OSError:
+        res["host_reach"] = False
+srv.shutdown()
+sys.stdout.write(json.dumps(res) + "\n")
+"#
+    );
+    exe("claude", &cli_script);
+    let path = format!(
+        "{}:{}",
+        t.p("bin"),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let (work, cwd, scratch) = (t.p("work"), t.p("cwd"), t.p("scratch"));
+    let mut child = Command::new("bash")
+        .args([
+            "-c", STAGE, "ap-stage", &work, KEY, NONCE, "60", &cwd, &scratch, SESSION,
+        ])
+        .args([
+            "outside",
+            "/ap-egress.sock",
+            NONCE,
+            "implementer",
+            "api.anthropic.com",
+            "",
+            "2",
+            "NO_PROXY=*",
+            "no_proxy=evil",
+        ])
+        .args(["claude", "--print"])
+        .env_clear()
+        .env("HOME", t.p("home"))
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&payload).unwrap();
+    let out = child.wait_with_output().unwrap();
+    done.store(true, Ordering::Relaxed);
+    let _ = server.join();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    let v: serde_json::Value = serde_json::from_str(stdout.trim()).expect(&stdout);
+    assert_eq!(v["NO_PROXY"], "127.0.0.1,localhost,::1", "{v}");
+    assert_eq!(v["no_proxy"], "127.0.0.1,localhost,::1", "{v}");
+    assert_eq!(v["local"], "stage-ok", "{v}");
+    assert_ne!(v["blocked"], "allowed", "{v}");
+    if has_nested_bwrap {
+        assert_eq!(v["host_reach"], false, "{v}");
+    } else {
+        let words: Vec<String> = std::fs::read_to_string(&bwrap_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(words.iter().any(|w| w == "--unshare-net"), "{words:?}");
+        assert_eq!(env(&words, "NO_PROXY"), Some("127.0.0.1,localhost,::1"));
+        assert_eq!(env(&words, "no_proxy"), Some("127.0.0.1,localhost,::1"));
+        eprintln!(
+            "note: nested bwrap --unshare-net unavailable here; host loopback isolation not executed"
+        );
+    }
+    assert_eq!(host_hits.load(Ordering::Relaxed), 0);
+}

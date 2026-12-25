@@ -404,6 +404,7 @@ def listen_at(directory, name):
 
 
 def outside(directory, name, nonce, role, names, ranges):
+    ppid = os.getppid()
     stop = threading.Event()
 
     def on_signal(number, frame):
@@ -423,6 +424,8 @@ def outside(directory, name, nonce, role, names, ranges):
             turns.release()
 
     while not stop.is_set():
+        if os.getppid() != ppid:
+            break
         if not turns.acquire(timeout=0.1):
             continue
         try:

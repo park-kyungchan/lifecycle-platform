@@ -631,6 +631,29 @@ impl Fake {
 }
 impl Drop for Fake {
     fn drop(&mut self) {
+        if let Ok(text) = std::fs::read_to_string(self.t.join("ts/silent.pids")) {
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                let (Some(pid_s), Some(began)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                let Ok(pid) = pid_s.parse::<u32>() else {
+                    continue;
+                };
+                if pid <= 1 {
+                    continue;
+                }
+                let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    continue;
+                };
+                let Some((_, rest)) = stat.rsplit_once(") ") else {
+                    continue;
+                };
+                if rest.split_whitespace().nth(19) == Some(began) {
+                    kill_group(pid);
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.t);
     }
 }
@@ -10691,6 +10714,8 @@ case $1 in
         run | tee "$st/out.$n" ;;
       # The fetch of an author's patch (R84): with `patch-fail` it fails, with `patch-text` it
       # answers that file as the patch.
+      *ap-stage-drop*)
+        run ;;
       *ap-stage-patch*)
         [ ! -e "$st/patch-fail" ] || exit 1
         if [ -e "$st/patch-text" ]; then run > /dev/null; printf 'patch %s\n' "$(wc -c < "$st/patch-text")"; cat "$st/patch-text"; exit 0; fi
@@ -10701,7 +10726,7 @@ case $1 in
         # With `silent-cut` the PC's side is out of reach of a stop here, as measured on the PC: the
         # link ends, no signal comes, and the side runs on.
         if [ -e "$st/silent-cut" ]; then
-          tee "$st/stdin.$n" | setsid env -i HOME=@T@/pchome PATH=@T@/pcsys sh -c "$text" 2>> "$st/stderr.$n"; exit
+          tee "$st/stdin.$n" | setsid bash -c 'IFS= read -r s < /proc/$$/stat; r=${s##*) }; IFS=" " read -r -a a <<< "$r"; printf "%s %s\n" "$$" "${a[19]}" >> "$1"; exec env -i HOME=@T@/pchome PATH=@T@/pcsys sh -c "$2"' _ "$st/silent.pids" "$text" 2>> "$st/stderr.$n"; exit
         fi
         tee "$st/stdin.$n" | run 2> >(tee "$st/stderr.$n" >&2) ;;
     esac ;;
@@ -10739,11 +10764,11 @@ case ${4-} in
     if [ -e "$st/egress-lines" ]; then
       while IFS= read -r l; do printf '\0ap-egress %s\n' "${l//@N@/$6}" >&2; done < "$st/egress-lines"
     fi
-    exec @PY@ -c 'import os,socket,sys,time; os.chdir(os.path.dirname(sys.argv[1])); s=socket.socket(socket.AF_UNIX); s.bind(os.path.basename(sys.argv[1])); s.listen(1); time.sleep(600)' "$5" ;;
+    exec @PY@ -c $'import os,socket,sys,time\np=os.getppid(); st=sys.argv[2]; os.chdir(os.path.dirname(sys.argv[1])); s=socket.socket(socket.AF_UNIX); s.bind(os.path.basename(sys.argv[1])); s.listen(1)\nwhile os.getppid()==p and os.path.isdir(st): time.sleep(0.2)' "$5" "$st" ;;
   inside)
     [ ! -e "$st/slow-inside" ] || sleep 1
     date +%s.%N > "$st/ready.at"; echo ready
-    while kill -0 "$PPID" 2>/dev/null; do sleep 0.2; done; exit 0 ;;
+    while [ -d "$st" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.2 || break; done; exit 0 ;;
   /ap-egress/ap-build.sock)
     ed=$(cat "$st/egress_dir" 2>/dev/null || true)
     exec @PY@ "${@:1:3}" "${ed}/ap-build.sock" "${@:5}" ;;
@@ -11109,6 +11134,7 @@ impl Fake {
             !a.contains("ap-stage-probe")
                 && !a.contains("ap-stage-fetch")
                 && !a.contains("ap-stage-patch")
+                && !a.contains("ap-stage-drop")
                 && a.starts_with("ssh")
         };
         self.ts_calls()
@@ -18590,9 +18616,10 @@ fn pc_r88_a_patch_whose_name_or_directory_is_taken_is_kept_under_its_nonce() {
         assert_eq!(std::fs::read(path).unwrap(), b"mine");
         std::fs::remove_file(path).unwrap();
     }
-    // The look `y.md` took the tree of the same `cwd` since: the record says so, and is not left.
+    // The look `y.md` ran on this host while the patch was still owed, so the tree stays for `z.md`.
     let v = f.contact("z.md");
-    assert_eq!(v["patch_reason"], "pc_patch_lost", "{v}");
+    assert_eq!(v["patch_reason"], "pc_patch_late", "{v}");
+    f.kept(&v, "failed");
     assert!(f.owed().is_empty());
 }
 
@@ -18668,6 +18695,248 @@ fn pc_r88_the_bytes_screened_are_the_bytes_applied() {
     assert_eq!((status, &v["patch"]["files"]), (0, &json!(3)), "{v}");
     assert!(!f.t.join("cwd/.claude").exists());
     assert_eq!(std::fs::read(f.p("cwd/a.txt")).unwrap(), b"changed\n");
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_busy_key_lock_does_not_stop_collect_of_later_owed_patch() {
+    let mut f = Fake::owing("author-fail");
+    let owed1_path = f.owed().remove(0);
+    let owed1: Value = serde_json::from_slice(&std::fs::read(&owed1_path).unwrap()).unwrap();
+    let key1 = owed1["key"].as_str().unwrap().to_owned();
+    let nonce1 = owed1["nonce"].as_str().unwrap().to_owned();
+    // Ensure owed1 sorts BEFORE owed2.
+    let owed1_sorted = owed1_path
+        .parent()
+        .unwrap()
+        .join("00000000-0000-0000-0000-000000000001.json");
+    std::fs::rename(&owed1_path, &owed1_sorted).unwrap();
+    // Make a second owed patch on a different key that sorts later.
+    let key2 = "fedcba9876543210";
+    let nonce2 = "00000000-0000-0000-0000-000000000002";
+    let out2 = f.p("x2.md");
+    let unit2 = "ap-run-owed-2.scope";
+    let rec2 = json!({
+        "role": "implementer", "runtime": "claude", "model": "m", "effort": "low",
+        "account": "pc-u", "session": "s2", "cwd": f.p("cwd"), "unit": unit2,
+        "state": "failed", "patch": null, "patch_reason": "pc_patch_waiting",
+        "patch_detail": null, "attempts": [{"patch_reason": "pc_patch_waiting", "patch_detail": null}]
+    });
+    std::fs::write(format!("{out2}.run.json"), rec2.to_string()).unwrap();
+    let owed2_path = owed1_path.parent().unwrap().join(format!("{nonce2}.json"));
+    std::fs::write(
+        &owed2_path,
+        json!({
+            "out": out2, "unit": unit2, "nonce": nonce2, "key": key2,
+            "ssh": owed1["ssh"], "work": owed1["work"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let patch2 = making("later.txt", "100644", "ok");
+    std::fs::write(
+        f.t.join("pcwork/egress").join(format!("{nonce2}.patch")),
+        &patch2,
+    )
+    .unwrap();
+    // Hold key1's lock exclusively so PATCH_FETCH for key1 answers `busy`.
+    let lock1 = f.t.join("pcwork/locks").join(&key1);
+    let mut holder = Command::new("flock")
+        .args(["-x", lock1.to_str().unwrap(), "sleep", "60"])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let cwd3 = f.p("cwd3");
+    std::fs::create_dir_all(&cwd3).unwrap();
+    git_in(&cwd3, &["init", "-q"]);
+    std::fs::write(format!("{cwd3}/z.txt"), "z\n").unwrap();
+    git_in(&cwd3, &["add", "z.txt"]);
+    git_in(&cwd3, &["commit", "-q", "-m", "z"]);
+    git_in(
+        &cwd3,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let mut look = f.look("y.md");
+    look["cwd"] = json!(cwd3);
+    let (v, status) = f.run(&look).unwrap();
+    let _ = holder.kill();
+    let _ = holder.wait();
+    assert_eq!(
+        (status, &v["host"]),
+        (0, &json!("pc")),
+        "pc_err={:?} v={v}",
+        f.text("y.md.pc.err")
+    );
+    // key1 stays owed (busy), key2 was collected!
+    assert!(owed1_sorted.exists(), "busy key1 should stay owed");
+    assert!(!owed2_path.exists(), "later key2 should be collected");
+    let v2 = f.record("x2.md");
+    assert_eq!(v2["patch_reason"], "pc_patch_late", "{v2}");
+    // Silence unused warning
+    let _ = nonce1;
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_take_patch_bound_and_patch_removed_only_after_disk_write() {
+    // Part (a): call_limit timeout for ap-stage-patch must exceed the sum of waits inside PATCH_FETCH.
+    struct Spy {
+        inner: Fake,
+        patch_ms: Vec<u64>,
+    }
+    impl System for Spy {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            self.inner.call(p, a, i, ms)
+        }
+        fn call_limit(&mut self, p: &str, a: &[String], i: &Value, ms: u64, lim: u64) -> Answer {
+            if a.iter().any(|w| w.contains("ap-stage-patch")) {
+                self.patch_ms.push(ms);
+            }
+            self.inner.call_limit(p, a, i, ms, lim)
+        }
+        fn directory(&self, p: &str) -> std::io::Result<PathBuf> {
+            self.inner.directory(p)
+        }
+        fn now(&self) -> std::time::Instant {
+            self.inner.now()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn launch(
+            &mut self,
+            argv: &[String],
+            env: &[(String, String)],
+            cwd: &str,
+            files: [std::fs::File; 3],
+        ) -> std::io::Result<Child> {
+            self.inner.launch(argv, env, cwd, files)
+        }
+        fn units(&self) -> bool {
+            self.inner.units()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let mut spy = Spy {
+        inner: Fake::new(),
+        patch_ms: vec![],
+    };
+    spy.inner.pc();
+    spy.inner.pc_mode("author-fail");
+    let r = spy.inner.pc_author("implementer", "x.md");
+    let _ = ap::run::execute(&mut spy, &r).unwrap();
+    assert!(!spy.patch_ms.is_empty(), "expected ap-stage-patch call");
+    assert!(
+        spy.patch_ms[0] > 36_000,
+        "take_patch timeout {} ms must exceed PATCH_FETCH waits (> 36000 ms)",
+        spy.patch_ms[0]
+    );
+
+    // Part (b): patch on the PC is NOT removed when this host cannot write it to disk.
+    let mut f = Fake::owing("author-fail");
+    let owed = f.owed().remove(0);
+    let nonce = owed.file_stem().unwrap().to_str().unwrap().to_owned();
+    let pc_patch = f.t.join("pcwork/egress").join(format!("{nonce}.patch"));
+    assert!(pc_patch.exists());
+    let blocked = [
+        PathBuf::from(f.p(&format!("x.md.{nonce}.patch"))),
+        owed.with_extension("patch"),
+    ];
+    for p in &blocked {
+        std::fs::write(p, "mine").unwrap();
+    }
+    let cwd2 = f.p("cwd2");
+    std::fs::create_dir_all(&cwd2).unwrap();
+    git_in(&cwd2, &["init", "-q"]);
+    std::fs::write(format!("{cwd2}/z.txt"), "z\n").unwrap();
+    git_in(&cwd2, &["add", "z.txt"]);
+    git_in(&cwd2, &["commit", "-q", "-m", "z"]);
+    git_in(
+        &cwd2,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let mut look = f.look("y.md");
+    look["cwd"] = json!(cwd2);
+    let _ = f.run(&look).unwrap();
+    assert!(
+        pc_patch.exists(),
+        "PC patch must stay until this host writes it whole"
+    );
+    for p in &blocked {
+        std::fs::remove_file(p).unwrap();
+    }
+    let mut look2 = f.look("z.md");
+    look2["cwd"] = json!(cwd2);
+    let _ = f.run(&look2).unwrap();
+    assert!(
+        !pc_patch.exists(),
+        "PC patch should be removed once written to disk on this host"
+    );
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_patch_after_restart_records_boot_mismatch_and_zero_byte_files() {
+    let mut f = Fake::owing("author-fail");
+    let owed_path = f.owed().remove(0);
+    let owed: Value = serde_json::from_slice(&std::fs::read(&owed_path).unwrap()).unwrap();
+    let key = owed["key"].as_str().unwrap().to_owned();
+    let nonce = owed["nonce"].as_str().unwrap().to_owned();
+    // Remove the made patch so PATCH_FETCH makes it from the tree under a different boot id.
+    std::fs::remove_file(f.t.join("pcwork/egress").join(format!("{nonce}.patch"))).unwrap();
+    let tree = f.t.join("pcwork/trees").join(&key);
+    for i in 0..21 {
+        std::fs::write(tree.join(format!("empty-{i:02}.txt")), b"").unwrap();
+    }
+    std::fs::write(tree.join("a.txt"), b"").unwrap();
+    let _ = std::fs::remove_file(tree.join("b.txt"));
+    std::fs::write(tree.join("c.txt"), b"nonempty\n").unwrap();
+    let head = git_in(&f.p("cwd"), &["rev-parse", "HEAD"]);
+    std::fs::write(
+        f.t.join("pcwork/locks").join(format!("{key}.tree")),
+        format!(
+            "{nonce} {} 00000000-0000-0000-0000-000000000000\n",
+            head.trim()
+        ),
+    )
+    .unwrap();
+    let cwd2 = f.p("cwd2");
+    std::fs::create_dir_all(&cwd2).unwrap();
+    git_in(&cwd2, &["init", "-q"]);
+    std::fs::write(format!("{cwd2}/z.txt"), "z\n").unwrap();
+    git_in(&cwd2, &["add", "z.txt"]);
+    git_in(&cwd2, &["commit", "-q", "-m", "z"]);
+    git_in(
+        &cwd2,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let mut look = f.look("y.md");
+    look["cwd"] = json!(cwd2);
+    let (lv, lstatus) = f.run(&look).unwrap();
+    assert_eq!(
+        (lstatus, &lv["host"]),
+        (0, &json!("pc")),
+        "pc_err={:?} v={lv}",
+        f.text("y.md.pc.err")
+    );
+    let v = f.record("x.md");
+    assert_eq!(v["patch_after_restart"], json!(true), "{v}");
+    assert_eq!(v["patch_empty_file_count"], json!(22), "{v}");
+    let list = v["patch_empty_files"]
+        .as_array()
+        .expect("patch_empty_files");
+    assert_eq!(list.len(), 20, "{v}");
+    assert!(list.iter().any(|p| p == "a.txt"), "{list:?}");
+    assert!(!list.iter().any(|p| p == "b.txt"), "{list:?}");
+    assert!(!list.iter().any(|p| p == "c.txt"), "{list:?}");
 }
 
 // ---- The token ceiling of a stage (specs/ap/run.md R86) ---------------------------------------
