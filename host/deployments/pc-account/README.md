@@ -12,7 +12,7 @@
 | `apcheck@ap-checks` | the value of `hosts.pc.ssh` in `etc/agent-platform/policy.json` |
 | `/home/apcheck/work/ap-checks` | the value of `hosts.pc.work`; the PC's side of `ap check` makes it at the first call |
 
-Who uses it: `ap check` on the VPS, which reaches the PC by `tailscale ping` and `tailscale ssh <ssh>` alone (lifecycle-platform `specs/ap/check.md` R4 and R16).
+Who uses it: `ap check` on the VPS, which reaches the PC by `tailscale ping` and `tailscale ssh <ssh>`, beside the reader `scripts/ap-pc-memory` (lifecycle-platform `specs/ap/check.md` R4 and R16).
 
 Who acts. Every step on the PC and in the tailnet's admin console is the user's, and so is every change of the VPS's node identity. The one exception is the copy of L5 below, which writes one file in the account's home. The Lead's steps all run on the VPS, and they are this list and nothing else:
 
@@ -27,6 +27,7 @@ Who acts. Every step on the PC and in the tailnet's admin console is the user's,
   ```
 
   Readback: `ap check <worktree> -- ont --version` of "The real run" prints `ont 0.1.0 <id>` with `host` `pc`, `<id>` the Git tree id of `engine/` at main. Undo: `tailscale ssh apcheck@ap-checks 'mv -f ~/.cargo/bin/ont.before ~/.cargo/bin/ont'`, then the same readback, which names the old id.
+- **L6**: the reading of Windows free physical memory by `scripts/ap-pc-memory` (every two minutes through `deploy/ap-pc-memory.timer`, writing `/var/lib/agent-platform/pc-memory/windows.json` from the local file named by `hosts.pc.windows.target`, outside every repository).
 
 Nothing in this repository installs anything on the PC. A merge of this file or of the policy changes nothing on the host or on the PC until the Lead runs `scripts/install-etc.sh install <merge>`.
 
@@ -97,8 +98,8 @@ One row per direction, with its test command and the expected result. A refused 
 | --- | --- | --- | --- |
 | E1 | the VPS to `apcheck@ap-checks` by Tailscale SSH | accepted, without a sign-in prompt | `timeout 30 tailscale ssh apcheck@ap-checks true` on the VPS exits 0 (Lead, L3) |
 | E2 | the VPS to `root@ap-checks`, or to any other account there | refused | `timeout 30 tailscale ssh root@ap-checks true` on the VPS exits non-zero (Lead, L3) |
-| E3 | the VPS to the node of the user's own distribution, any account and any port | refused | `timeout 30 tailscale ssh <user-account>@<user-node> true` on the VPS exits non-zero. It is read after the VPS's tag, and while `tailscale status` on the VPS shows that node online; where the VPS does not show it, the user brings the node up, and where it still does not show, tells the Lead. For the other ports, as E4 (Lead, L3) |
-| E4 | the VPS to any other node of the PC (Windows, where it is a node) | refused | The saved policy holds no grant and no `acls` rule from `tag:vps` towards a node of the PC except the one of E1 (the user reads it). For each port such a node serves, `timeout 10 tailscale nc <pc-node> <port>` on the VPS exits non-zero and prints nothing on standard output (Lead, L3). Where the port's service would not send first, the row rests on the policy read alone |
+| E3 | the VPS to the node of the user's own distribution, any account and any port | refused from the VPS's tag on; not in force before it. Until then the VPS can log in to the user's own account there, and `scripts/ap-pc-memory` logs in every two minutes once the policy names `hosts.pc.windows`, to start `typeperf.exe` and nothing else. That is an exception with an end: before the tag, the PC writes the number itself into `ap-checks` and the reader takes it over E1, `hosts.pc.windows` and the target file are taken away, and the user takes the key's line out of that account's `authorized_keys` | `timeout 30 tailscale ssh <user-account>@<user-node> true` on the VPS exits non-zero, and `timeout 10 tailscale nc <user-node> 22` exits non-zero with nothing on standard output (because `tailscale ssh` alone does not show an open sshd). It is read after the VPS's tag, and while `tailscale status` on the VPS shows that node online; where the VPS does not show it, the user brings the node up, and where it still does not show, tells the Lead. For the other ports, as E4 (Lead, L3) |
+| E4 | the VPS to any other node of the PC (Windows, where it is a node) | refused; until E3 is in force the VPS starts Windows programs through the user's own distribution, whatever this row reads | The saved policy holds no grant and no `acls` rule from `tag:vps` towards a node of the PC except the one of E1 (the user reads it). For each port such a node serves, `timeout 10 tailscale nc <pc-node> <port>` on the VPS exits non-zero and prints nothing on standard output (Lead, L3). Where the port's service would not send first, the row rests on the policy read alone |
 | E5 | the node `ap-checks` to the VPS, any port | refused: no rule names `tag:ap-checks` as a source | Through the node's own `tailscaled`, once as root and once as `apcheck`, both non-zero and both with nothing on standard output (no line beginning `SSH-`, which the VPS's sshd on port 22 sends first to an accepted connection): `wsl -d ap-checks --user root --exec timeout 10 tailscale nc <vps-node> 22` and `wsl -d ap-checks --exec timeout 10 tailscale nc <vps-node> 22` (the user) |
 | E6 | the user's own devices to the VPS | as before the change | a new plain `ssh` login to the VPS from a device of the user, plus one read of each other port of the list below from a device of the user (the user) |
 | E7 | the VPS and the other nodes of the tailnet, the node `idp` (`tag:tsidp`) among them | as before | each flow of the list below, read again after the change with the command the list names for it (Lead for a flow that starts at the VPS, else the user) |
@@ -192,9 +193,10 @@ Each step names who acts, its readback and its undo.
    2. The `ssh` rule, the grants and the tests are saved, and the rules with a `*` source are narrowed.
    3. After that save and before the tag: a new plain `ssh` login from a device of the user, and one read of each other port of the list. The undo of 1 to 3 is the saved previous policy file.
    4. The `ont` property of "The distribution" is read; the tag is not set while it differs.
-   5. The VPS's tag, under the user's procedure above.
-   6. E1 to E7 are read (Lead: L3 for the rows that start at the VPS; user: E4's policy read, E5, E6, and E7's flows that start elsewhere), and `tailscale ping ap-checks` on the VPS answers (Lead, L2).
-   7. The node stays up. With every window of `ap-checks` closed for ten minutes, and again after a restart of Windows, `wsl -l --running` (the user) lists `ap-checks`, and `tailscale ping ap-checks` (Lead, L2) answers.
+   5. Row E3's end: the PC writes the Windows free memory number itself into `ap-checks`, `scripts/ap-pc-memory` takes it over E1, `hosts.pc.windows` and the target file are taken away, and the user takes the key's line out of that account's `authorized_keys`.
+   6. The VPS's tag, under the user's procedure above.
+   7. E1 to E7 are read (Lead: L3 for the rows that start at the VPS; user: E4's policy read, E5, E6, and E7's flows that start elsewhere), and `tailscale ping ap-checks` on the VPS answers (Lead, L2).
+   8. The node stays up. With every window of `ap-checks` closed for ten minutes, and again after a restart of Windows, `wsl -l --running` (the user) lists `ap-checks`, and `tailscale ping ap-checks` (Lead, L2) answers.
 
    Systemd services do not keep a WSL instance alive. An idle distribution is shut down after `instanceIdleTimeout`, which is set in `.wslconfig`, section `[general]`: 15000 ms by default, `-1` for never, and it applies to every distribution, the user's own included (`https://learn.microsoft.com/en-us/windows/wsl/wsl-config`, `https://learn.microsoft.com/en-us/windows/wsl/systemd`). That setting is one way to keep the node up, and its reach is that whole list of distributions.
    What keeps `ap-checks` running: on 2026-11-22 the user chose a scheduled task of the user's own Windows account, started at logon, which keeps only `ap-checks` running and leaves the user's other distributions to `instanceIdleTimeout`, and chose no automatic restart of it. No agent sets either: no agent registers or changes the task. The user runs in PowerShell:
@@ -244,7 +246,7 @@ AP_CHECKS_LOG=$run/4.jsonl ap check <worktree> -- ont --version; echo "exit $?";
 
 Expected:
 
-1. **The repository's check.** `ap check <worktree>` exits 0, its first line on standard error begins `check: on pc (`, and the record line prints `host` `pc`, `reason` null and `exit` 0 (`pc_windows_available_mb` is null when `hosts.pc.windows` is absent or unknown, or the fresh reading in MB).
+1. **The repository's check.** `ap check <worktree>` exits 0, its first line on standard error begins `check: on pc (`, and the record line prints `host` `pc`, `reason` null and `exit` 0 (`pc_windows_available_mb` is null when `hosts.pc.windows` is absent, or the fresh reading in MB; when `hosts.pc.windows` is configured and the PC is up, null is a failure).
 2. **The Windows file and program.** The read of `/mnt/c/Windows/win.ini` and the start of `cmd.exe` each exit non-zero, with `host` `pc` in the line. Both would fail on the VPS too, and the command's view shows no path under `/mnt` on any distribution (lifecycle-platform `specs/ap/check.md` R8). So `host` shows the place, and the distribution's own state shows in "The distribution".
 3. **E3.** The command of E3 is refused: non-zero, 124 included.
 4. **The engine.** `ap check <worktree> -- ont --version` prints `ont 0.1.0 <id>`, `<id>` the Git tree id of `engine/` at main, with `host` `pc`, because the command sees the account's Cargo `bin` (R8). This is also the readback of L5.
@@ -256,4 +258,5 @@ When `engine/` is unmodified, an engine installed on the VPS names its id and th
 ## Not closed by this
 
 - **Processes of `apcheck` outside the sandbox.** The command of a check has no network and sees of the account's home only the toolchain (R8, R18). A process of `apcheck` outside that sandbox, though, is in the one network of "What the two distributions share" and sees the home. Two such processes exist: whatever a `tailscale ssh` session from the VPS runs, and the step before the command that fetches the dependencies with the PC's network. Where the `ip -br addr` readback shows the interface of the user's node, a socket that such a process opens towards a tailnet address leaves through that interface. It then sends as the user's node to whatever the tailnet's rule admits from that node, the VPS among them (E6). Such a process can also address whatever listens on the loopback. What would close it: the user's `tailscaled` without an interface, or a virtual machine in place of the distribution.
+- **The open login and the shared loopback.** Until row E3's end, the VPS can log in to the user's own account (which `scripts/ap-pc-memory` uses every two minutes to run `typeperf.exe`) and start Windows programs through the user's own distribution. Because the two distributions share the loopback, a session of `apcheck` could reach an sshd of the user's distribution listening there.
 - **Root's `authorized_keys` on the VPS** is unchanged. What would close it: a change of the VPS's login path, by the user's procedure of `host/README.md` ("The login path").

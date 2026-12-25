@@ -612,6 +612,7 @@ pub(super) struct Outcome {
     pub(super) reading: Option<bool>,
     pub(super) counted: Option<(u64, u64)>,
     pub(super) windows_mb: Option<u64>,
+    pub(super) windows_unknown: Option<&'static str>,
     pub(super) waited_seconds: u64,
     pub(super) waited: bool,
 }
@@ -623,15 +624,23 @@ pub(super) struct Outcome {
 /// decision and is the second member (None when nothing was parsed or the request has no `intent`).
 /// The third is the count of stages the probe found and the bound R77 computed from it, once the
 /// probe was parsed, whatever was decided (R63). The fourth is the fresh Windows free memory
-/// reading when `hosts.pc.windows` is configured.
+/// reading when `hosts.pc.windows` is configured, and the fifth is why it was unknown otherwise.
 pub(super) fn place(s: &mut impl System, q: &Request) -> Outcome {
-    let (mut reading, mut counted, mut windows_mb) = (None, None, None);
-    let place = decide(s, q, &mut reading, &mut counted, &mut windows_mb);
+    let (mut reading, mut counted, mut windows_mb, mut windows_unknown) = (None, None, None, None);
+    let place = decide(
+        s,
+        q,
+        &mut reading,
+        &mut counted,
+        &mut windows_mb,
+        &mut windows_unknown,
+    );
     Outcome {
         place,
         reading,
         counted,
         windows_mb,
+        windows_unknown,
         waited_seconds: 0,
         waited: false,
     }
@@ -875,6 +884,7 @@ pub(super) fn place_or_wait(s: &mut impl System, q: &Request) -> Outcome {
                 reading: None,
                 counted: None,
                 windows_mb: None,
+                windows_unknown: None,
                 waited_seconds: secs,
                 waited: true,
             };
@@ -990,6 +1000,7 @@ fn decide(
     reading: &mut Option<bool>,
     counted: &mut Option<(u64, u64)>,
     windows_mb: &mut Option<u64>,
+    windows_unknown: &mut Option<&'static str>,
 ) -> Place {
     let Some(
         pc @ Pc {
@@ -1045,11 +1056,22 @@ fn decide(
     let wall_time = s.wall();
     let wall = wall_time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let at = crate::watch::utc(wall.as_secs());
-    let win_reading = pc
-        .windows
-        .as_ref()
-        .and_then(|_| check::read_windows_memory(&s.environment(), wall_time));
-    *windows_mb = win_reading.map(|w| w.free_mb);
+    let win_reading = if pc.windows.is_some() {
+        match check::read_windows_memory_status(&s.environment(), wall_time) {
+            check::WindowsMemoryRead::Fresh(w) => {
+                *windows_mb = Some(w.free_mb);
+                *windows_unknown = None;
+                Some(w)
+            }
+            check::WindowsMemoryRead::Unknown(why) => {
+                *windows_mb = None;
+                *windows_unknown = Some(why);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
     let total_stages = found.stages.saturating_add(pending_total);
     let total_review = found.stages_review.saturating_add(pending_review);
