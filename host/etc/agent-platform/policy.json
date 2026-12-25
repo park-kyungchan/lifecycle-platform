@@ -239,11 +239,11 @@
       "ssh": "apcheck@ap-checks",
       "work": "/home/apcheck/work/ap-checks",
       "busy_load": 1.0,
-      "min_available_mb": 3072,
+      "min_available_mb": 2560,
       "review_min_available_mb": 1000,
-      "max_slots": 3,
+      "max_slots": 4,
       "cargo_jobs": 4,
-      "max_authors": 6,
+      "max_authors": 10,
       "stages": {
         "ssh": "apstage@ap-stages",
         "work": "/home/apstage/work/ap-stages"
