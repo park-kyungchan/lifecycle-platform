@@ -465,6 +465,263 @@ class ArchiveProtectTest(unittest.TestCase):
         self.assertEqual(m_scan.call_count, 1)
         self.assertEqual(counts["deleted"], 2)
 
+    def _make_git_dir(self, git_dir, config_text):
+        os.makedirs(git_dir, exist_ok=True)
+        with open(os.path.join(git_dir, "config"), "w", encoding="utf-8") as f:
+            f.write(config_text)
+        return git_dir
+
+    def _make_worktree(self, wt_dir, common_git_dir, wt_name, use_commondir=True, relative=False):
+        os.makedirs(wt_dir, exist_ok=True)
+        wt_gitdir = os.path.join(common_git_dir, "worktrees", wt_name)
+        os.makedirs(wt_gitdir, exist_ok=True)
+        if use_commondir:
+            with open(os.path.join(wt_gitdir, "commondir"), "w", encoding="utf-8") as f:
+                f.write("../..\n")
+        target = os.path.relpath(wt_gitdir, wt_dir) if relative else wt_gitdir
+        with open(os.path.join(wt_dir, ".git"), "w", encoding="utf-8") as f:
+            f.write(f"gitdir: {target}\n")
+        return wt_gitdir
+
+    def test_upload_selection_unchanged_for_wt_academy_platform(self):
+        # Task dir with wt/academy-platform is selected with all its files (plan/upload unchanged),
+        # and kept whole at prune.
+        p_ap = self._write(os.path.join(self.work, "ws-with-ap", "wt", "academy-platform", "a.txt"), "ap")
+        p_other = self._write(os.path.join(self.work, "ws-with-ap", "notes.txt"), "notes")
+        for p in (p_ap, p_other):
+            os.utime(p, (1000, 1000))
+        with (
+            mock.patch.object(ap_archive, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}),
+            mock.patch.object(ap_archive, "proc_cwds", return_value=[]),
+            mock.patch.object(ap_archive, "git_worktree_safe", return_value=True),
+        ):
+            selected, _ = ap_archive.select_task_dirs(2_000_000_000_000)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(sorted(p for p, _ in selected[0][0]), sorted([p_ap, p_other]))
+
+        # Session with subdir named academy-platform is also still selected by session_files.
+        s_p = self._write(os.path.join(self.claude, "projects", "-tmp-ok", "s.jsonl"), '{"cwd":"/tmp/ok"}\n')
+        s_sub = self._write(os.path.join(self.claude, "projects", "-tmp-ok", "s", "academy-platform", "x.txt"), "x")
+        os.utime(s_p, (1000, 1000))
+        os.utime(s_sub, (1000, 1000))
+        with os.scandir(os.path.dirname(s_p)) as it:
+            entry = next(e for e in it if e.name == "s.jsonl")
+        got = ap_archive.session_files(entry, os.path.join(os.path.dirname(s_p), "s"), 2_000_000_000_000)
+        self.assertIsNotNone(got)
+        self.assertEqual(sorted(p for p, _ in got[0]), sorted([s_p, s_sub]))
+
+        # And prune keeps ws-with-ap whole.
+        state_dir = os.path.join(self.tmp, "state-ap-td")
+        rid = "task-dirs-older-7d-20261211T000000Z-33333333"
+        self._make_restorable_task_dirs(state_dir, rid, [p_ap, p_other])
+        out = self._run_do_prune(state_dir, rid)
+        self.assertEqual(out["deleted"], 0)
+        self.assertEqual(out["kept_protected"], 2)
+        self.assertTrue(os.path.exists(p_ap))
+        self.assertTrue(os.path.exists(p_other))
+
+    def test_repo_based_protection_for_task_dirs(self):
+        platforms = os.path.join(self.tmp, "platforms")
+        ap_git = self._make_git_dir(
+            os.path.join(platforms, "academy-platform", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/other-name.git\n',
+        )
+        lp_git = self._make_git_dir(
+            os.path.join(platforms, "lifecycle-platform", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/lifecycle-platform.git\n',
+        )
+
+        # Kept: worktree wt/light-job pointing to platforms/academy-platform/.git/worktrees/light-job (no commondir).
+        self._make_worktree(os.path.join(self.work, "td-light", "wt", "light-job"), ap_git, "light-job", use_commondir=False)
+        p_light = self._write(os.path.join(self.work, "td-light", "wt", "light-job", "src.py"), "l")
+        p_light_n = self._write(os.path.join(self.work, "td-light", "notes.txt"), "n")
+
+        # Kept: clone wt/copy with .git directory and ssh remote of phone-harness-workspace.
+        self._make_git_dir(
+            os.path.join(self.work, "td-ssh", "wt", "copy", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = git@github.com:org/phone-harness-workspace.git\n',
+        )
+        p_ssh = self._write(os.path.join(self.work, "td-ssh", "wt", "copy", "a.txt"), "s")
+
+        # Kept: clone with https remote of education-platform.git (second remote).
+        self._make_git_dir(
+            os.path.join(self.work, "td-https", "wt", "educlone", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/lifecycle-platform.git\n'
+            '[remote "upstream"]\n\turl = https://github.com/org/education-platform.git\n',
+        )
+        p_https = self._write(os.path.join(self.work, "td-https", "wt", "educlone", "b.txt"), "h")
+
+        # Kept: clone with local path remote ending in academy-platform.
+        self._make_git_dir(
+            os.path.join(self.work, "td-local", "wt", "loc", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = /srv/git/academy-platform\n',
+        )
+        p_local = self._write(os.path.join(self.work, "td-local", "wt", "loc", "c.txt"), "loc")
+
+        # Kept: dangling gitdir.
+        p_dang = self._write(os.path.join(self.work, "td-dangling", "wt", "d", "a.txt"), "d")
+        self._write(os.path.join(self.work, "td-dangling", "wt", "d", ".git"), "gitdir: /nonexistent/gitdir/x\n")
+
+        # Kept: .git is a symlink.
+        p_sym = self._write(os.path.join(self.work, "td-sym", "wt", "s", "a.txt"), "sym")
+        os.symlink(lp_git, os.path.join(self.work, "td-sym", "wt", "s", ".git"))
+
+        # Kept: malformed .git config.
+        self._make_git_dir(os.path.join(self.work, "td-badcfg", "wt", "bad", ".git"), "not valid git config\n")
+        p_badcfg = self._write(os.path.join(self.work, "td-badcfg", "wt", "bad", "a.txt"), "b")
+
+        # Goes: worktree of lifecycle-platform named wt/x (with commondir and relative gitdir).
+        self._make_worktree(os.path.join(self.work, "td-lp", "wt", "x"), lp_git, "x", use_commondir=True, relative=True)
+        p_lp = self._write(os.path.join(self.work, "td-lp", "wt", "x", "a.txt"), "lp")
+
+        # Goes: remote named my-academy-platformer.
+        self._make_git_dir(
+            os.path.join(self.work, "td-near", "wt", "n", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/my-academy-platformer.git\n',
+        )
+        p_near = self._write(os.path.join(self.work, "td-near", "wt", "n", "a.txt"), "near")
+
+        all_files = [p_light, p_light_n, p_ssh, p_https, p_local, p_dang, p_sym, p_badcfg, p_lp, p_near]
+        state_dir = os.path.join(self.tmp, "state-repo-td")
+        rid = "task-dirs-older-7d-20261211T000000Z-44444444"
+        self._make_restorable_task_dirs(state_dir, rid, all_files)
+        with mock.patch.object(ap_archive.subprocess, "run", side_effect=AssertionError("must not start git")):
+            out = self._run_do_prune(state_dir, rid)
+        self.assertEqual(out["deleted"], 2)
+        self.assertEqual(out["kept_protected"], 8)
+        for kept in (p_light, p_light_n, p_ssh, p_https, p_local, p_dang, p_sym, p_badcfg):
+            self.assertTrue(os.path.exists(kept), kept)
+        for gone in (p_lp, p_near):
+            self.assertFalse(os.path.exists(gone), gone)
+
+    def test_rebuildable_and_session_cwd_repo_protection(self):
+        platforms = os.path.join(self.tmp, "platforms")
+        ap_git = self._make_git_dir(
+            os.path.join(platforms, "academy-platform", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/other.git\n',
+        )
+        lp_git = self._make_git_dir(
+            os.path.join(platforms, "lifecycle-platform", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/lifecycle-platform.git\n',
+        )
+        wt_light = os.path.join(self.work, "ws-repo", "wt", "light-job")
+        wt_x = os.path.join(self.work, "ws-repo", "wt", "x")
+        self._make_worktree(wt_light, ap_git, "light-job-rb", use_commondir=False)
+        self._make_worktree(wt_x, lp_git, "x-rb", use_commondir=True)
+        os.makedirs(os.path.join(wt_light, "src"), exist_ok=True)
+        os.makedirs(os.path.join(wt_x, "src"), exist_ok=True)
+
+        # node_modules in wt/light-job kept; node_modules in wt/x selected and pruned.
+        p_nm_light = self._write(os.path.join(wt_light, "node_modules", "a.js"), "a")
+        p_nm_x = self._write(os.path.join(wt_x, "node_modules", "b.js"), "b")
+        os.utime(p_nm_light, (1000, 1000))
+        os.utime(p_nm_x, (1000, 1000))
+        with (
+            mock.patch.object(ap_archive, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}),
+            mock.patch.object(ap_archive, "proc_cwds", return_value=set()),
+            mock.patch.object(ap_archive, "open_inodes", return_value=set()),
+            mock.patch.object(ap_archive, "git_dir_ignored_or_outside", return_value=True),
+        ):
+            selected, _ = ap_archive.select_rebuildable(2_000_000_000_000)
+        self.assertEqual([item["dir"] for item in selected], [ap_archive.rel(os.path.join(wt_x, "node_modules"))])
+
+        state_dir = os.path.join(self.tmp, "state-repo-rb")
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        block = os.path.join(self.tmp, "build-repo.lock")
+        open(block, "wb").close()
+        rid = "rebuildable-older-3d-20261211T000000Z-55555555"
+        d_light = ap_archive.rel(os.path.join(wt_light, "node_modules"))
+        d_x = ap_archive.rel(os.path.join(wt_x, "node_modules"))
+        rows = sorted([dict(self._row(p_nm_light), sha256=""), dict(self._row(p_nm_x), sha256="")], key=lambda r: r["path"])
+        data = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
+        sha = hashlib.sha256(data).hexdigest()
+        with open(os.path.join(state_dir, rid + ".manifest.gz"), "wb") as f:
+            f.write(gzip.compress(data, mtime=0))
+        rec = {
+            "id": rid, "class": "rebuildable", "cutoff": "2026-12-08T00:00:00Z", "work_root": self.work,
+            "dirs": [d_light, d_x], "count": 2, "files": 2, "bytes": sum(r["size"] for r in rows),
+            "links_skipped": 0, "unresolved_holds": [], "sha256": sha, "state": "planned",
+        }
+        with open(os.path.join(state_dir, "log.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        word_id = {"object_type": "owner_word", "namespace": {"instance": "vps://t", "account": "root"}, "native_key": "w-rb2"}
+        fields = {"status": "granted", "act_class": "deletion", "target": f"ap-archive:rebuildable:{rid}"}
+        with (
+            mock.patch.dict(os.environ, {"AP_ARCHIVE_STATE": state_dir, "AP_BUILD_LOCK": block}, clear=False),
+            mock.patch.object(ap_archive, "find_word", return_value=(word_id, fields, 55)),
+            mock.patch.object(ap_archive, "ont_read", return_value={"valid": True}),
+            mock.patch.object(ap_archive, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}),
+            mock.patch.object(ap_archive, "proc_cwds", return_value=set()),
+            mock.patch.object(ap_archive, "open_inodes", return_value=set()),
+            mock.patch.object(ap_archive, "git_dir_ignored_or_outside", return_value=True),
+            mock.patch.object(ap_archive, "use_word", side_effect=lambda _s, r, _sess, schema_ver=0: r),
+        ):
+            out = ap_archive.do_prune_rebuildable(rid, {"--owner-word": "w-rb2", "--client": "c", "--agent": "a", "--session": "s"})
+        self.assertEqual(out["deleted"], 1)
+        self.assertEqual(out["kept_protected"], 1)
+        self.assertTrue(os.path.exists(p_nm_light))
+        self.assertFalse(os.path.exists(p_nm_x))
+
+        # Session cwd in wt/light-job/src kept; session cwd in wt/x goes; nonexistent cwd judged by name alone.
+        s_light = self._write(
+            os.path.join(self.claude, "projects", "-root-workspace-work-ws-repo", "sl.jsonl"),
+            json.dumps({"cwd": os.path.join(wt_light, "src")}) + "\n",
+        )
+        s_x = self._write(
+            os.path.join(self.claude, "projects", "-root-workspace-work-ws-repo", "sx.jsonl"),
+            json.dumps({"cwd": wt_x}) + "\n",
+        )
+        s_gone_ok = self._write(
+            os.path.join(self.claude, "projects", "-root-workspace-work-ws-gone", "sgok.jsonl"),
+            json.dumps({"cwd": os.path.join(self.work, "ws-gone", "sub")}) + "\n",
+        )
+        s_gone_prot = self._write(
+            os.path.join(self.claude, "projects", "-root-workspace-work-ws-gone", "sgprot.jsonl"),
+            json.dumps({"cwd": os.path.join(self.work, "edu-gone", "sub")}) + "\n",
+        )
+        s_rows = [self._row(p) for p in (s_light, s_x, s_gone_ok, s_gone_prot)]
+        counts = {
+            "deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0,
+            "kept_protected": 0, "already_absent": 0, "bytes_freed": 0,
+        }
+        with (
+            mock.patch.object(ap_archive, "open_inodes", return_value=set()),
+            mock.patch.object(ap_archive.subprocess, "run", side_effect=AssertionError("must not start git")),
+        ):
+            for key, rs in ap_archive.sessions_of(s_rows):
+                ap_archive.prune_session(key, rs, counts)
+        self.assertEqual(counts["deleted"], 2)
+        self.assertEqual(counts["kept_protected"], 2)
+        self.assertTrue(os.path.exists(s_light))
+        self.assertFalse(os.path.exists(s_x))
+        self.assertFalse(os.path.exists(s_gone_ok))
+        self.assertTrue(os.path.exists(s_gone_prot))
+
+    def test_repo_config_change_invalidates_cache(self):
+        cfg_dir = self._make_git_dir(
+            os.path.join(self.work, "ws-cache", "wt", "r", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/lifecycle-platform.git\n',
+        )
+        s_p = self._write(
+            os.path.join(self.claude, "projects", "-root-workspace-work-ws-cache", "sc.jsonl"),
+            json.dumps({"cwd": os.path.join(self.work, "ws-cache", "wt", "r")}) + "\n",
+        )
+        self.assertFalse(ap_archive.is_protected_path(s_p))
+        with open(os.path.join(cfg_dir, "config"), "w", encoding="utf-8") as f:
+            f.write('[core]\n\tbare = false\n[remote "origin"]\n\turl = https://github.com/org/academy-platform.git\n')
+        self.assertTrue(ap_archive.is_protected_path(s_p))
+
+    def test_cwd_below_platforms_or_projects_checks_repo(self):
+        fake_platforms = os.path.join(self.tmp, "fake-platforms")
+        self._make_git_dir(
+            os.path.join(fake_platforms, "innocent-name", ".git"),
+            '[core]\n\tbare = false\n[remote "origin"]\n\turl = ssh://git@github.com/org/phone-harness-workspace.git\n',
+        )
+        cwd = os.path.join(fake_platforms, "innocent-name", "sub")
+        os.makedirs(cwd, exist_ok=True)
+        with mock.patch.object(ap_archive, "DEFAULT_PLATFORMS", fake_platforms):
+            self.assertTrue(ap_archive._is_protected_cwd(cwd))
+
 
 if __name__ == "__main__":
     unittest.main()

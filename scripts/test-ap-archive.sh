@@ -2093,16 +2093,41 @@ test_protected_sessions_and_dirs_kept_whole() {
   mk "$pr_work/education-x/c.txt" 'education' "$old8"
   mk "$pr_work/telephone-y/d.txt" 'telephone' "$old8"
   mk "$pr_work/ws-edu-notes/e.txt" 'ws-edu' "$old8"
+  mk "$pr_work/ws-with-ap/wt/academy-platform/f.txt" 'ap' "$old8"
   cp "$t/store.json" "$t/store.prot-saved"
   python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
   reset
   AP_ARCHIVE_WORK=$pr_work AP_ARCHIVE_PROC=$pr_proc AP_ARCHIVE_NOW=2026-12-11T14:55:00Z run plan task-dirs
   local td_plan; td_plan=$(out)
-  { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["sessions"]')" = 5 ] && [ "$(js "$td_plan" 'r["files"]')" = 5 ]; } \
-    && ok "task-dirs plan: skips only edu-lessons; still selects edu-x, phone-y, education-x, telephone-y, ws-edu-notes" \
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["sessions"]')" = 6 ] && [ "$(js "$td_plan" 'r["files"]')" = 6 ]; } \
+    && ok "task-dirs plan: skips only edu-lessons; still selects edu-x, phone-y, wt/academy-platform and neighbours" \
     || bad "protect task-dirs plan rc=$rc $td_plan $(cat "$t/err")"
+  reset
+  AP_ARCHIVE_WORK=$pr_work AP_ARCHIVE_PROC=$pr_proc AP_ARCHIVE_NOW=2026-12-11T14:55:00Z run upload task-dirs
+  local td_up; td_up=$(out)
+  local td_uid; td_uid=$(js "$td_up" 'r["id"]')
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_up" 'r["files"]')" = 6 ] \
+    && zcat "$pr_state/$td_uid.manifest.gz" | grep -q 'ws-with-ap/wt/academy-platform/f.txt'; } \
+    && ok "task-dirs upload: uploads ws-with-ap/wt/academy-platform unchanged" \
+    || bad "protect task-dirs upload rc=$rc $td_up $(cat "$t/err")"
+  run check-restore "$td_uid" --key-file "$key"
+  [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["state"]')" = restorable ] || bad "protect td check-restore rc=$rc"
+  word w-protect-tdup granted deletion "ap-archive:task-dirs:$td_uid"
+  reset
+  AP_ARCHIVE_WORK=$pr_work AP_ARCHIVE_PROC=$pr_proc run prune "$td_uid" --owner-word w-protect-tdup --client lead-cli --agent lead-agent --session sess-ptdu
+  local td_uout; td_uout=$(out)
+  { [ "$rc" -eq 0 ] && [ "$(js "$td_uout" 'r["deleted"]')" = 3 ] && [ "$(js "$td_uout" 'r["kept_protected"]')" = 3 ] \
+    && [ -f "$pr_work/edu-x/a.txt" ] && [ -f "$pr_work/phone-y/b.txt" ] \
+    && [ -f "$pr_work/ws-with-ap/wt/academy-platform/f.txt" ] \
+    && [ ! -e "$pr_work/education-x/c.txt" ] && [ ! -e "$pr_work/telephone-y/d.txt" ] \
+    && [ ! -e "$pr_work/ws-edu-notes/e.txt" ]; } \
+    && ok "task-dirs uploaded manifest prune: deletes 3 neighbours; keeps edu-x, phone-y and ws-with-ap whole (kept_protected=3)" \
+    || bad "protect task-dirs uploaded prune rc=$rc $td_uout $(cat "$t/err")"
 
   # Pre-change task-dirs manifest with edu-x, phone-y and neighbours: prune keeps edu-x/phone-y whole with kept_protected.
+  mk "$pr_work/education-x/c.txt" 'education' "$old8"
+  mk "$pr_work/telephone-y/d.txt" 'telephone' "$old8"
+  mk "$pr_work/ws-edu-notes/e.txt" 'ws-edu' "$old8"
   local td_old_id="task-dirs-older-7d-20261211T145600Z-00000000"
   python3 -I -c '
 import gzip, hashlib, json, os, sys

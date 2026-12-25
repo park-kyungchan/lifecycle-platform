@@ -122,6 +122,10 @@ PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})  # Upload skip of task-dirs (R4
 # Protected paths (specs/ap/archive.md R26): defined once here for all delete/selection checks.
 PROTECTED_TASK_PREFIXES = ("edu-", "phone-")
 PROTECTED_PLATFORMS = ("academy-platform", "education-platform", "phone-harness-workspace")
+DEFAULT_PLATFORMS = "/root/workspace/platforms"
+DEFAULT_PROJECTS = "/root/workspace/projects"
+MAX_GIT_META_BYTES = 65536
+MAX_GIT_CONFIG_BYTES = 1024 * 1024
 PROTECTED_PLATFORM_RE = re.compile(
     r"(?:^|-)(?:" + "|".join(re.escape(p) for p in PROTECTED_PLATFORMS) + r")(?:-|$)"
 )
@@ -281,8 +285,6 @@ def session_files(jsonl_entry, dir_path, cutoff_ns):
             if stat.S_ISLNK(est.st_mode):
                 links += 1  # left out, never followed, counted (R9)
             elif stat.S_ISDIR(est.st_mode):
-                if _is_protected_component(e.name):
-                    return None
                 stack.append(e.path)
             elif stat.S_ISREG(est.st_mode):
                 if est.st_mtime_ns >= cutoff_ns:
@@ -2660,7 +2662,480 @@ def _proj_name_status(proj_name):
     return None
 
 
-def _scan_cwd_file(jsonl_path):
+def _repo_stop_roots(include_platforms=False):
+    out = []
+    candidates = [work_root(), DEFAULT_WORK]
+    if include_platforms:
+        candidates.extend((DEFAULT_PLATFORMS, DEFAULT_PROJECTS))
+    for r in candidates:
+        nr = os.path.normpath(r)
+        if nr not in out:
+            out.append(nr)
+    return tuple(out)
+
+
+def _read_regular_file_nofollow(abs_path, max_bytes):
+    """Read a regular file up to `max_bytes` without following symlinks.
+    Returns `(data, fp)` or `(None, None)` on error, symlink, non-regular, oversize, or mid-read change."""
+    try:
+        fd, pfd = _open_abs_nofollow(abs_path)
+    except OSError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None, None
+        fp = _stat_fp(st)
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None, None
+            chunks.append(chunk)
+        if _stat_fp(os.fstat(fd)) != fp:
+            return None, None
+        return b"".join(chunks), fp
+    except OSError:
+        return None, None
+    finally:
+        os.close(fd)
+        os.close(pfd)
+
+
+def _normalize_nofollow_dir(base_dir, raw_target):
+    """Resolve `raw_target` (relative to `base_dir` if not absolute) without following any symlink.
+    Returns normalized absolute directory path, or None if missing, symlink, unreadable, or not a directory."""
+    if not raw_target or "\x00" in raw_target:
+        return None
+    if raw_target.startswith("/"):
+        cur_parts = []
+        steps = [p for p in raw_target.split("/") if p and p != "."]
+    else:
+        base_norm = os.path.normpath(base_dir)
+        if not base_norm.startswith("/"):
+            return None
+        cur_parts = [p for p in base_norm.split("/") if p]
+        steps = [p for p in raw_target.split("/") if p and p != "."]
+    fd = -1
+    try:
+        fd = os.open("/", DIR_FLAGS)
+        for comp in cur_parts:
+            if comp == "..":
+                return None
+            nfd = os.open(comp, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        for comp in steps:
+            if comp == "..":
+                if not cur_parts:
+                    return None
+                nfd = os.open("..", DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+                cur_parts.pop()
+            else:
+                nfd = os.open(comp, DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+                cur_parts.append(comp)
+        return "/" + "/".join(cur_parts)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _cut_worktrees(gitdir):
+    parts = os.path.normpath(gitdir).split("/")
+    if len(parts) >= 3 and parts[-2] == "worktrees" and parts[-1]:
+        return "/".join(parts[:-2]) or "/"
+    return None
+
+
+def _parse_git_config_value(raw_val):
+    """Parse a single Git config option value (quotes, escapes, inline comments). Returns str or None if malformed."""
+    out = []
+    in_quote = False
+    i = 0
+    n = len(raw_val)
+    while i < n:
+        ch = raw_val[i]
+        if in_quote:
+            if ch == '"':
+                in_quote = False
+                i += 1
+            elif ch == "\\":
+                if i + 1 >= n:
+                    return None
+                nxt = raw_val[i + 1]
+                if nxt == "n":
+                    out.append("\n")
+                elif nxt == "t":
+                    out.append("\t")
+                elif nxt == "b":
+                    out.append("\b")
+                elif nxt in ('"', "\\"):
+                    out.append(nxt)
+                else:
+                    return None
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+        else:
+            if ch in ("#", ";"):
+                break
+            if ch == '"':
+                in_quote = True
+                i += 1
+            elif ch == "\\":
+                if i + 1 >= n:
+                    return None
+                nxt = raw_val[i + 1]
+                if nxt in ("n", "t", "b"):
+                    out.append({"n": "\n", "t": "\t", "b": "\b"}[nxt])
+                elif nxt in ('"', "\\"):
+                    out.append(nxt)
+                else:
+                    return None
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+    if in_quote:
+        return None
+    return "".join(out).rstrip(" \t")
+
+
+def _parse_git_section_header(line):
+    """Parse `[section]` or `[section "subsection"]` (plus inline comment). Returns `(sec_lower, has_subsec)` or None."""
+    i = 1
+    n = len(line)
+    while i < n and line[i] in " \t":
+        i += 1
+    start = i
+    while i < n and (line[i].isalnum() or line[i] in ".-"):
+        i += 1
+    sec = line[start:i]
+    if not sec:
+        return None
+    has_subsec = False
+    while i < n and line[i] in " \t":
+        i += 1
+    if i < n and line[i] == '"':
+        has_subsec = True
+        i += 1
+        while i < n and line[i] != '"':
+            if line[i] == "\\":
+                if i + 1 >= n or line[i + 1] not in ('"', "\\"):
+                    return None
+                i += 2
+            else:
+                i += 1
+        if i >= n or line[i] != '"':
+            return None
+        i += 1
+        while i < n and line[i] in " \t":
+            i += 1
+    elif "." in sec:
+        sec, _ = sec.split(".", 1)
+        has_subsec = True
+    if i >= n or line[i] != "]":
+        return None
+    rest = line[i + 1:].lstrip(" \t")
+    if rest and rest[0] not in ("#", ";"):
+        return None
+    return sec.lower(), has_subsec
+
+
+def _parse_git_config_remote_urls(data):
+    """Return list of `url` values from all `[remote "..."]` sections in `data`, or None if malformed."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not text.strip():
+        return None
+    raw_lines = text.splitlines()
+    # Join unescaped trailing backslash line continuations.
+    lines = []
+    buf = None
+    for raw in raw_lines:
+        if buf is not None:
+            raw = buf + raw
+            buf = None
+        if raw.endswith("\\"):
+            bs = len(raw) - len(raw.rstrip("\\"))
+            if bs % 2 == 1:
+                buf = raw[:-1]
+                continue
+        lines.append(raw)
+    if buf is not None:
+        return None
+    in_remote = False
+    seen_section = False
+    urls = []
+    for raw in lines:
+        s = raw.lstrip(" \t")
+        if not s or s[0] in ("#", ";"):
+            continue
+        if s[0] == "[":
+            hdr = _parse_git_section_header(s)
+            if hdr is None:
+                return None
+            sec_name, has_subsec = hdr
+            seen_section = True
+            in_remote = (sec_name == "remote" and has_subsec)
+            continue
+        if not seen_section:
+            return None
+        if "=" not in s:
+            bare = s.split("#", 1)[0].split(";", 1)[0].strip(" \t")
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", bare):
+                return None
+            continue
+        key, val_raw = s.split("=", 1)
+        key = key.strip(" \t")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]*", key):
+            return None
+        val = _parse_git_config_value(val_raw.lstrip(" \t"))
+        if val is None:
+            return None
+        if in_remote and key.lower() == "url":
+            urls.append(val)
+    return urls
+
+
+def _remote_url_repo_name(url):
+    """Extract the last path component (without trailing `.git`) from https, ssh, or local remote URL; None if invalid."""
+    if not isinstance(url, str):
+        return None
+    s = url.strip()
+    if not s or "\x00" in s:
+        return None
+    if "://" in s:
+        for sep in ("#", "?"):
+            if sep in s:
+                s = s.split(sep, 1)[0]
+        rest = s.split("://", 1)[1]
+        if "/" not in rest:
+            return None
+        path = rest.split("/", 1)[1]
+    elif ":" in s and not s.startswith(("/", "./", "../")):
+        host_part, rest = s.split(":", 1)
+        if "/" in host_part:
+            path = s
+        else:
+            path = rest
+    else:
+        path = s
+    path = path.rstrip("/")
+    if not path:
+        return None
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return None
+    if parts[-1] == ".git":
+        parts.pop()
+        if not parts:
+            return None
+    last = parts[-1]
+    if last.endswith(".git"):
+        last = last[:-4]
+    return last or None
+
+
+def _judge_common_dir(common_dir):
+    """Judge a Git common directory by its path components and `config` remote URLs.
+    Returns `(is_protected, fps)` where `fps` is `None` when unreadable/malformed (not cached)."""
+    if any(_is_protected_component(c) for c in common_dir.split("/") if c):
+        return True, {}
+    ckey = (_cache_ctx(), "common_dir", common_dir)
+    cached = _PROTECTION_CACHE.get(ckey)
+    if cached is not None:
+        c_prot, c_fps = cached
+        if c_fps and _fps_unchanged(c_fps):
+            return c_prot, dict(c_fps)
+    st = _stat_path_nofollow(common_dir)
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        return True, None
+    fps = {common_dir: _stat_fp(st)}
+    config_path = os.path.join(common_dir, "config")
+    data, cfg_fp = _read_regular_file_nofollow(config_path, MAX_GIT_CONFIG_BYTES)
+    if data is None:
+        return True, None
+    fps[config_path] = cfg_fp
+    urls = _parse_git_config_remote_urls(data)
+    if urls is None:
+        return True, None
+    prot = False
+    for url in urls:
+        repo_name = _remote_url_repo_name(url)
+        if repo_name is None:
+            return True, None
+        if _is_protected_component(repo_name):
+            prot = True
+            break
+    _PROTECTION_CACHE[ckey] = (prot, fps)
+    return prot, dict(fps)
+
+
+def _judge_git_entry(git_entry_path):
+    """Judge a `.git` entry (file, directory, or symlink) without running git or following symlinks.
+    Returns `(is_protected, fps)` where `fps` is `None` when unreadable/malformed/dangling/symlink (not cached)."""
+    norm_entry = os.path.normpath(git_entry_path)
+    ckey = (_cache_ctx(), "git_entry", norm_entry)
+    cached = _PROTECTION_CACHE.get(ckey)
+    if cached is not None:
+        c_prot, c_fps = cached
+        if c_fps and _fps_unchanged(c_fps):
+            return c_prot, dict(c_fps)
+    st = _stat_path_nofollow(norm_entry)
+    if st is None or stat.S_ISLNK(st.st_mode):
+        return True, None
+    if stat.S_ISDIR(st.st_mode):
+        cd_prot, cd_fps = _judge_common_dir(norm_entry)
+        if cd_fps is None:
+            return True, None
+        fps = {norm_entry: _stat_fp(st)}
+        fps.update(cd_fps)
+        _PROTECTION_CACHE[ckey] = (cd_prot, fps)
+        return cd_prot, dict(fps)
+    if not stat.S_ISREG(st.st_mode):
+        return True, None
+    raw, entry_fp = _read_regular_file_nofollow(norm_entry, MAX_GIT_META_BYTES)
+    if raw is None:
+        return True, None
+    try:
+        text = raw.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError:
+        return True, None
+    if "\n" in text or "\r" in text or not text.startswith("gitdir: "):
+        return True, None
+    target = text[len("gitdir: "):]
+    if not target or "\x00" in target:
+        return True, None
+    gitdir = _normalize_nofollow_dir(os.path.dirname(norm_entry), target)
+    if gitdir is None:
+        return True, None
+    gst = _stat_path_nofollow(gitdir)
+    if gst is None or not stat.S_ISDIR(gst.st_mode):
+        return True, None
+    fps = {norm_entry: entry_fp, gitdir: _stat_fp(gst)}
+    commondir_file = os.path.join(gitdir, "commondir")
+    got = walk_parent(rel(commondir_file))
+    if isinstance(got, str):
+        return True, None
+    cpfd, cname = got
+    try:
+        try:
+            cst = os.stat(cname, dir_fd=cpfd, follow_symlinks=False)
+        except FileNotFoundError:
+            cst = None
+        except OSError:
+            return True, None
+    finally:
+        os.close(cpfd)
+    if cst is None:
+        fps[commondir_file] = None
+        cut = _cut_worktrees(gitdir)
+        common_dir = cut if cut is not None else gitdir
+    else:
+        if not stat.S_ISREG(cst.st_mode):
+            return True, None
+        cd_raw, cd_fp = _read_regular_file_nofollow(commondir_file, MAX_GIT_META_BYTES)
+        if cd_raw is None:
+            return True, None
+        fps[commondir_file] = cd_fp
+        try:
+            cd_text = cd_raw.decode("utf-8").rstrip("\r\n")
+        except UnicodeDecodeError:
+            return True, None
+        if not cd_text or "\n" in cd_text or "\r" in cd_text or "\x00" in cd_text:
+            return True, None
+        common_dir = _normalize_nofollow_dir(gitdir, cd_text)
+        if common_dir is None:
+            return True, None
+    cd_prot, cd_fps = _judge_common_dir(common_dir)
+    if cd_fps is None:
+        return True, None
+    fps.update(cd_fps)
+    _PROTECTION_CACHE[ckey] = (cd_prot, fps)
+    return cd_prot, dict(fps)
+
+
+def _has_protected_git_entry(dir_path):
+    """True if `dir_path/.git` exists and is protected (or unreadable/symlink parent)."""
+    git_path = os.path.join(os.path.normpath(dir_path), ".git")
+    got = walk_parent(rel(git_path))
+    if got == "absent":
+        return False
+    if isinstance(got, str):
+        return True
+    pfd, name = got
+    try:
+        try:
+            os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+    finally:
+        os.close(pfd)
+    prot, _ = _judge_git_entry(git_path)
+    return prot
+
+
+def _judge_ancestors_git(norm_path, stop_roots):
+    """Check `.git` in `norm_path` and every ancestor strictly below its matching `stop_root`.
+    Returns `(is_protected, fps)` where `fps` is `None` when unreadable/error (not cached)."""
+    matching = [r for r in stop_roots if norm_path.startswith(r.rstrip("/") + "/")]
+    if not matching:
+        return False, {}
+    stop_root = max(matching, key=len)
+    prefix = stop_root.rstrip("/") + "/"
+    fps = {}
+    cur = norm_path
+    while cur != stop_root and cur.startswith(prefix):
+        git_path = os.path.join(cur, ".git")
+        got = walk_parent(rel(git_path))
+        if got == "absent":
+            fps[git_path] = None
+        elif isinstance(got, str):
+            return True, None
+        else:
+            pfd, name = got
+            try:
+                try:
+                    os.stat(name, dir_fd=pfd, follow_symlinks=False)
+                    exists = True
+                except FileNotFoundError:
+                    exists = False
+                except OSError:
+                    return True, None
+            finally:
+                os.close(pfd)
+            if not exists:
+                fps[git_path] = None
+            else:
+                r_prot, r_fps = _judge_git_entry(git_path)
+                if r_fps is None:
+                    return True, None
+                fps.update(r_fps)
+                if r_prot:
+                    return True, fps
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return False, fps
+
+
+def _scan_cwd_file(jsonl_path, out_meta=None):
     """Scan every `cwd` in a Claude JSONL file to EOF without following symlinks or imposing a size limit.
     Returns `(is_protected, file_fp)`. Lines without the bytes `b\"cwd\"` are not parsed.
     Fails closed (protected) on no readable cwd, a line with `b\"cwd\"` that does not parse, a non-string/empty
@@ -2691,7 +3166,13 @@ def _scan_cwd_file(jsonl_path):
                     if not isinstance(cwd, str) or not cwd.strip():
                         return True, fp
                     found_cwd = True
-                    if _is_protected_cwd(cwd.strip()):
+                    c_prot, c_fps = _judge_cwd_protected(cwd.strip())
+                    if out_meta is not None:
+                        if c_fps is None:
+                            out_meta["cacheable"] = False
+                        else:
+                            out_meta["fps"].update(c_fps)
+                    if c_prot:
                         return True, fp
             st2 = os.fstat(f.fileno())
             if _stat_fp(st2) != fp:
@@ -2707,15 +3188,24 @@ def _scan_cwd_file(jsonl_path):
         os.close(pfd)
 
 
-def _is_protected_cwd(cwd):
+def _judge_cwd_protected(cwd):
+    """Judge a `cwd` by path name and any ancestor `.git` up to work/platforms/projects root.
+    Returns `(is_protected, fps)` where `fps` is `None` on uncacheable repo error."""
     if not isinstance(cwd, str) or not cwd.startswith("/"):
-        return True
+        return True, {}
     if ".." in cwd.split("/"):
-        return True
+        return True, {}
     norm = os.path.normpath(cwd)
     if _is_protected_task_path(norm):
-        return True
-    return any(_is_protected_component(c) for c in norm.split("/") if c)
+        return True, {}
+    if any(_is_protected_component(c) for c in norm.split("/") if c):
+        return True, {}
+    return _judge_ancestors_git(norm, _repo_stop_roots(include_platforms=True))
+
+
+def _is_protected_cwd(cwd):
+    prot, _ = _judge_cwd_protected(cwd)
+    return prot
 
 
 def _collect_session_jsonl_files(sess_dir, manifest_rows=None):
@@ -2840,11 +3330,13 @@ def _judge_session_protected(jsonl_path, proj_name, manifest_rows=None):
     fps = dict(dir_fps)
     to_scan = [norm_jsonl] + [p for p in sub_jsonls if p != norm_jsonl]
     for p in to_scan:
-        prot, ffp = _scan_cwd_file(p)
+        meta = {"fps": {}, "cacheable": True}
+        prot, ffp = _scan_cwd_file(p, meta)
         if ffp is not None:
             fps[p] = ffp
+        fps.update(meta["fps"])
         if prot:
-            if ffp is not None:
+            if ffp is not None and meta["cacheable"]:
                 _PROTECTION_CACHE[ckey] = (True, fps)
             return True, fps
     _PROTECTION_CACHE[ckey] = (False, fps)
@@ -2918,9 +3410,17 @@ def _walk_dir_protected(norm):
                     continue
                 except OSError:
                     return True, {}
+                child_path = os.path.join(cur_path, name)
+                if name == ".git":
+                    r_prot, r_fps = _judge_git_entry(child_path)
+                    if r_fps is None:
+                        return True, {}
+                    fps.update(r_fps)
+                    if r_prot:
+                        return True, fps
+                    continue
                 if not stat.S_ISDIR(est.st_mode):
                     continue
-                child_path = os.path.join(cur_path, name)
                 if _is_protected_component(name):
                     fps[child_path] = _stat_fp(est)
                     return True, fps
@@ -2954,10 +3454,21 @@ def _judge_dir_protected(abs_dir, manifest_rows=None):
         c_prot, c_fps = cached
         if c_fps and _fps_unchanged(c_fps):
             return c_prot, c_fps
+    anc_prot, anc_fps = _judge_ancestors_git(os.path.dirname(norm), _repo_stop_roots(include_platforms=False))
+    if anc_fps is None:
+        return True, {}
+    if anc_prot:
+        if anc_fps:
+            _PROTECTION_CACHE[ckey] = (True, anc_fps)
+        return True, anc_fps
     prot, fps = _walk_dir_protected(norm)
-    if fps:
-        _PROTECTION_CACHE[ckey] = (prot, fps)
-    return prot, fps
+    if prot and not fps:
+        return True, {}
+    all_fps = dict(anc_fps)
+    all_fps.update(fps)
+    if all_fps:
+        _PROTECTION_CACHE[ckey] = (prot, all_fps)
+    return prot, all_fps
 
 
 def is_protected_path(path):
@@ -3471,8 +3982,6 @@ def task_dir_files(dir_path, root_real, cutoff_ns):
             if stat.S_ISLNK(est.st_mode):
                 links += 1
             elif stat.S_ISDIR(est.st_mode):
-                if _is_protected_component(e.name):
-                    return None
                 stack.append(e.path)
             elif stat.S_ISREG(est.st_mode):
                 if est.st_mtime_ns >= cutoff_ns:
@@ -3694,7 +4203,7 @@ def select_rebuildable(cutoff_ns):
     for top in entries:
         if not top.is_dir(follow_symlinks=False):
             continue
-        if is_protected_path(top.path):
+        if is_protected_path(top.path) or _has_protected_git_entry(top.path):
             continue
         top_norm = os.path.normpath(top.path)
         if dir_conflicts(top_norm, exclusions["excluded_dirs"]):
@@ -3726,6 +4235,9 @@ def select_rebuildable(cutoff_ns):
                         continue
                     if any(c == norm or c.startswith(norm + "/") for c in cwds):
                         continue
+                    prot, _ = _judge_dir_protected(norm)
+                    if prot:
+                        continue
                     if not git_dir_ignored_or_outside(norm):
                         continue
                     got = rebuildable_dir_scan(norm, root_real, cutoff_ns, held)
@@ -3736,6 +4248,8 @@ def select_rebuildable(cutoff_ns):
                             continue
                         selected.append({"dir": rel(norm), "rows": rows, "links_skipped": links})
                 else:
+                    if _has_protected_git_entry(e.path):
+                        continue
                     stack.append(e.path)
     selected.sort(key=lambda item: item["dir"])
     return selected, exclusions["unresolved_holds"]
