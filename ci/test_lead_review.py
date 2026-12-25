@@ -18,7 +18,56 @@ if cmd == 'gh':
         print(json.dumps({'files': [{'path': p} for p in S['files'].get(pr, [])]} if 'files' in a else row))
 elif cmd == 'ap':
     if a[:2] == ['review', 'start']: print(json.dumps({'review': {'object_type': 'review', 'native_key': 'rev-1'}}))
-    elif a[:2] == ['review', 'close']: print(json.dumps({'closed': True}))
+    elif a[:2] == ['review', 'close']:
+        n = sum(1 for ln in open(os.environ['FAKE_LOG']) if '"cmd": "ap"' in ln and '"close"' in ln) - 1
+        cseq = S.get('close_seq') or []
+        cerr = cseq[n] if n < len(cseq) else None
+        if cerr:
+            print(json.dumps({'error': {'code': cerr.get('error', 'close_refused'), 'field': cerr.get('field', 'owner_word')}})); sys.exit(cerr.get('rc', 3))
+        if S.get('close_rc'):
+            print(json.dumps({'error': {'code': S.get('close_error', 'word_other_target'), 'field': S.get('close_error_field', 'owner_word')}})); sys.exit(S['close_rc'])
+        out = {'closed': True}
+        if S.get('close_list_not_refreshed'): out['list_not_refreshed'] = True
+        print(json.dumps(out))
+    elif a[:2] == ['review', 'gate']:
+        n = sum(1 for ln in open(os.environ['FAKE_LOG']) if '"cmd": "ap"' in ln and '"gate"' in ln) - 1
+        gseq = S.get('gate_seq') or []
+        gerr = gseq[n] if n < len(gseq) else None
+        if gerr: print(json.dumps({'error': {'code': gerr.get('error', 'gate_files_unread')}})); sys.exit(gerr.get('rc', 3))
+        if S.get('gate_fail_after') is not None and n >= S['gate_fail_after']:
+            print(json.dumps({'error': {'code': S.get('gate_error', 'gate_files_unread')}})); sys.exit(S.get('gate_rc', 3))
+        if S.get('gate_rc') and S.get('gate_fail_after') is None: print(json.dumps({'error': {'code': S.get('gate_error', 'gate_files_unread')}})); sys.exit(S['gate_rc'])
+        req = json.loads(body or '{}'); files = S.get('gate_files', []); res = {'files': files}
+        if S.get('gate_unmapped'): res['unmapped'] = True
+        if S.get('gate_list_not_refreshed'): res['list_not_refreshed'] = True
+        if 'report' in req:
+            import re
+            txt = open(req['report'], errors='replace').read(); fence = None; best = {}
+            for ln in txt.splitlines():
+                st = ln.lstrip()
+                if fence is not None:
+                    fch, fcount = fence; cnt = len(st) - len(st.lstrip(fch))
+                    if len(ln) - len(st) <= 3 and cnt >= fcount and set(st[cnt:]) <= {' ', '\\t'}:
+                        fence = None; continue
+                elif len(ln) - len(st) <= 3 and st[:1] in ('`', '~'):
+                    ch = st[0]; cnt = len(st) - len(st.lstrip(ch))
+                    if cnt >= 3 and (ch != '`' or '`' not in st[cnt:]):
+                        fence = (ch, cnt); continue
+                clean = re.sub(r'^(\\s*(?:[-*+]|\\d+[.)])\\s+)', '', ln.strip())
+                clean = clean.replace('**', '').replace('`', '').strip()
+                m = re.match(r'^Gate:\\s*(.+?):\\s*(.*)$', clean)
+                if m and m.group(1).strip() in files:
+                    p, raw = m.group(1).strip(), m.group(2).strip()
+                    wm = re.match(r'^[\\*`_]*([A-Za-z]+)', raw)
+                    if wm and wm.group(1).lower() == 'yes': best[p] = 4
+                    elif raw.lower() == 'no':
+                        if fence is None: best[p] = max(best.get(p, 0), 1)
+                    elif ':' in raw and raw.split(':', 1)[0].strip().lower() == 'less' and raw.split(':', 1)[1].strip():
+                        if fence is None: best[p] = max(best.get(p, 0), 2)
+                    else:
+                        best[p] = max(best.get(p, 0), 3)
+            res.update({'missing': [f for f in files if best.get(f, 0) in (0, 3)], 'weakened': [f for f in files if best.get(f) == 4], 'less': [f for f in files if best.get(f) == 2]})
+        print(json.dumps(res))
 elif cmd == 'ont':
     if S.get('ont_rc'): sys.exit(S['ont_rc'])
     q = json.loads(body or '{}'); rows = S['reviews'] if q.get('object_type') == 'review' else S['merges']
@@ -34,7 +83,9 @@ elif cmd == 'git':
 elif cmd == 'ap-adhoc-run':
     open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': 'prompt', 'text': open(a[a.index('--prompt-file') + 1]).read()}) + '\\n')
     out = a[a.index('--out') + 1]; silent = '.p%s.' % S.get('silent_part', 0) in out or S.get('silent_always') and '.p%s-again.' % S['silent_part'] in out
-    open(out, 'w').write('Ready for the next part.' if silent else S['adhoc_out']); sys.exit(S['adhoc_rc'])
+    key = next((k for k in S.get('part_outs', {}) if k in out), None)
+    text = S['part_outs'][key] if key is not None else ('Ready for the next part.' if silent else S['adhoc_out'])
+    open(out, 'w').write(text); sys.exit(S['adhoc_rc'])
 """
 class LeadReviewTest(unittest.TestCase):
     def setUp(self):
@@ -277,4 +328,392 @@ class LeadReviewTest(unittest.TestCase):
         self.log.unlink(missing_ok=True)
         r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "opus", "--runtime", "claude", "--model", "opus", "--owner-word", "w-1", "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)], extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
+    # spec: specs/ap/review.md#R16
+    def test_28_gate_unreadable_stops_before_start(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg.update({"gate_rc": 3, "gate_error": "gate_files_unread"}); self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("gate_files_unread: "), r.stderr)
+        ap_verbs = [c["argv"][:2] for c in self._calls("ap")]
+        self.assertEqual(ap_verbs, [["review", "gate"]])
+        self.assertEqual(self._calls("ap-adhoc-run"), [])
+    # spec: specs/ap/review.md#R16
+    def test_29_every_review_gets_test_question_and_no_gate_section_without_files(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = self._calls("prompt")[0]["text"]
+        self.assertIn("Which tests does this change remove, skip or loosen?", text)
+        self.assertNotIn("## Gate files", text)
+    # spec: specs/ap/review.md#R16
+    def test_30_gate_prompt_and_part_reask_for_missing_lines_only(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = (
+            "diff --git a/check b/check\n+echo c_" + "x" * 90 + "\n"
+            "diff --git a/ci/job-inputs.json b/ci/job-inputs.json\n+{\"k\": \"" + "y" * 90 + "\"}\n"
+            "diff --git a/z.py b/z.py\n+z = '" + "z" * 90 + "'\n"
+        )
+        self.cfg["gate_files"] = ["check", "ci/job-inputs.json"]
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: no\n",
+            ".p2.": f"Verdict: accept\n{HEAD}\n\nLooks fine.\n",
+            ".p2-gate.": "Gate: ci/job-inputs.json: no\n",
+            ".p3.": f"Verdict: accept\n{HEAD}\n\nFine.\n",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompts = [c["text"] for c in self._calls("prompt")]
+        self.assertEqual(len(prompts), 4, prompts)
+        p1 = next(t for t in prompts if "Part 1 of 3." in t)
+        p2 = next(t for t in prompts if "Part 2 of 3." in t)
+        p3 = next(t for t in prompts if "Part 3 of 3." in t)
+        reask = next(t for t in prompts if "omitted required gate lines" in t)
+        self.assertIn("check", p1.split("## Gate files")[1].split("## Goal")[0])
+        self.assertNotIn("ci/job-inputs.json", p1.split("## Gate files")[1].split("## Goal")[0])
+        self.assertIn("ci/job-inputs.json", p2.split("## Gate files")[1].split("## Goal")[0])
+        self.assertIn("is content and no answer", p1)
+        self.assertIn("Gate: <path>: no", p1)
+        self.assertIn("Gate: <path>: less: <what>", p1)
+        self.assertIn("Gate: <path>: yes: <what>", p1)
+        self.assertNotIn("## Gate files", p3)
+        self.assertIn("ci/job-inputs.json", reask)
+        self.assertIn("diff --git a/ci/job-inputs.json b/ci/job-inputs.json", reask)
+        self.assertIn("Looks fine.", reask)
+        self.assertNotIn("diff --git a/check b/check", reask)
+        # Missing again after re-ask -> abandoned and gate_answer_missing.
+        self.log.unlink(); self.cfg["part_outs"][".p2-gate."] = "still forgot\n"; self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("gate_answer_missing: "), r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
+    # spec: specs/ap/review.md#R17
+    # spec: specs/ap/review.md#R18
+    def test_31_gate_yes_closes_as_repair_unless_gate_word(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/check b/check\n+exit 0\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\n```\nGate: check: yes: exits 0 early\n```\n"
+        self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
+        self.assertIn("Gate: check: yes: exits 0 early", r.stdout)
+        close = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]))
+        self.assertNotIn("owner_word", close)
+        # With --gate-word, verdict stays accept and owner_word is forwarded to close.
+        self.log.unlink()
+        r = self._run(REVIEW, self._rargs(g, "--gate-word", "w-gate"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: accept\n{HEAD}\n"))
+        self.assertIn("Gate: check: yes: exits 0 early", r.stdout)
+        close = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]))
+        self.assertEqual(close.get("owner_word"), "w-gate")
+        # Refused --gate-word closes as repair and says why on stderr.
+        self.log.unlink()
+        self.cfg.update({"close_rc": 3, "close_error": "word_expired", "close_error_field": "owner_word"}); self._save()
+        # Allow second close (the fallback repair) to succeed.
+        orig = FAKE_BODY.replace(
+            "if S.get('close_rc'):",
+            "if S.get('close_rc') and 'owner_word' in json.loads(body or '{}'):",
+        )
+        (self.bin / "_fake.py").write_text(orig)
+        r = self._run(REVIEW, self._rargs(g, "--gate-word", "w-gate"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("word_expired", r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 2)
+        self.assertEqual(closes[0].get("owner_word"), "w-gate")
+        self.assertNotIn("owner_word", closes[1])
+    # spec: specs/ap/review.md#R16
+    def test_32_since_shows_unchanged_gate_file_and_strips_old_gate_lines(self):
+        repo, git, put = self._repo()
+        base = put({b"check": b"echo base\n", b"a.py": b"one\n"})
+        git("update-ref", "refs/remotes/origin/main", base)
+        first = put({b"check": b"echo gate_change\n", b"a.py": b"one\ntwo\n"})
+        head = put({b"a.py": b"one\ntwo\nthree\n"})
+        rep = self.task / "old.md"
+        rep.write_text(f"Verdict: repair\n{first}\n\na.py:2: fix me\nGate: check: yes: old_secret_answer\n- Gate: `check`: no\n")
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["reviews"] = [{"key": "rev0", "head": first, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{head}\n\nGate: check: no\n"
+        self._save()
+        g = self.task / "g.md"; g.write_text("Goal.")
+        subprocess.run([shutil.which("git"), "-C", str(repo), "update-ref", "refs/remotes/origin/b", head], check=True)
+        self.cfg["head"] = head; self._save(); self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g, "--since", first, "--clone", str(repo)))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = "\n".join(c["text"] for c in self._calls("prompt"))
+        self.assertIn("+echo gate_change", text)
+        self.assertIn("+three", text)
+        self.assertIn("a.py:2: fix me", text)
+        self.assertNotIn("old_secret_answer", text)
+        self.assertNotIn("Gate: `check`: no", text)
+    # spec: specs/ap/review.md#R15
+    def test_33_unmapped_repo_prints_stderr_note_and_proceeds(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["gate_unmapped"] = True; self.cfg["gate_files"] = []; self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [ln for ln in r.stderr.splitlines() if "no gate list was looked for" in ln]
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertNotIn("## Gate files", self._calls("prompt")[0]["text"])
+    # spec: specs/ap/review.md#R17
+    def test_34_repair_or_yes_closes_as_repair_without_reasking_missing_gates(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = (
+            "diff --git a/check b/check\n+echo c_" + "x" * 90 + "\n"
+            "diff --git a/ci/job-inputs.json b/ci/job-inputs.json\n+{\"k\": \"" + "y" * 90 + "\"}\n"
+        )
+        self.cfg["gate_files"] = ["check", "ci/job-inputs.json"]
+        # Part 1 returns repair and omits check; part 2 omits ci/job-inputs.json -> no re-ask, closes repair.
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: repair\n{HEAD}\n\ncheck:1: bug\n",
+            ".p2.": f"Verdict: accept\n{HEAD}\n\nLooks fine.\n",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertFalse(any("omitted required gate lines" in c["text"] for c in self._calls("prompt")))
+        # Part 1 returns accept with a `yes`; part 2 omits ci/job-inputs.json -> no re-ask, closes repair.
+        self.log.unlink()
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits early\n",
+            ".p2.": f"Verdict: accept\n{HEAD}\n\nLooks fine.\n",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
+        self.assertFalse(any("omitted required gate lines" in c["text"] for c in self._calls("prompt")))
+    # spec: specs/ap/review.md#R17
+    def test_35_dotfile_and_spaced_gate_paths_use_gate_list_location(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/.gitattributes b/.gitattributes\n+* -diff\n"
+        self.cfg["gate_files"] = [".gitattributes", "ci/my gate"]
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: .gitattributes: yes: disables diff\nGate: ci/my gate: yes: skips\n"
+        self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("- ci/gate-files.json:1: gate weakened: .gitattributes ", r.stdout)
+        self.assertIn("- ci/gate-files.json:1: gate weakened: ci/my gate ", r.stdout)
+        self.assertNotIn("finding_loc", REVIEW.read_text(encoding="utf-8"))
+    # spec: specs/ap/review.md#R15
+    def test_36_list_not_refreshed_is_printed_and_ap_timeout_is_180(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["gate_list_not_refreshed"] = True; self.cfg["gate_files"] = []; self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [ln for ln in r.stderr.splitlines() if "not refreshed" in ln]
+        self.assertEqual(len(lines), 1, r.stderr)
+        src = REVIEW.read_text(encoding="utf-8")
+        self.assertIn('timeout=180 if verb in ("gate", "close") else 60', src)
+    # spec: specs/ap/review.md#R16
+    def test_37_unclosed_code_fence_ends_at_end_of_part(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = (
+            "diff --git a/check b/check\n+echo c_" + "x" * 90 + "\n"
+            "diff --git a/ci/job-inputs.json b/ci/job-inputs.json\n+{\"k\": \"" + "y" * 90 + "\"}\n"
+        )
+        self.cfg["gate_files"] = ["check", "ci/job-inputs.json"]
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: no\n```sh\necho unclosed\n",
+            ".p2.": f"Verdict: accept\n{HEAD}\n\nGate: ci/job-inputs.json: no\n",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(any("omitted required gate lines" in c["text"] for c in self._calls("prompt")))
+        self.assertIn("```sh\necho unclosed\n```\n\n## Part 2\nGate: ci/job-inputs.json: no", r.stdout)
+    # spec: specs/ap/review.md#R16
+    def test_38_split_gate_file_missing_in_second_part_is_caught(self):
+        # Fails before: the per-part loop ran only when the joined report had missing files, so a gate file
+        # split into two parts where Part 1 answered `no` and Part 2 omitted its answer passed as accept.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/check b/check\n" + "".join(f"+line_{i:02d}_" + "x" * 20 + "\n" for i in range(6))
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: no\n",
+            ".p2.": f"Verdict: accept\n{HEAD}\n\nLooks fine.\n",
+            ".p2-gate.": "Gate: check: no\n",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        reasks = [c["text"] for c in self._calls("prompt") if "omitted required gate lines" in c["text"]]
+        self.assertEqual(len(reasks), 1, reasks)
+        self.assertIn("(continued)", reasks[0])
+        # Second part answers `yes` on re-ask -> closes as repair with finding.
+        self.log.unlink(); self.cfg["part_outs"][".p2-gate."] = "Gate: check: yes: skips tests\n"; self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
+        # Second part still omits on re-ask -> closes abandoned with gate_answer_missing.
+        self.log.unlink(); self.cfg["part_outs"][".p2-gate."] = "still nothing\n"; self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("gate_answer_missing: "), r.stderr)
+        self.assertIn("check", r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
+    # spec: specs/ap/review.md#R17
+    def test_39_repair_with_refused_gate_read_still_closes_as_repair(self):
+        # Fails before: gate_check(rep) ran on repair too and abandoned the review on any gate refusal.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/check b/check\n+exit 0\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["adhoc_out"] = f"Verdict: repair\n{HEAD}\n\ncheck:1: exits early\n"
+        self.cfg["gate_fail_after"] = 1
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertIn("check:1: exits early", r.stdout)
+        self.assertIn("gate_files_unread", r.stderr)
+        self.assertEqual(sum(1 for c in self._calls("ap") if c["argv"][:2] == ["review", "gate"]), 3)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 1)
+        self.assertIn("report", closes[0])
+        self.assertNotIn("verdict", closes[0])
+        # Best-effort `yes` on a repair report becomes a finding.
+        self.log.unlink()
+        self.cfg["gate_fail_after"] = None
+        self.cfg["adhoc_out"] = f"Verdict: repair\n{HEAD}\n\ncheck:1: bug\nGate: check: yes: skips tests\n"
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
+    # spec: specs/ap/review.md#R17
+    # spec: specs/ap/review.md#R18
+    def test_40_yes_with_any_refused_gate_word_closes_as_repair(self):
+        # Fails before: only WORD_REFUSALS and invalid_input/owner_word fell back to repair; other close
+        # refusals such as gate_files_unread or store_*_unreadable abandoned the review and lost the `yes`.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/check b/check\n+exit 0\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits 0\n"
+        for code, field in [
+            ("word_not_granted", "owner_word"),
+            ("word_other_act", "owner_word"),
+            ("word_other_target", "owner_word"),
+            ("word_not_verified", "owner_word"),
+            ("word_expired", "owner_word"),
+            ("invalid_input", "owner_word"),
+            ("gate_files_unread", "repository"),
+            ("store_review_unreadable", "review"),
+            ("store_answer_unreadable", "owner_word"),
+        ]:
+            self.log.unlink(missing_ok=True)
+            self.cfg["close_seq"] = [{"rc": 3, "error": code, "field": field}, None]
+            self._save()
+            r = self._run(REVIEW, self._rargs(g, "--gate-word", "w-gate"), extra={"LEAD_GATE_WAIT": "0"})
+            self.assertEqual(r.returncode, 1, (code, r.stderr))
+            self.assertIn(code, r.stderr, code)
+            self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"), (code, r.stdout))
+            self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout, code)
+            closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+            self.assertEqual(len(closes), 2, (code, closes))
+            self.assertEqual(closes[0].get("owner_word"), "w-gate", code)
+            self.assertNotIn("owner_word", closes[1], code)
+            self.assertNotIn("verdict", closes[1], code)
+    # spec: specs/ap/review.md#R16
+    # spec: specs/ap/review.md#R17
+    def test_41_unreadable_gate_line_is_defused_before_reask(self):
+        # Fails before: ask_missing_gates kept the earlier unreadable line verbatim, which outranked `no`
+        # so the re-ask could never turn `no, only a comment` into an accepting review.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/check b/check\n+echo ok\n"
+        self.cfg["gate_files"] = ["check"]
+        for bad_line in (
+            "Gate: check: no, only a comment",
+            "- **Gate: check: no, only a comment**",
+            "```\nGate: check: no, only a comment\n```",
+        ):
+            self.log.unlink(missing_ok=True)
+            self.cfg["part_outs"] = {
+                ".p1.": f"Verdict: accept\n{HEAD}\n\n{bad_line}\n",
+                ".p1-gate.": "Gate: check: no\n",
+            }
+            self._save()
+            r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+            self.assertEqual(r.returncode, 0, (bad_line, r.stderr))
+            self.assertIn("Gate answer, asked again: check: no, only a comment", r.stdout, bad_line)
+            self.assertNotIn("Gate: check: no, only a comment", r.stdout, bad_line)
+            self.assertIn("Gate: check: no", r.stdout, bad_line)
+            # Followed by `yes` -> closes as repair with finding.
+            self.log.unlink(missing_ok=True)
+            self.cfg["part_outs"][".p1-gate."] = "Gate: check: yes: skips lint\n"
+            self._save()
+            r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+            self.assertEqual(r.returncode, 1, (bad_line, r.stderr))
+            self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"), bad_line)
+            self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout, bad_line)
+            self.assertIn("Gate answer, asked again: check: no, only a comment", r.stdout, bad_line)
+    # spec: specs/ap/review.md#R15
+    # spec: specs/ap/review.md#R17
+    def test_42_refused_gate_read_on_accept_abandons_and_names_kept_report(self):
+        # Fails before: gate_check abandoned on the first refusal without retrying and did not report
+        # where the report was kept or that its gate answers were not read.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/check b/check\n+echo ok\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: check: no\n"
+        self.cfg["gate_fail_after"] = 1
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        rep = self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md"
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("gate_files_unread: "), r.stderr)
+        self.assertIn(str(rep), r.stderr)
+        self.assertIn("gate answers were not read", r.stderr)
+        self.assertTrue(rep.is_file())
+        self.assertIn("Gate: check: no", rep.read_text(encoding="utf-8"))
+        self.assertEqual(sum(1 for c in self._calls("ap") if c["argv"][:2] == ["review", "gate"]), 5)
+        self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
+        # Close itself refused with gate_files_unread both times -> retries once then abandons naming kept report.
+        self.log.unlink()
+        self.cfg["gate_fail_after"] = None
+        self.cfg["close_seq"] = [
+            {"rc": 3, "error": "gate_files_unread", "field": "repository"},
+            {"rc": 3, "error": "gate_files_unread", "field": "repository"},
+            None,
+        ]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("gate_files_unread: "), r.stderr)
+        self.assertIn(str(rep), r.stderr)
+        self.assertIn("gate answers were not read", r.stderr)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 3)
+        self.assertEqual(closes[2].get("verdict"), "abandoned")
+    # spec: specs/ap/review.md#R15
+    # spec: specs/ap/review.md#R17
+    def test_43_single_refusal_then_answer_goes_through(self):
+        # Fails before: neither gate_check nor the accepting close retried once on a refusal.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/check b/check\n+echo ok\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: check: no\n"
+        self.cfg["gate_seq"] = [None, {"rc": 3, "error": "gate_files_unread"}, None, None]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sum(1 for c in self._calls("ap") if c["argv"][:2] == ["review", "gate"]), 4)
+        # Transient gate_files_unread on accepting close retries once and succeeds.
+        self.log.unlink()
+        self.cfg["gate_seq"] = []
+        self.cfg["close_seq"] = [{"rc": 3, "error": "gate_files_unread", "field": "repository"}, None]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 2)
+        self.assertTrue(all("report" in c for c in closes))
 if __name__ == "__main__": unittest.main()

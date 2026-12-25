@@ -7,9 +7,9 @@ daily work, plus Ontology-owned program state. Files remain authoritative for
 source-owned types; actions alone write the Ontology-owned types.
 
 Versions 2 to 29 and past rehearsal logs are kept in Git history; the present types and actions are declared in
-`ontology/work.schema.json` (version 61).
+`ontology/work.schema.json` (version 62).
 
-In `work@61`, `installed_binaries` is the sole source and `installed_artifact`
+In `work@62`, `installed_binaries` is the sole source and `installed_artifact`
 is the sole source-owned object type: four paths under `/usr/local/bin` are
 declared (`ap`, `vps-ops`, `ont`, `ont-program-pilot`), and only those that
 exist become objects. All other object types are owned by the Ontology and
@@ -67,7 +67,7 @@ and without `ONT_AGENT` or `ONT_ROLE`, applies each version step in `(before, af
 - `ont_describe` and `ont_action_list` must stay within the MCP 262,144-byte response limit.
 
 ## Directories the sources must never read
-`work@61` has no glob or `markdown_fields` source under `work/` (the version 1
+`work@62` has no glob or `markdown_fields` source under `work/` (the version 1
 sources were retired in version 29). Any future glob or `markdown_fields` source
 added under `work/` must carry an `exclude` list; a pattern prunes a directory
 only when it matches the directory itself, so write it per depth:
@@ -914,3 +914,15 @@ Additive and not breaking. Owner orders: `act-rq-467e02530847046f132cb626dedeee2
 - `close_intent` and `retire_intent` append the criterion `findings_planned`: an intent cannot close or retire while any linked finding (`intent_findings`) is in state `planned`. Open findings whose `subject` is the intent do not block.
 - `plan_finding_as_intent` accepts a finding in state `open` or `planned` (criterion `finding_not_live`), keeps `unknown_intent`, and refuses a `met` or `retired` intent (`intent_closed`), so a planned finding can move to an open intent while keeping `first_seen_at` and clearing `unit`.
 - `ontology/migrate` carries nothing for the pair `60 61`.
+
+## Version 62: host-verified standing prune policy (`v3_host_restore`)
+
+Additive and not breaking.
+
+- `prune_verification_profile` gains `v3_host_restore` (`ap-archive prove` downloaded the object, decrypted it and compared every SHA-256; the store knows it as state `restorable` with `updated_at` stamped `$now`); `archive_class_kind` gains `claude-homes` (finished homes of headless Claude stages below `/root/.claude/homes`, archived without their sign-in file).
+- `standing_prune_policy` and `grant_standing_prune_policy` gain optional `disregarded_holds` (array of `ref: hold`; only with `v3_host_restore`, at most 2, each an existing active hold set before the grant word's request `said_at`, enforced via `sql_policy_disregarded_holds_valid`, never changed afterwards).
+- `sql_policy_scope_valid` admits only `session-records`, `agy-sessions`, `claude-homes`, `task-dirs`, `evals-gt7d` and `corpus-releases-old` with `grace_days >= 1` for `v3_host_restore` (refusing `rebuildable`), and refuses `claude-homes` for `v1_ciphertext_proof` and `v2_pc_decrypt_attest`, which otherwise answer as in 61.
+- `sql_auto_prune_gate_ok` checks for `v3_host_restore` alone: `state = 'restorable'`, `sha256`/`remote_id`/`md5`/`remote_bytes` present, `updated_at` at least `grace_days` ago (ignoring `verified_at`, attestations, key ids and canaries), `bytes_freed <= bytes <= max_bytes_per_cycle`, `files <= max_files_per_cycle`, the 24h ceiling, and active holds (without subject, on `host`, or on the archive) minus `disregarded_holds`; `intent` and `unit` holds do not block here.
+- `sql_policy_burnin_ready` drops the 72h wait for `v3_host_restore`: requires `>= min_passes` passes of `ap-disk-auto-prune.service` since `granted_at` with `outcome = 'ok'` and a member for the policy with `member_result = 'ok'` and `reason_code = 'dry_run_eligible'`, and the newest pass since `granted_at` is such a one.
+- `sql_policy_word_target` appends `:` and the sorted comma-joined native keys of `disregarded_holds` for `v3_host_restore`; `v1_ciphertext_proof` and `v2_pc_decrypt_attest` are byte for byte identical to 61. `answer_bytes` stays `300`, refusing longer targets without cutting.
+- `ontology/migrate` carries nothing for the pair `61 62`.
