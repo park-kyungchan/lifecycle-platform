@@ -490,7 +490,7 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *sys.argv[1:]])
         by_name = {r["name"]: r for r in summary["repos"]}
         self.assertEqual(
             by_name["repo-hit"],
-            {"name": "repo-hit", "status": "ok", "files": 2, "lines": 3},
+            {"name": "repo-hit", "status": "ok", "files": 3, "lines": 4},
         )
         self.assertEqual(
             by_name["repo-clean"],
@@ -540,6 +540,8 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *sys.argv[1:]])
             ):
                 self.assertNotIn(secret, joined)
         for gc in grep_calls:
+            self.assertIn("-a", gc["argv"])
+            self.assertNotIn("-I", gc["argv"])
             self.assertIn("-F", gc["argv"])
             self.assertEqual(gc["pat_mode"], 0o600)
             self.assertFalse(os.path.exists(gc["pat_path"]))
@@ -586,6 +588,357 @@ os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *sys.argv[1:]])
         )
 
         self.assertIn("OnUnitActiveSec=1h", triage_tmr)
+
+    def test_store_moved_marker_checks_before_open_and_after_read(self) -> None:
+        self.default_store()
+        self.assertEqual(self.run_script().returncode, 0)
+        original = self.target.read_bytes()
+        marker = self.db.parent / "backend.json"
+
+        # Exactly {"backend":"sqlite"} (with whitespace) is allowed.
+        marker.write_text('{\n  "backend": "sqlite"\n}\n', encoding="utf-8")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        marker.unlink()
+
+        bad_markers: list[tuple[str, bytes]] = [
+            (
+                "postgresql",
+                json.dumps(
+                    {
+                        "backend": "postgresql",
+                        "socket_dir": "/run/ap-pg/socket",
+                        "port": 5432,
+                        "database": "academy",
+                        "user": "academy_engine",
+                        "domains": [
+                            {"name": "academy_memory", "pg_schema": "academy_memory"}
+                        ],
+                    }
+                ).encode("utf-8"),
+            ),
+            ("other_backend", b'{"backend":"mysql"}'),
+            ("broken_json", b"{not json"),
+            ("empty_file", b""),
+            ("extra_member", b'{"backend":"sqlite","extra":1}'),
+            ("duplicate_member", b'{"backend":"sqlite","backend":"sqlite"}'),
+            ("non_object", b'["sqlite"]'),
+            ("invalid_utf8", b"\xff\xfe"),
+            ("oversized", b'{"backend":"sqlite"}' + b" " * 4096),
+        ]
+        for label, content in bad_markers:
+            with self.subTest(marker=label):
+                marker.write_bytes(content)
+                r = self.run_script()
+                self.assertEqual(r.returncode, 1, label)
+                self.assertIn("store_moved", r.stderr, label)
+                self.assertEqual(self.target.read_bytes(), original, label)
+                marker.unlink()
+
+        # Symbolic link to valid sqlite marker.
+        real_marker = self.tmp / "real-backend.json"
+        real_marker.write_text('{"backend":"sqlite"}', encoding="utf-8")
+        marker.symlink_to(real_marker)
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("store_moved", r.stderr)
+        self.assertEqual(self.target.read_bytes(), original)
+        marker.unlink()
+
+        # Dangling symbolic link.
+        marker.symlink_to(self.tmp / "does-not-exist.json")
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("store_moved", r.stderr)
+        self.assertEqual(self.target.read_bytes(), original)
+        marker.unlink()
+
+        # Non-regular file (directory).
+        marker.mkdir()
+        r = self.run_script()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("store_moved", r.stderr)
+        self.assertEqual(self.target.read_bytes(), original)
+        marker.rmdir()
+
+        # Unreadable regular file (inject EACCES on open so it works under uid 0 / single-uid ns).
+        marker.write_text('{"backend":"sqlite"}', encoding="utf-8")
+        driver_unreadable = f"""
+import errno, importlib.machinery, importlib.util, os, sys
+loader = importlib.machinery.SourceFileLoader("ap_pupil_terms", {str(SCRIPT)!r})
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+real_open = os.open
+target_marker = {str(marker)!r}
+def deny_marker(path, *a, **kw):
+    if os.fspath(path) == target_marker:
+        raise PermissionError(errno.EACCES, "Permission denied", target_marker)
+    return real_open(path, *a, **kw)
+mod.os.open = deny_marker
+sys.argv = [
+    {str(SCRIPT)!r},
+    "--academy-db", {str(self.db)!r},
+    "--old-glob", {str(self.old_dir / "students-*.json")!r},
+    "--target", {str(self.target)!r},
+    "--platforms-dir", {str(self.platforms)!r},
+    "--extra-repo", "",
+]
+mod.main()
+"""
+        r = subprocess.run(
+            ["python3", "-I", "-B", "-c", driver_unreadable],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("store_moved", r.stderr)
+        self.assertEqual(self.target.read_bytes(), original)
+        marker.unlink()
+
+        # Marker created after the store is opened/read, before anything is written.
+        # Uses an in-process wrapper around sqlite3.connect.close so the first check passes.
+        new_student_db = make_store(
+            self.tmp / "new-student.sqlite",
+            heads=[
+                (
+                    "student",
+                    "zelda-quill",
+                    {
+                        "name": "Zelda Quillfeather",
+                        "slug": "zelda-quill",
+                        "student_id": "QX7741",
+                    },
+                ),
+                (
+                    "student",
+                    "bram-thistle",
+                    {
+                        "name": "Bramwell Thistle",
+                        "slug": "bram-thistle",
+                        "student_id": "ZZ8832",
+                    },
+                ),
+                (
+                    "student",
+                    "maren-flint",
+                    {
+                        "name": "Maren Flint",
+                        "slug": "maren-flint",
+                        "student_id": "MF3310",
+                    },
+                ),
+            ],
+        )
+        driver = f"""
+import importlib.machinery, importlib.util, sqlite3, sys
+loader = importlib.machinery.SourceFileLoader("ap_pupil_terms", {str(SCRIPT)!r})
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+real_connect = sqlite3.connect
+marker = {str(new_student_db.parent / "backend.json")!r}
+class ConnProxy:
+    def __init__(self, conn):
+        self._conn = conn
+    def execute(self, *a, **kw):
+        return self._conn.execute(*a, **kw)
+    def close(self):
+        self._conn.close()
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write('{{"backend":"postgresql"}}')
+mod.sqlite3.connect = lambda *a, **kw: ConnProxy(real_connect(*a, **kw))
+sys.argv = [
+    {str(SCRIPT)!r},
+    "--academy-db", {str(new_student_db)!r},
+    "--old-glob", {str(self.old_dir / "students-*.json")!r},
+    "--target", {str(self.target)!r},
+    "--platforms-dir", {str(self.platforms)!r},
+    "--extra-repo", "",
+]
+mod.main()
+"""
+        r = subprocess.run(
+            ["python3", "-I", "-B", "-c", driver],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("store_moved", r.stderr)
+        self.assertEqual(self.target.read_bytes(), original)
+
+        # Also check that a marker created after load_store returns (before write) refuses.
+        (new_student_db.parent / "backend.json").unlink()
+        driver2 = f"""
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("ap_pupil_terms", {str(SCRIPT)!r})
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+real_load_old = mod.load_old_files
+marker = {str(new_student_db.parent / "backend.json")!r}
+def hooked_old(pattern):
+    with open(marker, "w", encoding="utf-8") as fh:
+        fh.write('{{"backend":"postgresql"}}')
+    return real_load_old(pattern)
+mod.load_old_files = hooked_old
+sys.argv = [
+    {str(SCRIPT)!r},
+    "--academy-db", {str(new_student_db)!r},
+    "--old-glob", {str(self.old_dir / "students-*.json")!r},
+    "--target", {str(self.target)!r},
+    "--platforms-dir", {str(self.platforms)!r},
+    "--extra-repo", "",
+]
+mod.main()
+"""
+        r = subprocess.run(
+            ["python3", "-I", "-B", "-c", driver2],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("store_moved", r.stderr)
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def test_retired_repo_counted_without_failing(self) -> None:
+        self.default_store()
+        # With a hit.
+        retired = make_clone(
+            self.platforms,
+            "education-dc-gang-a",
+            {"notes.txt": b"Zelda Quillfeather\nQX7741\n"},
+        )
+        res = self.run_script()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        by_name = {r["name"]: r for r in json.loads(res.stdout)["repos"]}
+        self.assertEqual(
+            by_name["education-dc-gang-a"],
+            {"name": "education-dc-gang-a", "status": "retired", "files": 1, "lines": 2},
+        )
+
+        # Without a hit.
+        shutil.rmtree(retired)
+        make_clone(
+            self.platforms,
+            "education-dc-gang-a",
+            {"notes.txt": b"nothing here\n"},
+        )
+        res2 = self.run_script()
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        by_name2 = {r["name"]: r for r in json.loads(res2.stdout)["repos"]}
+        self.assertEqual(
+            by_name2["education-dc-gang-a"],
+            {"name": "education-dc-gang-a", "status": "retired", "files": 0, "lines": 0},
+        )
+
+    def test_rev_parse_error_platforms_dir_and_extra_repo(self) -> None:
+        self.default_store()
+
+        # 1. Non-1 failure of git rev-parse is status "error" and exit 1.
+        make_clone(self.platforms, "repo-bad-rev", {"readme.md": b"plain\n"})
+        bin_dir = self.tmp / "bin-rev"
+        bin_dir.mkdir()
+        wrapper = bin_dir / "git"
+        wrapper.write_text(
+            f"""#!/usr/bin/env python3
+import os, sys
+if "rev-parse" in sys.argv:
+    sys.exit(128)
+os.execv({REAL_GIT!r}, [{REAL_GIT!r}, *sys.argv[1:]])
+""",
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        r = self.run_script(env={"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+        self.assertEqual(r.returncode, 1)
+        by_name = {x["name"]: x for x in json.loads(r.stdout)["repos"]}
+        self.assertEqual(
+            by_name["repo-bad-rev"],
+            {"name": "repo-bad-rev", "status": "error", "files": 0, "lines": 0},
+        )
+        shutil.rmtree(self.platforms / "repo-bad-rev")
+
+        # 2. Missing platforms directory ends with scan_failed (after writing roster).
+        missing_platforms = self.tmp / "no-such-platforms"
+        r = self.run_script(platforms=str(missing_platforms))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("scan_failed", r.stderr)
+        self.assertTrue(self.target.exists())
+
+        # 3. Platforms directory that is a regular file ends with scan_failed.
+        file_platforms = self.tmp / "platforms-file"
+        file_platforms.write_text("nope", encoding="utf-8")
+        r = self.run_script(platforms=str(file_platforms))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("scan_failed", r.stderr)
+
+        # 4. Platforms directory that cannot be listed ends with scan_failed
+        # (inject EACCES on scandir so it works under uid 0 / single-uid ns).
+        driver_scandir = f"""
+import errno, importlib.machinery, importlib.util, os, sys
+loader = importlib.machinery.SourceFileLoader("ap_pupil_terms", {str(SCRIPT)!r})
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+real_scandir = os.scandir
+blocked = {str(self.platforms)!r}
+def deny_scandir(path="."):
+    if os.fspath(path) == blocked:
+        raise PermissionError(errno.EACCES, "Permission denied", blocked)
+    return real_scandir(path)
+mod.os.scandir = deny_scandir
+sys.argv = [
+    {str(SCRIPT)!r},
+    "--academy-db", {str(self.db)!r},
+    "--old-glob", {str(self.old_dir / "students-*.json")!r},
+    "--target", {str(self.target)!r},
+    "--platforms-dir", blocked,
+    "--extra-repo", "",
+]
+mod.main()
+"""
+        r = subprocess.run(
+            ["python3", "-I", "-B", "-c", driver_scandir],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("scan_failed", r.stderr)
+
+        # 5. --extra-repo that is missing or not a clone is status "error" and exit 1.
+        not_a_clone = self.tmp / "plain-dir"
+        not_a_clone.mkdir()
+        for bad_extra in (self.tmp / "missing-extra", not_a_clone):
+            with self.subTest(extra=bad_extra.name):
+                r = self.run_script(extra=str(bad_extra))
+                self.assertEqual(r.returncode, 1)
+                by_name = {x["name"]: x for x in json.loads(r.stdout)["repos"]}
+                self.assertEqual(
+                    by_name[bad_extra.name],
+                    {"name": bad_extra.name, "status": "error", "files": 0, "lines": 0},
+                )
+
+    def test_legacy_file_id_min_length_six(self) -> None:
+        self.default_store()
+        (self.old_dir / "students-ids.json").write_text(
+            json.dumps(
+                [
+                    {"student_name": "Cressida Vane", "student_id": "12345"},
+                    {"student_name": "Orin Dale", "student_id": "OD6789"},
+                    {"student_id": "98765"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        res = self.run_script()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(self.target.read_text(encoding="utf-8"))
+        terms = roster_terms(self.target)
+        self.assertIn("Cressida Vane", terms)
+        self.assertNotIn("12345", terms)
+        self.assertNotIn("98765", terms)
+        self.assertIn({"student_name": "Orin Dale", "student_id": "OD6789"}, data)
 
 
 if __name__ == "__main__":
