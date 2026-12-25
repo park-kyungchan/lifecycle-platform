@@ -516,9 +516,9 @@ pub(super) fn matched_guarded_paths(
         .into_iter()
         .collect();
     let mut matched: BTreeSet<String> = BTreeSet::new();
-    for p in paths {
+    for p in &paths {
         if !outside_set.contains(p.as_str()) {
-            matched.insert(p);
+            matched.insert(p.clone());
         }
     }
     Ok(matched.into_iter().collect())
