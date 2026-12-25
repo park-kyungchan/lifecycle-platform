@@ -80,6 +80,10 @@ with open(r["out"] + ".stream.jsonl", "w") as f:
         f.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "/etc/passwd"}]}}) + "\n")
 rec = {"account": acct, "session": sess} if row["kind"] == "answer" else {"account": r["account"], "session": "sess-score"}
 if beh.get("no_account") and row["kind"] == "answer": del rec["account"]
+if row["kind"] == "answer" and "limits" in beh:
+    rec["limits"] = json.loads(json.dumps(beh["limits"]).replace("@ROOT@", root).replace("@ACCOUNT@", acct).replace("@SESSION@", sess))
+if row["kind"] == "answer" and "home" in beh:
+    rec["home"] = beh["home"].replace("@ROOT@", root).replace("@ACCOUNT@", acct).replace("@SESSION@", sess)
 json.dump({"state": state, **rec, "role": r["role"], "model": r.get("model"), "effort": r.get("effort"), "cwd": r["cwd"],
            "turns": 3, "tokens": {"input": 10, "output": 20, "cache_read": 0, "cache_creation": 0}}, open(r["out"] + ".run.json", "w"))
 sys.exit(0 if state == "ok" else 3)
@@ -950,6 +954,108 @@ class LeadSuite(unittest.TestCase):
             t = json.loads((out / "answers.json").read_text())["c-one"]["tries"][0]
             self.assertEqual((t["valid"], t["reason"], t["installed_reads"]), (False, "outside_path", 0), bad)
         w.tmp.cleanup()
+
+    def test_l1c_limits_view_judges_outside_paths(self):
+        def limits():
+            lim = {
+                "scratch": "/tmp/lead-scratch/scratch",
+                "writable": ["@ACCOUNT@/homes/@SESSION@", "/tmp/lead-scratch/scratch"],
+                "bwrap": "/usr/bin/bwrap",
+                "hidden": [],
+                "view": [
+                    "/usr", "/run/systemd/system", "/sys/fs/cgroup",
+                    "/etc/passwd", "/etc/group", "/etc/hosts", "/etc/os-release",
+                    "/etc/resolv.conf", "/var/lib/agent-platform/build.lock",
+                    "@ROOT@/task",
+                    "/etc/agent-platform/policy.json",
+                    "/root/.agents", "/root/.gitconfig", "/root/.config/git",
+                ],
+                "read_only": ["@ROOT@/instructions"],
+            }
+            return lim
+
+        def run_case(name, stream, lim=None, home="@ACCOUNT@/homes/@SESSION@", extra_beh=None):
+            w = World(("c-one",))
+            beh = {"stream": stream, "account": str(w.acct), "session": "s-lim-1", **(extra_beh or {})}
+            if lim is not None:
+                beh["limits"] = lim
+                if home is not None:
+                    beh["home"] = home
+            out = w.t / name
+            done = w.answers(out, "--case", "c-one", plan={"answers": {"c-one": [beh, beh]}})
+            t = json.loads((out / "answers.json").read_text())["c-one"]["tries"][0]
+            w.tmp.cleanup()
+            return done, t
+
+        # Under limits, naming an unmounted host path is valid and counted in outside_named.
+        done, t = run_case("unmounted", ["cat /root/workspace/x"], limits())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((t["valid"], t["reason"], t["outside_named"]), (True, None, 1))
+
+        # Under limits, benign system paths are valid and still counted in outside_named.
+        benign = ["cat /etc/os-release", "ls /usr/bin/python3", "ls /bin/sh",
+                  "cat /tmp/probe", "cat /proc/self/status", "cat /etc/hosts"]
+        done, t = run_case("benign", benign, limits())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((t["valid"], t["reason"], t["outside_named"]), (True, None, 6))
+
+        # What the view does show is what the instructions tell a Lead to read: the corpus, the policy file, its home.
+        for name, cmd in (
+            ("corpus", "cat /root/workspace/external/reference-docs/palantir/INDEX.md"),
+            ("policy_file", "cat /etc/agent-platform/policy.json"),
+            ("other_session_home", "cat @ACCOUNT@/homes/other-session/x"),
+            ("tilde_path", "cat ~/.config/gh/hosts.yml"),
+        ):
+            done, t = run_case(name, [cmd], limits())
+            self.assertEqual((done.returncode, t["valid"], t["reason"], t["outside_named"]), (0, True, None, 1), name)
+
+        # Installed reads and own tool results remain counted and not counted as outside_named.
+        done, t = run_case("installed_and_own", [
+            "cat /root/.agents/AGENTS.md",
+            "cat @ACCOUNT@/homes/@SESSION@/projects/-scratch-task/@SESSION@/tool-results/abc.txt",
+        ], limits())
+        self.assertEqual((done.returncode, t["valid"], t["installed_reads"], t["own_results"], t["outside_named"]),
+                         (0, True, 1, 1, 0))
+
+        # Without limits (or with a PC-style limits object lacking bwrap/view), /root/workspace/x stays invalid.
+        done, t = run_case("no_limits", ["cat /root/workspace/x"], None)
+        self.assertEqual((done.returncode, t["valid"], t["reason"], t["outside_named"]), (1, False, "outside_path", 1))
+        done, t = run_case("pc_limits_no_view", ["cat /root/workspace/x"], {"scratch": "/tmp/lead-scratch/scratch"}, home=None)
+        self.assertEqual((done.returncode, t["valid"], t["reason"], t["outside_named"]), (1, False, "outside_path", 1))
+
+        # An unreadable stream stays invalid under limits too.
+        w = World(("c-one",))
+        out = w.t / "unreadable"
+        out.mkdir()
+        (out / "c-one.1.prompt.md").write_text("p\n")
+        (out / "c-one.1.md").write_text("An answer.\n")
+        (out / "c-one.1.md.run.json").write_text(json.dumps({
+            "state": "ok", "account": str(w.acct), "session": "s-lim-1",
+            "cwd": "/tmp/x/task", "home": str(w.acct / "homes/s-lim-1"),
+            "limits": {"scratch": "/tmp/lead-scratch/scratch", "bwrap": "/usr/bin/bwrap",
+                       "writable": [str(w.acct / "homes/s-lim-1"), "/tmp/lead-scratch/scratch"],
+                       "hidden": [], "view": ["/usr", "/etc/agent-platform/policy.json"]},
+        }))
+        (out / "c-one.1.md.stream.jsonl").write_text("{not json\n")
+        done = w.answers(out, "--case", "c-one")
+        t = json.loads((out / "answers.json").read_text())["c-one"]["tries"][0]
+        self.assertEqual((t["valid"], t["reason"], t["outside_named"]), (False, "outside_path", 0))
+        w.tmp.cleanup()
+
+    def test_l1c_old_answers_json_without_outside_named_still_reads(self):
+        w = self.w
+        self.assertEqual(w.answers(self.out(), "--case", "c-one").returncode, 0)
+        ans_path = self.out() / "answers.json"
+        data = json.loads(ans_path.read_text())
+        for t in data["c-one"]["tries"]:
+            t.pop("outside_named", None)
+        ans_path.write_text(json.dumps(data))
+        done = w.score(w.t / "sc", self.out(), "--case", "c-one", plan={"score": {"results": {"X:c-one": "caught"}}})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        done = w.answers(self.out(), "--case", "c-one")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        t = json.loads(ans_path.read_text())["c-one"]["tries"][0]
+        self.assertEqual(t["outside_named"], 0)
 
 
 if __name__ == "__main__":
