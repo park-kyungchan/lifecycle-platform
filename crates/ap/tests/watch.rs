@@ -11747,15 +11747,14 @@ fn r60_stale_hold_opens_act_finding_dedupes_and_closes_when_lifted() {
     let fresh_set = f.now() - 13 * 86_400;
     let edge_set = f.now() - 14 * 86_400;
 
-    f.holds.insert(
-        old_key.into(),
-        hold_fields(
-            "block delivery of staging unit until audit finishes",
-            "owner confirms staging audit ended",
-            old_set,
-            "active",
-        ),
+    let mut old_hold = hold_fields(
+        "block delivery of staging unit until audit finishes",
+        "owner confirms staging audit ended",
+        old_set,
+        "active",
     );
+    old_hold["scope"] = json!("staging delivery");
+    f.holds.insert(old_key.into(), old_hold);
     f.holds.insert(
         fresh_key.into(),
         hold_fields(
@@ -11802,8 +11801,9 @@ fn r60_stale_hold_opens_act_finding_dedupes_and_closes_when_lifted() {
         "{summary}"
     );
     assert!(summary.contains("15 days old"), "{summary}");
+    assert!(summary.ends_with("): staging delivery"), "{summary}");
     assert!(
-        summary.contains("block delivery of staging unit"),
+        !summary.contains("block delivery of staging unit"),
         "{summary}"
     );
     assert!(summary.len() <= 600, "summary len {}", summary.len());
@@ -11946,12 +11946,12 @@ fn r60_unreadable_hold_store_closes_nothing_and_reads_every_page() {
 fn r60_hold_summary_and_evidence_bounds_hold_for_long_utf8_fields() {
     let mut f = F::quiet();
     let hk = format!("act-hold-long-{}", "x".repeat(120));
-    let long_effect = "가나다라마바사 ".repeat(30);
+    let long_effect = "비밀효과가나다 ".repeat(20);
+    let long_scope = "가나다라마바사 ".repeat(30);
     let long_until = "조건확인필요 ".repeat(50);
-    f.holds.insert(
-        hk.clone(),
-        hold_fields(&long_effect, &long_until, f.now() - 43 * 86_400, "active"),
-    );
+    let mut hold = hold_fields(&long_effect, &long_until, f.now() - 43 * 86_400, "active");
+    hold["scope"] = json!(long_scope);
+    f.holds.insert(hk.clone(), hold);
     let fk = k("holds", &format!("hold stale {hk}"));
     let v = f.pass();
     assert_eq!(v["opened"], json!([fk.clone()]), "{v}");
@@ -11959,7 +11959,96 @@ fn r60_hold_summary_and_evidence_bounds_hold_for_long_utf8_fields() {
     let summary = found["summary"].as_str().unwrap();
     let evidence = found["evidence"].as_str().unwrap();
     assert!(summary.contains("43 days old"), "{summary}");
+    assert!(!summary.contains("비밀효과"), "{summary}");
+    assert!(!evidence.contains("비밀효과"), "{evidence}");
     assert!(summary.len() <= 600, "summary len {}", summary.len());
     assert!(evidence.len() <= 2_000, "evidence len {}", evidence.len());
     assert!(evidence.contains("ont get"), "{evidence}");
+}
+
+// spec: specs/ap/watch.md#R60
+#[test]
+fn r60_restricted_effect_never_reaches_summary_or_evidence() {
+    let mut f = F::quiet();
+    let old_set = f.now() - 15 * 86_400;
+    let set_at_str = utc(old_set);
+
+    let k_scoped = "act-hold-scoped-001";
+    let mut scoped = hold_fields(
+        "RESTRICTED_EFFECT_MARKER_WITH_SCOPE",
+        "audit completes",
+        old_set,
+        "active",
+    );
+    scoped["scope"] = json!("  staging\n  delivery  ");
+    scoped["lift_reason"] = json!("RESTRICTED_LIFT_REASON_WITH_SCOPE");
+    f.holds.insert(k_scoped.into(), scoped);
+
+    let k_unscoped = "act-hold-unscoped-002";
+    let mut unscoped = hold_fields(
+        "RESTRICTED_EFFECT_MARKER_NO_SCOPE",
+        "owner confirms",
+        old_set,
+        "active",
+    );
+    unscoped["lift_reason"] = json!("RESTRICTED_LIFT_REASON_NO_SCOPE");
+    f.holds.insert(k_unscoped.into(), unscoped);
+
+    let fk_scoped = k("holds", &format!("hold stale {k_scoped}"));
+    let fk_unscoped = k("holds", &format!("hold stale {k_unscoped}"));
+    let v = f.pass();
+    assert_eq!(
+        v["detectors"]["holds"],
+        json!({"state": "ok", "signals": 2}),
+        "{v}"
+    );
+
+    let scoped_found = f.finding(&fk_scoped);
+    let scoped_summary = scoped_found["summary"].as_str().unwrap();
+    let scoped_evidence = scoped_found["evidence"].as_str().unwrap();
+    assert_eq!(
+        scoped_summary,
+        format!("hold stale {k_scoped}: 15 days old (set {set_at_str}): staging delivery")
+    );
+    assert!(!scoped_summary.contains("RESTRICTED_EFFECT_MARKER_WITH_SCOPE"));
+    assert!(!scoped_evidence.contains("RESTRICTED_EFFECT_MARKER_WITH_SCOPE"));
+    assert!(!scoped_summary.contains("RESTRICTED_LIFT_REASON_WITH_SCOPE"));
+    assert!(!scoped_evidence.contains("RESTRICTED_LIFT_REASON_WITH_SCOPE"));
+    assert!(scoped_evidence.contains(k_scoped), "{scoped_evidence}");
+    assert!(scoped_evidence.contains(&set_at_str), "{scoped_evidence}");
+    assert!(scoped_evidence.contains("age_days=15"), "{scoped_evidence}");
+    assert!(
+        scoped_evidence.contains("audit completes"),
+        "{scoped_evidence}"
+    );
+    assert!(scoped_evidence.contains("ont get"), "{scoped_evidence}");
+
+    let unscoped_found = f.finding(&fk_unscoped);
+    let unscoped_summary = unscoped_found["summary"].as_str().unwrap();
+    let unscoped_evidence = unscoped_found["evidence"].as_str().unwrap();
+    assert_eq!(
+        unscoped_summary,
+        format!("hold stale {k_unscoped}: 15 days old (set {set_at_str})")
+    );
+    assert!(!unscoped_summary.contains("RESTRICTED_EFFECT_MARKER_NO_SCOPE"));
+    assert!(!unscoped_evidence.contains("RESTRICTED_EFFECT_MARKER_NO_SCOPE"));
+    assert!(!unscoped_summary.contains("RESTRICTED_LIFT_REASON_NO_SCOPE"));
+    assert!(!unscoped_evidence.contains("RESTRICTED_LIFT_REASON_NO_SCOPE"));
+    assert!(
+        unscoped_evidence.contains(k_unscoped),
+        "{unscoped_evidence}"
+    );
+    assert!(
+        unscoped_evidence.contains(&set_at_str),
+        "{unscoped_evidence}"
+    );
+    assert!(
+        unscoped_evidence.contains("age_days=15"),
+        "{unscoped_evidence}"
+    );
+    assert!(
+        unscoped_evidence.contains("owner confirms"),
+        "{unscoped_evidence}"
+    );
+    assert!(unscoped_evidence.contains("ont get"), "{unscoped_evidence}");
 }
