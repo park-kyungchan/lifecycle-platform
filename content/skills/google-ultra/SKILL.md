@@ -11,11 +11,11 @@ Route workloads across Google Ultra subscription pools, GCP/GenAI cloud credits,
 
 Check live rankings via `ont fn sql_route_model <<< '{"parameters":{"risk_tier":"high"}}'` and daily pool share via `ont fn sql_pool_daily_share <<< '{}'`:
 
-1. **Rolling-window pools first**: route non-front-end building, extraction, long reading and attacks to `agy` before weekly caps or metered API credits; requests, intent, criteria, design, plan, judgement and what a person sees or handles stay with Opus 5.6 and wait when Opus has no quota left (models and accounts are those the policy file admits); read windows with `ap status --quota --text`.
+1. **Rolling-window pools first**: route non-front-end building, extraction, long reading and the checking of facts to `agy`, Helium first, before weekly caps or metered API credits; requests, intent, criteria, design, plan, judgement and what a person sees or handles stay with Opus 5.6 and wait when Opus has no quota left (models and accounts are those the policy file admits); read windows with `ap status --quota --text`.
 2. **Monthly expiring GCP/GenAI credits**: spend earliest-expiring pools first across the six axes below.
 3. **Colab GPU units**: use only when `ont render <<< '{"view":"credit_pools"}'` lists a Colab row.
 4. **Cloud storage offload (GCS / Drive)**: move cold archives off VPS root to stay above the 10,240 MiB below which `./check` stops. Check archive ledger via `ont fn sql_archives_pending_prune <<< '{}'` and `ont search <<< '{"object_type":"offload_archive","limit":20}'`.
-5. **Creative studio tools**: user-directed multimedia tasks only.
+5. **Creative studio tools**: only when the user names the tool for the task; never for a screen, a page, a picture or a 3D asset of ours.
 
 ## 2. Six GCP credit axes
 
@@ -30,7 +30,7 @@ Check live rankings via `ont fn sql_route_model <<< '{"parameters":{"risk_tier":
 
 For async non-urgent workloads, run `describe` first (fallback: `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/<name> describe`):
 
-- **`ap-batch-vertex`** (ADC auth): bulk drift audits, finding triage, evals, corpus re-indexing, multimodal extraction, chunk-prefix synthesis. Generative batch jobs use only `neon` (complex) and `helium` (standard); corpus embeddings keep the embedding model from `describe`.
+- **`ap-batch-vertex`** (ADC auth): bulk drift audits, finding triage, evals, corpus re-indexing, multimodal extraction, chunk-prefix synthesis. Generative batch jobs use `helium`, and `neon` only where a measured Helium run failed; corpus embeddings keep the embedding model from `describe`.
 - Academy work goes to batch with `--academy`, pupil data included, by the user's word of 2026-12-24 (`specs/ap/batch-runners.md` R15); send what the job needs. Without the flag both runners refuse Academy paths.
 - **`ap-batch-claude`** (key file): `merge-review`, `mining`, `evals`, `drift` when Claude-family judging is required. Interactive Claude runs on `/root/.claude` (never interactive stage API keys; `anthropic-stage-key` stays on hold `act-rq-5803d722`).
 
