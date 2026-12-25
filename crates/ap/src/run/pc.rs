@@ -15,7 +15,7 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Stdio,
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 
 /// The PC's side of a look, run as `bash -c` (R59, R60).
@@ -82,13 +82,16 @@ case $4 in '' | *[!0-9]*) ;; *)
 esac
 printf 'expires %s\n' "$e"
 st=$(timeout 5 python3 -I -c "$6" "$1" </dev/null 2>/dev/null | head -n 1)
-st_n= st_r=
-if [ -n "$st" ]; then read -r st_n st_r <<EOF
+st_n= st_r= st_uh= st_ul= st_au=
+if [ -n "$st" ]; then read -r st_n st_r st_uh st_ul st_au <<EOF
 $st
 EOF
 fi
 printf 'stages %s\n' "$st_n"
 printf 'stages_review %s\n' "$st_r"
+[ -z "$st_uh" ] || printf 'stages_unshown_heavy %s\n' "$st_uh"
+[ -z "$st_ul" ] || printf 'stages_unshown_light %s\n' "$st_ul"
+[ -z "$st_au" ] || printf 'stages_authors %s\n' "$st_au"
 printf 'head '
 [ -L "$1/HEAD" ] || head -c 80 -- "$1/HEAD" 2>/dev/null
 printf '\n'
@@ -118,23 +121,29 @@ try:
 except Exception:
     print("-")
 "#;
-/// The program that counts the stages in flight on the PC (R77): the regular files, not links, directly
-/// in the directory `locks` beside `repos` of its argument (the key's repository), whose name is 16
-/// characters of `0-9a-f` and on which a shared `flock` attempt that does not wait fails, and how many
-/// of those are light (`reviewer`, `verifier` or `writer`, or an author, `implementer` or `fixer` (R89),
-/// recorded beside the lock as `<pid> <role>` with a live PID and not currently holding an active
-/// `build-slot.<n>`). A lock it gets is released at
-/// once; a file it cannot open is counted as heavy (unknown role); a vanished one is not. It prints
-/// `0 0` where `locks` is absent and nothing where `locks` cannot be listed (not a directory, a link,
-/// unreadable), so that the probe is then unreadable (`pc_unreachable`) on purpose.
-const STAGES: &str = r#"import errno, fcntl, os, re, stat, sys
+/// The program that counts the stages in flight on the PC (R77, R89, R91): the regular files, not
+/// links, directly in `locks` beside `repos` of its argument (the key's repository), whose name is
+/// 16 characters of `0-9a-f` and on which a shared `flock` attempt that does not wait fails; how
+/// many are light and not holding a `build-slot.<n>`; how many have not shown their memory use yet
+/// (lock or build slot younger than 120 seconds, each charged once: a build slot or unknown lock as
+/// heavy, else light); and how many are live authors (`implementer` or `fixer`). A lock it gets is
+/// released at once; a file it cannot open is counted as heavy (and unshown if fresh or unstatable);
+/// a vanished one is not. It prints `0 0 0 0 0` where `locks` is absent and nothing where `locks`
+/// cannot be listed (not a directory, a link, unreadable), so the probe is unreadable
+/// (`pc_unreachable`).
+const STAGES: &str = r#"import errno, fcntl, os, re, stat, sys, time
+SETTLE = 120
 d = os.path.join(os.path.dirname(os.path.dirname(sys.argv[1])), "locks")
 try:
     m = os.lstat(d)
 except FileNotFoundError:
-    print("0 0"); sys.exit(0)
+    print("0 0 0 0 0"); sys.exit(0)
 if not stat.S_ISDIR(m.st_mode): sys.exit(1)
-building = set()
+now = time.time()
+def fresh(st):
+    return (now - st.st_mtime) < SETTLE
+building, building_fresh = set(), set()
+unkeyed_fresh_slots = 0
 for name in os.listdir(d):
     if not re.fullmatch(r"build-slot\.[0-9]+", name): continue
     p = os.path.join(d, name)
@@ -145,24 +154,31 @@ for name in os.listdir(d):
     try:
         try: fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
+            st = os.fstat(fd)
             k = os.read(fd, 64).decode("ascii", "ignore").strip()
-            if re.fullmatch(r"[0-9a-f]{16}", k): building.add(k)
+            if re.fullmatch(r"[0-9a-f]{16}", k):
+                building.add(k)
+                if fresh(st): building_fresh.add(k)
+            elif fresh(st):
+                unkeyed_fresh_slots += 1
     finally: os.close(fd)
-def is_light(key):
-    if key in building: return False
+def role_of(key):
     try: rfd = os.open(os.path.join(d, key + ".role"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError: return False
+    except OSError: return None, None
     try:
-        if not stat.S_ISREG(os.fstat(rfd).st_mode): return False
+        st = os.fstat(rfd)
+        if not stat.S_ISREG(st.st_mode): return None, None
         parts = os.read(rfd, 64).decode("ascii", "ignore").strip().split()
-        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0 or parts[1] not in ("reviewer", "verifier", "writer", "implementer", "fixer"): return False
+        if len(parts) != 2 or not parts[0].isdigit() or int(parts[0]) <= 0: return None, None
+        if parts[1] not in ("reviewer", "verifier", "writer", "implementer", "fixer"): return None, None
         try: os.kill(int(parts[0]), 0)
-        except ProcessLookupError: return False
-        except PermissionError: return True
-        return True
-    except OSError: return False
+        except ProcessLookupError: return None, None
+        except PermissionError: pass
+        return parts[1], st
+    except OSError: return None, None
     finally: os.close(rfd)
-n, r = 0, 0
+n, r, uh, ul, au = 0, 0, unkeyed_fresh_slots, 0, 0
+seen = set()
 for name in os.listdir(d):
     if not re.fullmatch(r"[0-9a-f]{16}", name): continue
     p = os.path.join(d, name)
@@ -171,14 +187,28 @@ for name in os.listdir(d):
         fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError: continue
     except OSError as e:
-        if e.errno != errno.ELOOP: n += 1
+        if e.errno != errno.ELOOP:
+            n += 1
+            try:
+                if fresh(os.lstat(p)): uh += 1
+            except OSError: uh += 1
         continue
     try: fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB); fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         n += 1
-        if is_light(name): r += 1
+        seen.add(name)
+        role, rst = role_of(name)
+        if role in ("implementer", "fixer"): au += 1
+        if role is not None and name not in building: r += 1
+        lock_fresh = fresh(rst) if rst is not None else fresh(os.fstat(fd))
+        if name in building:
+            if name in building_fresh or lock_fresh: uh += 1
+        elif lock_fresh:
+            if role is not None: ul += 1
+            else: uh += 1
     finally: os.close(fd)
-print(f"{n} {r}")
+uh += len(building_fresh - seen)
+print(f"{n} {r} {uh} {ul} {au}")
 "#;
 /// The fetch (R60): waits for the key's lock, which the PC's side holds to its end, and once it holds
 /// it prints the lines file of the launch and removes it; without the lock in time it prints nothing,
@@ -246,6 +276,11 @@ fi
 exit 0"#;
 /// The bound of an author's patch (R84): 8 MiB.
 pub(super) const PATCH_MAX: u64 = 8 << 20;
+/// Default and maximum wait for an author's place on the PC (R58, R91).
+pub(super) const DEFAULT_PLACE_WAIT: u64 = 900;
+pub(super) const MAX_PLACE_WAIT: u64 = 3_600;
+/// Seconds between probes while an author waits for a place on the PC (R58).
+const PLACE_POLL_SECONDS: u64 = 25;
 /// The bound of the probe (R58): 30 s for the proxy's `check`, 10 s for each of two readings of the
 /// token's end, 30 s for the renewal (R85) and 10 s for the rest, of which the count of stages
 /// (R77) takes at most 5. A renewal past its 30 s is ended
@@ -335,11 +370,15 @@ struct Found {
     ready: bool,
     config: String,
     expires: Option<u64>,
-    /// The stages in flight on the PC at the probe (R77).
-    stages: u64,
-    /// How many of `stages` are light (`reviewer`, `verifier` or `writer`) and not building (R77).
-    stages_review: u64,
+    load: Load,
     head: Option<String>,
+}
+/// Counts reported by the PC's stage probe (R77, R89, R91).
+struct Load {
+    stages: u64,
+    unshown_heavy: u64,
+    unshown_light: u64,
+    authors: u64,
 }
 fn parse_count(rest: &str) -> Option<u64> {
     (matches!(rest.len(), 1..=4) && rest.bytes().all(|c| c.is_ascii_digit()))
@@ -349,8 +388,18 @@ fn parse_count(rest: &str) -> Option<u64> {
 fn parse(text: &str) -> Option<Found> {
     let mut lines = text.lines();
     let probe = check::probe_line(lines.next()?)?;
-    let (mut programs, mut ready, mut config, mut expires, mut stages, mut stages_review, mut head) =
-        (None, None, None, None, None, None, None);
+    let (
+        mut programs,
+        mut ready,
+        mut config,
+        mut expires,
+        mut stages,
+        mut stages_review,
+        mut unshown_heavy,
+        mut unshown_light,
+        mut authors,
+        mut head,
+    ) = (None, None, None, None, None, None, None, None, None, None);
     for line in lines {
         if let Some(rest) = line.strip_prefix("programs ") {
             programs = Some(rest == "yes yes yes");
@@ -364,6 +413,12 @@ fn parse(text: &str) -> Option<Found> {
             stages = Some(parse_count(rest));
         } else if let Some(rest) = line.strip_prefix("stages_review ") {
             stages_review = Some(parse_count(rest));
+        } else if let Some(rest) = line.strip_prefix("stages_unshown_heavy ") {
+            unshown_heavy = Some(parse_count(rest));
+        } else if let Some(rest) = line.strip_prefix("stages_unshown_light ") {
+            unshown_light = Some(parse_count(rest));
+        } else if let Some(rest) = line.strip_prefix("stages_authors ") {
+            authors = Some(parse_count(rest));
         } else if let Some(rest) = line.strip_prefix("head ") {
             head = Some(Some(rest.to_owned()).filter(|h| check::is_hex(h)));
         }
@@ -377,14 +432,31 @@ fn parse(text: &str) -> Option<Found> {
     if stages_review > stages {
         return None;
     }
+    // An older probe omits `stages_unshown_*` and `stages_authors`: fall back conservatively (R77).
+    let (unshown_heavy, unshown_light) = match (unshown_heavy, unshown_light) {
+        (Some(h), Some(l)) => (h?, l?),
+        (None, None) => (stages - stages_review, stages_review),
+        _ => return None,
+    };
+    let authors = match authors {
+        Some(v) => v?,
+        None => stages,
+    };
+    if authors > stages {
+        return None;
+    }
     Some(Found {
         probe,
         programs: programs?,
         ready: ready?,
         config,
         expires: expires?,
-        stages,
-        stages_review,
+        load: Load {
+            stages,
+            unshown_heavy,
+            unshown_light,
+            authors,
+        },
         head: head?,
     })
 }
@@ -421,48 +493,165 @@ pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>, O
     let place = decide(s, q, &mut reading, &mut counted);
     (place, reading, counted)
 }
-/// The memory charged per stage on the PC by role (R77): roles that build (`implementer`, `fixer`)
-/// keep `hosts.pc.min_available_mb`, and reviewers and readers (`reviewer`, `writer`) take
-/// `hosts.pc.review_min_available_mb`.
-fn stage_min_mb(pc: &Pc, role: &str) -> u64 {
+/// The FIFO queue lock serializing waiting authors on this host (R58).
+fn place_lock_path(s: &impl System) -> PathBuf {
+    Path::new(&proxy::log_path(s)).with_file_name("pc-place.lock")
+}
+/// Takes the exclusive FIFO queue lock `path` within `limit`. Returns `Ok(Some((file, queued)))`
+/// where `queued` is true when this call waited behind another holder, or `Ok(None)` on timeout.
+fn take_place_lock(path: &Path, limit: Duration) -> std::io::Result<Option<(File, bool)>> {
+    use rustix::fs::{FlockOperation, flock};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    if let Some(parent) = path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => return Ok(Some((file, false))),
+        Err(rustix::io::Errno::WOULDBLOCK) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let (sender, receiver) = channel::<std::io::Result<File>>();
+    std::thread::spawn(move || {
+        let taken = loop {
+            match flock(&file, FlockOperation::LockExclusive) {
+                Ok(()) => break Ok(file),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => break Err(e.into()),
+            }
+        };
+        let _ = sender.send(taken);
+    });
+    match receiver.recv_timeout(limit) {
+        Ok(taken) => taken.map(|f| Some((f, true))),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+            "the place queue lock request ended without an answer",
+        )),
+    }
+}
+/// Places a stage on the PC, waiting for an author refused `pc_busy` or `pc_memory_low` up to
+/// `q.place_wait_seconds` in FIFO arrival order (R58). Returns `(place, reading, counted,
+/// waited_seconds, waited)`.
+pub(super) fn place_or_wait(
+    s: &mut impl System,
+    q: &Request,
+) -> (Place, Option<bool>, Option<(u64, u64)>, u64, bool) {
+    if !author(&q.role) || q.place_wait_seconds == 0 {
+        let (placed, reading, counted) = place(s, q);
+        return (placed, reading, counted, 0, false);
+    }
+    let started = s.now();
+    let limit = Duration::from_secs(q.place_wait_seconds);
+    let mut paused = Duration::ZERO;
+    let mut waited = false;
+    let lock_path = place_lock_path(s);
+    let lock = match take_place_lock(&lock_path, limit) {
+        Ok(Some((file, queued))) => {
+            waited |= queued;
+            Some(file)
+        }
+        Ok(None) => {
+            let secs = s
+                .now()
+                .saturating_duration_since(started)
+                .max(paused)
+                .as_secs()
+                .min(q.place_wait_seconds);
+            return (Place::Here("pc_busy"), None, None, secs, true);
+        }
+        Err(e) => {
+            eprintln!(
+                "ap run: {}: {e}; probing pc without waiting",
+                lock_path.display()
+            );
+            let (placed, reading, counted) = place(s, q);
+            return (placed, reading, counted, 0, false);
+        }
+    };
+    loop {
+        let (placed, reading, counted) = place(s, q);
+        if !matches!(placed, Place::Here("pc_busy" | "pc_memory_low")) {
+            let secs = s
+                .now()
+                .saturating_duration_since(started)
+                .max(paused)
+                .as_secs();
+            drop(lock);
+            return (placed, reading, counted, secs, waited);
+        }
+        let used = s.now().saturating_duration_since(started).max(paused);
+        if used >= limit {
+            drop(lock);
+            return (placed, reading, counted, used.as_secs(), waited);
+        }
+        waited = true;
+        let step = (limit - used).min(Duration::from_secs(PLACE_POLL_SECONDS));
+        s.pause(step);
+        paused = paused.saturating_add(step);
+    }
+}
+/// The memory room a new stage needs on the PC (R77): an author keeps `min_available_mb` +
+/// `review_min_available_mb` (one build of its own, and itself); a reviewer keeps
+/// `review_min_available_mb`.
+fn stage_room_mb(pc: &Pc, role: &str) -> u64 {
     if author(role) {
         pc.min_available_mb
+            .saturating_add(pc.review_min_available_mb)
     } else {
         pc.review_min_available_mb
     }
 }
-/// The bound on the PC's stages in flight (R77) from the probe's `reading`, `hosts.pc`, the new
-/// stage's `role`, and the stages already in flight (`total`, of which `review` are non-building
-/// reviewers/writers and the rest heavy/unknown), with whether the memory term is the one below the
-/// busy term (`pc_memory_low`).
-/// From whole numbers only: T = `busy_load` x CPUs x 100 rounded; L = (T - `load_x100`) / 100
-/// rounded down, but never under half of T / 100 (R90: a stage mostly waits for its model); when `new_mb` (`stage_min_mb`) is 0 there is no
-/// memory term; otherwise heavy stages in flight are charged `min_available_mb`, light stages
-/// `review_min_available_mb`, and M is the total count of stages that fits in `available_mb` so
-/// `total < M` holds if and only if `heavy * min_available_mb + review * review_min_available_mb +
-/// new_mb <= available_mb`.
-fn bound_of(reading: &check::Reading, pc: &Pc, role: &str, total: u64, review: u64) -> (u64, bool) {
+/// The bound on the PC's stages in flight (R77, R90, R91) from the probe's `reading`, `hosts.pc`,
+/// the new stage's `role`, and `load`: T = `busy_load` x CPUs x 100 rounded; L = (T - `load_x100`)
+/// / 100 rounded down, never under half of T / 100 (R90). For an author with `max_authors`,
+/// `pc_busy` triggers when `authors >= max_authors` or `stages >= L` (R91). For memory, when
+/// `room_mb` (`stage_room_mb`) is 0 there is no memory term; otherwise only stages that have not
+/// shown their memory use yet (< 120 s old) are subtracted from `available_mb` (each charged once:
+/// a build slot or unknown lock `min_available_mb`, else `review_min_available_mb`), so `stages < M`
+/// iff `available_mb >= unshown_mb + room_mb`.
+fn bound_of(reading: &check::Reading, pc: &Pc, role: &str, load: &Load) -> (u64, bool) {
     let t = (pc.busy_load * reading.cpus as f64 * 100.0).round() as i128;
-    let load = (t - i128::from(reading.load_x100)).max(t / 2).max(0) as u64 / 100;
-    let load = match pc.max_authors {
-        Some(most) if author(role) => load.min(most),
-        _ => load,
+    let cpu = (t - i128::from(reading.load_x100)).max(t / 2).max(0) as u64 / 100;
+    let cap = match pc.max_authors {
+        Some(most) if author(role) => {
+            if load.authors >= most {
+                cpu.min(most)
+            } else {
+                cpu.min(load.stages.saturating_add(most - load.authors))
+            }
+        }
+        _ => cpu,
     };
-    let new_mb = stage_min_mb(pc, role);
-    if new_mb == 0 {
-        return (load, false);
+    let room_mb = stage_room_mb(pc, role);
+    if room_mb == 0 {
+        return (cap, false);
     }
-    let heavy = total.saturating_sub(review);
-    let heavy_mb = heavy.saturating_mul(pc.min_available_mb);
-    let in_flight_mb = heavy_mb.saturating_add(review.saturating_mul(pc.review_min_available_mb));
-    let memory = if in_flight_mb <= reading.available_mb {
-        total.saturating_add((reading.available_mb - in_flight_mb) / new_mb)
-    } else if heavy_mb > reading.available_mb {
-        reading.available_mb / pc.min_available_mb
+    let unshown_mb = load
+        .unshown_heavy
+        .saturating_mul(pc.min_available_mb)
+        .saturating_add(
+            load.unshown_light
+                .saturating_mul(pc.review_min_available_mb),
+        );
+    let memory = if unshown_mb <= reading.available_mb {
+        load.stages
+            .saturating_add((reading.available_mb - unshown_mb) / room_mb)
     } else {
-        heavy.saturating_add((reading.available_mb - heavy_mb) / pc.review_min_available_mb)
+        let over = (unshown_mb - reading.available_mb).div_ceil(room_mb);
+        load.stages.saturating_sub(over)
     };
-    (load.min(memory), memory < load)
+    (cap.min(memory), memory < cap)
 }
 /// The filter of the one search of `held`: the active holds, as `ap status` reads them.
 fn active() -> Value {
@@ -546,8 +735,8 @@ fn decide(
     let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
     let at = crate::watch::utc(wall.as_secs());
     let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
-    let (bound, memory) = bound_of(&r, pc, &q.role, found.stages, found.stages_review);
-    *counted = Some((found.stages, bound));
+    let (bound, memory) = bound_of(&r, pc, &q.role, &found.load);
+    *counted = Some((found.load.stages, bound));
     if q.intent.is_some() {
         *reading = Some(check::record_host_readings(
             s,
@@ -573,11 +762,11 @@ fn decide(
         // `agy`'s sign-in is renewed by the PC's side (`run-limits.md` R22): no decision here.
         Runtime::Claude | Runtime::Codex | Runtime::Agy => {}
     }
-    if found.probe.available_mb() < stage_min_mb(pc, &q.role) {
+    if found.probe.available_mb() < stage_room_mb(pc, &q.role) {
         return Place::Here("pc_memory_low");
     }
     // R77: the PC's own count of stages in flight, at or over the bound, keeps the look here.
-    if found.stages >= bound {
+    if found.load.stages >= bound {
         return Place::Here(if memory { "pc_memory_low" } else { "pc_busy" });
     }
     let user = stages.ssh.split_once('@').map_or("", |(u, _)| u);

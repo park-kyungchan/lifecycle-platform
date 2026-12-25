@@ -38,7 +38,7 @@ const CLAUDE_MODE: &str = "auto";
 pub(crate) const KEEP: [&str; 10] = [
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ",
 ];
-const MEMBERS: [&str; 17] = [
+const MEMBERS: [&str; 18] = [
     "role",
     "runtime",
     "account",
@@ -56,6 +56,7 @@ const MEMBERS: [&str; 17] = [
     "store",
     "limits",
     "host",
+    "place_wait_seconds",
 ];
 /// The longest prompt that is one argument of a program, in bytes: Linux takes 131072 with the NUL.
 const ARGUMENT_MAX: usize = 131_071;
@@ -254,6 +255,10 @@ struct Request {
     /// What the look's environment on the PC holds of this request: its `env`, `ONT_ROLE` and
     /// `ONT_AGENT` (R59).
     pc_env: Vec<(String, String)>,
+    /// How long an author waits for a place on the PC when refused `pc_busy` or `pc_memory_low` (R58).
+    place_wait_seconds: u64,
+    /// For an author with `host` `pc`, `HEAD` read at admission so a post-wait recheck detects movement (R58, R84).
+    initial_head: Option<String>,
 }
 /// What a request with `limits` holds: its scratch directory, the paths it writes, binds over or
 /// reads only (R1, R5), whether `~/.config/gh` is shown (R10), and the home of the passwd entry of
@@ -1475,6 +1480,13 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
             .filter(|t| (1..=MAX_TIMEOUT).contains(t))
             .ok_or_else(|| error("invalid_input", "timeout_seconds"))?,
     };
+    let place_wait_seconds = match r.get("place_wait_seconds") {
+        None => pc::DEFAULT_PLACE_WAIT,
+        Some(v) => v
+            .as_u64()
+            .filter(|t| *t <= pc::MAX_PLACE_WAIT)
+            .ok_or_else(|| error("invalid_input", "place_wait_seconds"))?,
+    };
     let (account, cwd, prompt, out) = (
         path(r, "account")?,
         path(r, "cwd")?,
@@ -1665,26 +1677,11 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
     }
     // An author with `host` (R84): its `cwd` is a Git worktree with nothing to commit, so that its
     // patch applies to the commit it was sent and a way back finds `cwd` as it was.
-    if at_cwd && host && pc::author(role) {
-        let clean = base_env(s, &[]);
-        let inside = git(s, &clean, &cwd, &["rev-parse", "--is-inside-work-tree"])
-            .map_err(|_| error("worktree_unreadable", "cwd"))?;
-        if !(inside.success && inside.stdout == b"true\n") {
-            let not_a_repository = inside.success
-                || String::from_utf8_lossy(&inside.bytes).contains("not a git repository");
-            require!(!not_a_repository => "invalid_input", "host");
-            return Err(error("worktree_unreadable", "cwd"));
-        }
-        let status = git(
-            s,
-            &clean,
-            &cwd,
-            &["status", "--porcelain", "--ignore-submodules=all"],
-        )
-        .map_err(|_| error("worktree_unreadable", "cwd"))?;
-        require!(status.success => "worktree_unreadable", "cwd");
-        require!(status.stdout.is_empty() => "worktree_dirty", "cwd");
-    }
+    let initial_head = if at_cwd && host && pc::author(role) {
+        check_pc_author_worktree(s, &cwd, None)?
+    } else {
+        None
+    };
     // A move names the resumed record's two paths: only strings that cannot steer the prompt, and
     // that do not name the out file (as `out_named_in_prompt` for the prompt itself).
     let moved = earlier.as_ref().and_then(|(rec, _)| {
@@ -1767,7 +1764,54 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         pc,
         host,
         pc_env,
+        place_wait_seconds,
+        initial_head,
     })
+}
+/// Checks that `cwd` is a clean Git worktree for a PC author (R84) and, when `expected_head` is
+/// given (after waiting for a place, R58), that `HEAD` has not moved. Returns the current `HEAD`.
+fn check_pc_author_worktree(
+    s: &mut impl System,
+    cwd: &str,
+    expected_head: Option<&str>,
+) -> Result<Option<String>, Failure> {
+    let clean = base_env(s, &[]);
+    let inside = git(s, &clean, cwd, &["rev-parse", "--is-inside-work-tree"])
+        .map_err(|_| error("worktree_unreadable", "cwd"))?;
+    if !(inside.success && inside.stdout == b"true\n") {
+        let not_a_repository = inside.success
+            || String::from_utf8_lossy(&inside.bytes).contains("not a git repository");
+        require!(!not_a_repository => "invalid_input", "host");
+        return Err(error("worktree_unreadable", "cwd"));
+    }
+    let status = git(
+        s,
+        &clean,
+        cwd,
+        &["status", "--porcelain", "--ignore-submodules=all"],
+    )
+    .map_err(|_| error("worktree_unreadable", "cwd"))?;
+    require!(status.success => "worktree_unreadable", "cwd");
+    require!(status.stdout.is_empty() => "worktree_dirty", "cwd");
+    let head = git(
+        s,
+        &clean,
+        cwd,
+        &["rev-parse", "-q", "--verify", "HEAD^{commit}"],
+    )
+    .ok()
+    .filter(|r| r.success)
+    .and_then(|r| crate::check::line(r.stdout));
+    if let Some(want) = expected_head
+        && head.as_deref() != Some(want)
+    {
+        return Err(fail(
+            "worktree_dirty",
+            "cwd",
+            json!({"hint": "HEAD changed while waiting for a place on the pc"}),
+        ));
+    }
+    Ok(head)
 }
 /// The checks of admission on a resumed record (`specs/ap/run.md` R10, `specs/ap/run-limits.md` R14), in
 /// their order: the record, its runtime, its session and account, its `cwd`, its role, the end of its
@@ -3429,6 +3473,8 @@ struct Launch<'a> {
     /// The count of stages in flight the probe found on the PC and the bound of R77 computed from
     /// it (R63); none when no probe was parsed.
     host_bound: Option<(u64, u64)>,
+    /// Seconds spent waiting for a place on the PC before placement finished (R58, R63).
+    host_wait_seconds: u64,
 }
 /// One launch on one account, after the launches `earlier` (their entries of `attempts`); with a
 /// `lead` its input holds that text first; it resumes the session `resume` when one is given, else
@@ -3458,6 +3504,7 @@ fn attempt(
         agy_resume,
         reading: host_reading,
         host_bound,
+        host_wait_seconds,
     } = *launch;
     // The continuation is the text of a fresh call; a resumed call's text is a move's; an ask is
     // neither.
@@ -3495,6 +3542,7 @@ fn attempt(
         let host = if pc.is_some() { "pc" } else { "local" };
         record["host"] = json!(host);
         record["host_reason"] = json!(reason);
+        record["host_wait_seconds"] = json!(host_wait_seconds);
         // Whether the store took the PC's reading (R76): said, never dropped.
         record["host_reading"] = match host_reading {
             None => Value::Null,
@@ -4593,19 +4641,34 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
     if let (Ok(output), Ok(errs)) = files {
         let files = (output, errs);
         // The placement of a look (R58): once per call, after the claim of `out` and before the
-        // start of the run object and the first launch.
-        let (placed, reason, host_reading, host_bound) = match q.host {
-            false => (None, None, None, None),
-            true => match pc::place(s, &q) {
-                (pc::Place::Pc(placed), read, counted) => (Some(placed), None, read, counted),
-                (pc::Place::Here(reason), read, counted) => (None, Some(reason), read, counted),
+        // start of the run object and the first launch. Authors refused `pc_busy` or `pc_memory_low`
+        // wait in FIFO order up to `place_wait_seconds`.
+        let author_pc_only = q.host && pc::author(&q.role);
+        let (placed, reason, host_reading, host_bound, host_wait_seconds, waited) = match q.host {
+            false => (None, None, None, None, 0, false),
+            true => match pc::place_or_wait(s, &q) {
+                (pc::Place::Pc(placed), read, counted, secs, waited) => {
+                    (Some(placed), None, read, counted, secs, waited)
+                }
+                (pc::Place::Here(reason), read, counted, secs, waited) => {
+                    (None, Some(reason), read, counted, secs, waited)
+                }
             },
         };
+        if author_pc_only
+            && placed.is_some()
+            && waited
+            && let Err(failure) = check_pc_author_worktree(s, &q.cwd, q.initial_head.as_deref())
+        {
+            let _ = std::fs::remove_file(record_path(&q.out));
+            let _ = std::fs::remove_file(format!("{}.stream.jsonl", q.out));
+            let _ = std::fs::remove_file(&errors);
+            return Err(failure);
+        }
         // The probe was answered: what earlier launches there still owe is fetched first (R88).
         if host_bound.is_some() {
             pc::collect(s, &q);
         }
-        let author_pc_only = q.host && pc::author(&q.role);
         if q.intent.is_some() && !(author_pc_only && placed.is_none()) {
             let first = placed.as_ref().map_or(&accounts[0], |p| &p.account);
             let host = if placed.is_some() { "pc" } else { "local" };
@@ -4644,6 +4707,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 agy_resume: None,
                 reading: host_reading,
                 host_bound,
+                host_wait_seconds,
             };
             let (record, _, saved) =
                 attempt(s, &q, &p.account, &files, &launch, &object, &mut renewed);
@@ -4676,6 +4740,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     agy_resume: None,
                     reading: host_reading,
                     host_bound,
+                    host_wait_seconds,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, &p.account, &files, &launch, &object, &mut renewed);
@@ -4721,6 +4786,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "unmet": reason, "resumes": null, "limit": null,
                 "policy": policy_member(&q), "run_object": object.member(),
                 "host": "pc", "host_reason": reason,
+                "host_wait_seconds": host_wait_seconds,
                 "host_reading": match host_reading {
                     None => Value::Null, Some(true) => json!("recorded"), Some(false) => json!("not_recorded"),
                 },
@@ -4773,6 +4839,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     agy_resume: None,
                     reading: host_reading,
                     host_bound,
+                    host_wait_seconds,
                 };
                 let (record, worked, saved) =
                     attempt(s, &q, account, &files, &launch, &object, &mut renewed);
@@ -4821,6 +4888,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     agy_resume: Some((&target.home, &target.prompt, prev_tokens)),
                     reading: host_reading,
                     host_bound,
+                    host_wait_seconds,
                 };
                 let (mut record, _, saved) = attempt(
                     s,
@@ -4865,6 +4933,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     agy_resume: None,
                     reading: host_reading,
                     host_bound,
+                    host_wait_seconds,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, account, &files, &launch, &object, &mut renewed);
