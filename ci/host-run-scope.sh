@@ -401,7 +401,7 @@ DOOR
     | env -i PATH="$t/bin:$PATH" HOME="${HOME:-/root}" LANG=C.UTF-8 AP_POLICY_FILE="$t/policy-door.json" \
       AP_DOOR_LOG="$t/door.jsonl" AP_CHECKS_LOG="$t/checks.jsonl" "$ap" run > "$t/door.out" 2> "$t/door.err"; rc=$?
   ans=$(cat "$t/door.md" 2> /dev/null)
-  { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; bare 2 {error:{code:whole_suite_refused,detail:null,field:command}}|; check 75 check: not run (pc_unreachable); push for hosted CI or pass --here|" ]; } \
+  { [ "$rc" -eq 0 ] && [ "$ans" = "route 0 route-answer; other 2 not_granted; bare 2 {error:{code:whole_suite_refused,detail:null,field:command}}|; check 75 check: not run (pc_unreachable); no check host took it: say in your answer that this check did not run|" ]; } \
     && ok "door: ap fn route answered, ap fn other was refused not_granted by the engine, a whole ap check was refused whole_suite_refused, another command with a reason was not run after pc_unreachable: $ans" \
     || bad "door: rc=$rc $ans $(tail -c 400 "$t/door.err")"
   # The hold of the PC (specs/ap/check.md R4) is asked by the door, not by the stage.
@@ -495,7 +495,7 @@ VIEW
   { [[ "$ans" == *"; system_bus_socket failed; ont describe nonzero; ap status nonzero; door connected;"* ]]; } \
     && ok "view: a connect to the system bus fails, ont describe and ap status exit non-zero, the door connects" \
     || bad "view: bus, store and door: $ans"
-  { [[ "$ans" == *"; check 75 check: not run (pc_unreachable); push for hosted CI or pass --here|"* ]] && [[ "$ans" != *no_pc_in_policy* ]] \
+  { [[ "$ans" == *"; check 75 check: not run (pc_unreachable); no check host took it: say in your answer that this check did not run|"* ]] && [[ "$ans" != *no_pc_in_policy* ]] \
     && grep -q '^ping ' "$t/tailscale.calls" 2> /dev/null; } \
     && ok "view: ap check read its policy and asked the door, whose ping failed: check: not run (pc_unreachable)" \
     || bad "view: ap check: $ans $(cat "$t/tailscale.calls" 2> /dev/null)"

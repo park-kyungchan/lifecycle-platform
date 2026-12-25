@@ -804,4 +804,20 @@ AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst check; rc_ck2=$?
   && ok "rollback from commit with SHA256SUMS to commit without SHA256SUMS passes check" \
   || bad "rollback with-sums->no-sums rc=$rc_re/$rc_w2/$rc_rb2/$rc_ck2 out=$(cat "$t/out") err=$(cat "$t/err")"
 
+# STANDING-RULES.md at the root of content/ is installed, checked, and rolled back cleanly.
+echo "standing rules v1" > "$r/content/STANDING-RULES.md"
+c_rules=$(commit_no_sums standing-rules)
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst install "$c_rules"; rc_sr1=$?
+tar_sr=$(sed -n 's/.*backup=//p' "$t/out")
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst check; rc_srck=$?
+{ [ "$rc_sr1" -eq 0 ] && [ "$rc_srck" -eq 0 ] \
+  && [ "$(cat "$t/dstns/STANDING-RULES.md")" = "standing rules v1" ]; } \
+  && ok "STANDING-RULES.md installs and passes check" \
+  || bad "STANDING-RULES.md install rc=$rc_sr1/$rc_srck out=$(cat "$t/out") err=$(cat "$t/err")"
+AP_CONTENT_DST=$t/dstns AP_CONTENT_BACKUP_DIR=$t/bkns inst rollback "$tar_sr"; rc_srrb=$?
+git checkout -q "$c_nosums"
+{ [ "$rc_srrb" -eq 0 ] && [ ! -e "$t/dstns/STANDING-RULES.md" ]; } \
+  && ok "rollback removes added STANDING-RULES.md" \
+  || bad "STANDING-RULES.md rollback rc=$rc_srrb out=$(cat "$t/out") err=$(cat "$t/err")"
+
 [ "$fails" -eq 0 ] && echo "test-install-content: PASS" || { echo "test-install-content: $fails FAILED"; exit 1; }

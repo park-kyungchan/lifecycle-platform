@@ -24,7 +24,7 @@ only the rules of these files.
 | `scripts/install-etc.sh` | Installs the policy file from a merged commit, checks it against the host, or puts a kept copy back |
 | `scripts/test-install-etc.sh` | The tests of `install-etc.sh` |
 | `bootstrap-worker.sh` | Builds a check worker (`install`) and reads one back (`verify`); `deployments/pc-account/README.md` says how it is used |
-| `git/` | The system Git configuration: the roster check (`git/hooks/pre-commit`), the configuration files and the alias `git task-new` (section "Git configuration") |
+| `git/` | The system Git configuration: the roster checks (`git/hooks/pre-commit`, `git/hooks/pre-push`), the configuration files and the alias `git task-new` (section "Git configuration") |
 | `scripts/test-git-config.sh` | The tests of `git/` |
 
 The copies the inventory names are byte copies of the host files:
@@ -134,38 +134,67 @@ only when the user orders it, by the user's procedure and by no timer:
 | --- | --- |
 | `git/system.gitconfig` | The lines of `/etc/gitconfig`: the alias file for every repository, and the `includeIf "gitdir:…"` lines for the scopes below |
 | `git/work.gitconfig` | For a task directory: `core.hooksPath` (the hook directory), `push.default = upstream`, `agents.roster` (a glob of the Academy's roster files) |
-| `git/clones.gitconfig` | For the clone `lifecycle-platform`: `core.hooksPath` and `agents.roster`, no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
+| `git/clones.gitconfig` | For every clone under `/root/workspace/platforms/` and `/home/palantirkc/platforms/`: `core.hooksPath` and `agents.roster`, no `push.default` (a task branch tracks `origin/main`, and `upstream` would push it to `main`) |
 | `git/alias.gitconfig` | The alias `git task-new <name>` |
-| `git/hooks/pre-commit` | The roster check |
+| `git/hooks/pre-commit` | The commit roster check |
+| `git/hooks/pre-push` | The push roster check |
 
 **Scopes.** The task directories `work/ws-*`, `work/ap-*`, `work/ont-*` and
-`work/mem-*`, and the clone `platforms/lifecycle-platform` with its
-linked worktrees (the patterns end in a slash and carry no `.git`, so Git
-matches the main checkout's `.git` and every `.git/worktrees/<n>`).
-`lifecycle-platform` is named so that a commit under `engine/` and `host/` runs the
-roster check; every linked worktree of its main checkout is matched with it,
-the worktrees of stages among them, which therefore need a readable
-roster. `academy-platform` is not named: the Academy's own repository stays
-out of this configuration. The configuration is the system file, not
-`/root/.gitconfig`, so that a session whose `HOME` is not `/root` reads it too.
+`work/mem-*` (under `/root/workspace/work/` and `/home/palantirkc/work/`), and
+every clone under `/root/workspace/platforms/` and `/home/palantirkc/platforms/`
+with its linked worktrees (the patterns end in a slash and carry no `.git`, so
+Git matches the main checkout's `.git` and every `.git/worktrees/<n>`). A clone
+of the academy is checked like every other since 2026-12-25. Every linked
+worktree of a matched clone is matched with it, the worktrees of stages among
+them. The configuration is the system file, not `/root/.gitconfig`, so that a
+session whose `HOME` is not `/root` reads it too.
+
+A repository's own hook in `.git/hooks` does not run in a matched clone, because
+`core.hooksPath` overrides it. These hooks deliberately do not call it:
+`pre-commit` runs outside the sandbox for a stage through `ap hook pre-commit`,
+so a file a stage puts into `.git/hooks` would run there. The corpus
+`/root/workspace/external/reference-docs` stays outside these scopes because it
+has a `pre-commit` hook of its own in `.git/hooks`; `scripts/ap-pupil-terms`
+counts the corpus every day.
 
 **A repository inside a scope directory is a linked worktree, never a full
 clone.** A full clone inside `work/ws-*` would match the task-directory pattern
-and get `push.default = upstream` and the hook; a linked worktree's Git
+and get `push.default = upstream` and the hooks; a linked worktree's Git
 directory lies in its clone and matches only the clone's line.
 
-**The check** (`git/hooks/pre-commit`) reads the roster files named by
-`agents.roster`, each a JSON array of objects. The terms are the values of
-`student_name` and `student_id` of at least 2 characters (a number counts as its
-decimal text). It refuses with `roster_unreadable` when the key is absent, the
-glob names no file, a file is unreadable or not a JSON array of objects, or an
-object yields no term (an empty array passes beside other files, but the files
-together must yield a term). It refuses with `private_term_staged` when a staged
-path holds a term (one line with a count, no path) or an added line holds a term
-(one line per path with the count). It prints no term, no line of a diff and no
-roster content; it makes no network call. Terms are written only to a `0600`
-temporary file that a `trap` removes, and reach `grep` only through `-f`.
-It reports `staged_unreadable` when Git cannot read the staged changes.
+**The checks** (`git/hooks/pre-commit` and `git/hooks/pre-push`) read the roster
+files named by `agents.roster`
+(`/var/lib/agent-platform/private/pupil-terms/roster.json`), each a JSON array
+of objects. The terms are the values of `student_name` and `student_id` of at
+least 2 characters (a number counts as its decimal text). They refuse with
+`roster_unreadable` when the key is absent, the glob names no file, a file is
+unreadable or not a JSON array of objects, or an object yields no term (an empty
+array passes beside other files, but the files together must yield a term). They
+print no term, no line of a diff and no roster content; they make no network
+call. Terms are written only to a `0600` temporary file that a `trap` removes,
+and reach `grep` only through `-f`.
+
+`pre-commit` refuses with `private_term_staged` when a staged path holds a term
+(one line with a count, no path) or an added line holds a term (one line per
+path with the count). It reports `staged_unreadable` when Git cannot read the
+staged changes.
+
+`pre-push` checks what a push brings to the remote, so that a name introduced by
+`merge`, `rebase`, `cherry-pick`, `am` or `--no-verify` is caught too:
+deletions (all-zero local sha) pass; an update of a ref checks the added lines
+and paths of the difference from the remote's old commit to the new one and of
+every commit in between (merges by the lines that no parent has); an unknown old
+commit is checked as a new ref; a new ref checks every commit that no
+remote-tracking ref of that remote holds and, when there is a merge-base with a
+remote-tracking ref, the difference from it. A clean push runs one stream of Git
+and one search over it; single commits and paths are inspected only after a hit.
+It refuses with `private_term_pushed@<path>: <n> added lines hold a roster name
+or id (<commit>)`, or with `private_term_pushed` and a count (no path) when a
+path itself holds a term. It refuses with `commits_unreadable` when Git cannot
+read the commits or stdin is malformed. When `AP_DOOR` is set and not empty and
+the roster cannot be read, `pre-push` passes and prints one line on stderr that
+says the check did not run here; with a readable roster it checks there as
+everywhere.
 
 **The alias** `git task-new <name>` (`<name>` is `ws-`, `ap-`, `ont-` or `mem-`
 and lower-case words joined by `-`, at most 64 characters) makes
@@ -177,31 +206,53 @@ read it stops after `remote add`, the directory holds only `.git`, and the name
 answers `task-new: exists` until that directory is removed. `AGENTS_WORK_ROOT`
 overrides the base directory (for tests).
 
-**Install and undo** (the Lead, after a merge):
+**Install and undo** (the Lead, after a merge). Check that the roster file
+`/var/lib/agent-platform/private/pupil-terms/roster.json` is present and not
+empty first: without it every commit and push in every scope is refused
+(`roster_unreadable`). `ap-pupil-terms.service` creates and updates that file.
 
 ```bash
+test -s /var/lib/agent-platform/private/pupil-terms/roster.json
+old=/var/lib/agent-platform/git-config-before-$(date -u +%Y%m%dT%H%M%SZ)
+install -d -m 0700 "$old"
+cp -a /etc/gitconfig /usr/local/lib/agents-git "$old/"
 install -d -m 0755 /usr/local/lib/agents-git/hooks
 install -m 0644 git/work.gitconfig git/clones.gitconfig git/alias.gitconfig /usr/local/lib/agents-git/
-install -m 0755 git/hooks/pre-commit /usr/local/lib/agents-git/hooks/pre-commit
+install -m 0755 git/hooks/pre-commit git/hooks/pre-push /usr/local/lib/agents-git/hooks/
 install -m 0644 git/system.gitconfig /etc/gitconfig
-# undo
-rm -f /etc/gitconfig && rm -rf /usr/local/lib/agents-git
+# undo (in a later shell, set old to that dated directory first)
+test -d "${old:?}" && rm -f /etc/gitconfig && rm -rf /usr/local/lib/agents-git
+[ ! -e "${old:?}/gitconfig" ] || cp -a "${old:?}/gitconfig" /etc/gitconfig
+[ ! -d "${old:?}/agents-git" ] || cp -a "${old:?}/agents-git" /usr/local/lib/agents-git
 ```
 
+The `cp -a /etc/gitconfig /usr/local/lib/agents-git "$old/"` line is skipped on
+a new host that has neither (if only one exists, keep that one). The undo puts
+back only what was kept in `$old` and fails before removing anything if `old`
+is empty or not a directory. Taking all checks off the host is another act
+(`rm -f /etc/gitconfig && rm -rf /usr/local/lib/agents-git`, or removing the
+lines of `git/system.gitconfig` from a merged `/etc/gitconfig`).
+
 `install` of `/etc/gitconfig` assumes the file is absent; if it exists, merge the
-lines of `git/system.gitconfig` into it instead, and the undo removes those lines.
-Compare each installed file with `cmp`. Read the result with
+lines of `git/system.gitconfig` into it instead, and the undo puts back the kept
+copy from `$old` (or removes those lines). Compare each installed file with
+`cmp`. Read the result with
 `git config --show-scope --show-origin --get core.hooksPath` in a scope directory.
 
-**`--no-verify` is not used by an agent.** If the Academy's capture moves,
-change the glob: `git config --system agents.roster '<new glob>'` (read back
-with `git config --show-origin --get agents.roster` in a scope directory; undone
-with `git config --system --unset agents.roster`). The new value is written at
-the end of `/etc/gitconfig`, after the `includeIf` lines, so it wins.
+**`--no-verify` is not used by an agent.** If the roster file moves, change the
+glob: `git config --system agents.roster '<new glob>'` (read back with
+`git config --show-origin --get agents.roster` in a scope directory; undone with
+`git config --system --unset agents.roster`). The new value is written at the end
+of `/etc/gitconfig`, after the `includeIf` lines, so it wins.
 
-**What the check does not see.** `git merge --no-ff`, `cherry-pick`, `rebase`,
-`revert`, `am`, `commit-tree` and `stash` (they make commits without running
-`pre-commit`, or run it on content already written); `--no-verify`;
-`-c core.hooksPath=…`; `-c agents.roster=…`; `GIT_CONFIG_NOSYSTEM`; commit
-messages; compressed content (a packed archive, an image). A merge on GitHub
-makes no local commit.
+**What the check does not see.** `git push --no-verify` (and
+`git commit --no-verify` if the push is also skipped); `-c core.hooksPath=…`;
+`-c agents.roster=…`; `GIT_CONFIG_NOSYSTEM`; `ap merge` and `ap deliver` (they
+call Git with `-c core.hooksPath=/dev/null`); commit messages; names of branches
+and tags; compressed content (a packed archive, an image); a merge on GitHub
+(makes no local commit or push); a push from inside a stage sandbox where
+`AP_DOOR` is set and the roster cannot be read (`pre-push` does not run through
+the door); commits already on the remote before the push (and, for a new ref,
+commits already held by a remote-tracking ref of that remote); a clone placed
+outside the matched directories. A push to an address without a remote name, or
+to a remote that was never fetched, checks the whole history.

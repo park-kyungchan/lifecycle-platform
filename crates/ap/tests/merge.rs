@@ -4001,6 +4001,250 @@ fn r13_r14_withdraw_and_approve_guarded_overlap_without_bypass() {
     }
 }
 
+fn needs_approval_merge(
+    bed: &mut Bed<'_>,
+    merge_key: &str,
+    review_key: &str,
+    pr_num: u64,
+    head: &str,
+    intent_key: &str,
+) {
+    bed.store.merges.insert(
+        merge_key.to_owned(),
+        json!({
+            "status": "closed",
+            "outcome": "needs_approval",
+            "trunk": FakeStore::obj_id("trunk", TRUNK_KEY),
+            "repository": REPO,
+            "pull_request": pr_num,
+            "head": head,
+            "head_branch": "feat/approve-r13",
+            "review": FakeStore::obj_id("review", review_key),
+            "intent": FakeStore::obj_id("intent", intent_key),
+        }),
+    );
+    bed.add_accept_review(review_key, pr_num, head);
+}
+
+// spec: specs/ap/merge.md#R13
+#[test]
+fn r13_open_intent_without_lead_approved_as_lead() {
+    let repo = BareRepo::new("r13-open-nolead-ok");
+    let mut bed = Bed::new(&repo);
+    let head = "b".repeat(40);
+    bed.store
+        .intents
+        .insert("int-open".to_owned(), json!({"status": "confirmed"}));
+    needs_approval_merge(&mut bed, "m-open-1", "rev-open-1", 61, &head, "int-open");
+
+    bed.env_role = None;
+    let ok_absent = bed
+        .approve(&json!({
+            "merge": "m-open-1",
+            "agent": "lead",
+            "session": "s-approver-1",
+            "reason": "overlap reviewed without env role",
+        }))
+        .unwrap();
+    assert_eq!(ok_absent.exit, 0, "{}", ok_absent.value);
+    let new_1 = ok_absent.value["merge"].as_str().unwrap();
+    assert_eq!(bed.store.merges[new_1]["approved_by"], "s-approver-1");
+    assert_eq!(
+        bed.store.merges[new_1]["approval_reason"],
+        "overlap reviewed without env role"
+    );
+
+    bed.store.intents.insert(
+        "int-open-empty".to_owned(),
+        json!({"status": "assumed", "lead_session": ""}),
+    );
+    needs_approval_merge(
+        &mut bed,
+        "m-open-2",
+        "rev-open-2",
+        62,
+        &head,
+        "int-open-empty",
+    );
+    bed.env_role = Some("lead".to_owned());
+    let ok_lead = bed
+        .approve(&json!({
+            "merge": "m-open-2",
+            "agent": "lead",
+            "session": "s-approver-2",
+            "reason": "overlap reviewed as lead",
+        }))
+        .unwrap();
+    assert_eq!(ok_lead.exit, 0, "{}", ok_lead.value);
+    let new_2 = ok_lead.value["merge"].as_str().unwrap();
+    assert_eq!(bed.store.merges[new_2]["approved_by"], "s-approver-2");
+    assert_eq!(
+        bed.store.merges[new_2]["approval_reason"],
+        "overlap reviewed as lead"
+    );
+}
+
+// spec: specs/ap/merge.md#R13
+#[test]
+fn r13_open_intent_without_lead_refused_as_dispatch() {
+    let repo = BareRepo::new("r13-open-nolead-dispatch");
+    let mut bed = Bed::new(&repo);
+    let head = "c".repeat(40);
+    bed.store
+        .intents
+        .insert("int-open".to_owned(), json!({"status": "confirmed"}));
+    needs_approval_merge(&mut bed, "m-open-d", "rev-open-d", 63, &head, "int-open");
+
+    bed.env_role = Some("dispatch".to_owned());
+    let err = bed
+        .approve(&json!({
+            "merge": "m-open-d",
+            "agent": "dispatch",
+            "session": "s-dispatch",
+            "reason": "dispatch cannot approve",
+        }))
+        .unwrap_err();
+    assert_eq!((err.code, err.field.as_str()), ("not_the_lead", "role"));
+    assert!(bed.store.applied_actions.is_empty());
+}
+
+// spec: specs/ap/merge.md#R13
+#[test]
+fn r13_met_and_retired_intents_approved_by_role_lead() {
+    for (idx, status) in ["met", "retired"].into_iter().enumerate() {
+        let repo = BareRepo::new(&format!("r13-closed-{status}"));
+        let mut bed = Bed::new(&repo);
+        let head = if idx == 0 { "d" } else { "e" }.repeat(40);
+        let intent_key = format!("int-{status}");
+        let merge_key = format!("m-{status}");
+        let review_key = format!("rev-{status}");
+        let pr_num = 64 + idx as u64;
+        bed.store.intents.insert(
+            intent_key.clone(),
+            json!({"status": status, "lead_session": "lead-closed"}),
+        );
+        needs_approval_merge(
+            &mut bed,
+            &merge_key,
+            &review_key,
+            pr_num,
+            &head,
+            &intent_key,
+        );
+
+        // Even the closed intent's Lead must pass the role `lead` check.
+        bed.env_role = Some("dispatch".to_owned());
+        let err = bed
+            .approve(&json!({
+                "merge": merge_key,
+                "agent": "lead",
+                "session": "lead-closed",
+                "reason": "closed intent lead under dispatch role",
+            }))
+            .unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_str()),
+            ("not_the_lead", "role"),
+            "{status}"
+        );
+        assert!(bed.store.applied_actions.is_empty(), "{status}");
+
+        bed.env_role = None;
+        let ok = bed
+            .approve(&json!({
+                "merge": merge_key,
+                "agent": "lead",
+                "session": "s-approver",
+                "reason": "overlap reviewed on closed intent",
+            }))
+            .unwrap();
+        assert_eq!(ok.exit, 0, "{status}: {}", ok.value);
+        let new_key = ok.value["merge"].as_str().unwrap();
+        assert_eq!(bed.store.merges[new_key]["approved_by"], "s-approver");
+        assert_eq!(
+            bed.store.merges[new_key]["approval_reason"],
+            "overlap reviewed on closed intent"
+        );
+    }
+}
+
+// spec: specs/ap/merge.md#R13
+#[test]
+fn r13_open_intent_with_other_lead_refused_with_detail() {
+    let repo = BareRepo::new("r13-other-lead");
+    let mut bed = Bed::new(&repo);
+    let head = "f".repeat(40);
+    bed.store.intents.insert(
+        "int-other".to_owned(),
+        json!({"status": "confirmed", "lead_session": "lead-other"}),
+    );
+    needs_approval_merge(&mut bed, "m-other", "rev-other", 66, &head, "int-other");
+
+    bed.env_role = Some("lead".to_owned());
+    let err = bed
+        .approve(&json!({
+            "merge": "m-other",
+            "agent": "lead",
+            "session": "s-caller",
+            "reason": "caller is not the intent lead",
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail),
+        (
+            "not_the_lead",
+            "session",
+            json!({
+                "intent": "int-other",
+                "lead_session": "lead-other",
+                "status": "confirmed",
+                "hint": "Only this Lead approves it; name a new Lead first with `ap intent` op `lead`.",
+            }),
+        )
+    );
+    assert!(bed.store.applied_actions.is_empty());
+}
+
+// spec: specs/ap/merge.md#R13
+#[test]
+fn r13_unknown_intent_refused_with_detail() {
+    let repo = BareRepo::new("r13-unknown-intent");
+    let mut bed = Bed::new(&repo);
+    let head = "1".repeat(40);
+    needs_approval_merge(
+        &mut bed,
+        "m-missing",
+        "rev-missing",
+        67,
+        &head,
+        "int-missing",
+    );
+
+    bed.env_role = Some("lead".to_owned());
+    let err = bed
+        .approve(&json!({
+            "merge": "m-missing",
+            "agent": "lead",
+            "session": "s-caller",
+            "reason": "intent does not exist",
+        }))
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.field.as_str(), err.detail),
+        (
+            "not_the_lead",
+            "session",
+            json!({
+                "intent": "int-missing",
+                "lead_session": Value::Null,
+                "status": Value::Null,
+                "hint": "A new review under an open intent is needed.",
+            }),
+        )
+    );
+    assert!(bed.store.applied_actions.is_empty());
+}
+
 // spec: specs/ap/merge.md#R5
 #[test]
 fn r5_two_merge_bases_and_identical_guarded_file_do_not_require_approval() {
