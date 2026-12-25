@@ -9,13 +9,17 @@ use super::{Request, Runtime, egress::pc as proxy, record_path};
 use crate::check::{self, Ctx, Pc, Stage, Stages, quote};
 use crate::host::{System, digest, new_session_id};
 use serde_json::{Value, json};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::{
     fs::{self, File},
     io::Write,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Stdio,
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 
 /// The PC's side of a look, run as `bash -c` (R59, R60).
@@ -246,6 +250,11 @@ fi
 exit 0"#;
 /// The bound of an author's patch (R84): 8 MiB.
 pub(super) const PATCH_MAX: u64 = 8 << 20;
+/// Default and maximum wait for an author's place on the PC (R58, R91).
+pub(super) const DEFAULT_PLACE_WAIT: u64 = 900;
+pub(super) const MAX_PLACE_WAIT: u64 = 3_600;
+/// Seconds between probes while an author waits for a place on the PC (R58).
+const PLACE_POLL_SECONDS: u64 = 25;
 /// The bound of the probe (R58): 30 s for the proxy's `check`, 10 s for each of two readings of the
 /// token's end, 30 s for the renewal (R85) and 10 s for the rest, of which the count of stages
 /// (R77) takes at most 5. A renewal past its 30 s is ended
@@ -284,7 +293,28 @@ pub(super) struct Placed {
     cargo_jobs: u64,
     min_available_mb: u64,
     slot_wait_seconds: u64,
+    /// Pending-place lock held until the PC shows this stage or its launch ends (R58).
+    hold: Mutex<Option<PlaceHold>>,
 }
+impl Placed {
+    /// Releases the local pending-place hold once the PC shows the stage or the launch ends.
+    pub(super) fn release_hold(&self) {
+        drop(self.hold.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+}
+/// One place given on the PC, held by an exclusive `flock` beside `pc-place.lock` (R58).
+/// It is removed when dropped and released by the kernel if the calling process is killed.
+struct PlaceHold {
+    path: PathBuf,
+    #[allow(dead_code, reason = "holds the flock until dropped")]
+    file: File,
+}
+impl Drop for PlaceHold {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+static PLACE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The words of a `tailscale` call as the port runs them (R58): `/usr/bin/env -i` with the four
 /// variables of this process that a `tailscale` child may have, then `tailscale` and its words.
@@ -421,9 +451,226 @@ pub(super) fn place(s: &mut impl System, q: &Request) -> (Place, Option<bool>, O
     let place = decide(s, q, &mut reading, &mut counted);
     (place, reading, counted)
 }
-/// The memory charged per stage on the PC by role (R77): roles that build (`implementer`, `fixer`)
-/// keep `hosts.pc.min_available_mb`, and reviewers and readers (`reviewer`, `writer`) take
-/// `hosts.pc.review_min_available_mb`.
+/// The FIFO queue lock serializing waiting authors on this host (R58).
+fn place_lock_path(s: &impl System) -> PathBuf {
+    Path::new(&proxy::log_path(s)).with_file_name("pc-place.lock")
+}
+/// Directory holding one `flock`-ed file per place given and not yet shown on the PC (R58).
+fn places_dir(s: &impl System) -> PathBuf {
+    Path::new(&proxy::log_path(s)).with_file_name("pc-places")
+}
+/// Reserves a place file under `pc-places` beside `pc-place.lock`: written and exclusively
+/// locked on a hidden `.tmp.*` path, then renamed into place so scanners never observe an unlocked
+/// creation. Returns `None` if the directory or file cannot be created.
+fn reserve_place(s: &impl System, role: &str) -> Option<PlaceHold> {
+    use rustix::fs::{FlockOperation, flock};
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = places_dir(s);
+    if let Err(e) = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+    {
+        eprintln!("ap run: {}: {e}; place hold not recorded", dir.display());
+        return None;
+    }
+    let nanos = s
+        .wall()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        PLACE_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let tmp = dir.join(format!(".tmp.{name}"));
+    let path = dir.join(&name);
+    let made = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut file| {
+            flock(&file, FlockOperation::NonBlockingLockExclusive)?;
+            file.write_all(format!("{role}\n").as_bytes())?;
+            fs::rename(&tmp, &path)?;
+            Ok(file)
+        });
+    match made {
+        Ok(file) => Some(PlaceHold { path, file }),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            eprintln!("ap run: {}: {e}; place hold not recorded", path.display());
+            None
+        }
+    }
+}
+/// Counts live pending places held under `pc-places` as `(total, light)`, removing any orphaned
+/// file whose holder exited or was killed. Unknown or unreadable entries count as heavy.
+fn pending_places(s: &impl System) -> (u64, u64) {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+    use std::io::Read;
+    let Ok(entries) = fs::read_dir(places_dir(s)) else {
+        return (0, 0);
+    };
+    let (mut total, mut light) = (0u64, 0u64);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let fd = match open(
+            &path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::LOOP) => continue,
+            Err(_) => {
+                total = total.saturating_add(1);
+                continue;
+            }
+        };
+        let mut file = File::from(fd);
+        match flock(&file, FlockOperation::NonBlockingLockShared) {
+            Ok(()) => {
+                // No live holder: clean up if we can take exclusive lock, never count it.
+                if flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => {
+                total = total.saturating_add(1);
+                let mut buf = [0u8; 64];
+                if let Ok(n) = file.read(&mut buf)
+                    && std::str::from_utf8(&buf[..n]).is_ok_and(|t| t.trim() == "reviewer")
+                {
+                    light = light.saturating_add(1);
+                }
+            }
+            Err(_) => {
+                total = total.saturating_add(1);
+            }
+        }
+    }
+    (total, light)
+}
+/// Takes the exclusive FIFO queue lock `path` within `limit`. Returns `Ok(Some((file, queued)))`
+/// where `queued` is true when this call waited behind another holder, or `Ok(None)` on timeout.
+fn take_place_lock(path: &Path, limit: Duration) -> std::io::Result<Option<(File, bool)>> {
+    use rustix::fs::{FlockOperation, flock};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    if let Some(parent) = path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => return Ok(Some((file, false))),
+        Err(rustix::io::Errno::WOULDBLOCK) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let (sender, receiver) = channel::<std::io::Result<File>>();
+    std::thread::spawn(move || {
+        let taken = loop {
+            match flock(&file, FlockOperation::LockExclusive) {
+                Ok(()) => break Ok(file),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => break Err(e.into()),
+            }
+        };
+        let _ = sender.send(taken);
+    });
+    match receiver.recv_timeout(limit) {
+        Ok(taken) => taken.map(|f| Some((f, true))),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
+        Err(RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+            "the place queue lock request ended without an answer",
+        )),
+    }
+}
+/// Places a stage on the PC, waiting for an author refused `pc_busy` or `pc_memory_low` up to
+/// `q.place_wait_seconds` in FIFO arrival order (R58). Returns `(place, reading, counted,
+/// waited_seconds, waited)`.
+pub(super) fn place_or_wait(
+    s: &mut impl System,
+    q: &Request,
+) -> (Place, Option<bool>, Option<(u64, u64)>, u64, bool) {
+    if !author(&q.role) || q.place_wait_seconds == 0 {
+        let (placed, reading, counted) = place(s, q);
+        return (placed, reading, counted, 0, false);
+    }
+    let started = s.now();
+    let limit = Duration::from_secs(q.place_wait_seconds);
+    let mut paused = Duration::ZERO;
+    let mut waited = false;
+    let lock_path = place_lock_path(s);
+    let lock = match take_place_lock(&lock_path, limit) {
+        Ok(Some((file, queued))) => {
+            waited |= queued;
+            Some(file)
+        }
+        Ok(None) => {
+            let secs = s
+                .now()
+                .saturating_duration_since(started)
+                .max(paused)
+                .as_secs()
+                .min(q.place_wait_seconds);
+            return (Place::Here("pc_busy"), None, None, secs, true);
+        }
+        Err(e) => {
+            eprintln!(
+                "ap run: {}: {e}; probing pc without waiting",
+                lock_path.display()
+            );
+            let (placed, reading, counted) = place(s, q);
+            return (placed, reading, counted, 0, false);
+        }
+    };
+    loop {
+        let (placed, reading, counted) = place(s, q);
+        if !matches!(placed, Place::Here("pc_busy" | "pc_memory_low")) {
+            let secs = if waited {
+                s.now()
+                    .saturating_duration_since(started)
+                    .max(paused)
+                    .as_secs()
+            } else {
+                0
+            };
+            drop(lock);
+            return (placed, reading, counted, secs, waited);
+        }
+        let used = s.now().saturating_duration_since(started).max(paused);
+        if used >= limit {
+            let secs = if waited { used.as_secs() } else { 0 };
+            drop(lock);
+            return (placed, reading, counted, secs, waited);
+        }
+        waited = true;
+        let step = (limit - used).min(Duration::from_secs(PLACE_POLL_SECONDS));
+        s.pause(step);
+        paused = paused.saturating_add(step);
+    }
+}
+/// The memory charge a new stage needs on the PC (R77): an author keeps `min_available_mb`, a
+/// reviewer keeps `review_min_available_mb`.
 fn stage_min_mb(pc: &Pc, role: &str) -> u64 {
     if author(role) {
         pc.min_available_mb
@@ -535,6 +782,9 @@ fn decide(
         quote(q.runtime.word()),
         quote(STAGES)
     );
+    // Count unshown local places before sending the probe so a stage that takes its lock and
+    // removes its place file while the probe is in flight cannot be missed by both (R58, R77).
+    let (pending_total, pending_review) = pending_places(s);
     let Some(out) = call(s, &["ssh", &stages.ssh, &text], PROBE_MS) else {
         return Place::Here("pc_unreachable");
     };
@@ -546,8 +796,10 @@ fn decide(
     let wall = s.wall().duration_since(UNIX_EPOCH).unwrap_or_default();
     let at = crate::watch::utc(wall.as_secs());
     let r = check::reading_of(&found.probe, found.probe.wsl_mb, &at);
-    let (bound, memory) = bound_of(&r, pc, &q.role, found.stages, found.stages_review);
-    *counted = Some((found.stages, bound));
+    let total_stages = found.stages.saturating_add(pending_total);
+    let total_review = found.stages_review.saturating_add(pending_review);
+    let (bound, memory) = bound_of(&r, pc, &q.role, total_stages, total_review);
+    *counted = Some((total_stages, bound));
     if q.intent.is_some() {
         *reading = Some(check::record_host_readings(
             s,
@@ -576,10 +828,11 @@ fn decide(
     if found.probe.available_mb() < stage_min_mb(pc, &q.role) {
         return Place::Here("pc_memory_low");
     }
-    // R77: the PC's own count of stages in flight, at or over the bound, keeps the look here.
-    if found.stages >= bound {
+    // R77: the PC's own count of stages in flight plus local pending holds, at or over the bound.
+    if total_stages >= bound {
         return Place::Here(if memory { "pc_memory_low" } else { "pc_busy" });
     }
+    let hold = Mutex::new(reserve_place(s, &q.role));
     let user = stages.ssh.split_once('@').map_or("", |(u, _)| u);
     Place::Pc(Box::new(Placed {
         account: format!("pc-{user}"),
@@ -591,6 +844,7 @@ fn decide(
         cargo_jobs: pc.cargo_jobs,
         min_available_mb: pc.min_available_mb,
         slot_wait_seconds: pc.slot_wait_seconds,
+        hold,
     }))
 }
 
