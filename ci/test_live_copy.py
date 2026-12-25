@@ -5,7 +5,7 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT, DEPLOY = REPO / "scripts" / "ap-live-copy", REPO / "deploy"
-SUMMARY_RE = re.compile(r"live-copy: (ok|partial) \S+ files=(\d+) links=(\d+) skipped=(\d+) named=(\d+) unread=(\d+) cpu=([0-9.]+)s\n?")
+SUMMARY_RE = re.compile(r"live-copy: (ok|partial) \S+ files=(\d+) links=(\d+) changed=(\d+) skipped=(\d+) named=(\d+) unread=(\d+) cpu=([0-9.]+)s\n?")
 FAKE_RCLONE = """#!/usr/bin/env python3
 import hashlib, os, shutil, sys
 root, cmd = os.environ["FAKE_REMOTE_ROOT"], sys.argv[1]
@@ -33,11 +33,11 @@ def load_script():
     loader.exec_module(mod)
     return mod
 
-def parse_summary(out: str, state: str = "ok") -> tuple[int, int, int, int, int]:
+def parse_summary(out: str, state: str = "ok") -> tuple[int, int, int, int, int, int]:
     m = SUMMARY_RE.fullmatch(out)
     assert m is not None, f"unexpected summary line: {out!r}"
     assert m.group(1) == state, f"expected {state}, got: {out!r}"
-    return tuple(int(x) for x in m.groups()[1:6])
+    return tuple(int(x) for x in m.groups()[1:7])
 
 def make_student_db(path: Path, name: str = "가상학생갑", slug: str = "synth-alpha-01", sid: str = "9001234") -> Path:
     con = sqlite3.connect(path)
@@ -143,7 +143,7 @@ class LiveCopyTest(unittest.TestCase):
         res = self.run_copy()
         self.assertEqual(res.returncode, 0, res.stderr)
         counts = parse_summary(res.stdout)
-        self.assertGreater(counts[3], 0)
+        self.assertGreater(counts[4], 0)
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
         restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
         for kind, paths in cases.items():
@@ -238,7 +238,7 @@ class LiveCopyTest(unittest.TestCase):
         self.write_work("ws-dir-b/empty.txt", "")
         res = self.run_copy()
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(parse_summary(res.stdout), (5, 1, 0, 0, 0))
+        self.assertEqual(parse_summary(res.stdout), (5, 1, 0, 0, 0, 0))
         enc = next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())
         plain = self.tmp / "dedup.tar.gz"
         subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--no-tty", "--quiet", "--pinentry-mode", "loopback", "--passphrase", "", "--decrypt", "--output", str(plain), "--", str(enc)], check=True, capture_output=True)
@@ -311,7 +311,7 @@ class LiveCopyTest(unittest.TestCase):
         self.write_work("ws-task-a/가상학생갑-path-of-stored.txt", "shared-clean-1\n")
         res = self.run_copy(academy_db=db)
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(parse_summary(res.stdout), (2, 0, 4, 0, 0))
+        self.assertEqual(parse_summary(res.stdout), (2, 0, 0, 4, 0, 0))
         for leak in ("가상학생갑", "synth-alpha-01", "twin-first", "twin-second", "path-only", "path-of-stored"):
             self.assertNotIn(leak, res.stdout + res.stderr)
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
@@ -384,7 +384,7 @@ class LiveCopyTest(unittest.TestCase):
 
         res = self.run_copy()
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(parse_summary(res.stdout), (3, 1, 0, 0, 0))
+        self.assertEqual(parse_summary(res.stdout), (3, 1, 0, 0, 0, 0))
         enc = next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())
         crash = self.tmp / "crash"; crash.mkdir(mode=0o700)
         plain = crash / "archive.tar.gz"
@@ -459,7 +459,7 @@ class LiveCopyTest(unittest.TestCase):
             fh = real_fdopen(fd, mode, *a, **kw)
             return FailRead(fh) if os.path.samefile(fh.fileno(), live_read) else fh
         with mock.patch("os.open", side_effect=fail_open), mock.patch("os.fdopen", side_effect=fail_fdopen):
-            _, files, _, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+            _, files, _, _, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
         self.assertEqual((files, unread), (0, 2))
 
     def test_unreadable_repo_counts_as_unread_and_exits_4(self) -> None:
@@ -477,7 +477,7 @@ class LiveCopyTest(unittest.TestCase):
                     if failing_cmd == "bundle" and args[:2] == ["bundle", "create"]: return 128, b""
                     return real_run_git(cwd, args, *a, **kw)
                 with mock.patch.object(mod, "run_git", side_effect=hook_run_git):
-                    _, files, _, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+                    _, files, _, _, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
                 self.assertEqual((files, unread), (1, 1))
                 with tarfile.open(tar_path, "r:gz") as tf:
                     self.assertNotIn("bundles/lifecycle-platform.bundle", tf.getnames())
@@ -486,7 +486,7 @@ class LiveCopyTest(unittest.TestCase):
         broken = self.repos / "lifecycle-platform"; (broken / ".git").mkdir(parents=True)
         res = self.run_copy()
         self.assertEqual(res.returncode, 4, res.stderr)
-        self.assertEqual(parse_summary(res.stdout, state="partial"), (1, 0, 0, 0, 1))
+        self.assertEqual(parse_summary(res.stdout, state="partial"), (1, 0, 0, 0, 0, 1))
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
         self.assertEqual((out / "work" / "ws-task-a" / "keep.txt").read_text(encoding="utf-8"), "still-copied\n")
 
@@ -503,7 +503,7 @@ class LiveCopyTest(unittest.TestCase):
         finally:
             s.close()
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(parse_summary(res.stdout), (1, 0, 0, 1, 0))
+        self.assertEqual(parse_summary(res.stdout), (1, 0, 0, 0, 1, 0))
 
     def test_walk_onerror_counts_unreadable_dir_as_unread(self) -> None:
         self.write_work("ws-task-a/keep.txt", "ok\n")
@@ -521,7 +521,157 @@ class LiveCopyTest(unittest.TestCase):
             if p == str(notdir): raise NotADirectoryError(errno.ENOTDIR, "not a directory", p)
             return real_scandir(path)
         with mock.patch("os.scandir", side_effect=patched_scandir):
-            _, files, _, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+            _, files, _, _, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
         self.assertEqual((files, unread), (1, 1))
+
+    def test_file_changed_during_both_reads_truncated_filtered_and_listed(self) -> None:
+        db = make_student_db(self.tmp / "academy_memory.sqlite")
+        grow = self.write_work("ws-task-a/grow.log", "0123456789")
+        shorter = self.write_work("ws-task-a/shorter.log", "abcde")
+        clean_twin = self.write_work("ws-task-a/00-twin.txt", "0123456789")
+        term_after = self.write_work("ws-task-a/term-after.log", "cleanbytes")
+        term_inside = self.write_work("ws-task-a/term-inside.log", "가상학생갑rest")
+        mod = load_script()
+        terms = mod.load_student_terms(db, self.work)
+
+        # First confirm CHANGED.txt is absent when nothing changed.
+        clean_tar = self.tmp / "clean.tar.gz"
+        mod.build_archive(self.work, self.repos, clean_tar, self.tmp)
+        with tarfile.open(clean_tar, "r:gz") as tf:
+            self.assertNotIn("CHANGED.txt", tf.getnames())
+
+        payloads = {
+            str(grow): (b"0123456789", b"0123456789EXTRA"),
+            str(shorter): (b"abcde", b"ab"),
+            str(term_after): (b"cleanbytes", "cleanbytes가상학생갑".encode("utf-8")),
+            str(term_inside): (b"head", "가상학생갑tail".encode("utf-8")),
+        }
+        initial_sizes = {
+            str(grow): 10,
+            str(shorter): 5,
+            str(term_after): 10,
+            str(term_inside): len("가상학생갑".encode("utf-8")),
+        }
+        real_fstat, real_fdopen = os.fstat, os.fdopen
+        calls: dict[str, int] = {}
+
+        class FakeReader:
+            def __init__(self, real_fh, data: bytes):
+                self._fh, self._data, self._pos = real_fh, data, 0
+            def __enter__(self): return self
+            def __exit__(self, *a): return self._fh.__exit__(*a)
+            def fileno(self): return self._fh.fileno()
+            def read(self, n: int = -1) -> bytes:
+                out = self._data[self._pos:] if n < 0 else self._data[self._pos:self._pos + n]
+                self._pos += len(out)
+                return out
+
+        def fake_fdopen(fd, mode="r", *a, **kw):
+            fh = real_fdopen(fd, mode, *a, **kw)
+            for p, reads in payloads.items():
+                if os.path.samefile(fh.fileno(), p):
+                    idx = calls.get(p, 0)
+                    calls[p] = idx + 1
+                    return FakeReader(fh, reads[min(idx, 1)])
+            return fh
+
+        fstat_n: dict[str, int] = {}
+        def fake_fstat(fd):
+            st = real_fstat(fd)
+            for p, sz in initial_sizes.items():
+                if os.path.samefile(fd, p):
+                    n = fstat_n.get(p, 0)
+                    fstat_n[p] = n + 1
+                    reported_size = sz if n % 2 == 0 else len(payloads[p][min(n // 2, 1)])
+                    reported_mtime = st.st_mtime + (1 if n % 2 == 1 else 0)
+                    reported_mtime_ns = st.st_mtime_ns + (1_000_000_000 if n % 2 == 1 else 0)
+                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, reported_size, st.st_atime, reported_mtime, st.st_ctime), {"st_mtime_ns": reported_mtime_ns})
+            return st
+
+        tar_path = self.tmp / "changed.tar.gz"
+        with mock.patch("os.fdopen", side_effect=fake_fdopen), mock.patch("os.fstat", side_effect=fake_fstat):
+            res = mod.build_archive(self.work, self.repos, tar_path, self.tmp, terms)
+        self.assertEqual(len(res), 7, f"expected 7-tuple with changed count, got {res!r}")
+        _, files, links, changed, skipped, named, unread = res
+        self.assertEqual((files, links, changed, skipped, named, unread), (1, 0, 3, 1, 0, 0))
+        with tarfile.open(tar_path, "r:gz") as tf:
+            names = tf.getnames()
+            self.assertEqual(names[-1], "CHANGED.txt")
+            changed_txt = tf.extractfile("CHANGED.txt").read().decode("utf-8").splitlines()
+            self.assertEqual(changed_txt, [
+                "work/ws-task-a/grow.log",
+                "work/ws-task-a/shorter.log",
+                "work/ws-task-a/term-after.log",
+            ])
+            # grow.log truncated to st_size matches clean_twin digest -> hard link.
+            grow_ti = tf.getmember("work/ws-task-a/grow.log")
+            self.assertEqual((grow_ti.type, grow_ti.linkname), (tarfile.LNKTYPE, "work/ws-task-a/00-twin.txt"))
+            self.assertEqual(tf.extractfile("work/ws-task-a/shorter.log").read(), b"ab")
+            self.assertEqual(tf.extractfile("work/ws-task-a/term-after.log").read(), b"cleanbytes")
+            self.assertNotIn("work/ws-task-a/term-inside.log", names)
+            restore_txt = tf.extractfile("RESTORE.txt").read().decode("utf-8")
+            self.assertIn("CHANGED.txt", restore_txt)
+            self.assertIn("mix two states", restore_txt)
+
+    def test_worktree_unresolvable_head_unread_and_unborn_ok(self) -> None:
+        self.make_repo("lifecycle-platform", True)
+        repo = self.repos / "lifecycle-platform"
+        unborn = self.tmp / "wt-unborn"
+        git(repo, "worktree", "add", "--orphan", "-b", "unborn-synth", str(unborn))
+        res_ok = self.run_copy()
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn("unread=0", res_ok.stdout)
+
+        broken_wt = self.tmp / "wt-broken"
+        git(repo, "worktree", "add", "--detach", str(broken_wt))
+        (repo / ".git" / "worktrees" / "wt-broken" / "HEAD").write_text("not-a-valid-ref\n", encoding="utf-8")
+        res_bad = self.run_copy()
+        self.assertEqual(res_bad.returncode, 4, res_bad.stderr)
+        self.assertIn("partial", res_bad.stdout)
+        self.assertIn("unread=1", res_bad.stdout)
+        out = self.restore(sorted((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())[-1])
+        self.assertTrue((out / "bundles" / "lifecycle-platform.bundle").is_file())
+
+    def test_missing_extra_repo_or_without_git_counts_as_unread(self) -> None:
+        self.write_work("ws-task-a/keep.txt", "ok\n")
+        missing = self.tmp / "missing-corpus"
+        res_missing = self.run_copy(args=("--extra-repo", f"lifecycle-corpus={missing}"))
+        self.assertEqual(res_missing.returncode, 4, res_missing.stderr)
+        self.assertIn("partial", res_missing.stdout)
+        self.assertIn("unread=1", res_missing.stdout)
+
+        nogit = self.tmp / "nogit-corpus"; nogit.mkdir()
+        res_nogit = self.run_copy(args=("--extra-repo", f"lifecycle-corpus={nogit}"))
+        self.assertEqual(res_nogit.returncode, 4, res_nogit.stderr)
+        self.assertIn("partial", res_nogit.stdout)
+        self.assertIn("unread=1", res_nogit.stdout)
+
+    def test_unreadable_top_work_dir_counts_as_unread(self) -> None:
+        self.write_work("ws-good/keep.txt", "ok\n")
+        denied = self.work / "ws-denied"; denied.mkdir()
+        vanished = self.work / "ws-vanished"; vanished.mkdir()
+        notdir = self.work / "ws-notdir"; notdir.mkdir()
+        mod = load_script()
+        real_scandir = os.scandir
+
+        class FakeEntry:
+            def __init__(self, real): self._real = real; self.name = real.name; self.path = real.path
+            def is_symlink(self, follow_symlinks=False): return self._real.is_symlink()
+            def is_dir(self, follow_symlinks=True):
+                if self.name == "ws-denied": raise PermissionError(errno.EACCES, "denied", self.path)
+                if self.name == "ws-vanished": raise FileNotFoundError(errno.ENOENT, "gone", self.path)
+                if self.name == "ws-notdir": raise NotADirectoryError(errno.ENOTDIR, "not a dir", self.path)
+                return self._real.is_dir(follow_symlinks=follow_symlinks)
+
+        def patched_scandir(path="."):
+            it = real_scandir(path)
+            if os.fsdecode(path) == str(self.work):
+                return [FakeEntry(e) for e in it]
+            return it
+
+        tar_path = self.tmp / "top-err.tar.gz"
+        with mock.patch("os.scandir", side_effect=patched_scandir):
+            res = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+        self.assertEqual((res[1], res[-1]), (1, 1))
 
 if __name__ == "__main__": unittest.main()
