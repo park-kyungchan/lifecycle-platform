@@ -33,7 +33,7 @@ PLACEHOLDER_TERMS = frozenset({"test", "student", "example", "demo", "sample", "
 BLOB_MAX_BYTES = 4 * 1024 * 1024
 RESTORE_TXT = """Live copy archive - restore instructions
 
-Holds: RESTORE.txt; work/<dir>/... (allowlisted task dirs); bundles/<repo>.bundle (unpushed commits: branches, detached HEADs); EQUAL.txt (when present: regular files up to 4 MiB equal to a blob on refs/remotes/origin/*, one line "<blob id> <mode> <repository> <JSON path>").
+Holds: RESTORE.txt; work/<dir>/... (allowlisted task dirs); bundles/<repo>.bundle (unpushed commits: branches, detached HEADs); EQUAL.txt (when present: regular files up to 4 MiB equal to a blob on refs/remotes/origin/main, one line "<blob id> <mode> <repository> <JSON path>").
 Does not hold: uncommitted changes, stashes and ignored files of worktrees (work in progress is saved by a commit on its branch, pushed or not); symbolic links; credential/env/archive files; excluded names (edu, acad, academy, student, lesson, roster, dailytest, alimtalk, phone, private, wt, target, node_modules, .git, .ssh, .gnupg, __pycache__, store, data, evidence, batch, proof, checkpoint/export/backup/dump dirs); term-filter matches.
 Unpack whole into an empty mode-0700 directory: equal files are hard links across directories. A file that changed during both reads may mix two states; when present, CHANGED.txt lists those paths. Commands use only tar, cp, and git.
 
@@ -47,7 +47,7 @@ Unpack whole into an empty mode-0700 directory: equal files are hard links acros
    git -C <clone> fetch <bundle> '+*:refs/backup/*'
    git -C <clone> show-ref
    git -C <clone> checkout --detach <ref>
-4. Restore a file listed in EQUAL.txt (from a clone of <repo> with its origin refs):
+4. Restore a file listed in EQUAL.txt (from a clone of <repo> with origin/main):
    git -C <clone> cat-file blob <id> > <dest>
    chmod <mode> <dest>
 """
@@ -249,13 +249,13 @@ def store_spool(tar: tarfile.TarFile, spool, arcname: str, size: int, mtime: int
     return "stored"
 
 def collect_remote_blobs(repo_path: Path, repo_name: str, out: dict[bytes, str]) -> bool:
-    """Add SHA-1 blob digests (<= 4 MiB) reachable from refs/remotes/origin/* to out; return True on success."""
+    """Add SHA-1 blob digests (<= 4 MiB) reachable from refs/remotes/origin/main to out; return True on success."""
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     base = ["git", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-C", os.fsdecode(repo_path)]
     p_rev = p_cat = None
     found: list[bytes] = []
     try:
-        p_rev = _popen([*base, "rev-list", "--objects", "--no-object-names", "--glob=refs/remotes/origin/*"],
+        p_rev = _popen([*base, "rev-list", "--objects", "--no-object-names", "refs/remotes/origin/main"],
                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
         p_cat = _popen([*base, "cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)"],
                        stdin=p_rev.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
