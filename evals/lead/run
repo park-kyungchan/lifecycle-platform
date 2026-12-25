@@ -77,7 +77,7 @@ def load_json(path):
 def check_cases_tree(a):
     """Every case of cases.sha256 is present and unchanged; no other directory below the cases; the selected ids are known."""
     want = {}
-    for line in read(os.path.join(HERE, "cases.sha256")).decode().splitlines():
+    for line in read(a.digests).decode().splitlines():
         digest, _, cid = line.partition("  ")
         want[cid] = digest
     bad = [c for c, d in want.items() if not os.path.isdir(os.path.join(a.cases, c)) or tree_digest(os.path.join(a.cases, c)) != d]
@@ -188,6 +188,8 @@ def answer_one(a, cid, n):
         shutil.copytree(a.instructions, instr, symlinks=True)
         text = read(os.path.join(HERE, "prompt.md")).replace(b"@CASE@", read(case + "/PROMPT.txt"))
         text = text.replace(b"@TASK@", task.encode()).replace(b"@INSTRUCTIONS@", instr.encode())
+        if a.reminder:  # what a hook adds to every message of the user stands after it
+            text = text.rstrip(b"\n") + b"\n\n" + read(a.reminder)
         base = "%s/%s.%d" % (a.out, cid, n)
         with open(base + ".prompt.md", "xb") as f:
             f.write(text)
@@ -482,7 +484,7 @@ def cmd_answers_batch_vertex(a):
         "content_sha256sums": content_sha,
         "content_digest_source": content_source,
         "instructions": instr_tree,
-        "cases_sha256": sha(read(os.path.join(HERE, "cases.sha256"))),
+        "cases_sha256": sha(read(a.digests)),
         "prompt_sha256": sha(read(os.path.join(HERE, "prompt.md"))),
         "scoring_sha256": sha(read(os.path.join(HERE, "scoring.md"))),
         "model": a.model,
@@ -595,11 +597,12 @@ def cmd_answers(a):
     ids = check_cases(a)
     if not os.path.isdir(a.instructions):
         refuse("usage", "--instructions is not a directory")
-    meta = {"instructions": tree_digest(a.instructions), "cases_sha256": sha(read(os.path.join(HERE, "cases.sha256"))),
-            "prompt_sha256": sha(read(os.path.join(HERE, "prompt.md"))), "model": a.model, "effort": a.effort}
+    meta = {"instructions": tree_digest(a.instructions), "cases_sha256": sha(read(a.digests)),
+            "prompt_sha256": sha(read(os.path.join(HERE, "prompt.md"))), "model": a.model, "effort": a.effort,
+            **({"reminder": sha(read(a.reminder))} if a.reminder else {})}
     old = load_json(a.out + "/META.json")
     if old is not None and old != meta:
-        refuse("meta_differs", " ".join(k for k in meta if old.get(k) != meta[k]))
+        refuse("meta_differs", " ".join(k for k in sorted({*meta, *old}) if old.get(k) != meta.get(k)))
     os.makedirs(a.out, exist_ok=True)
     if old is None:
         with open(a.out + "/META.json", "x") as f:
@@ -668,7 +671,7 @@ def cmd_score(a):
     sel = a.case or ids
     dirs = {"a": a.a, **({"b": a.b} if a.b else {})}
     metas = {s: load_json(d + "/META.json") for s, d in dirs.items()}
-    now = {"cases_sha256": sha(read(os.path.join(HERE, "cases.sha256"))), "prompt_sha256": sha(read(os.path.join(HERE, "prompt.md")))}
+    now = {"cases_sha256": sha(read(a.digests)), "prompt_sha256": sha(read(os.path.join(HERE, "prompt.md")))}
     unread = [s for s, m in metas.items() if not isinstance(m, dict)]
     if unread:
         refuse("set_stale", " ".join(unread))
@@ -745,7 +748,9 @@ def main():
         for opt in ("--next-account", "--case"):
             s.add_argument(opt, action="append", default=[])
         s.add_argument("--ap", default="ap")
+        s.add_argument("--digests", default=os.path.join(HERE, "cases.sha256"))
         if verb == "answers":
+            s.add_argument("--reminder")
             s.add_argument("--batch-vertex", action="store_true")
             s.add_argument("--batch-model", default=None)
             s.add_argument("--cache-base", action="store_true")
@@ -784,6 +789,8 @@ def main():
             ]
             if batch_only:
                 refuse("usage", "options require --batch-vertex: " + ", ".join(batch_only))
+        if a.verb == "answers" and a.batch_vertex and a.reminder:
+            refuse("usage", "--reminder is not for --batch-vertex")
         if a.verb == "answers" and a.batch_vertex:
             if a.batch_model and a.model and a.batch_model != a.model:
                 refuse("usage", "--model and --batch-model conflict (%s vs %s)" % (a.model, a.batch_model))
@@ -798,7 +805,7 @@ def main():
             a.effort = a.thinking_level
             a.cache_dir = a.cache_dir or default_cache_dir()
             a.ap_batch_vertex = a.ap_batch_vertex or "ap-batch-vertex"
-        for name in ("cases", "out", "account", "instructions", "a", "b", "cache_dir"):
+        for name in ("cases", "out", "account", "instructions", "a", "b", "cache_dir", "digests", "reminder"):
             if getattr(a, name, None):
                 setattr(a, name, os.path.abspath(getattr(a, name)))
         a.next_account = [os.path.abspath(d) for d in a.next_account]
