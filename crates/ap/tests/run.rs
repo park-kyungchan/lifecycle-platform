@@ -18978,6 +18978,34 @@ fn pc_r88_patch_after_restart_records_boot_mismatch_and_zero_byte_files() {
     assert!(!list.iter().any(|p| p == "c.txt"), "{list:?}");
 }
 
+/// Runs a look on a fresh `cwd2` (a different key) that reaches the PC and returns `x.md`'s record,
+/// so `stage.sh` for the look does not recreate `x.md`'s `trees/<key>`.
+fn contact_other_cwd(f: &mut Fake, out: &str) -> Value {
+    let cwd2 = f.p("cwd2");
+    if !Path::new(&cwd2).exists() {
+        std::fs::create_dir_all(&cwd2).unwrap();
+        git_in(&cwd2, &["init", "-q"]);
+        std::fs::write(format!("{cwd2}/z.txt"), "z\n").unwrap();
+        git_in(&cwd2, &["add", "z.txt"]);
+        git_in(&cwd2, &["commit", "-q", "-m", "z"]);
+        git_in(
+            &cwd2,
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+    }
+    let mut look = f.look(out);
+    look["cwd"] = json!(cwd2);
+    let (lv, lstatus) = f.run(&look).unwrap();
+    assert_eq!(
+        (lstatus, &lv["host"], &lv["host_reason"]),
+        (0, &json!("pc"), &Value::Null),
+        "pc_err={:?} v={lv}",
+        f.text(&format!("{out}.pc.err"))
+    );
+    assert!(lv.get("patch").is_none(), "{lv}");
+    f.record("x.md")
+}
+
 /// Replaces `pcsys/timeout` with a wrapper returning the exit status in `ts/make-patch-rc` when
 /// called for `ap-make-patch`, otherwise passing through to the real `timeout`.
 fn fake_make_patch_timeout(f: &Fake) {
@@ -19025,7 +19053,8 @@ fn pc_r88_slow_once_keeps_debt_and_tree_and_slow_twice_keeps_aside() {
         assert!(!kept.exists(), "{rc}: must not keep on first timeout");
 
         // Slow twice: tree renamed (same inode), marks and debt settled, path in patch_detail.
-        let v2 = f.contact("y2.md");
+        // Contact on another cwd so the look's `stage.sh` does not recreate `trees/<key>`.
+        let v2 = contact_other_cwd(&mut f, "y2.md");
         assert_eq!(v2["patch_reason"], "pc_patch_kept_on_pc", "{rc} {v2}");
         assert_eq!(
             v2["patch_detail"],
@@ -19081,7 +19110,8 @@ fn pc_r88_make_patch_failure_keeps_tree_aside() {
     let ino = std::fs::metadata(&tree).unwrap().ino();
     std::fs::write(f.t.join("ts/make-patch-rc"), "1").unwrap();
 
-    let v = f.contact("y.md");
+    // Contact on another cwd so the look's `stage.sh` does not recreate `trees/<key>`.
+    let v = contact_other_cwd(&mut f, "y.md");
     assert_eq!(v["patch_reason"], "pc_patch_kept_on_pc", "{v}");
     assert_eq!(v["patch_detail"], json!(kept.to_str().unwrap()), "{v}");
     assert!(!owed_path.exists());
@@ -19162,7 +19192,9 @@ fn pc_r88_hold_patch_accepts_equal_bytes_and_unreadable_debt_rule() {
     let v = f.contact("y.md");
     assert_eq!(v["patch_reason"], "pc_patch_late", "{v}");
     f.kept(&v, "failed");
-    assert!(f.owed().is_empty());
+    assert!(!owed_path.exists());
+    assert_eq!(f.owed(), std::slice::from_ref(&blocked[1]));
+    assert_eq!(std::fs::read(&blocked[1]).unwrap(), bytes);
     assert!(
         !pc_patch.exists(),
         "PC patch should be dropped once accepted"
