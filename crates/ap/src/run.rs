@@ -2761,6 +2761,72 @@ fn hold_patch_with(
     }
     None
 }
+#[cfg(test)]
+type ApplySyncHook = Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>;
+#[cfg(test)]
+std::thread_local! {
+    static APPLY_SYNC_HOOK: std::cell::RefCell<Option<ApplySyncHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+fn apply_sync_file(path: &Path, f: &File) -> std::io::Result<()> {
+    let hook = APPLY_SYNC_HOOK.with(|h| {
+        h.borrow_mut()
+            .as_mut()
+            .map(|cb| cb("apply_sync_file", path))
+    });
+    if let Some(res) = hook {
+        res?;
+    }
+    f.sync_all()
+}
+#[cfg(test)]
+fn apply_sync_dir(path: &Path, d: &File) -> std::io::Result<()> {
+    let hook =
+        APPLY_SYNC_HOOK.with(|h| h.borrow_mut().as_mut().map(|cb| cb("apply_sync_dir", path)));
+    if let Some(res) = hook {
+        res?;
+    }
+    d.sync_all()
+}
+#[cfg(not(test))]
+fn apply_sync_file(_: &Path, f: &File) -> std::io::Result<()> {
+    f.sync_all()
+}
+#[cfg(not(test))]
+fn apply_sync_dir(_: &Path, d: &File) -> std::io::Result<()> {
+    d.sync_all()
+}
+/// Makes an already-applied author patch durable before `PATCH_DROP` (R88 (g)): syncs every file
+/// the patch wrote or created and the directory of every created, renamed or deleted path. On any
+/// sync failure, writes and syncs the patch's bytes through `hold_patch`. Returns `(should_drop,
+/// answered)`: only when both fail are both false, so no drop is sent and the debt stays.
+fn settle_applied_patch(
+    out: &str,
+    nonce: &str,
+    aside: &Path,
+    bytes: &[u8],
+    applied: (&Path, &[pc::PatchPath]),
+) -> (bool, bool) {
+    if bytes.is_empty() {
+        return (true, true);
+    }
+    match pc::sync_applied(applied.0, applied.1, apply_sync_file, apply_sync_dir) {
+        Ok(()) => (true, true),
+        Err(e) => match hold_patch(out, nonce, aside, bytes) {
+            Some(held) => {
+                eprintln!("ap run: applied patch could not be synced: {e}; patch held at {held}");
+                (true, true)
+            }
+            None => {
+                eprintln!(
+                    "ap run: applied patch could not be synced: {e}; patch could not be held"
+                );
+                (false, false)
+            }
+        },
+    }
+}
 #[cfg(not(test))]
 fn hold_patch(out: &str, nonce: &str, aside: &Path, bytes: &[u8]) -> Option<String> {
     hold_patch_with(out, nonce, aside, bytes, |_, f| f.sync_all(), sync_parent)
@@ -4347,17 +4413,27 @@ fn attempt(
                     head = pc::head(s, &q.cwd);
                 }
                 let applied = match pc::screened(s, &q.cwd, &bytes, &q.instruction_files) {
-                    Ok(patch) if ok => pc::apply(s, q, made, &patch).map_err(pc::PatchErr::of),
+                    Ok(patch) if ok => pc::apply(s, q, made, &patch)
+                        .map(|member| (member, patch.top, patch.entries))
+                        .map_err(pc::PatchErr::of),
                     Ok(_) => Err(pc::PatchErr::of("not_ok")),
                     Err(err) => Err(err),
                 };
                 match applied {
-                    Ok(mut patch) => {
+                    Ok((mut patch, top, entries)) => {
                         if let Some(head) = &head {
                             patch["screened_head"] = json!(head);
                         }
                         record["patch"] = patch;
-                        should_drop = true;
+                        let (drop_it, is_answered) = settle_applied_patch(
+                            &q.out,
+                            &made.nonce,
+                            &pc::aside(s, &made.nonce),
+                            &bytes,
+                            (&top, &entries),
+                        );
+                        should_drop = drop_it;
+                        answered = is_answered;
                         (None, None, vec![])
                     }
                     Err(err) => (Some(err.reason), err.detail, bytes),
@@ -6103,6 +6179,238 @@ mod tests {
             pc::Fetched::Kept(kept_path.to_owned()),
         ));
         assert_eq!(std::fs::read_to_string(&rec).unwrap(), other);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: specs/ap/run.md#R88
+    // Fails on the code before: an `ok` author set `should_drop = true` right after `pc::apply`
+    // without syncing written/created files or created/renamed/deleted directories, and without
+    // falling back to `hold_patch` on sync failure or keeping the debt when both fail.
+    #[test]
+    fn pc_r88_applied_patch_syncs_before_drop_and_falls_back_to_hold() {
+        use super::{APPLY_SYNC_HOOK, HOLD_SYNC_HOOK, pc, settle_applied_patch};
+        use crate::check::Stages;
+        use crate::host::{Answer, Reply, System};
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+        use std::rc::Rc;
+
+        struct HookGuard;
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                APPLY_SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+                HOLD_SYNC_HOOK.with(|h| {
+                    *h.borrow_mut() = None;
+                });
+            }
+        }
+        struct FakeSys {
+            events: Rc<RefCell<Vec<String>>>,
+        }
+        impl System for FakeSys {
+            fn call(
+                &mut self,
+                _program: &str,
+                args: &[String],
+                _input: &Value,
+                _ms: u64,
+            ) -> Answer {
+                if args.iter().any(|a| a.contains("ap-stage-drop")) {
+                    self.events.borrow_mut().push("drop".to_owned());
+                    return Ok(Reply {
+                        success: true,
+                        exit: Some(0),
+                        bytes: vec![],
+                        stdout: vec![],
+                    });
+                }
+                Ok(Reply {
+                    success: false,
+                    exit: Some(1),
+                    bytes: vec![],
+                    stdout: vec![],
+                })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "ap-apply-sync-{}",
+            super::new_session_id(&crate::host::Host).unwrap()
+        ));
+        let top = base.join("cwd");
+        std::fs::create_dir_all(top.join("sub")).unwrap();
+        std::fs::write(top.join("a.txt"), b"changed\n").unwrap();
+        std::fs::write(top.join("sub/new.txt"), b"created\n").unwrap();
+        // `gone/old.txt` was deleted and `git apply` pruned `gone/`.
+        let owed_dir = base.join("pc-patches");
+        std::fs::create_dir_all(&owed_dir).unwrap();
+        let out = base.join("x.md");
+        let out_str = out.to_str().unwrap();
+        let stages = Stages {
+            ssh: "u@pc".to_owned(),
+            work: "/pc/work".to_owned(),
+        };
+        let key = "0123456789abcdef";
+        let patch = concat!(
+            "diff --git a/a.txt b/a.txt\n",
+            "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+changed\n",
+            "diff --git a/sub/new.txt b/sub/new.txt\n",
+            "new file mode 100644\n--- /dev/null\n+++ b/sub/new.txt\n@@ -0,0 +1 @@\n+created\n",
+            "diff --git a/gone/old.txt b/gone/old.txt\n",
+            "deleted file mode 100644\n--- a/gone/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let entries = vec![
+            pc::PatchPath {
+                path: "a.txt".to_owned(),
+                kind: pc::PatchKind::Modified,
+            },
+            pc::PatchPath {
+                path: "sub/new.txt".to_owned(),
+                kind: pc::PatchKind::Created,
+            },
+            pc::PatchPath {
+                path: "gone/old.txt".to_owned(),
+                kind: pc::PatchKind::Deleted,
+            },
+        ];
+        // Also verify `patch_kinds` classifies modified, created, deleted and renamed sections.
+        assert_eq!(
+            pc::patch_kinds(&patch),
+            vec![
+                pc::PatchKind::Modified,
+                pc::PatchKind::Created,
+                pc::PatchKind::Deleted,
+            ]
+        );
+        assert_eq!(
+            pc::patch_kinds(b"diff --git a/x b/y\nrename from x\nrename to y\n"),
+            vec![pc::PatchKind::Renamed]
+        );
+        let make_owed = |nonce: &str| {
+            let p = owed_dir.join(format!("{nonce}.json"));
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .read(true)
+                .create_new(true)
+                .open(&p)
+                .unwrap();
+            (
+                p,
+                pc::Owed::test_owed(owed_dir.join(format!("{nonce}.json")), f),
+            )
+        };
+        let set_hooks = |events: Rc<RefCell<Vec<String>>>,
+                         fail_apply: Option<&'static str>,
+                         fail_hold: Option<&'static str>| {
+            let e1 = Rc::clone(&events);
+            APPLY_SYNC_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |kind: &str, p: &Path| {
+                    e1.borrow_mut().push(format!("{kind}:{}", p.display()));
+                    if fail_apply == Some(kind) {
+                        Err(std::io::Error::other(format!("injected {kind} failure")))
+                    } else {
+                        Ok(())
+                    }
+                }));
+            });
+            let e2 = Rc::clone(&events);
+            HOLD_SYNC_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |kind: &str, _p: &Path| {
+                    e2.borrow_mut().push(format!("hold_{kind}"));
+                    if fail_hold == Some(kind) {
+                        Err(std::io::Error::other(format!(
+                            "injected hold_{kind} failure"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }));
+            });
+            HookGuard
+        };
+        let finish =
+            |sys: &mut FakeSys, nonce: &str, owed: pc::Owed, events: &Rc<RefCell<Vec<String>>>| {
+                let aside = owed_dir.join(format!("{nonce}.patch"));
+                let (should_drop, answered) =
+                    settle_applied_patch(out_str, nonce, &aside, &patch, (&top, &entries));
+                if should_drop {
+                    pc::drop_patch(sys, &stages, key, nonce);
+                }
+                if answered {
+                    events.borrow_mut().push("settle".to_owned());
+                    owed.settle();
+                }
+                (should_drop, answered, aside)
+            };
+
+        // (a) `ok` author: sync files, sync dirs (skipping pruned `gone/`), drop, settle.
+        let (debt_a, owed_a) = make_owed("nonce-a");
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let _g = set_hooks(Rc::clone(&events), None, None);
+        let mut sys = FakeSys {
+            events: Rc::clone(&events),
+        };
+        let (drop_a, ans_a, _) = finish(&mut sys, "nonce-a", owed_a, &events);
+        assert_eq!((drop_a, ans_a), (true, true));
+        assert!(!debt_a.exists());
+        let ev: Vec<String> = events.borrow().clone();
+        let drop_pos = ev.iter().position(|e| e == "drop").unwrap();
+        let settle_pos = ev.iter().position(|e| e == "settle").unwrap();
+        let file_a = format!("apply_sync_file:{}", top.join("a.txt").display());
+        let file_new = format!("apply_sync_file:{}", top.join("sub/new.txt").display());
+        let dir_sub = format!("apply_sync_dir:{}", top.join("sub").display());
+        let dir_top = format!("apply_sync_dir:{}", top.display());
+        assert!(!ev.iter().any(|e| e.contains("gone/old.txt")));
+        assert!(ev.iter().position(|e| e == &file_a).unwrap() < drop_pos);
+        assert!(ev.iter().position(|e| e == &file_new).unwrap() < drop_pos);
+        assert!(ev.iter().position(|e| e == &dir_sub).unwrap() < drop_pos);
+        assert!(ev.iter().position(|e| e == &dir_top).unwrap() < drop_pos);
+        assert!(drop_pos < settle_pos);
+        assert!(
+            ev.iter().position(|e| e == &file_new).unwrap()
+                < ev.iter().position(|e| e == &dir_sub).unwrap()
+        );
+        drop(_g);
+
+        // (b) Applied file sync fails -> falls back to `hold_patch`, then drops and settles.
+        let (debt_b, owed_b) = make_owed("nonce-b");
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let _g = set_hooks(Rc::clone(&events), Some("apply_sync_file"), None);
+        let mut sys = FakeSys {
+            events: Rc::clone(&events),
+        };
+        let (drop_b, ans_b, _) = finish(&mut sys, "nonce-b", owed_b, &events);
+        assert_eq!((drop_b, ans_b), (true, true));
+        assert!(!debt_b.exists());
+        let held_b = PathBuf::from(format!("{out_str}.nonce-b.patch"));
+        assert_eq!(std::fs::read(&held_b).unwrap(), patch);
+        let ev: Vec<String> = events.borrow().clone();
+        let hold_f = ev.iter().position(|e| e == "hold_sync_file").unwrap();
+        let hold_d = ev.iter().position(|e| e == "hold_sync_dir").unwrap();
+        let drop_pos = ev.iter().position(|e| e == "drop").unwrap();
+        let settle_pos = ev.iter().position(|e| e == "settle").unwrap();
+        assert!(hold_f < hold_d && hold_d < drop_pos && drop_pos < settle_pos);
+        drop(_g);
+
+        // (c) Both applied dir sync and `hold_patch` fail -> no drop, debt stays.
+        let (debt_c, owed_c) = make_owed("nonce-c");
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let _g = set_hooks(Rc::clone(&events), Some("apply_sync_dir"), Some("sync_dir"));
+        let mut sys = FakeSys {
+            events: Rc::clone(&events),
+        };
+        let (drop_c, ans_c, aside_c) = finish(&mut sys, "nonce-c", owed_c, &events);
+        assert_eq!((drop_c, ans_c), (false, false));
+        assert!(debt_c.exists());
+        assert!(!PathBuf::from(format!("{out_str}.nonce-c.patch")).exists());
+        assert!(!aside_c.exists());
+        assert!(!events.borrow().iter().any(|e| e == "drop" || e == "settle"));
+        drop(_g);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

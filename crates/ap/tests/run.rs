@@ -19557,6 +19557,100 @@ fn pc_r88_restarted_mark_unwritable_keeps_debt_and_makes_no_patch() {
     assert!(!owed_path.exists());
 }
 
+// spec: specs/ap/run.md#R88
+// Fails on the code before: `PATCH_FETCH` exited 1 when `.restarted` could not be written, which
+// `take_patch` read as `Silent`, so `collect` stopped before fetching the second key's debt.
+#[test]
+fn pc_r88_restarted_mark_unwritable_skips_only_that_key_and_collects_later_debt() {
+    let mut f = Fake::owing("author-fail");
+    let owed1_path = f.owed().remove(0);
+    let owed1: Value = serde_json::from_slice(&std::fs::read(&owed1_path).unwrap()).unwrap();
+    let key1 = owed1["key"].as_str().unwrap().to_owned();
+    let nonce1 = owed1["nonce"].as_str().unwrap().to_owned();
+    // Ensure owed1 sorts BEFORE owed2.
+    let owed1_sorted = owed1_path
+        .parent()
+        .unwrap()
+        .join("00000000-0000-0000-0000-000000000001.json");
+    std::fs::rename(&owed1_path, &owed1_sorted).unwrap();
+    let pc_patch1 = f.t.join("pcwork/egress").join(format!("{nonce1}.patch"));
+    let restarted1 =
+        f.t.join("pcwork/egress")
+            .join(format!("{nonce1}.patch.restarted"));
+    let tree_lock1 = f.t.join("pcwork/locks").join(format!("{key1}.tree"));
+    std::fs::remove_file(&pc_patch1).unwrap();
+    let head = git_in(&f.p("cwd"), &["rev-parse", "HEAD"]);
+    std::fs::write(
+        &tree_lock1,
+        format!(
+            "{nonce1} {} 00000000-0000-0000-0000-000000000000\n",
+            head.trim()
+        ),
+    )
+    .unwrap();
+    // Block `.restarted` for key1 with a symlink so `[ ! -L "$f.restarted" ]` fails even as root.
+    std::os::unix::fs::symlink("/nonexistent", &restarted1).unwrap();
+
+    // Second debt on a different key that sorts later and has a ready patch.
+    let key2 = "fedcba9876543210";
+    let nonce2 = "00000000-0000-0000-0000-000000000002";
+    let out2 = f.p("x2.md");
+    let unit2 = "ap-run-owed-2.scope";
+    let rec2 = json!({
+        "role": "implementer", "runtime": "claude", "model": "m", "effort": "low",
+        "account": "pc-u", "session": "s2", "cwd": f.p("cwd"), "unit": unit2,
+        "state": "failed", "patch": null, "patch_reason": "pc_patch_waiting",
+        "patch_detail": null, "attempts": [{"patch_reason": "pc_patch_waiting", "patch_detail": null}]
+    });
+    std::fs::write(format!("{out2}.run.json"), rec2.to_string()).unwrap();
+    let owed2_path = owed1_path.parent().unwrap().join(format!("{nonce2}.json"));
+    std::fs::write(
+        &owed2_path,
+        json!({
+            "out": out2, "unit": unit2, "nonce": nonce2, "key": key2,
+            "ssh": owed1["ssh"], "work": owed1["work"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let patch2 = making("later.txt", "100644", "ok");
+    std::fs::write(
+        f.t.join("pcwork/egress").join(format!("{nonce2}.patch")),
+        &patch2,
+    )
+    .unwrap();
+
+    let cwd3 = f.p("cwd3");
+    std::fs::create_dir_all(&cwd3).unwrap();
+    git_in(&cwd3, &["init", "-q"]);
+    std::fs::write(format!("{cwd3}/z.txt"), "z\n").unwrap();
+    git_in(&cwd3, &["add", "z.txt"]);
+    git_in(&cwd3, &["commit", "-q", "-m", "z"]);
+    git_in(
+        &cwd3,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let mut look = f.look("y.md");
+    look["cwd"] = json!(cwd3);
+    let (v, status) = f.run(&look).unwrap();
+    assert_eq!(
+        (status, &v["host"]),
+        (0, &json!("pc")),
+        "pc_err={:?} v={v}",
+        f.text("y.md.pc.err")
+    );
+    assert!(
+        !pc_patch1.exists(),
+        "no patch may be made without .restarted"
+    );
+    assert!(owed1_sorted.exists(), "key1 debt must stay");
+    assert!(tree_lock1.exists(), "key1 tree lock must stay");
+    assert_eq!(f.record("x.md")["patch_reason"], json!("pc_patch_waiting"));
+    assert!(!owed2_path.exists(), "key2 debt must be collected");
+    let v2 = f.record("x2.md");
+    assert_eq!(v2["patch_reason"], json!("pc_patch_late"), "{v2}");
+}
+
 // ---- The token ceiling of a stage (specs/ap/run.md R86) ---------------------------------------
 
 /// A fake `claude` whose stream carries usage: one message of 600030 tokens (500000 of them cache
