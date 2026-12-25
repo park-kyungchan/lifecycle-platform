@@ -78,6 +78,11 @@ class LeadReviewTest(unittest.TestCase):
         r = self._run(REVIEW, self._rargs(g, "--part", "180")); self.assertEqual(r.returncode, 2); self.assertIn("no_verdict", r.stderr); self.assertEqual(len(self._calls("prompt")), 4)
         self.log.unlink(); self.cfg.update({"silent_part": 0, "silent_always": False, "adhoc_out": f"Verdict: repair\n{HEAD}\n\nBug.\n"}); self._save()
         self.assertEqual(self._run(REVIEW, self._rargs(g, "--part", "180")).returncode, 1); self.assertEqual(len(self._calls("prompt")), 3)  # a verdict is never asked again
+    def test_24_a_sentence_before_the_verdict_does_not_lose_it(self):
+        g = self.task / "g.md"; g.write_text("Goal."); pair = lambda v: f"Verdict: {v}\n{HEAD}\n"
+        for out, code in [("I searched first.\n" + pair("accept") + "\nFine.\n", 0), ("I searched first.\n" + pair("repair") + "\nBug.\n", 1), (pair("accept") + "\nBug.\n" + pair("repair"), 2), ("Text.\nVerdict: accept\n\n" + HEAD + "\n", 2)]:
+            self.log.unlink(missing_ok=True); self.cfg["adhoc_out"] = out; self._save(); r = self._run(REVIEW, self._rargs(g)); self.assertEqual(r.returncode, code, out)
+            if code < 2: self.assertTrue(r.stdout.startswith(pair("repair" if code else "accept"))); self.assertIn("I searched first.", r.stdout)
     def test_05_owner_word_passed_to_start(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         for extra, want in [((), None), (("--owner-word", "w-1"), "w-1")]:
