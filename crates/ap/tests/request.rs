@@ -3105,6 +3105,182 @@ fn r27_prompt_hook_settles_earlier_unverified_requests_without_touching_new_or_o
     assert_eq!(wrapped.inner.request("rq3")["status"], "current");
     assert_eq!(wrapped.inner.request("rq3")["words_verified"], false);
 }
+// spec: specs/ap/request.md#R27
+// spec: specs/ap/request.md#R28
+#[test]
+fn r27_prompt_hook_settles_oldest_within_five_seconds_and_leaves_rest_for_next_prompt() {
+    struct TickingClock {
+        inner: F,
+        clock: std::time::Instant,
+        step: std::time::Duration,
+    }
+    impl System for TickingClock {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            if args.first().map(String::as_str) == Some("action")
+                && input["action_type"] == "supersede_request"
+            {
+                self.clock += self.step;
+            }
+            self.inner.call(program, args, input, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn home(&self) -> Option<std::path::PathBuf> {
+            self.inner.home()
+        }
+        fn work_root(&self) -> std::path::PathBuf {
+            self.inner.work_root()
+        }
+        fn now(&self) -> std::time::Instant {
+            self.clock
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    let seed = || {
+        let mut f = F::new();
+        f.wall -= std::time::Duration::from_secs(8);
+        assert_eq!(
+            hook(&mut f, None, &submitted("alpha early note")),
+            Some(unverified("rq3"))
+        );
+        run(
+            &mut f,
+            &json!({"op": "route", "request_id": "rt-a", "agent": "lead", "session": "sess-1",
+                "request": "rq3", "intent": "open"}),
+        );
+        f.wall += std::time::Duration::from_secs(2);
+        assert_eq!(
+            hook(&mut f, None, &submitted("beta early note")),
+            Some(unverified("rq4"))
+        );
+        run(
+            &mut f,
+            &json!({"op": "route", "request_id": "rt-b", "agent": "lead", "session": "sess-1",
+                "request": "rq4", "aside": "hold note"}),
+        );
+        f.wall += std::time::Duration::from_secs(2);
+        assert_eq!(
+            hook(&mut f, None, &submitted("gamma early note")),
+            Some(unverified("rq5"))
+        );
+        run(
+            &mut f,
+            &json!({"op": "route", "request_id": "rt-c", "agent": "lead", "session": "sess-1",
+                "request": "rq5", "unit": "u1"}),
+        );
+        let gamma_said_at = f.request("rq5")["said_at"].as_str().unwrap().to_owned();
+        let gamma_topic = f.request("rq5")["topic"].as_str().unwrap().to_owned();
+        f.wall += std::time::Duration::from_secs(2);
+        f.files.insert(
+            hooked(),
+            lines(&[
+                typed("2026-11-17T11:59:51.000Z", "start"),
+                answer("2026-11-17T11:59:51.500Z"),
+                json!({"type": "queue-operation", "operation": "enqueue",
+                    "timestamp": "2026-11-17T11:59:52.100Z", "content": "alpha early note"}),
+                json!({"type": "queue-operation", "operation": "enqueue",
+                    "timestamp": "2026-11-17T11:59:54.100Z", "content": "beta early note"}),
+                json!({"type": "queue-operation", "operation": "enqueue",
+                    "timestamp": "2026-11-17T11:59:56.100Z", "content": "gamma early note"}),
+            ]),
+        );
+        (f, gamma_said_at, gamma_topic)
+    };
+
+    // UserPromptSubmit: clock advances 3s per supersede; rq3 and rq4 settle whole with routes,
+    // rq5 is not begun (6s >= 5s), printed line and rq6 stay unchanged; next prompt settles rq5.
+    let (f, gamma_said_at, gamma_topic) = seed();
+    let mut wrapped = TickingClock {
+        inner: f,
+        clock: std::time::Instant::now(),
+        step: std::time::Duration::from_secs(3),
+    };
+    let reads_before = wrapped.inner.reads.get();
+    assert_eq!(
+        hook(&mut wrapped, None, &submitted("fourth prompt note")),
+        Some(unverified("rq6"))
+    );
+    assert_eq!(wrapped.inner.request("rq3")["status"], "superseded");
+    assert_eq!(wrapped.inner.request("rq4")["status"], "superseded");
+    assert_eq!(wrapped.inner.request("rq5")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq5")["words_verified"], false);
+    assert_eq!(wrapped.inner.request("rq5")["route"], "subject");
+    assert_eq!(wrapped.inner.request("rq5")["subject"]["native_key"], "u1");
+    let alpha = wrapped
+        .inner
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "alpha early note")
+        .expect("verified copy of alpha");
+    assert_eq!(alpha.1["words_verified"], true);
+    assert_eq!(alpha.1["route"], "subject");
+    assert_eq!(alpha.1["subject"]["object_type"], "intent");
+    assert_eq!(alpha.1["subject"]["native_key"], "open");
+    assert_eq!(alpha.1["supersedes"]["native_key"], "rq3");
+    let beta = wrapped
+        .inner
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "beta early note")
+        .expect("verified copy of beta");
+    assert_eq!(beta.1["words_verified"], true);
+    assert_eq!(beta.1["route"], "aside");
+    assert_eq!(beta.1["route_reason"], "hold note");
+    assert_eq!(beta.1["supersedes"]["native_key"], "rq4");
+    assert_eq!(wrapped.inner.request("rq6")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq6")["words_verified"], false);
+    assert_eq!(wrapped.inner.reads.get(), reads_before + 1);
+
+    // Next prompt settles rq5 with its unit route.
+    wrapped.inner.wall += std::time::Duration::from_secs(2);
+    assert_eq!(
+        hook(&mut wrapped, None, &submitted("fifth prompt note")),
+        Some(unverified("rq9"))
+    );
+    assert_eq!(wrapped.inner.request("rq5")["status"], "superseded");
+    let gamma = wrapped
+        .inner
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "gamma early note")
+        .expect("verified copy of gamma");
+    assert_eq!(gamma.1["words_verified"], true);
+    assert_eq!(gamma.1["record"], hooked());
+    assert_eq!(gamma.1["said_at"], gamma_said_at);
+    assert_eq!(gamma.1["topic"], gamma_topic);
+    assert_eq!(gamma.1["route"], "subject");
+    assert_eq!(gamma.1["subject"]["object_type"], "unit");
+    assert_eq!(gamma.1["subject"]["native_key"], "u1");
+    assert_eq!(gamma.1["supersedes"]["native_key"], "rq5");
+    assert_eq!(wrapped.inner.request("rq6")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq6")["words_verified"], false);
+    assert_eq!(wrapped.inner.request("rq9")["status"], "current");
+    assert_eq!(wrapped.inner.request("rq9")["words_verified"], false);
+
+    // Stop keeps no such bound: all three settle with the same ticking clock.
+    let (f, _, _) = seed();
+    let mut wrapped = TickingClock {
+        inner: f,
+        clock: std::time::Instant::now(),
+        step: std::time::Duration::from_secs(3),
+    };
+    let reads_before = wrapped.inner.reads.get();
+    hook(&mut wrapped, None, &stopped("sess-1"));
+    assert_eq!(wrapped.inner.request("rq3")["status"], "superseded");
+    assert_eq!(wrapped.inner.request("rq4")["status"], "superseded");
+    assert_eq!(wrapped.inner.request("rq5")["status"], "superseded");
+    assert_eq!(wrapped.inner.reads.get(), reads_before + 1);
+}
 /// A change of the fake before a call.
 type Setup = Box<dyn Fn(&mut F)>;
 // spec: specs/ap/request.md#R27
