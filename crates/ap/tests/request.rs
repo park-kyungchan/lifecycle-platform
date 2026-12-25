@@ -5828,13 +5828,18 @@ fn r27_prompt_settling_deadline_retries_timeout_and_lost_route() {
         back_advance: std::time::Duration,
         search_ms: Option<u64>,
         route_ms: Option<u64>,
+        sup_ms: Vec<u64>,
         saw_sup: bool,
         busy_sup: bool,
         busy_back: bool,
         busy_route: bool,
-        cut_sup_once: bool,
+        cut_sup_left: usize,
+        apply_cut_sup: bool,
+        cut_sup_no_door: bool,
+        cut_sup_absent_door: bool,
         sup_rids: Vec<String>,
         fail_back_once: bool,
+        cut_route_once: bool,
         refuse_route_after: Option<usize>,
         route_calls: usize,
     }
@@ -5848,13 +5853,18 @@ fn r27_prompt_settling_deadline_retries_timeout_and_lost_route() {
                 back_advance: std::time::Duration::ZERO,
                 search_ms: None,
                 route_ms: None,
+                sup_ms: vec![],
                 saw_sup: false,
                 busy_sup: false,
                 busy_back: false,
                 busy_route: false,
-                cut_sup_once: false,
+                cut_sup_left: 0,
+                apply_cut_sup: false,
+                cut_sup_no_door: false,
+                cut_sup_absent_door: false,
                 sup_rids: vec![],
                 fail_back_once: false,
+                cut_route_once: false,
                 refuse_route_after: None,
                 route_calls: 0,
             }
@@ -5872,16 +5882,33 @@ fn r27_prompt_settling_deadline_retries_timeout_and_lost_route() {
             }
             if cmd == "action" && input["action_type"] == "supersede_request" {
                 self.saw_sup = true;
+                self.sup_ms.push(ms);
                 self.sup_rids
                     .push(input["request_id"].as_str().unwrap().to_owned());
                 if self.busy_sup {
                     self.busy_sup = false;
                     return refused("store_busy");
                 }
-                if self.cut_sup_once {
-                    self.cut_sup_once = false;
-                    let _ = self.inner.call(program, args, input, ms);
-                    self.clock += self.sup_advance;
+                if self.cut_sup_left > 0 {
+                    self.cut_sup_left -= 1;
+                    if self.apply_cut_sup {
+                        let _ = self.inner.call(program, args, input, ms);
+                    }
+                    if self.cut_sup_absent_door {
+                        return Err(Failure {
+                            code: "no_door",
+                            field: "AP_DOOR_SERVICE".into(),
+                            detail: Value::Null,
+                        });
+                    }
+                    if self.cut_sup_no_door {
+                        return Err(Failure {
+                            code: "no_door",
+                            field: "AP_DOOR_SERVICE".into(),
+                            detail: json!({"cause": "no_answer"}),
+                        });
+                    }
+                    self.clock += std::time::Duration::from_millis(ms);
                     return Err(Failure {
                         code: "process_failed",
                         field: "ont".into(),
@@ -5912,6 +5939,16 @@ fn r27_prompt_settling_deadline_retries_timeout_and_lost_route() {
                 if self.busy_route {
                     self.busy_route = false;
                     return refused("store_busy");
+                }
+                if self.cut_route_once {
+                    self.cut_route_once = false;
+                    let _ = self.inner.call(program, args, input, ms);
+                    self.clock += std::time::Duration::from_millis(ms);
+                    return Err(Failure {
+                        code: "process_failed",
+                        field: "ont".into(),
+                        detail: json!({"cause": "timeout"}),
+                    });
                 }
                 self.route_calls += 1;
                 if self.refuse_route_after == Some(self.route_calls) {
@@ -5979,14 +6016,14 @@ fn r27_prompt_settling_deadline_retries_timeout_and_lost_route() {
     assert!(s.route_ms.unwrap() <= 300, "{:?}", s.route_ms);
     assert_eq!(s.inner.request("rq5")["subject"]["native_key"], "open");
 
-    // When read-back consumes the entire 10 s deadline, route is not sent and line says route lost.
+    // When read-back consumes the entire 10 s deadline, route gets no answer and line says not confirmed.
     let mut s = Scripted::new(seed_routed("exhaust readback"));
     s.sup_advance = std::time::Duration::from_millis(200);
     s.back_advance = std::time::Duration::from_millis(9_800);
     assert_eq!(
         hook(&mut s, None, &submitted("next exhaust")),
         Some(format!(
-            "{}\nap request: settled rq3 -> rq5 (route lost: route it again).",
+            "{}\nap request: settled rq3 -> rq5 (route not confirmed: read it).",
             unverified("rq4")
         ))
     );
@@ -6008,12 +6045,75 @@ fn r27_prompt_settling_deadline_retries_timeout_and_lost_route() {
     assert_eq!(s.inner.request("rq3")["status"], "superseded");
     assert_eq!(s.inner.request("rq5")["subject"]["native_key"], "open");
 
-    // 3. Supersede applied but timed out repeats once with the same request id and applies the route.
+    // 3. Supersede applied but timed out after using its full bound (<= 4 s) repeats once with
+    //    the same request id inside the 10 s deadline, gets already_applied and applies the route.
     let mut s = Scripted::new(seed_routed("cut supersede"));
-    s.cut_sup_once = true;
-    s.sup_advance = std::time::Duration::from_secs(3);
+    let start = s.clock;
+    s.cut_sup_left = 1;
+    s.apply_cut_sup = true;
     assert_eq!(
         hook(&mut s, None, &submitted("next cut")),
+        Some(format!(
+            "{}\nap request: settled rq3 -> rq5.",
+            unverified("rq4")
+        ))
+    );
+    assert!(s.sup_ms[0] <= 4_000, "{:?}", s.sup_ms);
+    assert_eq!(s.sup_rids.len(), 2);
+    assert_eq!(s.sup_rids[0], s.sup_rids[1]);
+    assert_eq!(s.inner.request("rq5")["subject"]["native_key"], "open");
+    assert!(s.clock.duration_since(start) <= std::time::Duration::from_secs(10));
+
+    // 3b. Repeat unanswered too: prints not known to be settled, begins no further request, <= 10 s.
+    let seed_two = |first: &str, second: &str| {
+        let mut f = F::new();
+        f.wall -= std::time::Duration::from_secs(4);
+        assert_eq!(
+            hook(&mut f, None, &submitted(first)),
+            Some(unverified("rq3"))
+        );
+        f.wall += std::time::Duration::from_secs(2);
+        assert_eq!(
+            hook(&mut f, None, &submitted(second)),
+            Some(unverified("rq4"))
+        );
+        f.wall += std::time::Duration::from_secs(2);
+        f.files.insert(
+            hooked(),
+            lines(&[
+                json!({"type": "queue-operation", "operation": "enqueue",
+                    "timestamp": "2026-11-17T11:59:56.100Z", "content": first}),
+                json!({"type": "queue-operation", "operation": "enqueue",
+                    "timestamp": "2026-11-17T11:59:58.100Z", "content": second}),
+            ]),
+        );
+        f
+    };
+    let mut s = Scripted::new(seed_two("cut both one", "cut both two"));
+    let start = s.clock;
+    s.cut_sup_left = 2;
+    s.apply_cut_sup = true;
+    assert_eq!(
+        hook(&mut s, None, &submitted("next cut both")),
+        Some(format!(
+            "{}\nap request: settled rq3 (not known to be settled: read it).",
+            unverified("rq5")
+        ))
+    );
+    assert!(s.sup_ms[0] <= 4_000, "{:?}", s.sup_ms);
+    assert_eq!(s.sup_rids.len(), 2);
+    assert_eq!(s.sup_rids[0], s.sup_rids[1]);
+    assert_eq!(s.inner.request("rq4")["status"], "current");
+    assert_eq!(s.inner.request("rq4")["words_verified"], false);
+    assert!(s.clock.duration_since(start) <= std::time::Duration::from_secs(10));
+
+    // 3c. Post-send door cut repeats (and stops on second cut even before 2 s); absent door does not.
+    let mut s = Scripted::new(seed_routed("door cut once"));
+    s.cut_sup_left = 1;
+    s.apply_cut_sup = true;
+    s.cut_sup_no_door = true;
+    assert_eq!(
+        hook(&mut s, None, &submitted("next door cut")),
         Some(format!(
             "{}\nap request: settled rq3 -> rq5.",
             unverified("rq4")
@@ -6022,6 +6122,44 @@ fn r27_prompt_settling_deadline_retries_timeout_and_lost_route() {
     assert_eq!(s.sup_rids.len(), 2);
     assert_eq!(s.sup_rids[0], s.sup_rids[1]);
     assert_eq!(s.inner.request("rq5")["subject"]["native_key"], "open");
+
+    let mut s = Scripted::new(seed_two("door cut both one", "door cut both two"));
+    s.cut_sup_left = 2;
+    s.apply_cut_sup = true;
+    s.cut_sup_no_door = true;
+    assert_eq!(
+        hook(&mut s, None, &submitted("next door cut both")),
+        Some(format!(
+            "{}\nap request: settled rq3 (not known to be settled: read it).",
+            unverified("rq5")
+        ))
+    );
+    assert_eq!(s.sup_rids.len(), 2);
+    assert_eq!(s.inner.request("rq4")["status"], "current");
+
+    let mut s = Scripted::new(seed_routed("door absent"));
+    s.cut_sup_left = 1;
+    s.cut_sup_absent_door = true;
+    assert_eq!(
+        hook(&mut s, None, &submitted("next door absent")),
+        Some(unverified("rq4"))
+    );
+    assert_eq!(s.sup_rids.len(), 1);
+    assert_eq!(s.inner.request("rq3")["status"], "current");
+
+    // 3d. Route applied but unanswered after using its ms: line says route not confirmed.
+    let mut s = Scripted::new(seed_routed("cut route"));
+    let start = s.clock;
+    s.cut_route_once = true;
+    assert_eq!(
+        hook(&mut s, None, &submitted("next cut route")),
+        Some(format!(
+            "{}\nap request: settled rq3 -> rq5 (route not confirmed: read it).",
+            unverified("rq4")
+        ))
+    );
+    assert_eq!(s.inner.request("rq5")["subject"]["native_key"], "open");
+    assert!(s.clock.duration_since(start) <= std::time::Duration::from_secs(10));
 
     // 4. No request is begun once more than 2 seconds of settling have passed.
     let mut s = Scripted::new(seed_routed("late start"));

@@ -18,6 +18,7 @@ const SEEN_CACHE_ENV: &str = "AP_REQUEST_SEEN_FILE";
 const SEEN_CACHE_CAP: usize = 512;
 const SEEN_LOCK_BUDGET: Duration = Duration::from_millis(100);
 const PROMPT_SETTLE_START: Duration = Duration::from_secs(2);
+const PROMPT_SETTLE_SUP_FIRST: Duration = Duration::from_secs(4);
 const PROMPT_SETTLE_TOTAL: Duration = Duration::from_secs(10);
 const STANDING_RULES_DEFAULT: &str = "/root/.agents/STANDING-RULES.md";
 const STANDING_RULES_ENV: &str = "AP_STANDING_RULES_FILE";
@@ -1598,11 +1599,18 @@ fn prompt_hook(
             if !settled.is_empty() {
                 let pairs: Vec<String> = settled
                     .iter()
-                    .map(|(old, new, route_lost)| {
-                        if *route_lost {
-                            format!("{old} -> {new} (route lost: route it again)")
-                        } else {
-                            format!("{old} -> {new}")
+                    .map(|item| match item {
+                        Settled::Replaced { old, new, route } => match route {
+                            SettledRoute::Kept => format!("{old} -> {new}"),
+                            SettledRoute::Unconfirmed => {
+                                format!("{old} -> {new} (route not confirmed: read it)")
+                            }
+                            SettledRoute::Lost => {
+                                format!("{old} -> {new} (route lost: route it again)")
+                            }
+                        },
+                        Settled::Unknown(old) => {
+                            format!("{old} (not known to be settled: read it)")
                         }
                     })
                     .collect();
@@ -1653,7 +1661,7 @@ fn prompt_recorded(
     store: Option<&str>,
     r: &Value,
     path: Option<&str>,
-) -> Result<Option<(String, Option<String>, Vec<(String, String, bool)>)>, String> {
+) -> Result<Option<(String, Option<String>, Vec<Settled>)>, String> {
     let invalid = || "invalid_input".to_owned();
     let session = shaped(r, "session_id", 64, "._:-").map_err(|_| invalid())?;
     let path = path.ok_or_else(invalid)?;
@@ -1995,21 +2003,37 @@ struct Settle<'a> {
     bounded: bool,
     preloaded: Option<&'a [u8]>,
 }
+enum SettledRoute {
+    Kept,
+    Unconfirmed,
+    Lost,
+}
+enum Settled {
+    Replaced {
+        old: String,
+        new: String,
+        route: SettledRoute,
+    },
+    Unknown(String),
+}
 /// Re-reads the admitted session record (unless `preloaded`) and supersedes each current
 /// unverified hook record of `session` (except `skip`, if given) whose user line is now present
 /// in the record with a verified one (the words that line settles, same `said_at`, carrying over
 /// any existing route). When `bounded`, the initial search gets at most `PROMPT_SETTLE_START`
 /// (2 s, one attempt), no new request is begun after `PROMPT_SETTLE_START`, and once begun its
 /// supersede, read-back and route each keep one `store_busy` retry sharing one deadline
-/// `PROMPT_SETTLE_TOTAL` (10 s) from when settling began; a timed-out supersede is repeated once
-/// with the same request id inside that deadline. After an applied supersede, a failed read-back
-/// still applies the route and names the replacement. Returns `(old_key, new_key, route_lost)`,
-/// or `Err(())` only when the store search fails.
+/// `PROMPT_SETTLE_TOTAL` (10 s) from when settling began; the first supersede attempt gets at most
+/// `PROMPT_SETTLE_SUP_FIRST` (4 s) within that deadline. An unanswered supersede (a timeout or a
+/// cut door call) is repeated once with the same request id inside the deadline (or with `Stop`'s
+/// own bounds when unbounded); if the repeat is also unanswered, the old key is returned as
+/// `Settled::Unknown` and settling begins no further request. After an applied supersede, a failed
+/// read-back still applies the route and names the replacement. Returns `Err(())` only when the
+/// store search fails.
 fn upgrade_unverified_hook_records(
     s: &mut impl System,
     store: Option<&str>,
     cfg: Settle<'_>,
-) -> Result<Vec<(String, String, bool)>, ()> {
+) -> Result<Vec<Settled>, ()> {
     let Settle {
         session,
         path,
@@ -2091,23 +2115,36 @@ fn upgrade_unverified_hook_records(
         );
         let sup_rid = format!("{rid_base}-sup");
         let sup = match finish_deadline {
-            Some(dl) => match store::supersede_request_until(
-                s,
-                store,
-                &actor,
-                sup_rid.clone(),
-                p.clone(),
-                (1, dl),
-            ) {
-                Err(f) if store::is_timeout(&f) => {
-                    store::supersede_request_until(s, store, &actor, sup_rid, p, (1, dl))
+            Some(dl) => {
+                let first_dl = dl.min(s.now() + PROMPT_SETTLE_SUP_FIRST);
+                match store::supersede_request_until(
+                    s,
+                    store,
+                    &actor,
+                    sup_rid.clone(),
+                    p.clone(),
+                    (1, first_dl),
+                ) {
+                    Err(f) if store::is_unanswered(&f) => {
+                        store::supersede_request_until(s, store, &actor, sup_rid, p, (1, dl))
+                    }
+                    other => other,
+                }
+            }
+            None => match store::supersede_request(s, store, &actor, sup_rid.clone(), p.clone()) {
+                Err(f) if store::is_unanswered(&f) => {
+                    store::supersede_request(s, store, &actor, sup_rid, p)
                 }
                 other => other,
             },
-            None => store::supersede_request(s, store, &actor, sup_rid, p),
         };
-        let Ok(applied) = sup else {
-            continue;
+        let applied = match sup {
+            Ok(applied) => applied,
+            Err(f) if store::is_unanswered(&f) => {
+                replaced.push(Settled::Unknown(old_key));
+                break;
+            }
+            Err(_) => continue,
         };
         let Some(new_key) = applied
             .created()
@@ -2117,8 +2154,9 @@ fn upgrade_unverified_hook_records(
             continue;
         };
         let _ = read_back_until(s, store, (topic, said_at), &new_key, finish_deadline);
-        let route_lost = route.is_some_and(|route| {
-            apply_route_until(
+        let route_state = match route {
+            None => SettledRoute::Kept,
+            Some(route) => match apply_route_until(
                 s,
                 store,
                 &actor,
@@ -2126,10 +2164,17 @@ fn upgrade_unverified_hook_records(
                 &new_key,
                 &route,
                 finish_deadline.map(|dl| (1, dl)),
-            )
-            .is_err()
+            ) {
+                Ok(_) => SettledRoute::Kept,
+                Err(f) if store::is_unanswered(&f) => SettledRoute::Unconfirmed,
+                Err(_) => SettledRoute::Lost,
+            },
+        };
+        replaced.push(Settled::Replaced {
+            old: old_key,
+            new: new_key,
+            route: route_state,
         });
-        replaced.push((old_key, new_key, route_lost));
     }
     Ok(replaced)
 }

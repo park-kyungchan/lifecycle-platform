@@ -1456,6 +1456,10 @@ pub fn call_service(socket_path: &Path, request: &Value, ms: u64) -> Result<Repl
             Err(fail(static_code, &field, json!({"code": code})))
         }
         Some(Closing::Ended(reason)) => Err(fail("no_door", "AP_DOOR_SERVICE", json!(reason))),
-        _ => Err(error("no_door", "AP_DOOR_SERVICE")),
+        _ => Err(fail(
+            "no_door",
+            "AP_DOOR_SERVICE",
+            json!({"cause": "no_answer"}),
+        )),
     }
 }

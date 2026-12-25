@@ -132,6 +132,12 @@ fn rem_ms(s: &impl System, deadline: std::time::Instant, kind: &str) -> Result<u
 pub fn is_timeout(f: &Failure) -> bool {
     f.code == "process_failed" && f.detail["cause"] == "timeout"
 }
+/// Whether `f` is a call that ended without an answer after it may have been sent (`timeout`,
+/// or a `no_door` from `call_service` after the request was written).
+pub fn is_unanswered(f: &Failure) -> bool {
+    is_timeout(f)
+        || (f.code == "no_door" && (f.detail["cause"] == "no_answer" || f.detail.is_string()))
+}
 /// Route non-root `ap` calls transparently through `/run/ap-door/door.sock` (override
 /// `AP_DOOR_SERVICE`) when `AP_DOOR_SERVICE` is set or the default socket exists (`specs/ap/door.md` R11).
 pub(crate) fn service_socket(s: &impl System) -> Option<String> {
