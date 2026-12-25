@@ -1457,7 +1457,7 @@ pub fn at<T>(r: Result<T, Failure>, step: &str) -> Result<T, Failure> {
     })
 }
 const SUPERSEDE_MAX_STEPS: usize = 5;
-const SUPERSEDE_LOOKUP_MS: u64 = 5_000;
+pub(crate) const SUPERSEDE_LOOKUP_MS: u64 = 5_000;
 
 /// Follows `supersedes` forward from `key` (at most `SUPERSEDE_MAX_STEPS` steps) using `ont search`
 /// on `{"eq": ["supersedes", id("request", cur)]}` within one 5 s total bound (no retry, ignoring
@@ -1466,6 +1466,16 @@ const SUPERSEDE_LOOKUP_MS: u64 = 5_000;
 /// failure, timeout, cycle, ambiguity, no successor, or a chain ending in a non-current request.
 pub fn current_request(s: &mut impl System, store: Option<&str>, key: &str) -> Option<String> {
     let deadline = s.now() + Duration::from_millis(SUPERSEDE_LOOKUP_MS);
+    current_request_until(s, store, key, deadline)
+}
+
+/// As `current_request`, bounded by `deadline` so several lookups share one 5 s total budget.
+pub(crate) fn current_request_until(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    deadline: std::time::Instant,
+) -> Option<String> {
     let mut cur = key.to_owned();
     let mut seen = std::collections::HashSet::new();
     seen.insert(cur.clone());

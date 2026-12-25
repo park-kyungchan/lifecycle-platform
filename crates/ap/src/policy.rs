@@ -1410,15 +1410,20 @@ pub fn guard(
     }
     if requests.is_empty() {
         let mut detail = json!({"changed": c.all(), "requests": cited.requests});
-        let found: Vec<Value> = superseded
-            .into_iter()
-            .filter_map(|key| {
-                store::current_request(s, store, key)
-                    .map(|cur| json!({"request": key, "current": cur}))
-            })
-            .collect();
-        if !found.is_empty() {
-            detail["superseded"] = Value::Array(found);
+        if !superseded.is_empty() {
+            let deadline = s.now() + std::time::Duration::from_millis(store::SUPERSEDE_LOOKUP_MS);
+            let mut found = vec![];
+            for key in superseded {
+                if deadline.saturating_duration_since(s.now()).as_millis() == 0 {
+                    break;
+                }
+                if let Some(cur) = store::current_request_until(s, store, key, deadline) {
+                    found.push(json!({"request": key, "current": cur}));
+                }
+            }
+            if !found.is_empty() {
+                detail["superseded"] = Value::Array(found);
+            }
         }
         return Err(fail("model_list_requires_owner_request", "request", detail));
     }

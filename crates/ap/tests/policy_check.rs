@@ -2548,6 +2548,133 @@ fn r26_superseded_citation_reports_current_without_accepting() {
 
 // spec: specs/ap/policy.md#R26
 #[test]
+fn r26_superseded_lookups_share_one_five_second_deadline() {
+    use ap::policy::{Citations, guard};
+    use std::time::{Duration, Instant};
+
+    struct SlowSearch {
+        inner: Store,
+        start: Instant,
+        elapsed: Duration,
+        search_ms: Vec<u64>,
+        consume_ms: u64,
+    }
+    impl System for SlowSearch {
+        fn now(&self) -> Instant {
+            self.start + self.elapsed
+        }
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            if args.first().map(String::as_str) == Some("search") {
+                self.search_ms.push(ms);
+                let spent = self.consume_ms.min(ms);
+                self.elapsed += Duration::from_millis(spent);
+                if spent == ms {
+                    return Err(ap::host::Failure {
+                        code: "process_failed",
+                        field: "ont".into(),
+                        detail: json!({"cause": "timeout"}),
+                    });
+                }
+            }
+            self.inner.call(program, args, input, ms)
+        }
+    }
+
+    let base = with_leads();
+    let mut head = base.clone();
+    head["models"]["allowed"] = json!(["changed"]);
+    let rq = |status: &str, supersedes: Option<&str>| {
+        let mut o = json!({
+            "status": status,
+            "words_verified": true,
+            "kind": "order",
+            "words": "w"
+        });
+        if let Some(prev) = supersedes {
+            o["supersedes"] = json!({"object_type": "request", "native_key": prev});
+        }
+        o
+    };
+    let cited = Citations {
+        requests: vec![
+            "act-rq-old-1".into(),
+            "act-rq-old-2".into(),
+            "act-rq-old-3".into(),
+        ],
+        eval_runs: vec![],
+    };
+    let objects = vec![
+        ("request", "act-rq-old-1", rq("superseded", None)),
+        (
+            "request",
+            "act-rq-cur-1",
+            rq("current", Some("act-rq-old-1")),
+        ),
+        ("request", "act-rq-old-2", rq("superseded", None)),
+        (
+            "request",
+            "act-rq-cur-2",
+            rq("current", Some("act-rq-old-2")),
+        ),
+        ("request", "act-rq-old-3", rq("superseded", None)),
+        (
+            "request",
+            "act-rq-cur-3",
+            rq("current", Some("act-rq-old-3")),
+        ),
+    ];
+
+    // 1. A search that uses up the full 5 s leaves the refusal unchanged within one 5 s budget.
+    let mut slow = SlowSearch {
+        inner: Store {
+            objects: objects.clone(),
+            gets: vec![],
+        },
+        start: Instant::now(),
+        elapsed: Duration::ZERO,
+        search_ms: vec![],
+        consume_ms: 5_000,
+    };
+    let e = guard(&mut slow, None, &base, &head, &cited, true).unwrap_err();
+    assert_eq!(slow.search_ms, vec![5_000]);
+    assert!(slow.elapsed <= Duration::from_secs(5));
+    assert_eq!(e.code, "model_list_requires_owner_request");
+    assert_eq!(e.field, "request");
+    assert_eq!(
+        e.detail,
+        json!({
+            "changed": ["models.allowed"],
+            "requests": ["act-rq-old-1", "act-rq-old-2", "act-rq-old-3"]
+        })
+    );
+
+    // 2. A later key receives only the remaining time; unreached entries are left out.
+    let mut partial = SlowSearch {
+        inner: Store {
+            objects,
+            gets: vec![],
+        },
+        start: Instant::now(),
+        elapsed: Duration::ZERO,
+        search_ms: vec![],
+        consume_ms: 3_000,
+    };
+    let e = guard(&mut partial, None, &base, &head, &cited, true).unwrap_err();
+    assert_eq!(partial.search_ms, vec![5_000, 2_000]);
+    assert!(partial.elapsed <= Duration::from_secs(5));
+    assert_eq!(e.code, "model_list_requires_owner_request");
+    assert_eq!(
+        e.detail,
+        json!({
+            "changed": ["models.allowed"],
+            "requests": ["act-rq-old-1", "act-rq-old-2", "act-rq-old-3"],
+            "superseded": [{"request": "act-rq-old-1", "current": "act-rq-cur-1"}]
+        })
+    );
+}
+
+// spec: specs/ap/policy.md#R26
+#[test]
 fn r26_the_command_compares_two_files() {
     let dir = scratch("guard");
     let (base, head) = (dir.join("base.json"), dir.join("head.json"));
