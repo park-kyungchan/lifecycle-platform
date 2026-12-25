@@ -287,11 +287,13 @@ struct FailedSettingsRead {
     last_good_read_at: String,
 }
 
-fn read_settings(
-    s: &impl System,
-    dir: &Path,
-    now: u64,
-) -> Result<(Value, Option<FailedSettingsRead>), String> {
+struct SettingsFile {
+    answer: Value,
+    failed_read: Option<FailedSettingsRead>,
+    last_good_repos: BTreeMap<String, (u64, Value)>,
+}
+
+fn read_settings(s: &impl System, dir: &Path, now: u64) -> Result<SettingsFile, String> {
     let path = dir.join("settings.json");
     let path_str = path.to_string_lossy();
     let bytes = match s.read(&path_str) {
@@ -350,29 +352,83 @@ fn read_settings(
         }
         Some(_) => return Err("settings.json malformed".to_owned()),
     };
+    let last_good_repos = match obj.get("last_good_repos") {
+        None | Some(Value::Null) => {
+            let mut map = BTreeMap::new();
+            if let Some((lg_read_at, _, lg_answer)) = last_good
+                && let Some(repos) = lg_answer["repositories"].as_array()
+            {
+                for entry in repos {
+                    if let Some(repo) = entry["repository"].as_str()
+                        && entry["result"].as_str().is_some_and(|r| r != "failed")
+                    {
+                        map.insert(repo.to_owned(), (lg_read_at, entry.clone()));
+                    }
+                }
+            }
+            map
+        }
+        Some(Value::Object(raw)) => {
+            let mut map = BTreeMap::new();
+            for (repo, val) in raw {
+                let Some(m) = val.as_object() else {
+                    return Err("settings.json malformed".to_owned());
+                };
+                let Some(ts) = m.get("read_at").and_then(Value::as_str).and_then(epoch) else {
+                    return Err("settings.json malformed".to_owned());
+                };
+                let Some(entry) = m.get("entry").filter(|e| e.is_object()) else {
+                    return Err("settings.json malformed".to_owned());
+                };
+                map.insert(repo.clone(), (ts, entry.clone()));
+            }
+            map
+        }
+        Some(_) => return Err("settings.json malformed".to_owned()),
+    };
     let age = now.saturating_sub(read_at);
     if age > SETTINGS_MAX_AGE {
         return Err(format!("settings.json stale {} min", age / 60));
     }
     if let Some(c) = cause {
+        // A legacy `settings.json` written before per-repository handling kept `cause: "failed"`
+        // alongside the parsed JSON answer; read it repository by repository as well.
+        if c == "failed" && answer.is_object() {
+            return Ok(SettingsFile {
+                answer: answer.clone(),
+                failed_read: None,
+                last_good_repos,
+            });
+        }
         if let Some((lg_read_at, lg_read_at_str, lg_answer)) = last_good
             && now.saturating_sub(lg_read_at) <= SETTINGS_MAX_AGE
         {
-            return Ok((
-                lg_answer.clone(),
-                Some(FailedSettingsRead {
+            return Ok(SettingsFile {
+                answer: lg_answer.clone(),
+                failed_read: Some(FailedSettingsRead {
                     cause: c.to_owned(),
                     read_at: read_at_str.to_owned(),
                     last_good_read_at: lg_read_at_str.to_owned(),
                 }),
-            ));
+                last_good_repos,
+            });
         }
         return Err(format!("settings read {c}"));
     }
-    Ok((answer.clone(), None))
+    Ok(SettingsFile {
+        answer: answer.clone(),
+        failed_read: None,
+        last_good_repos,
+    })
 }
 
-fn collect_settings(v: &Value, out: &mut Vec<Signal>) -> Result<(), String> {
+fn collect_settings(
+    v: &Value,
+    now: u64,
+    last_good_repos: &BTreeMap<String, (u64, Value)>,
+    out: &mut Vec<Signal>,
+    unknown: &mut Vec<String>,
+) -> Result<(), String> {
     let repos = v["repositories"]
         .as_array()
         .filter(|_| v["mode"] == "check")
@@ -384,14 +440,42 @@ fn collect_settings(v: &Value, out: &mut Vec<Signal>) -> Result<(), String> {
         let result = entry["result"]
             .as_str()
             .ok_or_else(|| format!("github/apply entry for {repo} lacks result"))?;
-        let diffs = entry["differences"]
+        let _ = entry["differences"]
             .as_array()
             .ok_or_else(|| format!("github/apply entry for {repo} lacks differences"))?;
-        match result {
-            "failed" => return Err(format!("github/apply failed for {repo}")),
+        let effective = if result == "failed" {
+            if let Some((lg_read_at, lg_entry)) = last_good_repos.get(repo)
+                && now.saturating_sub(*lg_read_at) <= SETTINGS_MAX_AGE
+                && lg_entry["result"].as_str().is_some_and(|r| r != "failed")
+            {
+                lg_entry
+            } else {
+                let code = entry["code"].as_str().unwrap_or("-");
+                out.push(Signal::new(
+                    format!("settings {repo} unreadable"),
+                    Severity::Act,
+                    &format!("{repo} could not be read by github/apply"),
+                    format!("repository {repo}, result failed, code {code}"),
+                ));
+                let fam = format!("settings {repo}");
+                if !unknown.iter().any(|u| u == &fam) {
+                    unknown.push(fam);
+                }
+                continue;
+            }
+        } else {
+            entry
+        };
+        let eff_result = effective["result"]
+            .as_str()
+            .ok_or_else(|| format!("github/apply entry for {repo} lacks result"))?;
+        let diffs = effective["differences"]
+            .as_array()
+            .ok_or_else(|| format!("github/apply entry for {repo} lacks differences"))?;
+        match eff_result {
             "same" | "differs" | "refused" => {
-                if result == "refused" {
-                    let code = entry["code"].as_str().unwrap_or("-");
+                if eff_result == "refused" {
+                    let code = effective["code"].as_str().unwrap_or("-");
                     out.push(Signal::new(
                         format!("settings {repo} classic protection"),
                         Severity::Act,
@@ -741,8 +825,8 @@ pub(crate) fn detect(
                 collect_dependabot(s, policy, repo, &mut r.signals)?;
             }
         }
-        let (answer, failed_read) = read_settings(s, dir, now)?;
-        if let Some(failed) = failed_read {
+        let settings = read_settings(s, dir, now)?;
+        if let Some(failed) = settings.failed_read {
             r.signals.push(Signal::new(
                 format!("settings read {}", failed.cause),
                 Severity::Act,
@@ -756,7 +840,13 @@ pub(crate) fn detect(
                 ),
             ));
         }
-        collect_settings(&answer, &mut r.signals)?;
+        collect_settings(
+            &settings.answer,
+            now,
+            &settings.last_good_repos,
+            &mut r.signals,
+            &mut r.unknown,
+        )?;
         collect_trunk_missing(s, repos_map.keys(), &mut r.signals)?;
     } else {
         r.unknown.extend([

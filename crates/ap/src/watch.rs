@@ -259,7 +259,8 @@ pub fn families(detector: &str) -> Vec<String> {
     all
 }
 /// The family of a finding of `detector`: the longest family that is a prefix of its summary
-/// (for `storage`, each `stage3 <metric>` is its own family).
+/// (for `storage`, each `stage3 <metric>` is its own family; for `checks`, each
+/// `settings <repository>` is its own family).
 pub fn family(detector: &str, summary: &str) -> Option<String> {
     if detector == "storage"
         && let Some(metric) = summary
@@ -269,16 +270,27 @@ pub fn family(detector: &str, summary: &str) -> Option<String> {
     {
         return Some(format!("stage3 {metric}"));
     }
+    if detector == "checks"
+        && let Some(repo) = summary
+            .strip_prefix("settings ")
+            .and_then(|rest| rest.split([' ', ':']).next())
+            .filter(|r| !r.is_empty() && r.contains('/'))
+    {
+        return Some(format!("settings {repo}"));
+    }
     let all = families(detector).into_iter();
     all.filter(|f| summary.starts_with(f.as_str()))
         .max_by_key(String::len)
 }
 /// Whether `fam` is frozen by `unknown` (`stage3` freezes every `stage3 <metric>` for `storage`
-/// when the record is absent or empty).
+/// when the record is absent or empty; `settings` freezes every `settings <repository>` for
+/// `checks` when the policy lacks repositories).
 fn family_unknown(detector: &str, unknown: &[String], fam: &str) -> bool {
-    unknown
-        .iter()
-        .any(|u| u == fam || (detector == "storage" && u == "stage3" && fam.starts_with("stage3 ")))
+    unknown.iter().any(|u| {
+        u == fam
+            || (detector == "storage" && u == "stage3" && fam.starts_with("stage3 "))
+            || (detector == "checks" && u == "settings" && fam.starts_with("settings "))
+    })
 }
 /// The native key of a signal's finding: `watch-<detector>-<16 hex of the SHA-256 of the signature>`.
 pub fn key(detector: &str, signature: &str) -> String {
@@ -487,6 +499,74 @@ fn prior_last_good(bytes: &[u8]) -> Value {
     Value::Null
 }
 
+fn valid_good_repo_entry(entry: &Value) -> bool {
+    entry.as_object().is_some_and(|e| {
+        e.get("repository")
+            .and_then(Value::as_str)
+            .is_some_and(|r| !r.is_empty())
+            && e.get("result")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r != "failed")
+    })
+}
+
+fn seed_good_repos(out: &mut Map<String, Value>, read_at: &str, answer: &Value) {
+    if epoch(read_at).is_none() {
+        return;
+    }
+    let Some(repos) = answer["repositories"].as_array() else {
+        return;
+    };
+    for entry in repos {
+        if valid_good_repo_entry(entry)
+            && let Some(repo) = entry["repository"].as_str()
+        {
+            out.insert(repo.to_owned(), json!({"read_at": read_at, "entry": entry}));
+        }
+    }
+}
+
+/// Extract the previous per-repository good entries from an existing `settings.json`.
+fn prior_last_good_repos(bytes: &[u8]) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(bytes) else {
+        return out;
+    };
+    if let Some(Value::Object(map)) = obj.get("last_good_repos") {
+        for (repo, val) in map {
+            let valid = val.as_object().is_some_and(|m| {
+                m.get("read_at")
+                    .and_then(Value::as_str)
+                    .and_then(epoch)
+                    .is_some()
+                    && m.get("entry").is_some_and(|e| {
+                        valid_good_repo_entry(e) && e["repository"].as_str() == Some(repo.as_str())
+                    })
+            });
+            if valid {
+                out.insert(repo.clone(), val.clone());
+            }
+        }
+        return out;
+    }
+    // Migrate from a legacy `settings.json` without `last_good_repos`.
+    if let Some(Value::Object(lg)) = obj.get("last_good")
+        && let Some(lg_read_at) = lg.get("read_at").and_then(Value::as_str)
+        && let Some(lg_answer) = lg.get("answer").filter(|a| a.is_object())
+    {
+        seed_good_repos(&mut out, lg_read_at, lg_answer);
+    }
+    if obj
+        .get("cause")
+        .is_some_and(|c| c.is_null() || c == "failed")
+        && let Some(read_at) = obj.get("read_at").and_then(Value::as_str)
+        && let Some(answer) = obj.get("answer").filter(|a| a.is_object())
+    {
+        seed_good_repos(&mut out, read_at, answer);
+    }
+    out
+}
+
 /// `--read-settings` (R1, R2, R25): run `github/apply --check` and write `settings.json`.
 fn read_settings(s: &mut impl System, dir: &Path) -> (Value, u8) {
     let prior_bytes = s.read(&dir.join("settings.json").to_string_lossy()).ok();
@@ -500,9 +580,6 @@ fn read_settings(s: &mut impl System, dir: &Path) -> (Value, u8) {
                     .ok()
                     .filter(Value::is_object)
                 {
-                    Some(ans) if answer_has_failed_repo(&ans) => {
-                        (json!(code), json!("failed"), ans)
-                    }
                     Some(ans) => (json!(code), Value::Null, ans),
                     None => (json!(code), json!("not_json"), Value::Null),
                 }
@@ -523,17 +600,36 @@ fn read_settings(s: &mut impl System, dir: &Path) -> (Value, u8) {
             (Value::Null, json!(cause), Value::Null)
         }
     };
-    let last_good = if cause.is_null() {
+    let last_good = if cause.is_null() && !answer_has_failed_repo(&answer) {
         json!({"read_at": read_at, "answer": answer})
     } else {
         prior_bytes.as_deref().map_or(Value::Null, prior_last_good)
     };
+    let mut last_good_repos = prior_bytes
+        .as_deref()
+        .map_or_else(Map::new, prior_last_good_repos);
+    if cause.is_null()
+        && let Some(repos) = answer["repositories"].as_array()
+    {
+        let mut fresh_names = BTreeSet::new();
+        for entry in repos {
+            if let Some(repo) = entry["repository"].as_str() {
+                fresh_names.insert(repo.to_owned());
+                if valid_good_repo_entry(entry) {
+                    last_good_repos
+                        .insert(repo.to_owned(), json!({"read_at": read_at, "entry": entry}));
+                }
+            }
+        }
+        last_good_repos.retain(|repo, _| fresh_names.contains(repo));
+    }
     let v = json!({
         "read_at": read_at,
         "exit": exit,
         "cause": cause,
         "answer": answer,
         "last_good": last_good,
+        "last_good_repos": Value::Object(last_good_repos),
     });
     match replace_file(dir, "settings.json", format!("{v}\n").as_bytes()) {
         Ok(()) => (v, 0),
