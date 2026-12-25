@@ -3341,7 +3341,10 @@ fn reviews_same_family_pairs_validation() {
     // Model matching `models.never` as `opus` directly is also refused.
     {
         let mut p = repo.clone();
-        p["models"]["never"].as_array_mut().unwrap().push(json!("opus"));
+        p["models"]["never"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("opus"));
         let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
         assert_eq!((reader, failure.code), (Some("reviews"), "policy_invalid"));
         assert!(

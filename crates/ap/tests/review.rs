@@ -5416,7 +5416,16 @@ fn r6_r14_same_family_pairs_admission() {
     std::fs::write(wt.join("guarded.rs"), b"base\n").unwrap();
     std::fs::write(wt.join("gate-target.sh"), b"base\n").unwrap();
     gate_put_list(&wt, br#"{"paths":["gate-target.sh"]}"#);
-    GateHarness::run_git(&wt, &["add", "README.md", "safe.txt", "guarded.rs", "gate-target.sh"]);
+    GateHarness::run_git(
+        &wt,
+        &[
+            "add",
+            "README.md",
+            "safe.txt",
+            "guarded.rs",
+            "gate-target.sh",
+        ],
+    );
     let base_sha = GateHarness::commit_at(&wt, "base", None);
     GateHarness::run_git(&wt, &["push", "--quiet", "origin", "main"]);
     GateHarness::run_git(&h.clone, &["fetch", "--quiet", "origin", "main"]);
@@ -5426,35 +5435,55 @@ fn r6_r14_same_family_pairs_admission() {
     std::fs::write(wt.join("safe.txt"), b"changed\n").unwrap();
     GateHarness::run_git(&wt, &["add", "safe.txt"]);
     let safe_head = GateHarness::commit_at(&wt, "safe change", None);
-    GateHarness::run_git(&h.clone, &["fetch", "--quiet", wt.to_str().unwrap(), &safe_head]);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &safe_head],
+    );
 
     // Branch 2: one guarded path changed.
     GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "guarded-br", &base_sha]);
     std::fs::write(wt.join("guarded.rs"), b"changed\n").unwrap();
     GateHarness::run_git(&wt, &["add", "guarded.rs"]);
     let guarded_head = GateHarness::commit_at(&wt, "guarded change", None);
-    GateHarness::run_git(&h.clone, &["fetch", "--quiet", wt.to_str().unwrap(), &guarded_head]);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &guarded_head],
+    );
 
     // Branch 3: one path matching ci/gate-files.json changed.
     GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "gate-br", &base_sha]);
     std::fs::write(wt.join("gate-target.sh"), b"changed\n").unwrap();
     GateHarness::run_git(&wt, &["add", "gate-target.sh"]);
     let gate_head = GateHarness::commit_at(&wt, "gate change", None);
-    GateHarness::run_git(&h.clone, &["fetch", "--quiet", wt.to_str().unwrap(), &gate_head]);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &gate_head],
+    );
 
     // Branch 4: base with corrupt ci/gate-files.json.
-    GateHarness::run_git(&wt, &["checkout", "--quiet", "-b", "corrupt-base-br", &base_sha]);
+    GateHarness::run_git(
+        &wt,
+        &["checkout", "--quiet", "-b", "corrupt-base-br", &base_sha],
+    );
     gate_put_list(&wt, b"{not json");
     let corrupt_base = GateHarness::commit_at(&wt, "corrupt gate list", None);
     std::fs::write(wt.join("safe.txt"), b"changed2\n").unwrap();
     GateHarness::run_git(&wt, &["add", "safe.txt"]);
     let corrupt_head = GateHarness::commit_at(&wt, "safe on corrupt", None);
-    GateHarness::run_git(&h.clone, &["fetch", "--quiet", wt.to_str().unwrap(), &corrupt_head]);
+    GateHarness::run_git(
+        &h.clone,
+        &["fetch", "--quiet", wt.to_str().unwrap(), &corrupt_head],
+    );
 
-    h.files.insert(PROMPT.to_owned(), b"Review prompt\n".to_vec());
+    h.files
+        .insert(PROMPT.to_owned(), b"Review prompt\n".to_vec());
 
     let clone_path = h.clone.to_str().unwrap().to_owned();
-    let set_policy = |h: &mut GateHarness, pairs: Option<Value>, with_rank: bool, with_approval: bool, mapped: bool| {
+    let set_policy = |h: &mut GateHarness,
+                      pairs: Option<Value>,
+                      with_rank: bool,
+                      with_approval: bool,
+                      mapped: bool| {
         let mut p = admission_policy(Some(true));
         p["models"]["allowed"] =
             json!(["opus", "sonnet", "gemini-4-neon-high", "gemini-helium-high"]);
@@ -5490,7 +5519,12 @@ fn r6_r14_same_family_pairs_admission() {
         }
         std::fs::write(&h.policy, serde_json::to_vec(&p).unwrap()).unwrap();
     };
-    let req_with = |author_model: Option<&str>, reviewer: &str, author_family: Option<&str>, base: Option<&str>, head: &str, with_pr: bool| {
+    let req_with = |author_model: Option<&str>,
+                    reviewer: &str,
+                    author_family: Option<&str>,
+                    base: Option<&str>,
+                    head: &str,
+                    with_pr: bool| {
         let mut r = admission_request(reviewer, author_family);
         r["head"] = json!(head);
         if let Some(b) = base {
@@ -5553,7 +5587,14 @@ fn r6_r14_same_family_pairs_admission() {
         execute(
             &mut h,
             "start",
-            &req_with(Some("opus"), "opus", None, Some(&base_sha), &safe_head, true),
+            &req_with(
+                Some("opus"),
+                "opus",
+                None,
+                Some(&base_sha),
+                &safe_head,
+                true
+            ),
         )
         .unwrap()
         .1,
@@ -5565,7 +5606,14 @@ fn r6_r14_same_family_pairs_admission() {
     let detail = refusal(
         &mut h,
         "start",
-        &req_with(Some("opus"), "opus", None, Some(&base_sha), &guarded_head, true),
+        &req_with(
+            Some("opus"),
+            "opus",
+            None,
+            Some(&base_sha),
+            &guarded_head,
+            true,
+        ),
         "review_same_family",
         "model",
     );
@@ -5575,10 +5623,21 @@ fn r6_r14_same_family_pairs_admission() {
     assert_eq!(detail["paths"], json!(["guarded.rs"]));
     h.finish();
 
-    let mut req_word = req_with(Some("opus"), "opus", None, Some(&base_sha), &guarded_head, true);
+    let mut req_word = req_with(
+        Some("opus"),
+        "opus",
+        None,
+        Some(&base_sha),
+        &guarded_head,
+        true,
+    );
     req_word["owner_word"] = json!("w-guarded");
     h.steps = VecDeque::from(vec![
-        word_get("w-guarded", same_family_word("owner/repo#12:same_family_review"), NOW),
+        word_get(
+            "w-guarded",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW,
+        ),
         search_reviews(vec![]),
         pr(&guarded_head, "OPEN", "main"),
         start_step(
@@ -5596,7 +5655,14 @@ fn r6_r14_same_family_pairs_admission() {
     let detail = refusal(
         &mut h,
         "start",
-        &req_with(Some("opus"), "opus", None, Some(&base_sha), &gate_head, true),
+        &req_with(
+            Some("opus"),
+            "opus",
+            None,
+            Some(&base_sha),
+            &gate_head,
+            true,
+        ),
         "review_same_family",
         "model",
     );
@@ -5604,10 +5670,21 @@ fn r6_r14_same_family_pairs_admission() {
     assert_eq!(detail["paths"], json!(["gate-target.sh"]));
     h.finish();
 
-    let mut req_gate_word = req_with(Some("opus"), "opus", None, Some(&base_sha), &gate_head, true);
+    let mut req_gate_word = req_with(
+        Some("opus"),
+        "opus",
+        None,
+        Some(&base_sha),
+        &gate_head,
+        true,
+    );
     req_gate_word["owner_word"] = json!("w-gate");
     h.steps = VecDeque::from(vec![
-        word_get("w-gate", same_family_word("owner/repo#12:same_family_review"), NOW),
+        word_get(
+            "w-gate",
+            same_family_word("owner/repo#12:same_family_review"),
+            NOW,
+        ),
         search_reviews(vec![]),
         pr(&gate_head, "OPEN", "main"),
         start_step(
@@ -5625,22 +5702,62 @@ fn r6_r14_same_family_pairs_admission() {
     let detail = refusal(
         &mut h,
         "start",
-        &req_with(Some("opus"), "opus", None, Some(&base_sha), &safe_head, false),
+        &req_with(
+            Some("opus"),
+            "opus",
+            None,
+            Some(&base_sha),
+            &safe_head,
+            false,
+        ),
         "review_same_family",
         "model",
     );
-    assert_eq!(detail, json!({"family": "anthropic", "author_family": "anthropic"}));
+    assert_eq!(
+        detail,
+        json!({"family": "anthropic", "author_family": "anthropic"})
+    );
     h.finish();
 
     // 5. Paths unreadable (missing base, base == head, corrupt gate list, unmapped repo, missing units.approval): refused.
     for (label, b, hd, with_approval, mapped) in [
         ("missing_base", None, safe_head.as_str(), true, true),
-        ("same_base_head", Some(safe_head.as_str()), safe_head.as_str(), true, true),
-        ("corrupt_gate_list", Some(corrupt_base.as_str()), corrupt_head.as_str(), true, true),
-        ("unmapped_repo", Some(base_sha.as_str()), safe_head.as_str(), true, false),
-        ("missing_approval", Some(base_sha.as_str()), safe_head.as_str(), false, true),
+        (
+            "same_base_head",
+            Some(safe_head.as_str()),
+            safe_head.as_str(),
+            true,
+            true,
+        ),
+        (
+            "corrupt_gate_list",
+            Some(corrupt_base.as_str()),
+            corrupt_head.as_str(),
+            true,
+            true,
+        ),
+        (
+            "unmapped_repo",
+            Some(base_sha.as_str()),
+            safe_head.as_str(),
+            true,
+            false,
+        ),
+        (
+            "missing_approval",
+            Some(base_sha.as_str()),
+            safe_head.as_str(),
+            false,
+            true,
+        ),
     ] {
-        set_policy(&mut h, Some(json!([["opus", "opus"]])), true, with_approval, mapped);
+        set_policy(
+            &mut h,
+            Some(json!([["opus", "opus"]])),
+            true,
+            with_approval,
+            mapped,
+        );
         let detail = refusal(
             &mut h,
             "start",
@@ -5661,7 +5778,14 @@ fn r6_r14_same_family_pairs_admission() {
         let detail = refusal(
             &mut h,
             "start",
-            &req_with(Some("opus"), reviewer, None, Some(&base_sha), &safe_head, true),
+            &req_with(
+                Some("opus"),
+                reviewer,
+                None,
+                Some(&base_sha),
+                &safe_head,
+                true,
+            ),
             "review_below_author",
             "model",
         );
@@ -5674,7 +5798,14 @@ fn r6_r14_same_family_pairs_admission() {
         let detail = refusal(
             &mut h,
             "start",
-            &req_with(Some("sonnet"), reviewer, None, Some(&base_sha), &safe_head, true),
+            &req_with(
+                Some("sonnet"),
+                reviewer,
+                None,
+                Some(&base_sha),
+                &safe_head,
+                true,
+            ),
             "review_same_family",
             "model",
         );
@@ -5703,7 +5834,14 @@ fn r6_r14_same_family_pairs_admission() {
         execute(
             &mut h,
             "start",
-            &req_with(Some("gemini-helium-high"), "opus", None, Some(&base_sha), &safe_head, true),
+            &req_with(
+                Some("gemini-helium-high"),
+                "opus",
+                None,
+                Some(&base_sha),
+                &safe_head,
+                true
+            ),
         )
         .unwrap()
         .1,
@@ -5715,7 +5853,14 @@ fn r6_r14_same_family_pairs_admission() {
     refusal(
         &mut h,
         "start",
-        &req_with(None, "opus", Some("anthropic"), Some(&base_sha), &safe_head, true),
+        &req_with(
+            None,
+            "opus",
+            Some("anthropic"),
+            Some(&base_sha),
+            &safe_head,
+            true,
+        ),
         "invalid_input",
         "author_model",
     );
@@ -5726,7 +5871,14 @@ fn r6_r14_same_family_pairs_admission() {
     refusal(
         &mut h,
         "start",
-        &req_with(None, "opus", Some("anthropic"), Some(&base_sha), &safe_head, true),
+        &req_with(
+            None,
+            "opus",
+            Some("anthropic"),
+            Some(&base_sha),
+            &safe_head,
+            true,
+        ),
         "review_same_family",
         "model",
     );
@@ -5737,7 +5889,14 @@ fn r6_r14_same_family_pairs_admission() {
     refusal(
         &mut h,
         "start",
-        &req_with(Some("opus"), "opus", None, Some(&base_sha), &safe_head, true),
+        &req_with(
+            Some("opus"),
+            "opus",
+            None,
+            Some(&base_sha),
+            &safe_head,
+            true,
+        ),
         "review_same_family",
         "model",
     );

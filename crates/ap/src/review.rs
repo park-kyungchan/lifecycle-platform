@@ -930,9 +930,8 @@ fn start_admission(
         return Err(fail(
             "review_same_family",
             "model",
-            pair_refusal.unwrap_or_else(|| {
-                json!({"family": model_family, "author_family": author})
-            }),
+            pair_refusal
+                .unwrap_or_else(|| json!({"family": model_family, "author_family": author})),
         ));
     }
     let Some(cfg) = crate::status::quota::config(&policy)? else {

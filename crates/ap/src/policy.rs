@@ -563,7 +563,10 @@ pub(crate) fn parse_same_family_pairs(
                 ));
             }
         }
-        if out.iter().any(|(a, rev): &(String, String)| a == author && rev == reviewer) {
+        if out
+            .iter()
+            .any(|(a, rev): &(String, String)| a == author && rev == reviewer)
+        {
             return Err(invalid_member(
                 &format!("reviews.same_family_pairs.{i}"),
                 "names a pair given twice",
