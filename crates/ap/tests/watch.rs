@@ -246,6 +246,12 @@ struct F {
     reviews: Vec<(String, Value)>,
     /// Whether the `review` search fails.
     review_search_fails: bool,
+    /// `hold` objects in the store, keyed by native key.
+    holds: BTreeMap<String, Value>,
+    /// Optional page size for fake `hold` search replies to exercise `continuation` paging.
+    hold_page_size: Option<usize>,
+    /// Whether the `hold` search fails.
+    hold_search_fails: bool,
     /// `env ... agy usage --json` answer.
     agy_quota: Answer,
     /// `codex app-server` `account/rateLimits/read` `result` object; None closes stdout immediately.
@@ -339,6 +345,9 @@ impl F {
             run_search_fails: false,
             reviews: vec![],
             review_search_fails: false,
+            holds: BTreeMap::new(),
+            hold_page_size: None,
+            hold_search_fails: false,
             agy_quota: ok("{}"),
             codex_quota: None,
             batches: RefCell::default(),
@@ -837,6 +846,43 @@ impl F {
                         true,
                         &json!({"status": "ok", "result": {"basis": {"qualified": true},
                         "objects": objects, "continuation": null}}),
+                    )
+                }
+                Some("hold") => {
+                    if self.hold_search_fails {
+                        return json_reply(false, &json!({"status": "refused", "code": "busy"}));
+                    }
+                    let eq = &input["where"]["all"][0]["eq"];
+                    assert_eq!(eq[0], "status");
+                    let wanted = eq[1].as_str().unwrap();
+                    let all_objects: Vec<Value> = self
+                        .holds
+                        .iter()
+                        .filter(|(_, f)| f["status"] == wanted)
+                        .map(|(k, f)| json!({
+                            "id": {"object_type": "hold", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": k},
+                            "head": {"fields": wrap(f)}
+                        }))
+                        .collect();
+                    let (objects, continuation) = match self.hold_page_size {
+                        Some(page) if page > 0 => {
+                            let offset = input["continuation"]
+                                .as_str()
+                                .and_then(|c| c.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            let end = (offset + page).min(all_objects.len());
+                            let next = (end < all_objects.len()).then(|| json!(end.to_string()));
+                            (
+                                all_objects[offset..end].to_vec(),
+                                next.unwrap_or(Value::Null),
+                            )
+                        }
+                        _ => (all_objects, Value::Null),
+                    };
+                    json_reply(
+                        true,
+                        &json!({"status": "ok", "result": {"basis": {"qualified": true},
+                        "objects": objects, "continuation": continuation}}),
                     )
                 }
                 Some("agent_session") | Some("host") => json_reply(
@@ -3286,9 +3332,13 @@ fn r17_the_answer_and_the_exits() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(names.len(), 12);
+    assert_eq!(names.len(), 13);
     assert_eq!(
         v["detectors"]["sessions"],
+        json!({"state": "ok", "signals": 0})
+    );
+    assert_eq!(
+        v["detectors"]["holds"],
         json!({"state": "ok", "signals": 0})
     );
     assert_eq!(
@@ -3323,7 +3373,7 @@ fn r17_the_answer_and_the_exits() {
     let (v, exit) = f.run(&[]);
     assert_eq!(exit, 1);
     assert_eq!(v["failed"][0]["key"], "watch:delivery");
-    assert_eq!(v["failed"].as_array().unwrap().len(), 12);
+    assert_eq!(v["failed"].as_array().unwrap().len(), 13);
     assert!(f.dir.join("state.json").exists());
 }
 
@@ -9948,8 +9998,9 @@ fn j_failed(unit: &str, inv: &str, ts_secs: u64, cursor: &str, result: &str) -> 
 // spec: specs/ap/watch.md#R10
 // spec: specs/ap/watch.md#R13
 #[test]
-fn pass_order_stays_thirteen_and_pass_family_registered_on_delivery_and_records() {
-    assert_eq!(ap::watch::PASS_ORDER.len(), 13);
+fn pass_order_stays_fourteen_and_pass_family_registered_on_delivery_and_records() {
+    assert_eq!(ap::watch::PASS_ORDER.len(), 14);
+    assert!(ap::watch::PASS_ORDER.contains(&"holds"));
     assert!(!ap::watch::PASS_ORDER.contains(&"service-pass"));
     assert_eq!(
         family("delivery", "pass roles roles_install_failed").as_deref(),
@@ -11614,4 +11665,248 @@ fn delivery_current_pass_keeps_omitted_install_only_failures() {
     assert_eq!(v7["closed"], json!([]), "{v7}");
     assert_eq!(f.finding(&ek)["state"], "open");
     assert_eq!(f.finding(&iek)["state"], "open");
+}
+
+// ---- The detector `holds` (R60).
+
+fn hold_fields(effect: &str, until: &str, set_at: u64, status: &str) -> Value {
+    json!({
+        "effect": effect,
+        "until": until,
+        "set_at": utc(set_at),
+        "status": status,
+    })
+}
+
+// spec: specs/ap/watch.md#R60
+// spec: specs/ap/watch.md#R4
+// spec: specs/ap/watch.md#R5
+// spec: specs/ap/watch.md#R6
+// spec: specs/ap/watch.md#R7
+// spec: specs/ap/watch.md#R9
+#[test]
+fn r60_stale_hold_opens_act_finding_dedupes_and_closes_when_lifted() {
+    let mut f = F::quiet();
+    let old_key = "act-hold-old-001";
+    let fresh_key = "act-hold-fresh-002";
+    let edge_key = "act-hold-edge-003";
+    let old_set = f.now() - 15 * 86_400;
+    let fresh_set = f.now() - 13 * 86_400;
+    let edge_set = f.now() - 14 * 86_400;
+
+    f.holds.insert(
+        old_key.into(),
+        hold_fields(
+            "block delivery of staging unit until audit finishes",
+            "owner confirms staging audit ended",
+            old_set,
+            "active",
+        ),
+    );
+    f.holds.insert(
+        fresh_key.into(),
+        hold_fields(
+            "pause migration until backup completes",
+            "backup verified",
+            fresh_set,
+            "active",
+        ),
+    );
+    f.holds.insert(
+        edge_key.into(),
+        hold_fields(
+            "exact fourteen day hold",
+            "owner says go",
+            edge_set,
+            "active",
+        ),
+    );
+
+    let fk = k("holds", &format!("hold stale {old_key}"));
+    let fresh_fk = k("holds", &format!("hold stale {fresh_key}"));
+    let edge_fk = k("holds", &format!("hold stale {edge_key}"));
+
+    // Pass 1: 15-day hold opens one act finding; 13-day and exact 14-day holds open none.
+    let v1 = f.pass();
+    assert_eq!(
+        v1["detectors"]["holds"],
+        json!({"state": "ok", "signals": 1}),
+        "{v1}"
+    );
+    assert_eq!(v1["opened"], json!([fk.clone()]), "{v1}");
+    assert_eq!(v1["closed"], json!([]), "{v1}");
+    assert!(!f.findings.contains_key(&fresh_fk));
+    assert!(!f.findings.contains_key(&edge_fk));
+
+    let found = f.finding(&fk).clone();
+    assert_eq!(found["detector"], "watch:holds");
+    assert_eq!(found["kind"], "incident");
+    assert_eq!(found["severity"], "act");
+    assert_eq!(found["state"], "open");
+    let summary = found["summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with(&format!("hold stale {old_key}: ")),
+        "{summary}"
+    );
+    assert!(summary.contains("15 days old"), "{summary}");
+    assert!(
+        summary.contains("block delivery of staging unit"),
+        "{summary}"
+    );
+    assert!(summary.len() <= 600, "summary len {}", summary.len());
+    let evidence = found["evidence"].as_str().unwrap();
+    assert!(
+        evidence.contains("owner confirms staging audit ended"),
+        "{evidence}"
+    );
+    assert!(evidence.contains("ont get"), "{evidence}");
+    assert!(evidence.contains(old_key), "{evidence}");
+    assert!(evidence.len() <= 2_000, "evidence len {}", evidence.len());
+    assert_eq!(
+        family("holds", summary).as_deref(),
+        Some("hold stale"),
+        "{summary}"
+    );
+    // One hold search per pass, and never any lift_hold / set_hold write.
+    let hold_searches = f
+        .calls
+        .borrow()
+        .iter()
+        .filter(|c| {
+            c.0 == "ont"
+                && c.1.first().map(String::as_str) == Some("search")
+                && c.2["object_type"] == "hold"
+        })
+        .count();
+    assert_eq!(hold_searches, 1, "expected one search of hold");
+    assert!(
+        f.calls.borrow().iter().all(|c| {
+            let act = c.2["action_type"].as_str().unwrap_or("");
+            act != "lift_hold" && act != "set_hold"
+        }),
+        "watch must never modify holds"
+    );
+
+    // Pass 2 (5 min later): `old_key` opens no second finding; `edge_key` crosses 14 days and opens.
+    f.at(5);
+    let v2 = f.pass();
+    assert_eq!(v2["opened"], json!([edge_fk.clone()]), "{v2}");
+    assert_eq!(v2["seen"], json!([]), "{v2}");
+    assert_eq!(v2["closed"], json!([]), "{v2}");
+    assert_eq!(f.finding(&fk)["state"], "open");
+    assert_eq!(f.finding(&edge_fk)["severity"], "act");
+    assert!(!f.findings.contains_key(&fresh_fk));
+
+    // Pass 3 (10 min later): still no second finding for either active stale hold.
+    f.at(10);
+    let v3 = f.pass();
+    assert_eq!(v3["opened"], json!([]), "{v3}");
+    assert_eq!(v3["seen"], json!([]), "{v3}");
+    assert_eq!(v3["closed"], json!([]), "{v3}");
+
+    // Lift the hold: two clean passes close the finding (R6, R56) while `edge_fk` stays open.
+    f.holds.get_mut(old_key).unwrap()["status"] = json!("lifted");
+    f.at(15);
+    let v4 = f.pass_close2();
+    assert_eq!(v4["closed"], json!([fk.clone()]), "{v4}");
+    assert_eq!(f.finding(&fk)["state"], "closed");
+    assert_eq!(f.finding(&edge_fk)["state"], "open");
+    assert!(
+        f.finding(&fk)["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("not seen by ap watch holds at ")
+    );
+}
+
+// spec: specs/ap/watch.md#R60
+// spec: specs/ap/watch.md#R6
+// spec: specs/ap/watch.md#R15
+// spec: specs/ap/watch.md#R38
+#[test]
+fn r60_unreadable_hold_store_closes_nothing_and_reads_every_page() {
+    let mut f = F::quiet();
+    let k1 = "act-hold-page-1";
+    let k2 = "act-hold-page-2";
+    let old_set = f.now() - 20 * 86_400;
+    f.holds.insert(
+        k1.into(),
+        hold_fields("first page hold", "cond one", old_set, "active"),
+    );
+    f.holds.insert(
+        k2.into(),
+        hold_fields("second page hold", "cond two", old_set, "active"),
+    );
+    f.hold_page_size = Some(1);
+
+    let fk1 = k("holds", &format!("hold stale {k1}"));
+    let fk2 = k("holds", &format!("hold stale {k2}"));
+    let fu = k("holds", "unreadable");
+
+    let v1 = f.pass();
+    assert_eq!(
+        v1["detectors"]["holds"],
+        json!({"state": "ok", "signals": 2}),
+        "{v1}"
+    );
+    let mut want = vec![fk1.clone(), fk2.clone()];
+    want.sort();
+    assert_eq!(sorted(&v1["opened"]), want, "{v1}");
+
+    // Unreadable store: detector becomes unreadable, opens `unreadable`, closes nothing.
+    f.hold_search_fails = true;
+    f.at(5);
+    let v2 = f.pass();
+    assert_eq!(
+        v2["detectors"]["holds"],
+        json!({"state": "unreadable", "signals": 1}),
+        "{v2}"
+    );
+    assert_eq!(v2["opened"], json!([fu.clone()]), "{v2}");
+    assert_eq!(v2["closed"], json!([]), "{v2}");
+    assert_eq!(f.finding(&fk1)["state"], "open");
+    assert_eq!(f.finding(&fk2)["state"], "open");
+
+    f.at(10);
+    let v3 = f.pass();
+    assert_eq!(
+        v3["detectors"]["holds"],
+        json!({"state": "unreadable", "signals": 1}),
+        "{v3}"
+    );
+    assert_eq!(v3["closed"], json!([]), "{v3}");
+    assert_eq!(f.finding(&fk1)["state"], "open");
+    assert_eq!(f.finding(&fk2)["state"], "open");
+
+    // Store readable again: both holds still open, `unreadable` closes after two clean passes.
+    f.hold_search_fails = false;
+    f.at(15);
+    let v4 = f.pass_close2();
+    assert_eq!(v4["closed"], json!([fu.clone()]), "{v4}");
+    assert_eq!(f.finding(&fk1)["state"], "open");
+    assert_eq!(f.finding(&fk2)["state"], "open");
+}
+
+// spec: specs/ap/watch.md#R60
+// spec: specs/ap/watch.md#R9
+#[test]
+fn r60_hold_summary_and_evidence_bounds_hold_for_long_utf8_fields() {
+    let mut f = F::quiet();
+    let hk = format!("act-hold-long-{}", "x".repeat(120));
+    let long_effect = "가나다라마바사 ".repeat(30);
+    let long_until = "조건확인필요 ".repeat(50);
+    f.holds.insert(
+        hk.clone(),
+        hold_fields(&long_effect, &long_until, f.now() - 43 * 86_400, "active"),
+    );
+    let fk = k("holds", &format!("hold stale {hk}"));
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([fk.clone()]), "{v}");
+    let found = f.finding(&fk);
+    let summary = found["summary"].as_str().unwrap();
+    let evidence = found["evidence"].as_str().unwrap();
+    assert!(summary.contains("43 days old"), "{summary}");
+    assert!(summary.len() <= 600, "summary len {}", summary.len());
+    assert!(evidence.len() <= 2_000, "evidence len {}", evidence.len());
+    assert!(evidence.contains("ont get"), "{evidence}");
 }
