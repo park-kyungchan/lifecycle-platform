@@ -225,7 +225,11 @@ def close_fence(text):
     fch, fcount = fence
     return text.rstrip("\n") + "\n" + (fch * fcount)
 def join_parts(ans):
-    return "\n\n".join((f"## Part {i + 1}\n" if len(parts) > 1 else "") + close_fence(t) for i, (_, t) in enumerate(ans))
+    return "\n\n".join(
+        (f"## Part {i + 1}\n" if len(parts) > 1 else "")
+        + (f"Not read: no verdict after two attempts (Part {i + 1})." if x is None else close_fence(x[1]))
+        for i, x in enumerate(ans)
+    )
 gate_wait = float(os.environ.get("LEAD_GATE_WAIT", "5"))
 def read_gate(path):
     for attempt in range(2):
@@ -256,7 +260,8 @@ def defuse_gates(text, asked):
 def ask_missing_gates(i, text, miss):
     src, out = f"{stem}.p{i + 1}-gate.md", f"{stem}.p{i + 1}-gate.out.md"; Path(out).unlink(missing_ok=True)
     Path(src).write_text(f"Repository {repo}, pull request #{a.pr}, head {head}. Your previous answer omitted required gate lines. Reply with only the missing lines below (no verdict line needed):\n{gate_section(miss)}\n## Your previous answer\n{text}\n\n## Diff\n{parts[i]}\n", encoding="utf-8")
-    run_adhoc(f"p{i + 1}-gate", src, out)
+    r = run_adhoc(f"p{i + 1}-gate", src, out)
+    if r.returncode != 0: return text
     extra = Path(out).read_text(encoding="utf-8", errors="replace").strip() if os.path.isfile(out) else ""
     cleaned = defuse_gates(text, miss)
     return (close_fence(cleaned) + "\n\n" + extra).strip() if extra else cleaned
@@ -284,12 +289,31 @@ with cf.ThreadPoolExecutor(3) as pool: answers = list(pool.map(ask_part, range(l
 # A part without a verdict is asked once more, alone and told why; the verdicts of the others stand.
 answers = [x or ask_part(i, "-again") for i, x in enumerate(answers)]
 who = {"review": started["review"], "role": "lead", "agent": "forest-keeper", "session": a.session}
-if any(x is None for x in answers): abandon("no_verdict", "invalid reviewer output")
-verdict, rep = ("repair" if any(v == "repair" for v, _ in answers) else "accept"), stem + ".report.md"
+unread_parts = [i + 1 for i, x in enumerate(answers) if x is None]
+has_repair = any(x is not None and x[0] == "repair" for x in answers)
+rep = stem + ".report.md"
 body = join_parts(answers)
+if unread_parts:
+    unread_text = f"Part(s) not read (no verdict after two attempts): {', '.join(str(n) for n in unread_parts)}"
+    body = f"## Parts not read\n- {unread_text}\n\n{body}"
+    weak_found, g_err = (), None
+    if gate_files and any(x is not None for x in answers):
+        write_rep("repair", body)
+        gres, g_err = read_gate(rep)
+        if g_err: print(f"gate_read_refused: {g_err[0]}: {json.dumps(g_err[1])}", file=sys.stderr)
+        elif gres["weakened"]: weak_found = tuple(gres["weakened"])
+    if not has_repair and not weak_found:
+        detail = f"invalid reviewer output ({unread_text}" + (f"; gate read refused: {g_err[0]}" if g_err else "") + ")"
+        abandon("no_verdict", detail)
+    if a.gate_word:
+        print(f"gate_word_refused: not_used: {unread_text}", file=sys.stderr)
+    print(f"part_not_read: {unread_text}", file=sys.stderr)
+    write_rep("repair", body, weak_found)
+    close_or_abandon("repair")
+verdict = "repair" if has_repair else "accept"
 write_rep(verdict, body)
 if not gate_files:
-    close_or_abandon(verdict, a.gate_word if verdict == "accept" else None)
+    close_or_abandon(verdict, a.gate_word if verdict == "accept" else None, retry_unread=(verdict == "accept"))
 if verdict == "repair":
     gres, err = read_gate(rep)
     if err: print(f"gate_read_refused: {err[0]}: {json.dumps(err[1])}", file=sys.stderr)

@@ -716,4 +716,105 @@ class LeadReviewTest(unittest.TestCase):
         closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
         self.assertEqual(len(closes), 2)
         self.assertTrue(all("report" in c for c in closes))
+    # spec: specs/ap/review.md#R17
+    def test_44_no_gate_files_accept_close_retries_unread_and_names_kept_report(self):
+        # Fails before (a): close_or_abandon for empty gate_files did not pass retry_unread=True,
+        # so gate_files_unread did not retry and did not name the kept report.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        rep = self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md"
+        self.cfg["gate_files"] = []
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nFine.\n"
+        self.cfg["close_seq"] = [{"rc": 3, "error": "gate_files_unread", "field": "repository"}, None]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 2)
+        # Fails twice -> abandons naming kept report.
+        self.log.unlink()
+        self.cfg["close_seq"] = [
+            {"rc": 3, "error": "gate_files_unread", "field": "repository"},
+            {"rc": 3, "error": "gate_files_unread", "field": "repository"},
+            None,
+        ]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("gate_files_unread: "), r.stderr)
+        self.assertIn(str(rep), r.stderr)
+        self.assertIn("gate answers were not read", r.stderr)
+        self.assertTrue(rep.is_file())
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 3)
+        self.assertEqual(closes[2].get("verdict"), "abandoned")
+    # spec: specs/ap/review.md#R16
+    def test_45_gate_reask_output_counts_only_when_exit_zero(self):
+        # Fails before (b): ask_missing_gates read the output file without checking run_adhoc returncode.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "diff --git a/check b/check\n+echo ok\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nLooks fine.\n",
+            ".p1-gate.": "Gate: check: no\n",
+        }
+        self._save()
+        orig = FAKE_BODY.replace(
+            "open(out, 'w').write(text); sys.exit(S['adhoc_rc'])",
+            "open(out, 'w').write(text); sys.exit(1 if '-gate.' in out else S['adhoc_rc'])",
+        )
+        (self.bin / "_fake.py").write_text(orig)
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("gate_answer_missing: "), r.stderr)
+        self.assertIn("check", r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
+    # spec: specs/ap/review.md#R17
+    def test_46_unread_part_closes_repair_when_other_part_found_repair_or_yes(self):
+        # Fails before (c): any unread part abandoned the review even when another part gave repair or yes.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = (
+            "diff --git a/check b/check\n+echo c_" + "x" * 90 + "\n"
+            "diff --git a/z.py b/z.py\n+z = '" + "z" * 90 + "'\n"
+        )
+        self.cfg["gate_files"] = ["check"]
+        # Case 1: Part 1 gives repair, Part 2 silent twice -> closes repair naming Part 2.
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: repair\n{HEAD}\n\ncheck:1: exits early\n",
+            ".p2.": "no verdict here",
+            ".p2-again.": "still no verdict",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertIn("check:1: exits early", r.stdout)
+        self.assertIn("Part 2", r.stdout)
+        self.assertIn("not read", r.stdout)
+        self.assertIn("part_not_read", r.stderr)
+        # Case 2: Part 1 gives accept with Gate: yes, Part 2 silent twice -> closes repair with weakened finding naming Part 2.
+        self.log.unlink()
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits 0\n",
+            ".p2.": "no verdict here",
+            ".p2-again.": "still no verdict",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180", "--gate-word", "w-gate"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertTrue(r.stdout.startswith(f"Verdict: repair\n{HEAD}\n"))
+        self.assertIn("ci/gate-files.json:1: gate weakened: check", r.stdout)
+        self.assertIn("not read", r.stdout)
+        self.assertIn("gate_word_refused", r.stderr)
+        # Case 3: Part 1 gives accept with Gate: no, Part 2 silent twice -> nothing found, abandons.
+        self.log.unlink()
+        self.cfg["part_outs"] = {
+            ".p1.": f"Verdict: accept\n{HEAD}\n\nGate: check: no\n",
+            ".p2.": "no verdict here",
+            ".p2-again.": "still no verdict",
+        }
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("no_verdict: "), r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
 if __name__ == "__main__": unittest.main()
