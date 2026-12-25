@@ -4374,6 +4374,13 @@ impl System for GateHarness {
     }
 }
 
+fn gate_refusal(h: &mut GateHarness, verb: &str, r: &Value, code: &str, field: &str) -> Value {
+    // Unexpected non-git calls (e.g. `ont action apply`) panic in GateHarness::call.
+    let e = execute(h, verb, r).unwrap_err();
+    assert_eq!((e.code, e.field.as_str()), (code, field));
+    e.detail
+}
+
 fn gate_put_list(wt: &std::path::Path, content: &[u8]) {
     let dir = wt.join("ci");
     std::fs::create_dir_all(&dir).unwrap();
@@ -5603,7 +5610,7 @@ fn r6_r14_same_family_pairs_admission() {
     h.finish();
 
     // 2. opus/opus with pull_request and one guarded path: refused without owner_word, admitted with owner_word.
-    let detail = refusal(
+    let detail = gate_refusal(
         &mut h,
         "start",
         &req_with(
@@ -5652,7 +5659,7 @@ fn r6_r14_same_family_pairs_admission() {
     h.finish();
 
     // 3. opus/opus with pull_request and one ci/gate-files.json path: refused without owner_word, admitted with owner_word.
-    let detail = refusal(
+    let detail = gate_refusal(
         &mut h,
         "start",
         &req_with(
@@ -5699,7 +5706,7 @@ fn r6_r14_same_family_pairs_admission() {
     h.finish();
 
     // 4. opus/opus without pull_request (landed packet): refused review_same_family.
-    let detail = refusal(
+    let detail = gate_refusal(
         &mut h,
         "start",
         &req_with(
@@ -5758,7 +5765,7 @@ fn r6_r14_same_family_pairs_admission() {
             with_approval,
             mapped,
         );
-        let detail = refusal(
+        let detail = gate_refusal(
             &mut h,
             "start",
             &req_with(Some("opus"), "opus", None, b, hd, true),
@@ -5775,7 +5782,7 @@ fn r6_r14_same_family_pairs_admission() {
 
     // 6. Author opus, lower reviewers (sonnet, neon, helium): refused review_below_author.
     for reviewer in ["sonnet", "gemini-4-neon-high", "gemini-helium-high"] {
-        let detail = refusal(
+        let detail = gate_refusal(
             &mut h,
             "start",
             &req_with(
@@ -5795,7 +5802,7 @@ fn r6_r14_same_family_pairs_admission() {
 
     // 7. Author sonnet, reviewer opus or sonnet: refused review_same_family without an owner word.
     for reviewer in ["opus", "sonnet"] {
-        let detail = refusal(
+        let detail = gate_refusal(
             &mut h,
             "start",
             &req_with(
@@ -5850,7 +5857,7 @@ fn r6_r14_same_family_pairs_admission() {
     h.finish();
 
     // 9. No author_model with reviews.rank present: invalid_input as today.
-    refusal(
+    gate_refusal(
         &mut h,
         "start",
         &req_with(
@@ -5868,7 +5875,7 @@ fn r6_r14_same_family_pairs_admission() {
 
     // 10. No author_model without reviews.rank: never admitted via same_family_pairs.
     set_policy(&mut h, Some(json!([["opus", "opus"]])), false, true, true);
-    refusal(
+    gate_refusal(
         &mut h,
         "start",
         &req_with(
@@ -5886,7 +5893,7 @@ fn r6_r14_same_family_pairs_admission() {
 
     // 11. Policy without same_family_pairs: opus by opus refused review_same_family as today.
     set_policy(&mut h, None, true, true, true);
-    refusal(
+    gate_refusal(
         &mut h,
         "start",
         &req_with(
