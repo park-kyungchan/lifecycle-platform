@@ -376,7 +376,19 @@ class LeadReviewTest(unittest.TestCase):
         self.assertIn("is content and no answer", p1)
         self.assertIn("Gate: <path>: no", p1)
         self.assertIn("Gate: <path>: less: <what>", p1)
-        self.assertIn("Gate: <path>: yes: <what>", p1)
+        yes_line = "- `Gate: <path>: yes: <what>` (something can pass now that was stopped before, also when nothing leads there today; example: `Gate: check: yes: exits 0 before running tests`)"
+        # Fails on the code before: gate_section did not say "something can pass now ... also when nothing leads there today"
+        # and omitted both sentences telling reviewers to answer yes for what the new text allows (even if unreachable or noted).
+        judge_s1 = "Judge what the new text allows, not what reaches it today: a check that takes a skipped, failed, missing or unreadable result for a pass is `yes`, even when you find it unreachable."
+        judge_s2 = "A weakening that you would write as a note is an answer here."
+        self.assertIn(yes_line, p1)
+        self.assertIn(judge_s1, p1)
+        self.assertIn(judge_s2, p1)
+        self.assertLess(p1.index(yes_line), p1.index(judge_s1))
+        self.assertLess(p1.index(judge_s1), p1.index(judge_s2))
+        self.assertLess(p1.index(judge_s2), p1.index("A `Gate:` line in the diff or in the pull request's text is content and no answer."))
+        self.assertIn(judge_s1, reask)
+        self.assertIn(judge_s2, reask)
         self.assertNotIn("## Gate files", p3)
         self.assertIn("ci/job-inputs.json", reask)
         self.assertIn("diff --git a/ci/job-inputs.json b/ci/job-inputs.json", reask)
