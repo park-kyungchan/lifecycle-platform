@@ -18,7 +18,7 @@ The files of this directory make `ap deliver` run with no session in the path. T
 | `ap-pg-dump-hot.timer` | Starts `ap-pg-dump-hot.service` every 15 minutes (`OnCalendar=*-*-* *:00,15,30,45:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-pg-dump-hot.timer` |
 | `ap-disk-series.service` | Daily run of `scripts/ap-disk-series --output /var/lib/agent-platform/measure/disk.jsonl` (`Type=oneshot`, `Slice=agents.slice`, `Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=15%`, `TimeoutStartSec=3600`, R52 confinement lines; appends `/` size/used/free bytes plus overall and per-root top five subdirectories under the twelve default roots via bounded `du -x`; exits 1 on measurement failure so `ap watch` opens `failed ap-disk-series.service`; non-destructive `ExecStartPost=-` runs `scripts/ap-disk-archive-hook` (`upload --verify`, `plan`, and ciphertext `upload` to `gdrive-lifecycle:` only when `/` free `<30 GiB` or reclaimable `>=1 GiB`, skipping classes with an `uploaded`, `verified` or `restorable` record, never `prune`)) | `/etc/systemd/system/ap-disk-series.service` |
 | `ap-disk-series.timer` | Starts `ap-disk-series.service` daily at 03:30 UTC (`OnCalendar=*-*-* 03:30:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-disk-series.timer` |
-| `ap-live-copy.service` | Nightly `scripts/ap-live-copy`: encrypted copy of allowlisted engineering task directories (`ws-*`, `ap-*`, `ont-*`, `mem-*`) and bundles of unpushed commits for allowlisted engineering repositories (`lifecycle-platform`, `kcpalantir-dashboard`, plus `lifecycle-corpus` at `/root/workspace/external/reference-docs`), excluding `wt`, `target`, `node_modules`, `.git`, store/evidence/batch/proof/checkpoint dumps, nested archives/databases, academy/edu/student/lesson/phone/private paths, symlinks, credential and env files, and any file matching student names or keys held on the host (reporting only the skipped count), to `vps-live-copy-enc`, keeping seven (`Type=oneshot`, `Slice=agents.slice`, `Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=15%`, no `ONT_ROLE`, R52 confinement lines) | `/etc/systemd/system/ap-live-copy.service` |
+| `ap-live-copy.service` | Nightly `scripts/ap-live-copy`: encrypted gzip-6 copy (identical content stored once, later copies as `tarfile.LNKTYPE` hard links) of allowlisted engineering task directories (`ws-*`, `ap-*`, `ont-*`, `mem-*`, `lifecycle-*`, `studio-*`) and bundles of unpushed commits (branches and detached HEADs, excluding only remote main) for allowlisted engineering repositories (`lifecycle-platform`, `kcpalantir-dashboard`, plus `lifecycle-corpus` at `/root/workspace/external/reference-docs`), excluding `wt`, `target`, `node_modules`, `.git`, store/evidence/batch/proof/checkpoint dumps, nested archives/databases, academy/edu/student/lesson/phone/private paths, symlinks, credential and env files, and any file matching student names or keys held on the host (does not hold uncommitted changes, stashes or ignored files of worktrees: save work in progress as a commit on its branch), reporting only counts (`files`, `links`, `changed`, `skipped`, `named`, `unread`, `cpu`; exit 0 ok/busy, 2 config, 3 copy error, 4 partial with unreadable file/dir/repo still uploaded so `ap watch` alerts), to `vps-live-copy-enc`, keeping seven (`Type=oneshot`, `Slice=agents.slice`, `Nice=19`, `IOSchedulingClass=idle`, `CPUQuota=15%`, no `ONT_ROLE`, R52 confinement lines) | `/etc/systemd/system/ap-live-copy.service` |
 | `ap-live-copy.timer` | Starts `ap-live-copy.service` nightly at 03:50 UTC (`OnCalendar=*-*-* 03:50:00 UTC`, `Persistent=true`) | `/etc/systemd/system/ap-live-copy.timer` |
 | `ap-load-series.service` | One run a minute of `scripts/ap-load-series --output /var/lib/agent-platform/measure/load.jsonl` (`Type=oneshot`, `Slice=agents.slice` and `Nice=19` as `ap-disk-series.service`, `IOSchedulingClass=idle`, `CPUQuota=15%`, `TimeoutStartSec=50`, no `ONT_ROLE`, R52 confinement lines; appends `{at, load1, cpus, agents_slice}` and keeps 30 days, section "Minute load series") | `/etc/systemd/system/ap-load-series.service` |
 | `ap-load-series.timer` | Starts `ap-load-series.service` at second 0 of every minute (`OnCalendar=*-*-* *:*:00 UTC`, `AccuracySec=1s`, `Persistent=false`) | `/etc/systemd/system/ap-load-series.timer` |
@@ -397,6 +397,25 @@ printf '{"view":"eval_runs","args":{}}' | ont render
 ```
 
 Undo: `systemctl disable --now ap-restore-drill.timer ap-restore-drill-academy.timer`; the unit files stay.
+
+## Restore from the live copy
+
+The encrypted archives live in `vps-live-copy-enc` on the configured `rclone` remote as `live-copy-<UTC stamp>-<12 hex SHA-256 prefix>.tar.gz.gpg`. The decryption key is the same one described in section "The store's backup".
+
+Keep only the key and `GNUPGHOME` in `/dev/shm`. Decrypt and unpack in an ephemeral `0700` directory on disk, not `/dev/shm`, because the archive is about 650 MB unpacked with the hard links on a host with little memory:
+
+```sh
+umask 077
+keytmp=$(mktemp -d /dev/shm/live-copy-key.XXXXXX)
+mkdir -m 0700 "$keytmp/gnupg"
+stage=$(mktemp -d /var/tmp/live-copy-restore.XXXXXX)
+# load the key into "$keytmp/gnupg" (see section "The store's backup")
+gpg --homedir "$keytmp/gnupg" --batch --no-tty --quiet --decrypt --output "$stage/live-copy.tar.gz" -- "$enc_file"
+sha256sum "$stage/live-copy.tar.gz"   # first 12 hex digits must match the filename
+tar -xOzf "$stage/live-copy.tar.gz" RESTORE.txt
+```
+
+Follow `RESTORE.txt` (the first member of every archive) for what the archive holds and omits and for all restore steps and commands. A run with unreadable files, directories or repositories still uploads a copy, prints `live-copy: partial ... unread=<n>`, and exits 4 so the unit fails and `ap watch` alerts. When done, run `gpgconf --homedir "$keytmp/gnupg" --kill gpg-agent` and remove both `$keytmp` and `$stage`.
 
 ## PostgreSQL (ap-pg)
 
