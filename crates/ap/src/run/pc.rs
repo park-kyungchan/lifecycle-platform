@@ -205,17 +205,24 @@ const MAKE_PATCH: &str = include_str!("../check/patch.sh");
 /// it. A link that ends sends the PC's side no signal, so it first ends the process that bounds the
 /// CLI there, when the one the launch named (its number and its start time) still runs. Then it waits
 /// for the key's lock, as the fetch of the lines does; when the lock cannot be taken in time it
-/// prints `busy` and exits 0. Once it holds the lock it makes the patch (bounded to 30 s) when there
-/// is none and the tree that stands is this launch's, or when the PC's boot id differs from the one
-/// recorded in `<key>.tree` (an existing patch is not trusted across a restart), noting
-/// `after_restart`. A timeout (124 or 137) the first time writes `<nonce>.slow` beside the patch and
+/// prints `busy` and exits 0. Once it holds the lock it makes the patch (bounded to 30 s) only when
+/// there is none and the tree that stands is this launch's, or when the patch is empty and the PC's
+/// boot id differs from the one recorded in `<key>.tree`; a non-empty patch was synced before its
+/// rename and is sent as it is, whatever the boot id, while an empty patch under the same boot id
+/// means unchanged. When the patch is made under a different boot id, `<nonce>.patch.restarted` is
+/// written and synced before `make_patch` runs, and the answer says `after_restart` only when that
+/// mark stands. A timeout (124 or 137) the first time writes `<nonce>.slow` beside the patch and
 /// prints `slow`; a second timeout, any other failure to make the patch while `<key>.tree` still
 /// names the launch, or a patch over the size bound while `<key>.tree` still names the launch
-/// renames the tree under the key's lock to `<work>/kept/<key>.<nonce>`, clears `<key>.tree`, the
-/// patch and its marks, and prints `kept <path>`. Otherwise it prints `patch <bytes>[ after_restart]`
-/// and the patch (leaving the file until `PATCH_DROP` removes it after this host has written it
-/// whole), `too_large <bytes>` without it when over the bound and no tree names this launch, or
-/// `none` where neither a patch nor the tree is there.
+/// renames the tree under the key's lock to `<work>/kept/<key>.<nonce>`, touches it, moves any
+/// non-empty patch beside it to `<work>/kept/<key>.<nonce>.patch` (and touches it), removes the
+/// marks (and any empty patch) and removes `<key>.tree` last, then prints `kept <path>`. If
+/// `<work>/kept/<key>.<nonce>` already stands as a real directory (not a symbolic link), the fetch
+/// answers `kept <path>` again, also when `<key>.tree` is gone (finishing the move and cleanup
+/// first if `<key>.tree` still names this launch and the tree is gone). Otherwise it prints
+/// `patch <bytes>[ after_restart]` and the patch (leaving the file until `PATCH_DROP` removes it
+/// after this host has written it whole), `too_large <bytes>` without it when over the bound and no
+/// tree names this launch, or `none` where neither a patch, a kept directory nor the tree is there.
 const PATCH_FETCH: &str = r#"work=$1 key=$2 nonce=$3 max=$4
 case $key in ????????????????) ;; *) exit 2 ;; esac
 case $key in *[!0-9a-f]*) exit 2 ;; esac
@@ -236,9 +243,31 @@ mkdir -p -- "$work/locks" || exit 1
 exec 9>"$work/locks/$key" || exit 1
 flock -w 25 9 || { echo busy; exit 0; }
 f=$work/egress/$nonce.patch t=$work/locks/$key.tree slow=$work/egress/$nonce.slow
+kept=$work/kept/$key.$nonce
 of= head= old_boot= tree_ours=0
 if [ -f "$t" ] && [ ! -L "$t" ] && read -r of head old_boot < "$t" && [ "$of" = "$nonce" ]; then
   tree_ours=1
+fi
+if [ -d "$kept" ] && [ ! -L "$kept" ]; then
+  if [ "$tree_ours" -eq 1 ]; then
+    if [ -e "$work/trees/$key" ] || [ -L "$work/trees/$key" ]; then exit 1; fi
+    touch -- "$kept" || true
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+      if [ -s "$f" ]; then
+        if [ ! -e "$kept.patch" ] && [ ! -L "$kept.patch" ]; then
+          mv -- "$f" "$kept.patch" || exit 1
+          touch -- "$kept.patch" || true
+          sync -- "$work/kept" 2>/dev/null || true
+        fi
+      else
+        rm -f -- "$f"
+      fi
+    fi
+    rm -f -- "$f.restarted" "$slow"
+    rm -f -- "$t"
+  fi
+  printf 'kept %s\n' "$kept"
+  exit 0
 fi
 case $old_boot in '' | *[!0-9a-fA-F-]*) old_boot= ;; esac
 cur_boot=
@@ -249,24 +278,52 @@ if [ "$tree_ours" -eq 1 ] && [ -n "$old_boot" ] && [ -n "$cur_boot" ] && [ "$old
   boot_diff=1
 fi
 keep_tree() {
-  local kept=$work/kept/$key.$nonce
   if [ -d "$work/trees/$key" ] && [ ! -L "$work/trees/$key" ] && [ ! -e "$kept" ] && [ ! -L "$kept" ]; then
     mkdir -p -m 0700 -- "$work/kept" && [ -d "$work/kept" ] && [ ! -L "$work/kept" ] || return 1
     mv -T -- "$work/trees/$key" "$kept" || return 1
-  elif [ -d "$kept" ] && [ ! -L "$kept" ] && [ ! -e "$work/trees/$key" ] && [ ! -L "$work/trees/$key" ]; then
-    :
+    touch -- "$kept" || true
+  elif [ -d "$kept" ] && [ ! -L "$kept" ]; then
+    if [ -e "$work/trees/$key" ] || [ -L "$work/trees/$key" ]; then return 1; fi
+    touch -- "$kept" || true
   elif [ ! -e "$work/trees/$key" ] && [ ! -L "$work/trees/$key" ]; then
-    rm -f -- "$t" "$f" "$f.restarted" "$slow"
+    if [ -f "$f" ] && [ ! -L "$f" ] && [ ! -s "$f" ]; then rm -f -- "$f"; fi
+    rm -f -- "$f.restarted" "$slow"
+    rm -f -- "$t"
     printf '%s\n' "$*"
     return 0
   else
     return 1
   fi
-  rm -f -- "$t" "$f" "$f.restarted" "$slow"
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    if [ -s "$f" ]; then
+      if [ ! -e "$kept.patch" ] && [ ! -L "$kept.patch" ]; then
+        mv -- "$f" "$kept.patch" || return 1
+        touch -- "$kept.patch" || true
+        sync -- "$work/kept" 2>/dev/null || true
+      fi
+    else
+      rm -f -- "$f"
+    fi
+  fi
+  rm -f -- "$f.restarted" "$slow"
+  rm -f -- "$t"
   printf 'kept %s\n' "$kept"
 }
-if [ "$tree_ours" -eq 1 ] && { [ ! -e "$f" ] || [ "$boot_diff" -eq 1 ]; }; then
+need_make=0
+if [ "$tree_ours" -eq 1 ]; then
+  if [ ! -e "$f" ] && [ ! -L "$f" ]; then
+    need_make=1
+  elif [ -f "$f" ] && [ ! -L "$f" ] && [ ! -s "$f" ] && [ "$boot_diff" -eq 1 ]; then
+    need_make=1
+  fi
+fi
+if [ "$need_make" -eq 1 ]; then
   case $head in '' | *[!0-9a-f]*) keep_tree none || exit 1; exit 0 ;; esac
+  if [ "$boot_diff" -eq 1 ]; then
+    [ ! -L "$f.restarted" ] && (umask 077; printf '1\n' > "$f.restarted" && sync -- "$f.restarted") 2>/dev/null || true
+  else
+    rm -f -- "$f.restarted"
+  fi
   made=$work/tmp/$nonce.fetch
   mp_def=$(declare -f make_patch)
   mp_rc=0
@@ -291,11 +348,6 @@ if [ "$tree_ours" -eq 1 ] && { [ ! -e "$f" ] || [ "$boot_diff" -eq 1 ]; }; then
     exit 0
   fi
   rm -f -- "$slow"
-  if [ "$boot_diff" -eq 1 ]; then
-    printf '1\n' > "$f.restarted" 2>/dev/null || true
-  else
-    rm -f -- "$f.restarted"
-  fi
 fi
 if [ -f "$f" ] && [ ! -L "$f" ]; then
   n=$(wc -c < "$f") || exit 1
@@ -305,13 +357,15 @@ if [ -f "$f" ] && [ ! -L "$f" ]; then
       keep_tree too_large "$n" || exit 1
     else
       printf 'too_large %s\n' "$n"
-      rm -f -- "$f" "$f.restarted" "$slow"
+      rm -f -- "$f.restarted" "$slow"
     fi
   else
     restarted=
     [ -f "$f.restarted" ] && [ ! -L "$f.restarted" ] && restarted=" after_restart"
     printf 'patch %s%s\n' "$n" "$restarted" && cat -- "$f" || exit 1
   fi
+elif [ -d "$kept" ] && [ ! -L "$kept" ]; then
+  printf 'kept %s\n' "$kept"
 else
   rm -f -- "$f.restarted" "$slow"
   if [ "$tree_ours" -eq 1 ]; then rm -f -- "$t"; fi
@@ -1434,6 +1488,28 @@ pub(super) fn aside(s: &impl System, nonce: &str) -> PathBuf {
 fn owed_dir(s: &impl System) -> PathBuf {
     Path::new(&proxy::log_path(s)).with_file_name("pc-patches")
 }
+/// Creates, locks, writes and syncs one debt file; removes the file it created if any step fails.
+fn write_debt(
+    path: &Path,
+    text: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(e) = f
+        .lock()
+        .and_then(|()| write(&mut f, text))
+        .and_then(|()| f.sync_all())
+    {
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(f)
+}
 /// Writes the file for a launch about to start. Without it the launch goes on: a fetch with no
 /// answer is then not made again, which is said.
 pub(super) fn owe(
@@ -1443,7 +1519,6 @@ pub(super) fn owe(
     nonce: &str,
     unit: &str,
 ) -> Option<Owed> {
-    use std::os::unix::fs::OpenOptionsExt;
     let dir = owed_dir(s);
     let path = dir.join(format!("{nonce}.json"));
     let text = json!({"out": q.out, "unit": unit, "nonce": nonce, "key": p.key,
@@ -1453,13 +1528,11 @@ pub(super) fn owe(
         .mode(0o700)
         .create(&dir)
         .and_then(|()| {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true).mode(0o600).open(&path)
-        })
-        .and_then(|mut f| {
-            f.lock()?;
-            f.write_all(text.to_string().as_bytes())?;
-            Ok(f)
+            write_debt(
+                &path,
+                text.to_string().as_bytes(),
+                <File as Write>::write_all,
+            )
         });
     match made {
         Ok(f) => Some(Owed(path, f)),
@@ -1477,9 +1550,9 @@ fn is_key(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
-/// Best-effort key extraction for an unreadable debt file: from its parsed `"key"`, from a
-/// truncated JSON `"key": "<16-hex>"`, or from its filename stem (`<key>` or `<key>.<rest>`).
-fn key_from_debt(path: &Path, bytes: Option<&[u8]>, owed: Option<&Value>) -> Option<String> {
+/// Best-effort key extraction for an unreadable debt file: from its parsed `"key"` or from a
+/// truncated JSON `"key": "<16-hex>"`. Debt files are named `<nonce>.json`, never by key.
+fn key_from_debt(bytes: Option<&[u8]>, owed: Option<&Value>) -> Option<String> {
     if let Some(k) = owed.and_then(|v| v["key"].as_str()).filter(|k| is_key(k)) {
         return Some(k.to_owned());
     }
@@ -1492,19 +1565,23 @@ fn key_from_debt(path: &Path, bytes: Option<&[u8]>, owed: Option<&Value>) -> Opt
     {
         return Some(rest[..end].to_owned());
     }
-    let stem = path.file_stem().and_then(|s| s.to_str())?;
-    if is_key(stem) {
-        return Some(stem.to_owned());
-    }
-    let first = stem.split('.').next()?;
-    is_key(first).then(|| first.to_owned())
+    None
+}
+/// What `collect` found for the launch's own key on the same stage account (R88 (d)).
+pub(super) struct Collected {
+    pub(super) owed: bool,
+    pub(super) detail: Option<String>,
 }
 /// The patches earlier launches of the same stage account still owe (R88 (d)), fetched now that the
 /// PC has answered: each whose `ap run` and scope have ended, up to the first that gets no answer.
-/// Returns true when any patch remains owed for `q`'s own key on the same stage account.
-pub(super) fn collect(s: &mut impl System, q: &Request) -> bool {
+/// Reports whether any patch remains owed for `q`'s own key on the same stage account, and names
+/// any unreadable debt file(s) blocking that key in `detail`.
+pub(super) fn collect(s: &mut impl System, q: &Request) -> Collected {
     let Some(stages) = q.pc.as_ref().and_then(|p| p.stages.clone()) else {
-        return false;
+        return Collected {
+            owed: false,
+            detail: None,
+        };
     };
     let target_key = key_of(&q.cwd);
     let mut paths: Vec<PathBuf> = fs::read_dir(owed_dir(s))
@@ -1514,20 +1591,17 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> bool {
     paths.sort();
     let mut silent = false;
     let mut owed_for_key = false;
+    let mut unreadable = Vec::new();
     for path in paths {
         // Another call that held the lock may have settled the file before this one got it.
         let file = match File::open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                if let Some(key) = key_from_debt(&path, None, None) {
-                    owed_for_key |= key == target_key;
-                } else {
-                    eprintln!(
-                        "ap run: {}: unreadable debt file ({e}); key unknown, not blocking",
-                        path.display()
-                    );
-                }
+                eprintln!(
+                    "ap run: {}: unreadable debt file ({e}); key unknown, not blocking",
+                    path.display()
+                );
                 continue;
             }
         };
@@ -1552,8 +1626,13 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> bool {
             {
                 continue;
             }
-            if let Some(key) = key_from_debt(&path, raw.as_deref(), parsed.as_ref()) {
-                owed_for_key |= key == target_key;
+            if let Some(key) = key_from_debt(raw.as_deref(), parsed.as_ref()) {
+                if key == target_key {
+                    owed_for_key = true;
+                    let p = path.display().to_string();
+                    eprintln!("ap run: {p}: unreadable debt file; blocking key {key}");
+                    unreadable.push(p);
+                }
             } else {
                 eprintln!(
                     "ap run: {}: unreadable debt file; key unknown, not blocking",
@@ -1595,7 +1674,11 @@ pub(super) fn collect(s: &mut impl System, q: &Request) -> bool {
             }
         }
     }
-    owed_for_key
+    let detail = (!unreadable.is_empty()).then(|| sanitize_detail(&unreadable.join(", ")));
+    Collected {
+        owed: owed_for_key,
+        detail,
+    }
 }
 /// The names an author's patch never touches (R84): Git's own, those where Git or an agent CLI of
 /// this host reads hooks and settings, `.agents`, where agent CLIs read skills and instructions,
@@ -2030,4 +2113,47 @@ pub(super) fn apply<I: System>(
         return Err(REFUSED);
     }
     Ok(member)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn debt_write_failure_leaves_no_file() {
+        let dir = std::env::temp_dir().join(format!("ap-debt-test-{}", new_session_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("fail.json");
+        let err = write_debt(&bad, b"{\"key\":\"0123456789abcdef\"}", |f, b| {
+            f.write_all(&b[..5])?;
+            Err(std::io::Error::other("write failed"))
+        });
+        assert!(err.is_err());
+        assert!(
+            !bad.exists(),
+            "partial debt file must be removed on failure"
+        );
+
+        let ok = dir.join("ok.json");
+        let file = write_debt(
+            &ok,
+            b"{\"key\":\"0123456789abcdef\"}",
+            <File as Write>::write_all,
+        )
+        .unwrap();
+        drop(file);
+        assert_eq!(fs::read(&ok).unwrap(), b"{\"key\":\"0123456789abcdef\"}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // spec: specs/ap/run.md#R88
+    #[test]
+    fn key_from_debt_reads_content_not_name() {
+        assert_eq!(key_from_debt(None, None), None);
+        assert_eq!(
+            key_from_debt(Some(b"{\"key\":\"0123456789abcdef\",\"out\":"), None),
+            Some("0123456789abcdef".to_owned())
+        );
+    }
 }

@@ -4868,9 +4868,14 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         }
         // The probe was answered: what earlier launches there still owe is fetched first (R88).
         // While a patch remains owed for this key, no launch starts on the PC for it.
-        if host_bound.is_some() && pc::collect(s, &q) && placed.is_some() {
-            placed = None;
-            reason = Some("pc_patch_owed");
+        let mut owed_detail = None;
+        if host_bound.is_some() {
+            let collected = pc::collect(s, &q);
+            if collected.owed && placed.is_some() {
+                placed = None;
+                reason = Some("pc_patch_owed");
+                owed_detail = collected.detail;
+            }
         }
         if q.intent.is_some() && !(author_pc_only && placed.is_none()) {
             let first = placed.as_ref().map_or(&accounts[0], |p| &p.account);
@@ -4996,7 +5001,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     None => Value::Null, Some(true) => json!("recorded"), Some(false) => json!("not_recorded"),
                 },
                 "host_bound": host_bound.map_or(Value::Null, |(st, b)| json!({"stages": st, "bound": b})),
-                "patch": null, "patch_reason": null, "patch_detail": null,
+                "patch": null, "patch_reason": null, "patch_detail": owed_detail,
                 "instruction_files": pc::instruction_files_member(&q.instruction_files),
                 "limits": pc::limits_member(&q),
                 "attempts": [], "cpu_seconds": null,

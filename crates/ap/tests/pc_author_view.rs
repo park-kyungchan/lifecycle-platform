@@ -3211,10 +3211,16 @@ fn r88_sweeps_leave_owed_trees_and_patches_for_30_days() {
     let old_lines = format!("{work}/egress/n-lines.lines");
     std::fs::write(&old_lines, "line\n").unwrap();
     age(&old_lines, "2 days ago");
+    let kept_recent = format!("{work}/kept/{k1}.n-1111.patch");
+    std::fs::write(&kept_recent, "recent\n").unwrap();
+    age(&kept_recent, "10 days ago");
     let kept_old = format!("{work}/kept/{k_old}.n-4444");
     std::fs::create_dir_all(&kept_old).unwrap();
     std::fs::write(format!("{kept_old}/a.txt"), "old\n").unwrap();
     age(&kept_old, "31 days ago");
+    let kept_old_patch = format!("{work}/kept/{k_old}.n-4444.patch");
+    std::fs::write(&kept_old_patch, "old\n").unwrap();
+    age(&kept_old_patch, "31 days ago");
 
     let path = format!(
         "{}:{}",
@@ -3270,6 +3276,7 @@ fn r88_sweeps_leave_owed_trees_and_patches_for_30_days() {
     assert!(!Path::new(&format!("{work}/trees/{k_settled}")).exists());
     assert!(!Path::new(&format!("{work}/repos/{k_settled}")).exists());
     assert!(!Path::new(&old_lines).exists());
+    assert!(Path::new(&kept_recent).exists(), "must stay: {kept_recent}");
     // 31-day-old debt and kept tree are gone.
     for p in [
         format!("{work}/trees/{k_old}"),
@@ -3279,6 +3286,7 @@ fn r88_sweeps_leave_owed_trees_and_patches_for_30_days() {
         format!("{work}/egress/n-4444.slow"),
         format!("{work}/egress/n-4444.patch.restarted"),
         kept_old,
+        kept_old_patch,
     ] {
         assert!(!Path::new(&p).exists(), "must be swept after 30d: {p}");
     }

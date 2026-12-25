@@ -17627,11 +17627,23 @@ fn pc_r84_a_patch_over_8_mib_leaves_cwd_and_does_not_run_here() {
     let kept = v["patch_detail"].as_str().expect("patch_detail");
     assert!(kept.starts_with(&f.p("pcwork/kept/")), "{v}");
     assert!(Path::new(kept).join("big.bin").exists(), "{kept}");
-    let key = kept.rsplit('/').next().unwrap().split_once('.').unwrap().0;
+    let kept_patch = PathBuf::from(format!("{kept}.patch"));
+    assert!(kept_patch.exists(), "{kept}");
+    assert!(
+        std::fs::metadata(&kept_patch).unwrap().len() > (8 << 20),
+        "{kept}"
+    );
+    let (key, nonce) = kept.rsplit('/').next().unwrap().split_once('.').unwrap();
     assert!(!f.t.join("pcwork/trees").join(key).exists(), "{v}");
     assert!(
         !f.t.join("pcwork/locks")
             .join(format!("{key}.tree"))
+            .exists(),
+        "{v}"
+    );
+    assert!(
+        !f.t.join("pcwork/egress")
+            .join(format!("{nonce}.patch"))
             .exists(),
         "{v}"
     );
@@ -19174,6 +19186,193 @@ fn pc_r88_empty_patch_file_remade_after_restart_and_same_boot_settled() {
 
 // spec: specs/ap/run.md#R88
 #[test]
+fn pc_r88_nonempty_patch_never_remade_after_restart_even_if_maker_fails() {
+    for fail_maker in [false, true] {
+        let mut f = Fake::owing("author-fail");
+        let timeout_path = f.t.join("pcsys/timeout");
+        let _ = std::fs::remove_file(&timeout_path);
+        let called = f.t.join("ts/make-patch-called");
+        let real = on_path("timeout");
+        let tail = if fail_maker {
+            "exit 1".to_owned()
+        } else {
+            format!("exec '{real}' \"$@\"")
+        };
+        executable(
+            &timeout_path,
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = ap-make-patch ]; then : > '{}'; {tail}; fi\ndone\nexec '{real}' \"$@\"\n",
+                called.display()
+            ),
+        );
+        forks::settled();
+        let owed_path = f.owed().remove(0);
+        let owed: Value = serde_json::from_slice(&std::fs::read(&owed_path).unwrap()).unwrap();
+        let key = owed["key"].as_str().unwrap().to_owned();
+        let nonce = owed["nonce"].as_str().unwrap().to_owned();
+        let patch_file = f.t.join("pcwork/egress").join(format!("{nonce}.patch"));
+        let original = std::fs::read(&patch_file).unwrap();
+        assert!(!original.is_empty());
+        // Truncate a file in the tree and change the recorded boot id.
+        std::fs::write(f.t.join("pcwork/trees").join(&key).join("a.txt"), b"").unwrap();
+        let head = git_in(&f.p("cwd"), &["rev-parse", "HEAD"]);
+        std::fs::write(
+            f.t.join("pcwork/locks").join(format!("{key}.tree")),
+            format!(
+                "{nonce} {} 00000000-0000-0000-0000-000000000000\n",
+                head.trim()
+            ),
+        )
+        .unwrap();
+        // Use a second cwd so contact's look does not overwrite the tree.
+        let v = contact_other_cwd(&mut f, "y.md");
+        assert_eq!(v["patch_reason"], "pc_patch_late", "{fail_maker} {v}");
+        assert!(v.get("patch_after_restart").is_none(), "{fail_maker} {v}");
+        let kept_path = v["patch"]["path"].as_str().expect("kept patch path");
+        assert_eq!(
+            std::fs::read(kept_path).unwrap(),
+            original,
+            "{fail_maker}: original bytes must arrive"
+        );
+        assert!(
+            !called.exists(),
+            "{fail_maker}: make_patch must not be called for a non-empty patch"
+        );
+        assert!(f.owed().is_empty(), "{fail_maker}");
+        assert!(!patch_file.exists(), "{fail_maker}");
+        assert!(
+            !f.t.join("pcwork/kept")
+                .join(format!("{key}.{nonce}"))
+                .exists(),
+            "{fail_maker}"
+        );
+    }
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_lost_kept_answer_replayed_and_cut_between_rename_and_patch_move() {
+    // Part (a): the first `kept` answer is dropped on the wire; the second contact replays it.
+    struct DropKept {
+        inner: Fake,
+        dropped: bool,
+    }
+    impl System for DropKept {
+        fn call(&mut self, p: &str, a: &[String], i: &Value, ms: u64) -> Answer {
+            self.inner.call(p, a, i, ms)
+        }
+        fn call_limit(&mut self, p: &str, a: &[String], i: &Value, ms: u64, lim: u64) -> Answer {
+            let res = self.inner.call_limit(p, a, i, ms, lim)?;
+            if !self.dropped
+                && a.iter().any(|w| w.contains("ap-stage-patch"))
+                && res.stdout.starts_with(b"kept ")
+            {
+                self.dropped = true;
+                return Err(Failure {
+                    code: "process_failed",
+                    field: "tailscale".into(),
+                    detail: Value::Null,
+                });
+            }
+            Ok(res)
+        }
+        fn directory(&self, p: &str) -> std::io::Result<PathBuf> {
+            self.inner.directory(p)
+        }
+        fn now(&self) -> std::time::Instant {
+            self.inner.now()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn launch(
+            &mut self,
+            argv: &[String],
+            env: &[(String, String)],
+            cwd: &str,
+            files: [std::fs::File; 3],
+        ) -> std::io::Result<Child> {
+            self.inner.launch(argv, env, cwd, files)
+        }
+        fn units(&self) -> bool {
+            self.inner.units()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let mut f = Fake::owing("author-fail");
+    fake_make_patch_timeout(&f);
+    let owed_path = f.owed().remove(0);
+    let owed: Value = serde_json::from_slice(&std::fs::read(&owed_path).unwrap()).unwrap();
+    let key = owed["key"].as_str().unwrap().to_owned();
+    let nonce = owed["nonce"].as_str().unwrap().to_owned();
+    std::fs::remove_file(f.t.join("pcwork/egress").join(format!("{nonce}.patch"))).unwrap();
+    std::fs::write(f.t.join("ts/make-patch-rc"), "1").unwrap();
+    let kept = f.t.join("pcwork/kept").join(format!("{key}.{nonce}"));
+    let tree_lock = f.t.join("pcwork/locks").join(format!("{key}.tree"));
+    let cwd2 = f.p("cwd2");
+    std::fs::create_dir_all(&cwd2).unwrap();
+    git_in(&cwd2, &["init", "-q"]);
+    std::fs::write(format!("{cwd2}/z.txt"), "z\n").unwrap();
+    git_in(&cwd2, &["add", "z.txt"]);
+    git_in(&cwd2, &["commit", "-q", "-m", "z"]);
+    git_in(
+        &cwd2,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    let mut look1 = f.look("y1.md");
+    look1["cwd"] = json!(cwd2);
+    let mut spy = DropKept {
+        inner: f,
+        dropped: false,
+    };
+    let _ = ap::run::execute(&mut spy, &look1).unwrap();
+    assert!(spy.dropped, "expected first kept answer to be dropped");
+    assert!(kept.is_dir(), "tree should already be moved aside");
+    assert!(!tree_lock.exists(), "<key>.tree should already be gone");
+    let v1 = spy.inner.record("x.md");
+    assert_eq!(v1["patch_reason"], "pc_patch_waiting", "{v1}");
+    let v2 = contact_other_cwd(&mut spy.inner, "y2.md");
+    assert_eq!(v2["patch_reason"], "pc_patch_kept_on_pc", "{v2}");
+    assert_eq!(v2["patch_detail"], json!(kept.to_str().unwrap()), "{v2}");
+    assert!(spy.inner.owed().is_empty());
+
+    // Part (b): cut right after the tree rename and before the oversized patch is moved.
+    let mut f = Fake::owing("author-fail");
+    let owed_path = f.owed().remove(0);
+    let owed: Value = serde_json::from_slice(&std::fs::read(&owed_path).unwrap()).unwrap();
+    let key = owed["key"].as_str().unwrap().to_owned();
+    let nonce = owed["nonce"].as_str().unwrap().to_owned();
+    let tree = f.t.join("pcwork/trees").join(&key);
+    let kept = f.t.join("pcwork/kept").join(format!("{key}.{nonce}"));
+    let patch_file = f.t.join("pcwork/egress").join(format!("{nonce}.patch"));
+    let kept_patch = f.t.join("pcwork/kept").join(format!("{key}.{nonce}.patch"));
+    let tree_lock = f.t.join("pcwork/locks").join(format!("{key}.tree"));
+    let big = vec![b'x'; (8 << 20) + 1];
+    std::fs::write(&patch_file, &big).unwrap();
+    std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+    std::fs::rename(&tree, &kept).unwrap();
+    // Next contact sees kept dir + <key>.tree + unmoved patch: moves patch beside kept and settles.
+    let v = contact_other_cwd(&mut f, "y.md");
+    assert_eq!(v["patch_reason"], "pc_patch_kept_on_pc", "{v}");
+    assert_eq!(v["patch_detail"], json!(kept.to_str().unwrap()), "{v}");
+    assert!(kept.is_dir());
+    assert!(kept_patch.exists());
+    assert_eq!(std::fs::read(&kept_patch).unwrap().len(), big.len());
+    assert!(!patch_file.exists());
+    assert!(!tree_lock.exists());
+    assert!(f.owed().is_empty());
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
 fn pc_r88_hold_patch_accepts_equal_bytes_and_unreadable_debt_rule() {
     // Pre-existing files with the exact same bytes are accepted as written.
     let mut f = Fake::owing("author-fail");
@@ -19223,8 +19422,18 @@ fn pc_r88_hold_patch_accepts_equal_bytes_and_unreadable_debt_rule() {
     std::fs::write(&keyed_debt, format!("{{\"key\":\"{key}\",\"out\":")).unwrap();
     let (a, status) = f.run(&f.pc_author("implementer", "a1.md")).unwrap();
     assert_eq!(
-        (status, &a["host_reason"], &a["attempts"]),
-        (3, &json!("pc_patch_owed"), &json!([])),
+        (
+            status,
+            &a["host_reason"],
+            &a["attempts"],
+            &a["patch_detail"]
+        ),
+        (
+            3,
+            &json!("pc_patch_owed"),
+            &json!([]),
+            &json!(keyed_debt.to_str().unwrap())
+        ),
         "{a}"
     );
     std::fs::remove_file(&keyed_debt).unwrap();

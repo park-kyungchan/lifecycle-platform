@@ -186,7 +186,7 @@ for d in "$work"/trees/* "$work"/repos/* "$work"/bun-cache/*; do
   ) 8>"$work/locks/$k" 9>&-
 done
 # What a call left without its cleanup, a day later: a temporary directory, a home, a lines file no
-# fetch removed. Owed patches, their marks, and kept trees wait 30 days (run.md R88).
+# fetch removed. Owed patches, their marks, and kept trees and their patches wait 30 days (run.md R88).
 for d in tmp homes; do
   find "$work/$d" -mindepth 1 -maxdepth 1 -mmin +1440 -print0 | while IFS= read -r -d '' old; do
     case $old in "$tmp" | "$home") continue ;; esac
