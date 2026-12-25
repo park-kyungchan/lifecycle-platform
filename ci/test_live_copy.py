@@ -681,13 +681,15 @@ class LiveCopyTest(unittest.TestCase):
         (wt / "became-file").write_text("now-file\n", encoding="utf-8")
         for n in ("a*", "q?", "br[0]", ":lead"):
             (wt / n).unlink()
-        # Also stash one commit to verify stash handling.
+        # Also stash one commit to verify stashes are excluded and counted in named.
         git(repo, "checkout", "main")
         (repo / "a.txt").write_text("stashed-line\n", encoding="utf-8")
         git(repo, "stash", "push", "-m", "synth stash")
 
         res = self.run_copy()
         self.assertEqual(res.returncode, 0, res.stderr)
+        _, _, _, _, named, unread = parse_summary(res.stdout)
+        self.assertEqual((named, unread), (1, 0))
         enc = next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())
         crash = self.tmp / "crash"; crash.mkdir(mode=0o700)
         plain = crash / "archive.tar.gz"
@@ -744,8 +746,8 @@ class LiveCopyTest(unittest.TestCase):
         self.assertEqual((dest / "shared.txt").stat().st_nlink, 1)
         self.assertEqual(tree_snapshot(clone), tree_snapshot(wt))
         self.assertTrue(bool((clone / "run.sh").stat().st_mode & stat.S_IXUSR))
-        stash_show = git(clone, "show", "refs/backup/refs/stash")
-        self.assertIn("stashed-line", stash_show)
+        stash_ref = subprocess.run(["git", "-C", str(clone), "show-ref", "--verify", "refs/backup/refs/stash"], capture_output=True)
+        self.assertNotEqual(stash_ref.returncode, 0)
 
     def test_untracked_only_detached_header_and_readme_split(self) -> None:
         self.make_repo("lifecycle-platform", False)
@@ -834,5 +836,233 @@ class LiveCopyTest(unittest.TestCase):
         txt = (out / "changes" / "lifecycle-platform" / "lifecycle-platform" / "BASE.txt").read_text(encoding="utf-8")
         self.assertIn("Branch: refused\n", txt)
         self.assertNotIn("가상학생갑", txt)
+
+    def test_review2_stashes_excluded_and_counted_in_named(self) -> None:
+        bare, _, _ = self.make_repo("lifecycle-platform", True)
+        repo = self.repos / "lifecycle-platform"
+        (repo / ".env").write_text("TOKEN=x\n", encoding="utf-8")
+        git(repo, "add", ".env")
+        git(repo, "stash")
+        (repo / "extra-untracked.txt").write_text("SECRET_UNTRACKED=y\n", encoding="utf-8")
+        git(repo, "stash", "-u")
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        _, _, _, _, named, unread = parse_summary(res.stdout)
+        self.assertEqual((named, unread), (2, 0))
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        restore_txt = (out / "RESTORE.txt").read_text(encoding="utf-8")
+        self.assertNotIn("refs/stash", restore_txt)
+        self.assertIn("stashes", restore_txt.lower())
+        bundle = out / "bundles" / "lifecycle-platform.bundle"
+        self.assertTrue(bundle.is_file())
+        clone = self.tmp / "stash-check-clone"
+        git(self.tmp, "clone", str(bare), str(clone))
+        heads = git(clone, "bundle", "list-heads", str(bundle))
+        self.assertNotIn("refs/stash", heads)
+        git(clone, "fetch", str(bundle), "+*:refs/backup/*")
+        for needle in (b"TOKEN=x", b"SECRET_UNTRACKED=y", b".env", b"extra-untracked.txt"):
+            r = subprocess.run(["git", "-C", str(clone), "grep", "-F", needle.decode(), "refs/backup/refs/heads/feat"], capture_output=True)
+            self.assertNotEqual(r.returncode, 0)
+        objs = subprocess.run(["git", "-C", str(clone), "rev-list", "--objects", "--all"], capture_output=True, text=True, check=True).stdout
+        self.assertNotIn(".env", objs)
+        self.assertNotIn("extra-untracked.txt", objs)
+
+    def test_review2_wt_key_with_term_hashed_and_skipped(self) -> None:
+        db = make_student_db(self.tmp / "academy_memory.sqlite")
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        wt = self.tmp / "가상학생갑-note"
+        git(repo, "worktree", "add", "-b", "safe-branch", str(wt))
+        (wt / "a.txt").write_text("edited-in-hashed-wt\n", encoding="utf-8")
+        want_key = hashlib.sha256(os.fsencode(str(wt))).hexdigest()[:12]
+        res = self.run_copy(academy_db=db)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(parse_summary(res.stdout), (1, 0, 1, 1, 0, 0))
+        self.assertNotIn("가상학생갑", res.stdout + res.stderr)
+        enc = next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir())
+        plain = self.tmp / "wt-key.tar.gz"
+        subprocess.run(["gpg", "--homedir", str(self.gnupg), "--batch", "--no-tty", "--quiet", "--pinentry-mode", "loopback", "--passphrase", "", "--decrypt", "--output", str(plain), "--", str(enc)], check=True, capture_output=True)
+        with tarfile.open(plain, "r:gz") as tf:
+            names = tf.getnames()
+            for n in names:
+                self.assertNotIn("가상학생갑", n)
+        out = self.restore(enc)
+        cdir = out / "changes" / "lifecycle-platform" / want_key
+        self.assertEqual((cdir / "files" / "a.txt").read_text(encoding="utf-8"), "edited-in-hashed-wt\n")
+
+    def test_review2_typechange_symlink_to_file_and_file_to_symlink(self) -> None:
+        bare, _, _ = self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        outside = self.tmp / "outside-target.txt"
+        outside.write_text("outside-original\n", encoding="utf-8")
+        (repo / "a.txt").write_text("original-a\n", encoding="utf-8")
+        (repo / "reg.txt").write_text("orig-reg\n", encoding="utf-8")
+        (repo / "b").symlink_to("a.txt")
+        (repo / "ext").symlink_to(outside)
+        git(repo, "add", "a.txt", "reg.txt", "b", "ext")
+        git(repo, "commit", "-m", "symlinks")
+        git(repo, "push", "origin", "main")
+        (repo / "b").unlink(); (repo / "b").write_text("new\n", encoding="utf-8")
+        (repo / "ext").unlink(); (repo / "ext").write_text("new-ext\n", encoding="utf-8")
+        (repo / "reg.txt").unlink(); (repo / "reg.txt").symlink_to("a.txt")
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(parse_summary(res.stdout), (2, 0, 1, 0, 1, 0))
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        restore_txt = (out / "RESTORE.txt").read_text(encoding="utf-8")
+        cmds = [ln.strip() for ln in restore_txt.splitlines() if re.match(r"^\s+(tar|cp|git|while)\s+", ln)]
+        cdir = out / "changes" / "lifecycle-platform" / "lifecycle-platform"
+        hdr = {k.strip(): v.strip() for k, v in (ln.split(":", 1) for ln in (cdir / "BASE.txt").read_text(encoding="utf-8").splitlines() if ":" in ln)}
+        clone = self.tmp / "tc-clone"
+        base_map = {
+            "<repo-url>": str(bare), "<clone>": str(clone), "<commit>": hdr["Commit"],
+            "<files>": str(cdir / "files"), "<deleted>": str(cdir / "deleted"),
+        }
+        for raw in cmds[2:]:
+            if "<bundle>" in raw: continue
+            if "<deleted>" in raw and not (cdir / "deleted").exists(): continue
+            cmd = raw
+            for k, v in base_map.items(): cmd = cmd.replace(k, v)
+            subprocess.run(["bash", "-c", cmd], check=True, cwd=self.tmp, capture_output=True, text=True)
+        self.assertEqual((clone / "a.txt").read_text(encoding="utf-8"), "original-a\n")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "outside-original\n")
+        self.assertFalse((clone / "b").is_symlink())
+        self.assertEqual((clone / "b").read_text(encoding="utf-8"), "new\n")
+        self.assertFalse((clone / "ext").is_symlink())
+        self.assertEqual((clone / "ext").read_text(encoding="utf-8"), "new-ext\n")
+        self.assertFalse((clone / "reg.txt").is_symlink())
+        self.assertEqual((clone / "reg.txt").read_text(encoding="utf-8"), "orig-reg\n")
+
+    def test_review2_clean_worktree_touched_does_not_refresh_index(self) -> None:
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        target = repo / "a.txt"
+        old = target.stat().st_mtime - 3600
+        os.utime(target, (old, old))
+        idx = repo / ".git" / "index"
+        before = (idx.read_bytes(), idx.stat().st_mtime_ns)
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(parse_summary(res.stdout), (0, 0, 0, 0, 0, 0))
+        self.assertEqual((idx.read_bytes(), idx.stat().st_mtime_ns), before)
+
+    def test_review2_ls_files_before_diff_catches_commit_race(self) -> None:
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        (repo / "new.py").write_text("print('race')\n", encoding="utf-8")
+        mod = load_script()
+        tar_path = self.tmp / "race-order.tar.gz"
+        real_run_git = mod.run_git
+        order: list[str] = []
+        fired = False
+        def hook_run_git(cwd, args, *a, **kw):
+            nonlocal fired
+            if args and args[0] in ("ls-files", "diff"):
+                order.append(str(args[0]))
+            res = real_run_git(cwd, args, *a, **kw)
+            if not fired and args and args[0] == "ls-files":
+                fired = True
+                git(repo, "add", "new.py")
+                git(repo, "commit", "-m", "race commit new.py")
+            return res
+        with mock.patch.object(mod, "run_git", side_effect=hook_run_git):
+            _, files, _, worktrees, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+        self.assertTrue(fired)
+        self.assertEqual(order[:2], ["ls-files", "diff"])
+        self.assertEqual((files, worktrees, unread), (1, 1, 0))
+        out = self.tmp / "race-order-out"
+        with tarfile.open(tar_path, "r:gz") as tf: tf.extractall(out, filter="data")
+        self.assertEqual((out / "changes/lifecycle-platform/lifecycle-platform/files/new.py").read_text(encoding="utf-8"), "print('race')\n")
+
+    def test_review2_untracked_nested_repo_counted_in_named(self) -> None:
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        nested = repo / "nested"
+        nested.mkdir()
+        git(nested, "init", "-b", "main")
+        (nested / "n.txt").write_text("nested\n", encoding="utf-8")
+        git(nested, "add", "n.txt"); git(nested, "commit", "-m", "nested commit")
+        own_wt = repo / "own-wt"
+        git(repo, "worktree", "add", "--detach", str(own_wt))
+        res = self.run_copy()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        _, _, _, _, named, unread = parse_summary(res.stdout)
+        self.assertEqual((named, unread), (1, 0))
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        restore_txt = (out / "RESTORE.txt").read_text(encoding="utf-8")
+        self.assertIn("nested repositories", restore_txt.lower())
+        self.assertFalse((out / "changes/lifecycle-platform/lifecycle-platform/files/nested").exists())
+
+    def test_review2_open_and_read_errors_count_as_unread(self) -> None:
+        live_open = self.write_work("ws-task-a/open-err.txt", "open\n")
+        live_read = self.write_work("ws-task-a/read-err.txt", "read\n")
+        live_gone = self.write_work("ws-task-a/gone-err.txt", "gone\n")
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        wt_open = repo / "wt-open-err.txt"; wt_open.write_text("wo\n", encoding="utf-8")
+        wt_read = repo / "wt-read-err.txt"; wt_read.write_text("wr\n", encoding="utf-8")
+        mod = load_script()
+        tar_path = self.tmp / "io-err.tar.gz"
+        real_open = os.open
+        real_fdopen = os.fdopen
+        def fail_open(path, flags, *a, **kw):
+            p = os.fsdecode(path)
+            if p == str(live_open) or p == str(wt_open):
+                raise PermissionError(errno.EACCES, "denied")
+            if p == str(live_gone):
+                raise FileNotFoundError(errno.ENOENT, "gone")
+            return real_open(path, flags, *a, **kw)
+        class FailRead:
+            def __init__(self, real_fh): self._fh = real_fh
+            def __enter__(self): return self
+            def __exit__(self, *a): return self._fh.__exit__(*a)
+            def fileno(self): return self._fh.fileno()
+            def read(self, n=-1): raise OSError(errno.EIO, "io error")
+        def fail_fdopen(fd, mode="r", *a, **kw):
+            fh = real_fdopen(fd, mode, *a, **kw)
+            if os.path.samefile(fh.fileno(), live_read) or os.path.samefile(fh.fileno(), wt_read):
+                return FailRead(fh)
+            return fh
+        import errno
+        with mock.patch("os.open", side_effect=fail_open), mock.patch("os.fdopen", side_effect=fail_fdopen):
+            _, files, _, worktrees, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+        self.assertEqual((files, worktrees, unread), (0, 1, 4))
+
+    def test_review2_rev_list_and_bundle_create_failure_keep_worktree_files(self) -> None:
+        for failing_cmd in ("rev-list", "bundle"):
+            with self.subTest(failing_cmd=failing_cmd):
+                shutil.rmtree(self.repos); self.repos.mkdir()
+                shutil.rmtree(self.tmp / "origin-lifecycle-platform.git", ignore_errors=True)
+                self.make_repo("lifecycle-platform", True)
+                repo = self.repos / "lifecycle-platform"
+                head_sha = git(repo, "rev-parse", "HEAD")
+                (repo / "a.txt").write_text("saved-despite-bundle-fail\n", encoding="utf-8")
+                mod = load_script()
+                tar_path = self.tmp / f"fail-{failing_cmd}.tar.gz"
+                real_run_git = mod.run_git
+                def hook_run_git(cwd, args, *a, **kw):
+                    if failing_cmd == "rev-list" and args and args[0] == "rev-list":
+                        return 128, b""
+                    if failing_cmd == "bundle" and args[:2] == ["bundle", "create"]:
+                        return 128, b""
+                    return real_run_git(cwd, args, *a, **kw)
+                with mock.patch.object(mod, "run_git", side_effect=hook_run_git):
+                    _, files, _, worktrees, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+                self.assertEqual((files, worktrees, unread), (1, 1, 1))
+                out = self.tmp / f"fail-out-{failing_cmd}"
+                if out.exists(): shutil.rmtree(out)
+                with tarfile.open(tar_path, "r:gz") as tf:
+                    self.assertNotIn("bundles/lifecycle-platform.bundle", tf.getnames())
+                    tf.extractall(out, filter="data")
+                cdir = out / "changes" / "lifecycle-platform" / "lifecycle-platform"
+                self.assertIn(f"Commit: {head_sha}", (cdir / "BASE.txt").read_text(encoding="utf-8"))
+                self.assertEqual((cdir / "files" / "a.txt").read_text(encoding="utf-8"), "saved-despite-bundle-fail\n")
+
+    def test_review2_restore_txt_names_bash(self) -> None:
+        mod = load_script()
+        self.assertIn("bash", mod.RESTORE_TXT.lower())
+        self.assertNotIn("refs/stash", mod.RESTORE_TXT)
+        self.assertIn("stashes", mod.RESTORE_TXT.lower())
+        self.assertIn("nested repositories", mod.RESTORE_TXT.lower())
 
 if __name__ == "__main__": unittest.main()

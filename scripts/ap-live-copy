@@ -36,20 +36,21 @@ RESTORE_TXT = """Live copy archive - restore instructions
 Holds:
   RESTORE.txt                         This file.
   work/<dir>/...                      Allowlisted task directories.
-  bundles/<repo>.bundle               Unpushed commits (branches, detached HEADs, stashes).
+  bundles/<repo>.bundle               Unpushed commits (branches, detached HEADs).
   changes/<repo>/<wt>/BASE.txt        Repository, branch (or "detached"), and base Commit.
   changes/<repo>/<wt>/files/<path>    Whole changed, added, staged, or untracked files (<=5 MB).
   changes/<repo>/<wt>/deleted         Optional NUL-separated deleted paths.
 
 Does not hold:
-  ignored files; symbolic links; files >5 MB; credential/env/archive files; new paths
-  matching excluded names (edu, acad, academy, student, lesson, roster, dailytest,
-  alimtalk, phone, private, wt, target, node_modules, .git, .ssh, .gnupg, __pycache__,
-  store, data, evidence, batch, proof, checkpoint/export/backup/dump dirs); term-filter
-  matches. Staged and unstaged changes are not told apart.
+  stashes; nested repositories; ignored files; symbolic links; files >5 MB;
+  credential/env/archive files; new paths matching excluded names (edu, acad, academy,
+  student, lesson, roster, dailytest, alimtalk, phone, private, wt, target, node_modules,
+  .git, .ssh, .gnupg, __pycache__, store, data, evidence, batch, proof,
+  checkpoint/export/backup/dump dirs); term-filter matches. Staged and unstaged changes
+  are not told apart.
 
 Unpack whole into an empty mode-0700 directory: equal files are hard links across
-directories. Commands use only tar, cp, git, and the shell.
+directories. Commands use only tar, cp, git, and bash.
 
 1. Unpack into an empty mode-0700 directory <extract>:
    tar -xzf <archive> -C <extract>
@@ -62,10 +63,9 @@ directories. Commands use only tar, cp, git, and the shell.
    b. If <bundle> (<extract>/bundles/<repo>.bundle) exists, verify and fetch it:
       git -C <clone> bundle verify <bundle>
       git -C <clone> fetch <bundle> '+*:refs/backup/*'
-      # See a stash (if bundled): git -C <clone> show refs/backup/refs/stash
    c. Check out the base commit:
       git -C <clone> checkout --detach <commit>
-   d. If <deleted> (<extract>/changes/<repo>/<wt>/deleted) exists, remove those paths:
+   d. If <deleted> (<extract>/changes/<repo>/<wt>/deleted) exists, remove those paths (in bash):
       while IFS= read -r -d '' p; do git --literal-pathspecs -C <clone> rm -f --ignore-unmatch -- "$p"; done < <deleted>
    e. If <files> (<extract>/changes/<repo>/<wt>/files) exists, copy it over:
       cp -rp --no-preserve=links <files>/. <clone>/
@@ -79,9 +79,9 @@ def run_quiet(cmd: list[str], capture: bool = False) -> tuple[int, str]:
         return r.returncode, (r.stdout.decode("utf-8", "surrogateescape") if capture else "")
     except OSError: return 127, ""
 
-def run_git(cwd: Path, args: list[str | bytes], capture: bool = False) -> tuple[int, bytes]:
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-    cmd = ["git", "-c", "core.fsmonitor=false", "-C", os.fsdecode(cwd), *(os.fsdecode(a) for a in args)]
+def run_git(cwd: Path, args: list[str | bytes], capture: bool = False, extra_env: dict[str, str] | None = None) -> tuple[int, bytes]:
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", **(extra_env or {})}
+    cmd = ["git", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-C", os.fsdecode(cwd), *(os.fsdecode(a) for a in args)]
     try:
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE if capture else subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         return r.returncode, (r.stdout if capture else b"")
@@ -215,9 +215,10 @@ def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, te
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
     for attempt in range(2):
         try: fd = os.open(full, flags)
-        except OSError as exc: return "named" if exc.errno == errno.ELOOP else "gone"
+        except OSError as exc: return "named" if exc.errno == errno.ELOOP else ("gone" if exc.errno in (errno.ENOENT, errno.ENOTDIR) else "unread")
         try:
-            st = os.fstat(fd)
+            try: st = os.fstat(fd)
+            except OSError as exc: return "gone" if exc.errno in (errno.ENOENT, errno.ENOTDIR) else "unread"
             if not stat.S_ISREG(st.st_mode): return "named"
             if max_bytes is not None and st.st_size > max_bytes: return "named"
             h = hashlib.sha256(); size = 0
@@ -226,7 +227,7 @@ def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, te
                 with spool.open("w+b") as dst:
                     while True:
                         try: chunk = src.read(65536)
-                        except OSError: return "gone"
+                        except OSError as exc: return "gone" if exc.errno in (errno.ENOENT, errno.ENOTDIR) else "unread"
                         if not chunk: break
                         size += len(chunk)
                         if max_bytes is not None and size > max_bytes: return "named"
@@ -252,7 +253,7 @@ def remote_base_sha(repo_path: Path) -> bytes | None:
     return None
 
 def repo_refs(repo_path: Path) -> list[str | bytes]:
-    """Return all branches, detached HEADs (main and worktrees), and refs/stash if present."""
+    """Return all branches and detached HEADs (main and worktrees)."""
     refs: list[str | bytes] = ["--branches"]
     def add_if_detached(ref: str) -> None:
         if run_git(repo_path, ["symbolic-ref", "-q", ref])[0] != 0 and run_git(repo_path, ["rev-parse", "--verify", "-q", ref])[0] == 0:
@@ -262,7 +263,6 @@ def repo_refs(repo_path: Path) -> list[str | bytes]:
     if wt_root.is_dir() and not wt_root.is_symlink():
         for wt in sorted(os.scandir(wt_root), key=lambda e: e.name):
             if not wt.is_symlink() and wt.is_dir() and not wt.name.startswith("."): add_if_detached(f"worktrees/{wt.name}/HEAD")
-    if run_git(repo_path, ["rev-parse", "--verify", "-q", "refs/stash"])[0] == 0: refs.append("refs/stash")
     return refs
 
 def list_worktrees(repo_path: Path) -> tuple[bool, list[Path]]:
@@ -279,9 +279,13 @@ def list_worktrees(repo_path: Path) -> tuple[bool, list[Path]]:
     if cur is not None and not is_bare: paths.append(cur)
     return True, paths
 
-def worktree_key(wt_path: Path, used: set[str]) -> str:
+def worktree_key(wt_path: Path, used: set[str], terms: Terms = ((), (), 0)) -> tuple[str, int]:
     base = wt_path.name
-    if not base or base in (".", "..") or "/" in base or "\x00" in base:
+    wt_skipped = 0
+    if has_term(os.fsencode(base), terms):
+        base = hashlib.sha256(os.fsencode(str(wt_path))).hexdigest()[:12]
+        wt_skipped = 1
+    elif not base or base in (".", "..") or "/" in base or "\x00" in base:
         base = hashlib.sha256(os.fsencode(str(wt_path))).hexdigest()[:12]
     key = base
     if key in used:
@@ -289,7 +293,7 @@ def worktree_key(wt_path: Path, used: set[str]) -> str:
         key = f"{base}-{h}"; n = 2
         while key in used: key = f"{base}-{h}-{n}"; n += 1
     used.add(key)
-    return key
+    return key, wt_skipped
 
 def commit_covered(repo_path: Path, sha: bytes, base_sha: bytes | None, tips: set[bytes]) -> bool:
     if sha in tips or sha == base_sha: return True
@@ -303,6 +307,11 @@ def resolve_and_bundle(repo_name: str, repo_path: Path, live_wts: list[tuple[Pat
     wt_states: dict[str, tuple[bytes, bytes] | None] = {}
     covered: set[str] = set()
     bundle_ok: Path | None = None
+    def bundle_fail() -> tuple[Path | None, list[tuple[Path, str, bytes, bytes]], int]:
+        if bundle.exists(): bundle.unlink()
+        res = [(wt_path, wt_key, st[0], st[1]) for wt_path, wt_key in live_wts if (st := wt_states.get(wt_key)) is not None]
+        missing = sum(1 for _, wt_key in live_wts if wt_states.get(wt_key) is None)
+        return None, res, 1 + missing
     for _ in range(3):
         wt_states.clear()
         for wt_path, wt_key in live_wts:
@@ -315,14 +324,14 @@ def resolve_and_bundle(repo_name: str, repo_path: Path, live_wts: list[tuple[Pat
         refs = repo_refs(repo_path)
         not_args: list[str | bytes] = ["--not", base_sha] if base_sha is not None else []
         rc_rev, rev = run_git(repo_path, ["rev-list", *refs, *not_args], capture=True)
-        if rc_rev != 0: return None, [], 1 + len(live_wts)
+        if rc_rev != 0: return bundle_fail()
         bundle_ok = None; tips: set[bytes] = set()
         if rev.strip():
             if bundle.exists(): bundle.unlink()
             if run_git(repo_path, ["bundle", "create", str(bundle), *refs, *not_args])[0] != 0:
-                return None, [], 1 + len(live_wts)
+                return bundle_fail()
             rc_l, lout = run_git(repo_path, ["bundle", "list-heads", str(bundle)], capture=True)
-            if rc_l != 0: return None, [], 1 + len(live_wts)
+            if rc_l != 0: return bundle_fail()
             tips = {line.split(None, 1)[0] for line in lout.splitlines() if line.strip()}
             bundle_ok = bundle
         covered = set()
@@ -350,9 +359,19 @@ def is_wt_file(wt_path: Path, rel_b: bytes) -> bool:
     try: return stat.S_ISREG(os.lstat(cur / os.fsdecode(parts_b[-1])).st_mode)
     except OSError: return False
 
-def check_wt_path(wt_path: Path, rel_b: bytes, in_base: bool, skip_dirs: set[bytes]) -> tuple[str | None, int]:
+def check_wt_path(wt_path: Path, rel_b: bytes, in_base: bool, skip_dirs: set[bytes], own_wts: set[str] | frozenset[str] = frozenset()) -> tuple[str | None, int]:
     """Validate a worktree-relative path; return (full_path_or_None, named_increment)."""
-    if not rel_b or rel_b.endswith(b"/"): return None, 0
+    if not rel_b: return None, 0
+    if rel_b.endswith(b"/"):
+        dp = rel_b[:-1]
+        parts_b = dp.split(b"/")
+        if any(b"/".join(parts_b[:idx + 1]) in skip_dirs for idx in range(len(parts_b))): return None, 0
+        if any(p in (b"", b".", b"..", b".git") for p in parts_b): skip_dirs.add(dp); return None, 1
+        cand = wt_path / os.fsdecode(dp)
+        try: is_own = not cand.is_symlink() and os.path.realpath(cand) in own_wts
+        except OSError: is_own = False
+        if is_own: return None, 0
+        skip_dirs.add(dp); return None, 1
     parts_b = rel_b.split(b"/")
     if any(p in (b"", b".", b"..", b".git") for p in parts_b): return None, 1
     if in_base:
@@ -378,14 +397,20 @@ def archive_repo(tar: tarfile.TarFile, repo_name: str, repo_path: Path, tmp: Pat
     """Bundle unpushed commits and archive whole changed/untracked worktree files against fixed base commits."""
     files = links = worktrees = skipped = named = unread = 0
     ok, wt_paths = list_worktrees(repo_path)
+    own_wts = {os.path.realpath(p) for p in wt_paths}
     live_wts: list[tuple[Path, str]] = []; used: set[str] = set()
     if not ok: unread += 1
+    rc_s, stash_out = run_git(repo_path, ["stash", "list", "--format=%H"], capture=True)
+    if rc_s != 0: unread += 1
+    else: named += len(stash_out.splitlines())
     for wt_path in wt_paths:
         try: wst = os.lstat(wt_path)
         except (FileNotFoundError, NotADirectoryError): continue
         except OSError: unread += 1; continue
         if stat.S_ISLNK(wst.st_mode) or not stat.S_ISDIR(wst.st_mode): continue
-        live_wts.append((wt_path, worktree_key(wt_path, used)))
+        wt_key, wt_sk = worktree_key(wt_path, used, terms)
+        skipped += wt_sk
+        live_wts.append((wt_path, wt_key))
     bundle, resolved, b_unread = resolve_and_bundle(repo_name, repo_path, live_wts, tmp)
     unread += b_unread
     if bundle is not None and bundle.is_file():
@@ -395,16 +420,36 @@ def archive_repo(tar: tarfile.TarFile, repo_name: str, repo_path: Path, tmp: Pat
             binfo.size, binfo.mtime, binfo.mode = bst.st_size, int(bst.st_mtime), 0o600
             tar.addfile(binfo, bfh)
     for wt_path, wt_key, sha_b, branch_b in resolved:
-        rc_d, diff_out = run_git(wt_path, ["diff", "--name-status", "-z", "--no-renames", sha_b], capture=True)
         rc_u, unt_out = run_git(wt_path, ["ls-files", "-o", "--exclude-standard", "-z"], capture=True)
-        if rc_d != 0 or rc_u != 0: unread += 1; continue
+        rc_i, idx_b = run_git(wt_path, ["rev-parse", "--git-path", "index"], capture=True)
+        if rc_u != 0 or rc_i != 0 or not idx_b.strip(): unread += 1; continue
+        idx_p = Path(os.fsdecode(idx_b.rstrip(b"\r\n")))
+        if not idx_p.is_absolute(): idx_p = wt_path / idx_p
+        tmp_idx = tmp / ".idx"
+        try:
+            ist = os.lstat(idx_p)
+            if not stat.S_ISREG(ist.st_mode): unread += 1; continue
+            shutil.copy2(idx_p, tmp_idx)
+        except OSError: unread += 1; continue
+        try:
+            idx_env = {"GIT_INDEX_FILE": str(tmp_idx)}
+            rc_r, _ = run_git(wt_path, ["update-index", "-q", "--refresh"], extra_env=idx_env)
+            if rc_r not in (0, 1): unread += 1; continue
+            rc_d, diff_out = run_git(wt_path, ["diff", "--name-status", "-z", "--no-renames", sha_b], capture=True, extra_env=idx_env)
+        finally:
+            tmp_idx.unlink(missing_ok=True)
+        if rc_d != 0: unread += 1; continue
         entries: dict[bytes, tuple[str, bool]] = {}
         dtoks = diff_out.split(b"\0"); i = 0
         while i + 1 < len(dtoks):
             st_tok, rel_b = dtoks[i], dtoks[i + 1]; i += 2
             if not st_tok or not rel_b: continue
-            is_del = st_tok.startswith(b"D") and not is_wt_file(wt_path, rel_b)
-            entries[rel_b] = ("D" if is_del else "F", not st_tok.startswith(b"A"))
+            if st_tok.startswith(b"D") and not is_wt_file(wt_path, rel_b):
+                entries[rel_b] = ("D", not st_tok.startswith(b"A"))
+            elif st_tok.startswith(b"T") and is_wt_file(wt_path, rel_b):
+                entries[rel_b] = ("TF", True)
+            else:
+                entries[rel_b] = ("F", not st_tok.startswith(b"A"))
         for rel_b in unt_out.split(b"\0"):
             if rel_b and rel_b not in entries: entries[rel_b] = ("F", False)
         if not entries: continue
@@ -421,7 +466,7 @@ def archive_repo(tar: tarfile.TarFile, repo_name: str, repo_path: Path, tmp: Pat
                     named += 1; continue
                 if has_term(rel_b, terms): skipped += 1; continue
                 deleted.append(rel_b); continue
-            full, n_inc = check_wt_path(wt_path, rel_b, in_base, skip_dirs)
+            full, n_inc = check_wt_path(wt_path, rel_b, in_base, skip_dirs, own_wts)
             named += n_inc
             if full is None: continue
             if has_term(rel_b, terms): skipped += 1; continue
@@ -430,6 +475,8 @@ def archive_repo(tar: tarfile.TarFile, repo_name: str, repo_path: Path, tmp: Pat
             elif res == "linked": links += 1
             elif res == "skipped": skipped += 1
             elif res == "named": named += 1
+            elif res == "unread": unread += 1
+            if kind == "TF" and res in ("stored", "linked"): deleted.append(rel_b)
         if deleted: add_bytes(tar, f"{prefix}/deleted", b"\0".join(deleted) + b"\0")
     return files, links, worktrees, skipped, named, unread
 
@@ -462,6 +509,7 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
                         elif res == "linked": links += 1
                         elif res == "skipped": skipped += 1
                         elif res == "named": named += 1
+                        elif res == "unread": unread += 1
         repo_targets: list[tuple[str, Path]] = []; seen_repos: set[str] = set()
         for entry in sorted(os.scandir(repos_dir), key=lambda e: e.name) if repos_dir.is_dir() else ():
             if not entry.is_symlink() and entry.is_dir() and allowed_repo(entry.name) and (Path(entry.path) / ".git").exists():
