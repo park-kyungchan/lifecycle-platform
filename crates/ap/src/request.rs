@@ -1453,6 +1453,21 @@ fn agy_hook_topic(s: &impl System, r: &Value) -> String {
     }
     "hook".to_owned()
 }
+/// Hook request search via `store::search_every_filtered` (one 5 s attempt per page, up to 1,000).
+/// Callers put `eq("session", ...)` first in `all` because the engine narrows candidates by the
+/// first equality leaf only (`engine/crates/ont/src/search.rs`, `candidate_condition`); putting
+/// `session` last scans every session's heads and refuses with `result_too_large` at 10,000.
+/// Unqualified answers stay accepted so an unknown value still does not stop settling across
+/// sessions (an absent optional `session` on Ontology-owned `request` is null, not unqualified,
+/// per `engine/specs/ont/read-sql.md` R11); a request missing from one waits for the next call.
+fn hook_search(
+    s: &mut impl System,
+    store: Option<&str>,
+    all: Vec<Value>,
+) -> Result<Vec<Found>, Failure> {
+    store::search_every_filtered(s, store, "request", Some(json!({"all": all})), None)
+        .map(|(rows, _)| rows)
+}
 /// Antigravity `Stop` (R30): upgrades current unverified hook records of `conversationId` when
 /// their `USER_INPUT` line is now in `transcriptPath`, then advises with
 /// `{"decision":"allow","reason":...}` when unrouted requests exist; `{}` when `continuationActive`
@@ -1481,8 +1496,12 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
         return "{}".to_owned();
     }
     let eq = |k: &str, v: &str| json!({"eq": [k, v]});
-    let all = vec![eq("route", "unrouted"), eq("status", "current")];
-    let Ok(mut found) = store::search(s, store, "request", all) else {
+    let all = vec![
+        eq("session", session),
+        eq("route", "unrouted"),
+        eq("status", "current"),
+    ];
+    let Ok(mut found) = hook_search(s, store, all) else {
         return "{}".to_owned();
     };
     found.retain(|(_, f)| f["session"] == session);
@@ -1922,10 +1941,11 @@ fn upgrade_unverified_hook_records(
     };
     let started = limit.map(|_| s.now());
     let all = vec![
+        json!({"eq": ["session", session]}),
         json!({"eq": ["status", "current"]}),
         json!({"eq": ["words_verified", false]}),
     ];
-    let mut unverified = store::search(s, store, "request", all).map_err(|_| ())?;
+    let mut unverified = hook_search(s, store, all).map_err(|_| ())?;
     unverified.retain(|(k, f)| {
         f["session"] == session && f["reading"] == HOOK_READING && Some(k.as_str()) != skip
     });
@@ -2028,8 +2048,12 @@ fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Stri
     )
     .ok()?;
     let eq = |k: &str, v: &str| json!({"eq": [k, v]});
-    let all = vec![eq("route", "unrouted"), eq("status", "current")];
-    let mut found: Vec<Found> = store::search(s, store, "request", all).ok()?;
+    let all = vec![
+        eq("session", session),
+        eq("route", "unrouted"),
+        eq("status", "current"),
+    ];
+    let mut found: Vec<Found> = hook_search(s, store, all).ok()?;
     found.retain(|(_, f)| f["session"] == session);
     if found.is_empty() {
         return None;

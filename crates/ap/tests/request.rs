@@ -3361,11 +3361,11 @@ fn r28_stop_advises_without_blocking_when_requests_of_the_session_are_unrouted()
     assert_eq!(f.names(), ["search request", "search request"]);
     assert_eq!(
         f.calls[0].1["where"]["all"],
-        json!([{"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
+        json!([{"eq": ["session", "sess-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
     );
     assert_eq!(
         f.calls[1].1["where"]["all"],
-        json!([{"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
+        json!([{"eq": ["session", "sess-1"]}, {"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
     );
     // Rows of this and of another session, one routed: this session's unrouted ones, oldest first.
     let mut f = F::new();
@@ -3409,16 +3409,18 @@ fn r28_stop_advises_without_blocking_when_requests_of_the_session_are_unrouted()
     many(&mut f, 20, "walk-topic");
     let line = hook(&mut f, None, &stopped("s1")).unwrap();
     assert!(line.contains("ap request: 20 unrouted request(s)"));
-    // An unqualified answer, a refusal and a failed call: nothing.
-    for set in [
-        Box::new(|f: &mut F| f.unqualified = true) as Setup,
-        Box::new(|f: &mut F| f.busy = 6),
-    ] {
-        let mut f = F::new();
-        said(&mut f, "a", "sess-1", "2026-11-16T01:00:00Z");
-        set(&mut f);
-        assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
-    }
+    // An unqualified answer still advises (R28); a refusal and a failed call print nothing.
+    let mut f = F::new();
+    said(&mut f, "a", "sess-1", "2026-11-16T01:00:00Z");
+    f.unqualified = true;
+    assert_eq!(
+        hook(&mut f, None, &stopped("sess-1")),
+        Some(advisory(1, &["rq3"]))
+    );
+    let mut f = F::new();
+    said(&mut f, "a", "sess-1", "2026-11-16T01:00:00Z");
+    f.busy = 6;
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
     let mut f = F::new();
     said(&mut f, "a", "sess-1", "2026-11-16T01:00:00Z");
     struct Cut;
@@ -5666,4 +5668,299 @@ fn r36_standing_rules_bad_file_warns_on_stderr_and_records_as_today() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+// spec: specs/ap/request.md#R22
+// spec: specs/ap/request.md#R27
+// spec: specs/ap/request.md#R28
+// spec: specs/ap/request.md#R30
+#[test]
+fn r28_hook_searches_filter_by_session_in_fixed_calls_and_accept_unqualified() {
+    let seed_others = || {
+        let mut f = F::new();
+        for i in 0..100 {
+            f.objects.insert(
+                format!("other-{i}"),
+                json!({
+                    "object_type": "request",
+                    "status": "current",
+                    "route": "unrouted",
+                    "session": format!("other-sess-{}", i % 7),
+                    "reading": hook_reading(None),
+                    "kind": "order",
+                    "topic": "other-topic",
+                    "said_at": format!("2026-11-16T01:{:02}:{:02}Z", i / 60, i % 60),
+                    "words": format!("other request {i}"),
+                    "words_verified": false,
+                    "truncated": false
+                }),
+            );
+        }
+        f
+    };
+
+    // 1. With 100 unverified requests of other sessions:
+    //    Claude Stop makes 2 calls, Antigravity Stop makes 2 calls, Claude UserPromptSubmit makes 3 calls.
+    let mut f = seed_others();
+    f.calls.clear();
+    assert_eq!(hook(&mut f, None, &stopped("sess-1")), None);
+    assert_eq!(f.names(), ["search request", "search request"]);
+    assert_eq!(f.calls[0].1["limit"], 1000);
+    assert_eq!(f.calls[1].1["limit"], 1000);
+    let stop_unverified = f.calls[0].1["where"]["all"].clone();
+    let stop_unrouted = f.calls[1].1["where"]["all"].clone();
+    assert_eq!(
+        stop_unverified,
+        json!([{"eq": ["session", "sess-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
+    );
+    assert_eq!(
+        stop_unrouted,
+        json!([{"eq": ["session", "sess-1"]}, {"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
+    );
+
+    let agy_stop = json!({
+        "hookEventName": "Stop",
+        "conversationId": "conv-1",
+        "transcriptPath": agy_record(),
+        "continuationActive": false
+    });
+    f.calls.clear();
+    assert_eq!(hook(&mut f, None, &agy_stop), Some("{}".to_owned()));
+    assert_eq!(f.names(), ["search request", "search request"]);
+    assert_eq!(f.calls[0].1["limit"], 1000);
+    assert_eq!(f.calls[1].1["limit"], 1000);
+    let agy_unverified = f.calls[0].1["where"]["all"].clone();
+    let agy_unrouted = f.calls[1].1["where"]["all"].clone();
+    assert_eq!(
+        agy_unverified,
+        json!([{"eq": ["session", "conv-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
+    );
+    assert_eq!(
+        agy_unrouted,
+        json!([{"eq": ["session", "conv-1"]}, {"eq": ["route", "unrouted"]}, {"eq": ["status", "current"]}])
+    );
+
+    f.calls.clear();
+    let first_key = format!("rq{}", f.requests().len() + 3);
+    assert_eq!(
+        hook(&mut f, None, &submitted("first prompt")),
+        Some(unverified(&first_key))
+    );
+    assert_eq!(
+        f.names(),
+        ["apply record_request", "search request", "search request"]
+    );
+    assert_eq!(f.calls[2].1["limit"], 1000);
+    let prompt_unverified = f.calls[2].1["where"]["all"].clone();
+    assert_eq!(
+        prompt_unverified,
+        json!([{"eq": ["session", "sess-1"]}, {"eq": ["status", "current"]}, {"eq": ["words_verified", false]}])
+    );
+    let first_leaves: Vec<_> = [
+        ("claude_stop_unverified", &stop_unverified),
+        ("claude_stop_unrouted", &stop_unrouted),
+        ("agy_stop_unverified", &agy_unverified),
+        ("agy_stop_unrouted", &agy_unrouted),
+        ("claude_prompt_unverified", &prompt_unverified),
+    ]
+    .into_iter()
+    .map(|(name, all)| (name, all[0]["eq"][0].as_str()))
+    .collect();
+    assert_eq!(
+        first_leaves,
+        vec![
+            ("claude_stop_unverified", Some("session")),
+            ("claude_stop_unrouted", Some("session")),
+            ("agy_stop_unverified", Some("session")),
+            ("agy_stop_unrouted", Some("session")),
+            ("claude_prompt_unverified", Some("session")),
+        ]
+    );
+
+    // 2. An unqualified answer (a request lacking optional `session`, as on the engine) still settles
+    //    this session's own unverified request in both UserPromptSubmit and Stop without touching others.
+    let mut f = seed_others();
+    f.objects.insert(
+        "no-session".into(),
+        json!({
+            "object_type": "request",
+            "status": "current",
+            "route": "aside",
+            "route_reason": "legacy",
+            "reading": "legacy",
+            "kind": "order",
+            "topic": "legacy-topic",
+            "said_at": "2026-11-16T00:00:00Z",
+            "words": "legacy without session",
+            "words_verified": false,
+            "truncated": false
+        }),
+    );
+    f.wall -= std::time::Duration::from_secs(4);
+    let early_key = format!("rq{}", f.requests().len() + 3);
+    assert_eq!(
+        hook(&mut f, None, &submitted("early sess-1 msg")),
+        Some(unverified(&early_key))
+    );
+    f.wall += std::time::Duration::from_secs(2);
+    let second_key = format!("rq{}", f.requests().len() + 3);
+    assert_eq!(
+        hook(&mut f, None, &submitted("second sess-1 msg")),
+        Some(unverified(&second_key))
+    );
+    f.wall += std::time::Duration::from_secs(2);
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed("2026-11-17T11:59:56.100Z", "early sess-1 msg"),
+            answer("2026-11-17T11:59:56.500Z"),
+        ]),
+    );
+    let third_key = format!("rq{}", f.requests().len() + 3);
+    assert_eq!(
+        hook(&mut f, None, &submitted("third sess-1 msg")),
+        Some(unverified(&third_key))
+    );
+    assert_eq!(f.request(&early_key)["status"], "superseded");
+    let upgraded = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "early sess-1 msg")
+        .expect("verified copy of early sess-1 msg");
+    assert_eq!(upgraded.1["words_verified"], true);
+    assert_eq!(f.request(&second_key)["status"], "current");
+    assert_eq!(f.request(&second_key)["words_verified"], false);
+    assert_eq!(f.request("other-0")["status"], "current");
+    assert_eq!(f.request("other-0")["words_verified"], false);
+
+    // Stop also settles and advises when `session` filter answers unqualified (due to `no-session`).
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed("2026-11-17T11:59:56.100Z", "early sess-1 msg"),
+            answer("2026-11-17T11:59:56.500Z"),
+            typed("2026-11-17T11:59:58.100Z", "second sess-1 msg"),
+            answer("2026-11-17T11:59:58.500Z"),
+        ]),
+    );
+    let stop_line = hook(&mut f, None, &stopped("sess-1")).unwrap();
+    assert_eq!(f.request(&second_key)["status"], "superseded");
+    let upgraded_second = f
+        .requests()
+        .into_iter()
+        .find(|(_, o)| o["status"] == "current" && o["words"] == "second sess-1 msg")
+        .expect("verified copy of second sess-1 msg");
+    assert_eq!(upgraded_second.1["words_verified"], true);
+    assert!(
+        stop_line.contains(upgraded_second.0.as_str()),
+        "{stop_line}"
+    );
+    assert!(!stop_line.contains("other-"), "{stop_line}");
+
+    // 3. A failing search leaves every request untouched and each hook prints its expected line.
+    struct FailSearch {
+        inner: F,
+        searches: usize,
+        fail_on: usize,
+    }
+    impl System for FailSearch {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            if args.first().map(String::as_str) == Some("search") {
+                self.searches += 1;
+                if self.searches == self.fail_on {
+                    return Err(Failure {
+                        code: "process_failed",
+                        field: "ont".into(),
+                        detail: Value::Null,
+                    });
+                }
+            }
+            self.inner.call(program, args, input, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn home(&self) -> Option<std::path::PathBuf> {
+            self.inner.home()
+        }
+        fn work_root(&self) -> std::path::PathBuf {
+            self.inner.work_root()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    let mut f = seed_others();
+    f.wall -= std::time::Duration::from_secs(2);
+    let pending_key = format!("rq{}", f.requests().len() + 3);
+    assert_eq!(
+        hook(&mut f, None, &submitted("pending msg")),
+        Some(unverified(&pending_key))
+    );
+    f.wall += std::time::Duration::from_secs(2);
+    f.files.insert(
+        hooked(),
+        lines(&[
+            typed("2026-11-17T11:59:58.100Z", "pending msg"),
+            answer("2026-11-17T11:59:58.500Z"),
+        ]),
+    );
+    let mut failing_stop = FailSearch {
+        inner: f,
+        searches: 0,
+        fail_on: 1,
+    };
+    assert_eq!(hook(&mut failing_stop, None, &stopped("sess-1")), None);
+    assert_eq!(failing_stop.searches, 1);
+    assert_eq!(
+        failing_stop.inner.request(&pending_key)["status"],
+        "current"
+    );
+    assert_eq!(
+        failing_stop.inner.request(&pending_key)["words_verified"],
+        false
+    );
+
+    let mut failing_agy = FailSearch {
+        inner: failing_stop.inner,
+        searches: 0,
+        fail_on: 1,
+    };
+    assert_eq!(
+        hook(&mut failing_agy, None, &agy_stop),
+        Some("{}".to_owned())
+    );
+    assert_eq!(failing_agy.searches, 1);
+    assert_eq!(failing_agy.inner.request(&pending_key)["status"], "current");
+
+    let new_key = format!("rq{}", failing_agy.inner.requests().len() + 3);
+    let mut failing_prompt = FailSearch {
+        inner: failing_agy.inner,
+        searches: 0,
+        fail_on: 2,
+    };
+    assert_eq!(
+        hook(&mut failing_prompt, None, &submitted("fresh msg")),
+        Some(unverified(&new_key))
+    );
+    assert_eq!(failing_prompt.searches, 2);
+    assert_eq!(
+        failing_prompt.inner.request(&pending_key)["status"],
+        "current"
+    );
+    assert_eq!(
+        failing_prompt.inner.request(&pending_key)["words_verified"],
+        false
+    );
+    assert_eq!(failing_prompt.inner.request(&new_key)["status"], "current");
+    assert_eq!(
+        failing_prompt.inner.request(&new_key)["words_verified"],
+        false
+    );
 }
