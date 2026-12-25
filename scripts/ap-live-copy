@@ -10,8 +10,10 @@ encrypts with gpg, uploads to its own remote folder, verifies size and MD5, and 
 seven copies. Exits 0 ok/busy, 2 config error, 3 copy error, 4 partial copy (uploaded, some file,
 directory or repository unreadable).
 """
-import argparse, datetime, errno, fcntl, hashlib, io, json, os, re, resource, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
+import argparse, datetime, errno, fcntl, fnmatch, hashlib, io, json, os, re, resource, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
+
+DEFAULT_ROSTER_DIR = "/var/lib/agent-platform/private/pupil-terms"
 
 REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*$")
 FOLDER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -99,8 +101,8 @@ def parse_extra_repos(specs: list[str]) -> list[tuple[str, Path]]:
         out.append((name, Path(os.path.abspath(raw))))
     return out
 
-def load_student_terms(academy_db: Path, work_dir: Path) -> Terms:
-    """Load real student names, slugs and keys from the host academy store and excluded sibling dirs."""
+def load_student_terms(academy_db: Path, work_dir: Path, roster_dir: Path = Path(DEFAULT_ROSTER_DIR)) -> Terms:
+    """Load real student names, slugs and keys from the host academy store, excluded sibling dirs, and roster*.json files."""
     terms: set[str] = set()
     try: st = os.lstat(academy_db)
     except FileNotFoundError: st = None
@@ -140,6 +142,34 @@ def load_student_terms(academy_db: Path, work_dir: Path) -> Terms:
                         try: s = json.loads(m).strip()
                         except ValueError: continue
                         if len(s) >= 2 and not re.fullmatch(r"[0-9]{1,5}", s): terms.add(s)
+    try: rst = os.lstat(roster_dir)
+    except FileNotFoundError: rst = None
+    except OSError: fail("student_terms_failed", 3)
+    if rst is not None:
+        if stat.S_ISLNK(rst.st_mode) or not stat.S_ISDIR(rst.st_mode): fail("student_terms_failed", 3)
+        try: roster_entries = sorted(os.scandir(roster_dir), key=lambda e: e.name)
+        except OSError: fail("student_terms_failed", 3)
+        for entry in roster_entries:
+            if not fnmatch.fnmatchcase(entry.name, "roster*.json"): continue
+            try: fst = os.lstat(entry.path)
+            except OSError: fail("student_terms_failed", 3)
+            if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode): fail("student_terms_failed", 3)
+            try:
+                raw = Path(entry.path).read_bytes()
+                data = json.loads(raw.decode("utf-8"), parse_int=str, parse_float=str)
+            except (OSError, ValueError, TypeError): fail("student_terms_failed", 3)
+            if not isinstance(data, list): fail("student_terms_failed", 3)
+            for obj in data:
+                if not isinstance(obj, dict): fail("student_terms_failed", 3)
+                mine: list[str] = []
+                for k in ("student_name", "student_id"):
+                    v = obj.get(k)
+                    if isinstance(v, str):
+                        for part in re.split(r"[\n\x00]", v):
+                            s = part.strip()
+                            if len(s) >= 2: mine.append(s)
+                if not mine: fail("student_terms_failed", 3)
+                terms.update(mine)
     for t in list(terms):
         if t.isascii():
             if "-" in t: terms.add(t.replace("-", "_"))
@@ -328,7 +358,7 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Nightly encrypted copy of live engineering work and unpushed commits.")
-    for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--folder", "vps-live-copy-enc"), ("--academy-db", "/var/lib/ontology-platform/academy/academy_memory.sqlite")):
+    for flag, default in (("--config", os.environ.get("AP_BACKUP_CONFIG", "/etc/agent-platform/backup.json")), ("--work", "/root/workspace/work"), ("--repos", "/root/workspace/platforms"), ("--state", "/var/lib/agent-platform/live-copy"), ("--folder", "vps-live-copy-enc"), ("--academy-db", "/var/lib/ontology-platform/academy/academy_memory.sqlite"), ("--roster-dir", DEFAULT_ROSTER_DIR)):
         ap.add_argument(flag, default=default)
     ap.add_argument("--extra-repo", action="append", default=[])
     ap.add_argument("--keep", type=int, default=7)
@@ -340,7 +370,7 @@ def main() -> None:
     with (state / "lock").open("w") as lock_fh:
         try: fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: print("live-copy: busy"); return
-        terms = load_student_terms(Path(args.academy_db), work_dir)
+        terms = load_student_terms(Path(args.academy_db), work_dir, Path(args.roster_dir))
         for stale in state.glob(".work.*"): shutil.rmtree(stale, ignore_errors=True)
         tmp = Path(tempfile.mkdtemp(prefix=".work.", dir=state)); gnupg = tmp / "gnupg"
         try:

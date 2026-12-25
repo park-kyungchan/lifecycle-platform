@@ -66,11 +66,12 @@ class LiveCopyTest(unittest.TestCase):
         (self.bin_dir / "rclone").write_text(FAKE_RCLONE, encoding="utf-8"); (self.bin_dir / "rclone").chmod(0o755)
         self.cfg = self.tmp / "backup.json"; self.cfg.write_text(json.dumps({"remote": "gdrive-lifecycle:vps-store-backup-enc", "recipient": str(self.recipient)}), encoding="utf-8")
 
-    def run_copy(self, extra=None, args=(), cwd=None, state=None, academy_db=None):
+    def run_copy(self, extra=None, args=(), cwd=None, state=None, academy_db=None, roster_dir=None):
         env = {**os.environ, "PATH": f"{self.bin_dir}:{os.environ['PATH']}", "FAKE_REMOTE_ROOT": str(self.remote), "AP_BACKUP_CONFIG": str(self.cfg), **(extra or {})}
         adb = str(self.tmp / "absent-academy.sqlite") if academy_db is None else str(academy_db)
         st = str(self.state) if state is None else str(state)
-        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", st, "--academy-db", adb, *args], capture_output=True, text=True, env=env, cwd=cwd)
+        rdir = str(self.tmp / "absent-roster") if roster_dir is None else str(roster_dir)
+        return subprocess.run(["python3", "-I", "-B", str(SCRIPT), "--work", str(self.work), "--repos", str(self.repos), "--state", st, "--academy-db", adb, "--roster-dir", rdir, *args], capture_output=True, text=True, env=env, cwd=cwd)
 
     def restore(self, enc: Path) -> Path:
         self.assertFalse(enc.read_bytes().startswith(b"\x1f\x8b"))
@@ -673,5 +674,62 @@ class LiveCopyTest(unittest.TestCase):
         with mock.patch("os.scandir", side_effect=patched_scandir):
             res = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
         self.assertEqual((res[1], res[-1]), (1, 1))
+
+    def test_skips_terms_from_second_roster_and_fails_on_unreadable_roster(self) -> None:
+        roster_dir = self.tmp / "pupil-terms"
+        roster_dir.mkdir()
+        (roster_dir / "roster-studio.json").write_text(
+            json.dumps(
+                [
+                    {"student_name": "가상둘째"},
+                    {"student_name": "Qexel Vorn"},
+                    {"student_id": "999-0000-0123"},
+                    {"student_id": "99900000123"},
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        # Non-roster file in the same directory is ignored.
+        (roster_dir / "notes.json").write_text("not json", encoding="utf-8")
+
+        self.write_work("ws-task-a/clean.md", "plain engineering doc\n")
+        self.write_work("ws-task-a/hit-ko.txt", "memo for 가상둘째\n")
+        self.write_work("ws-task-a/hit-en.txt", "memo for qexel vorn\n")
+        self.write_work("ws-task-a/hit-id.txt", "phone 99900000123 here\n")
+        self.write_work("ws-task-a/가상둘째-note.md", "clean body\n")
+
+        res = self.run_copy(roster_dir=roster_dir)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("skipped=4", res.stdout)
+        for leak in ("가상둘째", "Qexel Vorn", "999-0000-0123", "99900000123", "hit-ko", "hit-en", "hit-id"):
+            self.assertNotIn(leak, res.stdout + res.stderr)
+        out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
+        restored = {str(p.relative_to(out / "work")) for p in (out / "work").rglob("*") if p.is_file()}
+        self.assertEqual(restored, {"ws-task-a/clean.md"})
+
+        # Unreadable roster file fails with exit 3 student_terms_failed.
+        bad_dir = self.tmp / "bad-roster"
+        bad_dir.mkdir()
+        (bad_dir / "roster-studio.json").write_text("{not json", encoding="utf-8")
+        fail_res = self.run_copy(roster_dir=bad_dir)
+        self.assertEqual(fail_res.returncode, 3)
+        self.assertIn("student_terms_failed", fail_res.stderr)
+
+        # Symlink roster file fails with exit 3 student_terms_failed.
+        link_dir = self.tmp / "link-roster"
+        link_dir.mkdir()
+        (link_dir / "roster-studio.json").symlink_to(roster_dir / "roster-studio.json")
+        link_res = self.run_copy(roster_dir=link_dir)
+        self.assertEqual(link_res.returncode, 3)
+        self.assertIn("student_terms_failed", link_res.stderr)
+
+        # Non-list roster file fails with exit 3 student_terms_failed.
+        obj_dir = self.tmp / "obj-roster"
+        obj_dir.mkdir()
+        (obj_dir / "roster-studio.json").write_text('{"student_name":"Qexel Vorn"}', encoding="utf-8")
+        obj_res = self.run_copy(roster_dir=obj_dir)
+        self.assertEqual(obj_res.returncode, 3)
+        self.assertIn("student_terms_failed", obj_res.stderr)
 
 if __name__ == "__main__": unittest.main()
