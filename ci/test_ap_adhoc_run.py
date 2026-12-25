@@ -1863,6 +1863,120 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertNotIn("refused_paths", side3)
         self.assertNotIn("read refused:", r3.stderr)
 
+    def test_agy_read_dir_prompt_note_and_size_guard(self) -> None:
+        d1 = self.t / "rd-one"
+        d2_real = self.t / "rd-two-real"
+        d2_link = self.t / "rd-two-link"
+        d1.mkdir()
+        d2_real.mkdir()
+        d2_link.symlink_to(d2_real)
+        d1_res = os.path.realpath(str(d1))
+        d2_res = os.path.realpath(str(d2_real))
+
+        prompt = self.t / "rd-note-prompt.md"
+        original_text = "Review the patch carefully.\n"
+        prompt.write_text(original_text, encoding="utf-8")
+
+        # AGY with --read-dir receives one trailing paragraph separated by an empty line,
+        # listing resolved directories one per line; sidecar prompt_bytes excludes that note.
+        r_agy_rd = self._run(
+            "--trace-id", "rd-note-agy",
+            "--runtime", "agy",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--read-dir", str(d2_link),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_agy_rd.returncode, 0, r_agy_rd.stderr)
+        captured_agy = self.capture.read_text(encoding="utf-8")
+        self.assertTrue(captured_agy.startswith(original_text + "\n"), repr(captured_agy))
+        suffix = captured_agy[len(original_text) + 1 :]
+        self.assertNotIn("\n\n", suffix.rstrip("\n"))
+        suffix_lines = suffix.splitlines()
+        self.assertIn(d1_res, suffix_lines)
+        self.assertIn(d2_res, suffix_lines)
+        self.assertNotIn(str(d2_link), suffix)
+        self.assertIn("ends this run", suffix)
+        self.assertIn("loses the answer", suffix)
+        self.assertIn("name it in your answer", suffix)
+        self.assertEqual(prompt.read_text(encoding="utf-8"), original_text)
+        side_agy_rd = json.loads((self.runs / "rd-note-agy.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side_agy_rd["prompt_bytes"], len(original_text.encode("utf-8")))
+
+        # AGY without --read-dir receives the prompt unchanged.
+        self.capture.unlink()
+        r_agy_plain = self._run(
+            "--trace-id", "rd-note-agy-plain",
+            "--runtime", "agy",
+            "--task", "review",
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_agy_plain.returncode, 0, r_agy_plain.stderr)
+        self.assertEqual(self.capture.read_text(encoding="utf-8"), original_text)
+        side_agy_plain = json.loads((self.runs / "rd-note-agy-plain.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side_agy_plain["prompt_bytes"], len(original_text.encode("utf-8")))
+
+        # Claude with --read-dir receives the prompt unchanged.
+        self.capture.unlink()
+        cl_spy = self.t / "claude-capture"
+        cl_spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['CAPTURE_FILE'], 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(sys.stdin.read())\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok',\n"
+            "                  'session_id': '0199a1b2-aaaa-bbbb-cccc-444455556666',\n"
+            "                  'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        cl_spy.chmod(0o755)
+        (self.t / "claude-pick").write_text(FAKE_CLAUDE_PICK, encoding="utf-8")
+        (self.t / "claude-pick").chmod(0o755)
+        r_cl = self._run(
+            "--trace-id", "rd-note-claude",
+            "--runtime", "claude",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--read-dir", str(d2_link),
+            "--prompt-file", str(prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+            env=self._env(
+                AP_ADHOC_CLAUDE_BIN=str(cl_spy),
+                AP_ADHOC_CLAUDE_PICK=str(self.t / "claude-pick"),
+            ),
+        )
+        self.assertEqual(r_cl.returncode, 0, r_cl.stderr)
+        self.assertEqual(self.capture.read_text(encoding="utf-8"), original_text)
+        side_cl = json.loads((self.runs / "rd-note-claude.run.json").read_text(encoding="utf-8"))
+        self.assertEqual(side_cl["prompt_bytes"], len(original_text.encode("utf-8")))
+
+        # A prompt just under MAX_AGY_PROMPT_BYTES that exceeds it with the paragraph is refused.
+        self.capture.unlink()
+        big_prompt = self.t / "rd-note-big.md"
+        big_prompt.write_bytes(b"p" * (self.mod.MAX_AGY_PROMPT_BYTES - 10))
+        r_big = self._run(
+            "--trace-id", "rd-note-big",
+            "--runtime", "agy",
+            "--task", "review",
+            "--read-dir", str(d1),
+            "--read-dir", str(d2_link),
+            "--prompt-file", str(big_prompt),
+            "--out", str(self.out),
+            "--runs-dir", str(self.runs),
+        )
+        self.assertEqual(r_big.returncode, 2, r_big.stdout)
+        err = json.loads(r_big.stderr)
+        expected_big_len = (self.mod.MAX_AGY_PROMPT_BYTES - 10) + 2 + len(suffix.encode("utf-8"))
+        self.assertEqual(err["code"], "context_size_exceeded")
+        self.assertIn(f"prompt is {expected_big_len} bytes", err["detail"])
+        self.assertIn(f"limit {self.mod.MAX_AGY_PROMPT_BYTES} bytes", err["detail"])
+        self.assertFalse(self.capture.exists())
+
 
     def test_pick_claude_args_accepted_by_real_claude_pick(self) -> None:
         import argparse

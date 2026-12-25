@@ -1533,6 +1533,20 @@ def _size_detail(prompt_len: int) -> str:
     return f"prompt is {prompt_len} bytes; limit {MAX_AGY_PROMPT_BYTES} bytes (MAX_ARG_STRLEN guard)"
 
 
+def _agy_prompt_text(prompt_text: str, read_dirs: list[str]) -> str:
+    if not read_dirs:
+        return prompt_text
+    sep = "" if prompt_text.endswith("\n") else "\n"
+    dirs = "\n".join(read_dirs)
+    return (
+        f"{prompt_text}{sep}\n"
+        f"You can read only these directories:\n"
+        f"{dirs}\n"
+        f"Reading any other path ends this run and loses the answer. "
+        f"If you would have needed another file, name it in your answer instead.\n"
+    )
+
+
 def check_candidate_eligible(
     runtime: str,
     route: dict,
@@ -2308,8 +2322,10 @@ def main(argv: list[str] | None = None) -> int:
         sidecar_path = runs_dir / f"{args.trace_id}.run.json"
         session = args.session or args.trace_id
 
+        agy_prompt_text = _agy_prompt_text(prompt_text, args.read_dir)
+        agy_prompt_len = len(agy_prompt_text.encode("utf-8"))
         candidates, skipped, fallback_transitions = resolve_candidates(
-            args, len(prompt_bytes), policy_path, policy_families, effective_author_family,
+            args, agy_prompt_len, policy_path, policy_families, effective_author_family,
         )
         runtime, route = candidates[0]
         model = str(route.get("model") or "").strip()
@@ -2365,11 +2381,11 @@ def main(argv: list[str] | None = None) -> int:
                             f"runtime={cand_rt} model={cand_model} family={cand_fam} author_family={effective_author_family}",
                             exit_code=2,
                         )
-                    if cand_rt == "agy" and len(prompt_bytes) > MAX_AGY_PROMPT_BYTES:
+                    if cand_rt == "agy" and agy_prompt_len > MAX_AGY_PROMPT_BYTES:
                         if idx + 1 < len(candidates):
                             _append_bounded(fallback_transitions, "agy_prompt_too_large")
                             continue
-                        refuse(_agy_size_error_code(args), _size_detail(len(prompt_bytes)), exit_code=2)
+                        refuse(_agy_size_error_code(args), _size_detail(agy_prompt_len), exit_code=2)
                     if cand_rt == "codex":
                         q_ok, q_why = check_codex_5h_quota(cand_home, args, policy_path)
                         if not q_ok:
@@ -2402,7 +2418,9 @@ def main(argv: list[str] | None = None) -> int:
                         attempt_duration_seconds,
                         final_refused_paths,
                     ) = run_attempt(
-                        runtime, route, args, effective_prompt_path, prompt_text, out_path, log_path,
+                        runtime, route, args, effective_prompt_path,
+                        agy_prompt_text if runtime == "agy" else prompt_text,
+                        out_path, log_path,
                         traceparent=child_traceparent,
                         sig_state=sig_state,
                     )
