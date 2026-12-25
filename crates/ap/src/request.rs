@@ -1370,7 +1370,7 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
     let Some(session) = r["conversationId"].as_str().filter(|id| !id.is_empty()) else {
         return "{}".to_owned();
     };
-    if upgrade_unverified_hook_records(s, store, session, r["transcriptPath"].as_str(), false)
+    if upgrade_unverified_hook_records(s, store, session, r["transcriptPath"].as_str(), false, None)
         .is_err()
     {
         return "{}".to_owned();
@@ -1527,6 +1527,7 @@ fn prompt_recorded(
     if back["words"].as_str() != Some(w.text.as_str()) {
         return Err("readback_differs".to_owned());
     }
+    let _ = upgrade_unverified_hook_records(s, store, session, Some(path), true, Some(&key));
     Ok(Some((key, verified.then_some(at))))
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the prompt's line: the last line of a typed prompt (`origin.kind`
@@ -1745,16 +1746,17 @@ fn settled(
     }
     whole
 }
-/// Re-reads the admitted session record at Stop and supersedes each current unverified hook record
-/// of `session` whose user line is now present in the record with a verified one (the words that line
-/// settles, same `said_at`, carrying over any existing route). Returns `Err(())` only when the store
-/// search fails.
+/// Re-reads the admitted session record and supersedes each current unverified hook record
+/// of `session` (except `skip`, if given) whose user line is now present in the record with a
+/// verified one (the words that line settles, same `said_at`, carrying over any existing route).
+/// Returns `Err(())` only when the store search fails.
 fn upgrade_unverified_hook_records(
     s: &mut impl System,
     store: Option<&str>,
     session: &str,
     path: Option<&str>,
     claude: bool,
+    skip: Option<&str>,
 ) -> Result<(), ()> {
     let Some(path) = path.filter(|p| admitted(s, p)) else {
         return Ok(());
@@ -1764,7 +1766,9 @@ fn upgrade_unverified_hook_records(
         json!({"eq": ["words_verified", false]}),
     ];
     let mut unverified = store::search(s, store, "request", all).map_err(|_| ())?;
-    unverified.retain(|(_, f)| f["session"] == session && f["reading"] == HOOK_READING);
+    unverified.retain(|(k, f)| {
+        f["session"] == session && f["reading"] == HOOK_READING && Some(k.as_str()) != skip
+    });
     if unverified.is_empty() {
         return Ok(());
     }
@@ -1839,7 +1843,8 @@ fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Stri
         return None;
     }
     let session = r["session_id"].as_str()?;
-    upgrade_unverified_hook_records(s, store, session, r["transcript_path"].as_str(), true).ok()?;
+    upgrade_unverified_hook_records(s, store, session, r["transcript_path"].as_str(), true, None)
+        .ok()?;
     let eq = |k: &str, v: &str| json!({"eq": [k, v]});
     let all = vec![eq("route", "unrouted"), eq("status", "current")];
     let mut found: Vec<Found> = store::search(s, store, "request", all).ok()?;
