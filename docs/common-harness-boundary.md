@@ -22,6 +22,9 @@ ownership is `crates/ap`; shared task/handoff/layout practices are documented
 conventions. There is no Rust task allocator, handoff parser, memory engine or
 session supervisor hidden behind those conventions. [A1]
 
+Later words of the user go before this text of 2026-11-04: which model leads and which works stands in
+[lead](../content/skills/lead/SKILL.md) (2026-12-25), and long-term memory is off.
+
 ## Shared mechanism inventory
 
 | Mechanism | Current implementation or convention | Boundary proposed for the shared layer |
