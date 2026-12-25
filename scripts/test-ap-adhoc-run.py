@@ -383,7 +383,7 @@ class ApAdhocRunTest(unittest.TestCase):
         s2 = json.loads((self.runs / "fb-t2.run.json").read_text())
         self.assertEqual((s2["runtime"], s2["model"], s2["fallback_reason"]), ("codex", "gpt-6.2-sol", "claude_pick_exhausted"))
 
-        # Tier 1 runtime weekly limit -> Tier 2 codex hits usage limit -> Tier 3 agy claude-opus-5-5-high succeeds.
+        # Tier 1 runtime weekly limit -> Tier 2 codex hits usage limit -> Tier 3 agy-pick succeeds.
         p_chain = self.t / "chain.md"
         p_chain.write_text("CLAUDE_WEEKLY_LIMIT CODEX_LIMIT review this\n", encoding="utf-8")
         r_t3 = subprocess.run(
@@ -401,15 +401,15 @@ class ApAdhocRunTest(unittest.TestCase):
             text=True,
         )
         self.assertEqual(r_t3.returncode, 0, r_t3.stderr)
-        self.assertEqual(self.out.read_text(), "agy ok (claude-opus-5-5-high)\n")
+        self.assertEqual(self.out.read_text(), "agy ok (gemini-4-neon-high)\n")
         s3 = json.loads((self.runs / "fb-t3.run.json").read_text())
         self.assertEqual(s3["runtime"], "agy")
-        self.assertEqual(s3["model"], "claude-opus-5-5-high")
+        self.assertEqual(s3["model"], "gemini-4-neon-high")
         self.assertEqual(s3["fallback_reason"], "claude_weekly_limit;codex_5h_window")
 
-        # Tier 1-3 all exhausted -> Tier 4 same-family agy-pick succeeds (and drops Claude --account).
+        # Tier 1-2 exhausted -> Tier 3 agy-pick succeeds (and drops Claude --account, never running agy claude-opus-5-5-high).
         p_t4 = self.t / "t4.md"
-        p_t4.write_text("CODEX_LIMIT OPUS_EXHAUSTED\n", encoding="utf-8")
+        p_t4.write_text("CODEX_LIMIT\n", encoding="utf-8")
         r_t4 = subprocess.run(
             [
                 "python3", "-I", str(WRAPPER),
@@ -429,36 +429,14 @@ class ApAdhocRunTest(unittest.TestCase):
         self.assertEqual(self.out.read_text(), "agy ok (gemini-4-neon-high)\n")
         s4 = json.loads((self.runs / "fb-t4.run.json").read_text())
         self.assertEqual(s4["model"], "gemini-4-neon-high")
-        self.assertEqual(s4["fallback_reason"], "claude_pick_exhausted;codex_5h_window;agy_opus_exhausted")
+        self.assertNotEqual(s4["account"], ".claude")
+        self.assertEqual(s4["fallback_reason"], "claude_pick_exhausted;codex_5h_window")
         self.assertEqual(self.runs.stat().st_mode & 0o777, 0o750)
-        # Ensure earlier tier logs were preserved (appended).
+        # Ensure earlier tier logs were preserved (appended) and unranked claude-opus-5-5-high was not tried.
         err_log = (self.runs / "fb-t4.err").read_text()
         self.assertIn("runtime=codex", err_log)
-        self.assertIn("runtime=agy model=claude-opus-5-5-high", err_log)
+        self.assertNotIn("claude-opus-5-5-high", err_log)
         self.assertIn("runtime=agy model=gemini-4-neon-high", err_log)
-
-        # Tier 3 sidecar must record .agy-accounts/a, never caller's --account .claude.
-        p_t3_acct = self.t / "t3-acct.md"
-        p_t3_acct.write_text("CODEX_LIMIT review\n", encoding="utf-8")
-        r_t3a = subprocess.run(
-            [
-                "python3", "-I", str(WRAPPER),
-                "--trace-id", "fb-t3a",
-                "--runtime", "auto",
-                "--task", "review",
-                "--account", ".claude",
-                "--prompt-file", str(p_t3_acct),
-                "--out", str(self.out),
-                "--runs-dir", str(self.runs),
-            ],
-            input="MUST_NOT_REACH_CHILD\n",
-            env=self.env(),
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(r_t3a.returncode, 0, r_t3a.stderr)
-        s3a = json.loads((self.runs / "fb-t3a.run.json").read_text())
-        self.assertEqual((s3a["model"], s3a["account"]), ("claude-opus-5-5-high", ".agy-accounts/a"))
 
     def test_explicit_runtimes_policy_check_and_review_only(self):
         # Explicit claude exhausted exits 3 without switching.
@@ -924,16 +902,16 @@ class ApAdhocRunTest(unittest.TestCase):
         )
         self.assertEqual((r.returncode, s["exit_code"], s["fallback_reason"]), (1, 1, "codex_permission_auto_denied"))
 
-        # 8. --runtime auto fallback when Codex produces empty output -> advances to AGY Opus and succeeds.
+        # 8. --runtime auto fallback when Codex produces empty output -> advances to AGY picker (no AGY Opus tier).
         r, s = run_case("ov-auto-cx", "CODEX_EMPTY_OUT\n", runtime="auto")
-        self.assertEqual((r.returncode, s["runtime"], s["model"]), (0, "agy", "claude-opus-5-5-high"))
+        self.assertEqual((r.returncode, s["runtime"], s["model"]), (0, "agy", "gemini-4-neon-high"))
         self.assertEqual(s["fallback_reason"], "claude_pick_exhausted;codex_empty_output")
-        self.assertEqual(self.out.read_text(), "agy ok (claude-opus-5-5-high)\n")
+        self.assertEqual(self.out.read_text(), "agy ok (gemini-4-neon-high)\n")
 
-        # 9. Multi-attempt isolation: Codex missing output + AGY Opus jetski empty (with partial stdout) -> final AGY succeeds cleanly.
+        # 9. Multi-attempt isolation: Codex missing output -> final AGY succeeds cleanly (no AGY Opus tier).
         r, s = run_case("ov-auto-multi", "CODEX_STALE_THEN_EMPTY AGY_MULTIFAIL_STALE\n", runtime="auto")
         self.assertEqual((r.returncode, s["runtime"], s["model"]), (0, "agy", "gemini-4-neon-high"))
-        self.assertEqual(s["fallback_reason"], "claude_pick_exhausted;codex_empty_output;agy_empty_output_jetski_no_output")
+        self.assertEqual(s["fallback_reason"], "claude_pick_exhausted;codex_empty_output")
         self.assertEqual(self.out.read_text(), "clean final agy output\n")
 
         # 10. Final candidate empty output -> fails closed with full chain recorded.
@@ -941,7 +919,7 @@ class ApAdhocRunTest(unittest.TestCase):
         self.assertEqual((r.returncode, s["exit_code"], s["output_bytes"]), (1, 1, 0))
         self.assertEqual(
             s["fallback_reason"],
-            "claude_pick_exhausted;codex_empty_output;agy_empty_output_jetski_no_output;agy_empty_output_jetski_no_output",
+            "claude_pick_exhausted;codex_empty_output;agy_empty_output_jetski_no_output",
         )
 
         # 11. Dry-run keeps exact 27-key schema with dry_run=True and output_sha256=None.

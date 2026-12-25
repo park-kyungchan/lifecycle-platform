@@ -979,15 +979,9 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
 // spec: specs/ap/routing.md#R1
 #[test]
 fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
-    // gemini-4-carbon-high joins the review models for independent reads of host-wide designs and eval judging, by
-    // the owner's request act-rq-90a65ca2074f17736a84282f23c4d895 (the model-use and pool-share decisions).
-    const REVIEW_MODELS: [&str; 5] = [
-        "gpt-6.2-sol",
-        "gemini-4-neon-high",
-        "gemini-helium-high",
-        "opus",
-        "gemini-4-carbon-high",
-    ];
+    // No gpt-* model is permitted until gpt-6.3-sol or later exists (owner request act-rq-fb713b871e212b79e2103beadc0f83aa).
+    // gemini-4-carbon-high is outside reviews.rank, so it is removed from reviews.models while staying in models.allowed.
+    const REVIEW_MODELS: [&str; 3] = ["gemini-4-neon-high", "gemini-helium-high", "opus"];
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
     let answer = check(&Fake::with(bytes), None).unwrap();
     assert_eq!(answer["status"], "ok", "{answer}");
@@ -1021,15 +1015,14 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         lead,
         [pair("claude", "opus"), pair("agy", "gemini-helium-high")]
     );
-    // Multi-provider allowed models (codex, agy, claude opus, sonnet and haiku), no *-xhigh, no fable.
+    // Multi-provider allowed models (agy, claude opus, sonnet and haiku), no gpt-*, no *-xhigh, no fable.
     // sonnet is allowed as an author (owner request act-rq-fcf665dd20cfd524336728041aff2f8b).
     // opus is allowed as the cross-family top-tier verifier/reviewer of agy work (user's word, 2026-12-08).
+    // No gpt-* model until gpt-6.3-sol or later by owner's word (act-rq-fb713b871e212b79e2103beadc0f83aa).
     let allowed = p["models"]["allowed"]
         .as_array()
         .expect("models.allowed is an array");
     for required in [
-        "gpt-6.2-sol",
-        "gpt-6.1-terra",
         "gemini-helium-low",
         "gemini-helium-medium",
         "gemini-helium-high",
@@ -1046,6 +1039,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         let m = model.as_str().expect("model name is a string");
         assert!(
             m != "fable"
+                && !m.starts_with("gpt-")
                 && (!m.starts_with("claude") || m == "claude-opus-5-5-high")
                 && !m.ends_with("-xhigh"),
             "models.allowed holds disallowed model {m}"
@@ -1056,7 +1050,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         json!(["*-contributor", "*-xhigh"]),
         "models.never blocks *-contributor and *-xhigh"
     );
-    // Multi-provider accounts: agy, codex, and claude/sonnet + claude/haiku.
+    // Multi-provider accounts: agy and claude (no codex while no gpt-* model is permitted).
     let accounts = p["accounts"].as_object().expect("accounts is an object");
     let agy_tpl = json!(["/root/.agy-accounts/a", "/root/.agy-accounts/b"]);
     for key in [
@@ -1074,10 +1068,9 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     ] {
         assert_eq!(accounts.get(key), Some(&agy_tpl), "accounts.{key}");
     }
-    assert_eq!(
-        accounts.get("codex"),
-        Some(&json!(["/root/.codex-template"])),
-        "accounts.codex"
+    assert!(
+        accounts.get("codex").is_none(),
+        "accounts.codex is removed while no gpt-* model is permitted"
     );
     // claude/opus is admitted for the implementer, fixer and writer roles too: this lifts the earlier
     // guard "opus for review only" by the user's word that stages run mainly on Claude.
@@ -1117,16 +1110,26 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
             ["agy", "gemini-4-neon-medium"],
             ["agy", "gemini-4-neon-high"],
             ["claude", "opus"],
-            ["codex", "gpt-6.2-sol"],
             ["agy", "claude-opus-5-5-high"]
         ])
     );
     // One row for every kind (owner requests act-rq-fcf665dd20cfd524336728041aff2f8b,
-    // act-rq-f1305108e1642520c6bf006d1dbf5d23): the verifier is another family than each author the row admits.
-    let tier = |implementer: &str| json!({"implementer": ["agy", implementer], "verifier": ["agy", "gemini-4-neon-high"]});
+    // act-rq-f1305108e1642520c6bf006d1dbf5d23, act-rq-fb713b871e212b79e2103beadc0f83aa):
+    // the verifier is another family than the implementer beside it and not lower by reviews.rank.
+    let tier = |implementer: &str| json!({"implementer": ["agy", implementer], "verifier": ["claude", "sonnet"]});
     assert_eq!(
         p["routing"]["map"],
         json!({"default": {"small": tier("gemini-helium-medium"), "large": tier("gemini-helium-high")}})
+    );
+    assert_eq!(
+        p["reviews"]["rank"],
+        json!([
+            ["opus"],
+            ["fable"],
+            ["gemini-4-neon-*"],
+            ["sonnet"],
+            ["gemini-helium-*"]
+        ])
     );
     // Page looks judge agy-written pages: they default to claude/opus (effort high), cross-family top tier.
     assert_eq!(p["reviews"]["runtime"], json!("claude"));
@@ -1175,9 +1178,8 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     }
     assert!(
         models.contains(&json!("gemini-4-neon-high"))
-            && models.contains(&json!("gpt-6.2-sol"))
-            && models.contains(&json!("opus"))
-            && models.contains(&json!("gemini-4-carbon-high")),
+            && models.contains(&json!("gemini-helium-high"))
+            && models.contains(&json!("opus")),
         "reviews.models lacks expected models: {models:?}"
     );
     let r = ap::routing::routing(&p).unwrap().unwrap();
@@ -1187,33 +1189,27 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         "verifier": {"runtime": "claude", "model": "opus", "effort": "high"}});
     let live = std::collections::BTreeSet::new();
     assert!(ap::routing::judge(&r, &live, &large).is_ok());
-    // Multi-provider quota_routing tiers (large, medium, review_large, review_medium), all efforts <= high.
+    // Multi-provider quota_routing tiers (large, medium, review_large, review_medium), no gpt-*, all efforts <= high.
     assert_eq!(p["quota_routing"]["min_remaining_percent"], json!(2));
     assert_eq!(
         p["quota_routing"]["tiers"],
         json!({
             "large": [
                 {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"},
-                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"},
                 {"runtime": "claude", "model": "opus", "effort": "high"}
             ],
             "medium": [
                 {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"},
                 {"runtime": "agy", "model": "gemini-helium-low", "effort": "low"},
-                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
                 {"runtime": "claude", "model": "opus", "effort": "medium"}
             ],
             "review_large": [
                 {"runtime": "claude", "model": "opus", "effort": "high"},
-                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"},
-                {"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-4-neon-high", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-helium-high", "effort": "high"}
             ],
             "review_medium": [
                 {"runtime": "claude", "model": "opus", "effort": "medium"},
-                {"runtime": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
-                {"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"},
                 {"runtime": "agy", "model": "gemini-helium-medium", "effort": "medium"},
                 {"runtime": "claude", "model": "sonnet", "effort": "medium"}
             ]
@@ -2116,6 +2112,7 @@ fn r26_a_guarded_list_changes_only_with_its_citations() {
         ("routing.map", ["routing", "map"]),
         ("quota_routing.tiers", ["quota_routing", "tiers"]),
         ("reviews.models", ["reviews", "models"]),
+        ("reviews.rank", ["reviews", "rank"]),
     ] {
         let mut head = base.clone();
         head[path[0]][path[1]] = json!(["changed"]);
@@ -2642,6 +2639,10 @@ fn r17_every_author_the_map_admits_has_a_verifier_of_another_family() {
     let author = json!(["agy", "gemini-helium-high"]);
     let last = json!(["claude", "opus"]);
     let mut behind = repo.clone();
+    behind["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("gpt-6.2-sol"));
     behind["routing"]["order"] = json!([author, ["codex", "gpt-6.2-sol"], last]);
     let lowest = json!({"implementer": author, "verifier": last});
     behind["routing"]["map"]["default"] = json!({"small": lowest, "large": lowest});
@@ -2668,6 +2669,100 @@ fn r17_every_author_the_map_admits_has_a_verifier_of_another_family() {
     // Without `cross_family` the test does not apply.
     alone["routing"]["cross_family"] = json!(false);
     assert_eq!(check(&Fake::json(&alone), None).unwrap()["status"], "ok");
+}
+
+// spec: specs/ap/policy.md#R12
+#[test]
+fn reviews_rank_parser_and_routing_map_checks() {
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let repo: Value = serde_json::from_slice(bytes).unwrap();
+    // Invalid reviews.rank shapes are refused by the `reviews` reader.
+    let too_many: Vec<Value> = (0..17).map(|i| json!([format!("m{i}")])).collect();
+    for bad in [
+        json!("opus"),
+        json!([]),
+        json!([[]]),
+        json!([[42]]),
+        json!([["bad*p*a*t"]]),
+        Value::Array(too_many),
+    ] {
+        let mut p = repo.clone();
+        p["reviews"]["rank"] = bad.clone();
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code),
+            (Some("reviews"), "policy_invalid"),
+            "{bad:?}"
+        );
+    }
+    // routing.map verifier below implementer in reviews.rank is refused by `routing`.
+    let mut lower = repo.clone();
+    lower["routing"]["map"]["default"]["small"] = json!({
+        "implementer": ["agy", "gemini-4-neon-high"],
+        "verifier": ["claude", "sonnet"],
+    });
+    let Refusal { reader, failure } = check(&Fake::json(&lower), None).unwrap_err();
+    assert_eq!((reader, failure.code), (Some("routing"), "policy_invalid"));
+    assert!(
+        failure.detail.as_str().unwrap().contains("stands below"),
+        "{}",
+        failure.detail
+    );
+    // routing.map verifier unranked in reviews.rank is refused by `routing`.
+    let mut unranked = repo.clone();
+    unranked["routing"]["order"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!(["agy", "gemini-4-carbon-high"]));
+    unranked["routing"]["map"]["default"]["small"] = json!({
+        "implementer": ["claude", "sonnet"],
+        "verifier": ["agy", "gemini-4-carbon-high"],
+    });
+    let Refusal { reader, failure } = check(&Fake::json(&unranked), None).unwrap_err();
+    assert_eq!((reader, failure.code), (Some("routing"), "policy_invalid"));
+    assert!(
+        failure.detail.as_str().unwrap().contains("cannot review"),
+        "{}",
+        failure.detail
+    );
+    // routing.map verifier sharing family with implementer is refused by `routing`.
+    let mut same_fam = repo.clone();
+    same_fam["routing"]["map"]["default"]["small"] = json!({
+        "implementer": ["agy", "gemini-helium-medium"],
+        "verifier": ["agy", "gemini-4-neon-high"],
+    });
+    let Refusal { reader, failure } = check(&Fake::json(&same_fam), None).unwrap_err();
+    assert_eq!((reader, failure.code), (Some("routing"), "policy_invalid"));
+    assert!(
+        failure.detail.as_str().unwrap().contains("across families"),
+        "{}",
+        failure.detail
+    );
+    // routing.map verifier with unknown family under cross_family is refused by `routing`.
+    let mut unknown_fam = repo.clone();
+    unknown_fam["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("mystery-model"));
+    unknown_fam["reviews"]["rank"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!(["mystery-model"]));
+    unknown_fam["routing"]["order"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!(["custom", "mystery-model"]));
+    unknown_fam["routing"]["map"]["default"]["small"] = json!({
+        "implementer": ["agy", "gemini-helium-medium"],
+        "verifier": ["custom", "mystery-model"],
+    });
+    let Refusal { reader, failure } = check(&Fake::json(&unknown_fam), None).unwrap_err();
+    assert_eq!((reader, failure.code), (Some("routing"), "policy_invalid"));
+    assert!(
+        failure.detail.as_str().unwrap().contains("across families"),
+        "{}",
+        failure.detail
+    );
 }
 
 // spec: specs/ap/policy.md#R12

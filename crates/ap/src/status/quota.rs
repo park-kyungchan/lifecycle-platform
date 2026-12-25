@@ -3029,7 +3029,7 @@ mod tests {
     }
 
     #[test]
-    fn tier_for_medium_helium_reaches_codex_fallback_in_medium_tier() {
+    fn tier_for_medium_helium_reaches_claude_fallback_in_medium_tier() {
         let pol: Value = serde_json::from_slice(include_bytes!(
             "../../../../host/etc/agent-platform/policy.json"
         ))
@@ -3039,12 +3039,13 @@ mod tests {
             tier_for(&cfg, "implementer", "agy", "gemini-helium-medium").expect("medium tier");
         assert!(
             med.iter()
-                .any(|c| c.runtime == "codex" && c.model == "gpt-6.2-sol" && c.effort == "medium"),
-            "medium tier lacks codex gpt-6.2-sol medium fallback: {med:?}"
+                .any(|c| c.runtime == "claude" && c.model == "opus" && c.effort == "medium"),
+            "medium tier lacks claude opus medium fallback: {med:?}"
         );
-        // Document current lookup precedence: tier_for matches (runtime, model) without effort, so codex hits large first.
-        let codex_hit = tier_for(&cfg, "implementer", "codex", "gpt-6.2-sol").expect("codex tier");
-        assert!(codex_hit.iter().any(|c| c.effort == "high"));
+        assert!(
+            !med.iter().any(|c| c.model.starts_with("gpt-")),
+            "medium tier must not list gpt-* models: {med:?}"
+        );
     }
 
     // spec: specs/ap/policy.md#R22
@@ -3728,7 +3729,20 @@ mod tests {
         let cfg = config(&host_policy).unwrap().unwrap();
         assert!(routing::cross_family(&host_policy));
 
-        // (1) agy implementer + claude 1% (< min_remaining_percent) + codex 45% -> selects codex (from review_large).
+        // (1) Synthetic policy with codex: agy implementer + claude 1% (< min_remaining_percent) + codex 45% -> selects codex.
+        let mut codex_policy = host_policy.clone();
+        codex_policy["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("gpt-6.2-sol"));
+        codex_policy["accounts"]["codex"] = json!(["/root/.codex-template"]);
+        codex_policy["quota_routing"]["tiers"]["review_large"]
+            .as_array_mut()
+            .unwrap()
+            .insert(
+                1,
+                json!({"runtime": "codex", "model": "gpt-6.2-sol", "effort": "high"}),
+            );
         let snap1 = short_snapshot(&[
             ("agy", "/root/.agy-accounts/a", agy_window(json!(95.0))),
             ("agy", "/root/.agy-accounts/b", agy_window(json!(95.0))),
@@ -3752,7 +3766,7 @@ mod tests {
         };
         let picked = select_judged_route_with_snapshot(
             &mut NoProbe,
-            &host_policy,
+            &codex_policy,
             None,
             "reviewer",
             &req_opus,
@@ -5235,10 +5249,19 @@ mod tests {
     // spec: specs/ap/policy.md#R22
     #[test]
     fn multi_family_agy_claude_opus_verifies_google_implementer_and_blocks_anthropic() {
-        let policy: Value = serde_json::from_slice(include_bytes!(
+        let mut policy: Value = serde_json::from_slice(include_bytes!(
             "../../../../host/etc/agent-platform/policy.json"
         ))
         .unwrap();
+        let agy_claude_opus =
+            json!({"runtime": "agy", "model": "claude-opus-5-5-high", "effort": "high"});
+        for tier in ["review_large", "review_medium"] {
+            let entries = policy["quota_routing"]["tiers"][tier]
+                .as_array_mut()
+                .unwrap();
+            assert_eq!(entries[0]["model"], "opus");
+            entries.insert(1, agy_claude_opus.clone());
+        }
         let requested = SelectedRoute {
             runtime: "claude".into(),
             model: "opus".into(),

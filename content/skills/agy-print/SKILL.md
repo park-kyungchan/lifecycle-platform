@@ -13,7 +13,7 @@ One prompt, one Antigravity run that is not interactive, one file as the answer.
 
 ## Run it
 
-`ap-adhoc-run --runtime agy --task <class> --trace-id <id> --prompt-file <file> --out <file>` picks, runs and keeps a record. For a review add `--author-family <family>`. `ap-adhoc-run --help` has the rest.
+`ap-adhoc-run --runtime agy --task <class> --trace-id <id> --prompt-file <file> --out <file>` picks, runs and keeps a record. For a review add `--author-family <family>`; the reviewer must stand in `reviews.rank` at or above the author (no `gpt-*` until `gpt-6.3-sol` or later). `ap-adhoc-run --help` has the rest.
 
 Three things lose an answer, all measured. A headless run ends without an answer when one read or command is refused: give every source with `--read-dir <directory>`, say in the prompt that it runs no command, and put the output of a command it needs into a file it may read. The default time is 300 seconds: give a review or a counsel `--timeout 1800`. A prompt over 120 KiB is refused: split it by files.
 
