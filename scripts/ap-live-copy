@@ -68,7 +68,7 @@ directories. Commands use only tar, cp, git, and bash.
    d. If <deleted> (<extract>/changes/<repo>/<wt>/deleted) exists, remove those paths (in bash):
       while IFS= read -r -d '' p; do git --literal-pathspecs -C <clone> rm -f --ignore-unmatch -- "$p"; done < <deleted>
    e. If <files> (<extract>/changes/<repo>/<wt>/files) exists, copy it over:
-      cp -rp --no-preserve=links <files>/. <clone>/
+      cp -rp --no-preserve=links --remove-destination <files>/. <clone>/
 """
 
 def fail(code: str, rc: int) -> None: print(f"live-copy: {code}", file=sys.stderr); sys.exit(rc)
@@ -215,7 +215,7 @@ def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, te
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
     for attempt in range(2):
         try: fd = os.open(full, flags)
-        except OSError as exc: return "named" if exc.errno == errno.ELOOP else ("gone" if exc.errno in (errno.ENOENT, errno.ENOTDIR) else "unread")
+        except OSError as exc: return "named" if exc.errno in (errno.ELOOP, errno.ENXIO) else ("gone" if exc.errno in (errno.ENOENT, errno.ENOTDIR) else "unread")
         try:
             try: st = os.fstat(fd)
             except OSError as exc: return "gone" if exc.errno in (errno.ENOENT, errno.ENOTDIR) else "unread"
@@ -446,8 +446,6 @@ def archive_repo(tar: tarfile.TarFile, repo_name: str, repo_path: Path, tmp: Pat
             if not st_tok or not rel_b: continue
             if st_tok.startswith(b"D") and not is_wt_file(wt_path, rel_b):
                 entries[rel_b] = ("D", not st_tok.startswith(b"A"))
-            elif st_tok.startswith(b"T") and is_wt_file(wt_path, rel_b):
-                entries[rel_b] = ("TF", True)
             else:
                 entries[rel_b] = ("F", not st_tok.startswith(b"A"))
         for rel_b in unt_out.split(b"\0"):
@@ -476,7 +474,6 @@ def archive_repo(tar: tarfile.TarFile, repo_name: str, repo_path: Path, tmp: Pat
             elif res == "skipped": skipped += 1
             elif res == "named": named += 1
             elif res == "unread": unread += 1
-            if kind == "TF" and res in ("stored", "linked"): deleted.append(rel_b)
         if deleted: add_bytes(tar, f"{prefix}/deleted", b"\0".join(deleted) + b"\0")
     return files, links, worktrees, skipped, named, unread
 
@@ -488,6 +485,9 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
     """Archive allowlisted task dirs, unpushed bundles, and changed worktree files; return (sha256, files, links, worktrees, skipped, named, unread)."""
     spool = tmp / ".spool"; seen: Seen = {}
     files = links = worktrees = skipped = named = unread = 0
+    def on_walk_error(exc: OSError) -> None:
+        nonlocal unread
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR): unread += 1
     with tarfile.open(tar_path, "w:gz", compresslevel=6) as tar:
         add_bytes(tar, "RESTORE.txt", RESTORE_TXT.encode("utf-8"))
         if work_dir.is_dir():
@@ -495,7 +495,7 @@ def build_archive(work_dir: Path, repos_dir: Path, tar_path: Path, tmp: Path, te
                 try:
                     if top.is_symlink() or not top.is_dir() or not allowed_work_root(top.name): continue
                 except OSError: continue
-                for root, dirs, names in os.walk(top.path, topdown=True, followlinks=False):
+                for root, dirs, names in os.walk(top.path, topdown=True, followlinks=False, onerror=on_walk_error):
                     keep_dirs: list[str] = []
                     for d in sorted(dirs):
                         if excluded(d, True) or os.path.islink(os.path.join(root, d)): named += 1

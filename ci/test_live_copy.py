@@ -1,5 +1,5 @@
 """Tests of scripts/ap-live-copy and deploy/ap-live-copy.{service,timer}."""
-import hashlib, importlib.machinery, importlib.util, json, os, re, shutil, sqlite3, stat, subprocess, tarfile, tempfile, unittest
+import errno, hashlib, importlib.machinery, importlib.util, json, os, re, shutil, socket, sqlite3, stat, subprocess, tarfile, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -895,19 +895,32 @@ class LiveCopyTest(unittest.TestCase):
         repo = self.repos / "lifecycle-platform"
         outside = self.tmp / "outside-target.txt"
         outside.write_text("outside-original\n", encoding="utf-8")
+        outside_dir = self.tmp / "outside-dir"
+        outside_dir.mkdir()
+        (outside_dir / "keep.txt").write_text("outside-dir-original\n", encoding="utf-8")
+        (repo / "real_dir").mkdir()
+        (repo / "real_dir" / "orig.txt").write_text("real-dir-original\n", encoding="utf-8")
         (repo / "a.txt").write_text("original-a\n", encoding="utf-8")
         (repo / "reg.txt").write_text("orig-reg\n", encoding="utf-8")
         (repo / "b").symlink_to("a.txt")
         (repo / "ext").symlink_to(outside)
-        git(repo, "add", "a.txt", "reg.txt", "b", "ext")
+        (repo / "b_rm").symlink_to("a.txt")
+        (repo / "ext_rm").symlink_to(outside)
+        (repo / "ldir").symlink_to("real_dir")
+        (repo / "ext_dir").symlink_to(outside_dir)
+        git(repo, "add", "a.txt", "reg.txt", "real_dir/orig.txt", "b", "ext", "b_rm", "ext_rm", "ldir", "ext_dir")
         git(repo, "commit", "-m", "symlinks")
         git(repo, "push", "origin", "main")
         (repo / "b").unlink(); (repo / "b").write_text("new\n", encoding="utf-8")
         (repo / "ext").unlink(); (repo / "ext").write_text("new-ext\n", encoding="utf-8")
+        git(repo, "rm", "b_rm"); (repo / "b_rm").write_text("new-rm\n", encoding="utf-8")
+        git(repo, "rm", "ext_rm"); (repo / "ext_rm").write_text("new-ext-rm\n", encoding="utf-8")
+        (repo / "ldir").unlink(); (repo / "ldir").mkdir(); (repo / "ldir" / "f.txt").write_text("dir-file\n", encoding="utf-8")
+        git(repo, "rm", "ext_dir"); (repo / "ext_dir").mkdir(); (repo / "ext_dir" / "f.txt").write_text("ext-dir-file\n", encoding="utf-8")
         (repo / "reg.txt").unlink(); (repo / "reg.txt").symlink_to("a.txt")
         res = self.run_copy()
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(parse_summary(res.stdout), (2, 0, 1, 0, 1, 0))
+        self.assertEqual(parse_summary(res.stdout), (6, 0, 1, 0, 1, 0))
         out = self.restore(next((self.remote / "gdrive-lifecycle" / "vps-live-copy-enc").iterdir()))
         restore_txt = (out / "RESTORE.txt").read_text(encoding="utf-8")
         cmds = [ln.strip() for ln in restore_txt.splitlines() if re.match(r"^\s+(tar|cp|git|while)\s+", ln)]
@@ -926,10 +939,15 @@ class LiveCopyTest(unittest.TestCase):
             subprocess.run(["bash", "-c", cmd], check=True, cwd=self.tmp, capture_output=True, text=True)
         self.assertEqual((clone / "a.txt").read_text(encoding="utf-8"), "original-a\n")
         self.assertEqual(outside.read_text(encoding="utf-8"), "outside-original\n")
-        self.assertFalse((clone / "b").is_symlink())
-        self.assertEqual((clone / "b").read_text(encoding="utf-8"), "new\n")
-        self.assertFalse((clone / "ext").is_symlink())
-        self.assertEqual((clone / "ext").read_text(encoding="utf-8"), "new-ext\n")
+        self.assertEqual((clone / "real_dir" / "orig.txt").read_text(encoding="utf-8"), "real-dir-original\n")
+        self.assertEqual((outside_dir / "keep.txt").read_text(encoding="utf-8"), "outside-dir-original\n")
+        for name, body in (("b", "new\n"), ("ext", "new-ext\n"), ("b_rm", "new-rm\n"), ("ext_rm", "new-ext-rm\n")):
+            self.assertFalse((clone / name).is_symlink(), name)
+            self.assertEqual((clone / name).read_text(encoding="utf-8"), body, name)
+        for name, body in (("ldir", "dir-file\n"), ("ext_dir", "ext-dir-file\n")):
+            self.assertFalse((clone / name).is_symlink(), name)
+            self.assertTrue((clone / name).is_dir(), name)
+            self.assertEqual((clone / name / "f.txt").read_text(encoding="utf-8"), body, name)
         self.assertFalse((clone / "reg.txt").is_symlink())
         self.assertEqual((clone / "reg.txt").read_text(encoding="utf-8"), "orig-reg\n")
 
@@ -1064,5 +1082,44 @@ class LiveCopyTest(unittest.TestCase):
         self.assertNotIn("refs/stash", mod.RESTORE_TXT)
         self.assertIn("stashes", mod.RESTORE_TXT.lower())
         self.assertIn("nested repositories", mod.RESTORE_TXT.lower())
+
+    def test_review3_unix_socket_counts_as_named_not_unread(self) -> None:
+        self.write_work("ws-task-a/keep.txt", "ok\n")
+        self.make_repo("lifecycle-platform", False)
+        repo = self.repos / "lifecycle-platform"
+        socks = []
+        old_cwd = os.getcwd()
+        try:
+            for path in (self.work / "ws-task-a" / "live.sock", repo / "wt.sock"):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                socks.append(s)
+                os.chdir(path.parent)
+                try: s.bind(path.name)
+                finally: os.chdir(old_cwd)
+            res = self.run_copy()
+        finally:
+            for s in socks: s.close()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        # git ls-files -o ignores Unix sockets, so only work/ws-task-a/live.sock is counted in named.
+        self.assertEqual(parse_summary(res.stdout), (1, 0, 0, 0, 1, 0))
+
+    def test_review3_walk_onerror_counts_unreadable_dir_as_unread(self) -> None:
+        self.write_work("ws-task-a/keep.txt", "ok\n")
+        denied_dir = self.work / "ws-task-a" / "denied"
+        gone_dir = self.work / "ws-task-a" / "gone"
+        notdir = self.work / "ws-task-a" / "notdir"
+        for d in (denied_dir, gone_dir, notdir): d.mkdir()
+        mod = load_script()
+        tar_path = self.tmp / "walk-err.tar.gz"
+        real_scandir = os.scandir
+        def patched_scandir(path="."):
+            p = os.fsdecode(path)
+            if p == str(denied_dir): raise PermissionError(errno.EACCES, "denied", p)
+            if p == str(gone_dir): raise FileNotFoundError(errno.ENOENT, "gone", p)
+            if p == str(notdir): raise NotADirectoryError(errno.ENOTDIR, "not a directory", p)
+            return real_scandir(path)
+        with mock.patch("os.scandir", side_effect=patched_scandir):
+            _, files, _, _, _, _, unread = mod.build_archive(self.work, self.repos, tar_path, self.tmp)
+        self.assertEqual((files, unread), (1, 1))
 
 if __name__ == "__main__": unittest.main()
