@@ -777,21 +777,52 @@ fn execute_approve(
     {
         holder = wave_lease_holder(s, store, &u)?;
     }
-    // R13 & Decision (7): admitted only for the Lead of the merge's intent; without an intent,
-    // needs the role `lead`.
+    // R13: without a wave lease (R17), an open intent naming a Lead admits only that session; no
+    // intent, no Lead, or a closed (`met`/`retired`) intent admits role `lead` (`ONT_ROLE` absent
+    // or `lead`); an unknown intent is refused naming it.
     let env_role = env_var(s, "ONT_ROLE");
+    let role_not_lead = env_role.as_deref().is_some_and(|r| r != "lead");
     if let Some(holder) = holder {
         if holder != session {
             return Err(fail("not_the_lead", "session", json!(holder)));
         }
     } else if let Some(intent_key) = m["intent"]["native_key"].as_str() {
         let Some(intent_obj) = store::get_of::<objects::Intent>(s, store, intent_key)? else {
-            return Err(error("not_the_lead", "session"));
+            return Err(fail(
+                "not_the_lead",
+                "session",
+                json!({
+                    "intent": intent_key,
+                    "lead_session": Value::Null,
+                    "status": Value::Null,
+                    "hint": "A new review under an open intent is needed.",
+                }),
+            ));
         };
-        if intent_obj["lead_session"].as_str() != Some(session.as_str()) {
-            return Err(error("not_the_lead", "session"));
+        let status = intent_obj["status"].as_str();
+        let lead = intent_obj["lead_session"]
+            .as_str()
+            .filter(|l| !l.is_empty());
+        let closed = matches!(status, Some("met" | "retired"));
+        if closed || lead.is_none() {
+            if role_not_lead {
+                return Err(error("not_the_lead", "role"));
+            }
+        } else if let Some(lead_session) = lead
+            && lead_session != session
+        {
+            return Err(fail(
+                "not_the_lead",
+                "session",
+                json!({
+                    "intent": intent_key,
+                    "lead_session": lead_session,
+                    "status": intent_obj["status"],
+                    "hint": "Only this Lead approves it; name a new Lead first with `ap intent` op `lead`.",
+                }),
+            ));
         }
-    } else if env_role.as_deref().is_some_and(|r| r != "lead") {
+    } else if role_not_lead {
         return Err(error("not_the_lead", "role"));
     }
 

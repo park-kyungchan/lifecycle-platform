@@ -1142,17 +1142,21 @@ pub(super) fn collect(s: &mut impl System, q: &Request) {
     }
 }
 /// The names an author's patch never touches (R84): Git's own, those where Git or an agent CLI of
-/// this host reads hooks and settings, `.gitignore`, whose new rules could hide the files the same
-/// patch makes, and `.gitattributes`, whose `-diff` hides a change from who reads the diff.
-const GUARDED: [&str; 8] = [
+/// this host reads hooks and settings, `.agents`, where agent CLIs read skills and instructions,
+/// `.gitignore`, whose new rules could hide the files the same patch makes, `.gitattributes`, whose
+/// `-diff` hides a change from who reads the diff, and `.gitmodules`, which names the addresses
+/// Git fetches submodules from.
+const GUARDED: [&str; 10] = [
     ".git",
     ".claude",
     ".gemini",
     ".codex",
+    ".agents",
     ".githooks",
     ".mcp.json",
     ".gitignore",
     ".gitattributes",
+    ".gitmodules",
 ];
 /// Whether every mode the patch names is a regular file's (no symlink, no submodule) and no line
 /// renames or copies: the PC's side makes its patch with `--no-renames` (R84).

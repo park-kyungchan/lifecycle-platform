@@ -1203,7 +1203,7 @@ swap() {
   done
 }
 
-owned_ok() { case "$1" in *..*|skills/|skills/*/*) return 1 ;; AGENTS.md|runtime-references|skills/*) return 0 ;; esac; return 1; }
+owned_ok() { case "$1" in *..*|skills/|skills/*/*) return 1 ;; AGENTS.md|STANDING-RULES.md|runtime-references|skills/*) return 0 ;; esac; return 1; }
 paths_of() {
   cut -c67- "$1" | awk -F/ '$1=="skills"{print "skills/"$2; next} {print $1}' | sort -u
 }
@@ -1339,7 +1339,7 @@ kept_copy_ok() {
   [ "${#checksum_lines[@]}" -eq 1 ] && [[ "$checksum" =~ ^[[:xdigit:]]{64}\ [\ \*] ]] &&
     [ "${checksum:66}" = "$(basename -- "$tarball")" ] || refuse "the checksum file names another file than the tarball"
   (cd "$(dirname -- "$tarball")" && sha256sum -c --quiet "$(basename -- "$tarball").sha256") || refuse "the tarball does not match its checksum"
-  if tar -tf "$tarball" | grep -Ev '^(\.backup-contract-version|\.backup-requires-hooks|\.backup-requires-owned-before|AGENTS\.md|runtime-references(/.*)?|skills/[A-Za-z0-9_-]+(/.*)?)$' | grep -q .; then
+  if tar -tf "$tarball" | grep -Ev '^(\.backup-contract-version|\.backup-requires-hooks|\.backup-requires-owned-before|AGENTS\.md|STANDING-RULES\.md|runtime-references(/.*)?|skills/[A-Za-z0-9_-]+(/.*)?)$' | grep -q .; then
     refuse "the tarball lists a path that is not the installer's"
   fi
   mapfile -t paths < "$tarball.paths"

@@ -17692,8 +17692,11 @@ fn pc_r84_a_patch_of_a_link_a_submodule_a_guarded_or_an_ignored_path_is_not_appl
         new(".claude/settings.json", "100644", "{}"),
         new("d/.Gemini/settings.json", "100644", "{}"),
         new(".codex/config.toml", "100644", "x"),
+        new(".agents/skills/x/SKILL.md", "100644", "x"),
+        new("d/.Agents/x", "100644", "x"),
         new(".githooks/pre-commit", "100755", "x"),
         new(".mcp.json", "100644", "{}"),
+        new(".gitmodules", "100644", "[submodule \"s\"]"),
         new("ignored.txt", "100644", "x"),
         // Rules the patch brings would hide its own executable from `git status`.
         new("h/.gitignore", "100644", "*") + &new("h/hid", "100755", "x"),

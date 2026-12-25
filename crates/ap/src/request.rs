@@ -17,6 +17,89 @@ const SEEN_CACHE_DEFAULT: &str = "/var/lib/agent-platform/request-hook/seen.json
 const SEEN_CACHE_ENV: &str = "AP_REQUEST_SEEN_FILE";
 const SEEN_CACHE_CAP: usize = 512;
 const SEEN_LOCK_BUDGET: Duration = Duration::from_millis(100);
+const PROMPT_SETTLE_BUDGET: Duration = Duration::from_secs(5);
+const STANDING_RULES_DEFAULT: &str = "/root/.agents/STANDING-RULES.md";
+const STANDING_RULES_ENV: &str = "AP_STANDING_RULES_FILE";
+const STANDING_RULES_MAX_BYTES: usize = 16 * 1024;
+
+fn standing_rules_path(s: &impl System) -> Option<PathBuf> {
+    if let Some((_, v)) = s
+        .environment()
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == STANDING_RULES_ENV)
+    {
+        return (!v.is_empty()).then(|| PathBuf::from(v));
+    }
+    Some(PathBuf::from(STANDING_RULES_DEFAULT))
+}
+
+/// Reads the owner's standing rules file without following a symbolic link or blocking on a FIFO,
+/// bounded to `STANDING_RULES_MAX_BYTES`, non-empty valid UTF-8 (R36).
+fn read_standing_rules(path: &Path) -> Result<String, &'static str> {
+    use std::io::Read;
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let file = match OpenOptions::new().read(true).custom_flags(flags).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("missing"),
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            return Err("symlink");
+        }
+        Err(_) => return Err("unreadable"),
+    };
+    let meta = file.metadata().map_err(|_| "unreadable")?;
+    if !meta.is_file() {
+        return Err("not_regular_file");
+    }
+    let mut bytes = Vec::new();
+    file.take(STANDING_RULES_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "unreadable")?;
+    if bytes.len() > STANDING_RULES_MAX_BYTES {
+        return Err("too_large");
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "not_utf8")?;
+    if text.trim().is_empty() {
+        return Err("empty");
+    }
+    Ok(text)
+}
+
+/// The first non-empty line of the standing rules that is not a bare `---` divider: for
+/// `content/STANDING-RULES.md`, `[STANDING RULES: apply to the request above]`. Matching line 1
+/// (`---`) directly would suppress the rules whenever a prompt contains a Markdown rule.
+fn rules_header(rules: &str) -> Option<&str> {
+    rules
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && *l != "---")
+}
+
+/// Returns `(Some(text_to_append), None)` when rules should follow the hook's recorded line,
+/// `(None, None)` when disabled or already present in `prompt`, or `(None, Some(stderr_line))`
+/// when the rules file cannot be used (R36).
+fn standing_rules_for(s: &impl System, prompt: &str) -> (Option<String>, Option<String>) {
+    let Some(path) = standing_rules_path(s) else {
+        return (None, None);
+    };
+    match read_standing_rules(&path) {
+        Ok(rules) => {
+            if rules_header(&rules).is_some_and(|h| prompt.contains(h)) {
+                (None, None)
+            } else {
+                let body = rules.strip_suffix('\n').unwrap_or(&rules).to_owned();
+                (Some(body), None)
+            }
+        }
+        Err(reason) => (
+            None,
+            Some(format!(
+                "ap request: standing rules missing ({reason}): {}",
+                path.display()
+            )),
+        ),
+    }
+}
 
 fn seen_cache_path(s: &impl System) -> Option<PathBuf> {
     if let Some((_, v)) = s
@@ -298,10 +381,31 @@ fn user_said(content: &str, by_user: bool, agy: bool) -> Option<(Option<&str>, &
     };
     (name.is_none() || !words.is_empty()).then_some((name, words))
 }
+/// The text of a JSON string, or (when `allow_list`) of a content block list holding exactly one
+/// object of type `text` (with a string `text`) and no item of any other type than `image`.
+fn said_text(said: &Value, allow_list: bool) -> Option<&str> {
+    if let Some(s) = said.as_str() {
+        return Some(s);
+    }
+    if !allow_list {
+        return None;
+    }
+    let mut text = None;
+    for item in said.as_array()? {
+        match item["type"].as_str() {
+            Some("text") if text.is_none() => text = Some(item["text"].as_str()?),
+            Some("image") => {}
+            _ => return None,
+        }
+    }
+    text
+}
 /// The words of a session record at the second `at`: the strings of the user's lines of that second
-/// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once; exactly one is the words.
+/// (`specs/ap/request.md` R7 (a) to (d)), byte-equal ones counted once and a queued copy of a marked
+/// command giving no string of its own; exactly one is the words.
 fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
-    let mut found: Vec<String> = vec![];
+    let mut commands: Vec<(String, String)> = vec![];
+    let mut entries: Vec<(bool, String)> = vec![];
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -312,40 +416,65 @@ fn from_record(bytes: &[u8], at: &str) -> Result<String, Failure> {
         {
             continue;
         }
-        let (time, said, by_user, agy_user) = match v["type"].as_str() {
+        let (time, said, by_user, agy_user, allow_list) = match v["type"].as_str() {
             Some("user") => {
-                let human = match &v["origin"] {
-                    Value::Null => true,
-                    o => o["kind"] == "human",
-                };
+                let origin_human = v["origin"]["kind"] == "human";
+                let human = v["origin"].is_null() || origin_human;
                 let row = v["rowSource"].as_str();
                 if !human || matches!(row, Some("harness" | "local" | "hook")) {
                     continue;
                 }
-                (&v["timestamp"], &v["message"]["content"], true, false)
+                (
+                    &v["timestamp"],
+                    &v["message"]["content"],
+                    true,
+                    false,
+                    origin_human,
+                )
             }
             Some("queue-operation") if v["operation"] == "enqueue" => {
-                (&v["timestamp"], &v["content"], false, false)
+                (&v["timestamp"], &v["content"], false, false, false)
             }
             Some("attachment")
                 if v["attachment"]["type"] == "queued_command"
                     && v["attachment"]["origin"]["kind"] == "human" =>
             {
-                (&v["timestamp"], &v["attachment"]["prompt"], false, false)
+                (
+                    &v["timestamp"],
+                    &v["attachment"]["prompt"],
+                    false,
+                    false,
+                    true,
+                )
             }
             Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                (&v["created_at"], &v["content"], true, true)
+                (&v["created_at"], &v["content"], true, true, false)
             }
             _ => continue,
         };
-        let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
+        let (Some(time), Some(w)) = (time.as_str(), said_text(said, allow_list)) else {
             continue;
         };
-        let Some((_, w)) = user_said(w, by_user, agy_user) else {
+        let Some((name, w)) = user_said(w, by_user, agy_user) else {
             continue;
         };
-        if time.starts_with(at) && !found.iter().any(|f| f == w) {
-            found.push(w.to_owned());
+        if time.starts_with(at) {
+            if let Some(n) = name {
+                commands.push((n.to_owned(), w.to_owned()));
+            }
+            entries.push((name.is_none() && !by_user, w.to_owned()));
+        }
+    }
+    let mut found: Vec<String> = vec![];
+    for (queued, w) in entries {
+        if queued
+            && slash_command(&w)
+                .is_some_and(|(n, args)| commands.iter().any(|(cn, cw)| cn == n && cw == args))
+        {
+            continue;
+        }
+        if !found.iter().any(|f| f == &w) {
+            found.push(w);
         }
     }
     match found.len() {
@@ -1068,7 +1197,12 @@ fn hook_reading(command: Option<&str>) -> String {
     let Some(name) = command else {
         return HOOK_READING.to_owned();
     };
-    let name: String = mask_secrets(name).chars().take(80).collect();
+    let masked = mask_secrets(name);
+    let mut n = masked.len().min(80);
+    while !masked.is_char_boundary(n) {
+        n -= 1;
+    }
+    let name = &masked[..n];
     format!("{HOOK_READING} Command: {name}.")
 }
 /// The sentence of the hook's line when `prompt`, or the text after its first token when it has the
@@ -1099,27 +1233,38 @@ pub fn is_hook(r: &Value) -> bool {
         && (r.get("hook_event_name").is_some_and(Value::is_string)
             || r.get("hookEventName").is_some_and(Value::is_string))
 }
-/// The hook form (R26 to R31): the one line it prints, or none. It never ends as a refusal.
-pub fn hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
+/// The hook form (R26 to R31, R36): `(stdout, stderr)`. It never ends as a refusal.
+pub fn hook_with_notice(
+    s: &mut impl System,
+    store: Option<&str>,
+    r: &Value,
+) -> (Option<String>, Option<String>) {
     if s.environment()
         .iter()
         .any(|(k, v)| k == "AP_REQUEST_SKIP" && v == "1")
     {
-        return None;
+        return (None, None);
     }
     if let Some(event) = r["hook_event_name"].as_str() {
         return match event {
             "UserPromptSubmit" => prompt_hook(s, store, r),
-            "Stop" => stop_hook(s, store, r),
-            _ => None,
+            "Stop" => (stop_hook(s, store, r), None),
+            _ => (None, None),
         };
     }
-    let event = r["hookEventName"].as_str()?;
-    match event {
+    let Some(event) = r["hookEventName"].as_str() else {
+        return (None, None);
+    };
+    let out = match event {
         "PreInvocation" => Some(agy_prompt_hook(s, store, r)),
         "Stop" => Some(agy_stop_hook(s, store, r)),
         _ => None,
-    }
+    };
+    (out, None)
+}
+/// The hook form (R26 to R31): the stdout text it prints, or none. It never ends as a refusal.
+pub fn hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
+    hook_with_notice(s, store, r).0
 }
 /// Wraps a notice string into Antigravity's `PreInvocation` `injectSteps` JSON output.
 fn agy_inject_notice(message: &str) -> String {
@@ -1319,8 +1464,19 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
     let Some(session) = r["conversationId"].as_str().filter(|id| !id.is_empty()) else {
         return "{}".to_owned();
     };
-    if upgrade_unverified_hook_records(s, store, session, r["transcriptPath"].as_str(), false)
-        .is_err()
+    if upgrade_unverified_hook_records(
+        s,
+        store,
+        Settle {
+            session,
+            path: r["transcriptPath"].as_str(),
+            claude: false,
+            skip: None,
+            limit: None,
+            preloaded: None,
+        },
+    )
+    .is_err()
     {
         return "{}".to_owned();
     }
@@ -1347,31 +1503,48 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
     );
     json!({"decision": "allow", "reason": reason}).to_string()
 }
-/// `UserPromptSubmit` (R27): the prompt recorded, verified or not, nothing for an envelope prompt or a
+/// `UserPromptSubmit` (R27, R36): the prompt recorded, verified or not, followed by the owner's
+/// standing rules when present and not already pasted (R36), nothing for an envelope prompt or a
 /// message of the general Lead (`ORCH`), or why it is not recorded.
-fn prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
+fn prompt_hook(
+    s: &mut impl System,
+    store: Option<&str>,
+    r: &Value,
+) -> (Option<String>, Option<String>) {
     let path = r["transcript_path"].as_str().filter(|p| admitted(s, p));
-    let stop = stop_hint(r["prompt"].as_str().unwrap_or_default());
+    let prompt = r["prompt"].as_str().unwrap_or_default();
+    let stop = stop_hint(prompt);
     match prompt_recorded(s, store, r, path) {
-        Ok(None) => None,
-        Ok(Some((key, Some(at)))) => {
-            let path = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
-            Some(format!(
-                "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
-                 route it (op route, request {key}), or supersede it with your kind and reading and \
-                 \"words_from\":{{\"record\":{path},\"at\":\"{at}\"}}.{stop}"
-            ))
+        Ok(None) => (None, None),
+        Ok(Some((key, at))) => {
+            let line = match at {
+                Some(at) => {
+                    let path = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
+                    format!(
+                        "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
+                         route it (op route, request {key}), or supersede it with your kind and reading and \
+                         \"words_from\":{{\"record\":{path},\"at\":\"{at}\"}}.{stop}"
+                    )
+                }
+                None => format!(
+                    "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
+                     route it (op route, request {key}), or supersede it with your kind and reading.{stop}"
+                ),
+            };
+            match standing_rules_for(s, prompt) {
+                (Some(rules), warn) => (Some(format!("{line}\n{rules}")), warn),
+                (None, warn) => (Some(line), warn),
+            }
         }
-        Ok(Some((key, None))) => Some(format!(
-            "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
-             route it (op route, request {key}), or supersede it with your kind and reading.{stop}"
-        )),
         Err(code) => {
             let record = path.map_or(String::new(), |p| format!("; its session record is {p}"));
-            Some(format!(
-                "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
-                 with ap request{record}."
-            ))
+            (
+                Some(format!(
+                    "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
+                     with ap request{record}."
+                )),
+                None,
+            )
         }
     }
 }
@@ -1417,26 +1590,29 @@ fn prompt_recorded(
     if r.get("agent_id").is_some_and(|a| !a.is_null()) || bare {
         return Err(not_found());
     }
-    let line = match s.read(path) {
-        Ok(bytes) => prompt_line(&bytes, prompt).map(|(at, marked)| (bytes, at, marked)),
-        Err(_) => None,
+    let (bytes, line) = match s.read(path) {
+        Ok(bytes) => {
+            let line = prompt_line(&bytes, prompt);
+            (Some(bytes), line)
+        }
+        Err(_) => (None, None),
     };
     // Only a line marked as a command takes the name off the words (R33).
-    let marked = matches!(line, Some((_, _, true)));
+    let marked = matches!(line, Some((_, true)));
     let (name, words) = match command {
         Some((name, words)) if marked => (Some(name), words),
         _ => (None, prompt),
     };
-    let (verified, at) = match line {
-        Some((bytes, at, _)) => {
-            match from_record(&bytes, &at) {
+    let (verified, at) = match (bytes.as_deref(), line) {
+        (Some(bytes), Some((at, _))) => {
+            match from_record(bytes, &at) {
                 Ok(w) if w == words => {}
                 Ok(_) => return Err(not_found()),
                 Err(f) => return Err(f.code.to_owned()),
             }
             (true, at)
         }
-        None => {
+        _ => {
             let secs = s
                 .wall()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1476,6 +1652,18 @@ fn prompt_recorded(
     if back["words"].as_str() != Some(w.text.as_str()) {
         return Err("readback_differs".to_owned());
     }
+    let _ = upgrade_unverified_hook_records(
+        s,
+        store,
+        Settle {
+            session,
+            path: Some(path),
+            claude: true,
+            skip: Some(&key),
+            limit: Some(PROMPT_SETTLE_BUDGET),
+            preloaded: bytes.as_deref(),
+        },
+    );
     Ok(Some((key, verified.then_some(at))))
 }
 /// The second (`YYYY-MM-DDTHH:MM:SS`) of the prompt's line: the last line of a typed prompt (`origin.kind`
@@ -1609,16 +1797,10 @@ fn is_command(stored: &str, truncated: bool, name: &str, words: &str) -> bool {
     });
     same && bound(format!("{name} {words}")).1 == truncated
 }
-/// What `Stop` stores for the unverified prompt `(words, truncated)` when the session record `bytes`
-/// holds its line (R28): the words and whether they are cut, and the name when a line is marked as that
-/// command, which goes before any other line. R7 (a) to (c) for Claude Code (`claude`), else R7 (d).
-fn settled(
-    bytes: &[u8],
-    claude: bool,
-    words: &str,
-    truncated: bool,
-) -> Option<(String, bool, Option<String>)> {
-    let mut whole = None;
+/// User lines of a session record (R7 (a) to (c) for Claude Code, else (d)) with valid timestamps,
+/// parsed once per settling so each unverified request checks them without re-parsing the file.
+fn parsed_record_lines(bytes: &[u8], claude: bool) -> Vec<(Option<String>, String)> {
+    let mut out = vec![];
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -1629,39 +1811,42 @@ fn settled(
         {
             continue;
         }
-        let (time, said, by_user) = if claude {
+        let (time, said, by_user, allow_list) = if claude {
             match v["type"].as_str() {
                 Some("user") => {
-                    let human = match &v["origin"] {
-                        Value::Null => true,
-                        o => o["kind"] == "human",
-                    };
+                    let origin_human = v["origin"]["kind"] == "human";
+                    let human = v["origin"].is_null() || origin_human;
                     let row = v["rowSource"].as_str();
                     if !human || matches!(row, Some("harness" | "local" | "hook")) {
                         continue;
                     }
-                    (&v["timestamp"], &v["message"]["content"], true)
+                    (
+                        &v["timestamp"],
+                        &v["message"]["content"],
+                        true,
+                        origin_human,
+                    )
                 }
                 Some("queue-operation") if v["operation"] == "enqueue" => {
-                    (&v["timestamp"], &v["content"], false)
+                    (&v["timestamp"], &v["content"], false, false)
                 }
                 Some("attachment")
                     if v["attachment"]["type"] == "queued_command"
                         && v["attachment"]["origin"]["kind"] == "human" =>
                 {
-                    (&v["timestamp"], &v["attachment"]["prompt"], false)
+                    (&v["timestamp"], &v["attachment"]["prompt"], false, true)
                 }
                 _ => continue,
             }
         } else {
             match v["type"].as_str() {
                 Some("USER_INPUT") if v["source"].is_null() || v["source"] == "USER_EXPLICIT" => {
-                    (&v["created_at"], &v["content"], true)
+                    (&v["created_at"], &v["content"], true, false)
                 }
                 _ => continue,
             }
         };
-        let (Some(time), Some(w)) = (time.as_str(), said.as_str()) else {
+        let (Some(time), Some(w)) = (time.as_str(), said_text(said, allow_list)) else {
             continue;
         };
         let Some((name, w)) = user_said(w, by_user, !claude) else {
@@ -1677,13 +1862,27 @@ fn settled(
         if !utc(at, false) {
             continue;
         }
+        out.push((name.map(str::to_owned), w.to_owned()));
+    }
+    out
+}
+/// What `Stop` stores for the unverified prompt `(words, truncated)` when the parsed session
+/// record lines hold its line (R28): the words and whether they are cut, and the name when a line
+/// is marked as that command, which goes before any other line.
+fn settled(
+    lines: &[(Option<String>, String)],
+    words: &str,
+    truncated: bool,
+) -> Option<(String, bool, Option<String>)> {
+    let mut whole = None;
+    for (name, w) in lines {
         if let Some(name) = name {
             if is_command(words, truncated, name, w) {
-                let (text, cut) = bound(w.to_owned());
-                return Some((text, cut, Some(name.to_owned())));
+                let (text, cut) = bound(w.clone());
+                return Some((text, cut, Some(name.clone())));
             }
         } else if whole.is_none() {
-            let (text, cut) = bound(w.to_owned());
+            let (text, cut) = bound(w.clone());
             if text == words && cut == truncated {
                 whole = Some((text, cut, None));
             }
@@ -1691,31 +1890,56 @@ fn settled(
     }
     whole
 }
-/// Re-reads the admitted session record at Stop and supersedes each current unverified hook record
-/// of `session` whose user line is now present in the record with a verified one (the words that line
-/// settles, same `said_at`, carrying over any existing route). Returns `Err(())` only when the store
-/// search fails.
+struct Settle<'a> {
+    session: &'a str,
+    path: Option<&'a str>,
+    claude: bool,
+    skip: Option<&'a str>,
+    limit: Option<Duration>,
+    preloaded: Option<&'a [u8]>,
+}
+/// Re-reads the admitted session record (unless `preloaded`) and supersedes each current
+/// unverified hook record of `session` (except `skip`, if given) whose user line is now present
+/// in the record with a verified one (the words that line settles, same `said_at`, carrying over
+/// any existing route). When `limit` is set, begins no further request once that duration has
+/// passed since settling began by `s.now()`; any request already begun is finished.
+/// Returns `Err(())` only when the store search fails.
 fn upgrade_unverified_hook_records(
     s: &mut impl System,
     store: Option<&str>,
-    session: &str,
-    path: Option<&str>,
-    claude: bool,
+    cfg: Settle<'_>,
 ) -> Result<(), ()> {
+    let Settle {
+        session,
+        path,
+        claude,
+        skip,
+        limit,
+        preloaded,
+    } = cfg;
     let Some(path) = path.filter(|p| admitted(s, p)) else {
         return Ok(());
     };
+    let started = limit.map(|_| s.now());
     let all = vec![
         json!({"eq": ["status", "current"]}),
         json!({"eq": ["words_verified", false]}),
     ];
     let mut unverified = store::search(s, store, "request", all).map_err(|_| ())?;
-    unverified.retain(|(_, f)| f["session"] == session && f["reading"] == HOOK_READING);
+    unverified.retain(|(k, f)| {
+        f["session"] == session && f["reading"] == HOOK_READING && Some(k.as_str()) != skip
+    });
     if unverified.is_empty() {
         return Ok(());
     }
-    let Ok(bytes) = s.read(path) else {
-        return Ok(());
+    let lines = match preloaded {
+        Some(bytes) => parsed_record_lines(bytes, claude),
+        None => {
+            let Ok(bytes) = s.read(path) else {
+                return Ok(());
+            };
+            parsed_record_lines(&bytes, claude)
+        }
     };
     unverified.sort_by_key(|o| {
         (
@@ -1725,6 +1949,11 @@ fn upgrade_unverified_hook_records(
     });
     let actor = hook_actor(session);
     for (old_key, f) in unverified {
+        if let (Some(started), Some(limit)) = (started, limit)
+            && s.now().saturating_duration_since(started) >= limit
+        {
+            break;
+        }
         let (Some(words), Some(said_at), Some(topic), Some(kind)) = (
             f["words"].as_str().filter(|w| !w.is_empty()),
             f["said_at"].as_str().filter(|t| utc(t, true)),
@@ -1737,7 +1966,7 @@ fn upgrade_unverified_hook_records(
         let Ok(route) = route_from_fields(&f) else {
             continue;
         };
-        let Some((text, truncated, command)) = settled(&bytes, claude, words, truncated) else {
+        let Some((text, truncated, command)) = settled(&lines, words, truncated) else {
             continue;
         };
         let w = Words {
@@ -1785,7 +2014,19 @@ fn stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<Stri
         return None;
     }
     let session = r["session_id"].as_str()?;
-    upgrade_unverified_hook_records(s, store, session, r["transcript_path"].as_str(), true).ok()?;
+    upgrade_unverified_hook_records(
+        s,
+        store,
+        Settle {
+            session,
+            path: r["transcript_path"].as_str(),
+            claude: true,
+            skip: None,
+            limit: None,
+            preloaded: None,
+        },
+    )
+    .ok()?;
     let eq = |k: &str, v: &str| json!({"eq": [k, v]});
     let all = vec![eq("route", "unrouted"), eq("status", "current")];
     let mut found: Vec<Found> = store::search(s, store, "request", all).ok()?;
@@ -1853,11 +2094,14 @@ pub fn execute(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Va
 }
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let called = store::input(argv, "list").map_err(|f| refusal(f, None));
-    // The hook form (R29): status 0, nothing on standard error, at most one line.
+    // The hook form (R29, R36): status 0, nothing on standard error except R36's missing-rules line.
     if let Ok((store, _, r)) = &called
         && is_hook(r)
     {
-        let line = hook(&mut Host, store.as_deref(), r);
+        let (line, warning) = hook_with_notice(&mut Host, store.as_deref(), r);
+        if let Some(w) = warning {
+            let _ = writeln!(std::io::stderr(), "{w}");
+        }
         let written = line.map_or(Ok(()), |l| writeln!(std::io::stdout(), "{l}"));
         return ExitCode::from(if written.is_ok() { 0 } else { 4 });
     }

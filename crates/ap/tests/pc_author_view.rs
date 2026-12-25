@@ -707,6 +707,8 @@ fn r61_stage_ap_check_gates_builds_by_slots_memory_jobs_and_timeout() {
     // 5. A fast-failing `ci/engine.sh` exits 3 without starting `cargo`.
     // 6. Killing `ap check`'s process group with SIGKILL while its command still runs keeps the
     //    build slot held until the orphaned command finishes, then frees it for later builds.
+    // 7. A command that reads its input gets an empty one, not the stage's: a CLI that runs commands on
+    //    a terminal would have the whole check stopped (SIGTTIN) with its build slot held.
     let t = T::new("r61-build-gate");
     for d in [
         "bin",
@@ -866,6 +868,11 @@ case "$AP_TEST_MODE" in
   fail_engine)
     ap check "$PWD" --timeout 5 -- cargo fmt --check >"$AP_TEST_OUT/fail.out" 2>"$AP_TEST_OUT/fail.err"
     echo $? > "$AP_TEST_OUT/fail.rc"
+    ;;
+  open_stdin)
+    # What the CLI gives its command to read never ends, as a terminal does.
+    ap check "$PWD" --timeout 3 -- cat < <(sleep 6) >"$AP_TEST_OUT/stdin.out" 2>"$AP_TEST_OUT/stdin.err"
+    echo $? > "$AP_TEST_OUT/stdin.rc"
     ;;
   sigkill_orphan)
     setsid bash -c 'echo $$ > "$AP_TEST_OUT/ap.pgid"; exec ap check "$PWD" --timeout 15 -- bash -c '\''echo $$ > "$AP_TEST_OUT/orphan.pid"; echo ready > "$AP_TEST_OUT/orphan.ready"; for _ in $(seq 1 300); do [ -f "$AP_TEST_OUT/release" ] && break; sleep 0.05; done'\''' &
@@ -1084,6 +1091,21 @@ exit 0
         "engine build escaped --timeout 2: took {elapsed}s"
     );
     assert!(!Path::new(&format!("{out3}/cargo.ran")).exists());
+
+    // A command that reads its input ends at once, though the stage's own input stays open.
+    let (code, err, out_in, _) = run_case(
+        "stdin",
+        "max_slots=2\ncargo_jobs=3\nmin_available_mb=0\nslot_wait_seconds=5\n",
+        "open_stdin",
+        "ok",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(format!("{out_in}/stdin.rc"))
+            .unwrap()
+            .trim(),
+        "0"
+    );
 
     // Case 4: failing ci/engine.sh exits 3 without starting cargo.
     let (code, err, out4, _) = run_case(
