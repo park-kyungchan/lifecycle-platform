@@ -3011,7 +3011,10 @@ fn r27_prompt_hook_settles_earlier_unverified_requests_without_touching_new_or_o
     let (mut f, first_said_at, first_topic) = seed();
     assert_eq!(
         hook(&mut f, None, &submitted("second queued msg")),
-        Some(unverified("rq5"))
+        Some(format!(
+            "{}\nap request: settled rq4 -> rq6.",
+            unverified("rq5")
+        ))
     );
     assert_eq!(f.request("rq4")["status"], "superseded");
     let upgraded = f
@@ -3210,7 +3213,10 @@ fn r27_prompt_hook_settles_oldest_within_five_seconds_and_leaves_rest_for_next_p
     let reads_before = wrapped.inner.reads.get();
     assert_eq!(
         hook(&mut wrapped, None, &submitted("fourth prompt note")),
-        Some(unverified("rq6"))
+        Some(format!(
+            "{}\nap request: settled rq3 -> rq7, rq4 -> rq8.",
+            unverified("rq6")
+        ))
     );
     assert_eq!(wrapped.inner.request("rq3")["status"], "superseded");
     assert_eq!(wrapped.inner.request("rq4")["status"], "superseded");
@@ -3247,7 +3253,10 @@ fn r27_prompt_hook_settles_oldest_within_five_seconds_and_leaves_rest_for_next_p
     wrapped.inner.wall += std::time::Duration::from_secs(2);
     assert_eq!(
         hook(&mut wrapped, None, &submitted("fifth prompt note")),
-        Some(unverified("rq9"))
+        Some(format!(
+            "{}\nap request: settled rq5 -> rq10.",
+            unverified("rq9")
+        ))
     );
     assert_eq!(wrapped.inner.request("rq5")["status"], "superseded");
     let gamma = wrapped
@@ -5666,4 +5675,282 @@ fn r36_standing_rules_bad_file_warns_on_stderr_and_records_as_today() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// spec: specs/ap/request.md#R27
+#[test]
+fn r27_prompt_settling_bounds_its_store_calls_below_prompt_budget() {
+    struct Recording {
+        inner: F,
+        recording: bool,
+        saw_record: bool,
+        saw_readback: bool,
+        settle_calls: Vec<(String, u64)>,
+        fail_search_busy: bool,
+    }
+    impl System for Recording {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            let cmd = args.first().map(String::as_str).unwrap_or("");
+            if self.recording {
+                if !self.saw_record && cmd == "action" {
+                    self.saw_record = true;
+                } else if self.saw_record && !self.saw_readback && cmd == "search" {
+                    self.saw_readback = true;
+                } else {
+                    self.settle_calls.push((cmd.to_owned(), ms));
+                    if self.fail_search_busy && cmd == "search" {
+                        return refused("store_busy");
+                    }
+                }
+            }
+            self.inner.call(program, args, input, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.inner.read(path)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.inner.pause(d);
+        }
+        fn home(&self) -> Option<std::path::PathBuf> {
+            self.inner.home()
+        }
+        fn work_root(&self) -> std::path::PathBuf {
+            self.inner.work_root()
+        }
+        fn now(&self) -> std::time::Instant {
+            self.inner.now()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.inner.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+
+    let mut f = F::new();
+    f.wall -= std::time::Duration::from_secs(2);
+    assert_eq!(
+        hook(&mut f, None, &submitted("early prompt")),
+        Some(unverified("rq3"))
+    );
+    f.wall += std::time::Duration::from_secs(2);
+    f.files.insert(
+        hooked(),
+        lines(&[typed("2026-11-17T11:59:58.100Z", "early prompt")]),
+    );
+    let mut rec = Recording {
+        inner: f,
+        recording: true,
+        saw_record: false,
+        saw_readback: false,
+        settle_calls: vec![],
+        fail_search_busy: true,
+    };
+    let out = hook(&mut rec, None, &submitted("next prompt"));
+    assert_eq!(out, Some(unverified("rq4")));
+    // Settling search must be called once (0 retries on store_busy) and bounded <= 5,000 ms.
+    assert_eq!(
+        rec.settle_calls.len(),
+        1,
+        "settling search must not retry store_busy: {:?}",
+        rec.settle_calls
+    );
+    assert_eq!(rec.settle_calls[0].0, "search");
+    assert!(
+        rec.settle_calls[0].1 <= 5_000,
+        "expected settling search bounded <= 5000ms, got {:?}",
+        rec.settle_calls
+    );
+    // Stop keeps the default 30,000 ms bound.
+    rec.fail_search_busy = false;
+    rec.settle_calls.clear();
+    let _ = hook(&mut rec, None, &stopped("sess-1"));
+    assert!(
+        rec.settle_calls
+            .iter()
+            .any(|(cmd, ms)| cmd == "search" && *ms == 30_000),
+        "Stop must keep 30,000ms bound: {:?}",
+        rec.settle_calls
+    );
+}
+
+// spec: specs/ap/request.md#R27
+#[test]
+fn r27_prompt_hook_names_settled_key_replacements_on_one_short_line() {
+    let mut f = F::new();
+    f.wall -= std::time::Duration::from_secs(6);
+    assert_eq!(
+        hook(&mut f, None, &submitted("first unverified")),
+        Some(unverified("rq3"))
+    );
+    f.wall += std::time::Duration::from_secs(2);
+    assert_eq!(
+        hook(&mut f, None, &submitted("second unverified")),
+        Some(unverified("rq4"))
+    );
+    f.wall += std::time::Duration::from_secs(2);
+    f.files.insert(
+        hooked(),
+        lines(&[
+            json!({"type": "queue-operation", "operation": "enqueue",
+                "timestamp": "2026-11-17T11:59:54.100Z", "content": "first unverified"}),
+            json!({"type": "queue-operation", "operation": "enqueue",
+                "timestamp": "2026-11-17T11:59:56.100Z", "content": "second unverified"}),
+        ]),
+    );
+    let out = hook(&mut f, None, &submitted("third prompt")).unwrap();
+    assert_eq!(
+        out,
+        format!(
+            "{}\nap request: settled rq3 -> rq6, rq4 -> rq7.",
+            unverified("rq5")
+        )
+    );
+    // When nothing is settled, no extra line is printed.
+    f.wall += std::time::Duration::from_secs(2);
+    assert_eq!(
+        hook(&mut f, None, &submitted("fourth prompt")),
+        Some(unverified("rq8"))
+    );
+}
+
+// spec: specs/ap/request.md#R28
+// spec: specs/ap/request.md#R33
+#[test]
+fn r28_command_over_max_words_only_by_extra_whitespace_settles_to_marked_line() {
+    let words = "a".repeat(23_994);
+    let prompt = format!("/plan  {words}");
+    assert_eq!(prompt.len(), 24_001);
+    let mut f = F::new();
+    assert_eq!(
+        hook(&mut f, None, &submitted(&prompt)),
+        Some(unverified("rq3"))
+    );
+    let before = f.request("rq3");
+    assert_eq!(before["truncated"], true);
+    assert_eq!(before["words"], prompt[..4_000]);
+    let queued = json!({"type": "queue-operation", "operation": "enqueue",
+        "timestamp": T, "content": prompt});
+    let new = at_stop(&mut f, &[queued, commanded(T, "/plan", Some(&words))]);
+    assert_eq!(new["words_verified"], true);
+    assert_eq!(new["truncated"], false);
+    assert_eq!(new["words"], words);
+    assert!(
+        new["reading"]
+            .as_str()
+            .unwrap()
+            .ends_with("Command: /plan."),
+        "{}",
+        new["reading"]
+    );
+}
+
+// spec: specs/ap/request.md#R5
+#[test]
+fn r5_refusal_of_superseded_request_reports_current_key() {
+    struct FailSearch(F);
+    impl System for FailSearch {
+        fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+            if args.first().map(String::as_str) == Some("search") {
+                return Err(Failure {
+                    code: "process_failed",
+                    field: "ont".into(),
+                    detail: Value::Null,
+                });
+            }
+            self.0.call(program, args, input, ms)
+        }
+        fn read(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.0.read(path)
+        }
+        fn pause(&mut self, d: std::time::Duration) {
+            self.0.pause(d);
+        }
+        fn home(&self) -> Option<std::path::PathBuf> {
+            self.0.home()
+        }
+        fn work_root(&self) -> std::path::PathBuf {
+            self.0.work_root()
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            self.0.wall()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.0.environment()
+        }
+    }
+
+    let mut f = F::new();
+    let r1 = said(&mut f, "s1", "sess-1", "2026-11-16T01:00:00Z");
+    let r2 = run(
+        &mut f,
+        &json!({"op": "supersede", "request_id": "s2", "agent": "a", "session": "sess-1",
+            "request": r1, "topic": "alpha", "kind": "order", "reading": "v2",
+            "words": "w2", "said_at": "2026-11-16T01:00:00Z"}),
+    )["request"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r3 = run(
+        &mut f,
+        &json!({"op": "supersede", "request_id": "s3", "agent": "a", "session": "sess-1",
+            "request": r2, "topic": "alpha", "kind": "order", "reading": "v3",
+            "words": "w3", "said_at": "2026-11-16T01:00:00Z"}),
+    )["request"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // op route on superseded request reports current key r3 in detail.current
+    let e = refusal(
+        &mut f,
+        &json!({"op": "route", "request_id": "rt-old", "agent": "a", "session": "sess-1",
+            "request": r1, "intent": "open"}),
+    );
+    assert_eq!(e.code, "request_not_current");
+    assert_eq!(e.detail["current"], r3);
+
+    // op supersede on superseded request reports current key r3 in detail.current
+    let e = refusal(
+        &mut f,
+        &json!({"op": "supersede", "request_id": "sup-old", "agent": "a", "session": "sess-1",
+            "request": r1, "topic": "alpha", "kind": "order", "reading": "v4",
+            "words": "w4", "said_at": "2026-11-16T01:00:00Z"}),
+    );
+    assert_eq!(e.code, "request_not_current");
+    assert_eq!(e.detail["current"], r3);
+
+    // Chain longer than 5 steps does not report a superseded key as current.
+    let mut prev = r3.clone();
+    for i in 4..=7 {
+        prev = run(
+            &mut f,
+            &json!({"op": "supersede", "request_id": format!("s{i}"), "agent": "a", "session": "sess-1",
+                "request": prev, "topic": "alpha", "kind": "order", "reading": format!("v{i}"),
+                "words": format!("w{i}"), "said_at": "2026-11-16T01:00:00Z"}),
+        )["request"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    }
+    let e = refusal(
+        &mut f,
+        &json!({"op": "route", "request_id": "rt-deep", "agent": "a", "session": "sess-1",
+            "request": r1, "intent": "open"}),
+    );
+    assert_eq!(e.code, "request_not_current");
+    assert!(e.detail.get("current").is_none(), "{:?}", e.detail);
+
+    // Failed read leaves refusal detail unchanged.
+    let mut failing = FailSearch(f);
+    let e = ap::request::execute(
+        &mut failing,
+        None,
+        &json!({"op": "route", "request_id": "rt-fail", "agent": "a", "session": "sess-1",
+            "request": r2, "intent": "open"}),
+    )
+    .expect_err("refused");
+    assert_eq!(e.code, "request_not_current");
+    assert!(e.detail.get("current").is_none(), "{:?}", e.detail);
 }

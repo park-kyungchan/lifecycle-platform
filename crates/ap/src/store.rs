@@ -295,6 +295,36 @@ impl<S: System> work::Engine for Ont<'_, S> {
         call_in(self.s, self.store, &words, &request, self.within)
     }
 }
+fn apply_in(
+    s: &mut impl System,
+    store: Option<&str>,
+    actor: &Actor,
+    action: &str,
+    request_id: String,
+    parameters: Value,
+    within: (usize, u64),
+) -> Result<Applied, Failure> {
+    let body = body(actor, action, request_id, parameters);
+    let v = call_in(
+        s,
+        store,
+        &["action", "apply", "--client", "ap"],
+        &body,
+        within,
+    )?;
+    applied(&v)
+}
+/// An action applied by the module's `apply` with explicit `(retries, milliseconds)`.
+pub fn apply_action_in<A: work::Action>(
+    s: &mut impl System,
+    store: Option<&str>,
+    call: &work::Call,
+    action: &A,
+    within: (usize, u64),
+) -> Result<Applied, Failure> {
+    let v = work::apply(&mut Ont { s, store, within }, action, call)?;
+    applied(&v)
+}
 /// An action applied by the module's `apply`, bound as `call`: 30 seconds, and up to five more calls on
 /// `store_busy`. Its answer is read as `applied` reads it.
 pub fn apply_action<A: work::Action>(
@@ -303,9 +333,7 @@ pub fn apply_action<A: work::Action>(
     call: &work::Call,
     action: &A,
 ) -> Result<Applied, Failure> {
-    let within = (RETRIES, 30_000);
-    let v = work::apply(&mut Ont { s, store, within }, action, call)?;
-    applied(&v)
+    apply_action_in(s, store, call, action, (RETRIES, 30_000))
 }
 /// An action validated by the module's `validate`, bound as `call`: the engine's answer as it gives it.
 pub fn validate_action<A: work::Action>(
@@ -442,6 +470,16 @@ pub fn supersede_request(
 ) -> Result<Applied, Failure> {
     apply(s, store, actor, "supersede_request", rid, p)
 }
+pub fn supersede_request_in(
+    s: &mut impl System,
+    store: Option<&str>,
+    actor: &Actor,
+    rid: String,
+    p: Value,
+    within: (usize, u64),
+) -> Result<Applied, Failure> {
+    apply_in(s, store, actor, "supersede_request", rid, p, within)
+}
 /// The subject of type `kind` (`intent`, `unit`, `finding` or `host`) with native key `key`; none for another type.
 pub fn subject_of(kind: &str, key: &str) -> Option<work::interfaces::SubjectRef> {
     use work::{Id, objects};
@@ -461,12 +499,22 @@ pub fn route_request(
     rid: String,
     (request, subject): (&str, work::interfaces::SubjectRef),
 ) -> Result<Applied, Failure> {
+    route_request_in(s, store, actor, rid, (request, subject), (RETRIES, 30_000))
+}
+pub fn route_request_in(
+    s: &mut impl System,
+    store: Option<&str>,
+    actor: &Actor,
+    rid: String,
+    (request, subject): (&str, work::interfaces::SubjectRef),
+    within: (usize, u64),
+) -> Result<Applied, Failure> {
     let action = work::actions::RouteRequest {
         request: work::Id::new(request),
         subject,
         lane: None,
     };
-    apply_action(s, store, &actor.call(rid), &action)
+    apply_action_in(s, store, &actor.call(rid), &action, within)
 }
 pub fn set_request_aside(
     s: &mut impl System,
@@ -475,11 +523,21 @@ pub fn set_request_aside(
     rid: String,
     (request, reason): (&str, &str),
 ) -> Result<Applied, Failure> {
+    set_request_aside_in(s, store, actor, rid, (request, reason), (RETRIES, 30_000))
+}
+pub fn set_request_aside_in(
+    s: &mut impl System,
+    store: Option<&str>,
+    actor: &Actor,
+    rid: String,
+    (request, reason): (&str, &str),
+    within: (usize, u64),
+) -> Result<Applied, Failure> {
     let action = work::actions::SetRequestAside {
         request: work::Id::new(request),
         reason: reason.to_owned(),
     };
-    apply_action(s, store, &actor.call(rid), &action)
+    apply_action_in(s, store, &actor.call(rid), &action, within)
 }
 /// The actions of the verbs of the Lead and of the services: each claims the role of its actor.
 macro_rules! actions {
@@ -761,7 +819,26 @@ pub fn search_seen(
     all: Vec<Value>,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, None, (PAGE, false), seen)
+    search_paged(s, store, kind, all, None, (PAGE, false), None, seen)
+}
+/// `search` bounded by `deadline` with no retry on each page.
+pub fn search_until(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    all: Vec<Value>,
+    deadline: std::time::Instant,
+) -> Result<Vec<Found>, Failure> {
+    search_paged(
+        s,
+        store,
+        kind,
+        all,
+        None,
+        (PAGE, false),
+        Some(deadline),
+        &mut Seen::default(),
+    )
 }
 /// `search_seen` with an explicit starting page size (`STATUS_PAGE` or `BULK_PAGE`), adaptively
 /// halving on `output_too_large`.
@@ -773,7 +850,7 @@ pub fn search_limit(
     limit: u64,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, None, (limit, false), seen)
+    search_paged(s, store, kind, all, None, (limit, false), None, seen)
 }
 /// `search` projecting only the named `select` properties (`read-sql.md#R9`) at `limit` objects
 /// per page, adaptively halving on `output_too_large` while requiring every page to be qualified.
@@ -792,6 +869,7 @@ pub fn search_selected(
         all,
         Some(select),
         (limit, false),
+        None,
         &mut Seen::default(),
     )
 }
@@ -811,6 +889,7 @@ pub fn search_bulk(
         all,
         None,
         (BULK_PAGE, false),
+        None,
         &mut Seen::default(),
     )
 }
@@ -822,7 +901,7 @@ pub fn search_bulk_seen(
     all: Vec<Value>,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
-    search_paged(s, store, kind, all, None, (BULK_PAGE, false), seen)
+    search_paged(s, store, kind, all, None, (BULK_PAGE, false), None, seen)
 }
 /// `search_bulk` that also halves the limit of a page that ends on its time bound (a `timeout` of the one call), down
 /// to 1, where the failure is returned; an unqualified page is refused as `search_bulk` refuses it.
@@ -839,6 +918,7 @@ pub fn search_bulk_timed(
         all,
         None,
         (BULK_PAGE, true),
+        None,
         &mut Seen::default(),
     )
 }
@@ -848,6 +928,10 @@ fn halves(f: &Failure, late: bool) -> bool {
     f.code == "process_failed"
         && (f.detail["cause"] == "output_too_large" || (late && f.detail["cause"] == "timeout"))
 }
+#[allow(
+    clippy::too_many_arguments,
+    reason = "search_paged carries the internal paging, projection, deadline and envelope options of every public search helper"
+)]
 fn search_paged(
     s: &mut impl System,
     store: Option<&str>,
@@ -855,6 +939,7 @@ fn search_paged(
     all: Vec<Value>,
     select: Option<&[&str]>,
     (start_limit, late): (u64, bool),
+    deadline: Option<std::time::Instant>,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
     let mut limit = start_limit.clamp(1, BULK_PAGE);
@@ -865,7 +950,18 @@ fn search_paged(
     let mut found = vec![];
     loop {
         q["limit"] = json!(limit);
-        let v = match call(s, store, &["search"], &q) {
+        let within = match deadline {
+            Some(dl) => {
+                let rem = u64::try_from(dl.saturating_duration_since(s.now()).as_millis())
+                    .unwrap_or(u64::MAX);
+                if rem == 0 {
+                    return Err(fail("process_failed", kind, json!({"cause": "timeout"})));
+                }
+                (0, rem)
+            }
+            None => (RETRIES, 30_000),
+        };
+        let v = match call_in(s, store, &["search"], &q, within) {
             Err(f) if halves(&f, late) && limit > 1 => {
                 limit = (limit / 2).max(1);
                 continue;
@@ -1455,6 +1551,70 @@ pub fn at<T>(r: Result<T, Failure>, step: &str) -> Result<T, Failure> {
         }
         f
     })
+}
+const SUPERSEDE_MAX_STEPS: usize = 5;
+const SUPERSEDE_LOOKUP_MS: u64 = 3_000;
+
+/// Follows `supersedes` forward from `key` (at most `SUPERSEDE_MAX_STEPS` steps) using `ont search`
+/// on `{"eq": ["supersedes", id("request", cur)]}` (3 s per step, no retry, ignoring `qualified`
+/// since `supersedes` is optional). Returns `Some(end)` only when at least one successor was found
+/// and `end` is current (or has no further successor before the step cap); returns `None` on any
+/// read failure, cycle, ambiguity, no successor, or if the step cap stopped on a superseded request.
+pub fn current_request(s: &mut impl System, store: Option<&str>, key: &str) -> Option<String> {
+    let mut cur = key.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(cur.clone());
+    let mut moved = false;
+    for _ in 0..SUPERSEDE_MAX_STEPS {
+        let q = json!({
+            "object_type": "request",
+            "where": {"all": [{"eq": ["supersedes", id("request", &cur)]}]},
+            "select": ["status"],
+            "limit": 2
+        });
+        let v = call_in(s, store, &["search"], &q, (0, SUPERSEDE_LOOKUP_MS)).ok()?;
+        let objs = v["result"]["objects"].as_array()?;
+        let next = match objs.as_slice() {
+            [] => return moved.then_some(cur),
+            [only] => only,
+            _ => return None,
+        };
+        let next_key = next["id"]["native_key"].as_str()?;
+        if !seen.insert(next_key.to_owned()) {
+            return None;
+        }
+        cur = next_key.to_owned();
+        moved = true;
+        if next["head"]["fields"]["status"]["value"] == "current" {
+            return Some(cur);
+        }
+    }
+    None
+}
+/// For store refusals caused by naming a superseded request, records the current key reached by
+/// walking `supersedes` (at most five steps) in `f.detail["current"]`. A failed read or a request
+/// with no successor leaves `f` unchanged.
+pub fn note_superseded_current(
+    s: &mut impl System,
+    store: Option<&str>,
+    f: &mut Failure,
+    key: Option<&str>,
+) {
+    if f.code != REFUSED {
+        return;
+    }
+    if !matches!(
+        code(f).as_str(),
+        "request_not_current" | "origin_not_current" | "by_not_the_users_word" | "not_a_delegation"
+    ) {
+        return;
+    }
+    let Some(key) = key else { return };
+    if let Some(cur) = current_request(s, store, key)
+        && let Some(obj) = f.detail.as_object_mut()
+    {
+        obj.insert("current".to_owned(), json!(cur));
+    }
 }
 /// The code a refusal says: the store's own (the first failed criterion's for `submission_criteria`),
 /// else the failure's.
