@@ -18,6 +18,88 @@ const SEEN_CACHE_ENV: &str = "AP_REQUEST_SEEN_FILE";
 const SEEN_CACHE_CAP: usize = 512;
 const SEEN_LOCK_BUDGET: Duration = Duration::from_millis(100);
 const PROMPT_SETTLE_BUDGET: Duration = Duration::from_secs(5);
+const STANDING_RULES_DEFAULT: &str = "/root/.agents/STANDING-RULES.md";
+const STANDING_RULES_ENV: &str = "AP_STANDING_RULES_FILE";
+const STANDING_RULES_MAX_BYTES: usize = 16 * 1024;
+
+fn standing_rules_path(s: &impl System) -> Option<PathBuf> {
+    if let Some((_, v)) = s
+        .environment()
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == STANDING_RULES_ENV)
+    {
+        return (!v.is_empty()).then(|| PathBuf::from(v));
+    }
+    Some(PathBuf::from(STANDING_RULES_DEFAULT))
+}
+
+/// Reads the owner's standing rules file without following a symbolic link or blocking on a FIFO,
+/// bounded to `STANDING_RULES_MAX_BYTES`, non-empty valid UTF-8 (R36).
+fn read_standing_rules(path: &Path) -> Result<String, &'static str> {
+    use std::io::Read;
+    let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+    let file = match OpenOptions::new().read(true).custom_flags(flags).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("missing"),
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            return Err("symlink");
+        }
+        Err(_) => return Err("unreadable"),
+    };
+    let meta = file.metadata().map_err(|_| "unreadable")?;
+    if !meta.is_file() {
+        return Err("not_regular_file");
+    }
+    let mut bytes = Vec::new();
+    file.take(STANDING_RULES_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "unreadable")?;
+    if bytes.len() > STANDING_RULES_MAX_BYTES {
+        return Err("too_large");
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "not_utf8")?;
+    if text.trim().is_empty() {
+        return Err("empty");
+    }
+    Ok(text)
+}
+
+/// The first non-empty line of the standing rules that is not a bare `---` divider: for
+/// `content/STANDING-RULES.md`, `[STANDING RULES: apply to the request above]`. Matching line 1
+/// (`---`) directly would suppress the rules whenever a prompt contains a Markdown rule.
+fn rules_header(rules: &str) -> Option<&str> {
+    rules
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && *l != "---")
+}
+
+/// Returns `(Some(text_to_append), None)` when rules should follow the hook's recorded line,
+/// `(None, None)` when disabled or already present in `prompt`, or `(None, Some(stderr_line))`
+/// when the rules file cannot be used (R36).
+fn standing_rules_for(s: &impl System, prompt: &str) -> (Option<String>, Option<String>) {
+    let Some(path) = standing_rules_path(s) else {
+        return (None, None);
+    };
+    match read_standing_rules(&path) {
+        Ok(rules) => {
+            if rules_header(&rules).is_some_and(|h| prompt.contains(h)) {
+                (None, None)
+            } else {
+                let body = rules.strip_suffix('\n').unwrap_or(&rules).to_owned();
+                (Some(body), None)
+            }
+        }
+        Err(reason) => (
+            None,
+            Some(format!(
+                "ap request: standing rules missing ({reason}): {}",
+                path.display()
+            )),
+        ),
+    }
+}
 
 fn seen_cache_path(s: &impl System) -> Option<PathBuf> {
     if let Some((_, v)) = s
@@ -1151,27 +1233,38 @@ pub fn is_hook(r: &Value) -> bool {
         && (r.get("hook_event_name").is_some_and(Value::is_string)
             || r.get("hookEventName").is_some_and(Value::is_string))
 }
-/// The hook form (R26 to R31): the one line it prints, or none. It never ends as a refusal.
-pub fn hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
+/// The hook form (R26 to R31, R36): `(stdout, stderr)`. It never ends as a refusal.
+pub fn hook_with_notice(
+    s: &mut impl System,
+    store: Option<&str>,
+    r: &Value,
+) -> (Option<String>, Option<String>) {
     if s.environment()
         .iter()
         .any(|(k, v)| k == "AP_REQUEST_SKIP" && v == "1")
     {
-        return None;
+        return (None, None);
     }
     if let Some(event) = r["hook_event_name"].as_str() {
         return match event {
             "UserPromptSubmit" => prompt_hook(s, store, r),
-            "Stop" => stop_hook(s, store, r),
-            _ => None,
+            "Stop" => (stop_hook(s, store, r), None),
+            _ => (None, None),
         };
     }
-    let event = r["hookEventName"].as_str()?;
-    match event {
+    let Some(event) = r["hookEventName"].as_str() else {
+        return (None, None);
+    };
+    let out = match event {
         "PreInvocation" => Some(agy_prompt_hook(s, store, r)),
         "Stop" => Some(agy_stop_hook(s, store, r)),
         _ => None,
-    }
+    };
+    (out, None)
+}
+/// The hook form (R26 to R31): the stdout text it prints, or none. It never ends as a refusal.
+pub fn hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
+    hook_with_notice(s, store, r).0
 }
 /// Wraps a notice string into Antigravity's `PreInvocation` `injectSteps` JSON output.
 fn agy_inject_notice(message: &str) -> String {
@@ -1410,31 +1503,48 @@ fn agy_stop_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> String 
     );
     json!({"decision": "allow", "reason": reason}).to_string()
 }
-/// `UserPromptSubmit` (R27): the prompt recorded, verified or not, nothing for an envelope prompt or a
+/// `UserPromptSubmit` (R27, R36): the prompt recorded, verified or not, followed by the owner's
+/// standing rules when present and not already pasted (R36), nothing for an envelope prompt or a
 /// message of the general Lead (`ORCH`), or why it is not recorded.
-fn prompt_hook(s: &mut impl System, store: Option<&str>, r: &Value) -> Option<String> {
+fn prompt_hook(
+    s: &mut impl System,
+    store: Option<&str>,
+    r: &Value,
+) -> (Option<String>, Option<String>) {
     let path = r["transcript_path"].as_str().filter(|p| admitted(s, p));
-    let stop = stop_hint(r["prompt"].as_str().unwrap_or_default());
+    let prompt = r["prompt"].as_str().unwrap_or_default();
+    let stop = stop_hint(prompt);
     match prompt_recorded(s, store, r, path) {
-        Ok(None) => None,
-        Ok(Some((key, Some(at)))) => {
-            let path = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
-            Some(format!(
-                "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
-                 route it (op route, request {key}), or supersede it with your kind and reading and \
-                 \"words_from\":{{\"record\":{path},\"at\":\"{at}\"}}.{stop}"
-            ))
+        Ok(None) => (None, None),
+        Ok(Some((key, at))) => {
+            let line = match at {
+                Some(at) => {
+                    let path = serde_json::to_string(path.unwrap_or_default()).unwrap_or_default();
+                    format!(
+                        "ap request: recorded {key} (verified, unrouted) by the hook. Do not record this message again: \
+                         route it (op route, request {key}), or supersede it with your kind and reading and \
+                         \"words_from\":{{\"record\":{path},\"at\":\"{at}\"}}.{stop}"
+                    )
+                }
+                None => format!(
+                    "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
+                     route it (op route, request {key}), or supersede it with your kind and reading.{stop}"
+                ),
+            };
+            match standing_rules_for(s, prompt) {
+                (Some(rules), warn) => (Some(format!("{line}\n{rules}")), warn),
+                (None, warn) => (Some(line), warn),
+            }
         }
-        Ok(Some((key, None))) => Some(format!(
-            "ap request: recorded {key} (unverified, unrouted) by the hook. Do not record this message again: \
-             route it (op route, request {key}), or supersede it with your kind and reading.{stop}"
-        )),
         Err(code) => {
             let record = path.map_or(String::new(), |p| format!("; its session record is {p}"));
-            Some(format!(
-                "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
-                 with ap request{record}."
-            ))
+            (
+                Some(format!(
+                    "ap request: not recorded by the hook ({code}). If this message is the user's, record it \
+                     with ap request{record}."
+                )),
+                None,
+            )
         }
     }
 }
@@ -1984,11 +2094,14 @@ pub fn execute(s: &mut impl System, store: Option<&str>, r: &Value) -> Result<Va
 }
 pub fn cli(argv: &[OsString]) -> ExitCode {
     let called = store::input(argv, "list").map_err(|f| refusal(f, None));
-    // The hook form (R29): status 0, nothing on standard error, at most one line.
+    // The hook form (R29, R36): status 0, nothing on standard error except R36's missing-rules line.
     if let Ok((store, _, r)) = &called
         && is_hook(r)
     {
-        let line = hook(&mut Host, store.as_deref(), r);
+        let (line, warning) = hook_with_notice(&mut Host, store.as_deref(), r);
+        if let Some(w) = warning {
+            let _ = writeln!(std::io::stderr(), "{w}");
+        }
         let written = line.map_or(Ok(()), |l| writeln!(std::io::stdout(), "{l}"));
         return ExitCode::from(if written.is_ok() { 0 } else { 4 });
     }

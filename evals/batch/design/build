@@ -8,7 +8,7 @@ sample a request of its own, in the line form of the model's family.
 Reads the index, the briefs, the skill ontology-engineering and the answer prompt from Git's objects at the commit;
 writes <dir>/requests.jsonl and prints one JSON line. A claude-* request carries `--max-tokens` (default 8000); a
 gemini-* request carries `--thinking-level` (default low) instead: its generationConfig is {"maxOutputTokens": 8192,
-"thinkingConfig": {"thinkingLevel": <level>}}, 8192 the cap of scripts/ap-batch-vertex. Calls no model and opens no
+"thinkingConfig": {"thinkingLevel": <level>}}, 8192 the default of scripts/ap-batch-vertex. Calls no model and opens no
 socket; starts no program but git. With --cut-from (a claude-* model only) it writes only the samples whose answer in
 that file stopped at max_tokens, again at twice the limit of the run that made the file. Every refusal is {"status":"<code>"} with exit 2 and nothing written.
 Contract: evals/batch/design/README.md.

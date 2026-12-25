@@ -55,18 +55,23 @@ narrow = bool(s_mb and s_mb.returncode == 0 and s_mb.stdout.strip() == base and 
 # of its `.gitmodules`, and every file is shown as text, because a NUL byte also makes Git print only "Binary files differ". Paths
 # and lines are read as bytes: Python's text mode turns a carriage return into a line feed, which renames a path and makes the rest
 # of an added line look unchanged. Every listed path must have its section in the diff. Left out, by name, are only the sections of
-# a file whose every side is a true picture or font: its name, its first bytes and a NUL byte as Git looks for one.
-PICTURES = (b".png", b".jpg", b".jpeg", b".gif", b".webp", b".avif", b".ico", b".bmp", b".tif", b".tiff", b".ttf", b".otf", b".woff", b".woff2", b".eot")
-MAGIC = re.compile(rb"\x89PNG\r\n\x1a\n|\xff\xd8\xff|GIF8[79]a|RIFF.{4}WEBP|.{4}ftyp(?:avi[fs]|mif1)|\x00\x00\x01\x00|BM.{4}\x00{4}|II\*\x00|MM\x00\*|\x00\x01\x00\x00|OTTO\x00|wOF[F2](?:\x00\x01\x00\x00|OTTO)|.{8}[\x00-\x02]\x00[\x01\x02]\x00.{22}LP", re.S)
+# a picture or font that cannot be run as it lies there: every side of it absent or of mode 100644 (so no change of the mode), with
+# the first bytes of the format that its suffix names and a NUL byte as Git looks for one.
+# A format that no repository here holds (GIF, AVIF, EOT, BMP, TIFF) is shown whole. The first bytes prove no harmless file: the name
+# is always given, and the prompt asks the reviewer to judge each line that runs or reads one.
+MAGIC = {suffix: re.compile(first, re.S) for suffixes, first in (
+    ((b".png",), rb"\x89PNG\r\n\x1a\n"), ((b".jpg", b".jpeg"), rb"\xff\xd8\xff"), ((b".webp",), rb"RIFF.{4}WEBP"), ((b".ico",), rb"\x00\x00\x01\x00"),
+    ((b".ttf",), rb"\x00\x01\x00\x00"), ((b".otf",), rb"OTTO\x00"), ((b".woff",), rb"wOFF(?:\x00\x01\x00\x00|OTTO)"), ((b".woff2",), rb"wOF2(?:\x00\x01\x00\x00|OTTO)")) for suffix in suffixes}
 def read_bytes(argv, code):
     try: r = subprocess.run(argv, capture_output=True, timeout=60)
     except (subprocess.TimeoutExpired, OSError) as exc: fail(code, str(exc))
     return r.stdout if r.returncode == 0 else fail(code, os.fsdecode(r.stderr).strip())
-def picture(mode, blob):
-    """Whether this side of a file is absent, or a regular file with the first bytes of a picture or a font."""
+def picture(path, mode, blob):
+    """Whether this side of a file is absent, or a file of mode 100644 with the first bytes of the format its suffix names."""
     if mode == b"000000": return True
-    first = read_bytes(git + ["cat-file", "blob", blob.decode()], "diff_failed")[:8000] if mode.startswith(b"100") else b""
-    return b"\0" in first and MAGIC.match(first) is not None
+    first, magic = b"", MAGIC.get(os.path.splitext(path.lower())[1])
+    if magic and mode == b"100644": first = read_bytes(git + ["cat-file", "blob", blob.decode()], "diff_failed")[:8000]
+    return b"\0" in first and magic.match(first) is not None
 def header(path):
     """The first line of the path's section, quoted as Git does with `core.quotePath`."""
     esc = {7: "a", 8: "b", 9: "t", 10: "n", 11: "v", 12: "f", 13: "r", 34: '"', 92: "\\"}
@@ -77,7 +82,7 @@ ends = [a.since if narrow else base, head]
 *fields, end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", *ends], "diff_failed").split(b"\0")
 listed = [(m.split(b" "), path) for m, path in zip(fields[::2], fields[1::2])]
 if end or len(fields) % 2 or any(len(m) != 5 or not m[0].startswith(b":") for m, _ in listed): fail("paths_unread", "the list of changed paths is not of its form")
-named = [header(path) for (old, new, was, now, _), path in listed if path.lower().endswith(PICTURES) and picture(old[1:], was) and picture(new, now)]
+named = [header(path) for (old, new, was, now, _), path in listed if picture(path, old[1:], was) and picture(path, new, now)]
 sections = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", *ends], "diff_failed")) if x]
 missing = [h for h in (header(path) for _, path in listed) if h not in {first for first, _ in sections}]
 if missing: fail("path_not_shown", f"{len(missing)} changed path(s) without a section in the diff: {missing[0].decode()}")

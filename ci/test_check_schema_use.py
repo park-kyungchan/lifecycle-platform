@@ -365,6 +365,82 @@ class CheckSchemaUseTest(unittest.TestCase):
             ),
         )
 
+    def test_missing_draft_rule_in_specs_is_not_reported_until_active(self):
+        schema = {"version": 1, "action_types": {}, "object_types": {}, "functions": {}, "views": {}}
+        draft_text = (
+            "- R970 [draft]: The action `record_sample` writes object type `sample_item` and `ont fn sql_sample` reads it.\n"
+            "  It also calls action `record_more`,\n"
+            "\n"
+            "  and after a blank line still names object type `sample_more`.\n"
+            "\n"
+            "The paragraph after names action `after_para`.\n"
+            "- R971: Active rule with action `next_rule`.\n"
+            "- R972 [draft]: Draft before heading uses action `before_head`.\n"
+            "## Next\n"
+            "Heading body names action `after_head`.\n"
+            "- R973 [draft]: Draft before item uses action `before_item`.\n"
+            "- Plain item names action `plain_item`.\n"
+            "- R974 [DRAFT]: Misspelled draft names action `upper_draft`.\n"
+            "  - R975 [draft]: Indented draft names action `indented_draft`.\n"
+            "* R976 [draft]: Star draft names action `star_draft`.\n"
+            "- R977 (draft): Paren draft names action `paren_draft`.\n"
+        )
+        root = self.consumers(
+            schema,
+            {
+                "specs/ap/sample.md": draft_text,
+                "specs/ap/active.md": (
+                    "- R970: The action `record_sample` writes object type `sample_item` and `ont fn sql_sample` reads it.\n"
+                ),
+                "specs/ap/not_md.txt": "- R980 [draft]: The action `txt_draft`.\n",
+                "content/draft.md": "- R981 [draft]: `ont fn content_draft`.\n",
+                "evals/draft.md": "- R982 [draft]: `ont fn eval_draft`.\n",
+            },
+        )
+        done = run(root)
+        self.assertEqual(
+            (done.returncode, done.stdout),
+            (
+                1,
+                "missing function content/draft.md:1 content_draft\n"
+                "missing function evals/draft.md:1 eval_draft\n"
+                "missing action specs/ap/active.md:1 record_sample\n"
+                "missing object_type specs/ap/active.md:1 sample_item\n"
+                "missing function specs/ap/active.md:1 sql_sample\n"
+                "missing action specs/ap/not_md.txt:1 txt_draft\n"
+                "missing action specs/ap/sample.md:6 after_para\n"
+                "missing action specs/ap/sample.md:7 next_rule\n"
+                "missing action specs/ap/sample.md:10 after_head\n"
+                "missing action specs/ap/sample.md:12 plain_item\n"
+                "missing action specs/ap/sample.md:13 upper_draft\n"
+                "missing action specs/ap/sample.md:14 indented_draft\n"
+                "missing action specs/ap/sample.md:15 star_draft\n"
+                "missing action specs/ap/sample.md:16 paren_draft\n",
+            ),
+        )
+
+    def test_missing_draft_rule_alone_passes_and_keeps_allow_entry_used(self):
+        schema = {"version": 1, "action_types": {}, "object_types": {}, "functions": {}, "views": {}}
+        root = self.consumers(
+            schema,
+            {
+                "specs/ap/sample.md": (
+                    "- R970 [draft]: The action `record_sample` writes object type `sample_item`"
+                    " and `ont fn sql_sample` reads it.\n"
+                    "  Continuation names function `sql_cont`.\n"
+                ),
+            },
+        )
+        done = run(root)
+        self.assertEqual((done.returncode, done.stdout), (0, ""))
+        (root / "ci").mkdir()
+        (root / "ci/schema-use-allow.txt").write_text(
+            "action record_sample kept for draft\n"
+            "function never_named used by none\n"
+        )
+        done = run(root)
+        self.assertEqual((done.returncode, done.stdout), (1, "stale_allow function never_named\n"))
+
     def test_the_repository_passes(self):
         done = run(REPO)
         self.assertEqual((done.returncode, done.stdout), (0, ""))
