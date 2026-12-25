@@ -3662,6 +3662,8 @@ struct Launch<'a> {
     host_bound: Option<(u64, u64)>,
     /// Seconds spent waiting for a place on the PC before placement finished (R58, R63).
     host_wait_seconds: u64,
+    /// Fresh Windows free memory reading in MB when `hosts.pc.windows` is configured (R63).
+    pc_windows_available_mb: Option<u64>,
 }
 /// One launch on one account, after the launches `earlier` (their entries of `attempts`); with a
 /// `lead` its input holds that text first; it resumes the session `resume` when one is given, else
@@ -3692,6 +3694,7 @@ fn attempt(
         reading: host_reading,
         host_bound,
         host_wait_seconds,
+        pc_windows_available_mb,
     } = *launch;
     // The continuation is the text of a fresh call; a resumed call's text is a move's; an ask is
     // neither.
@@ -3741,6 +3744,7 @@ fn attempt(
             Value::Null,
             |(stages, bound)| json!({"stages": stages, "bound": bound}),
         );
+        record["pc_windows_available_mb"] = json!(pc_windows_available_mb);
         entry["host"] = json!(host);
         // An author's patch (R84): null until one applied; the reason of the launch on the PC
         // that the way back followed, carried by its entry.
@@ -4957,18 +4961,40 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
         // start of the run object and the first launch. Authors refused `pc_busy` or `pc_memory_low`
         // wait in FIFO order up to `place_wait_seconds`.
         let author_pc_only = q.host && pc::author(&q.role);
-        let (mut placed, mut reason, host_reading, host_bound, host_wait_seconds, waited) =
-            match q.host {
-                false => (None, None, None, None, 0, false),
-                true => match pc::place_or_wait(s, &q) {
-                    (pc::Place::Pc(placed), read, counted, secs, waited) => {
-                        (Some(placed), None, read, counted, secs, waited)
-                    }
-                    (pc::Place::Here(reason), read, counted, secs, waited) => {
-                        (None, Some(reason), read, counted, secs, waited)
-                    }
-                },
-            };
+        let (
+            mut placed,
+            mut reason,
+            host_reading,
+            host_bound,
+            pc_windows_available_mb,
+            host_wait_seconds,
+            waited,
+        ) = match q.host {
+            false => (None, None, None, None, None, 0, false),
+            true => {
+                let out = pc::place_or_wait(s, &q);
+                match out.place {
+                    pc::Place::Pc(placed) => (
+                        Some(placed),
+                        None,
+                        out.reading,
+                        out.counted,
+                        out.windows_mb,
+                        out.waited_seconds,
+                        out.waited,
+                    ),
+                    pc::Place::Here(reason) => (
+                        None,
+                        Some(reason),
+                        out.reading,
+                        out.counted,
+                        out.windows_mb,
+                        out.waited_seconds,
+                        out.waited,
+                    ),
+                }
+            }
+        };
         if author_pc_only
             && placed.is_some()
             && waited
@@ -5029,6 +5055,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 reading: host_reading,
                 host_bound,
                 host_wait_seconds,
+                pc_windows_available_mb,
             };
             let (record, _, saved) =
                 attempt(s, &q, &p.account, &files, &launch, &object, &mut renewed);
@@ -5062,6 +5089,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reading: host_reading,
                     host_bound,
                     host_wait_seconds,
+                    pc_windows_available_mb,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, &p.account, &files, &launch, &object, &mut renewed);
@@ -5114,6 +5142,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     None => Value::Null, Some(true) => json!("recorded"), Some(false) => json!("not_recorded"),
                 },
                 "host_bound": host_bound.map_or(Value::Null, |(st, b)| json!({"stages": st, "bound": b})),
+                "pc_windows_available_mb": pc_windows_available_mb,
                 "patch": null, "patch_reason": null, "patch_detail": owed_detail,
                 "instruction_files": pc::instruction_files_member(&q.instruction_files),
                 "limits": pc::limits_member(&q),
@@ -5165,6 +5194,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reading: host_reading,
                     host_bound,
                     host_wait_seconds,
+                    pc_windows_available_mb,
                 };
                 let (record, worked, saved) =
                     attempt(s, &q, account, &files, &launch, &object, &mut renewed);
@@ -5214,6 +5244,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reading: host_reading,
                     host_bound,
                     host_wait_seconds,
+                    pc_windows_available_mb,
                 };
                 let (mut record, _, saved) = attempt(
                     s,
@@ -5259,6 +5290,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     reading: host_reading,
                     host_bound,
                     host_wait_seconds,
+                    pc_windows_available_mb,
                 };
                 let (mut record, _, saved) =
                     attempt(s, &q, account, &files, &launch, &object, &mut renewed);

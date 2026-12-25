@@ -302,6 +302,7 @@ fn pc() -> ap::check::Pc {
         slot_wait_seconds: 180,
         max_authors: None,
         stages: None,
+        windows: None,
     }
 }
 fn reading() -> ap::check::Reading {
@@ -338,7 +339,7 @@ fn applied_body(s: &Script) -> &Value {
 // spec: specs/ap/run.md#R76
 #[test]
 fn a_reading_is_the_probe_with_its_load_times_100_rounded() {
-    let probe = ap::check::probe_line("8 0.125 4194304 2097152").unwrap();
+    let probe = ap::check::probe_line("8 0.125 2097152").unwrap();
     let r = ap::check::reading_of(&probe, probe.available_mb(), "2026-12-12T05:00:00Z");
     assert_eq!(r, reading());
     let busy = ap::check::probe_line("4 3.996 1048576").unwrap();

@@ -2712,6 +2712,7 @@ fn r11_new_timers_are_read_once_installed() {
         ("ap-merge", 60),
         ("ap-measure-sessions", 3_600),
         ("ap-load-series", 60),
+        ("ap-pc-memory", 120),
         ("ap-bypass-audit", 3_600),
         ("ap-pg-dump-hot", 900),
         ("ap-live-copy", 86_400),
