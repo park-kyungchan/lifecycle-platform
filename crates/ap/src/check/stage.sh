@@ -601,7 +601,8 @@ if cmd[0] == "cargo" and os.path.isdir("engine") and not os.path.islink("engine"
     run_cmd = ["timeout", "-k", "10", str(rem), "bash", "-c", "e=$(bash ci/engine.sh) || exit $?; [ -z \"$e\" ] || export ONT_BIN=$e; exec \"$@\"", "ap-check-engine", *cmd]
 else:
     run_cmd = ["timeout", "-k", "10", str(rem), *cmd]
-child = subprocess.Popen(run_cmd, env=env, pass_fds=(s.fileno(),))
+# An empty input: timeout puts the command into a background process group, and one that reads the terminal of a CLI there is stopped.
+child = subprocess.Popen(run_cmd, env=env, stdin=subprocess.DEVNULL, pass_fds=(s.fileno(),))
 def fwd(sig, _):
     try: child.send_signal(sig)
     except OSError: pass
