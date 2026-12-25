@@ -1905,6 +1905,110 @@ fn make_stage_home(home: &Path) -> std::io::Result<()> {
     }
     dirs.create(home)
 }
+/// The cache directories directly below a Claude stage's home that the CLI fetches anew and
+/// `ap run` removes after the launch's scope has ended (`specs/ap/run-limits.md` R24).
+const STAGE_CACHE_DIRS: [&str; 2] = ["plugins", "skills"];
+
+/// Decodes `/proc/self/mountinfo` octal escapes (`\ooo`) into raw bytes.
+fn unescape_mountinfo(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4].iter().all(|b| matches!(b, b'0'..=b'7'))
+        {
+            let mut v = 0u32;
+            for &b in &bytes[i + 1..i + 4] {
+                v = v * 8 + u32::from(b - b'0');
+            }
+            if let Ok(byte) = u8::try_from(v) {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Whether `path` (an existing non-symlink directory) is a mount point on this host: either its
+/// device differs from its parent's or its canonical path appears in `/proc/self/mountinfo`.
+fn is_mount_point(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    parent_meta: &std::fs::Metadata,
+) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    if meta.dev() != parent_meta.dev() {
+        return Ok(true);
+    }
+    let target = std::fs::canonicalize(path)?;
+    let target_bytes = target.as_os_str().as_bytes();
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
+    Ok(mountinfo.lines().any(|line| {
+        line.split(' ')
+            .nth(4)
+            .is_some_and(|mp| unescape_mountinfo(mp) == target_bytes)
+    }))
+}
+
+/// Removes `plugins` and `skills` directly below a finished Claude stage's home
+/// `<account>/homes/<session>`, and nothing else (`specs/ap/run-limits.md` R24). Called only
+/// after `stop` confirmed the scope is no longer active. Never follows links, never empties a
+/// mount point, and never changes the launch's outcome or exit; any failure writes one line on
+/// standard error.
+fn remove_stage_caches(account: &str, session: &str, home: &Path) {
+    let mut comps = Path::new(session).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return;
+    }
+    if home != Path::new(account).join("homes").join(session) {
+        return;
+    }
+    let home_meta = match std::fs::symlink_metadata(home) {
+        Ok(m) if m.file_type().is_dir() => m,
+        Ok(_) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            eprintln!("ap run: home cleanup {}: {e}", home.display());
+            return;
+        }
+    };
+    if session_home(account, session).is_none() {
+        return;
+    }
+    for name in STAGE_CACHE_DIRS {
+        let path = home.join(name);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_dir() => m,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                eprintln!("ap run: home cleanup {}: {e}", path.display());
+                continue;
+            }
+        };
+        match is_mount_point(&path, &meta, &home_meta) {
+            Ok(true) => continue,
+            Ok(false) => (),
+            Err(e) => {
+                eprintln!("ap run: home cleanup {}: {e}", path.display());
+                continue;
+            }
+        }
+        if let Err(e) = std::fs::remove_dir_all(&path) {
+            eprintln!("ap run: home cleanup {}: {e}", path.display());
+        }
+    }
+}
 /// The names of a home that the binds of R5 cover: `.credentials.json` and `CLAUDE.md` must be
 /// absent or a regular file (no link), and `skills` absent or a regular directory (no link), read
 /// without following one (`specs/ap/run-limits.md` R15).
@@ -4139,6 +4243,15 @@ fn attempt(
     drop(sign);
     drop(agy_sign);
     drop(codex_sign);
+    // `stopped` is true only after `stop()` called `systemctl stop`, reaped `child`, and
+    // `ended()` confirmed `systemctl is-active` no longer reports the scope alive (R24).
+    if stopped
+        && pc.is_none()
+        && q.runtime == Runtime::Claude
+        && let Some(home) = &stage_home
+    {
+        remove_stage_caches(account, &session, home);
+    }
     // An author's one patch, fetched once the launch on the PC has ended (R84): before the lines,
     // since it ends what still runs there and holds the key's lock (R88).
     let fetched = match (pc, &staged) {
