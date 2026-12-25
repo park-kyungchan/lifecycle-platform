@@ -728,16 +728,16 @@ echo '{"parameters":{"month":"YYYY-MM"}}' | ont fn api_spend   # the month's spe
 ap status --all                                       # the findings of batch:drift and watch:credit
 ```
 
-## The hourly measure
+## The four-hourly measure
 
-`ap-measure-sessions.timer` fires at minute 50 of every hour (UTC) and `ap-measure-sessions.service` runs one step, `ap measure sessions` with its default `--since` (`specs/ap/measure.md` R19), with the role `measure`, so that a run is measured within an hour of its end and `ont fn cost` answers `unmeasured` only for runs started after the last hourly pass. It has no `Persistent=`: a missed hour is caught by the next one. It is the one timer of the measures: no timer runs `ap measure routing`, which the Lead runs by hand (`specs/ap/routing.md` R13).
+`ap-measure-sessions.timer` fires every four hours at `:52:10 UTC` (`02:52:10`, `06:52:10`, `10:52:10`, `14:52:10`, `18:52:10`, `22:52:10`) and `ap-measure-sessions.service` runs one step, `ap measure sessions` with its default `--since` (`specs/ap/measure.md` R19), with `CPUQuota=60%` and the role `measure`, so that a run is measured within four hours of its end and `ont fn cost` answers `unmeasured` only for runs started after the last pass. `:52:10` keeps clear of `ap-pg-dump-hot.timer` (`*:48:15 UTC`), and the hours avoid the `night.slice` start hours 15Z and 17Z. It has no `Persistent=`: a missed run is caught by the next one. It is the one timer of the measures: no timer runs `ap measure routing`, which the Lead runs by hand (`specs/ap/routing.md` R13).
 
 ```sh
 systemctl is-enabled ap-measure-sessions.timer                  # enabled after the delivery that installs it
-journalctl -u ap-measure-sessions.service -o cat | tail -n 1   # the last hourly pass: failed {} and exit 0
+journalctl -u ap-measure-sessions.service -o cat | tail -n 1   # the last pass: failed {} and exit 0
 ```
 
-Undo of the hourly pass: `systemctl disable --now ap-measure-sessions.timer`; the runs it recorded or measured stay.
+Undo of the four-hourly pass: `systemctl disable --now ap-measure-sessions.timer`; the runs it recorded or measured stay.
 
 The routing pass by hand (`specs/ap/routing.md` R9 to R12): it applies nothing without the policy's member `routing`; with it, it opens, sees again, reopens or closes the findings `routing-bar-<runtime>-<model>-<kind>` of the detector `ap-routing`, which bar a tier from a kind of work. Undo of a bar: remove the member `routing` from the policy file (nothing is then refused, held or applied for a tier); a bar is lifted by the Lead's `close_finding` or, for good, `dismiss_finding`.
 
