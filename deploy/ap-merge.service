@@ -10,9 +10,6 @@ ExecStart=/usr/local/bin/ap merge run
 StandardOutput=journal
 Slice=agents.slice
 Nice=10
-# Exit 10 (some merge landed, another closed without landing) is routine; exit 11 (merges
-# tried, none landed) and exit 12 (a trunk ended in an error) fail the unit.
-SuccessExitStatus=10
 # Unlimited start time: a run may wait merge.check_minutes for each merge.
 # gh reads /root/.config/gh; git, gh and openssl are on PATH.
 Environment=HOME=/root
