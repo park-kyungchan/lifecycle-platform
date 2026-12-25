@@ -26,18 +26,9 @@ RESET_SCHEDULE_KEYS = SCHEDULE_KEYS | frozenset(
     {"OnBootSec", "OnActiveSec", "OnStartupSec", "OnClockChangeSec", "OnTimezoneChangeSec"}
 )
 
-UNWATCHED_BY_DESIGN: dict[str, str] = {
-    "ap-bypass-audit": "auxiliary hourly audit report; non-critical to control-plane liveness",
-    "ap-credit-feed": "hourly billing/credit telemetry feed; staleness surfaced by feed age",
-    "ap-dashboard-feed": "dashboard projection and host heartbeat; the Worker that receives it tells the owner when it stops",
-    "ap-live-copy": "nightly encrypted copy of live work and unpushed commits; non-critical to control-plane liveness",
-    "ap-load-series": "high-frequency 1-minute load series telemetry collector",
-    "ap-measure-sessions": "hourly session measurement rollup; non-blocking telemetry",
-    "ap-merge": "1-minute fallback sweep; merge state tracked directly by ap-deliver/queue",
-    "ap-pg-dump-hot": "15-minute hot pg_dump complementing daily ap-pg-dump (watched)",
-    "ap-record-triage": "post-delivery and daily record triage helper",
-    "ont-backup-academy": "hourly isolated academy store backup; separate from main ont-backup watch",
-}
+# A timer that is not in TIMERS stands here with the reason. Empty since the credit feed, once named here as
+# "staleness surfaced by feed age", lost 11 hourly passes and nobody was told.
+UNWATCHED_BY_DESIGN: dict[str, str] = {}
 
 
 def _strip_rust_comments_and_nonplain_strings(text: str) -> str:

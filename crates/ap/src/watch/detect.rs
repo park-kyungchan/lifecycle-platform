@@ -36,7 +36,7 @@ const PC_WINDOW: u64 = 3_600;
 const COVERED: [&str; 2] = ["ap-deliver.service", "ont-backup.service"];
 /// The timers `services` reads, each with its interval in seconds (R11). `ap-deliver`, `ont-backup`
 /// and `ap-watch` are always read; every other timer is read only once installed (`LoadState` not
-/// `not-found`). `r11_every_repo_timer_is_in_timers_or_excepted` checks `deploy/` and `host/`.
+/// `not-found`). `ci/test_systemd_timers.py` holds that no timer of `deploy/` is missing.
 pub const TIMERS: [(&str, u64); 20] = [
     ("ap-deliver", 600),
     ("ont-backup", 3_600),
