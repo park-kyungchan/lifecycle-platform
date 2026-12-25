@@ -19997,3 +19997,209 @@ fn tempfile_dir(prefix: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+// spec: specs/ap/run.md#R58
+// spec: specs/ap/run.md#R63
+#[test]
+fn pc_windows_memory_gates_authors_and_paces_one_per_reading() {
+    let now_secs = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let setup = |with_windows: bool| {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        f.pc_readings(22, "0.50", 14_500 * 1024);
+        let mut open = f.open_policy();
+        let mut hosts = f.hosts(true);
+        hosts["pc"]["busy_load"] = json!(1.0);
+        hosts["pc"]["min_available_mb"] = json!(3072);
+        hosts["pc"]["review_min_available_mb"] = json!(1000);
+        if with_windows {
+            hosts["pc"]["windows"] = json!({
+                "ssh": "owner@win-wsl",
+                "identity": "/etc/agent-platform/pc-memory/id_ed25519",
+                "min_free_mb": 2048
+            });
+        }
+        open["hosts"] = hosts;
+        f.policy_is(&open);
+        let win_file = f.t.join("windows.json");
+        f.env.push((
+            "AP_PC_MEMORY_FILE".into(),
+            win_file.to_str().unwrap().into(),
+        ));
+        let store = f.store_with(&["intent:i-1"]);
+        (f, win_file, store)
+    };
+    let write_win = |win_file: &Path, at_secs: u64, free_mb: Value| {
+        std::fs::write(
+            win_file,
+            json!({"at": ap::watch::utc(at_secs), "free_mb": free_mb}).to_string(),
+        )
+        .unwrap();
+    };
+    let author_req = |f: &Fake, store: &str, role: &str, name: &str| {
+        let mut req = f.pc_author(role, name);
+        req["place_wait_seconds"] = json!(0);
+        req["intent"] = json!("i-1");
+        req["store"] = json!(store);
+        req
+    };
+
+    // 1. Author (implementer and fixer): below, at, above min_free_mb.
+    for role in ["implementer", "fixer"] {
+        for (i, (mb, want_status, want_reason)) in [
+            (2047, 3, Some("pc_memory_low")),
+            (2048, 0, None),
+            (4096, 0, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (mut f, win_file, store) = setup(true);
+            write_win(&win_file, now_secs(), json!(mb));
+            let (v, status) = f
+                .run(&author_req(&f, &store, role, &format!("{role}-{i}.md")))
+                .unwrap();
+            assert_eq!(status, want_status, "{role} {mb}: {v}");
+            assert_eq!(
+                v["host_reason"],
+                want_reason.map_or(Value::Null, |r| json!(r)),
+                "{role} {mb}: {v}"
+            );
+            assert_eq!(v["pc_windows_available_mb"], json!(mb), "{role} {mb}: {v}");
+            assert_eq!(v["host_reading"], "recorded", "{role} {mb}: {v}");
+            // Store reading is strictly Linux MemAvailable (14500), never Windows.
+            let body = &f.store().bodies("record_host_readings")[0]["parameters"];
+            assert_eq!(body["available_mb"], 14_500, "{role} {mb}: {body}");
+        }
+    }
+
+    // 2. bound_of and store reading are identical with and without Windows member / low number.
+    let (mut f_no, win_no, store_no) = setup(false);
+    write_win(&win_no, now_secs(), json!(500));
+    let (v_no, s_no) = f_no
+        .run(&author_req(&f_no, &store_no, "implementer", "no.md"))
+        .unwrap();
+    let (mut f_lo, win_lo, store_lo) = setup(true);
+    write_win(&win_lo, now_secs(), json!(500));
+    let (v_lo, s_lo) = f_lo
+        .run(&author_req(&f_lo, &store_lo, "implementer", "lo.md"))
+        .unwrap();
+    assert_eq!(s_no, 0, "{v_no}");
+    assert_eq!(v_no["pc_windows_available_mb"], Value::Null);
+    assert_eq!(s_lo, 3, "{v_lo}");
+    assert_eq!(v_lo["host_reason"], "pc_memory_low");
+    assert_eq!(v_lo["pc_windows_available_mb"], 500);
+    assert_eq!(v_no["host_bound"], v_lo["host_bound"]);
+    assert_eq!(
+        f_no.store().bodies("record_host_readings")[0]["parameters"]["available_mb"],
+        f_lo.store().bodies("record_host_readings")[0]["parameters"]["available_mb"],
+    );
+
+    // 3. Stale, future, absent, bad JSON, null, negative -> unknown (placed, null).
+    for case in ["stale", "future", "absent", "badjson", "null", "neg"] {
+        let (mut f, win_file, store) = setup(true);
+        let t = now_secs();
+        match case {
+            "stale" => write_win(&win_file, t - 301, json!(500)),
+            "future" => write_win(&win_file, t + 62, json!(500)),
+            "absent" => {
+                let _ = std::fs::remove_file(&win_file);
+            }
+            "badjson" => std::fs::write(&win_file, "{bad").unwrap(),
+            "null" => write_win(&win_file, t, Value::Null),
+            "neg" => write_win(&win_file, t, json!(-1)),
+            _ => unreachable!(),
+        }
+        let (v, status) = f
+            .run(&author_req(
+                &f,
+                &store,
+                "implementer",
+                &format!("{case}.md"),
+            ))
+            .unwrap();
+        assert_eq!(status, 0, "{case}: {v}");
+        assert_eq!(v["host"], "pc", "{case}");
+        assert_eq!(v["pc_windows_available_mb"], Value::Null, "{case}");
+    }
+
+    // 4. PC off with low number -> pc_unreachable, null.
+    let (mut f, win_file, store) = setup(true);
+    write_win(&win_file, now_secs(), json!(500));
+    f.ts_flag("noping");
+    let (v, status) = f
+        .run(&author_req(&f, &store, "implementer", "off.md"))
+        .unwrap();
+    assert_eq!(status, 3, "{v}");
+    assert_eq!(v["host_reason"], "pc_unreachable");
+    assert_eq!(v["pc_windows_available_mb"], Value::Null);
+
+    // 5. Reviewer is NOT judged by a low Windows number.
+    let (mut f, win_file, _store) = setup(true);
+    f.pc_mode("answer");
+    std::fs::write(f.p("pcbin/answer"), "Verdict: accept\nhead").unwrap();
+    write_win(&win_file, now_secs(), json!(500));
+    let (v, status) = f.run(&f.look("rev.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host"], "pc", "{v}");
+    assert_eq!(v["host_reason"], Value::Null, "{v}");
+    assert_eq!(v["pc_windows_available_mb"], 500, "{v}");
+
+    // 6. Two authors on one number: second gets pc_busy; next reading >= 60s later admits it.
+    let (mut f, win_file, store) = setup(true);
+    let t = now_secs();
+    write_win(&win_file, t, json!(4096));
+    let (v1, s1) = f
+        .run(&author_req(&f, &store, "implementer", "first.md"))
+        .unwrap();
+    assert_eq!(s1, 0, "{v1}");
+    assert_eq!(v1["host_reason"], Value::Null, "{v1}");
+    // Reset cwd after the first author's patch so the second implementer passes the clean check.
+    let _ = Command::new("git")
+        .args(["checkout", "-q", "-f", "--", "."])
+        .current_dir(f.p("cwd"))
+        .status();
+    let _ = Command::new("git")
+        .args(["clean", "-q", "-fd"])
+        .current_dir(f.p("cwd"))
+        .status();
+    // Same reading (at == t < place_time + 60): second author gets pc_busy.
+    let (v2, s2) = f
+        .run(&author_req(&f, &store, "implementer", "second.md"))
+        .unwrap();
+    assert_eq!(s2, 3, "{v2}");
+    assert_eq!(v2["host_reason"], "pc_busy", "{v2}");
+    assert_eq!(v2["pc_windows_available_mb"], 4096, "{v2}");
+    // Wait ends when a fresh reading arrives (simulated by advancing file `at` >= last_place + 60,
+    // wait: place_time is `t`, so set last_placed file back 120s and keep reading fresh!).
+    let placed_file = f.t.join("pc-author-placed");
+    std::fs::write(&placed_file, format!("{}\n", t.saturating_sub(120))).unwrap();
+    write_win(&win_file, t, json!(4096));
+    let (v3, s3) = f
+        .run(&author_req(&f, &store, "implementer", "third.md"))
+        .unwrap();
+    assert_eq!(s3, 0, "{v3}");
+    assert_eq!(v3["host_reason"], Value::Null, "{v3}");
+
+    // 7. Author's wait ends when the file changes from low to sufficient.
+    let (mut f, win_file, store) = setup(true);
+    let t = now_secs();
+    write_win(&win_file, t, json!(500));
+    let win_bg = win_file.clone();
+    f.at_pause = Some(Box::new(move |_| {
+        write_win(&win_bg, t, json!(4096));
+    }));
+    let mut req = author_req(&f, &store, "implementer", "wait.md");
+    req["place_wait_seconds"] = json!(60);
+    let (v, status) = f.run(&req).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["host_reason"], Value::Null, "{v}");
+    assert_eq!(v["pc_windows_available_mb"], 4096, "{v}");
+    assert_eq!(f.pauses.len(), 1, "{:?}", f.pauses);
+}

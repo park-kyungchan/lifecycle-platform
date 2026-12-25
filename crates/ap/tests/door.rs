@@ -1266,7 +1266,7 @@ fn r4_the_pc_runs_the_check_and_its_streams_status_and_row_come_back() {
     );
     let err = text(&err);
     assert!(
-        err.starts_with("check: on pc (4 CPUs, load 0.10, 8192 MB available)\n"),
+        err.starts_with("check: on pc (4 CPUs, load 0.10, 16384 MB available)\n"),
         "{err}"
     );
     assert!(err.ends_with("check err\n"), "{err}");
@@ -2459,14 +2459,14 @@ fn readings(row: &Value) -> [&Value; 6] {
         &row["pc_min_wsl_available_mb"],
     ]
 }
-/// What the fake PC's probe reads: 4 CPUs, load 0.10, 16,384 MB of Linux and 8,192 of Windows.
+/// What the fake PC's probe reads: 4 CPUs, load 0.10, 16,384 MB of Linux and no Windows reading.
 fn fake_readings() -> [Value; 6] {
     [
         json!(4),
         json!(0.1),
         json!(16384),
-        json!(8192),
-        json!(8192),
+        Value::Null,
+        json!(16384),
         Value::Null,
     ]
 }
@@ -2586,7 +2586,7 @@ fn r15_a_stage_report_of_a_call_the_pc_did_not_take_keeps_the_probe_readings() {
             json!(4),
             json!(0.1),
             json!(1024),
-            json!(8192),
+            Value::Null,
             json!(1024),
             Value::Null,
         ],

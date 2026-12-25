@@ -302,6 +302,7 @@ fn pc() -> ap::check::Pc {
         slot_wait_seconds: 180,
         max_authors: None,
         stages: None,
+        windows: None,
     }
 }
 fn reading() -> ap::check::Reading {

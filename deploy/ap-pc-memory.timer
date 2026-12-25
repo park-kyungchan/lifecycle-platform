@@ -1,0 +1,12 @@
+[Unit]
+Description=Read Windows free memory from the PC every two minutes
+Documentation=https://github.com/park-kyungchan/lifecycle-platform/blob/main/deploy/README.md
+
+[Timer]
+OnCalendar=*-*-* *:00/2:00 UTC
+RandomizedDelaySec=0s
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -3018,3 +3018,63 @@ fn r30_an_old_name_reads_as_its_new_one() {
     );
     assert_eq!(member_of(tokens, "invented/widgets"), None);
 }
+
+// spec: specs/ap/policy.md#R12
+// spec: specs/ap/check.md#R16
+#[test]
+fn hosts_pc_windows_of_each_form() {
+    let mut p = host();
+    p["hosts"]["pc"]["windows"] = json!({
+        "ssh": "owner@win-wsl",
+        "identity": "/etc/agent-platform/pc-memory/id_ed25519",
+        "min_free_mb": 256
+    });
+    assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+    p["hosts"]["pc"]["windows"]["min_free_mb"] = json!(16384);
+    assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
+
+    let check_refused = |win: Value, prefix: &str| {
+        let pc = json!({"ssh": "u@pc", "work": "/w", "busy_load": 0.5, "windows": win});
+        let (reader, code, field, detail) = refused("hosts", json!({ "pc": pc }));
+        assert_eq!(
+            (reader, code.as_str(), field.as_str()),
+            (Some("check"), "policy_invalid", "policy"),
+            "{prefix}: {detail}"
+        );
+        assert!(
+            detail.as_str().unwrap().starts_with(prefix),
+            "{prefix}: {detail}"
+        );
+    };
+    check_refused(json!("bad"), "hosts.pc.windows");
+    check_refused(json!({"ssh": "u@h", "identity": "/k"}), "hosts.pc.windows");
+    check_refused(
+        json!({"ssh": "u@h", "identity": "/k", "min_free_mb": 512, "extra": 1}),
+        "hosts.pc.windows",
+    );
+    check_refused(
+        json!({"ssh": "nobody", "identity": "/k", "min_free_mb": 512}),
+        "hosts.pc.windows.ssh",
+    );
+    check_refused(
+        json!({"ssh": "u@h", "identity": "relative", "min_free_mb": 512}),
+        "hosts.pc.windows.identity",
+    );
+    check_refused(
+        json!({"ssh": "u@h", "identity": "/k\0x", "min_free_mb": 512}),
+        "hosts.pc.windows.identity",
+    );
+    for bad in [
+        json!(255),
+        json!(16385),
+        json!(-1),
+        json!(512.5),
+        json!("512"),
+        json!(true),
+    ] {
+        check_refused(
+            json!({"ssh": "u@h", "identity": "/k", "min_free_mb": bad}),
+            "hosts.pc.windows.min_free_mb",
+        );
+    }
+}
