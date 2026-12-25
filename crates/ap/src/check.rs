@@ -750,11 +750,13 @@ pub(crate) fn whole(command: &[String]) -> bool {
 }
 /// Whether a call the door left to its stage for this reason is kept off this host (R47): the PC or the
 /// cloud host did not take it, or the policy names `hosts.pc` (`pc`) and no worker was asked (`no_door`,
-/// `door_refused`, a refusal's code). `no_pc_in_policy` and `skip_rows_here` run it here.
+/// `door_refused`, a refusal's code), or Git could not list its paths (`skip_paths_unread`, R50).
+/// `no_pc_in_policy` and `skip_rows_here` run it here.
 fn kept_off(reason: &str, pc: bool) -> bool {
     ["pc_", "cloud_", "budget_floor", "floor_invalid"]
         .iter()
         .any(|p| reason.starts_with(p))
+        || reason == "skip_paths_unread"
         || (pc && !matches!(reason, "no_pc_in_policy" | "skip_rows_here"))
 }
 /// The line of a call that no host ran (R44, R47).
@@ -4198,10 +4200,11 @@ pub(crate) enum Ended {
     Here(&'static str),
 }
 /// What the reading of R27 found: nothing to owe (no reading, or no met `vps` row), a table not of
-/// its form or paths Git cannot list (R50: the whole check runs here), or the met rows.
+/// its form (the whole check runs here), paths Git cannot list (R50: it is not run), or the met rows.
 enum Skips {
     No,
     Here,
+    Unread,
     /// The met rows, and the ids among them whose guard holds (the changed paths meet `check`,
     /// `ci/skips.json`, `ci/skips.py` or the id's file in either table, or a changed line names
     /// `CHECK_SKIPS`).
@@ -4296,9 +4299,9 @@ pub(crate) struct Owed {
 /// from `arrival`. Nothing of the worktree runs on this host. `served` says, once the PC answered,
 /// whether the request is still served: a request the door ended appends no row. The row carries
 /// the stage's run record and the head the stage sent (`door`). A whole check is read
-/// against the `vps` rows of `ci/skips.json` (R27): a table not of its form, or paths Git cannot
-/// list (R50), makes it the stage's to run here; met rows, after an exit 0 on the PC, are owed, their
-/// `how` lines the stage's to run here.
+/// against the `vps` rows of `ci/skips.json` (R27): a table not of its form makes it the
+/// stage's to run here, paths Git cannot list leave it not run (R50); met rows, after an exit 0 on the
+/// PC, are owed, their `how` lines the stage's to run here.
 /// Beside the end it returns what the probe of R4 read for this request, which the row of a call the
 /// stage then runs here keeps (R15): None where the request was not probed or the probe did not answer.
 pub(crate) fn for_door(
@@ -4327,8 +4330,10 @@ pub(crate) fn for_door(
     } else {
         Skips::No
     };
-    if let Skips::Here = owed {
-        return (Ended::Here("skip_rows_here"), None);
+    match owed {
+        Skips::Here => return (Ended::Here("skip_rows_here"), None),
+        Skips::Unread => return (Ended::Here("skip_paths_unread"), None),
+        Skips::No | Skips::Owed(..) => {}
     }
     let deadline = arrival + Duration::from_secs(call.timeout);
     let key = digest(tree.dir.as_bytes())[..16].to_owned();
@@ -4495,7 +4500,7 @@ pub(crate) fn for_door(
 /// worktree taken together. The base is the merge base of `refs/remotes/origin/main` and `HEAD`; the
 /// paths are those of the worktree's files (through the index, which is not written) against it and
 /// the untracked ones. `No` when there is no reading or no met row; `Here` when either table is not
-/// of its form, or when Git cannot list the paths (R50). Nothing of the worktree runs; no link at
+/// of its form; `Unread` when Git cannot list the paths (R50). Nothing of the worktree runs; no link at
 /// `ci` or `ci/skips.json` is followed.
 fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
     let rev = |words: &[&str]| git(ctx, dir, words).and_then(line).filter(|h| is_hex(h));
@@ -4531,9 +4536,9 @@ fn skip_reading(ctx: &Ctx, dir: &str) -> Skips {
         dir,
         &["ls-files", "-z", "--others", "--exclude-standard"],
     );
-    // Git cannot say which rows are met: the whole check runs here (R50).
+    // Git cannot say which rows are met: the check is not run (R50).
     let (Some(changed), Some(untracked)) = (changed, untracked) else {
-        return Skips::Here;
+        return Skips::Unread;
     };
     let new_file_names_skips = untracked_names_skips(ctx, dir, &untracked);
     let text = [

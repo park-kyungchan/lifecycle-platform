@@ -107,8 +107,8 @@ class LeadReviewTest(unittest.TestCase):
             text = "\n".join(c["text"] for c in self._calls("prompt")); self.assertNotIn("Binary files", text, extra)
             for line in lines: self.assertIn(line, text, extra)
     def test_18_a_nul_byte_hides_no_line(self):
-        # A file that Git takes for binary is shown as text, a NUL byte as U+2400; only a picture or a font that
-        # Git takes for binary is named and not shown.
+        # A file that Git takes for binary is shown as text, a NUL byte as U+2400; only a true picture or
+        # font is named and not shown.
         g = self.task / "g.md"; g.write_text("Goal."); repo = self.root / "repo"; repo.mkdir(); real = shutil.which("git")
         def git(*w): return subprocess.run([real, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *w], check=True, text=True, capture_output=True).stdout.strip()
         def put(files):

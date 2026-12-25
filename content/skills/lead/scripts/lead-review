@@ -6,8 +6,8 @@ p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("-
 for f, d in [("--unit", None), ("--owner-word", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--author", "anthropic"), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
 p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="agy", choices=("agy", "claude")); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
-def run(argv, timeout=60, errors="replace", **kw):
-    try: return subprocess.run(argv, text=True, errors=errors, capture_output=True, timeout=timeout, **kw)
+def run(argv, timeout=60, **kw):
+    try: return subprocess.run(argv, text=True, errors="replace", capture_output=True, timeout=timeout, **kw)
     except (subprocess.TimeoutExpired, OSError) as exc: return subprocess.CompletedProcess(argv, 124, "", str(exc))
 def fail(code, msg):
     if a.status_file: Path(a.status_file).write_text(json.dumps({"code": code, "detail": msg[:300]}), encoding="utf-8")
@@ -24,7 +24,7 @@ def split_diff(diff, limit):
             if cur and len(cur) + len(chunk) > limit: parts.append(cur); cur = ""
             cur += chunk; continue
         if cur: parts.append(cur); cur = ""
-        lines = chunk.splitlines(keepends=True); hdr = lines[0].rstrip("\r\n"); piece, body = hdr + "\n", False
+        lines = re.findall(r"[^\n]*\n|[^\n]+", chunk); hdr = lines[0].rstrip("\n"); piece, body = hdr + "\n", False
         for ln in lines[1:]:
             if body and len(piece) + len(ln) > limit: parts.append(piece + "[the file goes on in the next part]\n"); piece, body = hdr + " (continued)\n", False
             piece += ln; body = True
@@ -43,22 +43,37 @@ if mb_r.returncode or not base: fail("merge_base_failed", mb_r.stderr.strip())
 # Narrow the diff to what came after --since only when main was not merged in between.
 s_mb = run(git + ["merge-base", "origin/main", a.since]) if a.since else None
 narrow = bool(s_mb and s_mb.returncode == 0 and s_mb.stdout.strip() == base and run(git + ["merge-base", "--is-ancestor", a.since, head]).returncode == 0)
-# No line may be hidden. A `.gitattributes` of the change (`-diff`) is not read (the attributes come from the base), and every
-# file is shown as text, because a NUL byte also makes Git print only "Binary files differ". Left out, by name, are only the
-# pictures and fonts that Git takes for binary. The shown paths are listed, not the others excluded: a pathspec takes a
-# directory's content with it, so an exclusion of `x.png` would also drop `x.png/run.sh`.
-PICTURES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".bmp", ".tif", ".tiff", ".ttf", ".otf", ".woff", ".woff2", ".eot")
-diff_git = git + [f"--attr-source={base}", "diff", "--no-color", "--no-ext-diff", "--no-textconv"]
+# No line may be hidden. A `.gitattributes` of the change (`-diff`) is not read (the attributes come from the base), nor an `ignore`
+# of its `.gitmodules`, and every file is shown as text, because a NUL byte also makes Git print only "Binary files differ". Paths
+# and lines are read as bytes: Python's text mode turns a carriage return into a line feed, which renames a path and makes the rest
+# of an added line look unchanged. Every listed path must have its section in the diff. Left out, by name, are only the sections of
+# a file whose every side is a true picture or font: its name, its first bytes and a NUL byte as Git looks for one.
+PICTURES = (b".png", b".jpg", b".jpeg", b".gif", b".webp", b".avif", b".ico", b".bmp", b".tif", b".tiff", b".ttf", b".otf", b".woff", b".woff2", b".eot")
+MAGIC = re.compile(rb"\x89PNG\r\n\x1a\n|\xff\xd8\xff|GIF8[79]a|RIFF.{4}WEBP|.{4}ftyp(?:avi[fs]|mif1)|\x00\x00\x01\x00|BM.{4}\x00{4}|II\*\x00|MM\x00\*|\x00\x01\x00\x00|OTTO\x00|wOF[F2](?:\x00\x01\x00\x00|OTTO)|.{8}[\x00-\x02]\x00[\x01\x02]\x00.{22}LP", re.S)
+def read_bytes(argv, code):
+    try: r = subprocess.run(argv, capture_output=True, timeout=60)
+    except (subprocess.TimeoutExpired, OSError) as exc: fail(code, str(exc))
+    return r.stdout if r.returncode == 0 else fail(code, os.fsdecode(r.stderr).strip())
+def picture(mode, blob):
+    """Whether this side of a file is absent, or a regular file with the first bytes of a picture or a font."""
+    if mode == b"000000": return True
+    first = read_bytes(git + ["cat-file", "blob", blob.decode()], "diff_failed")[:8000] if mode.startswith(b"100") else b""
+    return b"\0" in first and MAGIC.match(first) is not None
+def header(path):
+    """The first line of the path's section, quoted as Git does with `core.quotePath`."""
+    esc = {7: "a", 8: "b", 9: "t", 10: "n", 11: "v", 12: "f", 13: "r", 34: '"', 92: "\\"}
+    name = "".join("\\" + esc[c] if c in esc else chr(c) if 32 <= c < 127 else f"\\{c:03o}" for c in path); q = '"' if "\\" in name else ""
+    return f"diff --git {q}a/{name}{q} {q}b/{name}{q}".encode()
+diff_git = git + ["-c", "core.quotePath=true", f"--attr-source={base}", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"]
 ends = [a.since if narrow else base, head]
-stat_r = run(diff_git + ["--numstat", "-z", "--no-renames", *ends], errors="surrogateescape")
-if stat_r.returncode: fail("diff_failed", stat_r.stderr.strip())
-stats = [f for f in (x.split("\t", 2) for x in stat_r.stdout.split("\0")) if len(f) == 3]
-named = [p for added, _, p in stats if added == "-" and p.lower().endswith(PICTURES)]
-shown = [f":(top,literal){p}" for _, _, p in stats if p not in named] if named else []
-diff_r = run(diff_git + ["--text", *ends, *(["--", *shown] if named else [])]) if shown or not named else subprocess.CompletedProcess([], 0, "", "")
-if diff_r.returncode: fail("diff_failed", diff_r.stderr.strip())
-quoted = lambda p: p if p.isprintable() else ascii(p)
-diff = diff_r.stdout.replace("\0", "\u2400") + "".join(f"diff --git a/{quoted(p)} b/{quoted(p)}\nBinary files differ (a picture or a font, not shown)\n" for p in named)
+*fields, end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", *ends], "diff_failed").split(b"\0")
+listed = [(m.split(b" "), path) for m, path in zip(fields[::2], fields[1::2])]
+if end or len(fields) % 2 or any(len(m) != 5 or not m[0].startswith(b":") for m, _ in listed): fail("paths_unread", "the list of changed paths is not of its form")
+named = [header(path) for (old, new, was, now, _), path in listed if path.lower().endswith(PICTURES) and picture(old[1:], was) and picture(new, now)]
+sections = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", *ends], "diff_failed")) if x]
+missing = [h for h in (header(path) for _, path in listed) if h not in {first for first, _ in sections}]
+if missing: fail("path_not_shown", f"{len(missing)} changed path(s) without a section in the diff: {missing[0].decode()}")
+diff = b"".join(x for first, x in sections if first not in named).decode("utf-8", "replace").replace("\0", "\u2400").replace("\r", "\u240d") + "".join(f"{h.decode()}\nBinary files differ (a picture or a font, not shown)\n" for h in named)
 if not diff.strip(): fail("empty_diff", "diff is empty")
 earlier = ""
 if a.since:
@@ -73,7 +88,7 @@ if not parts: fail("empty_diff", "diff split produced no parts")
 pol_r = run(git + ["show", "origin/main:REVIEW.md"]); policy = pol_r.stdout if pol_r.returncode == 0 else (Path(a.clone, "REVIEW.md").read_text(encoding="utf-8") if Path(a.clone, "REVIEW.md").is_file() else "")
 goal = Path(a.goal_file).read_text(encoding="utf-8") + earlier; rdir = Path(a.dir) / "reviews"; rdir.mkdir(parents=True, exist_ok=True); stem = str(rdir / f"pr{a.pr}-r{a.round}-{head[:8]}")
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
-prompt = lambda note, body: f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author family: {a.author}. Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line); only a picture or a font that Git takes for binary is named and not shown, so judge any line that runs or reads one.\n\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
+prompt = lambda note, body: f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author family: {a.author}. Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line) and a carriage return as \u240d (some languages end a line there); only a picture or a font, by its name and first bytes, is named and not shown, so judge any line that runs or reads one.\n\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
 Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))"), encoding="utf-8")
 model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if a.family == "neon" else "gemini-helium-") + a.effort)
 rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "model": model, "effort": a.effort, "prompt": stem + ".prompt.md", "author_family": a.author, "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
