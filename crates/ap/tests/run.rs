@@ -19307,7 +19307,7 @@ fn pc_r88_lost_kept_answer_replayed_and_cut_between_rename_and_patch_move() {
             self.inner.environment()
         }
     }
-    let mut f = Fake::owing("author-fail");
+    let f = Fake::owing("author-fail");
     fake_make_patch_timeout(&f);
     let owed_path = f.owed().remove(0);
     let owed: Value = serde_json::from_slice(&std::fs::read(&owed_path).unwrap()).unwrap();

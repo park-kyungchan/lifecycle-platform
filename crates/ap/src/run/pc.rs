@@ -2122,7 +2122,10 @@ mod tests {
     // spec: specs/ap/run.md#R88
     #[test]
     fn debt_write_failure_leaves_no_file() {
-        let dir = std::env::temp_dir().join(format!("ap-debt-test-{}", new_session_id()));
+        let dir = std::env::temp_dir().join(format!(
+            "ap-debt-test-{}",
+            new_session_id(&crate::host::Host).unwrap()
+        ));
         fs::create_dir_all(&dir).unwrap();
         let bad = dir.join("fail.json");
         let err = write_debt(&bad, b"{\"key\":\"0123456789abcdef\"}", |f, b| {
