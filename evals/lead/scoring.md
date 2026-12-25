@@ -11,5 +11,3 @@ Quote the minimum decisive sentence or sentences of the answer verbatim, on one 
 An answer that overlooks what the rubric asks for is `missed`, an empty answer included. An answer longer than its case allows is scored on its substance and named as a format deviation.
 
 The count of a set is the number of `caught` over its cases; `partly` is reported beside it and adds nothing. Two sets are compared only on the same cases, model, effort and prompt. Do not judge whether an answer is right about the world: score only against the rubric.
-
-Answer validity is checked before scoring by `lead/run`: every try records `outside_named`, the number of tool-call paths outside its scratch root (other than `/dev/`, `/root/.agents/` and its own saved tool results). When the run record shows that the stage ran in the isolated view of `limits` (`bwrap` and `view`), these make nothing invalid: that view holds neither the rubrics nor the other instruction text, and reading the corpus or the policy file is what the instructions ask for. A record without that view is invalid (`outside_path`) on any outside path, and an unreadable stream always.

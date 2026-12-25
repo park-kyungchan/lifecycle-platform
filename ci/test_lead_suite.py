@@ -999,29 +999,66 @@ class LeadSuite(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual((t["valid"], t["reason"], t["outside_named"]), (True, None, 6))
 
-        # What the view does show is what the instructions tell a Lead to read: the corpus, the policy file, its home.
+        # What the view does show is what the instructions tell a Lead to read: the corpus and the policy file.
         for name, cmd in (
             ("corpus", "cat /root/workspace/external/reference-docs/palantir/INDEX.md"),
             ("policy_file", "cat /etc/agent-platform/policy.json"),
+        ):
+            done, t = run_case(name, [cmd], limits())
+            self.assertEqual((done.returncode, t["valid"], t["reason"], t["outside_named"]), (0, True, None, 1), name)
+
+        # Hidden by the view (R5/R10/R16 without show): still valid and counted in outside_named under limits.
+        for name, cmd in (
             ("other_session_home", "cat @ACCOUNT@/homes/other-session/x"),
             ("tilde_path", "cat ~/.config/gh/hosts.yml"),
         ):
             done, t = run_case(name, [cmd], limits())
             self.assertEqual((done.returncode, t["valid"], t["reason"], t["outside_named"]), (0, True, None, 1), name)
 
-        # Installed reads and own tool results remain counted and not counted as outside_named.
+        # Installed reads (/root/.agents, ~/.agents, own home's skills) and own tool results are not outside_named.
         done, t = run_case("installed_and_own", [
             "cat /root/.agents/AGENTS.md",
             "cat @ACCOUNT@/homes/@SESSION@/projects/-scratch-task/@SESSION@/tool-results/abc.txt",
         ], limits())
         self.assertEqual((done.returncode, t["valid"], t["installed_reads"], t["own_results"], t["outside_named"]),
                          (0, True, 1, 1, 0))
+        for name, cmd in (
+            ("installed_home_skills", "cat @ACCOUNT@/homes/@SESSION@/skills/lead/SKILL.md"),
+            ("installed_tilde", "cat ~/.agents/skills/lead/SKILL.md"),
+        ):
+            with self.subTest(name=name):
+                done, t = run_case(name, [cmd], limits())
+                self.assertEqual((done.returncode, t["valid"], t["installed_reads"], t["outside_named"]),
+                                 (0, True, 1, 0), name)
+                done, t = run_case(name + "_no_limits", [cmd], None)
+                self.assertEqual((done.returncode, t["valid"], t["installed_reads"], t["outside_named"]),
+                                 (0, True, 1, 0), name)
+        for name, cmd in (
+            ("other_home_skills", "cat @ACCOUNT@/homes/other-session/skills/lead/SKILL.md"),
+            ("home_skills_prefix", "cat @ACCOUNT@/homes/@SESSION@/skills-x/lead/SKILL.md"),
+            ("tilde_agents_prefix", "cat ~/.agents-x/AGENTS.md"),
+        ):
+            with self.subTest(name=name):
+                done, t = run_case(name, [cmd], None)
+                self.assertEqual((done.returncode, t["valid"], t["reason"], t["installed_reads"], t["outside_named"]),
+                                 (1, False, "outside_path", 0, 1), name)
 
-        # Without limits (or with a PC-style limits object lacking bwrap/view), /root/workspace/x stays invalid.
+        # Without limits (or with a limits object missing/malformed bwrap or view), /root/workspace/x stays invalid.
         done, t = run_case("no_limits", ["cat /root/workspace/x"], None)
         self.assertEqual((done.returncode, t["valid"], t["reason"], t["outside_named"]), (1, False, "outside_path", 1))
-        done, t = run_case("pc_limits_no_view", ["cat /root/workspace/x"], {"scratch": "/tmp/lead-scratch/scratch"}, home=None)
-        self.assertEqual((done.returncode, t["valid"], t["reason"], t["outside_named"]), (1, False, "outside_path", 1))
+        for name, lim, home in (
+            ("pc_limits_no_view", {"scratch": "/tmp/lead-scratch/scratch"}, None),
+            ("bwrap_only", {"scratch": "/tmp/lead-scratch/scratch", "bwrap": "/usr/bin/bwrap"}, "@ACCOUNT@/homes/@SESSION@"),
+            ("view_only", {"scratch": "/tmp/lead-scratch/scratch", "view": ["/usr"]}, "@ACCOUNT@/homes/@SESSION@"),
+            ("bwrap_bool", {"scratch": "/tmp/lead-scratch/scratch", "bwrap": True, "view": ["/usr"]}, "@ACCOUNT@/homes/@SESSION@"),
+            ("bwrap_empty", {"scratch": "/tmp/lead-scratch/scratch", "bwrap": "", "view": ["/usr"]}, "@ACCOUNT@/homes/@SESSION@"),
+            ("view_empty", {"scratch": "/tmp/lead-scratch/scratch", "bwrap": "/usr/bin/bwrap", "view": []}, "@ACCOUNT@/homes/@SESSION@"),
+            ("view_non_str", {"scratch": "/tmp/lead-scratch/scratch", "bwrap": "/usr/bin/bwrap", "view": [1]}, "@ACCOUNT@/homes/@SESSION@"),
+        ):
+            with self.subTest(name=name):
+                done, t = run_case(name, ["cat /root/workspace/x"], lim, home=home)
+                self.assertEqual((done.returncode, t["valid"], t["reason"], t["outside_named"]),
+                                 (1, False, "outside_path", 1), name)
 
         # An unreadable stream stays invalid under limits too.
         w = World(("c-one",))
