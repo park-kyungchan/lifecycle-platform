@@ -1805,11 +1805,19 @@ def run_attempt(
     effort = str(route.get("effort") or "").strip()
     home = str(route["home"]).strip()
     child_cwd, tmp_cwd = _prepare_child_cwd(runtime)
+    tmp_out: Path | None = None
     try:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         ensure_dir_0750(log_path.parent)
-        if out_path.exists():
-            out_path.unlink()
+        if runtime in ("agy", "claude"):
+            fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=".tmp-", suffix=".out")
+            os.close(fd)
+            tmp_out = Path(tmp_name)
+            attempt_out = tmp_out
+        else:
+            if out_path.exists():
+                out_path.unlink()
+            attempt_out = out_path
 
         env = sanitize_env(task=args.task, traceparent=traceparent)
         log_offset = log_path.stat().st_size if log_path.exists() else 0
@@ -1849,7 +1857,7 @@ def run_attempt(
                 f"{print_mins}m",
                 f"--print={prompt_text}",
             ]
-            with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
+            with open(attempt_out, "wb") as out_fh, open(log_path, "ab") as log_fh:
                 log_fh.write(f"=== attempt runtime=agy model={model} ===\n".encode("utf-8"))
                 log_fh.flush()
                 cp = _run_child_with_signals(cmd, sig_state=sig_state, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
@@ -1867,8 +1875,8 @@ def run_attempt(
                 ):
                     agy_internal_stream_json = False
                     agy_effective_format = "text"
-                    if out_path.exists():
-                        out_path.unlink()
+                    if attempt_out.exists():
+                        attempt_out.unlink()
                     fallback_cmd = [
                         "timeout",
                         "-k",
@@ -1885,7 +1893,7 @@ def run_attempt(
                         f"{print_mins}m",
                         f"--print={prompt_text}",
                     ]
-                    with open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
+                    with open(attempt_out, "wb") as out_fh, open(log_path, "ab") as log_fh:
                         log_fh.write(f"=== attempt runtime=agy model={model} fallback=text ===\n".encode("utf-8"))
                         log_fh.flush()
                         cp = _run_child_with_signals(fallback_cmd, sig_state=sig_state, stdin=subprocess.DEVNULL, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
@@ -1955,172 +1963,210 @@ def run_attempt(
                 "--output-format",
                 "json",
             ]
-            with open(prompt_path, "rb") as in_fh, open(out_path, "wb") as out_fh, open(log_path, "ab") as log_fh:
+            with open(prompt_path, "rb") as in_fh, open(attempt_out, "wb") as out_fh, open(log_path, "ab") as log_fh:
                 log_fh.write(f"=== attempt runtime=claude model={model} ===\n".encode("utf-8"))
                 log_fh.flush()
                 cp = _run_child_with_signals(cmd, sig_state=sig_state, stdin=in_fh, stdout=out_fh, stderr=log_fh, env=env, cwd=child_cwd)
+    except BaseException:
+        if tmp_out is not None:
+            try:
+                tmp_out.unlink()
+            except FileNotFoundError:
+                pass
+        raise
     finally:
         if tmp_cwd is not None:
             shutil.rmtree(tmp_cwd, ignore_errors=True)
 
-    claude_tokens, claude_session, claude_measured, claude_error = _empty_tokens(), None, False, False
-    if runtime == "claude" and out_path.is_file():
-        claude_tokens, claude_session, claude_measured, claude_error = _unwrap_claude_result(out_path)
-
-    attempt_duration_seconds = int(round(time.monotonic() - attempt_t0))
-    exit_code = cp.returncode
-    timed_out = exit_code in (124, 137)
     try:
-        output_bytes = out_path.stat().st_size
-    except OSError:
-        output_bytes = 0
-    if codex_diag is not None:
-        diag = codex_diag
-    else:
-        try:
-            with open(log_path, "rb") as lf:
-                lf.seek(log_offset)
-                diag = lf.read().decode("utf-8", errors="replace")
-        except OSError:
-            diag = ""
-
-    scan_diag = _strip_codex_prompt_echo(diag, prompt_text) if runtime == "codex" else diag
-    permission_denied_observed = bool(AGY_PERMISSION_DENIED_RE.search(scan_diag))
-
-    tokens = _empty_tokens()
-    token_telemetry_status = "missing"
-    native_session: str | None = None
-    validate_format = args.output_format
-    raw_out = b""
-    got_answer = False
-
-    if runtime == "agy":
-        if out_path.is_file() and output_bytes > 0:
+        raw_out = b""
+        claude_head = ""
+        claude_tokens, claude_session, claude_measured, claude_error = _empty_tokens(), None, False, False
+        if runtime == "claude" and attempt_out.is_file():
             try:
-                raw_out = out_path.read_bytes()
+                raw_out = attempt_out.read_bytes()
             except OSError:
                 raw_out = b""
-        if agy_internal_stream_json:
-            parsed_ok, saw_event_json, events, native_session, parsed_tok, _has_usage = _extract_agy_stream_json(raw_out)
-            if parsed_ok and events and events[-1].get("event") == "result":
-                tokens = parsed_tok
-                token_telemetry_status = _token_status(tokens, unsupported=False)
-                res_body = events[-1].get("result")
-                if (
-                    isinstance(res_body, dict)
-                    and res_body.get("status") == "SUCCESS"
-                    and isinstance(res_body.get("response"), str)
-                    and res_body["response"].strip()
-                ):
-                    got_answer = True
-                    unwrapped = res_body["response"].encode("utf-8")
-                    write_atomic_bytes(out_path, unwrapped)
-                    output_bytes = len(unwrapped)
-                    validate_format = "text"
-                else:
+            claude_tokens, claude_session, claude_measured, claude_error = _unwrap_claude_result(attempt_out)
+            claude_head = _read_head_text(attempt_out, 4096)
+
+        attempt_duration_seconds = int(round(time.monotonic() - attempt_t0))
+        exit_code = cp.returncode
+        timed_out = exit_code in (124, 137)
+        try:
+            output_bytes = attempt_out.stat().st_size
+        except OSError:
+            output_bytes = 0
+        if codex_diag is not None:
+            diag = codex_diag
+        else:
+            try:
+                with open(log_path, "rb") as lf:
+                    lf.seek(log_offset)
+                    diag = lf.read().decode("utf-8", errors="replace")
+            except OSError:
+                diag = ""
+
+        scan_diag = _strip_codex_prompt_echo(diag, prompt_text) if runtime == "codex" else diag
+        permission_denied_observed = bool(AGY_PERMISSION_DENIED_RE.search(scan_diag))
+
+        tokens = _empty_tokens()
+        token_telemetry_status = "missing"
+        native_session: str | None = None
+        validate_format = args.output_format
+        got_answer = False
+
+        if runtime == "agy":
+            if attempt_out.is_file() and output_bytes > 0:
+                try:
+                    raw_out = attempt_out.read_bytes()
+                except OSError:
+                    raw_out = b""
+            if agy_internal_stream_json:
+                parsed_ok, saw_event_json, events, native_session, parsed_tok, _has_usage = _extract_agy_stream_json(raw_out)
+                if parsed_ok and events and events[-1].get("event") == "result":
+                    tokens = parsed_tok
+                    token_telemetry_status = _token_status(tokens, unsupported=False)
+                    res_body = events[-1].get("result")
+                    if (
+                        isinstance(res_body, dict)
+                        and res_body.get("status") == "SUCCESS"
+                        and isinstance(res_body.get("response"), str)
+                        and res_body["response"].strip()
+                    ):
+                        got_answer = True
+                        unwrapped = res_body["response"].encode("utf-8")
+                        write_atomic_bytes(attempt_out, unwrapped)
+                        output_bytes = len(unwrapped)
+                        validate_format = "text"
+                    else:
+                        validate_format = "stream-json"
+                elif saw_event_json:
+                    tokens = parsed_tok
+                    token_telemetry_status = _token_status(tokens, unsupported=False)
                     validate_format = "stream-json"
-            elif saw_event_json:
+                else:
+                    token_telemetry_status = "unsupported_by_cli"
+                    validate_format = "text"
+            elif args.output_format == "stream-json":
+                _parsed_ok, _saw_ev, _events, native_session, parsed_tok, _has_usage = _extract_agy_stream_json(raw_out)
+                if _parsed_ok and _events and _events[-1].get("event") == "result":
+                    _res_body = _events[-1].get("result")
+                    if (
+                        isinstance(_res_body, dict)
+                        and _res_body.get("status") == "SUCCESS"
+                        and isinstance(_res_body.get("response"), str)
+                        and _res_body["response"].strip()
+                    ):
+                        got_answer = True
                 tokens = parsed_tok
                 token_telemetry_status = _token_status(tokens, unsupported=False)
                 validate_format = "stream-json"
             else:
                 token_telemetry_status = "unsupported_by_cli"
                 validate_format = "text"
-        elif args.output_format == "stream-json":
-            _parsed_ok, _saw_ev, _events, native_session, parsed_tok, _has_usage = _extract_agy_stream_json(raw_out)
-            if _parsed_ok and _events and _events[-1].get("event") == "result":
-                _res_body = _events[-1].get("result")
-                if (
-                    isinstance(_res_body, dict)
-                    and _res_body.get("status") == "SUCCESS"
-                    and isinstance(_res_body.get("response"), str)
-                    and _res_body["response"].strip()
-                ):
-                    got_answer = True
-            tokens = parsed_tok
-            token_telemetry_status = _token_status(tokens, unsupported=False)
-            validate_format = "stream-json"
+        elif runtime == "claude":
+            tokens, native_session = claude_tokens, claude_session
+            token_telemetry_status = _token_status(tokens, unsupported=not claude_measured)
         else:
-            token_telemetry_status = "unsupported_by_cli"
-            validate_format = "text"
-    elif runtime == "claude":
-        tokens, native_session = claude_tokens, claude_session
-        token_telemetry_status = _token_status(tokens, unsupported=not claude_measured)
-    else:
-        assistant_text = ""
-        if out_path.is_file() and output_bytes > 0:
-            try:
-                assistant_text = out_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                assistant_text = ""
-        tokens, native_session, found_usage, _, _ = codex_events
-        if not found_usage:
-            # A CLI that printed no usage event may still print the footer on stderr.
-            tokens, diag_session, found_usage = _extract_codex_diag_metadata(
-                diag, prompt_text, assistant_text
-            )
-            native_session = diag_session or native_session
-        token_telemetry_status = _token_status(tokens, unsupported=not found_usage)
+            assistant_text = ""
+            if out_path.is_file() and output_bytes > 0:
+                try:
+                    assistant_text = out_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    assistant_text = ""
+            tokens, native_session, found_usage, _, _ = codex_events
+            if not found_usage:
+                # A CLI that printed no usage event may still print the footer on stderr.
+                tokens, diag_session, found_usage = _extract_codex_diag_metadata(
+                    diag, prompt_text, assistant_text
+                )
+                native_session = diag_session or native_session
+            token_telemetry_status = _token_status(tokens, unsupported=not found_usage)
 
-    # Deterministic failure precedence:
-    # (a) timed_out (124|137) -> failure_reason="timeout" + permission_denied_observed
-    # (b) non-timeout (exit 0 OR non-zero) -> AGY_PERMISSION_DENIED_RE BEFORE JETSKI_NO_OUTPUT_RE -> "permission_auto_denied"
-    # (c) remaining validate_attempt_output checks (exit 0)
-    failure_reason: str | None = None
-    if sig_state is not None and sig_state.get("signum") is not None:
-        signum = int(sig_state["signum"])
-        sig_name = signal.Signals(signum).name.lower()
-        failure_reason = f"signal_{sig_name}"
-        exit_code = 128 + signum
-        timed_out = False
-    elif timed_out:
-        failure_reason = "timeout"
-    elif permission_denied_observed:
-        failure_reason = "permission_auto_denied"
-        if exit_code == 0:
-            exit_code = 1
-        with open(log_path, "ab") as log_fh:
-            log_fh.write(
-                f"=== output_invalid runtime={runtime} format={validate_format} reason=permission_auto_denied bytes={output_bytes} ===\n".encode("utf-8")
-            )
-    elif exit_code == 0:
-        if claude_error:
-            invalid_reason = "claude_result_error"
-        elif codex_diag is not None and codex_events[4]:
-            invalid_reason = "codex_turn_failed"
-        else:
-            invalid_reason = validate_attempt_output(runtime, validate_format, out_path, output_bytes, diag, prompt_text)
-        if invalid_reason is not None:
-            exit_code = 1
-            failure_reason = invalid_reason
+        # Deterministic failure precedence:
+        # (a) timed_out (124|137) -> failure_reason="timeout" + permission_denied_observed
+        # (b) non-timeout (exit 0 OR non-zero) -> AGY_PERMISSION_DENIED_RE BEFORE JETSKI_NO_OUTPUT_RE -> "permission_auto_denied"
+        # (c) remaining validate_attempt_output checks (exit 0)
+        failure_reason: str | None = None
+        if sig_state is not None and sig_state.get("signum") is not None:
+            signum = int(sig_state["signum"])
+            sig_name = signal.Signals(signum).name.lower()
+            failure_reason = f"signal_{sig_name}"
+            exit_code = 128 + signum
+            timed_out = False
+        elif timed_out:
+            failure_reason = "timeout"
+        elif permission_denied_observed:
+            failure_reason = "permission_auto_denied"
+            if exit_code == 0:
+                exit_code = 1
             with open(log_path, "ab") as log_fh:
                 log_fh.write(
-                    f"=== output_invalid runtime={runtime} format={validate_format} reason={invalid_reason} bytes={output_bytes} ===\n".encode("utf-8")
+                    f"=== output_invalid runtime={runtime} format={validate_format} reason=permission_auto_denied bytes={output_bytes} ===\n".encode("utf-8")
                 )
-    if failure_reason is not None and exit_code == 0:
-        exit_code = 1
-    refused_paths: list[str] = []
-    if (
-        runtime == "agy"
-        and not timed_out
-        and not got_answer
-        and (exit_code != 0 or failure_reason in EMPTY_OUTPUT_REASONS)
-        and (agy_internal_stream_json or args.output_format == "stream-json")
-    ):
-        refused_paths = _extract_refused_read_paths(raw_out)
-    return (
-        exit_code,
-        timed_out,
-        output_bytes,
-        diag,
-        failure_reason,
-        permission_denied_observed,
-        tokens,
-        token_telemetry_status,
-        native_session,
-        attempt_duration_seconds,
-        refused_paths,
-    )
+        elif exit_code == 0:
+            if claude_error:
+                invalid_reason = "claude_result_error"
+            elif codex_diag is not None and codex_events[4]:
+                invalid_reason = "codex_turn_failed"
+            else:
+                invalid_reason = validate_attempt_output(runtime, validate_format, attempt_out, output_bytes, diag, prompt_text)
+            if invalid_reason is not None:
+                exit_code = 1
+                failure_reason = invalid_reason
+                with open(log_path, "ab") as log_fh:
+                    log_fh.write(
+                        f"=== output_invalid runtime={runtime} format={validate_format} reason={invalid_reason} bytes={output_bytes} ===\n".encode("utf-8")
+                    )
+        if failure_reason is not None and exit_code == 0:
+            exit_code = 1
+
+        if tmp_out is not None:
+            if exit_code == 0 and failure_reason is None and not timed_out:
+                if tmp_out.is_file():
+                    os.chmod(tmp_out, 0o644)
+                    os.replace(tmp_out, out_path)
+            else:
+                if raw_out:
+                    with open(log_path, "ab") as log_fh:
+                        log_fh.write(
+                            f"=== raw_output runtime={runtime} format={validate_format} bytes={len(raw_out)} ===\n".encode("utf-8")
+                        )
+                        log_fh.write(raw_out)
+                        if not raw_out.endswith(b"\n"):
+                            log_fh.write(b"\n")
+                if runtime == "claude" and claude_head:
+                    diag = diag + "\n" + claude_head
+
+        refused_paths: list[str] = []
+        if (
+            runtime == "agy"
+            and not timed_out
+            and not got_answer
+            and (exit_code != 0 or failure_reason in EMPTY_OUTPUT_REASONS)
+            and (agy_internal_stream_json or args.output_format == "stream-json")
+        ):
+            refused_paths = _extract_refused_read_paths(raw_out)
+        return (
+            exit_code,
+            timed_out,
+            output_bytes,
+            diag,
+            failure_reason,
+            permission_denied_observed,
+            tokens,
+            token_telemetry_status,
+            native_session,
+            attempt_duration_seconds,
+            refused_paths,
+        )
+    finally:
+        if tmp_out is not None:
+            try:
+                tmp_out.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2452,7 +2498,6 @@ def main(argv: list[str] | None = None) -> int:
                     if runtime == "claude" and (
                         exit_code == 3
                         or bool(CLAUDE_EXHAUSTION_RE.search(diag))
-                        or bool(CLAUDE_EXHAUSTION_RE.search(_read_head_text(out_path, 4096)))
                     ):
                         _append_bounded(fallback_transitions, "claude_weekly_limit" if exit_code != 3 else "claude_exhausted")
                         continue
