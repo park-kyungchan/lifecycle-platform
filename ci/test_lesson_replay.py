@@ -341,8 +341,22 @@ class Replay(unittest.TestCase):
         big = json.dumps({"type": "assistant", "cwd": LESSON, "timestamp": f"{DAY}T03:00:00Z", "note": MARK + "x" * 64_000_000, "n": PREFIX_TEXT})
         (self.sessions / "big.jsonl").write_text(big + "\n" + big + "\n")  # while a large record is read
         proc = self.start(ONT)
-        for _ in range(2000):  # as soon as the script has the record open
-            if proc.poll() is not None or any(str(self.sessions / "big.jsonl") == os.path.realpath(f"/proc/{proc.pid}/fd/{fd}") for fd in os.listdir(f"/proc/{proc.pid}/fd")):
+        target = str(self.sessions / "big.jsonl")
+        deadline = time.monotonic() + 60
+        while proc.poll() is None and time.monotonic() < deadline:  # as soon as the script has the record open
+            try:
+                fds = os.listdir(f"/proc/{proc.pid}/fd")
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                break
+            opened = False
+            for fd in fds:
+                try:
+                    if target == os.path.realpath(f"/proc/{proc.pid}/fd/{fd}"):
+                        opened = True
+                        break
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+            if opened:
                 break
             time.sleep(0.002)
         self.interrupted(proc)
