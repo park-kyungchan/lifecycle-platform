@@ -1153,8 +1153,13 @@ fn step<S: System>(
     let applied = at(applied, &name).map_err(|mut f| {
         let req_key = match store::code(&f).as_str() {
             "origin_not_current" => plan.p["origin"]["native_key"].as_str(),
-            "request_not_current" | "not_a_delegation" => plan.p["request"]["native_key"].as_str(),
-            "by_not_the_users_word" => plan.p["by"]["native_key"].as_str(),
+            "request_not_current" => plan.p["request"]["native_key"].as_str(),
+            "not_a_delegation" => plan.p["delegation"]["native_key"]
+                .as_str()
+                .or_else(|| plan.p["request"]["native_key"].as_str()),
+            "by_not_the_users_word" => plan.p["stopped_by"]["native_key"]
+                .as_str()
+                .or_else(|| plan.p["by"]["native_key"].as_str()),
             _ => None,
         };
         store::note_superseded_current(s, store, &mut f, req_key);

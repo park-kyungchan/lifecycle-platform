@@ -979,7 +979,7 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
 // spec: specs/ap/routing.md#R1
 #[test]
 fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
-    // No gpt-* model is permitted until gpt-6.3-sol or later exists (owner request act-rq-fb713b871e212b79e2103beadc0f83aa).
+    // No gpt-* model is permitted until gpt-6.3-sol or later exists (owner request act-rq-9a19a02daf189a5a329d07b8306def87).
     // gemini-4-carbon-high is outside reviews.rank, so it is removed from reviews.models while staying in models.allowed.
     const REVIEW_MODELS: [&str; 3] = ["gemini-4-neon-high", "gemini-helium-high", "opus"];
     let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
@@ -1018,7 +1018,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     // Multi-provider allowed models (agy, claude opus, sonnet and haiku), no gpt-*, no *-xhigh, no fable.
     // sonnet is allowed as an author (owner request act-rq-fcf665dd20cfd524336728041aff2f8b).
     // opus is allowed as the cross-family top-tier verifier/reviewer of agy work (user's word, 2026-12-08).
-    // No gpt-* model until gpt-6.3-sol or later by owner's word (act-rq-fb713b871e212b79e2103beadc0f83aa).
+    // No gpt-* model until gpt-6.3-sol or later by owner's word (act-rq-9a19a02daf189a5a329d07b8306def87).
     let allowed = p["models"]["allowed"]
         .as_array()
         .expect("models.allowed is an array");
@@ -1114,7 +1114,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
         ])
     );
     // One row for every kind (owner requests act-rq-fcf665dd20cfd524336728041aff2f8b,
-    // act-rq-f1305108e1642520c6bf006d1dbf5d23, act-rq-fb713b871e212b79e2103beadc0f83aa):
+    // act-rq-f1305108e1642520c6bf006d1dbf5d23, act-rq-9a19a02daf189a5a329d07b8306def87):
     // the verifier is another family than the implementer beside it and not lower by reviews.rank.
     let tier = |implementer: &str| json!({"implementer": ["agy", implementer], "verifier": ["claude", "sonnet"]});
     assert_eq!(
@@ -1146,7 +1146,7 @@ fn r21_the_repository_policy_routes_to_multi_provider_tiers() {
     assert_eq!(p["hosts"]["pc"]["min_available_mb"], json!(3072));
     assert_eq!(p["hosts"]["pc"]["max_slots"], json!(3));
     assert_eq!(p["hosts"]["pc"]["cargo_jobs"], json!(4));
-    assert_eq!(p["hosts"]["pc"]["max_authors"], json!(6));
+    assert_eq!(p["hosts"]["pc"]["max_authors"], json!(3));
     assert_eq!(
         p["stage_tokens"],
         json!({

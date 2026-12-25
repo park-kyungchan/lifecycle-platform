@@ -93,11 +93,44 @@ fn call_in(
     body: &Value,
     within: (usize, u64),
 ) -> Result<Value, Failure> {
-    let v = answer_in(s, store, command, body, within)?;
+    call_bound(s, store, command, body, within, None)
+}
+fn call_until(
+    s: &mut impl System,
+    store: Option<&str>,
+    command: &[&str],
+    body: &Value,
+    retries: usize,
+    deadline: std::time::Instant,
+) -> Result<Value, Failure> {
+    call_bound(s, store, command, body, (retries, 0), Some(deadline))
+}
+fn call_bound(
+    s: &mut impl System,
+    store: Option<&str>,
+    command: &[&str],
+    body: &Value,
+    within: (usize, u64),
+    deadline: Option<std::time::Instant>,
+) -> Result<Value, Failure> {
+    let v = answer_in(s, store, command, body, within, deadline)?;
     if !v["result"].is_object() {
         return Err(error("store_answer_unreadable", command[0]));
     }
     Ok(v)
+}
+/// Remaining milliseconds until `deadline`, or a `timeout` failure once reached.
+fn rem_ms(s: &impl System, deadline: std::time::Instant, kind: &str) -> Result<u64, Failure> {
+    let rem =
+        u64::try_from(deadline.saturating_duration_since(s.now()).as_millis()).unwrap_or(u64::MAX);
+    if rem == 0 {
+        return Err(fail("process_failed", kind, json!({"cause": "timeout"})));
+    }
+    Ok(rem)
+}
+/// Whether `f` is a call that ended on its time bound (`timeout`).
+pub fn is_timeout(f: &Failure) -> bool {
+    f.code == "process_failed" && f.detail["cause"] == "timeout"
 }
 /// Route non-root `ap` calls transparently through `/run/ap-door/door.sock` (override
 /// `AP_DOOR_SERVICE`) when `AP_DOOR_SERVICE` is set or the default socket exists (`specs/ap/door.md` R11).
@@ -181,15 +214,32 @@ fn answer_in(
     command: &[&str],
     body: &Value,
     (retries, ms): (usize, u64),
+    deadline: Option<std::time::Instant>,
 ) -> Result<Value, Failure> {
     let mut tries = 0;
     loop {
-        let reply = call_store(s, store, command, body, ms, None)?;
+        let budget = match deadline {
+            Some(dl) => rem_ms(s, dl, command[0])?,
+            None => ms,
+        };
+        let reply = call_store(s, store, command, body, budget, None)?;
         let v: Value = serde_json::from_slice(&reply.bytes)
             .map_err(|_| unread("store_answer_unreadable", command[0], &reply.bytes))?;
         if v["code"] == "store_busy" && tries < retries {
             tries += 1;
-            s.pause(WAIT);
+            if let Some(dl) = deadline {
+                let left = dl.saturating_duration_since(s.now());
+                if left.is_zero() {
+                    return Err(fail(
+                        "process_failed",
+                        command[0],
+                        json!({"cause": "timeout"}),
+                    ));
+                }
+                s.pause(WAIT.min(left));
+            } else {
+                s.pause(WAIT);
+            }
             continue;
         }
         let refused = v["status"] == "refused" && v["code"].is_string();
@@ -281,6 +331,7 @@ struct Ont<'a, S: System> {
     s: &'a mut S,
     store: Option<&'a str>,
     within: (usize, u64),
+    deadline: Option<std::time::Instant>,
 }
 impl<S: System> work::Engine for Ont<'_, S> {
     type Error = Failure;
@@ -292,25 +343,33 @@ impl<S: System> work::Engine for Ont<'_, S> {
         ) {
             words.extend(["--client", "ap"]);
         }
-        call_in(self.s, self.store, &words, &request, self.within)
+        call_bound(
+            self.s,
+            self.store,
+            &words,
+            &request,
+            self.within,
+            self.deadline,
+        )
     }
 }
-fn apply_in(
+fn apply_until(
     s: &mut impl System,
     store: Option<&str>,
     actor: &Actor,
     action: &str,
     request_id: String,
     parameters: Value,
-    within: (usize, u64),
+    (retries, deadline): (usize, std::time::Instant),
 ) -> Result<Applied, Failure> {
     let body = body(actor, action, request_id, parameters);
-    let v = call_in(
+    let v = call_until(
         s,
         store,
         &["action", "apply", "--client", "ap"],
         &body,
-        within,
+        retries,
+        deadline,
     )?;
     applied(&v)
 }
@@ -322,7 +381,35 @@ pub fn apply_action_in<A: work::Action>(
     action: &A,
     within: (usize, u64),
 ) -> Result<Applied, Failure> {
-    let v = work::apply(&mut Ont { s, store, within }, action, call)?;
+    let v = work::apply(
+        &mut Ont {
+            s,
+            store,
+            within,
+            deadline: None,
+        },
+        action,
+        call,
+    )?;
+    applied(&v)
+}
+fn apply_action_until<A: work::Action>(
+    s: &mut impl System,
+    store: Option<&str>,
+    call: &work::Call,
+    action: &A,
+    (retries, deadline): (usize, std::time::Instant),
+) -> Result<Applied, Failure> {
+    let v = work::apply(
+        &mut Ont {
+            s,
+            store,
+            within: (retries, 0),
+            deadline: Some(deadline),
+        },
+        action,
+        call,
+    )?;
     applied(&v)
 }
 /// An action applied by the module's `apply`, bound as `call`: 30 seconds, and up to five more calls on
@@ -343,7 +430,16 @@ pub fn validate_action<A: work::Action>(
     action: &A,
 ) -> Result<Value, Failure> {
     let within = (RETRIES, 30_000);
-    work::validate(&mut Ont { s, store, within }, action, call)
+    work::validate(
+        &mut Ont {
+            s,
+            store,
+            within,
+            deadline: None,
+        },
+        action,
+        call,
+    )
 }
 /// The `close_run` of a stage as `once` sends it: the agent `ap-run` claiming the role `dispatch`,
 /// without a session, one attempt of 15 seconds.
@@ -360,7 +456,16 @@ pub fn close_run_action(
         ..work::Call::default()
     };
     let within = (0, 15_000);
-    let v = work::apply(&mut Ont { s, store, within }, action, &call)?;
+    let v = work::apply(
+        &mut Ont {
+            s,
+            store,
+            within,
+            deadline: None,
+        },
+        action,
+        &call,
+    )?;
     applied(&v)
 }
 /// The bytes of the request an action makes: `action_type`, `request_id`, `agent`,
@@ -470,15 +575,15 @@ pub fn supersede_request(
 ) -> Result<Applied, Failure> {
     apply(s, store, actor, "supersede_request", rid, p)
 }
-pub fn supersede_request_in(
+pub fn supersede_request_until(
     s: &mut impl System,
     store: Option<&str>,
     actor: &Actor,
     rid: String,
     p: Value,
-    within: (usize, u64),
+    within: (usize, std::time::Instant),
 ) -> Result<Applied, Failure> {
-    apply_in(s, store, actor, "supersede_request", rid, p, within)
+    apply_until(s, store, actor, "supersede_request", rid, p, within)
 }
 /// The subject of type `kind` (`intent`, `unit`, `finding` or `host`) with native key `key`; none for another type.
 pub fn subject_of(kind: &str, key: &str) -> Option<work::interfaces::SubjectRef> {
@@ -499,22 +604,27 @@ pub fn route_request(
     rid: String,
     (request, subject): (&str, work::interfaces::SubjectRef),
 ) -> Result<Applied, Failure> {
-    route_request_in(s, store, actor, rid, (request, subject), (RETRIES, 30_000))
+    let action = work::actions::RouteRequest {
+        request: work::Id::new(request),
+        subject,
+        lane: None,
+    };
+    apply_action(s, store, &actor.call(rid), &action)
 }
-pub fn route_request_in(
+pub fn route_request_until(
     s: &mut impl System,
     store: Option<&str>,
     actor: &Actor,
     rid: String,
     (request, subject): (&str, work::interfaces::SubjectRef),
-    within: (usize, u64),
+    within: (usize, std::time::Instant),
 ) -> Result<Applied, Failure> {
     let action = work::actions::RouteRequest {
         request: work::Id::new(request),
         subject,
         lane: None,
     };
-    apply_action_in(s, store, &actor.call(rid), &action, within)
+    apply_action_until(s, store, &actor.call(rid), &action, within)
 }
 pub fn set_request_aside(
     s: &mut impl System,
@@ -523,21 +633,25 @@ pub fn set_request_aside(
     rid: String,
     (request, reason): (&str, &str),
 ) -> Result<Applied, Failure> {
-    set_request_aside_in(s, store, actor, rid, (request, reason), (RETRIES, 30_000))
+    let action = work::actions::SetRequestAside {
+        request: work::Id::new(request),
+        reason: reason.to_owned(),
+    };
+    apply_action(s, store, &actor.call(rid), &action)
 }
-pub fn set_request_aside_in(
+pub fn set_request_aside_until(
     s: &mut impl System,
     store: Option<&str>,
     actor: &Actor,
     rid: String,
     (request, reason): (&str, &str),
-    within: (usize, u64),
+    within: (usize, std::time::Instant),
 ) -> Result<Applied, Failure> {
     let action = work::actions::SetRequestAside {
         request: work::Id::new(request),
         reason: reason.to_owned(),
     };
-    apply_action_in(s, store, &actor.call(rid), &action, within)
+    apply_action_until(s, store, &actor.call(rid), &action, within)
 }
 /// The actions of the verbs of the Lead and of the services: each claims the role of its actor.
 macro_rules! actions {
@@ -629,7 +743,7 @@ pub fn view_keys(
     args: Value,
 ) -> Result<Vec<String>, Failure> {
     let body = json!({"view": view, "args": args});
-    let v = answer_in(s, store, &["render"], &body, (RETRIES, 30_000))?;
+    let v = answer_in(s, store, &["render"], &body, (RETRIES, 30_000), None)?;
     let unreadable = || error("store_answer_unreadable", view);
     if v["truncated"] != false {
         return Err(fail(
@@ -665,7 +779,7 @@ pub fn view_rows(
     args: Value,
 ) -> Result<Vec<Map<String, Value>>, Failure> {
     let body = json!({"view": view, "args": args});
-    let v = answer_in(s, store, &["render"], &body, (RETRIES, 30_000))?;
+    let v = answer_in(s, store, &["render"], &body, (RETRIES, 30_000), None)?;
     let unreadable = || error("store_answer_unreadable", view);
     if v["truncated"] != false {
         return Err(fail(
@@ -821,13 +935,13 @@ pub fn search_seen(
 ) -> Result<Vec<Found>, Failure> {
     search_paged(s, store, kind, all, None, (PAGE, false), None, seen)
 }
-/// `search` bounded by `deadline` with no retry on each page.
-pub fn search_until(
+/// `search` bounded by `deadline` with at most `retries` retries on `store_busy` per page.
+pub fn search_within(
     s: &mut impl System,
     store: Option<&str>,
     kind: &str,
     all: Vec<Value>,
-    deadline: std::time::Instant,
+    within: (usize, std::time::Instant),
 ) -> Result<Vec<Found>, Failure> {
     search_paged(
         s,
@@ -836,7 +950,7 @@ pub fn search_until(
         all,
         None,
         (PAGE, false),
-        Some(deadline),
+        Some(within),
         &mut Seen::default(),
     )
 }
@@ -925,8 +1039,8 @@ pub fn search_bulk_timed(
 /// Whether a page that failed with `f` is asked again with half its limit: on `output_too_large` (`host::ANSWER_LIMIT`),
 /// and with `late` also on `timeout` (the call's time bound).
 fn halves(f: &Failure, late: bool) -> bool {
-    f.code == "process_failed"
-        && (f.detail["cause"] == "output_too_large" || (late && f.detail["cause"] == "timeout"))
+    (f.code == "process_failed" && f.detail["cause"] == "output_too_large")
+        || (late && is_timeout(f))
 }
 #[allow(
     clippy::too_many_arguments,
@@ -939,7 +1053,7 @@ fn search_paged(
     all: Vec<Value>,
     select: Option<&[&str]>,
     (start_limit, late): (u64, bool),
-    deadline: Option<std::time::Instant>,
+    deadline: Option<(usize, std::time::Instant)>,
     seen: &mut Seen,
 ) -> Result<Vec<Found>, Failure> {
     let mut limit = start_limit.clamp(1, BULK_PAGE);
@@ -950,18 +1064,11 @@ fn search_paged(
     let mut found = vec![];
     loop {
         q["limit"] = json!(limit);
-        let within = match deadline {
-            Some(dl) => {
-                let rem = u64::try_from(dl.saturating_duration_since(s.now()).as_millis())
-                    .unwrap_or(u64::MAX);
-                if rem == 0 {
-                    return Err(fail("process_failed", kind, json!({"cause": "timeout"})));
-                }
-                (0, rem)
-            }
-            None => (RETRIES, 30_000),
+        let reply = match deadline {
+            Some((retries, dl)) => call_until(s, store, &["search"], &q, retries, dl),
+            None => call_in(s, store, &["search"], &q, (RETRIES, 30_000)),
         };
-        let v = match call_in(s, store, &["search"], &q, within) {
+        let v = match reply {
             Err(f) if halves(&f, late) && limit > 1 => {
                 limit = (limit / 2).max(1);
                 continue;
@@ -1003,7 +1110,7 @@ pub fn search_every(
     kind: &str,
     page: u64,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    every_page(s, store, kind, None, None, (page, true))
+    every_page(s, store, kind, None, None, (page, true), None)
 }
 /// Every head of `kind` matching `filter` (none: all), with optional `select` projection,
 /// paging from `BULK_PAGE` and halving on `output_too_large` or `timeout` as `search_every` does.
@@ -1014,7 +1121,27 @@ pub fn search_every_filtered(
     filter: Option<Value>,
     select: Option<&[&str]>,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    every_page(s, store, kind, filter, select, (BULK_PAGE, true))
+    every_page(s, store, kind, filter, select, (BULK_PAGE, true), None)
+}
+/// `search_every_filtered` bounded to `deadline` with one attempt per page (no `store_busy` retry
+/// and no halving on `timeout`).
+pub fn search_every_filtered_until(
+    s: &mut impl System,
+    store: Option<&str>,
+    kind: &str,
+    filter: Option<Value>,
+    select: Option<&[&str]>,
+    deadline: std::time::Instant,
+) -> Result<(Vec<Found>, bool), Failure> {
+    every_page(
+        s,
+        store,
+        kind,
+        filter,
+        select,
+        (BULK_PAGE, true),
+        Some(deadline),
+    )
 }
 /// Every head of `kind` the filter `filter` matches (none: every head), page by page (`page` objects a page, never
 /// halved), read and counted as `search_every` reads them (`specs/ap/clause.md` R9).
@@ -1025,7 +1152,7 @@ pub fn search_every_where(
     filter: Option<Value>,
     page: u64,
 ) -> Result<(Vec<Found>, bool), Failure> {
-    every_page(s, store, kind, filter, None, (page, false))
+    every_page(s, store, kind, filter, None, (page, false), None)
 }
 /// Every page of `kind` from `page` objects a page; with `halving`, a page that fails as `halves` names it is asked
 /// again with half the limit.
@@ -1036,6 +1163,7 @@ fn every_page(
     filter: Option<Value>,
     select: Option<&[&str]>,
     (page, halving): (u64, bool),
+    deadline: Option<std::time::Instant>,
 ) -> Result<(Vec<Found>, bool), Failure> {
     let mut limit = page;
     let mut q = json!({"object_type": kind, "limit": limit});
@@ -1049,8 +1177,12 @@ fn every_page(
     let mut qualified = true;
     loop {
         q["limit"] = json!(limit);
-        let v = match call_in(s, store, &["search"], &q, (1, 5_000)) {
-            Err(f) if halving && halves(&f, true) && limit > 1 => {
+        let reply = match deadline {
+            Some(dl) => call_until(s, store, &["search"], &q, 0, dl),
+            None => call_in(s, store, &["search"], &q, (1, 5_000)),
+        };
+        let v = match reply {
+            Err(f) if halving && halves(&f, deadline.is_none()) && limit > 1 => {
                 limit = (limit / 2).max(1);
                 continue;
             }
@@ -1553,39 +1685,37 @@ pub fn at<T>(r: Result<T, Failure>, step: &str) -> Result<T, Failure> {
     })
 }
 const SUPERSEDE_MAX_STEPS: usize = 5;
-const SUPERSEDE_LOOKUP_MS: u64 = 3_000;
+const SUPERSEDE_LOOKUP_MS: u64 = 5_000;
 
 /// Follows `supersedes` forward from `key` (at most `SUPERSEDE_MAX_STEPS` steps) using `ont search`
-/// on `{"eq": ["supersedes", id("request", cur)]}` (3 s per step, no retry, ignoring `qualified`
-/// since `supersedes` is optional). Returns `Some(end)` only when at least one successor was found
-/// and `end` is current (or has no further successor before the step cap); returns `None` on any
-/// read failure, cycle, ambiguity, no successor, or if the step cap stopped on a superseded request.
+/// on `{"eq": ["supersedes", id("request", cur)]}` within one 5 s total bound (no retry, ignoring
+/// `qualified` since `supersedes` is optional). Returns `Some(end)` only when at least one
+/// successor was found and `end` was read with `status` `current`; returns `None` on any read
+/// failure, timeout, cycle, ambiguity, no successor, or a chain ending in a non-current request.
 pub fn current_request(s: &mut impl System, store: Option<&str>, key: &str) -> Option<String> {
+    let deadline = s.now() + Duration::from_millis(SUPERSEDE_LOOKUP_MS);
     let mut cur = key.to_owned();
     let mut seen = std::collections::HashSet::new();
     seen.insert(cur.clone());
-    let mut moved = false;
     for _ in 0..SUPERSEDE_MAX_STEPS {
+        let rem = rem_ms(s, deadline, "search").ok()?;
         let q = json!({
             "object_type": "request",
             "where": {"all": [{"eq": ["supersedes", id("request", &cur)]}]},
             "select": ["status"],
             "limit": 2
         });
-        let v = call_in(s, store, &["search"], &q, (0, SUPERSEDE_LOOKUP_MS)).ok()?;
+        let v = call_in(s, store, &["search"], &q, (0, rem)).ok()?;
         let objs = v["result"]["objects"].as_array()?;
-        let next = match objs.as_slice() {
-            [] => return moved.then_some(cur),
-            [only] => only,
-            _ => return None,
+        let [only] = objs.as_slice() else {
+            return None;
         };
-        let next_key = next["id"]["native_key"].as_str()?;
+        let next_key = only["id"]["native_key"].as_str()?;
         if !seen.insert(next_key.to_owned()) {
             return None;
         }
         cur = next_key.to_owned();
-        moved = true;
-        if next["head"]["fields"]["status"]["value"] == "current" {
+        if only["head"]["fields"]["status"]["value"] == "current" {
             return Some(cur);
         }
     }

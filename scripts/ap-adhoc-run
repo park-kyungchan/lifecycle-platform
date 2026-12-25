@@ -20,7 +20,7 @@ Wave 11 Stage 1 provenance binding & immutable canonical family gating):
    - SHA-256 establishes artifact integrity within this trusted local execution workflow.
 7. Explicit 3-tier cross-family fallback for `--runtime auto --task review`:
      Tier 1: claude (claude-pick, --restricted --strict-mcp-config --tools Read,Glob,Grep)
-     Tier 2: codex (skipped under production policy: no gpt-* until gpt-6.3-sol or later, act-rq-fb713b871e212b79e2103beadc0f83aa)
+     Tier 2: codex (skipped under production policy: no gpt-* until gpt-6.3-sol or later, act-rq-9a19a02daf189a5a329d07b8306def87)
      Tier 3: agy (agy-pick, evaluated strictly by resolved model family)
    Explicit `--runtime claude|codex|agy` never silently switches runtimes.
 8. Token counts of codex and claude runs are read from the CLI's own JSON output, as agy's are.
@@ -54,7 +54,7 @@ DEFAULT_AGY_BIN = "/root/.local/bin/agy"
 DEFAULT_CLAUDE_BIN = "claude"
 DEFAULT_CODEX_BIN = "codex"
 DEFAULT_CODEX_HOME = "/root/.codex"
-DEFAULT_CODEX_MODEL = "gpt-6.2-sol"  # Excluded from production policy until gpt-6.3-sol or later (act-rq-fb713b871e212b79e2103beadc0f83aa).
+DEFAULT_CODEX_MODEL = "gpt-6.2-sol"  # Excluded from production policy until gpt-6.3-sol or later (act-rq-9a19a02daf189a5a329d07b8306def87).
 DEFAULT_AGY_OPUS_MODEL = "claude-opus-5-5-high"
 DEFAULT_AGY_OPUS_PREFIX = "claude-opus-"
 DEFAULT_AGY_OPUS_HOME = "/root/.agy-accounts/a"

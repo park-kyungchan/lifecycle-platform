@@ -250,7 +250,7 @@ fi
 exit 0"#;
 /// The bound of an author's patch (R84): 8 MiB.
 pub(super) const PATCH_MAX: u64 = 8 << 20;
-/// Default and maximum wait for an author's place on the PC (R58, R91).
+/// Default and maximum wait for an author's place on the PC (R58).
 pub(super) const DEFAULT_PLACE_WAIT: u64 = 900;
 pub(super) const MAX_PLACE_WAIT: u64 = 3_600;
 /// Seconds between probes while an author waits for a place on the PC (R58).

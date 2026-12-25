@@ -3486,7 +3486,7 @@ fn r7_refusal_of_superseded_request_reports_current_key() {
     assert_eq!(e.code, "origin_not_current");
     assert_eq!(e.detail["current"], "rq-3");
 
-    // 3. op end_delegation with superseded `request` -> not_a_delegation with detail.current = rq-3.
+    // 3. op end_delegation with superseded `request` -> not_a_delegation with detail.current = rq-del-2.
     f.put(
         "rq-del-1",
         json!({"object_type": "request", "status": "superseded", "kind": "delegation",
@@ -3506,6 +3506,28 @@ fn r7_refusal_of_superseded_request_reports_current_key() {
     );
     assert_eq!(e.code, "not_a_delegation");
     assert_eq!(e.detail["current"], "rq-del-2");
+
+    // 3b. op confirm with superseded `delegation` -> not_a_delegation with detail.current = rq-del-2.
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("confirm", "cf-old-del"),
+            json!({"intent": "widget-report", "delegation": "rq-del-1", "reason": "standing delegation"}),
+        ),
+    );
+    assert_eq!(e.code, "not_a_delegation");
+    assert_eq!(e.detail["current"], "rq-del-2");
+
+    // 3c. op end_delegation with superseded `stopped_by` -> by_not_the_users_word with detail.current = rq-3.
+    let e = refusal(
+        &mut f,
+        &with(
+            writer("end_delegation", "ed-old-stop"),
+            json!({"request": "rq-del-2", "stopped_by": "rq-1"}),
+        ),
+    );
+    assert_eq!(e.code, "by_not_the_users_word");
+    assert_eq!(e.detail["current"], "rq-3");
 
     // 4. end_delegation where stopped_by is wrong kind must NOT attach request's successor.
     let e = refusal(
