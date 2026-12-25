@@ -13,7 +13,8 @@ seconds in all, and the fixed command:
 
 Writes {"at": <UTC RFC 3339 to the second>, "free_mb": <whole number or null>} with mode 0644 via
 a temporary file and rename in the output directory (default /var/lib/agent-platform/pc-memory/windows.json).
-  - Unreachable (ssh exit 255 with refused or timed-out connection, or 40s timeout): writes null,
+  - Unreachable (ssh exit 255 with connection refused, connection or operation timed out, no route
+    to host, connection closed or reset, or could not resolve hostname; or 40s timeout): writes null,
     exits 0.
   - Any other failure (permission denied, host key, unreadable key, answer without exactly one
     number, malformed policy): writes null, prints one line naming the kind without raw answer or
@@ -135,13 +136,6 @@ def parse_free_mb(stdout_bytes: bytes) -> int | None:
 def classify_ssh_failure(returncode: int, stderr_bytes: bytes) -> tuple[str, bool]:
     """Return (kind, is_unreachable). Never includes raw stderr text."""
     text = stderr_bytes.decode("utf-8", errors="replace").lower()
-    if returncode == 255 and (
-        "connection refused" in text
-        or "connection timed out" in text
-        or "operation timed out" in text
-        or "no route to host" in text
-    ):
-        return "unreachable", True
     if "permission denied" in text:
         return "permission_denied", False
     if (
@@ -149,6 +143,16 @@ def classify_ssh_failure(returncode: int, stderr_bytes: bytes) -> tuple[str, boo
         or "remote host identification has changed" in text
     ):
         return "host_key", False
+    if returncode == 255 and (
+        "connection refused" in text
+        or "connection timed out" in text
+        or "operation timed out" in text
+        or "no route to host" in text
+        or "connection closed" in text
+        or "connection reset" in text
+        or "could not resolve hostname" in text
+    ):
+        return "unreachable", True
     if returncode != 127 and (
         "load key" in text
         or "bad permissions" in text

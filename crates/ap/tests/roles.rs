@@ -520,6 +520,7 @@ fn every_service_names_its_role() {
                 | "ap-live-copy"
                 | "ap-pupil-terms"
                 | "ap-load-series"
+                | "ap-pc-memory"
                 | "ap-pg"
                 | "ap-pg-dump"
                 | "ap-pg-dump-hot"

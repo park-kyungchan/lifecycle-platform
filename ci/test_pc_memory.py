@@ -221,6 +221,9 @@ class TestApPcMemory(unittest.TestCase):
             "ssh: connect to host win-wsl port 22: Connection refused",
             "ssh: connect to host win-wsl port 22: Connection timed out",
             "ssh: connect to host win-wsl port 22: No route to host",
+            "Connection closed by remote host",
+            "Connection reset by peer",
+            "ssh: Could not resolve hostname win-wsl: Temporary failure in name resolution",
         ):
             self.out_dir.mkdir(parents=True, exist_ok=True)
             self.out.write_text('{"at":"2026-12-25T00:00:00Z","free_mb":512}\n', encoding="utf-8")
@@ -237,6 +240,7 @@ class TestApPcMemory(unittest.TestCase):
         cases = [
             ("owner@win-wsl: Permission denied (publickey).", "permission_denied"),
             ("Host key verification failed. SECRET_HOST", "host_key"),
+            ("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! SECRET_HOST", "host_key"),
             ("Load key \"/x/SECRET_KEY\": Permission denied", "permission_denied"),
             ("Warning: Identity file /x/SECRET_KEY not accessible: No such file or directory.", "unreadable_key"),
         ]
