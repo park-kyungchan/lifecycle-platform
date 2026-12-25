@@ -17601,6 +17601,314 @@ fn pc_r84_a_cwd_that_moved_during_the_launch_refuses_the_patch_and_does_not_run_
 
 // spec: specs/ap/run.md#R84
 #[test]
+fn pc_r84_instruction_files_refused_unless_exact_path_named() {
+    let delete = |path: &str| {
+        format!(
+            "diff --git a/{path} b/{path}\ndeleted file mode 100644\n--- a/{path}\n+++ /dev/null\n\
+             @@ -1 +0,0 @@\n-old\n"
+        )
+    };
+    let modify = |path: &str| {
+        format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+    };
+    // Each of the five names refused at top and below a directory (create, modify, delete),
+    // one in other ASCII case, and as a directory component.
+    for name in [
+        "AGENTS.md",
+        "AGENTS.override.md",
+        "CLAUDE.md",
+        "CLAUDE.local.md",
+        "GEMINI.md",
+    ] {
+        for path in [name.to_owned(), format!("sub/dir/{name}")] {
+            let patch = making("n.txt", "100644", "n") + &making(&path, "100644", "x");
+            let mut f = Fake::new();
+            f.pc();
+            f.pc_mode("author");
+            std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+            let v = author_no_fallback(&mut f, "pc_patch_unsafe", None);
+            assert_eq!(v["patch_detail"], json!(path), "{v}");
+            assert_eq!(v["attempts"][0]["patch_detail"], json!(path), "{v}");
+            assert_eq!(v["instruction_files"], Value::Null, "{v}");
+            assert!(!f.t.join("cwd/n.txt").exists(), "{path}");
+        }
+        // Modify and delete of the tracked file are refused too.
+        for patch in [modify(name), delete(name)] {
+            let mut f = Fake::new();
+            f.pc();
+            f.pc_mode("author");
+            std::fs::write(f.p(&format!("cwd/{name}")), "old\n").unwrap();
+            git_in(&f.p("cwd"), &["add", name]);
+            git_in(&f.p("cwd"), &["commit", "-qm", "inst"]);
+            std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+            let v = author_no_fallback(&mut f, "pc_patch_unsafe", None);
+            assert_eq!(v["patch_detail"], json!(name), "{name} {v}");
+            assert_eq!(v["attempts"][0]["patch_detail"], json!(name), "{name} {v}");
+        }
+    }
+    for path in ["agents.md", "sub/Claude.md", "AGENTS.md/other.txt"] {
+        let patch = making(path, "100644", "x");
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        let v = author_no_fallback(&mut f, "pc_patch_unsafe", None);
+        assert_eq!(v["patch_detail"], json!(path), "{v}");
+        assert_eq!(v["attempts"][0]["patch_detail"], json!(path), "{v}");
+    }
+    // Admitted when the request names that exact relative path.
+    for path in ["AGENTS.md", "sub/CLAUDE.local.md"] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        std::fs::write(f.t.join("ts/patch-text"), making(path, "100644", "ok")).unwrap();
+        let mut r = f.pc_author("implementer", "x.md");
+        r["instruction_files"] = json!([path]);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(
+            (
+                status,
+                &v["patch_reason"],
+                &v["patch_detail"],
+                &v["instruction_files"]
+            ),
+            (0, &Value::Null, &Value::Null, &json!([path])),
+            "{path} {v}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.p(&format!("cwd/{path}"))).unwrap(),
+            "ok\n"
+        );
+    }
+    // Naming another path (or canonical spelling for a differently-cased file) does not admit it.
+    for (named, touched) in [
+        ("CLAUDE.md", "sub/CLAUDE.md"),
+        ("sub/CLAUDE.md", "CLAUDE.md"),
+        ("AGENTS.md", "agents.md"),
+        ("AGENTS.md", "AGENTS.md/note.txt"),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        std::fs::write(f.t.join("ts/patch-text"), making(touched, "100644", "x")).unwrap();
+        let mut r = f.pc_author("implementer", "x.md");
+        r["instruction_files"] = json!([named]);
+        let before = f.cwd_state();
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{named} -> {touched} {v}");
+        assert_eq!(
+            (&v["patch_reason"], &v["patch_detail"]),
+            (&json!("pc_patch_unsafe"), &json!(touched)),
+            "{v}"
+        );
+        assert_eq!(f.cwd_state(), before);
+    }
+    // A named path that is a symlink, ignored, or under GUARDED is still refused.
+    {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        std::fs::write(
+            f.t.join("ts/patch-text"),
+            making("CLAUDE.md", "120000", "/etc"),
+        )
+        .unwrap();
+        let mut r = f.pc_author("implementer", "x.md");
+        r["instruction_files"] = json!(["CLAUDE.md"]);
+        let before = f.cwd_state();
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(
+            (&v["patch_reason"], &v["patch_detail"]),
+            (&json!("pc_patch_unsafe"), &json!("CLAUDE.md")),
+            "{v}"
+        );
+        assert_eq!(f.cwd_state(), before);
+    }
+    {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let exclude = git_in(&f.p("cwd"), &["rev-parse", "--git-path", "info/exclude"]);
+        let exclude = Path::new(&f.p("cwd")).join(exclude);
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(exclude, "GEMINI.md\n").unwrap();
+        std::fs::write(
+            f.t.join("ts/patch-text"),
+            making("GEMINI.md", "100644", "x"),
+        )
+        .unwrap();
+        let mut r = f.pc_author("implementer", "x.md");
+        r["instruction_files"] = json!(["GEMINI.md"]);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(
+            (&v["patch_reason"], &v["patch_detail"]),
+            (&json!("pc_patch_unsafe"), &json!("GEMINI.md")),
+            "{v}"
+        );
+    }
+    {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        std::fs::write(
+            f.t.join("ts/patch-text"),
+            making(".claude/CLAUDE.md", "100644", "x"),
+        )
+        .unwrap();
+        let mut r = f.pc_author("implementer", "x.md");
+        r["instruction_files"] = json!([".claude/CLAUDE.md"]);
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(
+            (&v["patch_reason"], &v["patch_detail"]),
+            (&json!("pc_patch_unsafe"), &json!(".claude/CLAUDE.md")),
+            "{v}"
+        );
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_instruction_files_validation_and_admission() {
+    let mut f = Fake::new();
+    f.pc();
+    let too_many: Vec<String> = (0..21).map(|i| format!("d{i}/AGENTS.md")).collect();
+    for bad in [
+        Value::Null,
+        json!("AGENTS.md"),
+        json!({}),
+        json!([]),
+        json!(too_many),
+        json!([123]),
+        json!([""]),
+        json!(["/AGENTS.md"]),
+        json!(["a//AGENTS.md"]),
+        json!(["a/AGENTS.md/"]),
+        json!(["./AGENTS.md"]),
+        json!(["a/./AGENTS.md"]),
+        json!(["../AGENTS.md"]),
+        json!(["a/../AGENTS.md"]),
+        json!(["a\nb/AGENTS.md"]),
+        json!(["a\tb/AGENTS.md"]),
+        json!(["a\0b/AGENTS.md"]),
+        json!(["a\x7fb/AGENTS.md"]),
+        json!(["agents.md"]),
+        json!(["sub/claude.md"]),
+        json!(["AGENTS.OVERRIDE.md"]),
+        json!(["README.md"]),
+        json!(["AGENTS.md/foo.txt"]),
+        json!(["AGENTS.md", "AGENTS.md"]),
+    ] {
+        let mut r = f.pc_author("implementer", "x.md");
+        r["instruction_files"] = bad.clone();
+        assert_eq!(
+            code(f.run(&r)),
+            "invalid_input@instruction_files",
+            "bad={bad}"
+        );
+    }
+    // Refused with role reviewer and without host (local).
+    let mut r = f.pc_author("reviewer", "x.md");
+    r["instruction_files"] = json!(["AGENTS.md"]);
+    assert_eq!(code(f.run(&r)), "invalid_input@instruction_files");
+    let mut r = f.pc_author("implementer", "x.md");
+    r.as_object_mut().unwrap().remove("host");
+    r["instruction_files"] = json!(["AGENTS.md"]);
+    assert_eq!(code(f.run(&r)), "invalid_input@instruction_files");
+    // Refused with host cloud.
+    let mut r = f.pc_author("implementer", "x.md");
+    r["host"] = json!("cloud");
+    r["instruction_files"] = json!(["AGENTS.md"]);
+    assert_eq!(code(f.run(&r)), "invalid_input@host");
+    assert!(f.launches.is_empty() && f.ts_calls().is_empty());
+    // 20 distinct valid paths pass validation (verified on a fixer on PC).
+    let max_ok: Vec<String> = (0..20).map(|i| format!("d{i}/AGENTS.md")).collect();
+    let mut r = f.pc_author("fixer", "x.md");
+    r["instruction_files"] = json!(max_ok);
+    let (v, status) = f.run(&r).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(v["instruction_files"], json!(max_ok));
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_patch_detail_names_offending_path_and_sanitizes() {
+    let commit = "Subproject commit 1111111111111111111111111111111111111111";
+    for (patch, want) in [
+        (making("link", "120000", "/etc"), json!("link")),
+        (making("sub", "160000", commit), json!("sub")),
+        (
+            making("n.txt", "100644", "n") + &making(".claude/settings.json", "100644", "{}"),
+            json!(".claude/settings.json"),
+        ),
+        (making("ignored.txt", "100644", "x"), json!("ignored.txt")),
+    ] {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let exclude = git_in(&f.p("cwd"), &["rev-parse", "--git-path", "info/exclude"]);
+        let exclude = Path::new(&f.p("cwd")).join(exclude);
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(exclude, "ignored.txt\n").unwrap();
+        std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+        let v = author_no_fallback(&mut f, "pc_patch_unsafe", None);
+        assert_eq!(v["patch_detail"], want, "{patch} {v}");
+        assert_eq!(v["attempts"][0]["patch_detail"], want, "{patch} {v}");
+    }
+    // Control characters are replaced by `?` and long paths are truncated to at most 300 bytes.
+    {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let patch = "diff --git \"a/d\\tdir/.claude/x\" \"b/d\\tdir/.claude/x\"\n\
+                     new file mode 100644\n--- /dev/null\n+++ \"b/d\\tdir/.claude/x\"\n\
+                     @@ -0,0 +1 @@\n+x\n";
+        std::fs::write(f.t.join("ts/patch-text"), patch).unwrap();
+        let v = author_no_fallback(&mut f, "pc_patch_unsafe", None);
+        assert_eq!(v["patch_detail"], json!("d?dir/.claude/x"), "{v}");
+    }
+    {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        let long = format!("{}/CLAUDE.md", "a".repeat(350));
+        std::fs::write(f.t.join("ts/patch-text"), making(&long, "100644", "x")).unwrap();
+        let v = author_no_fallback(&mut f, "pc_patch_unsafe", None);
+        let detail = v["patch_detail"].as_str().unwrap();
+        assert_eq!(detail.len(), 300, "{v}");
+        assert!(detail.bytes().all(|b| b == b'a'), "{detail}");
+    }
+    // An index symlink without a mode line is refused with its path in patch_detail.
+    {
+        let mut f = Fake::new();
+        f.pc();
+        f.pc_mode("author");
+        std::os::unix::fs::symlink("/etc", f.t.join("cwd/CLAUDE.md")).unwrap();
+        git_in(&f.p("cwd"), &["add", "CLAUDE.md"]);
+        git_in(&f.p("cwd"), &["commit", "-qm", "sym"]);
+        let patch = "diff --git a/CLAUDE.md b/CLAUDE.md\n--- a/CLAUDE.md\n+++ b/CLAUDE.md\n\
+                     @@ -1 +1 @@\n-/etc\n\\ No newline at end of file\n+/tmp\n\\ No newline at end of file\n";
+        std::fs::write(f.t.join("ts/patch-text"), patch).unwrap();
+        let mut r = f.pc_author("implementer", "x.md");
+        r["instruction_files"] = json!(["CLAUDE.md"]);
+        let before = f.cwd_state();
+        let (v, status) = f.run(&r).unwrap();
+        assert_eq!(status, 3, "{v}");
+        assert_eq!(
+            (&v["patch_reason"], &v["patch_detail"]),
+            (&json!("pc_patch_unsafe"), &json!("CLAUDE.md")),
+            "{v}"
+        );
+        assert_eq!(f.cwd_state(), before);
+    }
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
 fn pc_r84_pc_unavailable_for_an_author_never_falls_back_to_here() {
     for (role, reason, hold) in [
         ("implementer", "pc_unreachable", false),
@@ -18092,6 +18400,66 @@ fn pc_r88_a_patch_whose_name_or_directory_is_taken_is_kept_under_its_nonce() {
     let v = f.contact("z.md");
     assert_eq!(v["patch_reason"], "pc_patch_lost", "{v}");
     assert!(f.owed().is_empty());
+}
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_a_late_patch_uses_the_records_instruction_files_never_a_later_requests() {
+    // Record A names sub/AGENTS.md; later request B names nothing -> sub/AGENTS.md is admitted.
+    let mut f = Fake::new();
+    f.pc();
+    f.pc_mode("author-fail");
+    f.ts_flag("patch-fail");
+    let mut r = f.pc_author("implementer", "x.md");
+    r["instruction_files"] = json!(["sub/AGENTS.md"]);
+    let (v, _) = f.run(&r).unwrap();
+    assert_eq!(v["patch_reason"], "pc_patch_waiting", "{v}");
+    assert_eq!(v["instruction_files"], json!(["sub/AGENTS.md"]), "{v}");
+    std::fs::remove_file(f.t.join("ts/patch-fail")).unwrap();
+    f.pc_mode("");
+    let patch = making("sub/AGENTS.md", "100644", "ok");
+    std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+    let v = f.contact("y.md");
+    assert_eq!(
+        (&v["patch_reason"], &v["patch_detail"]),
+        (&json!("pc_patch_late"), &Value::Null),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["patch_detail"], Value::Null, "{v}");
+
+    // Record A names no instruction_files; later author request B names CLAUDE.md -> A's late
+    // patch touching CLAUDE.md is still refused using A's record, with patch_detail set.
+    let mut f = Fake::owing("author-fail");
+    let patch = making("CLAUDE.md", "100644", "nope");
+    std::fs::write(f.t.join("ts/patch-text"), &patch).unwrap();
+    let mut r2 = f.pc_author("implementer", "y.md");
+    r2["instruction_files"] = json!(["CLAUDE.md"]);
+    let (v2, status2) = f.run(&r2).unwrap();
+    assert_eq!((status2, &v2["host"]), (0, &json!("pc")), "{v2}");
+    let v = f.record("x.md");
+    assert_eq!(
+        (&v["patch_reason"], &v["patch_detail"]),
+        (&json!("pc_patch_unsafe"), &json!("CLAUDE.md")),
+        "{v}"
+    );
+    assert_eq!(v["attempts"][0]["patch_detail"], json!("CLAUDE.md"), "{v}");
+
+    // A malformed instruction_files in the earlier record refuses the late patch closed.
+    let mut f = Fake::owing("author-fail");
+    let mut record = f.record("x.md");
+    record["instruction_files"] = json!(["../CLAUDE.md"]);
+    std::fs::write(f.p("x.md.run.json"), record.to_string()).unwrap();
+    std::fs::write(
+        f.t.join("ts/patch-text"),
+        making("CLAUDE.md", "100644", "x"),
+    )
+    .unwrap();
+    let v = f.contact("y.md");
+    assert_eq!(
+        (&v["patch_reason"], &v["patch_detail"]),
+        (&json!("pc_patch_refused"), &Value::Null),
+        "{v}"
+    );
 }
 
 // spec: specs/ap/run.md#R88

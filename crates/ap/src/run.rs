@@ -38,7 +38,7 @@ const CLAUDE_MODE: &str = "auto";
 pub(crate) const KEEP: [&str; 10] = [
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ",
 ];
-const MEMBERS: [&str; 17] = [
+const MEMBERS: [&str; 18] = [
     "role",
     "runtime",
     "account",
@@ -56,6 +56,7 @@ const MEMBERS: [&str; 17] = [
     "store",
     "limits",
     "host",
+    "instruction_files",
 ];
 /// The longest prompt that is one argument of a program, in bytes: Linux takes 131072 with the NUL.
 const ARGUMENT_MAX: usize = 131_071;
@@ -250,6 +251,8 @@ struct Request {
     /// `host` `pc` (R57, R78): the stage may run on the PC; the policy's `hosts.pc` as read for it (None
     /// without a file or without `hosts`).
     host: bool,
+    /// Relative paths of the five instruction files an author on the PC may touch (R84).
+    instruction_files: Vec<String>,
     pc: Option<crate::check::Pc>,
     /// What the look's environment on the PC holds of this request: its `env`, `ONT_ROLE` and
     /// `ONT_AGENT` (R59).
@@ -1463,6 +1466,15 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         Some(v) if v == "pc" => true,
         Some(_) => return Err(error("invalid_input", "host")),
     };
+    // `instruction_files` (R84): admitted only for host `pc` with an author role.
+    let instruction_files = match r.get("instruction_files") {
+        None => vec![],
+        Some(v) => {
+            require!(host && pc::author(role) => "invalid_input", "instruction_files");
+            pc::parse_instruction_files(v)
+                .map_err(|()| error("invalid_input", "instruction_files"))?
+        }
+    };
     let (model, effort) = (word(r, "model", 40)?, word(r, "effort", 16)?);
     for (key, value) in [("model", &model), ("effort", &effort)] {
         require!(runtime.argument_ok(value) => "invalid_input", key);
@@ -1766,6 +1778,7 @@ fn request_at(s: &mut impl System, r: &Value, at_cwd: bool) -> Result<Request, F
         limits,
         pc,
         host,
+        instruction_files,
         pc_env,
     })
 }
@@ -2692,33 +2705,51 @@ fn late_patch(
         );
         return true;
     };
-    let reason = match (fetched, held) {
+    let (reason, detail) = match (fetched, held) {
         (pc::Fetched::Patch(bytes), Some(held)) => {
-            // Screened against its own `cwd` as it stands now, and never applied (R88 (f)).
-            let (head, refused) = match record["cwd"].as_str() {
-                Some(cwd) => (pc::head(s, cwd), pc::screened(s, cwd, &bytes).err()),
-                None => (None, Some("pc_patch_refused")),
+            // Screened against its own `cwd` as it stands now, using its own record's
+            // `instruction_files` (never a later request's), and never applied (R88 (f)).
+            let (head, refused) = match (
+                record["cwd"].as_str(),
+                pc::instruction_files_from_record(&record),
+            ) {
+                (Some(cwd), Some(allowed)) => (
+                    pc::head(s, cwd),
+                    pc::screened(s, cwd, &bytes, &allowed).err(),
+                ),
+                _ => (None, Some(pc::PatchErr::of("pc_patch_refused"))),
             };
             let state = patch_state(&record);
             record["patch"] = keep_patch(out, held, &bytes, state, head.as_deref());
-            refused.unwrap_or("pc_patch_late")
+            match refused {
+                Some(err) => (err.reason, err.detail),
+                None => ("pc_patch_late", None),
+            }
         }
-        (pc::Fetched::Patch(_), None) => "launch",
-        (pc::Fetched::Gone, _) if stream_began(out) => "pc_patch_lost",
-        (pc::Fetched::Gone, _) => "launch",
+        (pc::Fetched::Patch(_), None) => ("launch", None),
+        (pc::Fetched::Gone, _) if stream_began(out) => ("pc_patch_lost", None),
+        (pc::Fetched::Gone, _) => ("launch", None),
         (pc::Fetched::Silent, _) => return false,
-        (pc::Fetched::Bad(reason), _) => reason,
+        (pc::Fetched::Bad(reason), _) => (reason, None),
     };
     record["patch_reason"] = json!(reason);
+    record["patch_detail"] = json!(detail);
     if let Some(entry) = record["attempts"].as_array_mut().and_then(|a| a.last_mut()) {
         entry["patch_reason"] = json!(reason);
+        entry["patch_detail"] = json!(detail);
     }
     let said = if persist(out, &record) {
         ""
     } else {
         " (the record could not be written)"
     };
-    eprintln!("ap run: {}: patch_reason {reason}{said}", record_path(out));
+    let more = detail
+        .as_deref()
+        .map_or(String::new(), |d| format!(" ({d})"));
+    eprintln!(
+        "ap run: {}: patch_reason {reason}{more}{said}",
+        record_path(out)
+    );
     true
 }
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
@@ -3495,13 +3526,13 @@ fn attempt(
         // that the way back followed, carried by its entry.
         if pc::author(&q.role) {
             record["patch"] = Value::Null;
-            record["patch_reason"] = earlier
-                .iter()
-                .rev()
-                .find(|e| e["host"] == "pc")
-                .map_or(Value::Null, |e| e["patch_reason"].clone());
+            record["instruction_files"] = pc::instruction_files_member(&q.instruction_files);
+            let earlier_pc = earlier.iter().rev().find(|e| e["host"] == "pc");
+            record["patch_reason"] = earlier_pc.map_or(Value::Null, |e| e["patch_reason"].clone());
+            record["patch_detail"] = earlier_pc.map_or(Value::Null, |e| e["patch_detail"].clone());
             if pc.is_some() {
                 entry["patch_reason"] = Value::Null;
+                entry["patch_detail"] = Value::Null;
             }
         }
         if let Some(p) = pc {
@@ -4053,16 +4084,16 @@ fn attempt(
     if let (Some(fetched), Some(made)) = (fetched, &staged) {
         let ok = record["state"] == "ok";
         let mut head = None;
-        let (reason, bytes) = match fetched {
-            pc::Fetched::Patch(bytes) if bytes.is_empty() && !ok => (Some("launch"), bytes),
+        let (reason, detail, bytes) = match fetched {
+            pc::Fetched::Patch(bytes) if bytes.is_empty() && !ok => (Some("launch"), None, bytes),
             pc::Fetched::Patch(bytes) => {
                 if !bytes.is_empty() {
                     head = pc::head(s, &q.cwd);
                 }
-                let applied = match pc::screened(s, &q.cwd, &bytes) {
-                    Ok(patch) if ok => pc::apply(s, q, made, &patch),
-                    Ok(_) => Err("not_ok"),
-                    Err(reason) => Err(reason),
+                let applied = match pc::screened(s, &q.cwd, &bytes, &q.instruction_files) {
+                    Ok(patch) if ok => pc::apply(s, q, made, &patch).map_err(pc::PatchErr::of),
+                    Ok(_) => Err(pc::PatchErr::of("not_ok")),
+                    Err(err) => Err(err),
                 };
                 match applied {
                     Ok(mut patch) => {
@@ -4070,15 +4101,15 @@ fn attempt(
                             patch["screened_head"] = json!(head);
                         }
                         record["patch"] = patch;
-                        (None, vec![])
+                        (None, None, vec![])
                     }
-                    Err(reason) => (Some(reason), bytes),
+                    Err(err) => (Some(err.reason), err.detail, bytes),
                 }
             }
-            pc::Fetched::Gone if offset > 0 => (Some("pc_patch_lost"), vec![]),
-            pc::Fetched::Gone => (Some("launch"), vec![]),
-            pc::Fetched::Silent => (Some("pc_patch_waiting"), vec![]),
-            pc::Fetched::Bad(reason) => (Some(reason), vec![]),
+            pc::Fetched::Gone if offset > 0 => (Some("pc_patch_lost"), None, vec![]),
+            pc::Fetched::Gone => (Some("launch"), None, vec![]),
+            pc::Fetched::Silent => (Some("pc_patch_waiting"), None, vec![]),
+            pc::Fetched::Bad(reason) => (Some(reason), None, vec![]),
         };
         if !bytes.is_empty() {
             let aside = pc::aside(s, &made.nonce);
@@ -4092,7 +4123,16 @@ fn attempt(
             }
         }
         record["patch_reason"] = json!(reason);
+        record["patch_detail"] = json!(detail);
         record["attempts"][earlier.len()]["patch_reason"] = json!(reason);
+        record["attempts"][earlier.len()]["patch_detail"] = json!(detail);
+        if let Some(d) = &detail {
+            eprintln!(
+                "ap run: {}: patch_reason {} ({d})",
+                record_path(&q.out),
+                reason.unwrap_or("")
+            );
+        }
     }
     mirror(&mut record, seen.worked);
     let saved = persist(&q.out, &record);
@@ -4675,8 +4715,10 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             // An author's launch that never started on the PC has no patch (R84).
             if lost && author && last["patch_reason"].is_null() {
                 last["patch_reason"] = json!("launch");
+                last["patch_detail"] = Value::Null;
                 if let Some(entry) = last["attempts"].as_array_mut().and_then(|a| a.last_mut()) {
                     entry["patch_reason"] = json!("launch");
+                    entry["patch_detail"] = Value::Null;
                 }
                 clean &= persist(&q.out, &last);
             }
@@ -4709,7 +4751,9 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                     None => Value::Null, Some(true) => json!("recorded"), Some(false) => json!("not_recorded"),
                 },
                 "host_bound": host_bound.map_or(Value::Null, |(st, b)| json!({"stages": st, "bound": b})),
-                "patch": null, "patch_reason": null, "limits": pc::limits_member(&q),
+                "patch": null, "patch_reason": null, "patch_detail": null,
+                "instruction_files": pc::instruction_files_member(&q.instruction_files),
+                "limits": pc::limits_member(&q),
                 "attempts": [], "cpu_seconds": null,
             });
             clean &= persist(&q.out, &last);
