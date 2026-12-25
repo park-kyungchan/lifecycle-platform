@@ -226,17 +226,31 @@ fn around_named_target_type_head_cap_is_independent_of_start_and_reference_budge
 fn around_reference_limit_refuses_before_iteration() {
     // spec: specs/ont/read.md#R77
     let mut store = memory(false);
-    store.read_schema(|tx| {
-        let head = AroundSource::head_after_access(
-            tx,
-            &AroundSource::head_access(tx, &id("node", "a")).unwrap().unwrap(),
-        )
-        .unwrap()
+    store
+        .read_schema(|tx| {
+            let head = AroundSource::head_after_access(
+                tx,
+                &AroundSource::head_access(tx, &id("node", "a"))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            let mut examined = MAX_REFERENCE_ENTRIES;
+            let Err(Failure::Refused(r)) = refs(&head, "edges", &mut examined) else {
+                panic!("expected reference entry refusal");
+            };
+            let r = crate::refusal::ensure_hint(r);
+            assert_eq!(r.code, "result_too_large");
+            assert!(
+                r.extra["hint"]
+                    .as_str()
+                    .is_some_and(|h| !h.contains("heads") && !h.contains("40,000")),
+                "{r:?}"
+            );
+            assert_eq!(examined, MAX_REFERENCE_ENTRIES);
+        })
         .unwrap();
-        let mut examined = MAX_REFERENCE_ENTRIES;
-        assert!(matches!(refs(&head, "edges", &mut examined), Err(Failure::Refused(r)) if r.code == "result_too_large"));
-        assert_eq!(examined, MAX_REFERENCE_ENTRIES);
-    }).unwrap();
 }
 
 #[test]

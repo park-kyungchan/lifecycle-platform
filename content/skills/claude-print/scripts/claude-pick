@@ -3,7 +3,7 @@
 
 Usage: claude-pick --task <review|lookup|check|design|author> [--model opus|sonnet|haiku] [--effort low|medium|high] [--floor <frac>] [--account <label|home>]
 The policy file decides which models may author and review; a review is of work by another model family.
-Routes: lookup=(haiku,low), every other task=(opus,medium). Review, design and author take opus or sonnet
+Routes: lookup=(haiku,low), design=(opus,high), every other task=(opus,medium). Review, design and author take opus or sonnet
 (haiku -> model_not_allowed_for_task).
 Skips api_key_accounts (hold act-rq-5803d722); reads live quota via "ap status --quota".
 At/below floor (--floor else CLAUDE_PICK_MIN_WEEKLY, default 0.0) or 5h <= 0 (auto or forced --account)
@@ -18,7 +18,7 @@ TASK_ROUTES = {
     "lookup": ("haiku", "low"),
     "check": ("opus", "medium"),
     "review": ("opus", "medium"),
-    "design": ("opus", "medium"),
+    "design": ("opus", "high"),
     "author": ("opus", "medium"),
 }
 NO_HAIKU_TASKS = {"review", "design", "author"}

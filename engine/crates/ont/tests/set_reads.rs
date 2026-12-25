@@ -352,6 +352,10 @@ fn around_result_default_maximum_and_admitted_scan_bound() {
     t.put("one_above", &[], false);
     let a = t.both(r);
     assert_eq!(a["code"], "result_too_large");
+    assert!(
+        a["hint"].as_str().is_some_and(|h| h.contains("10,000")),
+        "{a}"
+    );
 }
 
 #[test]

@@ -3,7 +3,7 @@
 import argparse, concurrent.futures as cf, fnmatch, json, os, re, subprocess, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True); p.add_argument("--author-model", required=True)
-for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
+for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--since", None), ("--family", "neon"), ("--effort", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
 p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="claude", choices=("agy", "claude")); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
 def run(argv, timeout=60, **kw):
@@ -29,8 +29,16 @@ def read_policy():
     except FileNotFoundError: return {}
     except (OSError, ValueError): return {}
     return data if isinstance(data, dict) else {}
+def matches_guarded(patterns, paths):
+    for raw in patterns:
+        if not isinstance(raw, str): continue
+        if raw.endswith("/**"):
+            prefix = raw[:-3] + "/"
+            if any(pt.startswith(prefix) and len(pt) > len(prefix) for pt in paths): return True
+        elif any(pt == raw for pt in paths): return True
+    return False
 if not valid_model_name(a.author_model): fail("invalid_input", f"author_model: {a.author_model}")
-model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if a.family == "neon" else "gemini-helium-") + a.effort)
+model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if a.family == "neon" else "gemini-helium-") + (a.effort or "high"))
 author_family, model_family = family_of(a.author_model), family_of(model)
 pol = read_policy()
 reviews_cfg = pol.get("reviews") if isinstance(pol.get("reviews"), dict) else {}
@@ -146,6 +154,21 @@ ends = [a.since if narrow else base, head]
 *fields, end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", *ends], "diff_failed").split(b"\0")
 listed = [(m.split(b" "), path) for m, path in zip(fields[::2], fields[1::2])]
 if end or len(fields) % 2 or any(len(m) != 5 or not m[0].startswith(b":") for m, _ in listed): fail("paths_unread", "the list of changed paths is not of its form")
+if a.effort is not None: effort = a.effort
+elif a.runtime == "agy": effort = "high"
+else:
+    approval = (pol.get("units") if isinstance(pol.get("units"), dict) else {}).get("approval")
+    guarded = approval.get("guarded") if isinstance(approval, dict) else None
+    if not isinstance(guarded, list): effort = "high"
+    elif guarded:
+        if narrow:
+            *all_fields, all_end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", base, head], "diff_failed").split(b"\0")
+            if all_end or len(all_fields) % 2: fail("paths_unread", "the list of changed paths is not of its form")
+            changed_paths = [pt.decode("utf-8", "replace") for pt in all_fields[1::2]]
+        else:
+            changed_paths = [pt.decode("utf-8", "replace") for _, pt in listed]
+        effort = "high" if matches_guarded(guarded, changed_paths) else "medium"
+    else: effort = "medium"
 named = [header(path) for (old, new, was, now, _), path in listed if picture(path, old[1:], was) and picture(path, new, now)]
 sections = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", *ends], "diff_failed")) if x]
 missing = [h for h in (header(path) for _, path in listed) if h not in {first for first, _ in sections}]
@@ -211,7 +234,7 @@ goal = Path(a.goal_file).read_text(encoding="utf-8") + earlier; rdir = Path(a.di
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
 prompt = lambda note, body, gfiles=(): f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author model: {a.author_model} (family: {author_family or 'unknown'}). Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line) and a carriage return as \u240d (some languages end a line there); only a picture or a font, by its name and first bytes, is named and not shown, so judge any line that runs or reads one.\n{TEST_QUESTION}{gate_section(gfiles)}\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
 Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))", gate_files), encoding="utf-8")
-rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "base": base, "model": model, "effort": a.effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
+rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "base": base, "model": model, "effort": effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
 if rc or "review" not in started: fail((started.get("error") or {}).get("code", "start_refused"), json.dumps(started))
 ALLOWED_READ_ROOTS = tuple(Path(os.path.realpath(r)) for r in ("/root/workspace", "/root/.agents", "/tmp"))
 def read_dir_args(raw_dirs):
@@ -228,7 +251,7 @@ own = bool((a.owner_word or standing_pair) and model_family and author_family an
 role, guard = ("same_family_review", []) if own else ("cross_family_review", ["--author-family", author_family] if author_family else [])
 read_dirs = read_dir_args([a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
 def run_adhoc(tag, src, out):
-    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", a.runtime, "--effort", a.effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
+    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", a.runtime, "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
 def ask_part(i, again=""):
     src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i], part_gates[i]), encoding="utf-8")
     r = run_adhoc(f"p{i + 1}{again}", src, out)

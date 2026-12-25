@@ -65,14 +65,60 @@ fn bounded(
     Ok((day(from), day(to)))
 }
 
-/// A store filter admitting every `run` whose `ended_at` or `started_at` is on or after the day
-/// before `since` (or whose `ended_at` is absent), keeping runs that span midnight, flush a `days`
-/// entry one day after `ended_at`, or carry earlier transcript days on a later `start_run`.
-pub(super) fn run_window_filter(since: &str) -> Value {
-    let floor = day_start(since)
+/// The day before `since` (UTC `YYYY-MM-DD`), the floor `cost` and `share` pass to their
+/// date-filtered `run` search and `run_in_window`.
+fn run_window_floor(since: &str) -> String {
+    day_start(since)
         .map(|t| crate::watch::utc(t.saturating_sub(DAY))[..10].to_owned())
-        .unwrap_or_else(|| since.to_owned());
-    json!({"any": [{"ge": ["ended_at", floor]}, {"ge": ["started_at", floor]}, {"unresolved": "ended_at"}]})
+        .unwrap_or_else(|| since.to_owned())
+}
+
+/// Whether a `run` head matches the window condition: `ended_at` at or after `floor`,
+/// `started_at` at or after `floor`, or `ended_at` unresolved. Matches the engine's `Tri`
+/// evaluation (`engine/crates/ont/src/search.rs`, `eval_with_key`) except that
+/// `store::values` flattens non-value kinds to JSON `null`, so an invalid
+/// `{"kind":"value","value":null}` head cannot be told apart from an unresolved `ended_at`
+/// (`run.ended_at` is `utc_time`, so valid heads never hold `value: null`); per-head
+/// `stale`/`partial` do not change `eval_with_key` membership and are not carried by `Found`.
+fn run_in_window(fields: &Value, floor: &str) -> bool {
+    let ge = |k: &str| {
+        fields
+            .get(k)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v >= floor)
+    };
+    let ended_unresolved = fields.get("ended_at").is_none_or(Value::is_null);
+    ge("ended_at") || ge("started_at") || ended_unresolved
+}
+
+/// Read `run` heads via two `all`-wrapped searches (`status == "running"` by index and `ended_at >= floor`
+/// for the R32 second scan), join them by key, and filter the joined set with `run_in_window`.
+pub(super) fn read_runs_in_window(
+    s: &mut impl System,
+    st: Option<&str>,
+    since: &str,
+    select: &[&str],
+) -> Result<Vec<store::Found>, Failure> {
+    let floor = run_window_floor(since);
+    let mut sel: Vec<&str> = select.to_vec();
+    for need in ["started_at", "ended_at"] {
+        if !sel.contains(&need) {
+            sel.push(need);
+        }
+    }
+    let running = json!({"all": [{"eq": ["status", "running"]}]});
+    let ended = json!({"all": [{"ge": ["ended_at", floor]}]});
+    let mut joined = BTreeMap::new();
+    for filter in [running, ended] {
+        let (rows, _) = store::search_every_filtered(s, st, "run", Some(filter), Some(&sel))?;
+        for (key, fields) in rows {
+            joined.entry(key).or_insert(fields);
+        }
+    }
+    Ok(joined
+        .into_iter()
+        .filter(|(_, fields)| run_in_window(fields, &floor))
+        .collect())
 }
 
 fn parameters(p: &Value) -> Result<Window, Failure> {
@@ -147,8 +193,7 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         None => None,
     };
     let sel: Vec<&str> = RUN_SELECT.split_whitespace().collect();
-    let f = Some(run_window_filter(&w.since));
-    let (runs, _) = store::search_every_filtered(s, st, "run", f, Some(&sel))?;
+    let runs = read_runs_in_window(s, st, &w.since, &sel)?;
     let units: BTreeMap<String, Value> = if w.intent.is_some() || w.by == "intent" {
         let u = store::search_every_filtered(s, st, "unit", None, Some(&["state", "intent"]))?.0;
         u.into_iter().collect()
