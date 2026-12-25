@@ -353,6 +353,51 @@ class TestClaudeBatchRunner(unittest.TestCase):
         rc, out = run_cmd([str(CLAUDE_BIN), "describe"], env=dict(self.env, PATH=str(empty)))
         self.assertEqual((rc, out["floor_usd"]), (0, None))
 
+    # spec: specs/ap/batch-runners.md#R6
+    def test_claude_collect_reports_finish_reasons_and_cut(self) -> None:
+        cl = load_claude()
+        out_path = self.base / "claude-results.jsonl"
+        usage = {"input_tokens": 10, "output_tokens": 5}
+        rows = [
+            {"custom_id": "a", "result": {"type": "succeeded", "message": {"model": "claude-haiku-5-5", "usage": usage, "stop_reason": "end_turn"}}},
+            {"custom_id": "b", "result": {"type": "succeeded", "message": {"model": "claude-haiku-5-5", "usage": usage, "stop_reason": "max_tokens"}}},
+            {"custom_id": "c", "result": {"type": "succeeded", "message": {"model": "claude-haiku-5-5", "usage": usage, "stop_reason": "max_tokens"}}},
+            {"custom_id": "d", "result": {"type": "succeeded", "message": {"model": "claude-haiku-5-5", "usage": usage}}},
+            {"custom_id": "e", "result": {"type": "succeeded", "message": {"model": "claude-haiku-5-5", "usage": usage, "stop_reason": ""}}},
+            {"custom_id": "f", "result": {"type": "errored", "error": {"type": "invalid_request_error"}}},
+        ]
+        results_bytes = ("\n".join(json.dumps(r) for r in rows) + "\n").encode("utf-8")
+        batch_body = json.dumps({"processing_status": "ended", "results_url": "https://example.invalid/res"}).encode("utf-8")
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(
+            cl, "api_request", side_effect=[(200, batch_body), (200, results_bytes)]
+        ):
+            buf = io.StringIO()
+            args = cl.build_parser().parse_args(["collect", "--batch-id", "msgbatch_fr", "--out", str(out_path)])
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+        self.assertEqual(int(ctx.exception.code), 0, buf.getvalue())
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["batch_id"], "msgbatch_fr")
+        self.assertEqual(out["out"], str(out_path))
+        self.assertIn("settled_usd", out)
+        self.assertEqual(out["counts"], {"succeeded": 5, "errored": 1, "canceled": 0, "expired": 0})
+        self.assertEqual(out["finish_reasons"], {"end_turn": 1, "max_tokens": 2, "none": 2})
+        self.assertEqual(out["cut"], 2)
+
+        clean_bytes = (json.dumps(rows[0]) + "\n").encode("utf-8")
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(
+            cl, "api_request", side_effect=[(200, batch_body), (200, clean_bytes)]
+        ):
+            buf = io.StringIO()
+            args = cl.build_parser().parse_args(["collect", "--batch-id", "msgbatch_ok", "--out", str(out_path)])
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+        self.assertEqual(int(ctx.exception.code), 0, buf.getvalue())
+        clean_out = json.loads(buf.getvalue())
+        self.assertEqual(clean_out["finish_reasons"], {"end_turn": 1})
+        self.assertEqual(clean_out["cut"], 0)
+
 
 class TestClaudeGrantPreflight(unittest.TestCase):
     NOW = "2026-12-08T12:00:00Z"
@@ -1304,7 +1349,7 @@ class TestVertexBatchRunner(unittest.TestCase):
                 {
                     "request": {
                         "contents": [{"role": "user", "parts": [{"text": "two"}]}],
-                        "generationConfig": {"maxOutputTokens": 99999},
+                        "generationConfig": {"maxOutputTokens": 16000},
                     }
                 },
                 {
@@ -1374,7 +1419,7 @@ class TestVertexBatchRunner(unittest.TestCase):
         up_lines = [json.loads(line) for line in uploaded[0].decode("utf-8").splitlines()]
         self.assertEqual(
             [ln["request"]["generationConfig"]["maxOutputTokens"] for ln in up_lines],
-            [8192, 8192, 256],
+            [8192, 16000, 256],
         )
         rows = [json.loads(line) for line in self.ledger.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([r["event"] for r in rows], ["reserve", "submitted"])
@@ -1700,6 +1745,185 @@ class TestVertexBatchRunner(unittest.TestCase):
         settle_rows = [r for r in rows if r["event"] == "settle"]
         self.assertEqual(len(settle_rows), 1)
         self.assertEqual(settle_rows[0]["rid"], "r-wait")
+
+    # spec: specs/ap/batch-runners.md#R6
+    def test_vertex_collect_reports_finish_reasons_and_cut_except_embeddings(self) -> None:
+        vx = load_vertex()
+        env = self.vertex_env()
+        saved_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(
+            lambda: [
+                os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None)
+                for k, v in saved_env.items()
+            ]
+        )
+
+        gen_job = "projects/p/locations/global/batchPredictionJobs/job-fr"
+        gen_lines = [
+            {"response": {"candidates": [{"finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5}}},
+            {"response": {"candidates": [{"finishReason": "MAX_TOKENS"}], "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 8}}},
+            {"response": {"candidates": [{"finishReason": "MAX_TOKENS"}], "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 8}}},
+            {"response": {"candidates": [{"content": {}}]}},
+            {"response": {"candidates": []}},
+            {"response": {"candidates": [{"finishReason": ""}]}},
+            {"response": {}},
+        ]
+        gen_jsonl = ("\n".join(json.dumps(x) for x in gen_lines) + "\n").encode("utf-8")
+
+        emb_job = "projects/p/locations/us-central1/batchPredictionJobs/job-emb"
+        emb_jsonl = (json.dumps({"embeddings": {"statistics": {"token_count": 50}}}) + "\n").encode("utf-8")
+
+        def make_http(job_name: str, model: str, body_bytes: bytes):
+            def fake_http(method, url, token, project, **kwargs):
+                if job_name.rsplit("/", 1)[-1] in url:
+                    return 200, json.dumps(
+                        {
+                            "name": job_name,
+                            "model": model,
+                            "state": "JOB_STATE_SUCCEEDED",
+                            "outputInfo": {"gcsOutputDirectory": "gs://bkt/outputs/r-fr/"},
+                        }
+                    ).encode()
+                if "/storage/v1/b/bkt/o?prefix=" in url:
+                    return 200, json.dumps({"items": [{"name": "outputs/r-fr/001.jsonl"}]}).encode()
+                if "001.jsonl" in url:
+                    return 200, body_bytes
+                raise AssertionError(f"unexpected {method} {url}")
+
+            return fake_http
+
+        vx.adc_token = lambda: "fake-token"
+        out_file = self.base / "fr-preds.jsonl"
+
+        def run_collect(job_name: str) -> tuple[int, dict]:
+            buf = io.StringIO()
+            args = vx.build_parser().parse_args(["collect", "--job", job_name, "--out", str(out_file)])
+            with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+                args.func(args)
+            return int(ctx.exception.code), json.loads(buf.getvalue())
+
+        vx.http_json = make_http(gen_job, "publishers/google/models/gemini-4-neon", gen_jsonl)
+        rc, out1 = run_collect(gen_job)
+        self.assertEqual(rc, 0, out1)
+        self.assertEqual(out1["status"], "ok")
+        self.assertEqual(out1["finish_reasons"], {"MAX_TOKENS": 2, "STOP": 1, "none": 4})
+        self.assertEqual(out1["cut"], 2)
+        self.assertFalse(out1["already_settled"])
+
+        # Repeated collect keeps finish_reasons and cut.
+        rc, out2 = run_collect(gen_job)
+        self.assertEqual(rc, 0, out2)
+        self.assertTrue(out2["already_settled"])
+        self.assertEqual(out2["finish_reasons"], {"MAX_TOKENS": 2, "STOP": 1, "none": 4})
+        self.assertEqual(out2["cut"], 2)
+
+        # Embedding job has neither member.
+        vx.http_json = make_http(emb_job, "publishers/google/models/gemini-embedding-001", emb_jsonl)
+        rc, emb_out = run_collect(emb_job)
+        self.assertEqual(rc, 0, emb_out)
+        self.assertEqual(emb_out["status"], "ok")
+        self.assertNotIn("finish_reasons", emb_out)
+        self.assertNotIn("cut", emb_out)
+
+    # spec: specs/ap/batch-runners.md#R7
+    def test_vertex_submit_refuses_max_output_tokens_over_cap(self) -> None:
+        empty = self.base / "empty-bin"
+        empty.mkdir(exist_ok=True)
+        offline_env = dict(self.vertex_env(), PATH=str(empty))
+
+        # 32769 is refused on dry-run and live submit before any token read, ont call, upload, or network call.
+        over_camel = self.request_file(
+            name="over-camel.jsonl",
+            lines=[
+                {
+                    "request": {
+                        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                        "generationConfig": {"maxOutputTokens": 32769},
+                    }
+                }
+            ],
+        )
+        for extra in (["--dry-run"], []):
+            rc, out = run_cmd(
+                [str(VERTEX_BIN), "submit", "--model", "gemini-4-neon", "--requests", str(over_camel), *extra],
+                env=offline_env,
+            )
+            self.assertEqual(
+                (rc, out.get("code"), out.get("detail")),
+                (2, "max_output_tokens_over_cap", {"line": 1, "given": 32769, "cap": 32768}),
+                (extra, out),
+            )
+            self.assertFalse(self.ledger.exists())
+
+        # Snake-case max_output_tokens on line 3 (after a blank line on line 2) reports line 3.
+        over_snake = self.base / "over-snake.jsonl"
+        over_snake.write_text(
+            json.dumps({"request": {"contents": [{"role": "user", "parts": [{"text": "ok"}]}]}})
+            + "\n\n"
+            + json.dumps(
+                {
+                    "request": {
+                        "contents": [{"role": "user", "parts": [{"text": "too big"}]}],
+                        "generationConfig": {"max_output_tokens": 40000},
+                    }
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        vx = load_vertex()
+        saved_env = {k: os.environ.get(k) for k in offline_env}
+        os.environ.update(offline_env)
+        self.addCleanup(
+            lambda: [
+                os.environ.__setitem__(k, v) if v is not None else os.environ.pop(k, None)
+                for k, v in saved_env.items()
+            ]
+        )
+        vx.adc_token = mock.Mock(side_effect=AssertionError("adc_token called"))
+        vx.http_json = mock.Mock(side_effect=AssertionError("http_json called"))
+        vx.read_credit_pool_row = mock.Mock(side_effect=AssertionError("ont called"))
+        buf = io.StringIO()
+        args = vx.build_parser().parse_args(
+            ["submit", "--model", "gemini-4-neon", "--requests", str(over_snake)]
+        )
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as ctx:
+            args.func(args)
+        self.assertEqual(int(ctx.exception.code), 2)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["code"], "max_output_tokens_over_cap")
+        self.assertEqual(out["detail"], {"line": 3, "given": 40000, "cap": 32768})
+        vx.adc_token.assert_not_called()
+        vx.http_json.assert_not_called()
+        vx.read_credit_pool_row.assert_not_called()
+        self.assertFalse(self.ledger.exists())
+
+        # Exactly 32768 is admitted; absent maxOutputTokens still defaults to 8192.
+        # On gemini-4-neon@global (in=3, out=15): 4 * 8192 * 15 / 2 = 245760 vs 4 * 32768 * 15 / 2...
+        # 1 request: 32768 * 15 / 2 = 245760 micros; 8192 * 15 / 2 = 61440 micros.
+        at_cap = self.request_file(
+            name="at-cap.jsonl",
+            lines=[
+                {
+                    "request": {
+                        "contents": [{"role": "user", "parts": [{"text": "x"}]}],
+                        "generationConfig": {"maxOutputTokens": 32768},
+                    }
+                }
+            ],
+        )
+        default_req = self.request_file(
+            name="default-req.jsonl",
+            lines=[{"request": {"contents": [{"role": "user", "parts": [{"text": "x"}]}]}}],
+        )
+        rc, cap_out = self.dry_run("submit", "--model", "gemini-4-neon", "--requests", str(at_cap), "--dry-run")
+        self.assertEqual(rc, 0, cap_out)
+        rc, def_out = self.dry_run("submit", "--model", "gemini-4-neon", "--requests", str(default_req), "--dry-run")
+        self.assertEqual(rc, 0, def_out)
+        self.assertGreater(cap_out["worst_case_usd_micros"], 245_760)
+        self.assertLess(def_out["worst_case_usd_micros"], 62_000)
+        self.assertGreater(def_out["worst_case_usd_micros"], 61_440)
 
     # spec: specs/ap/batch-runners.md#R7
     def test_vertex_day_cap_and_two_submits_fit_one_at_a_time(self) -> None:

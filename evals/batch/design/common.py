@@ -37,7 +37,7 @@ MAX_TOKENS = 8000
 # The thinking level of a gemini-* request: the answers' (`--thinking-level`) and a Gemini judge's
 # (`--judge-thinking-level`), both default `low`. Vertex refuses a thinking budget for the gemini-4 models ("Use
 # thinking level instead"), so a Gemini request carries thinkingConfig.thinkingLevel, and since thinking counts
-# against maxOutputTokens, maxOutputTokens is SUBMIT_CAP, the cap of scripts/ap-batch-vertex. A claude-* request does
+# against maxOutputTokens, maxOutputTokens is SUBMIT_CAP, the default of scripts/ap-batch-vertex. A claude-* request does
 # not carry it.
 LEVELS = ("minimal", "low", "medium", "high")
 THINKING_LEVEL = "low"
