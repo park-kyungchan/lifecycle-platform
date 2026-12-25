@@ -323,21 +323,49 @@ mod tests {
     }
     impl Inside {
         fn start(socket: &Path) -> Self {
-            let port = closed_port();
-            let mut child = python(&["inside", &socket.to_string_lossy(), &port.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut stdout = BufReader::new(child.stdout.take().unwrap());
-            let mut line = String::new();
-            stdout.read_line(&mut line).unwrap();
-            assert_eq!(line, "ready\n");
-            Self {
-                child,
-                stdout,
-                port,
+            // `closed_port` releases its listener before Python binds; retry only on EADDRINUSE.
+            for attempt in 0..16 {
+                let port = closed_port();
+                let mut child = python(&["inside", &socket.to_string_lossy(), &port.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let mut stdout = BufReader::new(child.stdout.take().unwrap());
+                let mut line = String::new();
+                stdout.read_line(&mut line).unwrap();
+                if line == "ready\n" {
+                    return Self {
+                        child,
+                        stdout,
+                        port,
+                    };
+                }
+                let status = match wait_within(&mut child, 5) {
+                    Some(status) => status,
+                    None => {
+                        let _ = child.kill();
+                        child.wait().unwrap()
+                    }
+                };
+                let mut err = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = stderr.read_to_string(&mut err);
+                }
+                let in_use = line.is_empty()
+                    && status.code() == Some(1)
+                    && err.starts_with(&format!("ap-egress: cannot listen on 127.0.0.1:{port}: "))
+                    && err.contains("Address already in use");
+                if in_use && attempt + 1 < 16 {
+                    continue;
+                }
+                panic!(
+                    "inside failed on port {port} (attempt {}, status {status:?}): stdout={line:?} stderr={err:?}",
+                    attempt + 1
+                );
             }
+            unreachable!()
         }
         fn connect(&self) -> TcpStream {
             let c = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
