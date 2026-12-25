@@ -2779,13 +2779,12 @@ fn written_wait(file: &Path) -> Option<f64> {
     let v: f64 = text.trim().parse().ok()?;
     (v.is_finite() && v >= 0.0).then(|| (v * 1000.0).round() / 1000.0)
 }
-/// A directory of this call's own, mode 0700, under the temporary directory.
+/// A directory of this call's own, mode 0700, under the temporary directory, locked while alive (R51).
 fn own_temp_dir() -> Option<Stage> {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let dir = std::env::temp_dir().join(format!("ap-check.{}.{n}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
-    Some(Stage(dir))
+    create_locked_stage(dir).ok()
 }
 
 /// Whether the tree holds `engine/` as a directory and `ci/engine.sh` as a regular file, no link among them (R36).
@@ -3128,11 +3127,142 @@ fn here_once(call: &Call, tree: &Tree, lock: &str, deadline: Instant, collect: b
     }
 }
 
-/// Removes the staging directory of one call's payload.
-pub(crate) struct Stage(pub(crate) PathBuf);
+const STAGE_LOCK: &str = "lock";
+const STAGE_SWEEP_AGE: Duration = Duration::from_secs(6 * 3600);
+const STAGE_SWEEP_LIMIT: usize = 50;
+
+/// Removes the staging directory of one call's payload, holding its `lock` descriptor while alive.
+pub(crate) struct Stage(pub(crate) PathBuf, Option<File>);
+impl Stage {
+    /// A staging directory without a `lock` file (for callers outside `ap check` whose names are not swept).
+    pub(crate) fn unlocked(dir: PathBuf) -> Self {
+        Stage(dir, None)
+    }
+}
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+        drop(self.1.take());
+    }
+}
+
+/// Opens `<dir>/lock` close-on-exec without following links and takes an exclusive non-blocking `flock`.
+fn lock_stage(dir: &Path) -> std::io::Result<File> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::from_bits_truncate(0o600);
+    let fd = open(dir.join(STAGE_LOCK), flags, mode)?;
+    flock(&fd, FlockOperation::NonBlockingLockExclusive)?;
+    Ok(File::from(fd))
+}
+
+/// Creates a mode-0700 staging directory and holds an exclusive close-on-exec `flock` on its `lock` file (R51).
+fn create_locked_stage(dir: PathBuf) -> std::io::Result<Stage> {
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    match lock_stage(&dir) {
+        Ok(lock) => Ok(Stage(dir, Some(lock))),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&dir);
+            Err(err)
+        }
+    }
+}
+
+fn is_lower_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, c)| {
+            if [8, 13, 18, 23].contains(&i) {
+                c == b'-'
+            } else {
+                c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
+            }
+        })
+}
+
+fn is_pid_seq(s: &str) -> bool {
+    let Some((pid, seq)) = s.split_once('.') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_stage_dir_name(name: &OsStr) -> bool {
+    let Some(rest) = name.to_str().and_then(|s| s.strip_prefix("ap-check.")) else {
+        return false;
+    };
+    is_lower_uuid(rest) || is_pid_seq(rest)
+}
+
+/// Checks whether `<path>/lock` is absent (`Some(None)`) or can be exclusively flocked without
+/// blocking (`Some(Some(file))`); returns `None` if locked, a symlink, non-regular, or unreadable.
+fn try_lock_existing_stage(path: &Path) -> Option<Option<File>> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, open, openat};
+    use rustix::io::Errno;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = open(path, dir_flags, Mode::empty()).ok()?;
+    let lock_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match openat(&dir, STAGE_LOCK, lock_flags, Mode::empty()) {
+        Err(Errno::NOENT) => Some(None),
+        Err(_) => None,
+        Ok(fd) => {
+            let file = File::from(fd);
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
+            Some(Some(file))
+        }
+    }
+}
+
+/// Removes left `ap-check.<uuid>` and `ap-check.<pid>.<n>` staging directories older than 6 hours,
+/// owned by the effective user, not links, and unlocked or without a `lock` file (R51).
+fn sweep_left_stages(ctx: &Ctx, temp: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(temp) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let euid = rustix::process::geteuid().as_raw();
+    let mut swept = 0usize;
+    for entry in entries {
+        if swept >= STAGE_SWEEP_LIMIT {
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !is_stage_dir_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() || meta.uid() != euid {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age <= STAGE_SWEEP_AGE {
+            continue;
+        }
+        let Some(_lock) = try_lock_existing_stage(&path) else {
+            continue;
+        };
+        if fs::remove_dir_all(&path).is_ok() {
+            swept += 1;
+        }
+    }
+    if swept > 0 {
+        ctx.say(&format!("check: swept {swept} left staging directories"));
     }
 }
 pub(crate) fn to_file(
@@ -3648,15 +3778,12 @@ fn on_pc(
         say("check: pc: no nonce");
         PcErr::Lost
     })?;
-    let stage = ctx.temp_dir().join(format!("ap-check.{nonce}"));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&stage)
-        .map_err(|_| {
-            say("check: pc: no staging directory");
-            PcErr::Lost
-        })?;
-    let stage = Stage(stage);
+    let temp = ctx.temp_dir();
+    sweep_left_stages(ctx, &temp);
+    let stage = create_locked_stage(temp.join(format!("ap-check.{nonce}"))).map_err(|_| {
+        say("check: pc: no staging directory");
+        PcErr::Lost
+    })?;
     let payload = payload(ctx, tree, pc_head, &stage.0).map_err(|step| {
         say(&format!("check: pc: the payload failed at {step}"));
         PcErr::Lost
@@ -9053,5 +9180,87 @@ exec /usr/bin/git "$@"
         ] {
             assert_eq!(skip_rows(bad), None, "{bad}");
         }
+    }
+
+    // spec: specs/ap/check.md#R51
+    #[test]
+    fn r51_stage_lock_is_exclusive_and_close_on_exec() {
+        let stage = own_temp_dir().expect("own_temp_dir creates and locks staging dir");
+        let dir = stage.0.clone();
+        let lock_file = stage.1.as_ref().expect("Stage holds lock descriptor");
+        let flags = rustix::io::fcntl_getfd(lock_file).expect("fcntl_getfd");
+        assert!(
+            flags.contains(rustix::io::FdFlags::CLOEXEC),
+            "stage lock fd must be close-on-exec"
+        );
+        let other = File::open(dir.join(STAGE_LOCK)).expect("open stage lock");
+        let err = rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .expect_err("held lock must refuse another exclusive flock");
+        assert_eq!(err, rustix::io::Errno::WOULDBLOCK);
+        drop(other);
+        drop(stage);
+        assert!(!dir.exists(), "dropping Stage removes directory");
+    }
+
+    // spec: specs/ap/check.md#R51
+    #[test]
+    fn r51_sweep_caps_at_50_and_ignores_non_matching_names() {
+        assert!(is_stage_dir_name(OsStr::new(
+            "ap-check.01234567-89ab-cdef-0123-456789abcdef"
+        )));
+        assert!(is_stage_dir_name(OsStr::new("ap-check.123.0")));
+        for bad in [
+            "ap-check.notes",
+            "ap-check.01234567-89AB-cdef-0123-456789abcdef",
+            "ap-check.123.0.1",
+            "ap-check.123.",
+            "ap-check..0",
+            "ap-check-123.0",
+            "other.123.0",
+        ] {
+            assert!(!is_stage_dir_name(OsStr::new(bad)), "{bad}");
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ap-check-sweep-cap-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(7 * 3600);
+        for i in 0..55 {
+            let entry = dir.join(format!("ap-check.{i}.0"));
+            fs::create_dir(&entry).unwrap();
+            File::open(&entry).unwrap().set_modified(old).unwrap();
+        }
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Io for Capture {
+            fn out(&self, _bytes: &[u8]) {}
+            fn err(&self, bytes: &[u8]) {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+            }
+        }
+        let ctx = Ctx::of(Arc::new(vec![]), Arc::new(Capture(err_buf.clone())));
+        sweep_left_stages(&ctx, &dir);
+        let remaining = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(remaining, 5, "at most 50 directories removed in one sweep");
+        let text = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(text, "check: swept 50 left staging directories\n");
+
+        // Second sweep removes the remaining 5.
+        err_buf.lock().unwrap().clear();
+        sweep_left_stages(&ctx, &dir);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let text = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
+        assert_eq!(text, "check: swept 5 left staging directories\n");
+
+        // Third sweep removes nothing and says nothing.
+        err_buf.lock().unwrap().clear();
+        sweep_left_stages(&ctx, &dir);
+        assert!(err_buf.lock().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
