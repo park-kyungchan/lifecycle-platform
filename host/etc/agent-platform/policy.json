@@ -551,12 +551,12 @@
   "scheduling": {
     "lead_preference": [
       [
-        "agy",
-        "gemini-helium-high"
-      ],
-      [
         "claude",
         "opus"
+      ],
+      [
+        "agy",
+        "gemini-helium-high"
       ]
     ]
   },
