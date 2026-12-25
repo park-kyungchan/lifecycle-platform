@@ -107,12 +107,16 @@ def read_dir_args(raw_dirs):
 own = a.owner_word and a.runtime == "claude" and a.author == "anthropic"
 role, guard = ("same_family_review", []) if own else ("cross_family_review", ["--author-family", a.author])
 read_dirs = read_dir_args([a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
-def ask_part(i):
-    src, out = f"{stem}.p{i + 1}.md", f"{stem}.p{i + 1}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt(f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "", parts[i]), encoding="utf-8")
-    r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-p{i + 1}-{head[:8]}", "--runtime", a.runtime, "--effort", a.effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
+def ask_part(i, again=""):
+    src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i]), encoding="utf-8")
+    r = run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-p{i + 1}{again}-{head[:8]}", "--runtime", a.runtime, "--effort", a.effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
     lines = (Path(out).read_text(encoding="utf-8", errors="replace") if os.path.isfile(out) else "").splitlines()
-    return (lines[0].split()[1], "\n".join(lines[2:]).strip()) if r.returncode == 0 and len(lines) >= 2 and lines[0] in ("Verdict: accept", "Verdict: repair") and lines[1].strip() == head else None
+    # The pair of lines counts wherever it stands, since a model may write a sentence before it: no diff can hold its own head. Two different verdicts are none.
+    at = [k for k in range(len(lines) - 1) if lines[k] in ("Verdict: accept", "Verdict: repair") and lines[k + 1].strip() == head]
+    return (lines[at[0]].split()[1], "\n".join(lines[:at[0]] + lines[at[0] + 2:]).strip()) if r.returncode == 0 and len({lines[k] for k in at}) == 1 else None
 with cf.ThreadPoolExecutor(3) as pool: answers = list(pool.map(ask_part, range(len(parts))))
+# A part without a verdict is asked once more, alone and told why; the verdicts of the others stand.
+answers = [x or ask_part(i, "-again") for i, x in enumerate(answers)]
 who = {"review": started["review"], "role": "lead", "agent": "forest-keeper", "session": a.session}
 if any(x is None for x in answers): ap("close", {**who, "verdict": "abandoned"}); fail("no_verdict", "invalid reviewer output")
 verdict, rep = ("repair" if any(v == "repair" for v, _ in answers) else "accept"), stem + ".report.md"

@@ -29,7 +29,8 @@ elif cmd == 'git':
     elif 'show' in a: print('Review policy')
 elif cmd == 'ap-adhoc-run':
     open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': 'prompt', 'text': open(a[a.index('--prompt-file') + 1]).read()}) + '\\n')
-    open(a[a.index('--out') + 1], 'w').write(S['adhoc_out']); sys.exit(S['adhoc_rc'])
+    out = a[a.index('--out') + 1]; silent = '.p%s.' % S.get('silent_part', 0) in out or S.get('silent_always') and '.p%s-again.' % S['silent_part'] in out
+    open(out, 'w').write('Ready for the next part.' if silent else S['adhoc_out']); sys.exit(S['adhoc_rc'])
 """
 class LeadReviewTest(unittest.TestCase):
     def setUp(self):
@@ -66,6 +67,22 @@ class LeadReviewTest(unittest.TestCase):
         self.cfg["diff"] = "\n".join(lines) + "\n"; self._save(); r = self._run(REVIEW, self._rargs(g, "--part", "180"))
         self.assertEqual(r.returncode, 0, r.stderr); prompts = [c["text"] for c in self._calls("prompt")]
         self.assertGreaterEqual(len(prompts), 3); self.assertTrue(all("diff --git a/big.py b/big.py" in p for p in prompts)); self.assertTrue(all(ln in "\n".join(prompts) for ln in lines))
+    def test_23_only_the_part_without_a_verdict_is_asked_once_more(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "".join(f"diff --git a/f{n}.py b/f{n}.py\n+line_{n}_" + "x" * 90 + "\n" for n in range(3)); self.cfg["silent_part"] = 2; self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180")); self.assertEqual(r.returncode, 0, r.stderr)
+        texts = [c["text"] for c in self._calls("prompt")]; again = [t for t in texts if "ended without a verdict" in t]
+        self.assertEqual((len(texts), len(again)), (4, 1)); self.assertIn("line_1_", again[0]); self.assertNotIn("line_0_", again[0])
+        self.assertTrue(all("none follows here" in t for t in texts))
+        self.log.unlink(); self.cfg["silent_always"] = True; self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "180")); self.assertEqual(r.returncode, 2); self.assertIn("no_verdict", r.stderr); self.assertEqual(len(self._calls("prompt")), 4)
+        self.log.unlink(); self.cfg.update({"silent_part": 0, "silent_always": False, "adhoc_out": f"Verdict: repair\n{HEAD}\n\nBug.\n"}); self._save()
+        self.assertEqual(self._run(REVIEW, self._rargs(g, "--part", "180")).returncode, 1); self.assertEqual(len(self._calls("prompt")), 3)  # a verdict is never asked again
+    def test_24_a_sentence_before_the_verdict_does_not_lose_it(self):
+        g = self.task / "g.md"; g.write_text("Goal."); pair = lambda v: f"Verdict: {v}\n{HEAD}\n"
+        for out, code in [("I searched first.\n" + pair("accept") + "\nFine.\n", 0), ("I searched first.\n" + pair("repair") + "\nBug.\n", 1), (pair("accept") + "\nBug.\n" + pair("repair"), 2), ("Text.\nVerdict: accept\n\n" + HEAD + "\n", 2)]:
+            self.log.unlink(missing_ok=True); self.cfg["adhoc_out"] = out; self._save(); r = self._run(REVIEW, self._rargs(g)); self.assertEqual(r.returncode, code, out)
+            if code < 2: self.assertTrue(r.stdout.startswith(pair("repair" if code else "accept"))); self.assertIn("I searched first.", r.stdout)
     def test_05_owner_word_passed_to_start(self):
         g = self.task / "g.md"; g.write_text("Goal.")
         for extra, want in [((), None), (("--owner-word", "w-1"), "w-1")]:
