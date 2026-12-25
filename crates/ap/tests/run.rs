@@ -19484,6 +19484,8 @@ fn pc_r88_unwritable_debt_file_refuses_author_and_leaves_reviewer_alone() {
         f.ts_launches()
     );
     // A reviewer (look) is not touched by an unwritable debt directory.
+    // Clear `pcbin/mode` so the fake CLI answers as a reviewer instead of returning `done`.
+    std::fs::remove_file(f.t.join("pcbin/mode")).unwrap();
     let (r, rstatus) = f.run(&f.look("r1.md")).unwrap();
     assert_eq!(
         (rstatus, &r["host"], &r["host_reason"]),
@@ -20366,12 +20368,8 @@ esac
             started = started.display(),
             events = events.display(),
         );
-        std::fs::write(&bin, script).unwrap();
-        let _ = forks::forking(|| {
-            Command::new("chmod")
-                .args(["0755", bin.to_str().unwrap()])
-                .status()
-        });
+        executable(&bin, &script);
+        forks::settled();
     };
 
     // Part A: One free place (`max_authors = 1`). Call A is admitted and blocked BEFORE taking
@@ -20517,12 +20515,8 @@ esac
             locked = locked_a.display(),
             release = release_a.display(),
         );
-        std::fs::write(&a_bin, a_script).unwrap();
-        let _ = forks::forking(|| {
-            Command::new("chmod")
-                .args(["0755", a_bin.to_str().unwrap()])
-                .status()
-        });
+        executable(&a_bin, &a_script);
+        forks::settled();
         let b_started_while_a_locked = Arc::new(AtomicBool::new(false));
         let b_flag = b_started_while_a_locked.clone();
         let mem_for_b = shared_mem.clone();
