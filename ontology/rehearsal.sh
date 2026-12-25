@@ -2736,6 +2736,377 @@ lead_refused("plan_finding_as_intent", "w61-plan-unknown", {"finding": f_subj, "
 lead_refused("plan_finding_as_intent", "w61-plan-closed", {"finding": f_close, "intent": i_open}, "finding_not_live")
 lead_refused("plan_finding_as_intent", "w61-plan-dismissed", {"finding": f_dismiss, "intent": i_open}, "finding_not_live")
 
+# 36. work@62: v3_host_restore standing_prune_policy, claude-homes, disregarded_holds, burn-in without 72h, target <= 300B.
+w62_store = STORE.parent / "store-w62"
+w62_store.mkdir(parents=True, exist_ok=True)
+(w62_store / "roles.json").write_bytes((STORE.parent / "store" / "roles.json").read_bytes())
+rc, out = ont_at(w62_store, ["schema", "install", str(SCHEMA)])
+assert rc == 0 and out["result"]["version"] == VERSION, out
+
+def w62_apply(action, rid, params, role="lead", now=NOW):
+    return ont_at(w62_store, ["action", "apply"], {
+        "action_type": action, "request_id": rid, "agent": "rehearsal-w62",
+        "session": "rehearsal-w62", "role": role, "parameters": params,
+    }, now=now, role_env=None)
+
+def w62_ok(action, rid, params, role="lead", now=NOW):
+    rc, ans = w62_apply(action, rid, params, role=role, now=now)
+    assert rc == 0 and ans.get("status") == "ok", (action, rid, rc, ans)
+    return ans["result"]
+
+def w62_refuse(action, rid, params, role="lead", now=NOW, want_failed=None, want_code=None):
+    rc, ans = w62_apply(action, rid, params, role=role, now=now)
+    assert rc == 2 and ans.get("status") == "refused", (action, rid, rc, ans)
+    if want_code is not None:
+        assert ans.get("code") == want_code, (action, rid, want_code, ans)
+    if want_failed is not None:
+        assert want_failed in (ans.get("failed") or []), (action, rid, want_failed, ans)
+    return ans
+
+def w62_fn(name, params, role="lead", now=NOW):
+    rc, ans = ont_at(w62_store, ["fn", name], {"parameters": params}, now=now, role_env=role)
+    assert rc == 0 and "answer" in ans, (name, params, rc, ans)
+    return ans["answer"]
+
+def w62_fn_refuse(name, params, role="lead", now=NOW, want_code=None):
+    rc, ans = ont_at(w62_store, ["fn", name], {"parameters": params}, now=now, role_env=role)
+    assert rc == 2 and ans.get("status") == "refused", (name, params, rc, ans)
+    if want_code is not None:
+        assert ans.get("code") == want_code, (name, want_code, ans)
+    return ans
+
+def w62_make_word(tag, act_class, target, now=NOW):
+    rec = w62_ok("record_request", f"w62-rq-{tag}", {
+        "words": f"owner approves {tag}", "words_verified": True, "record": f"rec-{tag}",
+        "reading": f"reading {tag}", "kind": "order", "topic": "w62", "said_at": utc(now),
+    }, role="lead", now=now)
+    req_id = next(e["id"] for e in rec["edits"] if e["id"]["object_type"] == "request")
+    gw = w62_ok("grant_owner_word", f"w62-gw-{tag}", {
+        "request": req_id, "act_class": act_class, "target": target,
+    }, role="lead", now=now)
+    return next(e["id"] for e in gw["edits"] if e["id"]["object_type"] == "owner_word")
+
+def w62_make_hold(tag, now, subject=None):
+    p = {"effect": f"effect {tag}", "until": f"until {tag}"}
+    if subject is not None:
+        p["subject"] = subject
+    res = w62_ok("set_hold", f"w62-hd-{tag}", p, role="lead", now=now)
+    return next(e["id"] for e in res["edits"] if e["id"]["object_type"] == "hold")
+
+def w62_target(pid, classes, profile, grace, cyc, day, files, canary, min_p, exp, kids, phase, holds=None):
+    base = (
+        f"ap-archive:policy:{pid}:{profile}:{grace}:{cyc}:{day}:{files}:{canary}:{min_p}:{exp}:"
+        f"{','.join(sorted(classes))}:{','.join(sorted(k.upper() for k in kids))}"
+    )
+    if phase == "enforce" and profile == "v1_ciphertext_proof":
+        return base + ":v1-r25-ack"
+    if profile == "v3_host_restore":
+        hk = ",".join(sorted(set(h["native_key"] for h in (holds or []))))
+        return base + ":" + hk
+    return base
+
+W62_T0 = NOW
+W62_EXP = utc(W62_T0 + 30 * 86400)
+W62_KID = "0123456789ABCDEF"
+W62_SCOPE = w59_sha("w62-scope")
+W62_HOST = oid("host", "local")
+w62_ok("declare_host", "w62-dh", {"host": W62_HOST, "machine": "local-vps", "node": "local"}, now=W62_T0)
+W62_CLASSES = ["session-records", "agy-sessions", "claude-homes", "task-dirs", "evals-gt7d", "corpus-releases-old"]
+
+# Point 4: sql_policy_scope_valid for v3_host_restore, v1 and v2.
+def w62_scope(profile, classes, grace=1, cyc=1024, day=2048, files=10, canary=30, kids=None):
+    return w62_fn("sql_policy_scope_valid", {
+        "classes": classes, "verification_profile": profile, "grace_days": grace,
+        "max_bytes_per_cycle": cyc, "max_bytes_per_day": day,
+        "max_files_per_cycle": files, "canary_max_age_days": canary,
+        "allowed_recipient_keyids": [W62_KID] if kids is None else kids,
+    }, now=W62_T0)
+
+assert w62_scope("v3_host_restore", W62_CLASSES, grace=1) == "ok"
+assert w62_scope("v3_host_restore", W62_CLASSES, grace=0) == "v3_grace_too_short"
+assert w62_scope("v3_host_restore", ["rebuildable"], grace=1) == "class_not_allowed_for_v3"
+assert w62_scope("v3_host_restore", ["ont-v2-frozen"], grace=1) == "class_not_allowed_for_v3"
+assert w62_scope("v3_host_restore", ["codex-homes"], grace=1) == "upload_only_class"
+assert w62_scope("v3_host_restore", ["claude-homes"], grace=1, canary=0) == "canary_age_out_of_bounds"
+assert w62_scope("v3_host_restore", ["claude-homes"], grace=1, kids=[]) == "empty_keyids"
+assert w62_scope("v1_ciphertext_proof", ["claude-homes"], grace=7) == "class_requires_v3"
+assert w62_scope("v2_pc_decrypt_attest", ["claude-homes"], grace=7) == "class_requires_v3"
+assert w62_scope("v1_ciphertext_proof", ["evals-gt7d"], grace=7) == "ok"
+assert w62_scope("v1_ciphertext_proof", ["task-dirs"], grace=7) == "class_a_requires_v2"
+assert w62_scope("v2_pc_decrypt_attest", ["task-dirs"], grace=0) == "ok"
+
+# Point 7: word target exact parity for v1/v2, and <= 300B proof + refusal (not cut) for v3_host_restore.
+for prof, ph in (("v1_ciphertext_proof", "grant"), ("v1_ciphertext_proof", "enforce"), ("v2_pc_decrypt_attest", "grant"), ("v2_pc_decrypt_attest", "enforce")):
+    got = w62_fn("sql_policy_word_target", {
+        "policy_id": "pol-61", "classes": ["evals-gt7d"], "verification_profile": prof,
+        "grace_days": 7, "max_bytes_per_cycle": 1024, "max_bytes_per_day": 2048,
+        "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+        "min_dry_run_passes": 1, "expires_at": W62_EXP, "phase": ph,
+    }, now=W62_T0)
+    want = w59_pol_target("pol-61", ["evals-gt7d"], prof, 7, 1024, 2048, 10, 30, 1, W62_EXP, [W62_KID], ph)
+    assert got == want, (prof, ph, got, want)
+
+w62_h39_a = oid("hold", "act-hd-" + "a" * 32)
+w62_h39_b = oid("hold", "act-hd-" + "b" * 32)
+assert len(w62_h39_a["native_key"]) == 39 and len(w62_h39_b["native_key"]) == 39
+t_max_ok = w62_fn("sql_policy_word_target", {
+    "policy_id": "p" * 8, "classes": W62_CLASSES, "verification_profile": "v3_host_restore",
+    "grace_days": 1, "max_bytes_per_cycle": 5368709120, "max_bytes_per_day": 10737418240,
+    "max_files_per_cycle": 50000, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "min_dry_run_passes": 1, "expires_at": W62_EXP, "phase": "grant",
+    "disregarded_holds": [w62_h39_b, w62_h39_a],
+}, now=W62_T0)
+want_max_ok = w62_target("p" * 8, W62_CLASSES, "v3_host_restore", 1, 5368709120, 10737418240, 50000, 30, 1, W62_EXP, [W62_KID], "grant", [w62_h39_b, w62_h39_a])
+assert t_max_ok == want_max_ok and len(t_max_ok.encode("utf-8")) <= 300, (len(t_max_ok.encode("utf-8")), t_max_ok)
+w62_fn_refuse("sql_policy_word_target", {
+    "policy_id": "p" * 40, "classes": W62_CLASSES, "verification_profile": "v3_host_restore",
+    "grace_days": 1, "max_bytes_per_cycle": 5368709120, "max_bytes_per_day": 10737418240,
+    "max_files_per_cycle": 50000, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "min_dry_run_passes": 1, "expires_at": W62_EXP, "phase": "grant",
+    "disregarded_holds": [w62_h39_a, w62_h39_b],
+}, now=W62_T0, want_code="function_answer_too_large")
+
+# Create holds: h1, h2 before grant word (T0+10), h_lifted lifted before grant, h_after set at T0+10 (not strictly before).
+W62_T_GRANT = W62_T0 + 10
+h1 = w62_make_hold("h1", W62_T0, subject=W62_HOST)
+h2 = w62_make_hold("h2", W62_T0 + 1, subject=W62_HOST)
+h_lifted = w62_make_hold("h-lifted", W62_T0, subject=W62_HOST)
+rec_lift = w62_ok("record_request", "w62-rq-lift", {
+    "words": "lift h-lifted", "words_verified": True, "record": "rec-lift",
+    "reading": "lift h-lifted", "kind": "order", "topic": "w62", "said_at": utc(W62_T0 + 2),
+}, now=W62_T0 + 2)
+rq_lift = next(e["id"] for e in rec_lift["edits"] if e["id"]["object_type"] == "request")
+gw_lift = w62_ok("grant_owner_word", "w62-gw-lift", {"request": rq_lift, "act_class": "hold_lift", "hold": h_lifted}, now=W62_T0 + 2)
+ow_lift = next(e["id"] for e in gw_lift["edits"] if e["id"]["object_type"] == "owner_word")
+w62_ok("lift_hold", "w62-lift-hl", {"hold": h_lifted, "reason": "done", "owner_word": ow_lift}, now=W62_T0 + 3)
+h_after = w62_make_hold("h-after", W62_T_GRANT, subject=W62_HOST)
+
+# Grant v3 policy WITHOUT disregarded_holds
+P_NOHOLD_ID = "polv3no"
+P_NOHOLD = oid("standing_prune_policy", P_NOHOLD_ID)
+w_nohold = w62_make_word("g-nohold", "standing_policy_grant", w62_target(P_NOHOLD_ID, W62_CLASSES, "v3_host_restore", 1, 1000, 1500, 10, 30, 1, W62_EXP, [W62_KID], "grant"), now=W62_T_GRANT)
+w62_refuse("grant_standing_prune_policy", "w62-g-bad-class", {
+    "policy": oid("standing_prune_policy", "polbadc"), "policy_id": "polbadc",
+    "classes": ["rebuildable"], "verification_profile": "v3_host_restore",
+    "grace_days": 1, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": w_nohold,
+}, now=W62_T_GRANT, want_failed="policy_scope_invalid")
+w62_refuse("grant_standing_prune_policy", "w62-g-grace0", {
+    "policy": oid("standing_prune_policy", "polbadg"), "policy_id": "polbadg",
+    "classes": ["claude-homes"], "verification_profile": "v3_host_restore",
+    "grace_days": 0, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": w_nohold,
+}, now=W62_T_GRANT, want_failed="policy_scope_invalid")
+w62_refuse("grant_standing_prune_policy", "w62-g-wrong-word", {
+    "policy": P_NOHOLD, "policy_id": P_NOHOLD_ID,
+    "classes": ["claude-homes"], "verification_profile": "v3_host_restore",
+    "grace_days": 1, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": w_nohold,
+}, now=W62_T_GRANT, want_failed="policy_grant_word_invalid")
+w62_ok("grant_standing_prune_policy", "w62-g-nohold-ok", {
+    "policy": P_NOHOLD, "policy_id": P_NOHOLD_ID,
+    "classes": W62_CLASSES, "verification_profile": "v3_host_restore",
+    "grace_days": 1, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": w_nohold,
+}, now=W62_T_GRANT)
+
+# Grant v3 policy WITH 2 disregarded holds; test invalid hold sets first.
+P_V3_ID = "polv3h2"
+P_V3 = oid("standing_prune_policy", P_V3_ID)
+for tag, bad_holds in (
+    ("3holds", [h1, h2, h_after]),
+    ("lifted", [h1, h_lifted]),
+    ("after", [h1, h_after]),
+    ("missing", [oid("hold", "w62-no-such-hold")]),
+):
+    w_bad = w62_make_word(f"g-{tag}", "standing_policy_grant", w62_target("polbadh", ["claude-homes"], "v3_host_restore", 1, 1000, 1500, 10, 30, 1, W62_EXP, [W62_KID], "grant", bad_holds), now=W62_T_GRANT)
+    w62_refuse("grant_standing_prune_policy", f"w62-g-{tag}", {
+        "policy": oid("standing_prune_policy", "polbadh"), "policy_id": "polbadh",
+        "classes": ["claude-homes"], "verification_profile": "v3_host_restore",
+        "grace_days": 1, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+        "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+        "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": w_bad,
+        "disregarded_holds": bad_holds,
+    }, now=W62_T_GRANT, want_failed="policy_disregarded_holds_invalid")
+
+# v1 policy must refuse disregarded_holds
+w_v1_dh = w62_make_word("g-v1dh", "standing_policy_grant", w62_target("polv1dh", ["evals-gt7d"], "v1_ciphertext_proof", 7, 1000, 1500, 10, 30, 1, W62_EXP, [W62_KID], "grant"), now=W62_T_GRANT)
+w62_refuse("grant_standing_prune_policy", "w62-g-v1dh", {
+    "policy": oid("standing_prune_policy", "polv1dh"), "policy_id": "polv1dh",
+    "classes": ["evals-gt7d"], "verification_profile": "v1_ciphertext_proof",
+    "grace_days": 7, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": w_v1_dh,
+    "disregarded_holds": [h1],
+}, now=W62_T_GRANT, want_failed="policy_disregarded_holds_invalid")
+
+# Grant v3 policy with valid 2 disregarded holds [h2, h1] (unsorted input -> canonical sorted target)
+w_v3 = w62_make_word("g-v3", "standing_policy_grant", w62_target(P_V3_ID, W62_CLASSES, "v3_host_restore", 1, 1000, 1500, 10, 30, 1, W62_EXP, [W62_KID], "grant", [h2, h1]), now=W62_T_GRANT)
+w62_ok("grant_standing_prune_policy", "w62-g-v3-ok", {
+    "policy": P_V3, "policy_id": P_V3_ID,
+    "classes": W62_CLASSES, "verification_profile": "v3_host_restore",
+    "grace_days": 1, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+    "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+    "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": w_v3,
+    "disregarded_holds": [h2, h1],
+}, now=W62_T_GRANT)
+
+# Promotion: without pass -> refused; after degraded newest pass -> refused; after 1 clean pass (even after degraded, no 72h wait!) -> ok!
+w_v3_enf = w62_make_word("e-v3", "standing_policy_enforce", w62_target(P_V3_ID, W62_CLASSES, "v3_host_restore", 1, 1000, 1500, 10, 30, 1, W62_EXP, [W62_KID], "enforce", [h1, h2]), now=W62_T_GRANT + 60)
+w62_refuse("promote_standing_prune_policy", "w62-p-nopass", {"policy": P_V3, "policy_id": P_V3_ID, "owner_word": w_v3_enf}, now=W62_T_GRANT + 60, want_failed="policy_burnin_not_met")
+# Clean pass then degraded newest pass -> refused
+w62_ok("record_service_pass", "w62-sp-clean1", {
+    "service": "ap-disk-auto-prune.service", "host": W62_HOST, "trigger": "manual",
+    "started_at": utc(W62_T_GRANT + 10), "ended_at": utc(W62_T_GRANT + 15),
+    "next_due_by": utc(W62_T_GRANT + 3600), "outcome": "ok",
+    "members": [{"member": P_V3_ID, "member_result": "ok", "reason_code": "dry_run_eligible", "detail": "ok"}],
+}, role="prune_runner", now=W62_T_GRANT + 15)
+w62_ok("record_service_pass", "w62-sp-deg", {
+    "service": "ap-disk-auto-prune.service", "host": W62_HOST, "trigger": "manual",
+    "started_at": utc(W62_T_GRANT + 20), "ended_at": utc(W62_T_GRANT + 25),
+    "next_due_by": utc(W62_T_GRANT + 3600), "outcome": "degraded",
+    "members": [
+        {"member": P_V3_ID, "member_result": "failed", "reason_code": "err", "detail": "bad"},
+        {"member": "other-pol", "member_result": "ok", "reason_code": "ok", "detail": "ok"},
+    ],
+}, role="prune_runner", now=W62_T_GRANT + 25)
+w62_refuse("promote_standing_prune_policy", "w62-p-deg", {"policy": P_V3, "policy_id": P_V3_ID, "owner_word": w_v3_enf}, now=W62_T_GRANT + 30, want_failed="policy_burnin_not_met")
+# Another clean pass makes newest pass clean -> promotes immediately without 72h wait!
+w62_ok("record_service_pass", "w62-sp-clean2", {
+    "service": "ap-disk-auto-prune.service", "host": W62_HOST, "trigger": "manual",
+    "started_at": utc(W62_T_GRANT + 35), "ended_at": utc(W62_T_GRANT + 40),
+    "next_due_by": utc(W62_T_GRANT + 3600), "outcome": "ok",
+    "members": [{"member": P_V3_ID, "member_result": "ok", "reason_code": "dry_run_eligible", "detail": "ok"}],
+}, role="prune_runner", now=W62_T_GRANT + 40)
+w62_ok("promote_standing_prune_policy", "w62-p-ok", {"policy": P_V3, "policy_id": P_V3_ID, "owner_word": w_v3_enf}, now=W62_T_GRANT + 45)
+
+# v1 and v2 policies still wait 72h even with a clean pass!
+for pid, prof, cls in (("polv1w", "v1_ciphertext_proof", ["evals-gt7d"]), ("polv2w", "v2_pc_decrypt_attest", ["task-dirs"])):
+    pol = oid("standing_prune_policy", pid)
+    wg = w62_make_word(f"g-{pid}", "standing_policy_grant", w62_target(pid, cls, prof, 7, 1000, 1500, 10, 30, 1, W62_EXP, [W62_KID], "grant"), now=W62_T_GRANT)
+    w62_ok("grant_standing_prune_policy", f"w62-g-{pid}", {
+        "policy": pol, "policy_id": pid, "classes": cls, "verification_profile": prof,
+        "grace_days": 7, "max_bytes_per_cycle": 1000, "max_bytes_per_day": 1500,
+        "max_files_per_cycle": 10, "canary_max_age_days": 30, "allowed_recipient_keyids": [W62_KID],
+        "scope_digest": W62_SCOPE, "min_dry_run_passes": 1, "expires_at": W62_EXP, "owner_word": wg,
+    }, now=W62_T_GRANT)
+    w62_ok("record_service_pass", f"w62-sp-{pid}", {
+        "service": "ap-disk-auto-prune.service", "host": W62_HOST, "trigger": "manual",
+        "started_at": utc(W62_T_GRANT + 50), "ended_at": utc(W62_T_GRANT + 55),
+        "next_due_by": utc(W62_T_GRANT + 3600), "outcome": "ok",
+        "members": [{"member": pid, "member_result": "ok", "reason_code": "dry_run_eligible", "detail": "ok"}],
+    }, role="prune_runner", now=W62_T_GRANT + 55)
+    we = w62_make_word(f"e-{pid}", "standing_policy_enforce", w62_target(pid, cls, prof, 7, 1000, 1500, 10, 30, 1, W62_EXP, [W62_KID], "enforce"), now=W62_T_GRANT + 60)
+    w62_refuse("promote_standing_prune_policy", f"w62-p-{pid}-early", {"policy": pol, "policy_id": pid, "owner_word": we}, now=W62_T_GRANT + 3600, want_failed="policy_burnin_not_met")
+
+# Gate checks (sql_auto_prune_gate_ok) for v3_host_restore!
+# Only h1 and h2 are active (and disregarded by P_V3); h_after was lifted in thought? No, lift h_after now so we can test ok, then add 3rd hold & no-subject hold.
+rec_la = w62_ok("record_request", "w62-rq-la", {
+    "words": "lift h-after", "words_verified": True, "record": "rec-la",
+    "reading": "lift h-after", "kind": "order", "topic": "w62", "said_at": utc(W62_T_GRANT + 100),
+}, now=W62_T_GRANT + 100)
+rq_la = next(e["id"] for e in rec_la["edits"] if e["id"]["object_type"] == "request")
+gw_la = w62_ok("grant_owner_word", "w62-gw-la", {"request": rq_la, "act_class": "hold_lift", "hold": h_after}, now=W62_T_GRANT + 100)
+ow_la = next(e["id"] for e in gw_la["edits"] if e["id"]["object_type"] == "owner_word")
+w62_ok("lift_hold", "w62-lift-ha", {"hold": h_after, "reason": "done", "owner_word": ow_la}, now=W62_T_GRANT + 101)
+
+# Active holds on an intent and on a unit must NOT block v3_host_restore gate!
+i_w62 = oid("intent", "w62-intent")
+w62_ok("draft_intent", "w62-di", {"intent": i_w62, "origin": rq_la, "outcome": "Hold target.", "first_user": "Rehearsal."}, now=W62_T_GRANT + 101)
+w62_ok("assume_intent", "w62-ai", {"intent": i_w62, "reason": "Rehearsal."}, now=W62_T_GRANT + 101)
+u_w62 = oid("unit", "w62-unit")
+w62_ok("add_unit", "w62-au", {"unit": u_w62, "lane": "objective", "class": "plain", "intent": i_w62, "use": "rehearsal", "objective": "Hold target."}, now=W62_T_GRANT + 101)
+w62_make_hold("h-intent", W62_T_GRANT + 102, subject=i_w62)
+w62_make_hold("h-unit", W62_T_GRANT + 102, subject=u_w62)
+
+W62_T_ARCH = W62_T_GRANT + 200
+W62_T_GATE = W62_T_ARCH + 86400 + 10  # > 1 day later
+
+def w62_rec_arch(aid, cls="claude-homes", state="restorable", now=W62_T_ARCH, bytes_=600, files=5, sha=SHA_M1, rem="rem-1", md5=MD5_1, rbytes=700):
+    p = {"archive": oid("offload_archive", aid), "archive_class": cls, "state": state, "word_target": f"ap-archive:{cls}:{aid}"}
+    if bytes_ is not None: p["bytes"] = bytes_
+    if files is not None: p["files"] = files
+    if sha is not None: p["sha256"] = sha
+    if rem is not None: p["remote_id"] = rem
+    if md5 is not None: p["md5"] = md5
+    if rbytes is not None: p["remote_bytes"] = rbytes
+    w62_ok("record_offload_archive", f"w62-ra-{aid}", p, role="watch", now=now)
+    return f"ap-archive:{cls}:{aid}"
+
+def w62_gate(wt, bf=600, now=W62_T_GATE, pk=P_V3_ID):
+    return w62_fn("sql_auto_prune_gate_ok", {"policy_key": pk, "archive_word_target": wt, "bytes_freed": bf}, now=now)
+
+# Good archive (NO verified_at, NO attestation, NO keyid, NO canary!) with h1 & h2 disregarded + intent/unit holds active -> ok!
+wt_ok = w62_rec_arch("ch-ok")
+assert w62_gate(wt_ok) == "ok"
+# Less than 1 day restorable -> grace_not_elapsed
+assert w62_gate(wt_ok, now=W62_T_ARCH + 86400 - 1) == "grace_not_elapsed"
+# Only verified (not restorable) -> archive_state_invalid
+wt_ver = w62_rec_arch("ch-ver", state="verified")
+assert w62_gate(wt_ver) == "archive_state_invalid"
+# Missing proof fields: sha256 & remote_bytes refused by gate; remote_id & md5 also refused at write time by record_offload_archive.
+assert w62_gate(w62_rec_arch("ch-nosh", sha=None)) == "archive_proof_incomplete"
+w62_ok("import_offload_archive", "w62-imp-norb", {
+    "archive": oid("offload_archive", "ch-norb"), "archive_class": "claude-homes", "state": "restorable",
+    "word_target": "ap-archive:claude-homes:ch-norb", "bytes": 600, "files": 5,
+    "sha256": SHA_M1, "remote_id": "rem-1", "md5": MD5_1,
+}, role="lead", now=W62_T_ARCH)
+assert w62_gate("ap-archive:claude-homes:ch-norb") == "archive_proof_incomplete"
+for tag, extra in (("norem", {"md5": MD5_1, "remote_bytes": 700}), ("nomd5", {"remote_id": "rem-1", "remote_bytes": 700})):
+    w62_refuse("record_offload_archive", f"w62-ra-ch-{tag}", {
+        "archive": oid("offload_archive", f"ch-{tag}"), "archive_class": "claude-homes", "state": "restorable",
+        "word_target": f"ap-archive:claude-homes:ch-{tag}", "bytes": 600, "files": 5, "sha256": SHA_M1, **extra,
+    }, role="watch", now=W62_T_ARCH, want_failed="archive_verified_proof_missing")
+# Missing / exceeded bounds
+assert w62_gate(w62_rec_arch("ch-noby", bytes_=None)) == "archive_bytes_missing"
+assert w62_gate(w62_rec_arch("ch-nofi", files=None)) == "archive_files_missing"
+assert w62_gate(wt_ok, bf=601) == "bytes_freed_exceeds_archive"
+assert w62_gate(w62_rec_arch("ch-bigb", bytes_=1001), bf=100) == "bytes_cycle_exceeded"
+assert w62_gate(w62_rec_arch("ch-bigf", files=11), bf=100) == "files_cycle_exceeded"
+# Policy still in dry_run -> policy_not_enforced
+assert w62_gate(wt_ok, pk=P_NOHOLD_ID) == "policy_not_enforced"
+# Expired policy -> policy_expired
+assert w62_gate(wt_ok, now=W62_T0 + 31 * 86400) == "policy_expired"
+# Third active hold on host -> active_hold_blocks_prune
+h3 = w62_make_hold("h3-host", W62_T_GATE - 5, subject=W62_HOST)
+assert w62_gate(wt_ok) == "active_hold_blocks_prune"
+rec_l3 = w62_ok("record_request", "w62-rq-l3", {
+    "words": "lift h3", "words_verified": True, "record": "rec-l3",
+    "reading": "lift h3", "kind": "order", "topic": "w62", "said_at": utc(W62_T_GATE - 3),
+}, now=W62_T_GATE - 3)
+rq_l3 = next(e["id"] for e in rec_l3["edits"] if e["id"]["object_type"] == "request")
+gw_l3 = w62_ok("grant_owner_word", "w62-gw-l3", {"request": rq_l3, "act_class": "hold_lift", "hold": h3}, now=W62_T_GATE - 3)
+ow_l3 = next(e["id"] for e in gw_l3["edits"] if e["id"]["object_type"] == "owner_word")
+w62_ok("lift_hold", "w62-lift-h3", {"hold": h3, "reason": "done", "owner_word": ow_l3}, now=W62_T_GATE - 2)
+# Legacy active hold without subject (cannot be created by set_hold) -> active_hold_blocks_prune
+w62_db = sqlite3.connect(str(w62_store / "work.sqlite"))
+ins_head(w62_db, "hold", "w62-h-nosub", {"status": "active", "effect": "legacy", "until": "done", "set_at": utc(W62_T0)})
+w62_db.commit()
+w62_db.close()
+assert w62_gate(wt_ok) == "active_hold_blocks_prune"
+w62_db = sqlite3.connect(str(w62_store / "work.sqlite"))
+w62_db.execute("DELETE FROM heads WHERE type = 'hold' AND key = 'w62-h-nosub'")
+w62_db.commit()
+w62_db.close()
+
+# Auto-prune + close WITHOUT owner_word succeeds, and 24h ceiling then refuses a second 1000-byte archive!
+w62_ok("auto_prune_offload_archive", "w62-ap-ok", {
+    "archive": oid("offload_archive", "ch-ok"), "policy": P_V3, "policy_key": P_V3_ID, "deleted": 5, "bytes_freed": 600,
+}, role="prune_runner", now=W62_T_GATE)
+w62_ok("close_offload_archive", "w62-cl-ok", {
+    "archive": oid("offload_archive", "ch-ok"), "prune_policy_id": P_V3_ID,
+}, role="prune_runner", now=W62_T_GATE)
+wt_day = w62_rec_arch("ch-day", bytes_=950, now=W62_T_ARCH)
+assert w62_gate(wt_day, bf=950) == "bytes_day_exceeded"  # 600 + 950 = 1550 > 1500
+
+# Revoked policy refuses
+w62_ok("revoke_standing_prune_policy", "w62-rev-v3", {"policy": P_V3, "revoke_reason": "done"}, role="prune_runner", now=W62_T_GATE)
+assert w62_gate(wt_day, bf=500) == "policy_not_active"
+
 print("work schema rehearsal: ok")
 
 PY
