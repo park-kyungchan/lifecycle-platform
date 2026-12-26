@@ -23097,3 +23097,231 @@ fn r93_ok_run_has_null_cause_and_old_record_without_cause_resumes() {
     assert_eq!((status2, v2["state"].as_str()), (0, Some("ok")), "{v2}");
     assert!(v2["cause"].is_null(), "{v2}");
 }
+
+// spec: specs/ap/run.md#R88
+#[test]
+fn pc_r88_collect_settles_file_before_unlock() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct CollectSpy {
+        inner: Fake,
+        owed_path: PathBuf,
+        saw_locked: Arc<AtomicBool>,
+        saw_unlocked_file: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        watcher: Option<std::thread::JoinHandle<()>>,
+    }
+    impl CollectSpy {
+        fn start_watcher(&mut self) {
+            if self.watcher.is_some() {
+                return;
+            }
+            let p2 = self.owed_path.clone();
+            let locked = Arc::clone(&self.saw_locked);
+            let unlocked = Arc::clone(&self.saw_unlocked_file);
+            let done = Arc::clone(&self.done);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            self.watcher = Some(std::thread::spawn(move || {
+                // Confirm collect_for holds the flock before watching for release.
+                let file = std::fs::File::open(&p2).expect("open owed debt");
+                let err = file
+                    .try_lock()
+                    .expect_err("collect_for must hold debt lock");
+                assert!(matches!(err, std::fs::TryLockError::WouldBlock), "{err:?}");
+                locked.store(true, Ordering::Relaxed);
+                let _ = ready_tx.send(());
+                while !done.load(Ordering::Relaxed) {
+                    if file.try_lock().is_ok() {
+                        if p2.exists() {
+                            unlocked.store(true, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    std::hint::spin_loop();
+                }
+            }));
+            ready_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("watcher observed lock");
+        }
+    }
+    impl System for CollectSpy {
+        fn call(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            ms: u64,
+        ) -> ap::host::Answer {
+            if program == "systemctl" && args.first().map(String::as_str) == Some("is-active") {
+                self.start_watcher();
+            }
+            self.inner.call(program, args, input, ms)
+        }
+        fn call_limit(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            ms: u64,
+            out_limit: u64,
+        ) -> ap::host::Answer {
+            self.inner.call_limit(program, args, input, ms, out_limit)
+        }
+        fn launch(
+            &mut self,
+            argv: &[String],
+            env: &[(String, String)],
+            cwd: &str,
+            files: [std::fs::File; 3],
+        ) -> std::io::Result<std::process::Child> {
+            self.inner.launch(argv, env, cwd, files)
+        }
+        fn units(&self) -> bool {
+            self.inner.units()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let mut saw_unlocked_file = false;
+    for _ in 0..10 {
+        let inner = Fake::owing("author-fail");
+        let owed_path = inner.owed().remove(0);
+        let req = inner.look("y.md");
+        let mut spy = CollectSpy {
+            inner,
+            owed_path,
+            saw_locked: Arc::new(AtomicBool::new(false)),
+            saw_unlocked_file: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
+            watcher: None,
+        };
+        let (v, status) = ap::run::execute(&mut spy, &req).unwrap();
+        spy.done.store(true, Ordering::Relaxed);
+        spy.watcher.take().expect("watcher started").join().unwrap();
+        assert_eq!(status, 0, "{v}");
+        assert!(spy.saw_locked.load(Ordering::Relaxed));
+        assert_eq!(spy.inner.record("x.md")["patch_reason"], "pc_patch_late");
+        assert!(spy.inner.owed().is_empty());
+        if spy.saw_unlocked_file.load(Ordering::Relaxed) {
+            saw_unlocked_file = true;
+            break;
+        }
+    }
+    assert!(
+        !saw_unlocked_file,
+        "debt file was unlocked before it was removed"
+    );
+}
+
+// spec: specs/ap/run.md#R77
+#[test]
+fn pc_r77_unreadable_places_dir_is_unreachable() {
+    let mut f = Fake::new();
+    f.pc();
+    f.mode("a1", "answer");
+    std::fs::write(f.p("bin/answer"), "Verdict: accept\nhead").unwrap();
+    // A regular file where pc-places belongs makes read_dir fail with NotADirectory (not NotFound).
+    std::fs::write(f.p("pc-places"), "not a directory").unwrap();
+    let (v, status) = f.run(&f.look("x.md")).unwrap();
+    assert_eq!(status, 0, "{v}");
+    assert_eq!(
+        (&v["host"], &v["host_reason"], &v["host_bound"]),
+        (&json!("local"), &json!("pc_unreachable"), &Value::Null),
+        "{v}"
+    );
+    assert!(f.here_ran() && f.ts_launches().is_empty(), "{v}");
+    assert!(
+        f.ts_call("ap-stage-probe").is_empty(),
+        "must not send probe when pc-places cannot be read: {v}"
+    );
+}
+
+// spec: specs/ap/run.md#R84
+#[test]
+fn pc_r84_unreadable_head_at_admission_refuses() {
+    // 1. A Git repository with no commit yet refuses worktree_unreadable@cwd.
+    let mut f = Fake::new();
+    f.pc();
+    let empty_repo = f.p("empty-repo");
+    std::fs::create_dir_all(&empty_repo).unwrap();
+    let init = Command::new("git")
+        .args(["-C", &empty_repo, "init", "-q", "-b", "main"])
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let mut r = f.pc_author("implementer", "x.md");
+    r["cwd"] = json!(empty_repo);
+    assert_eq!(code(f.run(&r)), "worktree_unreadable@cwd", "{r}");
+    assert!(f.launches.is_empty() && f.ts_calls().is_empty());
+
+    // 2. A failing rev-parse HEAD^{commit} call refuses with git_timeout after one retry.
+    struct HeadTimeoutSpy {
+        inner: Fake,
+        head_calls: usize,
+    }
+    impl System for HeadTimeoutSpy {
+        fn call(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            ms: u64,
+        ) -> ap::host::Answer {
+            self.inner.call(program, args, input, ms)
+        }
+        fn call_limit(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: &Value,
+            ms: u64,
+            out_limit: u64,
+        ) -> ap::host::Answer {
+            if program == "env" && args.iter().any(|a| a == "HEAD^{commit}") {
+                self.head_calls += 1;
+                return Err(Failure {
+                    code: "process_failed",
+                    field: "env".into(),
+                    detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
+                });
+            }
+            self.inner.call_limit(program, args, input, ms, out_limit)
+        }
+        fn launch(
+            &mut self,
+            argv: &[String],
+            env: &[(String, String)],
+            cwd: &str,
+            files: [std::fs::File; 3],
+        ) -> std::io::Result<std::process::Child> {
+            self.inner.launch(argv, env, cwd, files)
+        }
+        fn units(&self) -> bool {
+            self.inner.units()
+        }
+        fn policy_file(&self) -> Option<PathBuf> {
+            self.inner.policy_file()
+        }
+        fn environment(&self) -> Vec<(String, String)> {
+            self.inner.environment()
+        }
+    }
+    let mut spy = HeadTimeoutSpy {
+        inner: Fake::new(),
+        head_calls: 0,
+    };
+    spy.inner.pc();
+    let r = spy.inner.pc_author("implementer", "t.md");
+    let err = ap::run::execute(&mut spy, &r).unwrap_err();
+    assert_eq!(err.code, "worktree_unreadable");
+    assert_eq!(err.field, "cwd");
+    assert_eq!(err.detail, json!("git_timeout"));
+    assert_eq!(spy.head_calls, 2, "timeout must retry once");
+}

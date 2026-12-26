@@ -761,14 +761,29 @@ fn reserve_place(s: &impl System, role: &str) -> Option<PlaceHold> {
 }
 /// Counts live pending places held under `pc-places` as `(total, light)`, removing any orphaned
 /// file whose holder exited or was killed. Unknown or unreadable entries count as heavy.
-fn pending_places(s: &impl System) -> (u64, u64) {
+/// Only an absent directory counts as `(0, 0)`; any other read error returns `None` so no stage
+/// is admitted past a place that may be given.
+fn pending_places(s: &impl System) -> Option<(u64, u64)> {
     use rustix::fs::{FlockOperation, Mode, OFlags, flock, open};
     use std::io::Read;
-    let Ok(entries) = fs::read_dir(places_dir(s)) else {
-        return (0, 0);
+    let dir = places_dir(s);
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some((0, 0)),
+        Err(e) => {
+            eprintln!("ap run: {}: {e}; pending places unreadable", dir.display());
+            return None;
+        }
     };
     let (mut total, mut light) = (0u64, 0u64);
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                eprintln!("ap run: {}: {e}; pending places unreadable", dir.display());
+                return None;
+            }
+        };
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
             continue;
@@ -811,7 +826,7 @@ fn pending_places(s: &impl System) -> (u64, u64) {
             }
         }
     }
-    (total, light)
+    Some((total, light))
 }
 /// Takes the exclusive FIFO queue lock `path` within `limit`. Returns `Ok(Some((file, queued)))`
 /// where `queued` is true when this call waited behind another holder, or `Ok(None)` on timeout.
@@ -1044,7 +1059,9 @@ fn decide(
     );
     // Count unshown local places before sending the probe so a stage that takes its lock and
     // removes its place file while the probe is in flight cannot be missed by both (R58, R77).
-    let (pending_total, pending_review) = pending_places(s);
+    let Some((pending_total, pending_review)) = pending_places(s) else {
+        return Place::Here("pc_unreachable");
+    };
     let Some(out) = call(s, &["ssh", &stages.ssh, &text], PROBE_MS) else {
         return Place::Here("pc_unreachable");
     };
@@ -1693,11 +1710,14 @@ pub(super) fn empty_files(bytes: &[u8]) -> (usize, Vec<String>) {
 }
 /// The file that says that an author's launch on the PC may still owe its patch (R88 (d)), locked
 /// while the `ap run` that made the launch lives.
-pub(super) struct Owed(PathBuf, #[allow(dead_code, reason = "holds the lock")] File);
+pub(super) struct Owed(PathBuf, File);
 impl Owed {
-    /// The PC answered, or nothing was launched: nothing is owed.
+    /// The PC answered, or nothing was launched: nothing is owed. Remove the file before
+    /// unlocking so another caller cannot acquire the lock on a settled debt file; unlock
+    /// explicitly so a child forked by another thread cannot keep the flock alive.
     pub(super) fn settle(self) {
         let _ = fs::remove_file(&self.0);
+        let _ = self.1.unlock();
     }
 }
 /// Where a patch of the launch `nonce` goes when the directory of its `out` cannot take it (R88 (g)):
@@ -1956,7 +1976,6 @@ pub(super) fn collect_for(s: &mut impl System, stages: &Stages, target_key: &str
                 if disp.settle {
                     held_lock.1 = false;
                     if let Some(f) = held_lock.0.take() {
-                        let _ = f.unlock();
                         Owed(path, f).settle();
                     }
                 } else {
