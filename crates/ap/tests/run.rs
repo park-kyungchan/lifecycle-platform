@@ -22600,3 +22600,135 @@ fn front_end_apply_rest_escapes_glob_characters() {
     assert!(!f.t.join("cwd/app/[slug]/page.css").exists());
     assert!(!f.t.join("cwd/app/q?s*b\\x.css").exists());
 }
+
+// spec: specs/ap/run.md#R92
+// spec: specs/ap/door.md#R9
+#[test]
+fn front_end_over_objects_reads_unit_objects() {
+    let setup = |f: &mut Fake| {
+        let repo = f.t.join("repo");
+        let wt = f.t.join("wt");
+        let uobj = f.t.join("uobj");
+        let heads = f.t.join("heads");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(uobj.join("info")).unwrap();
+        std::fs::create_dir_all(&heads).unwrap();
+        init_local_git(&repo);
+        let rp = repo.to_str().unwrap();
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        std::fs::write(repo.join("web/keep.css"), "a{}\n").unwrap();
+        git_in(rp, &["add", "web/keep.css"]);
+        git_in(rp, &["commit", "-q", "-m", "add css"]);
+        let head = git_in(rp, &["rev-parse", "HEAD"]);
+        git_in(rp, &["update-ref", "refs/remotes/origin/main", &head]);
+        git_in(
+            rp,
+            &["worktree", "add", "-q", "-b", "stage", wt.to_str().unwrap()],
+        );
+        std::fs::write(
+            uobj.join("info/alternates"),
+            format!("{}\n", repo.join(".git/objects").to_str().unwrap()),
+        )
+        .unwrap();
+        f.policy_is(&fe_policy(f));
+        f.mode("a1", "script");
+        (repo, wt, uobj, heads)
+    };
+    let req_with_over = |f: &Fake, out: &str, repo: &Path, wt: &Path, uobj: &Path, heads: &Path| {
+        let mut r = f.request(out);
+        r["role"] = json!("implementer");
+        r["cwd"] = json!(wt.to_str().unwrap());
+        r["limits"] = json!({
+            "scratch": f.p("scratch"),
+            "write": [wt.to_str().unwrap()],
+            "over": [
+                [uobj.to_str().unwrap(), repo.join(".git/objects").to_str().unwrap()],
+                [heads.to_str().unwrap(), repo.join(".git/refs/heads").to_str().unwrap()]
+            ]
+        });
+        r
+    };
+    // 1. Untouched listed file passes when a commit lies in the over source.
+    {
+        let mut f = Fake::new();
+        let (repo, wt, uobj, heads) = setup(&mut f);
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            format!(
+                "export GIT_OBJECT_DIRECTORY='{}' GIT_ALTERNATE_OBJECT_DIRECTORIES='{}'\n\
+                 echo unit-only > staged.txt && git add staged.txt && \
+                 git -c user.name=t -c user.email=t@t commit -q -m staged && echo done\n",
+                uobj.display(),
+                repo.join(".git/objects").display()
+            ),
+        )
+        .unwrap();
+        let r = req_with_over(&f, "over-ok.md", &repo, &wt, &uobj, &heads);
+        let (v, status) = f.run_exact(&r).unwrap();
+        assert_eq!((status, v["state"].as_str()), (0, Some("ok")), "{v}");
+        assert!(v.get("front_end_unread").is_none(), "{v}");
+        assert!(v.get("front_end_not_yours").is_none(), "{v}");
+    }
+    // 2. Edited listed file committed into the over source ends front_end_not_yours naming it.
+    {
+        let mut f = Fake::new();
+        let (repo, wt, uobj, heads) = setup(&mut f);
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            format!(
+                "export GIT_OBJECT_DIRECTORY='{}' GIT_ALTERNATE_OBJECT_DIRECTORIES='{}'\n\
+                 echo 'b{{}}' > web/keep.css && git add web/keep.css && \
+                 git -c user.name=t -c user.email=t@t commit -q -m edit && echo done\n",
+                uobj.display(),
+                repo.join(".git/objects").display()
+            ),
+        )
+        .unwrap();
+        let r = req_with_over(&f, "over-css.md", &repo, &wt, &uobj, &heads);
+        let (v, status) = f.run_exact(&r).unwrap();
+        assert_eq!(
+            (status, v["state"].as_str(), v["unmet"].as_str()),
+            (3, Some("failed"), Some("front_end_not_yours")),
+            "{v}"
+        );
+        assert_eq!(
+            v["front_end_not_yours"]["paths"],
+            json!(["web/keep.css"]),
+            "{v}"
+        );
+    }
+    // 3. Without an over pair for objects, front_end_unread carries Git's first error line.
+    {
+        let mut f = Fake::new();
+        let (repo, wt, uobj, _heads) = setup(&mut f);
+        std::fs::write(
+            f.t.join("bin/script-a1.sh"),
+            format!(
+                "export GIT_OBJECT_DIRECTORY='{}' GIT_ALTERNATE_OBJECT_DIRECTORIES='{}'\n\
+                 echo unit-only > staged.txt && git add staged.txt && \
+                 git -c user.name=t -c user.email=t@t commit -q -m staged && echo done\n",
+                uobj.display(),
+                repo.join(".git/objects").display()
+            ),
+        )
+        .unwrap();
+        let mut r = f.request("over-unread.md");
+        r["role"] = json!("implementer");
+        r["cwd"] = json!(wt.to_str().unwrap());
+        r["limits"] = json!({
+            "scratch": f.p("scratch"),
+            "write": [wt.to_str().unwrap()]
+        });
+        let (v, status) = f.run_exact(&r).unwrap();
+        assert_eq!(
+            (status, v["state"].as_str(), v["unmet"].as_str()),
+            (3, Some("failed"), Some("front_end_unread")),
+            "{v}"
+        );
+        let detail = v["front_end_unread"]["detail"].as_str().unwrap_or("");
+        assert!(
+            detail.contains("git status failed: fatal: bad object HEAD"),
+            "{v}"
+        );
+    }
+}

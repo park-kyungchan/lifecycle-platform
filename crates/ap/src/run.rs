@@ -296,6 +296,7 @@ impl FrontEndList {
 struct TreeSnap {
     top: String,
     list: FrontEndList,
+    over_objects: Option<String>,
     head: Option<String>,
     files: std::collections::BTreeMap<String, String>,
 }
@@ -3943,7 +3944,7 @@ fn git_merge_base(
     } else if r.exit == Some(1) {
         Ok(None)
     } else {
-        Err(fe_unread("git merge-base failed"))
+        Err(fe_unread_git("git merge-base failed", &r))
     }
 }
 fn hash_bytes_no_filters(
@@ -3984,9 +3985,70 @@ fn hash_bytes_no_filters(
     )
     .map_err(|_| fe_unread("hash-object failed for symlink"))?;
     if !out.success {
-        return Err(fe_unread("hash-object failed for symlink"));
+        return Err(fe_unread_git("hash-object failed for symlink", &out));
     }
     parse_oid(&out.stdout, "bad hash-object oid for symlink")
+}
+fn git_error_first_line(reply: &crate::host::Reply) -> Option<String> {
+    if !reply.stdout.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&reply.bytes);
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(line.chars().take(200).collect())
+}
+fn fe_unread_git(prefix: &str, reply: &crate::host::Reply) -> Failure {
+    match git_error_first_line(reply) {
+        Some(line) => fe_unread(format!("{prefix}: {line}")),
+        None => fe_unread(prefix),
+    }
+}
+fn with_alternate_objects(clean: &[(String, String)], alt: Option<&str>) -> Vec<(String, String)> {
+    let Some(u) = alt else {
+        return clean.to_vec();
+    };
+    let mut env: Vec<(String, String)> = clean
+        .iter()
+        .filter(|(k, _)| k != "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .cloned()
+        .collect();
+    env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES".to_owned(), u.to_owned()));
+    env
+}
+fn front_end_objects_source(
+    s: &mut impl System,
+    clean: &[(String, String)],
+    top: &str,
+    over: &[(String, String)],
+) -> Result<Option<String>, Failure> {
+    if over.is_empty() {
+        return Ok(None);
+    }
+    let reply = git(s, clean, top, &["rev-parse", "--git-path", "objects"])
+        .map_err(|_| fe_unread("git rev-parse --git-path objects failed"))?;
+    if !reply.success {
+        return Err(fe_unread_git(
+            "git rev-parse --git-path objects failed",
+            &reply,
+        ));
+    }
+    let raw = std::str::from_utf8(&reply.stdout)
+        .map(|t| t.trim_end_matches(&['\n', '\r'][..]))
+        .ok()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| fe_unread("empty git objects path"))?;
+    let p = Path::new(raw);
+    let obj_path = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(top).join(p)
+    };
+    let resolved_obj = std::fs::canonicalize(&obj_path).unwrap_or(obj_path);
+    let found = over.iter().rev().find_map(|(src, target)| {
+        let t = std::fs::canonicalize(target).unwrap_or_else(|_| PathBuf::from(target));
+        (t == resolved_obj).then(|| src.clone())
+    });
+    Ok(found)
 }
 fn fe_unread(detail: impl Into<String>) -> Failure {
     fail("front_end_list_unread", "cwd", json!(detail.into()))
@@ -4085,7 +4147,12 @@ fn git_head_oid(
     if sym.success {
         Ok(None)
     } else {
-        Err(fe_unread("HEAD unreadable"))
+        let err_reply = if git_error_first_line(&sym).is_some() {
+            &sym
+        } else {
+            &r
+        };
+        Err(fe_unread_git("HEAD unreadable", err_reply))
     }
 }
 struct RawFrontEndList {
@@ -4102,7 +4169,7 @@ fn read_fe_list_at(
     let out = git(s, clean, top, &["ls-tree", "-z", rev, "--", list_path])
         .map_err(|_| fe_unread(format!("ls-tree failed at {rev}")))?;
     if !out.success {
-        return Err(fe_unread(format!("ls-tree failed at {rev}")));
+        return Err(fe_unread_git(&format!("ls-tree failed at {rev}"), &out));
     }
     if out.stdout.is_empty() {
         return Ok(None);
@@ -4133,7 +4200,7 @@ fn read_fe_list_at(
     let cat = git(s, clean, top, &["cat-file", "blob", oid])
         .map_err(|_| fe_unread(format!("cat-file failed at {rev}")))?;
     if !cat.success {
-        return Err(fe_unread(format!("cat-file failed at {rev}")));
+        return Err(fe_unread_git(&format!("cat-file failed at {rev}"), &cat));
     }
     let v: Value = serde_json::from_slice(&cat.stdout)
         .map_err(|_| fe_unread(format!("{list_path} is not valid JSON at {rev}")))?;
@@ -4263,7 +4330,10 @@ fn hash_tree_entry(
             {
                 return Ok(None);
             }
-            return Err(fe_unread(format!("hash-object failed for {rel}")));
+            return Err(fe_unread_git(
+                &format!("hash-object failed for {rel}"),
+                &out,
+            ));
         }
         let oid = parse_oid(&out.stdout, &format!("bad hash-object oid for {rel}"))?;
         Ok(Some(format!("{mode}:{oid}")))
@@ -4289,7 +4359,7 @@ fn collect_matching_paths(
     let tracked = git_limit(s, clean, top, &["ls-files", "-z"], FE_PATH_LIST_LIMIT)
         .map_err(|_| fe_unread("git ls-files failed"))?;
     if !tracked.success {
-        return Err(fe_unread("git ls-files failed"));
+        return Err(fe_unread_git("git ls-files failed", &tracked));
     }
     for entry in tracked.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
         push(entry);
@@ -4303,7 +4373,7 @@ fn collect_matching_paths(
     )
     .map_err(|_| fe_unread("git status failed"))?;
     if !st.success {
-        return Err(fe_unread("git status failed"));
+        return Err(fe_unread_git("git status failed", &st));
     }
     let fields: Vec<&[u8]> = st.stdout.split(|b| *b == 0).collect();
     let mut i = 0;
@@ -4358,6 +4428,7 @@ fn snapshot_tree(
     Ok(TreeSnap {
         top: top.to_owned(),
         list: list.clone(),
+        over_objects: None,
         head,
         files,
     })
@@ -4372,7 +4443,7 @@ fn hash_rev_entry(
     let out = git(s, clean, top, &["ls-tree", "-z", rev, "--", rel])
         .map_err(|_| fe_unread(format!("ls-tree failed at {rev}")))?;
     if !out.success {
-        return Err(fe_unread(format!("ls-tree failed at {rev}")));
+        return Err(fe_unread_git(&format!("ls-tree failed at {rev}"), &out));
     }
     if out.stdout.is_empty() {
         return Ok(None);
@@ -4408,6 +4479,8 @@ fn diff_tree_snap(
     clean: &[(String, String)],
     before: &TreeSnap,
 ) -> Result<Vec<String>, Failure> {
+    let env = with_alternate_objects(clean, before.over_objects.as_deref());
+    let clean = env.as_slice();
     let after = snapshot_tree(s, clean, &before.top, &before.list)?;
     let mut changed = std::collections::BTreeSet::new();
     for (p, h) in &before.files {
@@ -4432,7 +4505,7 @@ fn diff_tree_snap(
                 )
                 .map_err(|_| fe_unread("git diff failed"))?;
                 if !d.success {
-                    return Err(fe_unread("git diff failed"));
+                    return Err(fe_unread_git("git diff failed", &d));
                 }
                 for entry in d.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
                     if let Ok(p) = std::str::from_utf8(entry)
@@ -4455,7 +4528,7 @@ fn diff_tree_snap(
                 )
                 .map_err(|_| fe_unread("git ls-tree failed"))?;
                 if !d.success {
-                    return Err(fe_unread("git ls-tree failed"));
+                    return Err(fe_unread_git("git ls-tree failed", &d));
                 }
                 for entry in d.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
                     if let Ok(p) = std::str::from_utf8(entry)
@@ -6016,7 +6089,14 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
             let clean_env = base_env(s, &[]);
             let mut snaps = Vec::with_capacity(q.front_end_trees.len());
             for (top, list) in &q.front_end_trees {
-                match snapshot_tree(s, &clean_env, top, list) {
+                match front_end_objects_source(s, &clean_env, top, &q.limits.over).and_then(
+                    |over_objects| {
+                        let tree_env = with_alternate_objects(&clean_env, over_objects.as_deref());
+                        let mut snap = snapshot_tree(s, &tree_env, top, list)?;
+                        snap.over_objects = over_objects;
+                        Ok(snap)
+                    },
+                ) {
                     Ok(snap) => snaps.push(snap),
                     Err(f) => {
                         let _ = std::fs::remove_file(record_path(&q.out));
