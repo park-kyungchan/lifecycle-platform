@@ -118,6 +118,7 @@ enum CauseLevel {
     Launch,
     Model,
     Patch,
+    Ours,
 }
 impl CauseLevel {
     const fn word(self) -> &'static str {
@@ -128,6 +129,7 @@ impl CauseLevel {
             Self::Launch => "launch",
             Self::Model => "model",
             Self::Patch => "patch",
+            Self::Ours => "ours",
         }
     }
 }
@@ -217,6 +219,8 @@ enum CauseCode {
     PcPatchWaiting,
     FrontEndNotYours,
     FrontEndUnread,
+    // ours
+    DriverGone,
 }
 impl CauseCode {
     const fn word(self) -> &'static str {
@@ -298,6 +302,7 @@ impl CauseCode {
             Self::PcPatchWaiting => "pc_patch_waiting",
             Self::FrontEndNotYours => "front_end_not_yours",
             Self::FrontEndUnread => "front_end_unread",
+            Self::DriverGone => "driver_gone",
         }
     }
     const fn level(self) -> CauseLevel {
@@ -379,6 +384,7 @@ impl CauseCode {
             | Self::PcPatchWaiting
             | Self::FrontEndNotYours
             | Self::FrontEndUnread => CauseLevel::Patch,
+            Self::DriverGone => CauseLevel::Ours,
         }
     }
     fn to_value(self) -> Value {
@@ -3301,7 +3307,7 @@ pub(crate) fn glob(pattern: &str, line: &str) -> bool {
 /// The temporary name is unique per write and created exclusively, so it is never a file of
 /// another run (whose `out` may be any name).
 pub(crate) fn write(path: &str, bytes: &[u8]) -> Result<(), Failure> {
-    write_with(path, bytes, None)
+    write_with(path, bytes, None, false)
 }
 #[cfg(test)]
 type RecordHook = Box<dyn FnMut(&str, &Path) -> std::io::Result<()>>;
@@ -3338,9 +3344,23 @@ fn record_sync_dir(path: &Path) -> std::io::Result<()> {
 fn record_sync_dir(path: &Path) -> std::io::Result<()> {
     sync_parent(path)
 }
-/// `write` with the mode every temporary name is created with (the default options' when none).
-fn write_with(path: &str, bytes: &[u8], mode: Option<u32>) -> Result<(), Failure> {
-    use std::os::unix::fs::OpenOptionsExt;
+/// `write` with the mode every temporary name is created with (the default options' when none),
+/// optionally preserving the existing file's uid/gid across the atomic rename.
+fn write_with(
+    path: &str,
+    bytes: &[u8],
+    mode: Option<u32>,
+    keep_owner: bool,
+) -> Result<(), Failure> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let existing_owner = if keep_owner {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_file())
+            .map(|m| (m.uid(), m.gid()))
+    } else {
+        None
+    };
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -3353,10 +3373,17 @@ fn write_with(path: &str, bytes: &[u8], mode: Option<u32>) -> Result<(), Failure
         }
         match options.open(&tmp) {
             Ok(mut f) => {
-                let done = f
-                    .write_all(bytes)
-                    .and_then(|()| record_sync_file(Path::new(&tmp), &f));
-                let done = done.and_then(|()| std::fs::rename(&tmp, path));
+                let done = (|| -> std::io::Result<()> {
+                    if let Some((uid, gid)) = existing_owner
+                        && let Ok(tm) = f.metadata()
+                        && (tm.uid() != uid || tm.gid() != gid)
+                    {
+                        std::os::unix::fs::fchown(&f, Some(uid), Some(gid))?;
+                    }
+                    f.write_all(bytes)?;
+                    record_sync_file(Path::new(&tmp), &f)?;
+                    std::fs::rename(&tmp, path)
+                })();
                 if done.is_err() {
                     let _ = std::fs::remove_file(&tmp);
                     return Err(error("io_error", "out"));
@@ -3868,7 +3895,7 @@ fn late_patch(
 fn write_record(out: &str, record: &Value) -> Result<(), Failure> {
     let mut bytes = serde_json::to_vec_pretty(record).map_err(|_| error("io_error", "record"))?;
     bytes.push(b'\n');
-    write_with(&record_path(out), &bytes, Some(OWNER_ONLY))
+    write_with(&record_path(out), &bytes, Some(OWNER_ONLY), true)
 }
 /// After an effect: the record through the rename, else written in place. False when neither
 /// write succeeded.
@@ -5358,6 +5385,7 @@ fn attempt(
         "policy": policy_member(q),
         "run_object": object.member(),
         "lineage": object.lineage_member(),
+        "driver": current_driver(s),
     });
     // A key launch (R54) runs on the API credit; a Claude stage's every launch says which it is (R56).
     // A launch on the PC runs on that account's sign-in, never on a key (R59).
@@ -7344,6 +7372,7 @@ pub fn execute(s: &mut impl System, r: &Value) -> Result<(Value, u8), Failure> {
                 "cause": place_cause(reason.unwrap_or("pc_lost")).to_value(),
                 "policy": policy_member(&q), "run_object": object.member(),
                 "lineage": object.lineage_member(),
+                "driver": current_driver(s),
                 "host": "pc", "host_reason": reason,
                 "host_wait_seconds": host_wait_seconds,
                 "host_reading": match host_reading {
@@ -7704,6 +7733,19 @@ pub fn close(s: &mut impl System, r: &Value) -> Result<Value, Refused> {
     if settled(s, record, scope)? != first {
         return Err(still("the record changed").into());
     }
+    let role = run["role"].as_str().unwrap_or_default();
+    close_run_object(s, store.as_deref(), key, role, record, &rec).map_err(failed)?;
+    Ok(json!({"run": key, "closed": true, "reason": "orphan"}))
+}
+/// Close a `run` object from its record using R14's exact request id and parameters.
+pub(crate) fn close_run_object(
+    s: &mut impl System,
+    store: Option<&str>,
+    key: &str,
+    role: &str,
+    record: &str,
+    rec: &Value,
+) -> Result<store::Applied, Failure> {
     let state = match rec["state"].as_str() {
         Some("running") => "killed",
         other => other.unwrap_or("failed"),
@@ -7715,15 +7757,180 @@ pub fn close(s: &mut impl System, r: &Value) -> Result<Value, Refused> {
     {
         p["session"] = json!(t);
     }
-    if let Some(d) = duration_seconds(&rec, Some(s.wall())) {
+    if let Some(d) = duration_seconds(rec, Some(s.wall())) {
         p["duration_seconds"] = json!(d);
     }
     let out = record.strip_suffix(".run.json").unwrap_or(record);
     // The stage's own request id: the close its `ap run` would have applied (`specs/ap/run-object.md` R14).
     let rid = format!("run-{}-close", &digest(out.as_bytes())[..32]);
-    let role = run["role"].as_str().unwrap_or_default();
-    store::close_run(s, store.as_deref(), (&rid, role, &p)).map_err(failed)?;
-    Ok(json!({"run": key, "closed": true, "reason": "orphan"}))
+    store::close_run(s, store, (&rid, role, &p))
+}
+/// Parse field 22 (`starttime` in clock ticks) of a Linux `/proc/<pid>/stat` line.
+pub(crate) fn parse_proc_stat_start_ticks(text: &str) -> Option<u64> {
+    // Field 2 is `(comm)`, which may hold spaces and parentheses; take everything after the last `)`.
+    let after_comm = text.rsplit_once(')')?.1;
+    // After `)`, field 3 is index 0, so field 22 is index 19.
+    after_comm.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+/// The driver identity recorded when `ap run` creates a run record (`specs/ap/run.md` R25).
+pub(crate) fn current_driver(s: &impl System) -> Value {
+    let pid = std::process::id();
+    let start_ticks = s.proc_start_ticks(u64::from(pid)).ok().flatten();
+    let boot_id = s.boot_id();
+    json!({
+        "pid": pid,
+        "start_ticks": start_ticks,
+        "boot_id": boot_id,
+    })
+}
+/// Cause recorded when a dead `"running"` record is closed (`specs/ap/run.md` R25, R93).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeadCause {
+    DriverGone,
+    PcPatchWaiting,
+}
+impl DeadCause {
+    pub(crate) fn to_value(self) -> Value {
+        match self {
+            Self::DriverGone => CauseCode::DriverGone.to_value(),
+            Self::PcPatchWaiting => CauseCode::PcPatchWaiting.to_value(),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriverState {
+    Gone,
+    Alive,
+    Unknown { has_driver: bool },
+}
+const DEAD_OLD_AGE: Duration = Duration::from_secs(86_400);
+fn driver_state(s: &impl System, rec: &Value) -> DriverState {
+    let Some(driver) = rec.get("driver").filter(|v| v.is_object()) else {
+        return DriverState::Unknown { has_driver: false };
+    };
+    let (Some(d_pid), Some(d_ticks), Some(d_boot)) = (
+        driver["pid"].as_u64(),
+        driver["start_ticks"].as_u64(),
+        driver["boot_id"].as_str().filter(|b| !b.is_empty()),
+    ) else {
+        return DriverState::Unknown { has_driver: false };
+    };
+    let Some(cur_boot) = s.boot_id() else {
+        return DriverState::Unknown { has_driver: true };
+    };
+    if d_boot != cur_boot {
+        return DriverState::Gone;
+    }
+    match s.proc_start_ticks(d_pid) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DriverState::Gone,
+        Ok(Some(cur_ticks)) if cur_ticks != d_ticks => DriverState::Gone,
+        Ok(Some(_)) => DriverState::Alive,
+        Ok(None) | Err(_) => DriverState::Unknown { has_driver: true },
+    }
+}
+fn unapplied_pc_patch(record_path: &str, rec: &Value) -> bool {
+    if rec["host"].as_str() != Some("pc") {
+        return false;
+    }
+    let out = record_path.strip_suffix(".run.json").unwrap_or(record_path);
+    let patch_path = format!("{out}.patch");
+    if std::fs::symlink_metadata(&patch_path).is_err() {
+        return false;
+    }
+    let applied = rec["patch"].is_object() && rec["patch"]["applied"].as_bool().unwrap_or(true);
+    !applied
+}
+/// Latest modification time among `<out>.run.json`, `<out>.stream.jsonl`, and `<out>.err`.
+fn latest_run_mtime(record_path: &str) -> Option<SystemTime> {
+    let out = record_path.strip_suffix(".run.json").unwrap_or(record_path);
+    let paths = [
+        record_path.to_owned(),
+        format!("{out}.stream.jsonl"),
+        format!("{out}.err"),
+    ];
+    paths
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .max()
+}
+/// The one function deciding whether a `"running"` run record is dead (`specs/ap/run.md` R25).
+/// Never signals, stops or starts anything; returns `None` for any non-`"running"` record or
+/// when a unit or driver state cannot be read.
+pub(crate) fn dead_record(
+    s: &mut impl System,
+    record_path: &str,
+    rec: &Value,
+) -> Option<DeadCause> {
+    if rec["state"].as_str() != Some("running") {
+        return None;
+    }
+    let scope = rec["unit"].as_str().filter(|n| scope_name(n))?;
+    let meta = std::fs::metadata(record_path).ok()?;
+    let modified = meta.modified().ok()?;
+    let age = s.wall().duration_since(modified).unwrap_or_default();
+    if age < SETTLED {
+        return None;
+    }
+    let needs_day_for_driver = match driver_state(s, rec) {
+        DriverState::Gone => false,
+        DriverState::Alive => return None,
+        DriverState::Unknown { has_driver: true } => return None,
+        DriverState::Unknown { has_driver: false } => true,
+    };
+    if needs_day_for_driver && age < DEAD_OLD_AGE {
+        return None;
+    }
+    let cause = if unapplied_pc_patch(record_path, rec) {
+        if age < DEAD_OLD_AGE {
+            return None;
+        }
+        DeadCause::PcPatchWaiting
+    } else {
+        DeadCause::DriverGone
+    };
+    let first = settled(s, record_path, scope).ok()?;
+    let age = s.wall().duration_since(first.0).unwrap_or_default();
+    if age < SETTLED
+        || ((needs_day_for_driver || cause == DeadCause::PcPatchWaiting) && age < DEAD_OLD_AGE)
+    {
+        return None;
+    }
+    s.pause(SECOND_READING);
+    if settled(s, record_path, scope).ok()? != first {
+        return None;
+    }
+    Some(cause)
+}
+/// Close a dead `"running"` record file atomically with mode `0600`, preserving owner.
+/// Never touches a record whose state is not `"running"`.
+pub(crate) fn close_dead_record_file(
+    record_path: &str,
+    rec: &Value,
+    cause: DeadCause,
+) -> Result<Value, Failure> {
+    if rec["state"].as_str() != Some("running") {
+        return Err(error("invalid_input", "state"));
+    }
+    let end_time = latest_run_mtime(record_path).ok_or_else(|| error("io_error", "record"))?;
+    let end_stamp = stamp(end_time);
+    let cause_val = cause.to_value();
+    let mut updated = rec.clone();
+    updated["state"] = json!("killed");
+    updated["end"] = json!(end_stamp);
+    updated["cause"] = cause_val.clone();
+    if let Some(last_attempt) = updated["attempts"]
+        .as_array_mut()
+        .and_then(|a| a.last_mut())
+        && last_attempt["state"].as_str() == Some("running")
+    {
+        last_attempt["state"] = json!("killed");
+        last_attempt["end"] = json!(end_stamp);
+        last_attempt["cause"] = cause_val;
+    }
+    let mut bytes = serde_json::to_vec_pretty(&updated).map_err(|_| error("io_error", "record"))?;
+    bytes.push(b'\n');
+    write_with(record_path, &bytes, Some(OWNER_ONLY), true)?;
+    Ok(updated)
 }
 /// One reading of an orphan: the record's modification time and size, when the scope reads ended.
 fn settled(s: &mut impl System, record: &str, scope: &str) -> Result<(SystemTime, u64), Failure> {
@@ -9729,7 +9936,7 @@ mod tests {
                 }
             }));
         });
-        assert!(write_with(&rec, b"{}\n", Some(0o600)).is_err());
+        assert!(write_with(&rec, b"{}\n", Some(0o600), false).is_err());
         assert!(!persist(&out_str, &serde_json::json!({"ok": true})));
         assert_eq!(*dir_syncs.borrow(), 3);
 
@@ -10255,5 +10462,25 @@ mod tests {
         ] {
             assert!(!valid_branch_name(bad), "expected invalid: {bad:?}");
         }
+    }
+    #[test]
+    fn parse_proc_stat_handles_comm_with_spaces_and_parens() {
+        let mut fields = vec!["0"; 25];
+        fields[0] = "S"; // field 3
+        fields[19] = "987654"; // field 22
+        let line = format!("1234 (ap run (test) 1) {}\n", fields.join(" "));
+        assert_eq!(super::parse_proc_stat_start_ticks(&line), Some(987_654));
+        assert_eq!(super::parse_proc_stat_start_ticks("1234 (no close"), None);
+        assert_eq!(super::parse_proc_stat_start_ticks("1234 (x) S 1 2"), None);
+        assert_eq!(
+            super::parse_proc_stat_start_ticks(&format!(
+                "1234 (x) {}",
+                (0..20)
+                    .map(|i| if i == 19 { "notnum" } else { "0" })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )),
+            None
+        );
     }
 }

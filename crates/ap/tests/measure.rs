@@ -92,6 +92,18 @@ struct Fake {
     item_refuse: Vec<(&'static str, &'static str)>,
     /// Remaining `store_busy` answers for single `ont <op>` calls (and optional `object_type` for `search`).
     single_busy: Vec<(&'static str, Option<&'static str>, usize)>,
+    /// Fake host boot id for dead-record checks.
+    boot_id: Option<String>,
+    /// Fake `/proc/<pid>/stat` field 22 readings (absent pids answer `NotFound`).
+    proc_ticks: BTreeMap<u64, Result<Option<u64>, std::io::ErrorKind>>,
+    /// Fake `systemctl is-active` answers per unit (`None` simulates a failed call).
+    units: BTreeMap<String, Option<String>>,
+    /// Recorded `systemctl` calls (`args`).
+    systemctl_calls: Vec<Vec<String>>,
+    /// Recorded `pause` durations.
+    pauses: Vec<Duration>,
+    /// When true, `close_run` is refused by the fake store.
+    refuse_close_run: bool,
 }
 /// The limits of a read from 1,000 halved down to 1.
 const HALVED: [u64; 10] = [1000, 500, 250, 125, 62, 31, 15, 7, 3, 1];
@@ -120,6 +132,12 @@ impl Fake {
             read_list_refuse: None,
             item_refuse: vec![],
             single_busy: vec![],
+            boot_id: Some("boot-test".into()),
+            proc_ticks: BTreeMap::new(),
+            units: BTreeMap::new(),
+            systemctl_calls: vec![],
+            pauses: vec![],
+            refuse_close_run: false,
         }
     }
     /// The searches of `kind`, with a filter or not, fail down to the limit 3: over ap's answer bound, at 3 on the
@@ -359,9 +377,14 @@ impl Fake {
             b["request_id"].as_str().unwrap().to_owned(),
             b["parameters"].clone(),
         );
-        assert_eq!(b["agent"], "ap-measure");
-        // `ap measure sessions` and `routing` claim `measure` (specs/ap/roles.md R3).
-        assert_eq!(b["role"], "measure", "{b}");
+        if action == "close_run" {
+            assert_eq!(b["agent"], "ap-run", "{b}");
+            assert_eq!(b["role"], "dispatch", "{b}");
+        } else {
+            assert_eq!(b["agent"], "ap-measure");
+            // `ap measure sessions` and `routing` claim `measure` (specs/ap/roles.md R3).
+            assert_eq!(b["role"], "measure", "{b}");
+        }
         assert!(rid.len() <= 64, "{rid}");
         if let Some((before, edits)) = self.requests.get(&rid) {
             if *before != p {
@@ -403,6 +426,20 @@ impl Fake {
                 }
                 if action == "measure_run" {
                     f["measured_at"] = json!(now);
+                }
+                key
+            }
+            "close_run" => {
+                if self.refuse_close_run {
+                    return reply(&json!({"status": "refused", "code": "invalid_state"}));
+                }
+                let key = p["run"]["native_key"].as_str().unwrap().to_owned();
+                let f = self.objects.get_mut(&("run".into(), key.clone())).unwrap();
+                f["status"] = json!("closed");
+                for (n, v) in p.as_object().unwrap() {
+                    if n != "run" {
+                        f[n] = v.clone();
+                    }
                 }
                 key
             }
@@ -471,6 +508,35 @@ fn reply(v: &Value) -> Answer {
 }
 impl System for Fake {
     fn call(&mut self, program: &str, args: &[String], input: &Value, ms: u64) -> Answer {
+        if program == "systemctl" {
+            self.systemctl_calls.push(args.to_vec());
+            let unit = args.get(1).map(String::as_str).unwrap_or_default();
+            return match self.units.get(unit) {
+                Some(None) => Err(ap::host::Failure {
+                    code: "process_failed",
+                    field: "systemctl".into(),
+                    detail: json!({"cause": "spawn"}),
+                }),
+                Some(Some(st)) => {
+                    let bytes = format!("{st}\n").into_bytes();
+                    Ok(Reply {
+                        success: st == "active",
+                        exit: Some(if st == "active" { 0 } else { 3 }),
+                        stdout: bytes.clone(),
+                        bytes,
+                    })
+                }
+                None => {
+                    let bytes = b"inactive\n".to_vec();
+                    Ok(Reply {
+                        success: false,
+                        exit: Some(3),
+                        stdout: bytes.clone(),
+                        bytes,
+                    })
+                }
+            };
+        }
         assert_eq!(program, "ont");
         self.calls.push((args.to_vec(), input.clone()));
         self.bounds.push(ms);
@@ -526,7 +592,19 @@ impl System for Fake {
     fn policy_file(&self) -> Option<PathBuf> {
         self.policy.clone()
     }
-    fn pause(&mut self, _: Duration) {}
+    fn pause(&mut self, d: Duration) {
+        self.pauses.push(d);
+    }
+    fn boot_id(&self) -> Option<String> {
+        self.boot_id.clone()
+    }
+    fn proc_start_ticks(&self, pid: u64) -> std::io::Result<Option<u64>> {
+        match self.proc_ticks.get(&pid) {
+            Some(Ok(v)) => Ok(*v),
+            Some(Err(kind)) => Err(std::io::Error::from(*kind)),
+            None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        }
+    }
 }
 
 /// Evaluates a store `where` filter against an object's fields in the test fake.
@@ -6856,4 +6934,375 @@ fn lineage_open_and_closed_runs_without_intent_are_joined_not_doubled() {
     let nostage = f.run_of("record", rec_nostage);
     assert_eq!(nostage["status"], "running");
     assert_eq!(days(&nostage), [("2026-11-18".to_owned(), 1)]);
+}
+
+// spec: specs/ap/run.md#R11
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/run.md#R93
+// spec: specs/ap/measure.md#R8
+#[test]
+fn dead_records_are_closed_and_living_or_waiting_ones_left() {
+    use std::os::unix::fs::PermissionsExt;
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.wall = epoch("2026-11-20T12:00:00Z");
+
+    let unit = |n: u32| format!("ap-run-00000000-0000-0000-0000-{n:012x}.scope");
+    let write_rec = |rel: &str, body: &Value, mtime: &str| -> String {
+        let p = bed.dir.at(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut bytes = serde_json::to_vec_pretty(body).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        touch(&p, mtime);
+        p.to_str().unwrap().to_owned()
+    };
+    let write_side = |rel: &str, mtime: &str| {
+        let p = bed.dir.at(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"x").unwrap();
+        touch(&p, mtime);
+        p
+    };
+    let base_rec = |u: String, driver: Option<Value>, ro_key: Option<&str>| {
+        let mut v = json!({
+            "role": "implementer",
+            "runtime": "claude",
+            "model": OPUS,
+            "session": "s-dead",
+            "cwd": bed.work("w"),
+            "unit": u,
+            "start": "2026-11-20T10:00:00Z",
+            "end": null,
+            "state": "running",
+            "cause": null,
+            "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
+            "attempts": [{"state": "running", "end": null, "cause": null}],
+        });
+        if let Some(d) = driver {
+            v["driver"] = d;
+        }
+        if let Some(k) = ro_key {
+            v["run_object"] = json!({"key": k, "start": "applied", "close": null});
+        }
+        v
+    };
+
+    // 1. Killed driver (pid missing) + stream newer than record + err older + open run object.
+    let killed_path = write_rec(
+        "units/u1/killed.md.run.json",
+        &base_rec(
+            unit(1),
+            Some(json!({"pid": 4001, "start_ticks": 100, "boot_id": "boot-test"})),
+            Some("run-killed-1"),
+        ),
+        "2026-11-20T11:50:00Z",
+    );
+    write_side("units/u1/killed.md.stream.jsonl", "2026-11-20T11:55:30Z");
+    write_side("units/u1/killed.md.err", "2026-11-20T11:52:00Z");
+    f.put(
+        "run",
+        "run-killed-1",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "status": "running", "started_at": "2026-11-20T10:00:00Z",
+            "record": killed_path, "session": "s-dead"
+        }),
+    );
+
+    // 2. Living driver (same boot_id, pid exists, same start_ticks): left.
+    f.proc_ticks.insert(4002, Ok(Some(200)));
+    let living_path = write_rec(
+        "units/u2/living.md.run.json",
+        &base_rec(
+            unit(2),
+            Some(json!({"pid": 4002, "start_ticks": 200, "boot_id": "boot-test"})),
+            None,
+        ),
+        "2026-11-20T11:00:00Z",
+    );
+
+    // 3. Reused pid (same boot_id, different start_ticks): closed.
+    f.proc_ticks.insert(4003, Ok(Some(999)));
+    let reused_path = write_rec(
+        "units/u3/reused.md.run.json",
+        &base_rec(
+            unit(3),
+            Some(json!({"pid": 4003, "start_ticks": 300, "boot_id": "boot-test"})),
+            None,
+        ),
+        "2026-11-20T11:00:00Z",
+    );
+
+    // 4. Another boot_id: closed.
+    f.proc_ticks.insert(4004, Ok(Some(400)));
+    let other_boot_path = write_rec(
+        "units/u4/boot.md.run.json",
+        &base_rec(
+            unit(4),
+            Some(json!({"pid": 4004, "start_ticks": 400, "boot_id": "boot-old"})),
+            None,
+        ),
+        "2026-11-20T11:00:00Z",
+    );
+
+    // 5. Unit alive (each of 5 living states) or unreadable/empty: left.
+    let mut alive_paths = vec![];
+    for (i, st) in [
+        Some("active"),
+        Some("activating"),
+        Some("deactivating"),
+        Some("reloading"),
+        Some("refreshing"),
+        Some(""),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = 10 + i as u32;
+        let u = unit(n);
+        f.units.insert(u.clone(), st.map(str::to_owned));
+        alive_paths.push(write_rec(
+            &format!("units/u5/u-{n}.md.run.json"),
+            &base_rec(
+                u,
+                Some(json!({"pid": 5000 + n, "start_ticks": 1, "boot_id": "boot-test"})),
+                None,
+            ),
+            "2026-11-20T11:00:00Z",
+        ));
+    }
+
+    // 6. Young record (< 60 s old): left.
+    let young_path = write_rec(
+        "units/u6/young.md.run.json",
+        &base_rec(
+            unit(30),
+            Some(json!({"pid": 6001, "start_ticks": 1, "boot_id": "boot-test"})),
+            None,
+        ),
+        "2026-11-20T11:59:30Z",
+    );
+
+    // 7. PC patch unapplied: left at 2 h, closed at 25 h with patch file untouched.
+    let mut pc_young_rec = base_rec(
+        unit(40),
+        Some(json!({"pid": 7001, "start_ticks": 1, "boot_id": "boot-test"})),
+        None,
+    );
+    pc_young_rec["host"] = json!("pc");
+    pc_young_rec["patch"] = Value::Null;
+    let pc_young_path = write_rec(
+        "units/u7/pc-young.md.run.json",
+        &pc_young_rec,
+        "2026-11-20T10:00:00Z",
+    );
+    let pc_young_patch = write_side("units/u7/pc-young.md.patch", "2026-11-20T10:00:00Z");
+
+    let mut pc_old_rec = base_rec(
+        unit(41),
+        Some(json!({"pid": 7002, "start_ticks": 1, "boot_id": "boot-test"})),
+        None,
+    );
+    pc_old_rec["host"] = json!("pc");
+    pc_old_rec["patch"] = json!({"path": "x", "applied": false});
+    let pc_old_path = write_rec(
+        "units/u7/pc-old.md.run.json",
+        &pc_old_rec,
+        "2026-11-19T11:00:00Z",
+    );
+    let pc_old_patch = write_side("units/u7/pc-old.md.patch", "2026-11-19T11:00:00Z");
+
+    // 8. Old record without driver: left at 23 h, closed at 25 h.
+    let nodrv_23_path = write_rec(
+        "units/u8/nodrv-23.md.run.json",
+        &base_rec(unit(50), None, None),
+        "2026-11-19T13:00:00Z",
+    );
+    let nodrv_25_path = write_rec(
+        "units/u8/nodrv-25.md.run.json",
+        &base_rec(unit(51), None, None),
+        "2026-11-19T11:00:00Z",
+    );
+
+    // 9. Non-running record: never touched.
+    let mut done_rec = base_rec(
+        unit(60),
+        Some(json!({"pid": 8001, "start_ticks": 1, "boot_id": "boot-old"})),
+        None,
+    );
+    done_rec["state"] = json!("ok");
+    let done_path = write_rec(
+        "units/u9/done.md.run.json",
+        &done_rec,
+        "2026-11-19T10:00:00Z",
+    );
+
+    // Pass 1.
+    let p1 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(p1["records"]["closed"], 5, "{p1}");
+    assert_eq!(p1["records"]["left"], 11, "{p1}");
+    assert!(p1["failed"].as_object().unwrap().is_empty(), "{p1}");
+    assert!(
+        f.systemctl_calls
+            .iter()
+            .all(|a| a.first().map(String::as_str) == Some("is-active")),
+        "must never stop/start/signal: {:?}",
+        f.systemctl_calls
+    );
+    assert_eq!(f.pauses.len(), 5);
+    assert!(f.pauses.iter().all(|d| *d == Duration::from_secs(10)));
+
+    let read_json =
+        |p: &str| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
+    let killed = read_json(&killed_path);
+    assert_eq!(killed["state"], "killed");
+    assert_eq!(killed["end"], "2026-11-20T11:55:30Z");
+    assert_eq!(
+        killed["cause"],
+        json!({"code": "driver_gone", "at": "ours"})
+    );
+    assert_eq!(killed["attempts"][0]["state"], "killed");
+    assert_eq!(killed["attempts"][0]["end"], "2026-11-20T11:55:30Z");
+    assert_eq!(
+        killed["attempts"][0]["cause"],
+        json!({"code": "driver_gone", "at": "ours"})
+    );
+    assert_eq!(
+        std::fs::metadata(&killed_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let close_calls: Vec<_> = f
+        .calls
+        .iter()
+        .filter(|(_, b)| b["action_type"] == "close_run")
+        .collect();
+    assert_eq!(close_calls.len(), 1, "{close_calls:?}");
+    let ro = f.run_of("record", &killed_path);
+    assert_eq!(ro["status"], "closed");
+    assert_eq!(ro["state"], "killed");
+    assert_eq!(ro["duration_seconds"], 6930);
+
+    assert_eq!(read_json(&reused_path)["state"], "killed");
+    assert_eq!(
+        read_json(&reused_path)["cause"],
+        json!({"code": "driver_gone", "at": "ours"})
+    );
+    assert_eq!(read_json(&other_boot_path)["state"], "killed");
+    assert_eq!(read_json(&nodrv_25_path)["state"], "killed");
+    let pc_old = read_json(&pc_old_path);
+    assert_eq!(pc_old["state"], "killed");
+    assert_eq!(
+        pc_old["cause"],
+        json!({"code": "pc_patch_waiting", "at": "patch"})
+    );
+    assert!(pc_old_patch.exists(), "patch file must never be removed");
+
+    // Left alone records stay `running`.
+    assert_eq!(read_json(&living_path)["state"], "running");
+    for p in &alive_paths {
+        assert_eq!(read_json(p)["state"], "running", "{p}");
+    }
+    assert_eq!(read_json(&young_path)["state"], "running");
+    assert_eq!(read_json(&pc_young_path)["state"], "running");
+    assert!(pc_young_patch.exists());
+    assert_eq!(read_json(&nodrv_23_path)["state"], "running");
+    assert_eq!(read_json(&done_path)["state"], "ok");
+
+    // Pass 2 changes nothing.
+    let close_before = f
+        .calls
+        .iter()
+        .filter(|(_, b)| b["action_type"] == "close_run")
+        .count();
+    let p2 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(p2["records"]["closed"], 0, "{p2}");
+    assert_eq!(p2["records"]["left"], 11, "{p2}");
+    let close_after = f
+        .calls
+        .iter()
+        .filter(|(_, b)| b["action_type"] == "close_run")
+        .count();
+    assert_eq!(close_after, close_before);
+}
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/measure.md#R8
+#[test]
+fn dead_record_store_refusal_and_cap_of_fifty() {
+    use std::os::unix::fs::PermissionsExt;
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.wall = epoch("2026-11-20T12:00:00Z");
+    f.refuse_close_run = true;
+
+    let write_dead = |idx: u32, ro_key: Option<&str>| -> String {
+        let p = bed.dir.at(&format!("units/cap/r-{idx:02}.md.run.json"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let mut body = json!({
+            "role": "implementer",
+            "runtime": "claude",
+            "model": OPUS,
+            "session": format!("s-{idx}"),
+            "cwd": bed.work("w"),
+            "unit": format!("ap-run-00000000-0000-0000-0000-{idx:012x}.scope"),
+            "start": "2026-11-20T10:00:00Z",
+            "end": null,
+            "state": "running",
+            "cause": null,
+            "driver": {"pid": 9000 + idx, "start_ticks": 1, "boot_id": "boot-test"},
+            "tokens": {"input": null, "output": null, "cache_read": null, "cache_creation": null},
+        });
+        if let Some(k) = ro_key {
+            body["run_object"] = json!({"key": k, "start": "applied", "close": null});
+        }
+        std::fs::write(&p, serde_json::to_vec_pretty(&body).unwrap()).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        touch(&p, "2026-11-20T11:00:00Z");
+        p.to_str().unwrap().to_owned()
+    };
+
+    // 52 dead records; record 0 has an open run object whose close is refused on pass 1.
+    let rec0 = write_dead(0, Some("run-refused-0"));
+    f.put(
+        "run",
+        "run-refused-0",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "status": "running", "started_at": "2026-11-20T10:00:00Z",
+            "record": rec0, "session": "s-0"
+        }),
+    );
+    for i in 1..52 {
+        write_dead(i, None);
+    }
+
+    let (p1, status1) = measure::run(&mut f, &bed.args("2026-11-18")).unwrap();
+    assert_eq!(status1, 3, "{p1}");
+    assert_eq!(p1["records"]["closed"], 50, "{p1}");
+    assert_eq!(p1["records"]["left"], 2, "{p1}");
+    assert_eq!(p1["failed"]["close_run"], 1, "{p1}");
+
+    let r0: Value = serde_json::from_slice(&std::fs::read(&rec0).unwrap()).unwrap();
+    assert_eq!(r0["state"], "killed");
+    assert_eq!(f.run_of("record", &rec0)["status"], "running");
+    let mtime_before = std::fs::metadata(&rec0).unwrap().modified().unwrap();
+
+    // Pass 2 accepts close_run: retries object for rec0 WITHOUT rewriting rec0, and closes the last 2.
+    f.refuse_close_run = false;
+    let p2 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(p2["records"]["closed"], 2, "{p2}");
+    assert_eq!(p2["records"]["left"], 0, "{p2}");
+    assert_eq!(f.run_of("record", &rec0)["status"], "closed");
+    assert_eq!(
+        std::fs::metadata(&rec0).unwrap().modified().unwrap(),
+        mtime_before,
+        "retry must not rewrite an already-closed record"
+    );
 }

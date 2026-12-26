@@ -253,6 +253,18 @@ pub trait System {
     fn wall(&self) -> std::time::SystemTime {
         std::time::SystemTime::now()
     }
+    /// This host's boot id (`/proc/sys/kernel/random/boot_id`), trimmed. A test replaces it.
+    fn boot_id(&self) -> Option<String> {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let id = id.trim();
+        (!id.is_empty()).then(|| id.to_owned())
+    }
+    /// Field 22 (`start_ticks`) of `/proc/<pid>/stat`, or `Err(NotFound)` when no such pid
+    /// exists. A test replaces it.
+    fn proc_start_ticks(&self, pid: u64) -> std::io::Result<Option<u64>> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        Ok(crate::run::parse_proc_stat_start_ticks(&text))
+    }
     fn pause(&mut self, duration: Duration) {
         std::thread::sleep(duration);
     }

@@ -332,6 +332,9 @@ fn session_files(accounts: &[PathBuf], include_academy: bool) -> Walked {
     w
 }
 
+/// Cap on dead `"running"` records (and object close retries) handled in one pass.
+const MAX_DEAD_CLOSES: usize = 50;
+
 struct Stage {
     path: String,
     runtime: String,
@@ -348,6 +351,8 @@ struct Stage {
     nullable_tokens: NullableTokens,
     has_tokens: bool,
     from_store: bool,
+    run_object_key: Option<String>,
+    raw: Option<Value>,
 }
 fn stage_walk(
     dir: &Path,
@@ -459,6 +464,23 @@ fn read_stages(
             tcc.unwrap_or(0),
             0,
         ];
+        let state = text("state", "");
+        let run_object_key = o
+            .get("run_object")
+            .and_then(|ro| ro.get("key"))
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned);
+        let dead_closed = state == "killed"
+            && o.get("cause")
+                .and_then(|c| c.get("code"))
+                .and_then(Value::as_str)
+                .is_some_and(|c| c == "driver_gone" || c == "pc_patch_waiting");
+        let raw = if state == "running" || (dead_closed && run_object_key.is_some()) {
+            Some(Value::Object(o.clone()))
+        } else {
+            None
+        };
         stages.push(Stage {
             path: f.to_string_lossy().into_owned(),
             runtime: text("runtime", RUNTIME),
@@ -469,12 +491,14 @@ fn read_stages(
             cwd: text("cwd", ""),
             start: text("start", ""),
             end: text("end", ""),
-            state: text("state", ""),
+            state,
             turns: o.get("turns").and_then(Value::as_u64).unwrap_or(0),
             tokens,
             nullable_tokens,
             has_tokens,
             from_store,
+            run_object_key,
+            raw,
         });
     }
     stages
@@ -2921,6 +2945,93 @@ fn add_extra_runs(p: &mut Pass<'_>, extras: Vec<ExtraRun>) {
     }
 }
 
+/// Close dead `"running"` stage records and their open `run` objects (via R14's close code), and
+/// retry closing still-`running` run objects for records previously closed by this rule.
+/// Never touches a record whose state is not `"running"`; never stops the pass on one failure.
+fn close_dead_records(
+    s: &mut impl System,
+    store: Option<&str>,
+    stages: &mut [Stage],
+    found: &mut [(String, Value)],
+    failed: &mut BTreeMap<String, u64>,
+    changed: &mut BTreeSet<String>,
+) -> (u64, u64) {
+    let mut found_idx: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, (k, _)) in found.iter().enumerate() {
+        found_idx.insert(k.clone(), i);
+    }
+    let mut closed: u64 = 0;
+    let mut left: u64 = 0;
+    let mut retried: u64 = 0;
+    for stage in stages.iter_mut() {
+        if stage.state == "running" {
+            if (closed as usize) >= MAX_DEAD_CLOSES {
+                left += 1;
+                stage.raw = None;
+                continue;
+            }
+            let Some(rec) = stage.raw.take() else {
+                left += 1;
+                continue;
+            };
+            let Some(cause) = crate::run::dead_record(s, &stage.path, &rec) else {
+                left += 1;
+                continue;
+            };
+            let updated = match crate::run::close_dead_record_file(&stage.path, &rec, cause) {
+                Ok(u) => u,
+                Err(_) => {
+                    *failed.entry("close_record".into()).or_default() += 1;
+                    left += 1;
+                    continue;
+                }
+            };
+            closed += 1;
+            stage.state = "killed".to_owned();
+            if let Some(end) = updated["end"].as_str() {
+                stage.end = end.to_owned();
+            }
+            if let Some(key) = stage.run_object_key.as_deref()
+                && let Some(&idx) = found_idx.get(key)
+                && found[idx].1["status"] == "running"
+            {
+                let role = found[idx].1["role"].as_str().unwrap_or_default().to_owned();
+                match crate::run::close_run_object(s, store, key, &role, &stage.path, &updated) {
+                    Ok(_) => {
+                        found[idx].1["status"] = json!("closed");
+                        found[idx].1["state"] = json!("killed");
+                        changed.insert(found[idx].0.clone());
+                    }
+                    Err(_) => {
+                        *failed.entry("close_run".into()).or_default() += 1;
+                    }
+                }
+            }
+        } else if let Some(rec) = stage.raw.take()
+            && let Some(key) = stage.run_object_key.as_deref()
+            && let Some(&idx) = found_idx.get(key)
+            && found[idx].1["status"] == "running"
+        {
+            if (closed + retried) as usize >= MAX_DEAD_CLOSES {
+                continue;
+            }
+            retried += 1;
+            let role = found[idx].1["role"].as_str().unwrap_or_default().to_owned();
+            match crate::run::close_run_object(s, store, key, &role, &stage.path, &rec) {
+                Ok(_) => {
+                    found[idx].1["status"] = json!("closed");
+                    found[idx].1["state"] = json!("killed");
+                    changed.insert(found[idx].0.clone());
+                }
+                Err(_) => {
+                    *failed.entry("close_run".into()).or_default() += 1;
+                }
+            }
+        }
+    }
+    (closed, left)
+}
+
 /// The pass (R2 to R8): the answer line and its exit status.
 pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8), Failure> {
     let o = options(s, argv)?;
@@ -2976,7 +3087,17 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
     let (domain_clis, domain_clis_sha256, agy_accounts) = load_policy(s);
     let walked = session_files(&o.accounts, include_academy);
     let mut skipped = walked.skipped + adhoc_skipped;
-    let stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
+    let mut stages = read_stages(&o.work_root, &o.stage_dirs, include_academy, &mut skipped);
+    let mut close_failed: BTreeMap<String, u64> = BTreeMap::new();
+    let mut close_changed: BTreeSet<String> = BTreeSet::new();
+    let (records_closed, records_left) = close_dead_records(
+        s,
+        st,
+        &mut stages,
+        &mut found,
+        &mut close_failed,
+        &mut close_changed,
+    );
     // The Lead conversations: each `lead_session` of an intent, the first intent by key (R3).
     let mut leads: BTreeMap<String, String> = BTreeMap::new();
     for (k, f) in &intents {
@@ -3107,9 +3228,12 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         session: &actor_session,
         role: "measure",
     };
-    let mut t = Tally::default();
+    let mut t = Tally {
+        failed: close_failed,
+        ..Tally::default()
+    };
     // The runs found that an action changed; every other one is `unchanged`.
-    let mut changed: BTreeSet<String> = BTreeSet::new();
+    let mut changed: BTreeSet<String> = close_changed;
     let mut keys: BTreeSet<Key> = p.runs.keys().cloned().collect();
     keys.extend(doors.keys().map(|r| Key::Record(r.clone())));
     keys.extend(by_key.keys().cloned());
@@ -3538,6 +3662,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         "skipped_route": p.skipped_route.len(),
         "unpriced_models": p.unpriced_models,
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
+        "records": {"closed": records_closed, "left": records_left},
         "failed": t.failed});
     let status = if t.failed.is_empty() { 0 } else { 3 };
     Ok((line, status))

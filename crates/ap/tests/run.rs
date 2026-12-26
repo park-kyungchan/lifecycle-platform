@@ -1239,6 +1239,7 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
         "policy",
         "run_object",
         "lineage",
+        "driver",
         "auth",
         "auth_fault",
         "home",
@@ -1248,6 +1249,13 @@ fn a1_answer_is_saved_byte_for_byte_and_the_record_has_every_member() {
     want.sort_unstable();
     assert_eq!(keys, want);
     assert_eq!(rec["state"], "ok");
+    assert_eq!(rec["driver"]["pid"], std::process::id());
+    assert!(rec["driver"]["start_ticks"].is_u64());
+    assert!(
+        rec["driver"]["boot_id"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty())
+    );
     assert_eq!(rec["role"], "reviewer");
     assert_eq!(rec["runtime"], "claude");
     assert_eq!(rec["model"], "sonnet");
@@ -2793,6 +2801,13 @@ fn same_instant_on_one_out_only_one_run_passes() {
         serde_json::from_slice(&std::fs::read(format!("{out}.run.json")).unwrap()).unwrap();
     assert_eq!(rec["session"], won);
     assert_eq!(rec["state"], "ok");
+    assert_eq!(rec["driver"]["pid"], std::process::id());
+    assert!(rec["driver"]["start_ticks"].is_u64());
+    assert!(
+        rec["driver"]["boot_id"]
+            .as_str()
+            .is_some_and(|b| !b.is_empty())
+    );
     drop(b);
 }
 
@@ -4735,6 +4750,7 @@ fn g4_a_result_with_an_answer_is_ok_and_its_response_is_saved_byte_for_byte() {
         "policy",
         "run_object",
         "lineage",
+        "driver",
         "limits",
         "cause",
     ];
