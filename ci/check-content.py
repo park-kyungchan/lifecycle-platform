@@ -224,6 +224,19 @@ def ap_ops():
     return found
 
 
+def spec_ops(verb):
+    """`op` names listed in the `## Interface` section of `specs/ap/<verb>.md`."""
+    text = (ROOT.parent / "specs/ap" / f"{verb}.md").read_text(encoding="utf-8")
+    m = re.search(r"^## Interface\n(.*?)(?=^## |\Z)", text, re.S | re.M)
+    if not m:
+        return set()
+    ops = set()
+    for line in m.group(1).splitlines():
+        if line.startswith("- "):
+            ops.update(re.findall(r"`([a-z_]+)`", line[2:].split(":", 1)[0]))
+    return ops
+
+
 def tracked_files():
     """Paths tracked by Git in this repository (from `git ls-files`)."""
     out = subprocess.run(["git", "-C", str(ROOT.parent), "ls-files", "-z"], capture_output=True, text=True, timeout=60)
@@ -330,6 +343,14 @@ if ont_cmds == {("help",)}:
     fail("ont_interface_unreadable", "SHA256SUMS", "no command spec of engine/crates/ont/src/usage.rs was found")
 if not ap_op_sets["intent"] or not ap_op_sets["request"]:
     fail("ap_interface_unreadable", "SHA256SUMS", "no `op` table of crates/ap/src/{intent,request}.rs was found")
+else:
+    for verb in ("intent", "request"):
+        expected = spec_ops(verb)
+        missing = sorted(expected - ap_op_sets[verb])
+        if not expected:
+            fail("ap_interface_unreadable", "SHA256SUMS", f"no `op` list found in ## Interface of specs/ap/{verb}.md")
+        elif missing:
+            fail("ap_interface_unreadable", "SHA256SUMS", f"crates/ap/src/{verb}.rs `op` list missed {', '.join(missing)} from specs/ap/{verb}.md Interface")
 if not tracked:
     fail("tracked_files_unreadable", "SHA256SUMS", "git ls-files returned no paths")
 ROUTES_FILE = "runtime-references/OFFICIAL-DOCS.md"

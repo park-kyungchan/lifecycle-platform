@@ -25,7 +25,7 @@ READ_BY_THE_CHECK = (
     "ontology/work.schema.json",
 )
 # Read and never changed by a test: linked, not copied.
-LINKED = ("crates/ap/src", "engine/crates", "scripts", ".git")
+LINKED = ("crates/ap/src", "engine/crates", "scripts", "specs/ap/intent.md", "specs/ap/request.md", ".git")
 TARGET = "runtime-references/NAMING.md"
 
 
@@ -611,6 +611,47 @@ class QuotedCommandsAndPaths(Scratch, unittest.TestCase):
             self.append(root, line)
         code, out = run_check(root)
         self.assertEqual(code, 0, out)
+
+    def test_short_non_empty_op_list_fails_with_ap_interface_unreadable(self):
+        import re
+
+        cases = (
+            (
+                "intent.rs",
+                lambda text: re.sub(
+                    r"(fn members\(op: &str.*?\n)    Ok\(match op \{",
+                    r"\1    let allowed = match op {",
+                    text,
+                    count=1,
+                    flags=re.S,
+                ),
+                "draft",
+            ),
+            (
+                "request.rs",
+                lambda text: text.replace(
+                    'Some("record" | "supersede") => record(s, store, r, done).map(|v| (v, 0)),',
+                    'Some("record" | "supersede") => { record(s, store, r, done).map(|v| (v, 0)) },',
+                    1,
+                ),
+                "route",
+            ),
+        )
+        for filename, mutate, missing_op in cases:
+            with self.subTest(filename=filename):
+                root = self.fixture()
+                src_dir = root / "crates/ap/src"
+                src_dir.unlink()
+                shutil.copytree(REPO / "crates/ap/src", src_dir)
+                target = src_dir / filename
+                original = target.read_text(encoding="utf-8")
+                mutated = mutate(original)
+                self.assertNotEqual(mutated, original)
+                target.write_text(mutated, encoding="utf-8")
+                code, out = run_check(root)
+                self.assertEqual(code, 1, out)
+                self.assertIn(f"ap_interface_unreadable@content/SHA256SUMS: crates/ap/src/{filename} `op` list missed", out)
+                self.assertIn(missing_op, out)
 
 
 if __name__ == "__main__":
