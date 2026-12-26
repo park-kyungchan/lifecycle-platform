@@ -983,18 +983,33 @@ fn env_name(k: &str) -> bool {
         && !k.starts_with(|c: char| c.is_ascii_digit())
         && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
-/// `ap check <dir>` with any of its options and no `--` command.
+/// `ap check [--cloud-only] <dir>` with any of its options and no `--` command.
 fn ap_check_whole(args: &[String]) -> bool {
-    let [verb, dir, rest @ ..] = args else {
+    let [verb, rest @ ..] = args else {
         return false;
     };
-    if verb != "check" || dir.starts_with('-') {
+    if verb != "check" {
+        return false;
+    }
+    let rest = if rest.first().is_some_and(|w| w == "--cloud-only") {
+        &rest[1..]
+    } else {
+        rest
+    };
+    let [dir, rest @ ..] = rest else {
+        return false;
+    };
+    if dir.starts_with('-') {
         return false;
     }
     let mut rest = rest;
     loop {
         rest = match rest {
-            [flag, more @ ..] if flag == "--here" || flag == "--no-wait" => more,
+            [flag, more @ ..]
+                if flag == "--here" || flag == "--no-wait" || flag == "--cloud-only" =>
+            {
+                more
+            }
             [flag, _, more @ ..] if flag == "--timeout" || flag == "--reason" => more,
             _ => return rest.is_empty(),
         };
@@ -1167,6 +1182,7 @@ fn check_of(
         reason,
         no_wait: false,
         here: false,
+        cloud_only: false,
     };
     Ok(What::Check(call, head))
 }
