@@ -255,7 +255,7 @@ The readers of `hosts.pc.stages`, none of them changed by this:
 
 The compaction windows: by request `act-rq-69b5b2d2` the policy sets `reviews.compact_window` and `reviews.compact_percent` (`specs/ap/run.md` R5), so review looks compact automatically at their configured window and percent: the CLI starts with `CLAUDE_CODE_AUTO_COMPACT_WINDOW` and `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` in the `env` of its settings (`specs/ap/run.md` R12). Two limits hold:
 
-- A Claude look uses `reviews.compact_window` and `reviews.compact_percent` when configured; the policy has no window by model. Both `fable` and `sonnet` are retired from interactive `models.allowed` / `reviews.models` (Anthropic Batch API IDs `claude-fable-5-2` and `claude-sonnet-5-5` remain only in `api.jobs` for `ap-batch-claude`). Note `ap gate merge` is retired (`specs/ap/merge.md#R16`).
+- A Claude look uses `reviews.compact_window` and `reviews.compact_percent` when configured; the policy has no window by model. `fable` is retired from `models.allowed`, `reviews.models`, and `api.jobs`; `sonnet` remains in `models.allowed` (not in `reviews.models`, which admits only `opus`), and Anthropic Batch API IDs `claude-haiku-5-5`, `claude-sonnet-5-6`, and `claude-opus-5-6` appear in `api.jobs` for `ap-batch-claude`. Note `ap gate merge` is retired (`specs/ap/merge.md#R16`).
 - By request `act-rq-69b5b2d2`, the policy sets `units.compact_window` and `units.compact_percent` (500000 and 90; `specs/ap/policy.md` R12); a stage on `agy` gets neither.
 
 The way off, when the user says looks may no longer run on the PC:
