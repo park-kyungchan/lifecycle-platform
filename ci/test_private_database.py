@@ -286,6 +286,7 @@ class PrivateDatabase(unittest.TestCase):
         # spec: specs/ap/archive.md#R62
         # Write a row into work.note after pg_export_snapshot() is called and before pg_dump finishes.
         self.assertEqual(W.psql('CREATE TABLE IF NOT EXISTS "work"."Odd Table" (id int);\n', "corpus").returncode, 0)
+        self.addCleanup(W.psql, 'DROP TABLE "work"."Odd Table";\n', "corpus")
         self.assertEqual(W.psql('INSERT INTO "work"."Odd Table" VALUES (1);\n', "corpus").returncode, 0)
         self.assertEqual(W.psql('CREATE TABLE "work"."Parted" (id int) PARTITION BY RANGE (id);\n'
                                 'CREATE TABLE "work"."Parted_1" PARTITION OF "work"."Parted" FOR VALUES FROM (0) TO (9);\n'
@@ -294,7 +295,7 @@ class PrivateDatabase(unittest.TestCase):
         # A temporary table of another session cannot be read by the dump and is no part of it.
         other = subprocess.Popen(["docker", "exec", "-i", "--user", "postgres", NAME, "psql", "-X", "-q", "-A", "-t",
                                   "-U", "postgres", "-d", "corpus"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.addCleanup(other.communicate, "\\q\n", 30)
+        self.addCleanup(other.kill)
         other.stdin.write("CREATE TEMP TABLE of_another (id int);\nSELECT 'ready';\n")
         other.stdin.flush()
         self.assertEqual(other.stdout.readline().strip(), "ready")
@@ -335,6 +336,7 @@ os.execv({real_docker!r}, [{real_docker!r}, *argv])
         self.assertEqual(cnt, "1")
         # Live database holds both rows.
         self.assertEqual(W.psql('SELECT count(*) FROM "work"."Odd Table";\n', "corpus").stdout.strip(), "2")
+        other.communicate("\\q\n", timeout=30)
         # No idle snapshot session left open in the server.
         left = W.psql("SELECT count(*) FROM pg_stat_activity WHERE datname = 'corpus' AND state <> 'active'"
                       " AND pid <> pg_backend_pid() AND application_name = 'psql';\n").stdout.strip()
