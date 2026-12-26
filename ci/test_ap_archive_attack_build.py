@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Attack tests for the task-dir and rebuildable keep rules of scripts/ap-archive.
+Each test asserts the required behavior and currently fails because of a real break in scripts/ap-archive."""
+import importlib.machinery
+import importlib.util
+import os
+import tempfile
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_keeps_path = os.path.join(REPO, "ci", "test_ap_archive_keeps.py")
+_loader = importlib.machinery.SourceFileLoader("ap_archive_keeps", _keeps_path)
+_spec = importlib.util.spec_from_loader(_loader.name, _loader)
+keeps = importlib.util.module_from_spec(_spec)
+_loader.exec_module(keeps)
+
+
+class AttackBase(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="ap-attack-")
+        self.e = keeps.ArchiveEnv(self._td.name)
+
+    def tearDown(self):
+        self.e.restore_modes()
+        self._td.cleanup()
+
+
+class TestRebuildableAndTaskDirAttacks(AttackBase):
+    def test_core_worktree_cannot_shadow_protected_repo(self):
+        """A protected repo whose core.worktree points to a clean enclosing repo must not lose sub/target."""
+        edu_repo = self.e.init_repo(os.path.join(self.e.tmp, "edu-main"))
+        outer = self.e.init_repo(os.path.join(self.e.work, "ws-cw", "outer"))
+        keeps.write_file(os.path.join(outer, ".gitignore"), "target/\n")
+        self.e.git(["add", ".gitignore"], cwd=outer)
+        self.e.git(["commit", "-m", "ignore"], cwd=outer)
+
+        sub = os.path.join(outer, "sub")
+        target = os.path.join(sub, "target")
+        secret = keeps.write_file(os.path.join(target, "tracked.o"), "edu data\n")
+        self.e.git(["config", "core.worktree", outer], cwd=edu_repo)
+        keeps.write_file(os.path.join(sub, ".git"), f"gitdir: {os.path.join(edu_repo, '.git')}\n")
+        keeps.set_dir_old(outer)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(target.lstrip("/"), plan.get("dirs", []), "plan-rebuildable selected protected core.worktree target")
+        rid = self.e.write_planned_rebuildable([target])
+        rc, _, err = self.e.prune_record(rid, cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(secret), f"deleted {secret} belonging to protected repo via core.worktree shadowing")
+
+    def test_negated_gitignore_file_is_not_deleted(self):
+        """With target/* and !target/keep.txt, target/keep.txt is un-ignored and must not be deleted."""
+        repo = self.e.init_repo(os.path.join(self.e.work, "ws-neg"))
+        keeps.write_file(os.path.join(repo, ".gitignore"), "target/*\n!target/keep.txt\n")
+        self.e.git(["add", ".gitignore"], cwd=repo)
+        self.e.git(["commit", "-m", "ignore"], cwd=repo)
+        target = os.path.join(repo, "target")
+        keep = keeps.write_file(os.path.join(target, "keep.txt"), "unignored source\n")
+        keeps.set_dir_old(repo)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(target.lstrip("/"), plan.get("dirs", []), "plan-rebuildable selected dir with un-ignored negated file")
+        rid = self.e.write_planned_rebuildable([target])
+        rc, _, err = self.e.prune_record(rid, cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(keep), f"deleted un-ignored file {keep}")
+
+    def test_colon_prefixed_dir_with_tracked_file_is_not_deleted(self):
+        """A tracked file under :foo/target must not be bypassed by git ls-files pathspec magic parsing."""
+        repo = self.e.init_repo(os.path.join(self.e.work, "ws-colon"))
+        keeps.write_file(os.path.join(repo, ".gitignore"), "target/\n")
+        self.e.git(["add", ".gitignore"], cwd=repo)
+        self.e.git(["commit", "-m", "ignore"], cwd=repo)
+        target = os.path.join(repo, ":foo", "target")
+        tracked = keeps.write_file(os.path.join(target, "tracked.rs"), "keep me\n")
+        self.e.git(["add", "-f", "--", ":(literal):foo/target/tracked.rs"], cwd=repo)
+        self.e.git(["commit", "-m", "track colon path"], cwd=repo)
+        keeps.set_dir_old(repo)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(target.lstrip("/"), plan.get("dirs", []), "plan-rebuildable selected :foo/target holding a tracked file")
+        rid = self.e.write_planned_rebuildable([target])
+        rc, _, err = self.e.prune_record(rid, cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(tracked), f"deleted Git-tracked file {tracked}")
+
+    def test_clean_linked_worktree_without_worktree_config_still_prunes(self):
+        """A clean linked worktree with default Git config (no extensions.worktreeConfig) must still be prunable."""
+        main = self.e.init_repo(os.path.join(self.e.tmp, "main-clean"))
+        keeps.write_file(os.path.join(main, ".gitignore"), "target/\n")
+        self.e.git(["add", ".gitignore"], cwd=main)
+        self.e.git(["commit", "-m", "ignore"], cwd=main)
+        wt = os.path.join(self.e.work, "ws-clean-wt")
+        self.e.git(["worktree", "add", "-b", "br", wt], cwd=main)
+        target = os.path.join(wt, "target")
+        out = keeps.write_file(os.path.join(target, "a.o"), "build\n")
+        keeps.set_dir_old(wt)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(plan.get("dirs"), [target.lstrip("/")], "clean linked worktree target was wrongly skipped")
+        rc, _, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_clean_repo_trailing_space_name_still_prunes(self):
+        """A clean repo directory ending in a space must still have its ignored target/ planned and pruned."""
+        repo = self.e.init_repo(os.path.join(self.e.work, "ws-space", "repo "))
+        keeps.write_file(os.path.join(repo, ".gitignore"), "target/\n")
+        self.e.git(["add", ".gitignore"], cwd=repo)
+        self.e.git(["commit", "-m", "ignore"], cwd=repo)
+        target = os.path.join(repo, "target")
+        out = keeps.write_file(os.path.join(target, "a.o"), "build\n")
+        keeps.set_dir_old(repo)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(plan.get("dirs"), [target.lstrip("/")], "repo name with trailing space was wrongly skipped")
+        rc, _, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_rebuildable_cut_mid_quarantine_rerun_does_not_miscount_absent(self):
+        """Re-running prune-rebuildable after a cut leaves files in .ap-archive-reclaim-* must not close them as already_absent."""
+        repo = self.e.init_repo(os.path.join(self.e.work, "ws-qcut"))
+        keeps.write_file(os.path.join(repo, ".gitignore"), "target/\n")
+        self.e.git(["add", ".gitignore"], cwd=repo)
+        self.e.git(["commit", "-m", "ignore"], cwd=repo)
+        target = os.path.join(repo, "target")
+        keeps.write_file(os.path.join(target, "a.o"), "aaa\n")
+        keeps.write_file(os.path.join(target, "b.o"), "bbb\n")
+        keeps.set_dir_old(repo)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        qdir = os.path.join(repo, ".ap-archive-reclaim-99999-0")
+        os.rename(target, qdir)
+        os.unlink(os.path.join(qdir, "a.o"))
+
+        rc, rec, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        b_left = os.path.exists(os.path.join(qdir, "b.o"))
+        self.assertFalse(b_left and rec.get("already_absent") == 2,
+                         "b.o stayed orphaned in quarantine dir while record closed with already_absent=2")
+
+    def test_rebuildable_nested_git_counted_as_kept_protected(self):
+        """A nested .git inside target/ appearing between plan and prune must count in kept_protected."""
+        repo = self.e.init_repo(os.path.join(self.e.work, "ws-ngit"))
+        keeps.write_file(os.path.join(repo, ".gitignore"), "target/\n")
+        self.e.git(["add", ".gitignore"], cwd=repo)
+        self.e.git(["commit", "-m", "ignore"], cwd=repo)
+        target = os.path.join(repo, "target")
+        f = keeps.write_file(os.path.join(target, "a.o"), "aaa\n")
+        keeps.set_dir_old(repo)
+        rid = self.e.write_planned_rebuildable([target])
+        os.makedirs(os.path.join(target, "sub", ".git"))
+
+        rc, rec, err = self.e.prune_record(rid, cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(f))
+        self.assertEqual(rec.get("kept_protected"), 1, f"expected kept_protected=1, got {rec}")
+
+
+if __name__ == "__main__":
+    unittest.main()
