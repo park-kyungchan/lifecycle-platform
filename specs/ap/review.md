@@ -36,4 +36,4 @@ Design basis (corpus citations):
 - Implementation: `crates/ap/src/review.rs`
 - Tests: `crates/ap/tests/review.rs`
 
-On a `repair` verdict, `lead-review` runs `content/skills/lead/scripts/after-repair` in a new session (killed as a group at 5 s) after storing the verdict and printing the report; it queries `packet` reviews started since 2026-12-14 across all cloned repositories, prints at most five advice lines (never a gate), and keeps its diff-size memo on disk.
+On a `repair` verdict, `lead-review` runs `content/skills/lead/scripts/after-repair` in a new session (killed as a group at 5 s) after storing the verdict and printing the report; it queries `packet` reviews started since 2026-12-14 (ignoring `revoked` ones) across all cloned repositories, sizes each mend by the author's own first-parent non-merge commits when the earlier head is an ancestor of the next, requires at least 90 % of all cloned-repository mends to be sized before printing at most five advice lines (never a gate), and keeps only integer sizes in its memo on disk.
