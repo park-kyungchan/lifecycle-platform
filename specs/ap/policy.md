@@ -57,7 +57,7 @@ The member `measure` (optional; holds `domain_clis`, an object from command base
 
 The member `merge` (optional; holds optional `check_minutes`, integer 1 to 1440, default 90) is read by `ap merge` (`specs/ap/merge.md`) and validated by the reader `merge` of `ap policy check` (R12, R13). A file without it is read by every verb as before.
 
-The member `deliver` (optional; holds optional `train_release`, a boolean, absent means false) lets `ap deliver` install the binaries that the train's run built instead of building them on this host (`specs/ap/deliver.md` R87). It is validated with the reader `merge` of `ap policy check`.
+The member `deliver` (optional; holds optional `train_release`, a boolean, absent means false, and optional `probes`, `"record"` or `"stop"`, absent means `"record"`) lets `ap deliver` install the binaries that the train's run built instead of building them on this host (`specs/ap/deliver.md` R87) and sets whether pre-swap probe differences only record or stop a timer install (`specs/ap/deliver.md` R90, R91). It is validated with the reader `merge` of `ap policy check`.
 
 The members `roles` (the context window, compaction point, denied tools, limits, effort and qualified models of each lead role), `ontology` (`qualified`, the `[cli, model]` pairs qualified for a schema decision with `eval_run` evidence, read by `routing::check_ready` and by dynamic quota routing for `schema` implementers and verifiers; empty or absent tests nothing; invalid `ontology` fails closed on `schema` launches) and `scheduling` (`lead_preference`, the `[cli, model]` pairs a Lead starts on, never `codex`) are validated by the readers of the same names of `ap policy check` (R25). A file without them is read by every verb as before.
 

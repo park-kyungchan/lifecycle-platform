@@ -1496,9 +1496,10 @@ pub fn scheduling(policy: &Value) -> Result<Option<Vec<Pair>>, Failure> {
 }
 
 /// Whether `ap deliver` may install the release that a train's run built (`specs/ap/deliver.md` R87): the
-/// optional top-level member `deliver` with the one member `train_release`, a boolean. Absent: no.
+/// optional top-level member `deliver` with `train_release`, a boolean (absent: no), and optional `probes`
+/// (`"record"` or `"stop"`, absent: `"record"`, R91).
 pub fn train_release(policy: &Value) -> Result<bool, Failure> {
-    let Some(o) = member_object(policy, "deliver", &["train_release"])? else {
+    let Some(o) = member_object(policy, "deliver", &["train_release", "probes"])? else {
         return Ok(false);
     };
     match o.get("train_release") {
@@ -1506,6 +1507,22 @@ pub fn train_release(policy: &Value) -> Result<bool, Failure> {
         Some(v) => v
             .as_bool()
             .ok_or_else(|| invalid("deliver.train_release is not a boolean".to_owned())),
+    }
+}
+
+/// Whether `ap deliver` pre-swap probe differences only record or stop a timer install
+/// (`specs/ap/deliver.md` R91): optional `deliver.probes`, `"record"` (default) or `"stop"`.
+pub fn deliver_probes(policy: &Value) -> Result<&'static str, Failure> {
+    let Some(o) = member_object(policy, "deliver", &["train_release", "probes"])? else {
+        return Ok("record");
+    };
+    match o.get("probes") {
+        None => Ok("record"),
+        Some(Value::String(s)) if s == "record" => Ok("record"),
+        Some(Value::String(s)) if s == "stop" => Ok("stop"),
+        Some(_) => Err(invalid(
+            "deliver.probes is not \"record\" or \"stop\"".to_owned(),
+        )),
     }
 }
 /// The path of the host's policy file in this repository (R27, R28).
@@ -1987,6 +2004,7 @@ pub fn check(s: &impl System, file: Option<&Path>) -> Result<Value, Refusal> {
     )?;
     at("merge", merge(&value).map(drop))?;
     at("merge", train_release(&value).map(drop))?;
+    at("merge", deliver_probes(&value).map(drop))?;
     at("roles", roles(&value).map(drop))?;
     at(
         "ontology",

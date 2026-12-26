@@ -2791,6 +2791,17 @@ fn deliver_pair(
         .as_str()
         .filter(|k| !k.is_empty())
         .map_or_else(|| format!("ap.{tip}.{attempt}"), str::to_owned);
+    if probe_ap(s, c, &tip) {
+        let p = json!({
+            "install": install_id,
+            "outcome": "not_started",
+            "to": from,
+            "code": "behaviour_differs",
+        });
+        close(s, c, &request, p, (None, None));
+        c.rec["index"]["after"] = json!(index(s, c));
+        return Ok(());
+    }
     // 9. 4-stage atomic rollout:
     //    (a) Backup BEFORE any mutation: install-ap.sh backup (fsync + SHA-256 readback) and
     //        install-content.sh backup (full bundle + fsync + SHA-256 + rollback-check).
@@ -3443,7 +3454,18 @@ fn engine_attempt(
         "attempt": attempt, "from": from, "from_sha256": from_sha256, "by": c.by, "reason": c.r["reason"],
         "head": head, "review": review, "reviews": reviews});
     let request = format!("ont.{pin}.{attempt}");
-    start(s, c, id("host", "local"), request.clone(), p, attempt)?;
+    let install_id = start(s, c, id("host", "local"), request.clone(), p, attempt)?;
+    if probe_ont(s, c, &install_id, from) {
+        let p = json!({
+            "install": install_id,
+            "outcome": "not_started",
+            "to": from,
+            "code": "behaviour_differs",
+        });
+        close(s, c, &request, p, (None, None));
+        c.rec["index"]["after"] = json!(index(s, c));
+        return Ok(());
+    }
     let t_build = s.now();
     let mut ran = vec![installer(s, c, "ont", words)];
     c.build_seconds = elapsed_secs(s.now(), t_build);
@@ -6767,7 +6789,447 @@ fn record() -> Value {
         "from": null, "end": "refused", "outcome": null, "code": null, "detail": null, "install": null,
         "attempt": null, "installers": [], "to": null, "rollback_binary": null, "rollback_content": null,
         "index": null, "closed": null, "units": null, "output": null, "schema": null, "roles": null,
-        "merges": null, "scripts": null})
+        "merges": null, "scripts": null, "probes": null})
+}
+
+/// Shared total budget across all pre-swap probes of one attempt (`specs/ap/deliver.md` R91).
+const PROBE_BUDGET_MS: u64 = 60_000;
+const PROBE_DEFAULT_MS: u64 = 15_000;
+const PROBE_CHECK_MS: u64 = 20_000;
+const PROBE_STATUS_WORD: &str = "first rules:";
+static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct ProbeScratch {
+    dir: std::path::PathBuf,
+    repo: std::path::PathBuf,
+    checks_log: String,
+    build_lock: String,
+    tip_policy: Option<String>,
+}
+impl Drop for ProbeScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+impl ProbeScratch {
+    fn new(tip_policy_text: Option<&str>) -> std::io::Result<Self> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let n = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("ap-deliver-probes-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let repo = dir.join("repo");
+        std::fs::DirBuilder::new().mode(0o700).create(&repo)?;
+        let checks_log = dir.join("checks.jsonl").to_string_lossy().into_owned();
+        let build_lock_path = dir.join("build.lock");
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&build_lock_path)?;
+        let build_lock = build_lock_path.to_string_lossy().into_owned();
+        let tip_policy = match tip_policy_text {
+            Some(text) => {
+                let p = dir.join("tip-policy.json");
+                let mut f = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&p)?;
+                f.write_all(text.as_bytes())?;
+                Some(p.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let repo_s = repo.to_string_lossy().into_owned();
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
+        let run_git = |argv: &[&str]| -> std::io::Result<bool> {
+            let status = {
+                let _launching = crate::host::LAUNCH
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::process::Command::new("git")
+                    .args(["-C", &repo_s])
+                    .args(argv)
+                    .env_clear()
+                    .env("PATH", &path_env)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_AUTHOR_NAME", "probe")
+                    .env("GIT_AUTHOR_EMAIL", "probe@local")
+                    .env("GIT_COMMITTER_NAME", "probe")
+                    .env("GIT_COMMITTER_EMAIL", "probe@local")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()?
+            };
+            Ok(status.success())
+        };
+        let ok = run_git(&["init", "--quiet"])?
+            && run_git(&[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/owner/repo.git",
+            ])?
+            && run_git(&["commit", "--quiet", "--allow-empty", "-m", "probe"])?;
+        if !ok {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(std::io::Error::other("scratch git init failed"));
+        }
+        Ok(Self {
+            dir,
+            repo,
+            checks_log,
+            build_lock,
+            tip_policy,
+        })
+    }
+}
+
+struct ProbeSpec<'a> {
+    name: &'static str,
+    argv: Vec<String>,
+    input: Value,
+    want_word: Option<&'static str>,
+    timeout_ms: u64,
+    is_check_here: bool,
+    installed_env: Vec<(&'a str, &'a str)>,
+    staged_env: Vec<(&'a str, &'a str)>,
+}
+
+enum ProbeOutcome {
+    Pass(Option<i32>),
+    Fail(Option<i32>, &'static str),
+    NoAnswer(Option<i32>, &'static str),
+}
+
+fn probes_mode(s: &impl System) -> &'static str {
+    let policy = policy_of(s);
+    crate::policy::deliver_probes(&policy).unwrap_or("record")
+}
+
+fn record_not_probed(s: &impl System, c: &mut Call, why: &str) {
+    c.rec["probes"] = json!({
+        "mode": probes_mode(s),
+        "result": "not_probed",
+        "why": why,
+        "bypassed": false,
+        "difference": null,
+        "probes": [],
+    });
+}
+
+fn run_one_probe(
+    s: &mut impl System,
+    binary: &str,
+    spec: &ProbeSpec<'_>,
+    env: &[(&str, &str)],
+    ms: u64,
+) -> ProbeOutcome {
+    match s.call_env(binary, &spec.argv, &spec.input, ms, env) {
+        Err(f) if f.detail["cause"] == "timeout" => ProbeOutcome::NoAnswer(None, "timeout"),
+        Err(_) => ProbeOutcome::NoAnswer(None, "spawn_failed"),
+        Ok(r) if spec.is_check_here && r.exit == Some(124) => {
+            ProbeOutcome::NoAnswer(Some(124), "timeout")
+        }
+        Ok(r) if !r.success || r.exit != Some(0) => ProbeOutcome::Fail(r.exit, "exit_nonzero"),
+        Ok(r) => match spec.want_word {
+            Some(word) if !String::from_utf8_lossy(&r.stdout).contains(word) => {
+                ProbeOutcome::Fail(r.exit, "missing_word")
+            }
+            _ => ProbeOutcome::Pass(r.exit),
+        },
+    }
+}
+
+/// Runs `specs` comparing `installed` and `staged` under one 60-second budget (R90, R91).
+/// Returns `true` when policy `deliver.probes` is `"stop"`, the request is not a Lead's, and a
+/// difference was confirmed twice.
+fn run_probes(
+    s: &mut impl System,
+    c: &mut Call,
+    installed: &str,
+    staged: &str,
+    specs: &[ProbeSpec<'_>],
+) -> bool {
+    let budget = std::time::Duration::from_millis(PROBE_BUDGET_MS);
+    let deadline = s.now() + budget;
+    let remaining = |now: Instant| -> u64 {
+        u64::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
+    };
+    let mut rows = Vec::with_capacity(specs.len());
+    let mut first_diff: Option<Value> = None;
+    let mut any_no_answer = false;
+    for spec in specs {
+        let rem = remaining(s.now());
+        if rem == 0 {
+            any_no_answer = true;
+            rows.push(json!({
+                "name": spec.name,
+                "result": "no_answer",
+                "why": "budget_exhausted",
+                "installed_exit": null,
+                "staged_exit": null,
+            }));
+            continue;
+        }
+        let ms = spec.timeout_ms.min(rem);
+        let ie = match run_one_probe(s, installed, spec, &spec.installed_env, ms) {
+            ProbeOutcome::NoAnswer(code, why) => {
+                any_no_answer = true;
+                rows.push(json!({
+                    "name": spec.name,
+                    "result": "no_answer",
+                    "why": why,
+                    "installed_exit": code,
+                    "staged_exit": null,
+                }));
+                continue;
+            }
+            ProbeOutcome::Fail(code, _) => {
+                rows.push(json!({
+                    "name": spec.name,
+                    "result": "no_difference",
+                    "why": "installed_failed",
+                    "installed_exit": code,
+                    "staged_exit": null,
+                }));
+                continue;
+            }
+            ProbeOutcome::Pass(code) => code,
+        };
+        let rem = remaining(s.now());
+        if rem == 0 {
+            any_no_answer = true;
+            rows.push(json!({
+                "name": spec.name,
+                "result": "no_answer",
+                "why": "budget_exhausted",
+                "installed_exit": ie,
+                "staged_exit": null,
+            }));
+            continue;
+        }
+        let ms = spec.timeout_ms.min(rem);
+        match run_one_probe(s, staged, spec, &spec.staged_env, ms) {
+            ProbeOutcome::Pass(se) => {
+                rows.push(json!({
+                    "name": spec.name,
+                    "result": "ok",
+                    "why": null,
+                    "installed_exit": ie,
+                    "staged_exit": se,
+                }));
+            }
+            ProbeOutcome::NoAnswer(se, why) => {
+                any_no_answer = true;
+                rows.push(json!({
+                    "name": spec.name,
+                    "result": "no_answer",
+                    "why": why,
+                    "installed_exit": ie,
+                    "staged_exit": se,
+                }));
+            }
+            ProbeOutcome::Fail(se1, _) => {
+                let rem = remaining(s.now());
+                if rem == 0 {
+                    any_no_answer = true;
+                    rows.push(json!({
+                        "name": spec.name,
+                        "result": "no_answer",
+                        "why": "budget_exhausted",
+                        "installed_exit": ie,
+                        "staged_exit": se1,
+                    }));
+                    continue;
+                }
+                let ms = spec.timeout_ms.min(rem);
+                match run_one_probe(s, staged, spec, &spec.staged_env, ms) {
+                    ProbeOutcome::Pass(se2) => {
+                        rows.push(json!({
+                            "name": spec.name,
+                            "result": "ok",
+                            "why": null,
+                            "installed_exit": ie,
+                            "staged_exit": se2,
+                        }));
+                    }
+                    ProbeOutcome::NoAnswer(se2, why) => {
+                        any_no_answer = true;
+                        rows.push(json!({
+                            "name": spec.name,
+                            "result": "no_answer",
+                            "why": why,
+                            "installed_exit": ie,
+                            "staged_exit": se2,
+                        }));
+                    }
+                    ProbeOutcome::Fail(se2, why2) => {
+                        if first_diff.is_none() {
+                            first_diff = Some(json!({
+                                "probe": spec.name,
+                                "installed_exit": ie,
+                                "staged_exit": se2,
+                            }));
+                        }
+                        rows.push(json!({
+                            "name": spec.name,
+                            "result": "differs",
+                            "why": why2,
+                            "installed_exit": ie,
+                            "staged_exit": se2,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    let overall = if first_diff.is_some() {
+        "differs"
+    } else if any_no_answer {
+        "no_answer"
+    } else {
+        "ok"
+    };
+    let mode = probes_mode(s);
+    let is_lead = c.r.get("by").is_some() && c.r.get("reason").is_some();
+    let should_stop = first_diff.is_some() && mode == "stop" && !is_lead;
+    let bypassed = first_diff.is_some() && mode == "stop" && is_lead;
+    c.rec["probes"] = json!({
+        "mode": mode,
+        "result": overall,
+        "why": null,
+        "bypassed": bypassed,
+        "difference": first_diff,
+        "probes": rows,
+    });
+    should_stop
+}
+
+fn probe_ap(s: &mut impl System, c: &mut Call, tip: &str) -> bool {
+    let Some((staged, _)) = c
+        .release
+        .as_ref()
+        .and_then(|r| r.file("ap").map(|(p, sh)| (p, sh.to_owned())))
+    else {
+        record_not_probed(s, c, "source_build");
+        return false;
+    };
+    let installed = format!("{}/ap", c.dir);
+    let tip_policy_text = release::policy_text(s, c, tip);
+    let Ok(scratch) = ProbeScratch::new(tip_policy_text.as_deref()) else {
+        c.rec["probes"] = json!({
+            "mode": probes_mode(s),
+            "result": "no_answer",
+            "why": "scratch_failed",
+            "bypassed": false,
+            "difference": null,
+            "probes": [],
+        });
+        return false;
+    };
+    let repo = scratch.repo.to_string_lossy().into_owned();
+    let mut staged_base_env: Vec<(&str, &str)> = vec![];
+    let mut staged_check_env: Vec<(&str, &str)> = vec![
+        ("AP_CHECKS_LOG", &scratch.checks_log),
+        ("HOST_CARGO_LOCK", &scratch.build_lock),
+    ];
+    if let Some(p) = scratch.tip_policy.as_deref() {
+        staged_base_env.push(("AP_POLICY_FILE", p));
+        staged_check_env.push(("AP_POLICY_FILE", p));
+    }
+    let installed_check_env = vec![
+        ("AP_CHECKS_LOG", scratch.checks_log.as_str()),
+        ("HOST_CARGO_LOCK", scratch.build_lock.as_str()),
+    ];
+    let specs = vec![
+        ProbeSpec {
+            name: "status",
+            argv: args(&["status", "--brief"]),
+            input: Value::Null,
+            want_word: Some(PROBE_STATUS_WORD),
+            timeout_ms: PROBE_DEFAULT_MS,
+            is_check_here: false,
+            installed_env: vec![],
+            staged_env: staged_base_env.clone(),
+        },
+        ProbeSpec {
+            name: "deliver_check",
+            argv: args(&["deliver", "check"]),
+            input: c.r.clone(),
+            want_word: None,
+            timeout_ms: PROBE_DEFAULT_MS,
+            is_check_here: false,
+            installed_env: vec![],
+            staged_env: staged_base_env,
+        },
+        ProbeSpec {
+            name: "check_here",
+            argv: args(&["check", &repo, "--timeout", "20", "--here", "--", "true"]),
+            input: Value::Null,
+            want_word: None,
+            timeout_ms: PROBE_CHECK_MS,
+            is_check_here: true,
+            installed_env: installed_check_env,
+            staged_env: staged_check_env,
+        },
+    ];
+    run_probes(s, c, &installed, &staged, &specs)
+}
+
+fn probe_ont(s: &mut impl System, c: &mut Call, install_id: &Value, from: &str) -> bool {
+    let Some((staged, _)) = c
+        .release
+        .as_ref()
+        .and_then(|r| r.file("ont").map(|(p, sh)| (p, sh.to_owned())))
+    else {
+        record_not_probed(s, c, "source_build");
+        return false;
+    };
+    let installed = format!("{}/ont", c.ont_dir);
+    let ro_env = vec![("ONT_FN_READ_ONLY", "1")];
+    let val_env = vec![
+        ("ONT_FN_READ_ONLY", "1"),
+        ("ONT_AGENT", "ap-deliver"),
+        ("ONT_ROLE", "deliver"),
+    ];
+    let specs = vec![
+        ProbeSpec {
+            name: "ont_search",
+            argv: args(&["search"]),
+            input: json!({"object_type": "install", "limit": 1}),
+            want_word: None,
+            timeout_ms: PROBE_DEFAULT_MS,
+            is_check_here: false,
+            installed_env: ro_env.clone(),
+            staged_env: ro_env,
+        },
+        ProbeSpec {
+            name: "ont_validate",
+            argv: args(&["action", "validate", "--client", "ap-deliver"]),
+            input: json!({
+                "action_type": "close_install",
+                "parameters": {
+                    "install": install_id,
+                    "outcome": "not_started",
+                    "to": from,
+                    "code": "behaviour_differs",
+                }
+            }),
+            want_word: None,
+            timeout_ms: PROBE_DEFAULT_MS,
+            is_check_here: false,
+            installed_env: val_env.clone(),
+            staged_env: val_env,
+        },
+    ];
+    run_probes(s, c, &installed, &staged, &specs)
 }
 fn invalid(field: &str) -> (Value, u8) {
     let mut rec = record();

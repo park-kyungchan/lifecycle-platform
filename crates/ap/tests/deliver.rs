@@ -401,6 +401,14 @@ struct W {
     tip_switch: bool,
     /// The call dies at its n-th program, before the program did anything.
     kill_at: Option<usize>,
+    /// Scripted replies for R90/R91 pre-swap probes keyed by `(which, probe_name)`.
+    probe_mock: BTreeMap<(String, String), std::collections::VecDeque<ProbeReply>>,
+    /// Recorded `(which, probe_name, env)` for R90/R91 probe invocations.
+    probe_envs: Vec<(String, String, Vec<(String, String)>)>,
+    /// Simulated duration added to `clock_offset` after each probe call.
+    probe_advance: std::time::Duration,
+    /// Ordered `(which, probe_name)` list of probe calls seen.
+    probe_seen: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -614,6 +622,10 @@ impl W {
             hub: None,
             tip_switch: true,
             kill_at: None,
+            probe_mock: BTreeMap::new(),
+            probe_envs: vec![],
+            probe_advance: std::time::Duration::ZERO,
+            probe_seen: vec![],
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -1889,6 +1901,21 @@ impl System for W {
         if program == "gh" {
             self.gh_env_keys
                 .push(env.iter().map(|(k, _)| (*k).to_owned()).collect());
+        }
+        if let Some((which, name)) = self.probe_kind(program, args) {
+            self.calls
+                .push((program.into(), args.to_vec(), input.clone()));
+            self.dies();
+            self.probe_seen.push((which.to_owned(), name.to_owned()));
+            self.probe_envs.push((
+                which.to_owned(),
+                name.to_owned(),
+                env.iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ));
+            self.clock_offset += self.probe_advance;
+            return self.probe_reply(which, name, ms);
         }
         self.call(program, args, input, ms)
     }
@@ -4132,7 +4159,7 @@ fn d2_exit_codes_of_the_limits() {
 
 // ---- D7 the record -----------------------------------------------------------------------------
 
-const MEMBERS: [&str; 24] = [
+const MEMBERS: [&str; 25] = [
     "at",
     "by",
     "repository",
@@ -4157,6 +4184,7 @@ const MEMBERS: [&str; 24] = [
     "roles",
     "merges",
     "scripts",
+    "probes",
 ];
 fn members(v: &Value) -> Vec<String> {
     let mut keys: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
@@ -13141,4 +13169,510 @@ fn r87_an_up_to_date_landing_installs_the_main_release_and_builds_nothing() {
     );
     assert_eq!(w.hub.as_ref().unwrap().run_reads, 4);
     assert!(w.at("flock").is_some());
+}
+
+#[derive(Clone)]
+enum ProbeReply {
+    Exit(i32, String),
+    Timeout,
+}
+
+impl W {
+    fn probe_kind(&self, program: &str, args: &[String]) -> Option<(&'static str, &'static str)> {
+        let which = if program == self.p("bin/ap") || program == self.p("ont-bin/ont") {
+            "installed"
+        } else if program == self.p("state/release/ap") || program == self.p("state/release/ont") {
+            "staged"
+        } else {
+            return None;
+        };
+        let is_ap = program.ends_with("/ap");
+        let name = if is_ap {
+            if args == ["status", "--brief"] {
+                "status"
+            } else if args == ["deliver", "check"] {
+                "deliver_check"
+            } else if args.first().map(String::as_str) == Some("check") {
+                "check_here"
+            } else {
+                return None;
+            }
+        } else if args == ["search"] {
+            "ont_search"
+        } else if args.first().map(String::as_str) == Some("action")
+            && args.get(1).map(String::as_str) == Some("validate")
+        {
+            "ont_validate"
+        } else {
+            return None;
+        };
+        Some((which, name))
+    }
+    fn probe_reply(&mut self, which: &str, name: &str, ms: u64) -> Answer {
+        let reply = self
+            .probe_mock
+            .get_mut(&(which.to_owned(), name.to_owned()))
+            .and_then(|q| {
+                if q.len() > 1 {
+                    q.pop_front()
+                } else {
+                    q.front().cloned()
+                }
+            });
+        match reply {
+            Some(ProbeReply::Timeout) => Err(Failure {
+                code: "process_failed",
+                field: name.to_owned(),
+                detail: json!({"cause": "timeout", "ms": ms, "bound_ms": ms}),
+            }),
+            Some(ProbeReply::Exit(code, out)) => W::reply(code, &out),
+            None => match name {
+                "status" => W::text(true, "first rules:\nok\n"),
+                "deliver_check" => W::text(true, "{\"status\":\"ok\"}\n"),
+                "check_here" => W::text(true, ""),
+                "ont_search" => W::text(true, "{\"status\":\"ok\",\"objects\":[]}\n"),
+                "ont_validate" => W::text(true, "{\"status\":\"ok\",\"valid\":true}\n"),
+                _ => W::text(true, ""),
+            },
+        }
+    }
+    fn set_probe(&mut self, which: &str, name: &str, replies: Vec<ProbeReply>) {
+        self.probe_mock
+            .insert((which.to_owned(), name.to_owned()), replies.into());
+    }
+    fn train_with_probes(mut self, mode: Option<&str>) -> Self {
+        let policy = self.t.join("policy.json");
+        let mut deliver = json!({"train_release": true});
+        if let Some(m) = mode {
+            deliver["probes"] = json!(m);
+        }
+        std::fs::write(&policy, json!({"deliver": deliver}).to_string()).unwrap();
+        self.policy = Some(policy);
+        let tip = self.tip();
+        self.merge_row("closed", "landed", &tip, "success", "o/r");
+        self.merges[0]["mode"] = json!("machine_merge");
+        self.hub = Some(Hub::right(&tip, &self.pin));
+        self
+    }
+    fn add_commit(&mut self, n: u32) {
+        let prev = self.tip();
+        self.chain.push(Commit {
+            id: c(n),
+            parents: vec![prev, h(n)],
+            tree: tree(n),
+        });
+        self.heads.insert(h(n), tree(n));
+        self.review(n, "o/r", "accept", "closed");
+    }
+}
+
+fn probe_row<'a>(v: &'a Value, name: &str) -> &'a Value {
+    v["probes"]["probes"]
+        .as_array()
+        .expect("probes array")
+        .iter()
+        .find(|r| r["name"] == name)
+        .unwrap_or_else(|| panic!("missing probe row {name}: {v}"))
+}
+
+// spec: specs/ap/deliver.md#R90
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r90_ap_probes_detect_panic_refusal_missing_word_and_timeout() {
+    for (probe, bad, want_why) in [
+        (
+            "status",
+            ProbeReply::Exit(101, "SECRET_PANIC".into()),
+            "exit_nonzero",
+        ),
+        (
+            "status",
+            ProbeReply::Exit(2, "SECRET_REFUSAL".into()),
+            "exit_nonzero",
+        ),
+        (
+            "status",
+            ProbeReply::Exit(0, "SECRET_NO_HEADER".into()),
+            "missing_word",
+        ),
+        (
+            "deliver_check",
+            ProbeReply::Exit(101, "SECRET_PANIC".into()),
+            "exit_nonzero",
+        ),
+        (
+            "deliver_check",
+            ProbeReply::Exit(2, "SECRET_REFUSAL".into()),
+            "exit_nonzero",
+        ),
+        (
+            "check_here",
+            ProbeReply::Exit(101, "SECRET_PANIC".into()),
+            "exit_nonzero",
+        ),
+        (
+            "check_here",
+            ProbeReply::Exit(2, "SECRET_REFUSAL".into()),
+            "exit_nonzero",
+        ),
+    ] {
+        // Default policy (absent deliver.probes) is "record": records difference and installs.
+        let mut w = W::new().train_with_probes(None);
+        w.set_probe("staged", probe, vec![bad.clone(), bad]);
+        let (v, exit) = w.run();
+        assert_eq!((end(&v), exit), (("installed", ""), 0), "{probe}: {v}");
+        assert_eq!(v["probes"]["mode"], "record", "{probe}: {v}");
+        assert_eq!(v["probes"]["result"], "differs", "{probe}: {v}");
+        assert_eq!(v["probes"]["difference"]["probe"], probe, "{probe}: {v}");
+        assert_eq!(
+            v["probes"]["difference"]["installed_exit"], 0,
+            "{probe}: {v}"
+        );
+        let row = probe_row(&v, probe);
+        assert_eq!(row["result"], "differs", "{probe}: {v}");
+        assert_eq!(row["why"], want_why, "{probe}: {v}");
+        let text = v.to_string();
+        assert!(!text.contains("SECRET_"), "probe output leaked: {text}");
+    }
+
+    // Timeout and exit 124 on check_here are no_answer, never differs.
+    for (probe, timeout_reply) in [
+        ("status", ProbeReply::Timeout),
+        ("deliver_check", ProbeReply::Timeout),
+        ("check_here", ProbeReply::Timeout),
+        ("check_here", ProbeReply::Exit(124, "timed out".into())),
+    ] {
+        let mut w = W::new().train_with_probes(Some("stop"));
+        let req = w.timer();
+        w.set_probe("staged", probe, vec![timeout_reply]);
+        let (v, exit) = w.run_with(&req);
+        assert_eq!((end(&v), exit), (("installed", ""), 0), "{probe}: {v}");
+        assert_eq!(v["probes"]["result"], "no_answer", "{probe}: {v}");
+        assert_eq!(probe_row(&v, probe)["result"], "no_answer", "{probe}: {v}");
+        assert_eq!(v["probes"]["difference"], Value::Null, "{probe}: {v}");
+    }
+
+    // Staged fails once and passes on retry: ok, not differs.
+    let mut w = W::new().train_with_probes(Some("stop"));
+    let req = w.timer();
+    w.set_probe(
+        "staged",
+        "status",
+        vec![
+            ProbeReply::Exit(101, "transient".into()),
+            ProbeReply::Exit(0, "first rules:\nok\n".into()),
+        ],
+    );
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "ok", "{v}");
+
+    // Verify env isolation for check_here and tip AP_POLICY_FILE for staged ap.
+    let check_env = &w
+        .probe_envs
+        .iter()
+        .find(|(wh, n, _)| wh == "staged" && n == "check_here")
+        .expect("staged check_here env")
+        .2;
+    let keys: Vec<&str> = check_env.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(keys.contains(&"AP_CHECKS_LOG"), "{keys:?}");
+    assert!(keys.contains(&"HOST_CARGO_LOCK"), "{keys:?}");
+    assert!(keys.contains(&"AP_POLICY_FILE"), "{keys:?}");
+    let inst_check_env = &w
+        .probe_envs
+        .iter()
+        .find(|(wh, n, _)| wh == "installed" && n == "check_here")
+        .expect("installed check_here env")
+        .2;
+    let inst_keys: Vec<&str> = inst_check_env.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(inst_keys.contains(&"AP_CHECKS_LOG"), "{inst_keys:?}");
+    assert!(inst_keys.contains(&"HOST_CARGO_LOCK"), "{inst_keys:?}");
+    assert!(!inst_keys.contains(&"AP_POLICY_FILE"), "{inst_keys:?}");
+}
+
+// spec: specs/ap/deliver.md#R90
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r90_both_failing_reports_no_difference() {
+    let mut w = W::new().train_with_probes(Some("stop"));
+    let req = w.timer();
+    w.set_probe(
+        "installed",
+        "status",
+        vec![ProbeReply::Exit(2, "down".into())],
+    );
+    w.set_probe("staged", "status", vec![ProbeReply::Exit(2, "down".into())]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "ok", "{v}");
+    assert_eq!(probe_row(&v, "status")["result"], "no_difference", "{v}");
+    assert_eq!(v["probes"]["difference"], Value::Null, "{v}");
+}
+
+// spec: specs/ap/deliver.md#R90
+#[test]
+fn r90_source_build_is_not_probed() {
+    let mut w = W::new();
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "not_probed", "{v}");
+    assert_eq!(v["probes"]["why"], "source_build", "{v}");
+    assert!(w.probe_seen.is_empty(), "{:?}", w.probe_seen);
+}
+
+// spec: specs/ap/deliver.md#R90
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r90_ont_probes_validate_with_read_only_env() {
+    let mut w = W::engine_tree().train_with_probes(Some("record"));
+    w.set_probe(
+        "staged",
+        "ont_search",
+        vec![ProbeReply::Exit(101, "boom".into())],
+    );
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "differs", "{v}");
+    assert_eq!(v["probes"]["difference"]["probe"], "ont_search", "{v}");
+    for probe in ["ont_search", "ont_validate"] {
+        let env = &w
+            .probe_envs
+            .iter()
+            .find(|(wh, n, _)| wh == "staged" && n == probe)
+            .unwrap_or_else(|| panic!("missing staged {probe}"))
+            .2;
+        assert!(
+            env.iter().any(|(k, v)| k == "ONT_FN_READ_ONLY" && v == "1"),
+            "{probe}: {env:?}"
+        );
+    }
+    let val_env = &w
+        .probe_envs
+        .iter()
+        .find(|(wh, n, _)| wh == "staged" && n == "ont_validate")
+        .unwrap()
+        .2;
+    assert!(
+        val_env
+            .iter()
+            .any(|(k, v)| k == "ONT_AGENT" && v == "ap-deliver")
+    );
+    assert!(
+        val_env
+            .iter()
+            .any(|(k, v)| k == "ONT_ROLE" && v == "deliver")
+    );
+
+    // Both failing on ont_validate -> no_difference.
+    let mut w = W::engine_tree().train_with_probes(Some("stop"));
+    let req = w.timer();
+    w.set_probe(
+        "installed",
+        "ont_validate",
+        vec![ProbeReply::Exit(2, "no".into())],
+    );
+    w.set_probe(
+        "staged",
+        "ont_validate",
+        vec![ProbeReply::Exit(2, "no".into())],
+    );
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(
+        probe_row(&v, "ont_validate")["result"],
+        "no_difference",
+        "{v}"
+    );
+
+    // Hang on staged ont_validate -> no_answer.
+    let mut w = W::engine_tree().train_with_probes(Some("stop"));
+    let req = w.timer();
+    w.set_probe("staged", "ont_validate", vec![ProbeReply::Timeout]);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(probe_row(&v, "ont_validate")["result"], "no_answer", "{v}");
+}
+
+// spec: specs/ap/deliver.md#R90
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r90_total_bound_marks_unasked_as_no_answer() {
+    let mut w = W::new().train_with_probes(Some("stop"));
+    let req = w.timer();
+    w.probe_advance = std::time::Duration::from_secs(25);
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["result"], "no_answer", "{v}");
+    let unasked = probe_row(&v, "check_here");
+    assert_eq!(unasked["result"], "no_answer", "{v}");
+    assert_eq!(unasked["why"], "budget_exhausted", "{v}");
+}
+
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r91_stop_mode_closes_not_started_behaviour_differs_and_respects_limits() {
+    let mut w = W::new().train_with_probes(Some("stop"));
+    let req = w.timer();
+    w.set_probe(
+        "staged",
+        "deliver_check",
+        vec![ProbeReply::Exit(2, "bad".into())],
+    );
+    for attempt in 1..=3 {
+        let (v, exit) = w.run_with(&req);
+        assert_eq!(
+            (end(&v), exit),
+            (("not_started", "behaviour_differs"), 3),
+            "attempt {attempt}: {v}"
+        );
+        assert_eq!(v["outcome"], "not_started", "{v}");
+        assert_eq!(v["to"], c(0), "{v}");
+        assert_eq!(v["probes"]["result"], "differs", "{v}");
+        assert!(
+            w.installs_of("install-ap.sh").is_empty(),
+            "no installer ran"
+        );
+        assert!(
+            w.installs_of("install-content.sh").is_empty(),
+            "no content ran"
+        );
+        assert!(
+            !w.t.join("state/deploy-state.json").exists(),
+            "no deploy-state"
+        );
+    }
+    // 4th attempt on same commit refuses attempts_exhausted (exit 3).
+    let (v, exit) = w.run_with(&req);
+    assert_eq!(
+        (end(&v), exit),
+        (("refused", "attempts_exhausted"), 3),
+        "{v}"
+    );
+
+    // A newer commit c(3) is tried anew.
+    w.add_commit(3);
+    let tip3 = w.tip();
+    w.inst.insert(
+        "ap",
+        installer(Some(&tip3), None, 0, &format!("ap 0.1.0 {tip3}\n"), ""),
+    );
+    w.inst.insert(
+        "content",
+        installer(
+            None,
+            Some(&tip3),
+            0,
+            &format!("installed {tip3} files=2 paths=2 backup={}\n", w.tarball()),
+            "",
+        ),
+    );
+    w.merges.clear();
+    w.merge_row("closed", "landed", &tip3, "success", "o/r");
+    w.merges[0]["mode"] = json!("machine_merge");
+    w.hub = Some(Hub::right(&tip3, &w.pin));
+    w.probe_mock.clear();
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+}
+
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r91_lead_request_records_difference_and_installs() {
+    let mut w = W::new().train_with_probes(Some("stop"));
+    w.set_probe(
+        "staged",
+        "status",
+        vec![ProbeReply::Exit(2, "renamed".into())],
+    );
+    let (v, exit) = w.run();
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["probes"]["mode"], "stop", "{v}");
+    assert_eq!(v["probes"]["result"], "differs", "{v}");
+    assert_eq!(v["probes"]["bypassed"], true, "{v}");
+}
+
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r91_ont_stop_mode_closes_before_installer_and_remote_push() {
+    let mut w = W::engine_tree().train_with_probes(Some("stop"));
+    w.pc =
+        Some(json!({"host": "pc", "ssh": "apcheck@node", "bin": "/home/apcheck/.cargo/bin/ont"}));
+    let req = w.timer();
+    w.set_probe(
+        "staged",
+        "ont_validate",
+        vec![ProbeReply::Exit(2, "refused".into())],
+    );
+    let (v, exit) = w.run_with(&req);
+    assert_eq!(
+        (end(&v), exit),
+        (("not_started", "behaviour_differs"), 3),
+        "{v}"
+    );
+    assert_eq!(v["target"], ENGINE, "{v}");
+    assert_eq!(v["to"], w.ont, "{v}");
+    assert!(
+        w.installs_of("install-ont.sh").is_empty(),
+        "no ont installer ran"
+    );
+    assert_eq!(v["pc"], Value::Null, "no remote push ran: {v}");
+}
+
+// spec: specs/ap/deliver.md#R91
+#[test]
+fn r91_dead_call_between_start_and_close_recovers_not_started() {
+    let mut w = W::new().train_with_probes(Some("stop"));
+    let req = w.timer();
+    let probe_at = {
+        let mut scout = W::new().train_with_probes(Some("stop"));
+        let scout_req = scout.timer();
+        let _ = scout.run_with(&scout_req);
+        scout
+            .calls
+            .iter()
+            .position(|(p, a, _)| *p == scout.p("bin/ap") && *a == ["status", "--brief"])
+            .expect("status probe call")
+            + 1
+    };
+    w.kill_at = Some(probe_at);
+    let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.run_with(&req)));
+    assert!(killed.is_err(), "expected simulated crash during probes");
+    assert_eq!(w.installs.len(), 1);
+    assert_eq!(w.installs[0]["status"], "running");
+    assert!(!w.t.join("state/deploy-state.json").exists());
+
+    w.kill_at = None;
+    let (v, exit) = w.run_with(&req);
+    assert_eq!((end(&v), exit), (("installed", ""), 0), "{v}");
+    assert_eq!(v["closed"]["outcome"], "not_started", "{v}");
+    assert_eq!(w.installs[0]["outcome"], "not_started");
+    assert_eq!(w.installs[0]["code"], "dead_call");
+}
+
+// spec: specs/ap/policy.md
+#[test]
+fn policy_deliver_probes_reader() {
+    let dir = std::env::temp_dir().join(format!(
+        "ap-policy-probes-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let run_check = |deliver: Value| {
+        let path = dir.join("policy.json");
+        let body = json!({
+            "models": {"allowed": ["opus"], "never": []},
+            "accounts": {"claude": ["/root/.claude"]},
+            "deliver": deliver,
+        });
+        std::fs::write(&path, body.to_string()).unwrap();
+        ap::policy::check(&Host, Some(&path))
+    };
+    assert!(run_check(json!({})).is_ok());
+    assert!(run_check(json!({"probes": "record"})).is_ok());
+    assert!(run_check(json!({"probes": "stop"})).is_ok());
+    assert!(run_check(json!({"probes": "other"})).is_err());
+    assert!(run_check(json!({"train_release": true, "probes": "stop"})).is_ok());
+    assert!(!ap::policy::train_release(&json!({"deliver": {"probes": "stop"}})).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
 }
