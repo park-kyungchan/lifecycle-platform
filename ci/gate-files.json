@@ -23,6 +23,7 @@
     "map.json",
     "ontology/**",
     "rust-toolchain.toml",
+    "scripts/ap-adhoc-run",
     "scripts/ap-batch-claude",
     "scripts/ap-batch-vertex",
     "scripts/install-ap.sh",

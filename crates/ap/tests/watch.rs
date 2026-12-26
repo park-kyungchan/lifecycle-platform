@@ -2710,7 +2710,7 @@ fn r11_new_timers_are_read_once_installed() {
     let cases = [
         ("ap-credit-feed", 3_600),
         ("ap-merge", 60),
-        ("ap-measure-sessions", 3_600),
+        ("ap-measure-sessions", 14_400),
         ("ap-load-series", 60),
         ("ap-pc-memory", 120),
         ("ap-bypass-audit", 3_600),

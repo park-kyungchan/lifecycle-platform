@@ -829,4 +829,181 @@ class LeadReviewTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertTrue(r.stderr.startswith("no_verdict: "), r.stderr)
         self.assertTrue(any(c["argv"][:2] == ["review", "close"] and '"abandoned"' in (c["extra"] or "") for c in self._calls("ap")))
+    # spec: specs/ap/review.md#R6
+    # spec: specs/ap/review.md#R14
+    def test_45_same_family_pairs_and_fresh_run(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        pol = self.root / "policy-pairs.json"
+        pol.write_text(json.dumps({
+            "models": {
+                "allowed": ["opus", "sonnet", "gemini-4-neon-high", "gemini-helium-high"],
+                "never": ["*-xhigh"],
+            },
+            "reviews": {
+                "rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]],
+                "same_family_pairs": [["opus", "opus"]],
+            },
+            "routing": {"cross_family": True},
+        }))
+        env = {"AP_POLICY_FILE": str(pol)}
+        base_args = ["10", "--intent", "i1", "--goal-file", str(g), "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task)]
+        # Author opus, default reviewer (claude, opus): admitted without --owner-word, passes base to ap review start, runs with same_family_review.
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, [*base_args, "--author-model", "opus"], extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        starts = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]]
+        self.assertEqual(len(starts), 1)
+        base_val = starts[0].get("base", "")
+        self.assertTrue(len(base_val) == 40 and all(c in "0123456789abcdef" for c in base_val), starts[0])
+        adhoc = self._calls("ap-adhoc-run")[0]["argv"]
+        self.assertEqual(adhoc[adhoc.index("--role") + 1], "same_family_review")
+        self.assertNotIn("--author-family", adhoc)
+        for flag in ("--resume", "-r", "--continue", "-c", "--session-id", "--fork-session"):
+            self.assertFalse(any(t == flag or t.startswith(flag + "=") for t in adhoc), (flag, adhoc))
+        # Standing pair together with --unit is refused early with one clear sentence before any call.
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, [*base_args, "--author-model", "opus", "--unit", "u1"], extra=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("review_same_family: "), r.stderr)
+        self.assertIn("--unit", r.stderr)
+        self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [])
+        # Author opus, lower reviewers (sonnet, neon, helium): refused review_below_author.
+        for label, extra_args in [
+            ("sonnet", ["--runtime", "claude", "--model", "sonnet"]),
+            ("neon", ["--runtime", "agy", "--family", "neon", "--effort", "high"]),
+            ("helium", ["--runtime", "agy", "--family", "helium", "--effort", "high"]),
+        ]:
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, [*base_args, "--author-model", "opus", *extra_args], extra=env)
+            self.assertEqual(r.returncode, 2, (label, r.stderr))
+            self.assertTrue(r.stderr.startswith("review_below_author: "), (label, r.stderr))
+            self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], label)
+        # Author sonnet, reviewer opus or sonnet: refused review_same_family without --owner-word.
+        for reviewer in ("opus", "sonnet"):
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, [*base_args, "--author-model", "sonnet", "--runtime", "claude", "--model", reviewer], extra=env)
+            self.assertEqual(r.returncode, 2, (reviewer, r.stderr))
+            self.assertTrue(r.stderr.startswith("review_same_family: "), (reviewer, r.stderr))
+            self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], reviewer)
+        # Author gemini-helium-high, default reviewer (claude, opus): cross_family_review as today.
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, [*base_args, "--author-model", "gemini-helium-high"], extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        adhoc = self._calls("ap-adhoc-run")[0]["argv"]
+        self.assertEqual(adhoc[adhoc.index("--role") + 1], "cross_family_review")
+        self.assertEqual(adhoc[adhoc.index("--author-family") + 1], "google")
+        # Malformed, duplicate, disallowed, or never same_family_pairs is refused policy_invalid before any call.
+        for bad in (
+            [],
+            [["opus", "opus*"]],
+            [["opus", "gemini-4-neon-high"]],
+            [["opus", "sonnet"]],
+            [["opus", "opus"], ["opus", "opus"]],
+            [["fable", "fable"]],
+            [["opus-xhigh", "opus-xhigh"]],
+        ):
+            bad_pol = self.root / "policy-bad.json"
+            bad_pol.write_text(json.dumps({
+                "models": {
+                    "allowed": ["opus", "sonnet", "gemini-4-neon-high", "opus-xhigh"],
+                    "never": ["*-xhigh"],
+                },
+                "reviews": {
+                    "rank": [["opus", "opus-xhigh"], ["fable"], ["gemini-4-neon-*"], ["sonnet"]],
+                    "same_family_pairs": bad,
+                },
+                "routing": {"cross_family": True},
+            }))
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, [*base_args, "--author-model", "opus"], extra={"AP_POLICY_FILE": str(bad_pol)})
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertTrue(r.stderr.startswith("policy_invalid: "), (bad, r.stderr))
+            self.assertEqual(self._calls("gh") + self._calls("ap") + self._calls("ap-adhoc-run"), [], bad)
+    def test_44_default_effort_claude_and_agy(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        pol = self.root / "policy.json"
+        pol.write_text(json.dumps({
+            "reviews": {"rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]]},
+            "routing": {"cross_family": True},
+            "units": {"approval": {"contract": "verifier", "guarded": ["AGENTS.md", "engine/**"], "sample": 5}},
+        }))
+        env = {"AP_POLICY_FILE": str(pol)}
+        def run_default(author, runtime, extra=()):
+            self.log.unlink(missing_ok=True)
+            args = ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", author, "--runtime", runtime, "--repo", "o/r", "--clone", str(self.task), "--dir", str(self.task), *extra]
+            r = self._run(REVIEW, args, extra=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+            adhoc = self._calls("ap-adhoc-run")[0]["argv"]
+            return start["effort"], adhoc[adhoc.index("--effort") + 1], start["model"]
+        # Unguarded path: claude defaults to medium; agy keeps high.
+        self.cfg["diff"] = "diff --git a/x.py b/x.py\n+ok\n"; self._save()
+        self.assertEqual(run_default("gemini-helium-high", "claude"), ("medium", "medium", "opus"))
+        self.assertEqual(run_default("sonnet", "agy"), ("high", "high", "gemini-4-neon-high"))
+        # Prefix lookalikes do not match `engine/**`.
+        self.cfg["diff"] = "diff --git a/engine-foo/x.py b/engine-foo/x.py\n+ok\n"; self._save()
+        self.assertEqual(run_default("gemini-helium-high", "claude"), ("medium", "medium", "opus"))
+        # Explicit --effort wins on unguarded path.
+        self.assertEqual(run_default("gemini-helium-high", "claude", ("--effort", "high")), ("high", "high", "opus"))
+        self.assertEqual(run_default("sonnet", "agy", ("--effort", "medium")), ("medium", "medium", "gemini-4-neon-medium"))
+        # Exact guarded path and directory-glob guarded path: claude defaults to high.
+        for path in ("AGENTS.md", "engine/src/lib.rs"):
+            self.cfg["diff"] = f"diff --git a/{path} b/{path}\n+ok\n"; self._save()
+            self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"), path)
+            # Explicit --effort wins on guarded path too.
+            self.assertEqual(run_default("gemini-helium-high", "claude", ("--effort", "low")), ("low", "low", "opus"), path)
+        # Missing policy file and malformed "guarded" value default to high on an unguarded path.
+        self.cfg["diff"] = "diff --git a/x.py b/x.py\n+ok\n"; self._save()
+        good = pol.read_text(); env["AP_POLICY_FILE"] = str(self.root / "missing-policy.json")
+        self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"))
+        pol.write_text(json.dumps({
+            "reviews": {"rank": [["opus"], ["fable"], ["gemini-4-neon-*"], ["sonnet"], ["gemini-helium-*"]]},
+            "routing": {"cross_family": True},
+            "units": {"approval": {"contract": "verifier", "guarded": "engine/**", "sample": 5}},
+        }))
+        env["AP_POLICY_FILE"] = str(pol)
+        self.assertEqual(run_default("gemini-helium-high", "claude"), ("high", "high", "opus"))
+        pol.write_text(good)
+        # With --since narrowing away an earlier guarded change, base..head still raises claude default to high.
+        repo, git, put = self._repo()
+        base = put({b"x.py": b"one\n", b"engine/a.rs": b"one\n"})
+        git("update-ref", "refs/remotes/origin/main", base)
+        first = put({b"engine/a.rs": b"two\n"})
+        head = put({b"x.py": b"two\n"})
+        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{first}\n\nFix x.py.\n")
+        subprocess.run([shutil.which("git"), "-C", str(repo), "update-ref", "refs/remotes/origin/b", head], check=True)
+        self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n", "reviews": [{"key": "rev0", "head": first, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]}); self._save()
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, ["10", "--intent", "i1", "--goal-file", str(g), "--author-model", "gemini-helium-high", "--runtime", "claude", "--since", first, "--repo", "o/r", "--clone", str(repo), "--dir", str(self.task)], extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        start = json.loads(next(c["extra"] for c in self._calls("ap") if c["argv"][:2] == ["review", "start"]))
+        adhoc = self._calls("ap-adhoc-run")[0]["argv"]
+        self.assertEqual((start["effort"], adhoc[adhoc.index("--effort") + 1]), ("high", "high"))
+    # spec: specs/ap/review.md#R19
+    def test_46_front_end_refuses_non_writer_without_starting_review(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        pol = self.root / "policy-fe.json"
+        pol.write_text(json.dumps({
+            "models": {"allowed": ["opus", "gemini-helium-high"], "never": []},
+            "reviews": {"rank": [["opus"], ["gemini-helium-*"]]},
+            "routing": {"cross_family": True},
+            "front_end": {"writers": ["opus"], "paths": ["**/*.css", "**/*.html"]},
+        }))
+        env = {"AP_POLICY_FILE": str(pol)}
+        # Helium author with a .css file -> refused front_end_not_yours, no review started.
+        self.cfg["diff"] = "diff --git a/web/a.css b/web/a.css\n+body{}\n"
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g), extra=env)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("front_end_not_yours: "), r.stderr)
+        self.assertIn("web/a.css", r.stderr)
+        self.assertEqual(self._calls("ap") + self._calls("ap-adhoc-run"), [])
+        # Same author without a front-end file -> passes.
+        self.cfg["diff"] = "diff --git a/src/lib.rs b/src/lib.rs\n+fn f(){}\n"
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g), extra=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
 if __name__ == "__main__": unittest.main()

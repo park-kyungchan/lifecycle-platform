@@ -1,19 +1,39 @@
 #!/usr/bin/env python3
 """Make one nightly encrypted copy of live engineering work and unpushed Git commits.
 
-Reads recipient and remote from AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json), packs
+Reads recipient and remote from AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json), reads
+student names, slugs and keys from the live academy store (SQLite or PostgreSQL, as named by
+backend.json beside --academy-db) via scripts/ap_pupil_store.py (refusing with student_terms_failed
+and exit 3 when the store is missing, empty, unreadable, or its marker invalid or changed), packs
 allowlisted engineering task directories (ws-*, ap-*, ont-*, mem-*, lifecycle-*, studio-*) and
 bundles of unpushed commits for allowlisted repositories (lifecycle-platform, lifecycle-corpus,
 kcpalantir-dashboard), deduplicates identical content with hard links, compresses with gzip level 6,
 excludes store dumps, nested archives and any file matching student names or keys held on the host,
 encrypts with gpg, uploads to its own remote folder, verifies size and MD5, and keeps the newest
-seven copies. Exits 0 ok/busy, 2 config error, 3 copy error, 4 partial copy (uploaded, some file,
-directory or repository unreadable).
+seven copies. With --check-store, reads pupils from the live store without config, lock, packing or
+sending, prints one JSON line ({"ok":true,"store":"sqlite"|"postgresql","pupils":<n>} or
+{"ok":false,"error":{"code":"<code>"}}), and exits 0 on success or 1 on fault. Exits 0 ok/busy,
+2 config error, 3 copy error, 4 partial copy (uploaded, some file, directory or repository
+unreadable).
 """
-import argparse, datetime, errno, fcntl, fnmatch, hashlib, io, json, os, re, resource, shutil, signal, sqlite3, stat, subprocess, sys, tarfile, tempfile, time
+import argparse, datetime, errno, fcntl, fnmatch, hashlib, importlib.machinery, importlib.util, io, json, os, re, resource, shutil, signal, stat, subprocess, sys, tarfile, tempfile, time
 from pathlib import Path
 
 DEFAULT_ROSTER_DIR = "/var/lib/agent-platform/private/pupil-terms"
+
+
+def _load_pupil_store():
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ap_pupil_store.py")
+    loader = importlib.machinery.SourceFileLoader("ap_pupil_store", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise RuntimeError("ap_pupil_store_spec")
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+pupil_store = _load_pupil_store()
 
 REMOTE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*:[A-Za-z0-9_./-]*$")
 FOLDER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -64,14 +84,28 @@ class Interrupted(BaseException):
         self.signum = signum
 
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
+_IN_POPEN = 0
+_STOP_SIGNAL: int | None = None
 
 def _handle_stop(signum: int, _frame: object) -> None:
-    raise Interrupted(signum)
+    global _STOP_SIGNAL
+    _STOP_SIGNAL = signum
+    if _IN_POPEN == 0:
+        raise Interrupted(signum)
 
 def _popen(cmd: list[str], **kw: object) -> subprocess.Popen:
-    proc = subprocess.Popen(cmd, start_new_session=True, **kw)  # type: ignore[call-overload]
-    _ACTIVE_PROCS.add(proc)
-    return proc
+    global _IN_POPEN, _STOP_SIGNAL
+    _IN_POPEN += 1
+    try:
+        proc = subprocess.Popen(cmd, start_new_session=True, **kw)  # type: ignore[call-overload]
+        _ACTIVE_PROCS.add(proc)
+        return proc
+    finally:
+        _IN_POPEN -= 1
+        if _IN_POPEN == 0 and _STOP_SIGNAL is not None:
+            sig = _STOP_SIGNAL
+            _STOP_SIGNAL = None
+            raise Interrupted(sig)
 
 def _kill_group(proc: subprocess.Popen, sig: int) -> None:
     try: os.killpg(proc.pid, sig)
@@ -170,28 +204,37 @@ def parse_extra_repos(specs: list[str]) -> list[tuple[str, Path]]:
         out.append((name, Path(os.path.abspath(raw))))
     return out
 
+def check_store_cli(academy_db: Path) -> int:
+    """Check the live store without config, lock, packing or sending; print one JSON line."""
+    try:
+        store, rows = pupil_store.pupil_rows(academy_db)
+    except pupil_store.PupilStoreError as exc:
+        print(json.dumps({"ok": False, "error": {"code": exc.code}}, separators=(",", ":")))
+        return 1
+    except Exception:
+        print(json.dumps({"ok": False, "error": {"code": "store_unreadable"}}, separators=(",", ":")))
+        return 1
+    pupils = len({key for key, _ in rows})
+    print(json.dumps({"ok": True, "store": store, "pupils": pupils}, separators=(",", ":")))
+    return 0
+
+
 def load_student_terms(academy_db: Path, work_dir: Path, roster_dir: Path = Path(DEFAULT_ROSTER_DIR)) -> Terms:
-    """Load real student names, slugs and keys from the host academy store, excluded sibling dirs, and roster*.json files."""
+    """Load real student names, slugs and keys from the live academy store, excluded sibling dirs, and roster*.json files."""
     terms: set[str] = set()
-    try: st = os.lstat(academy_db)
-    except FileNotFoundError: st = None
-    except OSError: fail("student_terms_failed", 3)
-    if st is not None:
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode): fail("student_terms_failed", 3)
-        con = None
-        try:
-            con = sqlite3.connect(f"{academy_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
-            for key, fields_json in con.execute("SELECT key, fields FROM history WHERE type='student' UNION SELECT key, fields FROM heads WHERE type='student'"):
-                if isinstance(key, str) and len(key.strip()) >= 4: terms.add(key.strip())
-                fields = json.loads(fields_json)
-                if not isinstance(fields, dict): continue
-                for k, min_len in (("name", 2), ("slug", 4), ("student_id", 6)):
-                    v = fields.get(k)
-                    if isinstance(v, dict): v = v.get("value")
-                    if isinstance(v, str) and len(v.strip()) >= min_len: terms.add(v.strip())
-        except (sqlite3.Error, OSError, ValueError, TypeError): fail("student_terms_failed", 3)
-        finally:
-            if con is not None: con.close()
+    try:
+        _, rows = pupil_store.pupil_rows(academy_db)
+    except pupil_store.PupilStoreError as exc:
+        print(f"live-copy: student_terms_failed: {exc.code}", file=sys.stderr)
+        sys.exit(3)
+    try:
+        for key, fields in rows:
+            if isinstance(key, str) and len(key.strip()) >= 4: terms.add(key.strip())
+            for k, min_len in (("name", 2), ("slug", 4), ("student_id", 6)):
+                v = fields.get(k)
+                if isinstance(v, dict): v = v.get("value")
+                if isinstance(v, str) and len(v.strip()) >= min_len: terms.add(v.strip())
+    except (ValueError, TypeError): fail("student_terms_failed", 3)
     if work_dir.is_dir():
         for top in sorted(os.scandir(work_dir), key=lambda e: e.name):
             try:
@@ -332,8 +375,7 @@ def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, te
             h = hashlib.sha256() if not use_buf else None
             size = 0
             try:
-                with os.fdopen(fd, "rb") as src:
-                    fd = -1
+                with os.fdopen(fd, "rb", closefd=False) as src:
                     if not use_buf: dst = spool.open("w+b")
                     while True:
                         want = 65536 if limit is None else min(65536, limit - size)
@@ -374,7 +416,7 @@ def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, te
             finally:
                 if dst is not None: dst.close()
         finally:
-            if fd >= 0: os.close(fd)
+            os.close(fd)
     return "gone"
 
 def remote_base_sha(repo_path: Path) -> bytes | None:
@@ -503,7 +545,10 @@ def main() -> None:
         ap.add_argument(flag, default=default)
     ap.add_argument("--extra-repo", action="append", default=[])
     ap.add_argument("--keep", type=int, default=7)
+    ap.add_argument("--check-store", action="store_true", help="Read pupils from the live store without config, lock, packing or sending, and print one JSON line.")
     args = ap.parse_args()
+    if args.check_store:
+        sys.exit(check_store_cli(Path(args.academy_db)))
     recipient, target = load_config(args.config, args.folder, args.keep)
     extra_repos = parse_extra_repos(args.extra_repo)
     work_dir, repos_dir, state = Path(args.work).resolve(), Path(args.repos).resolve(), Path(args.state).resolve()
@@ -548,8 +593,10 @@ def main() -> None:
         except Interrupted as exc:
             stop_rc = 128 + exc.signum
         finally:
+            global _STOP_SIGNAL
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+            _STOP_SIGNAL = None
             kill_active_procs()
             if gnupg.is_dir(): run_quiet(["gpgconf", "--homedir", str(gnupg), "--kill", "gpg-agent"])
             shutil.rmtree(tmp, ignore_errors=True)

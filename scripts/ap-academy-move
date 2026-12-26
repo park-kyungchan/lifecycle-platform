@@ -10,7 +10,9 @@ included: what is done is read from the host, never from a note of an earlier ru
 {"ok","verb","store","frozen","error"?}: store is where the Academy's data live now, sqlite or postgresql.
 
   status    where things stand. Changes nothing.
-  install   script     the host's backup script is this tree's (the older one is kept)
+  install   names      ap-pupil-terms and ap-live-copy beside AP_MOVE_TOOL answer --check-store with the live store
+                       and the same count (else names_unread, before anything is touched; also with --until rehearsal)
+            script     the host's backup script is this tree's (the older one is kept)
             database   ap-pg private-create, then private-check
             rehearsal  ap-academy-rehearse on the newest backup, on a server of its own (--until rehearsal ends here:
                        nothing so far touches the store; refused once the marker is set, for then only the rest is left)
@@ -20,7 +22,9 @@ included: what is done is read from the host, never from a note of an earlier ru
             compare    the live file equals that backup, row by row, and no process holds the live file
             copy       ont-pg-corpus sync-and-bench of that backup into the database
             cache      academy_read, which holds no row, gets a directory without a marker
-            marker     backend.json; a read through it answers as the backup does
+            marker     backend.json; a read through it answers as the backup does, and both readers answer postgresql
+                       with at least the count from before and agree (else names_unread or names_differ; after a kill,
+                       they agree)
             lift       nobody has kept the SQLite file; freeze.json goes: from here on the store writes to PostgreSQL
             indexes    ont pg reconcile-indexes
             dump       a backup run of the new kind, proven the same way, restored into a scratch database and dropped
@@ -83,6 +87,7 @@ MARKER = "backend.json"
 SIDECARS = ("-wal", "-shm", "-journal")
 # The programs that open the store once and may keep the backend they found; every other one is seen by its open file.
 ENGINES = ("ont", "edu-academy-mem")
+PUPIL_READERS = ("ap-pupil-terms", "ap-live-copy")
 LONG, SHORT = 3600, 600
 # `lift` is called again soon, and the cut verb needs the lock that it holds: seconds for one call, and for one wait.
 LIFT_CALL, LIFT_WAIT = 60, 5.0
@@ -520,6 +525,52 @@ class Move:
             raise Stop("read_failed", f"{READ} in {store}: {code}")
         return value["answer"]
 
+    def check_reader(self, name):
+        """Ask one pupil-name reader beside self.tool to read self.live; return (store, pupils) or stop with names_unread."""
+        path = os.path.join(os.path.dirname(self.tool), name)
+        if not os.path.isfile(path):
+            raise Stop("names_unread", f"{name}: no answer")
+        try:
+            cp = self.run([sys.executable, "-I", "-B", path, "--check-store", "--academy-db", self.live], self.limit)
+        except Stop as e:
+            if e.code == "signal":
+                raise
+            raise Stop("names_unread", f"{name}: {e.code}") from None
+        lines = cp.stdout.decode("utf-8", "replace").splitlines()
+        value = None
+        if len(lines) == 1:
+            try:
+                value = json.loads(lines[0])
+            except ValueError:
+                value = None
+        if not isinstance(value, dict):
+            raise Stop("names_unread", f"{name}: no answer")
+        if cp.returncode == 0 and value.get("ok") is True:
+            store, pupils = value.get("store"), value.get("pupils")
+            if store in ("sqlite", "postgresql") and isinstance(pupils, int) and not isinstance(pupils, bool) and pupils >= 0:
+                return store, pupils
+            raise Stop("names_unread", f"{name}: no answer")
+        if cp.returncode == 1 and value.get("ok") is False:
+            error = value.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", code):
+                raise Stop("names_unread", f"{name}: {code}")
+        raise Stop("names_unread", f"{name}: no answer")
+
+    def check_names(self, expected_store, expected_pupils=None, differ_code="names_differ"):
+        """Ask both pupil-name readers; both must report expected_store, agree, and have at least expected_pupils."""
+        found = None
+        for name in PUPIL_READERS:
+            store, pupils = self.check_reader(name)
+            if store != expected_store:
+                raise Stop("names_unread", f"{name}: store is {store}, expected {expected_store}")
+            if expected_pupils is not None and pupils < expected_pupils:
+                raise Stop(differ_code, f"{name}: {pupils} < {expected_pupils}")
+            if found is not None and pupils != found:
+                raise Stop(differ_code, f"{name}: {pupils} != {found}")
+            found = pupils
+        return found
+
     # ---- install -------------------------------------------------------------------------------------------------
 
     def install_script(self):
@@ -623,13 +674,14 @@ class Move:
             put(self.path(MARKER), json.dumps(self.marker).encode() + b"\n", 0o600)
             self.marked = time.clock_gettime(time.CLOCK_BOOTTIME)
 
-    def set_marker(self, copy):
+    def set_marker(self, copy, pupils=None):
         with self.step("marker") as facts:
             self.mark()
             answer = self.roster(self.store)
             facts["read"] = len(answer)
             if copy is not None and answer != self.roster(copy):
                 raise Stop("read_differs", f"{READ} answers otherwise than the backup")
+            facts["pupils"] = self.check_names("postgresql", pupils)
 
     def finish(self, lifted):
         with self.step("indexes"):
@@ -665,7 +717,7 @@ class Move:
                 lifted = time.time()
                 if frozen:
                     try:
-                        self.set_marker(None)
+                        self.set_marker(None, None)
                         lifted = self.lift()
                     except BaseException:
                         self.return_to(postgresql=False)
@@ -683,6 +735,10 @@ class Move:
                 raise
             finally:
                 self.start_timer()
+        with self.step("names") as facts:
+            facts["store"] = "sqlite"
+            pupils = self.check_names("sqlite", differ_code="names_unread")
+            facts["pupils"] = pupils
         self.install_script()
         self.database()
         self.rehearse()
@@ -698,7 +754,7 @@ class Move:
                 self.cache(cache)
                 # The copy and the comparison took a while; who opened the store meanwhile would keep the old backend.
                 self.until("store_in_use", self.holders)
-                self.set_marker(copy)
+                self.set_marker(copy, pupils)
                 lifted = self.lift()
             except BaseException:
                 self.return_to(postgresql=False)

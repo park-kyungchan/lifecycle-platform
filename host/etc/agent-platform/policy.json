@@ -136,6 +136,12 @@
         "gemini-helium-*"
       ]
     ],
+    "same_family_pairs": [
+      [
+        "opus",
+        "opus"
+      ]
+    ],
     "directory": "/var/lib/agent-platform/reviews",
     "task": "workspace-strategy-reassessment-20261109"
   },
@@ -254,6 +260,10 @@
       "max_slots": 3,
       "cargo_jobs": 4,
       "max_authors": 3,
+      "windows": {
+        "target": "/var/lib/agent-platform/private/pc-memory-target.json",
+        "min_free_mb": 3200
+      },
       "stages": {
         "ssh": "apstage@ap-stages",
         "work": "/home/apstage/work/ap-stages"
@@ -537,5 +547,21 @@
   },
   "deliver": {
     "train_release": true
+  },
+  "front_end": {
+    "writers": [
+      "opus"
+    ],
+    "paths": [
+      "**/*.css",
+      "**/*.html",
+      "**/*.svg",
+      "**/*.glb",
+      "**/*.gltf",
+      "**/res/layout*/**",
+      "**/res/drawable*/**",
+      "**/res/values*/**",
+      "**/res/mipmap*/**"
+    ]
   }
 }

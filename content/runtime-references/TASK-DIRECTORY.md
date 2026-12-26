@@ -6,8 +6,8 @@ One work, one directory `/root/workspace/work/<scope>-<topic>/`. A repair of an 
 | --- | --- | --- | --- |
 | **CLAUDE.md** | `@START.md`, no more | 1 line | with the work |
 | **START.md** | the purpose, the key of the intent, a map of what lies where with the paths of the specs, what must not be done. No state, no copied words | 40 lines | with the work |
-| **DESIGN.md** | only for work that is hard to undo | 150 lines | fixed at the first use |
-| **PLAN.md** | only with several pull requests: their order, the test of each, the way back. No state | 80 lines | at the last landing |
+| **DESIGN.md** | only for work that is hard to undo, or a frame or contract shared by three or more orders | decision in first 30 lines; rest as needed | fixed at the first use |
+| **PLAN.md** | only with several pull requests: their order, the test of each, the way back. No state | decision in first 30 lines; rest as needed | at the last landing |
 | `interview/` | the files of the rounds (skill `interview`) | | kept |
 | `research/` | dated facts, counsels, trials, earlier material | | kept |
 | `orders/` | one file for each worker; what holds for all in **COMMON.md** | | at landing |
@@ -30,7 +30,7 @@ The size decides the rest:
 | 2 Size | S, M, H or A | the first answer to him | never |
 | 3 Interview | questions, answers, decisions | `interview/` | his words settle it |
 | 4 Intent | the outcome, criteria with a case that passes and one that fails, one of them the first use | store | S, A: a standing intent holds them |
-| 5 Design | the way, what it will not do | **DESIGN.md** | S, M, A |
+| 5 Design | the way, what it will not do | **DESIGN.md** | S, A; M unless three or more orders share a frame or contract |
 | 6 Spec | numbered rules, each named by a test | `specs/` of the repository | no behaviour changes |
 | 7 Plan | the pull requests in order, test and way back of each | **PLAN.md** | one pull request; A |
 | 8 Order | what one worker does, may change, must prove | `orders/` | the Lead builds it alone; A |

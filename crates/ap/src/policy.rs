@@ -468,6 +468,126 @@ pub(crate) fn review_rank(policy: &Value) -> Result<Option<Vec<Vec<String>>>, Fa
         Some(v) => parse_review_rank(v).map(Some),
     }
 }
+/// Parse and validate `reviews.same_family_pairs` (`specs/ap/policy.md` R12): 1 to 16 distinct pairs
+/// `[author, reviewer]` of exact model names (no `*`), both admitted by `models.allowed` and matching
+/// no pattern of `models.never`, same known family, and when `rank` is present both ranked with the
+/// reviewer at or above the author.
+pub(crate) fn parse_same_family_pairs(
+    v: &Value,
+    rank: Option<&[Vec<String>]>,
+    models: Option<&Value>,
+) -> Result<Vec<(String, String)>, Failure> {
+    let pairs = v
+        .as_array()
+        .filter(|l| (1..=16).contains(&l.len()))
+        .ok_or_else(|| {
+            invalid_member(
+                "reviews.same_family_pairs",
+                "is not an array of 1 to 16 pairs",
+            )
+        })?;
+    let allowed = models
+        .and_then(|m| m.get("allowed"))
+        .and_then(Value::as_array);
+    let never = models
+        .and_then(|m| m.get("never"))
+        .and_then(Value::as_array);
+    let mut out = Vec::with_capacity(pairs.len());
+    for (i, item) in pairs.iter().enumerate() {
+        let pair = item.as_array().filter(|l| l.len() == 2).ok_or_else(|| {
+            invalid_member(
+                &format!("reviews.same_family_pairs.{i}"),
+                "is not a pair of [author, reviewer] model names",
+            )
+        })?;
+        let author = pair[0]
+            .as_str()
+            .filter(|s| run::model_name(s, false))
+            .ok_or_else(|| {
+                invalid_member(
+                    &format!("reviews.same_family_pairs.{i}.0"),
+                    "is not a valid exact model name",
+                )
+            })?;
+        let reviewer = pair[1]
+            .as_str()
+            .filter(|s| run::model_name(s, false))
+            .ok_or_else(|| {
+                invalid_member(
+                    &format!("reviews.same_family_pairs.{i}.1"),
+                    "is not a valid exact model name",
+                )
+            })?;
+        for (j, model) in [(0, author), (1, reviewer)] {
+            if !allowed.is_some_and(|a| a.iter().any(|m| m == model)) {
+                return Err(invalid_member(
+                    &format!("reviews.same_family_pairs.{i}.{j}"),
+                    "names a model that is not in models.allowed",
+                ));
+            }
+            if never
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|pattern| run::glob(pattern, model))
+            {
+                return Err(invalid_member(
+                    &format!("reviews.same_family_pairs.{i}.{j}"),
+                    "names a model that matches models.never",
+                ));
+            }
+        }
+        let (Some(af), Some(rf)) = (review::family_of(author), review::family_of(reviewer)) else {
+            return Err(invalid_member(
+                &format!("reviews.same_family_pairs.{i}"),
+                "holds a model of an unknown family",
+            ));
+        };
+        if af != rf {
+            return Err(invalid_member(
+                &format!("reviews.same_family_pairs.{i}"),
+                "pairs models of different families",
+            ));
+        }
+        if let Some(groups) = rank {
+            let (Some(ar), Some(rr)) = (rank_of(groups, author), rank_of(groups, reviewer)) else {
+                return Err(invalid_member(
+                    &format!("reviews.same_family_pairs.{i}"),
+                    "holds an unranked model",
+                ));
+            };
+            if rr > ar {
+                return Err(invalid_member(
+                    &format!("reviews.same_family_pairs.{i}"),
+                    "reviewer stands below author in reviews.rank",
+                ));
+            }
+        }
+        if out
+            .iter()
+            .any(|(a, rev): &(String, String)| a == author && rev == reviewer)
+        {
+            return Err(invalid_member(
+                &format!("reviews.same_family_pairs.{i}"),
+                "names a pair given twice",
+            ));
+        }
+        out.push((author.to_owned(), reviewer.to_owned()));
+    }
+    Ok(out)
+}
+/// The optional `reviews.same_family_pairs` list of a policy JSON object (`specs/ap/policy.md` R12).
+pub(crate) fn same_family_pairs(policy: &Value) -> Result<Option<Vec<(String, String)>>, Failure> {
+    let Some(v) = policy
+        .get("reviews")
+        .and_then(Value::as_object)
+        .and_then(|r| r.get("same_family_pairs"))
+    else {
+        return Ok(None);
+    };
+    let rank = review_rank(policy)?;
+    parse_same_family_pairs(v, rank.as_deref(), policy.get("models")).map(Some)
+}
 /// The 0-based group index of `model` in `groups` (0 is highest), or `None` if unranked.
 pub(crate) fn rank_of(groups: &[Vec<String>], model: &str) -> Option<usize> {
     groups
@@ -496,8 +616,8 @@ pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Fail
     let v: Value =
         serde_json::from_slice(&bytes).map_err(|_| invalid_member("file", "is not JSON"))?;
     let v = v.as_object();
-    let v = v.ok_or_else(|| invalid_member("file", "is not one JSON object"))?;
-    let reviews = match v.get("reviews") {
+    let policy_obj = v.ok_or_else(|| invalid_member("file", "is not one JSON object"))?;
+    let reviews = match policy_obj.get("reviews") {
         None => return Ok(Map::new()),
         Some(r) => r
             .as_object()
@@ -525,6 +645,11 @@ pub(crate) fn reviews_policy(s: &impl System) -> Result<Map<String, Value>, Fail
             }),
             "rank" => {
                 parse_review_rank(v)?;
+                true
+            }
+            "same_family_pairs" => {
+                let rank = reviews.get("rank").map(parse_review_rank).transpose()?;
+                parse_same_family_pairs(v, rank.as_deref(), policy_obj.get("models"))?;
                 true
             }
             "directory" => word.is_some_and(|d| {
@@ -959,6 +1084,142 @@ pub fn stage_tokens(policy: &Value) -> Result<Vec<(String, u64)>, Failure> {
         .collect()
 }
 
+/// The path of a repository's own front-end list (`specs/ap/policy.md` R31, `specs/ap/run.md` R92).
+pub const FRONT_END_LIST_PATH: &str = "ci/front-end.json";
+/// The line shown when a non-writer touches a front-end file (`specs/ap/run.md` R92).
+pub fn front_end_refusal_line(writers: &[String]) -> String {
+    let who = writers.join(", ");
+    let verb = if writers.len() == 1 { "makes" } else { "make" };
+    format!(
+        "Only {who} {verb} what a person sees. Cut the order: this part to {who}, the rest stays."
+    )
+}
+/// The top-level member `front_end` (`specs/ap/policy.md` R31).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontEnd {
+    pub writers: Vec<String>,
+    pub paths: Vec<String>,
+}
+/// Whether `pat` is a valid front-end glob (`specs/ap/policy.md` R31).
+pub fn front_end_glob_ok(pat: &str) -> bool {
+    if pat.is_empty() || pat.len() > 200 {
+        return false;
+    }
+    if pat.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    if pat.starts_with('/') || pat.ends_with('/') {
+        return false;
+    }
+    pat.split('/').all(|seg| {
+        !seg.is_empty() && seg != "." && seg != ".." && (seg == "**" || !seg.contains("**"))
+    })
+}
+fn seg_matches(pat: &str, text: &str) -> bool {
+    let (pb, tb) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti, mut star, mut mark) = (0usize, 0usize, None, 0usize);
+    while ti < tb.len() {
+        if pi < pb.len() && pb[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            mark = ti;
+        } else if pi < pb.len() && pb[pi] == tb[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+/// Front-end glob matcher (`specs/ap/policy.md` R31): `**` crosses folders, a leading `**/` may be
+/// empty, `*` stays in its segment.
+pub fn front_end_matches(pattern: &str, path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') {
+        return false;
+    }
+    let ps: Vec<&str> = pattern.split('/').collect();
+    let ts: Vec<&str> = path.split('/').collect();
+    let (n, m) = (ps.len(), ts.len());
+    let mut dp = vec![vec![false; m + 1]; n + 1];
+    dp[n][m] = true;
+    for i in (0..n).rev() {
+        if ps[i] == "**" {
+            for j in (0..=m).rev() {
+                dp[i][j] = if i == n - 1 {
+                    j < m
+                } else {
+                    dp[i + 1][j] || (j < m && dp[i][j + 1])
+                };
+            }
+        } else {
+            for j in (0..m).rev() {
+                if seg_matches(ps[i], ts[j]) && dp[i + 1][j + 1] {
+                    dp[i][j] = true;
+                }
+            }
+        }
+    }
+    dp[0][0]
+}
+/// The optional top-level member `front_end` (`specs/ap/policy.md` R31). Absent: `Ok(None)`. Any
+/// other form is `policy_invalid`, detail beginning with `front_end`.
+pub fn front_end(policy: &Value) -> Result<Option<FrontEnd>, Failure> {
+    let Some(obj) = member_object(policy, "front_end", &["writers", "paths"])? else {
+        return Ok(None);
+    };
+    let writers = obj
+        .get("writers")
+        .and_then(Value::as_array)
+        .filter(|a| (1..=8).contains(&a.len()))
+        .ok_or_else(|| invalid("front_end.writers is not an array of 1 to 8 model names".into()))?;
+    let allowed = policy["models"]["allowed"].as_array();
+    let never = policy["models"]["never"].as_array();
+    let mut out_writers = Vec::with_capacity(writers.len());
+    for (i, v) in writers.iter().enumerate() {
+        let Some(name) = v.as_str().filter(|n| run::model_name(n, false)) else {
+            return Err(invalid(format!(
+                "front_end.writers.{i} is not a model name"
+            )));
+        };
+        if !allowed.is_some_and(|a| a.iter().any(|m| m == name)) {
+            return Err(invalid(format!(
+                "front_end.writers.{i} is not in models.allowed"
+            )));
+        }
+        let mut pats = never.into_iter().flatten().filter_map(Value::as_str);
+        if pats.any(|pat| run::glob(pat, name)) {
+            return Err(invalid(format!(
+                "front_end.writers.{i} matches models.never"
+            )));
+        }
+        out_writers.push(name.to_owned());
+    }
+    let paths = obj
+        .get("paths")
+        .and_then(Value::as_array)
+        .filter(|a| (1..=64).contains(&a.len()))
+        .ok_or_else(|| invalid("front_end.paths is not an array of 1 to 64 globs".into()))?;
+    let mut out_paths = Vec::with_capacity(paths.len());
+    for (i, v) in paths.iter().enumerate() {
+        let Some(pat) = v.as_str().filter(|p| front_end_glob_ok(p)) else {
+            return Err(invalid(format!("front_end.paths.{i} is not a valid glob")));
+        };
+        out_paths.push(pat.to_owned());
+    }
+    Ok(Some(FrontEnd {
+        writers: out_writers,
+        paths: out_paths,
+    }))
+}
+
 /// The optional top-level member `roles` (R25): each lead role's entry, in the order of the keys.
 pub fn roles(policy: &Value) -> Result<Vec<(String, RolePolicy)>, Failure> {
     let Some(all) = member_object(policy, "roles", &ROLE_NAMES)? else {
@@ -1224,13 +1485,15 @@ pub fn train_release(policy: &Value) -> Result<bool, Failure> {
 /// The path of the host's policy file in this repository (R27, R28).
 pub const POLICY_SOURCE: &str = "host/etc/agent-platform/policy.json";
 /// The owner lists: a change needs an owner request (R26).
-const OWNER_LISTS: [&str; 6] = [
+const OWNER_LISTS: [&str; 8] = [
     "models.allowed",
     "models.never",
     "routing.map",
     "quota_routing.tiers",
     "reviews.models",
     "reviews.rank",
+    "reviews.same_family_pairs",
+    "front_end",
 ];
 /// The most bytes of a key of `--request` or `--eval-run` (R26).
 const KEY_MOST: usize = 120;

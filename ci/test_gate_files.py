@@ -21,7 +21,6 @@ LEFT_OUT_ON_PURPOSE = {
     "content/runtime-references/ONTOLOGY-USE.md": "generated reference doc scanned by ci/check-schema-use.py",
     "crates/ap/README.md": "subject doc whose headings ci/check-content.py checks, not a check",
     "scripts/ap-academy-backup": "production script under test by scripts/test-backup-store.sh, not a check",
-    "scripts/ap-adhoc-run": "production script under test by scripts/test-ap-adhoc-run.py, not a check",
     "scripts/ap-archive": "production script under test by scripts/test-ap-archive.sh, not a check",
     "scripts/ap-disk-archive-hook": "production script under test by scripts/test-ap-archive.sh, not a check",
     "scripts/ap-pg": "production script under test by scripts/test-backup-store.sh, not a check",

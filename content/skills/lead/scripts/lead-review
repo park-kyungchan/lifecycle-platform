@@ -3,7 +3,7 @@
 import argparse, concurrent.futures as cf, fnmatch, json, os, re, subprocess, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True); p.add_argument("--author-model", required=True)
-for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--since", None), ("--family", "neon"), ("--effort", "high"), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
+for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--since", None), ("--family", "neon"), ("--effort", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
 p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="claude", choices=("agy", "claude")); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
 def run(argv, timeout=60, **kw):
@@ -29,22 +29,157 @@ def read_policy():
     except FileNotFoundError: return {}
     except (OSError, ValueError): return {}
     return data if isinstance(data, dict) else {}
+def matches_guarded(patterns, paths):
+    for raw in patterns:
+        if not isinstance(raw, str): continue
+        if raw.endswith("/**"):
+            prefix = raw[:-3] + "/"
+            if any(pt.startswith(prefix) and len(pt) > len(prefix) for pt in paths): return True
+        elif any(pt == raw for pt in paths): return True
+    return False
+FRONT_END_LIST_PATH = "ci/front-end.json"
+def front_end_refusal_line(writers):
+    who = ", ".join(writers)
+    verb = "makes" if len(writers) == 1 else "make"
+    return f"Only {who} {verb} what a person sees. Cut the order: this part to {who}, the rest stays."
+def front_end_glob_ok(pat):
+    if not isinstance(pat, str) or not (1 <= len(pat.encode("utf-8")) <= 200): return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7f for c in pat): return False
+    if pat.startswith("/") or pat.endswith("/"): return False
+    for seg in pat.split("/"):
+        if not seg or seg in (".", ".."): return False
+        if seg != "**" and "**" in seg: return False
+    return True
+def seg_matches(pat, text):
+    pi = ti = 0; star = None; mark = 0
+    while ti < len(text):
+        if pi < len(pat) and pat[pi] == "*":
+            star = pi; pi += 1; mark = ti
+        elif pi < len(pat) and pat[pi] == text[ti]:
+            pi += 1; ti += 1
+        elif star is not None:
+            pi = star + 1; mark += 1; ti = mark
+        else:
+            return False
+    while pi < len(pat) and pat[pi] == "*":
+        pi += 1
+    return pi == len(pat)
+def front_end_matches(pattern, path):
+    if not path or path.startswith("/"): return False
+    ps, ts = pattern.split("/"), path.split("/")
+    n, m = len(ps), len(ts)
+    dp = [[False] * (m + 1) for _ in range(n + 1)]
+    dp[n][m] = True
+    for i in range(n - 1, -1, -1):
+        if ps[i] == "**":
+            for j in range(m, -1, -1):
+                dp[i][j] = (j < m) if i == n - 1 else (dp[i + 1][j] or (j < m and dp[i][j + 1]))
+        else:
+            for j in range(m - 1, -1, -1):
+                if seg_matches(ps[i], ts[j]) and dp[i + 1][j + 1]:
+                    dp[i][j] = True
+    return dp[0][0]
+def parse_front_end_policy(pol):
+    if "front_end" not in pol: return None
+    fe = pol["front_end"]
+    if not isinstance(fe, dict) or set(fe.keys()) != {"writers", "paths"}:
+        fail("policy_invalid", "front_end is invalid")
+    writers, paths = fe["writers"], fe["paths"]
+    if not isinstance(writers, list) or not (1 <= len(writers) <= 8) or not all(isinstance(w, str) and valid_model_name(w, False) for w in writers):
+        fail("policy_invalid", "front_end.writers is invalid")
+    models_cfg = pol.get("models")
+    if isinstance(models_cfg, dict) and isinstance(models_cfg.get("allowed"), list):
+        allowed = models_cfg["allowed"]
+        never = models_cfg.get("never") if isinstance(models_cfg.get("never"), list) else []
+        for w in writers:
+            if w not in allowed or any(isinstance(pat, str) and fnmatch.fnmatchcase(w, pat) for pat in never):
+                fail("policy_invalid", "front_end.writers is invalid")
+    if not isinstance(paths, list) or not (1 <= len(paths) <= 64) or not all(front_end_glob_ok(x) for x in paths):
+        fail("policy_invalid", "front_end.paths is invalid")
+    return {"writers": list(writers), "paths": list(paths)}
+def read_front_end_list(git_argv, commits, fallback_paths):
+    found = []
+    for commit in commits:
+        r = run(git_argv + ["ls-tree", "-z", commit, "--", FRONT_END_LIST_PATH])
+        if r.returncode != 0:
+            fail("front_end_list_unread", f"ls-tree failed at {commit}")
+        if not r.stdout:
+            continue
+        raw = r.stdout.rstrip("\0")
+        if "\0" in raw or "\t" not in raw:
+            fail("front_end_list_unread", f"bad ls-tree entry at {commit}")
+        meta, path = raw.split("\t", 1)
+        parts = meta.split(" ")
+        if path != FRONT_END_LIST_PATH or len(parts) != 3 or parts[0] not in ("100644", "100755") or parts[1] != "blob":
+            fail("front_end_list_unread", f"{FRONT_END_LIST_PATH} is not a regular file at {commit}")
+        cat = run(git_argv + ["cat-file", "blob", parts[2]])
+        if cat.returncode != 0:
+            fail("front_end_list_unread", f"cat-file failed at {commit}")
+        try:
+            obj = json.loads(cat.stdout)
+        except ValueError:
+            fail("front_end_list_unread", f"{FRONT_END_LIST_PATH} is not valid JSON at {commit}")
+        if not isinstance(obj, dict) or "paths" not in obj or not (set(obj.keys()) <= {"paths", "not"}):
+            fail("front_end_list_unread", f"{FRONT_END_LIST_PATH} has invalid shape at {commit}")
+        lp = obj["paths"]
+        if not isinstance(lp, list) or not (1 <= len(lp) <= 64) or not all(front_end_glob_ok(x) for x in lp):
+            fail("front_end_list_unread", f"{FRONT_END_LIST_PATH}.paths is invalid at {commit}")
+        ln = obj.get("not", [])
+        if not isinstance(ln, list) or len(ln) > 64 or not all(front_end_glob_ok(x) for x in ln):
+            fail("front_end_list_unread", f"{FRONT_END_LIST_PATH}.not is invalid at {commit}")
+        found.append((lp, set(ln)))
+    if not found:
+        return list(fallback_paths) + [FRONT_END_LIST_PATH], []
+    paths = sorted({x for lp, _ in found for x in lp} | {FRONT_END_LIST_PATH})
+    nots = sorted(set.intersection(*(ln for _, ln in found)))
+    return paths, nots
 if not valid_model_name(a.author_model): fail("invalid_input", f"author_model: {a.author_model}")
-model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if a.family == "neon" else "gemini-helium-") + a.effort)
+model = (a.model or "opus") if a.runtime == "claude" else (("gemini-4-neon-" if a.family == "neon" else "gemini-helium-") + (a.effort or "high"))
 author_family, model_family = family_of(a.author_model), family_of(model)
 pol = read_policy()
+fe_cfg = parse_front_end_policy(pol)
 reviews_cfg = pol.get("reviews") if isinstance(pol.get("reviews"), dict) else {}
-if "rank" in reviews_cfg:
-    groups = reviews_cfg["rank"]
+def parse_same_family_pairs(reviews_cfg, rank_groups, models_cfg):
+    if "same_family_pairs" not in reviews_cfg: return []
+    pairs = reviews_cfg["same_family_pairs"]
+    if not isinstance(pairs, list) or not (1 <= len(pairs) <= 16):
+        fail("policy_invalid", "reviews.same_family_pairs is invalid")
+    allowed = models_cfg.get("allowed") if isinstance(models_cfg, dict) and isinstance(models_cfg.get("allowed"), list) else None
+    never = models_cfg.get("never") if isinstance(models_cfg, dict) and isinstance(models_cfg.get("never"), list) else []
+    out = []
+    for item in pairs:
+        if not isinstance(item, list) or len(item) != 2 or not all(isinstance(x, str) and valid_model_name(x, False) for x in item):
+            fail("policy_invalid", "reviews.same_family_pairs is invalid")
+        for m in item:
+            if allowed is None or m not in allowed:
+                fail("policy_invalid", "reviews.same_family_pairs is invalid")
+            if any(isinstance(pat, str) and fnmatch.fnmatchcase(m, pat) for pat in never):
+                fail("policy_invalid", "reviews.same_family_pairs is invalid")
+        af, rf = family_of(item[0]), family_of(item[1])
+        if af is None or rf is None or af != rf:
+            fail("policy_invalid", "reviews.same_family_pairs is invalid")
+        if rank_groups is not None:
+            ar, rr = rank_of(rank_groups, item[0]), rank_of(rank_groups, item[1])
+            if ar is None or rr is None or rr > ar:
+                fail("policy_invalid", "reviews.same_family_pairs is invalid")
+        if (item[0], item[1]) in out:
+            fail("policy_invalid", "reviews.same_family_pairs is invalid")
+        out.append((item[0], item[1]))
+    return out
+groups = reviews_cfg["rank"] if "rank" in reviews_cfg else None
+if groups is not None:
     if not isinstance(groups, list) or not (1 <= len(groups) <= 16) or any(not isinstance(g, list) or not (1 <= len(g) <= 16) or any(not isinstance(x, str) or not valid_model_name(x, True) for x in g) for g in groups):
         fail("policy_invalid", "reviews.rank is invalid")
     rr, ar = rank_of(groups, model), rank_of(groups, a.author_model)
     if rr is None or ar is None or rr > ar:
         fail("review_below_author", f"{model} (rank {rr}) cannot review author_model {a.author_model} (rank {ar}); groups: {json.dumps(groups)}")
+standing_pair = (a.author_model, model) in parse_same_family_pairs(reviews_cfg, groups, pol.get("models"))
+if standing_pair and a.unit:
+    fail("review_same_family", "a standing same_family_pairs review cannot be used with --unit because the store refuses the merge later")
 if isinstance(pol.get("routing"), dict) and pol["routing"].get("cross_family") is True:
     if model_family is None: fail("cross_family_unavailable", f"unknown model family: {model}")
     if author_family is None: fail("invalid_input", f"author_family unknown for author_model: {a.author_model}")
-    if model_family == author_family and not a.owner_word:
+    if model_family == author_family and not a.owner_word and not standing_pair:
         fail("review_same_family", f"{model} ({model_family}) matches author_model {a.author_model} ({author_family})")
 def ap(verb, body):
     r = run(["ap", "review", verb], input=json.dumps(body), timeout=180 if verb in ("gate", "close") else 60); text = r.stdout.strip() or r.stderr.strip()
@@ -116,6 +251,37 @@ ends = [a.since if narrow else base, head]
 *fields, end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", *ends], "diff_failed").split(b"\0")
 listed = [(m.split(b" "), path) for m, path in zip(fields[::2], fields[1::2])]
 if end or len(fields) % 2 or any(len(m) != 5 or not m[0].startswith(b":") for m, _ in listed): fail("paths_unread", "the list of changed paths is not of its form")
+all_changed_paths = None
+def get_all_changed_paths():
+    global all_changed_paths
+    if all_changed_paths is None:
+        if narrow:
+            *all_fields, all_end = read_bytes(diff_git + ["--raw", "-z", "--no-abbrev", base, head], "diff_failed").split(b"\0")
+            if all_end or len(all_fields) % 2: fail("paths_unread", "the list of changed paths is not of its form")
+            all_changed_paths = [pt.decode("utf-8", "replace") for pt in all_fields[1::2]]
+        else:
+            all_changed_paths = [pt.decode("utf-8", "replace") for _, pt in listed]
+    return all_changed_paths
+if fe_cfg is not None and a.author_model not in fe_cfg["writers"]:
+    fe_paths, fe_not = read_front_end_list(git, [base, "refs/remotes/origin/main"], fe_cfg["paths"])
+    fe_hits = sorted({
+        pt for pt in get_all_changed_paths()
+        if pt == FRONT_END_LIST_PATH or (
+            not any(front_end_matches(np, pt) for np in fe_not)
+            and any(front_end_matches(pp, pt) for pp in fe_paths)
+        )
+    })
+    if fe_hits:
+        fail("front_end_not_yours", f"{a.author_model}: {', '.join(fe_hits[:20])}. {front_end_refusal_line(fe_cfg['writers'])}")
+if a.effort is not None: effort = a.effort
+elif a.runtime == "agy": effort = "high"
+else:
+    approval = (pol.get("units") if isinstance(pol.get("units"), dict) else {}).get("approval")
+    guarded = approval.get("guarded") if isinstance(approval, dict) else None
+    if not isinstance(guarded, list): effort = "high"
+    elif guarded:
+        effort = "high" if matches_guarded(guarded, get_all_changed_paths()) else "medium"
+    else: effort = "medium"
 named = [header(path) for (old, new, was, now, _), path in listed if picture(path, old[1:], was) and picture(path, new, now)]
 sections = [(x.split(b"\n", 1)[0], x) for x in re.split(rb"(?m)^(?=diff --git )", read_bytes(diff_git + ["--text", *ends], "diff_failed")) if x]
 missing = [h for h in (header(path) for _, path in listed) if h not in {first for first, _ in sections}]
@@ -182,7 +348,7 @@ goal = Path(a.goal_file).read_text(encoding="utf-8") + earlier; rdir = Path(a.di
 oid = lambda k, v: {"object_type": k, "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": v}
 prompt = lambda note, body, gfiles=(): f"{policy}\n\n# This review\n\nRepository {repo}, pull request #{a.pr}, head {head}. Author model: {a.author_model} (family: {author_family or 'unknown'}). Judge the finished diff against its goal. Line 1 must be 'Verdict: accept' or 'Verdict: repair'; line 2 must be {head}.{note}\nThe diff shows every file as text, a NUL byte as \u2400 (a shell drops it and runs the line) and a carriage return as \u240d (some languages end a line there); only a picture or a font, by its name and first bytes, is named and not shown, so judge any line that runs or reads one.\n{TEST_QUESTION}{gate_section(gfiles)}\n## Goal\n{goal}\n\n## Pull request text\n{info['title']}\n\n{info['body']}\n\n## Diff ({info['changedFiles']} files, +{info['additions']} -{info['deletions']})\n{body}\n"
 Path(stem + ".prompt.md").write_text(prompt("", f"({len(parts)} part(s))", gate_files), encoding="utf-8")
-rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "model": model, "effort": a.effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
+rc, started = ap("start", {"kind": "packet", "repository": repo, "pull_request": a.pr, "head": head, "base": base, "model": model, "effort": effort, "prompt": stem + ".prompt.md", "author_model": a.author_model, **({"author_family": author_family} if author_family else {}), "role": "lead", "agent": "forest-keeper", "session": a.session, "intent": oid("intent", a.intent), **({"unit": oid("unit", a.unit)} if a.unit else {}), **({"owner_word": a.owner_word} if a.owner_word else {}), **({"attempt": a.round} if a.round > 1 else {})})
 if rc or "review" not in started: fail((started.get("error") or {}).get("code", "start_refused"), json.dumps(started))
 ALLOWED_READ_ROOTS = tuple(Path(os.path.realpath(r)) for r in ("/root/workspace", "/root/.agents", "/tmp"))
 def read_dir_args(raw_dirs):
@@ -194,12 +360,12 @@ def read_dir_args(raw_dirs):
         if rp.is_dir() and any(rp == root or root in rp.parents for root in ALLOWED_READ_ROOTS) and str(rp) not in seen:
             seen.add(str(rp)); out += ["--read-dir", str(rp)]
     return out
-# ap review start has checked the owner's word by now; only such a look may run on the author's own family.
-own = bool(a.owner_word and model_family and author_family and model_family == author_family)
+# ap review start has checked the policy pair or owner's word by now; only such a look may run on the author's own family.
+own = bool((a.owner_word or standing_pair) and model_family and author_family and model_family == author_family)
 role, guard = ("same_family_review", []) if own else ("cross_family_review", ["--author-family", author_family] if author_family else [])
 read_dirs = read_dir_args([a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
 def run_adhoc(tag, src, out):
-    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", a.runtime, "--effort", a.effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
+    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", a.runtime, "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + (["--family", a.family] if a.runtime == "agy" else ["--model", a.model or "opus"]), timeout=960)
 def ask_part(i, again=""):
     src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i], part_gates[i]), encoding="utf-8")
     r = run_adhoc(f"p{i + 1}{again}", src, out)

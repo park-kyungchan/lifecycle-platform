@@ -943,6 +943,15 @@ pub(crate) fn aggregate_req(
 /// `aggregate` (R13 to R16): the request is checked before the open, then
 /// the present core's reader runs over the snapshot with the null rule.
 pub(crate) fn aggregate(ctx: &Context, request: &[u8], dir: &Path) -> Result<Answer, Failure> {
+    aggregate_with_limit(ctx, request, dir, crate::aggregate::SCAN_LIMIT)
+}
+
+pub(crate) fn aggregate_with_limit(
+    ctx: &Context,
+    request: &[u8],
+    dir: &Path,
+    scan_limit: usize,
+) -> Result<Answer, Failure> {
     let req: SqlAggregateRequest = crate::cli::parse_request(request)?;
     if req.op.as_deref().is_some_and(|op| op != "aggregate") {
         return Err(Refusal::input(
@@ -1005,7 +1014,8 @@ pub(crate) fn aggregate(ctx: &Context, request: &[u8], dir: &Path) -> Result<Ans
         metrics,
         sql: true,
     };
-    let mut answer = crate::aggregate::read_plan(ctx, &plan, &source, &principal)?;
+    let mut answer =
+        crate::aggregate::read_plan_with_limit(ctx, &plan, &source, &principal, scan_limit)?;
     attach_immutable(&mut answer, &immutable);
     Ok(answer)
 }

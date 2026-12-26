@@ -2139,6 +2139,10 @@ fn r26_a_guarded_list_changes_only_with_its_citations() {
         ("quota_routing.tiers", ["quota_routing", "tiers"]),
         ("reviews.models", ["reviews", "models"]),
         ("reviews.rank", ["reviews", "rank"]),
+        (
+            "reviews.same_family_pairs",
+            ["reviews", "same_family_pairs"],
+        ),
     ] {
         let mut head = base.clone();
         head[path[0]][path[1]] = json!(["changed"]);
@@ -3218,6 +3222,142 @@ fn reviews_member_parser_forms() {
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
 }
 
+// spec: specs/ap/policy.md#R12
+#[test]
+fn reviews_same_family_pairs_validation() {
+    let bytes = include_bytes!("../../../host/etc/agent-platform/policy.json");
+    let repo: Value = serde_json::from_slice(bytes).unwrap();
+    // Repository policy holds `[["opus", "opus"]]`.
+    assert_eq!(
+        repo["reviews"]["same_family_pairs"],
+        json!([["opus", "opus"]])
+    );
+    assert_eq!(check(&Fake::json(&repo), None).unwrap()["status"], "ok");
+    // Valid without `reviews.rank`.
+    let mut no_rank = repo.clone();
+    no_rank["reviews"].as_object_mut().unwrap().remove("rank");
+    assert_eq!(check(&Fake::json(&no_rank), None).unwrap()["status"], "ok");
+    // Absent member passes.
+    let mut absent = repo.clone();
+    absent["reviews"]
+        .as_object_mut()
+        .unwrap()
+        .remove("same_family_pairs");
+    assert_eq!(check(&Fake::json(&absent), None).unwrap()["status"], "ok");
+    // Malformed, wildcard, duplicate, disallowed, never, cross-family, unknown-family, unranked, and below-author pairs refused.
+    let too_many: Vec<Value> = (0..17).map(|_| json!(["opus", "opus"])).collect();
+    for (bad, prefix) in [
+        (json!("opus"), "reviews.same_family_pairs"),
+        (json!([]), "reviews.same_family_pairs"),
+        (Value::Array(too_many), "reviews.same_family_pairs"),
+        (json!([["opus"]]), "reviews.same_family_pairs.0"),
+        (
+            json!([["opus", "opus", "opus"]]),
+            "reviews.same_family_pairs.0",
+        ),
+        (json!([["opus", 42]]), "reviews.same_family_pairs.0"),
+        (json!([["opus*", "opus"]]), "reviews.same_family_pairs.0.0"),
+        (
+            json!([["opus", "claude-*"]]),
+            "reviews.same_family_pairs.0.1",
+        ),
+        (
+            json!([["opus", "gemini-4-neon-high"]]),
+            "reviews.same_family_pairs.0",
+        ),
+        (
+            json!([["mystery-model", "mystery-model"]]),
+            "reviews.same_family_pairs.0",
+        ),
+        (json!([["haiku", "haiku"]]), "reviews.same_family_pairs.0"),
+        (
+            json!([["opus", "gemini-4-carbon-high"]]),
+            "reviews.same_family_pairs.0",
+        ),
+        (json!([["opus", "sonnet"]]), "reviews.same_family_pairs.0"),
+        (
+            json!([["opus", "opus"], ["opus", "opus"]]),
+            "reviews.same_family_pairs.1",
+        ),
+        (json!([["fable", "fable"]]), "reviews.same_family_pairs.0"),
+    ] {
+        let mut p = repo.clone();
+        p["reviews"]["same_family_pairs"] = bad.clone();
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code),
+            (Some("reviews"), "policy_invalid"),
+            "{bad:?}"
+        );
+        assert!(
+            failure
+                .detail
+                .as_str()
+                .is_some_and(|d| d.starts_with(prefix)),
+            "{bad:?}: {}",
+            failure.detail
+        );
+    }
+    // Model matching `models.never` is refused even when listed in `models.allowed` and ranked.
+    {
+        let mut p = repo.clone();
+        p["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("opus-xhigh"));
+        p["reviews"]["rank"][0]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("opus-xhigh"));
+        p["reviews"]["same_family_pairs"] = json!([["opus-xhigh", "opus-xhigh"]]);
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!((reader, failure.code), (Some("reviews"), "policy_invalid"));
+        assert!(
+            failure
+                .detail
+                .as_str()
+                .is_some_and(|d| d.starts_with("reviews.same_family_pairs.0")),
+            "{}",
+            failure.detail
+        );
+    }
+    // Model matching `models.never` as `opus` directly is also refused.
+    {
+        let mut p = repo.clone();
+        p.as_object_mut().unwrap().remove("front_end");
+        p["models"]["never"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("opus"));
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!((reader, failure.code), (Some("reviews"), "policy_invalid"));
+        assert!(
+            failure
+                .detail
+                .as_str()
+                .is_some_and(|d| d.starts_with("reviews.same_family_pairs.0")),
+            "{}",
+            failure.detail
+        );
+    }
+    // Cross-family and unknown-family are still refused even when `reviews.rank` is absent.
+    for bad in [
+        json!([["opus", "gemini-4-neon-high"]]),
+        json!([["mystery-model", "mystery-model"]]),
+        json!([["opus", "opus"], ["opus", "opus"]]),
+        json!([["fable", "fable"]]),
+    ] {
+        let mut p = no_rank.clone();
+        p["reviews"]["same_family_pairs"] = bad.clone();
+        let Refusal { reader, failure } = check(&Fake::json(&p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code),
+            (Some("reviews"), "policy_invalid"),
+            "{bad:?}"
+        );
+    }
+}
+
 // spec: specs/ap/policy.md#R30
 #[test]
 fn r30_an_old_name_reads_as_its_new_one() {
@@ -3289,9 +3429,9 @@ fn r30_an_old_name_reads_as_its_new_one() {
 #[test]
 fn hosts_pc_windows_of_each_form() {
     let mut p = host();
+    // Valid path that does not exist: ap policy check validates only its form and does not open it.
     p["hosts"]["pc"]["windows"] = json!({
-        "ssh": "owner@win-wsl",
-        "identity": "/etc/agent-platform/pc-memory/id_ed25519",
+        "target": "/nonexistent/agent-platform/pc-memory-target.json",
         "min_free_mb": 256
     });
     assert_eq!(check(&Fake::json(&p), None).unwrap()["status"], "ok");
@@ -3312,23 +3452,38 @@ fn hosts_pc_windows_of_each_form() {
         );
     };
     check_refused(json!("bad"), "hosts.pc.windows");
-    check_refused(json!({"ssh": "u@h", "identity": "/k"}), "hosts.pc.windows");
+    check_refused(json!({"min_free_mb": 512}), "hosts.pc.windows");
+    check_refused(json!({"target": "/t.json"}), "hosts.pc.windows");
     check_refused(
-        json!({"ssh": "u@h", "identity": "/k", "min_free_mb": 512, "extra": 1}),
+        json!({"ssh": "u@h", "identity": "/k", "min_free_mb": 512}),
         "hosts.pc.windows",
     );
     check_refused(
-        json!({"ssh": "nobody", "identity": "/k", "min_free_mb": 512}),
-        "hosts.pc.windows.ssh",
+        json!({"target": "/t.json", "ssh": "u@h", "min_free_mb": 512}),
+        "hosts.pc.windows",
     );
     check_refused(
-        json!({"ssh": "u@h", "identity": "relative", "min_free_mb": 512}),
-        "hosts.pc.windows.identity",
+        json!({"target": "/t.json", "identity": "/k", "min_free_mb": 512}),
+        "hosts.pc.windows",
     );
     check_refused(
-        json!({"ssh": "u@h", "identity": "/k\0x", "min_free_mb": 512}),
-        "hosts.pc.windows.identity",
+        json!({"target": "/t.json", "min_free_mb": 512, "extra": 1}),
+        "hosts.pc.windows",
     );
+    for bad_target in [
+        json!("relative/target.json"),
+        json!("/etc/../tmp/target.json"),
+        json!("/etc/./target.json"),
+        json!("/etc//target.json"),
+        json!("/etc/target/"),
+        json!("/t\0x"),
+        json!(""),
+    ] {
+        check_refused(
+            json!({"target": bad_target, "min_free_mb": 512}),
+            "hosts.pc.windows.target",
+        );
+    }
     for bad in [
         json!(255),
         json!(16385),
@@ -3338,8 +3493,131 @@ fn hosts_pc_windows_of_each_form() {
         json!(true),
     ] {
         check_refused(
-            json!({"ssh": "u@h", "identity": "/k", "min_free_mb": bad}),
+            json!({"target": "/t.json", "min_free_mb": bad}),
             "hosts.pc.windows.min_free_mb",
         );
     }
+}
+
+// spec: specs/ap/policy.md#R31
+#[test]
+fn front_end_is_read_by_its_form() {
+    let default_paths = json!([
+        "**/*.css",
+        "**/*.html",
+        "**/*.svg",
+        "**/*.glb",
+        "**/*.gltf",
+        "**/res/layout*/**",
+        "**/res/drawable*/**",
+        "**/res/values*/**",
+        "**/res/mipmap*/**"
+    ]);
+    let plain = check(&Fake::json(&host()), None).unwrap();
+    let mut p = host();
+    p["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("opus"));
+    p["front_end"] = json!({"writers": ["opus"], "paths": default_paths});
+    let with = check(&Fake::json(&p), None).unwrap();
+    assert_eq!(with["readers"], plain["readers"]);
+    assert_eq!(with["status"], "ok");
+    let parsed = ap::policy::front_end(&p).unwrap().unwrap();
+    assert_eq!(parsed.writers, vec!["opus"]);
+    assert_eq!(parsed.paths.len(), 9);
+    // Absent member passes as None.
+    assert!(ap::policy::front_end(&host()).unwrap().is_none());
+    // Refusals: reader `models`, code `policy_invalid`, field `policy`, detail starting `front_end`.
+    let begins = |v: Value| {
+        let mut bad_p = host();
+        bad_p["models"]["allowed"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("opus"));
+        bad_p["front_end"] = v;
+        let Refusal { reader, failure } = check(&Fake::json(&bad_p), None).unwrap_err();
+        assert_eq!(
+            (reader, failure.code, failure.field.as_str()),
+            (Some("models"), "policy_invalid", "policy")
+        );
+        assert!(
+            failure.detail.as_str().unwrap().starts_with("front_end"),
+            "{}",
+            failure.detail
+        );
+    };
+    for bad in [
+        json!(null),
+        json!([]),
+        json!("opus"),
+        json!({}),
+        json!({"writers": ["opus"]}),
+        json!({"paths": ["**/*.css"]}),
+        json!({"writers": ["opus"], "paths": ["**/*.css"], "extra": 1}),
+        json!({"writers": [], "paths": ["**/*.css"]}),
+        json!({"writers": ["a","b","c","d","e","f","g","h","i"], "paths": ["**/*.css"]}),
+        json!({"writers": ["not-in-allowed"], "paths": ["**/*.css"]}),
+        json!({"writers": ["opus"], "paths": []}),
+        json!({"writers": ["opus"], "paths": (0..65).map(|i| format!("a/{i}.css")).collect::<Vec<_>>()}),
+        json!({"writers": ["opus"], "paths": ["/abs.css"]}),
+        json!({"writers": ["opus"], "paths": ["a/../b.css"]}),
+        json!({"writers": ["opus"], "paths": ["a//b.css"]}),
+        json!({"writers": ["opus"], "paths": ["a/"]}),
+        json!({"writers": ["opus"], "paths": ["a**b.css"]}),
+        json!({"writers": ["opus"], "paths": [""]}),
+    ] {
+        begins(bad);
+    }
+    // A writer matching models.never is refused too.
+    let mut never_p = host();
+    never_p["models"]["allowed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("opus-xhigh"));
+    never_p["models"]["never"] = json!(["*-xhigh"]);
+    never_p["front_end"] = json!({"writers": ["opus-xhigh"], "paths": ["**/*.css"]});
+    let err = check(&Fake::json(&never_p), None).unwrap_err();
+    assert_eq!(err.reader, Some("models"));
+    assert_eq!(err.failure.code, "policy_invalid");
+    assert!(
+        err.failure
+            .detail
+            .as_str()
+            .unwrap()
+            .starts_with("front_end")
+    );
+}
+
+// spec: specs/ap/policy.md#R31
+#[test]
+fn a_star_stays_in_its_segment() {
+    let m = ap::policy::front_end_matches;
+    assert!(!m("*.css", "web/a.css"));
+    assert!(!m("a/*.css", "a/sub/b.css"));
+    assert!(!m("a*b", "a/b"));
+    assert!(m("*.css", "a.css"));
+    assert!(m("**/*.css", "a.css"));
+    assert!(m("**/*.css", "web/a.css"));
+    assert!(m("**/*.css", "web/sub/a.css"));
+    assert!(m("**/res/layout*/**", "res/layout/main.xml"));
+    assert!(m(
+        "**/res/layout*/**",
+        "app/src/main/res/layout-v21/main.xml"
+    ));
+    assert!(!m("**/res/layout*/**", "app/src/main/res/layout"));
+    assert!(!m("**/res/layout*/**", "app/src/main/res/raw/main.xml"));
+    assert!(m("a/**/b.html", "a/b.html"));
+    assert!(m("a/**/b.html", "a/x/y/b.html"));
+    assert!(!m("a/**/b.html", "a/x/c.html"));
+    assert!(m(
+        "content/skills/interview/assets/**",
+        "content/skills/interview/assets/a.js"
+    ));
+    assert!(!m(
+        "content/skills/interview/assets/**",
+        "content/skills/interview/assets"
+    ));
+    assert!(!m("**/*.css", ""));
+    assert!(!m("**/*.css", "/a.css"));
 }

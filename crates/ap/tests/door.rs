@@ -2218,7 +2218,7 @@ fn r20_without_hosts_pc_the_door_is_asked_and_answers_here() {
 }
 
 /// The keys of a row the door appends from a stage's report (`specs/ap/check.md` R15).
-const REPORTED_KEYS: [&str; 21] = [
+const REPORTED_KEYS: [&str; 22] = [
     "command",
     "dir",
     "end",
@@ -2233,6 +2233,7 @@ const REPORTED_KEYS: [&str; 21] = [
     "pc_load",
     "pc_min_wsl_available_mb",
     "pc_windows_available_mb",
+    "pc_windows_unknown",
     "pc_wsl_available_mb",
     "reason",
     "reported_by",
@@ -4054,5 +4055,61 @@ fn r27_a_check_test_or_a_shard_owes_every_met_row() {
         );
         let (_, _, closing, _) = asked(f, words);
         assert_eq!(entries(closing), every_met_row(), "{words:?}");
+    }
+}
+
+// spec: specs/ap/run.md#R92
+// spec: specs/ap/door.md#R9
+// spec: specs/ap/door.md#R4
+#[test]
+fn front_end_unit_objects_and_git_dirs_pass() {
+    if on_pc() {
+        return;
+    }
+    let write_fe_policy = |f: &Fake| {
+        let p = json!({
+            "models": {"allowed": ["opus", "sonnet"], "never": []},
+            "accounts": {"claude": [f.s("a1")]},
+            "front_end": {"writers": ["opus"], "paths": ["**/*.css"]}
+        });
+        write(&f.t.join("policy.json"), &p.to_string(), 0o644);
+    };
+    // 1. The `unit_objects` request (with `repo/.git/objects` and `repo/.git/refs/heads` in
+    // `limits.over`) under a policy with `front_end` and non-writer `sonnet` ends as before.
+    {
+        let f = Fake::new().with_policy();
+        write_fe_policy(&f);
+        let body = OBJECTS_HOOK.replace("@D@", f.t.to_str().unwrap());
+        let f = f.with_hook(&body, 0o755);
+        f.worktree();
+        f.then(
+            &UNIT_COMMIT
+                .replace("@D@", f.t.to_str().unwrap())
+                .replace("@U@", &f.s("uobj"))
+                .replace("@O@", &f.s("repo/.git/objects")),
+        );
+        let mut r = f.unit_objects();
+        fs::create_dir_all(f.t.join("heads")).unwrap();
+        r["limits"]["over"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!([f.s("heads"), f.s("repo/.git/refs/heads")]));
+        let (f, result) = f.run(r);
+        let (v, status) = result.unwrap();
+        assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
+        assert_eq!(f.text("rc.1").trim(), "0", "{}", f.text("bin/then.err"));
+        assert_eq!(f.text("hook.read.1"), "unit-only\n");
+    }
+    // 2. A Git directory (`repo/.git/objects`) in `limits.write` is passed over, not refused.
+    {
+        let f = Fake::new().with_policy();
+        write_fe_policy(&f);
+        f.worktree();
+        let mut r = f.request("implementer");
+        in_cwd(&mut r, &f.s("wt"));
+        r["limits"]["write"] = json!([f.s("wt"), f.s("repo/.git/objects")]);
+        let (_f, result) = f.run(r);
+        let (v, status) = result.unwrap();
+        assert_eq!((status, &v["state"]), (0, &json!("ok")), "{v}");
     }
 }

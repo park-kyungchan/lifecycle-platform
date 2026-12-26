@@ -432,6 +432,13 @@ class PrivateDatabase(unittest.TestCase):
         self.assertEqual((steps["dump"]["remote"], (host.root / "timer").exists()), ("copied", True))
         host.check(self, writer, "after-the-snapshot-of-that-run")
         self.assertTrue(json.loads((host.live / "backend.json").read_text())["database"] == "academy")
+        for script_name in ("ap-pupil-terms", "ap-live-copy"):
+            cp = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts" / script_name), "--check-store",
+                                 "--academy-db", str(host.live / "academy_memory.sqlite")], capture_output=True,
+                                text=True, timeout=60, env={**host.env, "AP_BACKUP_CONFIG": str(host.root / "absent.json")})
+            self.assertEqual(cp.returncode, 0, (script_name, cp.stdout, cp.stderr))
+            self.assertEqual(len(cp.stdout.splitlines()), 1, script_name)
+            self.assertEqual(json.loads(cp.stdout), {"ok": True, "store": "postgresql", "pupils": STUDENTS}, script_name)
         self.assertEqual(W.ont(Path(f"{host.live}-read"), "describe", stdin={"domain": "academy_read"})[0], 0)
         self.assertEqual(W.ap_pg("private-check")[1]["wrong"], [])
 

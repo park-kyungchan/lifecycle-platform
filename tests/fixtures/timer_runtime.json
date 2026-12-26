@@ -11,7 +11,7 @@
     "ap-bypass-audit.timer":     {"group": "hourly", "n": 168,  "p95_sec": 10.3},
     "ap-quota-feed.timer":       {"group": "hourly", "n": 168,  "p95_sec": 78.0},
     "ap-credit-feed.timer":      {"group": "hourly", "n": 168,  "p95_sec": 34.6},
-    "ap-measure-sessions.timer": {"group": "hourly", "n": 168,  "p95_sec": 206.3},
+    "ap-measure-sessions.timer": {"group": "4hourly", "n": 168,  "p95_sec": 206.3},
     "ap-watch.timer":            {"group": "5min",   "n": 2016, "p95_sec": 88.4},
     "ap-load-series.timer":      {"group": "1min",   "n": 10080,"p95_sec": 1.8}
   }
