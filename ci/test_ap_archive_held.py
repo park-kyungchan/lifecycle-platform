@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import importlib.machinery
 import importlib.util
+import inspect
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+import urllib.parse
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -362,10 +364,10 @@ class HeldPathsTest(unittest.TestCase):
         plan = json.loads(out)
         self.assertEqual(plan["sessions"], 2)
         self.assertEqual(plan["kept_held"], 1)
-        # Point 3 cost guard: empty list never calls _read_session_cwds.
+        # Point 3 cost guard: empty list never calls _session_cwds_held.
         _set_held(self.state, {"schema_version": 1, "held": []})
         with mock.patch.dict(os.environ, self._env(), clear=True), \
-             mock.patch.object(ap, "_read_session_cwds", side_effect=AssertionError("must not read")):
+             mock.patch.object(ap, "_session_cwds_held", side_effect=AssertionError("must not read")):
             p = ap.do_plan("session-records", NOW)
         self.assertEqual(p["sessions"], 3)
         self.assertNotIn("kept_held", p)
@@ -506,6 +508,7 @@ class HeldPathsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         rec = json.loads(out)
         self.assertEqual(rec["kept_with_session"], 2)
+        self.assertEqual(rec["kept_held"], 2)
         self.assertEqual(rec["deleted"], 1)
         self.assertTrue(os.path.exists(j_held))
         self.assertTrue(os.path.exists(f_held_sub))
@@ -533,9 +536,269 @@ class HeldPathsTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         trec = json.loads(out)
         self.assertEqual(trec["kept_with_session"], 1)
+        self.assertEqual(trec["kept_held"], 1)
         self.assertEqual(trec["deleted"], 1)
         self.assertTrue(os.path.exists(f_held))
         self.assertFalse(os.path.exists(f_ok))
+
+    # spec: specs/ap/archive.md#R60
+    def _make_prune_env(self):
+        rclone = os.path.join(self.bin, "rclone")
+        with open(rclone, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env bash\n"
+                'echo "$*" >> "$RCLONE_LOG"\n'
+                'verb=$1; dir() { printf \'%s/%s\' "$REMOTE_DIR" "${1/:/\\/}"; }\n'
+                'case "$verb" in\n'
+                '  lsjson)\n'
+                '    d=$(dir "${!#}"); mkdir -p "$d"\n'
+                '    python3 -I -c \'\n'
+                'import hashlib, json, os, sys\n'
+                'd = sys.argv[1]; out = []\n'
+                'for n in sorted(os.listdir(d)):\n'
+                '    data = open(os.path.join(d, n), "rb").read()\n'
+                '    out.append({"Path": n, "Name": n, "Size": len(data), "MimeType": "application/octet-stream",\n'
+                '                "ModTime": "2026-12-20T00:00:00Z", "IsDir": False,\n'
+                '                "Hashes": {"md5": hashlib.md5(data).hexdigest()}, "ID": "id-" + n})\n'
+                'print(json.dumps(out))\n'
+                '\' "$d" ;;\n'
+                '  rcat) f=$(dir "$2"); mkdir -p "${f%/*}"; cat > "$f" ;;\n'
+                '  cat) cat -- "$(dir "$2")" ;;\n'
+                '  *) exit 9 ;;\n'
+                'esac\n'
+            )
+        os.chmod(rclone, 0o755)
+        gpg = os.path.join(self.bin, "gpg")
+        with open(gpg, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env bash\n"
+                'mode=""\n'
+                'for a in "$@"; do\n'
+                '  case "$a" in --version) echo "gpg 2.4"; exit 0 ;; --encrypt) mode=enc ;; --decrypt) mode=dec ;; --import) mode=imp ;; esac\n'
+                'done\n'
+                'case "$mode" in\n'
+                '  enc) printf "\\205\\000\\014FAKEPGP\\n"; cat ;;\n'
+                '  imp) exit 0 ;;\n'
+                '  dec) python3 -I -c \'import sys; d = sys.stdin.buffer.read(); i = d.find(b"FAKEPGP\\n"); sys.exit(2) if i < 0 else sys.stdout.buffer.write(d[i+8:])\' ;;\n'
+                '  *) exit 9 ;;\n'
+                'esac\n'
+            )
+        os.chmod(gpg, 0o755)
+        words_file = os.path.join(self.tmp, "words-r60.json")
+        applied_file = os.path.join(self.tmp, "applied-r60.json")
+        _write_old(words_file, b"[]")
+        _write_old(applied_file, b"{}")
+        ont = os.path.join(self.bin, "ont")
+        with open(ont, "w", encoding="utf-8") as f:
+            f.write(
+                "#!/usr/bin/env -S python3 -I\n"
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "body = json.loads(sys.stdin.read())\n"
+                'NS = {"instance": "vps://palantirkc", "account": "root"}\n'
+                'wp, ap = os.environ["WORDS_FILE"], os.environ["APPLIED_FILE"]\n'
+                "words = json.load(open(wp))\n"
+                'def ident(k): return {"object_type": "owner_word", "namespace": NS, "native_key": k}\n'
+                'def fields(w):\n'
+                '    v = lambda x: {"kind": "value", "value": x} if x is not None else {"kind": "absent"}\n'
+                '    return {"status": v(w["status"]), "act_class": v(w["act_class"]), "target": v(w.get("target")), "request": v(None)}\n'
+                'def ans(r): print(json.dumps({"status": "ok", "result": r})); sys.exit(0)\n'
+                'def ref(c): print(json.dumps({"status": "refused", "code": c, "hint": "h"})); sys.exit(2)\n'
+                'if args == ["search"]:\n'
+                '    if body.get("object_type") in ("intent", "hold"):\n'
+                '        ans({"objects": [], "basis": {"qualified": True}, "continuation": None})\n'
+                '    ans({"objects": [{"id": ident(w["key"]), "title": w["act_class"], "head": {"revision": "r1", "fields": fields(w)}} for w in words], "basis": {"qualified": True}, "continuation": None})\n'
+                'if args == ["get"]:\n'
+                '    found = [w for w in words if body["id"] == ident(w["key"])]\n'
+                '    if not found: ref("unavailable")\n'
+                '    ans({"objects": [{"id": body["id"], "head": "r1", "observations": [{"revision": "r1", "fields": fields(found[0])}]}]})\n'
+                'if args[:2] in (["action", "validate"], ["action", "apply"]):\n'
+                '    p = body["parameters"]\n'
+                '    w = next((w for w in words if p["owner_word"] == ident(w["key"])), None)\n'
+                '    if args[1] == "validate":\n'
+                '        ok = w is not None and w["status"] == "granted" and w["act_class"] == p["act_class"] and w.get("target") == p["target"]\n'
+                '        ans({"valid": ok, "criteria": [{"code": "word_not_granted", "passed": ok}], "basis": [], "edits": []})\n'
+                '    applied = json.load(open(ap))\n'
+                '    rk = body["request_id"]\n'
+                '    if rk in applied: ans({"outcome": "already_applied", "action_id": applied[rk], "edits": []})\n'
+                '    w["status"] = "used"; json.dump(words, open(wp, "w"))\n'
+                '    applied[rk] = "act-1"; json.dump(applied, open(ap, "w"))\n'
+                '    ans({"outcome": "applied", "action_id": "act-1", "edits": []})\n'
+                'ref("invalid_request")\n'
+            )
+        os.chmod(ont, 0o755)
+        key = _write_old(os.path.join(self.tmp, "key-r60.asc"), b"KEY\n")
+        return words_file, key, {"WORDS_FILE": words_file, "APPLIED_FILE": applied_file, "AP_ARCHIVE_PROC": self.proc}
+
+    # spec: specs/ap/archive.md#R60
+    def test_session_raw_cwd_cases(self):
+        held_dir = os.path.join(self.tmp, "h", "studio-x")
+        other_dir = os.path.join(self.tmp, "h", "studio-ok")
+        link_to_held = os.path.join(self.tmp, "link-to-held")
+        os.makedirs(os.path.join(held_dir, "sub"))
+        os.makedirs(other_dir)
+        os.symlink(held_dir, link_to_held)
+        _set_held(self.state, {"schema_version": 1, "held": [held_dir]})
+        proj = os.path.join(self.roots, "projects", "-other-proj")
+
+        held_cases = {
+            "nested_after_relative": (
+                f'{{"cwd":"{held_dir}/sub","message":{{"input":{{"cwd":"src"}}}}}}\n'.encode("utf-8")
+            ),
+            "null_beside_held": (
+                f'{{"cwd": null, "next": {{"cwd": "{held_dir}/sub"}}}}\n'.encode("utf-8")
+            ),
+            "blank_line": (
+                f'\n\n{{"cwd":"{held_dir}/sub"}}\n'.encode("utf-8")
+            ),
+            "cut_last_line": (
+                f'{{"cwd":"{held_dir}/sub","msg":"trun'.encode("utf-8")
+            ),
+            "symlink_realpath": (
+                f'{{"cwd":"{link_to_held}/sub"}}\n'.encode("utf-8")
+            ),
+        }
+        for name, content in held_cases.items():
+            with self.subTest(case=name):
+                pdir = os.path.join(self.roots, "projects", f"-p-{name}")
+                _write_old(os.path.join(pdir, f"{name}.jsonl"), content)
+                with mock.patch.dict(os.environ, self._env(), clear=True):
+                    held = ap.load_held_paths(ap.State())
+                    self.assertTrue(ap.unit_held("session-records", ap.rel(os.path.join(pdir, name)),
+                                                 [{"path": ap.rel(os.path.join(pdir, f"{name}.jsonl"))}], held), name)
+
+        # Escaped "cwd":"<H>" inside a JSON string is NOT held.
+        esc_path = os.path.join(proj, "escaped.jsonl")
+        esc_line = json.dumps({"msg": f'mention "cwd":"{held_dir}/sub" here', "cwd": other_dir}).encode("utf-8") + b"\n"
+        _write_old(esc_path, esc_line)
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            held = ap.load_held_paths(ap.State())
+            self.assertFalse(ap.unit_held("session-records", ap.rel(os.path.join(proj, "escaped")),
+                                          [{"path": ap.rel(esc_path)}], held))
+
+        # A .jsonl that is a symlink is held.
+        target = _write_old(os.path.join(self.tmp, "real-sess.jsonl"),
+                            json.dumps({"cwd": other_dir}).encode("utf-8") + b"\n")
+        sym_path = os.path.join(proj, "sym.jsonl")
+        os.symlink(target, sym_path)
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            held = ap.load_held_paths(ap.State())
+            self.assertTrue(ap.unit_held("session-records", ap.rel(os.path.join(proj, "sym")),
+                                         [{"path": ap.rel(sym_path)}], held))
+
+        # Confirm plan omits all 6 held sessions (5 content cases + symlink) and selects only escaped.jsonl.
+        rc, out, err = self._cli("plan", "session-records")
+        self.assertEqual(rc, 0, err)
+        plan = json.loads(out)
+        self.assertEqual(plan["sessions"], 1)
+        self.assertEqual(plan["kept_held"], 5)
+
+    # spec: specs/ap/archive.md#R60
+    def test_unreadable_jsonl_held_at_upload_and_kept_at_prune(self):
+        held_dir = os.path.join(self.tmp, "h", "studio-x")
+        other_dir = os.path.join(self.tmp, "h", "studio-ok")
+        os.makedirs(held_dir)
+        os.makedirs(other_dir)
+        words_file, key, extra = self._make_prune_env()
+        proj = os.path.join(self.roots, "projects", "-other-proj")
+        j_unr = _write_old(os.path.join(proj, "unr.jsonl"),
+                           json.dumps({"cwd": other_dir}).encode("utf-8") + b"\n")
+        j_ok = _write_old(os.path.join(proj, "ok.jsonl"),
+                          json.dumps({"cwd": other_dir}).encode("utf-8") + b"\n")
+        _set_held(self.state, {"schema_version": 1, "held": [held_dir]})
+
+        # At upload: unr.jsonl raises PermissionError in unit_held's os.open -> held (omitted, kept_held=1); ok.jsonl uploaded.
+        # (Unconditioned os.open denial also refuses mount_root_unverified before any upload.)
+        orig_open = os.open
+
+        def deny_unr(path, flags, *args, **kwargs):
+            if path == "unr.jsonl":
+                raise PermissionError(13, "Permission denied", path)
+            return orig_open(path, flags, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, self._env(extra), clear=True), \
+             mock.patch("os.open", side_effect=deny_unr):
+            held = ap.load_held_paths(ap.State())
+            self.assertTrue(ap.unit_held("session-records", ap.rel(os.path.join(proj, "unr")),
+                                         [{"path": ap.rel(j_unr)}], held))
+            with self.assertRaises(ap.Stop) as ctx:
+                ap.do_upload("session-records", NOW)
+            self.assertEqual((ctx.exception.exit_code, ctx.exception.code), (2, "mount_root_unverified"))
+
+        def deny_unr_in_held(path, flags, *args, **kwargs):
+            if path == "unr.jsonl" and any(f.function == "_open_regular_nofollow" for f in inspect.stack()[1:5]):
+                raise PermissionError(13, "Permission denied", path)
+            return orig_open(path, flags, *args, **kwargs)
+
+        st1 = os.path.join(self.tmp, "state-unr-upload")
+        os.makedirs(st1, mode=0o700, exist_ok=True)
+        _set_held(st1, {"schema_version": 1, "held": [held_dir]})
+        extra1 = dict(extra, AP_ARCHIVE_STATE=st1)
+        with mock.patch.dict(os.environ, self._env(extra1), clear=True), \
+             mock.patch("os.open", side_effect=deny_unr_in_held):
+            rec = ap.do_upload("session-records", NOW)
+        self.assertEqual(rec["sessions"], 1)
+        self.assertEqual(rec["kept_held"], 1)
+
+        # Upload both with an empty held list, mark restorable, then set held list and fail os.open on unr.jsonl at prune.
+        st2 = os.path.join(self.tmp, "state-unr-prune")
+        os.makedirs(st2, mode=0o700, exist_ok=True)
+        _set_held(st2, {"schema_version": 1, "held": []})
+        extra2 = dict(extra, AP_ARCHIVE_STATE=st2)
+        rc, out, err = self._cli("upload", "session-records", extra_env=extra2)
+        self.assertEqual(rc, 0, err)
+        rid = json.loads(out)["id"]
+        rc, out, err = self._cli("check-restore", rid, "--key-file", key, extra_env=extra2)
+        self.assertEqual(rc, 0, err)
+        with open(words_file, "w", encoding="utf-8") as f:
+            json.dump([{"key": "w-unr", "status": "granted", "act_class": "deletion",
+                        "target": f"ap-archive:session-records:{rid}"}], f)
+        _set_held(st2, {"schema_version": 1, "held": [held_dir]})
+        with mock.patch.dict(os.environ, self._env(extra2), clear=True), \
+             mock.patch("os.open", side_effect=deny_unr):
+            prec = ap.do_prune(rid, {"--owner-word": "w-unr", "--client": "c", "--agent": "a", "--session": "s"})
+        self.assertEqual(prec["kept_with_session"], 1)
+        self.assertEqual(prec["kept_held"], 1)
+        self.assertEqual(prec["deleted"], 1)
+        self.assertTrue(os.path.exists(j_unr))
+        self.assertFalse(os.path.exists(j_ok))
+
+    # spec: specs/ap/archive.md#R60
+    def test_agy_malformed_beside_held_and_wal_only(self):
+        held_dir = os.path.join(self.tmp, "h", "studio-x")
+        other_dir = os.path.join(self.tmp, "h", "studio-ok")
+        os.makedirs(held_dir)
+        os.makedirs(other_dir)
+        cli = os.path.join(self.agy, "acct1", ".gemini", "antigravity-cli", "conversations")
+        os.makedirs(cli, exist_ok=True)
+
+        # 1. Valid held address beside a malformed file:// address in the same blob.
+        db1 = os.path.join(cli, f"{UUID_A}.db")
+        good_uri = f"file://{held_dir}/sub".encode("utf-8")
+        bad_uri = b"file://bad uri\x00"
+        blob = _varint(len(bad_uri)) + bad_uri + b"\x01" + _varint(len(good_uri)) + good_uri
+        uris, had_malformed = ap._extract_proto_file_uris(blob)
+        self.assertTrue(had_malformed)
+        self.assertEqual(uris, [good_uri])
+        conn = sqlite3.connect(db1)
+        conn.execute("CREATE TABLE trajectory_metadata_blob (data BLOB)")
+        conn.execute("INSERT INTO trajectory_metadata_blob (data) VALUES (?)", (blob,))
+        conn.commit()
+        conn.close()
+        os.utime(db1, (OLD_TS, OLD_TS))
+
+        # 2. Address that stands only in the -wal file (db itself holds only other_dir).
+        db2 = os.path.join(cli, f"{UUID_B}.db")
+        _make_agy_db(db2, f"file://{other_dir}")
+        wal2 = db2 + "-wal"
+        _write_old(wal2, f"raw sqlite wal bytes file://{urllib.parse.quote(held_dir, safe='/')}/sub\n".encode("utf-8"))
+
+        _set_held(self.state, {"schema_version": 1, "held": [held_dir]})
+        rc, out, err = self._cli("plan", "agy-sessions")
+        self.assertEqual(rc, 0, err)
+        plan = json.loads(out)
+        self.assertEqual(plan["sessions"], 0)
+        self.assertEqual(plan["kept_held"], 2)
 
 
 if __name__ == "__main__":

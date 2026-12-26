@@ -305,7 +305,11 @@ run plan no-such-class; p1=$rc; e1=$(cat "$t/err"); run upload no-such-class
 # spec: specs/ap/archive.md#R8
 # spec: specs/ap/archive.md#R9
 # spec: specs/ap/archive.md#R10
-rm -rf -- "$state"; seed_held "$state"; state_held_before=$(held_snap "$state"); reset
+rm -rf -- "$state"; reset
+run plan session-records
+{ [ "$rc" -eq 2 ] && err_is held_paths_unreadable && [ ! -s "$t/out" ] && [ ! -e "$state" ] && [ ! -s "$FAKE_LOG" ]; } \
+  && ok "plan on a missing state directory: held_paths_unreadable (exit 2), makes nothing, no process" || bad "plan missing state rc=$rc $(cat "$t/err")"
+seed_held "$state"; state_held_before=$(held_snap "$state"); reset
 run plan session-records
 plan_want='{"class":"session-records","cutoff":"2026-12-04T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1}'
 { [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 7 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
@@ -314,6 +318,10 @@ AP_ARCHIVE_ROOTS=$t/no-such-root run plan session-records
 { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["sessions"]')" = 0 ]; } && ok "plan exits 0 when nothing is selected" || bad "plan empty rc=$rc"
 
 # spec: specs/ap/archive.md#R6
+rm -rf -- "$state"; reset
+run prove no-such-id
+{ [ "$rc" -eq 2 ] && err_is unknown_record && [ ! -s "$t/out" ] && [ ! -s "$FAKE_LOG" ] && [ "$(state_files)" = "lock " ] && [ "$(stat -c %a "$state")" = 700 ]; } \
+  && ok "prove on a missing state directory makes it with mode 0700 and the lock alone (unknown_record, exit 2, no process)" || bad "prove mkdir rc=$rc $(cat "$t/err") files=$(state_files) mode=$(stat -c %a "$state" 2>/dev/null)"
 rm -rf -- "$state"; seed_held "$state"; state_held_before=$(held_snap "$state")
 AP_BACKUP_CONFIG=$t/c-norecipient.json run upload session-records; r1=$rc; e1=$(cat "$t/err")
 AP_BACKUP_CONFIG=$t/absent.json run upload session-records; r2=$rc; e2=$(cat "$t/err")
