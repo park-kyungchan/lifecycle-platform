@@ -431,6 +431,10 @@ struct W {
     window_replies: std::collections::VecDeque<Answer>,
     /// Parameters sent to `ont fn sql_active_suppressions` (R92).
     window_calls: Vec<Value>,
+    /// Optional per-commit `engine/` tree id override (R93 tests where main moves past T1).
+    engine_pins: BTreeMap<String, String>,
+    /// Optional per-commit `ontology/work.schema.json` version override (R93 tests).
+    tip_schemas: BTreeMap<String, u64>,
 }
 
 #[derive(Clone)]
@@ -658,6 +662,8 @@ impl W {
             window_rows: vec![],
             window_replies: std::collections::VecDeque::new(),
             window_calls: vec![],
+            engine_pins: BTreeMap::new(),
+            tip_schemas: BTreeMap::new(),
         };
         w.lock = w.p("deliver.lock");
         for n in 1..=k {
@@ -1166,17 +1172,24 @@ impl W {
                 Self::text(true, &lines)
             }
             ["ls-tree", tip, "--", "deploy/roles.json"] => {
-                assert_eq!(*tip, self.tip());
+                if self.engine_pins.is_empty() && self.tip_schemas.is_empty() {
+                    assert_eq!(*tip, self.tip());
+                }
                 let entry = self.roles_blob.map_or(String::new(), |_| {
                     format!("100644 blob {}\tdeploy/roles.json\n", "b".repeat(40))
                 });
                 Self::text(!self.roles_git_fails, &entry)
             }
             ["ls-tree", tip, "--", "engine"] => {
-                assert_eq!(*tip, self.tip());
+                let pin = if let Some(p) = self.engine_pins.get(*tip) {
+                    p.as_str()
+                } else {
+                    assert_eq!(*tip, self.tip());
+                    self.pin.as_str()
+                };
                 let entry = match self.neither {
                     true => String::new(),
-                    false => format!("040000 tree {}\tengine\n", self.pin),
+                    false => format!("040000 tree {pin}\tengine\n"),
                 };
                 Self::text(!self.engine_ls_fails, &entry)
             }
@@ -1197,11 +1210,34 @@ impl W {
                 Self::text(true, &line)
             }
             ["ls-tree", tip, "--", "ontology/migrate"] => {
-                assert_eq!(*tip, self.tip());
+                if self.engine_pins.is_empty() && self.tip_schemas.is_empty() {
+                    assert_eq!(*tip, self.tip());
+                }
                 let entry = self.migrate_mode.map_or(String::new(), |m| {
                     format!("{m} blob {}\tontology/migrate\n", "a".repeat(40))
                 });
                 Self::text(!self.ls_tree_fails, &entry)
+            }
+            ["merge-base", "--is-ancestor", ancestor, descendant] => {
+                let mut found = ancestor == descendant;
+                let mut stack = vec![(*descendant).to_owned()];
+                let mut seen = std::collections::BTreeSet::new();
+                while !found {
+                    let Some(id) = stack.pop() else {
+                        break;
+                    };
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    if id == *ancestor {
+                        found = true;
+                        break;
+                    }
+                    if let Some(node) = self.chain.iter().find(|c| c.id == id) {
+                        stack.extend(node.parents.iter().cloned());
+                    }
+                }
+                Self::text(found, "")
             }
             ["show", spec] => {
                 let (commit, path) = spec.split_once(':').unwrap();
@@ -1250,7 +1286,11 @@ impl W {
                     }
                     "ontology/work.schema.json" => Self::text(
                         true,
-                        &json!({"format": 1, "version": self.tip_schema}).to_string(),
+                        &json!({
+                            "format": 1,
+                            "version": self.tip_schemas.get(commit).copied().unwrap_or(self.tip_schema)
+                        })
+                        .to_string(),
                     ),
                     p if p.starts_with("scripts/") => match self.unit_at(commit, p) {
                         Some((_, "blob", b)) => Self::text(true, &String::from_utf8(b).unwrap()),
@@ -14277,4 +14317,161 @@ fn r94_pass_line_for_held_by_window_is_skipped() {
     let m = pass_member(&p, "deliver");
     assert_eq!(m["member_result"], "skipped", "{p}");
     assert_eq!(m["reason_code"], "held_by_window", "{p}");
+}
+
+// spec: specs/ap/deliver.md#R84
+// spec: specs/ap/deliver.md#R93
+#[test]
+fn r93_second_run_installs_first_tip_when_main_moves_to_new_engine() {
+    let e2 = format!("{:040}", 888);
+    for with_window in [false, true] {
+        let mut w = W::engine_tree();
+        w.invocation = Some("inv-eng-t2".into());
+        w.engine_pins.insert(c(2), etree());
+        let req = w.timer();
+        let (v1, exit1) = w.run_with(&req);
+        assert_eq!((end(&v1), exit1), (("installed", ""), 0), "{v1}");
+        assert_eq!(
+            (v1["target"].clone(), v1["tip"].clone()),
+            (json!(ENGINE), json!(c(2)))
+        );
+
+        // Main moves to T2 = c(3) bringing a different engine E2 before the second run.
+        w.chain.push(Commit {
+            id: c(3),
+            parents: vec![c(2), h(3)],
+            tree: tree(3),
+        });
+        w.heads.insert(h(3), tree(3));
+        w.review(3, "o/r", "accept", "closed");
+        w.engine_pins.insert(c(3), e2.clone());
+        w.calls.clear();
+        w.window_calls.clear();
+        w.window_rows = if with_window {
+            vec![window_row("sup-t2", "host", "2026-12-27T12:00:00Z")]
+        } else {
+            vec![]
+        };
+        w.settle();
+        let (v2, exit2) = w.run_with(&req);
+        assert_eq!(
+            (
+                end(&v2),
+                exit2,
+                v2["target"].clone(),
+                v2["tip"].clone(),
+                v2["to"].clone()
+            ),
+            (
+                ("installed", ""),
+                0,
+                json!(TARGET),
+                json!(c(2)),
+                json!(c(2))
+            ),
+            "with_window={with_window}: {v2}"
+        );
+        assert!(
+            !w.launched().iter().any(|x| x == "ont"),
+            "with_window={with_window}: must not install E2: {:?}",
+            w.launched()
+        );
+        assert!(
+            w.window_calls.is_empty(),
+            "with_window={with_window}: {:?}",
+            w.window_calls
+        );
+    }
+}
+
+// spec: specs/ap/deliver.md#R84
+// spec: specs/ap/deliver.md#R93
+#[test]
+fn r93_second_run_installs_first_tip_without_schema_rise_of_new_tip() {
+    let mut w = W::engine_tree();
+    w.invocation = Some("inv-eng-schema".into());
+    w.engine_pins.insert(c(2), etree());
+    w.tip_schemas.insert(c(2), 8);
+    let req = w.timer();
+    let (v1, exit1) = w.run_with(&req);
+    assert_eq!((end(&v1), exit1), (("installed", ""), 0), "{v1}");
+    assert_eq!(
+        (v1["target"].clone(), v1["tip"].clone()),
+        (json!(ENGINE), json!(c(2)))
+    );
+
+    // Main moves to T2 = c(3) keeping the same engine but raising schema to 9.
+    w.chain.push(Commit {
+        id: c(3),
+        parents: vec![c(2), h(3)],
+        tree: tree(3),
+    });
+    w.heads.insert(h(3), tree(3));
+    w.review(3, "o/r", "accept", "closed");
+    w.engine_pins.insert(c(3), etree());
+    w.tip_schemas.insert(c(3), 9);
+    w.calls.clear();
+    w.window_calls.clear();
+    w.window_rows = vec![window_row("sup-schema", "host", "2026-12-27T12:00:00Z")];
+    w.settle();
+    let (v2, exit2) = w.run_with(&req);
+    assert_eq!(
+        (
+            end(&v2),
+            exit2,
+            v2["target"].clone(),
+            v2["tip"].clone(),
+            v2["to"].clone()
+        ),
+        (
+            ("installed", ""),
+            0,
+            json!(TARGET),
+            json!(c(2)),
+            json!(c(2))
+        ),
+        "{v2}"
+    );
+    assert_eq!(v2["schema"], Value::Null, "{v2}");
+    assert!(w.window_calls.is_empty(), "{:?}", w.window_calls);
+}
+
+// spec: specs/ap/deliver.md#R93
+#[test]
+fn r93_second_run_with_missing_bad_or_non_ancestor_tip_is_held() {
+    let cases = [
+        ("missing", None),
+        ("not_commit_id", Some(json!("not-a-commit"))),
+        ("not_ancestor", Some(json!("d".repeat(40)))),
+    ];
+    for (name, bad_tip) in cases {
+        let mut w = W::engine_tree();
+        w.invocation = Some("inv-eng-bad-tip".into());
+        let req = w.timer();
+        let (v1, exit1) = w.run_with(&req);
+        assert_eq!((end(&v1), exit1), (("installed", ""), 0), "{name}: {v1}");
+        assert_eq!(v1["target"], ENGINE, "{name}");
+
+        let mut last = w.last().unwrap();
+        match bad_tip {
+            Some(t) => last["tip"] = t,
+            None => {
+                last.as_object_mut().unwrap().remove("tip");
+            }
+        }
+        std::fs::write(w.p("state/last.json"), serde_json::to_vec(&last).unwrap()).unwrap();
+
+        w.calls.clear();
+        w.window_calls.clear();
+        w.window_rows = vec![window_row("sup-bad", "host", "2026-12-27T12:00:00Z")];
+        w.settle();
+        let (v2, exit2) = w.run_with(&req);
+        assert_eq!(
+            (end(&v2), exit2),
+            (("refused", "held_by_window"), 2),
+            "{name}: {v2}"
+        );
+        assert!(w.launched().is_empty(), "{name}: {:?}", w.launched());
+        assert_eq!(w.window_calls, vec![json!({"scope": "host"})], "{name}");
+    }
 }

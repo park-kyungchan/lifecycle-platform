@@ -12412,3 +12412,44 @@ fn r61_held_by_window_keeps_end_failed_urgent_and_stale_works() {
     assert_eq!(v["opened"], json!([k("delivery", "stale")]), "{v}");
     assert_eq!(f.finding(&kf)["state"], "open");
 }
+
+// spec: specs/ap/watch.md#R61
+#[test]
+fn r61_held_by_window_keeps_open_release_differs_until_current() {
+    let mut f = F::quiet();
+    let key = k("delivery", "end refused release_differs");
+    let d = f.deliver.as_mut().unwrap();
+    (d["end"], d["code"], d["detail"]) = (json!("refused"), json!("release_differs"), Value::Null);
+    let v = f.pass();
+    assert_eq!(v["opened"], json!([key]), "{v}");
+    assert_eq!(f.finding(&key)["severity"], "urgent");
+
+    // Three passes with held_by_window (within 24h) keep `end refused release_differs` open.
+    for step in [5, 10, 15] {
+        let until = ap::watch::utc(f.wall.get() + 5 * 3600);
+        let d = f.deliver.as_mut().unwrap();
+        (d["end"], d["code"], d["detail"]) = (
+            json!("refused"),
+            json!("held_by_window"),
+            json!({"suppression": "sup-5h", "until_at": until}),
+        );
+        f.reset();
+        f.at(step);
+        let v = f.pass();
+        assert_eq!(v["closed"], json!([]), "pass at +{step}m: {v}");
+        assert_eq!(f.finding(&key)["state"], "open", "pass at +{step}m");
+    }
+
+    // A later `current` closes it after two clean passes.
+    let d = f.deliver.as_mut().unwrap();
+    (d["end"], d["code"], d["detail"]) = (json!("current"), Value::Null, Value::Null);
+    f.reset();
+    f.at(20);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([]), "{v}");
+    f.reset();
+    f.at(25);
+    let v = f.pass();
+    assert_eq!(v["closed"], json!([key]), "{v}");
+    assert_eq!(f.finding(&key)["state"], "closed");
+}

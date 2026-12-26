@@ -482,6 +482,12 @@ impl System for Mock {
                             .to_string(),
                     );
                 }
+                if a == ["fn", "sql_active_suppressions"] {
+                    return Self::text(
+                        true,
+                        r#"{"answer":[],"domain":"work","elapsed_ms":1,"function":"sql_active_suppressions"}"#,
+                    );
+                }
                 if a == ["search"] {
                     let kind = body["object_type"].as_str().unwrap_or("");
                     let objs = match kind {

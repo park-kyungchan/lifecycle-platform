@@ -2282,7 +2282,10 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     if c.r.get("rollback").is_some() {
         return rollback(s, c, &target);
     }
-    window(s, c)?;
+    let pending_tip = engine_pair_tip(c);
+    if pending_tip.is_none() {
+        window(s, c, false)?;
+    }
     // 3. The clone at the fetched tip.
     let url = c.r["url"].as_str().unwrap_or_default();
     let refspec = "+refs/heads/main:refs/remotes/origin/main";
@@ -2299,7 +2302,22 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
         .flatten()
         .map(|t| t.trim().to_owned())
         .filter(|t| hex40(t));
-    let tip = tip.ok_or(No("fetch_failed", Value::Null))?;
+    let fetched_tip = tip.ok_or(No("fetch_failed", Value::Null))?;
+    // Decide the R93 exemption once, right after the fetch and before setting `c.rec["tip"]`.
+    let exempt_tip = if let Some(t) = pending_tip {
+        if t == fetched_tip
+            || git(s, c, &["merge-base", "--is-ancestor", &t, &fetched_tip]).is_some()
+        {
+            Some(t)
+        } else {
+            window(s, c, false)?;
+            None
+        }
+    } else {
+        None
+    };
+    let window_exempt = exempt_tip.is_some();
+    let tip = exempt_tip.unwrap_or(fetched_tip);
     c.rec["tip"] = json!(tip);
     // Steps 4 to 7 read the clone's objects only; its tree moves to T only once T is judged (R47).
     // 4. The pair.
@@ -2313,7 +2331,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
                 }
                 room(s, c)?;
                 judged(s, c, &tip)?;
-                window(s, c)?;
+                window(s, c, window_exempt)?;
                 marker(s, c, &tip)?;
             }
             c.scripts_at = Some((tip.clone(), tip.clone()));
@@ -2399,7 +2417,7 @@ fn deliver(s: &mut impl System, c: &mut Call) -> Step<()> {
     release::take(s, c, &tip, &pin)?;
     room(s, c)?;
     judged(s, c, &tip)?;
-    window(s, c)?;
+    window(s, c, window_exempt)?;
     marker(s, c, &tip)?;
     if engine_moves {
         // The review that accepts T accepts its engine (R67); the pair stays at `from` until the next call.
@@ -3512,24 +3530,26 @@ fn migrate(s: &mut impl System, c: &mut Call, from: u64, to: u64) -> bool {
     c.rec["schema"]["migrate"] = json!(if ok { "ok" } else { "failed" });
     ok
 }
-/// Delivery window (`specs/ap/deliver.md` R92, R93): a timer call installs nothing while the store
-/// holds an active `suppression` row of scope `host`, except the second run of a systemd invocation
-/// whose first run installed the engine. A Lead's request (with `by`) does not ask.
-fn window(s: &mut impl System, c: &Call) -> Step<()> {
-    if c.r.get("by").is_some() {
-        return Ok(());
+/// If this call is the second run of a systemd invocation whose first run installed the engine,
+/// returns the first run's 40-hex `tip` from `last.json` (`specs/ap/deliver.md` R84, R93).
+fn engine_pair_tip(c: &Call) -> Option<String> {
+    if c.r.get("by").is_some() || !c.by.as_str().is_some_and(|b| b.starts_with("timer:")) {
+        return None;
     }
-    if c.by.as_str().is_some_and(|b| b.starts_with("timer:")) {
-        let last = format!("{}/last.json", c.state);
-        if let Some(earlier) = std::fs::read(&last)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            && earlier["by"] == c.by
-            && earlier["target"] == ENGINE
-            && earlier["end"] == "installed"
-        {
-            return Ok(());
-        }
+    let last = format!("{}/last.json", c.state);
+    let earlier = std::fs::read(&last)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())?;
+    let tip = earlier["tip"].as_str().filter(|t| hex40(t))?;
+    (earlier["by"] == c.by && earlier["target"] == ENGINE && earlier["end"] == "installed")
+        .then(|| tip.to_owned())
+}
+/// Delivery window (`specs/ap/deliver.md` R92, R93): a timer call installs nothing while the store
+/// holds an active `suppression` row of scope `host`, unless `exempt` was decided for this call
+/// after an engine install of the same systemd invocation. A Lead's request (with `by`) does not ask.
+fn window(s: &mut impl System, c: &Call, exempt: bool) -> Step<()> {
+    if c.r.get("by").is_some() || exempt {
+        return Ok(());
     }
     let body = json!({ "parameters": { "scope": "host" } });
     let reply = ont(s, c.r, &["fn", "sql_active_suppressions"], &body)

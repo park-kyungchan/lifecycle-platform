@@ -226,7 +226,9 @@ pub(crate) fn delivery(
                     .as_str()
                     .and_then(epoch)
                     .is_some_and(|until| until <= now.saturating_add(24 * 60 * 60));
-            if !held_ok {
+            if held_ok {
+                r.unknown.push("end".into());
+            } else {
                 let what = format!("the last delivery ended {end} with {code}");
                 // A release that is another than GitHub or its manifest says (`specs/ap/deliver.md` R88).
                 let urgent = code == "release_differs";
