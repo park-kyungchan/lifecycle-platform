@@ -1586,7 +1586,7 @@ WRAP
   reset
   AP_ARCHIVE_WORK=$work_rbn AP_ARCHIVE_PROC=$proc_rbn AP_ARCHIVE_STATE=$rb_state_n AP_BUILD_LOCK=$block \
     run prune-rebuildable "$rbn_id" --owner-word w-rbn --client lead-cli --agent lead-agent --session sess-rbn
-  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_with_session"]')" = 1 ] \
+  { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["deleted"]')" = 0 ] && [ "$(js "$(out)" 'r["kept_protected"]')" = 1 ] \
     && [ -f "$work_rbn/ws-n/py/.venv/src/pkg/mod.py" ]; } \
     && ok "rebuildable prune: nested .git added after plan protects the whole directory (0 deleted)" \
     || bad "rb nested-git recheck rc=$rc $(out) $(cat "$t/err")"

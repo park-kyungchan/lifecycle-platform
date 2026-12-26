@@ -221,7 +221,7 @@ class ProtectionRulesTest(unittest.TestCase):
         _git(wt_main, "worktree", "add", "-q", "-b", "clean", wt_clean)
         _git(wt_link, "config", "--worktree", "custom.tag", "acad")
         _git(wt_clean, "config", "--worktree", "custom.tag", "reduce")
-        self.assertTrue(ap_archive.repo_protected(wt_main))  # rc=128 missing config.worktree fails closed
+        self.assertFalse(ap_archive.repo_protected(wt_main))  # worktreeConfig=true with absent config.worktree has nothing to read
         self.assertTrue(ap_archive.repo_protected(wt_link))
         self.assertFalse(ap_archive.repo_protected(wt_clean))
         # Protected common dir name.

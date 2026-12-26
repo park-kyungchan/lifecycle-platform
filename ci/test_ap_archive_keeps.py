@@ -316,9 +316,20 @@ class ArchiveEnv:
             if os.path.lexists(p):
                 os.chown(p, 0, 0)
 
+    def nobody_tool(self):
+        dst = os.path.join(self.tmp, "scripts")
+        if not os.path.exists(dst):
+            shutil.copytree(os.path.join(REPO, "scripts"), dst, symlinks=True)
+        path = os.path.join(dst, "ap-archive")
+        os.chmod(dst, 0o755)
+        os.chmod(path, 0o755)
+        return path
+
     def run(self, *args, tool=TOOL, extra_env=None, as_nobody=False, skip_chown=()):
         kwargs = {}
         if as_nobody and os.geteuid() == 0:
+            if os.path.abspath(tool) == os.path.abspath(TOOL):
+                tool = self.nobody_tool()
             self._prepare_nobody(skip_chown)
             kwargs["user"] = 65534
             kwargs["group"] = 65534
