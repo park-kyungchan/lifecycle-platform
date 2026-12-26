@@ -761,5 +761,91 @@ class QuotedCommandsAndPaths(Scratch, unittest.TestCase):
         self.assertIn("script_flags_unreadable@content/SHA256SUMS: no Python script flags were found", out)
 
 
+class DifferentialForms(Scratch, unittest.TestCase):
+    """Paired true/planted forms across every verb form in content/ and every shell shape of the one reader."""
+
+    # (label, true_line, planted_line, expected_fault_code, expected_detail)
+    FORMS = (
+        ("ap status brief", "Run `ap status --brief`.", "Run `ap status --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status env+path", "Run `HOME=/root /usr/local/bin/ap status --quota --text`.", "Run `HOME=/root /usr/local/bin/ap status --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status prompt", "Run `$ ap status --all --text`.", "Run `$ ap status --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status opt before", "Run `ap --store work status --brief`.", "Run `ap --moon status --brief`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status body before flag", "Run `ap status <<< '{}' --brief`.", "Run `ap status <<< '{}' --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status pipe", "Run `echo x | ap status --wait --pr <n>`.", "Run `echo x | ap status --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status fence", "```bash\nap status --brief\n```", "```bash\nap status --moon\n```", "unknown_ap_flag", "`ap status --moon`"),
+        ("ap status subword", "Run `ap status <key> --text`.", "Run `ap status moon`.", "unknown_ap_command", "`ap status moon`"),
+        ("ap merge status", "Run `ap merge status --text`.", "Run `ap merge moon`.", "unknown_ap_command", "`ap merge moon`"),
+        ("ap merge request path", "Run `/usr/local/bin/ap merge request < request.json`.", "Run `/usr/local/bin/ap merge request --moon`.", "unknown_ap_flag", "`ap merge --moon`"),
+        ("ap review placeholder pipe", "Run `ap review <start|close> < request.json`.", "Run `ap review <start|close> --moon`.", "unknown_ap_flag", "`ap review --moon`"),
+        ("ap check stop at --", "Run `ap check <dir> --timeout 60 -- cargo test --locked`.", "Run `ap check <dir> --moon -- cargo test --locked`.", "unknown_ap_flag", "`ap check --moon`"),
+        ("ap deliver", "Run `ap deliver`.", "Run `ap deliver --moon`.", "unknown_ap_flag", "`ap deliver --moon`"),
+        ("ap explain", "Run `ap explain --here <word>`.", "Run `ap explain --moon <word>`.", "unknown_ap_flag", "`ap explain --moon`"),
+        ("ap evolve", "Run `ap evolve --target a --goal g --suite s`.", "Run `ap evolve --moon`.", "unknown_ap_flag", "`ap evolve --moon`"),
+        ("ap run body", "Run `ap run <<< '{\"role\":\"a|b\"}'`.", "Run `ap run --moon <<< '{\"role\":\"a|b\"}'`.", "unknown_ap_flag", "`ap run --moon`"),
+        ("ap intent sep in body", "Run `ap intent <<< '{\"op\":\"draft\",\"reason\":\"a; b\"}'`.", "Run `ap intent <<< '{\"op\":\"bogus_op\",\"reason\":\"a; b\"}'`.", "unknown_ap_op", "bogus_op"),
+        ("ap intent opt before body", "Run `ap intent --store work <<< '{\"op\":\"draft\"}'`.", "Run `ap intent --store work <<< '{\"op\":\"bogus_op\"}'`.", "unknown_ap_op", "bogus_op"),
+        ("ap intent opt after body", "Run `ap intent <<< '{\"op\":\"draft\"}' --text`.", "Run `ap intent <<< '{\"op\":\"bogus_op\"}' --text`.", "unknown_ap_op", "bogus_op"),
+        ("ap intent check-design", "Run `ap intent check-design --strict <path>`.", "Run `ap intent check-design --moon <path>`.", "unknown_ap_flag", "`ap intent --moon`"),
+        ("ap request sep in body", "Run `ap request <<< '{\"op\":\"record\",\"text\":\"a & b\"}'`.", "Run `ap request <<< '{\"op\":\"bogus_op\",\"text\":\"a & b\"}'`.", "unknown_ap_op", "bogus_op"),
+        ("ap request sep after body", "Run `ap request <<< '{\"op\":\"record\"}'; echo ok`.", "Run `ap request <<< '{\"op\":\"record\"}'; ap moon`.", "unknown_ap_command", "`ap moon`"),
+        ("ap subshell parens", "Run `(ap status --brief)`.", "Run `(ap moon)`.", "unknown_ap_command", "`ap moon`"),
+        ("ap markdown escaped pipe", "| `ap status --brief \\| echo ok` |", "| `ap status --brief \\| ap moon` |", "unknown_ap_command", "`ap moon`"),
+        ("ap unbalanced quote fallback", "Run `ap status \"unclosed`.", "Run `ap status \"unclosed --moon`.", "unknown_ap_flag", "`ap status --moon`"),
+        ("ont search sep in body", "Run `ont search <<< '{\"object_type\":\"hold\",\"where\":{\"eq\":[\"status\",\"a;b\"]}}'`.", "Run `ont search <<< '{\"object_type\":\"bogus_type\",\"where\":{\"eq\":[\"status\",\"a;b\"]}}'`.", "unknown_ontology_name", "bogus_type"),
+        ("ont search opt before", "Run `ont --sql-store DIR search <<< '{\"object_type\":\"hold\"}'`.", "Run `ont --sql-store DIR search <<< '{\"object_type\":\"bogus_type\"}'`.", "unknown_ontology_name", "bogus_type"),
+        ("ont search opt after body", "Run `ont search <<< '{\"object_type\":\"hold\"}' --store DIR`.", "Run `ont search <<< '{\"object_type\":\"hold\"}' --bogus`.", "unknown_ont_flag", "`ont search --bogus`"),
+        ("ont get sep in body", "Run `ont get <<< '{\"id\":{\"object_type\":\"unit\",\"namespace\":{\"instance\":\"x\",\"account\":\"a&&b\"},\"native_key\":\"k\"}}'`.", "Run `ont get <<< '{\"id\":{\"object_type\":\"bogus_type\",\"namespace\":{\"instance\":\"x\",\"account\":\"a&&b\"},\"native_key\":\"k\"}}'`.", "unknown_ontology_name", "bogus_type"),
+        ("ont log sep in body", "Run `ont log <<< '{\"object_type\":\"intent\",\"x\":\"a||b\"}'`.", "Run `ont log <<< '{\"object_type\":\"bogus_type\",\"x\":\"a||b\"}'`.", "unknown_ontology_name", "bogus_type"),
+        ("ont describe sep in body", "Run `ont describe <<< '{\"object_type\":\"unit\",\"x\":\"a(b)\"}'`.", "Run `ont describe <<< '{\"object_type\":\"bogus_type\",\"x\":\"a(b)\"}'`.", "unknown_ontology_name", "bogus_type"),
+        ("ont render sep in body", "Run `ont render <<< '{\"view\":\"intents_open\"}'`.", "Run `ont render <<< '{\"view\":\"moons\",\"args\":{\"x\":\"a;b\"}}'`.", "unknown_ontology_name", "moons"),
+        ("ont render pipe after body", "Run `ont render <<< '{\"view\":\"credit_pools\"}' | jq .`.", "Run `ont render <<< '{\"view\":\"moons\"}' | jq .`.", "unknown_ontology_name", "moons"),
+        ("ont render fence", "```bash\nont render <<< '{\"view\":\"principles\"}'\n```", "```bash\nont render <<< '{\"view\":\"moons\"}'\n```", "unknown_ontology_name", "moons"),
+        ("ont fn pipe in body", "Run `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a|b\"}}'`.", "Run `ont fn sql_no_such <<< '{\"parameters\":{\"pool\":\"a|b\"}}'`.", "unknown_ontology_name", "sql_no_such"),
+        ("ont fn path before", "Run `/usr/local/bin/ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a\"}}'`.", "Run `/usr/local/bin/ont fn sql_no_such <<< '{}'`.", "unknown_ontology_name", "sql_no_such"),
+        ("ont fn env+prompt+opt between", "Run `$ FOO=1 /usr/local/bin/ont fn --store DIR sql_pace <<< '{\"parameters\":{\"pool\":\"a|b\"}}'`.", "Run `$ FOO=1 /usr/local/bin/ont fn --store DIR sql_no_such <<< '{}'`.", "unknown_ontology_name", "sql_no_such"),
+        ("ont fn body before name", "Run `ont fn <<< '{\"parameters\":{\"pool\":\"a|b\"}}' sql_pace`.", "Run `ont fn <<< '{}' sql_pace`.", "quoted_call_parameters", "sql_pace"),
+        ("ont fn && after body", "Run `ont fn sql_pool_daily_share <<< '{}' && echo ok`.", "Run `ont fn sql_pool_daily_share <<< '{}' && ont bogus`.", "unknown_ont_command", "`ont bogus`"),
+        ("ont fn || after body", "Run `ont fn sql_decisions_due <<< '{\"parameters\":{\"kind\":\"k\"}}' || true`.", "Run `ont fn sql_decisions_due <<< '{\"parameters\":{\"kind\":\"k\"}}' || ap moon`.", "unknown_ap_command", "`ap moon`"),
+        ("ont fn & after body", "Run `ont fn sql_route_model <<< '{\"parameters\":{\"risk_tier\":\"high\"}}' & wait`.", "Run `ont fn sql_route_model <<< '{\"parameters\":{\"risk_tier\":\"high\"}}' & /usr/local/bin/ont bogus`.", "unknown_ont_command", "`ont bogus`"),
+        ("ont fn markdown table pipe", "| `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a|b\"}}' \\| ap status --brief` |", "| `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a|b\"}}' \\| ont fn sql_no_such <<< '{}'` |", "unknown_ontology_name", "sql_no_such"),
+        ("ont fn unbalanced fallback", "Run `ont fn sql_pace <<< '{\"parameters\":{\"pool\":\"a\"}}'`.", "Run `ont fn sql_no_such <<< '{\"bad`.", "unknown_ontology_name", "sql_no_such"),
+        ("ont action list opt between", "Run `ont action --client codex list set_hold`.", "Run `ont action --client codex list judge_the_moon`.", "unknown_ontology_name", "judge_the_moon"),
+        ("ont action apply", "Run `ont action apply --client <cli>`.", "Run `ont action apply --bogus`.", "unknown_ont_flag", "`ont action apply --bogus`"),
+        ("ont action validate", "Run `ont action validate --store DIR`.", "Run `ont action validate --bogus`.", "unknown_ont_flag", "`ont action validate --bogus`"),
+        ("ont schema check", "Run `ont schema check <file>`.", "Run `ont schema bogus <file>`.", "unknown_ont_command", "`ont schema bogus`"),
+        ("ont scenario", "Run `ont scenario --store DIR`.", "Run `ont scenario --bogus`.", "unknown_ont_flag", "`ont scenario --bogus`"),
+        ("ap-batch-vertex collect subparser", "Run `ap-batch-vertex --location global collect --job j --out o`.", "Run `ap-batch-vertex --location global collect --academy`.", "unknown_script_flag", "--academy"),
+        ("ap-batch-vertex collect bare", "Run `ap-batch-vertex submit --academy --model m --requests r`.", "Run `ap-batch-vertex collect --academy`.", "unknown_script_flag", "--academy"),
+        ("ap-batch-vertex describe subparser", "Run `ap-batch-vertex describe`.", "Run `ap-batch-vertex describe --academy`.", "unknown_script_flag", "--academy"),
+        ("ap-batch-vertex via python", "Run `python3 -I scripts/ap-batch-vertex submit --academy --model m --requests r`.", "Run `python3 -I scripts/ap-batch-vertex collect --academy`.", "unknown_script_flag", "--academy"),
+        ("ap-batch-claude subparser", "Run `ap-batch-claude collect --academy --batch-id b --out o`.", "Run `ap-batch-claude status --academy`.", "unknown_script_flag", "--academy"),
+        ("ap-drive subparser", "Run `ap-drive offload a b --dry-run`.", "Run `ap-drive status --dry-run`.", "unknown_script_flag", "--dry-run"),
+        ("ap-archive path", "Run `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/ap-archive plan <id>`.", "Run `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/ap-archive plan <id> --bogus`.", "unknown_script_flag", "--bogus"),
+        ("agy-pick path", "Run `content/skills/agy-print/scripts/agy-pick --task <extract|bounded|debug>`.", "Run `content/skills/agy-print/scripts/agy-pick --task extract --bogus`.", "unknown_script_flag", "--bogus"),
+        ("claude-pick path", "Run `content/skills/claude-print/scripts/claude-pick --task <review|lookup|check|design|author>`.", "Run `content/skills/claude-print/scripts/claude-pick --task review --bogus`.", "unknown_script_flag", "--bogus"),
+        ("lead-review path", "Run `/root/.agents/skills/lead/scripts/lead-review --author-model <m> --owner-word <k>`.", "Run `/root/.agents/skills/lead/scripts/lead-review --bogus`.", "unknown_script_flag", "--bogus"),
+        ("width.py via python", "Run `python3 -I /root/.agents/skills/report/scripts/width.py --box <title>`.", "Run `python3 -I /root/.agents/skills/report/scripts/width.py --bogus`.", "unknown_script_flag", "--bogus"),
+    )
+
+    def test_differential_forms_table(self):
+        root = self.fixture()
+        target = root / "content" / TARGET
+        base = target.read_text(encoding="utf-8")
+        # All true forms pass together.
+        target.write_text(base + "\n" + "\n".join(t for _, t, _, _, _ in self.FORMS) + "\n", encoding="utf-8")
+        self.refresh_sum(root, TARGET)
+        code, out = run_check(root)
+        self.assertEqual(code, 0, out)
+        # Each planted fault fails with its exact code and detail.
+        for label, _, planted, fault_code, detail in self.FORMS:
+            with self.subTest(label=label, planted=planted):
+                target.write_text(base + "\n" + planted + "\n", encoding="utf-8")
+                self.refresh_sum(root, TARGET)
+                code, out = run_check(root)
+                self.assertEqual(code, 1, f"{label}: expected failure, got:\n{out}")
+                self.assertIn(f"{fault_code}@content/{TARGET}:", out)
+                self.assertIn(detail, out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,12 @@ at its root), or holds a route row of its own, (6) a file names a retired name (
 legacy memory service (RETIRED_MEMORY, without case), (8) AGENTS.md holds a table, or, on the host, names an absolute
 path that does not exist, (9) a rule that only the owner may change has left its file (OWNER_RULES), or (10) the text
 quotes a verb, a word or a flag that the help of `ap` does not have, a function, a view, an action or a parameter that
-ontology/work.schema.json does not have, or a name that neither the schema nor the source holds.
+ontology/work.schema.json does not have, or a name that neither the schema nor the source holds. It also refuses an
+unknown `ap intent`/`request` op (`unknown_ap_op`), unknown `ont` subcommand or flag (`unknown_ont_command`,
+`unknown_ont_flag`), unknown `ap-<name>` or `scripts/` program (`unknown_program`), untracked repo path
+(`unknown_repo_path`), unknown Python script long flag including per-subcommand flags for `argparse` subparsers
+(`unknown_script_flag`), or an unreadable/incomplete interface source (`ap_interface_unreadable`,
+`ont_interface_unreadable`, `tracked_files_unreadable`, `script_flags_unreadable`).
 Requirements: specs/content/agents-file.md.
 Reads the repository, and the corpus and the host's paths when they are present. Run: python3 -I -B ci/check-content.py
 """
@@ -195,63 +200,108 @@ def quoted_spans(text):
                 yield number, m.group(1), line[:m.start()], None
 
 
-def ont_interface():
-    """Subcommands and options of `ont` read from SPECS, OPTIONS and allows() in engine/crates/ont/src/usage.rs."""
-    text = (ROOT.parent / "engine/crates/ont/src/usage.rs").read_text(encoding="utf-8")
-    specs_block = re.search(r"const SPECS:\s*&\[Spec\]\s*=\s*&\[(.*?)\n\];", text, re.S)
-    opts_block = re.search(r"const OPTIONS:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[(.*?)\n\];", text, re.S)
-    allows_block = re.search(r"fn allows\(command: Command, option: &str\) -> bool \{(.*?)\n\}", text, re.S)
-    if not specs_block or not opts_block or not allows_block:
-        return {}, set(), set(), False
-    all_opts = dict(re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]*)"\s*,?\s*\)', opts_block.group(1)))
-    if set(re.findall(r'"(--[a-z0-9-]+|-h)"', opts_block.group(1))) - set(all_opts):
-        return {}, set(), set(), False
-    value_opts = {opt for opt, desc in all_opts.items() if desc}
-    no_store_now = set()
-    m_excl = re.search(r"if matches!\(\s*command,\s*([^)]+)\)", allows_block.group(1), re.S)
-    if m_excl:
-        no_store_now = set(re.findall(r"\b[A-Z]\w*", m_excl.group(1)))
-    extra_by_cmd = {}
-    for cmd_var, opt in re.findall(r'command == ([A-Z]\w*) && option == "([^"]+)"', allows_block.group(1)):
-        extra_by_cmd.setdefault(cmd_var, set()).add(opt)
-    cmds = {("help",): set(all_opts)}
-    for cmd_var, words_raw, opts_raw in re.findall(
-        r"command:\s*([A-Z]\w*),\s*words:\s*&\[([^\]]+)\],.*?options:\s*&\[([^\]]*)\]",
-        specs_block.group(1),
-        re.S,
-    ):
-        words = tuple(re.findall(r'"([a-z][\w-]*)"', words_raw))
-        if not words:
-            continue
-        allowed = set(re.findall(r'"([^"]+)"', opts_raw))
-        allowed.update(("--version", "--help", "-h"))
-        if cmd_var not in no_store_now:
-            allowed.update(("--store", "--now"))
-        allowed.update(extra_by_cmd.get(cmd_var, ()))
-        cmds[words] = allowed
-    return cmds, set(all_opts), value_opts, True
+def parse_commands(code):
+    """Read one span into (program, args, body_raw, all_words) tuples; ValueError on unbalanced quotes."""
+    def ph_end(at):
+        j = at + 1
+        while j < n and not code[j].isspace() and code[j] not in ";&()":
+            if code[j] == ">": return j + 1 if j > at + 1 else None
+            j += 1
+        return None
+    OPS = (("<<<", "HS"), ("\\|", "SEP"), ("&&", "SEP"), ("||", "SEP"), (">>", "REDIR"), ("2>&1", "REDIR"), ("2>", "REDIR"), ("1>", "REDIR"), ("0<", "REDIR"))
+    tokens, i, n = [], 0, len(code)
+    while i < n:
+        ch = code[i]
+        if ch.isspace(): i += 1; continue
+        hit = next(((op, k) for op, k in OPS if code.startswith(op, i)), None)
+        if hit:
+            tokens.append((hit[1], "|" if hit[0] == "\\|" else hit[0], hit[0])); i += len(hit[0])
+        elif ch in "|;&()": tokens.append(("SEP", ch, ch)); i += 1
+        elif ch == ">" or (ch == "<" and ph_end(i) is None): tokens.append(("REDIR", ch, ch)); i += 1
+        else:
+            val, start = [], i
+            while i < n and not code[i].isspace() and code[i] not in "|;&()>" and code[i:i + 2] != "\\|":
+                c = code[i]
+                if c == "<":
+                    end = ph_end(i)
+                    if end is None: break
+                    val.append(code[i:end]); i = end
+                elif c in "'\"":
+                    q, i = c, i + 1
+                    while i < n and code[i] != q:
+                        if q == '"' and code[i] == "\\" and i + 1 < n and code[i + 1] in '"\\$`': i += 1
+                        val.append(code[i]); i += 1
+                    if i >= n: raise ValueError(f"unbalanced {q} quote")
+                    i += 1
+                elif c == "\\" and i + 1 < n: val.append(code[i + 1]); i += 2
+                else: val.append(c); i += 1
+            tokens.append(("WORD", "".join(val), code[start:i]))
+    commands, seg = [], []
+    for tok in tokens + [("SEP", ";", ";")]:
+        if tok[0] != "SEP": seg.append(tok); continue
+        if not seg: continue
+        words, all_words, body_raw, j = [], [], None, 0
+        while j < len(seg):
+            k, v, r = seg[j]
+            nxt = seg[j + 1] if j + 1 < len(seg) and seg[j + 1][0] == "WORD" else None
+            if k == "HS":
+                if body_raw is None: body_raw = (nxt[1], nxt[2]) if nxt else ("", "")
+                j += 2 if nxt else 1
+            elif k == "REDIR":
+                if v != "2>&1" and nxt: all_words.append(nxt[1]); j += 2
+                else: j += 1
+            else: words.append((v, r)); all_words.append(v); j += 1
+        while words and words[0][1] == "$": words.pop(0)
+        while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0][1]): words.pop(0)
+        commands.append((words[0][0].rsplit("/", 1)[-1] if words else "", [v for v, _ in words[1:]], body_raw, all_words))
+        seg = []
+    return commands
 
 
-def parse_ont_tokens(rest, value_opts):
-    """Split an `ont` invocation (before `<<<`) into positional words and `--flag` names."""
-    tokens = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', rest)
-    words, flags = [], []
-    i = 0
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in ("<", ">", ">>", "2>", "2>&1"):
-            i += 2 if tok != "2>&1" else 1
-            continue
-        if tok.startswith("--") and re.match(r"^--[a-z][a-z0-9-]*(?:=|$)", tok):
-            flag_name = tok.split("=", 1)[0]
-            flags.append(flag_name)
-            if "=" not in tok and flag_name in value_opts and i + 1 < len(tokens):
-                i += 2
-                continue
-        elif not tok.startswith("-"):
-            words.append(tok)
-        i += 1
+def split_args(args, value_opts=()):
+    """Split args before `--` into (positional words, `--flag` names), skipping values of value_opts."""
+    words, flags, i = [], [], 0
+    while i < len(args) and args[i] != "--":
+        tok = args[i]
+        if re.match(r"^--[a-z][a-z0-9-]*(?:=|$)", tok):
+            name = tok.split("=", 1)[0]
+            flags.append(name)
+            i += 2 if ("=" not in tok and name in value_opts and i + 1 < len(args)) else 1
+        else:
+            if not tok.startswith("-"): words.append(tok)
+            i += 1
     return words, flags
+
+
+def decode_body(body_raw):
+    """JSON dict from a quoted here-string (text, raw); None when absent or unquoted; ValueError when invalid."""
+    if not body_raw or not body_raw[1] or not (body_raw[1].startswith("'") or (body_raw[1].startswith('"') and "$" not in body_raw[1])):
+        return None
+    body = json.loads(body_raw[0])
+    if not isinstance(body, dict): raise ValueError("not an object")
+    return body
+
+
+def ont_interface():
+    """Subcommands and options of `ont` from SPECS, OPTIONS and allows() in engine/crates/ont/src/usage.rs."""
+    text = (ROOT.parent / "engine/crates/ont/src/usage.rs").read_text(encoding="utf-8")
+    specs = re.search(r"const SPECS:\s*&\[Spec\]\s*=\s*&\[(.*?)\n\];", text, re.S)
+    opts = re.search(r"const OPTIONS:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[(.*?)\n\];", text, re.S)
+    allows = re.search(r"fn allows\(command: Command, option: &str\) -> bool \{(.*?)\n\}", text, re.S)
+    if not specs or not opts or not allows: return {}, set(), set(), False
+    all_opts = dict(re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]*)"\s*,?\s*\)', opts.group(1)))
+    if set(re.findall(r'"(--[a-z0-9-]+|-h)"', opts.group(1))) - set(all_opts): return {}, set(), set(), False
+    m_excl = re.search(r"if matches!\(\s*command,\s*([^)]+)\)", allows.group(1), re.S)
+    no_store_now = set(re.findall(r"\b[A-Z]\w*", m_excl.group(1))) if m_excl else set()
+    extra = {}
+    for var, opt in re.findall(r'command == ([A-Z]\w*) && option == "([^"]+)"', allows.group(1)):
+        extra.setdefault(var, set()).add(opt)
+    cmds = {("help",): set(all_opts)}
+    for var, words_raw, opts_raw in re.findall(r"command:\s*([A-Z]\w*),\s*words:\s*&\[([^\]]+)\],.*?options:\s*&\[([^\]]*)\]", specs.group(1), re.S):
+        words = tuple(re.findall(r'"([a-z][\w-]*)"', words_raw))
+        if not words: continue
+        cmds[words] = set(re.findall(r'"([^"]+)"', opts_raw)) | {"--version", "--help", "-h"} | (set() if var in no_store_now else {"--store", "--now"}) | extra.get(var, set())
+    return cmds, set(all_opts), {o for o, d in all_opts.items() if d}, True
 
 
 def ap_ops():
@@ -259,147 +309,127 @@ def ap_ops():
     found = {}
     for verb in ("intent", "request"):
         text = (CRATE / "src" / f"{verb}.rs").read_text(encoding="utf-8")
-        ops = set()
-        for m in re.finditer(r'match r\["op"\]\.as_str\(\)\s*\{([^}]*)\}', text, re.S):
-            for arm in re.findall(r"Some\(([^)]+)\)", m.group(1)):
-                ops.update(re.findall(r'"([a-z_]+)"', arm))
-        if verb == "intent":
-            m = re.search(r"fn members\(op: &str.*?\n    Ok\(match op \{(.*?)\n    \}\)", text, re.S)
-            if m:
-                for line in m.group(1).splitlines():
-                    if "=>" in line and not line.lstrip().startswith("Some("):
-                        ops.update(re.findall(r'"([a-z_]+)"', line.split("=>", 1)[0]))
+        ops = {op for m in re.finditer(r'match r\["op"\]\.as_str\(\)\s*\{([^}]*)\}', text, re.S) for arm in re.findall(r"Some\(([^)]+)\)", m.group(1)) for op in re.findall(r'"([a-z_]+)"', arm)}
+        if verb == "intent" and (m := re.search(r"fn members\(op: &str.*?\n    Ok\(match op \{(.*?)\n    \}\)", text, re.S)):
+            ops.update(op for line in m.group(1).splitlines() if "=>" in line and not line.lstrip().startswith("Some(") for op in re.findall(r'"([a-z_]+)"', line.split("=>", 1)[0]))
         found[verb] = ops
     return found
 
 
 def spec_ops(verb):
     """`op` names listed in the `## Interface` section of `specs/ap/<verb>.md`."""
-    text = (ROOT.parent / "specs/ap" / f"{verb}.md").read_text(encoding="utf-8")
-    m = re.search(r"^## Interface\n(.*?)(?=^## |\Z)", text, re.S | re.M)
-    if not m:
-        return set()
-    ops = set()
-    for line in m.group(1).splitlines():
-        if line.startswith("- "):
-            ops.update(re.findall(r"`([a-z_]+)`", line[2:].split(":", 1)[0]))
-    return ops
+    m = re.search(r"^## Interface\n(.*?)(?=^## |\Z)", (ROOT.parent / "specs/ap" / f"{verb}.md").read_text(encoding="utf-8"), re.S | re.M)
+    return {op for line in m.group(1).splitlines() if line.startswith("- ") for op in re.findall(r"`([a-z_]+)`", line[2:].split(":", 1)[0])} if m else set()
 
 
 def tracked_files():
     """Paths tracked by Git in this repository (from `git ls-files`)."""
     out = subprocess.run(["git", "-C", str(ROOT.parent), "ls-files", "-z"], capture_output=True, text=True, timeout=60)
-    if out.returncode != 0:
-        return set()
-    return {p for p in out.stdout.split("\0") if p}
+    return {p for p in out.stdout.split("\0") if p} if out.returncode == 0 else set()
 
 
 def flag_strings(node):
     """CLI `--flag` string constants in a literal or nested list/tuple/set AST node."""
-    out = set()
-    if isinstance(node, ast.Constant) and isinstance(node.value, str) and FLAG_RX.fullmatch(node.value):
-        out.add(node.value)
-    elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
-        for elt in node.elts:
-            out.update(flag_strings(elt))
-    return out
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and FLAG_RX.fullmatch(node.value): return {node.value}
+    return {f for e in node.elts for f in flag_strings(e)} if isinstance(node, (ast.List, ast.Tuple, ast.Set)) else set()
+
+
+def _assign_call(node):
+    if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and isinstance(node.value, ast.Call):
+        fn = node.value.func
+        attr = fn.attr if isinstance(fn, ast.Attribute) else (fn.id if isinstance(fn, ast.Name) else None)
+        recv = fn.value.id if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) else None
+        return node.targets[0].id, attr, recv, node.value
+    return None
 
 
 def extract_flags(tree):
-    """CLI `--flag` options of a Python program from argparse, or else from flag tables and comparisons."""
-    flags = set()
+    """CLI `--flag` options of a Python program, per subcommand for named argparse `add_parser` calls.
+
+    Returns (all_flags, sub_info) where sub_info is (global_flags, sub_flags, value_flags) or None.
+    """
+    assigns = [a for n in ast.walk(tree) if (a := _assign_call(n))]
+    parser_vars = {t for t, attr, _, _ in assigns if attr == "ArgumentParser"}
+    sub_vars = {t for t, attr, recv, _ in assigns if attr == "add_subparsers" and recv in parser_vars}
+    subparser_cmd = {
+        t: c.args[0].value for t, attr, recv, c in assigns
+        if attr == "add_parser" and recv in sub_vars and c.args and isinstance(c.args[0], ast.Constant) and isinstance(c.args[0].value, str)
+    }
+    flags, global_flags, value_flags = set(), set(), set()
+    sub_flags = {cmd: set() for cmd in subparser_cmd.values()}
+    add = lambda recv, fs, is_val=False: (
+        flags.update(fs),
+        subparser_cmd and (value_flags.update(fs) if is_val else None),
+        subparser_cmd and (sub_flags[subparser_cmd[recv]] if recv in subparser_cmd else global_flags).update(fs),
+    )
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "add_argument":
-            flags.update(a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("--"))
-        elif isinstance(node, ast.For) and isinstance(node.iter, (ast.List, ast.Tuple)) and any(
-            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument" for n in ast.walk(node)
-        ):
-            for elt in node.iter.elts:
-                if isinstance(elt, (ast.List, ast.Tuple)) and elt.elts and isinstance(elt.elts[0], ast.Constant) and isinstance(elt.elts[0].value, str) and elt.elts[0].value.startswith("--"):
-                    flags.add(elt.elts[0].value)
+            is_val = not any(kw.arg == "action" and isinstance(kw.value, ast.Constant) and kw.value.value in ("store_true", "store_false", "store_const", "count", "help", "version") for kw in node.keywords)
+            add(node.func.value.id if isinstance(node.func.value, ast.Name) else None, {a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str) and a.value.startswith("--")}, is_val)
+        elif isinstance(node, ast.For) and isinstance(node.iter, (ast.List, ast.Tuple)):
+            calls = [n for n in ast.walk(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "add_argument"]
+            if calls:
+                fs = {e.elts[0].value for e in node.iter.elts if isinstance(e, (ast.List, ast.Tuple)) and e.elts and isinstance(e.elts[0], ast.Constant) and isinstance(e.elts[0].value, str) and e.elts[0].value.startswith("--")}
+                add(calls[0].func.value.id if isinstance(calls[0].func.value, ast.Name) else None, fs)
     if not flags:
         parsers = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in ("parse", "parse_args")]
-        if parsers:
-            for fn in parsers:
-                table = set()
-                for sub in ast.walk(fn):
-                    if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Dict) and any(
-                        isinstance(t, ast.Name) and t.id in ("known", "opts") for t in sub.targets
-                    ):
-                        for k, v in zip(sub.value.keys, sub.value.values):
-                            if k is not None:
-                                table.update(flag_strings(k))
-                            table.update(flag_strings(v))
-                if table:
-                    flags.update(table)
-                else:
-                    for sub in ast.walk(fn):
-                        if isinstance(sub, ast.Compare):
-                            for part in [sub.left, *sub.comparators]:
-                                flags.update(flag_strings(part))
-        else:
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_parse_kv_flags":
-                    for arg in node.args[1:]:
-                        flags.update(flag_strings(arg))
-                elif isinstance(node, ast.FunctionDef) and node.name == "main":
-                    for sub in ast.walk(node):
-                        if isinstance(sub, ast.Compare):
-                            for part in [sub.left, *sub.comparators]:
-                                flags.update(flag_strings(part))
-    flags.discard("--help")
-    return flags
+        for fn in parsers:
+            table = set()
+            for sub in ast.walk(fn):
+                if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Dict) and any(isinstance(t, ast.Name) and t.id in ("known", "opts") for t in sub.targets):
+                    for k, v in zip(sub.value.keys, sub.value.values):
+                        table.update((flag_strings(k) if k is not None else set()) | flag_strings(v))
+            flags.update(table or {f for sub in ast.walk(fn) if isinstance(sub, ast.Compare) for p in (sub.left, *sub.comparators) for f in flag_strings(p)})
+        if not parsers:
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_parse_kv_flags":
+                    flags.update(*(flag_strings(a) for a in n.args[1:]))
+                elif isinstance(n, ast.FunctionDef) and n.name == "main":
+                    flags.update(f for sub in ast.walk(n) if isinstance(sub, ast.Compare) for p in (sub.left, *sub.comparators) for f in flag_strings(p))
+    flags.discard("--help"); global_flags.discard("--help")
+    for s in sub_flags.values(): s.discard("--help")
+    return flags, ((global_flags, sub_flags, value_flags) if subparser_cmd else None)
 
 
 def py_flags():
-    """Per Python program basename in scripts/ or content/**/scripts/, its CLI `--flag` options."""
-    found = {}
-    scripts_dir = ROOT.parent / "scripts"
-    paths = ([p for p in scripts_dir.iterdir() if p.is_file()] if scripts_dir.is_dir() else []) + list(ROOT.rglob("scripts/*"))
-    for path in sorted(paths):
-        if not path.is_file() or (path.suffix != ".py" and b"python" not in path.read_bytes()[:40]):
-            continue
+    """Per Python program basename in scripts/ or content/**/scripts/, (all_flags, sub_info)."""
+    found, scripts_dir = {}, ROOT.parent / "scripts"
+    for path in sorted(([p for p in scripts_dir.iterdir() if p.is_file()] if scripts_dir.is_dir() else []) + list(ROOT.rglob("scripts/*"))):
+        if not path.is_file() or (path.suffix != ".py" and b"python" not in path.read_bytes()[:40]): continue
         rel = path.relative_to(ROOT.parent)
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        try: flags, sub_info = extract_flags(ast.parse(path.read_text(encoding="utf-8"), filename=str(path)))
         except (SyntaxError, UnicodeDecodeError) as error:
-            fail("script_flags_unreadable", "SHA256SUMS", f"{rel}: cannot parse Python source ({error})")
-            continue
-        flags = extract_flags(tree)
-        if flags:
-            found[path.name] = flags
+            fail("script_flags_unreadable", "SHA256SUMS", f"{rel}: cannot parse Python source ({error})"); continue
+        if flags: found[path.name] = (flags, sub_info)
         elif path.name not in NO_FLAG_PROGRAMS:
             fail("script_flags_unreadable", "SHA256SUMS", f"{rel}: no CLI long flags found and not listed in NO_FLAG_PROGRAMS")
     return found
 
 
 def ap_usage():
-    """Per verb of `ap`, the words of its usage lines and the long flags of its whole help text, read from the crate."""
-    words, flags = {}, {}
+    """Per verb of `ap`, (usage words, long flags, pure value flags) read from the crate's help text."""
+    words, flags, val, nonval = {}, {}, {}, {}
     for path in sorted((CRATE / "src").rglob("*.rs")):
         for literal in re.findall(r'"(Usage: ap (?:[^"\\]|\\.)*)"', path.read_text(encoding="utf-8"), re.S):
             literal = literal.replace("\\n", "\n")
             for line in literal.splitlines():
                 m = re.match(r"(?:Usage:| {6}) ap ([a-z][\w-]*)(.*)", line)
-                if not m:
-                    break
-                shown = re.sub(r"<[^|>]*>|< request\.json", " ", m.group(2))  # a placeholder is no word; `<start|close>` is two
-                words.setdefault(m.group(1), set()).update(re.findall(r"(?<![\w-])[a-z][\w-]*", shown))
-                flags.setdefault(m.group(1), set()).update(re.findall(r"(?<![\w-])--[a-z][\w-]*", literal))
-    return words, flags
+                if not m: break
+                verb, rest = m.group(1), m.group(2)
+                words.setdefault(verb, set()).update(re.findall(r"(?<![\w-])[a-z][\w-]*", re.sub(r"<[^|>]*>|< request\.json", " ", rest)))
+                flags.setdefault(verb, set()).update(re.findall(r"(?<![\w-])--[a-z][\w-]*", literal))
+                for fm in re.finditer(r"(--[a-z][\w-]*)(?:\s+(<|\S+))?", rest):
+                    (val if fm.group(2) == "<" else nonval).setdefault(verb, set()).add(fm.group(1))
+    return words, flags, {v: val[v] - nonval.get(v, set()) for v in val}
 
 
 def names_of(node, found):
-    """Every key and every one-word string of the schema: types, properties, parameters, actions, functions, codes, values."""
+    """Every key and every one-word string of the schema."""
     if isinstance(node, dict):
-        for key, value in node.items():
-            found.add(key)
-            names_of(value, found)
+        for k, v in node.items(): found.add(k); names_of(v, found)
     elif isinstance(node, list):
-        for value in node:
-            names_of(value, found)
-    elif isinstance(node, str) and re.fullmatch(r"\w+", node):
-        found.add(node)
+        for v in node: names_of(v, found)
+    elif isinstance(node, str) and re.fullmatch(r"\w+", node): found.add(node)
     return found
 
 
@@ -407,7 +437,7 @@ literals = []
 
 
 def in_source(word):
-    """Whether the source holds the word as a literal of its own; the source is read only when a name needs it."""
+    """Whether the source holds the word as a literal of its own."""
     if not literals:
         for place in SOURCES:
             for path in sorted((ROOT.parent / place).rglob("*")):
@@ -416,31 +446,63 @@ def in_source(word):
     return any(f'"{word}"' in text or f"'{word}'" in text for text in literals)
 
 
-def call_body(code, at):
-    """The JSON object given to a call by `<<< '...'` at this place; None when none is given, a ValueError when it is no object."""
-    m = re.match(r"\s*<<<\s*'([^']*)'", code[at:])
-    if not m:
-        return None
-    body = json.loads(m.group(1))
-    if not isinstance(body, dict):
-        raise ValueError("not an object")
-    return body
+def check_ont_call(cmd, words, body_raw, code, where):
+    if not cmd: return
+    try: body = decode_body(body_raw)
+    except ValueError as error: return fail("quoted_call_malformed", where, f"`{code}`: {error}")
+    if cmd[0] in ("search", "get", "log", "describe") and body:
+        for h in (body, body.get("id"), body.get("object")):
+            if isinstance(h, dict) and isinstance(ot := h.get("object_type"), str) and not PLACEHOLDER.search(ot) and ot not in schema["object_types"]:
+                fail("unknown_ontology_name", where, f"object_type `{ot}` in `ont {cmd[0]}`")
+        if cmd[0] in ("log", "describe") and isinstance(at := body.get("action_type"), str) and not PLACEHOLDER.search(at) and at not in schema["action_types"]:
+            fail("unknown_ontology_name", where, f"action_type `{at}` in `ont {cmd[0]}`")
+    elif cmd == ("action", "list"):
+        called = words[2] if len(words) > 2 else None
+        if called and not PLACEHOLDER.search(called) and called not in schema["action_types"]:
+            fail("unknown_ontology_name", where, f"action `{called}`")
+    elif cmd in (("fn",), ("render",)):
+        if cmd == ("fn",):
+            called = words[1] if len(words) > 1 and re.fullmatch(r"[a-z]\w*", words[1]) else None
+            table, given = schema["functions"], (body or {}).get("parameters", {})
+        else:
+            table, called, given = schema["views"], (body or {}).get("view"), (body or {}).get("args", {})
+        if not called: return
+        if called not in table:
+            return fail("unknown_ontology_name", where, f"{'function' if cmd == ('fn',) else 'view'} `{called}`")
+        declared = (table[called].get("parameters") or {}) if cmd == ("fn",) else set(table[called].get("args") or [])
+        required = {p for p, spec in declared.items() if spec.get("required")} if cmd == ("fn",) else declared
+        if required - set(given) or set(given) - set(declared):
+            fail("quoted_call_parameters", where, f"`{called}` takes {', '.join(declared) or 'nothing'}, of which it needs {', '.join(sorted(required)) or 'nothing'}; the text gives {', '.join(given) or 'nothing'}")
+
+
+def check_base_fallback(code, where):
+    """Exact origin/main check for a quoted span that parse_commands cannot read (e.g. unbalanced quotes)."""
+    for m in re.finditer(r"(?<![\w./-])ap ([a-z][\w-]*)([^|;&]*)", code):
+        verb, rest = m.group(1), m.group(2).split(" -- ")[0]
+        if verb not in usage_words: fail("unknown_ap_command", where, f"`ap {verb}`: no help text of crates/ap/src has this verb"); continue
+        word = re.match(r"\s+([a-z][a-z-]*)(?=\s|$)", rest)
+        if word and word.group(1) not in usage_words[verb]: fail("unknown_ap_command", where, f"`ap {verb} {word.group(1)}`: `ap {verb} --help` has no such word")
+        for flag in re.findall(r"(?<![\w-])--[a-z][\w-]*", rest):
+            if flag != "--help" and flag not in usage_flags[verb]: fail("unknown_ap_flag", where, f"`ap {verb} {flag}`: `ap {verb} --help` does not name it")
+    for m in re.finditer(r"\bont (fn|render|action list)(?: ([a-z]\w*))?(?=\s|$)", code):
+        kind, called = m.groups()
+        mc = re.match(r"\s*<<<\s*'([^']*)'", code[m.end():])
+        cmd = ("action", "list") if kind == "action list" else (kind,)
+        check_ont_call(cmd, list(cmd) + ([called] if called else []), (mc.group(1), f"'{mc.group(1)}'") if mc else None, code, where)
 
 
 schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 schema_names = names_of(schema, set())
-usage_words, usage_flags = ap_usage()
+usage_words, usage_flags, ap_value_flags = ap_usage()
+ap_all_value_flags = set().union(*ap_value_flags.values()) if ap_value_flags else set()
 ont_cmds, ont_all_opts, ont_value_opts, ont_allows_ok = ont_interface()
 ont_first = {c[0] for c in ont_cmds}
 ap_op_sets = ap_ops()
 tracked = tracked_files()
-repo_roots = sorted(p.split("/", 1)[0] for p in tracked if "/" in p and p.split("/", 1)[0] != "scripts")
+repo_roots = {p.split("/", 1)[0] for p in tracked if "/" in p and p.split("/", 1)[0] != "scripts"}
 tracked_programs = {Path(p).name for p in tracked if p.startswith("scripts/")}
 py_program_flags = py_flags()
-py_flag_rx = re.compile(r"(?<![\w./-])(" + "|".join(re.escape(k) for k in sorted(py_program_flags, key=len, reverse=True)) + r")(?![\w.-])([^|;&]*)") if py_program_flags else None
-repo_path_rx = re.compile(r"(?<![\w./:-])((?:" + "|".join(re.escape(r) for r in repo_roots) + r")/[A-Za-z0-9_.*<>{}/-]+)") if repo_roots else None
-if not usage_words:
-    fail("ap_interface_unreadable", "SHA256SUMS", "no help text of `ap` was found")
+if not usage_words: fail("ap_interface_unreadable", "SHA256SUMS", "no help text of `ap` was found")
 if len(ont_cmds) <= 1 or not ont_all_opts or not ont_allows_ok:
     fail("ont_interface_unreadable", "SHA256SUMS", "SPECS, OPTIONS or allows() of engine/crates/ont/src/usage.rs was not found or is empty")
 if not ap_op_sets["intent"] or not ap_op_sets["request"]:
@@ -449,142 +511,79 @@ else:
     for verb in ("intent", "request"):
         expected = spec_ops(verb)
         missing = sorted(expected - ap_op_sets[verb])
-        if not expected:
-            fail("ap_interface_unreadable", "SHA256SUMS", f"no `op` list found in ## Interface of specs/ap/{verb}.md")
-        elif missing:
-            fail("ap_interface_unreadable", "SHA256SUMS", f"crates/ap/src/{verb}.rs `op` list missed {', '.join(missing)} from specs/ap/{verb}.md Interface")
-if not tracked:
-    fail("tracked_files_unreadable", "SHA256SUMS", "git ls-files returned no paths")
-if not py_program_flags:
-    fail("script_flags_unreadable", "SHA256SUMS", "no Python script flags were found in scripts/ or content/**/scripts/")
+        if not expected: fail("ap_interface_unreadable", "SHA256SUMS", f"no `op` list found in ## Interface of specs/ap/{verb}.md")
+        elif missing: fail("ap_interface_unreadable", "SHA256SUMS", f"crates/ap/src/{verb}.rs `op` list missed {', '.join(missing)} from specs/ap/{verb}.md Interface")
+if not tracked: fail("tracked_files_unreadable", "SHA256SUMS", "git ls-files returned no paths")
+if not py_program_flags: fail("script_flags_unreadable", "SHA256SUMS", "no Python script flags were found in scripts/ or content/**/scripts/")
 ROUTES_FILE = "runtime-references/OFFICIAL-DOCS.md"
 for name, text in texts.items():
     for number, code, before, fence_lang in quoted_spans(text):
         where = f"{name}:{number}"
         other_repo = fence_lang is None and re.search(r"\bits\s+$", before) is not None
-        for m in re.finditer(r"(?<![\w./-])ap ([a-z][\w-]*)([^|;&]*)", code):
-            verb, rest = m.group(1), m.group(2).split(" -- ")[0].split("<<<", 1)[0]
-            if verb not in usage_words:
-                fail("unknown_ap_command", where, f"`ap {verb}`: no help text of crates/ap/src has this verb")
-                continue
-            word = re.match(r"\s+([a-z][a-z-]*)(?=\s|$)", rest)
-            if word and word.group(1) not in usage_words[verb]:
-                fail("unknown_ap_command", where, f"`ap {verb} {word.group(1)}`: `ap {verb} --help` has no such word")
-            for flag in re.findall(r"(?<![\w-])--[a-z][\w-]*", rest):
-                if flag != "--help" and flag not in usage_flags[verb]:
-                    fail("unknown_ap_flag", where, f"`ap {verb} {flag}`: `ap {verb} --help` does not name it")
-        for m in re.finditer(r"(?<![\w./-])ap (intent|request)(?=\s|$)([^|;&]*)", code):
-            verb, rest = m.group(1), m.group(2)
-            if "<<<" not in rest:
-                continue
-            try:
-                body = call_body("<<<" + rest.split("<<<", 1)[1], 0)
-            except ValueError as error:
-                fail("quoted_call_malformed", where, f"`{code}`: {error}")
-                continue
-            op = body.get("op") if body else None
-            if isinstance(op, str) and not PLACEHOLDER.search(op) and op not in ap_op_sets[verb]:
-                fail("unknown_ap_op", where, f"`ap {verb}` op `{op}` is not in crates/ap/src/{verb}.rs")
-        for m in re.finditer(r"(?<![\w./-])ont(?=\s|$)([^|;&]*)", code):
-            rest = m.group(1)
-            before_body, has_body, after_body = rest.partition("<<<")
-            words, flags = parse_ont_tokens(before_body, ont_value_opts)
-            if has_body:
-                tail = re.match(r"\s*'[^']*'(.*)", after_body)
-                if tail:
-                    _, tail_flags = parse_ont_tokens(tail.group(1), ont_value_opts)
-                    flags.extend(tail_flags)
-            cmd = None
-            first = words[0] if words and re.fullmatch(r"[a-z][\w-]*", words[0]) else None
-            second = words[1] if len(words) > 1 and re.fullmatch(r"[a-z][\w-]*", words[1]) else None
-            if first:
-                if first not in ont_first:
-                    fail("unknown_ont_command", where, f"`ont {first}`: engine/crates/ont/src/usage.rs has no such subcommand")
-                elif second and any(len(c) > 1 and c[0] == first for c in ont_cmds):
-                    if (first, second) in ont_cmds:
-                        cmd = (first, second)
-                    else:
-                        fail("unknown_ont_command", where, f"`ont {first} {second}`: engine/crates/ont/src/usage.rs has no such subcommand")
-                elif (first,) in ont_cmds:
-                    cmd = (first,)
-            allowed_opts = ont_cmds[cmd] if cmd in ont_cmds else ont_all_opts
-            cmd_label = f"ont {' '.join(cmd)}" if cmd else "ont"
-            for flag in flags:
-                if flag != "--help" and flag not in allowed_opts:
-                    fail("unknown_ont_flag", where, f"`{cmd_label} {flag}`: engine/crates/ont/src/usage.rs does not allow it")
-            if not cmd:
-                continue
-            body = None
-            if has_body:
-                try:
-                    body = call_body("<<<" + after_body, 0)
-                except ValueError as error:
-                    fail("quoted_call_malformed", where, f"`{code}`: {error}")
-                    continue
-            if cmd[0] in ("search", "get", "log", "describe"):
-                if not body:
-                    continue
-                for holder in (body, body.get("id"), body.get("object")):
-                    if isinstance(holder, dict):
-                        ot = holder.get("object_type")
-                        if isinstance(ot, str) and not PLACEHOLDER.search(ot) and ot not in schema["object_types"]:
-                            fail("unknown_ontology_name", where, f"object_type `{ot}` in `ont {cmd[0]}`")
-                if cmd[0] in ("log", "describe"):
-                    at = body.get("action_type")
-                    if isinstance(at, str) and not PLACEHOLDER.search(at) and at not in schema["action_types"]:
-                        fail("unknown_ontology_name", where, f"action_type `{at}` in `ont {cmd[0]}`")
-            elif cmd == ("action", "list"):
-                called = words[2] if len(words) > 2 else None
-                if called and not PLACEHOLDER.search(called) and called not in schema["action_types"]:
-                    fail("unknown_ontology_name", where, f"action `{called}`")
-            elif cmd in (("fn",), ("render",)):
-                if cmd == ("fn",):
-                    called = words[1] if len(words) > 1 and re.fullmatch(r"[a-z]\w*", words[1]) else None
-                    table, given = schema["functions"], (body or {}).get("parameters", {})
-                else:
-                    table, called, given = schema["views"], (body or {}).get("view"), (body or {}).get("args", {})
-                if not called:
-                    continue
-                if called not in table:
-                    fail("unknown_ontology_name", where, f"{'function' if cmd == ('fn',) else 'view'} `{called}`")
-                    continue
-                if cmd == ("fn",):
-                    declared = table[called].get("parameters") or {}
-                    required = {p for p, spec in declared.items() if spec.get("required")}
-                else:
-                    declared = required = set(table[called].get("args") or [])
-                if required - set(given) or set(given) - set(declared):
-                    fail("quoted_call_parameters", where, f"`{called}` takes {', '.join(declared) or 'nothing'}, of which it needs {', '.join(sorted(required)) or 'nothing'}; the text gives {', '.join(given) or 'nothing'}")
-        if fence_lang != "text" and not other_repo:
-            for m in re.finditer(r"(?<![\w./-])(ap-[a-z][\w-]*)(?![\w.-])", code):
-                prog = m.group(1)
-                if not PLACEHOLDER.search(prog) and prog not in tracked_programs and prog not in FOREIGN_PROGRAMS:
-                    fail("unknown_program", where, f"`{prog}` is not in scripts/ or FOREIGN_PROGRAMS")
-            for m in re.finditer(r"(?<![\w./:-])(scripts/[A-Za-z0-9_.*<>{}/-]+)", code):
-                tok = m.group(1).split(":")[0].rstrip(".,;)")
-                if PLACEHOLDER.search(tok) or tok.endswith("/"):
-                    continue
-                local = f"content/{Path(name).parent}/{tok}"
-                if tok not in tracked and local not in tracked and not any(t.startswith(tok + "/") for t in tracked):
-                    fail("unknown_program", where, f"`{tok}` is not tracked by Git in this repository")
-            if repo_path_rx:
-                for m in repo_path_rx.finditer(code):
-                    tok = m.group(1).split(":")[0].rstrip(".,;)")
-                    if PLACEHOLDER.search(tok) or tok.endswith("/"):
-                        continue
-                    if tok.startswith("docs/") and (name == ROUTES_FILE or (fence_lang is None and re.search(r"\bCite\s+$", before))):
-                        continue
-                    if tok not in tracked and not any(t.startswith(tok + "/") for t in tracked):
-                        fail("unknown_repo_path", where, f"`{tok}` is not tracked by Git in this repository")
-        if py_flag_rx:
-            for m in py_flag_rx.finditer(code):
-                prog, rest = m.group(1), m.group(2).split(" -- ")[0]
-                for flag in re.findall(r"(?<![\w-])--[a-z][\w-]*", rest):
-                    if flag != "--help" and flag not in py_program_flags[prog]:
-                        fail("unknown_script_flag", where, f"`{prog} {flag}`: {prog} has no such flag")
+        try: commands = parse_commands(code)
+        except ValueError: check_base_fallback(code, where); commands = ()
+        for prog, args, body_raw, all_words in commands:
+            if prog == "ap":
+                words, flags = split_args(args, ap_all_value_flags)
+                verb = words[0] if words and re.fullmatch(r"[a-z][\w-]*", words[0]) else None
+                if verb and verb not in usage_words:
+                    fail("unknown_ap_command", where, f"`ap {verb}`: no help text of crates/ap/src has this verb")
+                elif verb:
+                    words, flags = split_args(args, ap_value_flags.get(verb, set()))
+                    sub = words[1] if len(words) > 1 and re.fullmatch(r"[a-z][a-z-]*", words[1]) else None
+                    if sub and sub not in usage_words[verb]: fail("unknown_ap_command", where, f"`ap {verb} {sub}`: `ap {verb} --help` has no such word")
+                    for flag in flags:
+                        if flag != "--help" and flag not in usage_flags[verb]: fail("unknown_ap_flag", where, f"`ap {verb} {flag}`: `ap {verb} --help` does not name it")
+                    if verb in ("intent", "request") and body_raw is not None:
+                        try: body = decode_body(body_raw)
+                        except ValueError as error: fail("quoted_call_malformed", where, f"`{code}`: {error}")
+                        else:
+                            op = body.get("op") if body else None
+                            if isinstance(op, str) and not PLACEHOLDER.search(op) and op not in ap_op_sets[verb]:
+                                fail("unknown_ap_op", where, f"`ap {verb}` op `{op}` is not in crates/ap/src/{verb}.rs")
+            elif prog == "ont":
+                words, flags = split_args(args, ont_value_opts)
+                first = words[0] if words and re.fullmatch(r"[a-z][\w-]*", words[0]) else None
+                second = words[1] if len(words) > 1 and re.fullmatch(r"[a-z][\w-]*", words[1]) else None
+                cmd = None
+                if first and first not in ont_first: fail("unknown_ont_command", where, f"`ont {first}`: engine/crates/ont/src/usage.rs has no such subcommand")
+                elif first and second and any(len(c) > 1 and c[0] == first for c in ont_cmds):
+                    if (first, second) in ont_cmds: cmd = (first, second)
+                    else: fail("unknown_ont_command", where, f"`ont {first} {second}`: engine/crates/ont/src/usage.rs has no such subcommand")
+                elif first and (first,) in ont_cmds: cmd = (first,)
+                allowed = ont_cmds[cmd] if cmd in ont_cmds else ont_all_opts
+                for flag in flags:
+                    if flag != "--help" and flag not in allowed: fail("unknown_ont_flag", where, f"`ont {' '.join(cmd) if cmd else ''}{' ' if cmd else ''}{flag}`: engine/crates/ont/src/usage.rs does not allow it")
+                check_ont_call(cmd, words, body_raw, code, where)
+            py_prog, py_args = (prog, args) if prog in py_program_flags else (None, ())
+            if not py_prog and prog in ("python", "python3"):
+                for idx, tok in enumerate(args):
+                    if tok == "--": break
+                    if not tok.startswith("-"):
+                        if (base := tok.rsplit("/", 1)[-1]) in py_program_flags: py_prog, py_args = base, args[idx + 1:]
+                        break
+            if py_prog:
+                all_flags, sub_info = py_program_flags[py_prog]
+                words, flags = split_args(py_args, sub_info[2] if sub_info else ())
+                allowed = (sub_info[0] | sub_info[1][words[0]]) if sub_info and words and words[0] in sub_info[1] else all_flags
+                for flag in flags:
+                    if flag != "--help" and flag not in allowed: fail("unknown_script_flag", where, f"`{py_prog} {flag}`: {py_prog} has no such flag")
+            if fence_lang != "text" and not other_repo:
+                for tok in all_words:
+                    clean = tok.rstrip(".,;:)")
+                    if re.fullmatch(r"ap-[a-z][\w-]*", clean) and clean not in tracked_programs and clean not in FOREIGN_PROGRAMS:
+                        fail("unknown_program", where, f"`{clean}` is not in scripts/ or FOREIGN_PROGRAMS")
+                    path = clean.split(":", 1)[0].rstrip(".,;)")
+                    if PLACEHOLDER.search(path) or path.endswith("/"): continue
+                    if path.startswith("scripts/"):
+                        if path not in tracked and f"content/{Path(name).parent}/{path}" not in tracked and not any(t.startswith(path + "/") for t in tracked):
+                            fail("unknown_program", where, f"`{path}` is not tracked by Git in this repository")
+                    elif "/" in path and path.split("/", 1)[0] in repo_roots:
+                        if path.startswith("docs/") and (name == ROUTES_FILE or (fence_lang is None and re.search(r"\bCite\s+$", before))): continue
+                        if path not in tracked and not any(t.startswith(path + "/") for t in tracked):
+                            fail("unknown_repo_path", where, f"`{path}` is not tracked by Git in this repository")
         if re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+", code):
-            known = code in schema["functions"] if code.startswith("sql_") else code in schema_names | FOREIGN_NAMES or in_source(code)
-            if not known:
+            if not (code in schema["functions"] if code.startswith("sql_") else code in schema_names | FOREIGN_NAMES or in_source(code)):
                 fail("unknown_ontology_name", where, f"`{code}` is no name of ontology/work.schema.json and no literal of the source")
 
 # Paths a reader can open as written: never elided, never into the files of a main checkout (they lag origin/main).
