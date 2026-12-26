@@ -2334,3 +2334,142 @@ fn get_head_after_history_prune() {
         assert!(out.stderr.starts_with("store_failure@"), "{}", out.stderr);
     }
 }
+
+#[test]
+fn false_verdict_does_not_set_used_unresolved() {
+    // spec: specs/ont/read-sql.md#R11
+    let p = Pair::new();
+    p.one(
+        "item",
+        "r1",
+        "public",
+        &[
+            ("code", val(json!("subject"))),
+            ("about", val(id("part", "p1"))),
+        ],
+    );
+    p.one(
+        "item",
+        "r2",
+        "public",
+        &[("code", val(json!("aside"))), ("about", Knowledge::Missing)],
+    );
+    let search = |pair: &Pair, f: Value| -> Value {
+        let (ans, code) = pair.one_core(true, "search", &json!({"object_type":"item","where":f}));
+        assert_eq!(code, 0, "{ans}");
+        ans
+    };
+    let keys = |ans: &Value| -> Vec<String> {
+        ans["result"]["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"]["native_key"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Cleared optional ref `about`, conjunction false by `code`.
+    let conj = json!({"all":[{"eq":["code","subject"]},{"eq":["about",id("part","p1")]}]});
+    let ans = search(&p, conj.clone());
+    assert_eq!(keys(&ans), ["r1"], "{ans}");
+    assert_eq!(ans["result"]["basis"]["unresolved_excluded"], 0, "{ans}");
+    assert_eq!(ans["result"]["basis"]["qualified"], true, "{ans}");
+
+    // `any` form: True OR Unknown = True (keeps used_unresolved -> qualified false).
+    let any_true = search(
+        &p,
+        json!({"any":[{"eq":["code","aside"]},{"eq":["about",id("part","p1")]}]}),
+    );
+    assert_eq!(keys(&any_true), ["r1", "r2"], "{any_true}");
+    assert_eq!(
+        any_true["result"]["basis"]["unresolved_excluded"], 0,
+        "{any_true}"
+    );
+    assert_eq!(
+        any_true["result"]["basis"]["qualified"], false,
+        "{any_true}"
+    );
+
+    // `any` form: False OR Unknown = Unknown (unresolved_excluded 1, qualified false).
+    let any_unk = search(
+        &p,
+        json!({"any":[{"eq":["code","other"]},{"eq":["about",id("part","p1")]}]}),
+    );
+    assert_eq!(keys(&any_unk), ["r1"], "{any_unk}");
+    assert_eq!(
+        any_unk["result"]["basis"]["unresolved_excluded"], 1,
+        "{any_unk}"
+    );
+    assert_eq!(any_unk["result"]["basis"]["qualified"], false, "{any_unk}");
+
+    // `none` form: NOT (True OR Unknown) = False (does not set used_unresolved -> qualified true).
+    let none_false = search(
+        &p,
+        json!({"none":[{"any":[{"eq":["code","aside"]},{"eq":["about",id("part","p1")]}]}]}),
+    );
+    assert_eq!(keys(&none_false), Vec::<String>::new(), "{none_false}");
+    assert_eq!(
+        none_false["result"]["basis"]["unresolved_excluded"], 0,
+        "{none_false}"
+    );
+    assert_eq!(
+        none_false["result"]["basis"]["qualified"], true,
+        "{none_false}"
+    );
+
+    // `none` form: NOT (False AND Unknown) = True (keeps used_unresolved -> qualified false).
+    let none_true = search(
+        &p,
+        json!({"none":[{"all":[{"eq":["code","subject"]},{"eq":["about",id("part","p1")]}]}]}),
+    );
+    assert_eq!(keys(&none_true), ["r2"], "{none_true}");
+    assert_eq!(
+        none_true["result"]["basis"]["unresolved_excluded"], 0,
+        "{none_true}"
+    );
+    assert_eq!(
+        none_true["result"]["basis"]["qualified"], false,
+        "{none_true}"
+    );
+
+    // `ne` form: False AND Unknown = False (qualified true); bare `ne` is Unknown (qualified false).
+    let conj_ne = search(
+        &p,
+        json!({"all":[{"eq":["code","subject"]},{"ne":["about",id("part","p1")]}]}),
+    );
+    assert_eq!(keys(&conj_ne), Vec::<String>::new(), "{conj_ne}");
+    assert_eq!(
+        conj_ne["result"]["basis"]["unresolved_excluded"], 0,
+        "{conj_ne}"
+    );
+    assert_eq!(conj_ne["result"]["basis"]["qualified"], true, "{conj_ne}");
+
+    let bare_ne = search(&p, json!({"ne":["about",id("part","p1")]}));
+    assert_eq!(keys(&bare_ne), Vec::<String>::new(), "{bare_ne}");
+    assert_eq!(
+        bare_ne["result"]["basis"]["unresolved_excluded"], 1,
+        "{bare_ne}"
+    );
+    assert_eq!(bare_ne["result"]["basis"]["qualified"], false, "{bare_ne}");
+
+    // Same filter where the other property matches the head with cleared optional ref.
+    p.one(
+        "item",
+        "r3",
+        "public",
+        &[
+            ("code", val(json!("subject"))),
+            ("about", Knowledge::Missing),
+        ],
+    );
+    let matched_other = search(&p, conj);
+    assert_eq!(keys(&matched_other), ["r1"], "{matched_other}");
+    assert_eq!(
+        matched_other["result"]["basis"]["unresolved_excluded"], 1,
+        "{matched_other}"
+    );
+    assert_eq!(
+        matched_other["result"]["basis"]["qualified"], false,
+        "{matched_other}"
+    );
+}

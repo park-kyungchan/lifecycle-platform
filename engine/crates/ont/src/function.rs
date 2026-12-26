@@ -103,7 +103,7 @@ enum Ended {
 
 /// The domain and the declaration of the function `req` names among the
 /// domains `describe` lists for the caller (`specs/ont/fn.md` R5).
-fn find(set: &SchemaSet, req: &FnRequest) -> Result<(String, FunctionDef), Failure> {
+pub(crate) fn find(set: &SchemaSet, req: &FnRequest) -> Result<(String, FunctionDef), Failure> {
     let principal = Principal::bind(set)?;
     let declaring: Vec<String> = principal
         .view()
@@ -643,6 +643,43 @@ fn run_program(
     }
 }
 
+/// Build the `fn_calls` row for one completed or refused call after `find`
+/// (`specs/ont/fn.md` R32).
+pub(crate) fn build_fn_call(
+    ctx: &Context,
+    identity: &EngineIdentity,
+    req: &FnRequest,
+    def: &FunctionDef,
+    result: &Result<Answer, Failure>,
+    elapsed_ms: u64,
+    action_seq: Option<u64>,
+) -> ont_sql::FnCall {
+    let answer = match result {
+        Ok(Answer::Plain(line)) => Ok(line.get("answer").cloned().unwrap_or(Value::Null)),
+        Ok(_) => Err("store_failure".to_string()),
+        Err(Failure::Refused(r)) => Err(r.code.to_string()),
+        Err(Failure::Internal(i)) => Err(i.code.to_string()),
+    };
+    let text = match def.kind {
+        FunctionKind::Sql => &def.sql,
+        FunctionKind::Program => &def.program,
+    };
+    let parameters = req.parameters.clone().unwrap_or_else(|| json!({}));
+    ont_sql::FnCall {
+        function: req.name.clone(),
+        kind: def.kind.as_str().to_string(),
+        text_sha256: crate::sha256_hex(text.as_bytes()),
+        actor: crate::action::actor_json(ctx, identity, &None, &None),
+        called_at: ctx.now,
+        parameters_sha256: crate::sha256_hex(
+            crate::action::canonical_string(&parameters).as_bytes(),
+        ),
+        answer,
+        elapsed_ms,
+        action_seq,
+    }
+}
+
 /// `ont --sql-store DIR fn NAME` (`specs/ont/fn.md` R28 to R32): the
 /// function found among the store's domains, its grant checked with the
 /// roles file `DIR/roles.json` (no `refusals.jsonl` line), its parameters
@@ -659,40 +696,27 @@ pub fn call_sql(ctx: &Context, req: &FnRequest, dir: &Path) -> Result<Answer, Fa
     // The actor of the row: the one identity this call uses.
     let identity = ctx.identity()?;
     let mut action_seq = None;
-    let result = call_found_sql(
+    let result = call_found_in(
         ctx,
         &identity,
         req,
         dir,
         &store,
+        None,
+        true,
         (&set, &domain, &def),
         &mut action_seq,
     );
     if !ctx.read_only {
-        let answer = match &result {
-            Ok(Answer::Plain(line)) => Ok(line.get("answer").cloned().unwrap_or(Value::Null)),
-            Ok(_) => Err("store_failure".to_string()),
-            Err(Failure::Refused(r)) => Err(r.code.to_string()),
-            Err(Failure::Internal(i)) => Err(i.code.to_string()),
-        };
-        let text = match def.kind {
-            FunctionKind::Sql => &def.sql,
-            FunctionKind::Program => &def.program,
-        };
-        let parameters = req.parameters.clone().unwrap_or_else(|| json!({}));
-        let call = ont_sql::FnCall {
-            function: req.name.clone(),
-            kind: def.kind.as_str().to_string(),
-            text_sha256: crate::sha256_hex(text.as_bytes()),
-            actor: crate::action::actor_json(ctx, &identity, &None, &None),
-            called_at: ctx.now,
-            parameters_sha256: crate::sha256_hex(
-                crate::action::canonical_string(&parameters).as_bytes(),
-            ),
-            answer,
-            elapsed_ms: found.elapsed().as_millis() as u64,
+        let call = build_fn_call(
+            ctx,
+            &identity,
+            req,
+            &def,
+            &result,
+            found.elapsed().as_millis() as u64,
             action_seq,
-        };
+        );
         // The answer never depends on the append (R32, R42); open only this
         // domain's file read-write for the append, skipping silently on EROFS/EACCES.
         let _ = store.write_domain(&domain, |w| w.log_fn_call(&call));
@@ -700,13 +724,18 @@ pub fn call_sql(ctx: &Context, req: &FnRequest, dir: &Path) -> Result<Answer, Fa
     result.map_err(|f| crate::usage::attach_command_hint(crate::usage::Command::Fn, f))
 }
 
-/// The call after the find: R21, R6, then the body of its kind.
-fn call_found_sql(
+/// The call after the find: R21, R6, then the body of its kind. Shared by
+/// `ont fn` (`shared_snapshot = None, allow_program = true`) and `ont read`
+/// (`shared_snapshot = Some(&snap), allow_program = false`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn call_found_in(
     ctx: &Context,
     identity: &EngineIdentity,
     req: &FnRequest,
     dir: &Path,
     store: &crate::backend::Store,
+    shared_snapshot: Option<&crate::backend::Snapshot>,
+    allow_program: bool,
     (set, domain, def): (&SchemaSet, &str, &FunctionDef),
     action_seq: &mut Option<u64>,
 ) -> Result<Answer, Failure> {
@@ -727,11 +756,24 @@ fn call_found_sql(
             grant_refusal(ctx, identity, set, schema, &req.name, &roles_store)?.map_err(named)?;
     }
     let checked = check_parameters(schema, def, req)?;
+    if !allow_program && def.kind == FunctionKind::Program {
+        return Err(named(
+            Refusal::new("function_kind_not_in_list").with("kind", json!("program")),
+        ));
+    }
     let start = Instant::now();
-    let snapshot = store.snapshot(domain).map_err(crate::sql::sql_err)?;
+    let owned_snapshot = match shared_snapshot {
+        Some(_) => None,
+        None => Some(store.snapshot(domain).map_err(crate::sql::sql_err)?),
+    };
+    let snapshot = match (shared_snapshot, owned_snapshot.as_ref()) {
+        (Some(s), _) => s,
+        (None, Some(s)) => s,
+        (None, None) => return Err(Failure::Internal(internal!("store_failure"))),
+    };
     *action_seq = snapshot.last_applied_seq().map_err(crate::sql::sql_err)?;
     if def.kind == FunctionKind::Program {
-        drop(snapshot);
+        drop(owned_snapshot);
         return run_program(
             &req.name,
             domain,
@@ -748,7 +790,7 @@ fn call_found_sql(
     let principal = Principal::bind_role(set, role.as_deref())?;
     select_granted(principal.view(), schema, &types).map_err(named)?;
     let rows = snapshot.run_select(schema, def, &checked, ctx.now);
-    drop(snapshot);
+    drop(owned_snapshot);
     let answer = sql_function_answer(schema, def, rows).map_err(named)?;
     Ok(Answer::Plain(json!({
         "function":req.name,

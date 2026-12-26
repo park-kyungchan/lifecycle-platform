@@ -32,6 +32,7 @@ pub mod log;
 pub mod mcp;
 pub mod pg_ddl;
 pub mod principal;
+mod read_list;
 pub mod refusal;
 pub mod render;
 pub mod scenario;
@@ -130,8 +131,11 @@ pub struct Context {
     /// everywhere else; `Context::new` leaves it `None`.
     pub(crate) server_role: Option<Option<String>>,
 }
+type ReadHook = Box<dyn FnMut(usize)>;
 thread_local! {
     static TEST_SNAPSHOT_BOUNDS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    static TEST_READ_LIST_TIMEOUT: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+    static TEST_READ_HOOK: std::cell::RefCell<Option<ReadHook>> = const { std::cell::RefCell::new(None) };
 }
 /// Test seam for exercising the command and MCP dispatchers with small bounds.
 /// The calling thread's previous bounds are restored even during unwinding.
@@ -142,6 +146,38 @@ pub fn __with_snapshot_bounds<T>(page: usize, max: usize, f: impl FnOnce() -> T)
         |previous| TEST_SNAPSHOT_BOUNDS.with(|b| b.set(previous)),
     );
     f()
+}
+/// Test seam: override the per-list timeout of `ont read` on this thread.
+#[doc(hidden)]
+pub fn __with_read_list_timeout<T>(timeout: std::time::Duration, f: impl FnOnce() -> T) -> T {
+    let _restore = std::mem::DropGuard::new(
+        TEST_READ_LIST_TIMEOUT.with(|t| t.replace(Some(timeout))),
+        |previous| TEST_READ_LIST_TIMEOUT.with(|t| t.set(previous)),
+    );
+    f()
+}
+/// Test seam: run `hook(index)` after each item in `ont read` on this thread.
+#[doc(hidden)]
+pub fn __with_read_hook<T>(hook: impl FnMut(usize) + 'static, f: impl FnOnce() -> T) -> T {
+    let _restore = std::mem::DropGuard::new(
+        TEST_READ_HOOK.with(|h| h.replace(Some(Box::new(hook)))),
+        |previous| {
+            TEST_READ_HOOK.with(|h| {
+                h.replace(previous);
+            });
+        },
+    );
+    f()
+}
+pub(crate) fn test_read_list_timeout() -> Option<std::time::Duration> {
+    TEST_READ_LIST_TIMEOUT.with(|t| t.get())
+}
+pub(crate) fn run_test_read_hook(index: usize) {
+    TEST_READ_HOOK.with(|h| {
+        if let Some(f) = h.borrow_mut().as_mut() {
+            f(index);
+        }
+    });
 }
 impl Context {
     pub fn new(store: PathBuf, now: u64) -> Self {
