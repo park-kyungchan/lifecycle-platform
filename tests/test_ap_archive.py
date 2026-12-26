@@ -199,19 +199,22 @@ class ProtectionRulesTest(unittest.TestCase):
         bad_val = os.path.join(self.base, "bad-val")
         _init_repo(bad_val, remote_url="https://example.com/academy-platform.git")
         self.assertTrue(ap_archive.repo_protected(bad_val))
+        # Remote name does not protect; url.<base>.insteadof base does.
         bad_key = os.path.join(self.base, "bad-key")
         _init_repo(bad_key)
         _git(bad_key, "config", "remote.phone.url", "https://example.com/clean.git")
+        self.assertFalse(ap_archive.repo_protected(bad_key))
+        _git(bad_key, "config", "url.https://example.com/phone/.insteadof", "p:")
         self.assertTrue(ap_archive.repo_protected(bad_key))
         # Protected word via include.path.
         inc_repo = os.path.join(self.base, "inc-repo")
         _init_repo(inc_repo)
         inc_file = os.path.join(self.base, "extra.cfg")
         with open(inc_file, "w") as f:
-            f.write("[custom]\n\tlabel = education\n")
+            f.write('[remote "origin"]\n\turl = https://example.com/education.git\n')
         _git(inc_repo, "config", "include.path", inc_file)
         self.assertTrue(ap_archive.repo_protected(inc_repo))
-        # Protected word in worktree-specific config; clean worktree config passes; missing config.worktree fails closed.
+        # Protected word in worktree-specific config; clean worktree config passes; absent config.worktree is not protected.
         wt_main = os.path.join(self.base, "wt-main")
         wt_link = os.path.join(self.base, "wt-link")
         wt_clean = os.path.join(self.base, "wt-clean")
@@ -219,8 +222,8 @@ class ProtectionRulesTest(unittest.TestCase):
         _git(wt_main, "config", "extensions.worktreeConfig", "true")
         _git(wt_main, "worktree", "add", "-q", "-b", "side", wt_link)
         _git(wt_main, "worktree", "add", "-q", "-b", "clean", wt_clean)
-        _git(wt_link, "config", "--worktree", "custom.tag", "acad")
-        _git(wt_clean, "config", "--worktree", "custom.tag", "reduce")
+        _git(wt_link, "config", "--worktree", "remote.origin.url", "https://example.com/acad.git")
+        _git(wt_clean, "config", "--worktree", "remote.origin.url", "https://example.com/reduce.git")
         self.assertFalse(ap_archive.repo_protected(wt_main))  # worktreeConfig=true with absent config.worktree has nothing to read
         self.assertTrue(ap_archive.repo_protected(wt_link))
         self.assertFalse(ap_archive.repo_protected(wt_clean))

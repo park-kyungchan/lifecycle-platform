@@ -747,11 +747,11 @@ class TestProtectedRepository(BaseCase):
             f.write('[url "https://example.com/acad/"]\n\tinsteadOf = short:\n')
         self.assertTrue(os.path.exists(self._prune_in_repo(repo)))
 
-    def test_config_key_protected_word_kept(self):
+    def test_config_key_protected_word_not_location(self):
         repo = self.e.init_repo(os.path.join(self.e.tmp, "neutral-r"))
         with open(os.path.join(repo, ".git", "config"), "a") as f:
             f.write("[education]\n\tflag = true\n")
-        self.assertTrue(os.path.exists(self._prune_in_repo(repo)))
+        self.assertFalse(os.path.exists(self._prune_in_repo(repo)))
 
     def test_git_dir_env_pointing_to_neutral_repo_still_keeps(self):
         neutral = self.e.init_repo(os.path.join(self.e.tmp, "other-neutral"))

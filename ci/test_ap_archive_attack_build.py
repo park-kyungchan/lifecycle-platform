@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Attack tests for the task-dir and rebuildable keep rules of scripts/ap-archive.
-Each test asserts the required behavior and currently fails because of a real break in scripts/ap-archive."""
+Each test asserts the required behavior and guards against one distinct break in scripts/ap-archive."""
 import importlib.machinery
 import importlib.util
 import os
@@ -162,6 +162,103 @@ class TestRebuildableAndTaskDirAttacks(AttackBase):
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(f))
         self.assertEqual(rec.get("kept_protected"), 1, f"expected kept_protected=1, got {rec}")
+
+    def test_cut_quarantine_committed_is_kept(self):
+        """A cut quarantine whose directory was committed in Git must be renamed back and kept protected."""
+        repo = self.e.init_repo(os.path.join(self.e.work, "ws-qcommit"))
+        keeps.write_file(os.path.join(repo, ".gitignore"), "target/\n")
+        self.e.git(["add", ".gitignore"], cwd=repo)
+        self.e.git(["commit", "-m", "ignore"], cwd=repo)
+        target = os.path.join(repo, "target")
+        keeps.write_file(os.path.join(target, "a.o"), "aaa\n")
+        b = keeps.write_file(os.path.join(target, "b.o"), "bbb\n")
+        keeps.set_dir_old(repo)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.e.git(["add", "-f", "target/b.o"], cwd=repo)
+        self.e.git(["commit", "-m", "commit target/b.o"], cwd=repo)
+        qdir = os.path.join(repo, ".ap-archive-reclaim-99999-0")
+        os.rename(target, qdir)
+        os.unlink(os.path.join(qdir, "a.o"))
+
+        rc, rec, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(qdir))
+        self.assertTrue(os.path.exists(b), f"deleted committed file restored from quarantine: {rec}")
+        self.assertEqual(rec.get("deleted"), 0, rec)
+        self.assertEqual(rec.get("already_absent"), 1, rec)
+        self.assertEqual(rec.get("kept_protected"), 1, rec)
+
+    def test_cut_quarantine_clean_is_finished(self):
+        """A clean cut quarantine is renamed back, judged by the normal path, and finished."""
+        repo = self.e.init_repo(os.path.join(self.e.work, "ws-qclean"))
+        keeps.write_file(os.path.join(repo, ".gitignore"), "target/\n")
+        self.e.git(["add", ".gitignore"], cwd=repo)
+        self.e.git(["commit", "-m", "ignore"], cwd=repo)
+        target = os.path.join(repo, "target")
+        keeps.write_file(os.path.join(target, "a.o"), "aaa\n")
+        b = keeps.write_file(os.path.join(target, "b.o"), "bbb\n")
+        keeps.set_dir_old(repo)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        qdir = os.path.join(repo, ".ap-archive-reclaim-99999-0")
+        os.rename(target, qdir)
+        os.unlink(os.path.join(qdir, "a.o"))
+
+        rc, rec, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(qdir))
+        self.assertFalse(os.path.exists(b))
+        self.assertFalse(os.path.exists(target))
+        self.assertEqual(rec.get("deleted"), 1, rec)
+        self.assertEqual(rec.get("already_absent"), 1, rec)
+
+    def test_cut_quarantine_outside_repo_is_kept(self):
+        """A cut quarantine outside a repository must be renamed back and kept protected."""
+        import shutil
+        repo = self.e.init_repo(os.path.join(self.e.work, "ws-qout"))
+        keeps.write_file(os.path.join(repo, ".gitignore"), "target/\n")
+        self.e.git(["add", ".gitignore"], cwd=repo)
+        self.e.git(["commit", "-m", "ignore"], cwd=repo)
+        target = os.path.join(repo, "target")
+        a = keeps.write_file(os.path.join(target, "a.o"), "aaa\n")
+        b = keeps.write_file(os.path.join(target, "b.o"), "bbb\n")
+        keeps.set_dir_old(repo)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        qdir = os.path.join(repo, ".ap-archive-reclaim-99999-0")
+        os.rename(target, qdir)
+        shutil.rmtree(os.path.join(repo, ".git"))
+
+        rc, rec, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(qdir))
+        self.assertTrue(os.path.exists(a))
+        self.assertTrue(os.path.exists(b))
+        self.assertEqual(rec.get("deleted"), 0, rec)
+        self.assertEqual(rec.get("kept_protected"), 2, rec)
+
+    def test_protected_package_name_inside_node_modules_pruned(self):
+        """A package named phone inside an ignored node_modules directory is planned and pruned."""
+        repo = self.e.init_repo(os.path.join(self.e.work, "ws-nm"))
+        keeps.write_file(os.path.join(repo, ".gitignore"), "node_modules/\n")
+        self.e.git(["add", ".gitignore"], cwd=repo)
+        self.e.git(["commit", "-m", "ignore"], cwd=repo)
+        nm = os.path.join(repo, "node_modules")
+        pkg = keeps.write_file(os.path.join(nm, "phone", "index.js"), "module.exports = {};\n")
+        keeps.set_dir_old(repo)
+
+        rc, plan, err = self.e.run("plan-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(plan.get("dirs"), [nm.lstrip("/")], plan)
+        rc, rec, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(os.path.exists(pkg))
+        self.assertEqual(rec.get("deleted"), 1, rec)
+        self.assertEqual(rec.get("kept_protected"), 0, rec)
 
 
 if __name__ == "__main__":
