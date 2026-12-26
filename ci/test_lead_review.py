@@ -8,7 +8,7 @@ FAKE_BODY = """#!/usr/bin/env python3
 import json, os, sys
 cmd, a = os.path.basename(sys.argv[0]), sys.argv[1:]; S = json.loads(open(os.environ['FAKE_STATE']).read())
 body = sys.stdin.read() if cmd in ('ap', 'ont') else None
-open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': cmd, 'argv': a, 'extra': body}) + '\\n')
+open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': 'series_of' if cmd == 'ap-adhoc-run' and '--series-of' in a else cmd, 'argv': a, 'extra': body}) + '\\n')
 if cmd == 'gh':
     if S.get('gh_rc'): sys.exit(S['gh_rc'])
     if a[:2] == ['pr', 'view']:
@@ -93,6 +93,10 @@ elif cmd == 'git':
     elif 'diff' in a: print(S['diff'], end=''); sys.exit(S['diff_rc'])
     elif 'show' in a: print('Review policy')
 elif cmd == 'ap-adhoc-run':
+    if '--series-of' in a:
+        if S.get('series_rc'): sys.exit(S['series_rc'])
+        if 'series_out' in S: print(S['series_out']); sys.exit(0)
+        print(json.dumps({'series': 'pr10', 'runs': 0, 'limit': 20, 'output_tokens': 0, 'cost_usd': None, 'costed': 0})); sys.exit(0)
     open(os.environ['FAKE_LOG'], 'a').write(json.dumps({'cmd': 'prompt', 'text': open(a[a.index('--prompt-file') + 1]).read()}) + '\\n')
     out = a[a.index('--out') + 1]; silent = '.p%s.' % S.get('silent_part', 0) in out or S.get('silent_always') and '.p%s-again.' % S['silent_part'] in out
     key = next((k for k in S.get('part_outs', {}) if k in out), None)
@@ -1261,4 +1265,50 @@ class LeadReviewTest(unittest.TestCase):
         self.assertTrue(r.stderr.startswith("review_round_cap: "), r.stderr)
         self.assertEqual(self._calls("ap-adhoc-run"), [])
         self.assertFalse(any(c["argv"][:2] == ["review", "close"] for c in self._calls("ap")))
+    # spec: specs/ap/review.md#R20
+    def test_53_series_limit_checked_before_start_and_forwards_lead_decision(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        self.cfg["diff"] = "".join(f"diff --git a/f{n}.py b/f{n}.py\n+line_{n}_" + "x" * 90 + "\n" for n in range(3))
+        # 1) 18 runs + 3 parts > 20 -> refused series_limit before ap review start.
+        self.cfg["series_out"] = json.dumps({"series": "pr10", "runs": 18, "limit": 20, "output_tokens": 360000, "cost_usd": 54.0, "costed": 18})
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("series_limit: "), r.stderr)
+        self.assertIn("18", r.stderr)
+        self.assertIn("3", r.stderr)
+        self.assertIn("$54.00", r.stderr)
+        self.assertIn("$9.00", r.stderr)
+        self.assertEqual(len(self._calls("series_of")), 1)
+        self.assertEqual(self._calls("series_of")[0]["argv"], ["--series-of", f"pr10-r1-p1-{HEAD[:8]}"])
+        self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+        self.assertEqual(self._calls("ap-adhoc-run"), [])
+        # 2) 17 runs + 3 parts == 20 -> goes on.
+        self.cfg["series_out"] = json.dumps({"series": "pr10", "runs": 17, "limit": 20, "output_tokens": 340000, "cost_usd": None, "costed": 0})
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+        self.assertEqual(len(self._calls("ap-adhoc-run")), 3)
+        # 3) 18 runs + 3 parts with --lead-decision -> goes on and every start carries it.
+        self.cfg["series_out"] = json.dumps({"series": "pr10", "runs": 18, "limit": 20, "output_tokens": 360000, "cost_usd": 54.0, "costed": 18})
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g, "--part", "180", "--lead-decision", "act-rq-x"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+        adhoc_calls = self._calls("ap-adhoc-run")
+        self.assertEqual(len(adhoc_calls), 3)
+        for c in adhoc_calls:
+            i = c["argv"].index("--lead-decision")
+            self.assertEqual(c["argv"][i + 1], "act-rq-x")
+        # 4) Count fails (non-zero exit or non-JSON) -> goes on.
+        for bad in ({"series_rc": 1}, {"series_rc": 0, "series_out": "not json"}):
+            self.cfg.update(bad); self._save()
+            self.log.unlink(missing_ok=True)
+            r = self._run(REVIEW, self._rargs(g, "--part", "180"))
+            self.assertEqual(r.returncode, 0, (bad, r.stderr))
+            self.assertTrue(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
 if __name__ == "__main__": unittest.main()

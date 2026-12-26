@@ -3,7 +3,7 @@
 import argparse, concurrent.futures as cf, fnmatch, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 p = argparse.ArgumentParser(); p.add_argument("pr", type=int); p.add_argument("--intent", required=True); p.add_argument("--goal-file", required=True); p.add_argument("--author-model", required=True)
-for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--again", None), ("--since", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
+for f, d in [("--unit", None), ("--owner-word", None), ("--gate-word", None), ("--again", None), ("--lead-decision", None), ("--since", None), ("--model", None), ("--status-file", None), ("--repo", os.environ.get("LEAD_REPO", "")), ("--session", os.environ.get("LEAD_SESSION") or "lead-review"), ("--clone", os.environ.get("LEAD_CLONE", "/root/workspace/platforms/lifecycle-platform")), ("--dir", os.getcwd())]: p.add_argument(f, default=d)
 p.add_argument("--effort", default=None, choices=("low", "medium", "high")); p.add_argument("--round", type=int, default=1); p.add_argument("--runtime", default="claude", choices=("claude",)); p.add_argument("--part", type=int, default=int(os.environ.get("LEAD_REVIEW_PART", "95000")))
 a = p.parse_args()
 def run(argv, timeout=60, **kw):
@@ -380,6 +380,34 @@ def diff_files_in_part(part):
     return out
 parts = split_diff(diff, a.part)
 if not parts: fail("empty_diff", "diff split produced no parts")
+def check_series_limit(trace_id, num_parts):
+    if a.lead_decision:
+        return
+    r = run(["ap-adhoc-run", "--series-of", trace_id], timeout=30)
+    if r.returncode != 0 or not r.stdout.strip():
+        return
+    try:
+        info = json.loads(r.stdout.strip().splitlines()[-1])
+    except ValueError:
+        return
+    if not isinstance(info, dict):
+        return
+    runs, limit = info.get("runs"), info.get("limit")
+    if type(runs) is not int or type(limit) is not int or runs + num_parts <= limit:
+        return
+    series = info.get("series") or trace_id
+    cost, costed = info.get("cost_usd"), info.get("costed")
+    out_tok = info.get("output_tokens")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool) and type(costed) is int and costed > 0:
+        mean = cost / costed
+        spent = f"${cost:.2f} recorded for {costed} of {runs} run(s), est. +${mean * num_parts:.2f} for {num_parts} part(s)"
+    elif type(out_tok) is int and runs > 0:
+        mean = out_tok / runs
+        spent = f"{out_tok:,} output tokens, est. +{int(round(mean * num_parts)):,} for {num_parts} part(s)"
+    else:
+        spent = f"{runs} run(s) recorded"
+    fail("series_limit", f"{series}: {runs} runs + {num_parts} part(s) exceeds limit {limit} ({spent}); pass --lead-decision <key>")
+check_series_limit(f"pr{a.pr}-r{a.round}-p1-{head[:8]}", len(parts))
 def gate_section(files):
     if not files: return ""
     items = "\n".join(f"- {f}" for f in files)
@@ -421,8 +449,9 @@ def read_dir_args(raw_dirs):
 own = bool((a.owner_word or standing_pair or not cross_family) and model_family and author_family and model_family == author_family)
 role, guard = ("same_family_review", []) if own else ("cross_family_review", ["--author-family", author_family] if author_family else [])
 read_dirs = read_dir_args([a.clone, "/root/.agents", "/root/workspace/external/reference-docs"])
+ld_args = ["--lead-decision", a.lead_decision] if a.lead_decision else []
 def run_adhoc(tag, src, out):
-    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
+    return run(["ap-adhoc-run", "--trace-id", f"pr{a.pr}-r{a.round}-{tag}-{head[:8]}", "--runtime", "claude", "--effort", effort, "--task", "review", "--role", role, "--lane", "execution_order", *guard, *ld_args, "--prompt-file", src, "--out", out, "--timeout", "900", "--session", a.session] + read_dirs + ["--model", "opus"], timeout=960)
 def ask_part(i, again=""):
     src, out = f"{stem}.p{i + 1}{again}.md", f"{stem}.p{i + 1}{again}.out.md"; Path(out).unlink(missing_ok=True); Path(src).write_text(prompt((f" Part {i + 1} of {len(parts)}. A run of its own reads each other part, and none follows here: give the verdict on this part now." if len(parts) > 1 else "") + (f" An earlier run on this text ended without a verdict: open files only below {', '.join(read_dirs[1::2])}, because a refused path ends the run, and let the verdict be the first line of your answer." if again else ""), parts[i], part_gates[i]), encoding="utf-8")
     r = run_adhoc(f"p{i + 1}{again}", src, out)
