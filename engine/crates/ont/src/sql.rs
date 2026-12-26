@@ -1339,13 +1339,13 @@ impl SqlRead<'_> {
 
     /// Whether a live head is a candidate for `condition` (R6): `"$key"` matches
     /// keys directly; a stale head is always kept; with `condition.narrow`
-    /// (`search` only), a fresh head of complete coverage on which any necessary
-    /// `eq`/`in` leaf is definitely false (declared JSON type not matching any
-    /// value, or R11 null) is dropped; otherwise it is kept if it holds one of
-    /// the chosen condition's values, or if reading it can change more of the
-    /// answer than `scanned` (including `condition.fit` in aggregate). The
-    /// schema version it was written under is not asked: what that version could
-    /// have changed shows in the values themselves.
+    /// (`search` and `render`), a fresh head of complete coverage on which any
+    /// necessary `eq`/`in` leaf is definitely false (declared JSON type not
+    /// matching any value, or R11 null) is dropped; otherwise it is kept if it
+    /// holds one of the chosen condition's values, or if reading it can change
+    /// more of the answer than `scanned` (including `condition.fit` in
+    /// aggregate). The schema version it was written under is not asked: what
+    /// that version could have changed shows in the values themselves.
     fn candidate(
         &self,
         schema: &Schema,
@@ -1592,12 +1592,12 @@ impl SqlRead<'_> {
                     == search::Tri::False
             })
     }
-    /// Build a [`ont_sql::CandidatePushdown`] ONLY for narrowed `search`
-    /// reads (`cond.narrow` true) when `where` contains no `unresolved` clause:
-    /// keeps up to 4 necessary `eq`/`in` leaves in filter order, dropping any
-    /// leaf without a pushed form alone instead of the whole pushdown
-    /// (`specs/ont/read-sql.md` R46). `fit` is aggregate-only and never set
-    /// alongside `narrow` (checked by `debug_assert!`).
+    /// Build a [`ont_sql::CandidatePushdown`] ONLY for narrowed `search` and
+    /// `render` reads (`cond.narrow` true) when `where` contains no `unresolved`
+    /// clause: keeps up to 4 necessary `eq`/`in` leaves in filter order,
+    /// dropping any leaf without a pushed form alone instead of the whole
+    /// pushdown (`specs/ont/read-sql.md` R46). `fit` is aggregate-only and never
+    /// set alongside `narrow` (checked by `debug_assert!`).
     fn build_candidate_pushdown(
         schema: &Schema,
         ty_def: &ObjectType,
@@ -1794,7 +1794,7 @@ impl AroundSource for SqlRead<'_> {
         let Some(cond) = condition else {
             return Ok(None);
         };
-        if !self.null_rule || limit == 0 || cond.property == "$key" {
+        if !cond.narrow || limit == 0 || cond.property == "$key" {
             return Ok(None);
         }
         let mut all_props = used.clone();
@@ -3676,14 +3676,10 @@ mod tests {
                 null_rule: true,
                 window: 100,
             };
-            let a_legacy = search::read_search_selected(
-                &ctx, &req, None, 50, SCAN_LIMIT, &legacy_rd, &principal,
-            )
-            .unwrap();
-            let a_pushed = search::read_search_selected(
-                &ctx, &req, None, 50, SCAN_LIMIT, &pushed_rd, &principal,
-            )
-            .unwrap();
+            let a_legacy =
+                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &legacy_rd, &principal).unwrap();
+            let a_pushed =
+                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &pushed_rd, &principal).unwrap();
             let (Answer::Enveloped { result: rl, .. }, Answer::Enveloped { result: rp, .. }) =
                 (a_legacy, a_pushed)
             else {
@@ -3849,8 +3845,7 @@ mod tests {
             continuation: None,
         };
         let Answer::Enveloped { result, .. } =
-            search::read_search_selected(&ctx, &req, None, 10, SCAN_LIMIT, &rd, &principal)
-                .unwrap()
+            search::read_search(&ctx, &req, 10, SCAN_LIMIT, &rd, &principal).unwrap()
         else {
             panic!("expected enveloped answer");
         };
@@ -3943,22 +3938,14 @@ mod tests {
                 null_rule: true,
                 window: 100,
             };
-            let Answer::Enveloped { result: rl, .. } = search::read_search_selected(
-                &ctx,
-                &req,
-                None,
-                50,
-                SCAN_LIMIT,
-                &unpushed_rd,
-                &principal,
-            )
-            .unwrap() else {
+            let Answer::Enveloped { result: rl, .. } =
+                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &unpushed_rd, &principal).unwrap()
+            else {
                 panic!("expected enveloped answer");
             };
-            let Answer::Enveloped { result: rp, .. } = search::read_search_selected(
-                &ctx, &req, None, 50, SCAN_LIMIT, &pushed_rd, &principal,
-            )
-            .unwrap() else {
+            let Answer::Enveloped { result: rp, .. } =
+                search::read_search(&ctx, &req, 50, SCAN_LIMIT, &pushed_rd, &principal).unwrap()
+            else {
                 panic!("expected enveloped answer");
             };
             assert_eq!(rp, rl, "pushed vs unpushed mismatch for {:?}", req.filter);
@@ -4405,5 +4392,639 @@ mod tests {
             let limit = 1 + (next() % 10);
             let _ = run_pair(&rand_rows, filter, limit);
         }
+    }
+
+    fn render_pushdown_test_set() -> SchemaSet {
+        let raw = serde_json::to_vec(&json!({
+            "format": "ontology-schema/v1",
+            "domain": "work",
+            "version": 1,
+            "namespace": {"instance": "test", "account": "root"},
+            "scope_keys": ["tenant"],
+            "object_types": {
+                "intent": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {"title": {"type": "string", "required": true}}
+                },
+                "request": {
+                    "owner": "ontology",
+                    "primary_key": {"from": "$action_id"},
+                    "properties": {
+                        "intent": {"type": {"ref": "intent"}, "required": false},
+                        "status": {"type": "string", "required": true},
+                        "note": {"type": "string", "required": false}
+                    }
+                }
+            },
+            "link_types": {
+                "intent_link": {
+                    "from": "request",
+                    "via": "intent",
+                    "to": "intent",
+                    "cardinality": "many_to_one",
+                    "names": {"forward": "intent_target", "reverse": "requests"}
+                }
+            },
+            "views": {
+                "requests_of_intent": {
+                    "object_type": "request",
+                    "args": ["intent"],
+                    "filter": {"eq": ["intent", "$intent"]},
+                    "order": [{"property": "status", "direction": "asc"}],
+                    "columns": [
+                        {"header": "Key", "property": "$key"},
+                        {"header": "Status", "property": "status"}
+                    ]
+                },
+                "requests_conj": {
+                    "object_type": "request",
+                    "args": ["intent"],
+                    "filter": {"all": [
+                        {"eq": ["intent", "$intent"]},
+                        {"eq": ["status", "ready"]}
+                    ]},
+                    "order": [{"property": "status", "direction": "asc"}],
+                    "columns": [
+                        {"header": "Key", "property": "$key"},
+                        {"header": "Status", "property": "status"}
+                    ]
+                }
+            },
+            "grants": [{
+                "principal": "agent",
+                "scope": {"tenant": "public"},
+                "read": ["intent", "request"],
+                "derive": ["intent", "request"],
+                "actions": []
+            }]
+        }))
+        .unwrap();
+        let checked = ont_core::schema::Schema::check_bytes(&raw, &BTreeSet::new()).unwrap();
+        SchemaSet::new(vec![checked]).unwrap()
+    }
+
+    #[test]
+    fn render_pushes_down_single_ref_eq_while_around_and_aggregate_do_not() {
+        // spec: specs/ont/read-sql.md#R6
+        // spec: specs/ont/read-sql.md#R46
+        // spec: specs/ont/read.md#R32
+        let set = render_pushdown_test_set();
+        let schema = set.schema("work").unwrap();
+        let pin = set.pin("work").unwrap().clone();
+        let ref_id = json!({
+            "object_type": "intent",
+            "namespace": {"instance": "test", "account": "root"},
+            "native_key": "int-1"
+        });
+        let rows = vec![spy_row(
+            1,
+            "r1",
+            "public",
+            Coverage::Complete,
+            5000,
+            pin,
+            false,
+            BTreeMap::from([
+                ("intent".into(), Knowledge::Value(ref_id.clone())),
+                ("status".into(), Knowledge::Value(json!("ready"))),
+            ]),
+        )];
+        let ctx = Context::new(PathBuf::new(), 1000);
+        let principal = crate::principal::Principal::bind(&set).unwrap();
+
+        // render: must ask the store for a projected page WITH a 1-term pushdown on `intent`.
+        let render_spy = PushdownSpy {
+            rows: rows.clone(),
+            enable_pushdown_filter: true,
+            seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+            heads_by_keys_calls: std::cell::Cell::new(0),
+            forbid_scans: false,
+        };
+        let render_rd = SqlRead {
+            set: &set,
+            source: Some((&render_spy, schema)),
+            null_rule: false,
+            window: 100,
+        };
+        let render_req = RenderRequest::parse(
+            json!({"op": "render", "view": "requests_of_intent", "args": {"intent": "int-1"}})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let Answer::Plain(r_ans) =
+            crate::render::read_render(&ctx, &render_req, &render_rd, &principal).unwrap()
+        else {
+            panic!("expected plain render answer");
+        };
+        assert_eq!(r_ans["rows"], json!(1), "{r_ans}");
+        let render_pds = render_spy.seen_pushdowns.borrow();
+        let pd = render_pds
+            .first()
+            .and_then(Option::as_ref)
+            .expect("render must ask the store for a page WITH a pushdown");
+        assert_eq!(pd.terms.len(), 1, "{pd:?}");
+        assert_eq!(pd.terms[0].property, "intent");
+        assert_eq!(pd.terms[0].form, PushdownForm::Ref);
+        assert_eq!(pd.terms[0].values, vec!["int-1"]);
+
+        // around with the exact same filter: must ask without a pushdown.
+        let around_spy = PushdownSpy {
+            rows: rows.clone(),
+            enable_pushdown_filter: true,
+            seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+            heads_by_keys_calls: std::cell::Cell::new(0),
+            forbid_scans: false,
+        };
+        let around_rd = SqlRead {
+            set: &set,
+            source: Some((&around_spy, schema)),
+            null_rule: false,
+            window: 100,
+        };
+        let around_req = crate::around::AroundRequest::parse(
+            json!({
+                "op": "search_around",
+                "from": {"object_type": "request", "where": {"eq": ["intent", ref_id]}},
+                "path": ["intent_target"]
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let _ = crate::around::read_around(&ctx, &around_req, &around_rd, &principal).unwrap();
+        assert!(
+            around_spy
+                .seen_pushdowns
+                .borrow()
+                .iter()
+                .all(Option::is_none),
+            "around must not push down: {:?}",
+            around_spy.seen_pushdowns.borrow()
+        );
+
+        // aggregate with the exact same filter: must ask without a pushdown.
+        let agg_spy = PushdownSpy {
+            rows,
+            enable_pushdown_filter: true,
+            seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+            heads_by_keys_calls: std::cell::Cell::new(0),
+            forbid_scans: false,
+        };
+        let agg_rd = SqlRead {
+            set: &set,
+            source: Some((&agg_spy, schema)),
+            null_rule: true,
+            window: 100,
+        };
+        let filter = Filter::Eq("intent".into(), ref_id);
+        let plan = crate::aggregate::Plan {
+            object_type: "request",
+            filter: Some(&filter),
+            group_by: Vec::new(),
+            metrics: vec![crate::aggregate::Metric::Count],
+            sql: true,
+        };
+        let _ = crate::aggregate::read_plan(&ctx, &plan, &agg_rd, &principal).unwrap();
+        assert!(
+            agg_spy.seen_pushdowns.borrow().iter().all(Option::is_none),
+            "aggregate must not push down: {:?}",
+            agg_spy.seen_pushdowns.borrow()
+        );
+    }
+
+    /// Test wrapper that disables `CandidateCondition::narrow` on candidate scans.
+    struct UnnarrowedRead<'a>(&'a SqlRead<'a>);
+
+    impl AroundSource for UnnarrowedRead<'_> {
+        fn schema_set(&self) -> &SchemaSet {
+            AroundSource::schema_set(self.0)
+        }
+        fn head_access(&self, id: &Id) -> Result<Option<HeadAccess>, StoreRefusal> {
+            AroundSource::head_access(self.0, id)
+        }
+        fn candidate_access(
+            &self,
+            ty: &str,
+            condition: Option<&CandidateCondition>,
+            now: u64,
+            limit: usize,
+            after: Option<&Id>,
+            scopes: &[Scope],
+        ) -> Result<Vec<HeadAccess>, StoreRefusal> {
+            let off = condition.map(|c| CandidateCondition {
+                property: c.property.clone(),
+                values: c.values.clone(),
+                used: c.used.clone(),
+                absent: c.absent,
+                has_unresolved: c.has_unresolved,
+                fit: c.fit,
+                narrow: false,
+                necessary: c.necessary.clone(),
+            });
+            self.0
+                .candidates(ty, off.as_ref(), now, limit, after, scopes, None)
+        }
+        fn head_after_access(
+            &self,
+            access: &HeadAccess,
+        ) -> Result<Option<SchemaHead>, StoreRefusal> {
+            self.0.head_after_access(access)
+        }
+        fn heads_after_access(
+            &self,
+            accesses: &[HeadAccess],
+        ) -> Vec<Result<Option<SchemaHead>, StoreRefusal>> {
+            self.0.heads_after_access(accesses)
+        }
+        fn null_rule(&self) -> bool {
+            AroundSource::null_rule(self.0)
+        }
+    }
+
+    #[test]
+    fn render_narrow_equals_unnarrowed_across_head_kinds() {
+        // spec: specs/ont/read-sql.md#R5
+        // spec: specs/ont/read-sql.md#R6
+        // spec: specs/ont/read.md#R32
+        let set = render_pushdown_test_set();
+        let schema = set.schema("work").unwrap();
+        let cur_pin = set.pin("work").unwrap().clone();
+        let old_pin = ont_core::schema::SchemaPin {
+            domain: "work".into(),
+            version: 1,
+            sha256: "c".repeat(64),
+        };
+        let ref_id = |nk: &str| {
+            json!({
+                "object_type": "intent",
+                "namespace": {"instance": "test", "account": "root"},
+                "native_key": nk
+            })
+        };
+        let rows = vec![
+            // match
+            spy_row(
+                1,
+                "k1_match",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-1"))),
+                    ("status".into(), Knowledge::Value(json!("ready"))),
+                ]),
+            ),
+            // no match (second leaf false, first leaf matches)
+            spy_row(
+                2,
+                "k2_no_match",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-1"))),
+                    ("status".into(), Knowledge::Value(json!("other"))),
+                ]),
+            ),
+            // no match (first leaf missing, second leaf false -> ruled out by narrow)
+            spy_row(
+                3,
+                "k3_missing_first_false_second",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Missing),
+                    ("status".into(), Knowledge::Value(json!("other"))),
+                ]),
+            ),
+            // explicit missing
+            spy_row(
+                4,
+                "k4_explicit_missing",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Missing),
+                    ("status".into(), Knowledge::Missing),
+                ]),
+            ),
+            // absent optional ref property (ontology-owned, null_rule=false in render)
+            spy_row(
+                5,
+                "k5_absent",
+                "public",
+                Coverage::Complete,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([("status".into(), Knowledge::Value(json!("ready")))]),
+            ),
+            // partial coverage
+            spy_row(
+                6,
+                "k6_partial",
+                "public",
+                Coverage::Partial,
+                5000,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Value(json!("other"))),
+                ]),
+            ),
+            // stale head
+            spy_row(
+                7,
+                "k7_stale",
+                "public",
+                Coverage::Complete,
+                999,
+                cur_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(ref_id("int-2"))),
+                    ("status".into(), Knowledge::Value(json!("other"))),
+                ]),
+            ),
+            // value of another JSON type (earlier schema version)
+            spy_row(
+                8,
+                "k8_wrong_type",
+                "public",
+                Coverage::Complete,
+                5000,
+                old_pin.clone(),
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(json!("not-a-ref"))),
+                    ("status".into(), Knowledge::Value(json!(42))),
+                ]),
+            ),
+            // corrupt ref value (malformed object without id fields)
+            spy_row(
+                9,
+                "k9_corrupt_value",
+                "public",
+                Coverage::Complete,
+                5000,
+                old_pin,
+                false,
+                BTreeMap::from([
+                    ("intent".into(), Knowledge::Value(json!({"bad": true}))),
+                    ("status".into(), Knowledge::Missing),
+                ]),
+            ),
+        ];
+
+        let ctx = Context::new(PathBuf::new(), 1000);
+        let principal = crate::principal::Principal::bind(&set).unwrap();
+        let req = RenderRequest::parse(
+            json!({"op": "render", "view": "requests_conj", "args": {"intent": "int-1"}})
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let spy = PushdownSpy {
+            rows: rows.clone(),
+            enable_pushdown_filter: true,
+            seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+            heads_by_keys_calls: std::cell::Cell::new(0),
+            forbid_scans: false,
+        };
+        let rd = SqlRead {
+            set: &set,
+            source: Some((&spy, schema)),
+            null_rule: false,
+            window: 100,
+        };
+        let Answer::Plain(narrow_ans) =
+            crate::render::read_render(&ctx, &req, &rd, &principal).unwrap()
+        else {
+            panic!("expected plain render answer");
+        };
+        let Answer::Plain(off_ans) =
+            crate::render::read_render(&ctx, &req, &UnnarrowedRead(&rd), &principal).unwrap()
+        else {
+            panic!("expected plain render answer");
+        };
+        assert_eq!(narrow_ans, off_ans);
+        assert_eq!(narrow_ans["rows"], json!(1));
+        assert_eq!(
+            narrow_ans["markdown"].as_str().unwrap(),
+            off_ans["markdown"].as_str().unwrap()
+        );
+        assert!(
+            spy.seen_pushdowns
+                .borrow()
+                .first()
+                .is_some_and(Option::is_some),
+            "render must push down conjunction terms"
+        );
+
+        // Also check corrupt payload (`head_row` fails `store_failure`):
+        // - on a non-false head, both narrow on and off fail `store_failure`.
+        // - on a definitely-false head, narrow on skips the payload read (R5).
+        struct CorruptRowSpy {
+            inner: PushdownSpy,
+            bad_seq: i64,
+        }
+        impl DomainRead for CorruptRowSpy {
+            fn head(&self, object_type: &str, key: &str) -> Result<Option<Head>, ont_sql::Refusal> {
+                self.inner.head(object_type, key)
+            }
+            fn history(
+                &self,
+                object_type: &str,
+                key: &str,
+            ) -> Result<Vec<ont_sql::HistoryRow>, ont_sql::Refusal> {
+                self.inner.history(object_type, key)
+            }
+            fn head_row(&self, head: &Head) -> Result<ont_sql::HistoryRow, ont_sql::Refusal> {
+                if head.sequence == self.bad_seq {
+                    return Err(ont_sql::Refusal {
+                        code: "store_failure",
+                        violations: Vec::new(),
+                    });
+                }
+                self.inner.head_row(head)
+            }
+            fn heads_by_keys(
+                &self,
+                keys: &[(&str, &str)],
+            ) -> Result<Vec<ont_sql::HeadWithRow>, ont_sql::Refusal> {
+                Ok(keys
+                    .iter()
+                    .map(|(ty, k)| match self.head(ty, k)? {
+                        Some(h) => Ok(Some((h.clone(), self.head_row(&h)?))),
+                        None => Ok(None),
+                    })
+                    .collect())
+            }
+            fn head_access(
+                &self,
+                object_type: &str,
+                key: &str,
+            ) -> Result<Option<ont_sql::HeadAccess>, ont_sql::Refusal> {
+                self.inner.head_access(object_type, key)
+            }
+            fn scan_heads(
+                &self,
+                object_type: &str,
+                after_key: Option<&str>,
+                limit: usize,
+            ) -> Result<Vec<ont_sql::HeadAccess>, ont_sql::Refusal> {
+                self.inner.scan_heads(object_type, after_key, limit)
+            }
+            fn live_keys(
+                &self,
+                object_type: &str,
+                limit: usize,
+            ) -> Result<Vec<String>, ont_sql::Refusal> {
+                self.inner.live_keys(object_type, limit)
+            }
+            fn object_view_page(
+                &self,
+                object_type: &str,
+                after_key: Option<&str>,
+                limit: usize,
+            ) -> Result<Vec<ObjectViewRow>, ont_sql::Refusal> {
+                self.inner.object_view_page(object_type, after_key, limit)
+            }
+            fn object_view_projected_page(
+                &self,
+                object_type: &str,
+                after_key: Option<&str>,
+                limit: usize,
+                props: &[&str],
+                pushdown: Option<&ont_sql::CandidatePushdown>,
+            ) -> Result<Option<Vec<ObjectViewRow>>, ont_sql::Refusal> {
+                self.inner.object_view_projected_page(
+                    object_type,
+                    after_key,
+                    limit,
+                    props,
+                    pushdown,
+                )
+            }
+            fn latest_install_provenance(
+                &self,
+            ) -> Result<ont_sql::InstallProvenance, ont_sql::Refusal> {
+                self.inner.latest_install_provenance()
+            }
+            fn history_page(
+                &self,
+                before_seq: Option<i64>,
+                limit: usize,
+            ) -> Result<Vec<ont_sql::HistoryRow>, ont_sql::Refusal> {
+                self.inner.history_page(before_seq, limit)
+            }
+            fn action_log_page(
+                &self,
+                query: &ont_sql::ActionLogQuery,
+                limit: usize,
+            ) -> Result<Vec<ont_sql::AppliedAction>, ont_sql::Refusal> {
+                self.inner.action_log_page(query, limit)
+            }
+            fn refused_actions_page(
+                &self,
+                query: &ont_sql::RefusedActionsQuery,
+                limit: usize,
+            ) -> Result<Vec<ont_sql::RefusedAction>, ont_sql::Refusal> {
+                self.inner.refused_actions_page(query, limit)
+            }
+            fn types_read(
+                &self,
+                schema: &Schema,
+                def: &FunctionDef,
+            ) -> Result<BTreeSet<String>, ont_sql::SelectRefusal> {
+                self.inner.types_read(schema, def)
+            }
+            fn run_select(
+                &self,
+                schema: &Schema,
+                def: &FunctionDef,
+                args: &BTreeMap<String, Value>,
+                now: u64,
+            ) -> Result<ont_sql::SelectRows, ont_sql::SelectRefusal> {
+                self.inner.run_select(schema, def, args, now)
+            }
+            fn action_count(&self) -> Result<usize, ont_sql::Refusal> {
+                self.inner.action_count()
+            }
+            fn find_action(
+                &self,
+                action_id: &str,
+            ) -> Result<Option<ont_sql::LoggedAction>, ont_sql::Refusal> {
+                self.inner.find_action(action_id)
+            }
+            fn last_applied_seq(&self) -> Result<Option<u64>, ont_sql::Refusal> {
+                self.inner.last_applied_seq()
+            }
+        }
+        let corrupt_match = CorruptRowSpy {
+            inner: PushdownSpy {
+                rows: rows.clone(),
+                enable_pushdown_filter: true,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            },
+            bad_seq: 1, // k1_match
+        };
+        let cm_rd = SqlRead {
+            set: &set,
+            source: Some((&corrupt_match, schema)),
+            null_rule: false,
+            window: 100,
+        };
+        assert!(matches!(
+            crate::render::read_render(&ctx, &req, &cm_rd, &principal),
+            Err(Failure::Internal(i)) if i.code == "store_failure"
+        ));
+        assert!(matches!(
+            crate::render::read_render(&ctx, &req, &UnnarrowedRead(&cm_rd), &principal),
+            Err(Failure::Internal(i)) if i.code == "store_failure"
+        ));
+
+        let corrupt_false = CorruptRowSpy {
+            inner: PushdownSpy {
+                rows,
+                enable_pushdown_filter: true,
+                seen_pushdowns: std::cell::RefCell::new(Vec::new()),
+                heads_by_keys_calls: std::cell::Cell::new(0),
+                forbid_scans: false,
+            },
+            bad_seq: 3, // k3_missing_first_false_second
+        };
+        let cf_rd = SqlRead {
+            set: &set,
+            source: Some((&corrupt_false, schema)),
+            null_rule: false,
+            window: 100,
+        };
+        let Answer::Plain(cf_narrow) =
+            crate::render::read_render(&ctx, &req, &cf_rd, &principal).unwrap()
+        else {
+            panic!("expected plain render answer");
+        };
+        assert_eq!(cf_narrow["markdown"], narrow_ans["markdown"]);
+        assert!(matches!(
+            crate::render::read_render(&ctx, &req, &UnnarrowedRead(&cf_rd), &principal),
+            Err(Failure::Internal(i)) if i.code == "store_failure"
+        ));
     }
 }

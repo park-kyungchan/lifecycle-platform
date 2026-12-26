@@ -583,8 +583,8 @@ pub(crate) fn readable_implementers(
 /// leaf reachable through `all` nodes, otherwise the first non-`"$key"` one;
 /// disjunction/negation cannot supply one. Collects all necessary non-`"$key"`
 /// `eq`/`in` leaves in filter order, tracks whether the root filter contains
-/// any `unresolved` clause, and enables `narrow` when requested and the chosen
-/// property is not `"$key"`.
+/// any `unresolved` clause, and enables `narrow` when requested (`search` and
+/// `render`) and the chosen property is not `"$key"`.
 pub(crate) fn candidate_condition(
     filter: Option<&Filter>,
     used: &BTreeSet<String>,
@@ -663,13 +663,12 @@ pub(crate) fn read_search(
     tx: &dyn AroundSource,
     principal: &Principal,
 ) -> Result<Answer, Failure> {
-    read_search_selected_inner(ctx, req, None, limit, scan_limit, tx, principal, false)
+    read_search_selected(ctx, req, None, limit, scan_limit, tx, principal)
 }
 
 /// `read_search` with the `select` of the second store core
-/// (`specs/ont/read-sql.md` R9) and `narrow` candidate filtering (R6): its
-/// names are checked after the type is admitted and the filter checked, before
-/// the continuation is decoded.
+/// (`specs/ont/read-sql.md` R9): its names are checked after the type is
+/// admitted and the filter checked, before the continuation is decoded.
 pub(crate) fn read_search_selected(
     ctx: &Context,
     req: &SearchRequest,
@@ -679,28 +678,12 @@ pub(crate) fn read_search_selected(
     tx: &dyn AroundSource,
     principal: &Principal,
 ) -> Result<Answer, Failure> {
-    read_search_selected_inner(ctx, req, select, limit, scan_limit, tx, principal, true)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn read_search_selected_inner(
-    ctx: &Context,
-    req: &SearchRequest,
-    select: Option<&[String]>,
-    limit: usize,
-    scan_limit: usize,
-    tx: &dyn AroundSource,
-    principal: &Principal,
-    narrow: bool,
-) -> Result<Answer, Failure> {
     let set = tx.schema_set();
     let revision = principal.revision()?;
     if set.schema_of(&req.object_type).is_none()
         && let Some(schema) = set.schema_of_interface(&req.object_type)
     {
-        return read_interface_search(
-            ctx, req, select, limit, scan_limit, tx, principal, schema, narrow,
-        );
+        return read_interface_search(ctx, req, select, limit, scan_limit, tx, principal, schema);
     }
     // A type that does not exist and one the principal may not read look the
     // same, before anything else about the request is judged.
@@ -740,7 +723,7 @@ fn read_search_selected_inner(
             })
         }
     };
-    let condition = candidate_condition(req.filter.as_ref(), &used, narrow);
+    let condition = candidate_condition(req.filter.as_ref(), &used, true);
     let admission = principal
         .authority()
         .admit(principal.session())
@@ -1276,7 +1259,6 @@ fn read_interface_search(
     tx: &dyn AroundSource,
     principal: &Principal,
     schema: &Schema,
-    narrow: bool,
 ) -> Result<Answer, Failure> {
     let set = tx.schema_set();
     let revision = principal.revision()?;
@@ -1315,7 +1297,7 @@ fn read_interface_search(
                 })?,
         ),
     };
-    let condition = candidate_condition(req.filter.as_ref(), &used, narrow);
+    let condition = candidate_condition(req.filter.as_ref(), &used, true);
     let admission = principal
         .authority()
         .admit(principal.session())

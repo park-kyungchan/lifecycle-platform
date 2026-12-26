@@ -1365,8 +1365,13 @@ fn narrow_search_leaves_around_aggregate_render_unchanged() {
     );
     assert_eq!(around["result"]["basis"]["scanned"], 2, "{around}");
 
-    // For render, 10,000 heads with status=Missing and route=subject still hit
-    // result_too_large because render does not set narrow=true.
+    // For render, 10,000 heads with status=Missing and route=subject are ruled
+    // out by the necessary second leaf, so render succeeds with the exact same
+    // markdown as a store without those heads.
+    let f_empty = Fixture::new(&narrow_schema(1, "string"));
+    let r_empty = f_empty.ask("render", &json!({"view": "narrowed_view"}));
+    assert_eq!(r_empty["status"], "ok", "{r_empty}");
+
     let f_render = Fixture::new(&narrow_schema(1, "string"));
     let edits: Vec<_> = (0..10_001)
         .map(|i| {
@@ -1386,7 +1391,8 @@ fn narrow_search_leaves_around_aggregate_render_unchanged() {
         .collect();
     f_render.append_edits(edits);
     let r = f_render.ask("render", &json!({"view": "narrowed_view"}));
-    assert_eq!(r["code"], "result_too_large", "{r}");
+    assert_eq!(r["status"], "ok", "{r}");
+    assert_eq!(r["markdown"], r_empty["markdown"], "{r}");
     // Search on the exact same store answers with scanned=0.
     let s = f_render.ask("search", &json!({"object_type": "item", "where": filter}));
     assert_eq!(s["status"], "ok", "{s}");

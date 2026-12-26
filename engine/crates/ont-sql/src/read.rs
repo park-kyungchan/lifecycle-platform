@@ -92,9 +92,9 @@ pub struct PushdownTerm {
 
 /// Optional R6-preserving predicate pushdown hint for
 /// [`DomainRead::object_view_projected_page`]: narrows scanned live heads to a
-/// sound superset of the narrowed `search` candidates for necessary `eq` / `in`
-/// leaves on indexed reference or scalar properties while Rust
-/// post-verification keeps exact parity (`specs/ont/read-sql.md` R46).
+/// sound superset of the narrowed `search` and `render` candidates for
+/// necessary `eq` / `in` leaves on indexed reference or scalar properties while
+/// Rust post-verification keeps exact parity (`specs/ont/read-sql.md` R46).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidatePushdown {
     /// Current query timestamp (`ctx.now`).
