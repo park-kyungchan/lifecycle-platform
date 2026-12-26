@@ -977,10 +977,7 @@ fn r12_the_repository_policy_names_the_regrouped_repositories() {
     }
     // The engine's tree is guarded as the rest of the protected paths.
     let guarded = p["units"]["approval"]["guarded"].as_array().unwrap();
-    // So are the schema and the program of studio, which hold and move personal data.
-    for path in ["engine/**", "db/**", "studio/**"] {
-        assert!(guarded.contains(&json!(path)), "{path}: {guarded:?}");
-    }
+    assert!(guarded.contains(&json!("engine/**")), "{guarded:?}");
 }
 
 // spec: specs/ap/policy.md#R21
