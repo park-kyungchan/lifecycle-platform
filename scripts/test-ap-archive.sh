@@ -231,7 +231,7 @@ printf '{"recipient":"%s"}\n' "$rcp" > "$t/c-noremote.json"
 printf '{"remote":"r:vps-store-backup-enc"}\n' > "$t/c-norecipient.json"
 export AP_BACKUP_CONFIG=$t/c.json AP_ARCHIVE_STATE=$state AP_ARCHIVE_ROOTS="$t/tree/a:$t/tree/b" AP_ARCHIVE_NOW=2026-12-11T14:00:00Z
 ep() { date -u -d "$1" +%s; }
-old=$(ep 2026-11-01T00:00:00Z); new=$(ep 2026-12-10T00:00:00Z); cutoff=$(ep 2026-12-04T14:00:00Z)
+old=$(ep 2026-11-01T00:00:00Z); new=$(ep 2026-12-10T00:00:00Z); cutoff=$(ep 2026-12-09T14:00:00Z)
 mk() { mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" > "$1"; touch -d "@$3" "$1"; }
 
 # The scratch tree: two roots, sessions with and without a directory, old and new files, links, and FIFOs where a
@@ -305,8 +305,8 @@ run plan no-such-class; p1=$rc; e1=$(cat "$t/err"); run upload no-such-class
 # spec: specs/ap/archive.md#R10
 rm -rf -- "$state"; reset
 run plan session-records
-plan_want='{"class":"session-records","cutoff":"2026-12-04T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1}'
-{ [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 7 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
+plan_want='{"class":"session-records","cutoff":"2026-12-09T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1,"left_sessions":0,"left_bytes":0}'
+{ [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 2 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
 { [ ! -e "$state" ] && [ ! -s "$FAKE_LOG" ]; } && ok "plan reads neither settings, remote nor state: no state directory, no process" || bad "plan touched $(cat "$FAKE_LOG")"
 AP_ARCHIVE_ROOTS=$t/no-such-root run plan session-records
 { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["sessions"]')" = 0 ]; } && ok "plan exits 0 when nothing is selected" || bad "plan empty rc=$rc"
@@ -359,9 +359,9 @@ python3 -I -c '
 import gzip, sys
 sys.stdout.buffer.write(gzip.decompress(open(sys.argv[1], "rb").read()))' "$state/$id.manifest.gz" > "$t/manifest" 2> /dev/null
 msha=$(sha256sum < "$t/manifest" | cut -d' ' -f1)
-{ [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [[ "$id" =~ ^session-records-older-7d-20261211T140000Z-[0-9a-f]{8}$ ]] && [ "${id##*-}" = "${msha:0:8}" ] \
+{ [ "$rc" -eq 0 ] && [ ! -s "$t/err" ] && [[ "$id" =~ ^session-records-older-2d-20261211T140000Z-[0-9a-f]{8}$ ]] && [ "${id##*-}" = "${msha:0:8}" ] \
   && [ "$(js "$rec" 'r["state"]')" = verified ] && [ "$(js "$rec" 'r["sha256"]')" = "$msha" ]; } \
-  && ok "upload: exit 0, the id <class>-older-7d-<now>-<8 hex of the manifest>, the record verified, its sha256 that of the manifest" || bad "upload rc=$rc $rec $(cat "$t/err")"
+  && ok "upload: exit 0, the id <class>-older-2d-<now>-<8 hex of the manifest>, the record verified, its sha256 that of the manifest" || bad "upload rc=$rc $rec $(cat "$t/err")"
 want_manifest=$(python3 -I -c '
 import hashlib, json, os, sys
 rows = []
@@ -372,7 +372,7 @@ rows.sort(key=lambda r: r["path"])
 sys.stdout.write("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows))' "$A/s1.jsonl" "$A/s1/sub/tool.txt" "$A/s2.jsonl" "$B/s7.jsonl")
 [ "$(cat "$t/manifest")" = "$want_manifest" ] && ok "the manifest: one line a file, sorted by path (absolute without its first /), size, mtime_ns, st_ino, ctime_ns, sha256; nothing outside the three sessions" || bad "manifest $(cat "$t/manifest")"
 { [ "$(js "$rec" 'list(r)')" = "['id', 'class', 'cutoff', 'sessions', 'files', 'bytes', 'links_skipped', 'remote', 'remote_id', 'md5', 'remote_bytes', 'sha256', 'recipient_sha256', 'state', 'stable_stream', 'ciphertext_sha256']" ] \
-  && [ "$(js "$rec" '(r["class"], r["cutoff"], r["sessions"], r["files"], r["links_skipped"], r["recipient_sha256"])')" = "('session-records', '2026-12-04T14:00:00Z', 3, 4, 1, '$rcp_sha')" ] \
+  && [ "$(js "$rec" '(r["class"], r["cutoff"], r["sessions"], r["files"], r["links_skipped"], r["recipient_sha256"])')" = "('session-records', '2026-12-09T14:00:00Z', 3, 4, 1, '$rcp_sha')" ] \
   && [ "$(js "$rec" 'r["bytes"]')" = "$(js "$plan_want" 'r["bytes"]')" ] \
   && [ "$(js "$rec" 'r["remote"]')" = "r:vps-session-records-enc/$id.tar.zst.gpg" ] && [ "$(js "$rec" 'r["remote_id"]')" = "id-$id.tar.zst.gpg" ] \
   && [ "$(js "$rec" 'r["md5"]')" = "$(md5sum < "$remote/$id.tar.zst.gpg" | cut -d' ' -f1)" ] && [ "$(js "$rec" 'r["remote_bytes"]')" = "$(stat -c %s "$remote/$id.tar.zst.gpg")" ]; } \
@@ -817,7 +817,7 @@ test_task_dirs_plan_upload_verify_and_prune() {
   find "$work/eligible-git" -exec touch -h -d "@$old8" {} +
   # 3. Protected edu-lessons
   mk "$work/edu-lessons/keep.txt" 'lesson' "$old8"
-  # 4. Recent dir (< 7 days)
+  # 4. Recent dir (< 3 days)
   mk "$work/recent-dir/now.txt" 'fresh' "$new2"
   # 5. Open intent dir
   mk "$work/open-intent-dir/a.txt" 'open' "$old8"
@@ -1850,10 +1850,14 @@ for p in [
     "evals/intake/new-run/a.json", "evals/intake/new-run",
     "units/u-merged-new/a.txt", "units/u-merged-new",
     "arch/work-20261210/f", "arch/work-20261210",
+]:
+    os.utime(os.path.join(w5, p), (new_ts, new_ts))
+agy_new_ts = new_ts + 4 * 86400  # 2026-12-14T00:00:00Z (< 2d before 2026-12-15)
+for p in [
     "agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333/log.txt",
     "agy/acct-a/.gemini/antigravity-cli/brain/33333333-3333-3333-3333-333333333333",
 ]:
-    os.utime(os.path.join(w5, p), (new_ts, new_ts))
+    os.utime(os.path.join(w5, p), (agy_new_ts, agy_new_ts))
 os.utime(os.path.join(w5, "pg/ap-pg-20261201T034000Z.dump"), (d1_ts, d1_ts))
 os.utime(os.path.join(w5, "pg/ap-pg-20261202T034000Z.dump"), (d2_ts, d2_ts))
 os.utime(os.path.join(w5, "pg/ap-pg-20261203T034000Z.dump"), (d3_ts, d3_ts))
