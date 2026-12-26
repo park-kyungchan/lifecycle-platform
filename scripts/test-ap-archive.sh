@@ -1344,6 +1344,7 @@ test_rebuildable_plan_and_prune() {
   find "$work_rb/ws-git-tracked" -exec touch -h -d "@$old4" {} +
 
   # Excluded: target/ containing .git itself, nested .git (e.g. .venv/src/pkg/.git), and orphaned worktree (.git file -> missing gitdir)
+  mk_ign_repo "$work_rb/ws-git-inside" 'target/' "$old4"
   mkdir -p "$work_rb/ws-git-inside/target/.git"
   mk "$work_rb/ws-git-inside/target/a.txt" 'x' "$old4"
   mk_ign_repo "$work_rb/ws-nested-git/py" '.venv/' "$old4"
@@ -1361,7 +1362,8 @@ test_rebuildable_plan_and_prune() {
   mk "$work_rb/edu-lessons/wt/target/a.o" 'edu' "$old4"
   mk "$work_rb/ws-recent/wt/target/old.o" 'old' "$old4"
   mk "$work_rb/ws-recent/wt/target/new.o" 'new' "$new1"
-  mkdir -p "$work_rb/ws-symlink/wt" "$t/rb-ext-target"
+  mk_ign_repo "$work_rb/ws-symlink/wt" 'target' "$old4"
+  mkdir -p "$t/rb-ext-target"
   mk "$t/rb-ext-target/ext.o" 'ext' "$old4"
   ln -s "$t/rb-ext-target" "$work_rb/ws-symlink/wt/target"
   mk "$work_rb/ws-open-intent/wt/target/a.o" 'oi' "$old4"
@@ -1370,7 +1372,7 @@ test_rebuildable_plan_and_prune() {
   mk "$work_rb/ws-cwd/wt/target/a.o" 'cwd' "$old4"
   mk "$work_rb/ws-open-fd/wt/target/a.o" 'fd' "$old4"
   # Also ensure generic word "target" in hold effect text does NOT falsely exclude unrelated ws-outside
-  find "$work_rb/edu-lessons" "$work_rb/ws-open-intent" "$work_rb/ws-held-unit" "$work_rb/ws-effect" \
+  find "$work_rb/edu-lessons" "$work_rb/ws-symlink" "$work_rb/ws-open-intent" "$work_rb/ws-held-unit" "$work_rb/ws-effect" \
     "$work_rb/ws-cwd" "$work_rb/ws-open-fd" -exec touch -h -d "@$old4" {} +
 
   mkdir -p "$proc_rb/101" "$proc_rb/102/fd"

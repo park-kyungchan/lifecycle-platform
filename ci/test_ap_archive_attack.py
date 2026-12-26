@@ -36,7 +36,6 @@ class AttackTest(unittest.TestCase):
         self.e = ArchiveEnv(self._td.name)
 
     def tearDown(self):
-        self.e.restore_modes()
         self._td.cleanup()
 
     def neutral_cwd(self, name="neutral-cwd"):
@@ -184,10 +183,12 @@ class AttackTest(unittest.TestCase):
         write_file(wrap, (
             "#!/usr/bin/env bash\n"
             'if [ "${LC_ALL:-}" = "fr_FR.UTF-8" ] || [ "${LANG:-}" = "fr_FR.UTF-8" ]; then\n'
-            '  if [ "$5" = "rev-parse" ]; then\n'
-            '    echo "fatal: ni ceci ni aucun de ses repertoires parents n\'est un depot git" >&2\n'
-            "    exit 128\n"
-            "  fi\n"
+            '  for arg in "$@"; do\n'
+            '    if [ "$arg" = "rev-parse" ]; then\n'
+            '      echo "fatal: ni ceci ni aucun de ses repertoires parents n\'est un depot git" >&2\n'
+            "      exit 128\n"
+            "    fi\n"
+            "  done\n"
             "fi\n"
             f'exec "{real_git}" "$@"\n'
         ), mode=0o755)
