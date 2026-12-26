@@ -7711,7 +7711,7 @@ fn dead_record_51_candidates_in_unwritable_dir_cap_and_single_failed_entry() {
         let mut f = Fake::new(&bed.dir);
         f.wall = epoch("2026-11-20T12:00:00Z");
         let (ans, status) = measure::run(&mut f, &bed.args("2026-11-18")).unwrap();
-        assert_eq!(status, 0, "{ans}");
+        assert_eq!(status, 3, "{ans}");
         assert_eq!(ans["records"]["closed"], 0, "{ans}");
         assert_eq!(ans["records"]["left"], 51, "{ans}");
         assert_eq!(
@@ -7799,7 +7799,7 @@ fn dead_record_51_candidates_in_unwritable_dir_cap_and_single_failed_entry() {
         f.wall = epoch("2026-11-20T12:00:00Z");
         let (ans, status) = measure::run(&mut f, &bed.args("2026-11-18")).unwrap();
         let _ = std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755));
-        assert_eq!(status, 0, "{ans}");
+        assert_eq!(status, 3, "{ans}");
         assert_eq!(ans["records"]["closed"], 0, "{ans}");
         assert_eq!(ans["records"]["left"], 51, "{ans}");
         assert_eq!(
@@ -7820,4 +7820,59 @@ fn dead_record_51_candidates_in_unwritable_dir_cap_and_single_failed_entry() {
             assert_eq!(v["state"], "running", "{p:?}");
         }
     }
+}
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/measure.md#R8
+// spec: specs/ap/run-object.md#R14
+#[test]
+fn dead_record_with_null_run_object_key_closes_matching_running_object() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.wall = epoch("2026-11-20T12:00:00Z");
+
+    let mut rec = dead_rec_fixture(
+        &bed,
+        "ap-run-00000000-0000-0000-0000-000000000402.scope".into(),
+        json!({
+            "pid": 4402,
+            "start_ticks": 1,
+            "boot_id": "boot-test",
+            "machine_id": "machine-test",
+            "pid_ns": "pid:[4026531836]",
+        }),
+    );
+    rec["run_object"] = json!({"key": null, "start": "applied", "close": null});
+    let p = write_dead_fixture(
+        &bed,
+        "units/ro/null-key.md.run.json",
+        &rec,
+        "2026-11-20T11:00:00Z",
+    );
+    let rec_path = p.to_str().unwrap().to_owned();
+    f.put(
+        "run",
+        "run-null-key",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "status": "running", "started_at": "2026-11-20T10:00:00Z",
+            "record": rec_path, "session": "s-dead"
+        }),
+    );
+
+    let ans = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(ans["records"]["closed"], 1, "{ans}");
+    let closes: Vec<_> = f
+        .calls
+        .iter()
+        .filter(|(_, b)| b["action_type"] == "close_run")
+        .collect();
+    assert_eq!(closes.len(), 1, "{closes:?}");
+    assert_eq!(
+        closes[0].1["parameters"]["run"]["native_key"],
+        "run-null-key"
+    );
+    assert_eq!(f.run_of("record", &rec_path)["status"], "closed");
+    let after: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+    assert_eq!(after["state"], "killed");
 }

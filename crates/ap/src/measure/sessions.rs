@@ -441,88 +441,104 @@ fn read_stages(
         let Ok(meta) = file.metadata() else {
             continue;
         };
-        if !meta.file_type().is_file()
-            || crate::run::FileStamp::from_meta(&meta_l) != crate::run::FileStamp::from_meta(&meta)
-        {
+        if !meta.file_type().is_file() {
             continue;
         }
+        let stamp_l = crate::run::FileStamp::from_meta(&meta_l);
+        let stamp_open = crate::run::FileStamp::from_meta(&meta);
         let mut bytes = Vec::new();
         if std::io::Read::read_to_end(&mut file, &mut bytes).is_err() {
             continue;
         }
-        let Ok(Value::Object(o)) = serde_json::from_str::<Value>(&String::from_utf8_lossy(&bytes))
-        else {
-            continue;
-        };
-        let text = |k: &str, default: &str| match o.get(k) {
-            Some(Value::String(v)) if !v.is_empty() => v.clone(),
-            _ => default.to_owned(),
-        };
-        let account = o
-            .get("account")
-            .and_then(Value::as_str)
-            .filter(|a| !a.is_empty())
-            .and_then(|a| Path::new(a).file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_owned();
-        let tok_obj = o.get("tokens").and_then(Value::as_object);
-        let tok_of = |k: &str| tok_obj.and_then(|t| t.get(k)).and_then(Value::as_u64);
-        let (ti, to, tcr, tcc) = (
-            tok_of("input"),
-            tok_of("output"),
-            tok_of("cache_read"),
-            tok_of("cache_creation"),
-        );
-        let has_tokens = ti.is_some() || to.is_some() || tcr.is_some() || tcc.is_some();
-        let nullable_tokens: NullableTokens = [ti, to, tcr, tcc];
-        let tokens = [
-            ti.unwrap_or(0),
-            to.unwrap_or(0),
-            tcr.unwrap_or(0),
-            tcc.unwrap_or(0),
-            0,
-        ];
-        let state = text("state", "");
-        let run_object_key = o
-            .get("run_object")
-            .and_then(|ro| ro.get("key"))
-            .and_then(Value::as_str)
-            .filter(|k| !k.is_empty())
-            .map(str::to_owned);
-        let dead_closed = state == "killed"
-            && o.get("cause")
-                .and_then(|c| c.get("code"))
-                .and_then(Value::as_str)
-                .is_some_and(|c| c == "driver_gone" || c == "pc_patch_waiting");
-        let raw = if state == "running" || (dead_closed && run_object_key.is_some()) {
-            Some(Value::Object(o.clone()))
-        } else {
-            None
-        };
-        let first_stamp = (state == "running").then(|| crate::run::FileStamp::from_meta(&meta));
-        stages.push(Stage {
-            path: f.to_string_lossy().into_owned(),
-            runtime: text("runtime", RUNTIME),
-            model: text("model", "unknown"),
-            session: text("session", ""),
-            role: text("role", "unknown"),
-            account,
-            cwd: text("cwd", ""),
-            start: text("start", ""),
-            end: text("end", ""),
-            state,
-            turns: o.get("turns").and_then(Value::as_u64).unwrap_or(0),
-            tokens,
-            nullable_tokens,
-            has_tokens,
-            from_store,
-            run_object_key,
-            raw,
-            first_stamp,
-        });
+        let stamp_after = file
+            .metadata()
+            .ok()
+            .map(|m| crate::run::FileStamp::from_meta(&m));
+        let stable = stamp_l == stamp_open && stamp_after == Some(stamp_open);
+        if let Some(stage) = stage_from_bytes(&f, from_store, stamp_open, stable, &bytes) {
+            stages.push(stage);
+        }
     }
     stages
+}
+fn stage_from_bytes(
+    f: &Path,
+    from_store: bool,
+    stamp_open: crate::run::FileStamp,
+    stable: bool,
+    bytes: &[u8],
+) -> Option<Stage> {
+    let Value::Object(o) = serde_json::from_str::<Value>(&String::from_utf8_lossy(bytes)).ok()?
+    else {
+        return None;
+    };
+    let text = |k: &str, default: &str| match o.get(k) {
+        Some(Value::String(v)) if !v.is_empty() => v.clone(),
+        _ => default.to_owned(),
+    };
+    let account = o
+        .get("account")
+        .and_then(Value::as_str)
+        .filter(|a| !a.is_empty())
+        .and_then(|a| Path::new(a).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_owned();
+    let tok_obj = o.get("tokens").and_then(Value::as_object);
+    let tok_of = |k: &str| tok_obj.and_then(|t| t.get(k)).and_then(Value::as_u64);
+    let (ti, to, tcr, tcc) = (
+        tok_of("input"),
+        tok_of("output"),
+        tok_of("cache_read"),
+        tok_of("cache_creation"),
+    );
+    let has_tokens = ti.is_some() || to.is_some() || tcr.is_some() || tcc.is_some();
+    let nullable_tokens: NullableTokens = [ti, to, tcr, tcc];
+    let tokens = [
+        ti.unwrap_or(0),
+        to.unwrap_or(0),
+        tcr.unwrap_or(0),
+        tcc.unwrap_or(0),
+        0,
+    ];
+    let state = text("state", "");
+    let run_object_key = o
+        .get("run_object")
+        .and_then(|ro| ro.get("key"))
+        .and_then(Value::as_str)
+        .filter(|k| !k.is_empty())
+        .map(str::to_owned);
+    let dead_closed = state == "killed"
+        && o.get("cause")
+            .and_then(|c| c.get("code"))
+            .and_then(Value::as_str)
+            .is_some_and(|c| c == "driver_gone" || c == "pc_patch_waiting");
+    let raw = if (state == "running" && stable) || (dead_closed && run_object_key.is_some()) {
+        Some(Value::Object(o.clone()))
+    } else {
+        None
+    };
+    let first_stamp = (state == "running" && stable).then_some(stamp_open);
+    Some(Stage {
+        path: f.to_string_lossy().into_owned(),
+        runtime: text("runtime", RUNTIME),
+        model: text("model", "unknown"),
+        session: text("session", ""),
+        role: text("role", "unknown"),
+        account,
+        cwd: text("cwd", ""),
+        start: text("start", ""),
+        end: text("end", ""),
+        state,
+        turns: o.get("turns").and_then(Value::as_u64).unwrap_or(0),
+        tokens,
+        nullable_tokens,
+        has_tokens,
+        from_store,
+        run_object_key,
+        raw,
+        first_stamp,
+    })
 }
 
 // The session records (R4, R7).
@@ -2981,8 +2997,14 @@ fn close_dead_records(
     changed: &mut BTreeSet<String>,
 ) -> (u64, u64) {
     let mut found_idx: BTreeMap<String, usize> = BTreeMap::new();
-    for (i, (k, _)) in found.iter().enumerate() {
+    let mut found_by_record: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, (k, v)) in found.iter().enumerate() {
         found_idx.insert(k.clone(), i);
+        if v["status"] == "running"
+            && let Some(rec) = v["record"].as_str().filter(|r| !r.is_empty())
+        {
+            found_by_record.entry(rec.to_owned()).or_insert(i);
+        }
     }
     let mut closed: u64 = 0;
     let mut left: u64 = 0;
@@ -3062,17 +3084,21 @@ fn close_dead_records(
             .filter(|k| !k.is_empty())
             .map(str::to_owned);
         stage.run_object_key = ro_key.clone();
-        if let Some(key) = ro_key.as_deref()
-            && let Some(&idx) = found_idx.get(key)
+        let idx = match ro_key.as_deref() {
+            Some(key) => found_idx.get(key).copied(),
+            None => found_by_record.get(&stage.path).copied(),
+        };
+        if let Some(idx) = idx
             && found[idx].1["status"] == "running"
             && found[idx].1["record"].as_str() == Some(stage.path.as_str())
         {
+            let key = found[idx].0.clone();
             let role = found[idx].1["role"].as_str().unwrap_or_default().to_owned();
-            match crate::run::close_run_object(s, store, key, &role, &stage.path, &updated) {
+            match crate::run::close_run_object(s, store, &key, &role, &stage.path, &updated) {
                 Ok(_) => {
                     found[idx].1["status"] = json!("closed");
                     found[idx].1["state"] = json!("killed");
-                    changed.insert(found[idx].0.clone());
+                    changed.insert(key);
                 }
                 Err(_) => {
                     *failed.entry("close_run".into()).or_default() += 1;
@@ -3747,11 +3773,7 @@ pub(super) fn pass(s: &mut impl System, argv: &[OsString]) -> Result<(Value, u8)
         "runs": {"recorded": t.recorded, "extended": t.extended, "measured": t.measured, "unchanged": unchanged},
         "records": {"closed": records_closed, "left": records_left},
         "failed": t.failed});
-    let status = if t.failed.keys().all(|k| k == "close_record_unwritable") {
-        0
-    } else {
-        3
-    };
+    let status = if t.failed.is_empty() { 0 } else { 3 };
     Ok((line, status))
 }
 
@@ -4014,5 +4036,31 @@ mod tests {
         assert_eq!(r_warm.shown.len(), r_none.shown.len());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_changed_between_stat_and_read_is_kept_without_close_candidate() {
+        let stamp_open = crate::run::FileStamp {
+            mtime_sec: 1_700_000_000,
+            mtime_nsec: 100,
+            size: 120,
+            ino: 42,
+        };
+        let bytes = br#"{"runtime":"codex","model":"gpt-5","session":"s-race","role":"implementer","state":"running","start":"2026-11-20T10:00:00Z","tokens":{"input":11,"output":7}}"#;
+        let path = Path::new("/tmp/race.md.run.json");
+
+        let unstable = stage_from_bytes(path, true, stamp_open, false, bytes)
+            .expect("stage read with mismatched stamp must be kept");
+        assert_eq!(unstable.session, "s-race");
+        assert_eq!(unstable.runtime, "codex");
+        assert_eq!(unstable.state, "running");
+        assert_eq!(unstable.tokens, [11, 7, 0, 0, 0]);
+        assert!(unstable.raw.is_none());
+        assert!(unstable.first_stamp.is_none());
+
+        let stable = stage_from_bytes(path, true, stamp_open, true, bytes)
+            .expect("stage read with matching stamp must be kept");
+        assert!(stable.raw.is_some());
+        assert_eq!(stable.first_stamp, Some(stamp_open));
     }
 }
