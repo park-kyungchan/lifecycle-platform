@@ -573,12 +573,29 @@ class QuotedCommandsAndPaths(Scratch, unittest.TestCase):
     def test_planted_false_names_a_to_f_fail_with_file_line_and_name(self):
         cases = (
             ("Run `ont boguscmd`.", "unknown_ont_command", "ont boguscmd"),
+            ("Run `ont --sql-store DIR boguscmd`.", "unknown_ont_command", "ont boguscmd"),
+            ("Run `ont --sql-store DIR schema boguscmd`.", "unknown_ont_command", "ont schema boguscmd"),
+            ("Run `ont action apply --bogus-flag`.", "unknown_ont_flag", "`ont action apply --bogus-flag`"),
+            ("Run `ont --bogus-global search`.", "unknown_ont_flag", "`ont search --bogus-global`"),
+            ("Run `ont --store DIR search --bogus-flag`.", "unknown_ont_flag", "`ont search --bogus-flag`"),
+            ("Run `ont search --markdown`.", "unknown_ont_flag", "`ont search --markdown`"),
+            ("Run `ont pg check-ddl --now 1`.", "unknown_ont_flag", "`ont pg check-ddl --now`"),
+            ("Run `ont pg check-ddl --store DIR`.", "unknown_ont_flag", "`ont pg check-ddl --store`"),
+            ("Run `ont action apply --bogus=val`.", "unknown_ont_flag", "`ont action apply --bogus`"),
+            ("Run `ont --bogus-flag`.", "unknown_ont_flag", "`ont --bogus-flag`"),
+            ("Run `ont search --store DIR <<< '{\"object_type\":\"bogus_type\"}'`.", "unknown_ontology_name", "bogus_type"),
+            ("Run `ont --sql-store DIR search <<< '{\"object_type\":\"bogus_type\"}'`.", "unknown_ontology_name", "bogus_type"),
+            ("Run `ont render --store DIR <<< '{\"view\":\"moons\"}'`.", "unknown_ontology_name", "moons"),
+            ("Run `ont fn --store DIR sql_no_such <<< '{}'`.", "unknown_ontology_name", "sql_no_such"),
+            ("Run `ont action list --client codex judge_the_moon`.", "unknown_ontology_name", "judge_the_moon"),
             ('Run `ont search <<< \'{"object_type":"bogus_type"}\'`.', "unknown_ontology_name", "bogus_type"),
             ('Run `ont get <<< \'{"id":{"object_type":"bogus_type","namespace":{"instance":"x","account":"y"},"native_key":"z"}}\'`.', "unknown_ontology_name", "bogus_type"),
             ('Run `ont log <<< \'{"object_type":"bogus_type"}\'`.', "unknown_ontology_name", "bogus_type"),
             ('Run `ont describe <<< \'{"object_type":"bogus_type"}\'`.', "unknown_ontology_name", "bogus_type"),
             ('Run `ap intent <<< \'{"op":"bogus_op"}\'`.', "unknown_ap_op", "bogus_op"),
+            ('Run `ap intent --store DIR <<< \'{"op":"bogus_op"}\'`.', "unknown_ap_op", "bogus_op"),
             ('Run `ap request <<< \'{"op":"bogus_op"}\'`.', "unknown_ap_op", "bogus_op"),
+            ('Run `ap request --store DIR <<< \'{"op":"bogus_op"}\'`.', "unknown_ap_op", "bogus_op"),
             ("Run `ap-bogus-tool run`.", "unknown_program", "ap-bogus-tool"),
             ("Run `scripts/bogus-script.sh`.", "unknown_program", "scripts/bogus-script.sh"),
             ("Read `specs/ap/bogus-spec.md`.", "unknown_repo_path", "specs/ap/bogus-spec.md"),
@@ -604,7 +621,13 @@ class QuotedCommandsAndPaths(Scratch, unittest.TestCase):
             "Run `ont log <<< '{\"object_type\":\"intent\"}'`.",
             "Run `ont describe <<< '{\"object_type\":\"finding\"}'`.",
             "Run `ont help` and `ont schema check <file>`.",
+            "Run `ont action apply --client codex --sql-store DIR --now 1` and `ont backup --no-prune`.",
+            "Run `ont --sql-store DIR search --store DIR <<< '{\"object_type\":\"hold\",\"limit\":10}'`.",
+            "Run `ont fn --store DIR sql_pace <<< '{\"parameters\":{\"pool\":\"<pool>\"}}'`.",
+            "Run `ont action list --client codex set_hold`.",
+            "Run `ont render --store DIR <<< '{\"view\":\"units_of_intent\",\"args\":{\"intent\":\"<key>\"}}'`.",
             "Run `ap intent <<< '{\"op\":\"draft\"}'` and `ap request <<< '{\"op\":\"record\"}'`.",
+            "Run `ap intent --store DIR --text <<< '{\"op\":\"draft\"}'` and `ap request --store DIR <<< '{\"op\":\"record\"}'`.",
             "Run `ap intent <<< '{\"op\":\"<op>\"}'`.",
             "Run `ap-batch-vertex submit --model gemini-helium --requests r.jsonl` and `scripts/install-ap.sh`.",
             "Read `specs/ap/run.md`, `docs/runbooks/ap-pg.md`, `specs/ap/<name>.md`, `specs/ap/*.md`, `docs/`.",
@@ -659,15 +682,23 @@ class QuotedCommandsAndPaths(Scratch, unittest.TestCase):
                 self.assertIn(missing_op, out)
 
     def test_empty_ont_commands_fails_with_ont_interface_unreadable(self):
-        root = self.fixture()
-        engine_dir = root / "engine/crates"
-        engine_dir.unlink()
-        shutil.copytree(REPO / "engine/crates", engine_dir)
-        usage = engine_dir / "ont/src/usage.rs"
-        usage.write_text("pub const SPECS: &[Spec] = &[];\n", encoding="utf-8")
-        code, out = run_check(root)
-        self.assertEqual(code, 1, out)
-        self.assertIn("ont_interface_unreadable@content/SHA256SUMS:", out)
+        cases = (
+            ("empty SPECS", "pub const SPECS: &[Spec] = &[];\n"),
+            ("empty OPTIONS", "const SPECS: &[Spec] = &[Spec { command: Search, words: &[\"search\"], options: &[\"--sql-store\"] }];\nconst OPTIONS: &[(&str, &str)] = &[];\npub(crate) fn allows(command: Command, option: &str) -> bool {\n    true\n}\n"),
+            ("missing OPTIONS", "const SPECS: &[Spec] = &[Spec { command: Search, words: &[\"search\"], options: &[\"--sql-store\"] }];\npub(crate) fn allows(command: Command, option: &str) -> bool {\n    true\n}\n"),
+            ("missing allows", "const SPECS: &[Spec] = &[Spec { command: Search, words: &[\"search\"], options: &[\"--sql-store\"] }];\nconst OPTIONS: &[(&str, &str)] = &[(\"--sql-store\", \"DIR\")];\n"),
+        )
+        for label, content in cases:
+            with self.subTest(label=label):
+                root = self.fixture()
+                engine_dir = root / "engine/crates"
+                engine_dir.unlink()
+                shutil.copytree(REPO / "engine/crates", engine_dir)
+                usage = engine_dir / "ont/src/usage.rs"
+                usage.write_text(content, encoding="utf-8")
+                code, out = run_check(root)
+                self.assertEqual(code, 1, out)
+                self.assertIn("ont_interface_unreadable@content/SHA256SUMS:", out)
 
     def test_empty_tracked_files_fails_with_tracked_files_unreadable(self):
         root = self.fixture()

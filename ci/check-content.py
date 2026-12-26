@@ -195,15 +195,63 @@ def quoted_spans(text):
                 yield number, m.group(1), line[:m.start()], None
 
 
-def ont_commands():
-    """Subcommands of `ont` read from SPECS in engine/crates/ont/src/usage.rs, plus `help`."""
+def ont_interface():
+    """Subcommands and options of `ont` read from SPECS, OPTIONS and allows() in engine/crates/ont/src/usage.rs."""
     text = (ROOT.parent / "engine/crates/ont/src/usage.rs").read_text(encoding="utf-8")
-    cmds = {("help",)}
-    for block in re.findall(r"words:\s*&\[([^\]]+)\]", text):
-        words = tuple(re.findall(r'"([a-z][\w-]*)"', block))
-        if words:
-            cmds.add(words)
-    return cmds
+    specs_block = re.search(r"const SPECS:\s*&\[Spec\]\s*=\s*&\[(.*?)\n\];", text, re.S)
+    opts_block = re.search(r"const OPTIONS:\s*&\[\(&str,\s*&str\)\]\s*=\s*&\[(.*?)\n\];", text, re.S)
+    allows_block = re.search(r"fn allows\(command: Command, option: &str\) -> bool \{(.*?)\n\}", text, re.S)
+    if not specs_block or not opts_block or not allows_block:
+        return {}, set(), set(), False
+    all_opts = dict(re.findall(r'\(\s*"([^"]+)"\s*,\s*"([^"]*)"\s*,?\s*\)', opts_block.group(1)))
+    if set(re.findall(r'"(--[a-z0-9-]+|-h)"', opts_block.group(1))) - set(all_opts):
+        return {}, set(), set(), False
+    value_opts = {opt for opt, desc in all_opts.items() if desc}
+    no_store_now = set()
+    m_excl = re.search(r"if matches!\(\s*command,\s*([^)]+)\)", allows_block.group(1), re.S)
+    if m_excl:
+        no_store_now = set(re.findall(r"\b[A-Z]\w*", m_excl.group(1)))
+    extra_by_cmd = {}
+    for cmd_var, opt in re.findall(r'command == ([A-Z]\w*) && option == "([^"]+)"', allows_block.group(1)):
+        extra_by_cmd.setdefault(cmd_var, set()).add(opt)
+    cmds = {("help",): set(all_opts)}
+    for cmd_var, words_raw, opts_raw in re.findall(
+        r"command:\s*([A-Z]\w*),\s*words:\s*&\[([^\]]+)\],.*?options:\s*&\[([^\]]*)\]",
+        specs_block.group(1),
+        re.S,
+    ):
+        words = tuple(re.findall(r'"([a-z][\w-]*)"', words_raw))
+        if not words:
+            continue
+        allowed = set(re.findall(r'"([^"]+)"', opts_raw))
+        allowed.update(("--version", "--help", "-h"))
+        if cmd_var not in no_store_now:
+            allowed.update(("--store", "--now"))
+        allowed.update(extra_by_cmd.get(cmd_var, ()))
+        cmds[words] = allowed
+    return cmds, set(all_opts), value_opts, True
+
+
+def parse_ont_tokens(rest, value_opts):
+    """Split an `ont` invocation (before `<<<`) into positional words and `--flag` names."""
+    tokens = re.findall(r'"[^"]*"|\'[^\']*\'|\S+', rest)
+    words, flags = [], []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("<", ">", ">>", "2>", "2>&1"):
+            i += 2 if tok != "2>&1" else 1
+            continue
+        if tok.startswith("--") and re.match(r"^--[a-z][a-z0-9-]*(?:=|$)", tok):
+            flag_name = tok.split("=", 1)[0]
+            flags.append(flag_name)
+            if "=" not in tok and flag_name in value_opts and i + 1 < len(tokens):
+                i += 2
+                continue
+        elif not tok.startswith("-"):
+            words.append(tok)
+        i += 1
+    return words, flags
 
 
 def ap_ops():
@@ -382,7 +430,7 @@ def call_body(code, at):
 schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 schema_names = names_of(schema, set())
 usage_words, usage_flags = ap_usage()
-ont_cmds = ont_commands()
+ont_cmds, ont_all_opts, ont_value_opts, ont_allows_ok = ont_interface()
 ont_first = {c[0] for c in ont_cmds}
 ap_op_sets = ap_ops()
 tracked = tracked_files()
@@ -393,8 +441,8 @@ py_flag_rx = re.compile(r"(?<![\w./-])(" + "|".join(re.escape(k) for k in sorted
 repo_path_rx = re.compile(r"(?<![\w./:-])((?:" + "|".join(re.escape(r) for r in repo_roots) + r")/[A-Za-z0-9_.*<>{}/-]+)") if repo_roots else None
 if not usage_words:
     fail("ap_interface_unreadable", "SHA256SUMS", "no help text of `ap` was found")
-if ont_cmds == {("help",)}:
-    fail("ont_interface_unreadable", "SHA256SUMS", "no command spec of engine/crates/ont/src/usage.rs was found")
+if len(ont_cmds) <= 1 or not ont_all_opts or not ont_allows_ok:
+    fail("ont_interface_unreadable", "SHA256SUMS", "SPECS, OPTIONS or allows() of engine/crates/ont/src/usage.rs was not found or is empty")
 if not ap_op_sets["intent"] or not ap_op_sets["request"]:
     fail("ap_interface_unreadable", "SHA256SUMS", "no `op` table of crates/ap/src/{intent,request}.rs was found")
 else:
@@ -415,7 +463,7 @@ for name, text in texts.items():
         where = f"{name}:{number}"
         other_repo = fence_lang is None and re.search(r"\bits\s+$", before) is not None
         for m in re.finditer(r"(?<![\w./-])ap ([a-z][\w-]*)([^|;&]*)", code):
-            verb, rest = m.group(1), m.group(2).split(" -- ")[0]
+            verb, rest = m.group(1), m.group(2).split(" -- ")[0].split("<<<", 1)[0]
             if verb not in usage_words:
                 fail("unknown_ap_command", where, f"`ap {verb}`: no help text of crates/ap/src has this verb")
                 continue
@@ -425,67 +473,88 @@ for name, text in texts.items():
             for flag in re.findall(r"(?<![\w-])--[a-z][\w-]*", rest):
                 if flag != "--help" and flag not in usage_flags[verb]:
                     fail("unknown_ap_flag", where, f"`ap {verb} {flag}`: `ap {verb} --help` does not name it")
-        for m in re.finditer(r"(?<![\w./-])ap (intent|request)(?=\s|$)", code):
-            verb = m.group(1)
+        for m in re.finditer(r"(?<![\w./-])ap (intent|request)(?=\s|$)([^|;&]*)", code):
+            verb, rest = m.group(1), m.group(2)
+            if "<<<" not in rest:
+                continue
             try:
-                body = call_body(code, m.end())
+                body = call_body("<<<" + rest.split("<<<", 1)[1], 0)
             except ValueError as error:
                 fail("quoted_call_malformed", where, f"`{code}`: {error}")
                 continue
             op = body.get("op") if body else None
             if isinstance(op, str) and not PLACEHOLDER.search(op) and op not in ap_op_sets[verb]:
                 fail("unknown_ap_op", where, f"`ap {verb}` op `{op}` is not in crates/ap/src/{verb}.rs")
-        for m in re.finditer(r"(?<![\w./-])ont\s+([a-z][\w-]*)(?:\s+([a-z][\w-]*))?(?=\s|$)", code):
-            first, second = m.groups()
-            if first not in ont_first:
-                fail("unknown_ont_command", where, f"`ont {first}`: engine/crates/ont/src/usage.rs has no such subcommand")
-            elif second and any(len(c) > 1 and c[0] == first for c in ont_cmds) and (first, second) not in ont_cmds:
-                fail("unknown_ont_command", where, f"`ont {first} {second}`: engine/crates/ont/src/usage.rs has no such subcommand")
-        for m in re.finditer(r"(?<![\w./-])ont (search|get|log|describe)(?=\s|$)", code):
-            kind = m.group(1)
-            try:
-                body = call_body(code, m.end())
-            except ValueError as error:
-                fail("quoted_call_malformed", where, f"`{code}`: {error}")
+        for m in re.finditer(r"(?<![\w./-])ont(?=\s|$)([^|;&]*)", code):
+            rest = m.group(1)
+            before_body, has_body, after_body = rest.partition("<<<")
+            words, flags = parse_ont_tokens(before_body, ont_value_opts)
+            if has_body:
+                tail = re.match(r"\s*'[^']*'(.*)", after_body)
+                if tail:
+                    _, tail_flags = parse_ont_tokens(tail.group(1), ont_value_opts)
+                    flags.extend(tail_flags)
+            cmd = None
+            first = words[0] if words and re.fullmatch(r"[a-z][\w-]*", words[0]) else None
+            second = words[1] if len(words) > 1 and re.fullmatch(r"[a-z][\w-]*", words[1]) else None
+            if first:
+                if first not in ont_first:
+                    fail("unknown_ont_command", where, f"`ont {first}`: engine/crates/ont/src/usage.rs has no such subcommand")
+                elif second and any(len(c) > 1 and c[0] == first for c in ont_cmds):
+                    if (first, second) in ont_cmds:
+                        cmd = (first, second)
+                    else:
+                        fail("unknown_ont_command", where, f"`ont {first} {second}`: engine/crates/ont/src/usage.rs has no such subcommand")
+                elif (first,) in ont_cmds:
+                    cmd = (first,)
+            allowed_opts = ont_cmds[cmd] if cmd in ont_cmds else ont_all_opts
+            cmd_label = f"ont {' '.join(cmd)}" if cmd else "ont"
+            for flag in flags:
+                if flag != "--help" and flag not in allowed_opts:
+                    fail("unknown_ont_flag", where, f"`{cmd_label} {flag}`: engine/crates/ont/src/usage.rs does not allow it")
+            if not cmd:
                 continue
-            if not body:
-                continue
-            for holder in (body, body.get("id"), body.get("object")):
-                if isinstance(holder, dict):
-                    ot = holder.get("object_type")
-                    if isinstance(ot, str) and not PLACEHOLDER.search(ot) and ot not in schema["object_types"]:
-                        fail("unknown_ontology_name", where, f"object_type `{ot}` in `ont {kind}`")
-            if kind in ("log", "describe"):
-                at = body.get("action_type")
-                if isinstance(at, str) and not PLACEHOLDER.search(at) and at not in schema["action_types"]:
-                    fail("unknown_ontology_name", where, f"action_type `{at}` in `ont {kind}`")
-        for m in re.finditer(r"\bont (fn|render|action list)(?: ([a-z]\w*))?(?=\s|$)", code):
-            kind, called = m.groups()
-            try:
-                body = call_body(code, m.end())
-            except ValueError as error:
-                fail("quoted_call_malformed", where, f"`{code}`: {error}")
-                continue
-            if kind == "action list":
-                if called and called not in schema["action_types"]:
+            body = None
+            if has_body:
+                try:
+                    body = call_body("<<<" + after_body, 0)
+                except ValueError as error:
+                    fail("quoted_call_malformed", where, f"`{code}`: {error}")
+                    continue
+            if cmd[0] in ("search", "get", "log", "describe"):
+                if not body:
+                    continue
+                for holder in (body, body.get("id"), body.get("object")):
+                    if isinstance(holder, dict):
+                        ot = holder.get("object_type")
+                        if isinstance(ot, str) and not PLACEHOLDER.search(ot) and ot not in schema["object_types"]:
+                            fail("unknown_ontology_name", where, f"object_type `{ot}` in `ont {cmd[0]}`")
+                if cmd[0] in ("log", "describe"):
+                    at = body.get("action_type")
+                    if isinstance(at, str) and not PLACEHOLDER.search(at) and at not in schema["action_types"]:
+                        fail("unknown_ontology_name", where, f"action_type `{at}` in `ont {cmd[0]}`")
+            elif cmd == ("action", "list"):
+                called = words[2] if len(words) > 2 else None
+                if called and not PLACEHOLDER.search(called) and called not in schema["action_types"]:
                     fail("unknown_ontology_name", where, f"action `{called}`")
-                continue
-            if kind == "fn":
-                table, given = schema["functions"], (body or {}).get("parameters", {})
-            else:
-                table, called, given = schema["views"], (body or {}).get("view"), (body or {}).get("args", {})
-            if not called:
-                continue
-            if called not in table:
-                fail("unknown_ontology_name", where, f"{'function' if kind == 'fn' else 'view'} `{called}`")
-                continue
-            if kind == "fn":
-                declared = table[called].get("parameters") or {}
-                required = {p for p, spec in declared.items() if spec.get("required")}
-            else:
-                declared = required = set(table[called].get("args") or [])
-            if required - set(given) or set(given) - set(declared):
-                fail("quoted_call_parameters", where, f"`{called}` takes {', '.join(declared) or 'nothing'}, of which it needs {', '.join(sorted(required)) or 'nothing'}; the text gives {', '.join(given) or 'nothing'}")
+            elif cmd in (("fn",), ("render",)):
+                if cmd == ("fn",):
+                    called = words[1] if len(words) > 1 and re.fullmatch(r"[a-z]\w*", words[1]) else None
+                    table, given = schema["functions"], (body or {}).get("parameters", {})
+                else:
+                    table, called, given = schema["views"], (body or {}).get("view"), (body or {}).get("args", {})
+                if not called:
+                    continue
+                if called not in table:
+                    fail("unknown_ontology_name", where, f"{'function' if cmd == ('fn',) else 'view'} `{called}`")
+                    continue
+                if cmd == ("fn",):
+                    declared = table[called].get("parameters") or {}
+                    required = {p for p, spec in declared.items() if spec.get("required")}
+                else:
+                    declared = required = set(table[called].get("args") or [])
+                if required - set(given) or set(given) - set(declared):
+                    fail("quoted_call_parameters", where, f"`{called}` takes {', '.join(declared) or 'nothing'}, of which it needs {', '.join(sorted(required)) or 'nothing'}; the text gives {', '.join(given) or 'nothing'}")
         if fence_lang != "text" and not other_repo:
             for m in re.finditer(r"(?<![\w./-])(ap-[a-z][\w-]*)(?![\w.-])", code):
                 prog = m.group(1)
