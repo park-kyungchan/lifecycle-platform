@@ -11,8 +11,11 @@
 # on every exit and by ExecStopPost for the unit), decrypts and verifies:
 #   1. SHA-256 12-hex prefix matches the remote backup filename,
 #   2. PRAGMA integrity_check returns exactly "ok",
-#   3. row counts of heads, history, and action_log are readable,
-#   4. compares SHA-256 and row counts with the newest local plain backup when one exists,
+#   3. on SQLite, row counts of heads, history, and action_log are readable; on PostgreSQL, every table (relkind r or p)
+#      outside pg_catalog, information_schema, pg_toast (and public for hot dumps) is counted in the scratch database,
+#   4. on SQLite, compares SHA-256 and row counts with the newest local plain backup when one exists; on PostgreSQL,
+#      compares the restored table counts both ways with <database>.counts.json from the dump tar (failing
+#      restored_counts_differ, dump_counts_missing or dump_counts_invalid) and fills local_counts from it,
 #   5. when the store's archive directory (backup.json member `archive`; absent, /var/lib/agent-platform/store-archive
 #      for the default store and none for another) holds an archived row: reads one row back from the newest
 #      segment, decompressed whole; a segment it cannot read fails the drill (archive_read_failed).
@@ -380,6 +383,91 @@ if [ -z "$fail_code" ]; then
 fi
 
 # 6. Inspect restored backup (PostgreSQL scratch restore + counts, or SQLite PRAGMA integrity_check + counts).
+if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
+  extract_out=""
+  if [ "$pg_kind" = hot ]; then
+    extract_out="$work_dir/restore.dump"
+  fi
+  extract_rc=0
+  python3 -I - "$plain_local" "$pg_database" "$extract_out" "$work_dir/dumped.counts.json" <<'PY' || extract_rc=$?
+import json, os, sys, tarfile
+
+archive_path, dbname, out_path, counts_out = sys.argv[1:5]
+dump_name = f"{dbname}.dump"
+counts_name = f"{dbname}.counts.json"
+
+def no_dupes(pairs):
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError("duplicate key")
+        obj[k] = v
+    return obj
+
+try:
+    tf = tarfile.open(archive_path, "r:*")
+except (OSError, tarfile.TarError):
+    sys.exit(10)
+
+with tf:
+    members = {m.name: m for m in tf.getmembers()}
+    if out_path:
+        dm = members.get(dump_name)
+        if dm is None or not dm.isfile():
+            sys.exit(10)
+        src = tf.extractfile(dm)
+        if src is None:
+            sys.exit(10)
+        with src, open(out_path, "wb") as dst:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                dst.write(chunk)
+        if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+            sys.exit(10)
+
+    cm = members.get(counts_name)
+    if cm is None:
+        sys.exit(11)
+    if not cm.isfile():
+        sys.exit(12)
+    csrc = tf.extractfile(cm)
+    if csrc is None:
+        sys.exit(12)
+    try:
+        raw = csrc.read().decode("utf-8")
+        obj = json.loads(raw, object_pairs_hook=no_dupes)
+    except Exception:
+        sys.exit(12)
+    if not isinstance(obj, dict) or set(obj.keys()) != {"schema", "database", "tables"}:
+        sys.exit(12)
+    if type(obj["schema"]) is not int or obj["schema"] != 1:
+        sys.exit(12)
+    if obj["database"] != dbname:
+        sys.exit(12)
+    tables = obj["tables"]
+    if not isinstance(tables, dict) or not tables:
+        sys.exit(12)
+    for k, v in tables.items():
+        if not isinstance(k, str) or not k or "." not in k:
+            sys.exit(12)
+        if type(v) is not int or v < 0:
+            sys.exit(12)
+    with open(counts_out, "w", encoding="utf-8") as cf:
+        json.dump(obj, cf, sort_keys=True, separators=(",", ":"))
+PY
+  case "$extract_rc" in
+    0) ;;
+    11) fail_code=dump_counts_missing ;;
+    12) fail_code=dump_counts_invalid ;;
+    *) fail_code=pg_dump_inspect_failed ;;
+  esac
+  if [ "$pg_kind" = hot ] || [ -n "$fail_code" ]; then
+    # Free the tar archive in /dev/shm now that its SHA-256 is verified and restore.dump/counts are extracted.
+    rm -f -- "$plain_local"
+  fi
+fi
 if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ] && [ "$pg_kind" != hot ]; then
   # `scratch-create` would give the copy to ont_engine, the role of the work: the restore of ap-pg does not.
   # scratch_db is set first, so cleanup() drops the database even if the answer cannot be read.
@@ -390,36 +478,6 @@ if [ -z "$fail_code" ] && [ "$store_backend" = postgresql ] && [ "$pg_kind" != h
   fi
   rm -f -- "$plain_local"
 elif [ -z "$fail_code" ] && [ "$store_backend" = postgresql ]; then
-  if ! python3 -I - "$plain_local" "$pg_database" "$work_dir/restore.dump" <<'PY'
-import os, sys, tarfile
-
-archive_path, dbname, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-target_name = f"{dbname}.dump"
-with tarfile.open(archive_path, "r:*") as tf:
-    member = None
-    for m in tf.getmembers():
-        if m.name == target_name:
-            member = m
-            break
-    if member is None or not member.isfile():
-        sys.exit(1)
-    src = tf.extractfile(member)
-    if src is None:
-        sys.exit(1)
-    with src, open(out_path, "wb") as dst:
-        while True:
-            chunk = src.read(65536)
-            if not chunk:
-                break
-            dst.write(chunk)
-if not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
-    sys.exit(1)
-PY
-  then
-    fail_code=pg_dump_inspect_failed
-  fi
-  # Free the tar archive in /dev/shm now that its SHA-256 is verified and restore.dump is extracted.
-  rm -f -- "$plain_local"
   if [ -z "$fail_code" ]; then
     pg_stamp=${stamp,,}
     candidate_db="$drill_db$pg_stamp"
@@ -438,12 +496,18 @@ PY
 fi
 if [ "$store_backend" = postgresql ]; then
   if [ -z "$fail_code" ]; then
-    if inspect_json=$(python3 -I - "$pg_container" "$scratch_db" "$pg_schemas_csv" "$actual_sha" "$pg_dumps" "$remote_file" "$pg_kind" <<'PY'
+    if inspect_json=$(python3 -I - "$pg_container" "$scratch_db" "$pg_schemas_csv" "$actual_sha" "$pg_dumps" "$remote_file" "$pg_kind" "$work_dir/dumped.counts.json" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 
-container, scratch_db, schemas_csv, restored_sha, dumps_dir, remote_file, kind = sys.argv[1:8]
+container, scratch_db, schemas_csv, restored_sha, dumps_dir, remote_file, kind, dumped_counts_path = sys.argv[1:9]
 TABLES = ("heads", "history", "action_log")
 schemas = [s for s in schemas_csv.split(",") if s]
+
+def pg_ident(name):
+    return '"' + name.replace('"', '""') + '"'
+
+def pg_lit(value):
+    return "'" + value.replace("'", "''") + "'"
 
 def file_sha256(path):
     h = hashlib.sha256()
@@ -452,6 +516,17 @@ def file_sha256(path):
             h.update(chunk)
     return h.hexdigest()
 
+def run_psql(sql):
+    return subprocess.run(
+        ["docker", "exec", "--user", "postgres", "-i", container,
+         "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t", "-U", "postgres", "-d", scratch_db],
+        input=sql,
+        text=True,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+
 if not schemas:
     print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "no_schemas"}))
     sys.exit(0)
@@ -459,18 +534,10 @@ if not schemas:
 parts = []
 for s in schemas:
     for t in TABLES:
-        parts.append(f"SELECT '{s}', '{t}', count(*) FROM \"{s}\".\"{t}\"")
+        parts.append(f"SELECT {pg_lit(s)}, {pg_lit(t)}, count(*) FROM {pg_ident(s)}.{pg_ident(t)}")
 sql = " UNION ALL ".join(parts) + ";\n"
 
-proc = subprocess.run(
-    ["docker", "exec", "--user", "postgres", "-i", container,
-     "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t", "-U", "postgres", "-d", scratch_db],
-    input=sql,
-    text=True,
-    capture_output=True,
-    timeout=60,
-    check=False,
-)
+proc = run_psql(sql)
 if proc.returncode != 0:
     print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "psql_failed"}))
     sys.exit(0)
@@ -487,6 +554,70 @@ for line in proc.stdout.splitlines():
 if any(set(counts[s].keys()) != set(TABLES) for s in schemas):
     print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "missing_counts", "counts": counts}))
     sys.exit(0)
+
+with open(dumped_counts_path, "r", encoding="utf-8") as cf:
+    dumped_tables = json.load(cf)["tables"]
+
+excluded = ["pg_catalog", "information_schema", "pg_toast"]
+if kind == "hot":
+    excluded.append("public")
+skip_sql = ", ".join(pg_lit(s) for s in excluded)
+list_sql = (
+    "SELECT coalesce(json_agg(json_build_array(n.nspname, c.relname) ORDER BY n.nspname, c.relname), '[]'::json)::text "
+    "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    f"WHERE c.relkind IN ('r', 'p') AND c.relpersistence <> 't' AND n.nspname NOT IN ({skip_sql});\n"
+)
+list_proc = run_psql(list_sql)
+if list_proc.returncode != 0:
+    print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "psql_failed", "counts": counts}))
+    sys.exit(0)
+try:
+    table_list = json.loads(list_proc.stdout.strip() or "[]")
+    assert isinstance(table_list, list)
+except Exception:
+    print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "bad_table_list", "counts": counts}))
+    sys.exit(0)
+
+restored_tables = {}
+if table_list:
+    cnt_parts = " UNION ALL ".join(
+        f"SELECT {pg_lit(s)} AS s, {pg_lit(t)} AS t, count(*)::bigint AS n FROM {pg_ident(s)}.{pg_ident(t)}"
+        for s, t in table_list
+    )
+    cnt_proc = run_psql(
+        f"SELECT coalesce(json_agg(json_build_array(s, t, n) ORDER BY s, t), '[]'::json)::text FROM ({cnt_parts}) AS _cnt;\n"
+    )
+    if cnt_proc.returncode != 0:
+        print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "psql_failed", "counts": counts}))
+        sys.exit(0)
+    try:
+        rows = json.loads(cnt_proc.stdout.strip() or "[]")
+        assert isinstance(rows, list)
+        for s, t, n in rows:
+            restored_tables[f"{s}.{t}"] = int(n)
+    except Exception:
+        print(json.dumps({"ok": False, "code": "pg_inspect_failed", "integrity": "bad_counts_list", "counts": counts}))
+        sys.exit(0)
+
+local_counts = {}
+for s in schemas:
+    entry = {}
+    for t in TABLES:
+        val = dumped_tables.get(f"{s}.{t}")
+        if val is not None:
+            entry[t] = val
+    if entry:
+        local_counts[s] = entry
+
+diffs = []
+for tbl in sorted(set(dumped_tables.keys()) | set(restored_tables.keys())):
+    dv = dumped_tables.get(tbl)
+    rv = restored_tables.get(tbl)
+    if dv != rv:
+        diffs.append({"table": tbl, "dumped": dv, "restored": rv})
+
+ok = len(diffs) == 0
+code = None if ok else "restored_counts_differ"
 
 local_name = None
 local_sha_match = None
@@ -514,13 +645,15 @@ if os.path.isdir(dumps_dir):
                 local_sha_match = None
 
 print(json.dumps({
-    "ok": True,
-    "code": None,
+    "ok": ok,
+    "code": code,
     "integrity": "ok",
     "counts": counts,
     "local_backup": local_name,
     "local_sha_match": local_sha_match,
-    "local_counts": None,
+    "local_counts": local_counts,
+    "count_differences": diffs[:10],
+    "count_differences_total": len(diffs),
 }))
 PY
     ); then
@@ -773,6 +906,9 @@ out = {
     "eval_run_recorded": (eval_rec == "true"),
     "archive_read": ({k: arch.get(k) for k in ("state", "table", "key")} if arch else None),
 }
+if "count_differences" in insp:
+    out["count_differences"] = insp["count_differences"]
+    out["count_differences_total"] = insp["count_differences_total"]
 print(json.dumps(out, separators=(",", ":")))
 PY
 

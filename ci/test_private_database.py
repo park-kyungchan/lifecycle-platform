@@ -283,10 +283,21 @@ class PrivateDatabase(unittest.TestCase):
                 self.assertEqual((text.count(other), text.count("invented-row-of-a-scratch-copy")), (0, 0))
 
     def test_b_dump_counts_and_pg_dump_share_one_snapshot(self):
-        # spec: specs/ap/archive.md#R61
+        # spec: specs/ap/archive.md#R62
         # Write a row into work.note after pg_export_snapshot() is called and before pg_dump finishes.
         self.assertEqual(W.psql('CREATE TABLE IF NOT EXISTS "work"."Odd Table" (id int);\n', "corpus").returncode, 0)
         self.assertEqual(W.psql('INSERT INTO "work"."Odd Table" VALUES (1);\n', "corpus").returncode, 0)
+        self.assertEqual(W.psql('CREATE TABLE "work"."Parted" (id int) PARTITION BY RANGE (id);\n'
+                                'CREATE TABLE "work"."Parted_1" PARTITION OF "work"."Parted" FOR VALUES FROM (0) TO (9);\n'
+                                'INSERT INTO "work"."Parted" VALUES (1), (2);\n', "corpus").returncode, 0)
+        self.addCleanup(W.psql, 'DROP TABLE "work"."Parted";\n', "corpus")
+        # A temporary table of another session cannot be read by the dump and is no part of it.
+        other = subprocess.Popen(["docker", "exec", "-i", "--user", "postgres", NAME, "psql", "-X", "-q", "-A", "-t",
+                                  "-U", "postgres", "-d", "corpus"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(other.communicate, "\\q\n", 30)
+        other.stdin.write("CREATE TEMP TABLE of_another (id int);\nSELECT 'ready';\n")
+        other.stdin.flush()
+        self.assertEqual(other.stdout.readline().strip(), "ready")
         wrapper_dir = W.root / "snap-wrap"
         wrapper_dir.mkdir(exist_ok=True)
         real_docker = shutil.which("docker")
@@ -312,6 +323,8 @@ os.execv({real_docker!r}, [{real_docker!r}, *argv])
         with tarfile.open(out["file"]) as tar:
             counts = json.loads(tar.extractfile("corpus.counts.json").read())
             self.assertEqual(counts["tables"]["work.Odd Table"], 1)
+            self.assertEqual((counts["tables"]["work.Parted"], counts["tables"]["work.Parted_1"]), (2, 2))
+            self.assertEqual([t for t in counts["tables"] if "of_another" in t], [])
             dump_bytes = tar.extractfile("corpus.dump").read()
         self.assertEqual(W.ap_pg("scratch-create", "rehearse_snap")[0], 0)
         self.addCleanup(W.ap_pg, "scratch-drop", "rehearse_snap")

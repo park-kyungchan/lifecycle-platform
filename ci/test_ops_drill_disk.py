@@ -1821,7 +1821,7 @@ echo '{"status":"ok","result":{"outcome":"applied"}}'
         return summary
 
     def test_pg_restored_counts_one_row_less_in_other_table(self) -> None:
-        # spec: specs/ap/archive.md#R61
+        # spec: specs/ap/archive.md#R62
         dumped = {"work.heads": 3, "work.history": 5, "work.action_log": 4, "work.notes": 10,
                   "academy_memory.heads": 2, "academy_memory.history": 1, "academy_memory.action_log": 0}
         restored = [["work", "heads", 3], ["work", "history", 5], ["work", "action_log", 4], ["work", "notes", 9],

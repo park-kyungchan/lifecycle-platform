@@ -744,7 +744,7 @@ class Dump(Bed):
         )
 
     def test_dump_counts_table_name_needing_quotes(self):
-        # spec: specs/ap/archive.md#R61
+        # spec: specs/ap/archive.md#R62
         self.ap_pg("prepare")
         tables = [["My Schema", "Odd Table", 9], ["work", "heads", 3]]
         code, out, _ = self.ap_pg("dump", FAKE_TABLES_JSON=json.dumps(tables), FAKE_DATABASES="corpus")
@@ -756,7 +756,7 @@ class Dump(Bed):
         self.assertTrue(any('"My Schema"."Odd Table"' in s for s in sqls), sqls)
 
     def test_dump_fails_when_pg_dump_fails_or_psql_dies_early(self):
-        # spec: specs/ap/archive.md#R61
+        # spec: specs/ap/archive.md#R62
         self.ap_pg("prepare")
         dumps = self.pg / "dumps"
         # pg_dump fails: no file, no .part, no .partial, snapshot session closed.
@@ -779,6 +779,13 @@ class Dump(Bed):
                 code, out, _ = self.ap_pg("dump", FAKE_SNAPSHOT_MODE=mode, FAKE_DATABASES="corpus")
                 self.assertEqual((code, out["error"]), (1, "dump_counts_failed"))
                 self.assertEqual([n for n in os.listdir(dumps) if n != ".dump-daily.lock"], [])
+
+        # snapshot session that does not answer ends by AP_PG_SNAPSHOT_TIMEOUT with dump_counts_failed.
+        self.log.unlink()
+        code, out, _ = self.ap_pg("dump", FAKE_SNAPSHOT_MODE="hang", AP_PG_SNAPSHOT_TIMEOUT="1",
+                                  FAKE_DATABASES="corpus")
+        self.assertEqual((code, out["error"]), (1, "dump_counts_failed"))
+        self.assertEqual([n for n in os.listdir(dumps) if n != ".dump-daily.lock"], [])
 
     def test_dump_hot_skips_scratch_and_refuses_empty_or_low_disk(self):
         import importlib.machinery, importlib.util
@@ -937,11 +944,16 @@ class Dump(Bed):
         finished = threading.Event()
         result = {}
 
+        @contextlib.contextmanager
+        def fake_snap(_db, _excluded):
+            yield "snap-1", {"work.heads": 1}
+
         def worker():
             started.set()
             with mock.patch.object(appg, "pg_dir", return_value=str(self.pg)), \
                  mock.patch.object(appg, "check_disk_free"), \
                  mock.patch.object(appg, "psql", return_value="corpus\n"), \
+                 mock.patch.object(appg, "_snapshot_session", side_effect=fake_snap), \
                  mock.patch.object(appg, "run", return_value=fake_cp), \
                  mock.patch.object(appg, "emit", side_effect=lambda obj: result.update(obj)), \
                  mock.patch("builtins.open", side_effect=tracking_open):
@@ -970,7 +982,8 @@ class Dump(Bed):
 
         # Distinct PIDs yield distinct .part temp filenames.
         seen_pids = []
-        with mock.patch.object(appg, "run", return_value=fake_cp), \
+        with mock.patch.object(appg, "_snapshot_session", side_effect=fake_snap), \
+             mock.patch.object(appg, "run", return_value=fake_cp), \
              mock.patch("builtins.open", side_effect=tracking_open):
             for fake_pid in (11111, 22222):
                 with mock.patch.object(appg.os, "getpid", return_value=fake_pid):
@@ -1160,7 +1173,7 @@ class PrivateDatabase(Bed):
         self.assertEqual([n for n in os.listdir(self.pg / "dumps") if n.endswith(".dump")], [])
 
     def test_restore_handles_tar_with_counts_member(self):
-        # spec: specs/ap/archive.md#R61
+        # spec: specs/ap/archive.md#R62
         self.created()
         _, own, _ = self.ap_pg("dump-private")
         with tarfile.open(own["file"]) as tar:
@@ -1660,7 +1673,8 @@ class RunbooksTest(unittest.TestCase):
             (bins / "docker").write_text(
                 f'#!/bin/sh\necho "docker $*" >> "{calls_log}"\n'
                 'case "$*" in *pg_namespace*) echo "${STUB_NS_COUNT:-0}"; exit 0 ;; esac\n'
-                'cat >/dev/null 2>&1 || true\nexit 0\n',
+                'case " $* " in *" -i "*|*pg_restore*) cat >/dev/null 2>&1 || true ;; esac\n'
+                'exit 0\n',
                 encoding="utf-8",
             )
             for p in bins.iterdir():
@@ -1677,7 +1691,7 @@ class RunbooksTest(unittest.TestCase):
             (etc_ap / "deliver.json").write_text('{"pc":"keep-live"}\n', encoding="utf-8")
             (var_ont / "roles.json").write_text('{"live":true}\n', encoding="utf-8")
             (var_ap / "pg" / "data").mkdir(parents=True)
-            cp_a = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, capture_output=True, text=True, check=False)
+            cp_a = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
             self.assertNotEqual(cp_a.returncode, 0, "existing pg/data must fail Steps 6-8 in plain bash -c")
             self.assertEqual((etc_ap / "deliver.json").read_text(encoding="utf-8"), '{"pc":"keep-live"}\n')
             self.assertEqual((var_ont / "roles.json").read_text(encoding="utf-8"), '{"live":true}\n')
@@ -1687,7 +1701,7 @@ class RunbooksTest(unittest.TestCase):
 
             # Subcase B: existing backend.json must stop the entire block without overwriting deliver.json or backend.json.
             (var_ont / "v2" / "backend.json").write_text('{"live_backend":true}\n', encoding="utf-8")
-            cp_b = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, capture_output=True, text=True, check=False)
+            cp_b = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
             self.assertNotEqual(cp_b.returncode, 0, "existing backend.json must fail Steps 6-8 in plain bash -c")
             self.assertEqual((etc_ap / "deliver.json").read_text(encoding="utf-8"), '{"pc":"keep-live"}\n')
             self.assertEqual((var_ont / "v2" / "backend.json").read_text(encoding="utf-8"), '{"live_backend":true}\n')
@@ -1699,6 +1713,7 @@ class RunbooksTest(unittest.TestCase):
                 ["bash", "-c", b2_sub],
                 cwd=REPO_ROOT,
                 env={**b2_env, "STUB_NS_COUNT": "1"},
+                stdin=subprocess.DEVNULL,
                 capture_output=True, text=True, check=False,
             )
             self.assertNotEqual(cp_c.returncode, 0, "existing work schema must fail Steps 6-8 before pg_restore")
@@ -1708,7 +1723,7 @@ class RunbooksTest(unittest.TestCase):
 
             # Subcase D: bare host (no pg/data, no backend.json, empty work schema) completes Steps 6-8 cleanly.
             calls_log.unlink()
-            cp_d = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, capture_output=True, text=True, check=False)
+            cp_d = subprocess.run(["bash", "-c", b2_sub], cwd=REPO_ROOT, env=b2_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
             self.assertEqual(cp_d.returncode, 0, cp_d.stderr)
             self.assertTrue((etc_ap / "policy.json").is_file())
             self.assertTrue((etc_ap / "deliver.json").is_file())
