@@ -18,81 +18,57 @@ POLICY_PATH = "host/etc/agent-platform/policy.json"
 # they follow that are deliberately left out of ci/gate-files.json (Rust tests, targets
 # under test, docs, or unguarded specs).
 LEFT_OUT_ON_PURPOSE = {
-    "CLAUDE.md": "subject doc read/named by ci/check-content.py and ci/host-run-scope.sh, not a check",
-    "README.md": "subject doc named by ci/check-content.py, ci/check-host.py, and shell tests, not a check",
-    "content/README.md": "subject doc read by ci/test_check_content.py and ci/test_ci_lists.py, not a check",
-    "content/runtime-references/OFFICIAL-DOCS.md": "subject doc checked by ci/check-content.py and ci/test_check_content.py, not a check",
-    "content/runtime-references/ONTOLOGY-USE.md": "generated reference doc scanned by ci/check-schema-use.py",
-    "content/skills/agy-print/scripts/agy-pick": "skill helper script under test by ci/test_agy_pick.py and ci/test_ap_adhoc_run.py, not a check",
-    "content/skills/claude-print/scripts/claude-pick": "skill helper script under test by ci/test_claude_pick.py and ci/test_ap_adhoc_run.py, not a check",
+    "CLAUDE.md": "filename named by ci/check-content.py and written as synthetic test data in ci/host-run-scope.sh, not a check",
+    "README.md": "doc filename named by ci/check-content.py, ci/check-host.py, installers, and tests, not a check",
+    "content/README.md": "doc read or named by ci/test_check_content.py, ci/test_ci_lists.py, and ci/test_batch_evals.py, not a check",
+    "content/runtime-references/OFFICIAL-DOCS.md": "doc checked by ci/check-content.py (synthetic in ci/test_check_content.py), not a check",
+    "content/runtime-references/ONTOLOGY-USE.md": "generated reference doc scanned by ci/check-schema-use.py (synthetic in ci/test_check_schema_use.py) and checked by ci/test_ap_pg.py and ci/test_ops_drill_disk.py, not a check",
+    "content/skills/agy-print/scripts/agy-pick": "skill script under test by ci/test_agy_pick.py and ci/test_ap_adhoc_run.py (parse_args), not a check",
+    "content/skills/claude-print/scripts/claude-pick": "skill script under test by ci/test_claude_pick.py and ci/test_ap_adhoc_run.py (parse_args), not a check",
     "content/skills/interview/assets/answers.js": "skill asset under test by ci/test_interview.py, not a check",
     "content/skills/interview/scripts/interview": "skill script under test by ci/test_interview.py, not a check",
-    "content/skills/lead/SKILL.md": "subject skill doc read by ci/test_batch_evals.py, ci/test_check_schema_use.py, and ci/test_ci_lists.py, not a check",
-    "content/skills/ontology-engineering/SKILL.md": "subject skill doc read by ci/test_batch_design.py and ci/test_skill_ontology.py, not a check",
-    "content/skills/ontology-engineering/references/decision-tables.md": "subject skill doc read by ci/test_skill_ontology.py, not a check",
-    "crates/ap/README.md": "subject doc whose headings ci/check-content.py checks, not a check",
+    "content/skills/lead/SKILL.md": "skill doc used as a synthetic fixture path in ci/test_batch_evals.py and ci/test_check_schema_use.py and listed as a doc path in ci/test_ci_lists.py, not a check",
+    "content/skills/ontology-engineering/SKILL.md": "skill doc loaded into prompt in ci/test_batch_design.py and checked by ci/test_skill_ontology.py, not a check",
+    "content/skills/ontology-engineering/references/decision-tables.md": "skill reference doc checked by ci/test_skill_ontology.py, not a check",
+    "crates/ap/README.md": "doc whose headings ci/check-content.py checks (also referenced by ci/test_check_content.py, ci/test_check_schema_use.py, ci/test_ci_lists.py, and ci/test_ontology_readme.py), not a check",
     "crates/ap/tests/**": (
-        "every review of every change already answers 'Which tests does this change remove, skip or loosen?' "
-        "(content/skills/lead/scripts/lead-review:345); nearly every change touches them, and a line for each "
+        "every review already answers TEST_QUESTION ('Which tests does this change remove, skip or loosen?') "
+        "in content/skills/lead/scripts/lead-review; nearly every change touches them, and a line for each "
         "would make the answers a formality"
     ),
-    "docs/designs/drive-ultra-consolidation.md": "design doc referenced by ci/test_ci_lists.py, not a check",
-    "docs/runbooks/ap-pg.md": "runbook doc referenced by pg/move tests, not a check",
-    "docs/runbooks/recover-host.md": "runbook doc referenced by ci/test_ap_pg.py, not a check",
-    "evals/README.md": "eval documentation referenced by eval tests, not a check",
-    "evals/batch/design/answer.md": "eval prompt doc under test by ci/test_batch_design.py, not a check",
-    "evals/batch/design/build": "eval script under test by ci/test_batch_design.py with scratch copies, not a gate",
-    "evals/batch/design/common.py": "eval helper under test by ci/test_batch_design.py, not a gate",
-    "evals/batch/evals/README.md": "eval documentation referenced by ci/test_batch_evals.py, not a check",
-    "evals/batch/evals/answer.md": "eval prompt doc under test by ci/test_batch_evals.py, not a check",
-    "evals/batch/evals/blind.md": "eval prompt doc under test by ci/test_batch_evals.py, not a check",
-    "evals/batch/evals/blind.schema.json": "eval schema under test by ci/test_batch_evals.py, not a gate bar",
-    "evals/batch/evals/build": "eval script under test by ci/test_batch_evals.py with synthetic repos, not a gate",
-    "evals/batch/evals/lead.md": "eval prompt doc under test by ci/test_batch_evals.py, not a check",
-    "evals/batch/evals/score": "eval script under test by ci/test_batch_evals.py with synthetic inputs, not a gate",
-    "evals/batch/lib.py": "eval helper library under test by ci/test_batch_design.py, not a gate",
-    "evals/goal/read": "eval script under test by ci/test_goal_read.py with fake docker/git, not a gate",
-    "evals/intake/run": "eval suite runner under test by ci/test_intake_suite.py with fakes (its cases and digests are listed), not a gate",
-    "evals/lead/cases.sha256": "eval digest file synthesized/checked in ci/test_batch_evals.py, not a gate bar",
-    "evals/lead/run": "eval suite runner under test by ci/test_lead_suite.py and ci/test_batch_evals.py with fakes, not a gate",
-    "evals/lead/scoring.md": "eval scoring doc read by ci/test_batch_evals.py, not a check",
-    "evals/lesson/replay": "eval script under test by ci/test_lesson_replay.py on synthetic records, not a gate",
-    "evals/ontology-design/index.json": "eval case manifest format-checked by ci/test_ontology_design.py and ci/test_batch_design.py, not a gate bar",
-    "evals/routing/cases.json": "eval cases referenced with synthetic copies in ci/test_batch_evals.py, not read as a gate bar",
-    "evals/routing/run": "eval suite runner under test by ci/test_routing_suite.py, ci/test_intake_suite.py, and ci/test_batch_evals.py with fakes, not a gate",
-    "schemas/lifecycle-arch-snapshot-v1.schema.json": "schema under test by tests/test_dashboard_sanitizer.py for scripts/ap-dashboard-feed, not a gate",
+    "docs/designs/drive-ultra-consolidation.md": "design doc listed as a no_test path in ci/test_ci_lists.py, not a check",
+    "docs/runbooks/ap-pg.md": "runbook doc checked by ci/test_ap_academy_move.py, ci/test_ap_pg.py, ci/test_ops_drill_disk.py, and ci/test_private_database.py, not a check",
+    "docs/runbooks/recover-host.md": "runbook doc checked by ci/test_ap_pg.py, not a check",
     "scripts/ap-academy-backup": "production script under test by scripts/test-backup-store.sh, not a check",
-    "scripts/ap-academy-move": "production script under test by ci/test_ap_academy_move.py, not a check",
-    "scripts/ap-academy-rehearse": "production script under test by ci/test_ap_academy_rehearse.py, not a check",
-    "scripts/ap-archive": "production script under test by scripts/test-ap-archive.sh, not a check",
+    "scripts/ap-academy-move": "production script under test by ci/test_ap_academy_move.py and ci/test_private_database.py, not a check",
+    "scripts/ap-academy-rehearse": "production script under test by ci/test_ap_academy_rehearse.py and ci/test_private_database.py, not a check",
+    "scripts/ap-archive": "production script under test by scripts/test-ap-archive.sh and tests/test_ap_archive*.py (also exercised by ci/test_live_copy.py and imported by tests/test_ap_pg_dump_lock.py), not a check",
     "scripts/ap-bypass-audit": "production script under test by ci/test_bypass_audit.py, not a check",
-    "scripts/ap-credit-feed": "production script under test by ci/test_credit_feed.py, not a check",
+    "scripts/ap-credit-feed": "production script under test by ci/test_credit_feed.py (named in comments of ci/test_batch_runners.py and scripts/ap-batch-claude), not a check",
     "scripts/ap-dashboard-feed": "production script under test by tests/test_dashboard_sanitizer.py, not a check",
-    "scripts/ap-disk-archive-hook": "production script under test by scripts/test-ap-archive.sh, not a check",
+    "scripts/ap-disk-archive-hook": "production script under test by scripts/test-ap-archive.sh, tests/test_ap_archive_wave14.py, tests/test_ap_archive_wave19a.py, and tests/test_ap_disk_archive_hook.py, not a check",
     "scripts/ap-disk-series": "production script under test by ci/test_ops_drill_disk.py, not a check",
     "scripts/ap-drive": "production script under test by ci/test_ap_drive_and_proxy.py, not a check",
     "scripts/ap-google-mcp-proxy": "production script under test by ci/test_ap_drive_and_proxy.py, not a check",
     "scripts/ap-live-copy": "production script under test by ci/test_live_copy.py, not a check",
     "scripts/ap-load-series": "production script under test by ci/test_load_series.py, not a check",
     "scripts/ap-pc-memory": "production script under test by ci/test_pc_memory.py, not a check",
-    "scripts/ap-pg": "production script under test by scripts/test-backup-store.sh, not a check",
-    "scripts/ap-pupil-terms": "production script under test by ci/test_pupil_terms.py, not a check",
-    "scripts/ap-storage-check": "production script under test by ci/test_ap_storage_check.py and tests/test_ap_storage_check.py, not a check",
+    "scripts/ap-pg": "production script under test by ci/test_ap_pg.py and tests/test_ap_pg_dump_lock.py (used or faked as a database helper by scripts/test-backup-store.sh, ci/test_ap_store_rehearse.py, ci/test_private_database.py, ci/test_ontology_try.py, and ontology/try), not a check",
+    "scripts/ap-pupil-terms": "production script under test by ci/test_pupil_terms.py (faked in ci/test_ap_academy_move.py), not a check",
+    "scripts/ap-storage-check": "production script under test by ci/test_ap_storage_check.py, ci/test_storage_scaling.py, and tests/test_ap_storage_check.py, not a check",
     "scripts/ap-store-rehearse": "production script under test by ci/test_ap_store_rehearse.py, not a check",
     "scripts/ap_pupil_store.py": "production helper under test by ci/test_pupil_terms.py, not a check",
-    "scripts/backup-store.sh": "production script under test by scripts/test-backup-store.sh, not a check",
+    "scripts/backup-store.sh": "production script under test by scripts/test-backup-store.sh (copied into the harness of ci/test_ap_academy_move.py and referenced in ci/test_ap_pg.py and ci/test_private_database.py), not a check",
     "scripts/pc-pull.sh": "production script under test by scripts/test-pc-pull.sh, not a check",
     "scripts/restore-drill.sh": "production script under test by ci/test_ops_drill_disk.py and ci/test_private_database.py, not a check",
-    "scripts/test-ap-drive.sh": "helper shell test invoked by ci/test_ap_drive_and_proxy.py for production script, not a gate",
-    "scripts/test-ap-google-mcp-proxy.sh": "helper shell test invoked by ci/test_ap_drive_and_proxy.py for production script, not a gate",
-    "specs/ap/batch-runners.md": "spec doc cited in scripts/ap-batch-vertex and scripts/ap-credit-feed, not a check",
-    "specs/ap/ci.md": "spec doc cited in ci/check-spec-trace.py comments, not in units.approval.guarded",
+    "specs/ap/batch-runners.md": "spec doc cited in scripts/ap-batch-vertex comments, not a check",
+    "specs/ap/ci.md": "spec doc cited in ci/check-spec-trace.py, ci/test_check_jobs.py, ci/test_check_tail_timeout.py, ci/test_ci_lists.py, and ci/test_scope_conflict.py, not in units.approval.guarded",
     "specs/ap/hygiene.md": "spec doc cited in ci/test_tmpfiles_rule.py, not a check",
     "specs/ap/measure.md": "spec doc cited in ci/test_load_series.py, not a check",
-    "specs/ap/watch.md": "spec doc cited in ci/test_bypass_audit.py and ci/test_systemd_timers.py, not a check",
-    "specs/content/agents-file.md": "spec doc cited in ci/check-content.py comments, not a check",
-    "specs/evals/ontology.md": "spec doc cited in ci/test_batch_design.py and ci/test_ontology_design.py, not a check",
-    "specs/evals/questions.md": "spec doc cited in ci/test_question_set.py and evals/questions/run, not a check",
+    "specs/ap/watch.md": "spec doc checked to document scripts/ap-bypass-audit in ci/test_bypass_audit.py and cited in ci/test_systemd_timers.py, not a check",
+    "specs/content/agents-file.md": "spec doc cited in ci/check-content.py and ci/test_check_content.py, not a check",
+    "specs/evals/ontology.md": "spec doc cited in ci/test_batch_design.py, ci/test_check_spec_trace.py, and ci/test_ontology_design.py, not a check",
+    "specs/evals/questions.md": "spec doc cited in ci/question_set/build, ci/test_question_set.py, and evals/questions/run (listed in no_test_exclude by ci/test_ci_lists.py), not a check",
 }
 
 # Hand-listed gate patterns in lifecycle-platform (absent .gitattributes is omitted).
@@ -503,7 +479,11 @@ def validate_gate_files(repo_root, tracked, gate_data, guarded_patterns, left_ou
             continue
         if not any(matches_pattern(pat, target) for pat in valid_patterns):
             srcs = ", ".join(sorted(refs[target]))
-            errors.append(f"referenced path not covered by any pattern: {target} (from {srcs})")
+            errors.append(
+                f"referenced path not covered by any pattern: {target} (from {srcs}); "
+                f"add {target} to {GATE_LIST_PATH} when it decides what is checked, "
+                f"else to LEFT_OUT_ON_PURPOSE with the reason"
+            )
 
     for gpat in guarded_patterns:
         if not any(matches_pattern(gpat, t) for t in tracked):
@@ -586,7 +566,12 @@ class GateFilesListTest(unittest.TestCase):
             gate_data = {"paths": [".github/**", "check", GATE_LIST_PATH, GATE_TEST_PATH]}
             errors = validate_gate_files(root, tracked, gate_data, [], left_out={})
             self.assertTrue(
-                any("scripts/uncovered.sh" in e and "not covered" in e for e in errors),
+                any(
+                    "scripts/uncovered.sh" in e
+                    and "not covered" in e
+                    and "add scripts/uncovered.sh to ci/gate-files.json when it decides what is checked, else to LEFT_OUT_ON_PURPOSE with the reason" in e
+                    for e in errors
+                ),
                 errors,
             )
 

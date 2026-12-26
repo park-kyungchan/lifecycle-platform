@@ -219,9 +219,37 @@ while True:
     time.sleep(min(wait, max(0, end - time.monotonic())))
 mb_r = run(git + ["merge-base", "origin/main", head]); base = mb_r.stdout.strip()
 if mb_r.returncode or not base: fail("merge_base_failed", mb_r.stderr.strip())
-# Narrow the diff to what came after --since only when main was not merged in between.
-s_mb = run(git + ["merge-base", "origin/main", a.since]) if a.since else None
+# Narrow the diff to what came after --since only when main was not merged in between and the earlier report read every part.
+UNREAD_PART_RE = re.compile(r"^- Part (\d+) not read; files: (\[.*\])$")
+def report_unread_files(lines):
+    found, has_unread = [], False
+    for ln in lines:
+        m = UNREAD_PART_RE.match(ln)
+        if m:
+            has_unread = True
+            try:
+                items = json.loads(m.group(2))
+                if isinstance(items, list): found.extend(str(x) for x in items)
+            except ValueError: pass
+        elif ln.startswith("- Part(s) not read (no verdict after two attempts):"):
+            has_unread = True
+    return has_unread, found
+earlier, earlier_unread, earlier_unread_files, earlier_report = "", False, [], ""
+if a.since:
+    or_r = run(["ont", "search"], input=json.dumps({"object_type": "review", "where": {"all": [{"eq": ["head", a.since]}, {"eq": ["verdict", "repair"]}]}, "limit": 20}))
+    if or_r.returncode or not or_r.stdout.strip(): fail("earlier_report_missing", f"store lookup failed for {a.since}")
+    reps = sorted([o["head"]["fields"] for o in json.loads(or_r.stdout).get("result", {}).get("objects", []) if o.get("head", {}).get("fields", {}).get("report", {}).get("value")], key=lambda f: f.get("closed_at", {}).get("value") or f.get("started_at", {}).get("value") or "")
+    old = reps[-1]["report"]["value"] if reps else ""
+    if not old or not os.path.isfile(old): fail("earlier_report_missing", f"repair report missing for {a.since}")
+    earlier_report = old
+    old_lines = [ln for ln in Path(old).read_text(encoding="utf-8", errors="replace").splitlines() if not re.match(r"^\s*(?:>\s*)?(?:[-*+]|\d+[.)])?\s*[`*_]*Gate:", ln)]
+    earlier_unread, earlier_unread_files = report_unread_files(old_lines)
+    earlier = "\n\n## The review before this one asked for a repair\nCheck each of its blocking findings: each finding still open is blocking and must be repeated. Any finding outside the diff below that you cannot judge stays open.\n" + "\n".join(old_lines) + "\n"
+s_mb = run(git + ["merge-base", "origin/main", a.since]) if a.since and not earlier_unread else None
 narrow = bool(s_mb and s_mb.returncode == 0 and s_mb.stdout.strip() == base and run(git + ["merge-base", "--is-ancestor", a.since, head]).returncode == 0)
+if a.since and earlier_unread:
+    detail = f" ({', '.join(earlier_unread_files)})" if earlier_unread_files else ""
+    print(f"since: showing full diff; earlier report {earlier_report} left part(s) unread{detail}", file=sys.stderr)
 # No line may be hidden. A `.gitattributes` of the change (`-diff`) is not read (the attributes come from the base), nor an `ignore`
 # of its `.gitmodules`, and every file is shown as text, because a NUL byte also makes Git print only "Binary files differ". Paths
 # and lines are read as bytes: Python's text mode turns a carriage return into a line feed, which renames a path and makes the rest
@@ -330,15 +358,21 @@ if narrow and gate_files:
     sections = [(first, x) for first, x in sections if first not in gate_hdrs] + g_sections
     named = [h for h in named if h not in gate_hdrs] + g_named
     diff = b"".join(x for first, x in sections if first not in named).decode("utf-8", "replace").replace("\0", "\u2400").replace("\r", "\u240d") + "".join(f"{h.decode()}\nBinary files differ (a picture or a font, not shown)\n" for h in named)
-earlier = ""
-if a.since:
-    or_r = run(["ont", "search"], input=json.dumps({"object_type": "review", "where": {"all": [{"eq": ["head", a.since]}, {"eq": ["verdict", "repair"]}]}, "limit": 20}))
-    if or_r.returncode or not or_r.stdout.strip(): fail("earlier_report_missing", f"store lookup failed for {a.since}")
-    reps = sorted([o["head"]["fields"] for o in json.loads(or_r.stdout).get("result", {}).get("objects", []) if o.get("head", {}).get("fields", {}).get("report", {}).get("value")], key=lambda f: f.get("closed_at", {}).get("value") or f.get("started_at", {}).get("value") or "")
-    old = reps[-1]["report"]["value"] if reps else ""
-    if not old or not os.path.isfile(old): fail("earlier_report_missing", f"repair report missing for {a.since}")
-    old_lines = [ln for ln in Path(old).read_text(encoding="utf-8", errors="replace").splitlines() if not re.match(r"^\s*(?:>\s*)?(?:[-*+]|\d+[.)])?\s*[`*_]*Gate:", ln)]
-    earlier = "\n\n## The review before this one asked for a repair\nCheck each of its blocking findings: each finding still open is blocking and must be repeated. Any finding outside the diff below that you cannot judge stays open.\n" + "\n".join(old_lines) + "\n"
+hdr_to_path = {header(pt).decode("utf-8", "replace"): pt.decode("utf-8", "replace") for _, pt in listed}
+if narrow and gate_files:
+    hdr_to_path.update({header(pt).decode("utf-8", "replace"): pt.decode("utf-8", "replace") for _, pt in g_listed})
+def diff_files_in_part(part):
+    seen, out = set(), []
+    for ln in part.splitlines():
+        if not ln.startswith("diff --git "): continue
+        hdr = ln.strip()
+        if hdr.endswith(" (continued)"): hdr = hdr[:-12]
+        name = hdr_to_path.get(hdr)
+        if name is None:
+            m = re.match(r'^diff --git (?:"a/|a/)(.+?)(?:" "b/| b/)', hdr)
+            name = m.group(1) if m else hdr
+        if name not in seen: seen.add(name); out.append(name)
+    return out
 parts = split_diff(diff, a.part)
 if not parts: fail("empty_diff", "diff split produced no parts")
 def gate_section(files):
@@ -466,8 +500,13 @@ def abandon(code, msg):
     ap("close", {**who, "verdict": "abandoned"}); fail(code, msg)
 def close_or_abandon(v, word=None, retry_unread=False):
     ecode, closed = close_review(v, word, retry_unread)
-    msg = f"report kept at {rep} (gate answers were not read): {json.dumps(closed)}" if retry_unread and ecode == "gate_files_unread" else json.dumps(closed)
+    msg = f"report kept at {rep} (gate answers were not read): {json.dumps(closed)}" if ecode == "gate_files_unread" else json.dumps(closed)
     abandon(ecode, msg)
+def gate_read_refused_msg(err):
+    code, payload = err
+    if code == "gate_files_unread":
+        return f"gate_read_refused: {code}: report kept at {rep} (gate answers were not read): {json.dumps(payload)}"
+    return f"gate_read_refused: {code}: {json.dumps(payload)}"
 with cf.ThreadPoolExecutor(3) as pool: answers = list(pool.map(ask_part, range(len(parts))))
 # A part without a verdict is asked once more, alone and told why; the verdicts of the others stand.
 answers = [x or ask_part(i, "-again") for i, x in enumerate(answers)]
@@ -478,15 +517,19 @@ rep = stem + ".report.md"
 body = join_parts(answers)
 if unread_parts:
     unread_text = f"Part(s) not read (no verdict after two attempts): {', '.join(str(n) for n in unread_parts)}"
-    body = f"## Parts not read\n- {unread_text}\n\n{body}"
+    unread_lines = [f"- {unread_text}"] + [
+        f"- Part {n} not read; files: {json.dumps(diff_files_in_part(parts[n - 1]), ensure_ascii=False)}"
+        for n in unread_parts
+    ]
+    body = "## Parts not read\n" + "\n".join(unread_lines) + "\n\n" + body
     weak_found, g_err = (), None
     if gate_files and any(x is not None for x in answers):
         write_rep("repair", body)
         gres, g_err = read_gate(rep)
-        if g_err: print(f"gate_read_refused: {g_err[0]}: {json.dumps(g_err[1])}", file=sys.stderr)
+        if g_err: print(gate_read_refused_msg(g_err), file=sys.stderr)
         elif gres["weakened"]: weak_found = tuple(gres["weakened"])
     if not has_repair and not weak_found:
-        detail = f"invalid reviewer output ({unread_text}" + (f"; gate read refused: {g_err[0]}" if g_err else "") + ")"
+        detail = f"invalid reviewer output ({unread_text}" + (f"; gate read refused: {g_err[0]}, report kept at {rep}" if g_err else "") + ")"
         abandon("no_verdict", detail)
     if a.gate_word:
         print(f"gate_word_refused: not_used: {unread_text}", file=sys.stderr)
@@ -499,7 +542,7 @@ if not gate_files:
     close_or_abandon(verdict, a.gate_word if verdict == "accept" else None, retry_unread=(verdict == "accept"))
 if verdict == "repair":
     gres, err = read_gate(rep)
-    if err: print(f"gate_read_refused: {err[0]}: {json.dumps(err[1])}", file=sys.stderr)
+    if err: print(gate_read_refused_msg(err), file=sys.stderr)
     elif gres["weakened"]:
         if a.gate_word: print("gate_word_refused: not_used: another part returned repair", file=sys.stderr)
         write_rep("repair", body, gres["weakened"])
@@ -531,10 +574,13 @@ else: weak.update(gres["weakened"])
 missing = sorted({f for m in part_missing.values() for f in m} | (set(gres["missing"]) if gres else set()))
 if weak:
     if a.gate_word and not missing and not read_err:
-        ecode, closed = close_review("accept", a.gate_word)
-        print(f"gate_word_refused: {ecode}: {json.dumps(closed)}", file=sys.stderr)
+        ecode, closed = close_review("accept", a.gate_word, retry_unread=True)
+        if ecode == "gate_files_unread":
+            print(f"gate_word_refused: {ecode}: report kept at {rep} (gate answers were not read): {json.dumps(closed)}", file=sys.stderr)
+        else:
+            print(f"gate_word_refused: {ecode}: {json.dumps(closed)}", file=sys.stderr)
     elif a.gate_word:
-        reasons = ([f"missing gate answers ({json.dumps(missing)})"] if missing else []) + ([f"gate read refused ({read_err[0]})"] if read_err else [])
+        reasons = ([f"missing gate answers ({json.dumps(missing)})"] if missing else []) + ([f"gate read refused ({read_err[0]}, report kept at {rep})"] if read_err else [])
         print(f"gate_word_refused: not_used: {', '.join(reasons)}", file=sys.stderr)
     write_rep("repair", body, sorted(weak))
     close_or_abandon("repair")

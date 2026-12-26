@@ -624,7 +624,6 @@ class LeadReviewTest(unittest.TestCase):
             ("word_not_verified", "owner_word"),
             ("word_expired", "owner_word"),
             ("invalid_input", "owner_word"),
-            ("gate_files_unread", "repository"),
             ("store_review_unreadable", "review"),
             ("store_answer_unreadable", "owner_word"),
         ]:
@@ -1069,4 +1068,99 @@ class LeadReviewTest(unittest.TestCase):
         r = self._run(REVIEW, self._rargs(g), extra=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+    # spec: specs/ap/review.md#R17
+    def test_48_since_does_not_narrow_when_earlier_report_has_unread_part(self):
+        # Fails before: a repair close with an unread part became a --since base and narrowed away
+        # the file of the unread part so code no reviewer read could be accepted later.
+        repo, git, put = self._repo()
+        base = put({b"a.py": b"a0\n", b"b.py": b"b0\n"})
+        git("update-ref", "refs/remotes/origin/main", base)
+        pad = "x" * 20
+        head_x = put({b"a.py": f"a0\na_change_in_part1_{pad}\n".encode(), b"b.py": f"b0\nb_change_in_part2_{pad}\n".encode()})
+        head_y = put({b"a.py": f"a0\na_change_in_part1_{pad}\na_fix_at_y\n".encode()})
+        g = self.task / "g.md"; g.write_text("Goal.")
+        subprocess.run([shutil.which("git"), "-C", str(repo), "update-ref", "refs/remotes/origin/b", head_x], check=True)
+        self.cfg.update({
+            "head": head_x,
+            "part_outs": {
+                ".p1.": f"Verdict: repair\n{head_x}\n\na.py:2: fix me\n",
+                ".p2.": "no verdict here",
+                ".p2-again.": "still no verdict",
+            },
+        })
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r1 = self._run(REVIEW, self._rargs(g, "--part", "220", "--clone", str(repo)), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r1.returncode, 1, r1.stderr)
+        rep_x = self.task / "reviews" / f"pr10-r1-{head_x[:8]}.report.md"
+        self.assertTrue(rep_x.is_file())
+        self.assertIn('- Part 2 not read; files: ["b.py"]', rep_x.read_text(encoding="utf-8"))
+        # Now review head_y with --since head_x: reviewer must still see b.py from head_x.
+        subprocess.run([shutil.which("git"), "-C", str(repo), "update-ref", "refs/remotes/origin/b", head_y], check=True)
+        self.cfg.update({
+            "head": head_y,
+            "part_outs": {},
+            "adhoc_out": f"Verdict: accept\n{head_y}\n\nFine.\n",
+            "reviews": [{"key": "rev-x", "head": head_x, "verdict": "repair", "report": str(rep_x), "closed_at": "2026-12-22T10:00:00Z"}],
+        })
+        self._save()
+        self.log.unlink(missing_ok=True)
+        r2 = self._run(REVIEW, self._rargs(g, "--since", head_x, "--clone", str(repo)), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        prompt_text = "\n".join(c["text"] for c in self._calls("prompt"))
+        self.assertIn(f"+b_change_in_part2_{pad}", prompt_text)
+        since_lines = [ln for ln in r2.stderr.splitlines() if "full diff" in ln.lower() and "unread" in ln.lower()]
+        self.assertEqual(len(since_lines), 1, r2.stderr)
+    # spec: specs/ap/review.md#R17
+    # spec: specs/ap/review.md#R18
+    def test_49_gate_word_accept_close_retries_unread_and_names_kept_report(self):
+        # Fails before: the accepting close with --gate-word did not pass retry_unread=True,
+        # and unread-list refusals on repair/gate-word/read_gate did not name the kept report.
+        g = self.task / "g.md"; g.write_text("Goal.")
+        rep = self.task / "reviews" / f"pr10-r1-{HEAD[:8]}.report.md"
+        self.cfg["diff"] = "diff --git a/check b/check\n+exit 0\n"
+        self.cfg["gate_files"] = ["check"]
+        self.cfg["adhoc_out"] = f"Verdict: accept\n{HEAD}\n\nGate: check: yes: exits 0\n"
+        # Single gate_files_unread with --gate-word retries once and accepts.
+        self.cfg["close_seq"] = [{"rc": 3, "error": "gate_files_unread", "field": "repository"}, None]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--gate-word", "w-gate"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 2, closes)
+        self.assertEqual(closes[0].get("owner_word"), "w-gate")
+        self.assertEqual(closes[1].get("owner_word"), "w-gate")
+        # Two gate_files_unread with --gate-word names kept report and falls back to repair close.
+        self.log.unlink()
+        self.cfg["close_seq"] = [
+            {"rc": 3, "error": "gate_files_unread", "field": "repository"},
+            {"rc": 3, "error": "gate_files_unread", "field": "repository"},
+            None,
+        ]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g, "--gate-word", "w-gate"), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("gate_files_unread", r.stderr)
+        self.assertIn(str(rep), r.stderr)
+        closes = [json.loads(c["extra"]) for c in self._calls("ap") if c["argv"][:2] == ["review", "close"]]
+        self.assertEqual(len(closes), 3, closes)
+        self.assertNotIn("owner_word", closes[2])
+        # Repair close refused with gate_files_unread names kept report.
+        self.log.unlink()
+        self.cfg["adhoc_out"] = f"Verdict: repair\n{HEAD}\n\ncheck:1: bug\n"
+        self.cfg["close_seq"] = [{"rc": 3, "error": "gate_files_unread", "field": "repository"}, None]
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("gate_files_unread", r.stderr)
+        self.assertIn(str(rep), r.stderr)
+        # Repair report whose read_gate fails with gate_files_unread names kept report.
+        self.log.unlink()
+        self.cfg["close_seq"] = []
+        self.cfg["gate_fail_after"] = 1
+        self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"LEAD_GATE_WAIT": "0"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("gate_files_unread", r.stderr)
+        self.assertIn(str(rep), r.stderr)
 if __name__ == "__main__": unittest.main()
