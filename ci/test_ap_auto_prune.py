@@ -98,9 +98,22 @@ FAKE_ARCHIVE = textwrap.dedent("""\
         print(json.dumps(rec))
     elif len(args) >= 2 and args[0] == "prune":
         rid = args[1]
+        if rid in cfg.get("busy_prune", []):
+            err(2, "busy")
+        if rid in cfg.get("stop_prune", {}):
+            err(cfg["stop_prune"][rid], "stopped")
+        if rid in cfg.get("policy_prune", {}):
+            rc_p, code_p = cfg["policy_prune"][rid]
+            err(rc_p, code_p)
         if rid in cfg.get("fail_prune", []):
             err(3, "delete_failed")
-        rec = dict(read_log()[rid], state="pruned", bytes_freed=read_log()[rid].get("bytes", 0))
+        cur = read_log()[rid]
+        if rid in cfg.get("prune_zero_freed", []):
+            rec = dict(cur, state="pruned", bytes_freed=0)
+        elif rid in cfg.get("prune_stay_restorable", []):
+            rec = dict(cur, state="restorable", bytes_freed=0)
+        else:
+            rec = dict(cur, state="pruned", bytes_freed=cur.get("bytes", 0))
         append_log(rec)
         if cfg.get("stop_after_prune") == rid:
             open(os.path.join(state, "STOP"), "w").close()
@@ -108,7 +121,7 @@ FAKE_ARCHIVE = textwrap.dedent("""\
             ont_p = os.path.join(state, "fake_ont.json")
             oc = json.load(open(ont_p))
             for p in oc.get("policies", []):
-                p["head"]["properties"]["status"] = "revoked"
+                p["head"]["fields"]["status"]["value"] = "revoked"
             json.dump(oc, open(ont_p, "w"))
         print(json.dumps(rec))
     else:
@@ -129,17 +142,31 @@ FAKE_ONT = textwrap.dedent("""\
         sys.exit(0)
     if args == ["search"]:
         if body.get("object_type") == "standing_prune_policy":
-            print(json.dumps({"status": "ok", "result": {"objects": cfg.get("policies", [])}}))
+            print(json.dumps({"status": "ok", "result": {"objects": cfg.get("policies", []), "continuation": None}}))
         else:
-            print(json.dumps({"status": "ok", "result": {"objects": []}}))
+            print(json.dumps({"status": "ok", "result": {"objects": [], "continuation": None}}))
     elif len(args) == 2 and args[0] == "fn" and args[1] == "sql_auto_prune_gate_ok":
+        if cfg.get("gate_error"):
+            print(json.dumps({"error": {"code": cfg["gate_error"]}}))
+            sys.exit(2)
         wt = body["parameters"]["archive_word_target"]
         ans = cfg.get("gate_answers", {}).get(wt, cfg.get("default_gate", "policy_not_enforced"))
-        print(json.dumps({"status": "ok", "function": "sql_auto_prune_gate_ok", "answer": ans}))
+        print(json.dumps({"answer": ans, "domain": "work", "elapsed_ms": 93, "function": "sql_auto_prune_gate_ok"}))
     elif args[:2] == ["action", "apply"]:
-        print(json.dumps({"status": "ok", "result": {"outcome": "applied", "edits": []}}))
+        if cfg.get("record_pass_unreadable"):
+            sys.stdout.write("not json")
+            sys.exit(0)
+        if cfg.get("record_pass_error"):
+            print(json.dumps({"error": {"code": cfg["record_pass_error"]}}))
+            sys.exit(2)
+        if cfg.get("record_pass_refused"):
+            print(json.dumps({"status": "refused", "code": cfg["record_pass_refused"]}))
+            sys.exit(2)
+        outcome = cfg.get("record_pass_outcome", "applied")
+        print(json.dumps({"status": "ok", "result": {"outcome": outcome, "request_id": body.get("request_id"), "items": [], "actor_trust": "local"}}))
     else:
         print(json.dumps({"status": "refused", "code": "unknown_cmd"}))
+        sys.exit(2)
 """)
 
 
@@ -149,16 +176,21 @@ def make_policy(key="pol-v3-1", mode="dry_run", status="active", expires_at="202
             "evals-gt7d", "units-closed-gt7d", "agy-sessions", "session-records",
             "corpus-releases-old", "deliver-reviews-gt7d", "task-dirs",
         ]
+    def v(val):
+        return {"kind": "value", "value": val}
     return {
-        "id": {"object_type": "standing_prune_policy", "native_key": key},
+        "id": {
+            "namespace": {"instance": "vps://palantirkc", "account": "root"},
+            "native_key": key,
+            "object_type": "standing_prune_policy",
+        },
         "head": {
-            "properties": {
-                "policy_id": key,
-                "status": status,
-                "mode": mode,
-                "verification_profile": "v3_host_restore",
-                "expires_at": expires_at,
-                "classes": classes,
+            "fields": {
+                "status": v(status),
+                "mode": v(mode),
+                "verification_profile": v("v3_host_restore"),
+                "expires_at": v(expires_at),
+                "classes": v(classes),
             }
         },
     }
@@ -207,11 +239,12 @@ class ApAutoPruneTest(unittest.TestCase):
             "".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8"
         )
 
-    def run_runner(self, free_bytes=10_000_000_000, now_iso=NOW_ISO, extra=()):
+    def run_runner(self, free_bytes=10_000_000_000, now_iso=NOW_ISO, extra=(), expect_rc=0):
         env = dict(os.environ)
         env["AP_ARCHIVE_STATE"] = str(self.state)
         env["AP_BACKUP_CONFIG"] = str(self.cfg_path)
         env["AP_ARCHIVE_NOW"] = now_iso
+        env["AP_AUTO_PRUNE_CPU_SAMPLE_SECONDS"] = "0"
         cmd = [
             sys.executable, "-I", "-B", str(RUNNER),
             "--state", str(self.state),
@@ -224,7 +257,7 @@ class ApAutoPruneTest(unittest.TestCase):
             *extra,
         ]
         res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=15)
-        self.assertEqual(res.returncode, 0, f"stderr={res.stderr} stdout={res.stdout}")
+        self.assertEqual(res.returncode, expect_rc, f"stderr={res.stderr} stdout={res.stdout}")
         return json.loads(res.stdout.strip().splitlines()[-1])
 
     def archive_calls(self):
@@ -279,8 +312,10 @@ class ApAutoPruneTest(unittest.TestCase):
                 self.set_ont_cfg(cfg)
                 self.seed_log([make_rec("a1", "evals-gt7d", state="restorable")])
                 self.set_archive_cfg({"uploads": {"evals-gt7d": [make_rec("a2", "evals-gt7d", state="verified")]}})
-                out = self.run_runner()
+                unreadable = bool(cfg.get("unreadable"))
+                out = self.run_runner(expect_rc=1 if unreadable else 0)
                 self.assertEqual(out["reason"], "no_policy")
+                self.assertIs(out["pass_recorded"], not unreadable)
                 calls = self.archive_calls()
                 self.assertFalse(any(c[0] == "prune" for c in calls))
                 self.assertTrue(any(c[:2] == ["prove", "a2"] for c in calls))
@@ -391,8 +426,16 @@ class ApAutoPruneTest(unittest.TestCase):
         self.assertEqual([c[1] for c in self.archive_calls() if c[0] == "prune"], ["e3"])
 
     # spec: specs/ap/archive.md#R56
+    def test_first_enforced_pass_sets_no_backoff(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        self.seed_log([make_rec("e1", "evals-gt7d", state="restorable", size=100_000_000)])
+        out = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T08:00:00Z")
+        self.assertIsNone(out["backoff_until"])
+
+    # spec: specs/ap/archive.md#R56
     def test_backoff_after_low_yield_enforced_pass(self):
         self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1"}) + "\n")
         self.seed_log([make_rec("e1", "evals-gt7d", state="restorable", size=100_000_000)])
         out1 = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-26T08:00:00Z")
         self.assertIsNotNone(out1["backoff_until"])
@@ -406,6 +449,84 @@ class ApAutoPruneTest(unittest.TestCase):
 
         out3 = self.run_runner(free_bytes=10_000_000_000, now_iso="2026-12-27T08:01:00Z")
         self.assertNotEqual(out3["reason"], "backed_off")
+
+    # spec: specs/ap/archive.md#R53
+    def test_real_ont_shapes_and_no_legacy_head_guesses(self):
+        legacy = {
+            "id": {"object_type": "standing_prune_policy", "native_key": "legacy-key"},
+            "head": {"properties": {"policy_id": "legacy-key", "status": "active", "mode": "dry_run",
+                                    "verification_profile": "v3_host_restore", "expires_at": "2027-02-20T00:00:00Z",
+                                    "classes": ["evals-gt7d"]}},
+        }
+        self.set_ont_cfg({"policies": [legacy]})
+        self.seed_log([make_rec("l1", "evals-gt7d", state="restorable", size=500)])
+        out = self.run_runner()
+        self.assertEqual(out["reason"], "no_policy")
+        self.assertIsNone(out["policy"])
+
+        self.set_ont_cfg({"policies": [make_policy(key="real-pol-1", mode="dry_run")], "gate_error": "not_granted"})
+        out2 = self.run_runner()
+        self.assertEqual(out2["policy"]["key"], "real-pol-1")
+        self.assertEqual(out2["classes"]["evals-gt7d"]["error"], "gate_unreadable")
+
+    # spec: specs/ap/archive.md#R55
+    def test_prune_zero_bytes_freed_counts_as_zero(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1"}) + "\n")
+        self.seed_log([make_rec("z1", "evals-gt7d", state="restorable", size=2_000_000_000)])
+        self.set_archive_cfg({"prune_zero_freed": ["z1"]})
+        out = self.run_runner()
+        self.assertEqual(out["freed_bytes"], 0)
+        self.assertEqual(self.cards()[-1]["bytes"], 0)
+
+    # spec: specs/ap/archive.md#R55
+    def test_prune_stopped_and_policy_codes_end_pass_without_class_failure(self):
+        for case, code, rc_exit, want_reason in (
+            ("stop_prune", "stopped", 2, "stopped"),
+            ("stop_prune", "stopped", 3, "stopped"),
+            ("policy_prune", "policy_revoked", 2, "policy_changed"),
+            ("policy_prune", "policy_expired", 3, "policy_changed"),
+        ):
+            with self.subTest(case=case, code=code, rc_exit=rc_exit):
+                (self.state / "auto-prune-last.json").unlink(missing_ok=True)
+                self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+                (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1"}) + "\n")
+                self.seed_log([make_rec("p1", "evals-gt7d", state="restorable", size=100)])
+                val = rc_exit if case == "stop_prune" else [rc_exit, code]
+                self.set_archive_cfg({case: {"p1": val}})
+                out = self.run_runner()
+                self.assertEqual((out["status"], out["reason"]), ("ok", want_reason))
+                self.assertIsNone(out["classes"]["evals-gt7d"]["error"])
+                self.assertIsNone(out["backoff_until"])
+                members = self.passes()[-1]["parameters"]["members"]
+                self.assertFalse(any(m["member"].startswith("class:") for m in members))
+
+    # spec: specs/ap/archive.md#R56
+    def test_record_pass_failure_sets_pass_recorded_false_and_exits_one(self):
+        for cfg in ({"record_pass_refused": "not_granted"}, {"record_pass_error": "boom"}, {"record_pass_unreadable": True}):
+            with self.subTest(cfg=cfg):
+                self.set_ont_cfg(dict({"policies": [make_policy()]}, **cfg))
+                out = self.run_runner(expect_rc=1)
+                self.assertIs(out["pass_recorded"], False)
+                saved = json.loads((self.state / "auto-prune-last.json").read_text(encoding="utf-8"))
+                self.assertIs(saved["pass_recorded"], False)
+
+        self.set_ont_cfg({"policies": [make_policy()], "record_pass_outcome": "already_applied"})
+        out_ok = self.run_runner(expect_rc=0)
+        self.assertIs(out_ok["pass_recorded"], True)
+
+    # spec: specs/ap/archive.md#R55
+    def test_record_staying_restorable_not_pruned_twice_in_same_pass(self):
+        self.set_ont_cfg({"policies": [make_policy(mode="enforce")]})
+        (self.state / "cards.jsonl").write_text(json.dumps({"id": "old", "policy": "pol-v3-1"}) + "\n")
+        self.seed_log([make_rec("k1", "evals-gt7d", state="restorable", size=100_000_000)])
+        self.set_archive_cfg({
+            "prune_stay_restorable": ["k1"],
+            "uploads": {"evals-gt7d": [make_rec("k1", "evals-gt7d", state="restorable", size=100_000_000)]},
+        })
+        self.run_runner()
+        prune_calls = [c for c in self.archive_calls() if c[:2] == ["prune", "k1"]]
+        self.assertEqual(len(prune_calls), 1)
 
     # spec: specs/ap/archive.md#R54
     def test_sigterm_forwards_to_child_process_group(self):
@@ -429,14 +550,46 @@ class ApAutoPruneTest(unittest.TestCase):
 
     # spec: specs/ap/archive.md#R54
     def test_host_busy_wait_ends_pass_without_upload(self):
-        import importlib.machinery, importlib.util
+        import importlib.machinery, importlib.util, threading
         loader = importlib.machinery.SourceFileLoader("ap_auto_prune_mod", str(RUNNER))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         mod = importlib.util.module_from_spec(spec)
         loader.exec_module(mod)
+        stat_file = self.state / "proc_stat"
         fd = mod.open_state_dir(str(self.state))
+
+        def write_pair(s1, s2):
+            stat_file.write_text(f"cpu  {s1}\n", encoding="utf-8")
+            t = threading.Timer(0.01, lambda: stat_file.write_text(f"cpu  {s2}\n", encoding="utf-8"))
+            t.start()
+            return t
+
         try:
-            with mock.patch.object(os, "getloadavg", return_value=(999.0, 0.0, 0.0)):
+            with mock.patch.object(os, "getloadavg", return_value=(999.0, 0.0, 0.0)), \
+                 mock.patch.object(mod, "PROC_STAT_PATH", str(stat_file)), \
+                 mock.patch.object(mod, "CPU_SAMPLE_SECONDS", 0.03), \
+                 mock.patch.object(mod, "mem_available_bytes", return_value=4_000_000_000):
+                # High load average, 60% busy + 40% idle -> ok
+                t = write_pair("100 0 0 100 0 0 0 0", "160 0 0 140 0 0 0 0")
+                self.assertEqual(mod.wait_for_host_room(0.08, 0.01, fd), "ok")
+                t.join()
+                # 50% user + 50% nice -> 50% busy (nice excluded) -> ok
+                t = write_pair("100 100 0 0 0 0 0 0", "150 150 0 0 0 0 0 0")
+                self.assertEqual(mod.wait_for_host_room(0.08, 0.01, fd), "ok")
+                t.join()
+                # 50% user + 50% iowait -> 50% busy (iowait excluded) -> ok
+                t = write_pair("100 0 0 0 100 0 0 0", "150 0 0 0 150 0 0 0")
+                self.assertEqual(mod.wait_for_host_room(0.08, 0.01, fd), "ok")
+                t.join()
+                # 98% user + 2% idle -> host_busy
+                stat_file.write_text("cpu  100 0 0 100 0 0 0 0\n", encoding="utf-8")
+                seq = iter(["cpu  100 0 0 100 0 0 0 0\n", "cpu  198 0 0 102 0 0 0 0\n",
+                            "cpu  198 0 0 102 0 0 0 0\n", "cpu  296 0 0 104 0 0 0 0\n",
+                            "cpu  296 0 0 104 0 0 0 0\n", "cpu  394 0 0 106 0 0 0 0\n"])
+                with mock.patch.object(mod, "read_proc_stat", side_effect=lambda _p: (lambda v: (sum(v), sum(v) - v[1] - v[3] - v[4]))([int(x) for x in next(seq).split()[1:9]])):
+                    self.assertEqual(mod.wait_for_host_room(0.05, 0.02, fd), "host_busy")
+            # Low memory still waits -> host_busy
+            with mock.patch.object(mod, "mem_available_bytes", return_value=100_000_000):
                 self.assertEqual(mod.wait_for_host_room(0.05, 0.02, fd), "host_busy")
         finally:
             os.close(fd)
