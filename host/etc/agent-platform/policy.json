@@ -237,7 +237,7 @@
     "busy_limit": 90,
     "margin": 5,
     "floor": 10,
-    "ceiling": 55
+    "ceiling": 25
   },
   "stage_tokens": {
     "implementer": 40000000,

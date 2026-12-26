@@ -558,12 +558,12 @@ Undo: `systemctl disable --now ap-storage-check.timer`; the unit files and `/var
 
 ## The CPU quota
 
-The persistent CPU ceilings of `agents.slice` (`CPUQuota=55%`), `lanes.slice` (25 %), `user-0.slice` (80 %), `system.slice` (`CPUQuota=100%`) and `night.slice` (`CPUQuota=50%`, `CPUWeight=idle`, `MemoryHigh=2G`, `MemoryMax=3G`), their budget, their install and read-back and their undo are in `host/deployments/cpu-ceiling/README.md`. The turn of `ap quota`, with its `ap-quota.service` and `ap-quota.timer`, is retired: no running code sets a slice's quota at runtime, and the persistent `CPUQuota` of `agents.slice` and `system.slice` is those two drop-ins.
+The persistent CPU ceilings of `agents.slice` (`CPUQuota=25%`), `lanes.slice` (55 %), `user-0.slice` (80 %), `system.slice` (`CPUQuota=100%`) and `night.slice` (`CPUQuota=50%`, `CPUWeight=idle`, `MemoryHigh=2G`, `MemoryMax=3G`), their budget, their install and read-back and their undo are in `host/deployments/cpu-ceiling/README.md`. The turn of `ap quota`, with its `ap-quota.service` and `ap-quota.timer`, is retired: no running code sets a slice's quota at runtime, and the persistent `CPUQuota` of `agents.slice` and `system.slice` is those two drop-ins.
 
 The policy file (`/etc/agent-platform/policy.json`, or the path in `AP_POLICY_FILE`) names the slice in its member `quota`. The member is validated by `ap policy check` (`specs/ap/policy.md` R12):
 
 ```json
-{"quota": {"slice": "agents.slice", "busy_limit": 90, "margin": 5, "floor": 10, "ceiling": 55}}
+{"quota": {"slice": "agents.slice", "busy_limit": 90, "margin": 5, "floor": 10, "ceiling": 25}}
 ```
 
 Only `slice` is required. The values are per cent: `busy_limit` of all CPUs, `margin` of all CPUs kept under it, `ceiling` and `floor` of one CPU (the `ceiling` is the value the slice's persistent setting holds). `ap run` does not read the member.
@@ -571,7 +571,7 @@ Only `slice` is required. The values are per cent: `busy_limit` of all CPUs, `ma
 Read the slices' ceilings:
 
 ```sh
-systemctl show -p CPUQuotaPerSecUSec agents.slice lanes.slice user-0.slice system.slice     # 550ms is 55 %, 250ms is 25 %, 800ms is 80 %, 1s is 100 %
+systemctl show -p CPUQuotaPerSecUSec agents.slice lanes.slice user-0.slice system.slice     # 250ms is 25 %, 1s is 100 %
 ```
 
 ## The merge train
