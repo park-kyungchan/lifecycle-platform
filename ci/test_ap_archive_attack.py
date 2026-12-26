@@ -569,6 +569,34 @@ class AttackTest(unittest.TestCase):
                 self.assertEqual(os.path.exists(j), expect_kept,
                                  f"{key} ({side}) expected kept={expect_kept}: {rec}")
 
+    # spec: specs/ap/archive.md#R60
+    def test_cut_prune_held_at_next_run_deletes_nothing_more(self):
+        cwd = self.neutral_cwd()
+        nested = json.dumps({"cwd": cwd}) + "\n"
+        j = self.e.make_session(
+            "-root-workspace-neutral", "s1", [{"cwd": cwd}],
+            extra_files={"subagents/a.jsonl": nested, "subagents/b.txt": "keep\n"},
+        )
+        sdir = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral", "s1")
+        a_jsonl = os.path.join(sdir, "subagents", "a.jsonl")
+        b_txt = os.path.join(sdir, "subagents", "b.txt")
+        rid = self.e.upload_and_verify("session-records")
+        # Simulate a cut prune: one nested .jsonl already unlinked and session key in <id>.started.jsonl.
+        os.unlink(a_jsonl)
+        started = os.path.join(self.e.state, f"{rid}.started.jsonl")
+        write_file(started, json.dumps(sdir.lstrip("/")) + "\n", mode=0o600)
+        # Hold the session's cwd before the next prune run.
+        hp = os.path.join(self.e.state, "held-paths.json")
+        write_file(hp, json.dumps({"schema_version": 1, "held": [cwd]}) + "\n", mode=0o600)
+        rc, rec, err = self.e.prune_record(rid)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(rec["deleted"], 0, rec)
+        self.assertEqual(rec["already_absent"], 1, rec)
+        self.assertEqual(rec["kept_with_session"], 2, rec)
+        self.assertEqual(rec["kept_held"], 2, rec)
+        self.assertTrue(os.path.exists(j), "deleted session .jsonl despite held-paths.json")
+        self.assertTrue(os.path.exists(b_txt), "deleted remaining session file despite held-paths.json")
+
 
 if __name__ == "__main__":
     unittest.main()

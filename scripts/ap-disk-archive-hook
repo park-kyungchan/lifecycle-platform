@@ -89,6 +89,7 @@ ALLOWED_ERROR_CODES = frozenset({
     "store_unreadable",
     "store_record_failed",
     "holds_unresolved",
+    "held_paths_unreadable",
     "source_changed",
     "unsafe_hardlink",
     "mount_boundary_crossed",

@@ -262,6 +262,8 @@ for line in open(sys.argv[1]):
 print(json.dumps(recs[sys.argv[2]], separators=(",", ":")))' "$state/log.jsonl" "$1"; }
 lines() { wc -l < "$state/log.jsonl" 2> /dev/null || echo 0; }
 state_files() { ls -A "$state" | tr '\n' ' '; }
+seed_held() { mkdir -m 0700 -p "$1"; printf '{"schema_version":1,"held":[]}\n' > "$1/held-paths.json"; chmod 0600 "$1/held-paths.json"; }
+held_snap() { stat -c '%a %Y %y' "$1/held-paths.json"; sha256sum < "$1/held-paths.json" | cut -d' ' -f1; }
 calls() { grep -c "^$1" "$FAKE_LOG" || true; }
 homes_gone() { ! sed -n 's|^home ||p' "$FAKE_LOG" | sort -u | while read -r h; do [ ! -e "$h" ] || echo "$h"; done | grep -q .; }
 
@@ -304,14 +306,22 @@ run plan no-such-class; p1=$rc; e1=$(cat "$t/err"); run upload no-such-class
 # spec: specs/ap/archive.md#R10
 rm -rf -- "$state"; reset
 run plan session-records
+{ [ "$rc" -eq 2 ] && err_is held_paths_unreadable && [ ! -s "$t/out" ] && [ ! -e "$state" ] && [ ! -s "$FAKE_LOG" ]; } \
+  && ok "plan on a missing state directory: held_paths_unreadable (exit 2), makes nothing, no process" || bad "plan missing state rc=$rc $(cat "$t/err")"
+seed_held "$state"; state_held_before=$(held_snap "$state"); reset
+run plan session-records
 plan_want='{"class":"session-records","cutoff":"2026-12-04T14:00:00Z","sessions":3,"files":4,"bytes":'$(( $(stat -c %s "$A/s1.jsonl") + $(stat -c %s "$A/s1/sub/tool.txt") + $(stat -c %s "$A/s2.jsonl") + $(stat -c %s "$B/s7.jsonl") ))',"links_skipped":1}'
 { [ "$rc" -eq 0 ] && [ "$(out)" = "$plan_want" ] && [ ! -s "$t/err" ]; } && ok "plan: three whole old sessions of two roots, four files, one link skipped, the cutoff now minus 7 days" || bad "plan rc=$rc $(out) $(cat "$t/err")"
-{ [ ! -e "$state" ] && [ ! -s "$FAKE_LOG" ]; } && ok "plan reads neither settings, remote nor state: no state directory, no process" || bad "plan touched $(cat "$FAKE_LOG")"
+{ [ "$(state_files)" = "held-paths.json " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && [ ! -s "$FAKE_LOG" ]; } && ok "plan reads neither settings, remote nor state beyond held-paths.json: no lock, log or manifest, held-paths.json unchanged, no process" || bad "plan touched $(state_files) $(cat "$FAKE_LOG")"
 AP_ARCHIVE_ROOTS=$t/no-such-root run plan session-records
 { [ "$rc" -eq 0 ] && [ "$(js "$(out)" 'r["sessions"]')" = 0 ]; } && ok "plan exits 0 when nothing is selected" || bad "plan empty rc=$rc"
 
 # spec: specs/ap/archive.md#R6
-rm -rf -- "$state"
+rm -rf -- "$state"; reset
+run prove no-such-id
+{ [ "$rc" -eq 2 ] && err_is unknown_record && [ ! -s "$t/out" ] && [ ! -s "$FAKE_LOG" ] && [ "$(state_files)" = "lock " ] && [ "$(stat -c %a "$state")" = 700 ]; } \
+  && ok "prove on a missing state directory makes it with mode 0700 and the lock alone (unknown_record, exit 2, no process)" || bad "prove mkdir rc=$rc $(cat "$t/err") files=$(state_files) mode=$(stat -c %a "$state" 2>/dev/null)"
+rm -rf -- "$state"; seed_held "$state"; state_held_before=$(held_snap "$state")
 AP_BACKUP_CONFIG=$t/c-norecipient.json run upload session-records; r1=$rc; e1=$(cat "$t/err")
 AP_BACKUP_CONFIG=$t/absent.json run upload session-records; r2=$rc; e2=$(cat "$t/err")
 AP_BACKUP_CONFIG=$t/c-noremote.json run upload session-records; r3=$rc; e3=$(cat "$t/err")
@@ -320,8 +330,8 @@ AP_BACKUP_CONFIG=$t/c-noremote.json run check-restore x --key-file "$key"; r5=$r
 AP_BACKUP_CONFIG=$t/c-noremote.json run prove x; r6=$rc; e6=$(cat "$t/err")
 { [ "$r1$r2$r3$r4$r5$r6" = 222222 ] && [ "$e1" = '{"error":{"code":"recipient_missing"}}' ] && [ "$e2" = "$e1" ] \
   && [ "$e3" = '{"error":{"code":"remote_missing"}}' ] && [ "$e4" = "$e3" ] && [ "$e5" = "$e3" ] && [ "$e6" = "$e3" ] && [ ! -s "$FAKE_LOG" ] \
-  && [ "$(state_files)" = "lock " ] && [ "$(stat -c %a "$state")" = 700 ]; } \
-  && ok "settings: recipient_missing, remote_missing (exit 2, no process); the state directory is made 0700 and holds the lock alone" || bad "settings $r1$r2$r3$r4$r5$r6 $(state_files)"
+  && [ "$(state_files)" = "held-paths.json lock " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && [ "$(stat -c %a "$state")" = 700 ]; } \
+  && ok "settings: recipient_missing, remote_missing (exit 2, no process); the state directory is 0700 and holds held-paths.json and the lock alone" || bad "settings $r1$r2$r3$r4$r5$r6 $(state_files)"
 
 # spec: specs/ap/archive.md#R4
 holder() { python3 -I -c 'import fcntl, subprocess, sys; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); sys.exit(subprocess.run(sys.argv[2:]).returncode)' "$state/lock" "$@"; }
@@ -386,8 +396,8 @@ gl=$(grep '^gpg .* --encrypt ' "$FAKE_LOG" | head -n 1)
 { [ "$(grep '^rcat-first ' "$FAKE_LOG")" = "rcat-first 85" ] && [ "$(head -c 1 "$remote/$id.tar.zst.gpg" | od -An -tx1 | tr -d ' ')" = 85 ] \
   && ! grep -aq 'ALPHA-CONTENT-OF-S7\|tool output of s1' "$remote/$id.tar.zst.gpg" && ! grep -aq '"sha256"' "$remote/$id.tar.zst.gpg"; } \
   && ok "only ciphertext left: the first byte rclone rcat received is an OpenPGP packet's, no plain file or manifest on the remote" || bad "ciphertext"
-{ [ "$(state_files)" = "lock log.jsonl $id.manifest.gz " ] && [ -z "$(ls -A "$t/tmp")" ] && [ "$(ls "$remote")" = "$id.tar.zst.gpg" ]; } \
-  && ok "nothing staged: the state directory holds the lock, the log and the manifest; the temporary directory is empty" || bad "staged: $(state_files) / $(ls -A "$t/tmp")"
+{ [ "$(state_files)" = "held-paths.json lock log.jsonl $id.manifest.gz " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && [ -z "$(ls -A "$t/tmp")" ] && [ "$(ls "$remote")" = "$id.tar.zst.gpg" ]; } \
+  && ok "nothing staged: the state directory holds held-paths.json, the lock, the log and the manifest; the temporary directory is empty" || bad "staged: $(state_files) / $(ls -A "$t/tmp")"
 tree_sums > "$t/tree.after"; cmp -s "$t/tree.before" "$t/tree.after" && ok "no file of the tree is changed" || bad "tree changed"
 
 # spec: specs/ap/archive.md#R20
@@ -400,7 +410,7 @@ reset; run check-restore "$id" --key-file "$key"; crec=$(out)
 gi=$(grep '^gpg .*--import' "$FAKE_LOG"); gd=$(grep '^gpg .*--decrypt' "$FAKE_LOG")
 { [[ "$gi" == "gpg --homedir /dev/shm/ap-archive."*" --batch --no-tty --quiet --import $key" ]] && [[ "$gd" == "gpg --homedir /dev/shm/ap-archive."*" --batch --no-tty --quiet --decrypt" ]] \
   && [ "$(calls 'rclone cat ')" -eq 1 ] && grep -q "^rclone cat r:vps-session-records-enc/$id.tar.zst.gpg$" "$FAKE_LOG" && homes_gone \
-  && [ "$(state_files)" = "lock log.jsonl $id.manifest.gz " ] && [ -z "$(ls -A "$t/tmp")" ]; } \
+  && [ "$(state_files)" = "held-paths.json lock log.jsonl $id.manifest.gz " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && [ -z "$(ls -A "$t/tmp")" ]; } \
   && ok "check-restore: the key file imported into a 0700 home under /dev/shm, removed at the end; no member written to disk" || bad "check-restore gpg: $gi / $gd"
 run check-restore "$id" --key-file "$key"; { [ "$rc" -eq 2 ] && err_is record_not_verified && [ ! -s "$t/out" ]; } && ok "check-restore of a restorable record: record_not_verified (exit 2)" || bad "not verified rc=$rc"
 run check-restore no-such-id --key-file "$key"; { [ "$rc" -eq 2 ] && err_is unknown_record; } && ok "check-restore of an id the log does not hold: unknown_record" || bad "unknown rc=$rc"
@@ -409,7 +419,7 @@ run check-restore no-such-id --key-file "$key"; { [ "$rc" -eq 2 ] && err_is unkn
 # spec: specs/ap/archive.md#R34
 # Between uploaded and verified: the listing hides the object, then holds it twice, with another MD5, or fails.
 # Use a fresh state dir so Wave 19A delta exclusion does not omit s1/s2/s7 from `vid`.
-saved_state=$state; state=$t/state-hide; mkdir -m 0700 -p "$state"; export AP_ARCHIVE_STATE=$state
+saved_state=$state; state=$t/state-hide; seed_held "$state"; export AP_ARCHIVE_STATE=$state
 nowv=2026-12-11T14:01:00Z
 reset; AP_ARCHIVE_NOW=$nowv LSJSON_HIDE=1 run upload session-records; vrec=$(out); vid=$(js "$vrec" 'r["id"]')
 { [ "$rc" -eq 3 ] && err_is readback_mismatch && [ "$(js "$vrec" 'r["state"]')" = uploaded ] && [ "$(last "$vid")" = "$vrec" ] && [ -f "$remote/$vid.tar.zst.gpg" ]; } \
@@ -458,7 +468,7 @@ reset; AP_ARCHIVE_NOW="2026-12-11T14:00:00Z" run upload session-records
 
 # A stream that fails: gpg ends 1 with nothing, gpg writes no OpenPGP packet, gpg ends 1 after its output, rclone ends 1.
 # Run in a fresh state directory so Wave 19A delta exclusion does not skip the fixture files.
-state=$t/state-stream; export AP_ARCHIVE_STATE=$state
+state=$t/state-stream; seed_held "$state"; export AP_ARCHIVE_STATE=$state
 n=2; streamok=1
 for mode in GPG_MODE=fail GPG_MODE=plain GPG_MODE=late RCAT_FAIL=1; do
   n=$((n+1)); reset
@@ -488,14 +498,14 @@ run check-restore "$nid" --key-file "$key"; [ "$rc" -eq 0 ] && [ "$(js "$(out)" 
 # spec: specs/ap/archive.md#R38
 # An id already used is never written again: the same now and the same selection fail before any write.
 # Move the verified record's id to uploading/abandoned check? In fresh state-reuse, seed identical id directly.
-state_reuse=$t/state-reuse; mkdir -m 0700 -p "$state_reuse"; export AP_ARCHIVE_STATE=$state_reuse
+state_reuse=$t/state-reuse; seed_held "$state_reuse"; export AP_ARCHIVE_STATE=$state_reuse
 python3 -I -c 'import json, sys; r = json.loads(open(sys.argv[1]).read().splitlines()[-1]); r["state"] = "abandoned"; open(sys.argv[2], "w").write(json.dumps(r) + "\n")' "$state/log.jsonl" "$state_reuse/log.jsonl"
 lines_before=$(wc -l < "$state_reuse/log.jsonl"); reset; AP_ARCHIVE_NOW=2026-12-11T14:11:00Z run upload session-records
 { [ "$rc" -eq 3 ] && err_is stream_failed && [ "$(calls 'rclone rcat')" -eq 0 ] && [ "$(( $(wc -l < "$state_reuse/log.jsonl") - lines_before ))" -eq 0 ]; } && ok "an id the log already holds: the upload fails before it writes, the remote object is not overwritten" || bad "reuse rc=$rc"
 
 # ---- restore, prune and close: their own scratch trees and state directory, so the tree and state above stay as the
 # invariants below read them. The open-file test reads AP_ARCHIVE_PROC, a scratch tree of <pid>/fd/<n> links.
-state=$t/state2; export AP_ARCHIVE_STATE=$state ONT_ROLE=watch ONT_AGENT=env-agent
+state=$t/state2; seed_held "$state"; export AP_ARCHIVE_STATE=$state ONT_ROLE=watch ONT_AGENT=env-agent
 mkdir -p "$t/proc-none"; export AP_ARCHIVE_PROC=$t/proc-none
 : > "$t/words.json"; echo '[]' > "$t/words.json"
 minute=0
@@ -734,7 +744,7 @@ assert sorted(os.path.relpath(f, into) for f in files) == sorted(r["path"] for r
   { [ "$n1$n2$n3$rc" = 2222 ] && [ "$e1" = '{"error":{"code":"into_not_empty"}}' ] && [ "$e2" = "$e1" ] && [ "$e3" = '{"error":{"code":"unknown_record"}}' ] && err_is remote_missing; } \
     && ok "restore refuses a directory that is not empty or not there (into_not_empty), an unknown id, no remote (exit 2)" || bad "restore refusals $n1$n2$n3$rc"
   # A record that is only uploaded: record_not_verified (fresh state dir avoids Wave 19A delta_empty).
-  minute=$((minute+1)); mkdir -m 0700 -p "$t/state-up-only"
+  minute=$((minute+1)); seed_held "$t/state-up-only"
   AP_ARCHIVE_STATE="$t/state-up-only" AP_ARCHIVE_ROOTS=$t/p/rest AP_ARCHIVE_NOW=$(printf '2026-12-11T13:%02d:00Z' "$minute") LSJSON_HIDE=1 run upload session-records; uid=$(js "$(out)" 'r["id"]')
   AP_ARCHIVE_STATE="$t/state-up-only" run restore "$uid" --into "$t/into-a" --key-file "$key"
   { [ "$rc" -eq 2 ] && err_is record_not_verified; } && ok "restore of an uploaded record: record_not_verified (exit 2)" || bad "restore uploaded rc=$rc"
@@ -798,7 +808,7 @@ test_task_dirs_plan_upload_verify_and_prune() {
   local work=$t/work td_remote=$t/remote/r/vps-task-dirs-enc td_state=$t/state-td
   local old8=$(( $(ep 2026-12-11T14:00:00Z) - 8 * 86400 ))
   local new2=$(( $(ep 2026-12-11T14:00:00Z) - 2 * 86400 ))
-  mkdir -p "$work" "$t/proc-td" "$t/git-remotes"
+  mkdir -p "$work" "$t/proc-td" "$t/git-remotes"; seed_held "$td_state"; local td_held_before; td_held_before=$(held_snap "$td_state")
   # 1. Eligible old dir (with a skipped symlink inside)
   mk "$work/eligible-old/notes.txt" 'eligible content' "$old8"
   ln -s /etc/hostname "$work/eligible-old/ext-link"
@@ -944,7 +954,7 @@ assert not m.effect_matches("unrelated-dir", "/root/workspace/work/unrelated-dir
   local td_plan; td_plan=$(out)
   { [ "$rc" -eq 0 ] && [ "$(js "$td_plan" 'r["class"]')" = task-dirs ] && [ "$(js "$td_plan" 'r["sessions"]')" = 2 ] \
     && [ "$(js "$td_plan" 'r["links_skipped"]')" = 1 ] && [ "$(js "$td_plan" 'r["unresolved_holds"]')" = "[]" ] \
-    && [ ! -e "$td_state" ]; } \
+    && [ "$(ls -A "$td_state" | tr '\n' ' ')" = "held-paths.json " ] && [ "$(held_snap "$td_state")" = "$td_held_before" ]; } \
     && ok "task-dirs plan: selects only eligible-old and eligible-git (2 dirs, 1 link skipped), standing program/host holds resolved" || bad "task-dirs plan rc=$rc $td_plan $(cat "$t/err")"
 
   # Standing hold with EMPTY effect STILL fails closed (holds_unresolved, exit 2)
@@ -1017,7 +1027,7 @@ json.dump(s, open(p, "w"))' "$t/store.json"
     && ok "task-dirs prune: AP_ARCHIVE_WORK mismatch refuses work_root_differs (exit 2), no store call, nothing deleted" || bad "task-dirs work_root_differs rc=$rc $(cat "$t/err")"
   # P1 regression: task dir becomes protected (open intent) + dirty git worktree + /proc cwd between upload and prune -> whole dir preserved
   local work_re=$t/work-recheck td_state_re=$t/state-td-re
-  mkdir -p "$work_re" "$t/proc-td-re" "$t/git-remotes-re"
+  mkdir -p "$work_re" "$t/proc-td-re" "$t/git-remotes-re"; seed_held "$td_state_re"
   mk "$work_re/recheck-intent/a.txt" 'intent' "$old8"
   mk "$work_re/recheck-cwd/a.txt" 'cwd' "$old8"
   mkdir -p "$work_re/recheck-git/wt"
@@ -1088,7 +1098,7 @@ test_task_dirs_mid_prune_recheck_and_partial_git_retry() {
   local old8=$(( $(ep 2026-12-11T14:00:00Z) - 8 * 86400 ))
   # P1 regression (r2): mid-prune protection change (intent + /proc cwd) and mid-prune store failure
   local work_mid=$t/work-mid td_state_mid=$t/state-td-mid proc_mid=$t/proc-td-mid
-  mkdir -p "$work_mid" "$proc_mid" "$t/bin-mid"
+  mkdir -p "$work_mid" "$proc_mid" "$t/bin-mid"; seed_held "$td_state_mid"
   mk "$work_mid/dir-a/a.txt" 'alpha' "$old8"
   mk "$work_mid/dir-b/b.txt" 'beta' "$old8"
   mk "$work_mid/dir-c/c.txt" 'gamma' "$old8"
@@ -1134,7 +1144,7 @@ WRAP
 
   # P1 regression (r2): mid-prune store failure (unqualified) fails exit 3, leaves restorable and word granted
   local work_mf=$t/work-mid-fail td_state_mf=$t/state-td-mf proc_mf=$t/proc-td-mf
-  mkdir -p "$work_mf" "$proc_mf" "$t/bin-mid-fail"
+  mkdir -p "$work_mf" "$proc_mf" "$t/bin-mid-fail"; seed_held "$td_state_mf"
   mk "$work_mf/dir-a/a.txt" 'alpha' "$old8"
   mk "$work_mf/dir-b/b.txt" 'beta' "$old8"
   python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
@@ -1175,7 +1185,7 @@ WRAP
 
   # P2 regression (r2): interrupted git prune retry counts already-absent files as already_absent, not kept_with_session
   local work_pg=$t/work-partial-git td_state_pg=$t/state-td-pg proc_pg=$t/proc-td-pg
-  mkdir -p "$work_pg/partial-git/wt" "$proc_pg" "$t/git-remotes-pg"
+  mkdir -p "$work_pg/partial-git/wt" "$proc_pg" "$t/git-remotes-pg"; seed_held "$td_state_pg"
   git init -q --bare "$t/git-remotes-pg/clean.git"
   git init -q -b main "$work_pg/partial-git/wt"
   git -C "$work_pg/partial-git/wt" config user.email t@example.com
@@ -1215,7 +1225,7 @@ WRAP
     || bad "task-dirs partial-git retry rc=$rc want_kept=$want_kept $pg_out $(cat "$t/err")"
   # P2 regression (r3): rmdir of an empty dir-a (0 files deleted) still counts as an effect, so dir-b guard failure exits 3
   local work_rm=$t/work-mid-rmdir td_state_rm=$t/state-td-rm proc_rm=$t/proc-td-rm
-  mkdir -p "$work_rm" "$proc_rm" "$t/bin-mid-rm"
+  mkdir -p "$work_rm" "$proc_rm" "$t/bin-mid-rm"; seed_held "$td_state_rm"
   mk "$work_rm/dir-a/a.txt" 'alpha' "$old8"
   mk "$work_rm/dir-b/b.txt" 'beta' "$old8"
   python3 -I -c 'import json, sys; json.dump({"intent": [], "hold": [], "unit": []}, open(sys.argv[1], "w"))' "$t/store.json"
@@ -1266,6 +1276,7 @@ test_no_gpg_agent_outlives_the_verb
 test_legacy_rebuildable_log_line_and_hook() {
   local rb_state=$t/state-rb-legacy
   mkdir -m 0700 -p "$rb_state"
+  seed_held "$rb_state"
   printf '{"id":"rebuildable-older-3d-20261201T000000Z-deadbeef","class":"rebuildable","cutoff":"2026-11-28T00:00:00Z","work_root":"%s","dirs":[],"count":0,"files":0,"bytes":0,"links_skipped":0,"unresolved_holds":[],"sha256":"%s","state":"planned"}\n' \
     "$t/work-rb" "$(printf '0%.0s' {1..64})" > "$rb_state/log.jsonl"
   reset
@@ -1559,7 +1570,10 @@ os.environ["AP_ARCHIVE_PROC"] = os.path.join(w5, "proc")
 
 # M1: do_upload refuses dump_busy BEFORE listing or appending abandoned line to log.jsonl!
 st_dir = os.path.join(w5, "m1-state")
-os.makedirs(st_dir, exist_ok=True)
+os.makedirs(st_dir, mode=0o700, exist_ok=True)
+with open(os.path.join(st_dir, "held-paths.json"), "w") as f:
+    json.dump({"schema_version": 1, "held": []}, f)
+os.chmod(os.path.join(st_dir, "held-paths.json"), 0o600)
 rec_path = os.path.join(w5, "recip.asc")
 with open(rec_path, "wb") as f:
     f.write(b"FAKE-RECIPIENT")
@@ -1588,7 +1602,10 @@ assert open(log_path).read().count("abandoned") == 0, "abandoned must not be wri
 
 # S2: actual do_prune on a restorable cold-offload record refuses upload_only_class with 0 ont calls!
 s2_dir = os.path.join(w5, "s2-state")
-os.makedirs(s2_dir, exist_ok=True)
+os.makedirs(s2_dir, mode=0o700, exist_ok=True)
+with open(os.path.join(s2_dir, "held-paths.json"), "w") as f:
+    json.dump({"schema_version": 1, "held": []}, f)
+os.chmod(os.path.join(s2_dir, "held-paths.json"), 0o600)
 os.environ["AP_ARCHIVE_STATE"] = s2_dir
 cold_id = "evals-gt7d-older-7d-20261214T000000Z-12345678"
 man = b""
@@ -1648,7 +1665,7 @@ assert by_cls["agy-sessions"].get("error_code") == "timeout", by_cls["agy-sessio
 # spec: specs/ap/archive.md#R47
 test_prove_fetches_pinned_key_and_cleans_up() {
   local pstate=$t/state-prove pshm
-  mkdir -m 0700 -p "$pstate"
+  seed_held "$pstate"
   pshm=$(mktemp -d /dev/shm/ap-prove-sh.XXXXXX)
   # Clean up pshm even on failure.
   local saved=$state
@@ -1701,6 +1718,6 @@ reset
   && ok "no rclone verb but lsjson, rcat and cat, no object overwritten; no ont call but get, search, and action validate and apply of use_owner_word" || bad "forbidden: $(grep '^FORBIDDEN\|^OVERWRITE\|^fake gpg\|^fake zstd' "$t/calls-all.log") $(grep '^ont ' "$t/calls-all.log" | sort -u)"
 ! grep -q SECRET_TOKEN "$t/all-output" "$state/log.jsonl" && ! grep -q 'PUBKEY-ONE\|KEY ' "$t/all-output" && ok "no output and no record holds what gpg or rclone printed, a key or a recipient" || bad "secret printed"
 tree_sums > "$t/tree.after"; cmp -s "$t/tree.before" "$t/tree.after" && ok "no file of the tree is changed or deleted by any run" || bad "tree changed at the end"
-[ -z "$(ls -A "$t/tmp")" ] && [ "$(ls -A "$state" | grep -v '\.manifest\.gz$' | tr '\n' ' ')" = "lock log.jsonl " ] && ok "after every run the state directory holds the lock, the log and manifests only" || bad "state: $(state_files)"
+[ -z "$(ls -A "$t/tmp")" ] && [ "$(ls -A "$state" | grep -v '\.manifest\.gz$' | tr '\n' ' ')" = "held-paths.json lock log.jsonl " ] && [ "$(held_snap "$state")" = "$state_held_before" ] && ok "after every run the state directory holds held-paths.json (unchanged), the lock, the log and manifests only" || bad "state: $(state_files)"
 
 [ "$fails" -eq 0 ] && echo "test-ap-archive: ok" || { echo "test-ap-archive: $fails failed"; exit 1; }

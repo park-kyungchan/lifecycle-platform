@@ -295,6 +295,10 @@ class ProtectionRulesTest(unittest.TestCase):
     def test_kept_protected_counts_and_not_sent_to_store(self):
         state_dir = os.path.join(self.base, "state")
         os.makedirs(state_dir, mode=0o700)
+        hp = os.path.join(state_dir, "held-paths.json")
+        with open(hp, "w") as f:
+            f.write('{"schema_version": 1, "held": []}\n')
+        os.chmod(hp, 0o600)
         proc_dir = os.path.join(self.base, "proc")
         os.makedirs(proc_dir)
         # Task dir with clean file, repo dir with 1 present + 1 absent file, and plain-named dir holding a phone file.
@@ -335,6 +339,10 @@ class ProtectionRulesTest(unittest.TestCase):
     def test_legacy_rebuildable_log_line_readable_without_fault(self):
         state_dir = os.path.join(self.base, "legacy-state")
         os.makedirs(state_dir, mode=0o700)
+        hp = os.path.join(state_dir, "held-paths.json")
+        with open(hp, "w") as f:
+            f.write('{"schema_version": 1, "held": []}\n')
+        os.chmod(hp, 0o600)
         rid = "rebuildable-older-3d-20261201T000000Z-deadbeef"
         legacy = {
             "id": rid, "class": "rebuildable", "cutoff": "2026-11-28T00:00:00Z",
