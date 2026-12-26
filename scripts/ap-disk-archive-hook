@@ -18,7 +18,7 @@ is `gdrive-lifecycle`. Operates strictly over the 10 `work@58` cold-offload clas
   exhaustion is recorded as `degraded`.
 - Atomically publishes durable status exclusively to `AP_ARCHIVE_STATE/hook-last.json` (mode 0644,
   schema_version 1) under `hook.lock` with strict error-code and archive-ID allowlists (zero raw stderr/secrets).
-- Never calls `prune`, `prune-rebuildable`, or `close`.
+- Never calls `prune` or `close`.
 """
 import argparse
 import datetime as dt

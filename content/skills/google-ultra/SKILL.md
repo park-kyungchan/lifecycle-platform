@@ -37,7 +37,7 @@ For async non-urgent workloads, run `describe` first (fallback: `/var/lib/agent-
 ## 4. Archival (`ap-archive`) & `rclone` stalls
 
 - `/var/lib/agent-platform/deliver/lifecycle-platform/scripts/ap-archive` auto-sets `RCLONE_CONFIG` and tracks ledgers in `work.object_offload_archive` (`sql_archives_pending_prune`).
-- **Upload-only safety boundary**: the classes marked `upload_only` in `ap-archive` (`UPLOAD_ONLY_CLASSES`) are **upload-only** (`ap-archive` refuses `prune` with `upload_only_class`). Any other deletion of local files of an `upload_only` class, by whatever way, requires a passed offline GPG `check-restore` verification and an explicit `owner_word` (`act_class=deletion`). For the other archive classes, `prune` requires a `restorable` record (set by `check-restore`) and a granted `owner_word` (`act_class=deletion`) for the exact target; `prune-rebuildable` requires that `owner_word` on a `planned` rebuildable record.
+- **Upload-only safety boundary**: the classes marked `upload_only` in `ap-archive` (`UPLOAD_ONLY_CLASSES`) are **upload-only** (`ap-archive` refuses `prune` with `upload_only_class`). Any other deletion of local files of an `upload_only` class, by whatever way, requires a passed offline GPG `check-restore` verification and an explicit `owner_word` (`act_class=deletion`). For the other archive classes, `prune` requires a `restorable` record (set by `check-restore`) and a granted `owner_word` (`act_class=deletion`) for the exact target.
 - Never rely on built-in shared `rclone` OAuth clients (`403`/`429` stalls): use managed remote MCP where configured, `gcloud storage` for bulk GCS, or a dedicated user-owned GCP OAuth `client_id` for scheduled Drive sync.
 
 ## 5. Safety boundaries

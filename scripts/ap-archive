@@ -3,7 +3,6 @@
 
 Usage:
   ap-archive plan <class>
-  ap-archive plan-rebuildable
   ap-archive upload <class>
   ap-archive upload --reconcile-only <class>
   ap-archive upload --verify <id>
@@ -11,24 +10,23 @@ Usage:
   ap-archive prove <id>
   ap-archive restore <id> --into <dir> --key-file <path>
   ap-archive prune <id> --owner-word <key> --client <name> --agent <name> --session <id>
-  ap-archive prune-rebuildable <id> --owner-word <key> --client <name> --agent <name> --session <id>
   ap-archive close <id> --client <name> --agent <name> --session <id>
 
 Settings: AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json; `recipient`, `remote`), AP_ARCHIVE_STATE (default
-/var/lib/agent-platform/archive: lock, log.jsonl, <id>.manifest.gz), AP_ARCHIVE_ROOTS (directories joined by `:`,
+/var/lib/agent-platform/archive: lock, log.jsonl, <id>.manifest.gz, and <id>.started.jsonl while a session prune is
+open), AP_ARCHIVE_ROOTS (directories joined by `:`,
 replacing the default roots of R8), AP_ARCHIVE_WORK (default /root/workspace/work), AP_ARCHIVE_PRIVATE (default
-/root/workspace/private), AP_BUILD_LOCK (default /var/lib/agent-platform/build.lock), and for tests only AP_ARCHIVE_NOW
+/root/workspace/private), and for tests only AP_ARCHIVE_NOW
 (an RFC 3339 UTC time taken as now, never later than the clock) and AP_ARCHIVE_PROC (the directory read in place of
 /proc for the open-file test of prune).
 
 Exits: 0 done; 2 refused before any effect (one line {"error":{"code":...}} on standard error, nothing on standard
 output); 3 a step failed after an effect began (the error line on standard error, the record, when there is one, on
 standard output). The output of gpg, zstd and rclone is read and discarded, never passed on. Every process is started
-from an argument list. The tool deletes nothing on the remote. Only `prune` and `prune-rebuildable` delete local files:
+from an argument list. The tool deletes nothing on the remote. Only `prune` deletes local files:
 under a granted owner word of class deletion for the exact target, unchanged and held open by no process, and allowed
 by the N/G/P protection rules (protected names/private root, any repository in a task dir, session `.jsonl` `cwd`
-values clear of N and P, build outputs ignored with no tracked files inside a non-protected repo whose top lies in the
-same task dir; rows kept by these rules count in `kept_protected`, already absent stays `already_absent`); their one
+values clear of N and P; rows kept by these rules count in `kept_protected`, already absent stays `already_absent`); their one
 store action is `use_owner_word` (or `prune_offload_archive` + `close_offload_archive` on work@56+), which `close`
 applies again for a prune cut after it wrote `pruned`.
 """
@@ -63,7 +61,6 @@ DEFAULT_ARCHIVE_ROOT = "/root/workspace/archive"
 DEFAULT_PG_DUMPS = "/var/lib/agent-platform/pg/dumps"
 DEFAULT_AGY_ACCOUNTS = "/root/.agy-accounts"
 DEFAULT_ONT_V2 = "/var/lib/ontology-platform/ont/v2"
-DEFAULT_BUILD_LOCK = "/var/lib/agent-platform/build.lock"
 DEFAULT_KEY_SECRET = "vps-store-backup-key-2026-12"
 DEFAULT_KEY_PROJECT = "project-7a7ef156-6ea9-43dd-a46"
 DEFAULT_KEY_VERSION = "1"
@@ -126,9 +123,6 @@ PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
 DEFAULT_PRIVATE = "/root/workspace/private"
 PROTECTED_WORDS = frozenset({"edu", "phone", "acad", "academy", "education"})
 _WORD_RE = re.compile(r"[A-Za-z]+")
-REBUILDABLE_CLASS = "rebuildable"
-REBUILDABLE_DAYS = 3
-REBUILDABLE_DIR_NAMES = frozenset({"target", "node_modules", ".venv"})
 MANIFEST_MEMBER = "manifest.jsonl"
 CHUNK = 1 << 20
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.+@][A-Za-z0-9_.+@ -]*$")
@@ -164,10 +158,9 @@ def dumps(obj):
 
 def parse_args(argv):
     """The verb, its one positional word (or None) and its options; None for any other argument list."""
-    known = {"plan": (), "plan-rebuildable": (), "upload": ("--verify", "--reconcile-only"), "check-restore": ("--key-file",),
+    known = {"plan": (), "upload": ("--verify", "--reconcile-only"), "check-restore": ("--key-file",),
              "prove": (), "restore": ("--into", "--key-file"),
              "prune": ("--owner-word", "--client", "--agent", "--session"),
-             "prune-rebuildable": ("--owner-word", "--client", "--agent", "--session"),
              "close": ("--client", "--agent", "--session")}
     if not argv or argv[0] not in known:
         return None
@@ -184,8 +177,6 @@ def parse_args(argv):
             i += 1
     if verb == "plan" and len(words) == 1 and not opts:
         return verb, words[0], opts
-    if verb == "plan-rebuildable" and not words and not opts:
-        return verb, None, opts
     if verb == "upload" and (
         (len(words) == 1 and not opts)
         or (not words and set(opts) == {"--verify"})
@@ -196,7 +187,7 @@ def parse_args(argv):
         return verb, words[0], opts
     if verb == "prove" and len(words) == 1 and not opts:
         return verb, words[0], opts
-    if verb in ("restore", "prune", "prune-rebuildable", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
+    if verb in ("restore", "prune", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
             and all(opts.values()):
         return verb, words[0], opts
     return None
@@ -807,6 +798,63 @@ class State:
                 return gzip.decompress(f.read())
         except (OSError, EOFError, gzip.BadGzipFile):
             return None
+
+    def started_path(self, rid):
+        return os.path.join(self.dir, f"{rid}.started.jsonl")
+
+    def read_started(self, rid):
+        """Keys whose session unlinks already began for `rid`; None if the marker file cannot be safely read."""
+        try:
+            fd = os.open(self.started_path(rid), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return set()
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            with os.fdopen(fd, "rb") as f:
+                fd = None
+                keys = set()
+                for raw in f:
+                    if not raw.strip():
+                        continue
+                    try:
+                        v = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        continue
+                    if isinstance(v, str):
+                        keys.add(v)
+                return keys
+        except OSError:
+            return None
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def append_started(self, rid, key):
+        """Append `key` as one JSON line to `<state>/<id>.started.jsonl` (mode 0600, no symlink, fsync)."""
+        fd = os.open(self.started_path(rid), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+            os.fchmod(fd, 0o600)
+            data = (dumps(key) + "\n").encode("utf-8")
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def remove_started(self, rid):
+        """Remove `<state>/<id>.started.jsonl` once the record is closed."""
+        try:
+            os.unlink(self.started_path(rid))
+        except OSError:
+            pass
 
 
 # ---- the remote ----
@@ -2411,6 +2459,7 @@ def use_word(state, rec, session, schema_ver=None):
             raise fail("word_use_refused", rec)
     new = dict(rec, state="closed")
     state.append(new)
+    state.remove_started(rec["id"])
     return new
 
 
@@ -2547,8 +2596,6 @@ def remove_dirs(key, rows):
 
 PRUNE_SESSION_PROC_BATCH = 500
 PRUNE_SESSION_PROC_INTERVAL_S = 1.0
-PRUNE_REBUILDABLE_PROC_BATCH = 2000
-PRUNE_REBUILDABLE_PROC_INTERVAL_S = 2.0
 
 
 def _jsonl_stamps_ok(stamps, skip=()):
@@ -2571,11 +2618,12 @@ def _jsonl_stamps_ok(stamps, skip=()):
     return True
 
 
-def prune_session(key, rows, counts, jsonl_stamps=None):
+def prune_session(key, rows, counts, jsonl_stamps=None, on_before_unlink=None):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
     deleted. Then each file is tested again directly before its delete, refreshing open_inodes() right before
     the delete loop and at most every PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds;
-    a failed test stops the session. Returns the number of emptied directories removed."""
+    a failed test stops the session. `on_before_unlink` runs once directly before the first unlink; returning
+    False leaves the session untouched. Returns the number of emptied directories removed."""
     held = open_inodes()
     if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps):
         for r in rows:
@@ -2603,6 +2651,7 @@ def prune_session(key, rows, counts, jsonl_stamps=None):
     last_scan = time.monotonic()
     per_file = len(todo) <= PRUNE_SESSION_PROC_BATCH
     deleted_paths = set()
+    started_marked = False
     for n, r in enumerate(todo):
         now_m = time.monotonic()
         if n > 0 and (
@@ -2616,6 +2665,12 @@ def prune_session(key, rows, counts, jsonl_stamps=None):
             for rem in todo[n:]:
                 counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
             return 0
+        if not started_marked and on_before_unlink is not None:
+            if not on_before_unlink():
+                for rem in todo[n:]:
+                    counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
+                return 0
+            started_marked = True
         s = probe(r, held, delete=True)
         if s == "absent":
             counts["already_absent"] += 1
@@ -2628,87 +2683,6 @@ def prune_session(key, rows, counts, jsonl_stamps=None):
             counts["kept_with_session"] += len(todo) - n - 1
             return 0
     return remove_dirs(key, rows)
-
-
-def _rename_noreplace_at(dir_fd, src_name, dst_name):
-    """Atomic no-replace rename inside dir_fd via Linux renameat2(RENAME_NOREPLACE); falls back safely to EEXIST check."""
-    import ctypes
-    libc = ctypes.CDLL(None, use_errno=True)
-    RENAME_NOREPLACE = 1
-    res = libc.renameat2(dir_fd, os.fsencode(src_name), dir_fd, os.fsencode(dst_name), RENAME_NOREPLACE)
-    if res != 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), dst_name)
-
-
-def _quarantine_name(parent_fd, seq):
-    base = f".ap-archive-reclaim-{os.getpid()}-{seq}"
-    cand = base
-    n = 0
-    while True:
-        try:
-            os.lstat(cand, dir_fd=parent_fd)
-            n += 1
-            cand = f"{base}-{n}"
-        except FileNotFoundError:
-            return cand
-
-
-def _unlink_quarantined_rebuildable(dkey, all_rows, qname, todo_rows, counts):
-    """Unlink manifest rows inside an already-quarantined rebuildable tree OUTSIDE build.lock.
-    Refreshes open_inodes() at most once per PRUNE_REBUILDABLE_PROC_BATCH files or interval.
-    Uses dir_fd + renameat2(RENAME_NOREPLACE) to restore qname -> name safely if non-manifest entries
-    (e.g. internal symlinks) or stopped rows remain, never overwriting a concurrently recreated directory."""
-    parent_rel = os.path.dirname(dkey.rstrip("/"))
-    orig_name = os.path.basename(dkey.rstrip("/"))
-    qkey = f"{parent_rel}/{qname}" if parent_rel else qname
-    prefix = dkey.rstrip("/") + "/"
-    held = open_inodes()
-    last_scan = time.monotonic()
-    stopped = False
-    for n, r in enumerate(todo_rows):
-        now_m = time.monotonic()
-        if n > 0 and (n % PRUNE_REBUILDABLE_PROC_BATCH == 0 or (now_m - last_scan) >= PRUNE_REBUILDABLE_PROC_INTERVAL_S):
-            held = open_inodes()
-            last_scan = now_m
-        if not r["path"].startswith(prefix):
-            counts["kept_changed"] += 1
-            counts["kept_with_session"] += len(todo_rows) - n - 1
-            stopped = True
-            break
-        qrow = dict(r, path=qkey + "/" + r["path"][len(prefix):])
-        s = probe(qrow, held, delete=True)
-        if s == "absent":
-            counts["already_absent"] += 1
-        elif s == "deleted":
-            counts["deleted"] += 1
-            counts["bytes_freed"] += r["size"]
-        else:
-            counts["kept_changed" if s == "changed" else "kept_open"] += 1
-            counts["kept_with_session"] += len(todo_rows) - n - 1
-            stopped = True
-            break
-    dirs_removed = 0
-    if not stopped:
-        qrows = [dict(r, path=qkey + "/" + r["path"][len(prefix):]) for r in all_rows if r["path"].startswith(prefix)]
-        dirs_removed = remove_dirs(qkey, qrows)
-    got = walk_parent(qkey)
-    if not isinstance(got, str):
-        pfd, cur_qname = got
-        try:
-            os.rmdir(cur_qname, dir_fd=pfd)
-            dirs_removed += 1
-        except FileNotFoundError:
-            pass
-        except OSError:
-            # Non-manifest entries (e.g. internal symlinks) or stopped row remain: restore atomically without overwrite.
-            try:
-                _rename_noreplace_at(pfd, cur_qname, orig_name)
-            except OSError:
-                pass
-        finally:
-            os.close(pfd)
-    return dirs_removed
 
 
 def file_absent(row):
@@ -2832,14 +2806,10 @@ def _config_protected(raw):
     return False
 
 
-def repo_protected(path):
-    """Rule P: True when `path`'s Git repo has a protected common dir (N) or protected location-bearing
-    local/worktree config entry, or on any failure except a confirmed non-repository with no `.git` entry
-    from `path` up to `/`."""
-    if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
-        return True
-    git_env = _git_env()
-
+def _single_repo_protected(path, git_env):
+    """Rule P for one directory: True when its Git repo has a protected common dir (N) or protected
+    location-bearing local/worktree config entry, or on any failure except a confirmed non-repository
+    with no `.git` entry from `path` up to `/`."""
     def git(*args):
         return subprocess.run(
             ["git", "-C", path, "-c", "core.fsmonitor=false", *args],
@@ -2847,43 +2817,69 @@ def repo_protected(path):
             env=git_env, timeout=30,
         )
 
+    top = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if top.returncode != 0:
+        if b"not a git repository" in (top.stderr or b"").lower() and not has_ancestor_git(path):
+            return False
+        return True
+    common = _rstrip_one_nl(top.stdout.decode("utf-8", "surrogateescape"))
+    if not common or not os.path.isabs(common) or name_protected(common):
+        return True
+    cfg = git("config", "--list", "--local", "--includes", "-z")
+    if cfg.returncode != 0 or _config_protected(cfg.stdout):
+        return True
+    wt_flag = git("config", "--local", "--no-includes", "--type=bool", "--get", "extensions.worktreeConfig")
+    if wt_flag.returncode == 1 and not wt_flag.stdout and not wt_flag.stderr:
+        return False
+    if wt_flag.returncode != 0:
+        return True
+    wt_val = _rstrip_one_nl(wt_flag.stdout.decode("utf-8", "surrogateescape"))
+    if wt_val == "false":
+        return False
+    if wt_val != "true":
+        return True
+    gdir_p = git("rev-parse", "--path-format=absolute", "--git-dir")
+    if gdir_p.returncode != 0:
+        return True
+    gdir = _rstrip_one_nl(gdir_p.stdout.decode("utf-8", "surrogateescape"))
+    if not gdir or not os.path.isabs(gdir) or name_protected(gdir):
+        return True
     try:
-        top = git("rev-parse", "--path-format=absolute", "--git-common-dir")
-        if top.returncode != 0:
-            if b"not a git repository" in (top.stderr or b"").lower() and not has_ancestor_git(path):
-                return False
+        os.lstat(os.path.join(gdir, "config.worktree"))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    wt_cfg = git("config", "--list", "--worktree", "--includes", "-z")
+    if wt_cfg.returncode != 0 or _config_protected(wt_cfg.stdout):
+        return True
+    return False
+
+
+def repo_protected(path):
+    """Rule P: from the real path of `path` up to `/`, judge every directory holding a `.git` entry
+    (and `path` itself for bare repos / non-repo confirmation); True when any is protected or cannot be judged."""
+    if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
+        return True
+    git_env = _git_env()
+    try:
+        real = os.path.realpath(path)
+        if _single_repo_protected(real, git_env):
             return True
-        common = _rstrip_one_nl(top.stdout.decode("utf-8", "surrogateescape"))
-        if not common or not os.path.isabs(common) or name_protected(common):
-            return True
-        cfg = git("config", "--list", "--local", "--includes", "-z")
-        if cfg.returncode != 0 or _config_protected(cfg.stdout):
-            return True
-        wt_flag = git("config", "--local", "--no-includes", "--type=bool", "--get", "extensions.worktreeConfig")
-        if wt_flag.returncode == 1 and not wt_flag.stdout and not wt_flag.stderr:
-            return False
-        if wt_flag.returncode != 0:
-            return True
-        wt_val = _rstrip_one_nl(wt_flag.stdout.decode("utf-8", "surrogateescape"))
-        if wt_val == "false":
-            return False
-        if wt_val != "true":
-            return True
-        gdir_p = git("rev-parse", "--path-format=absolute", "--git-dir")
-        if gdir_p.returncode != 0:
-            return True
-        gdir = _rstrip_one_nl(gdir_p.stdout.decode("utf-8", "surrogateescape"))
-        if not gdir or not os.path.isabs(gdir) or name_protected(gdir):
-            return True
-        try:
-            os.lstat(os.path.join(gdir, "config.worktree"))
-        except FileNotFoundError:
-            return False
-        except OSError:
-            return True
-        wt_cfg = git("config", "--list", "--worktree", "--includes", "-z")
-        if wt_cfg.returncode != 0 or _config_protected(wt_cfg.stdout):
-            return True
+        cur = os.path.dirname(real)
+        while True:
+            try:
+                os.lstat(os.path.join(cur, ".git"))
+                if _single_repo_protected(cur, git_env):
+                    return True
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError:
+                return True
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
         return False
     except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
         return True
@@ -2928,8 +2924,9 @@ def _session_disk_jsonls(key, rows):
     return found
 
 
-def _judge_session(rows, key=None):
-    """Rule 2: return `{rel_path: (dev, ino, size, mtime_ns)}` for all judged `.jsonl` files when safe, else None."""
+def _judge_session(rows, key=None, started_keys=None):
+    """Rule 2: return `{rel_path: (dev, ino, size, mtime_ns)}` for all judged `.jsonl` files when safe, else None.
+    Absent nested manifest `.jsonl` files are skipped only when `key` stands in `started_keys`."""
     try:
         if any(name_protected(r["path"]) for r in rows):
             return None
@@ -2940,7 +2937,13 @@ def _judge_session(rows, key=None):
         own_jsonl = key + ".jsonl" if key is not None else None
         seen_cwds, stamps = set(), {}
         for rpath in jsonl_paths:
-            can_skip = rpath in manifest_jsonls and rpath != own_jsonl
+            can_skip = (
+                rpath in manifest_jsonls
+                and rpath != own_jsonl
+                and key is not None
+                and started_keys is not None
+                and key in started_keys
+            )
             got = walk_parent(rpath)
             if got == "absent":
                 if can_skip:
@@ -3070,9 +3073,22 @@ def do_prune(rid, opts):
             dirs_removed = prune_session(key, rs, counts)
             effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     else:
+        started_keys = state.read_started(rid)
+
+        def _mark_started(k):
+            if started_keys is not None and k in started_keys:
+                return True
+            try:
+                state.append_started(rid, k)
+            except OSError:
+                return False
+            if started_keys is not None:
+                started_keys.add(k)
+            return True
+
         for key, rs in sessions_of(rows):
             try:
-                stamps = _judge_session(rs, key=key)
+                stamps = _judge_session(rs, key=key, started_keys=started_keys)
             except Exception:
                 stamps = None
             if stamps is None:
@@ -3086,7 +3102,8 @@ def do_prune(rid, opts):
                 if all_absent and not any(name_protected(r["path"]) for r in rs):
                     remove_dirs(key, rs)
                 continue
-            prune_session(key, rs, counts, jsonl_stamps=stamps)
+            prune_session(key, rs, counts, jsonl_stamps=stamps,
+                          on_before_unlink=lambda k=key: _mark_started(k))
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
     state.append(new)
     return use_word(state, new, opts["--session"], schema_ver=schema_ver)
@@ -3391,30 +3408,7 @@ def task_dirs_of(rows, root_rel):
     return [(k, sorted(groups[k], key=lambda r: r["path"])) for k in order]
 
 
-# ---- rebuildable (R41) ----
-
-def build_lock_path():
-    raw = os.environ.get("AP_BUILD_LOCK", "")
-    return os.path.abspath(raw) if raw else DEFAULT_BUILD_LOCK
-
-
-def acquire_build_lock():
-    """Acquire non-blocking exclusive flock on an existing AP_BUILD_LOCK (never created, preserving R38);
-    refuses `build_busy` if held, `build_lock_unavailable` if missing or not openable."""
-    path = build_lock_path()
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
-    except OSError:
-        raise refuse("build_lock_unavailable")
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as e:
-        os.close(fd)
-        if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-            raise refuse("build_busy")
-        raise refuse("build_lock_unavailable")
-    return fd
-
+# ---- ancestor .git helper (rule P) ----
 
 def has_ancestor_git(dir_path):
     """True when `dir_path` or any parent up to `/` holds a `.git` entry (or cannot be stat'd)."""
@@ -3436,520 +3430,6 @@ def has_ancestor_git(dir_path):
                 break
             cur = parent
     return False
-
-
-def git_dir_ignored_or_outside(dir_path):
-    """Rule 3: True only when `dir_path` is not protected (N), holds no `.git`, lies in a Git working tree whose top
-    lies inside the same task directory (first component below work_root, by real path), is ignored by Git with zero
-    tracked or un-ignored files inside, and its parent repository matches the top and is not protected (P)."""
-    try:
-        if not stat.S_ISDIR(os.lstat(dir_path).st_mode):
-            return False
-    except OSError:
-        return False
-    if name_protected(dir_path) or os.path.lexists(os.path.join(dir_path, ".git")):
-        return False
-    try:
-        root_real = os.path.realpath(work_root())
-        real_dir = os.path.realpath(dir_path)
-    except (OSError, ValueError, UnicodeError):
-        return False
-    rel_work = os.path.relpath(real_dir, root_real)
-    if rel_work in (".", "..") or rel_work.startswith("../"):
-        return False
-    task_dir_real = os.path.join(root_real, rel_work.split("/", 1)[0])
-    parent = os.path.dirname(dir_path)
-    git_env = _git_env()
-
-    def git(cwd, *args, literal=False):
-        cmd = ["git"]
-        if literal:
-            cmd.append("--literal-pathspecs")
-        cmd.extend(["-C", cwd, "-c", "core.fsmonitor=false", *args])
-        return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env=git_env, timeout=30)
-
-    try:
-        top = git(parent, "rev-parse", "--show-toplevel")
-        if top.returncode != 0:
-            return False
-        toplevel = _rstrip_one_nl(top.stdout.decode("utf-8", "surrogateescape"))
-        if not toplevel:
-            return False
-        real_top = os.path.realpath(toplevel)
-        if real_top != task_dir_real and not real_top.startswith(task_dir_real + "/"):
-            return False
-        p_com = git(parent, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        t_com = git(real_top, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        if p_com.returncode != 0 or t_com.returncode != 0:
-            return False
-        p_common = _rstrip_one_nl(p_com.stdout.decode("utf-8", "surrogateescape"))
-        t_common = _rstrip_one_nl(t_com.stdout.decode("utf-8", "surrogateescape"))
-        if not p_common or not t_common or not os.path.isabs(p_common) or not os.path.isabs(t_common):
-            return False
-        if os.path.realpath(p_common) != os.path.realpath(t_common):
-            return False
-        if repo_protected(parent) or repo_protected(real_top):
-            return False
-        rel_path = os.path.relpath(real_dir, real_top)
-        if rel_path in (".", "..") or rel_path.startswith("../"):
-            return False
-        ign = git(real_top, "check-ignore", "-q", "--", rel_path + "/")
-        if ign.returncode != 0:
-            return False
-        trk = git(real_top, "ls-files", "--", rel_path, literal=True)
-        if trk.returncode != 0 or trk.stdout:
-            return False
-        unign = git(real_top, "ls-files", "--others", "--exclude-standard", "--", rel_path, literal=True)
-        if unign.returncode != 0 or unign.stdout:
-            return False
-        return True
-    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
-        return False
-
-
-def rebuildable_dir_scan(dir_path, root_real, cutoff_ns, held):
-    """(rows, links_skipped) for one rebuildable directory if eligible whole, else None."""
-    try:
-        dst = os.lstat(dir_path)
-    except OSError:
-        return None
-    if not stat.S_ISDIR(dst.st_mode):
-        return None
-    real = os.path.realpath(dir_path)
-    if not real.startswith(root_real + "/"):
-        return None
-    rows, links, stack = [], 0, [dir_path]
-    while stack:
-        entries = lsdir(stack.pop())
-        if entries is None:
-            return None
-        for e in entries:
-            if e.name == ".git":
-                return None  # nested .git anywhere inside refuses the whole directory (R41)
-            try:
-                est = e.stat(follow_symlinks=False)
-            except OSError:
-                return None
-            if stat.S_ISLNK(est.st_mode):
-                links += 1
-            elif stat.S_ISDIR(est.st_mode):
-                stack.append(e.path)
-            elif stat.S_ISREG(est.st_mode):
-                if est.st_mtime_ns >= cutoff_ns:
-                    return None
-                if (est.st_dev, est.st_ino) in held:
-                    return None
-                rows.append({"path": rel(e.path), "size": est.st_size, "mtime_ns": est.st_mtime_ns, "sha256": ""})
-    return (sorted(rows, key=lambda r: r["path"]), links) if rows else None
-
-
-def select_rebuildable(cutoff_ns):
-    """Selected rebuildable directories under `work_root()` and any unresolved active holds (R41)."""
-    exclusions = task_dir_exclusions()
-    cwds = proc_cwds()
-    if cwds is None:
-        raise refuse("proc_unreadable")
-    held = open_inodes()
-    if held is None:
-        raise refuse("proc_unreadable")
-    root = work_root()
-    entries = lsdir(root)
-    if entries is None:
-        return [], exclusions["unresolved_holds"]
-    root_real = os.path.realpath(root)
-    selected = []
-    for top in entries:
-        if not top.is_dir(follow_symlinks=False):
-            continue
-        if top.name in PROTECTED_TASK_DIRS or name_protected(top.path):
-            continue
-        top_norm = os.path.normpath(top.path)
-        if dir_conflicts(top_norm, exclusions["excluded_dirs"]):
-            continue
-        if effect_matches(top.name, top_norm, exclusions["effects"]):
-            continue
-        if os.path.realpath(top.path) != os.path.join(root_real, top.name):
-            continue
-        stack = [top.path]
-        while stack:
-            cur = stack.pop()
-            children = lsdir(cur)
-            if children is None:
-                continue
-            for e in children:
-                try:
-                    est = e.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if not stat.S_ISDIR(est.st_mode):
-                    continue
-                if e.name in REBUILDABLE_DIR_NAMES:
-                    norm = os.path.normpath(e.path)
-                    if dir_conflicts(norm, exclusions["excluded_dirs"]):
-                        continue
-                    if any(norm in eff for eff in exclusions["effects"]):
-                        continue
-                    if any(c == norm or c.startswith(norm + "/") for c in cwds):
-                        continue
-                    if not git_dir_ignored_or_outside(norm):
-                        continue
-                    got = rebuildable_dir_scan(norm, root_real, cutoff_ns, held)
-                    if got is not None:
-                        rows, links = got
-                        selected.append({"dir": rel(norm), "rows": rows, "links_skipped": links})
-                else:
-                    stack.append(e.path)
-    selected.sort(key=lambda item: item["dir"])
-    return selected, exclusions["unresolved_holds"]
-
-
-def parse_cutoff_ns(iso_str):
-    """Parse RFC 3339 UTC string `YYYY-MM-DDTHH:MM:SSZ` to epoch nanoseconds, or None."""
-    if not isinstance(iso_str, str):
-        return None
-    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})Z", iso_str)
-    if not m:
-        return None
-    try:
-        dt = datetime.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00")
-    except ValueError:
-        return None
-    return int(dt.timestamp()) * 10**9
-
-
-def rebuildable_dirs_of(rec, rows, root_rel):
-    """Group manifest rows by their rebuildable directory in `rec['dirs']`; refuses `work_root_differs` on mismatch."""
-    dir_list = rec.get("dirs")
-    if not isinstance(dir_list, list) or not dir_list or not all(isinstance(d, str) and d for d in dir_list):
-        raise refuse("work_root_differs")
-    rparts = [p for p in root_rel.split("/") if p]
-    groups, seen = {}, set()
-    for d in dir_list:
-        if unsafe_name(d) or d in seen:
-            raise refuse("work_root_differs")
-        seen.add(d)
-        dparts = d.split("/")
-        if dparts[: len(rparts)] != rparts or len(dparts) <= len(rparts) + 1:
-            raise refuse("work_root_differs")
-        if dparts[-1] not in REBUILDABLE_DIR_NAMES:
-            raise refuse("work_root_differs")
-        if dparts[len(rparts)] in PROTECTED_TASK_DIRS:
-            raise refuse("work_root_differs")
-        groups[d] = []
-    # Match each row to its declared rebuildable directory.
-    for r in rows:
-        path = r["path"]
-        matched = [d for d in dir_list if path.startswith(d + "/")]
-        if len(matched) != 1:
-            raise refuse("work_root_differs")
-        groups[matched[0]].append(r)
-    return [(d, sorted(groups[d], key=lambda r: r["path"])) for d in dir_list]
-
-
-def check_rebuildable_guards(rec, effect_occurred):
-    """Re-read store intents/holds, /proc cwds and open inodes before processing a rebuildable dir (R41).
-    Refuses (exit 2) before any effect; fails (exit 3, leaving `rec` planned) after deletions or rmdirs began."""
-    try:
-        exclusions = task_dir_exclusions()
-        if exclusions["unresolved_holds"]:
-            raise refuse("holds_unresolved")
-        cwds = proc_cwds()
-        if cwds is None:
-            raise refuse("proc_unreadable")
-        held = open_inodes()
-        if held is None:
-            raise refuse("proc_unreadable")
-        return exclusions, cwds, held
-    except Stop as s:
-        if effect_occurred:
-            raise fail(s.code, rec)
-        raise
-
-
-def rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
-    """True when `abs_dir` must not be pruned right now under R41 protections."""
-    norm = os.path.normpath(abs_dir)
-    root_abs = "/" + root_rel if root_rel else "/"
-    root_real = os.path.realpath(root_abs)
-    rel_from_root = os.path.relpath(norm, root_abs)
-    if rel_from_root in (".", "..") or rel_from_root.startswith("../"):
-        return True
-    top_name = rel_from_root.split("/", 1)[0]
-    if top_name in PROTECTED_TASK_DIRS or name_protected(norm):
-        return True
-    top_abs = os.path.join(root_abs, top_name)
-    try:
-        st = os.lstat(norm)
-    except OSError:
-        return True
-    if not stat.S_ISDIR(st.st_mode):
-        return True
-    real = os.path.realpath(norm)
-    if not real.startswith(root_real + "/"):
-        return True
-    if dir_conflicts(norm, exclusions["excluded_dirs"]):
-        return True
-    if effect_matches(top_name, top_abs, exclusions["effects"]):
-        return True
-    if any(norm in eff for eff in exclusions["effects"]):
-        return True
-    if any(c == norm or c.startswith(norm + "/") for c in cwds):
-        return True
-    if not git_dir_ignored_or_outside(norm):
-        return True
-    # Check no file inside is newer than cutoff or held open right now, and no nested .git exists.
-    stack = [norm]
-    while stack:
-        entries = lsdir(stack.pop())
-        if entries is None:
-            return True
-        for e in entries:
-            if e.name == ".git":
-                return True  # nested .git anywhere inside protects the whole directory (R41)
-            try:
-                est = e.stat(follow_symlinks=False)
-            except OSError:
-                return True
-            if stat.S_ISLNK(est.st_mode):
-                continue
-            elif stat.S_ISDIR(est.st_mode):
-                stack.append(e.path)
-            elif stat.S_ISREG(est.st_mode):
-                if est.st_mtime_ns >= cutoff_ns or (est.st_dev, est.st_ino) in held:
-                    return True
-    return False
-
-
-def do_plan_rebuildable(now):
-    """R41: scan stale (>3d) rebuildable dirs under work_root(), recording a `planned` record when non-empty."""
-    state = State()
-    state.lock()
-    cutoff = now - datetime.timedelta(days=REBUILDABLE_DAYS)
-    cutoff_ns = int(cutoff.timestamp()) * 10**9
-    selected, unresolved = select_rebuildable(cutoff_ns)
-    if not selected:
-        return {
-            "class": REBUILDABLE_CLASS, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "work_root": work_root(), "dirs": [], "count": 0, "files": 0, "bytes": 0,
-            "links_skipped": 0, "unresolved_holds": unresolved,
-        }
-    rows = []
-    for item in selected:
-        rows.extend(item["rows"])
-    rows.sort(key=lambda r: r["path"])
-    manifest = "".join(dumps(r) + "\n" for r in rows).encode()
-    sha = hashlib.sha256(manifest).hexdigest()
-    rid = f"{REBUILDABLE_CLASS}-older-{REBUILDABLE_DAYS}d-{now.strftime('%Y%m%dT%H%M%SZ')}-{sha[:8]}"
-    records = state.records()
-    if rid in records or os.path.lexists(state.manifest_path(rid)):
-        raise fail("stream_failed")
-    rec = {
-        "id": rid, "class": REBUILDABLE_CLASS, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "work_root": work_root(), "dirs": [item["dir"] for item in selected],
-        "count": len(selected), "files": len(rows), "bytes": sum(r["size"] for r in rows),
-        "links_skipped": sum(item["links_skipped"] for item in selected),
-        "unresolved_holds": unresolved, "sha256": sha, "state": "planned",
-    }
-    state.write_manifest(rid, manifest)
-    state.append(rec)
-    _record_store_or_fail(rec)
-    return rec
-
-
-QUARANTINE_PREFIX = ".ap-archive-reclaim-"
-
-
-def _quarantine_state(pfd, dkey, rs):
-    """Find a unique `.ap-archive-reclaim-*` dir in `pfd` holding rows of `rs` (break 15).
-    Returns `("none", None, None)`, `("found", qname, (qkey, present))`, or `("uncertain", None, None)`."""
-    try:
-        names = [n for n in os.listdir(pfd) if n.startswith(QUARANTINE_PREFIX)]
-    except OSError:
-        return "uncertain", None, None
-    if not names:
-        return "none", None, None
-    prefix = dkey.rstrip("/") + "/"
-    parent_rel = os.path.dirname(dkey.rstrip("/"))
-    candidates = []
-    for qname in sorted(names):
-        try:
-            qst = os.stat(qname, dir_fd=pfd, follow_symlinks=False)
-        except OSError:
-            return "uncertain", None, None
-        if not stat.S_ISDIR(qst.st_mode):
-            continue
-        qkey = f"{parent_rel}/{qname}" if parent_rel else qname
-        present, all_match = [], True
-        for r in rs:
-            if not r["path"].startswith(prefix):
-                return "uncertain", None, None
-            qrow = dict(r, path=qkey + "/" + r["path"][len(prefix):])
-            got = walk_parent(qrow["path"])
-            if got == "absent":
-                continue
-            if isinstance(got, str):
-                present.append((r, qrow))
-                all_match = False
-                continue
-            cfd, cname = got
-            try:
-                cst = os.stat(cname, dir_fd=cfd, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                present.append((r, qrow))
-                all_match = False
-                continue
-            finally:
-                os.close(cfd)
-            present.append((r, qrow))
-            if not (stat.S_ISREG(cst.st_mode) and cst.st_size == r["size"] and cst.st_mtime_ns == r["mtime_ns"]):
-                all_match = False
-        if present:
-            candidates.append((qname, qkey, present, all_match))
-    if not candidates:
-        return "none", None, None
-    if len(candidates) != 1 or not candidates[0][3]:
-        return "uncertain", None, None
-    qname, qkey, present, _ = candidates[0]
-    return "found", qname, (qkey, present)
-
-
-def do_prune_rebuildable(rid, opts):
-    """R41: prune a `planned` rebuildable record under an owner word (act_class=deletion) and AP_BUILD_LOCK."""
-    state = State()
-    state.lock()
-    rec = state.records().get(rid)
-    if rec is None:
-        raise refuse("unknown_record")
-    if rec.get("state") != "planned" or rec.get("class") != REBUILDABLE_CLASS:
-        raise refuse("record_not_planned")
-    rows = manifest_rows(state, rec)
-    if rows is None:
-        raise refuse("record_not_planned")
-    rec_work = rec.get("work_root")
-    if not isinstance(rec_work, str) or not rec_work or os.path.abspath(rec_work) != work_root():
-        raise refuse("work_root_differs")
-    cutoff_ns = parse_cutoff_ns(rec.get("cutoff"))
-    if cutoff_ns is None:
-        raise refuse("record_not_planned")
-    root_rel = rel(os.path.abspath(rec_work))
-    groups = rebuildable_dirs_of(rec, rows, root_rel)
-    word_id, fields, schema_ver = find_word(opts["--owner-word"])
-    if fields.get("status") != "granted":
-        raise refuse("word_not_granted")
-    if fields.get("act_class") != "deletion":
-        raise refuse("word_other_act")
-    if fields.get("target") != target_of(rec):
-        raise refuse("word_other_target")
-    use_56_val = os.environ.get("AP_ARCHIVE_WORK56") == "1" or (
-        os.environ.get("AP_ARCHIVE_WORK56") != "0" and schema_ver >= 56
-    )
-    val_body = (
-        prune_body_56(dict(rec, client=opts["--client"]), word_id, opts["--agent"], opts["--session"])
-        if use_56_val
-        else use_body(rec, word_id, opts["--agent"], opts["--session"])
-    )
-    result = ont_read(["action", "validate", "--client", opts["--client"]], val_body)
-    if result.get("valid") is not True:
-        raise refuse(first_failed(result))
-    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "kept_protected": 0,
-              "already_absent": 0, "bytes_freed": 0}
-    effect_occurred = False
-    for seq, (dkey, rs) in enumerate(groups):
-        qname = None
-        todo_rows = []
-        build_fd = acquire_build_lock()
-        try:
-            exclusions, cwds, held = check_rebuildable_guards(rec, effect_occurred)
-            got = walk_parent(dkey)
-            if got == "absent":
-                for r in rs:
-                    if file_absent(r):
-                        counts["already_absent"] += 1
-                    else:
-                        counts["kept_changed"] += 1
-                continue
-            if isinstance(got, str):
-                for r in rs:
-                    counts["kept_changed"] += 1
-                continue
-            pfd, orig_name = got
-            try:
-                qstate, qname_found, _ = _quarantine_state(pfd, dkey, rs)
-                if qstate == "uncertain":
-                    for r in rs:
-                        counts["kept_changed"] += 1
-                    continue
-                if qstate == "found":
-                    try:
-                        _rename_noreplace_at(pfd, qname_found, orig_name)
-                    except OSError:
-                        for r in rs:
-                            counts["kept_changed"] += 1
-                        continue
-                    exclusions, cwds, held = check_rebuildable_guards(rec, effect_occurred)
-                try:
-                    dst = os.stat(orig_name, dir_fd=pfd, follow_symlinks=False)
-                except FileNotFoundError:
-                    for r in rs:
-                        if file_absent(r):
-                            counts["already_absent"] += 1
-                        else:
-                            counts["kept_changed"] += 1
-                    continue
-                if not stat.S_ISDIR(dst.st_mode):
-                    for r in rs:
-                        counts["kept_changed"] += 1
-                    continue
-                abs_dir = "/" + dkey
-                try:
-                    prot = (name_protected(abs_dir)
-                            or dir_has_repo(abs_dir) or not git_dir_ignored_or_outside(abs_dir))
-                except Exception:
-                    prot = True
-                if prot:
-                    for r in rs:
-                        counts["already_absent" if file_absent(r) else "kept_protected"] += 1
-                    continue
-                if rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
-                    for r in rs:
-                        if file_absent(r):
-                            counts["already_absent"] += 1
-                        else:
-                            counts["kept_with_session"] += 1
-                    continue
-                seen = [(r, probe(r, held)) for r in rs]
-                if any(s in ("changed", "open") for _, s in seen):
-                    for _, s in seen:
-                        counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
-                                "same": "kept_with_session"}[s]] += 1
-                    continue
-                for r, s in seen:
-                    if s == "absent":
-                        counts["already_absent"] += 1
-                    else:
-                        todo_rows.append(r)
-                # O(1) same-filesystem atomic rename inside build.lock using no-follow dir_fd; unlink happens outside.
-                qname = _quarantine_name(pfd, seq)
-                try:
-                    _rename_noreplace_at(pfd, orig_name, qname)
-                except OSError:
-                    qname = None
-                    if effect_occurred:
-                        counts["kept_changed"] += len(todo_rows)
-                        continue
-                    raise fail("delete_failed", rec)
-            finally:
-                os.close(pfd)
-        finally:
-            os.close(build_fd)
-        dirs_removed = _unlink_quarantined_rebuildable(dkey, rs, qname, todo_rows, counts)
-        effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
-    new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
-    state.append(new)
-    return use_word(state, new, opts["--session"], schema_ver=schema_ver)
 
 
 # ---- recurring cold-offload classes (upload-only, R5) ----
@@ -4746,8 +4226,6 @@ def main(argv):
         verb, word, opts = parsed
         if verb == "plan":
             line = do_plan(word, now)
-        elif verb == "plan-rebuildable":
-            line = do_plan_rebuildable(now)
         elif verb == "upload" and "--verify" in opts:
             line = do_verify(opts["--verify"])
         elif verb == "upload" and "--reconcile-only" in opts:
@@ -4762,8 +4240,6 @@ def main(argv):
             line = do_restore(word, opts["--into"], opts["--key-file"])
         elif verb == "prune":
             line = do_prune(word, opts)
-        elif verb == "prune-rebuildable":
-            line = do_prune_rebuildable(word, opts)
         else:
             line = do_close(word, opts)
         raise Stop(0, None, line)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CLI tests for the keep rules of scripts/ap-archive (names N, repos G, session-records 2, protected repos P,
-rebuildable 3, unchanged uploads 4, counts and closed store params 5). No network, scratch dirs only."""
+unchanged uploads 4, counts and closed store params 5). No network, scratch dirs only."""
 import datetime
 import errno
 import gzip
@@ -204,11 +204,9 @@ class ArchiveEnv:
         self.roots_dir = os.path.join(tmp, "roots")
         self.root_a = os.path.join(self.roots_dir, "a")
         self.private = os.path.join(tmp, "private")
-        self.build_lock = os.path.join(tmp, "build.lock")
         for d in (self.bin, self.home, self.proc, self.state, self.remote, self.work, self.root_a, self.private):
             os.makedirs(d, exist_ok=True)
         os.chmod(self.state, 0o700)
-        write_file(self.build_lock, "")
         self.rcp = write_file(os.path.join(tmp, "recipient.pub"), "PUBKEY-ONE\n")
         with open(self.rcp, "rb") as f:
             rcp_sha = hashlib.sha256(f.read()).hexdigest()
@@ -243,7 +241,6 @@ class ArchiveEnv:
             "AP_ARCHIVE_STATE": self.state,
             "AP_ARCHIVE_ROOTS": self.root_a,
             "AP_ARCHIVE_WORK": self.work,
-            "AP_BUILD_LOCK": self.build_lock,
             "AP_ARCHIVE_NOW": NOW_ISO,
             "AP_ARCHIVE_PROC": self.proc,
             "AP_ARCHIVE_PRIVATE": self.private,
@@ -285,11 +282,11 @@ class ArchiveEnv:
         set_dir_old(path)
         return path
 
-    def run(self, *args, tool=TOOL, extra_env=None):
+    def run(self, *args, tool=TOOL, extra_env=None, cwd=None):
         p = subprocess.run(["python3", "-I", "-B", tool] + list(args),
                            env=self.base_env(extra_env), stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                           timeout=60)
+                           cwd=cwd, timeout=60)
         data = json.loads(p.stdout) if p.stdout.strip().startswith("{") else p.stdout
         return p.returncode, data, p.stderr.strip()
 
@@ -309,39 +306,15 @@ class ArchiveEnv:
             raise AssertionError(f"check-restore {rid} failed rc={rc} rec={rec} err={err}")
         return rid
 
-    def prune_record(self, rid, cls="session-records", verb="prune", extra_env=None):
+    def prune_record(self, rid, cls="session-records", verb="prune", extra_env=None, cwd=None):
         wkey = f"w-{rid[-12:]}"
         self.add_word(wkey, f"ap-archive:{cls}:{rid}")
         return self.run(verb, rid, "--owner-word", wkey, "--client", "cli", "--agent", "ag", "--session", "s1",
-                        extra_env=extra_env)
+                        extra_env=extra_env, cwd=cwd)
 
     def read_manifest(self, rid):
         with open(os.path.join(self.state, f"{rid}.manifest.gz"), "rb") as f:
             return gzip.decompress(f.read())
-
-    def write_planned_rebuildable(self, dirs):
-        rows = []
-        for d in dirs:
-            for cur, _, files in os.walk(d):
-                for n in files:
-                    p = os.path.join(cur, n)
-                    if not os.path.islink(p):
-                        st = os.lstat(p)
-                        rows.append({"path": p.lstrip("/"), "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": ""})
-        rows.sort(key=lambda r: r["path"])
-        manifest = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
-        sha = hashlib.sha256(manifest).hexdigest()
-        rid = f"rebuildable-older-3d-20261211T140000Z-{sha[:8]}"
-        with open(os.path.join(self.state, f"{rid}.manifest.gz"), "wb") as f:
-            f.write(gzip.compress(manifest, mtime=0))
-        cutoff = (datetime.datetime(2026, 12, 8, 14, 0, tzinfo=datetime.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        rec = {"id": rid, "class": "rebuildable", "cutoff": cutoff, "work_root": self.work,
-               "dirs": [d.lstrip("/") for d in dirs], "count": len(dirs), "files": len(rows),
-               "bytes": sum(r["size"] for r in rows), "links_skipped": 0, "unresolved_holds": [],
-               "sha256": sha, "state": "planned"}
-        with open(os.path.join(self.state, "log.jsonl"), "a") as f:
-            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
-        return rid
 
     def make_session(self, project, sid, jsonl_lines, extra_files=None):
         pdir = os.path.join(self.root_a, "projects", project)
@@ -484,6 +457,20 @@ class TestNames(BaseCase):
         rc, _, err = self.e.prune_record(rid)
         self.assertEqual(rc, 0, err)
         self.assertFalse(os.path.exists(j))
+
+    def test_protected_name_alone_with_neutral_linked_worktree(self):
+        main = self.e.init_repo(os.path.join(self.e.tmp, "neutral-main"))
+        wt = os.path.join(self.e.tmp, "ws-Edu")
+        self.e.git(["worktree", "add", "-b", "br", wt], cwd=main)
+        ap = _load_ap_archive()
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True):
+            self.assertFalse(ap.repo_protected(wt))
+            self.assertTrue(ap.name_protected(wt))
+        j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": wt}])
+        rid = self.e.upload_and_verify("session-records")
+        rc, rec, err = self.e.prune_record(rid)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(j), f"deleted session in ws-Edu worktree of neutral repo: {rec}")
 
 
 class TestRepositories(BaseCase):
@@ -654,8 +641,19 @@ class TestSessionRecords(BaseCase):
         self.assertEqual(rec.get("deleted"), 2, rec)
 
     def test_relative_cwd_kept(self):
-        j, _ = self._prune_session([{"cwd": "relative/path"}])
-        self.assertTrue(os.path.exists(j))
+        # Use a neutral relative directory that exists from the run's cwd so only "absolute" keeps it.
+        rel_name = "plain-rel"
+        abs_rel = os.path.join(self.e.tmp, rel_name)
+        os.makedirs(abs_rel, exist_ok=True)
+        ap = _load_ap_archive()
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True):
+            self.assertFalse(ap.name_protected(abs_rel))
+            self.assertFalse(ap.repo_protected(abs_rel))
+        j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": rel_name}])
+        rid = self.e.upload_and_verify("session-records")
+        rc, rec, err = self.e.prune_record(rid, cwd=self.e.tmp)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(j), f"deleted session with existing relative cwd: {rec}")
 
     def test_missing_cwd_dir_kept(self):
         j, _ = self._prune_session([{"cwd": os.path.join(self.e.tmp, "does-not-exist")}])
@@ -756,88 +754,31 @@ class TestProtectedRepository(BaseCase):
                    '[user]\n\tname = academy\n[url "https://example.com/edu/"]\n\tinsteadOf = e:\n')
         self.assertFalse(os.path.exists(self._prune_in_repo(repo)))
 
+    def test_neutral_submodule_inside_protected_outer_kept(self):
+        sub_src = self.e.init_repo(os.path.join(self.e.tmp, "sub-src"))
+        outer = self.e.init_repo(os.path.join(self.e.tmp, "neutral-outer"))
+        self.e.git(["remote", "add", "origin", "https://example.com/edu-outer.git"], cwd=outer)
+        self.e.git(["-c", "protocol.file.allow=always", "submodule", "add", sub_src, "sub"], cwd=outer)
+        sub = os.path.join(outer, "sub")
+        set_dir_old(outer)
+        self.assertTrue(os.path.exists(self._prune_in_repo(sub)))
 
-class TestBuildOutput(BaseCase):
-    def test_outside_git_rejected_at_plan_and_prune(self):
-        d = os.path.join(self.e.work, "ws-out", "target")
-        f = write_file(os.path.join(d, "a.out"))
-        rc, plan, err = self.e.run("plan-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertNotIn(d.lstrip("/"), plan.get("dirs", []))
-        rid = self.e.write_planned_rebuildable([d])
-        rc, _, err = self.e.prune_record(rid, cls="rebuildable", verb="prune-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertTrue(os.path.exists(f))
+    def test_neutral_submodule_inside_neutral_outer_goes(self):
+        sub_src = self.e.init_repo(os.path.join(self.e.tmp, "sub-src"))
+        outer = self.e.init_repo(os.path.join(self.e.tmp, "neutral-outer"))
+        self.e.git(["remote", "add", "origin", "https://example.com/clean-outer.git"], cwd=outer)
+        self.e.git(["-c", "protocol.file.allow=always", "submodule", "add", sub_src, "sub"], cwd=outer)
+        sub = os.path.join(outer, "sub")
+        set_dir_old(outer)
+        self.assertFalse(os.path.exists(self._prune_in_repo(sub)))
 
-    def test_ignored_by_repo_above_work_root_rejected(self):
-        self.e.init_repo(self.e.tmp)
-        write_file(os.path.join(self.e.tmp, ".gitignore"), "target/\n")
-        d = os.path.join(self.e.work, "ws-above", "target")
-        f = write_file(os.path.join(d, "a.out"))
-        rc, plan, err = self.e.run("plan-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertNotIn(d.lstrip("/"), plan.get("dirs", []))
-        rid = self.e.write_planned_rebuildable([d])
-        rc, _, err = self.e.prune_record(rid, cls="rebuildable", verb="prune-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertTrue(os.path.exists(f))
-
-    def test_tracked_in_part_rejected_at_plan_and_prune(self):
-        repo = self.e.init_repo(os.path.join(self.e.work, "ws-trk"))
-        write_file(os.path.join(repo, ".gitignore"), "target/\n")
-        d = os.path.join(repo, "target")
-        t = write_file(os.path.join(d, "tracked.out"))
-        write_file(os.path.join(d, "ignored.out"))
-        rid = self.e.write_planned_rebuildable([d])
-        self.e.git(["add", ".gitignore"], cwd=repo)
-        self.e.git(["add", "-f", "target/tracked.out"], cwd=repo)
-        self.e.git(["commit", "-m", "track"], cwd=repo)
-        rc, plan, err = self.e.run("plan-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertNotIn(d.lstrip("/"), plan.get("dirs", []))
-        rc, _, err = self.e.prune_record(rid, cls="rebuildable", verb="prune-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertTrue(os.path.exists(t))
-
-    def test_in_worktree_of_protected_repo_rejected(self):
-        main = self.e.init_repo(os.path.join(self.e.tmp, "edu-main"))
-        wt = os.path.join(self.e.work, "ws-wt")
-        self.e.git(["worktree", "add", "-b", "br", wt], cwd=main)
-        write_file(os.path.join(wt, ".gitignore"), "target/\n")
-        d = os.path.join(wt, "target")
-        f = write_file(os.path.join(d, "a.out"))
-        rc, plan, err = self.e.run("plan-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertNotIn(d.lstrip("/"), plan.get("dirs", []))
-        rid = self.e.write_planned_rebuildable([d])
-        rc, _, err = self.e.prune_record(rid, cls="rebuildable", verb="prune-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertTrue(os.path.exists(f))
-
-    def test_protected_path_rejected(self):
-        repo = self.e.init_repo(os.path.join(self.e.work, "ws-Edu"))
-        write_file(os.path.join(repo, ".gitignore"), "target/\n")
-        d = os.path.join(repo, "target")
-        f = write_file(os.path.join(d, "a.out"))
-        rc, plan, err = self.e.run("plan-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertNotIn(d.lstrip("/"), plan.get("dirs", []))
-        rid = self.e.write_planned_rebuildable([d])
-        rc, _, err = self.e.prune_record(rid, cls="rebuildable", verb="prune-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertTrue(os.path.exists(f))
-
-    def test_good_ignored_in_task_dir_repo_goes(self):
-        repo = self.e.init_repo(os.path.join(self.e.work, "ws-clean"))
-        write_file(os.path.join(repo, ".gitignore"), "target/\n")
-        d = os.path.join(repo, "target")
-        f = write_file(os.path.join(d, "a.out"))
-        rc, plan, err = self.e.run("plan-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(plan.get("dirs"), [d.lstrip("/")])
-        rc, _, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
-        self.assertEqual(rc, 0, err)
-        self.assertFalse(os.path.exists(f))
+    def test_plain_clone_nested_in_protected_outer_kept(self):
+        outer = self.e.init_repo(os.path.join(self.e.tmp, "neutral-outer"))
+        self.e.git(["remote", "add", "origin", "https://example.com/academy-outer.git"], cwd=outer)
+        inner = self.e.init_repo(os.path.join(outer, "inner"))
+        self.e.git(["remote", "add", "origin", "https://example.com/plain-inner.git"], cwd=inner)
+        set_dir_old(outer)
+        self.assertTrue(os.path.exists(self._prune_in_repo(inner)))
 
 
 class TestCountsAndStoreParams(BaseCase):
@@ -864,25 +805,6 @@ class TestCountsAndStoreParams(BaseCase):
         rid = self.e.upload_and_verify("task-dirs")
         os.unlink(f_gone)
         rc, rec, err = self.e.prune_record(rid, cls="task-dirs")
-        self.assertEqual(rc, 0, err)
-        self.assertTrue(os.path.exists(f_prot))
-        self.assertFalse(os.path.exists(f_ok))
-        self.assertEqual(rec.get("kept_protected"), 1)
-        self.assertEqual(rec.get("already_absent"), 1)
-        self.assertEqual(rec.get("deleted"), 1)
-        self.assertEqual(rec.get("bytes_freed"), 3)
-
-    def test_rebuildable_counts_and_neighbor_deleted(self):
-        d_out = os.path.join(self.e.work, "ws-out", "target")
-        f_prot = write_file(os.path.join(d_out, "keep.out"), "keep\n")
-        f_gone = write_file(os.path.join(d_out, "gone.out"), "gone\n")
-        repo = self.e.init_repo(os.path.join(self.e.work, "ws-clean"))
-        write_file(os.path.join(repo, ".gitignore"), "target/\n")
-        d_ok = os.path.join(repo, "target")
-        f_ok = write_file(os.path.join(d_ok, "ok.out"), "ok\n")
-        rid = self.e.write_planned_rebuildable([d_out, d_ok])
-        os.unlink(f_gone)
-        rc, rec, err = self.e.prune_record(rid, cls="rebuildable", verb="prune-rebuildable")
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(f_prot))
         self.assertFalse(os.path.exists(f_ok))

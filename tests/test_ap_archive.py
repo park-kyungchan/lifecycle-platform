@@ -261,11 +261,20 @@ class ProtectionRulesTest(unittest.TestCase):
         self.assertFalse(ap_archive.session_protected(make_sess("ok2", [json.dumps({"meta": {"cwd": repo_ok}})])))
         # Row path protected by N.
         self.assertTrue(ap_archive.session_protected(make_sess("n1", [json.dumps({"cwd": self.plain})], extra_rows=["phone.txt"])))
-        # Missing cwd, invalid JSON, non-absolute, non-string, missing dir, file instead of dir.
+        # Missing cwd, invalid JSON, non-absolute (existing dir from cwd), non-string, missing dir, file instead of dir.
         self.assertTrue(ap_archive.session_protected(make_sess("nocwd", [json.dumps({"a": 1})])))
         self.assertTrue(ap_archive.session_protected(make_sess("empty", [])))
         self.assertTrue(ap_archive.session_protected(make_sess("badjson", ["{not json"])))
-        self.assertTrue(ap_archive.session_protected(make_sess("rel", [json.dumps({"cwd": "rel/path"})])))
+        rel_dir = os.path.join(self.plain, "existing-rel")
+        os.makedirs(rel_dir, exist_ok=True)
+        old_cwd = os.getcwd()
+        os.chdir(self.plain)
+        try:
+            self.assertTrue(os.path.isdir("existing-rel"))
+            self.assertFalse(ap_archive.name_protected("existing-rel"))
+            self.assertTrue(ap_archive.session_protected(make_sess("rel", [json.dumps({"cwd": "existing-rel"})])))
+        finally:
+            os.chdir(old_cwd)
         self.assertTrue(ap_archive.session_protected(make_sess("num", [json.dumps({"cwd": 123})])))
         self.assertTrue(ap_archive.session_protected(make_sess("obj", [json.dumps({"cwd": {"cwd": self.plain}})])))
         self.assertTrue(ap_archive.session_protected(make_sess("miss", [json.dumps({"cwd": os.path.join(self.base, "gone")})])))
@@ -282,35 +291,6 @@ class ProtectionRulesTest(unittest.TestCase):
         gone_rows = make_sess("gonejl", [json.dumps({"cwd": self.plain})])
         os.remove("/" + gone_rows[0]["path"])
         self.assertTrue(ap_archive.session_protected(gone_rows))
-
-    def test_rule_3_build_output_same_task_dir_and_no_outside(self):
-        # Outside Git -> rejected.
-        outside = os.path.join(self.work, "ws-plain", "target")
-        _write_old(os.path.join(outside, "a.o"))
-        self.assertFalse(ap_archive.git_dir_ignored_or_outside(outside))
-        # Valid repo inside same task dir, ignored, untracked, clean config -> accepted.
-        good = os.path.join(self.work, "ws-ok", "repo")
-        _init_repo(good, ignore="target/")
-        good_t = os.path.join(good, "target")
-        _write_old(os.path.join(good_t, "a.o"))
-        self.assertTrue(ap_archive.git_dir_ignored_or_outside(good_t))
-        # Protected repo (P) -> rejected.
-        bad_repo = os.path.join(self.work, "ws-badrepo", "repo")
-        _init_repo(bad_repo, ignore="target/", remote_url="https://example.com/edu.git")
-        bad_t = os.path.join(bad_repo, "target")
-        _write_old(os.path.join(bad_t, "a.o"))
-        self.assertFalse(ap_archive.git_dir_ignored_or_outside(bad_t))
-        # Protected name (N) -> rejected.
-        edu_repo = os.path.join(self.work, "ws-phone", "repo")
-        _init_repo(edu_repo, ignore="target/")
-        edu_t = os.path.join(edu_repo, "target")
-        _write_old(os.path.join(edu_t, "a.o"))
-        self.assertFalse(ap_archive.git_dir_ignored_or_outside(edu_t))
-        # Repo rooted at work_root itself (top outside task dir) -> rejected.
-        _init_repo(self.work, ignore="target/")
-        top_t = os.path.join(self.work, "ws-sub", "target")
-        _write_old(os.path.join(top_t, "a.o"))
-        self.assertFalse(ap_archive.git_dir_ignored_or_outside(top_t))
 
     def test_kept_protected_counts_and_not_sent_to_store(self):
         state_dir = os.path.join(self.base, "state")
@@ -352,41 +332,50 @@ class ProtectionRulesTest(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.work, "t-repo", "keep.txt")))
         self.assertTrue(os.path.exists(os.path.join(self.work, "t-named", "phone.txt")))
 
-    def test_rule_3_prune_rebuildable_keeps_protected_after_plan(self):
-        state_dir = os.path.join(self.base, "rb-state")
+    def test_legacy_rebuildable_log_line_readable_without_fault(self):
+        state_dir = os.path.join(self.base, "legacy-state")
         os.makedirs(state_dir, mode=0o700)
-        proc_dir = os.path.join(self.base, "rb-proc")
-        os.makedirs(proc_dir)
-        block = os.path.join(self.base, "build.lock")
-        with open(block, "w"):
-            pass
-        repo = os.path.join(self.work, "ws-rb", "repo")
-        _init_repo(repo, ignore="target/")
-        row = _write_old(os.path.join(repo, "target", "a.o"), b"obj")
-        man = (ap_archive.dumps(row) + "\n").encode()
-        sha = hashlib.sha256(man).hexdigest()
-        rid = "rebuildable-older-3d-20261211T140000Z-" + sha[:8]
-        with gzip.open(os.path.join(state_dir, f"{rid}.manifest.gz"), "wb") as gz:
-            gz.write(man)
-        rec = {
-            "id": rid, "class": "rebuildable", "cutoff": "2026-12-08T14:00:00Z",
-            "work_root": self.work, "dirs": [ap_archive.rel(os.path.join(repo, "target"))],
-            "state": "planned", "sha256": sha,
+        rid = "rebuildable-older-3d-20261201T000000Z-deadbeef"
+        legacy = {
+            "id": rid, "class": "rebuildable", "cutoff": "2026-11-28T00:00:00Z",
+            "work_root": self.work, "dirs": [ap_archive.rel(os.path.join(self.work, "ws-old", "target"))],
+            "count": 1, "files": 1, "bytes": 10, "links_skipped": 0, "unresolved_holds": [],
+            "sha256": "0" * 64, "state": "planned",
         }
         with open(os.path.join(state_dir, "log.jsonl"), "w") as f:
-            f.write(ap_archive.dumps(rec) + "\n")
-        # Between plan and prune, repository config gains a protected word (P).
-        _git(repo, "remote", "add", "origin", "https://example.com/academy.git")
-        word_id = {"object_type": "owner_word", "namespace": {"instance": "vps://palantirkc", "account": "root"}, "native_key": "w-rb"}
-        with mock.patch.dict(os.environ, {"AP_ARCHIVE_STATE": state_dir, "AP_ARCHIVE_PROC": proc_dir, "AP_BUILD_LOCK": block}, clear=False):
-            with mock.patch.object(ap_archive, "find_word", return_value=(word_id, {"status": "granted", "act_class": "deletion", "target": f"ap-archive:rebuildable:{rid}"}, 56)), \
-                 mock.patch.object(ap_archive, "ont_read", return_value={"valid": True}), \
-                 mock.patch.object(ap_archive, "task_dir_exclusions", return_value={"excluded_dirs": set(), "effects": [], "unresolved_holds": []}), \
-                 mock.patch.object(ap_archive, "use_word", side_effect=lambda _s, r, _sess, schema_ver=None: dict(r, state="closed")):
-                res = ap_archive.do_prune_rebuildable(rid, {"--owner-word": "w-rb", "--client": "c", "--agent": "a", "--session": "s"})
-        self.assertEqual(res["deleted"], 0)
-        self.assertEqual(res["kept_protected"], 1)
-        self.assertTrue(os.path.exists(os.path.join(repo, "target", "a.o")))
+            f.write(ap_archive.dumps(legacy) + "\n")
+        with mock.patch.dict(os.environ, {"AP_ARCHIVE_STATE": state_dir, "AP_ARCHIVE_ROOTS": self.plain}, clear=False):
+            recs = ap_archive.State().records()
+            self.assertEqual(recs[rid]["class"], "rebuildable")
+            self.assertEqual(recs[rid]["state"], "planned")
+            plan = ap_archive.do_plan("session-records", ap_archive.now_utc())
+            self.assertEqual(plan["class"], "session-records")
+            orig_state = ap_archive.State
+
+            def call_unlock(fn, *args):
+                held = []
+
+                def make_state():
+                    st = orig_state()
+                    held.append(st)
+                    return st
+
+                with mock.patch.object(ap_archive, "State", side_effect=make_state):
+                    try:
+                        with self.assertRaises(ap_archive.Stop) as ctx:
+                            fn(*args)
+                        return ctx.exception
+                    finally:
+                        for st in held:
+                            st.unlock()
+
+            exc = call_unlock(ap_archive.do_prune, rid, {"--owner-word": "w", "--client": "c", "--agent": "a", "--session": "s"})
+            self.assertEqual((exc.exit_code, exc.code), (2, "record_not_restorable"))
+            exc = call_unlock(ap_archive.do_close, rid, {"--client": "c", "--agent": "a", "--session": "s"})
+            self.assertEqual((exc.exit_code, exc.code), (2, "record_not_pruned"))
+            with mock.patch.object(ap_archive, "settings", return_value=(None, "r")):
+                exc = call_unlock(ap_archive.do_verify, rid)
+                self.assertEqual((exc.exit_code, exc.code), (2, "record_not_uploaded"))
 
 
 if __name__ == "__main__":

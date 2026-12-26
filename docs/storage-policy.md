@@ -45,7 +45,7 @@ One row a kind of data. A kind of data that has no row has no home yet: it gets 
 | Personal files | Drive | `30-personal`, through `gdrive-30-personal` | Moved and read by the Lead. No timer writes here. |
 | Batch input and output of cloud jobs | GCS | a bucket of the job | Not an archive home: a job's objects are not the copy of record of anything this host deleted. |
 | Working state: the stores, worktrees, sessions younger than the class age | The VPS only | this host's disk | The Drive is never mounted as working storage. |
-| Rebuildable build output: `target`, `node_modules`, `.venv` | Nowhere | none | Rebuilt by a build. Removed only by hand via `ap-archive plan-rebuildable` and `prune-rebuildable <id>` (`specs/ap/archive.md` R41: >3 days untouched, ignored by Git or outside a Git tree with zero tracked files, outside `edu-lessons`, no open intent/active hold, no `/proc` cwd or open fd, `AP_BUILD_LOCK` free, granted `owner_word` of `act_class=deletion`). |
+| Rebuildable build output: `target`, `node_modules`, `.venv` | Nowhere | none | Rebuilt by a build; whoever ended the work removes the worktree. |
 | Student or private text | Never leaves the host unencrypted | the VPS, or an encrypted object of a row above | A class that holds it reaches the Drive only as an encrypted archive; nothing of it is written to a public repository, a log or a message. |
 
 ## The areas
@@ -73,7 +73,7 @@ The root of `gdrive-lifecycle` is the folder `00-system` by its `root_folder_id`
 - **VPS `/` free-space floor:** target `>= 23 GiB` free on `/`, hard floor `>= 10 GiB` free. `ap-disk-series.service` runs `scripts/ap-disk-archive-hook` to perform non-destructive ciphertext offload (`upload --verify`, `plan`, `upload`) to `gdrive-lifecycle:` whenever `/` free `< 30 GiB` or reclaimable bytes `>= 1 GiB` (never `prune`; skips any class with an `uploaded`, `verified`, or `restorable` record).
 - Session records: archived after 14 days; the local files are pruned afterwards on the owner's word for that archive, one word an archive.
 - Task directories of closed intents (R40): archived to `00-system/vps-task-dirs-enc` when no open intent or active hold names them and they are untouched for over 7 days, then pruned on the owner's word.
-- Rebuildable build output (`target`, `node_modules`, `.venv`, R41): never uploaded; planned after 3 days untouched and pruned only under `owner_word` and an existing `AP_BUILD_LOCK`.
+- Rebuildable build output (`target`, `node_modules`, `.venv`): nowhere; rebuilt by a build; whoever ended the work removes the worktree (`plan-rebuildable` and `prune-rebuildable` were retired, `specs/ap/archive.md` R41).
 - `[draft]` Store backups (`ont/v2/backup/`): target keeping newest 3 local hourly snapshots plus `work-install.sqlite` after Drive verification; remote keeps 24 hourly and 30 daily.
 - `[draft]` PostgreSQL dumps (`pg/dumps/`): target keeping newest 1–2 local dumps; older dumps move encrypted to `00-system/vps-pg-dumps-enc` before local removal (pending writer). Live `pg/data` stays on the VPS.
 - `[draft]` Evaluation and unit evidence (`evals/`, `units/`): archive cold runs encrypted to `00-system/vps-evals-units-enc` before local removal (pending writer).
