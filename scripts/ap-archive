@@ -101,6 +101,7 @@ POLICY_PRUNE_CLASSES = frozenset({
 })
 ARCHIVE_ID_TS_RE = re.compile(r"-(\d{8}T\d{6}Z)-[0-9a-f]{8}$")
 CLOSED_RECHECK_SECONDS = 86400
+PARTIAL_FLUSH_BYTES = 256_000_000  # a prune killed outright loses at most this much of the moved sum (R55)
 POLICY_RECHECK_INTERVAL_S = 5.0
 JUDGED_DECISIONS = ("go", "absent", "kept_changed", "kept_open", "kept_protected", "kept_with_session")
 STRICT_NO_HARDLINK_CLASSES = frozenset({
@@ -5102,29 +5103,53 @@ def do_prune_policy(state, rec, opts, held=()):
             if started_keys is not None:
                 started_keys.discard(k)
 
-    for key, rs, db_rel, brain_dir, sid in units:
-        mark_rollback.clear()
-        if os.path.lexists(stop_path):
-            raise fail("stopped", rec)
-        now_m = time.monotonic()
-        if now_m - last_policy_check > POLICY_RECHECK_INTERVAL_S:
+    prev_freed = rec.get("bytes_freed")
+    if not isinstance(prev_freed, int) or isinstance(prev_freed, bool) or prev_freed < 0:
+        prev_freed = 0
+    flushed_freed = 0
+
+    def _flush_partial():
+        nonlocal flushed_freed, rec
+        if counts["bytes_freed"] > flushed_freed:
+            partial = dict(rec, bytes_freed=prev_freed + counts["bytes_freed"])
             try:
-                check_policy(policy_key, cls)
-            except Stop:
-                raise fail("stopped", rec)
-            last_policy_check = now_m
-        snap = proc_snapshot()
-        mark_cb = (lambda k=key: _mark_started(k)) if cls == "session-records" else None
-        undo_cb = _undo_mark if cls == "session-records" else None
-        links_budget, effect_occurred, h = _policy_prune_unit(
-            cls, key, rs, counts, rec, links_budget, snap,
-            effect_occurred=effect_occurred, db_rel=db_rel, brain_dir=brain_dir, sid=sid, held=held,
-            started_keys=started_keys, on_before_unlink=mark_cb, on_undo_mark=undo_cb, cache=real_cache,
-        )
-        kept_held += h
+                state.append(partial)
+            except OSError:
+                return rec
+            rec = partial
+            flushed_freed = counts["bytes_freed"]
+        return rec
+
+    try:
+        for key, rs, db_rel, brain_dir, sid in units:
+            mark_rollback.clear()
+            if os.path.lexists(stop_path):
+                raise fail("stopped", _flush_partial())
+            now_m = time.monotonic()
+            if now_m - last_policy_check > POLICY_RECHECK_INTERVAL_S:
+                try:
+                    check_policy(policy_key, cls)
+                except Stop:
+                    raise fail("stopped", _flush_partial())
+                last_policy_check = now_m
+            snap = proc_snapshot()
+            mark_cb = (lambda k=key: _mark_started(k)) if cls == "session-records" else None
+            undo_cb = _undo_mark if cls == "session-records" else None
+            links_budget, effect_occurred, h = _policy_prune_unit(
+                cls, key, rs, counts, rec, links_budget, snap,
+                effect_occurred=effect_occurred, db_rel=db_rel, brain_dir=brain_dir, sid=sid, held=held,
+                started_keys=started_keys, on_before_unlink=mark_cb, on_undo_mark=undo_cb, cache=real_cache,
+            )
+            kept_held += h
+            if counts["bytes_freed"] - flushed_freed >= PARTIAL_FLUSH_BYTES:
+                _flush_partial()
+    except BaseException:
+        _flush_partial()
+        raise
     if bad_rows:
         _count_unit_kept(bad_rows, counts, "kept_protected")
-    new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"],
+    total_counts = dict(counts, bytes_freed=prev_freed + counts["bytes_freed"])
+    new = dict(rec, state="pruned", **total_counts, client=opts["--client"], agent=opts["--agent"],
                prune_policy_id=policy_key)
     if kept_held:
         new["kept_held"] = kept_held

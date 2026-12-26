@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Autonomous cold-offload runner for ap-archive (specs/ap/archive.md R52-R56)."""
-import argparse, datetime as dt, errno, fcntl, json, os, signal, subprocess, sys, time, uuid
+import argparse, datetime as dt, errno, fcntl, json, os, signal, stat, subprocess, sys, time, uuid
 
 DEFAULT_STATE, DEFAULT_CONFIG = "/var/lib/agent-platform/archive", "/etc/agent-platform/backup.json"
 DEFAULT_AP_ARCHIVE, SERVICE_UNIT = "/root/workspace/platforms/lifecycle-platform/scripts/ap-archive", "ap-disk-auto-prune.service"
@@ -8,7 +8,7 @@ HOST_OID = {"object_type": "host", "namespace": {"instance": "vps://palantirkc",
 CLASSES = ("evals-gt7d", "units-closed-gt7d", "agy-sessions", "session-records", "corpus-releases-old", "deliver-reviews-gt7d", "task-dirs")
 DUMP_PROVE_CLASS = "pg-dumps-old"
 GB = 1_000_000_000
-FREE_GOAL_BYTES, BACKOFF_MIN_FREED_BYTES, MIN_MEM_AVAILABLE_BYTES = 60 * GB, 1 * GB, 1 * GB
+FREE_GOAL_BYTES, MOVED_LIMIT_BYTES, BACKOFF_MIN_FREED_BYTES, MIN_MEM_AVAILABLE_BYTES = 30 * GB, 18 * GB, 1 * GB, 1 * GB
 BACKOFF_SECONDS, POLICY_ENDS_SOON_SECONDS, NEXT_DUE_SECONDS = 86400, 14 * 86400, 3 * 7200
 PROC_STAT_PATH = os.environ.get("AP_AUTO_PRUNE_PROC_STAT", "/proc/stat")
 CPU_SAMPLE_SECONDS = float(os.environ.get("AP_AUTO_PRUNE_CPU_SAMPLE_SECONDS", "10"))
@@ -256,17 +256,66 @@ def policy_has_card(dir_fd, policy_key):
     return False
 
 
+def sum_cards(dir_fd):
+    """Sum freed bytes over all lines of cards.jsonl regardless of policy. Returns (total, by_id, ok)."""
+    try: fd = os.open(CARDS_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    except FileNotFoundError: return 0, {}, True
+    except OSError: return MOVED_LIMIT_BYTES, {}, False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd); return MOVED_LIMIT_BYTES, {}, False
+        total, by_id = 0, {}
+        with os.fdopen(fd, "rb") as f:
+            fd = None
+            for raw in f:
+                try: obj = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError): return MOVED_LIMIT_BYTES, {}, False
+                if not isinstance(obj, dict) or "bytes" not in obj: return MOVED_LIMIT_BYTES, {}, False
+                b = obj["bytes"]
+                if not isinstance(b, int) or isinstance(b, bool) or b < 0: return MOVED_LIMIT_BYTES, {}, False
+                total += b
+                rid = obj.get("id")
+                if isinstance(rid, str): by_id[rid] = by_id.get(rid, 0) + b
+        return total, by_id, True
+    except OSError:
+        if fd is not None: os.close(fd)
+        return MOVED_LIMIT_BYTES, {}, False
+
+
 def append_card(dir_fd, rec, policy_key, now_iso):
     units = rec.get("sessions") if isinstance(rec.get("sessions"), int) else (rec.get("count") if isinstance(rec.get("count"), int) else int(rec.get("files") or 0))
+    bf = rec.get("bytes_freed")
+    freed = bf if isinstance(bf, int) and not isinstance(bf, bool) and bf >= 0 else 0
     card = {
         "id": rec["id"], "class": rec.get("class", ""), "units": units,
         "dates": {"cutoff": rec.get("cutoff", ""), "recorded": now_iso},
-        "bytes": int(rec.get("bytes_freed") if isinstance(rec.get("bytes_freed"), int) else (rec.get("bytes") or 0)),
+        "bytes": freed,
         "where": rec.get("remote") or rec.get("remote_object") or "", "policy": policy_key,
     }
     fd = os.open(CARDS_NAME, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dir_fd)
     try: os.fchmod(fd, 0o600); os.write(fd, (dumps(card) + "\n").encode("utf-8")); os.fsync(fd)
     finally: os.close(fd)
+
+
+def reconcile_cut_cards(dir_fd):
+    """Record any freed bytes from log.jsonl not yet summed in cards.jsonl (cut prunes)."""
+    total, by_id, ok = sum_cards(dir_fd)
+    if not ok: return total, by_id, False
+    recs = load_jsonl_map(dir_fd, "log.jsonl")
+    for rid in sorted(recs):
+        rec = recs[rid]
+        if rec.get("class") not in CLASSES: continue
+        st = rec.get("state")
+        if st not in ("restorable", "pruned", "closed"): continue
+        if st != "restorable" and "prune_policy_id" not in rec: continue
+        bf = rec.get("bytes_freed")
+        if not isinstance(bf, int) or isinstance(bf, bool) or bf <= 0: continue
+        delta = bf - by_id.get(rid, 0)
+        if delta <= 0: continue
+        append_card(dir_fd, dict(rec, bytes_freed=delta), rec.get("prune_policy_id") or "", utc_iso(current_epoch()))
+        by_id[rid] = by_id.get(rid, 0) + delta
+        total += delta
+    return total, by_id, True
 
 
 def compute_outcome(members):
@@ -347,9 +396,13 @@ def main(argv):
 
         if stop_present(dir_fd):
             return finish([{"member": SERVICE_UNIT, "member_result": "ok", "reason_code": "stopped", "detail": ""}], "stopped")
+        moved_now, carded_by_id, cards_ok = reconcile_cut_cards(dir_fd)
+        moved_reached = (not cards_ok) or moved_now >= MOVED_LIMIT_BYTES
         waits = isinstance(prior, dict) and isinstance(prior.get("backoff_until"), (int, float)) and started_epoch < prior["backoff_until"]
-        if free_before >= FREE_GOAL_BYTES or waits:
-            early, until = ("enough_room", None) if free_before >= FREE_GOAL_BYTES else ("backed_off", prior["backoff_until"])
+        if free_before >= FREE_GOAL_BYTES or moved_reached or waits:
+            if free_before >= FREE_GOAL_BYTES: early, until = "enough_room", None
+            elif moved_reached: early, until = "moved_limit", None
+            else: early, until = "backed_off", prior["backoff_until"]
             dump_stats = prove_pg_dumps()
             members = [{"member": SERVICE_UNIT, "member_result": "ok", "reason_code": early, "detail": ""}]
             if dump_stats["error"]: members.append({"member": f"class:{DUMP_PROVE_CLASS}", "member_result": "failed", "reason_code": dump_stats["error"], "detail": ""})
@@ -363,31 +416,41 @@ def main(argv):
         failed_classes, stop_all, attempted_prunes = [], None, set()
 
         def handle_restorable(rec, cls, stats):
-            nonlocal policy, free_now, total_pruned, total_eligible, total_work, stop_all
+            nonlocal policy, free_now, moved_now, carded_by_id, cards_ok, total_pruned, total_eligible, total_work, stop_all
             if _TERM_REQUESTED or stop_present(dir_fd): stop_all = "stopped"; return False
             free_now = free_bytes_of(args.free_bytes)
             if free_now >= FREE_GOAL_BYTES: stop_all = "enough_room"; return False
+            moved_now, carded_by_id, cards_ok = sum_cards(dir_fd)
+            if not cards_ok or moved_now >= MOVED_LIMIT_BYTES: stop_all = "moved_limit"; return False
+            arch_bytes = rec.get("bytes")
+            if not isinstance(arch_bytes, int) or isinstance(arch_bytes, bool) or arch_bytes < 0: return True
+            if moved_now + arch_bytes > MOVED_LIMIT_BYTES: return True
             policy, _ = read_active_v3_policy(args.ont, env, current_epoch())
             if policy is None or cls not in policy["classes"]: return True
             rid = rec["id"]
             if rid in attempted_prunes: return True
             if policy["mode"] == "dry_run":
-                kind, detail = check_gate_dry_run(args.ont, env, policy["key"], cls, rid, rec.get("bytes"))
+                kind, detail = check_gate_dry_run(args.ont, env, policy["key"], cls, rid, arch_bytes)
                 if kind == "eligible": stats["dry_run_eligible"] += 1; total_eligible += 1
                 elif kind == "blocked": stats["gate_blocked"] += 1
                 else: stats["error"] = detail; return False
                 return True
             if first_enforced and stats["pruned"] >= 1: return True
             rc, out, err = invoke(["prune", rid, "--policy", policy["key"], "--client", args.client, "--agent", args.agent, "--session", args.session])
+            if rc != 0:
+                moved_now, carded_by_id, cards_ok = reconcile_cut_cards(dir_fd)
             if rc == 2 and err == "busy": stats["skipped_busy"] = True; return False
             if rc in (2, 3) and err == "stopped": stop_all = "stopped"; return False
             if rc in (2, 3) and isinstance(err, str) and err.startswith("policy_"): stop_all = "policy_changed"; return False
             if rc != 0: stats["error"] = err or "prune_failed"; return False
             attempted_prunes.add(rid)
             bf = (out or {}).get("bytes_freed")
-            freed = bf if isinstance(bf, int) and not isinstance(bf, bool) else 0
-            summary["freed_bytes"] += freed; stats["pruned"] += 1; total_pruned += 1; total_work += 1
-            append_card(dir_fd, dict(rec, bytes_freed=freed), policy["key"], utc_iso(current_epoch()))
+            freed = bf if isinstance(bf, int) and not isinstance(bf, bool) and bf >= 0 else 0
+            delta = max(0, freed - carded_by_id.get(rid, 0))
+            summary["freed_bytes"] += delta; stats["pruned"] += 1; total_pruned += 1; total_work += 1
+            append_card(dir_fd, dict(rec, bytes_freed=delta), policy["key"], utc_iso(current_epoch()))
+            carded_by_id[rid] = carded_by_id.get(rid, 0) + delta
+            moved_now += delta
             free_now = free_bytes_of(args.free_bytes)
             return True
 
@@ -413,6 +476,8 @@ def main(argv):
                 if _TERM_REQUESTED or stop_present(dir_fd): stop_all = "stopped"; break
                 free_now = free_bytes_of(args.free_bytes)
                 if free_now >= FREE_GOAL_BYTES: stop_all = "enough_room"; break
+                moved_now, carded_by_id, cards_ok = sum_cards(dir_fd)
+                if not cards_ok or moved_now >= MOVED_LIMIT_BYTES: stop_all = "moved_limit"; break
                 if first_enforced and stats["pruned"] >= 1: break
                 rc, plan, err = invoke(["plan", cls])
                 if rc == 2 and err == "busy": stats["skipped_busy"] = True; break
@@ -442,7 +507,7 @@ def main(argv):
             if stats["error"]: failed_classes.append((cls, stats["error"]))
 
         dump_stats = {"verified": 0, "proved": 0}
-        if stop_all in (None, "enough_room"):
+        if stop_all in (None, "enough_room", "moved_limit"):
             dump_stats = prove_pg_dumps()
             if dump_stats["error"]: failed_classes.append((DUMP_PROVE_CLASS, dump_stats["error"]))
 
@@ -463,7 +528,7 @@ def main(argv):
         reason = stop_all or ("policy_ends_soon" if policy_ends_soon else (pol_reason if not pol_obj else members[0]["reason_code"]))
         free_now = free_bytes_of(args.free_bytes)
         only_dump_work = total_work == 0 and (dump_stats["verified"] > 0 or dump_stats["proved"] > 0)
-        backoff_until = (current_epoch() + BACKOFF_SECONDS) if (pol_obj and pol_obj["mode"] == "enforce" and not first_enforced and not only_dump_work and stop_all not in ("stopped", "policy_changed", "host_busy", "enough_room") and summary["freed_bytes"] < BACKOFF_MIN_FREED_BYTES and free_now < FREE_GOAL_BYTES) else None
+        backoff_until = (current_epoch() + BACKOFF_SECONDS) if (pol_obj and pol_obj["mode"] == "enforce" and not first_enforced and not only_dump_work and stop_all not in ("stopped", "policy_changed", "host_busy", "enough_room", "moved_limit") and summary["freed_bytes"] < BACKOFF_MIN_FREED_BYTES and free_now < FREE_GOAL_BYTES) else None
         return finish(members, reason, backoff_until)
     finally:
         if lock_fd is not None:
