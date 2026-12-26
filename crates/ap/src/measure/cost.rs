@@ -1,9 +1,9 @@
 //! The function `cost` (`specs/ap/measure.md` R9, R10): what a window of UTC days cost, from the runs' `days`, the
 //! merged units' `merge_unit` log and the API credit's runs. It reads the store only.
 use super::sessions::day_start;
-use crate::host::{Failure, System, error};
+use crate::host::{Failure, System, error, fail, id, ont_within, unread};
 use crate::store;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const BY: [&str; 6] = ["role", "intent", "unit", "day", "runtime", "account"];
@@ -11,10 +11,460 @@ const STAGES: [&str; 4] = ["implementer", "fixer", "verifier", "reviewer"];
 const LEAD: [&str; 2] = ["lead", "writer"];
 /// The tokens of a run that are its context: what each call reads.
 const CONTEXT: [&str; 3] = ["input_tokens", "cache_read_tokens", "cache_write_tokens"];
-const RUN_SELECT: &str = "role intent unit session runtime account days started_at ended_at \
-    duration_seconds measured_at status settled_usd_micros reserved_usd_micros \
-    input_tokens output_tokens cache_read_tokens cache_write_tokens";
+/// `ont read` domain and per-batch item cap (`engine/specs/ont/read-sql.md` R48).
+const READ_DOMAIN: &str = "work";
+const READ_BATCH_MAX: usize = 32;
 pub(super) const DAY: u64 = 86_400;
+
+/// Minimal `select` field list for `run` heads given `(by, intent)`.
+fn run_select(w: &Window) -> Vec<&'static str> {
+    let mut sel = vec![
+        "role",
+        "days",
+        "started_at",
+        "ended_at",
+        "duration_seconds",
+        "measured_at",
+        "status",
+        "settled_usd_micros",
+        "reserved_usd_micros",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+    ];
+    if w.by == "intent" || w.intent.is_some() {
+        sel.push("intent");
+        sel.push("unit");
+    } else if w.by == "unit" {
+        sel.push("unit");
+    }
+    if w.intent.is_some() {
+        sel.push("session");
+    }
+    if w.by == "runtime" {
+        sel.push("runtime");
+    }
+    if w.by == "account" {
+        sel.push("account");
+    }
+    sel
+}
+
+/// Flatten engine field entries (`{"kind":"value","value":v}`) into plain JSON values.
+/// Candidate to share via `crates/ap/src/store.rs` alongside `lifecycle/intent-show-read`.
+fn field_values(fields: &Map<String, Value>) -> Value {
+    fields
+        .iter()
+        .map(|(k, v)| {
+            let val = if v["kind"] == "value" {
+                v["value"].clone()
+            } else {
+                Value::Null
+            };
+            (k.clone(), val)
+        })
+        .collect()
+}
+
+/// Append search rows from one `ont search` answer and return the next continuation if any.
+fn take_search_page(
+    kind: &str,
+    answer: &Value,
+    prev_cont: Option<&Value>,
+    out: &mut Vec<store::Found>,
+) -> Result<Option<Value>, Failure> {
+    let r = &answer["result"];
+    for o in r["objects"]
+        .as_array()
+        .ok_or_else(|| error("store_answer_unreadable", kind))?
+    {
+        let key = o["id"]["native_key"].as_str();
+        let fields = o["head"]["fields"].as_object();
+        let (Some(key), Some(fields)) = (key, fields) else {
+            return Err(error("store_answer_unreadable", kind));
+        };
+        out.push((key.to_owned(), field_values(fields)));
+    }
+    match &r["continuation"] {
+        Value::Null => Ok(None),
+        c if prev_cont == Some(c) => Err(error("store_answer_unreadable", kind)),
+        c => Ok(Some(c.clone())),
+    }
+}
+
+/// Append log rows from one `ont log` answer and return the next continuation if any.
+fn take_log_page(
+    answer: &Value,
+    prev_cont: Option<&Value>,
+    out: &mut store::Logged,
+) -> Result<Option<Value>, Failure> {
+    let r = &answer["result"];
+    let unreadable = || error("store_answer_unreadable", "log");
+    out.rows
+        .extend(r["rows"].as_array().ok_or_else(unreadable)?.iter().cloned());
+    out.withheld += r["withheld"].as_u64().ok_or_else(unreadable)?;
+    match &r["continuation"] {
+        Value::Null => Ok(None),
+        c if prev_cont == Some(c) => Err(unreadable()),
+        c => Ok(Some(c.clone())),
+    }
+}
+
+/// One independent read stream batched by `cost` via `ont read` (`engine/specs/ont/read-sql.md` R48).
+/// Future consolidation candidate with `lifecycle/intent-show-read`: move `read_list`
+/// (plus `call_store` `"read"` arm for door service) into `crates/ap/src/store.rs`.
+enum ReadJob {
+    IntentGet {
+        key: String,
+    },
+    Search {
+        slot: usize,
+        kind: &'static str,
+        filter: Option<Value>,
+        select: Vec<&'static str>,
+        limit: u64,
+        continuation: Option<Value>,
+    },
+    Log {
+        action: &'static str,
+        domain: &'static str,
+        since: String,
+        until: String,
+        limit: u64,
+        continuation: Option<Value>,
+    },
+}
+
+impl ReadJob {
+    fn to_item(&self) -> Value {
+        match self {
+            ReadJob::IntentGet { key } => {
+                json!({"op": "get", "request": {"id": id("intent", key)}})
+            }
+            ReadJob::Search {
+                kind,
+                filter,
+                select,
+                limit,
+                continuation,
+                ..
+            } => {
+                let mut req = json!({"object_type": kind, "limit": limit, "select": select});
+                if let Some(f) = filter {
+                    req["where"] = f.clone();
+                }
+                if let Some(c) = continuation {
+                    req["continuation"] = c.clone();
+                }
+                json!({"op": "search", "request": req})
+            }
+            ReadJob::Log {
+                action,
+                domain,
+                since,
+                until,
+                limit,
+                continuation,
+            } => {
+                let mut req = json!({
+                    "action_type": action,
+                    "outcome": "applied",
+                    "parameters": true,
+                    "domain": domain,
+                    "since": since,
+                    "until": until,
+                    "limit": limit,
+                });
+                if let Some(c) = continuation {
+                    req["continuation"] = c.clone();
+                }
+                json!({"op": "log", "request": req})
+            }
+        }
+    }
+    fn field(&self) -> &'static str {
+        match self {
+            ReadJob::IntentGet { .. } => "intent",
+            ReadJob::Search { kind, .. } => kind,
+            ReadJob::Log { .. } => "log",
+        }
+    }
+    fn halvable_error(f: &Failure) -> bool {
+        f.code == "process_failed"
+            && (f.detail["cause"] == "output_too_large" || f.detail["cause"] == "timeout")
+    }
+}
+
+struct CostReads {
+    lead_session: Option<String>,
+    /// Slots: 0 = running runs, 1 = ended_at >= floor runs, 2 = units, 3 = merges.
+    searches: [Vec<store::Found>; 4],
+    merge_log: store::Logged,
+}
+
+/// Run a single remaining job through the normal per-command path (preserving halving/retry).
+fn run_single_job(
+    s: &mut impl System,
+    st: Option<&str>,
+    job: ReadJob,
+    out: &mut CostReads,
+) -> Result<(), Failure> {
+    match job {
+        ReadJob::IntentGet { key } => {
+            let fields = store::get(s, st, "intent", &key)?
+                .ok_or_else(|| error("unknown_intent", "intent"))?;
+            out.lead_session = fields["lead_session"]
+                .as_str()
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned);
+        }
+        ReadJob::Search {
+            slot,
+            kind,
+            filter,
+            select,
+            limit,
+            continuation,
+        } => {
+            let mut cur_limit = limit;
+            let mut cur_cont = continuation;
+            loop {
+                let mut q = json!({"object_type": kind, "limit": cur_limit, "select": select});
+                if let Some(f) = &filter {
+                    q["where"] = f.clone();
+                }
+                if let Some(c) = &cur_cont {
+                    q["continuation"] = c.clone();
+                }
+                let reply = ont_within(s, &json!({"store": st}), &["search"], &q, 5_000);
+                let v: Value = match reply {
+                    Err(f) if ReadJob::halvable_error(&f) && cur_limit > 1 => {
+                        cur_limit = (cur_limit / 2).max(1);
+                        continue;
+                    }
+                    Err(f) => return Err(f),
+                    Ok(r) => {
+                        let parsed: Value = serde_json::from_slice(&r.bytes)
+                            .map_err(|_| unread("store_answer_unreadable", "search", &r.bytes))?;
+                        if parsed["status"] == "refused" && parsed["code"].is_string() {
+                            return Err(fail(store::REFUSED, "search", parsed));
+                        }
+                        if !r.success || parsed["status"] != "ok" {
+                            return Err(error("store_answer_unreadable", "search"));
+                        }
+                        parsed
+                    }
+                };
+                match take_search_page(kind, &v, cur_cont.as_ref(), &mut out.searches[slot])? {
+                    None => break,
+                    Some(c) => cur_cont = Some(c),
+                }
+            }
+        }
+        ReadJob::Log {
+            action,
+            domain,
+            since,
+            until,
+            limit,
+            continuation,
+        } => {
+            let mut cur_cont = continuation;
+            loop {
+                let mut q = json!({
+                    "action_type": action,
+                    "outcome": "applied",
+                    "parameters": true,
+                    "domain": domain,
+                    "since": since,
+                    "until": until,
+                    "limit": limit,
+                });
+                if let Some(c) = &cur_cont {
+                    q["continuation"] = c.clone();
+                }
+                let r = ont_within(s, &json!({"store": st}), &["log"], &q, 30_000)?;
+                let v: Value = serde_json::from_slice(&r.bytes)
+                    .map_err(|_| unread("store_answer_unreadable", "log", &r.bytes))?;
+                if v["status"] == "refused" && v["code"].is_string() {
+                    return Err(fail(store::REFUSED, "log", v));
+                }
+                if !r.success || v["status"] != "ok" {
+                    return Err(error("store_answer_unreadable", "log"));
+                }
+                match take_log_page(&v, cur_cont.as_ref(), &mut out.merge_log)? {
+                    None => break,
+                    Some(c) => cur_cont = Some(c),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Execute `jobs` in waves: when 2+ independent reads are pending, send them together in one
+/// `ont read` call (one process start, one snapshot); a lone remaining job uses its single command.
+fn execute_cost_reads(
+    s: &mut impl System,
+    st: Option<&str>,
+    mut jobs: Vec<ReadJob>,
+) -> Result<CostReads, Failure> {
+    let mut out = CostReads {
+        lead_session: None,
+        searches: [vec![], vec![], vec![], vec![]],
+        merge_log: store::Logged::default(),
+    };
+    while !jobs.is_empty() {
+        if jobs.len() == 1 {
+            let job = jobs.remove(0);
+            run_single_job(s, st, job, &mut out)?;
+            continue;
+        }
+        let batch_len = jobs.len().min(READ_BATCH_MAX);
+        let batch: Vec<ReadJob> = jobs.drain(..batch_len).collect();
+        let items: Vec<Value> = batch.iter().map(ReadJob::to_item).collect();
+        let body = json!({"domain": READ_DOMAIN, "reads": items});
+        let reply = ont_within(s, &json!({"store": st}), &["read"], &body, 5_000);
+        let v: Value = match reply {
+            Err(f) if ReadJob::halvable_error(&f) => {
+                // Combined batch overflowed ANSWER_LIMIT or hit timeout: run pending jobs singly,
+                // starting search jobs at half their limit so a failing 1000 page isn't repeated.
+                for job in batch {
+                    let halved = match job {
+                        ReadJob::Search {
+                            slot,
+                            kind,
+                            filter,
+                            select,
+                            limit,
+                            continuation,
+                        } => ReadJob::Search {
+                            slot,
+                            kind,
+                            filter,
+                            select,
+                            limit: (limit / 2).max(1),
+                            continuation,
+                        },
+                        other => other,
+                    };
+                    run_single_job(s, st, halved, &mut out)?;
+                }
+                continue;
+            }
+            Err(f) => return Err(f),
+            Ok(r) => {
+                let parsed: Value = serde_json::from_slice(&r.bytes)
+                    .map_err(|_| unread("store_answer_unreadable", "read", &r.bytes))?;
+                if parsed["status"] == "refused" && parsed["code"].is_string() {
+                    return Err(fail(store::REFUSED, "read", parsed));
+                }
+                if !r.success || parsed["status"] != "ok" {
+                    return Err(error("store_answer_unreadable", "read"));
+                }
+                parsed
+            }
+        };
+        let answers = v["answers"]
+            .as_array()
+            .filter(|a| a.len() == batch.len())
+            .ok_or_else(|| error("store_answer_unreadable", "read"))?;
+        let mut next_jobs = Vec::new();
+        for (job, entry) in batch.into_iter().zip(answers) {
+            let answer = &entry["answer"];
+            if answer["status"] == "refused" {
+                let code = answer["code"].as_str().unwrap_or_default();
+                if matches!(code, "read_list_timeout" | "store_busy") {
+                    run_single_job(s, st, job, &mut out)?;
+                    continue;
+                }
+                if matches!(job, ReadJob::IntentGet { .. }) && code == "unavailable" {
+                    return Err(error("unknown_intent", "intent"));
+                }
+                return Err(fail(store::REFUSED, job.field(), answer.clone()));
+            }
+            if entry["exit"].as_u64() != Some(0) || answer["status"] != "ok" {
+                return Err(error("store_answer_unreadable", job.field()));
+            }
+            match job {
+                ReadJob::IntentGet { .. } => {
+                    let objs = answer["result"]["objects"]
+                        .as_array()
+                        .ok_or_else(|| error("store_answer_unreadable", "intent"))?;
+                    let [o] = objs.as_slice() else {
+                        return Err(error("store_answer_unreadable", "intent"));
+                    };
+                    let head = o["head"]
+                        .as_str()
+                        .ok_or_else(|| error("store_answer_unreadable", "intent"))?;
+                    let obs = o["observations"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|ob| ob["revision"] == head)
+                        .ok_or_else(|| error("store_answer_unreadable", "intent"))?;
+                    let fields = obs["fields"]
+                        .as_object()
+                        .ok_or_else(|| error("store_answer_unreadable", "intent"))?;
+                    let flat = field_values(fields);
+                    out.lead_session = flat["lead_session"]
+                        .as_str()
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_owned);
+                }
+                ReadJob::Search {
+                    slot,
+                    kind,
+                    filter,
+                    select,
+                    limit,
+                    continuation,
+                } => {
+                    if let Some(next_cont) = take_search_page(
+                        kind,
+                        answer,
+                        continuation.as_ref(),
+                        &mut out.searches[slot],
+                    )? {
+                        next_jobs.push(ReadJob::Search {
+                            slot,
+                            kind,
+                            filter,
+                            select,
+                            limit,
+                            continuation: Some(next_cont),
+                        });
+                    }
+                }
+                ReadJob::Log {
+                    action,
+                    domain,
+                    since,
+                    until,
+                    limit,
+                    continuation,
+                } => {
+                    if let Some(next_cont) =
+                        take_log_page(answer, continuation.as_ref(), &mut out.merge_log)?
+                    {
+                        next_jobs.push(ReadJob::Log {
+                            action,
+                            domain,
+                            since,
+                            until,
+                            limit,
+                            continuation: Some(next_cont),
+                        });
+                    }
+                }
+            }
+        }
+        next_jobs.append(&mut jobs);
+        jobs = next_jobs;
+    }
+    Ok(out)
+}
 
 struct Window {
     since: String,
@@ -181,25 +631,78 @@ struct Group {
 /// `cost` over the store `st` (the engine's default when none) with the parameters `p`.
 pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<Value, Failure> {
     let w = parameters(p)?;
-    let lead_session = match &w.intent {
-        Some(i) => {
-            let fields =
-                store::get(s, st, "intent", i)?.ok_or_else(|| error("unknown_intent", "intent"))?;
-            fields["lead_session"]
-                .as_str()
-                .filter(|l| !l.is_empty())
-                .map(str::to_owned)
-        }
-        None => None,
-    };
-    let sel: Vec<&str> = RUN_SELECT.split_whitespace().collect();
-    let runs = read_runs_in_window(s, st, &w.since, &sel)?;
-    let units: BTreeMap<String, Value> = if w.intent.is_some() || w.by == "intent" {
-        let u = store::search_every_filtered(s, st, "unit", None, Some(&["state", "intent"]))?.0;
-        u.into_iter().collect()
-    } else {
-        BTreeMap::new()
-    };
+    let floor = run_window_floor(&w.since);
+    let sel = run_select(&w);
+    let need_units = w.intent.is_some() || w.by == "intent";
+    let mut jobs = Vec::with_capacity(6);
+    // Queue cheap reads first so `ont read`'s 5 s budget (`read-sql.md` R48) never cuts them off.
+    if let Some(i) = &w.intent {
+        jobs.push(ReadJob::IntentGet { key: i.clone() });
+    }
+    let mf = json!({"all": [{"eq": ["outcome", "landed"]}, {"ge": ["closed_at", w.since]}, {"lt": ["closed_at", w.until]}]});
+    jobs.push(ReadJob::Search {
+        slot: 3,
+        kind: "merge",
+        filter: Some(mf),
+        select: vec!["outcome", "closed_at", "intent", "unit"],
+        limit: store::BULK_PAGE,
+        continuation: None,
+    });
+    if w.since != w.until {
+        let ts = |d: &str| format!("{d}T00:00:00Z");
+        jobs.push(ReadJob::Log {
+            action: "merge_unit",
+            domain: READ_DOMAIN,
+            since: ts(&w.since),
+            until: ts(&w.until),
+            limit: store::BULK_PAGE,
+            continuation: None,
+        });
+    }
+    if need_units {
+        let unit_sel = if w.intent.is_some() {
+            vec!["state", "intent"]
+        } else {
+            vec!["intent"]
+        };
+        jobs.push(ReadJob::Search {
+            slot: 2,
+            kind: "unit",
+            filter: None,
+            select: unit_sel,
+            limit: store::BULK_PAGE,
+            continuation: None,
+        });
+    }
+    jobs.push(ReadJob::Search {
+        slot: 0,
+        kind: "run",
+        filter: Some(json!({"all": [{"eq": ["status", "running"]}]})),
+        select: sel.clone(),
+        limit: store::BULK_PAGE,
+        continuation: None,
+    });
+    jobs.push(ReadJob::Search {
+        slot: 1,
+        kind: "run",
+        filter: Some(json!({"all": [{"ge": ["ended_at", floor]}]})),
+        select: sel,
+        limit: store::BULK_PAGE,
+        continuation: None,
+    });
+    let mut fetched = execute_cost_reads(s, st, jobs)?;
+    let lead_session = fetched.lead_session;
+    let [running_runs, ended_runs, unit_rows, merges] =
+        fetched.searches.each_mut().map(std::mem::take);
+    let mut joined = BTreeMap::new();
+    for (key, fields) in running_runs.into_iter().chain(ended_runs) {
+        joined.entry(key).or_insert(fields);
+    }
+    let runs: Vec<store::Found> = joined
+        .into_iter()
+        .filter(|(_, fields)| run_in_window(fields, &floor))
+        .collect();
+    let units: BTreeMap<String, Value> = unit_rows.into_iter().collect();
     let intent_of = |f: &Value| -> Option<String> {
         key_of(&f["intent"]).or_else(|| {
             let unit = key_of(&f["unit"])?;
@@ -291,8 +794,7 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
     let merged = if w.since == w.until {
         0
     } else {
-        let ts = |d: &str| format!("{d}T00:00:00Z");
-        let log = store::logged_window(s, st, "merge_unit", "work", &ts(&w.since), &ts(&w.until))?;
+        let log = &fetched.merge_log;
         let ok_unit = |u: &String| match w.intent.as_deref() {
             Some(i) => units.get(u).is_some_and(|f| {
                 f["state"] == "merged" && key_of(&f["intent"]).as_deref() == Some(i)
@@ -315,9 +817,6 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         }
     };
     // A landed pull request is a merge object with outcome `landed`, with or without a unit.
-    let mf = json!({"all": [{"eq": ["outcome", "landed"]}, {"ge": ["closed_at", w.since]}, {"lt": ["closed_at", w.until]}]});
-    let msel = ["outcome", "closed_at", "intent", "unit"];
-    let merges = store::search_every_filtered(s, st, "merge", Some(mf), Some(&msel))?.0;
     let landed = merges
         .iter()
         .filter(|(_, m)| {
@@ -331,13 +830,8 @@ pub(super) fn cost(s: &mut impl System, st: Option<&str>, p: &Value) -> Result<V
         .count();
     let from = day_start(&w.since).unwrap_or(0);
     let to = day_start(&w.until).unwrap_or(0);
-    let batch: Vec<Value> = runs
-        .iter()
-        .filter(|(_, f)| f["role"] == "batch")
-        .map(|(_, f)| f.clone())
-        .collect();
     let (mut settled, mut reserved) = (0i64, 0i64);
-    for fields in &batch {
+    for (_, fields) in runs.iter().filter(|(_, f)| f["role"] == "batch") {
         let at = fields["started_at"].as_str().and_then(crate::watch::epoch);
         if !at.is_some_and(|t| from <= t && t < to) {
             continue;

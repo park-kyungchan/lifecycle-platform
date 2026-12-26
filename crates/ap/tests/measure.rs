@@ -132,14 +132,76 @@ impl Fake {
             .find(|(k, f, l, _)| *k == kind && *f == filtered && *l == limit)
             .map(|(_, _, _, cause)| *cause)
     }
+    /// The `log` handler shared by `ont log` and `ont read`.
+    fn log_call(&self, input: &Value) -> Answer {
+        let action = input["action_type"].clone();
+        let since = input["since"].as_str();
+        let until = input["until"].as_str();
+        let rows: Vec<Value> = self
+            .log
+            .iter()
+            .filter(|r| {
+                r["action_type"] == action
+                    && since.is_none_or(|s| r["submitted_at"].as_str().is_some_and(|t| t >= s))
+                    && until.is_none_or(|u| r["submitted_at"].as_str().is_some_and(|t| t <= u))
+            })
+            .cloned()
+            .collect();
+        self.ok(json!({"rows": rows, "withheld": 0, "continuation": null}))
+    }
+    /// The `ont read` handler (`engine/specs/ont/read-sql.md` R48): 1 to 32 items of one domain.
+    fn read_list(&mut self, input: &Value, ms: u64) -> Answer {
+        assert_eq!(input["domain"], "work");
+        let reads = input["reads"].as_array().expect("reads array");
+        assert!((1..=32).contains(&reads.len()), "read list bounds");
+        let mut answers = Vec::with_capacity(reads.len());
+        for item in reads {
+            let op = item["op"].as_str().expect("op");
+            let req = &item["request"];
+            let r = match op {
+                "get" => self.get(req),
+                "search" => match self.failing(req) {
+                    Some(cause) => {
+                        return Err(ap::host::Failure {
+                            code: "process_failed",
+                            field: "ont".into(),
+                            detail: json!({"cause": cause, "ms": ms, "bound_ms": ms}),
+                        });
+                    }
+                    None if self.fail_search => {
+                        reply(&json!({"status": "refused", "code": "store_unreadable"}))
+                    }
+                    None => self.search(req),
+                },
+                "log" => self.log_call(req),
+                other => panic!("ont read op {other}"),
+            }?;
+            let answer: Value = serde_json::from_slice(&r.bytes).unwrap();
+            let exit = if answer["status"] == "ok" { 0 } else { 1 };
+            answers.push(json!({"exit": exit, "answer": answer}));
+        }
+        reply(&json!({"status": "ok", "answers": answers}))
+    }
     /// The searches of `kind` with a filter or not, each with its time bound.
     fn reads(&self, kind: &str, filtered: bool) -> Vec<(Value, u64)> {
-        (self.calls.iter().zip(&self.bounds))
-            .filter(|((a, b), _)| {
-                a[0] == "search" && b["object_type"] == kind && b.get("where").is_some() == filtered
-            })
-            .map(|((_, b), ms)| (b.clone(), *ms))
-            .collect()
+        let mut out = vec![];
+        for ((a, b), ms) in self.calls.iter().zip(&self.bounds) {
+            if a[0] == "search" && b["object_type"] == kind && b.get("where").is_some() == filtered
+            {
+                out.push((b.clone(), *ms));
+            } else if a[0] == "read" {
+                for item in b["reads"].as_array().into_iter().flatten() {
+                    let req = &item["request"];
+                    if item["op"] == "search"
+                        && req["object_type"] == kind
+                        && req.get("where").is_some() == filtered
+                    {
+                        out.push((req.clone(), *ms));
+                    }
+                }
+            }
+        }
+        out
     }
     /// The keys of the objects of `kind`, in the order a search answers them.
     fn keys(&self, kind: &str) -> Vec<String> {
@@ -190,6 +252,10 @@ impl Fake {
         let kind = b["object_type"].as_str().unwrap();
         let filter = b.get("where");
         let after = b["continuation"].as_str();
+        let select: Option<Vec<&str>> = b
+            .get("select")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect());
         let mut found: Vec<(String, Value)> = self
             .objects
             .iter()
@@ -203,6 +269,7 @@ impl Fake {
                     .as_object()
                     .unwrap()
                     .iter()
+                    .filter(|(n, _)| select.as_ref().is_none_or(|sel| sel.contains(&n.as_str())))
                     .map(|(n, v)| {
                         let entry = match v.as_object() {
                             Some(m)
@@ -398,24 +465,8 @@ impl System for Fake {
             "search" => self.search(input),
             "get" => self.get(input),
             "action" => self.apply(input),
-            "log" => {
-                let action = input["action_type"].clone();
-                let since = input["since"].as_str();
-                let until = input["until"].as_str();
-                let rows: Vec<Value> = self
-                    .log
-                    .iter()
-                    .filter(|r| {
-                        r["action_type"] == action
-                            && since
-                                .is_none_or(|s| r["submitted_at"].as_str().is_some_and(|t| t >= s))
-                            && until
-                                .is_none_or(|u| r["submitted_at"].as_str().is_some_and(|t| t <= u))
-                    })
-                    .cloned()
-                    .collect();
-                self.ok(json!({"rows": rows, "withheld": 0, "continuation": null}))
-            }
+            "log" => self.log_call(input),
+            "read" => self.read_list(input, ms),
             "render" => {
                 let unit = input["args"]["unit"].as_str().unwrap_or_default();
                 let kind = match input["view"].as_str() {
@@ -3230,6 +3281,106 @@ fn r11_flow_answers_the_merged_units_of_the_window() {
 
 // spec: specs/ap/measure.md#R11
 #[test]
+fn r11_flow_counts_unitless_landed_merges_and_nulls_unknown_unit_metrics() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.put("intent", "lc-one-work-form", json!({"status": "confirmed"}));
+    f.put("intent", "other", json!({"status": "confirmed"}));
+    // Three landed merges for the intent with no unit in [2026-12-24, 2026-12-26] (inclusive).
+    for (k, at) in [
+        ("m1", "2026-12-24T01:00:00Z"),
+        ("m2", "2026-12-25T12:00:00Z"),
+        ("m3", "2026-12-26T23:59:59Z"),
+    ] {
+        f.put(
+            "merge",
+            k,
+            json!({"outcome": "landed", "intent": oid("intent", "lc-one-work-form"), "closed_at": at}),
+        );
+    }
+    // Excluded: outside window (before/after), wrong intent, non-landed outcome.
+    f.put(
+        "merge",
+        "m-before",
+        json!({"outcome": "landed", "intent": oid("intent", "lc-one-work-form"), "closed_at": "2026-12-23T23:59:59Z"}),
+    );
+    f.put(
+        "merge",
+        "m-after",
+        json!({"outcome": "landed", "intent": oid("intent", "lc-one-work-form"), "closed_at": "2026-12-27T00:00:00Z"}),
+    );
+    f.put(
+        "merge",
+        "m-other",
+        json!({"outcome": "landed", "intent": oid("intent", "other"), "closed_at": "2026-12-25T12:00:00Z"}),
+    );
+    f.put(
+        "merge",
+        "m-conflict",
+        json!({"outcome": "conflict", "intent": oid("intent", "lc-one-work-form"), "closed_at": "2026-12-25T12:00:00Z"}),
+    );
+
+    let a = flow(
+        &mut f,
+        json!({"intent": "lc-one-work-form", "since": "2026-12-24", "until": "2026-12-26"}),
+    );
+    assert_eq!(a["merged"], 3);
+    assert_eq!(a["merged_a_day"], 1.0);
+    assert_eq!(a["log_cut"], false);
+    for m in [
+        "median_minutes",
+        "packet_first_accept",
+        "units_stopped",
+        "stops",
+        "page_looks",
+        "looks_after_accept",
+        "first_accept",
+        "late_lead_rejected_rounds",
+        "verifier_accepted_rounds",
+        "late_lead_reject_rate",
+        "recall",
+        "tp",
+        "fn",
+        "fp",
+        "recurring_defect_classes",
+    ] {
+        assert!(a[m].is_null(), "expected null for {m}, got {}", a[m]);
+    }
+
+    // Mixed store: a landed merge whose unit is already counted in indicators is not double-counted;
+    // unit-based ratios divide by the unit-backed merged count (1), not total merged (4).
+    f.put(
+        "unit",
+        "u1",
+        json!({"state": "merged", "intent": oid("intent", "lc-one-work-form"), "class": "plain"}),
+    );
+    f.log.push(json!({"action_type": "start_unit", "submitted_at": "2026-12-25T08:00:00Z", "parameters": {"unit": oid("unit", "u1")}}));
+    f.log.push(json!({"action_type": "merge_unit", "submitted_at": "2026-12-25T09:00:00Z", "parameters": {"unit": oid("unit", "u1")}}));
+    f.put(
+        "review",
+        "p1",
+        json!({"unit": oid("unit", "u1"), "kind": "page", "status": "closed", "verdict": "accept", "closed_at": "2026-12-25T08:30:00Z"}),
+    );
+    f.put(
+        "merge",
+        "m-u1",
+        json!({"outcome": "landed", "intent": oid("intent", "lc-one-work-form"), "unit": oid("unit", "u1"), "closed_at": "2026-12-25T09:00:00Z"}),
+    );
+    let mixed = flow(
+        &mut f,
+        json!({"intent": "lc-one-work-form", "since": "2026-12-24", "until": "2026-12-26"}),
+    );
+    assert_eq!(mixed["merged"], 4);
+    assert_eq!(mixed["merged_a_day"], 1.33);
+    assert_eq!(mixed["page_looks"], 1.0);
+    assert_eq!(mixed["first_accept"], 1.0);
+    assert_eq!(mixed["looks_after_accept"], 0.0);
+    assert_eq!(mixed["units_stopped"], 0);
+    assert_eq!(mixed["stops"], json!({}));
+}
+
+// spec: specs/ap/measure.md#R11
+#[test]
 fn r11_flow_late_lead_rejects_merged_and_stopped_dedup_null_recall() {
     let bed = Bed::new();
     let mut f = Fake::new(&bed.dir);
@@ -4614,7 +4765,7 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
         }
     }
     assert_eq!(f.applies().len(), 0, "a function applies nothing");
-    // At the limit 1 the failure is returned: exit 3, the first run read asked at every limit once.
+    // At the limit 1 the failure is returned: exit 3, run reads asked from 1000 halved down to 1.
     for cause in ["output_too_large", "timeout"] {
         for name in ["cost", "share"] {
             let mut g = cost_store(&bed);
@@ -4629,7 +4780,14 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
             let limits: Vec<u64> = (g.reads("run", true).iter())
                 .map(|(b, _)| b["limit"].as_u64().unwrap())
                 .collect();
-            assert_eq!(limits, HALVED, "{name} {cause}");
+            if name == "cost" {
+                // Wave 1 `ont read` carries both `running` and `ended` at 1000 before falling back.
+                let mut want = vec![1000];
+                want.extend_from_slice(&HALVED);
+                assert_eq!(limits, want, "{name} {cause}");
+            } else {
+                assert_eq!(limits, HALVED, "{name} {cause}");
+            }
         }
     }
     // Another failure of the call is returned at once, as on the base.
@@ -4638,7 +4796,13 @@ fn cost_and_share_read_pages_of_a_thousand_halving() {
         g.fail.push(("run", true, 1000, "spawn"));
         let e = measure::answer(&mut g, name, STORE, &paged_asks()[0].1).unwrap_err();
         assert_eq!((e.code, measure::exit_of(&e)), ("process_failed", 3));
-        assert_eq!(g.reads("run", true).len(), 1, "{name}");
+        if name == "cost" {
+            // One `ont read` call failed immediately without retrying.
+            assert_eq!(g.calls.len(), 1, "{name}");
+            assert_eq!(g.calls[0].0[0], "read", "{name}");
+        } else {
+            assert_eq!(g.reads("run", true).len(), 1, "{name}");
+        }
     }
 }
 
@@ -4872,6 +5036,98 @@ fn r9_cost_share_and_flow_accept_rfc3339_windows() {
 // spec: specs/ap/measure.md#R9
 // spec: specs/ap/measure.md#R10
 #[test]
+fn cost_answer_is_byte_equal_across_all_by_values_and_intent() {
+    let bed = Bed::new();
+    let mut f = cost_store(&bed);
+    f.put(
+        "intent",
+        "gadget",
+        json!({"status": "confirmed", "lead_session": "lead-s1"}),
+    );
+    f.put(
+        "run",
+        "r-lead-sess",
+        json!({
+            "role": "lead", "runtime": "agy", "model": "gemini-4-neon-high", "account": "acct-a",
+            "session": "lead-s1", "status": "closed",
+            "started_at": "2026-11-16T08:00:00Z", "ended_at": "2026-11-16T09:00:00Z",
+            "measured_at": "2026-11-16T10:00:00Z",
+            "input_tokens": 1000, "cache_read_tokens": 5000, "cache_write_tokens": 500, "output_tokens": 200,
+            "days": [{"day": "2026-11-16", "messages": 4, "usd_micros": 2_000_000, "refusals": 1,
+                "file_reads": 0, "file_writes": 0, "store_reads": 0, "store_writes": 0}],
+        }),
+    );
+    f.put(
+        "run",
+        "r-sub",
+        json!({
+            "role": "subagent", "runtime": "agy", "model": "gemini-4-neon-high", "account": "acct-b",
+            "status": "closed", "intent": oid("intent", "gadget"),
+            "started_at": "2026-11-16T12:00:00Z", "ended_at": "2026-11-16T12:10:00Z",
+            "measured_at": "2026-11-16T13:00:00Z",
+            "days": [{"day": "2026-11-16", "messages": 2, "usd_micros": 500_000, "refusals": 0,
+                "file_reads": 0, "file_writes": 0, "store_reads": 0, "store_writes": 0}],
+        }),
+    );
+    f.put(
+        "merge",
+        "m-landed",
+        json!({"outcome": "landed", "intent": oid("intent", "gadget"), "closed_at": "2026-11-17T11:00:00Z"}),
+    );
+    let cases = [
+        (
+            "role",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "role"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"role","groups":[{"key":"implementer","messages":2,"runs":1,"usd":3.0},{"key":"lead","messages":8,"runs":2,"usd":7.0},{"key":"subagent","messages":2,"runs":1,"usd":0.5},{"key":"verifier","messages":2,"runs":1,"usd":1.0},{"key":"writer","messages":2,"runs":1,"usd":1.0}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "intent",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "intent"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"intent","groups":[{"key":"gadget","messages":8,"runs":3,"usd":8.5},{"key":null,"messages":8,"runs":3,"usd":4.0}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "unit",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "unit"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"unit","groups":[{"key":"u1","messages":2,"runs":1,"usd":3.0},{"key":"u2","messages":2,"runs":1,"usd":1.0},{"key":null,"messages":12,"runs":4,"usd":8.5}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "day",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "day"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"day","groups":[{"key":"2026-11-16","messages":10,"runs":4,"usd":9.5},{"key":"2026-11-17","messages":6,"runs":3,"usd":3.0}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "runtime",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "runtime"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"runtime","groups":[{"key":"agy","messages":6,"runs":2,"usd":2.5},{"key":"claude","messages":10,"runs":4,"usd":10.0}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "account",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "account"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"account","groups":[{"key":"acct-a","messages":4,"runs":1,"usd":2.0},{"key":"acct-b","messages":2,"runs":1,"usd":0.5},{"key":null,"messages":10,"runs":4,"usd":10.0}],"intent":null,"landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":58.3,"merged":1,"since":"2026-11-16","total_usd":12.5,"unmeasured":4,"until":"2026-11-22","usd_a_landed_pr":12.5,"usd_a_pr":12.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":4.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":1.0}"#,
+        ),
+        (
+            "with_intent",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "intent": "gadget"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"role","groups":[{"key":"implementer","messages":2,"runs":1,"usd":3.0},{"key":"lead","messages":8,"runs":2,"usd":7.0},{"key":"subagent","messages":2,"runs":1,"usd":0.5}],"intent":"gadget","landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":70.0,"merged":1,"since":"2026-11-16","total_usd":10.5,"unmeasured":1,"until":"2026-11-22","usd_a_landed_pr":10.5,"usd_a_pr":10.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":3.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":0.0}"#,
+        ),
+        (
+            "by_intent_with_intent",
+            json!({"since": "2026-11-16", "until": "2026-11-22", "by": "intent", "intent": "gadget"}),
+            r#"{"api":{"reserved_usd":0.25,"settled_usd":1.5},"by":"intent","groups":[{"key":"gadget","messages":12,"runs":4,"usd":10.5}],"intent":"gadget","landed":1,"lead_context_tokens_a_landed_pr":6500.0,"lead_refusals_a_pr":4.0,"lead_share":70.0,"merged":1,"since":"2026-11-16","total_usd":10.5,"unmeasured":1,"until":"2026-11-22","usd_a_landed_pr":10.5,"usd_a_pr":10.5,"usd_lead_a_pr":7.0,"usd_stages_a_pr":3.0,"usd_subagent_a_pr":0.5,"usd_writer_a_pr":0.0}"#,
+        ),
+    ];
+    for (label, p, want) in cases {
+        f.calls.clear();
+        let got = serde_json::to_string(&cost(&mut f, p)).unwrap();
+        assert_eq!(got, want, "byte mismatch for {label}");
+        assert_eq!(f.calls.len(), 1, "expected 1 batched ont read for {label}");
+        assert_eq!(f.calls[0].0[0], "read", "expected ont read for {label}");
+    }
+}
+
+// spec: specs/ap/measure.md#R9
+// spec: specs/ap/measure.md#R10
+#[test]
 fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
     let bed = Bed::new();
     let mut f = Fake::new(&bed.dir);
@@ -5006,12 +5262,24 @@ fn r10_cost_uses_date_filtered_queries_and_finishes_14_day_window_under_3s() {
         f.reads("review", false).is_empty() && f.reads("review", true).is_empty(),
         "cost must not invoke indicators review scan"
     );
-    let log_calls: Vec<&Value> = f
-        .calls
-        .iter()
-        .filter(|(a, _)| a[0] == "log")
-        .map(|(_, b)| b)
-        .collect();
+    let mut log_calls: Vec<&Value> = vec![];
+    for (a, b) in &f.calls {
+        if a[0] == "log" {
+            log_calls.push(b);
+        } else if a[0] == "read" {
+            for item in b["reads"].as_array().into_iter().flatten() {
+                if item["op"] == "log" {
+                    log_calls.push(&item["request"]);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        f.calls.len(),
+        1,
+        "all cost first-page reads fit in 1 ont read"
+    );
+    assert_eq!(f.calls[0].0[0], "read");
     assert_eq!(log_calls.len(), 1);
     assert_eq!(log_calls[0]["action_type"], "merge_unit");
     assert_eq!(log_calls[0]["domain"], "work");
