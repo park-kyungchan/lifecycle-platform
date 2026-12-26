@@ -21,7 +21,6 @@ class AttackBase(unittest.TestCase):
         self.e = keeps.ArchiveEnv(self._td.name)
 
     def tearDown(self):
-        self.e.restore_modes()
         self._td.cleanup()
 
 

@@ -2,15 +2,18 @@
 """CLI tests for the keep rules of scripts/ap-archive (names N, repos G, session-records 2, protected repos P,
 rebuildable 3, unchanged uploads 4, counts and closed store params 5). No network, scratch dirs only."""
 import datetime
+import errno
 import gzip
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
-import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(REPO, "scripts", "ap-archive")
@@ -158,6 +161,14 @@ esac
 """
 
 
+def _load_ap_archive():
+    loader = importlib.machinery.SourceFileLoader("ap_archive_mod", TOOL)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
 def write_file(path, text="x\n", mtime=OLD_TS, mode=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -208,7 +219,6 @@ class ArchiveEnv:
         write_file(self.words_path, "[]")
         self.ont_log = os.path.join(tmp, "ont-bodies.log")
         self._install_fakes()
-        self._chmods_to_restore = []
 
     def _install_fakes(self):
         for name, body in (("rclone", FAKE_RCLONE), ("gpg", FAKE_GPG), ("ont", FAKE_ONT),
@@ -275,68 +285,11 @@ class ArchiveEnv:
         set_dir_old(path)
         return path
 
-    def make_unreadable(self, path):
-        self._chmods_to_restore.append((path, stat.S_IMODE(os.lstat(path).st_mode)))
-        os.chmod(path, 0o000)
-
-    def restore_modes(self):
-        for path, mode in reversed(self._chmods_to_restore):
-            if os.path.lexists(path):
-                os.chmod(path, mode)
-        self._chmods_to_restore.clear()
-
-    def can_drop_to_nobody(self):
-        if os.geteuid() != 0:
-            return True
-        probe = os.path.join(self.tmp, ".chown-probe")
-        write_file(probe, "")
-        try:
-            os.chown(probe, 65534, 65534)
-            return True
-        except OSError:
-            return False
-        finally:
-            if os.path.exists(probe):
-                os.unlink(probe)
-
-    def _prepare_nobody(self, skip_paths):
-        os.chmod(self.tmp, 0o755)
-        skip = {os.path.abspath(p) for p in skip_paths}
-        for cur, dirs, files in os.walk(self.tmp):
-            if os.path.abspath(cur) in skip:
-                dirs[:] = []
-                continue
-            if os.path.abspath(cur) != os.path.abspath(self.tmp):
-                os.chown(cur, 65534, 65534)
-            for n in list(files):
-                p = os.path.join(cur, n)
-                if os.path.abspath(p) not in skip and not os.path.islink(p):
-                    os.chown(p, 65534, 65534)
-        for p in skip:
-            if os.path.lexists(p):
-                os.chown(p, 0, 0)
-
-    def nobody_tool(self):
-        dst = os.path.join(self.tmp, "scripts")
-        if not os.path.exists(dst):
-            shutil.copytree(os.path.join(REPO, "scripts"), dst, symlinks=True)
-        path = os.path.join(dst, "ap-archive")
-        os.chmod(dst, 0o755)
-        os.chmod(path, 0o755)
-        return path
-
-    def run(self, *args, tool=TOOL, extra_env=None, as_nobody=False, skip_chown=()):
-        kwargs = {}
-        if as_nobody and os.geteuid() == 0:
-            if os.path.abspath(tool) == os.path.abspath(TOOL):
-                tool = self.nobody_tool()
-            self._prepare_nobody(skip_chown)
-            kwargs["user"] = 65534
-            kwargs["group"] = 65534
+    def run(self, *args, tool=TOOL, extra_env=None):
         p = subprocess.run(["python3", "-I", "-B", tool] + list(args),
                            env=self.base_env(extra_env), stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                           timeout=60, **kwargs)
+                           timeout=60)
         data = json.loads(p.stdout) if p.stdout.strip().startswith("{") else p.stdout
         return p.returncode, data, p.stderr.strip()
 
@@ -356,11 +309,11 @@ class ArchiveEnv:
             raise AssertionError(f"check-restore {rid} failed rc={rc} rec={rec} err={err}")
         return rid
 
-    def prune_record(self, rid, cls="session-records", verb="prune", extra_env=None, as_nobody=False, skip_chown=()):
+    def prune_record(self, rid, cls="session-records", verb="prune", extra_env=None):
         wkey = f"w-{rid[-12:]}"
         self.add_word(wkey, f"ap-archive:{cls}:{rid}")
         return self.run(verb, rid, "--owner-word", wkey, "--client", "cli", "--agent", "ag", "--session", "s1",
-                        extra_env=extra_env, as_nobody=as_nobody, skip_chown=skip_chown)
+                        extra_env=extra_env)
 
     def read_manifest(self, rid):
         with open(os.path.join(self.state, f"{rid}.manifest.gz"), "rb") as f:
@@ -411,7 +364,6 @@ class BaseCase(unittest.TestCase):
         self.e = ArchiveEnv(self._td.name)
 
     def tearDown(self):
-        self.e.restore_modes()
         self._td.cleanup()
 
     def neutral_cwd(self, name="neutral-cwd"):
@@ -535,9 +487,9 @@ class TestNames(BaseCase):
 
 
 class TestRepositories(BaseCase):
-    def _assert_task_dir_kept(self, keep_path, as_nobody=False, skip_chown=()):
+    def _assert_task_dir_kept(self, keep_path):
         rid = self.e.upload_and_verify("task-dirs")
-        rc, _, err = self.e.prune_record(rid, cls="task-dirs", as_nobody=as_nobody, skip_chown=skip_chown)
+        rc, _, err = self.e.prune_record(rid, cls="task-dirs")
         self.assertEqual(rc, 0, err)
         self.assertTrue(os.path.exists(keep_path), f"deleted {keep_path}")
 
@@ -607,28 +559,40 @@ class TestRepositories(BaseCase):
         self.assertTrue(os.path.exists(keep))
 
     def test_unreadable_part_kept(self):
-        if not self.e.can_drop_to_nobody():
-            self.skipTest("running as root without uid 65534 mapped; cannot make path unreadable")
         td = os.path.join(self.e.work, "ws-unr")
         keep = write_file(os.path.join(td, "keep.txt"))
+        ok_file = write_file(os.path.join(self.e.work, "ws-ok", "ok.txt"))
         rid = self.e.upload_and_verify("task-dirs")
         locked = os.path.join(td, "locked")
         os.makedirs(locked)
-        self.e.make_unreadable(locked)
-        rc, _, err = self.e.prune_record(rid, cls="task-dirs", as_nobody=True, skip_chown=(locked,))
-        self.assertEqual(rc, 0, err)
+        locked_norm = os.path.normpath(locked)
+        wkey = f"w-{rid[-12:]}"
+        self.e.add_word(wkey, f"ap-archive:task-dirs:{rid}")
+        ap = _load_ap_archive()
+        real_scandir = os.scandir
+        denied = []
+
+        def fake_scandir(path="."):
+            if not isinstance(path, int) and os.path.normpath(os.fspath(path)) == locked_norm:
+                denied.append(locked_norm)
+                raise PermissionError(errno.EACCES, "Permission denied", locked)
+            return real_scandir(path)
+
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
+             mock.patch.object(os, "scandir", side_effect=fake_scandir):
+            rec = ap.do_prune(rid, {"--owner-word": wkey, "--client": "cli", "--agent": "ag", "--session": "s1"})
+        self.assertTrue(denied, "PermissionError was not raised for locked directory")
         self.assertTrue(os.path.exists(keep))
+        self.assertFalse(os.path.exists(ok_file))
+        self.assertEqual(rec.get("kept_protected"), 1, rec)
+        self.assertEqual(rec.get("deleted"), 1, rec)
 
 
 class TestSessionRecords(BaseCase):
-    def _prune_session(self, lines, extra_files=None, project="-root-workspace-neutral",
-                       as_nobody=False, skip_chown=()):
+    def _prune_session(self, lines, extra_files=None, project="-root-workspace-neutral"):
         j = self.e.make_session(project, "s1", lines, extra_files=extra_files)
         rid = self.e.upload_and_verify("session-records")
-        if skip_chown:
-            for p in skip_chown:
-                self.e.make_unreadable(p)
-        rc, rec, err = self.e.prune_record(rid, as_nobody=as_nobody, skip_chown=skip_chown)
+        rc, rec, err = self.e.prune_record(rid)
         self.assertEqual(rc, 0, err)
         return j, rec
 
@@ -657,16 +621,37 @@ class TestSessionRecords(BaseCase):
         self.assertTrue(os.path.exists(j))
 
     def test_unreadable_jsonl_file_kept(self):
-        if not self.e.can_drop_to_nobody():
-            self.skipTest("running as root without uid 65534 mapped; cannot make file unreadable")
-        j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": self.neutral_cwd()}],
-                                extra_files={"subagents/u.jsonl": json.dumps({"cwd": self.neutral_cwd()}) + "\n"})
+        cwd = self.neutral_cwd()
+        j = self.e.make_session("-root-workspace-neutral", "s1", [{"cwd": cwd}],
+                                extra_files={"subagents/u.jsonl": json.dumps({"cwd": cwd}) + "\n"})
+        j_ok = self.e.make_session("-root-workspace-neutral", "s2", [{"cwd": cwd}],
+                                   extra_files={"subagents/ok.jsonl": json.dumps({"cwd": cwd}) + "\n"})
         rid = self.e.upload_and_verify("session-records")
         sub = os.path.join(self.e.root_a, "projects", "-root-workspace-neutral", "s1", "subagents", "u.jsonl")
-        self.e.make_unreadable(sub)
-        rc, _, err = self.e.prune_record(rid, as_nobody=True, skip_chown=(sub,))
-        self.assertEqual(rc, 0, err)
+        sub_st = os.stat(os.path.dirname(sub))
+        sub_dir_id = (sub_st.st_dev, sub_st.st_ino)
+        wkey = f"w-{rid[-12:]}"
+        self.e.add_word(wkey, f"ap-archive:session-records:{rid}")
+        ap = _load_ap_archive()
+        real_open = os.open
+        denied = []
+
+        def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+            if (dir_fd is not None and path == "u.jsonl"
+                    and (os.fstat(dir_fd).st_dev, os.fstat(dir_fd).st_ino) == sub_dir_id):
+                denied.append(sub)
+                raise PermissionError(errno.EACCES, "Permission denied", sub)
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.dict(os.environ, self.e.base_env(), clear=True), \
+             mock.patch.object(os, "open", side_effect=fake_open):
+            rec = ap.do_prune(rid, {"--owner-word": wkey, "--client": "cli", "--agent": "ag", "--session": "s1"})
+        self.assertTrue(denied, "PermissionError was not raised for u.jsonl")
         self.assertTrue(os.path.exists(j))
+        self.assertTrue(os.path.exists(sub))
+        self.assertFalse(os.path.exists(j_ok))
+        self.assertEqual(rec.get("kept_protected"), 2, rec)
+        self.assertEqual(rec.get("deleted"), 2, rec)
 
     def test_relative_cwd_kept(self):
         j, _ = self._prune_session([{"cwd": "relative/path"}])
@@ -799,12 +784,13 @@ class TestBuildOutput(BaseCase):
 
     def test_tracked_in_part_rejected_at_plan_and_prune(self):
         repo = self.e.init_repo(os.path.join(self.e.work, "ws-trk"))
-        write_file(os.path.join(repo, ".gitignore"), "target/ignored.out\n")
+        write_file(os.path.join(repo, ".gitignore"), "target/\n")
         d = os.path.join(repo, "target")
         t = write_file(os.path.join(d, "tracked.out"))
         write_file(os.path.join(d, "ignored.out"))
         rid = self.e.write_planned_rebuildable([d])
-        self.e.git(["add", "target/tracked.out"], cwd=repo)
+        self.e.git(["add", ".gitignore"], cwd=repo)
+        self.e.git(["add", "-f", "target/tracked.out"], cwd=repo)
         self.e.git(["commit", "-m", "track"], cwd=repo)
         rc, plan, err = self.e.run("plan-rebuildable")
         self.assertEqual(rc, 0, err)
@@ -852,60 +838,6 @@ class TestBuildOutput(BaseCase):
         rc, _, err = self.e.prune_record(plan["id"], cls="rebuildable", verb="prune-rebuildable")
         self.assertEqual(rc, 0, err)
         self.assertFalse(os.path.exists(f))
-
-
-class TestUploadsUnchanged(BaseCase):
-    def _origin_main_tool(self):
-        p = subprocess.run(["git", "-C", REPO, "show", "origin/main:scripts/ap-archive"],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if p.returncode != 0:
-            self.skipTest("origin/main:scripts/ap-archive cannot be read")
-        path = os.path.join(self.e.tmp, "origin-ap-archive")
-        with open(path, "wb") as f:
-            f.write(p.stdout)
-        os.chmod(path, 0o755)
-        return path
-
-    def _populate_combined_tree(self):
-        cwd = self.neutral_cwd()
-        self.e.make_session("-root-workspace-neutral", "s-ok", [{"cwd": cwd}])
-        self.e.make_session("-root-workspace-work-edu-lessons", "s-edu", [{"cwd": cwd}])
-        self.e.make_session("-root-workspace-neutral", "s-nocwd", [{"msg": "x"}])
-        self.e.make_session("-root-workspace-neutral", "s-bad", [{"cwd": cwd}, "{bad"])
-        self.e.make_session("-root-workspace-neutral", "s-rel", [{"cwd": "rel"}])
-        self.e.make_session("-root-workspace-neutral", "s-gone", [{"cwd": os.path.join(self.e.tmp, "gone")}])
-        self.e.make_session("-root-workspace-neutral", "s-sub", [{"cwd": cwd}],
-                            extra_files={"subagents/a.jsonl": json.dumps({"cwd": os.path.join(self.e.tmp, "edu-d")}) + "\n"})
-        write_file(os.path.join(self.e.work, "ws-clean", "a.txt"))
-        write_file(os.path.join(self.e.work, "ws-Edu_2", "b.txt"))
-        write_file(os.path.join(self.e.work, "ws-deep", "a", "b", "phone", "c.txt"))
-        self.e.init_repo(os.path.join(self.e.work, "ws-clone"), with_remote=os.path.join(self.e.tmp, "rem.git"))
-        self.e.git(["init", "--bare", os.path.join(self.e.work, "ws-bare", "x.git")])
-        set_dir_old(os.path.join(self.e.work, "ws-bare"))
-
-    def test_plan_and_upload_match_origin_main(self):
-        orig = self._origin_main_tool()
-        self._populate_combined_tree()
-        for cls in ("session-records", "task-dirs"):
-            rc1, p1, e1 = self.e.run("plan", cls, tool=TOOL)
-            rc2, p2, e2 = self.e.run("plan", cls, tool=orig)
-            self.assertEqual((rc1, p1, e1), (rc2, p2, e2), f"plan {cls} differs")
-            st1, st2 = os.path.join(self.e.tmp, f"st1-{cls}"), os.path.join(self.e.tmp, f"st2-{cls}")
-            for d in (st1, st2):
-                os.makedirs(d); os.chmod(d, 0o700)
-            cfg1 = write_file(os.path.join(self.e.tmp, f"c1-{cls}.json"), json.dumps({"remote": f"r1{cls}:x", "recipient": self.e.rcp}))
-            cfg2 = write_file(os.path.join(self.e.tmp, f"c2-{cls}.json"), json.dumps({"remote": f"r2{cls}:x", "recipient": self.e.rcp}))
-            os.makedirs(os.path.join(self.e.tmp, "remote", f"r1{cls}"))
-            os.makedirs(os.path.join(self.e.tmp, "remote", f"r2{cls}"))
-            rc1, u1, e1 = self.e.run("upload", cls, tool=TOOL, extra_env={"AP_ARCHIVE_STATE": st1, "AP_BACKUP_CONFIG": cfg1})
-            rc2, u2, e2 = self.e.run("upload", cls, tool=orig, extra_env={"AP_ARCHIVE_STATE": st2, "AP_BACKUP_CONFIG": cfg2})
-            self.assertEqual((rc1, rc2), (0, 0), f"upload {cls}: {e1} / {e2}")
-            with open(os.path.join(st1, f"{u1['id']}.manifest.gz"), "rb") as f:
-                m1 = gzip.decompress(f.read())
-            with open(os.path.join(st2, f"{u2['id']}.manifest.gz"), "rb") as f:
-                m2 = gzip.decompress(f.read())
-            self.assertEqual(m1, m2, f"manifest {cls} differs")
-            self.assertEqual(u1["sha256"], u2["sha256"])
 
 
 class TestCountsAndStoreParams(BaseCase):

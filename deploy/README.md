@@ -531,7 +531,7 @@ python3 -I scripts/ap-archive prune <id> --owner-word <word key> --client ap-arc
 df -B1 /
 ```
 
-The line names `deleted`, `kept_changed`, `kept_open`, `kept_with_session`, `already_absent` and `bytes_freed`, and the owner word reads `used`. A run that ended `pruned` (exit 3 `word_use_refused`, or a cut run) is finished by `close <id>` with the same `--client` and `--agent`. Undo: the files come back by `restore <id> --into <empty dir> --key-file <path>` and a copy from there to their paths; the deletion itself is not undone.
+The line names `deleted`, `kept_changed`, `kept_open`, `kept_with_session`, `kept_protected`, `already_absent` and `bytes_freed`, and the owner word reads `used`. A run that ended `pruned` (exit 3 `word_use_refused`, or a cut run) is finished by `close <id>` with the same `--client` and `--agent`. Undo: the files come back by `restore <id> --into <empty dir> --key-file <path>` and a copy from there to their paths; the deletion itself is not undone.
 
 ## The store's archive
 
