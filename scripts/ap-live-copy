@@ -346,8 +346,7 @@ def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, te
             h = hashlib.sha256() if not use_buf else None
             size = 0
             try:
-                with os.fdopen(fd, "rb") as src:
-                    fd = -1
+                with os.fdopen(fd, "rb", closefd=False) as src:
                     if not use_buf: dst = spool.open("w+b")
                     while True:
                         want = 65536 if limit is None else min(65536, limit - size)
@@ -388,7 +387,7 @@ def add_live_file(tar: tarfile.TarFile, full: str, arcname: str, spool: Path, te
             finally:
                 if dst is not None: dst.close()
         finally:
-            if fd >= 0: os.close(fd)
+            os.close(fd)
     return "gone"
 
 def remote_base_sha(repo_path: Path) -> bytes | None:
