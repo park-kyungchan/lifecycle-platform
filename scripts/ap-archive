@@ -3,7 +3,6 @@
 
 Usage:
   ap-archive plan <class>
-  ap-archive plan-rebuildable
   ap-archive upload <class>
   ap-archive upload --reconcile-only <class>
   ap-archive upload --verify <id>
@@ -12,25 +11,24 @@ Usage:
   ap-archive restore <id> --into <dir> --key-file <path> [--path <prefix>]
   ap-archive judge <id>
   ap-archive prune <id> --owner-word <key> --client <name> --agent <name> --session <id>
-  ap-archive prune-rebuildable <id> --owner-word <key> --client <name> --agent <name> --session <id>
   ap-archive close <id> --client <name> --agent <name> --session <id>
 
 Settings: AP_BACKUP_CONFIG (default /etc/agent-platform/backup.json; `recipient`, `remote`), AP_ARCHIVE_STATE (default
-/var/lib/agent-platform/archive: lock, log.jsonl, <id>.manifest.gz), AP_ARCHIVE_ROOTS (directories joined by `:`,
-replacing the default roots of R8), AP_ARCHIVE_WORK (default /root/workspace/work), AP_ARCHIVE_PRIVATE (default
-/root/workspace/private), AP_ARCHIVE_REVIEWS (default /var/lib/agent-platform/reviews), AP_BUILD_LOCK (default
-/var/lib/agent-platform/build.lock), and for tests only AP_ARCHIVE_MAX_BYTES (default 2000000000), AP_ARCHIVE_MAX_FILES
-(default 50000), AP_ARCHIVE_NOW (an RFC 3339 UTC time taken as now, never later than the clock) and AP_ARCHIVE_PROC
-(the directory read in place of /proc for the open-file test of prune).
+/var/lib/agent-platform/archive: lock, log.jsonl, <id>.manifest.gz, and <id>.started.jsonl while a session prune is
+open), AP_ARCHIVE_ROOTS (directories joined by `:`,
+replacing the default roots of R8), AP_ARCHIVE_WORK (default /root/workspace/work), AP_ARCHIVE_PRIVATE (adds a second
+private root alongside /root/workspace/private), AP_ARCHIVE_REVIEWS (default /var/lib/agent-platform/reviews), and for
+tests only AP_ARCHIVE_MAX_BYTES (default 2000000000), AP_ARCHIVE_MAX_FILES (default 50000), AP_ARCHIVE_NOW (an RFC 3339
+UTC time taken as now, never later than the clock) and AP_ARCHIVE_PROC (the directory read in place of /proc for the
+open-file test of prune).
 
 Exits: 0 done; 2 refused before any effect (one line {"error":{"code":...}} on standard error, nothing on standard
 output); 3 a step failed after an effect began (the error line on standard error, the record, when there is one, on
 standard output). The output of gpg, zstd and rclone is read and discarded, never passed on. Every process is started
-from an argument list. The tool deletes nothing on the remote. Only `prune` and `prune-rebuildable` delete local files:
+from an argument list. The tool deletes nothing on the remote. Only `prune` deletes local files:
 under a granted owner word of class deletion for the exact target, unchanged and held open by no process, and allowed
-by the N/G/P protection rules (protected names/private root, any repository in a task dir, session `.jsonl` `cwd`
-values clear of N and P, build outputs ignored with no tracked files inside a non-protected repo whose top lies in the
-same task dir; rows kept by these rules count in `kept_protected`, already absent stays `already_absent`); their one
+by the N/G/P protection rules (protected names/private root, any repository in a task directory or a session directory, session `.jsonl` `cwd`
+values clear of N and P; rows kept by these rules count in `kept_protected`, already absent stays `already_absent`); their one
 store action is `use_owner_word` (or `prune_offload_archive` + `close_offload_archive` on work@56+), which `close`
 applies again for a prune cut after it wrote `pruned`.
 """
@@ -68,7 +66,6 @@ DEFAULT_PG_DUMPS = "/var/lib/agent-platform/pg/dumps"
 DEFAULT_AGY_ACCOUNTS = "/root/.agy-accounts"
 DEFAULT_ONT_V2 = "/var/lib/ontology-platform/ont/v2"
 DEFAULT_REVIEWS = "/var/lib/agent-platform/reviews"
-DEFAULT_BUILD_LOCK = "/var/lib/agent-platform/build.lock"
 REVIEW_FILE_RE = re.compile(r"^(act-rq-[0-9a-f]{32})(?![0-9a-f])")
 MAX_ARCHIVE_BYTES = 2_000_000_000
 MAX_ARCHIVE_FILES = 50_000
@@ -106,9 +103,6 @@ ARCHIVE_ID_TS_RE = re.compile(r"-(\d{8}T\d{6}Z)-[0-9a-f]{8}$")
 CLOSED_RECHECK_SECONDS = 86400
 POLICY_RECHECK_INTERVAL_S = 5.0
 JUDGED_DECISIONS = ("go", "absent", "kept_changed", "kept_open", "kept_protected", "kept_with_session")
-FILE_URI_PREFIX = b"file://"
-FILE_URI_BAD_BYTE_RE = re.compile(rb"[\x00-\x20\x7f\"'<>\\|]")
-BAD_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 STRICT_NO_HARDLINK_CLASSES = frozenset({
     "session-records", "agy-sessions", "corpus-releases-old", "pg-dumps-old",
     "ont-v2-frozen", "pg-hot-dumps-old",
@@ -145,12 +139,19 @@ PROTECTED_TASK_DIRS = frozenset({"edu-lessons"})
 DEFAULT_PRIVATE = "/root/workspace/private"
 PROTECTED_WORDS = frozenset({"edu", "phone", "acad", "academy", "education"})
 _WORD_RE = re.compile(r"[A-Za-z]+")
-REBUILDABLE_CLASS = "rebuildable"
-REBUILDABLE_DAYS = 3
-REBUILDABLE_DIR_NAMES = frozenset({"target", "node_modules", ".venv"})
 MANIFEST_MEMBER = "manifest.jsonl"
 CHUNK = 1 << 20
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_.+@][A-Za-z0-9_.+@ -]*$")
+FILE_URI_PREFIX = b"file://"
+FILE_URI_BAD_BYTE_RE = re.compile(rb"[\x00-\x20\x7f\"'<>\\|]")
+BAD_PCT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+CWD_KEY_RE = re.compile(rb'"cwd"\s*:\s*')
+JSON_STR_RE = re.compile(rb'"(?:[^"\\\r\n]|\\[^\r\n])*"')
+JSON_NUM_RE = re.compile(rb"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+JSON_DELIM_BYTES = frozenset(b",}] \t\r\n")
+HELD_PATHS_FILE = "held-paths.json"
+HELD_PATHS_MAX_BYTES = 65536
+HELD_PATHS_MAX_ENTRIES = 200
 RECORD_OFFLOAD_PARAMS = frozenset({
     "archive", "archive_class", "state", "word_target", "cutoff", "sessions", "files", "bytes",
     "links_skipped", "remote", "remote_id", "remote_name", "md5", "remote_bytes", "sha256",
@@ -183,10 +184,9 @@ def dumps(obj):
 
 def parse_args(argv):
     """The verb, its one positional word (or None) and its options; None for any other argument list."""
-    known = {"plan": (), "plan-rebuildable": (), "upload": ("--verify", "--reconcile-only"), "check-restore": ("--key-file",),
+    known = {"plan": (), "upload": ("--verify", "--reconcile-only"), "check-restore": ("--key-file",),
              "prove": (), "restore": ("--into", "--key-file", "--path"), "judge": (),
              "prune": ("--owner-word", "--policy", "--client", "--agent", "--session"),
-             "prune-rebuildable": ("--owner-word", "--client", "--agent", "--session"),
              "close": ("--client", "--agent", "--session")}
     if not argv or argv[0] not in known:
         return None
@@ -203,8 +203,6 @@ def parse_args(argv):
             i += 1
     if verb == "plan" and len(words) == 1 and not opts:
         return verb, words[0], opts
-    if verb == "plan-rebuildable" and not words and not opts:
-        return verb, None, opts
     if verb == "upload" and (
         (len(words) == 1 and not opts)
         or (not words and set(opts) == {"--verify"})
@@ -225,7 +223,7 @@ def parse_args(argv):
     if verb == "restore" and len(words) == 1 and {"--into", "--key-file"}.issubset(opts) \
             and set(opts).issubset(known[verb]) and all(opts.values()):
         return verb, words[0], opts
-    if verb in ("prune-rebuildable", "close") and len(words) == 1 and set(opts) == set(known[verb]) \
+    if verb == "close" and len(words) == 1 and set(opts) == set(known[verb]) \
             and all(opts.values()):
         return verb, words[0], opts
     return None
@@ -831,13 +829,84 @@ class State:
             f.flush()
             os.fsync(f.fileno())
 
-    def read_manifest(self, rid):
-        """The manifest's bytes of a record, or None when they cannot be read."""
+    def started_path(self, rid):
+        return os.path.join(self.dir, f"{rid}.started.jsonl")
+
+    def read_started(self, rid):
+        """Keys whose session unlinks already began for `rid`; None if the marker file cannot be safely read."""
         try:
-            with open(self.manifest_path(rid), "rb") as f:
-                return gzip.decompress(f.read())
-        except (OSError, EOFError, gzip.BadGzipFile):
+            fd = os.open(self.started_path(rid), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return set()
+        except OSError:
             return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            with os.fdopen(fd, "rb") as f:
+                fd = None
+                keys = set()
+                for raw in f:
+                    if not raw.strip():
+                        continue
+                    try:
+                        v = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        continue
+                    if isinstance(v, str):
+                        keys.add(v)
+                return keys
+        except OSError:
+            return None
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def append_started(self, rid, key):
+        """Append `key` as one JSON line to `<state>/<id>.started.jsonl` (mode 0600, no symlink, fsync).
+        Returns the file size before the write so a caller can roll back if no unlink happens."""
+        fd = os.open(self.started_path(rid), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        size_before = None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+            size_before = st.st_size
+            os.fchmod(fd, 0o600)
+            data = ("\n" + dumps(key) + "\n").encode("utf-8")
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+            return size_before
+        except OSError:
+            if size_before is not None:
+                with contextlib.suppress(OSError):
+                    os.ftruncate(fd, size_before)
+                    os.fsync(fd)
+            raise
+        finally:
+            os.close(fd)
+
+    def truncate_started(self, rid, size):
+        """Truncate `<state>/<id>.started.jsonl` back to `size` bytes (regular file, no symlink, fsync)."""
+        fd = os.open(self.started_path(rid), os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+            os.ftruncate(fd, size)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def remove_started(self, rid):
+        """Remove `<state>/<id>.started.jsonl` once the record is closed."""
+        try:
+            os.unlink(self.started_path(rid))
+        except OSError:
+            pass
 
 
 # ---- the remote ----
@@ -1748,7 +1817,7 @@ def _unit_closed_newest(files, closed, open_fds=None):
     return newest
 
 
-def _closed_unit_allowed_now(cls, files, nlinks, open_fds, ctx):
+def _closed_unit_allowed_now(cls, files, nlinks, open_fds, ctx, held=()):
     """True when the policy judgement that `prune --policy` uses would let this candidate unit go now."""
     urows = []
     for path, _ in files:
@@ -1794,7 +1863,7 @@ def _closed_unit_allowed_now(cls, files, nlinks, open_fds, ctx):
             verdict = _judge_policy_unit(
                 cls, key, rs, rec_like, links_budget, snap,
                 db_rel=db_rel, brain_dir=brain_dir, sid=sid,
-                task_guards=task_guards, corpus_keep=corpus_keep,
+                task_guards=task_guards, corpus_keep=corpus_keep, held=held,
             )
             if verdict["decision"] != "go":
                 return False
@@ -1802,16 +1871,16 @@ def _closed_unit_allowed_now(cls, files, nlinks, open_fds, ctx):
     return True
 
 
-def _filter_delta_candidates(cls, selected, now, state, open_fds=None, task_guards_cb=None):
-    """Apply open verified/restorable delta exclusion (R43) and closed-archive `kept_before` rule (R58).
-    Returns `(candidates, excluded_hl, excluded_covered, kept_before, covered, corrupt_manifests)`."""
+def _filter_delta_candidates(cls, selected, now, state, open_fds=None, task_guards_cb=None, held=()):
+    """Apply open verified/restorable delta exclusion (R43), held paths (R60), and closed-archive `kept_before` (R58).
+    Returns `(candidates, excluded_hl, excluded_covered, kept_before, kept_held, covered, corrupt_manifests)`."""
     strict_hl = cls in STRICT_NO_HARDLINK_CLASSES
     session_hl_exclude = cls in SESSION_LEVEL_HARDLINK_CLASSES
     use_delta = cls != "ont-v2-frozen"
     covered, corrupt_open = load_covered_entries(state, cls) if use_delta else (set(), [])
     closed, corrupt_closed = load_closed_entries(state, cls) if use_delta else ({}, [])
     corrupt_manifests = sorted(set(corrupt_open) | set(corrupt_closed))
-    candidates, excluded_hl, excluded_covered, kept_before = [], 0, 0, 0
+    candidates, excluded_hl, excluded_covered, kept_before, kept_held = [], 0, 0, 0, 0
     ctx = {"task_guards_cb": task_guards_cb}
     for files, nlinks in selected:
         info = _unit_meta(files, covered=(covered if use_delta else None), open_fds=open_fds)
@@ -1824,18 +1893,21 @@ def _filter_delta_candidates(cls, selected, now, state, open_fds=None, task_guar
         if use_delta and all_covered and not (has_hl and strict_hl):
             excluded_covered += 1
             continue
+        if held and _candidate_held(cls, files, held):
+            kept_held += 1
+            continue
         if use_delta and closed:
             closed_ts = _unit_closed_newest(files, closed, open_fds=open_fds)
             if closed_ts is not None:
                 if (now - closed_ts).total_seconds() <= CLOSED_RECHECK_SECONDS:
                     kept_before += 1
                     continue
-                if not _closed_unit_allowed_now(cls, files, nlinks, open_fds, ctx):
+                if not _closed_unit_allowed_now(cls, files, nlinks, open_fds, ctx, held=held):
                     kept_before += 1
                     continue
         candidates.append(((newest, first_path), (files, nlinks), ub, uf))
     candidates.sort(key=lambda x: x[0])
-    return candidates, excluded_hl, excluded_covered, kept_before, covered, corrupt_manifests
+    return candidates, excluded_hl, excluded_covered, kept_before, kept_held, covered, corrupt_manifests
 
 
 def _session_has_hardlink(files, open_fds=None):
@@ -1925,6 +1997,632 @@ def _cut_units(items, max_bytes, max_files):
     return taken, left
 
 
+# ---- held paths (R60) ----
+
+def _no_dup_object_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key: {k}")
+        out[k] = v
+    return out
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"non-JSON constant: {token}")
+
+
+def _valid_held_path(p):
+    if not isinstance(p, str) or "\x00" in p or not p.startswith("/") or p == "/":
+        return False
+    parts = p[1:].split("/")
+    if len(parts) < 2:
+        return False
+    return all(c and c not in (".", "..") for c in parts)
+
+
+def _resolve_real_for_name(abs_p, cache):
+    if cache is None:
+        return os.path.realpath(abs_p)
+    parent, base = os.path.split(abs_p)
+    if not base or base in (".", "..") or "/./" in abs_p or "/../" in abs_p:
+        return os.path.realpath(abs_p)
+    try:
+        st = os.lstat(abs_p)
+    except FileNotFoundError:
+        is_link = False
+    except OSError:
+        return os.path.realpath(abs_p)
+    else:
+        is_link = stat.S_ISLNK(st.st_mode)
+    if is_link:
+        return os.path.realpath(abs_p)
+    parents = cache["parents"]
+    if parent in parents:
+        parent_real = parents[parent]
+    else:
+        parent_real = os.path.realpath(parent)
+        parents[parent] = parent_real
+    return os.path.join(parent_real, base)
+
+
+def _claude_project_slug(path):
+    return re.sub(r"[^A-Za-z0-9]", "-", os.path.normpath(path))
+
+
+def _path_at_or_below(p, target):
+    if not p or not target:
+        return False
+    prefix = target if target.endswith("/") else target + "/"
+    return p == target or p.startswith(prefix)
+
+
+def _path_matches_held(path, held, cache):
+    if not isinstance(path, str) or not path:
+        return False
+    abs_p = path if path.startswith("/") else "/" + path
+    norm_p = os.path.normpath(abs_p)
+    try:
+        real_p = _resolve_real_for_name(abs_p, cache)
+    except (OSError, ValueError, UnicodeError):
+        real_p = None
+    for h, h_real, _ in held:
+        if _path_at_or_below(norm_p, h) or _path_at_or_below(norm_p, h_real):
+            return True
+        if real_p is not None and (_path_at_or_below(real_p, h) or _path_at_or_below(real_p, h_real)):
+            return True
+    return False
+
+
+def agy_sessions_of(rows):
+    """Group `agy-sessions` manifest rows by `(acct_cli_root, sid)`. Returns `(units, bad_rows)` where each unit is
+    `(unit_key, sid, db_rel, brain_dir_abs, sorted_rows_with_db_last)`."""
+    pat = re.compile(r"^(.*/\.gemini/antigravity-cli)/(brain|conversations)/([^/]+)(?:/.*)?$")
+    groups, order, bad = {}, [], []
+    for r in rows:
+        m = pat.match(r["path"])
+        if not m:
+            bad.append(r)
+            continue
+        cli_root, sub, entry = m.group(1), m.group(2), m.group(3)
+        sid = entry.split(".", 1)[0]
+        if not UUID_RE.fullmatch(sid):
+            bad.append(r)
+            continue
+        key = f"{cli_root}/{sid.lower()}"
+        if key not in groups:
+            groups[key] = (cli_root, sid.lower(), [])
+            order.append(key)
+        groups[key][2].append(r)
+    units = []
+    for key in order:
+        cli_root, sid, rs = groups[key]
+        db_rel = f"{cli_root}/conversations/{sid}.db"
+        db_row = next((r["path"] for r in rs if r["path"].lower() == db_rel.lower()), None)
+        brain_dir = f"/{cli_root}/brain/{sid}"
+        for r in rs:
+            m = pat.match(r["path"])
+            if m and m.group(2) == "brain":
+                brain_dir = f"/{m.group(1)}/brain/{m.group(3)}"
+                break
+        rs_sorted = sorted(rs, key=lambda r: (r["path"] == db_row, r["path"]))
+        units.append((key, sid, db_row, brain_dir, rs_sorted))
+    return units, bad
+
+
+def _session_disk_jsonls(key, rows):
+    """Relative paths of all `.jsonl` files in `rows` and on disk below session dir `key`; None if unreadable/unsafe."""
+    found = [r["path"] for r in rows if r["path"].endswith(".jsonl")]
+    seen = set(found)
+    if key is None:
+        return found
+    abs_dir = "/" + key
+    try:
+        st = os.lstat(abs_dir)
+    except FileNotFoundError:
+        return found
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return None if any(r["path"] == key + ".jsonl" for r in rows) else found
+    if not stat.S_ISDIR(st.st_mode):
+        return found
+    stack = [abs_dir]
+    while stack:
+        entries = lsdir(stack.pop())
+        if entries is None:
+            return None
+        for e in entries:
+            try:
+                est = e.stat(follow_symlinks=False)
+            except OSError:
+                return None
+            if stat.S_ISDIR(est.st_mode):
+                stack.append(e.path)
+            elif e.name.endswith(".jsonl"):
+                if not stat.S_ISREG(est.st_mode):
+                    return None
+                rp = rel(e.path)
+                if rp not in seen:
+                    seen.add(rp)
+                    found.append(rp)
+    return found
+
+
+def _read_fd_all(fd):
+    """Read an entire open regular file descriptor without mmap (avoids SIGBUS on concurrent truncation)."""
+    chunks = []
+    while True:
+        b = os.read(fd, 16 << 20)
+        if not b:
+            break
+        chunks.append(b)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _open_regular_nofollow(rpath):
+    """Open `rpath` without following symlinks and verify regular file.
+    Returns `("absent", None)`, `("error", None)`, or `("ok", (fd, size))`."""
+    got = walk_parent(rpath)
+    if got == "absent":
+        return "absent", None
+    if isinstance(got, str):
+        return "error", None
+    pfd, name = got
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=pfd)
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "error", None
+    finally:
+        os.close(pfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return "error", None
+        return "ok", (fd, st.st_size)
+    except OSError:
+        os.close(fd)
+        return "error", None
+
+
+def _open_dir_nofollow_rel(rpath):
+    """Open directory `rpath` from `/` with `O_DIRECTORY | O_NOFOLLOW`.
+    Returns `("absent", None)`, `("error", None)`, or `("ok", dir_fd)`."""
+    if unsafe_name(rpath):
+        return "error", None
+    parts = rpath.split("/")
+    try:
+        fd = os.open("/", DIR_FLAGS)
+    except OSError:
+        return "error", None
+    for comp in parts:
+        try:
+            nfd = os.open(comp, DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            os.close(fd)
+            return "absent", None
+        except OSError:
+            os.close(fd)
+            return "error", None
+        os.close(fd)
+        fd = nfd
+    return "ok", fd
+
+
+def _init_held_cache(cache, held):
+    if cache is None:
+        cache = {}
+    if cache.get("held") != held:
+        cache["held"] = held
+        cache["parents"] = {}
+        cache["cwd_held"] = {}
+    return cache
+
+
+def _scan_cwd_bytes(data, held, cache):
+    """Scan raw `.jsonl` bytes for unescaped `"cwd":` keys (R60).
+    Returns `(held_or_bad, found_cwd)`."""
+    found_cwd = False
+    seen_cwds = cache["cwd_held"]
+    data_len = len(data)
+    for m in CWD_KEY_RE.finditer(data):
+        bs = 0
+        j = m.start() - 1
+        while j >= 0 and data[j] == 0x5C:
+            bs += 1
+            j -= 1
+        if bs % 2 == 1:
+            continue
+        pos = m.end()
+        if pos >= data_len:
+            return True, found_cwd
+        b0 = data[pos]
+        if b0 == 0x22:  # '"'
+            sm = JSON_STR_RE.match(data, pos)
+            if sm is None:
+                return True, found_cwd
+            raw_val = sm.group(0)
+            cached = seen_cwds.get(raw_val)
+            if cached is None:
+                try:
+                    val = json.loads(raw_val)
+                except (ValueError, UnicodeError, RecursionError):
+                    return True, found_cwd
+                if not isinstance(val, str) or "\x00" in val:
+                    return True, found_cwd
+                try:
+                    os.fsencode(val)
+                except (OSError, ValueError, UnicodeError):
+                    return True, found_cwd
+                is_abs = os.path.isabs(val)
+                matched = is_abs and _path_matches_held(val, held, cache)
+                cached = (matched, is_abs)
+                seen_cwds[raw_val] = cached
+            matched, is_abs = cached
+            if matched:
+                return True, found_cwd
+            if is_abs:
+                found_cwd = True
+        elif b0 == 0x6E:  # 'n' -> null
+            end = pos + 4
+            if not data.startswith(b"null", pos) or (end < data_len and data[end] not in JSON_DELIM_BYTES):
+                return True, found_cwd
+        elif b0 == 0x7B or b0 == 0x5B:  # '{' or '['
+            continue
+        elif b0 == 0x2D or 0x30 <= b0 <= 0x39:  # '-' or '0'-'9' -> number
+            nm = JSON_NUM_RE.match(data, pos)
+            if nm is None:
+                return True, found_cwd
+            end = nm.end()
+            if end < data_len and data[end] not in JSON_DELIM_BYTES:
+                return True, found_cwd
+        else:
+            return True, found_cwd
+    return False, found_cwd
+
+
+def _session_cwds_held(rows, held, cache, key=None, allow_absent=False):
+    """True unless every `.jsonl` is a readable regular file, every unescaped `"cwd":` has a complete
+    value (string, null, number, object or list), at least one absolute string `cwd` is found, and none
+    matches `held` (R60)."""
+    jsonl_paths = _session_disk_jsonls(key, rows)
+    if jsonl_paths is None:
+        return True
+    manifest_jsonls = {r["path"] for r in rows if r["path"].endswith(".jsonl")}
+    found_cwd = False
+    read_any = False
+    for rpath in jsonl_paths:
+        can_skip = allow_absent and rpath in manifest_jsonls
+        state, info = _open_regular_nofollow(rpath)
+        if state == "absent":
+            if can_skip:
+                continue
+            return True
+        if state != "ok":
+            return True
+        fd, _ = info
+        try:
+            data = _read_fd_all(fd)
+        except OSError:
+            return True
+        finally:
+            os.close(fd)
+        read_any = True
+        bad_or_held, file_found_cwd = _scan_cwd_bytes(data, held, cache)
+        if bad_or_held:
+            return True
+        if file_found_cwd:
+            found_cwd = True
+    if not read_any and allow_absent and all(file_absent(r) for r in rows):
+        return False
+    return not found_cwd
+
+
+def _extract_proto_file_uris(raw):
+    """Extract length-prefixed `file://` byte strings from a protobuf blob.
+    Returns `(uris, had_malformed)`; a malformed address is skipped without dropping others."""
+    out = []
+    had_malformed = False
+    pos = raw.find(FILE_URI_PREFIX)
+    while pos != -1:
+        if pos < 1:
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        last = raw[pos - 1]
+        if last >= 0x80:
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        if pos >= 2 and raw[pos - 2] >= 0x80:
+            if pos >= 3 and raw[pos - 3] >= 0x80:
+                had_malformed = True
+                pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+                continue
+            length = (raw[pos - 2] & 0x7f) | (last << 7)
+        else:
+            length = last
+        if length < len(FILE_URI_PREFIX) or pos + length > len(raw):
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        uri_bytes = raw[pos:pos + length]
+        if FILE_URI_BAD_BYTE_RE.search(uri_bytes):
+            had_malformed = True
+            pos = raw.find(FILE_URI_PREFIX, pos + len(FILE_URI_PREFIX))
+            continue
+        out.append(uri_bytes)
+        pos = raw.find(FILE_URI_PREFIX, pos + length)
+    return out, had_malformed
+
+
+def _decode_file_uri(raw_uri):
+    """Percent-decode a `file://` URI into an absolute path string, or None if malformed/non-local/undecodable."""
+    try:
+        parsed = urllib.parse.urlsplit(raw_uri)
+    except ValueError:
+        return None
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return None
+    if BAD_PCT_RE.search(parsed.path):
+        return None
+    try:
+        decoded = urllib.parse.unquote(parsed.path, encoding="utf-8", errors="strict")
+    except (UnicodeError, ValueError):
+        return None
+    if not decoded or "\x00" in decoded or not os.path.isabs(decoded):
+        return None
+    return decoded
+
+
+def _agy_db_uris(db_abs):
+    """Return `(paths, had_error)` for `file://` URIs in `trajectory_metadata_blob.data` (opened immutable=1)."""
+    uri = "file:" + urllib.parse.quote(db_abs, safe="/") + "?mode=ro&immutable=1"
+    conn = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        rows = conn.execute("SELECT data FROM trajectory_metadata_blob").fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return [], True
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+    paths = []
+    had_error = False
+    for (data,) in rows:
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            return [], True
+        raw_bytes, malformed = _extract_proto_file_uris(bytes(data))
+        if malformed:
+            return [], True
+        for b in raw_bytes:
+            try:
+                u = b.decode("utf-8")
+            except UnicodeError:
+                return [], True
+            p = _decode_file_uri(u)
+            if p is None:
+                return [], True
+            paths.append(p)
+    return paths, had_error
+
+
+def _agy_session_held(key, rows, db_rel, held, cache, allow_absent=False):
+    """True unless an `agy-sessions` unit proves its `.db` is a SQLite-readable regular file with no
+    non-empty `-wal`, at least one well-formed absolute `file://` address, none matching `held`, and no
+    `conversations/<sid>.*` file other than `.db`, empty `-wal` and `-shm` (R60)."""
+    if not key or "/" not in key:
+        return True
+    cli_root, sid = key.rsplit("/", 1)
+    if not UUID_RE.fullmatch(sid):
+        return True
+    sid_low = sid.lower()
+    conv_rel = f"{cli_root}/conversations"
+    db_check_rel = db_rel or f"{conv_rel}/{sid_low}.db"
+    db_base = os.path.basename(db_check_rel)
+    allowed_conv_names = {db_base, db_base + "-wal", db_base + "-shm"}
+    all_rows_absent = allow_absent and all(file_absent(r) for r in rows)
+
+    conv_state, conv_fd = _open_dir_nofollow_rel(conv_rel)
+    if conv_state == "error":
+        return True
+    if conv_state == "absent":
+        return not (allow_absent and all_rows_absent)
+    try:
+        try:
+            names = os.listdir(conv_fd)
+        except OSError:
+            return True
+        disk_entries = [n for n in names if n.split(".", 1)[0].lower() == sid_low]
+        if not disk_entries:
+            return not (allow_absent and all_rows_absent)
+        if any(n not in allowed_conv_names for n in disk_entries):
+            return True
+        for n in disk_entries:
+            try:
+                est = os.lstat(n, dir_fd=conv_fd)
+            except OSError:
+                return True
+            if not stat.S_ISREG(est.st_mode):
+                return True
+            if n == db_base + "-wal" and est.st_size != 0:
+                return True
+        if db_base not in disk_entries:
+            return True
+        conv_prefix = conv_rel + "/"
+        for r in rows:
+            rp = r["path"]
+            if rp.startswith(conv_prefix):
+                rest = rp[len(conv_prefix):]
+                if "/" in rest:
+                    return True
+                if rest.split(".", 1)[0].lower() == sid_low and rest not in allowed_conv_names:
+                    return True
+        try:
+            db_fd = os.open(db_base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=conv_fd)
+        except OSError:
+            return True
+        try:
+            if not stat.S_ISREG(os.fstat(db_fd).st_mode):
+                return True
+        finally:
+            os.close(db_fd)
+    finally:
+        os.close(conv_fd)
+
+    db_abs = db_check_rel if db_check_rel.startswith("/") else "/" + db_check_rel
+    paths, had_error = _agy_db_uris(db_abs)
+    if had_error or not paths:
+        return True
+    return any(_path_matches_held(p, held, cache) for p in paths)
+
+
+def load_held_paths(state):
+    """Read and validate `<state>/held-paths.json` once (R60). Refuses `held_paths_unreadable` (exit 2) on any error.
+    Returns a tuple of `(raw_path, real_path, coded_names)` entries (empty tuple when `held` is `[]`)."""
+    path = os.path.join(state.dir, HELD_PATHS_FILE)
+    try:
+        fd, pfd = _open_abs_nofollow(path)
+    except OSError:
+        raise refuse("held_paths_unreadable")
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or (stat.S_IMODE(st.st_mode) & 0o022) != 0
+            or st.st_size > HELD_PATHS_MAX_BYTES
+        ):
+            raise refuse("held_paths_unreadable")
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, HELD_PATHS_MAX_BYTES + 1 - total)
+            if not b:
+                break
+            chunks.append(b)
+            total += len(b)
+            if total > HELD_PATHS_MAX_BYTES:
+                raise refuse("held_paths_unreadable")
+        raw = b"".join(chunks)
+    except Stop:
+        raise
+    except OSError:
+        raise refuse("held_paths_unreadable")
+    finally:
+        os.close(fd)
+        os.close(pfd)
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dup_object_pairs,
+                          parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeError, RecursionError):
+        raise refuse("held_paths_unreadable")
+    if not isinstance(data, dict) or set(data.keys()) != {"schema_version", "held"}:
+        raise refuse("held_paths_unreadable")
+    sv, items = data["schema_version"], data["held"]
+    if type(sv) is not int or sv != 1 or not isinstance(items, list) or len(items) > HELD_PATHS_MAX_ENTRIES:
+        raise refuse("held_paths_unreadable")
+    out = []
+    cache = {"parents": {}}
+    for p in items:
+        if not _valid_held_path(p):
+            raise refuse("held_paths_unreadable")
+        try:
+            os.fsencode(p)
+        except (OSError, ValueError, UnicodeError):
+            raise refuse("held_paths_unreadable")
+        try:
+            real_p = _resolve_real_for_name(p, cache)
+        except (OSError, ValueError, UnicodeError):
+            real_p = p
+        try:
+            os.fsencode(real_p)
+        except (OSError, ValueError, UnicodeError):
+            raise refuse("held_paths_unreadable")
+        s_raw = _claude_project_slug(p)
+        s_real = _claude_project_slug(real_p)
+        slugs = (s_raw,) if s_raw == s_real else (s_raw, s_real)
+        out.append((p, real_p, slugs))
+    return tuple(out)
+
+
+def unit_held(cls, key, rows, held, db_rel=None, cache=None, allow_absent=False):
+    """True when a unit is held by any entry H of `held-paths.json` (R60)."""
+    if not held:
+        return False
+    cache = _init_held_cache(cache, held)
+    if key and _path_matches_held(key, held, cache):
+        return True
+    for r in rows:
+        if _path_matches_held(r["path"], held, cache):
+            return True
+    if cls == "session-records" and key:
+        parts = key.split("/")
+        proj = parts[-2] if len(parts) >= 3 and parts[-3] == "projects" else None
+        if proj is not None:
+            for _, _, slugs in held:
+                for slug in slugs:
+                    if proj == slug or proj.startswith(slug + "-"):
+                        return True
+    if cls == "task-dirs" and key:
+        abs_dir = key if key.startswith("/") else "/" + key
+        norm_dir = os.path.normpath(abs_dir)
+        try:
+            real_dir = _resolve_real_for_name(abs_dir, cache)
+        except (OSError, ValueError, UnicodeError):
+            real_dir = None
+        for h, h_real, _ in held:
+            if _path_at_or_below(h, norm_dir) or _path_at_or_below(h_real, norm_dir):
+                return True
+            if real_dir is not None and (_path_at_or_below(h, real_dir) or _path_at_or_below(h_real, real_dir)):
+                return True
+    if cls == "session-records":
+        if _session_cwds_held(rows, held, cache, key=key, allow_absent=allow_absent):
+            return True
+    elif cls == "agy-sessions":
+        if _agy_session_held(key, rows, db_rel, held, cache, allow_absent=allow_absent):
+            return True
+    return False
+
+
+def _candidate_held(cls, files, held, cache=None):
+    if not held:
+        return False
+    if cache is None:
+        cache = {"parents": {}}
+    rows = [{"path": rel(p)} for p, _ in files]
+    if cls == "session-records":
+        return any(unit_held(cls, key, rs, held, cache=cache) for key, rs in sessions_of(rows))
+    if cls == "agy-sessions":
+        agy_units, bad = agy_sessions_of(rows)
+        if bad or not agy_units:
+            return True
+        return any(unit_held(cls, key, rs, held, db_rel=db_rel, cache=cache) for key, _, db_rel, _, rs in agy_units)
+    if cls == "task-dirs":
+        wroot_rel = rel(os.path.abspath(work_root()))
+        return any(unit_held(cls, key, rs, held, cache=cache) for key, rs in task_dirs_of(rows, wroot_rel))
+    return unit_held(cls, None, rows, held, cache=cache)
+
+
+def _filter_held_candidates(cls, candidates, held, cache=None):
+    if not held:
+        return candidates, 0
+    if cache is None:
+        cache = {"parents": {}}
+    kept, held_count = [], 0
+    for files, nlinks in candidates:
+        if _candidate_held(cls, files, held, cache=cache):
+            held_count += 1
+            continue
+        kept.append((files, nlinks))
+    return kept, held_count
+
+
 def do_upload(cls, now):
     if cls not in CLASSES:
         raise refuse("unknown_class")
@@ -1936,6 +2634,8 @@ def _do_upload_inner(cls, now):
     max_bytes, max_files = archive_bounds()
     row = CLASSES[cls]
     state = State()
+    held = load_held_paths(state)
+    real_cache = {"parents": {}}
     state.lock()
     recipient, remote, rsha = bind_remote_and_recipient()
     cutoff = now - datetime.timedelta(days=row["days"])
@@ -1943,22 +2643,31 @@ def _do_upload_inner(cls, now):
 
     # R3, R11, R25: run all read/selection refusals BEFORE remote listing and `abandoned` log writes.
     open_fds = None
+    kept_held = 0
     if cls == "task-dirs":
         selected, _ = select_task_dirs(cutoff_ns, fail_on_unresolved=True)
+        if held:
+            selected, kept_held = _filter_held_candidates(cls, selected, held, cache=real_cache)
     elif cls in PG_DUMP_LOCK_BY_CLASS:
         lock_name, max_hold = PG_DUMP_LOCK_BY_CLASS[cls]
         if cls == "pg-dumps-old":
             selected = select_pg_dumps_old(cutoff_ns, owns_dump_lock=False)
         else:
             selected = select_pg_hot_dumps_old(cutoff_ns, owns_dump_lock=False, now_ns=int(now.timestamp()) * 10**9)
+        if held:
+            selected, kept_held = _filter_held_candidates(cls, selected, held, cache=real_cache)
         if selected:
             open_fds = _open_pg_dumps_under_lock(selected, lock_name, max_hold)
     elif cls == "ont-v2-frozen":
         selected = select_ont_v2_frozen(cutoff_ns)
+        if held:
+            selected, kept_held = _filter_held_candidates(cls, selected, held, cache=real_cache)
         if selected:
             open_fds = _pin_ont_v2_frozen_fds(selected)
     elif cls != "session-records":
         selected = select_cold_class(cls, cutoff_ns)
+        if held and cls != "agy-sessions":
+            selected, kept_held = _filter_held_candidates(cls, selected, held, cache=real_cache)
     try:
         listing = list_remote(remote, row["dir"])
         if listing is None:
@@ -1980,9 +2689,10 @@ def _do_upload_inner(cls, now):
         # Atomic snapshot class `ont-v2-frozen` relies on full-manifest `_dedup_match` (`manifest_already_verified`).
         use_delta = cls != "ont-v2-frozen"
         td_cb = (lambda: (task_dir_exclusions(), proc_cwds())) if cls == "task-dirs" else None
-        candidates, excluded_hl, excluded_covered, kept_before, covered, corrupt_manifests = _filter_delta_candidates(
-            cls, selected, now, state, open_fds=open_fds, task_guards_cb=td_cb,
+        candidates, excluded_hl, excluded_covered, kept_before, kept_held_delta, covered, corrupt_manifests = _filter_delta_candidates(
+            cls, selected, now, state, open_fds=open_fds, task_guards_cb=td_cb, held=held,
         )
+        kept_held += kept_held_delta
         selected = None
         rows, metas, sessions, links, used_bytes, used_files = [], {}, 0, 0, 0, 0
         for _, (files, nlinks), ub, uf in candidates:
@@ -2004,6 +2714,9 @@ def _do_upload_inner(cls, now):
             if use_delta and _session_covered(srows, covered):
                 excluded_covered += 1
                 continue
+            if held and cls in ("session-records", "agy-sessions") and _candidate_held(cls, files, held, cache=real_cache):
+                kept_held += 1
+                continue
             sbytes = sum(r["size"] for r in srows)
             if sessions > 0 and (used_bytes + sbytes > max_bytes or used_files + len(srows) > max_files):
                 break
@@ -2019,6 +2732,8 @@ def _do_upload_inner(cls, now):
             nothing = {"state": "nothing_selected"}
             if excluded_hl:
                 nothing["excluded_unsafe_hardlink"] = excluded_hl
+            if kept_held:
+                nothing["kept_held"] = kept_held
             if excluded_covered:
                 nothing["reason"] = "delta_empty"
                 nothing["excluded_covered"] = excluded_covered
@@ -2032,7 +2747,10 @@ def _do_upload_inner(cls, now):
         sha = hashlib.sha256(manifest).hexdigest()
         existing = _dedup_match(records, cls, sha, remote, row["dir"], rsha, listing_by_name)
         if existing is not None:
-            raise Stop(0, None, {"state": "nothing_selected", "reason": "manifest_already_verified", "existing_id": existing["id"]})
+            out = {"state": "nothing_selected", "reason": "manifest_already_verified", "existing_id": existing["id"]}
+            if kept_held:
+                out["kept_held"] = kept_held
+            raise Stop(0, None, out)
         rid = f"{cls}-older-{row['days']}d-{now.strftime('%Y%m%dT%H%M%SZ')}-{sha[:8]}"
         # R38: the tool never overwrites a remote object, nor a record or a manifest: an id already used fails.
         if rid in records or object_name(rid) in names or os.path.lexists(state.manifest_path(rid)):
@@ -2045,6 +2763,8 @@ def _do_upload_inner(cls, now):
         }
         if excluded_hl:
             rec["excluded_unsafe_hardlink"] = excluded_hl
+        if kept_held:
+            rec["kept_held"] = kept_held
         if excluded_covered:
             rec["excluded_covered"] = excluded_covered
         if kept_before:
@@ -2573,16 +3293,12 @@ def archive_params_from_rec(rec, include_post_prune=False):
     }
     for k in ("cutoff", "sessions", "files", "bytes", "links_skipped", "remote", "remote_id",
               "md5", "remote_bytes", "sha256", "recipient_sha256", "ciphertext_sha256",
-              "work_root", "count", "client", "agent"):
+              "work_root", "client", "agent"):
         v = rec.get(k)
         if v is not None and v != "":
             p[k] = v
     if rec.get("remote_object"):
         p["remote_name"] = rec["remote_object"]
-    if isinstance(rec.get("dirs"), list):
-        p["dir_count"] = len(rec["dirs"])
-    elif isinstance(rec.get("dir_count"), int):
-        p["dir_count"] = rec["dir_count"]
     if isinstance(rec.get("unresolved_holds"), list):
         p["unresolved_hold_count"] = len(rec["unresolved_holds"])
     elif isinstance(rec.get("unresolved_hold_count"), int):
@@ -2623,7 +3339,7 @@ def record_offload_archive(rec):
     Returns `(ok: bool, err_code: str | None)` so callers surface failures instead of discarding them (F2)."""
     if not should_record_live():
         return True, None
-    if rec.get("state") not in ("uploading", "abandoned", "uploaded", "verified", "restorable", "planned"):
+    if rec.get("state") not in ("uploading", "abandoned", "uploaded", "verified", "restorable"):
         return True, None
     params = archive_params_from_rec(rec, include_post_prune=False)
     body = {
@@ -2928,6 +3644,8 @@ def finish_policy_prune(state, rec, policy_key, session):
             raise fail("policy_apply_refused", rec)
     new = dict(rec, state="closed")
     state.append(new)
+    if rec.get("class") == "session-records":
+        state.remove_started(rec["id"])
     return new
 
 
@@ -2974,6 +3692,8 @@ def use_word(state, rec, session, schema_ver=None):
             raise fail("word_use_refused", rec)
     new = dict(rec, state="closed")
     state.append(new)
+    if rec.get("class") == "session-records":
+        state.remove_started(rec["id"])
     return new
 
 
@@ -3116,8 +3836,6 @@ def remove_dirs(key, rows):
 
 PRUNE_SESSION_PROC_BATCH = 500
 PRUNE_SESSION_PROC_INTERVAL_S = 1.0
-PRUNE_REBUILDABLE_PROC_BATCH = 2000
-PRUNE_REBUILDABLE_PROC_INTERVAL_S = 2.0
 
 
 def _jsonl_stamps_ok(stamps, skip=()):
@@ -3215,11 +3933,16 @@ def _walk_unit_extra(unit_dir, manifest_paths, links_budget):
 
 def prune_session(key, rows, counts, jsonl_stamps=None, proc_once_per_unit=False,
                   require_single_link=False, extra_links=(), extra_dirs=None, rmdir_key=True,
-                  prechecked=None):
+                  prechecked=None, on_before_unlink=None, on_undo_mark=None, skipped_jsonls=()):
     """R26: a session pruned whole or not at all. Read whole first; when any file differs or is held open, none is
-    deleted. Then each file is tested again directly before its delete, refreshing open_inodes() at most once per
-    PRUNE_SESSION_PROC_INTERVAL_S when `proc_once_per_unit` is set (else per-file for small units as before);
-    a failed test stops the session. Returns the number of emptied directories removed."""
+    deleted. Then each file is tested again directly before its delete, refreshing open_inodes() right before
+    the delete loop and at most every PRUNE_SESSION_PROC_BATCH files or PRUNE_SESSION_PROC_INTERVAL_S seconds
+    (or once per unit when `proc_once_per_unit` is set without `on_before_unlink`); a failed test stops the session.
+    Directly before the first unlink, the session's `.jsonl` files are listed again (`_session_disk_jsonls`),
+    its directory is checked for a repository, `on_before_unlink` runs, and then open files and `.jsonl` stamps
+    are checked last before the unlink; if any check fails before the first unlink, `on_undo_mark` rolls back
+    the mark and the rest counts `kept_protected` (or as probe counts it). Returns the number of emptied
+    directories removed."""
     if prechecked is not None:
         held, seen, todo = prechecked
         last_scan = time.monotonic()
@@ -3233,7 +3956,7 @@ def prune_session(key, rows, counts, jsonl_stamps=None, proc_once_per_unit=False
             for r in rows:
                 counts["already_absent" if file_absent(r) else "kept_protected"] += 1
             return 0
-        seen = [(r, probe(r, held, require_single_link=require_single_link)) for r in rows]
+        seen = [(r, probe(r, held, require_single_link=True) if require_single_link else probe(r, held)) for r in rows]
         if any(s in ("changed", "open") for _, s in seen):
             for _, s in seen:
                 counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
@@ -3260,20 +3983,38 @@ def prune_session(key, rows, counts, jsonl_stamps=None, proc_once_per_unit=False
             return 0
     per_file = (not proc_once_per_unit) and (len(todo) <= PRUNE_SESSION_PROC_BATCH)
     deleted_paths = set()
+    started_marked = False
     for n, r in enumerate(todo):
+        if not started_marked:
+            if jsonl_stamps is not None:
+                disk = _session_disk_jsonls(key, rows)
+                if disk is None or any(
+                    p not in jsonl_stamps and not (p in skipped_jsonls and file_absent({"path": p}))
+                    for p in disk
+                ) or _dir_has_repo_if_present("/" + key):
+                    for rem in todo[n:]:
+                        counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
+                    return 0
+            if on_before_unlink is not None:
+                on_before_unlink()
+            started_marked = True
         now_m = time.monotonic()
-        if n > 0 and (
-            per_file
-            or (not proc_once_per_unit and n % PRUNE_SESSION_PROC_BATCH == 0)
-            or (now_m - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S
+        if (n == 0 and (not proc_once_per_unit or on_before_unlink is not None)) or (
+            n > 0 and (
+                per_file
+                or (not proc_once_per_unit and n % PRUNE_SESSION_PROC_BATCH == 0)
+                or (now_m - last_scan) >= PRUNE_SESSION_PROC_INTERVAL_S
+            )
         ):
             held = open_inodes()
             last_scan = now_m
         if jsonl_stamps is not None and not _jsonl_stamps_ok(jsonl_stamps, deleted_paths):
+            if not deleted_paths and on_undo_mark is not None:
+                on_undo_mark()
             for rem in todo[n:]:
                 counts["already_absent" if file_absent(rem) else "kept_protected"] += 1
             return 0
-        s = probe(r, held, delete=True, require_single_link=require_single_link)
+        s = probe(r, held, delete=True, require_single_link=True) if require_single_link else probe(r, held, delete=True)
         if s == "absent":
             counts["already_absent"] += 1
         elif s == "deleted":
@@ -3281,6 +4022,8 @@ def prune_session(key, rows, counts, jsonl_stamps=None, proc_once_per_unit=False
             counts["deleted"] += 1
             counts["bytes_freed"] += r["size"]
         else:
+            if not deleted_paths and on_undo_mark is not None:
+                on_undo_mark()
             counts["kept_changed" if s == "changed" else "kept_open"] += 1
             counts["kept_with_session"] += len(todo) - n - 1
             return 0
@@ -3289,87 +4032,6 @@ def prune_session(key, rows, counts, jsonl_stamps=None, proc_once_per_unit=False
     if extra_dirs is not None:
         return _remove_dirs_list(extra_dirs)
     return remove_dirs(key, rows) if rmdir_key else 0
-
-
-def _rename_noreplace_at(dir_fd, src_name, dst_name):
-    """Atomic no-replace rename inside dir_fd via Linux renameat2(RENAME_NOREPLACE); falls back safely to EEXIST check."""
-    import ctypes
-    libc = ctypes.CDLL(None, use_errno=True)
-    RENAME_NOREPLACE = 1
-    res = libc.renameat2(dir_fd, os.fsencode(src_name), dir_fd, os.fsencode(dst_name), RENAME_NOREPLACE)
-    if res != 0:
-        err = ctypes.get_errno()
-        raise OSError(err, os.strerror(err), dst_name)
-
-
-def _quarantine_name(parent_fd, seq):
-    base = f".ap-archive-reclaim-{os.getpid()}-{seq}"
-    cand = base
-    n = 0
-    while True:
-        try:
-            os.lstat(cand, dir_fd=parent_fd)
-            n += 1
-            cand = f"{base}-{n}"
-        except FileNotFoundError:
-            return cand
-
-
-def _unlink_quarantined_rebuildable(dkey, all_rows, qname, todo_rows, counts):
-    """Unlink manifest rows inside an already-quarantined rebuildable tree OUTSIDE build.lock.
-    Refreshes open_inodes() at most once per PRUNE_REBUILDABLE_PROC_BATCH files or interval.
-    Uses dir_fd + renameat2(RENAME_NOREPLACE) to restore qname -> name safely if non-manifest entries
-    (e.g. internal symlinks) or stopped rows remain, never overwriting a concurrently recreated directory."""
-    parent_rel = os.path.dirname(dkey.rstrip("/"))
-    orig_name = os.path.basename(dkey.rstrip("/"))
-    qkey = f"{parent_rel}/{qname}" if parent_rel else qname
-    prefix = dkey.rstrip("/") + "/"
-    held = open_inodes()
-    last_scan = time.monotonic()
-    stopped = False
-    for n, r in enumerate(todo_rows):
-        now_m = time.monotonic()
-        if n > 0 and (n % PRUNE_REBUILDABLE_PROC_BATCH == 0 or (now_m - last_scan) >= PRUNE_REBUILDABLE_PROC_INTERVAL_S):
-            held = open_inodes()
-            last_scan = now_m
-        if not r["path"].startswith(prefix):
-            counts["kept_changed"] += 1
-            counts["kept_with_session"] += len(todo_rows) - n - 1
-            stopped = True
-            break
-        qrow = dict(r, path=qkey + "/" + r["path"][len(prefix):])
-        s = probe(qrow, held, delete=True)
-        if s == "absent":
-            counts["already_absent"] += 1
-        elif s == "deleted":
-            counts["deleted"] += 1
-            counts["bytes_freed"] += r["size"]
-        else:
-            counts["kept_changed" if s == "changed" else "kept_open"] += 1
-            counts["kept_with_session"] += len(todo_rows) - n - 1
-            stopped = True
-            break
-    dirs_removed = 0
-    if not stopped:
-        qrows = [dict(r, path=qkey + "/" + r["path"][len(prefix):]) for r in all_rows if r["path"].startswith(prefix)]
-        dirs_removed = remove_dirs(qkey, qrows)
-    got = walk_parent(qkey)
-    if not isinstance(got, str):
-        pfd, cur_qname = got
-        try:
-            os.rmdir(cur_qname, dir_fd=pfd)
-            dirs_removed += 1
-        except FileNotFoundError:
-            pass
-        except OSError:
-            # Non-manifest entries (e.g. internal symlinks) or stopped row remain: restore atomically without overwrite.
-            try:
-                _rename_noreplace_at(pfd, cur_qname, orig_name)
-            except OSError:
-                pass
-        finally:
-            os.close(pfd)
-    return dirs_removed
 
 
 def file_absent(row):
@@ -3426,10 +4088,6 @@ def _git_env():
     return env
 
 
-def _reject_json_constant(token):
-    raise ValueError(f"non-JSON constant: {token}")
-
-
 _NAME_PROT_CACHE = None
 
 
@@ -3448,44 +4106,24 @@ def _name_protected_cache():
 
 
 def _private_roots(cache):
-    raw_priv = os.environ.get("AP_ARCHIVE_PRIVATE") or DEFAULT_PRIVATE
-    if cache is not None and raw_priv in cache["priv"]:
-        return cache["priv"][raw_priv]
-    priv = os.path.abspath(raw_priv)
-    priv_real = os.path.realpath(priv)
-    pair = (priv, priv_real)
+    env_priv = os.environ.get("AP_ARCHIVE_PRIVATE") or ""
+    if cache is not None and env_priv in cache["priv"]:
+        return cache["priv"][env_priv]
+    priv_roots = [DEFAULT_PRIVATE]
+    if env_priv:
+        priv_roots.append(os.path.abspath(env_priv))
+    checked = []
+    for pr in priv_roots:
+        checked.append(pr)
+        checked.append(os.path.realpath(pr))
+    pair = tuple(checked)
     if cache is not None:
-        cache["priv"][raw_priv] = pair
+        cache["priv"][env_priv] = pair
     return pair
 
 
-def _resolve_real_for_name(abs_p, cache):
-    if cache is None:
-        return os.path.realpath(abs_p)
-    parent, base = os.path.split(abs_p)
-    if not base or base in (".", "..") or "/./" in abs_p or "/../" in abs_p:
-        return os.path.realpath(abs_p)
-    try:
-        st = os.lstat(abs_p)
-    except FileNotFoundError:
-        is_link = False
-    except OSError:
-        return os.path.realpath(abs_p)
-    else:
-        is_link = stat.S_ISLNK(st.st_mode)
-    if is_link:
-        return os.path.realpath(abs_p)
-    parents = cache["parents"]
-    if parent in parents:
-        parent_real = parents[parent]
-    else:
-        parent_real = os.path.realpath(parent)
-        parents[parent] = parent_real
-    return os.path.join(parent_real, base)
-
-
 def name_protected(path):
-    """Rule N: True when any component holds a protected ASCII word or path is at/below AP_ARCHIVE_PRIVATE."""
+    """Rule N: True when any component holds a protected ASCII word or path is at/below /root/workspace/private or AP_ARCHIVE_PRIVATE."""
     if not isinstance(path, str) or not path:
         return True
     abs_p = path if path.startswith("/") else "/" + path
@@ -3493,22 +4131,30 @@ def name_protected(path):
         return True
     cache = _NAME_PROT_CACHE
     try:
-        priv, priv_real = _private_roots(cache)
+        checked = _private_roots(cache)
         norm_p = os.path.normpath(abs_p)
-        for p in (priv, priv_real):
-            prefix = p if p.endswith("/") else p + "/"
-            if norm_p == p or norm_p.startswith(prefix):
-                return True
         real_p = _resolve_real_for_name(abs_p, cache)
     except (OSError, ValueError, UnicodeError):
         return True
     if any(_has_protected_word(c) for c in real_p.split("/")):
         return True
-    for p in (priv, priv_real):
+    for p in checked:
         prefix = p if p.endswith("/") else p + "/"
-        if real_p == p or real_p.startswith(prefix):
+        if norm_p == p or norm_p.startswith(prefix) or real_p == p or real_p.startswith(prefix):
             return True
     return False
+
+
+def _dir_has_repo_if_present(abs_dir):
+    try:
+        st = os.lstat(abs_dir)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+        return False
+    return dir_has_repo(abs_dir)
 
 
 def dir_has_repo(path):
@@ -3530,8 +4176,19 @@ def dir_has_repo(path):
     return False
 
 
+def _config_val_protected(val):
+    if _has_protected_word(val):
+        return True
+    if val.startswith("/"):
+        return name_protected(val)
+    if val.lower().startswith("file://"):
+        p = _decode_file_uri(val)
+        return p is None or name_protected(p)
+    return False
+
+
 def _config_protected(raw):
-    """Rule P: True when any location-bearing entry of `git config --list -z` holds a protected word."""
+    """Rule P: True when any location-bearing entry of `git config --list -z` holds a protected word or protected path."""
     for entry in raw.decode("utf-8", "surrogateescape").split("\x00"):
         if not entry:
             continue
@@ -3539,7 +4196,7 @@ def _config_protected(raw):
         low = key.lower()
         for suf in (".insteadof", ".pushinsteadof"):
             if low.startswith("url.") and low.endswith(suf) and len(low) > 4 + len(suf):
-                if _has_protected_word(key[4:-len(suf)]) or _has_protected_word(val):
+                if _config_val_protected(key[4:-len(suf)]) or _config_val_protected(val):
                     return True
                 break
         else:
@@ -3547,7 +4204,7 @@ def _config_protected(raw):
                    for pre, suf in (("remote.", ".url"), ("remote.", ".pushurl"),
                                     ("submodule.", ".url"), ("includeif.", ".path"))) \
                     or low in ("core.worktree", "include.path"):
-                if _has_protected_word(val):
+                if _config_val_protected(val):
                     return True
     return False
 
@@ -3583,14 +4240,10 @@ def repo_protected(path):
     return res
 
 
-def _repo_protected_uncached(path):
-    """Rule P: True when `path`'s Git repo has a protected common dir (N) or protected location-bearing
-    local/worktree config entry, or on any failure except a confirmed non-repository with no `.git` entry
-    from `path` up to `/`."""
-    if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
-        return True
-    git_env = _git_env()
-
+def _single_repo_protected(path, git_env, commons=None):
+    """Rule P for one directory: True when its Git repo has a protected common dir (N) or protected
+    location-bearing local/worktree config entry, or on any failure except a confirmed non-repository
+    with no `.git` entry from `path` up to `/`."""
     def git(*args):
         return subprocess.run(
             ["git", "-C", path, "-c", "core.fsmonitor=false", *args],
@@ -3598,97 +4251,120 @@ def _repo_protected_uncached(path):
             env=git_env, timeout=30,
         )
 
+    top = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if top.returncode != 0:
+        if b"not a git repository" in (top.stderr or b"").lower() and not has_ancestor_git(path):
+            return False
+        return True
+    common = _rstrip_one_nl(top.stdout.decode("utf-8", "surrogateescape"))
+    if not common or not os.path.isabs(common) or name_protected(common):
+        return True
+    if commons is not None:
+        commons.append(common)
+    cfg = git("config", "--list", "--local", "--includes", "-z")
+    if cfg.returncode != 0 or _config_protected(cfg.stdout):
+        return True
+    wt_flag = git("config", "--local", "--no-includes", "--type=bool", "--get", "extensions.worktreeConfig")
+    if wt_flag.returncode == 1 and not wt_flag.stdout and not wt_flag.stderr:
+        return False
+    if wt_flag.returncode != 0:
+        return True
+    wt_val = _rstrip_one_nl(wt_flag.stdout.decode("utf-8", "surrogateescape"))
+    if wt_val == "false":
+        return False
+    if wt_val != "true":
+        return True
+    gdir_p = git("rev-parse", "--path-format=absolute", "--git-dir")
+    if gdir_p.returncode != 0:
+        return True
+    gdir = _rstrip_one_nl(gdir_p.stdout.decode("utf-8", "surrogateescape"))
+    if not gdir or not os.path.isabs(gdir) or name_protected(gdir):
+        return True
     try:
-        top = git("rev-parse", "--path-format=absolute", "--git-common-dir")
-        if top.returncode != 0:
-            if b"not a git repository" in (top.stderr or b"").lower() and not has_ancestor_git(path):
-                return False
+        os.lstat(os.path.join(gdir, "config.worktree"))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    wt_cfg = git("config", "--list", "--worktree", "--includes", "-z")
+    if wt_cfg.returncode != 0 or _config_protected(wt_cfg.stdout):
+        return True
+    return False
+
+
+def _repo_protected_uncached(path):
+    """Rule P: from the normalized absolute path as written, the real path, and each repository's common
+    directory up to `/`, judge every directory holding a `.git` entry or bare repository entries (`HEAD`,
+    `objects`, `refs`) (and the real directory itself for bare repos / non-repo confirmation); True when any
+    is protected or cannot be judged."""
+    if not isinstance(path, str) or "\x00" in path or not os.path.isabs(path) or not os.path.isdir(path):
+        return True
+    git_env = _git_env()
+    try:
+        written = os.path.normpath(path)
+        real = os.path.realpath(path)
+        commons = []
+        if _single_repo_protected(real, git_env, commons):
             return True
-        common = _rstrip_one_nl(top.stdout.decode("utf-8", "surrogateescape"))
-        if not common or not os.path.isabs(common) or name_protected(common):
-            return True
-        cfg = git("config", "--list", "--local", "--includes", "-z")
-        if cfg.returncode != 0 or _config_protected(cfg.stdout):
-            return True
-        wt_flag = git("config", "--local", "--includes", "--type=bool", "--get", "extensions.worktreeConfig")
-        if wt_flag.returncode == 1 and not wt_flag.stdout and not wt_flag.stderr:
-            return False
-        if wt_flag.returncode != 0:
-            return True
-        wt_val = _rstrip_one_nl(wt_flag.stdout.decode("utf-8", "surrogateescape"))
-        if wt_val == "false":
-            return False
-        if wt_val != "true":
-            return True
-        gdir_p = git("rev-parse", "--path-format=absolute", "--git-dir")
-        if gdir_p.returncode != 0:
-            return True
-        gdir = _rstrip_one_nl(gdir_p.stdout.decode("utf-8", "surrogateescape"))
-        if not gdir or not os.path.isabs(gdir) or name_protected(gdir):
-            return True
-        try:
-            os.lstat(os.path.join(gdir, "config.worktree"))
-        except FileNotFoundError:
-            return False
-        except OSError:
-            return True
-        wt_cfg = git("config", "--list", "--worktree", "--includes", "-z")
-        if wt_cfg.returncode != 0 or _config_protected(wt_cfg.stdout):
-            return True
+        seen = set()
+        queue = [written, real] + commons
+        qi = 0
+        while qi < len(queue):
+            start = queue[qi]
+            qi += 1
+            for s in (os.path.normpath(start), os.path.realpath(start)):
+                cur = os.path.dirname(s)
+                while cur not in seen:
+                    seen.add(cur)
+                    try:
+                        is_repo = False
+                        try:
+                            os.lstat(os.path.join(cur, ".git"))
+                            is_repo = True
+                        except (FileNotFoundError, NotADirectoryError):
+                            pass
+                        if not is_repo:
+                            found = 0
+                            for name in ("HEAD", "objects", "refs"):
+                                try:
+                                    os.lstat(os.path.join(cur, name))
+                                    found += 1
+                                except (FileNotFoundError, NotADirectoryError):
+                                    break
+                            is_repo = found == 3
+                        if is_repo:
+                            found_commons = []
+                            if _single_repo_protected(cur, git_env, found_commons):
+                                return True
+                            queue.extend(found_commons)
+                    except OSError:
+                        return True
+                    parent = os.path.dirname(cur)
+                    if parent == cur:
+                        break
+                    cur = parent
         return False
     except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
         return True
 
 
-def _session_disk_jsonls(key, rows):
-    """Relative paths of all `.jsonl` files in `rows` and on disk below session dir `key`; None if unreadable/unsafe."""
-    found = [r["path"] for r in rows if r["path"].endswith(".jsonl")]
-    seen = set(found)
-    if key is None:
-        return found
-    abs_dir = "/" + key
-    try:
-        st = os.lstat(abs_dir)
-    except FileNotFoundError:
-        return found
-    except OSError:
-        return None
-    if stat.S_ISLNK(st.st_mode):
-        return None if any(r["path"] == key + ".jsonl" for r in rows) else found
-    if not stat.S_ISDIR(st.st_mode):
-        return found
-    stack = [abs_dir]
-    while stack:
-        entries = lsdir(stack.pop())
-        if entries is None:
-            return None
-        for e in entries:
-            try:
-                est = e.stat(follow_symlinks=False)
-            except OSError:
-                return None
-            if stat.S_ISDIR(est.st_mode):
-                stack.append(e.path)
-            elif e.name.endswith(".jsonl"):
-                if not stat.S_ISREG(est.st_mode):
-                    return None
-                rp = rel(e.path)
-                if rp not in seen:
-                    seen.add(rp)
-                    found.append(rp)
-    return found
-
-
 def _cwd_protected(v):
-    """True when a session/conversation cwd fails N/P. An existing path must be a dir clear of N and P; a missing
-    path is judged by its name as written and by the real path of its nearest existing parent (N only)."""
+    """True when a session/conversation cwd fails N/P. An existing path must be a dir clear of N and P; a gone
+    directory is judged by its name as written and by the real path of its nearest existing parent with N and P.
+    A path that exists and is not a directory, is relative, or cannot be read is protected (True)."""
     if not isinstance(v, str) or "\x00" in v or not os.path.isabs(v):
         return True
     try:
         v.encode("utf-8")
         if name_protected(v):
             return True
-        if os.path.lexists(v):
+        try:
+            os.lstat(v)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return True
+        else:
             return (not os.path.isdir(v)) or repo_protected(v)
         cur = os.path.normpath(v)
         tail = []
@@ -3698,17 +4374,25 @@ def _cwd_protected(v):
                 return False
             tail.append(os.path.basename(cur))
             cur = parent
-            if os.path.lexists(cur):
-                real_parent = os.path.realpath(cur)
-                if name_protected(real_parent):
-                    return True
-                return name_protected(os.path.join(real_parent, *reversed(tail)))
+            try:
+                os.lstat(cur)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            if not os.path.isdir(cur):
+                return True
+            real_parent = os.path.realpath(cur)
+            if name_protected(real_parent) or name_protected(os.path.join(real_parent, *reversed(tail))):
+                return True
+            return repo_protected(real_parent)
     except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
         return True
 
 
-def _judge_session(rows, key=None):
-    """Rule 2: return `{rel_path: (dev, ino, size, mtime_ns)}` for all judged `.jsonl` files when safe, else None."""
+def _judge_session(rows, key=None, started_keys=None, skipped_out=None):
+    """Rule 2: return `{rel_path: (dev, ino, size, mtime_ns)}` for all judged `.jsonl` files when safe, else None.
+    Absent nested manifest `.jsonl` files are skipped only when `key` stands in `started_keys`."""
     try:
         if any(name_protected(r["path"]) for r in rows):
             return None
@@ -3718,11 +4402,20 @@ def _judge_session(rows, key=None):
         manifest_jsonls = {r["path"] for r in rows if r["path"].endswith(".jsonl")}
         own_jsonl = key + ".jsonl" if key is not None else None
         seen_cwds, stamps = set(), {}
+        own_has_cwd = False
         for rpath in jsonl_paths:
-            can_skip = rpath in manifest_jsonls and rpath != own_jsonl
+            can_skip = (
+                rpath in manifest_jsonls
+                and rpath != own_jsonl
+                and key is not None
+                and started_keys is not None
+                and key in started_keys
+            )
             got = walk_parent(rpath)
             if got == "absent":
                 if can_skip:
+                    if skipped_out is not None:
+                        skipped_out.add(rpath)
                     continue
                 return None
             if isinstance(got, str):
@@ -3732,6 +4425,8 @@ def _judge_session(rows, key=None):
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=pfd)
             except FileNotFoundError:
                 if can_skip:
+                    if skipped_out is not None:
+                        skipped_out.add(rpath)
                     continue
                 return None
             except OSError:
@@ -3764,6 +4459,8 @@ def _judge_session(rows, key=None):
                         for v in found:
                             if not isinstance(v, str) or "\x00" in v or not os.path.isabs(v):
                                 return None
+                            if rpath == own_jsonl:
+                                own_has_cwd = True
                             if v not in seen_cwds:
                                 if _cwd_protected(v):
                                     return None
@@ -3777,21 +4474,14 @@ def _judge_session(rows, key=None):
             finally:
                 if fd is not None:
                     os.close(fd)
+        if own_jsonl is not None and not own_has_cwd:
+            return None
         return stamps if seen_cwds else None
     except (OSError, ValueError, RecursionError, UnicodeError, subprocess.SubprocessError):
         return None
 
 
-def session_protected(rows, key=None):
-    """Rule 2: True when any row path is protected (N) or the session's `.jsonl` `cwd` values don't clear N and P."""
-    return _judge_session(rows, key=key) is None
-
-
 # ---- policy prune helpers (work@63) ----
-
-def _claude_project_slug(path):
-    return re.sub(r"[^A-Za-z0-9]", "-", os.path.normpath(path))
-
 
 def proc_snapshot():
     """Read living processes' `cwds`, `cwd_slugs`, and raw `cmdline`/`environ` texts from /proc (AP_ARCHIVE_PROC);
@@ -3846,86 +4536,6 @@ def _session_in_proc(key, snap):
     return _id_in_proc_texts(sid, snap["texts"])
 
 
-def _decode_file_uri(raw_uri):
-    """Percent-decode a `file://` URI into an absolute path string, or None if malformed/non-local/undecodable."""
-    try:
-        parsed = urllib.parse.urlsplit(raw_uri)
-    except ValueError:
-        return None
-    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
-        return None
-    if BAD_PCT_RE.search(parsed.path):
-        return None
-    try:
-        decoded = urllib.parse.unquote(parsed.path, encoding="utf-8", errors="strict")
-    except (UnicodeError, ValueError):
-        return None
-    if not decoded or "\x00" in decoded or not os.path.isabs(decoded):
-        return None
-    return decoded
-
-
-def _extract_proto_file_uris(raw):
-    """Extract length-prefixed `file://` byte strings from a protobuf blob; None if any length or byte is invalid."""
-    out = []
-    pos = raw.find(FILE_URI_PREFIX)
-    while pos != -1:
-        if pos < 1:
-            return None
-        last = raw[pos - 1]
-        if last >= 0x80:
-            return None
-        if pos >= 2 and raw[pos - 2] >= 0x80:
-            if pos >= 3 and raw[pos - 3] >= 0x80:
-                return None
-            length = (raw[pos - 2] & 0x7f) | (last << 7)
-        else:
-            length = last
-        if length < len(FILE_URI_PREFIX) or pos + length > len(raw):
-            return None
-        uri_bytes = raw[pos:pos + length]
-        if FILE_URI_BAD_BYTE_RE.search(uri_bytes):
-            return None
-        out.append(uri_bytes)
-        pos = raw.find(FILE_URI_PREFIX, pos + length)
-    return out
-
-
-def _agy_db_uris(db_abs):
-    """Return decoded paths for every `file://` URI in `trajectory_metadata_blob.data` (opened immutable=1);
-    None when unreadable, undecodable, or empty."""
-    uri = "file:" + urllib.parse.quote(db_abs, safe="/") + "?mode=ro&immutable=1"
-    conn = None
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5)
-        rows = conn.execute("SELECT data FROM trajectory_metadata_blob").fetchall()
-    except (sqlite3.Error, OSError, ValueError):
-        return None
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
-    paths = []
-    for (data,) in rows:
-        if not isinstance(data, (bytes, bytearray, memoryview)):
-            return None
-        raw_bytes = _extract_proto_file_uris(bytes(data))
-        if raw_bytes is None:
-            return None
-        try:
-            raw_uris = [b.decode("utf-8") for b in raw_bytes]
-        except UnicodeError:
-            return None
-        for u in raw_uris:
-            p = _decode_file_uri(u)
-            if p is None:
-                return None
-            paths.append(p)
-    return paths if paths else None
-
-
 def _judge_agy_session(db_rel, rows):
     """Judge an agy conversation by `trajectory_metadata_blob.data` (immutable=1, no `-wal`).
     Returns `{db_rel: (dev, ino, size, mtime_ns)}` when safe, else None."""
@@ -3949,8 +4559,8 @@ def _judge_agy_session(db_rel, rows):
     if not stat.S_ISREG(st.st_mode):
         return None
     stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-    paths = _agy_db_uris(db_abs)
-    if not paths:
+    paths, had_error = _agy_db_uris(db_abs)
+    if had_error or not paths:
         return None
     for p in paths:
         if _cwd_protected(p):
@@ -3962,43 +4572,6 @@ def _judge_agy_session(db_rel, rows):
     if not stat.S_ISREG(st2.st_mode) or (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns) != stamp:
         return None
     return {db_rel: stamp}
-
-
-def agy_sessions_of(rows):
-    """Group `agy-sessions` manifest rows by `(acct_cli_root, sid)`. Returns `(units, bad_rows)` where each unit is
-    `(unit_key, sid, db_rel, brain_dir_abs, sorted_rows_with_db_last)`."""
-    pat = re.compile(r"^(.*/\.gemini/antigravity-cli)/(brain|conversations)/([^/]+)(?:/.*)?$")
-    groups, order, bad = {}, [], []
-    for r in rows:
-        m = pat.match(r["path"])
-        if not m:
-            bad.append(r)
-            continue
-        cli_root, sub, entry = m.group(1), m.group(2), m.group(3)
-        sid = entry.split(".", 1)[0]
-        if not UUID_RE.fullmatch(sid):
-            bad.append(r)
-            continue
-        key = f"{cli_root}/{sid.lower()}"
-        if key not in groups:
-            groups[key] = (cli_root, sid.lower(), [])
-            order.append(key)
-        groups[key][2].append(r)
-    units = []
-    for key in order:
-        cli_root, sid, rs = groups[key]
-        db_rel = f"{cli_root}/conversations/{sid}.db"
-        db_row = next((r["path"] for r in rs if r["path"].lower() == db_rel.lower()), None)
-        brain_dir = f"/{cli_root}/brain/{sid}"
-        # Keep the actual casing if present in manifest.
-        for r in rs:
-            m = pat.match(r["path"])
-            if m and m.group(2) == "brain":
-                brain_dir = f"/{m.group(1)}/brain/{m.group(3)}"
-                break
-        rs_sorted = sorted(rs, key=lambda r: (r["path"] == db_row, r["path"]))
-        units.append((key, sid, db_row, brain_dir, rs_sorted))
-    return units, bad
 
 
 def prefix_dirs_of(rows, root_rel, depth):
@@ -4155,7 +4728,7 @@ def _eval_unit_excluded(suite_name, unit_name):
 
 
 def _judge_policy_unit(cls, key, rs, rec, links_budget, snap, db_rel=None, brain_dir=None, sid=None,
-                       task_guards=None, corpus_keep=None):
+                       task_guards=None, corpus_keep=None, held=(), started_keys=None, cache=None):
     """Single source of truth for `judge` and `prune --policy` unit decisions (R57, R59).
     Returns a dict with `decision`, `reason`, and (for `go`/`kept_changed`/`kept_open`) check artifacts."""
     def _verdict(decision, reason, **extra):
@@ -4165,6 +4738,8 @@ def _judge_policy_unit(cls, key, rs, rec, links_budget, snap, db_rel=None, brain
 
     if all(file_absent(r) for r in rs):
         return _verdict("absent", "absent")
+    if held and unit_held(cls, key, rs, held, db_rel=db_rel, cache=cache, allow_absent=True):
+        return _verdict("kept_protected", "held")
     if any(name_protected(r["path"]) for r in rs):
         return _verdict("kept_protected", "name")
     if snap is None:
@@ -4174,6 +4749,7 @@ def _judge_policy_unit(cls, key, rs, rec, links_budget, snap, db_rel=None, brain
     abs_dir = "/" + key
     unit_name = os.path.basename(key)
     stamps = None
+    skipped_jsonls = ()
     extra_links, extra_dirs = [], None
     rmdir_key = True
     require_single_link = False
@@ -4181,12 +4757,14 @@ def _judge_policy_unit(cls, key, rs, rec, links_budget, snap, db_rel=None, brain
     if cls == "session-records":
         if _session_in_proc(key, snap):
             return _verdict("kept_protected", "live")
-        stamps = _judge_session(rs, key=key)
+        if _dir_has_repo_if_present(abs_dir):
+            return _verdict("kept_protected", "repository")
+        skipped = set()
+        stamps = _judge_session(rs, key=key, started_keys=started_keys, skipped_out=skipped)
         if stamps is None:
             return _verdict("kept_protected", "cwd")
+        skipped_jsonls = tuple(sorted(skipped))
         if os.path.lexists(abs_dir):
-            if dir_has_repo(abs_dir):
-                return _verdict("kept_protected", "repository")
             walked = _walk_unit_extra(abs_dir, manifest_paths, links_budget)
             if isinstance(walked, str):
                 return _verdict("kept_changed", walked)
@@ -4293,13 +4871,15 @@ def _judge_policy_unit(cls, key, rs, rec, links_budget, snap, db_rel=None, brain
     return _verdict(
         "go", "ok", held=held, seen=seen, todo=todo, stamps=stamps,
         extra_links=extra_links, extra_dirs=extra_dirs, rmdir_key=rmdir_key,
-        require_single_link=require_single_link,
+        require_single_link=require_single_link, skipped_jsonls=skipped_jsonls,
     )
 
 
 def _policy_prune_unit(cls, key, rs, counts, rec, links_budget, snap, effect_occurred=False,
-                       db_rel=None, brain_dir=None, sid=None):
-    """Run `_judge_policy_unit` and delete when its decision is `go`; returns `(new_links_budget, new_effect_occurred)`."""
+                       db_rel=None, brain_dir=None, sid=None, held=(),
+                       started_keys=None, on_before_unlink=None, on_undo_mark=None, cache=None):
+    """Run `_judge_policy_unit` and delete when its decision is `go`;
+    returns `(new_links_budget, new_effect_occurred, held_rows)`."""
     def _kept_delta():
         return counts["kept_changed"] + counts["kept_open"] + counts["kept_with_session"] + counts["kept_protected"]
 
@@ -4309,20 +4889,30 @@ def _policy_prune_unit(cls, key, rs, counts, rec, links_budget, snap, effect_occ
         verdict = _judge_policy_unit(
             cls, key, rs, rec, links_budget, snap,
             db_rel=db_rel, brain_dir=brain_dir, sid=sid,
-            task_guards=task_guards, corpus_keep=corpus_keep,
+            task_guards=task_guards, corpus_keep=corpus_keep, held=held,
+            started_keys=started_keys, cache=cache,
         )
         decision = verdict["decision"]
         if decision == "absent":
             counts["already_absent"] += len(rs)
-            return links_budget, effect_occurred
+            return links_budget, effect_occurred, 0
         if decision != "go":
             if "seen" in verdict:
                 for _, s in verdict["seen"]:
                     counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
                             "same": "kept_with_session"}[s]] += 1
+                return links_budget, effect_occurred, 0
+            held_rows = 0
+            if verdict["reason"] == "held":
+                for r in rs:
+                    if file_absent(r):
+                        counts["already_absent"] += 1
+                    else:
+                        counts[decision] += 1
+                        held_rows += 1
             else:
                 _count_unit_kept(rs, counts, decision)
-            return links_budget, effect_occurred
+            return links_budget, effect_occurred, held_rows
         kb = _kept_delta()
         extra_links = verdict["extra_links"]
         d = prune_session(
@@ -4334,10 +4924,13 @@ def _policy_prune_unit(cls, key, rs, counts, rec, links_budget, snap, effect_occ
             extra_dirs=verdict["extra_dirs"],
             rmdir_key=verdict["rmdir_key"],
             prechecked=(verdict["held"], verdict["seen"], verdict["todo"]),
+            on_before_unlink=on_before_unlink,
+            on_undo_mark=on_undo_mark,
+            skipped_jsonls=verdict.get("skipped_jsonls", ()),
         )
         if _kept_delta() == kb:
             links_budget -= len(extra_links)
-        return links_budget, effect_occurred or counts["deleted"] > 0 or d > 0
+        return links_budget, effect_occurred or counts["deleted"] > 0 or d > 0, 0
 
 
 def _write_judged_jsonl(state, rid, entries):
@@ -4373,6 +4966,7 @@ def do_judge(rid):
     """Read-only `judge <id>` (R59): same unit walk and `_judge_policy_unit` as `prune --policy`, no policy/Drive/key."""
     with _repo_protected_cache():
         state = State()
+        held = load_held_paths(state)
         state.lock()
         rec = state.records().get(rid)
         if rec is None:
@@ -4394,6 +4988,9 @@ def do_judge(rid):
         if not isinstance(links_budget, int) or isinstance(links_budget, bool) or links_budget < 0:
             links_budget = 0
         corpus_root = os.path.abspath(os.environ.get("AP_ARCHIVE_CORPUS_RELEASES") or DEFAULT_CORPUS_RELEASES)
+        real_cache = {"parents": {}}
+        started_keys = state.read_started(rid) if cls == "session-records" else None
+        kept_held = 0
         entries = []
         summary = {d: {"units": 0, "files": 0, "bytes": 0} for d in JUDGED_DECISIONS}
         for key, rs, db_rel, brain_dir, sid in units:
@@ -4403,11 +5000,14 @@ def do_judge(rid):
                 verdict = _judge_policy_unit(
                     cls, key, rs, rec, links_budget, snap,
                     db_rel=db_rel, brain_dir=brain_dir, sid=sid,
-                    task_guards=task_guards, corpus_keep=corpus_keep,
+                    task_guards=task_guards, corpus_keep=corpus_keep, held=held,
+                    started_keys=started_keys, cache=real_cache,
                 )
             decision = verdict["decision"]
             if decision == "go":
                 links_budget -= len(verdict["extra_links"])
+            elif verdict["reason"] == "held":
+                kept_held += sum(1 for r in rs if not file_absent(r))
             ubytes = sum(r["size"] for r in rs)
             entries.append({"key": key, "files": len(rs), "bytes": ubytes, "decision": decision, "reason": verdict["reason"]})
             summary[decision]["units"] += 1
@@ -4425,11 +5025,14 @@ def do_judge(rid):
             summary[decision]["files"] += 1
             summary[decision]["bytes"] += r["size"]
         out_path = _write_judged_jsonl(state, rid, entries)
-        return {"id": rid, "class": cls, "state": rec["state"], "path": out_path,
-                "units": len(entries), "decisions": summary}
+        out = {"id": rid, "class": cls, "state": rec["state"], "path": out_path,
+               "units": len(entries), "decisions": summary}
+        if kept_held:
+            out["kept_held"] = kept_held
+        return out
 
 
-def do_prune_policy(state, rec, opts):
+def do_prune_policy(state, rec, opts, held=()):
     """Autonomous `prune <id> --policy <key>`: policy -> gate -> Drive -> units (STOP/policy recheck each) -> store."""
     policy_key = opts["--policy"]
     cls = rec.get("class")
@@ -4460,14 +5063,47 @@ def do_prune_policy(state, rec, opts):
 
     counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "kept_protected": 0,
               "already_absent": 0, "bytes_freed": 0}
+    kept_held = 0
     units, bad_rows = _policy_units(cls, rec, rows)
 
     stop_path = os.path.join(state.dir, "STOP")
     links_budget = rec.get("links_skipped", 0)
     if not isinstance(links_budget, int) or isinstance(links_budget, bool) or links_budget < 0:
         links_budget = 0
+    rid = rec["id"]
+    real_cache = {"parents": {}}
+    started_keys = state.read_started(rid) if cls == "session-records" else None
     effect_occurred = False
+    mark_rollback = []
+
+    def _mark_started(k):
+        if started_keys is not None and k in started_keys:
+            return
+        try:
+            pos = state.append_started(rid, k)
+        except OSError:
+            if effect_occurred:
+                raise fail("state_write_failed", rec)
+            raise refuse("state_write_failed")
+        if started_keys is not None:
+            started_keys.add(k)
+        if pos is not None:
+            mark_rollback.append((k, pos))
+
+    def _undo_mark():
+        while mark_rollback:
+            k, pos = mark_rollback.pop()
+            try:
+                state.truncate_started(rid, pos)
+            except OSError:
+                if effect_occurred:
+                    raise fail("state_write_failed", rec)
+                raise refuse("state_write_failed")
+            if started_keys is not None:
+                started_keys.discard(k)
+
     for key, rs, db_rel, brain_dir, sid in units:
+        mark_rollback.clear()
         if os.path.lexists(stop_path):
             raise fail("stopped", rec)
         now_m = time.monotonic()
@@ -4478,31 +5114,41 @@ def do_prune_policy(state, rec, opts):
                 raise fail("stopped", rec)
             last_policy_check = now_m
         snap = proc_snapshot()
-        links_budget, effect_occurred = _policy_prune_unit(
+        mark_cb = (lambda k=key: _mark_started(k)) if cls == "session-records" else None
+        undo_cb = _undo_mark if cls == "session-records" else None
+        links_budget, effect_occurred, h = _policy_prune_unit(
             cls, key, rs, counts, rec, links_budget, snap,
-            effect_occurred=effect_occurred, db_rel=db_rel, brain_dir=brain_dir, sid=sid,
+            effect_occurred=effect_occurred, db_rel=db_rel, brain_dir=brain_dir, sid=sid, held=held,
+            started_keys=started_keys, on_before_unlink=mark_cb, on_undo_mark=undo_cb, cache=real_cache,
         )
+        kept_held += h
     if bad_rows:
         _count_unit_kept(bad_rows, counts, "kept_protected")
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"],
                prune_policy_id=policy_key)
+    if kept_held:
+        new["kept_held"] = kept_held
     state.append(new)
     return finish_policy_prune(state, new, policy_key, opts["--session"])
 
 
 def do_prune(rid, opts):
     with _repo_protected_cache():
-        return _do_prune_inner(rid, opts)
+        state = State()
+        held = load_held_paths(state)
+        return _do_prune_inner(rid, opts, state=state, held=held)
 
 
-def _do_prune_inner(rid, opts):
-    state = State()
+def _do_prune_inner(rid, opts, state=None, held=()):
+    if state is None:
+        state = State()
+    real_cache = {"parents": {}}
     state.lock()
     rec = state.records().get(rid)
     if rec is None:
         raise refuse("unknown_record")
     if "--policy" in opts:
-        return do_prune_policy(state, rec, opts)
+        return do_prune_policy(state, rec, opts, held=held)
     if rec.get("state") != "restorable" or rec.get("class") not in CLASSES:
         raise refuse("record_not_restorable")
     if rec.get("class") in UPLOAD_ONLY_CLASSES:
@@ -4534,13 +5180,23 @@ def _do_prune_inner(rid, opts):
         raise refuse(first_failed(result))
     counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "kept_protected": 0,
               "already_absent": 0, "bytes_freed": 0}
+    kept_held = 0
     if rec["class"] == "task-dirs":
         effect_occurred = False
         for key, rs in task_dirs_of(rows, rel(os.path.abspath(rec["work_root"]))):
+            if unit_held("task-dirs", key, rs, held, cache=real_cache, allow_absent=True):
+                for r in rs:
+                    if file_absent(r):
+                        counts["already_absent"] += 1
+                    else:
+                        counts["kept_with_session"] += 1
+                        kept_held += 1
+                continue
             exclusions, cwds = check_task_dir_guards(rec, effect_occurred)
             abs_dir = "/" + key
             try:
-                prot = any(name_protected(r["path"]) for r in rs) or (os.path.lexists(abs_dir) and dir_has_repo(abs_dir))
+                prot = any(name_protected(r["path"]) for r in rs) \
+                    or (os.path.lexists(abs_dir) and dir_has_repo(abs_dir))
             except Exception:
                 prot = True
             if prot:
@@ -4554,17 +5210,79 @@ def _do_prune_inner(rid, opts):
             dirs_removed = prune_session(key, rs, counts)
             effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     else:
-        for key, rs in sessions_of(rows):
+        started_keys = state.read_started(rid)
+        effect_occurred = False
+        mark_rollback = []
+
+        def _mark_started(k):
+            if started_keys is not None and k in started_keys:
+                return
             try:
-                stamps = _judge_session(rs, key=key)
+                pos = state.append_started(rid, k)
+            except OSError:
+                if effect_occurred:
+                    raise fail("state_write_failed", rec)
+                raise refuse("state_write_failed")
+            if started_keys is not None:
+                started_keys.add(k)
+            if pos is not None:
+                mark_rollback.append((k, pos))
+
+        def _undo_mark():
+            while mark_rollback:
+                k, pos = mark_rollback.pop()
+                try:
+                    state.truncate_started(rid, pos)
+                except OSError:
+                    if effect_occurred:
+                        raise fail("state_write_failed", rec)
+                    raise refuse("state_write_failed")
+                if started_keys is not None:
+                    started_keys.discard(k)
+
+        for key, rs in sessions_of(rows):
+            mark_rollback.clear()
+            if unit_held(rec["class"], key, rs, held, cache=real_cache, allow_absent=True):
+                for r in rs:
+                    if file_absent(r):
+                        counts["already_absent"] += 1
+                    else:
+                        counts["kept_with_session"] += 1
+                        kept_held += 1
+                continue
+            try:
+                has_repo = _dir_has_repo_if_present("/" + key)
             except Exception:
-                stamps = None
-            if stamps is None:
+                has_repo = True
+            if has_repo:
                 for r in rs:
                     counts["already_absent" if file_absent(r) else "kept_protected"] += 1
                 continue
-            prune_session(key, rs, counts, jsonl_stamps=stamps)
+            skipped = set()
+            try:
+                stamps = _judge_session(rs, key=key, started_keys=started_keys, skipped_out=skipped)
+            except Exception:
+                stamps = None
+            if stamps is None:
+                all_absent = True
+                for r in rs:
+                    if file_absent(r):
+                        counts["already_absent"] += 1
+                    else:
+                        counts["kept_protected"] += 1
+                        all_absent = False
+                if all_absent and not any(name_protected(r["path"]) for r in rs):
+                    dirs_removed = remove_dirs(key, rs)
+                    effect_occurred = effect_occurred or dirs_removed > 0
+                continue
+            dirs_removed = prune_session(key, rs, counts, jsonl_stamps=stamps,
+                                         on_before_unlink=lambda k=key: _mark_started(k),
+                                         on_undo_mark=_undo_mark,
+                                         skipped_jsonls=skipped)
+            effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
     new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
+    if kept_held:
+        new["kept_held"] = kept_held
     state.append(new)
     return use_word(state, new, opts["--session"], schema_ver=schema_ver)
 
@@ -4580,6 +5298,7 @@ def do_close(rid, opts):
     if rec.get("client") != opts["--client"] or rec.get("agent") != opts["--agent"]:
         raise refuse("close_other_actor")
     if rec["state"] == "closed":
+        state.remove_started(rid)
         return rec
     return use_word(state, rec, opts["--session"])
 
@@ -4868,30 +5587,7 @@ def task_dirs_of(rows, root_rel):
     return [(k, sorted(groups[k], key=lambda r: r["path"])) for k in order]
 
 
-# ---- rebuildable (R41) ----
-
-def build_lock_path():
-    raw = os.environ.get("AP_BUILD_LOCK", "")
-    return os.path.abspath(raw) if raw else DEFAULT_BUILD_LOCK
-
-
-def acquire_build_lock():
-    """Acquire non-blocking exclusive flock on an existing AP_BUILD_LOCK (never created, preserving R38);
-    refuses `build_busy` if held, `build_lock_unavailable` if missing or not openable."""
-    path = build_lock_path()
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
-    except OSError:
-        raise refuse("build_lock_unavailable")
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as e:
-        os.close(fd)
-        if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
-            raise refuse("build_busy")
-        raise refuse("build_lock_unavailable")
-    return fd
-
+# ---- ancestor .git helper (rule P) ----
 
 def has_ancestor_git(dir_path):
     """True when `dir_path` or any parent up to `/` holds a `.git` entry (or cannot be stat'd)."""
@@ -4913,519 +5609,6 @@ def has_ancestor_git(dir_path):
                 break
             cur = parent
     return False
-
-
-def git_dir_ignored_or_outside(dir_path):
-    """Rule 3: True only when `dir_path` is not protected (N), holds no `.git`, lies in a Git working tree whose top
-    lies inside the same task directory (first component below work_root, by real path), is ignored by Git with zero
-    tracked or un-ignored files inside, and its parent repository matches the top and is not protected (P)."""
-    try:
-        if not stat.S_ISDIR(os.lstat(dir_path).st_mode):
-            return False
-    except OSError:
-        return False
-    if name_protected(dir_path) or os.path.lexists(os.path.join(dir_path, ".git")):
-        return False
-    try:
-        root_real = os.path.realpath(work_root())
-        real_dir = os.path.realpath(dir_path)
-    except (OSError, ValueError, UnicodeError):
-        return False
-    rel_work = os.path.relpath(real_dir, root_real)
-    if rel_work in (".", "..") or rel_work.startswith("../"):
-        return False
-    task_dir_real = os.path.join(root_real, rel_work.split("/", 1)[0])
-    parent = os.path.dirname(dir_path)
-    git_env = _git_env()
-
-    def git(cwd, *args, literal=False):
-        cmd = ["git"]
-        if literal:
-            cmd.append("--literal-pathspecs")
-        cmd.extend(["-C", cwd, "-c", "core.fsmonitor=false", *args])
-        return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env=git_env, timeout=30)
-
-    try:
-        top = git(parent, "rev-parse", "--show-toplevel")
-        if top.returncode != 0:
-            return False
-        toplevel = _rstrip_one_nl(top.stdout.decode("utf-8", "surrogateescape"))
-        if not toplevel:
-            return False
-        real_top = os.path.realpath(toplevel)
-        if real_top != task_dir_real and not real_top.startswith(task_dir_real + "/"):
-            return False
-        p_com = git(parent, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        t_com = git(real_top, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        if p_com.returncode != 0 or t_com.returncode != 0:
-            return False
-        p_common = _rstrip_one_nl(p_com.stdout.decode("utf-8", "surrogateescape"))
-        t_common = _rstrip_one_nl(t_com.stdout.decode("utf-8", "surrogateescape"))
-        if not p_common or not t_common or not os.path.isabs(p_common) or not os.path.isabs(t_common):
-            return False
-        if os.path.realpath(p_common) != os.path.realpath(t_common):
-            return False
-        if repo_protected(parent) or repo_protected(real_top):
-            return False
-        rel_path = os.path.relpath(real_dir, real_top)
-        if rel_path in (".", "..") or rel_path.startswith("../"):
-            return False
-        ign = git(real_top, "check-ignore", "-q", "--", rel_path + "/")
-        if ign.returncode != 0:
-            return False
-        trk = git(real_top, "ls-files", "--", rel_path, literal=True)
-        if trk.returncode != 0 or trk.stdout:
-            return False
-        unign = git(real_top, "ls-files", "--others", "--exclude-standard", "--", rel_path, literal=True)
-        if unign.returncode != 0 or unign.stdout:
-            return False
-        return True
-    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
-        return False
-
-
-def rebuildable_dir_scan(dir_path, root_real, cutoff_ns, held):
-    """(rows, links_skipped) for one rebuildable directory if eligible whole, else None."""
-    try:
-        dst = os.lstat(dir_path)
-    except OSError:
-        return None
-    if not stat.S_ISDIR(dst.st_mode):
-        return None
-    real = os.path.realpath(dir_path)
-    if not real.startswith(root_real + "/"):
-        return None
-    rows, links, stack = [], 0, [dir_path]
-    while stack:
-        entries = lsdir(stack.pop())
-        if entries is None:
-            return None
-        for e in entries:
-            if e.name == ".git":
-                return None  # nested .git anywhere inside refuses the whole directory (R41)
-            try:
-                est = e.stat(follow_symlinks=False)
-            except OSError:
-                return None
-            if stat.S_ISLNK(est.st_mode):
-                links += 1
-            elif stat.S_ISDIR(est.st_mode):
-                stack.append(e.path)
-            elif stat.S_ISREG(est.st_mode):
-                if est.st_mtime_ns >= cutoff_ns:
-                    return None
-                if (est.st_dev, est.st_ino) in held:
-                    return None
-                rows.append({"path": rel(e.path), "size": est.st_size, "mtime_ns": est.st_mtime_ns, "sha256": ""})
-    return (sorted(rows, key=lambda r: r["path"]), links) if rows else None
-
-
-def select_rebuildable(cutoff_ns):
-    """Selected rebuildable directories under `work_root()` and any unresolved active holds (R41)."""
-    exclusions = task_dir_exclusions()
-    cwds = proc_cwds()
-    if cwds is None:
-        raise refuse("proc_unreadable")
-    held = open_inodes()
-    if held is None:
-        raise refuse("proc_unreadable")
-    root = work_root()
-    entries = lsdir(root)
-    if entries is None:
-        return [], exclusions["unresolved_holds"]
-    root_real = os.path.realpath(root)
-    selected = []
-    for top in entries:
-        if not top.is_dir(follow_symlinks=False):
-            continue
-        if top.name in PROTECTED_TASK_DIRS or name_protected(top.path):
-            continue
-        top_norm = os.path.normpath(top.path)
-        if dir_conflicts(top_norm, exclusions["excluded_dirs"]):
-            continue
-        if effect_matches(top.name, top_norm, exclusions["effects"]):
-            continue
-        if os.path.realpath(top.path) != os.path.join(root_real, top.name):
-            continue
-        stack = [top.path]
-        while stack:
-            cur = stack.pop()
-            children = lsdir(cur)
-            if children is None:
-                continue
-            for e in children:
-                try:
-                    est = e.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if not stat.S_ISDIR(est.st_mode):
-                    continue
-                if e.name in REBUILDABLE_DIR_NAMES:
-                    norm = os.path.normpath(e.path)
-                    if dir_conflicts(norm, exclusions["excluded_dirs"]):
-                        continue
-                    if any(norm in eff for eff in exclusions["effects"]):
-                        continue
-                    if any(c == norm or c.startswith(norm + "/") for c in cwds):
-                        continue
-                    if not git_dir_ignored_or_outside(norm):
-                        continue
-                    got = rebuildable_dir_scan(norm, root_real, cutoff_ns, held)
-                    if got is not None:
-                        rows, links = got
-                        selected.append({"dir": rel(norm), "rows": rows, "links_skipped": links})
-                else:
-                    stack.append(e.path)
-    selected.sort(key=lambda item: item["dir"])
-    return selected, exclusions["unresolved_holds"]
-
-
-def parse_cutoff_ns(iso_str):
-    """Parse RFC 3339 UTC string `YYYY-MM-DDTHH:MM:SSZ` to epoch nanoseconds, or None."""
-    if not isinstance(iso_str, str):
-        return None
-    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})Z", iso_str)
-    if not m:
-        return None
-    try:
-        dt = datetime.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00")
-    except ValueError:
-        return None
-    return int(dt.timestamp()) * 10**9
-
-
-def rebuildable_dirs_of(rec, rows, root_rel):
-    """Group manifest rows by their rebuildable directory in `rec['dirs']`; refuses `work_root_differs` on mismatch."""
-    dir_list = rec.get("dirs")
-    if not isinstance(dir_list, list) or not dir_list or not all(isinstance(d, str) and d for d in dir_list):
-        raise refuse("work_root_differs")
-    rparts = [p for p in root_rel.split("/") if p]
-    groups, seen = {}, set()
-    for d in dir_list:
-        if unsafe_name(d) or d in seen:
-            raise refuse("work_root_differs")
-        seen.add(d)
-        dparts = d.split("/")
-        if dparts[: len(rparts)] != rparts or len(dparts) <= len(rparts) + 1:
-            raise refuse("work_root_differs")
-        if dparts[-1] not in REBUILDABLE_DIR_NAMES:
-            raise refuse("work_root_differs")
-        if dparts[len(rparts)] in PROTECTED_TASK_DIRS:
-            raise refuse("work_root_differs")
-        groups[d] = []
-    # Match each row to its declared rebuildable directory.
-    for r in rows:
-        path = r["path"]
-        matched = [d for d in dir_list if path.startswith(d + "/")]
-        if len(matched) != 1:
-            raise refuse("work_root_differs")
-        groups[matched[0]].append(r)
-    return [(d, sorted(groups[d], key=lambda r: r["path"])) for d in dir_list]
-
-
-def check_rebuildable_guards(rec, effect_occurred):
-    """Re-read store intents/holds, /proc cwds and open inodes before processing a rebuildable dir (R41).
-    Refuses (exit 2) before any effect; fails (exit 3, leaving `rec` planned) after deletions or rmdirs began."""
-    try:
-        exclusions = task_dir_exclusions()
-        if exclusions["unresolved_holds"]:
-            raise refuse("holds_unresolved")
-        cwds = proc_cwds()
-        if cwds is None:
-            raise refuse("proc_unreadable")
-        held = open_inodes()
-        if held is None:
-            raise refuse("proc_unreadable")
-        return exclusions, cwds, held
-    except Stop as s:
-        if effect_occurred:
-            raise fail(s.code, rec)
-        raise
-
-
-def rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
-    """True when `abs_dir` must not be pruned right now under R41 protections."""
-    norm = os.path.normpath(abs_dir)
-    root_abs = "/" + root_rel if root_rel else "/"
-    root_real = os.path.realpath(root_abs)
-    rel_from_root = os.path.relpath(norm, root_abs)
-    if rel_from_root in (".", "..") or rel_from_root.startswith("../"):
-        return True
-    top_name = rel_from_root.split("/", 1)[0]
-    if top_name in PROTECTED_TASK_DIRS or name_protected(norm):
-        return True
-    top_abs = os.path.join(root_abs, top_name)
-    try:
-        st = os.lstat(norm)
-    except OSError:
-        return True
-    if not stat.S_ISDIR(st.st_mode):
-        return True
-    real = os.path.realpath(norm)
-    if not real.startswith(root_real + "/"):
-        return True
-    if dir_conflicts(norm, exclusions["excluded_dirs"]):
-        return True
-    if effect_matches(top_name, top_abs, exclusions["effects"]):
-        return True
-    if any(norm in eff for eff in exclusions["effects"]):
-        return True
-    if any(c == norm or c.startswith(norm + "/") for c in cwds):
-        return True
-    if not git_dir_ignored_or_outside(norm):
-        return True
-    # Check no file inside is newer than cutoff or held open right now, and no nested .git exists.
-    stack = [norm]
-    while stack:
-        entries = lsdir(stack.pop())
-        if entries is None:
-            return True
-        for e in entries:
-            if e.name == ".git":
-                return True  # nested .git anywhere inside protects the whole directory (R41)
-            try:
-                est = e.stat(follow_symlinks=False)
-            except OSError:
-                return True
-            if stat.S_ISLNK(est.st_mode):
-                continue
-            elif stat.S_ISDIR(est.st_mode):
-                stack.append(e.path)
-            elif stat.S_ISREG(est.st_mode):
-                if est.st_mtime_ns >= cutoff_ns or (est.st_dev, est.st_ino) in held:
-                    return True
-    return False
-
-
-def do_plan_rebuildable(now):
-    """R41: scan stale (>3d) rebuildable dirs under work_root(), recording a `planned` record when non-empty."""
-    state = State()
-    state.lock()
-    cutoff = now - datetime.timedelta(days=REBUILDABLE_DAYS)
-    cutoff_ns = int(cutoff.timestamp()) * 10**9
-    selected, unresolved = select_rebuildable(cutoff_ns)
-    if not selected:
-        return {
-            "class": REBUILDABLE_CLASS, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "work_root": work_root(), "dirs": [], "count": 0, "files": 0, "bytes": 0,
-            "links_skipped": 0, "unresolved_holds": unresolved,
-        }
-    rows = []
-    for item in selected:
-        rows.extend(item["rows"])
-    rows.sort(key=lambda r: r["path"])
-    manifest = "".join(dumps(r) + "\n" for r in rows).encode()
-    sha = hashlib.sha256(manifest).hexdigest()
-    rid = f"{REBUILDABLE_CLASS}-older-{REBUILDABLE_DAYS}d-{now.strftime('%Y%m%dT%H%M%SZ')}-{sha[:8]}"
-    records = state.records()
-    if rid in records or os.path.lexists(state.manifest_path(rid)):
-        raise fail("stream_failed")
-    rec = {
-        "id": rid, "class": REBUILDABLE_CLASS, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "work_root": work_root(), "dirs": [item["dir"] for item in selected],
-        "count": len(selected), "files": len(rows), "bytes": sum(r["size"] for r in rows),
-        "links_skipped": sum(item["links_skipped"] for item in selected),
-        "unresolved_holds": unresolved, "sha256": sha, "state": "planned",
-    }
-    state.write_manifest(rid, manifest)
-    state.append(rec)
-    _record_store_or_fail(rec)
-    return rec
-
-
-QUARANTINE_PREFIX = ".ap-archive-reclaim-"
-
-
-def _quarantine_state(pfd, dkey, rs):
-    """Find a unique `.ap-archive-reclaim-*` dir in `pfd` holding rows of `rs` (break 15).
-    Returns `("none", None, None)`, `("found", qname, (qkey, present))`, or `("uncertain", None, None)`."""
-    try:
-        names = [n for n in os.listdir(pfd) if n.startswith(QUARANTINE_PREFIX)]
-    except OSError:
-        return "uncertain", None, None
-    if not names:
-        return "none", None, None
-    prefix = dkey.rstrip("/") + "/"
-    parent_rel = os.path.dirname(dkey.rstrip("/"))
-    candidates = []
-    for qname in sorted(names):
-        try:
-            qst = os.stat(qname, dir_fd=pfd, follow_symlinks=False)
-        except OSError:
-            return "uncertain", None, None
-        if not stat.S_ISDIR(qst.st_mode):
-            continue
-        qkey = f"{parent_rel}/{qname}" if parent_rel else qname
-        present, all_match = [], True
-        for r in rs:
-            if not r["path"].startswith(prefix):
-                return "uncertain", None, None
-            qrow = dict(r, path=qkey + "/" + r["path"][len(prefix):])
-            got = walk_parent(qrow["path"])
-            if got == "absent":
-                continue
-            if isinstance(got, str):
-                present.append((r, qrow))
-                all_match = False
-                continue
-            cfd, cname = got
-            try:
-                cst = os.stat(cname, dir_fd=cfd, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                present.append((r, qrow))
-                all_match = False
-                continue
-            finally:
-                os.close(cfd)
-            present.append((r, qrow))
-            if not (stat.S_ISREG(cst.st_mode) and cst.st_size == r["size"] and cst.st_mtime_ns == r["mtime_ns"]):
-                all_match = False
-        if present:
-            candidates.append((qname, qkey, present, all_match))
-    if not candidates:
-        return "none", None, None
-    if len(candidates) != 1 or not candidates[0][3]:
-        return "uncertain", None, None
-    qname, qkey, present, _ = candidates[0]
-    return "found", qname, (qkey, present)
-
-
-def do_prune_rebuildable(rid, opts):
-    """R41: prune a `planned` rebuildable record under an owner word (act_class=deletion) and AP_BUILD_LOCK."""
-    state = State()
-    state.lock()
-    rec = state.records().get(rid)
-    if rec is None:
-        raise refuse("unknown_record")
-    if rec.get("state") != "planned" or rec.get("class") != REBUILDABLE_CLASS:
-        raise refuse("record_not_planned")
-    rows = manifest_rows(state, rec)
-    if rows is None:
-        raise refuse("record_not_planned")
-    rec_work = rec.get("work_root")
-    if not isinstance(rec_work, str) or not rec_work or os.path.abspath(rec_work) != work_root():
-        raise refuse("work_root_differs")
-    cutoff_ns = parse_cutoff_ns(rec.get("cutoff"))
-    if cutoff_ns is None:
-        raise refuse("record_not_planned")
-    root_rel = rel(os.path.abspath(rec_work))
-    groups = rebuildable_dirs_of(rec, rows, root_rel)
-    word_id, fields, schema_ver = find_word(opts["--owner-word"])
-    if fields.get("status") != "granted":
-        raise refuse("word_not_granted")
-    if fields.get("act_class") != "deletion":
-        raise refuse("word_other_act")
-    if fields.get("target") != target_of(rec):
-        raise refuse("word_other_target")
-    use_56_val = os.environ.get("AP_ARCHIVE_WORK56") == "1" or (
-        os.environ.get("AP_ARCHIVE_WORK56") != "0" and schema_ver >= 56
-    )
-    val_body = (
-        prune_body_56(dict(rec, client=opts["--client"]), word_id, opts["--agent"], opts["--session"])
-        if use_56_val
-        else use_body(rec, word_id, opts["--agent"], opts["--session"])
-    )
-    result = ont_read(["action", "validate", "--client", opts["--client"]], val_body)
-    if result.get("valid") is not True:
-        raise refuse(first_failed(result))
-    counts = {"deleted": 0, "kept_changed": 0, "kept_open": 0, "kept_with_session": 0, "kept_protected": 0,
-              "already_absent": 0, "bytes_freed": 0}
-    effect_occurred = False
-    for seq, (dkey, rs) in enumerate(groups):
-        qname = None
-        todo_rows = []
-        build_fd = acquire_build_lock()
-        try:
-            exclusions, cwds, held = check_rebuildable_guards(rec, effect_occurred)
-            got = walk_parent(dkey)
-            if got == "absent":
-                for r in rs:
-                    if file_absent(r):
-                        counts["already_absent"] += 1
-                    else:
-                        counts["kept_changed"] += 1
-                continue
-            if isinstance(got, str):
-                for r in rs:
-                    counts["kept_changed"] += 1
-                continue
-            pfd, orig_name = got
-            try:
-                qstate, qname_found, _ = _quarantine_state(pfd, dkey, rs)
-                if qstate == "uncertain":
-                    for r in rs:
-                        counts["kept_changed"] += 1
-                    continue
-                if qstate == "found":
-                    try:
-                        _rename_noreplace_at(pfd, qname_found, orig_name)
-                    except OSError:
-                        for r in rs:
-                            counts["kept_changed"] += 1
-                        continue
-                try:
-                    dst = os.stat(orig_name, dir_fd=pfd, follow_symlinks=False)
-                except FileNotFoundError:
-                    for r in rs:
-                        if file_absent(r):
-                            counts["already_absent"] += 1
-                        else:
-                            counts["kept_changed"] += 1
-                    continue
-                if not stat.S_ISDIR(dst.st_mode):
-                    for r in rs:
-                        counts["kept_changed"] += 1
-                    continue
-                abs_dir = "/" + dkey
-                try:
-                    prot = (name_protected(abs_dir)
-                            or dir_has_repo(abs_dir) or not git_dir_ignored_or_outside(abs_dir))
-                except Exception:
-                    prot = True
-                if prot:
-                    for r in rs:
-                        counts["already_absent" if file_absent(r) else "kept_protected"] += 1
-                    continue
-                if rebuildable_dir_protected_now(abs_dir, root_rel, exclusions, cwds, held, cutoff_ns):
-                    for r in rs:
-                        if file_absent(r):
-                            counts["already_absent"] += 1
-                        else:
-                            counts["kept_with_session"] += 1
-                    continue
-                seen = [(r, probe(r, held)) for r in rs]
-                if any(s in ("changed", "open") for _, s in seen):
-                    for _, s in seen:
-                        counts[{"absent": "already_absent", "changed": "kept_changed", "open": "kept_open",
-                                "same": "kept_with_session"}[s]] += 1
-                    continue
-                for r, s in seen:
-                    if s == "absent":
-                        counts["already_absent"] += 1
-                    else:
-                        todo_rows.append(r)
-                # O(1) same-filesystem atomic rename inside build.lock using no-follow dir_fd; unlink happens outside.
-                qname = _quarantine_name(pfd, seq)
-                try:
-                    _rename_noreplace_at(pfd, orig_name, qname)
-                except OSError:
-                    qname = None
-                    if effect_occurred:
-                        counts["kept_changed"] += len(todo_rows)
-                        continue
-                    raise fail("delete_failed", rec)
-            finally:
-                os.close(pfd)
-        finally:
-            os.close(build_fd)
-        dirs_removed = _unlink_quarantined_rebuildable(dkey, rs, qname, todo_rows, counts)
-        effect_occurred = effect_occurred or counts["deleted"] > 0 or dirs_removed > 0
-    new = dict(rec, state="pruned", **counts, client=opts["--client"], agent=opts["--agent"], owner_word=word_id)
-    state.append(new)
-    return use_word(state, new, opts["--session"], schema_ver=schema_ver)
 
 
 # ---- recurring cold-offload classes (upload-only, R5) ----
@@ -6207,15 +6390,20 @@ def do_plan(cls, now):
 
 def _do_plan_inner(cls, now):
     max_bytes, max_files = archive_bounds()
+    held = load_held_paths(State())
+    real_cache = {"parents": {}}
     cutoff = now - datetime.timedelta(days=CLASSES[cls]["days"])
     cutoff_ns = int(cutoff.timestamp()) * 10**9
     state = State()
+    held = load_held_paths(state)
     if cls == "task-dirs":
         selected, unresolved = select_task_dirs(cutoff_ns, fail_on_unresolved=False)
+        selected, kept_held = _filter_held_candidates(cls, selected, held, cache=real_cache)
         _verify_selected_mounts(cls, selected)
-        candidates, _, excluded_covered, kept_before, _, _ = _filter_delta_candidates(
-            cls, selected, now, state, task_guards_cb=lambda: (task_dir_exclusions(), proc_cwds()),
+        candidates, _, excluded_covered, kept_before, kept_held_delta, _, _ = _filter_delta_candidates(
+            cls, selected, now, state, task_guards_cb=lambda: (task_dir_exclusions(), proc_cwds()), held=held,
         )
+        kept_held += kept_held_delta
         taken, left = _cut_units(candidates, max_bytes, max_files)
         out = {
             "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(taken),
@@ -6228,12 +6416,16 @@ def _do_plan_inner(cls, now):
             out["excluded_covered"] = excluded_covered
         if kept_before:
             out["kept_before"] = kept_before
+        if kept_held:
+            out["kept_held"] = kept_held
         return out
     now_ns = int(now.timestamp()) * 10**9
     sessions = select(cutoff_ns) if cls == "session-records" else select_cold_class(cls, cutoff_ns, now_ns=now_ns)
     # MF-R2-1: exercise read-only S1 FD-based (st_dev, mnt_id) verification in `plan` across all uploadable classes.
     _verify_selected_mounts(cls, sessions)
-    candidates, excluded_hl, excluded_covered, kept_before, _, _ = _filter_delta_candidates(cls, sessions, now, state)
+    candidates, excluded_hl, excluded_covered, kept_before, kept_held, _, _ = _filter_delta_candidates(
+        cls, sessions, now, state, held=held,
+    )
     taken, left = _cut_units(candidates, max_bytes, max_files)
     out = {
         "class": cls, "cutoff": cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"), "sessions": len(taken),
@@ -6247,6 +6439,8 @@ def _do_plan_inner(cls, now):
         out["excluded_covered"] = excluded_covered
     if kept_before:
         out["kept_before"] = kept_before
+    if kept_held:
+        out["kept_held"] = kept_held
     return out
 
 
@@ -6267,8 +6461,6 @@ def main(argv):
         verb, word, opts = parsed
         if verb == "plan":
             line = do_plan(word, now)
-        elif verb == "plan-rebuildable":
-            line = do_plan_rebuildable(now)
         elif verb == "upload" and "--verify" in opts:
             line = do_verify(opts["--verify"])
         elif verb == "upload" and "--reconcile-only" in opts:
@@ -6285,8 +6477,6 @@ def main(argv):
             line = do_judge(word)
         elif verb == "prune":
             line = do_prune(word, opts)
-        elif verb == "prune-rebuildable":
-            line = do_prune_rebuildable(word, opts)
         else:
             line = do_close(word, opts)
         raise Stop(0, None, line)

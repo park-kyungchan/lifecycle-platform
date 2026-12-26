@@ -215,6 +215,8 @@ class PolicyEnv:
                   self.agy, self.evals, self.units, self.corpus, self.reviews, self.private):
             os.makedirs(d, exist_ok=True)
         os.chmod(self.state, 0o700)
+        write_file(os.path.join(self.state, "held-paths.json"), json.dumps({"schema_version": 1, "held": []}))
+        os.chmod(os.path.join(self.state, "held-paths.json"), 0o600)
         self.rcp = write_file(os.path.join(tmp, "rcp.pub"), "PUB\n")
         self.cfg = write_file(os.path.join(tmp, "cfg.json"),
                               json.dumps({"remote": "r:x", "recipient": self.rcp}))
@@ -643,7 +645,12 @@ class PolicyPruneTest(unittest.TestCase):
             b":.file:///root/workspace/work/ws-credit-pool-usez\xeb\x02\xcb\xd0h\xcd\xd1\xbd2"
         )
         self.assertEqual(proto_uri_blob("file:///root/workspace/work/ws-credit-pool-use"), real_blob)
-        real_edu_blob = proto_uri_blob("file:///root/workspace/work/ws-edu-pool-use")
+        ws_neutral = os.path.join(self.e.tmp, "ws-credit-pool-use")
+        os.makedirs(ws_neutral)
+        ws_edu = os.path.join(self.e.tmp, "ws-edu-pool-use")
+        os.makedirs(ws_edu)
+        real_neutral_blob = proto_uri_blob(f"file://{ws_neutral}")
+        real_edu_blob = proto_uri_blob(f"file://{ws_edu}")
         long_dir = os.path.join(self.e.tmp, "d" * 128)
         os.makedirs(long_dir)
         long_uri = f"file://{long_dir}".encode("utf-8")
@@ -655,7 +662,7 @@ class PolicyPruneTest(unittest.TestCase):
         neutral_uri = f"file://{self.e.neutral}".encode("utf-8")
 
         cases = (
-            ("real_neutral", real_blob, True),
+            ("real_neutral", real_neutral_blob, True),
             ("real_protected", real_edu_blob, False),
             ("len_ge_128", proto_uri_blob(long_uri), True),
             ("len_too_short", proto_uri_blob(neutral_uri, length=6), False),

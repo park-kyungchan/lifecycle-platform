@@ -39,6 +39,7 @@ EXPECTED_HOOK_ERROR_CODES = frozenset({
     "store_unreadable",
     "store_record_failed",
     "holds_unresolved",
+    "held_paths_unreadable",
     "source_changed",
     "unsafe_hardlink",
     "mount_boundary_crossed",
@@ -60,17 +61,15 @@ EXPECTED_HOOK_ERROR_CODES = frozenset({
     "frozen_preconditions_unmet",
     "source_in_use",
     # The other codes ap-archive names (tests/test_ap_archive_openpgp.py).
-    "build_busy",
-    "build_lock_unavailable",
     "close_other_actor",
     "delete_failed",
     "into_not_empty",
-    "record_not_planned",
     "record_not_pruned",
     "record_not_restorable",
     "record_not_uploaded",
     "record_not_verified",
     "restore_mismatch",
+    "state_write_failed",
     "unknown_record",
     "upload_only_class",
     "usage",
@@ -80,6 +79,17 @@ EXPECTED_HOOK_ERROR_CODES = frozenset({
     "word_other_target",
     "word_use_refused",
     "work_root_differs",
+    "archive_bytes_missing",
+    "path_unknown",
+    "policy_apply_refused",
+    "policy_class_not_allowed",
+    "policy_mismatch",
+    "policy_missing",
+    "policy_not_active",
+    "policy_not_enforced",
+    "policy_profile_invalid",
+    "policy_unreadable",
+    "stopped",
 })
 
 HEALTHY_MOUNTINFO = (
@@ -137,6 +147,8 @@ class ApArchiveWave14Tests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.state_dir = self.tmp / "state"
         self.state_dir.mkdir(mode=0o700)
+        (self.state_dir / "held-paths.json").write_text('{"schema_version":1,"held":[]}\n', encoding="utf-8")
+        os.chmod(self.state_dir / "held-paths.json", 0o600)
         self.recip = self.tmp / "recipient.asc"
         self.recip.write_bytes(b"FAKE-PUBKEY")
         self.cfg = self.tmp / "backup.json"

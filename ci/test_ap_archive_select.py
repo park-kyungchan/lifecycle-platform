@@ -75,6 +75,9 @@ class ArchiveSelectTest(unittest.TestCase):
         self.base = self.tmp.name
         self.state = os.path.join(self.base, "state")
         os.makedirs(self.state, mode=0o700)
+        with open(os.path.join(self.state, "held-paths.json"), "w") as f:
+            json.dump({"schema_version": 1, "held": []}, f)
+        os.chmod(os.path.join(self.state, "held-paths.json"), 0o600)
         self.recip = os.path.join(self.base, "recipient.pub")
         with open(self.recip, "wb") as f:
             f.write(b"FAKE-RECIPIENT")
