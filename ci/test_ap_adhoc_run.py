@@ -2481,6 +2481,113 @@ class ApAdhocRunUnitTest(unittest.TestCase):
         self.assertNotIn("Traceback", r.stderr)
         self.assertEqual(json.loads(r.stderr)["code"], "front_end_list_unread")
 
+    # spec: specs/ap/review.md#R20
+    def test_third_look_at_one_act_needs_a_lead_decision(self) -> None:
+        # Spy that records whether the CLI or quota was touched.
+        marker = self.t / "cli-called"
+        spy = self.t / "spy-look-agy"
+        spy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, pathlib, sys\n"
+            "pathlib.Path(os.environ['CLI_MARKER']).write_text('yes', encoding='utf-8')\n"
+            "sys.stdout.write('ok\\n')\n",
+            encoding="utf-8",
+        )
+        spy.chmod(0o755)
+        pick_marker = self.t / "pick-called"
+        pick = self.t / "spy-look-pick"
+        pick.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib\n"
+            "pathlib.Path(os.environ['PICK_MARKER']).write_text('yes', encoding='utf-8')\n"
+            "print(json.dumps({'status': 'ok', 'account': 'a', 'home': os.environ['FAKE_HOME'], 'model': 'gemini-4-neon-high', 'effort': 'high'}))\n",
+            encoding="utf-8",
+        )
+        pick.chmod(0o755)
+        env = self._env(
+            AP_ADHOC_AGY_BIN=str(spy),
+            AP_ADHOC_AGY_PICK=str(pick),
+            CLI_MARKER=str(marker),
+            PICK_MARKER=str(pick_marker),
+        )
+        # 1) Two completed review records of one act -> third refused look_limit, nothing started, no picker/quota used.
+        self.assertEqual(self._call("my-act-1111111", "agy", "review", env=env).returncode, 0)
+        self.assertEqual(self._call("my-act-2222222", "agy", "review", env=env).returncode, 0)
+        marker.unlink(missing_ok=True)
+        pick_marker.unlink(missing_ok=True)
+        r = self._call("my-act-3333333", "agy", "review", env=env)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertEqual(json.loads(r.stderr)["code"], "look_limit")
+        self.assertFalse(marker.exists(), "CLI must not start on look_limit")
+        self.assertFalse(pick_marker.exists(), "picker/quota must not run on look_limit")
+        # 2) Same with --lead-decision runs.
+        r_ok = self._call("my-act-4444444", "agy", "review", "--lead-decision", "act-synthetic-2", env=env)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertEqual(json.loads(r_ok.stdout)["lead_decision"], "act-synthetic-2")
+        # 3) Two records, one with non-zero exit code -> third runs.
+        for tid, rc in (("mix-act-aaaaaaa", 0), ("mix-act-bbbbbbb", 1)):
+            (self.runs / f"{tid}.run.json").write_text(
+                json.dumps({"trace_id": tid, "task_class": "review", "exit_code": rc, "dry_run": False}),
+                encoding="utf-8",
+            )
+        self.assertEqual(self._call("mix-act-ccccccc", "agy", "review", env=env).returncode, 0)
+        # 4) lead-review trace ids are never counted or refused.
+        for tid in ("pr12-r3-p1-1111111", "pr12-r3-p1-2222222", "pr12-r3-p1-3333333",
+                    "pr12-r3-p1-again-1111111", "pr12-r3-p1-again-2222222", "pr12-r3-p1-again-3333333",
+                    "pr12-r3-p1-gate-1111111", "pr12-r3-p1-gate-2222222", "pr12-r3-p1-gate-3333333"):
+            r_lr = self._call(tid, "agy", "review", env=env)
+            self.assertEqual(r_lr.returncode, 0, (tid, r_lr.stderr))
+        # 5) Trace id without a 7..40 hex end is never counted or refused.
+        for tid in ("no-hex-act", "short-hex-abc123", "long-hex-" + "a" * 41):
+            (self.runs / f"{tid}.run.json").write_text(
+                json.dumps({"trace_id": tid, "task_class": "review", "exit_code": 0, "dry_run": False}),
+                encoding="utf-8",
+            )
+        self.assertEqual(self._call("no-hex-act", "agy", "review", env=env).returncode, 0)
+        self.assertEqual(self._call("short-hex-abc123", "agy", "review", env=env).returncode, 0)
+        self.assertEqual(self._call("long-hex-" + "a" * 41, "agy", "review", env=env).returncode, 0)
+        # 6) pr12-small beside two records of pr12-small-x is not counted for it.
+        for tid in ("pr12-small-x-1111111", "pr12-small-x-2222222"):
+            (self.runs / f"{tid}.run.json").write_text(
+                json.dumps({"trace_id": tid, "task_class": "review", "exit_code": 0, "dry_run": False}),
+                encoding="utf-8",
+            )
+        self.assertEqual(self._call("pr12-small-3333333", "agy", "review", env=env).returncode, 0)
+        # 7) Another task than review is never refused.
+        self.assertEqual(self._call("my-act-5555555", "agy", "bounded", env=env).returncode, 0)
+        # 8) Act names with regex/glob metacharacters are counted literally.
+        for tid in ("actXv1-1111111", "actXv1-2222222"):
+            (self.runs / f"{tid}.run.json").write_text(
+                json.dumps({"trace_id": tid, "task_class": "review", "exit_code": 0, "dry_run": False}),
+                encoding="utf-8",
+            )
+        self.assertEqual(self._call("act.v1-3333333", "agy", "review", env=env).returncode, 0)
+        lit_dir = self.t / "lit-runs"
+        lit_dir.mkdir()
+        (lit_dir / "a.run.json").write_text(
+            json.dumps({"trace_id": "a1*+?().$-1234567", "task_class": "review", "exit_code": 0, "dry_run": False}),
+            encoding="utf-8",
+        )
+        (lit_dir / "b.run.json").write_text(
+            json.dumps({"trace_id": "a[1]*+?().$-1234567", "task_class": "review", "exit_code": 0, "dry_run": False}),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.mod.count_act_looks("a[1]*+?().$", {lit_dir}), 1)
+        # 9) Invalid JSON and unreadable records are silently skipped, matching count_design_reviews.
+        bad_dir = self.t / "bad-runs"
+        bad_dir.mkdir()
+        (bad_dir / "bad.run.json").write_text("{not json", encoding="utf-8")
+        (bad_dir / "unread.run.json").mkdir()
+        (bad_dir / "good.run.json").write_text(
+            json.dumps({"trace_id": "skip-act-1234567", "task_class": "review", "exit_code": 0, "dry_run": False}),
+            encoding="utf-8",
+        )
+        self.assertEqual(self.mod.count_act_looks("skip-act", {bad_dir}), 1)
+        # 10) claude-print SKILL.md documents look_limit and --lead-decision.
+        skill = (ROOT / "content/skills/claude-print/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("look_limit", skill)
+        self.assertIn("--lead-decision", skill)
+
 
 if __name__ == "__main__":
     unittest.main()

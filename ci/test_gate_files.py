@@ -24,6 +24,7 @@ LEFT_OUT_ON_PURPOSE = {
     "content/runtime-references/OFFICIAL-DOCS.md": "doc checked by ci/check-content.py (synthetic in ci/test_check_content.py), not a check",
     "content/runtime-references/ONTOLOGY-USE.md": "generated reference doc scanned by ci/check-schema-use.py (synthetic in ci/test_check_schema_use.py) and checked by ci/test_ap_pg.py and ci/test_ops_drill_disk.py, not a check",
     "content/skills/agy-print/scripts/agy-pick": "skill script under test by ci/test_agy_pick.py and ci/test_ap_adhoc_run.py (parse_args), not a check",
+    "content/skills/claude-print/SKILL.md": "skill doc checked for look_limit wording in ci/test_ap_adhoc_run.py, not a check",
     "content/skills/claude-print/scripts/claude-pick": "skill script under test by ci/test_claude_pick.py and ci/test_ap_adhoc_run.py (parse_args), not a check",
     "content/skills/interview/assets/answers.js": "skill asset under test by ci/test_interview.py, not a check",
     "content/skills/interview/scripts/interview": "skill script under test by ci/test_interview.py, not a check",

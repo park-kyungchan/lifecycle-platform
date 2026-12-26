@@ -28,4 +28,4 @@ AP_REQUEST_SKIP=1 FORCE_PROMPT_CACHING_5M=1 CLAUDE_CONFIG_DIR=<home> timeout <se
 
 A bounded piece of writing works in the task's own worktree, with `--permission-mode acceptEdits`, `--allowedTools "Read,Edit,Write,Bash"`, a `timeout`, and a prompt that names the files it may change. Any other run writes nothing to a repository or the store.
 
-`ap-adhoc-run --runtime claude --task review` does a review run in one call and keeps a record of it. A counsel goes the same way, with `--task design --role counsel`, so that its cost and its use can be counted.
+`ap-adhoc-run --runtime claude --task review` does a review run in one call and keeps a record of it, refusing a third look at one act (`--trace-id` without its trailing `-<7 to 40 hex>`, outside `lead-review` parts) with `look_limit` unless `--lead-decision <key>` is given. A counsel goes the same way, with `--task design --role counsel`, so that its cost and its use can be counted.

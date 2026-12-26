@@ -26,6 +26,9 @@ Wave 11 Stage 1 provenance binding & immutable canonical family gating):
 8. Token counts of codex and claude runs are read from the CLI's own JSON output, as agy's are.
 9. A third external review of one design is refused unless the call names a Lead decision (--lead-decision).
    The design is keyed by its --target-artifact path without the revision suffix, never by --role.
+10. A third review run of one act is refused (look_limit) unless the call names a Lead decision (--lead-decision).
+    The act is --trace-id without its trailing -<7 to 40 hex>; lead-review part trace ids
+    (pr<n>-r<n>-p<n>[-(again|gate)]-<hex>) and trace ids without a hex end are never counted or refused.
 """
 from __future__ import annotations
 
@@ -280,6 +283,9 @@ DEFAULT_POLICY_PATH = "/etc/agent-platform/policy.json"
 DEFAULT_TIMEOUT_SECONDS = 300
 MAX_TIMEOUT_SECONDS = 5400
 MAX_DESIGN_REVIEWS = 2
+MAX_ACT_LOOKS = 2
+LOOK_HEX_RE = re.compile(r"-[0-9a-fA-F]{7,40}\Z")
+LEAD_REVIEW_TRACE_RE = re.compile(r"^pr\d+-r\d+-p\d+(?:-(?:again|gate))?-[0-9a-fA-F]{7,40}\Z")
 REVISION_SUFFIX_RE = re.compile(r"(?:[-_.](?:r|v|rev|round)\d+[a-z]?)+$", re.I)
 LEAD_DECISION_RE = re.compile(r"act-[A-Za-z0-9._-]{1,116}")
 KILL_GRACE_SECONDS = 15
@@ -692,6 +698,34 @@ def count_design_reviews(key: str, runs_dirs: set[Path]) -> int:
             obj = _load_policy_dict(sidecar)
             if (
                 obj.get("design_key") == key
+                and obj.get("task_class") == "review"
+                and obj.get("exit_code") == 0
+                and obj.get("dry_run") is False
+            ):
+                count += 1
+    return count
+
+
+def look_act(trace_id: str) -> str | None:
+    """Return the act of a review trace id without its trailing -<7 to 40 hex>, or None."""
+    if not isinstance(trace_id, str) or LEAD_REVIEW_TRACE_RE.match(trace_id):
+        return None
+    m = LOOK_HEX_RE.search(trace_id)
+    if not m or m.start() == 0:
+        return None
+    return trace_id[:m.start()]
+
+
+def count_act_looks(act: str, runs_dirs: set[Path]) -> int:
+    """The completed review runs of one act that the sidecars record."""
+    count = 0
+    for runs_dir in runs_dirs:
+        for sidecar in runs_dir.glob("*.run.json"):
+            obj = _load_policy_dict(sidecar)
+            rec_trace = obj.get("trace_id")
+            if (
+                isinstance(rec_trace, str)
+                and look_act(rec_trace) == act
                 and obj.get("task_class") == "review"
                 and obj.get("exit_code") == 0
                 and obj.get("dry_run") is False
@@ -2421,7 +2455,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--author-family", choices=VALID_MODEL_FAMILIES, default=None, help="Stage 1 author model family to exclude for independent cross-family review.")
     p.add_argument("--author-sidecar", default=None, help="Path to verified Stage 1 design ap-adhoc-run sidecar JSON.")
     p.add_argument("--target-artifact", default=None, help="Path to the artifact under review; required with --author-sidecar.")
-    p.add_argument("--lead-decision", default=None, help=f"Store key of the Lead decision that admits a review of a design already reviewed {MAX_DESIGN_REVIEWS} times.")
+    p.add_argument("--lead-decision", default=None, help=f"Store key of the Lead decision that admits a review of a design or act already reviewed {MAX_DESIGN_REVIEWS} times.")
     p.add_argument("--prompt-file", required=True, help="Path to UTF-8 prompt file.")
     p.add_argument("--context-file", action="append", default=[], help="Optional UTF-8 context file assembled into prompt (repeatable).")
     p.add_argument("--check-design-strict", action="store_true", help="Run `ap intent check-design --strict` on --target-artifact before LLM execution.")
@@ -2516,6 +2550,20 @@ def main(argv: list[str] | None = None) -> int:
                 f"{done} reviews of {design_key} recorded; another needs --lead-decision <key>",
                 exit_code=2,
             )
+
+    if args.task == "review":
+        act = look_act(args.trace_id)
+        if act is not None:
+            runs_dirs = {runs_dir.resolve()}
+            if is_production_policy(policy_path):
+                runs_dirs.add(Path(DEFAULT_RUNS_DIR).resolve())
+            done = count_act_looks(act, runs_dirs)
+            if done >= MAX_ACT_LOOKS and args.lead_decision is None:
+                refuse(
+                    "look_limit",
+                    f"{done} looks of {act} recorded; another needs --lead-decision <key>",
+                    exit_code=2,
+                )
 
     # 0-token pre-LLM strict design gate (explicit flag or auto-enabled for design reviews).
     should_check_design = bool(args.check_design_strict) or (

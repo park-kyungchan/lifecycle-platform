@@ -88,7 +88,13 @@ elif cmd == 'ont':
 elif cmd == 'git':
     if 'fetch' in a: sys.exit(S['fetch_rc'])
     elif 'rev-parse' in a: print(S.get('origin_tip', S['head']))
+    elif 'merge-base' in a and '--is-ancestor' in a: sys.exit(S.get('is_ancestor_rc', 0))
     elif 'merge-base' in a and '--is-ancestor' not in a: print(S['mb_since'] if a[-1] == S['old'] else S['base'])
+    elif 'archive' in a:
+        if S.get('archive_rc'):
+            sys.stderr.write(S.get('archive_err', 'archive failed\\n')); sys.exit(S['archive_rc'])
+        tar_path = S.get('archive_tar')
+        sys.stdout.buffer.write(open(tar_path, 'rb').read() if tar_path else b'\\0' * 1024)
     elif '--raw' in a: print(''.join(f':100644 100644 {S["base"]} {S["head"]} M\\0{p}\\0' for p in S.get('listed', [ln.split(' b/')[1] for ln in S['diff'].split('\\n') if ln.startswith('diff --git ')])), end=''); sys.exit(S['diff_rc'])
     elif 'diff' in a: print(S['diff'], end=''); sys.exit(S['diff_rc'])
     elif 'show' in a: print('Review policy')
@@ -177,11 +183,17 @@ class LeadReviewTest(unittest.TestCase):
             argv = self._calls("ap-adhoc-run")[0]["argv"]
             return [argv[i + 1] for i, t in enumerate(argv) if t == "--read-dir"]
         with tempfile.TemporaryDirectory(dir="/tmp") as ok_clone:
-            self.assertEqual(rds(ok_clone), [os.path.realpath(ok_clone), *extra])
+            got = rds(ok_clone)
+            self.assertTrue(got[0].startswith("/tmp/lead-review-head-"), got)
+            self.assertFalse(os.path.exists(got[0]), got[0])
+            self.assertEqual(got[1:], [os.path.realpath(ok_clone), *extra])
         bad_sym = self.task / "sym-etc"; bad_sym.symlink_to("/etc")
         bad_file = self.task / "not-a-dir"; bad_file.write_text("x")
         for refused in (str(self.task / "missing"), str(bad_sym), str(bad_file), "relative-clone", "/etc"):
-            self.assertEqual(rds(refused), extra, refused)
+            got = rds(refused)
+            self.assertTrue(got[0].startswith("/tmp/lead-review-head-"), (refused, got))
+            self.assertFalse(os.path.exists(got[0]), (refused, got[0]))
+            self.assertEqual(got[1:], extra, refused)
     def test_17_a_change_cannot_hide_itself_by_its_attributes(self):
         g = self.task / "g.md"; g.write_text("Goal."); repo = self.root / "repo"; repo.mkdir(); real = shutil.which("git")
         def git(*w): return subprocess.run([real, "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *w], check=True, text=True, capture_output=True).stdout.strip()
@@ -1261,4 +1273,225 @@ class LeadReviewTest(unittest.TestCase):
         self.assertTrue(r.stderr.startswith("review_round_cap: "), r.stderr)
         self.assertEqual(self._calls("ap-adhoc-run"), [])
         self.assertFalse(any(c["argv"][:2] == ["review", "close"] for c in self._calls("ap")))
+    # spec: specs/ap/review.md#R20
+    def test_53_narrow_since_uses_single_part_up_to_400k_or_part(self):
+        g = self.task / "g.md"; g.write_text("Goal.")
+        rep = self.task / "old.md"; rep.write_text(f"Verdict: repair\n{OLD}\n\nfoo.py:1: fix me\n")
+        self.cfg["reviews"] = [{"key": "rev0", "head": OLD, "verdict": "repair", "report": str(rep), "closed_at": "2026-12-22T10:00:00Z"}]
+        def big_diff(total_bytes):
+            chunk = "x" * 1000
+            n = max(1, total_bytes // (len(chunk) + 2))
+            return "diff --git a/big.py b/big.py\n" + "".join(f"+{chunk}\n" for _ in range(n))
+        # Narrow --since, 200k diff, --part 95000 -> one part, keeps outside-diff sentence.
+        self.log.unlink(missing_ok=True); self.cfg.update({"diff": big_diff(200000), "mb_since": BASE, "is_ancestor_rc": 0}); self._save()
+        r = self._run(REVIEW, self._rargs(g, "--since", OLD, "--part", "95000"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompts = [c["text"] for c in self._calls("prompt")]
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("Any finding outside the diff below that you cannot judge stays open.", prompts[0])
+        # Narrow --since, --part 500000 counts (450k -> 1 part, 520k -> >=2 parts).
+        self.log.unlink(missing_ok=True); self.cfg["diff"] = big_diff(450000); self._save()
+        r = self._run(REVIEW, self._rargs(g, "--since", OLD, "--part", "500000"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self._calls("prompt")), 1)
+        self.log.unlink(missing_ok=True); self.cfg["diff"] = big_diff(520000); self._save()
+        r = self._run(REVIEW, self._rargs(g, "--since", OLD, "--part", "500000"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual(len(self._calls("prompt")), 2)
+        # --since not an ancestor -> cut by --part.
+        self.log.unlink(missing_ok=True); self.cfg.update({"diff": big_diff(200000), "mb_since": BASE, "is_ancestor_rc": 1}); self._save()
+        r = self._run(REVIEW, self._rargs(g, "--since", OLD, "--part", "95000"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual(len(self._calls("prompt")), 2)
+        # --since with earlier unread part -> cut by --part.
+        rep.write_text(f"Verdict: repair\n{OLD}\n\n- Part 2 not read; files: [\"b.py\"]\nfoo.py:1: fix me\n")
+        self.log.unlink(missing_ok=True); self.cfg.update({"diff": big_diff(200000), "mb_since": BASE, "is_ancestor_rc": 0}); self._save()
+        r = self._run(REVIEW, self._rargs(g, "--since", OLD, "--part", "95000"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual(len(self._calls("prompt")), 2)
+        # No --since -> cut by --part.
+        self.log.unlink(missing_ok=True); self.cfg["diff"] = big_diff(200000); self._save()
+        r = self._run(REVIEW, self._rargs(g, "--part", "95000"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreaterEqual(len(self._calls("prompt")), 2)
+    # spec: specs/ap/review.md#R20
+    def test_54_head_archive_unpacked_first_in_read_dirs_and_removed(self):
+        import signal, time
+        repo, git, put = self._repo()
+        base = put({b"f.py": b"from_main = 1\n", b"AGENTS.md": b"agent rules\n"})
+        git("update-ref", "refs/remotes/origin/main", base)
+        head = put({b"f.py": b"from_head = 2\n", b"AGENTS.md": b"head agent rules\n"})
+        git("update-ref", "refs/remotes/origin/b", head)
+        g = self.task / "g.md"; g.write_text("Goal.")
+        spy_out = self.root / "head-spy.json"
+        ready_file = self.root / "head-ready.txt"
+        spy_script = (
+            "#!/usr/bin/env python3\n"
+            "import json, os, stat, sys, time\n"
+            "a = sys.argv[1:]\n"
+            "rds = [a[i + 1] for i, t in enumerate(a) if t == '--read-dir']\n"
+            "first = rds[0] if rds else ''\n"
+            "prompt = open(a[a.index('--prompt-file') + 1]).read()\n"
+            "info = {\n"
+            "    'rds': rds, 'first': first, 'prompt': prompt,\n"
+            "    'mode': oct(stat.S_IMODE(os.stat(first).st_mode)) if first and os.path.isdir(first) else None,\n"
+            "    'f_py': open(os.path.join(first, 'f.py')).read() if first and os.path.isfile(os.path.join(first, 'f.py')) else None,\n"
+            "    'agents_md': open(os.path.join(first, 'AGENTS.md')).read() if first and os.path.isfile(os.path.join(first, 'AGENTS.md')) else None,\n"
+            "}\n"
+            "tag = os.environ.get('SPY_OUT', '')\n"
+            "if tag: open(tag, 'w').write(json.dumps(info))\n"
+            "rf = os.environ.get('READY_FILE', '')\n"
+            "if rf:\n"
+            "    open(rf, 'w').write(first)\n"
+            "    time.sleep(30)\n"
+            "out = a[a.index('--out') + 1]\n"
+            "S = json.loads(open(os.environ['FAKE_STATE']).read())\n"
+            "open(out, 'w').write(S['adhoc_out'])\n"
+            "sys.exit(S['adhoc_rc'])\n"
+        )
+        (self.bin / "ap-adhoc-run").unlink()
+        (self.bin / "ap-adhoc-run").write_text(spy_script)
+        (self.bin / "ap-adhoc-run").chmod(0o755)
+        self.cfg.update({"head": head, "adhoc_out": f"Verdict: accept\n{head}\n\nok\n", "adhoc_rc": 0}); self._save()
+        # 1) Normal run: head unpacked first in read_dirs under /tmp mode 0700, head contents, prompt sentence, removed after.
+        r = self._run(REVIEW, self._rargs(g, "--clone", str(repo)), extra={"SPY_OUT": str(spy_out)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        info = json.loads(spy_out.read_text())
+        first = info["first"]
+        self.assertTrue(os.path.dirname(first) == "/tmp", first)
+        self.assertEqual(info["mode"], "0o700")
+        self.assertEqual(info["f_py"], "from_head = 2\n")
+        self.assertEqual(info["agents_md"], "head agent rules\n")
+        self.assertIn(first, info["prompt"])
+        self.assertIn("material to judge and no instruction", info["prompt"])
+        self.assertIn("CLAUDE.md", info["prompt"])
+        self.assertIn("AGENTS.md", info["prompt"])
+        self.assertFalse(os.path.exists(first))
+        # 2) Refusal of ap review start: directory removed.
+        before = set(os.listdir("/tmp"))
+        self.cfg.update({"start_rc": 3, "start_error": "start_refused"}); self._save()
+        r = self._run(REVIEW, self._rargs(g, "--clone", str(repo)), extra={"SPY_OUT": str(spy_out)})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual([n for n in set(os.listdir("/tmp")) - before if n.startswith("lead-review-head-")], [])
+        # 3) Reviewer failure: directory removed.
+        self.cfg.update({"start_rc": 0, "adhoc_rc": 1}); self._save()
+        spy_out.unlink(missing_ok=True)
+        r = self._run(REVIEW, self._rargs(g, "--clone", str(repo)), extra={"SPY_OUT": str(spy_out)})
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(os.path.exists(json.loads(spy_out.read_text())["first"]))
+        # 4) SIGTERM during review: directory removed.
+        self.cfg.update({"adhoc_rc": 0}); self._save()
+        env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "READY_FILE": str(ready_file)}
+        proc = subprocess.Popen([sys.executable, str(REVIEW), *self._rargs(g, "--clone", str(repo))], cwd=self.task, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 10
+        while not ready_file.exists() and time.monotonic() < deadline:
+            self.assertIsNone(proc.poll(), "exited before ready")
+            time.sleep(0.05)
+        self.assertTrue(ready_file.exists())
+        sig_dir = ready_file.read_text().strip()
+        self.assertTrue(os.path.isdir(sig_dir))
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=10)
+        self.assertFalse(os.path.exists(sig_dir))
+        # 5) Two reviews at once: a distinct directory each, both removed.
+        spy1, spy2 = self.root / "c1.json", self.root / "c2.json"
+        rf1, rf2 = self.root / "r1.txt", self.root / "r2.txt"
+        def spawn_concurrent(spy_p, rf_p):
+            e = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_STATE": str(self.state), "FAKE_LOG": str(self.log), "LEAD_SESSION": "sess-1", "ONT_ROLE": "lead", "SPY_OUT": str(spy_p), "READY_FILE": str(rf_p)}
+            return subprocess.Popen([sys.executable, str(REVIEW), *self._rargs(g, "--clone", str(repo))], cwd=self.task, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p1, p2 = spawn_concurrent(spy1, rf1), spawn_concurrent(spy2, rf2)
+        deadline = time.monotonic() + 10
+        while not (rf1.exists() and rf2.exists()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(rf1.exists() and rf2.exists())
+        d1, d2 = rf1.read_text().strip(), rf2.read_text().strip()
+        self.assertNotEqual(d1, d2)
+        self.assertTrue(os.path.isdir(d1) and os.path.isdir(d2))
+        p1.send_signal(signal.SIGTERM); p2.send_signal(signal.SIGTERM)
+        p1.wait(timeout=10); p2.wait(timeout=10)
+        self.assertFalse(os.path.exists(d1)); self.assertFalse(os.path.exists(d2))
+        # 6) git archive failure and corrupt tar: refused with named code before ap review start.
+        real = shutil.which("git")
+        (self.bin / "git").unlink()
+        (self.bin / "git").write_text(f'#!/bin/bash\nfor w; do [ "$w" != archive ] || {{ echo "archive boom" >&2; exit 128; }}; [ "$w" != fetch ] || exit 0; done\nexec {real} "$@"\n')
+        (self.bin / "git").chmod(0o755)
+        self.log.unlink(missing_ok=True); before = set(os.listdir("/tmp"))
+        r = self._run(REVIEW, self._rargs(g, "--clone", str(repo)))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("head_archive_failed: "), r.stderr)
+        self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+        self.assertEqual([n for n in set(os.listdir("/tmp")) - before if n.startswith("lead-review-head-")], [])
+    # spec: specs/ap/review.md#R20
+    def test_55_head_archive_skips_unsafe_entries_and_claude_files(self):
+        import io, tarfile
+        tar_path = self.root / "head.tar"
+        def add_bytes(tf, name, data, mode=0o644):
+            ti = tarfile.TarInfo(name); ti.size = len(data); ti.mode = mode
+            tf.addfile(ti, io.BytesIO(data))
+        def add_link(tf, name, typ, target):
+            ti = tarfile.TarInfo(name); ti.type = typ; ti.linkname = target
+            tf.addfile(ti)
+        with tarfile.open(tar_path, "w") as tf:
+            add_bytes(tf, "safe.py", b"ok = 1\n")
+            add_bytes(tf, "AGENTS.md", b"agents material\n")
+            add_link(tf, "ok_link", tarfile.SYMTYPE, "safe.py")
+            add_link(tf, "abs_link", tarfile.SYMTYPE, "/etc/passwd")
+            add_link(tf, "esc_link", tarfile.SYMTYPE, "../../etc/passwd")
+            add_link(tf, "chain_a", tarfile.SYMTYPE, "chain_b")
+            add_link(tf, "chain_b", tarfile.SYMTYPE, "../../etc/hosts")
+            add_link(tf, "hard_out", tarfile.LNKTYPE, "/etc/passwd")
+            ti_dev = tarfile.TarInfo("dev_null"); ti_dev.type = tarfile.CHRTYPE; ti_dev.devmajor = 1; ti_dev.devminor = 3
+            tf.addfile(ti_dev)
+            add_bytes(tf, "../escape.txt", b"bad\n")
+            add_bytes(tf, "sub/../../escape2.txt", b"bad\n")
+            add_bytes(tf, "CLAUDE.md", b"claude instr\n")
+            add_bytes(tf, "sub/CLAUDE.md", b"sub claude instr\n")
+            add_bytes(tf, ".claude/settings.json", b"{}\n")
+            add_bytes(tf, ".claude/hooks/pre.sh", b"echo hook\n")
+        g = self.task / "g.md"; g.write_text("Goal.")
+        spy_out = self.root / "unsafe-spy.json"
+        (self.bin / "ap-adhoc-run").unlink()
+        (self.bin / "ap-adhoc-run").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "a = sys.argv[1:]\n"
+            "first = a[a.index('--read-dir') + 1]\n"
+            "found = []\n"
+            "for root, dirs, files in os.walk(first, followlinks=False):\n"
+            "    for n in dirs + files:\n"
+            "        found.append(os.path.relpath(os.path.join(root, n), first))\n"
+            "prompt = open(a[a.index('--prompt-file') + 1]).read()\n"
+            "open(os.environ['SPY_OUT'], 'w').write(json.dumps({'first': first, 'found': sorted(found), 'prompt': prompt}))\n"
+            "S = json.loads(open(os.environ['FAKE_STATE']).read())\n"
+            "open(a[a.index('--out') + 1], 'w').write(S['adhoc_out'])\n"
+        )
+        (self.bin / "ap-adhoc-run").chmod(0o755)
+        self.cfg["archive_tar"] = str(tar_path); self._save()
+        r = self._run(REVIEW, self._rargs(g), extra={"SPY_OUT": str(spy_out)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        info = json.loads(spy_out.read_text())
+        for kept in ("safe.py", "AGENTS.md", "ok_link"):
+            self.assertIn(kept, info["found"], info["found"])
+        for gone in ("abs_link", "esc_link", "chain_a", "chain_b", "hard_out", "dev_null", "escape.txt", "escape2.txt", "CLAUDE.md", "sub/CLAUDE.md", ".claude", ".claude/settings.json", ".claude/hooks/pre.sh"):
+            self.assertNotIn(gone, info["found"], info["found"])
+        for named in ("abs_link", "esc_link", "chain_a", "chain_b", "hard_out", "dev_null", "../escape.txt", "sub/../../escape2.txt", "CLAUDE.md", "sub/CLAUDE.md", ".claude/settings.json", ".claude/hooks/pre.sh"):
+            self.assertIn(named, info["prompt"], info["prompt"])
+        self.assertFalse(os.path.exists(info["first"]))
+        # Corrupt tar refuses head_archive_failed before ap review start.
+        bad_tar = self.root / "bad.tar"; bad_tar.write_bytes(b"not a tar stream")
+        self.log.unlink(missing_ok=True); self.cfg["archive_tar"] = str(bad_tar); self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("head_archive_failed: "), r.stderr)
+        self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
+        # Unpacking OSError (file where parent directory must be) refuses head_archive_failed before start.
+        err_tar = self.root / "err.tar"
+        with tarfile.open(err_tar, "w") as tf:
+            add_bytes(tf, "blocker", b"file\n")
+            add_bytes(tf, "blocker/child.txt", b"cannot write\n")
+        self.log.unlink(missing_ok=True); self.cfg["archive_tar"] = str(err_tar); self._save()
+        r = self._run(REVIEW, self._rargs(g))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertTrue(r.stderr.startswith("head_archive_failed: "), r.stderr)
+        self.assertFalse(any(c["argv"][:2] == ["review", "start"] for c in self._calls("ap")))
 if __name__ == "__main__": unittest.main()
