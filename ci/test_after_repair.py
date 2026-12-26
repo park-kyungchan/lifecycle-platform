@@ -91,6 +91,11 @@ elif cmd == "ont":
 elif cmd == "git":
     if "fetch" in argv:
         sys.exit(0)
+    elif "archive" in argv:
+        import io, tarfile
+        buf = io.BytesIO(); tarfile.open(fileobj=buf, mode="w").close(); sys.stdout.buffer.write(buf.getvalue())
+    elif "ls-tree" in argv:
+        sys.exit(0)
     elif "rev-parse" in argv:
         print(state["head"])
     elif "merge-base" in argv and "--is-ancestor" not in argv:
