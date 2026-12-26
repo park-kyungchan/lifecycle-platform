@@ -3338,6 +3338,9 @@ class TestHostsGateAlertsTotalsLimits(ObservatoryTestBase):
                 self._is_file_exc = is_file_exc
                 self._stat_exc = stat_exc
 
+            def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
             def is_file(self, *, follow_symlinks: bool = True) -> bool:
                 if self._is_file_exc is not None:
                     raise self._is_file_exc
