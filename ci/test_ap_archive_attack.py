@@ -144,7 +144,8 @@ class AttackTest(unittest.TestCase):
     # 6. Deeply nested JSON object raises RecursionError -> whole prune crashes instead of keeping only that session.
     def test_deep_nested_json_object_kept_and_neighbor_deleted(self):
         cwd = self.neutral_cwd()
-        deep = ('{"a":' * 10000) + f'{{"cwd":{json.dumps(cwd)}}}' + ('}' * 10000)
+        # Deeper than the limit of every Python that runs this: the limit of the C scanner differs between versions.
+        deep = ('{"a":' * 500000) + f'{{"cwd":{json.dumps(cwd)}}}' + ('}' * 500000)
         j_bad = self.e.make_session("-root-workspace-neutral", "s-deep", [deep])
         j_ok = self.e.make_session("-root-workspace-neutral", "s-ok", [{"cwd": cwd}])
         rid = self.e.upload_and_verify("session-records")
