@@ -26,6 +26,7 @@
     "ontology/**",
     "rust-toolchain.toml",
     "schemas/lifecycle-arch-snapshot-v1.schema.json",
+    "schemas/observatory-record-v2.schema.json",
     "scripts/ap-adhoc-run",
     "scripts/ap-batch-claude",
     "scripts/ap-batch-vertex",

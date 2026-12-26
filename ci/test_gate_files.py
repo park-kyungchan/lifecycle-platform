@@ -39,7 +39,6 @@ LEFT_OUT_ON_PURPOSE = {
     "docs/designs/drive-ultra-consolidation.md": "design doc listed as a no_test path in ci/test_ci_lists.py, not a check",
     "docs/runbooks/ap-pg.md": "runbook doc checked by ci/test_ap_academy_move.py, ci/test_ap_pg.py, ci/test_ops_drill_disk.py, and ci/test_private_database.py, not a check",
     "docs/runbooks/recover-host.md": "runbook doc checked by ci/test_ap_pg.py, not a check",
-    "schemas/observatory-record-v2.schema.json": "schema of the record that scripts/ap-observatory-record writes, read by ci/test_observatory_record.py, not a check",
     "scripts/ap-academy-backup": "production script under test by scripts/test-backup-store.sh, not a check",
     "scripts/ap-academy-move": "production script under test by ci/test_ap_academy_move.py and ci/test_private_database.py, not a check",
     "scripts/ap-academy-rehearse": "production script under test by ci/test_ap_academy_rehearse.py and ci/test_private_database.py, not a check",
