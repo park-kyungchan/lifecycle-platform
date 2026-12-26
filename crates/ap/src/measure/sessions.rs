@@ -513,7 +513,7 @@ fn stage_from_bytes(
             .and_then(|c| c.get("code"))
             .and_then(Value::as_str)
             .is_some_and(|c| c == "driver_gone" || c == "pc_patch_waiting");
-    let raw = if (state == "running" && stable) || (dead_closed && run_object_key.is_some()) {
+    let raw = if (state == "running" && stable) || dead_closed {
         Some(Value::Object(o.clone()))
     } else {
         None
@@ -3006,6 +3006,16 @@ fn close_dead_records(
             found_by_record.entry(rec.to_owned()).or_insert(i);
         }
     }
+    let matching_running_run =
+        |found: &[(String, Value)], ro_key: Option<&str>, record_path: &str| -> Option<usize> {
+            let idx = match ro_key {
+                Some(key) => found_idx.get(key).copied(),
+                None => found_by_record.get(record_path).copied(),
+            }?;
+            (found[idx].1["status"] == "running"
+                && found[idx].1["record"].as_str() == Some(record_path))
+            .then_some(idx)
+        };
     let mut closed: u64 = 0;
     let mut left: u64 = 0;
     let mut candidates: Vec<(usize, crate::run::DeadCandidate)> = Vec::new();
@@ -3028,10 +3038,7 @@ fn close_dead_records(
                 None => left += 1,
             }
         } else if let Some(rec) = stage.raw.take()
-            && let Some(key) = stage.run_object_key.as_deref()
-            && let Some(&idx) = found_idx.get(key)
-            && found[idx].1["status"] == "running"
-            && found[idx].1["record"].as_str() == Some(stage.path.as_str())
+            && matching_running_run(found, stage.run_object_key.as_deref(), &stage.path).is_some()
         {
             retries.push((stage_idx, rec));
         }
@@ -3084,14 +3091,7 @@ fn close_dead_records(
             .filter(|k| !k.is_empty())
             .map(str::to_owned);
         stage.run_object_key = ro_key.clone();
-        let idx = match ro_key.as_deref() {
-            Some(key) => found_idx.get(key).copied(),
-            None => found_by_record.get(&stage.path).copied(),
-        };
-        if let Some(idx) = idx
-            && found[idx].1["status"] == "running"
-            && found[idx].1["record"].as_str() == Some(stage.path.as_str())
-        {
+        if let Some(idx) = matching_running_run(found, ro_key.as_deref(), &stage.path) {
             let key = found[idx].0.clone();
             let role = found[idx].1["role"].as_str().unwrap_or_default().to_owned();
             match crate::run::close_run_object(s, store, &key, &role, &stage.path, &updated) {
@@ -3114,24 +3114,18 @@ fn close_dead_records(
             break;
         }
         let stage = &stages[stage_idx];
-        let Some(key) = stage.run_object_key.as_deref() else {
+        let Some(idx) = matching_running_run(found, stage.run_object_key.as_deref(), &stage.path)
+        else {
             continue;
         };
-        let Some(&idx) = found_idx.get(key) else {
-            continue;
-        };
-        if found[idx].1["status"] != "running"
-            || found[idx].1["record"].as_str() != Some(stage.path.as_str())
-        {
-            continue;
-        }
         retried += 1;
+        let key = found[idx].0.clone();
         let role = found[idx].1["role"].as_str().unwrap_or_default().to_owned();
-        match crate::run::close_run_object(s, store, key, &role, &stage.path, &rec) {
+        match crate::run::close_run_object(s, store, &key, &role, &stage.path, &rec) {
             Ok(_) => {
                 found[idx].1["status"] = json!("closed");
                 found[idx].1["state"] = json!("killed");
-                changed.insert(found[idx].0.clone());
+                changed.insert(key);
             }
             Err(_) => {
                 *failed.entry("close_run".into()).or_default() += 1;

@@ -7876,3 +7876,106 @@ fn dead_record_with_null_run_object_key_closes_matching_running_object() {
     let after: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
     assert_eq!(after["state"], "killed");
 }
+
+// spec: specs/ap/run.md#R25
+// spec: specs/ap/measure.md#R8
+// spec: specs/ap/run-object.md#R14
+#[test]
+fn dead_record_with_null_run_object_key_retries_close_without_rewriting() {
+    let bed = Bed::new();
+    let mut f = Fake::new(&bed.dir);
+    f.wall = epoch("2026-11-20T12:00:00Z");
+    f.refuse_close_run = true;
+
+    let mut rec = dead_rec_fixture(
+        &bed,
+        "ap-run-00000000-0000-0000-0000-000000000403.scope".into(),
+        json!({
+            "pid": 4403,
+            "start_ticks": 1,
+            "boot_id": "boot-test",
+            "machine_id": "machine-test",
+            "pid_ns": "pid:[4026531836]",
+        }),
+    );
+    rec["run_object"] = json!({"key": null, "start": "applied", "close": null});
+    let p = write_dead_fixture(
+        &bed,
+        "units/ro/null-key-retry.md.run.json",
+        &rec,
+        "2026-11-20T11:00:00Z",
+    );
+    let rec_path = p.to_str().unwrap().to_owned();
+    f.put(
+        "run",
+        "run-null-key-retry",
+        json!({
+            "role": "implementer", "runtime": "claude", "model": OPUS,
+            "status": "running", "started_at": "2026-11-20T10:00:00Z",
+            "record": rec_path, "session": "s-dead"
+        }),
+    );
+
+    // Pass 1: record is closed as dead, store refuses close_run.
+    let (p1, status1) = measure::run(&mut f, &bed.args("2026-11-18")).unwrap();
+    assert_eq!(status1, 3, "{p1}");
+    assert_eq!(p1["records"]["closed"], 1, "{p1}");
+    assert_eq!(p1["records"]["left"], 0, "{p1}");
+    assert_eq!(p1["failed"]["close_run"], 1, "{p1}");
+    assert_eq!(f.run_of("record", &rec_path)["status"], "running");
+    let bytes_after_p1 = std::fs::read(&p).unwrap();
+    let after_p1: Value = serde_json::from_slice(&bytes_after_p1).unwrap();
+    assert_eq!(after_p1["state"], "killed");
+    assert!(after_p1["run_object"]["key"].is_null());
+    let closes_p1: Vec<_> = f
+        .calls
+        .iter()
+        .filter(|(_, b)| b["action_type"] == "close_run")
+        .collect();
+    assert_eq!(closes_p1.len(), 1, "{closes_p1:?}");
+    assert_eq!(
+        closes_p1[0].1["parameters"]["run"]["native_key"],
+        "run-null-key-retry"
+    );
+
+    // Pass 2: store accepts close_run; object closes by record path without rewriting the record.
+    f.refuse_close_run = false;
+    let p2 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(p2["records"]["closed"], 0, "{p2}");
+    assert_eq!(p2["records"]["left"], 0, "{p2}");
+    assert_eq!(p2["failed"], json!({}), "{p2}");
+    assert_eq!(f.run_of("record", &rec_path)["status"], "closed");
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        bytes_after_p1,
+        "retry must not change record bytes"
+    );
+    let closes_p2: Vec<_> = f
+        .calls
+        .iter()
+        .filter(|(_, b)| b["action_type"] == "close_run")
+        .collect();
+    assert_eq!(closes_p2.len(), 2, "{closes_p2:?}");
+    assert_eq!(
+        closes_p2[1].1["parameters"]["run"]["native_key"],
+        "run-null-key-retry"
+    );
+
+    // Pass 3: already closed; does nothing and leaves record bytes unchanged.
+    let p3 = bed.pass(&mut f, "2026-11-18");
+    assert_eq!(p3["records"]["closed"], 0, "{p3}");
+    assert_eq!(p3["records"]["left"], 0, "{p3}");
+    assert_eq!(p3["failed"], json!({}), "{p3}");
+    assert_eq!(f.run_of("record", &rec_path)["status"], "closed");
+    assert_eq!(
+        std::fs::read(&p).unwrap(),
+        bytes_after_p1,
+        "third pass must not change record bytes"
+    );
+    let closes_p3 = f
+        .calls
+        .iter()
+        .filter(|(_, b)| b["action_type"] == "close_run")
+        .count();
+    assert_eq!(closes_p3, 2, "third pass must not call close_run again");
+}
