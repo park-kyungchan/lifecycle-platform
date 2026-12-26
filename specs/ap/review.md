@@ -34,3 +34,5 @@ Design basis (corpus citations):
 - CLI: `ap review <start|close|revoke|reap|gate> < request.json`
 - Implementation: `crates/ap/src/review.rs`
 - Tests: `crates/ap/tests/review.rs`
+
+On a `repair` verdict, `lead-review` runs `content/skills/lead/scripts/after-repair` after storing the verdict and printing the report; those lines are advice and no gate.

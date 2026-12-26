@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Show outcomes of past repair-to-next-review mends for a repository (advice only, never a gate)."""
+import json, os, re, signal, subprocess, sys, tempfile, time
+from pathlib import Path
+
+ADVICE = "Mend the named finding and its test, nothing else. If that needs over 150 lines, have the whole read once before the next review."
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+PR_RE = re.compile(r"^[1-9][0-9]*$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+BUCKETS = (("<=50", lambda n: n <= 50), ("51-150", lambda n: 50 < n <= 150), (">150", lambda n: n > 150))
+_active_pgid = None
+
+def _kill_pg(pgid):
+    if pgid:
+        try: os.killpg(pgid, signal.SIGKILL)
+        except OSError: pass
+
+def _on_term(_signum, _frame):
+    _kill_pg(_active_pgid); sys.exit(143)
+
+def run_proc(argv, stdin_text=None, deadline=None):
+    global _active_pgid
+    rem = None if deadline is None else deadline - time.monotonic()
+    if rem is not None and rem <= 0: return None
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace", start_new_session=True)
+    except OSError: return 127, ""
+    _active_pgid = proc.pid
+    try:
+        out, _ = proc.communicate(input=stdin_text, timeout=rem)
+        return proc.returncode, out
+    except subprocess.TimeoutExpired:
+        _kill_pg(proc.pid); proc.wait(); return None
+    finally:
+        _active_pgid = None
+
+def load_memo(path):
+    try: data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError): return {}
+    if not isinstance(data, dict): return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0}
+
+def save_memo(path, data):
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".after-repair.", dir=str(path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, sort_keys=True); fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, path); tmp = None
+    except OSError: pass
+    finally:
+        if tmp:
+            try: os.unlink(tmp)
+            except OSError: pass
+
+def find_clone(repo):
+    env_clone = os.environ.get("LEAD_CLONE")
+    if env_clone and os.path.isdir(env_clone): return env_clone
+    pol_path = Path(os.environ.get("AP_POLICY_FILE") or "/etc/agent-platform/policy.json")
+    try:
+        repos = json.loads(pol_path.read_text(encoding="utf-8")).get("repositories", {})
+        for name, cfg in repos.items():
+            if name.lower() == repo.lower() and isinstance(cfg, dict) and os.path.isdir(cfg.get("clone", "")):
+                return cfg["clone"]
+    except (OSError, ValueError, AttributeError): pass
+    fallback = f"/root/workspace/platforms/{repo.split('/', 1)[1]}"
+    return fallback if os.path.isdir(fallback) else None
+
+def field(obj, name):
+    val = (obj.get("head") or {}).get("fields", {}).get(name)
+    return val.get("value") if isinstance(val, dict) else None
+
+def fetch_reviews(deadline):
+    q = {"object_type": "review", "where": {"all": [{"eq": ["kind", "packet"]}, {"eq": ["status", "closed"]}]}, "limit": 200}
+    found, seen_cont = [], set()
+    for _ in range(50):
+        res = run_proc(["ont", "search"], json.dumps(q), deadline)
+        if res is None or res[0] != 0: return None
+        try: data = json.loads(res[1])
+        except ValueError: return None
+        if not isinstance(data, dict) or data.get("status") not in (None, "ok"): return None
+        result = data.get("result") or {}
+        objs = result.get("objects")
+        if not isinstance(objs, list): return None
+        found.extend(objs)
+        cont = result.get("continuation")
+        if not cont or not isinstance(cont, str) or cont in seen_cont: return found
+        seen_cont.add(cont); q["continuation"] = cont
+    return found
+
+def main(argv):
+    signal.signal(signal.SIGTERM, _on_term)
+    fill = "--fill" in argv
+    pos = [x for x in argv if x != "--fill"]
+    if len(pos) != 2 or not REPO_RE.match(pos[0]) or any(s in (".", "..") for s in pos[0].split("/")) or not PR_RE.match(pos[1]):
+        return 2
+    repo, target_pr = pos[0], int(pos[1])
+    deadline = None if fill else (time.monotonic() + 4.0)
+    objs = fetch_reviews(deadline)
+    if objs is None: return 1
+    by_pr = {}
+    for o in objs:
+        rname = field(o, "repository")
+        pr, head, verdict = field(o, "pull_request"), field(o, "head"), field(o, "verdict")
+        if not isinstance(rname, str) or rname.lower() != repo.lower(): continue
+        if not isinstance(pr, int) or isinstance(pr, bool) or not isinstance(head, str) or not HEX40_RE.match(head) or verdict not in ("repair", "accept"): continue
+        at = str(field(o, "closed_at") or field(o, "started_at") or "")
+        key = str((o.get("id") or {}).get("native_key") or "")
+        by_pr.setdefault(pr, []).append((at, key, head, verdict))
+    pairs, seen_pairs, repair_num = [], set(), 0
+    for pr, events in by_pr.items():
+        events.sort()
+        distinct, seen_repair_heads = [], set()
+        for at, _key, head, verdict in events:
+            if verdict == "repair":
+                if head in seen_repair_heads: continue
+                seen_repair_heads.add(head)
+            distinct.append((at, head, verdict))
+        if pr == target_pr:
+            repair_num = len(seen_repair_heads)
+        for i, (at, h1, verdict) in enumerate(distinct):
+            if verdict != "repair": continue
+            for _, h2, out in distinct[i + 1:]:
+                if h2 != h1:
+                    pkey = f"{h1}..{h2}"
+                    if pkey not in seen_pairs:
+                        seen_pairs.add(pkey); pairs.append((pkey, h1, h2, out, at))
+                    break
+    memo_path = Path(os.environ.get("AFTER_REPAIR_MEMO") or "/var/lib/agent-platform/after-repair.json")
+    memo, dirty, missing = load_memo(memo_path), False, set()
+    clone = find_clone(repo)
+    for pkey, h1, h2, _out, _at in pairs:
+        if pkey in memo: continue
+        if not clone: continue
+        res = run_proc(["git", "-C", clone, "diff", "--numstat", h1, h2], deadline=deadline)
+        if res is None: break
+        if res[0] != 0: missing.add(pkey); continue
+        memo[pkey] = sum(int(a) + int(d) for ln in res[1].splitlines() for a, d in [ln.split("\t", 2)[:2]] if a.isdigit() and d.isdigit())
+        dirty = True
+    if dirty or (fill and not memo_path.exists()): save_memo(memo_path, memo)
+    if fill: return 0
+    usable = [(memo[pkey], out, at) for pkey, _h1, _h2, out, at in pairs if pkey in memo]
+    total = len(pairs) - len(missing)
+    if total > 0 and len(usable) * 100 < total * 90: return 0
+    if usable:
+        since = min(at for _, _, at in usable)[:10] or "unknown"
+        print(f"after-repair {repo}#{target_pr} (repair #{repair_num}): {len(usable)} past mends since {since}")
+        for label, pred in BUCKETS:
+            items = [u for u in usable if pred(u[0])]
+            if not items: continue
+            acc = sum(1 for _, out, _ in items if out == "accept")
+            print(f"  {label} lines: {acc}/{len(items)} ({round(acc * 100 / len(items))}%) accepted, {len(items) - acc} repaired again")
+    else:
+        print(f"after-repair {repo}#{target_pr} (repair #{repair_num}): 0 past mends")
+    print(ADVICE)
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
