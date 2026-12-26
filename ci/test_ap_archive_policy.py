@@ -8,6 +8,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -710,7 +711,7 @@ class PolicyPruneTest(unittest.TestCase):
     def test_session_kept_when_project_dir_matches_living_cwd_or_id_in_proc(self):
         active_cwd = os.path.join(self.e.tmp, "live_proj")
         os.makedirs(active_cwd)
-        slug = "-".join([""] + active_cwd.lstrip("/").replace("_", "-").split("/"))
+        slug = re.sub(r"[^A-Za-z0-9]", "-", active_cwd)
         j_cwd, p_cwd = self.e.make_session(slug, "s-cwd", [{"cwd": self.e.neutral}])
         j_cmd, p_cmd = self.e.make_session("-tmp-other", "sess-live-cmd", [{"cwd": self.e.neutral}])
         j_env, p_env = self.e.make_session("-tmp-other", "sess-live-env", [{"cwd": self.e.neutral}])
