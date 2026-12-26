@@ -1093,50 +1093,54 @@ pub(crate) fn code(status: ExitStatus) -> i32 {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
-/// Kills every process group in session `sid` (other than this process's own session), repeating
-/// while any live non-zombie process remains so a child spawned mid-scan is caught too.
-fn kill_session(ctx: &Ctx, sid: u32) {
-    let own = rustix::process::getsid(None)
-        .ok()
-        .map(|p| p.as_raw_nonzero().get() as u32);
-    if sid == 0 || own == Some(sid) {
+/// Kills `root`'s process group and any further group led by a living descendant found through
+/// `/proc/<pid>/stat` (never this process's own group), reading again until no new living
+/// descendant appears, at most 8 times. If `/proc` cannot be read, kills only `root`'s group.
+fn kill_tree(ctx: &Ctx, root: u32) {
+    let own = rustix::process::getpgrp().as_raw_nonzero().get() as u32;
+    if root == 0 || root == own {
         return;
     }
+    let (mut tree, mut killed_root) = (BTreeSet::from([root]), false);
     for _ in 0..8 {
-        let mut groups = BTreeSet::new();
-        if let Ok(entries) = fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(pid_str) = name
-                    .to_str()
-                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                else {
-                    continue;
-                };
-                let Ok(stat) = fs::read_to_string(format!("/proc/{pid_str}/stat")) else {
-                    continue;
-                };
-                let Some((_, rest)) = stat.rsplit_once(')') else {
-                    continue;
-                };
-                let mut fields = rest.split_whitespace();
-                let (Some(state), Some(_ppid), Some(pgrp), Some(sess)) =
-                    (fields.next(), fields.next(), fields.next(), fields.next())
-                else {
-                    continue;
-                };
-                if state != "Z"
-                    && sess.parse::<u32>().ok() == Some(sid)
-                    && let Ok(pgid) = pgrp.parse::<u32>()
-                    && pgid > 0
-                {
-                    groups.insert(pgid);
-                }
+        let Ok(entries) = fs::read_dir("/proc") else {
+            if !killed_root {
+                ctx.kill_group(root);
             }
+            break;
+        };
+        let procs: Vec<(u32, u32, u32)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let s = e.file_name().into_string().ok()?;
+                let pid = s
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| s.parse().ok())??;
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let mut f = stat.rsplit_once(')')?.1.split_whitespace();
+                let (st, ppid, pgrp) = (f.next()?, f.next()?, f.next()?);
+                (st != "Z").then(|| Some((pid, ppid.parse().ok()?, pgrp.parse().ok()?)))?
+            })
+            .collect();
+        let mut found_new = false;
+        while procs.iter().fold(false, |a, &(p, pp, _)| {
+            a | (tree.contains(&pp) && tree.insert(p))
+        }) {
+            found_new = true;
         }
-        if groups.is_empty() {
+        if killed_root && !found_new {
             break;
         }
+        let groups: BTreeSet<u32> = procs
+            .iter()
+            .filter(|&&(pid, _, g)| {
+                tree.contains(&pid) && tree.contains(&g) && g > 0 && g != own && g != root
+            })
+            .map(|&(_, _, g)| g)
+            .collect();
+        ctx.kill_group(root);
+        killed_root = true;
         for pgid in groups {
             ctx.kill_group(pgid);
         }
@@ -1144,24 +1148,14 @@ fn kill_session(ctx: &Ctx, sid: u32) {
 }
 /// Waits for `child` until `deadline`; at it, kills the child's process group and returns None.
 fn wait_until(ctx: &Ctx, child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
-    wait_unless_mode(ctx, child, deadline, &|| false, false)
+    wait_unless(ctx, child, deadline, &|| false)
 }
-/// `wait_until` for a command started via `setsid` (R10), that also ends the child when `stop`,
-/// asked once a second, holds, killing every process group of its session.
-fn wait_unless_session(
+/// `wait_until`, that also ends the child when `stop`, asked once a second, holds.
+fn wait_unless(
     ctx: &Ctx,
     child: &mut Child,
     deadline: Instant,
     stop: &dyn Fn() -> bool,
-) -> Option<ExitStatus> {
-    wait_unless_mode(ctx, child, deadline, stop, true)
-}
-fn wait_unless_mode(
-    ctx: &Ctx,
-    child: &mut Child,
-    deadline: Instant,
-    stop: &dyn Fn() -> bool,
-    session: bool,
 ) -> Option<ExitStatus> {
     let mut asked = Instant::now();
     let mut goes_on = || {
@@ -1177,11 +1171,7 @@ fn wait_unless_mode(
             Ok(Some(status)) => break Some(status),
             Ok(None) if goes_on() => std::thread::sleep(Duration::from_millis(20)),
             _ => {
-                if session {
-                    kill_session(ctx, child.id());
-                } else {
-                    ctx.kill_group(child.id());
-                }
+                kill_tree(ctx, child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -3088,14 +3078,14 @@ fn engine_of_tree(
         say("check: the command could not be started");
         return Err((127, false));
     };
-    let mut step = Command::new("setsid");
-    step.args(["--", "bash", "ci/engine.sh"]);
+    let mut step = Command::new("bash");
+    step.arg("ci/engine.sh");
     shape(&mut step);
     let Ok(mut child) = step.stdout(out).spawn() else {
         say("check: the command could not be started");
         return Err((127, false));
     };
-    let status = wait_unless_session(&Ctx::own(), &mut child, deadline, stop).ok_or((124, true))?;
+    let status = wait_unless(&Ctx::own(), &mut child, deadline, stop).ok_or((124, true))?;
     if !status.success() {
         return Err((code(status), true));
     }
@@ -3290,7 +3280,8 @@ fn here_once(call: &Call, tree: &Tree, lock: &str, deadline: Instant, collect: b
             .env("CARGO_INCREMENTAL", "0")
             .env("CARGO_PROFILE_DEV_DEBUG", "0")
             .env("CARGO_PROFILE_TEST_DEBUG", "0")
-            .stdin(Stdio::null());
+            .stdin(Stdio::null())
+            .process_group(0);
     };
     let own_wait = held.as_ref().map(|(_, waited)| seconds_of(*waited));
     // A command that holds the lock, by this process or by its own (`./check`), ends for a delivery (R5).
@@ -3306,23 +3297,7 @@ fn here_once(call: &Call, tree: &Tree, lock: &str, deadline: Instant, collect: b
             let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
         }
     };
-    let runnable = |p: &Path| {
-        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    };
-    let found = if program.contains('/') {
-        runnable(&path)
-    } else {
-        std::env::var_os("PATH")
-            .is_some_and(|p| std::env::split_paths(&p).any(|d| runnable(&d.join(&path))))
-    };
-    if !found {
-        say("check: the command could not be started");
-        return Ran {
-            lock_wait: own_wait,
-            ..not_started(127)
-        };
-    }
-    let mut command = Command::new("setsid");
+    let mut command = Command::new(path);
     shape(&mut command);
     // A cargo command of a tree that holds engine/ and ci/engine.sh runs with the engine of its tree (R36).
     if program == "cargo"
@@ -3344,7 +3319,7 @@ fn here_once(call: &Call, tree: &Tree, lock: &str, deadline: Instant, collect: b
             reason_override: None,
         };
     }
-    command.arg("--").arg(&path).args(rest);
+    command.arg0(program).args(rest);
     // The names are read from the relayed streams: a stream that is a terminal stays the command's.
     // Where both streams are one file or one pipe of the caller (`>f 2>&1`, `2>&1 | tee`), the command
     // gets one pipe for both and one thread relays it, so the bytes of the two streams stay in the
@@ -3395,7 +3370,7 @@ fn here_once(call: &Call, tree: &Tree, lock: &str, deadline: Instant, collect: b
         .flatten()
         .collect(),
     };
-    let exit = wait_unless_session(&Ctx::own(), &mut child, deadline, &stop).map_or(124, code);
+    let exit = wait_unless(&Ctx::own(), &mut child, deadline, &stop).map_or(124, code);
     if stopped.get() {
         give_up(held.take());
     }
